@@ -9,17 +9,17 @@ import {
 
 describe('formatHexDump', () => {
   it('returns an empty string for no bytes', () => {
-    expect(formatHexDump([])).toBe('');
+    expect(formatHexDump(new Uint8Array())).toBe('');
   });
 
   it('formats a short line with ascii and padding', () => {
-    const dump = formatHexDump([0x45, 0x00, 0x0a, 0x41]);
+    const dump = formatHexDump(Uint8Array.of(0x45, 0x00, 0x0a, 0x41));
     expect(dump.startsWith('0000  45 00 0a 41')).toBe(true);
     expect(dump.endsWith('E..A')).toBe(true);
   });
 
   it('wraps at sixteen bytes and continues the offset', () => {
-    const data = Array.from({ length: 17 }, (_, index) => index);
+    const data = Uint8Array.from({ length: 17 }, (_, index) => index);
     const [first, second] = formatHexDump(data).split('\n');
     expect(first.startsWith('0000  00 01 02 03')).toBe(true);
     expect(second.startsWith('0010  10')).toBe(true);
@@ -84,7 +84,7 @@ describe('normalizeInspectorPacket', () => {
       protocol: 'TCP',
       sourcePort: 443,
       destinationPort: 80,
-      data: [69, 0],
+      data: Uint8Array.of(69, 0),
     });
   });
 });

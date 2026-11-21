@@ -21,7 +21,9 @@ export const capturedPacketSchema = z.object({
   sourcePort: arg.u32(),
   destinationPort: arg.u32(),
   info: arg.text(4096),
-  data: z.array(z.number().int().min(0).max(255)).max(MAX_PACKET_BYTES),
+  data: z
+    .instanceof(Uint8Array)
+    .refine((bytes) => bytes.byteLength <= MAX_PACKET_BYTES, 'packet too large'),
 });
 
 export type CapturedPacket = z.infer<typeof capturedPacketSchema>;

@@ -206,7 +206,7 @@ export interface CapturedPacketDto {
   sourcePort: number;
   destinationPort: number;
   info: string;
-  data: number[];
+  data: Uint8Array;
 }
 
 /** Outcome of a settings save. `notApplied` lists saved settings that did not take effect. */

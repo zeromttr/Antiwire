@@ -14,8 +14,11 @@ export interface CapturedPacketDto {
   sourcePort: number;
   destinationPort: number;
   info: string;
-  /** Raw bytes as numbers, as serde wrote `Vec<u8>`; the renderer reads it as `number[]`. */
-  data: number[];
+  /**
+   * Raw bytes. A typed array crosses IPC as one block, where a `number[]` is
+   * cloned element by element (many times the CPU and wire size).
+   */
+  data: Uint8Array;
 }
 
 export function packetToDto(captureId: string, p: CapturedPacket): CapturedPacketDto {
@@ -32,7 +35,8 @@ export function packetToDto(captureId: string, p: CapturedPacket): CapturedPacke
     sourcePort: p.sourcePort,
     destinationPort: p.destinationPort,
     info: p.info,
-    data: Array.from(p.data),
+    // A copy, not a view: the decoded message's bytes share protobufjs's read buffer.
+    data: new Uint8Array(p.data),
   };
 }
 

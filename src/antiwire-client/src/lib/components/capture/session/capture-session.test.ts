@@ -54,7 +54,7 @@ function packet(sequence: number): CapturedPacketDto {
     sourcePort: 1234,
     destinationPort: 80,
     info: '',
-    data: [],
+    data: new Uint8Array(),
   };
 }
 

@@ -290,10 +290,10 @@ export function createFixtures(now: number) {
 }
 
 export function previewPacket(captureId: string, sequence: number, now: number): CapturedPacketDto {
-  const data = [
+  const data = Uint8Array.from([
     0x45, 0, 0, 40, 0, 1, 0x40, 0, 64, 6, 0, 0, 192, 0, 2, 10, 198, 51, 100, 20, 0xc3, 0x50, 1,
     0xbb, 0, 0, 0, 1, 0, 0, 0, 0, 0x50, 2, 0xfa, 0xf0, 0, 0, 0, 0,
-  ];
+  ]);
   return {
     captureId,
     sequence,
