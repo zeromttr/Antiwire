@@ -108,7 +108,8 @@ class FatalBoundary extends ErrorBoundary {
           variant="fatal"
           error={this.state.error}
           reset={this.reset}
-          showHome
+          // The inspector window has no dashboard: its role lets it run no daemon command.
+          showHome={this.props.kind !== 'inspector'}
           showReload
         />
       </div>
@@ -295,7 +296,7 @@ export function InspectorShell() {
   useEffect(() => windowActivity.start(), []);
 
   return (
-    <FatalBoundary>
+    <FatalBoundary kind="inspector">
       <div className={styles.appShell}>
         <TitleBar label={m.inspector_header()} maximizable={false} />
         <PreviewNotice />
