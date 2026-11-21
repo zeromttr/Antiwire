@@ -505,6 +505,7 @@ describe('records chrome helpers', () => {
     expect(shouldRefreshSummaries('manual-refresh')).toBe(true);
     expect(shouldRefreshSummaries('time-clear')).toBe(true);
     expect(shouldRefreshSummaries('filter-change')).toBe(false);
+    expect(shouldRefreshSummaries('realtime')).toBe(false);
   });
 
   test('exposes the condensed sortable columns', () => {

@@ -290,6 +290,10 @@ describe('RecordsWorkspace real-time', () => {
     expect(refreshRecords).toHaveBeenCalledTimes(1);
     await new Promise((resolve) => setTimeout(resolve, 1_100));
     expect(refreshRecords).toHaveBeenCalledTimes(2);
+    // The rows follow the traffic; the summaries wait for their own, slower turn.
+    expect(refreshRecords).toHaveBeenLastCalledWith(
+      expect.objectContaining({ refreshSummaries: false }),
+    );
     rec.dispose();
   });
 

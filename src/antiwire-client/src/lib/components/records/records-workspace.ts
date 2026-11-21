@@ -36,6 +36,11 @@ const RELATIVE_TIME_MS = 30_000;
 const REALTIME_FOREGROUND_MS = 1_000;
 /** Realtime reloads at most this often while the window is unfocused. */
 const REALTIME_BACKGROUND_MS = 3_000;
+/**
+ * Realtime reloads refetch the app summaries (a query over the whole history)
+ * at most this often; the rows themselves follow the traffic.
+ */
+const REALTIME_SUMMARIES_MS = 10_000;
 /** Keep the arrival highlight on a row for a beat after its entrance animation. */
 const NEW_RECORD_HIGHLIGHT_MS = 900;
 
@@ -104,6 +109,7 @@ export class RecordsWorkspace extends TrackedReactive {
   private realtimeRefreshing = false;
   private realtimePending = false;
   private realtimeLastAt = 0;
+  private realtimeSummariesAt = 0;
   private realtimeDeferTimer: ReturnType<typeof setTimeout> | null = null;
   private stopForeground: (() => void) | null = null;
   /** Base-identity occurrence counts from the last load (see recordsLogKeys). */
@@ -607,10 +613,14 @@ export class RecordsWorkspace extends TrackedReactive {
       selectedApp: this.selectedApp,
     });
 
+    const realtimeSummaries =
+      reason === 'realtime' && Date.now() - this.realtimeSummariesAt >= REALTIME_SUMMARIES_MS;
+    if (realtimeSummaries) this.realtimeSummariesAt = Date.now();
+
     try {
       await this.host.refreshRecords({
         ...refreshOptions,
-        refreshSummaries: shouldRefreshSummaries(reason),
+        refreshSummaries: shouldRefreshSummaries(reason) || realtimeSummaries,
       });
       if (requestId !== this.loadRequestId) {
         debugWarn('records', `load stale (${reason})`, {
