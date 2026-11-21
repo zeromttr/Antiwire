@@ -86,7 +86,11 @@ export function ErrorFallback({
       navigate('/');
     } catch {
       location.assign('/');
+      return;
     }
+    // The boundary that shows this is above the routes, so it would stay failed, and
+    // this fallback stay up, over the dashboard.
+    reset?.();
   }
 
   function reload() {
