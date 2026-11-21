@@ -20,6 +20,7 @@ import {
   inactiveCellBackground,
   INACTIVE_CELL_T1_PERCENT,
   isInactiveCell,
+  liveCell,
   startOfLocalWeekMondayMs,
   sumActivityBytesForLocalDay,
 } from './activity-heatmap';
@@ -383,6 +384,20 @@ describe('activity-heatmap', () => {
     const start = 1_756_838_400;
     expect(formatBucketTimeRange(start, 3_600)).not.toBe(formatBucketTimeRange(start, 1_800));
     expect(formatBucketTimeRange(start)).toBe(formatBucketTimeRange(start, 1_800));
+  });
+
+  it('finds the slot still filling, at any interval, and none in an earlier week', () => {
+    const now = new Date(2026, 10, 20, 14, 47).getTime();
+    const thisWeek = startOfLocalWeekMondayMs(now);
+    const build = (weekStartMs: number, interval: '30m' | '1d') =>
+      buildActivityHeatmapRowsForWeek([], weekStartMs, now, ACTIVITY_INTERVAL_SECONDS[interval]);
+    expect(liveCell(build(thisWeek, '30m'), now)?.bucketStart).toBe(
+      new Date(2026, 10, 20, 14, 30).getTime() / 1000,
+    );
+    expect(liveCell(build(thisWeek, '1d'), now)?.bucketStart).toBe(
+      new Date(2026, 10, 20).getTime() / 1000,
+    );
+    expect(liveCell(build(thisWeek - ACTIVITY_WEEK_SECONDS * 1000, '30m'), now)).toBeNull();
   });
 });
 

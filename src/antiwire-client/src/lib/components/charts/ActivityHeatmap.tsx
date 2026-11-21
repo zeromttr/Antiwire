@@ -3,6 +3,7 @@ import { ChevronLeft, ChevronRight } from 'lucide-react';
 import {
   memo,
   useCallback,
+  useEffect,
   useId,
   useMemo,
   useState,
@@ -25,6 +26,7 @@ import {
   formatActivityWeekLabel,
   formatBucketTimeRange,
   isInactiveCell,
+  liveCell,
   type ActivityBucket,
   type ActivityHeatmapCell,
   type ActivityHeatmapRow,
@@ -69,6 +71,8 @@ interface RowProps {
   chosenStart: number | null;
   /** Start of the bucket the tooltip describes when it is in this row, else null. */
   tipStart: number | null;
+  /** Start of the bucket still filling (now) when it is in this row, else null. */
+  liveStart: number | null;
   tooltipId: string;
   handlers: RowHandlers;
 }
@@ -82,6 +86,7 @@ const HeatmapRow = memo(function HeatmapRow({
   rowIndex,
   chosenStart,
   tipStart,
+  liveStart,
   tooltipId,
   handlers,
 }: RowProps) {
@@ -117,6 +122,7 @@ const HeatmapRow = memo(function HeatmapRow({
               'cell',
               isInactiveCell(cell.bytesSent, cell.bytesReceived) && styles.inactive,
               chosenStart === cell.bucketStart && styles.chosen,
+              liveStart === cell.bucketStart && styles.live,
             )}
             style={
               {
@@ -187,13 +193,26 @@ export const ActivityHeatmap = memo(function ActivityHeatmap({
   const pickerDateKey =
     weekStartSec != null ? toDateKey(new Date(weekStartSec * 1000)) : toDateKey(new Date());
   const pickerLabel = weekLabel ? `${weekLabel}${loading ? ' · …' : ''}` : undefined;
-  const rows = useMemo(
-    () =>
-      weekStartSec != null
-        ? buildActivityHeatmapRowsForWeek(buckets, weekStartSec * 1000, Date.now(), intervalSec)
-        : buildActivityHeatmapRows(buckets, Date.now(), intervalSec),
-    [buckets, weekStartSec, intervalSec],
-  );
+  const { rows, builtAt } = useMemo(() => {
+    const at = Date.now();
+    return {
+      rows:
+        weekStartSec != null
+          ? buildActivityHeatmapRowsForWeek(buckets, weekStartSec * 1000, at, intervalSec)
+          : buildActivityHeatmapRows(buckets, at, intervalSec),
+      builtAt: at,
+    };
+  }, [buckets, weekStartSec, intervalSec]);
+  // The slot still filling blinks. `now` moves on when that slot ends; rows built
+  // later (fresh buckets, another week) carry a newer time of their own.
+  const [now, setNow] = useState(() => Date.now());
+  const live = liveCell(rows, Math.max(now, builtAt));
+  const liveEnd = live ? (live.bucketStart + live.bucketSeconds) * 1000 : null;
+  useEffect(() => {
+    if (liveEnd === null) return;
+    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, liveEnd - Date.now()));
+    return () => clearTimeout(timer);
+  }, [liveEnd]);
   const columnCount = rows[0]?.cells.length ?? 0;
   // Hour ticks stay aligned with the columns: the classic 3-hour ticks for
   // dense grids, one tick per column start for sparse ones.
@@ -317,6 +336,7 @@ export const ActivityHeatmap = memo(function ActivityHeatmap({
                 rowIndex={rowIndex}
                 chosenStart={rowStartFor(row, selectedCell)}
                 tipStart={rowStartFor(row, tip.hover)}
+                liveStart={rowStartFor(row, live)}
                 tooltipId={tooltipId}
                 handlers={handlers}
               />

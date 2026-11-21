@@ -273,6 +273,23 @@ export function formatBucketTimeRange(
   return `${bucketDateFmt.format(start)} · ${bucketTimeFmt.format(start)} – ${bucketTimeFmt.format(end)}`;
 }
 
+/**
+ * The cell whose slot contains `nowMs`, the one the daemon is still filling,
+ * or null when the rows do not reach now (an earlier week).
+ */
+export function liveCell(
+  rows: readonly ActivityHeatmapRow[],
+  nowMs: number,
+): ActivityHeatmapCell | null {
+  const nowSec = nowMs / 1000;
+  for (const row of rows) {
+    for (const cell of row.cells) {
+      if (cell.bucketStart <= nowSec && nowSec < cell.bucketStart + cell.bucketSeconds) return cell;
+    }
+  }
+  return null;
+}
+
 export function isInactiveCell(bytesSent: number, bytesReceived: number): boolean {
   return bytesSent === 0 && bytesReceived === 0;
 }

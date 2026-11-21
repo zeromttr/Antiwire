@@ -175,6 +175,22 @@
   outline-offset: 1px;
   box-shadow: 0 2px 5px color-mix(in oklab, var(--bg) 40%, transparent);
 }
+/* The slot still filling (now): blinks the accent every 2 seconds. */
+.cell.live {
+  animation: liveSlot 2s var(--ease-in-out) infinite;
+}
+@keyframes liveSlot {
+  0%,
+  100% {
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--acc) 50%, transparent);
+  }
+  50% {
+    background: var(--acc-fill);
+    box-shadow:
+      0 0 0 2px color-mix(in oklab, var(--acc) 35%, transparent),
+      inset 0 0 0 1px var(--acc);
+  }
+}
 .cell:focus-visible {
   outline: 2px solid var(--t1);
   outline-offset: 1px;
@@ -289,6 +305,11 @@
   }
   .grid-scroll.loading .cell {
     animation: none;
+  }
+  /* Marked by a steady accent ring instead of the blink. */
+  .cell.live {
+    animation: none;
+    box-shadow: inset 0 0 0 1.5px var(--acc);
   }
   .cell.chosen {
     transform: none;
