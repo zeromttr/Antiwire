@@ -331,6 +331,9 @@ describe('RecordsWorkspace real-time', () => {
 
     expect(rec.newRecordKeys.has(recordsLogItemKey(arrival))).toBe(true);
     expect(rec.newRecordKeys.size).toBe(1);
+    // The highlight ends on its own after a beat.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    expect(rec.newRecordKeys.size).toBe(0);
     rec.dispose();
   });
 

@@ -114,7 +114,9 @@ export class RecordsWorkspace extends TrackedReactive {
   private stopForeground: (() => void) | null = null;
   /** Base-identity occurrence counts from the last load (see recordsLogKeys). */
   private knownRecordCounts = new Map<string, number>();
-  private newRecordTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** When each highlighted row's highlight ends; one timer serves them all. */
+  private newRecordExpiry = new Map<string, number>();
+  private newRecordTimer: ReturnType<typeof setTimeout> | null = null;
 
   get connected() {
     return this.host.connected;
@@ -485,23 +487,35 @@ export class RecordsWorkspace extends TrackedReactive {
   };
 
   private markNewRecords(keys: string[]) {
+    const until = Date.now() + NEW_RECORD_HIGHLIGHT_MS;
     const next = new Set(this.newRecordKeys);
     for (const key of keys) {
       next.add(key);
-      const existing = this.newRecordTimers.get(key);
-      if (existing) clearTimeout(existing);
-      this.newRecordTimers.set(
-        key,
-        setTimeout(() => {
-          this.newRecordTimers.delete(key);
-          const remaining = new Set(this.newRecordKeys);
-          remaining.delete(key);
-          this.newRecordKeys = remaining;
-        }, NEW_RECORD_HIGHLIGHT_MS),
-      );
+      this.newRecordExpiry.set(key, until);
     }
     this.newRecordKeys = next;
+    this.scheduleHighlightExpiry();
   }
+
+  /** Arms the one timer for the earliest highlight to end, if none is armed. */
+  private scheduleHighlightExpiry() {
+    if (this.newRecordTimer || this.newRecordExpiry.size === 0) return;
+    const earliest = Math.min(...this.newRecordExpiry.values());
+    this.newRecordTimer = setTimeout(this.expireHighlights, Math.max(0, earliest - Date.now()));
+  }
+
+  private expireHighlights = () => {
+    this.newRecordTimer = null;
+    const now = Date.now();
+    const remaining = new Set(this.newRecordKeys);
+    for (const [key, until] of this.newRecordExpiry) {
+      if (until > now) continue;
+      this.newRecordExpiry.delete(key);
+      remaining.delete(key);
+    }
+    this.newRecordKeys = remaining;
+    this.scheduleHighlightExpiry();
+  };
 
   private trackRecordArrivals(reason: string) {
     const logs = this.host.logs;
@@ -568,8 +582,9 @@ export class RecordsWorkspace extends TrackedReactive {
     this.cancelDeferredRefresh();
     this.stopForeground?.();
     this.stopForeground = null;
-    for (const timer of this.newRecordTimers.values()) clearTimeout(timer);
-    this.newRecordTimers.clear();
+    if (this.newRecordTimer) clearTimeout(this.newRecordTimer);
+    this.newRecordTimer = null;
+    this.newRecordExpiry.clear();
     if (this.filterDebounceTimer) {
       clearTimeout(this.filterDebounceTimer);
       this.filterDebounceTimer = null;
