@@ -167,10 +167,17 @@ export default function RecordsPage() {
     if (!connected) return;
     return activeApps.retain();
   }, [connected]);
-  const livePage = useSelector(activeApps, (a) => a.page);
+  // Copied into the workspace straight from the store, so a change renders the
+  // page once (through the workspace) instead of once for the poll and again
+  // for the copy.
   useEffect(() => {
-    setField(rec, 'liveApps', livePage?.available ? livePage.applications : EMPTY_LIVE);
-  }, [rec, livePage]);
+    const sync = () => {
+      const page = activeApps.page;
+      setField(rec, 'liveApps', page?.available ? page.applications : EMPTY_LIVE);
+    };
+    sync();
+    return activeApps.subscribe(sync);
+  }, [rec]);
 
   // The record inspector sits beside the table instead of covering it.
   const inspected = rec.detailOpen ? rec.selectedRecord : null;
