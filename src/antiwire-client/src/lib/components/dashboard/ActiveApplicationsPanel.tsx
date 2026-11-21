@@ -205,6 +205,10 @@ export const ActiveApplicationsPanel = memo(function ActiveApplicationsPanel({
     setHeldOrder(null);
   };
 
+  // Hiding the kept dashboard (a click here opens another page) sends no pointer or focus
+  // event, so the hold ends with the page's effects instead.
+  useEffect(() => () => setHeldOrder(null), []);
+
   // The shared poll runs while this panel is on screen and connected.
   useEffect(() => {
     if (!connected) return;
