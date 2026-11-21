@@ -27,9 +27,10 @@ function fakeFs(files: Record<string, string>, links: Record<string, string> = {
   };
   const isDirectory = (dir: string) => Object.keys(files).some((f) => f.startsWith(`${dir}/`));
   const fs: IconFs = {
+    // A directory lists its links too, as readdir does.
     list: async (dir) => [
       ...new Set(
-        Object.keys(files)
+        [...Object.keys(files), ...Object.keys(links)]
           .filter((f) => f.startsWith(`${dir}/`))
           .map((f) => f.slice(dir.length + 1).split('/')[0]),
       ),

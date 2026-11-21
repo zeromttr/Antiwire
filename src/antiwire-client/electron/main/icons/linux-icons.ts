@@ -183,19 +183,28 @@ function programAndArgs(exec: string): { program: string; args: number } {
   return { program: words[start] ?? '', args: rest.length };
 }
 
-async function resolveProgram(
+/**
+ * Resolves the program a desktop entry starts. A bare name is looked up in the listing of
+ * each `PATH` directory, read once, rather than by following a link in each directory.
+ */
+async function programResolver(
   files: IconFs,
-  program: string,
   searchDirs: string[],
-): Promise<string | null> {
-  if (!program) return null;
-  if (p.isAbsolute(program)) return files.realpath(program);
-  if (program.includes('/')) return null;
-  for (const dir of searchDirs) {
-    const found = await files.realpath(p.join(dir, program));
-    if (found) return found;
-  }
-  return null;
+): Promise<(program: string) => Promise<string | null>> {
+  const listings = await Promise.all(
+    searchDirs.map(async (dir) => ({ dir, names: new Set(await files.list(dir)) })),
+  );
+  return async (program) => {
+    if (!program) return null;
+    if (p.isAbsolute(program)) return files.realpath(program);
+    if (program.includes('/')) return null;
+    for (const { dir, names } of listings) {
+      if (!names.has(program)) continue;
+      const found = await files.realpath(p.join(dir, program));
+      if (found) return found;
+    }
+    return null;
+  };
 }
 
 /** Desktop entries sit at most this deep under `applications`; vendors use one level. */
@@ -222,37 +231,46 @@ async function desktopFiles(
   return found;
 }
 
+/** Desktop entries read at once; enough to overlap the reads without flooding the thread pool. */
+const PARALLEL_DESKTOP_READS = 16;
+
 /**
  * Every application desktop entry that names an icon, from `dirs` in order. Where an ID
  * appears twice the first stands, and one marked `Hidden` counts as deleted, as the
- * specification says.
+ * specification says. Files are read a batch at a time and taken in order.
  */
 export async function readDesktopEntries(
   files: IconFs,
   dirs: string[],
   searchDirs: string[],
 ): Promise<DesktopEntry[]> {
+  const candidates: { id: string; file: string }[] = [];
+  for (const dir of dirs) {
+    candidates.push(...(await desktopFiles(files, p.join(dir, 'applications'))));
+  }
+  const resolve = await programResolver(files, searchDirs);
   const entries: DesktopEntry[] = [];
   const seen = new Set<string>();
-  for (const dir of dirs) {
-    for (const { id, file } of await desktopFiles(files, p.join(dir, 'applications'))) {
-      if (seen.has(id) || seen.size >= MAX_DESKTOP_ENTRIES) continue;
-      const text = await files.read(file);
-      if (text === null) continue;
+  for (let start = 0; start < candidates.length; start += PARALLEL_DESKTOP_READS) {
+    if (seen.size >= MAX_DESKTOP_ENTRIES) break;
+    const batch = candidates.slice(start, start + PARALLEL_DESKTOP_READS);
+    const texts = await Promise.all(
+      batch.map(({ id, file }) => (seen.has(id) ? null : files.read(file))),
+    );
+    const found: Omit<DesktopEntry, 'target'>[] = [];
+    batch.forEach(({ id }, index) => {
+      const text = texts[index];
+      if (text === null || seen.has(id) || seen.size >= MAX_DESKTOP_ENTRIES) return;
       seen.add(id);
       const entry = parseKeyFile(text).get('Desktop Entry');
       const icon = entry?.get('Icon') ?? '';
-      if (!entry || !icon) continue;
-      if (entry.get('Type') !== 'Application' || entry.get('Hidden') === 'true') continue;
+      if (!entry || !icon) return;
+      if (entry.get('Type') !== 'Application' || entry.get('Hidden') === 'true') return;
       const { program, args } = programAndArgs(entry.get('Exec') ?? '');
-      entries.push({
-        id,
-        program,
-        target: await resolveProgram(files, program, searchDirs),
-        args,
-        icon,
-      });
-    }
+      found.push({ id, program, args, icon });
+    });
+    const targets = await Promise.all(found.map((entry) => resolve(entry.program)));
+    found.forEach((entry, index) => entries.push({ ...entry, target: targets[index] }));
   }
   return entries;
 }
