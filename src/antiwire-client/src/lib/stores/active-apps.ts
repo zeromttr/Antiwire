@@ -3,6 +3,7 @@ import {
   ACTIVE_APPS_BACKGROUND_POLL_MS,
   ACTIVE_APPS_POLL_MS,
   appendRateHistory,
+  sameActiveApps,
   type ActiveAppsPage,
 } from '#lib/models/active-apps.ts';
 import { Reactive } from '#lib/state/reactive.ts';
@@ -22,6 +23,19 @@ import { debugError } from '#lib/utils/index.ts';
  * `useEffect(() => activeApps.retain(), [])` and
  * `useSelector(activeApps, (a) => a.page)`.
  */
+function sameHistory(
+  a: ReadonlyMap<string, readonly number[]>,
+  b: ReadonlyMap<string, readonly number[]>,
+): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, points] of a) {
+    const other = b.get(key);
+    if (!other || other.length !== points.length) return false;
+    if (points.some((point, index) => point !== other[index])) return false;
+  }
+  return true;
+}
+
 class ActiveAppsStore extends Reactive {
   #page: ActiveAppsPage | null = null;
   #history: ReadonlyMap<string, readonly number[]> = new Map();
@@ -53,9 +67,16 @@ class ActiveAppsStore extends Reactive {
     try {
       const next = await api.getActiveApplications();
       if (this.#holders > 0) {
+        const at = Date.now();
+        const history = appendRateHistory(this.#history, next.applications);
+        const unchanged =
+          this.#page !== null &&
+          sameActiveApps(this.#page, next, this.#fetchedAt, at) &&
+          sameHistory(this.#history, history);
+        if (unchanged) return;
         this.#page = next;
-        this.#history = appendRateHistory(this.#history, next.applications);
-        this.#fetchedAt = Date.now();
+        this.#history = history;
+        this.#fetchedAt = at;
         this.changed();
       }
     } catch (error) {

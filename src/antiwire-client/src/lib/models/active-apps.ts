@@ -113,3 +113,39 @@ export function isNewlyActive(app: ActiveApp, nowMs: number = Date.now()): boole
   const age = nowMs / 1000 - app.newestOpenedAt;
   return age >= 0 && age < NEW_CONNECTION_WINDOW_SECONDS;
 }
+
+function sameApp(a: ActiveApp, b: ActiveApp): boolean {
+  return (
+    a.name === b.name &&
+    a.path === b.path &&
+    a.connections === b.connections &&
+    a.downloadRate === b.downloadRate &&
+    a.uploadRate === b.uploadRate &&
+    a.destinationCount === b.destinationCount &&
+    a.newestOpenedAt === b.newestOpenedAt &&
+    a.destinations.length === b.destinations.length &&
+    a.destinations.every((destination, index) => destination === b.destinations[index])
+  );
+}
+
+/**
+ * Whether two polls show the same thing, including which applications count
+ * as newly active (that moves with the clock). An idle system answers every
+ * poll the same, and its views need not render again.
+ */
+export function sameActiveApps(
+  previous: ActiveAppsPage,
+  next: ActiveAppsPage,
+  previousAt: number,
+  nextAt: number,
+): boolean {
+  return (
+    previous.available === next.available &&
+    previous.applications.length === next.applications.length &&
+    previous.applications.every(
+      (app, index) =>
+        sameApp(app, next.applications[index]) &&
+        isNewlyActive(app, previousAt) === isNewlyActive(app, nextAt),
+    )
+  );
+}
