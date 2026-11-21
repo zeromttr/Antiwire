@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  drawableFonts,
   fontFamilyValue,
+  fontsForRole,
   isInstalledFontChoice,
   normalizeFontChoice,
   normalizeTextScale,
@@ -34,5 +36,41 @@ describe('fonts', () => {
     expect(normalizeTextScale(125)).toBe(125);
     expect(normalizeTextScale(133)).toBe(100);
     expect(normalizeTextScale('125')).toBe(100);
+  });
+
+  it('offers each family under a name the renderer can draw', () => {
+    const drawable = new Set(['Segoe UI', 'Sitka Text', 'Consolas']);
+    expect(
+      drawableFonts(
+        [
+          { family: 'Sitka', alternatives: ['Sitka Text'], monospace: false },
+          { family: 'Segoe UI', alternatives: ['Segoe UI Semibold'], monospace: false },
+          { family: 'Consolas', alternatives: [], monospace: true },
+          { family: 'Gone', alternatives: ['Gone Light'], monospace: false },
+        ],
+        (family) => drawable.has(family),
+      ),
+    ).toEqual([
+      { family: 'Consolas', monospace: true },
+      { family: 'Segoe UI', monospace: false },
+      { family: 'Sitka Text', monospace: false },
+    ]);
+  });
+
+  it('lists only monospace fonts for figures, and filters by name', () => {
+    const fonts = [
+      { family: 'Cascadia Mono', monospace: true },
+      { family: 'Segoe UI', monospace: false },
+    ];
+    expect(fontsForRole(fonts, 'interface', '').map((font) => font.family)).toEqual([
+      'Cascadia Mono',
+      'Segoe UI',
+    ]);
+    expect(fontsForRole(fonts, 'monospace', '').map((font) => font.family)).toEqual([
+      'Cascadia Mono',
+    ]);
+    expect(fontsForRole(fonts, 'interface', ' segoe ').map((font) => font.family)).toEqual([
+      'Segoe UI',
+    ]);
   });
 });

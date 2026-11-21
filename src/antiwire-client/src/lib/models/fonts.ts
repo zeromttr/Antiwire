@@ -4,6 +4,7 @@ import {
   SYSTEM_FONT,
   isFontChoice,
   isTextScale,
+  type SystemFont,
   type TextScale,
 } from '#shared/appearance.ts';
 
@@ -50,4 +51,51 @@ export function fontFamilyValue(role: FontRole, choice: string): string | null {
 
 export function normalizeTextScale(value: unknown): TextScale {
   return isTextScale(value) ? value : DEFAULT_TEXT_SCALE;
+}
+
+/** An installed font the picker offers, under a name this renderer can draw. */
+export interface InstalledFont {
+  family: string;
+  monospace: boolean;
+}
+
+/**
+ * The installed fonts under names `canDraw` accepts: each family's own name
+ * when it can, else whichever of its other names it can (Chromium on Windows
+ * matches some families, such as Sitka, only by those). Families it cannot
+ * draw under any name are left out. Sorted by name.
+ */
+export function drawableFonts(
+  fonts: readonly SystemFont[],
+  canDraw: (family: string) => boolean,
+): InstalledFont[] {
+  const found = new Map<string, InstalledFont>();
+  const add = (family: string, monospace: boolean) => {
+    const key = family.toLowerCase();
+    if (!found.has(key)) found.set(key, { family, monospace });
+  };
+  for (const font of fonts) {
+    if (canDraw(font.family)) {
+      add(font.family, font.monospace);
+      continue;
+    }
+    for (const name of font.alternatives) if (canDraw(name)) add(name, font.monospace);
+  }
+  return [...found.values()].sort((a, b) =>
+    a.family.localeCompare(b.family, undefined, { sensitivity: 'base' }),
+  );
+}
+
+/** The fonts the picker lists for `role` (monospace ones only for figures), filtered by `query`. */
+export function fontsForRole(
+  fonts: readonly InstalledFont[],
+  role: FontRole,
+  query: string,
+): InstalledFont[] {
+  const needle = query.trim().toLowerCase();
+  return fonts.filter(
+    (font) =>
+      (role === 'interface' || font.monospace) &&
+      (!needle || font.family.toLowerCase().includes(needle)),
+  );
 }

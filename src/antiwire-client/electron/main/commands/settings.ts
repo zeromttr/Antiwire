@@ -5,6 +5,7 @@ import { ClientSettingsStore, clientSettingsPatchSchema } from '../client-settin
 import { daemon, setDesktopNotificationsEnabled } from '../daemon/connection';
 import { rejected } from '../daemon/errors';
 import { settingsSchema, settingsToDto, settingsToRequest } from '../dto/settings';
+import { listSystemFonts } from '../system-fonts';
 import { setTextScale } from '../windows';
 import { command, noArgs, type CommandTable } from './define';
 
@@ -76,4 +77,7 @@ export const settingsCommands = {
     if (patch.textScale !== undefined) setTextScale(next.textScale ?? DEFAULT_TEXT_SCALE);
     return next;
   }),
+
+  /** Installed font families for Settings > General; scanned once per run. */
+  list_system_fonts: noArgs(() => listSystemFonts()),
 } satisfies Partial<CommandTable>;

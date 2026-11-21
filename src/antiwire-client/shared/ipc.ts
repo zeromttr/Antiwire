@@ -63,9 +63,10 @@ export const COMMANDS = [
   'update_settings',
   'sync_hosts_blocklist',
   'refresh_geo_database',
-  // Client-only settings (theme, accent, locale, onboarding), stored by the main process
+  // Client-only settings (theme, accent, locale, fonts, text size, onboarding), stored by the main process
   'get_client_settings',
   'set_client_settings',
+  'list_system_fonts',
   // Records
   'get_connection_logs',
   'get_country_statistics',

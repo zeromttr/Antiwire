@@ -27,3 +27,16 @@ export const FONT_CHOICE_PATTERN = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,63}$/u;
 export function isFontChoice(value: unknown): value is string {
   return typeof value === 'string' && FONT_CHOICE_PATTERN.test(value);
 }
+
+/** An installed font family, as the main process lists it (`list_system_fonts`). */
+export interface SystemFont {
+  /** The typographic family name, else the legacy one. */
+  family: string;
+  /**
+   * The family's other names (its WWS and per-file legacy names). Chromium on
+   * Windows matches some families only by one of these.
+   */
+  alternatives: string[];
+  /** Some face of the family is fixed-pitch. */
+  monospace: boolean;
+}
