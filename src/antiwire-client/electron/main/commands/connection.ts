@@ -3,6 +3,8 @@ import {
   desktopNotificationsAreEnabled,
   notificationTask,
   setDesktopNotificationsEnabled,
+  shutdownDaemon,
+  stopDaemonStreams,
   trafficStreamTask,
 } from '../daemon/connection';
 import { pumpBatched } from '../daemon/stream-pump';
@@ -62,7 +64,7 @@ export const connectionCommands = {
   connect_daemon: noArgs(async () => {
     // Stopped first: closing the old channel ends its stream, which must not
     // be mistaken for the new connection dropping.
-    notificationTask.abort();
+    stopDaemonStreams();
     await daemon.connect();
     // Fail closed until the daemon confirms the persisted preference.
     setDesktopNotificationsEnabled(false);
@@ -76,10 +78,7 @@ export const connectionCommands = {
     return true;
   }),
 
-  disconnect_daemon: noArgs(() => {
-    notificationTask.abort();
-    daemon.disconnect();
-  }),
+  disconnect_daemon: noArgs(() => shutdownDaemon()),
 
   /**
    * Signals the daemon's live traffic as `traffic://event`, one count per
