@@ -624,15 +624,19 @@ export class IconThemes {
   }
 }
 
-/** How long the desktop entries read from disk are used before they are read again. */
-const INDEX_TTL_MS = 60_000;
+/**
+ * How long the desktop entries and icon folder listings are used before they are read
+ * again. Applications are rarely installed while the app runs, and the renderer keeps an
+ * icon it was refused for the session anyway, so rebuilding often buys little.
+ */
+const INDEX_TTL_MS = 10 * 60_000;
 
 interface Index {
   entries: DesktopEntry[];
   themes: IconThemes;
 }
 
-/** Finds application icon files, reading the installed desktop entries once a minute at most. */
+/** Finds application icon files, reading the installed desktop entries every ten minutes at most. */
 export class LinuxAppIcons {
   #index: Promise<Index> | undefined;
   #expires = 0;

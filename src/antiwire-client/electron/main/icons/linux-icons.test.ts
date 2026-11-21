@@ -539,7 +539,7 @@ describe('LinuxAppIcons', () => {
     expect(await icons.iconFile('/usr/bin/curl')).toBeNull();
   });
 
-  it('reads the desktop entries once for many lookups, and again after a minute', async () => {
+  it('reads the desktop entries once for many lookups, and again after ten minutes', async () => {
     let now = 0;
     const { fs, reads } = fakeFs(tree, links);
     const icons = new LinuxAppIcons(fs, { PATH: '/usr/bin' }, '/home/me', noSetting, () => now);
@@ -553,7 +553,11 @@ describe('LinuxAppIcons', () => {
     await icons.iconFile('/usr/bin/alacritty');
     expect(entryReads()).toBe(1);
 
-    now = 61_000;
+    now = 9 * 60_000;
+    await icons.iconFile('/usr/bin/alacritty');
+    expect(entryReads()).toBe(1);
+
+    now = 10 * 60_000 + 1_000;
     await icons.iconFile('/usr/bin/alacritty');
     expect(entryReads()).toBe(2);
   });
