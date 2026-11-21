@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { ChevronRight } from 'lucide-react';
+import { ArrowDown, ArrowUp, Ban, Cable } from 'lucide-react';
 import {
   memo,
   useCallback,
@@ -12,10 +12,13 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Link, useNavigate } from 'react-router';
+import { useNavigate } from 'react-router';
 import { api } from '#lib/api/daemon.ts';
 import { ActivityHeatmap } from '#lib/components/charts/ActivityHeatmap.tsx';
 import { ActiveApplicationsPanel } from '#lib/components/dashboard/ActiveApplicationsPanel.tsx';
+import shared from '#lib/components/dashboard/DashboardPanel.module.css';
+import { PanelHeader } from '#lib/components/dashboard/PanelHeader.tsx';
+import { RecentBlocksPanel } from '#lib/components/dashboard/RecentBlocksPanel.tsx';
 import { AnimatedText } from '#lib/components/ui/AnimatedText.tsx';
 import { AppAvatar } from '#lib/components/ui/AppAvatar.tsx';
 import { CollectorNotice } from '#lib/components/ui/CollectorNotice.tsx';
@@ -56,6 +59,7 @@ import {
   debugError,
   displayText,
   formatBytes,
+  formatCompactCount,
   formatThroughput,
 } from '#lib/utils/index.ts';
 import { recordsApplicationUrl } from '#lib/utils/records-url.ts';
@@ -315,7 +319,7 @@ const TopAppRow = memo(function TopAppRow({ app, describedBy, tip, onOpen }: Top
   return (
     <button
       type="button"
-      className={styles.appRow}
+      className={clsx(shared.row, styles.appRow)}
       aria-describedby={describedBy}
       onMouseEnter={(event) => tip.show(app, event)}
       onMouseMove={tip.move}
@@ -327,13 +331,43 @@ const TopAppRow = memo(function TopAppRow({ app, describedBy, tip, onOpen }: Top
         onOpen(app.name);
       }}
     >
-      <AppAvatar name={app.name} path={app.path} size={22} />
+      <AppAvatar name={app.name} path={app.path} size={24} />
       <span className={styles.appName}>{displayText(app.name)}</span>
       <span className={styles.bar} aria-hidden="true">
         <span
           className={styles.fill}
           style={{ width: `${Math.max(app.scale * 100, 2)}%`, background: appTint(app.name) }}
         ></span>
+      </span>
+      <span className={styles.details}>
+        <span
+          className={clsx(styles.detail, styles.down)}
+          aria-label={m.dashboard_top_apps_received_aria({ size: formatBytes(app.bytesReceived) })}
+        >
+          <ArrowDown size={11} strokeWidth={2.2} aria-hidden="true" />
+          {formatBytes(app.bytesReceived)}
+        </span>
+        <span
+          className={clsx(styles.detail, styles.up)}
+          aria-label={m.dashboard_top_apps_sent_aria({ size: formatBytes(app.bytesSent) })}
+        >
+          <ArrowUp size={11} strokeWidth={2.2} aria-hidden="true" />
+          {formatBytes(app.bytesSent)}
+        </span>
+        <span
+          className={clsx(styles.detail, styles.tally)}
+          aria-label={m.dashboard_top_apps_connections_aria({ count: app.connections })}
+        >
+          <Cable size={12} strokeWidth={2} aria-hidden="true" />
+          {formatCompactCount(app.connections)}
+        </span>
+        <span
+          className={clsx(styles.detail, styles.tally, app.blocked > 0 && styles.bad)}
+          aria-label={m.dashboard_top_apps_blocked_aria({ count: app.blocked })}
+        >
+          <Ban size={12} strokeWidth={2} aria-hidden="true" />
+          {formatCompactCount(app.blocked)}
+        </span>
       </span>
       <span className={styles.total}>{formatBytes(app.totalBytes)}</span>
     </button>
@@ -378,31 +412,31 @@ const TopApplications = memo(function TopApplications({
   return (
     <>
       <section
-        className={clsx('panel', styles.topApps)}
+        className={clsx('panel', shared.panel, styles.topApps)}
         aria-labelledby="top-apps-title"
         data-motion-stage="3"
       >
-        <div className={styles.sectionHeader}>
-          <h2 className={styles.sectionTitle} id="top-apps-title">
-            {m.dashboard_top_apps_title()}
-          </h2>
-          <span className={styles.sectionSub}>{m.dashboard_top_apps_sub()}</span>
-          <Link className={styles.link} to="/firewall">
-            {m.dashboard_view_all()}
-            <ChevronRight size={13} strokeWidth={2} aria-hidden="true" />
-          </Link>
-        </div>
+        <PanelHeader
+          id="top-apps-title"
+          title={m.dashboard_top_apps_title()}
+          sub={m.dashboard_top_apps_sub()}
+          to="/firewall"
+        />
         {topApps === null ? (
           Array.from({ length: TOP_APPS_MIN_ROWS }, (_, index) => (
-            <div key={index} className={clsx(styles.appRow, styles.placeholder)} aria-hidden="true">
-              <span className={styles.phAvatar}></span>
+            <div
+              key={index}
+              className={clsx(shared.row, styles.appRow, shared.placeholder)}
+              aria-hidden="true"
+            >
+              <span className={shared.phAvatar}></span>
               <span className={styles.phText}></span>
               <span className={styles.phBar}></span>
               <span className={clsx(styles.phText, styles.short)}></span>
             </div>
           ))
         ) : topApps.length === 0 ? (
-          <p className={styles.appsEmpty}>{m.dashboard_top_apps_empty()}</p>
+          <p className={shared.note}>{m.dashboard_top_apps_empty()}</p>
         ) : (
           <ScrollFade minRows={TOP_APPS_MIN_ROWS} rowHeight={44} bleed={8}>
             {topApps.map((app) => (
@@ -503,6 +537,11 @@ export default function DashboardPage() {
           <TopApplications connected={connected} onOpen={openAppRecords} />
           <ActiveApplicationsPanel
             className={styles.activeApps}
+            connected={connected}
+            onOpen={openAppRecords}
+          />
+          <RecentBlocksPanel
+            className={styles.recentBlocks}
             connected={connected}
             onOpen={openAppRecords}
           />

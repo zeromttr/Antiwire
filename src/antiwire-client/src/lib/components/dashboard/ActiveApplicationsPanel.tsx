@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { ArrowDown, ArrowUp, Cable, ChevronRight } from 'lucide-react';
+import { ArrowDown, ArrowUp, Cable } from 'lucide-react';
 import {
   memo,
   useCallback,
@@ -11,13 +11,15 @@ import {
   type FocusEvent,
   type PointerEvent,
 } from 'react';
-import { Link } from 'react-router';
 import { AnimatedText } from '#lib/components/ui/AnimatedText.tsx';
 import { AppAvatar } from '#lib/components/ui/AppAvatar.tsx';
+import { BarSpark } from '#lib/components/ui/BarSpark.tsx';
 import { ScrollFade } from '#lib/components/ui/ScrollFade.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import {
+  ACTIVE_APP_HISTORY_POINTS,
   ACTIVE_APPS_MIN_ROWS,
+  activeAppKey,
   destinationSummary,
   isNewlyActive,
   rankActiveApps,
@@ -28,6 +30,8 @@ import { useSelector } from '#lib/state/reactive.ts';
 import { activeApps } from '#lib/stores/active-apps.ts';
 import { displayText, formatThroughput } from '#lib/utils/index.ts';
 import styles from './ActiveApplicationsPanel.module.css';
+import shared from './DashboardPanel.module.css';
+import { PanelHeader } from './PanelHeader.tsx';
 
 interface Props {
   connected: boolean;
@@ -40,18 +44,20 @@ function nowMs(): number {
   return Date.now();
 }
 
-const appKey = (app: { path: string; name: string }) => app.path || app.name;
+const NO_HISTORY: readonly number[] = [];
 
 interface RowProps {
   app: ActiveApp;
   fresh: boolean;
+  /** Recent throughput, oldest first; the panel hides it when narrow. */
+  history: readonly number[];
   onOpen: (applicationName: string) => void;
 }
 
-const ActiveAppRow = memo(function ActiveAppRow({ app, fresh, onOpen }: RowProps) {
+const ActiveAppRow = memo(function ActiveAppRow({ app, fresh, history, onOpen }: RowProps) {
   const destination = destinationSummary(app);
   return (
-    <button type="button" className={styles.row} onClick={() => onOpen(app.name)}>
+    <button type="button" className={clsx(shared.row, styles.row)} onClick={() => onOpen(app.name)}>
       <span className={styles.avatar}>
         <AppAvatar name={app.name} path={app.path} size={24} />
         {fresh && (
@@ -70,6 +76,15 @@ const ActiveAppRow = memo(function ActiveAppRow({ app, fresh, onOpen }: RowProps
             {destination.more > 0 && <span className={styles.more}>+{destination.more}</span>}
           </span>
         )}
+      </span>
+      <span className={styles.spark}>
+        <BarSpark
+          values={history}
+          slots={ACTIVE_APP_HISTORY_POINTS}
+          width="100%"
+          height={20}
+          gap={1}
+        />
       </span>
       <span
         className={styles.conns}
@@ -150,6 +165,7 @@ export const ActiveApplicationsPanel = memo(function ActiveApplicationsPanel({
   className,
 }: Props) {
   const page = useSelector(activeApps, (store) => store.page);
+  const history = useSelector(activeApps, (store) => store.history);
   const fetchedAt = useSelector(activeApps, (store) => store.fetchedAt);
   const now = fetchedAt || nowMs();
 
@@ -165,11 +181,11 @@ export const ActiveApplicationsPanel = memo(function ActiveApplicationsPanel({
     const position = new Map(heldOrder.map((key, index) => [key, index]));
     return [...ranked].sort(
       (a, b) =>
-        (position.get(appKey(a)) ?? Number.MAX_SAFE_INTEGER) -
-        (position.get(appKey(b)) ?? Number.MAX_SAFE_INTEGER),
+        (position.get(activeAppKey(a)) ?? Number.MAX_SAFE_INTEGER) -
+        (position.get(activeAppKey(b)) ?? Number.MAX_SAFE_INTEGER),
     );
   }, [ranked, heldOrder]);
-  const keys = useMemo(() => rows.map(appKey), [rows]);
+  const keys = useMemo(() => rows.map(activeAppKey), [rows]);
   const register = useListMotion(keys);
 
   const holdOrder = () => {
@@ -197,58 +213,68 @@ export const ActiveApplicationsPanel = memo(function ActiveApplicationsPanel({
 
   return (
     <section
-      className={clsx('panel', styles.activeApps, className)}
+      className={clsx('panel', shared.panel, className)}
       aria-labelledby="active-apps-title"
       data-motion-stage="3"
     >
-      <div className={styles.sectionHeader}>
-        <h2 className={styles.sectionTitle} id="active-apps-title">
-          {m.dashboard_active_title()}
-        </h2>
-        {page?.available && rows.length > 0 && (
-          <span className={styles.count} aria-hidden="true">
-            {rows.length}
-          </span>
-        )}
-        <span className={styles.sectionSub}>
-          <span className={clsx(styles.liveDot, 'live-dot')} aria-hidden="true"></span>
-          {m.dashboard_active_sub()}
-        </span>
-        <Link className={styles.link} to="/records">
-          {m.dashboard_view_all()}
-          <ChevronRight size={13} strokeWidth={2} aria-hidden="true" />
-        </Link>
-      </div>
+      <PanelHeader
+        id="active-apps-title"
+        title={m.dashboard_active_title()}
+        badge={
+          page?.available &&
+          rows.length > 0 && (
+            <span className={styles.count} aria-hidden="true">
+              {rows.length}
+            </span>
+          )
+        }
+        sub={
+          <>
+            <span className={clsx(styles.liveDot, 'live-dot')} aria-hidden="true"></span>
+            {m.dashboard_active_sub()}
+          </>
+        }
+        to="/records"
+      />
 
       {page === null ? (
         Array.from({ length: ACTIVE_APPS_MIN_ROWS }, (_, index) => (
-          <div key={index} className={clsx(styles.row, styles.placeholder)} aria-hidden="true">
-            <span className={styles.phAvatar}></span>
-            <span className={styles.phLines}>
+          <div
+            key={index}
+            className={clsx(shared.row, styles.row, shared.placeholder)}
+            aria-hidden="true"
+          >
+            <span className={shared.phAvatar}></span>
+            <span className={shared.phLines}>
               <span></span>
-              <span className={styles.short}></span>
+              <span className={shared.short}></span>
             </span>
-            <span className={styles.phRate}></span>
+            <span className={shared.phEnd}></span>
           </div>
         ))
       ) : !page.available ? (
-        <p className={styles.note}>{m.dashboard_active_unavailable()}</p>
+        <p className={shared.note}>{m.dashboard_active_unavailable()}</p>
       ) : rows.length === 0 ? (
-        <p className={styles.note}>{m.dashboard_active_empty()}</p>
+        <p className={shared.note}>{m.dashboard_active_empty()}</p>
       ) : (
         <ScrollFade minRows={ACTIVE_APPS_MIN_ROWS} rowHeight={44} bleed={8}>
           <ul
-            className={styles.rows}
+            className={shared.rows}
             onPointerEnter={holdOrder}
             onPointerLeave={releaseOnPointerLeave}
             onFocus={holdOrder}
             onBlur={releaseOnFocusOut}
           >
             {rows.map((app) => {
-              const key = appKey(app);
+              const key = activeAppKey(app);
               return (
                 <li key={key} ref={(element) => register(key, element)}>
-                  <ActiveAppRow app={app} fresh={isNewlyActive(app, now)} onOpen={onOpen} />
+                  <ActiveAppRow
+                    app={app}
+                    fresh={isNewlyActive(app, now)}
+                    history={history.get(key) ?? NO_HISTORY}
+                    onOpen={onOpen}
+                  />
                 </li>
               );
             })}

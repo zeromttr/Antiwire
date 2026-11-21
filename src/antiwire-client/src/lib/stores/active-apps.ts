@@ -2,6 +2,7 @@ import { api } from '#lib/api/daemon.ts';
 import {
   ACTIVE_APPS_BACKGROUND_POLL_MS,
   ACTIVE_APPS_POLL_MS,
+  appendRateHistory,
   type ActiveAppsPage,
 } from '#lib/models/active-apps.ts';
 import { Reactive } from '#lib/state/reactive.ts';
@@ -23,6 +24,7 @@ import { debugError } from '#lib/utils/index.ts';
  */
 class ActiveAppsStore extends Reactive {
   #page: ActiveAppsPage | null = null;
+  #history: ReadonlyMap<string, readonly number[]> = new Map();
   #fetchedAt = 0;
   #holders = 0;
   #timer: ReturnType<typeof setInterval> | null = null;
@@ -32,6 +34,11 @@ class ActiveAppsStore extends Reactive {
 
   get page(): ActiveAppsPage | null {
     return this.#page;
+  }
+
+  /** Each listed application's recent throughput, one point per poll, keyed by `activeAppKey`. */
+  get history(): ReadonlyMap<string, readonly number[]> {
+    return this.#history;
   }
 
   /** When `page` was last refreshed (ms), for "new in the last minute" checks. */
@@ -47,6 +54,7 @@ class ActiveAppsStore extends Reactive {
       const next = await api.getActiveApplications();
       if (this.#holders > 0) {
         this.#page = next;
+        this.#history = appendRateHistory(this.#history, next.applications);
         this.#fetchedAt = Date.now();
         this.changed();
       }
@@ -81,6 +89,8 @@ class ActiveAppsStore extends Reactive {
     document.removeEventListener('visibilitychange', this.#onVisible);
     this.#stopForeground?.();
     this.#stopForeground = null;
+    // Polls stop here, so a later view would otherwise join old points to new ones.
+    this.#history = new Map();
   }
 
   /** Starts polling for the caller; the returned function releases it. */

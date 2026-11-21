@@ -35,6 +35,13 @@ describe('top applications', () => {
     expect(top[1]).toMatchObject({ scale: 0.5, share: 0.25 });
   });
 
+  it('carries the connection and blocked counts', () => {
+    const [top] = topApplications([
+      { ...summary('A', 10, 5), connectionCount: 7, blockedCount: 2 },
+    ]);
+    expect(top).toMatchObject({ bytesReceived: 10, bytesSent: 5, connections: 7, blocked: 2 });
+  });
+
   it('returns nothing when there is no traffic', () => {
     expect(topApplications([summary('Idle', 0, 0)])).toEqual([]);
     expect(topApplications([])).toEqual([]);

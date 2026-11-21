@@ -1,59 +1,9 @@
-.active-apps {
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-  padding: 16px 18px;
-}
-
-.section-header {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.section-title {
-  margin: 0;
-  color: var(--t1);
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.section-sub {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--t3);
-  font-size: 12px;
-}
-
 .live-dot {
   width: 6px;
   height: 6px;
   border-radius: 50%;
   background: var(--ok);
   animation: pulse 2s var(--ease-in-out) infinite;
-}
-
-.link {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-left: auto;
-  color: var(--t2);
-  font-size: 12px;
-  text-decoration: none;
-  transition: color var(--dur-fast) var(--ease-standard);
-}
-
-.link:hover {
-  color: var(--t1);
-}
-
-.link:focus-visible {
-  outline: none;
-  border-radius: 4px;
-  box-shadow: var(--focus-ring);
 }
 
 .count {
@@ -68,39 +18,30 @@
   align-self: center;
 }
 
-.rows {
-  display: flex;
-  flex-direction: column;
-}
-
-/* Avatar, name over busiest destination, open connections, live rates. */
+/* Avatar, name over busiest destination, throughput sparkline (wide panels), open connections, live rates. */
 .row {
-  display: grid;
   grid-template-columns: 24px minmax(0, 1fr) auto 96px;
-  align-items: center;
-  gap: 12px;
-  width: calc(100% + 16px);
-  height: 44px;
-  margin: 0 -8px;
-  padding: 0 8px;
-  border-radius: 8px;
-  color: inherit;
-  text-align: left;
-  transition: background-color var(--dur-fast) var(--ease-standard);
-}
-
-button.row:hover {
-  background: var(--hover);
-}
-
-button.row:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
 }
 
 .avatar {
   position: relative;
   display: flex;
+}
+
+/* The sparkline needs room; a narrow panel leaves it out and keeps the numbers. */
+.spark {
+  display: none;
+}
+
+@container (min-width: 480px) {
+  .row {
+    grid-template-columns: 24px minmax(0, 1fr) clamp(64px, 18cqi, 140px) auto 96px;
+  }
+
+  .spark {
+    display: flex;
+    align-items: center;
+  }
 }
 
 /* Marks an application that opened a connection in the last minute. */
@@ -193,50 +134,6 @@ button.row:focus-visible {
 
 .rate.up :global(svg) {
   color: var(--acc-sub);
-}
-
-.note {
-  margin: 0;
-  padding: 14px 0 6px;
-  color: var(--t3);
-  font-size: 12px;
-}
-
-.placeholder {
-  pointer-events: none;
-}
-
-.placeholder span {
-  display: block;
-  border-radius: 4px;
-  background: var(--track);
-}
-
-.placeholder .ph-avatar {
-  width: 24px;
-  height: 24px;
-  border-radius: 6px;
-}
-
-.placeholder .ph-lines {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  background: none;
-}
-
-.placeholder .ph-lines span {
-  width: 70%;
-  height: 8px;
-}
-
-.placeholder .ph-lines .short {
-  width: 45%;
-}
-
-.placeholder .ph-rate {
-  grid-column: 4;
-  height: 8px;
 }
 
 /* Same as the global `pulse` in app.css; CSS modules scope keyframe names. */

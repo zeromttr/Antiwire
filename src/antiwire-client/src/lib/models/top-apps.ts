@@ -12,6 +12,9 @@ export interface TopApp {
   totalBytes: number;
   bytesReceived: number;
   bytesSent: number;
+  /** Connections and blocked connections in the window. */
+  connections: number;
+  blocked: number;
   /** 0..1 of the busiest application's total, for the bar. */
   scale: number;
   /** 0..1 of all applications' combined total. */
@@ -36,6 +39,8 @@ export function topApplications(
     totalBytes: summary.totalBytes,
     bytesReceived: summary.bytesReceived,
     bytesSent: summary.bytesSent,
+    connections: summary.connectionCount,
+    blocked: summary.blockedCount,
     scale: max > 0 ? summary.totalBytes / max : 0,
     share: total > 0 ? summary.totalBytes / total : 0,
   }));
