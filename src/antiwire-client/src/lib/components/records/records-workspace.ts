@@ -452,6 +452,14 @@ export class RecordsWorkspace extends TrackedReactive {
       this.realtimeUnlisten = unlisten;
     } catch (e) {
       debugError('records', 'realtime-subscribe-failed', e);
+      if (!this.realtime || token !== this.realtimeToken) return;
+      // No stream: the control must not stay lit as if rows were arriving.
+      this.toggleRealtime();
+      this.host.toast(
+        m.records_toast_load_failed_title(),
+        e instanceof Error ? e.message : String(e),
+        'var(--bad)',
+      );
     }
   }
 

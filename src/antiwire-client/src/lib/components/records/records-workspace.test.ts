@@ -419,4 +419,17 @@ describe('RecordsWorkspace paging across reveals and reselection', () => {
     );
     rec.dispose();
   });
+
+  test('a real-time stream that cannot open turns the control back off', async () => {
+    const { rec, toasts } = workspace({
+      subscribeTraffic: async () => {
+        throw new Error('stream refused');
+      },
+    });
+    rec.toggleRealtime();
+    await flush();
+    expect(rec.realtime).toBe(false);
+    expect(toasts[0]?.[1]).toBe('stream refused');
+    rec.dispose();
+  });
 });
