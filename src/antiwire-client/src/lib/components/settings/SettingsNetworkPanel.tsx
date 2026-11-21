@@ -7,6 +7,7 @@ import { InlineNumber } from '#lib/components/settings/form/InlineNumber.tsx';
 import { SettingsGroup } from '#lib/components/settings/form/SettingsGroup.tsx';
 import { SettingsToggleRow as ToggleRow } from '#lib/components/settings/form/SettingsToggleRow.tsx';
 import { m } from '#lib/i18n/messages.ts';
+import { scanIntervalInvalid } from './form/settings-form.ts';
 import type { SettingsWorkspace } from './settings-workspace.ts';
 
 interface Props {
@@ -33,6 +34,7 @@ export function SettingsNetworkPanel({ set, settings }: Props) {
               unit={m.settings_unit_minutes()}
               label={m.settings_scan_interval_label()}
               min={5}
+              invalid={scanIntervalInvalid(settings)}
               onchange={(v) => set.patch('networkMappingIntervalMinutes', v)}
             />
           }

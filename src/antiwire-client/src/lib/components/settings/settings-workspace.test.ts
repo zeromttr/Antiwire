@@ -311,6 +311,18 @@ describe('SettingsWorkspace.saveSettings', () => {
     expect(set.isDirty).toBe(false);
   });
 
+  test('a number left invalid in a hidden field is not sent', async () => {
+    const { set, client } = workspace();
+    await set.loadSettings();
+    set.patch('logRetentionEnabled', false);
+    set.patch('logRetentionDays', -2.5);
+    expect(set.settingsFieldsValid).toBe(true);
+    await set.saveSettings();
+    expect(client.updateSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ logRetentionDays: dto().logRetentionDays }),
+    );
+  });
+
   test('toasts when the daemon rejects or throws', async () => {
     const rejected = workspace({
       client: { updateSettings: mock(async () => ({ success: false, notApplied: [] })) },

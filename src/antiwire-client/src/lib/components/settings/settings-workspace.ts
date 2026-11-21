@@ -8,6 +8,7 @@ import {
   dnsProviderOptionList,
   safeDnsProvider,
   settingsFieldsValid,
+  settingsToSubmit,
   showSave,
   siemHostInvalid,
   siemPortInvalid,
@@ -212,7 +213,7 @@ export class SettingsWorkspace extends TrackedReactive {
       return;
     }
     const submittedRevision = this.editRevision;
-    const submittedSettings = { ...this.settings };
+    const submittedSettings = settingsToSubmit(this.settings, this.savedSettings);
     this.saving = true;
     try {
       const result = await this.client.updateSettings(submittedSettings);
