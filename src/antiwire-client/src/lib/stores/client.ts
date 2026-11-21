@@ -21,7 +21,8 @@ import { loadMessages } from '#lib/i18n/messages.ts';
 import { getLocale, localStorageKey, setLocale } from '#lib/paraglide/runtime.js';
 import { Reactive } from '#lib/state/reactive.ts';
 
-function applyAccentColor(accentColorId: string) {
+/** Writes the accent's three variables; app.css derives the rest from them. */
+function writeAccentVariables(accentColorId: string) {
   if (typeof document === 'undefined') return;
   const preset = accentPresetById(accentColorId);
   const root = document.documentElement.style;
@@ -32,6 +33,12 @@ function applyAccentColor(accentColorId: string) {
   root.setProperty('--acc-base', preset.color);
   root.setProperty('--acc-sub-base', preset.subColor);
   root.setProperty('--on-acc', accentInkColor(preset.color));
+}
+
+/** The accent and everything derived from it: the protocol colours and the boot snapshot. */
+function applyAccentColor(accentColorId: string) {
+  if (typeof document === 'undefined') return;
+  writeAccentVariables(accentColorId);
   refreshDocumentProtocolColors();
   persistThemeSnapshot();
 }
@@ -156,12 +163,17 @@ export class ClientStore extends Reactive {
     applyAccentColor(next.accentColorId);
   };
 
+  /**
+   * Shows an accent while the picker is dragged, once a frame. Only the accent itself
+   * changes: the protocol colours (dozens of variables, read back with getComputedStyle)
+   * and the boot snapshot (a localStorage write) wait for `setAccentColor`.
+   */
   readonly previewAccentColor = (accentColorId: string) => {
     if (this.#previewAccentId !== accentColorId) {
       this.#previewAccentId = accentColorId;
       this.changed();
     }
-    applyAccentColor(accentColorId);
+    writeAccentVariables(accentColorId);
   };
 
   readonly setTheme = async (theme: string) => {
