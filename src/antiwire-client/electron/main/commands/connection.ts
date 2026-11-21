@@ -60,22 +60,37 @@ async function runNotificationStream(signal: AbortSignal): Promise<void> {
   closed();
 }
 
+async function connect(): Promise<true> {
+  // Stopped first: closing the old channel ends its streams, which must not
+  // be mistaken for the new connection dropping.
+  stopDaemonStreams();
+  await daemon.connect();
+  // Fail closed until the daemon confirms the persisted preference.
+  setDesktopNotificationsEnabled(false);
+  try {
+    const settings = await daemon.unary('GetSettings', {});
+    setDesktopNotificationsEnabled(settings.notifyEveryConnection === true);
+  } catch {
+    // Leave desktop notifications off.
+  }
+  void runNotificationStream(notificationTask.replace());
+  return true;
+}
+
+/** The connection attempt under way, shared by every caller that asks meanwhile. */
+let connecting: Promise<true> | null = null;
+
 export const connectionCommands = {
-  connect_daemon: noArgs(async () => {
-    // Stopped first: closing the old channel ends its stream, which must not
-    // be mistaken for the new connection dropping.
-    stopDaemonStreams();
-    await daemon.connect();
-    // Fail closed until the daemon confirms the persisted preference.
-    setDesktopNotificationsEnabled(false);
-    try {
-      const settings = await daemon.unary('GetSettings', {});
-      setDesktopNotificationsEnabled(settings.notifyEveryConnection === true);
-    } catch {
-      // Leave desktop notifications off.
-    }
-    void runNotificationStream(notificationTask.replace());
-    return true;
+  /**
+   * One attempt at a time. Two that overlapped (a page reloading while it connects)
+   * would each replace the other's channel, and the first one's heartbeat, ending with
+   * its channel, would report the second connection as lost.
+   */
+  connect_daemon: noArgs(() => {
+    connecting ??= connect().finally(() => {
+      connecting = null;
+    });
+    return connecting;
   }),
 
   disconnect_daemon: noArgs(() => shutdownDaemon()),
