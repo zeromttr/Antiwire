@@ -5,6 +5,11 @@
   gap: 16px;
   /* Both columns take the taller one's height; the packet list absorbs the difference. */
   align-items: stretch;
+  /*
+   * At least its content, and all of a taller window: the page scrolls when the window is
+   * short, and the packet list grows into the room when it is tall.
+   */
+  flex: 1 0 auto;
 }
 
 .live {
