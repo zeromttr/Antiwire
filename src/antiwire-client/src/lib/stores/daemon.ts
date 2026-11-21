@@ -173,6 +173,7 @@ export class DaemonStore extends Reactive {
   #throughputTimer: ReturnType<typeof setTimeout> | null = null;
   #throughputPollInFlight = false;
   #refreshAllPromise: Promise<void> | null = null;
+  #refreshAllQueued: Promise<void> | null = null;
   #activityPollTick = 0;
   #windowVisible = true;
   #prevReceived = 0;
@@ -493,89 +494,102 @@ export class DaemonStore extends Reactive {
     this.#patch({ rules, countryRules, applicationRulesSupported: support.applicationRules });
   };
 
+  /**
+   * Refetches everything the shell shows. A call made while one is in flight gets a run
+   * of its own after it, shared with any other waiting caller: the one in flight may
+   * have read the daemon before the change the caller wants to see.
+   */
   readonly refreshAll = (): Promise<void> => {
     if (!this.#state.connected) return Promise.resolve();
-    if (this.#refreshAllPromise) return this.#refreshAllPromise;
+    if (this.#refreshAllPromise) {
+      this.#refreshAllQueued ??= this.#refreshAllPromise.then(() => {
+        this.#refreshAllQueued = null;
+        this.#refreshAllPromise = null;
+        return this.refreshAll();
+      });
+      return this.#refreshAllQueued;
+    }
 
-    const current = (async () => {
-      try {
-        const [statsResult, rulesResult, summariesResult, activityResult, alertsResult] =
-          await Promise.allSettled([
-            api.getStats().then((stats) => ({ stats, sampledAt: Date.now() })),
-            api.getRulesState(),
-            api.getAppSummaries(),
-            api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }),
-            api.getAlerts(),
-          ]);
-
-        const patch: Partial<DaemonState> = {};
-
-        if (statsResult.status === 'fulfilled') {
-          const { stats, sampledAt } = statsResult.value;
-          patch.stats = stats;
-          if (stats.activeConnectionsAvailable) {
-            patch.socketCount = stats.activeConnections;
-            dashboardStatHistory.record(stats.activeConnections, stats.blockedConnections);
-          }
-          this.#prevReceived = stats.bytesReceived;
-          this.#prevSent = stats.bytesSent;
-          this.#previousStatsAt = sampledAt;
-        }
-
-        if (rulesResult.status === 'fulfilled') {
-          patch.rules = rulesResult.value.rules;
-          patch.countryRules = rulesResult.value.countryRules;
-          patch.applicationRulesSupported = rulesResult.value.support.applicationRules;
-        }
-
-        if (summariesResult.status === 'fulfilled') {
-          patch.appSummaries = [...(summariesResult.value.applications ?? [])];
-          this.#recordsSummaryKey = null;
-        }
-
-        if (alertsResult.status === 'fulfilled') {
-          const merged = new Map<string, NotificationEvent>();
-          for (const notification of this.#state.notifications) {
-            merged.set(notification.id, notification);
-          }
-          for (const notification of alertsResult.value) {
-            merged.set(notification.id, notification);
-          }
-          patch.notifications = [...merged.values()]
-            .sort((a, b) => Number(b.timestamp) - Number(a.timestamp))
-            .slice(0, 100);
-          patch.alertCount = alertCountOf(patch.notifications);
-        }
-
-        this.#patch(patch);
-
-        if (activityResult.status === 'fulfilled') {
-          if (this.#state.activityWeekStartSec == null) {
-            this.#patch({
-              activityWeekStartSec: activityWeekStartSecForOffset(Date.now(), 0),
-            });
-          }
-          this.#patch(this.#activityPatch([...activityResult.value]));
-        }
-
-        if (
-          statsResult.status === 'rejected' &&
-          rulesResult.status === 'rejected' &&
-          summariesResult.status === 'rejected'
-        ) {
-          throw statsResult.reason;
-        }
-      } catch (e) {
-        this.#patch({ error: e instanceof Error ? e.message : String(e) });
-      }
-    })();
-
+    const current = this.#runRefreshAll();
     this.#refreshAllPromise = current;
     void current.finally(() => {
       if (this.#refreshAllPromise === current) this.#refreshAllPromise = null;
     });
     return current;
   };
+
+  async #runRefreshAll(): Promise<void> {
+    try {
+      const [statsResult, rulesResult, summariesResult, activityResult, alertsResult] =
+        await Promise.allSettled([
+          api.getStats().then((stats) => ({ stats, sampledAt: Date.now() })),
+          api.getRulesState(),
+          api.getAppSummaries(),
+          api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }),
+          api.getAlerts(),
+        ]);
+
+      const patch: Partial<DaemonState> = {};
+
+      if (statsResult.status === 'fulfilled') {
+        const { stats, sampledAt } = statsResult.value;
+        patch.stats = stats;
+        if (stats.activeConnectionsAvailable) {
+          patch.socketCount = stats.activeConnections;
+          dashboardStatHistory.record(stats.activeConnections, stats.blockedConnections);
+        }
+        this.#prevReceived = stats.bytesReceived;
+        this.#prevSent = stats.bytesSent;
+        this.#previousStatsAt = sampledAt;
+      }
+
+      if (rulesResult.status === 'fulfilled') {
+        patch.rules = rulesResult.value.rules;
+        patch.countryRules = rulesResult.value.countryRules;
+        patch.applicationRulesSupported = rulesResult.value.support.applicationRules;
+      }
+
+      if (summariesResult.status === 'fulfilled') {
+        patch.appSummaries = [...(summariesResult.value.applications ?? [])];
+        this.#recordsSummaryKey = null;
+      }
+
+      if (alertsResult.status === 'fulfilled') {
+        const merged = new Map<string, NotificationEvent>();
+        for (const notification of this.#state.notifications) {
+          merged.set(notification.id, notification);
+        }
+        for (const notification of alertsResult.value) {
+          merged.set(notification.id, notification);
+        }
+        patch.notifications = [...merged.values()]
+          .sort((a, b) => Number(b.timestamp) - Number(a.timestamp))
+          .slice(0, 100);
+        patch.alertCount = alertCountOf(patch.notifications);
+      }
+
+      this.#patch(patch);
+
+      if (activityResult.status === 'fulfilled') {
+        if (this.#state.activityWeekStartSec == null) {
+          this.#patch({
+            activityWeekStartSec: activityWeekStartSecForOffset(Date.now(), 0),
+          });
+        }
+        this.#patch(this.#activityPatch([...activityResult.value]));
+      }
+
+      if (
+        statsResult.status === 'rejected' &&
+        rulesResult.status === 'rejected' &&
+        summariesResult.status === 'rejected'
+      ) {
+        throw statsResult.reason;
+      }
+    } catch (e) {
+      this.#patch({ error: e instanceof Error ? e.message : String(e) });
+    }
+  }
 
   readonly loadConnectionLogs = async (opts?: {
     offset?: number;
