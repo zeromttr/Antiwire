@@ -501,9 +501,14 @@ export const api = {
     cidrs: string[],
     action: string,
     direction: RuleDirection = 'OUTBOUND',
-  ) => call<CountryActionResult>('add_country_rule', { countryCode, cidrs, action, direction }),
+  ) =>
+    call<CountryActionResult>(
+      'add_country_rule',
+      { countryCode, cidrs, action, direction },
+      LONG_IPC_TIMEOUT_MS,
+    ),
   removeCountryRule: (id: number, countryCode: string) =>
-    call<CountryActionResult>('remove_country_rule', { id, countryCode }),
+    call<CountryActionResult>('remove_country_rule', { id, countryCode }, LONG_IPC_TIMEOUT_MS),
   getSettings: () =>
     call<SettingsDto & Record<string, unknown>>('get_settings').then(normalizeSettings),
   updateSettings: (settings: SettingsDto) =>
