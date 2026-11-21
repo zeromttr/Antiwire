@@ -1,10 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { FONT_CHOICE_PATTERN, isTextScale } from '#shared/appearance';
 import { writeFileAtomic } from './atomic-file';
 
 /**
- * Client-only preferences (theme, accent, locale, onboarding), formerly
+ * Client-only preferences (theme, accent, locale, fonts, text size, onboarding), formerly
  * Tauri's plugin-store. Only these keys are kept; the renderer normalizes the
  * values further (`src/lib/models/client-settings.ts`).
  */
@@ -15,6 +16,11 @@ export const clientSettingsSchema = z.strictObject({
   onboardingDone: z.boolean(),
   /** A BCP 47 tag such as `en` or `pt-BR`. */
   locale: z.string().regex(/^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8}){0,3}$/),
+  /** `default`, `system`, or an installed font's family name. */
+  interfaceFont: z.string().regex(FONT_CHOICE_PATTERN),
+  monospaceFont: z.string().regex(FONT_CHOICE_PATTERN),
+  /** Percent; one of `TEXT_SCALES`. */
+  textScale: z.number().refine(isTextScale),
 });
 
 export const clientSettingsPatchSchema = clientSettingsSchema.partial();

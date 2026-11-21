@@ -6,11 +6,13 @@ import clsx from 'clsx';
 import { AccentColorPicker } from '#lib/components/settings/form/AccentColorPicker.tsx';
 import { AppearancePreview } from '#lib/components/settings/form/AppearancePreview.tsx';
 import { DatabaseSizeRow } from '#lib/components/settings/form/DatabaseSizeRow.tsx';
+import { FontPicker } from '#lib/components/settings/form/FontPicker.tsx';
 import { HistoryDeletionGroup } from '#lib/components/settings/form/HistoryDeletionGroup.tsx';
 import { InlineNumber } from '#lib/components/settings/form/InlineNumber.tsx';
 import { LanguagePicker } from '#lib/components/settings/form/LanguagePicker.tsx';
 import { SettingsGroup } from '#lib/components/settings/form/SettingsGroup.tsx';
 import { SettingsToggleRow as ToggleRow } from '#lib/components/settings/form/SettingsToggleRow.tsx';
+import { TextSizePicker } from '#lib/components/settings/form/TextSizePicker.tsx';
 import { ThemePicker } from '#lib/components/settings/form/ThemePicker.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import type { SettingsWorkspace } from './settings-workspace.ts';
@@ -27,6 +29,9 @@ export function SettingsGeneralPanel({ set }: Props) {
         <ThemePicker />
         <AccentColorPicker appearance />
         <AppearancePreview />
+        <TextSizePicker />
+        <FontPicker role="interface" />
+        <FontPicker role="monospace" />
         <LanguagePicker appearance />
       </div>
     );

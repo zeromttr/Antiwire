@@ -32,7 +32,9 @@
       var allowed = {
         '--acc-base': 1,
         '--acc-sub-base': 1,
-        '--on-acc': 1
+        '--on-acc': 1,
+        '--font-sans': 1,
+        '--font-mono': 1
       };
       for (var name in vars) {
         if (

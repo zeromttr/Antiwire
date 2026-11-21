@@ -60,6 +60,7 @@ import {
   displayText,
   formatBytes,
   formatCompactCount,
+  formatPercent,
   formatThroughput,
 } from '#lib/utils/index.ts';
 import { recordsApplicationUrl } from '#lib/utils/records-url.ts';
@@ -89,11 +90,6 @@ async function loadDaySummaries(): Promise<AppSummary[] | null> {
 function loadThroughputChart(): Promise<ThroughputChartComponent> {
   return import('#lib/components/charts/ThroughputChart.tsx').then((module) => module.default);
 }
-
-const percentFormat = new Intl.NumberFormat(undefined, {
-  style: 'percent',
-  maximumFractionDigits: 0,
-});
 
 /** Wall-clock time; the averages are recomputed with each daemon tick anyway. */
 function nowMs(): number {
@@ -462,7 +458,7 @@ const TopApplications = memo(function TopApplications({
           >
             <div className={styles.tipHead}>
               <span className={styles.tipName}>{displayText(hover.name)}</span>
-              <span className={styles.tipShare}>{percentFormat.format(hover.share)}</span>
+              <span className={styles.tipShare}>{formatPercent(hover.share)}</span>
             </div>
             <div className={styles.tipRow}>
               <span className={clsx(styles.tipSwatch, styles.down)}></span>

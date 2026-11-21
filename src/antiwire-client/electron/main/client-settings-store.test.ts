@@ -76,6 +76,23 @@ describe('ClientSettingsStore', () => {
     expect(await new ClientSettingsStore(file, legacy).read()).toEqual({});
   });
 
+  it('keeps valid font choices and text sizes only', () => {
+    expect(
+      sanitizeClientSettings({
+        interfaceFont: 'Segoe UI',
+        monospaceFont: 'system',
+        textScale: 125,
+      }),
+    ).toEqual({ interfaceFont: 'Segoe UI', monospaceFont: 'system', textScale: 125 });
+    expect(
+      sanitizeClientSettings({
+        interfaceFont: 'Arial"; color: red',
+        monospaceFont: 'x'.repeat(65),
+        textScale: 133,
+      }),
+    ).toEqual({});
+  });
+
   it('rejects unknown keys in a patch', () => {
     expect(clientSettingsPatchSchema.safeParse({ theme: 'dark', other: 1 }).success).toBe(false);
     expect(clientSettingsPatchSchema.safeParse({ accentColorId: 'x'.repeat(40) }).success).toBe(

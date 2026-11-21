@@ -5,6 +5,8 @@ import { TRAFFIC_LIGHT_POSITION, hidesToTray } from '#shared/window-frame';
 import { APP_ORIGIN, DEV_SERVER_URL } from './security';
 
 const roles = new Map<number, WindowRole>();
+/** Settings > General > Text size, as a zoom factor every app window shares. */
+let zoomFactor = 1;
 let mainWindow: BrowserWindow | null = null;
 let inspectorWindow: BrowserWindow | null = null;
 /** Set while quitting so close-to-tray does not swallow the real close. */
@@ -90,6 +92,7 @@ function createWindow(role: WindowRole, options: Electron.BrowserWindowConstruct
       // Hidden windows stop animating; polling slows itself via window://visibility.
       backgroundThrottling: true,
       devTools: !app.isPackaged,
+      zoomFactor,
     },
   });
   const id = window.webContents.id;
@@ -169,6 +172,20 @@ export function openInspectorWindow(): BrowserWindow {
   });
   void window.loadURL(appUrl('/inspector'));
   return window;
+}
+
+/**
+ * Zooms every app window to `percent`. The layout is in fixed pixels, so the
+ * text size scales the whole interface; the pages' width breakpoints then see
+ * a narrower window, as they would in a browser zoomed in.
+ */
+export function setTextScale(percent: number): void {
+  zoomFactor = percent / 100;
+  for (const window of BrowserWindow.getAllWindows()) {
+    if (!window.isDestroyed() && roles.has(window.webContents.id)) {
+      window.webContents.setZoomFactor(zoomFactor);
+    }
+  }
 }
 
 export function resolvedTheme(): 'light' | 'dark' {

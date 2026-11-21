@@ -1,6 +1,13 @@
 import { accentForTheme, accentInkColor, accentPresetById } from '#lib/models/accent-colors.ts';
 import { refreshDocumentProtocolColors } from '#lib/models/protocol-colors.ts';
 import { DEFAULT_CLIENT_SETTINGS, type ClientSettings } from '#lib/models/client-settings.ts';
+import {
+  FONT_VARIABLE,
+  fontFamilyValue,
+  normalizeFontChoice,
+  normalizeTextScale,
+  type FontRole,
+} from '#lib/models/fonts.ts';
 import { normalizeLocale, type AppLocale } from '#lib/models/locales.ts';
 import {
   applyThemeAppearance,
@@ -26,6 +33,24 @@ function applyAccentColor(accentColorId: string) {
   root.setProperty('--acc-sub-base', preset.subColor);
   root.setProperty('--on-acc', accentInkColor(preset.color));
   refreshDocumentProtocolColors();
+  persistThemeSnapshot();
+}
+
+const FONT_SETTING: Record<FontRole, 'interfaceFont' | 'monospaceFont'> = {
+  interface: 'interfaceFont',
+  monospace: 'monospaceFont',
+};
+
+/** Sets each chosen font on <html>, or removes it so app.css's bundled font applies. */
+function applyFonts(settings: ClientSettings) {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement.style;
+  for (const role of ['interface', 'monospace'] as const) {
+    const value = fontFamilyValue(role, settings[FONT_SETTING[role]]);
+    if (value) root.setProperty(FONT_VARIABLE[role], value);
+    else root.removeProperty(FONT_VARIABLE[role]);
+  }
+  // The boot script restores them before the next start paints (theme-snapshot.ts).
   persistThemeSnapshot();
 }
 
@@ -120,6 +145,7 @@ export class ClientStore extends Reactive {
     }
     await loadMessages(locale);
     applyAccentColor(settings.accentColorId);
+    applyFonts(settings);
     applyAppearance(settings);
   }
 
@@ -147,6 +173,22 @@ export class ClientStore extends Reactive {
     const next = await writeClientSettings({ theme: nextTheme });
     this.#setState(next);
     applyAppearance(next);
+  };
+
+  /** Saves `choice` (`default`, `system`, or an installed font's name) for `role`. */
+  readonly setFont = async (role: FontRole, choice: string) => {
+    const font = normalizeFontChoice(choice);
+    if (font === this.#state[FONT_SETTING[role]]) return;
+    const next = await writeClientSettings({ [FONT_SETTING[role]]: font });
+    this.#setState(next);
+    applyFonts(next);
+  };
+
+  /** Saves the text size; the main process zooms the windows to it. */
+  readonly setTextScale = async (percent: number) => {
+    const textScale = normalizeTextScale(percent);
+    if (textScale === this.#state.textScale) return;
+    this.#setState(await writeClientSettings({ textScale }));
   };
 
   readonly setAppLocale = async (locale: string) => {

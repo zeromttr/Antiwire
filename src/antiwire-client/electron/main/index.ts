@@ -1,6 +1,7 @@
 import { app } from 'electron';
 import path from 'node:path';
 import { commandTable } from './commands';
+import { applySavedTextScale } from './commands/settings';
 import { registerIpcRouter } from './ipc-router';
 import { installApplicationMenu, suppressDefaultMenu } from './menu';
 import { registerAppScheme, serveRenderer } from './protocol';
@@ -28,6 +29,9 @@ if (!app.requestSingleInstanceLock()) {
     installApplicationMenu();
     if (!DEV_SERVER_URL) serveRenderer(path.join(import.meta.dirname, '../renderer'));
     registerIpcRouter(commandTable);
+    // Not awaited: the window must exist before `activate` or `second-instance` can make
+    // another. The read takes milliseconds, so the zoom lands before the page first paints.
+    void applySavedTextScale();
     createMainWindow();
     setupTray();
     // Load gRPC while the renderer starts, not before the window exists. A
