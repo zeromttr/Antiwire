@@ -65,17 +65,22 @@ export interface InstalledFont {
  * when it can, else whichever of its other names it can (Chromium on Windows
  * matches some families, such as Sitka, only by those). Families it cannot
  * draw under any name are left out. Sorted by name.
+ *
+ * `pause` runs before each family. Checking a name loads its font, about 3 ms
+ * a family in Electron, so a caller on the UI thread passes one that yields.
  */
-export function drawableFonts(
+export async function drawableFonts(
   fonts: readonly SystemFont[],
   canDraw: (family: string) => boolean,
-): InstalledFont[] {
+  pause: () => Promise<void> | undefined = () => undefined,
+): Promise<InstalledFont[]> {
   const found = new Map<string, InstalledFont>();
   const add = (family: string, monospace: boolean) => {
     const key = family.toLowerCase();
     if (!found.has(key)) found.set(key, { family, monospace });
   };
   for (const font of fonts) {
+    await pause();
     if (canDraw(font.family)) {
       add(font.family, font.monospace);
       continue;

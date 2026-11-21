@@ -38,10 +38,10 @@ describe('fonts', () => {
     expect(normalizeTextScale('125')).toBe(100);
   });
 
-  it('offers each family under a name the renderer can draw', () => {
+  it('offers each family under a name the renderer can draw', async () => {
     const drawable = new Set(['Segoe UI', 'Sitka Text', 'Consolas']);
     expect(
-      drawableFonts(
+      await drawableFonts(
         [
           { family: 'Sitka', alternatives: ['Sitka Text'], monospace: false },
           { family: 'Segoe UI', alternatives: ['Segoe UI Semibold'], monospace: false },
@@ -55,6 +55,25 @@ describe('fonts', () => {
       { family: 'Segoe UI', monospace: false },
       { family: 'Sitka Text', monospace: false },
     ]);
+  });
+
+  it('pauses before checking each family', async () => {
+    const steps: string[] = [];
+    await drawableFonts(
+      [
+        { family: 'A', alternatives: [], monospace: false },
+        { family: 'B', alternatives: [], monospace: false },
+      ],
+      (family) => {
+        steps.push(family);
+        return true;
+      },
+      () => {
+        steps.push('pause');
+        return undefined;
+      },
+    );
+    expect(steps).toEqual(['pause', 'A', 'pause', 'B']);
   });
 
   it('lists every font for text and only monospace ones for figures', () => {
