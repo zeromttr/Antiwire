@@ -70,6 +70,8 @@ export function serveRenderer(root: string): void {
     headers.set('X-Content-Type-Options', 'nosniff');
     headers.set('Cross-Origin-Opener-Policy', 'same-origin');
     headers.set('Cross-Origin-Resource-Policy', 'same-origin');
-    return new Response(new Uint8Array(body), { status: 200, headers });
+    // A view over the file's bytes, not a copy of them. readFile's buffer is never shared memory.
+    const bytes = new Uint8Array(body.buffer as ArrayBuffer, body.byteOffset, body.byteLength);
+    return new Response(bytes, { status: 200, headers });
   });
 }
