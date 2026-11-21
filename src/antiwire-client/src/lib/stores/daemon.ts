@@ -174,6 +174,11 @@ export class DaemonStore extends Reactive {
   #throughputPollInFlight = false;
   #refreshAllPromise: Promise<void> | null = null;
   #refreshAllQueued: Promise<void> | null = null;
+  /**
+   * Counts connections made and lost. A call that started under another count answers
+   * for a connection that is gone: its failure must not drop the current one.
+   */
+  #session = 0;
   #activityPollTick = 0;
   #windowVisible = true;
   #prevReceived = 0;
@@ -306,6 +311,7 @@ export class DaemonStore extends Reactive {
     try {
       // A connect that returns without a connection has failed too, and is retried.
       if (!(await api.connectDaemon())) throw new Error('Daemon not connected');
+      this.#session += 1;
       this.#patch({ connected: true });
       this.#backoffMs = 5000;
       this.#prevReceived = 0;
@@ -385,6 +391,7 @@ export class DaemonStore extends Reactive {
   /** The connection dropped (a failed poll, or the main process saying so): reconnect. */
   readonly connectionLost = () => {
     if (!this.#state.connected) return;
+    this.#session += 1;
     this.#patch({ connected: false });
     this.#stopThroughputTimer();
     this.#scheduleReconnect();
@@ -401,8 +408,10 @@ export class DaemonStore extends Reactive {
   async #pollThroughput() {
     if (!this.#state.connected || this.#throughputPollInFlight) return;
     this.#throughputPollInFlight = true;
+    const session = this.#session;
     try {
       const stats = await api.getStats();
+      if (session !== this.#session) return;
       const sampledAt = Date.now();
       const elapsed = sampledAt - this.#previousStatsAt;
       const dl =
@@ -465,6 +474,7 @@ export class DaemonStore extends Reactive {
         if (this.#activityPollTick % 30 === 0) {
           void catchAsyncError(
             api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }).then((buckets) => {
+              if (session !== this.#session) return;
               this.#patch(this.#activityPatch(buckets));
             }),
             (error) => debugError('daemon', 'pollThroughput:activity-failed', error),
@@ -472,7 +482,7 @@ export class DaemonStore extends Reactive {
         }
       }
     } catch {
-      this.connectionLost();
+      if (session === this.#session) this.connectionLost();
     } finally {
       this.#throughputPollInFlight = false;
       this.#scheduleThroughputPoll();
@@ -519,6 +529,7 @@ export class DaemonStore extends Reactive {
   };
 
   async #runRefreshAll(): Promise<void> {
+    const session = this.#session;
     try {
       const [statsResult, rulesResult, summariesResult, activityResult, alertsResult] =
         await Promise.allSettled([
@@ -528,6 +539,7 @@ export class DaemonStore extends Reactive {
           api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }),
           api.getAlerts(),
         ]);
+      if (session !== this.#session) return;
 
       const patch: Partial<DaemonState> = {};
 
