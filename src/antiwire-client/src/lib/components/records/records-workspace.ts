@@ -272,6 +272,11 @@ export class RecordsWorkspace extends TrackedReactive {
     this.pageOffset = 0;
   };
 
+  /**
+   * Puts the selection in the URL, whose change loads it. A selection the URL already
+   * names (the same application or time window picked again) loads here instead: its
+   * caller went back to the first page, and the rows shown must follow.
+   */
   syncUrl = () => {
     const next = recordsHref(
       this.selectedApp,
@@ -283,20 +288,24 @@ export class RecordsWorkspace extends TrackedReactive {
     const current = `${url.pathname}${url.search}`;
     if (next !== current) {
       this.host.goto(next);
+    } else {
+      void this.load('reselect');
     }
   };
 
   onUrlChange = (search: string) => {
-    this.applyUrlFilters(search);
-
     if (!this.host.connected) {
+      this.applyUrlFilters(search);
       this.lastUrlLoadKey = '';
       this.recordsLoading = false;
       return;
     }
 
+    // The same URL again (the kept page shown again, a reconnect) changes nothing:
+    // applying it would go back to the first page while the rows of another stay up.
     const loadKey = recordsUrlLoadKey(search);
     if (loadKey === this.lastUrlLoadKey) return;
+    this.applyUrlFilters(search);
     this.lastUrlLoadKey = loadKey;
     void this.load('url-change', search);
   };
