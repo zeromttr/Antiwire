@@ -38,6 +38,9 @@ export function normalizeIconPath(
   // A network location is never an icon source: see `localAbsolutePath`.
   const local = localAbsolutePath(exe, platform);
   if (!local) return null;
+  // Only a program has an icon to read. For any other file the Windows shell runs that
+  // file type's icon handler, and a shortcut's can point at a remote share.
+  if (platform === 'win32' && path.win32.extname(local).toLowerCase() !== '.exe') return null;
   if (platform === 'darwin') return macosIconSource(local);
   // The kernel adds this to the path of an executable that was replaced while it runs.
   return platform === 'linux' ? local.replace(/ \(deleted\)$/, '') : local;

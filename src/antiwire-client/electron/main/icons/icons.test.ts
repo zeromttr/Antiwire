@@ -41,6 +41,18 @@ describe('normalizeIconPath', () => {
     }
   });
 
+  it('takes an icon only from a program on Windows', () => {
+    for (const p of [
+      'C:\\Users\\me\\Downloads\\invoice.lnk',
+      'C:\\Users\\me\\Desktop\\site.url',
+      'C:\\Windows\\win.ini',
+      'C:\\Windows\\System32',
+    ]) {
+      expect([p, normalizeIconPath(p, 'win32')]).toEqual([p, null]);
+    }
+    expect(normalizeIconPath('C:\\Apps\\Tool.EXE', 'win32')).toBe('C:\\Apps\\Tool.EXE');
+  });
+
   it('uses the enclosing app bundle on macOS', () => {
     expect(normalizeIconPath('/Applications/Safari.app/Contents/MacOS/Safari', 'darwin')).toBe(
       '/Applications/Safari.app',
