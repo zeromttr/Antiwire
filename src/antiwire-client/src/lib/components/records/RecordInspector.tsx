@@ -158,7 +158,7 @@ export const RecordInspector = memo(function RecordInspector({
           'var(--ok)',
         );
       }
-      await daemon.refreshAll();
+      await daemon.refreshRules();
       onmutated?.();
     } catch (error) {
       daemon.addToast(

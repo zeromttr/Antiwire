@@ -45,7 +45,8 @@ export type FirewallHost = {
   readonly appSummaries: readonly AppSummary[];
   /** Whether the daemon can enforce a rule on an application. */
   readonly applicationRulesSupported: boolean;
-  refreshAll(): Promise<void>;
+  /** Refetches the rules after one changed. */
+  refreshRules(): Promise<void>;
   toast(title: string, body: string, color: string): void;
 };
 
@@ -337,7 +338,7 @@ export class FirewallWorkspace extends TrackedReactive {
           return;
         }
 
-        await this.host.refreshAll();
+        await this.host.refreshRules();
         this.addTargetRuleOpen = false;
         this.host.toast(
           m.firewall_toast_country_blocked_title({ country: payload.countryName }),
@@ -366,7 +367,7 @@ export class FirewallWorkspace extends TrackedReactive {
         return;
       }
 
-      await this.host.refreshAll();
+      await this.host.refreshRules();
       this.addAppRuleOpen = false;
       this.addTargetRuleOpen = false;
       this.host.toast(
@@ -418,12 +419,12 @@ export class FirewallWorkspace extends TrackedReactive {
             existing.action,
           );
         } else {
-          void this.host.refreshAll();
+          void this.host.refreshRules().catch(() => {});
           throw new Error('Active firewall rule not found; state resynchronized from daemon');
         }
       }
 
-      await this.host.refreshAll();
+      await this.host.refreshRules();
       await this.refreshSummaries();
       const { [app.key]: _, ...rest } = this.appRules;
       this.appRules = rest;
@@ -472,7 +473,7 @@ export class FirewallWorkspace extends TrackedReactive {
         );
         return;
       }
-      await this.host.refreshAll();
+      await this.host.refreshRules();
       this.host.toast(m.firewall_toast_country_unblocked_title(), countryLabel(rule), 'var(--t2)');
     } catch {
       this.host.toast(
@@ -490,7 +491,7 @@ export class FirewallWorkspace extends TrackedReactive {
     this.removingRuleId = rule.id;
     try {
       await this.client.removeRule(rule.id, rule.targetType, rule.targetValue, rule.action);
-      await this.host.refreshAll();
+      await this.host.refreshRules();
       this.host.toast(m.firewall_toast_rule_removed_title(), rule.targetValue, 'var(--t2)');
     } catch {
       this.host.toast(

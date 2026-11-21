@@ -481,6 +481,16 @@ export class DaemonStore extends Reactive {
     this.#scheduleThroughputPoll();
   }
 
+  /**
+   * Refetches only the rules, the country rules and the rule support: what a rule change
+   * moves. One daemon call, where `refreshAll` makes five.
+   */
+  readonly refreshRules = async (): Promise<void> => {
+    if (!this.#state.connected) return;
+    const { rules, countryRules, support } = await api.getRulesState();
+    this.#patch({ rules, countryRules, applicationRulesSupported: support.applicationRules });
+  };
+
   readonly refreshAll = (): Promise<void> => {
     if (!this.#state.connected) return Promise.resolve();
     if (this.#refreshAllPromise) return this.#refreshAllPromise;
