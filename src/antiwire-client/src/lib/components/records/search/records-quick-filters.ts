@@ -81,7 +81,8 @@ function rank<V extends string | number>(
 /**
  * Pages connection rows until the window is exhausted or `cap` is reached.
  * A page that repeats the first row is treated as a stuck offset and stops
- * the walk, so a backend that ignores `offset` cannot loop.
+ * the walk, so a backend that ignores `offset` cannot loop. An aborted
+ * `signal` stops it before the next page.
  */
 export async function loadFacetRows(
   fetchPage: (
@@ -91,15 +92,16 @@ export async function loadFacetRows(
   options?: {
     pageSize?: number;
     cap?: number;
-    /** Called after each page so the lists can grow before the walk finishes. */
-    onPage?: (rows: readonly ConnectionLog[]) => void;
+    /** Called with the first page when more pages follow, so the lists can show early. */
+    onFirstPage?: (rows: readonly ConnectionLog[]) => void;
+    signal?: AbortSignal;
   },
 ): Promise<ConnectionLog[]> {
   const pageSize = options?.pageSize ?? FACET_PAGE_SIZE;
   const cap = options?.cap ?? FACET_ROW_CAP;
   const collected: ConnectionLog[] = [];
   let total = Number.POSITIVE_INFINITY;
-  while (collected.length < total && collected.length < cap) {
+  while (collected.length < total && collected.length < cap && !options?.signal?.aborted) {
     const limit = Math.min(pageSize, cap - collected.length);
     const page = await fetchPage(collected.length, limit);
     total = Number.isFinite(page.totalCount)
@@ -107,9 +109,12 @@ export async function loadFacetRows(
       : collected.length + page.logs.length;
     if (page.logs.length === 0) break;
     if (collected.length > 0 && page.logs[0]?.id === collected[0]?.id) break;
+    const first = collected.length === 0;
     collected.push(...page.logs);
-    options?.onPage?.([...collected]);
     if (page.logs.length < limit) break;
+    if (first && collected.length < total && collected.length < cap) {
+      options?.onFirstPage?.(page.logs);
+    }
   }
   return collected;
 }
@@ -139,6 +144,8 @@ export function serviceLabel(port: number, protocol: string): { label: string; d
 }
 
 /** Quick filter suggestions: exact values ranked by how often they appear in `rows`. */
+export type FacetOptions = ReturnType<typeof buildFacetOptions>;
+
 export function buildFacetOptions(rows: readonly ConnectionLog[]) {
   return {
     services: rank(rows, (row) =>

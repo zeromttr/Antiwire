@@ -156,6 +156,37 @@ describe('record quick filter data', () => {
     expect(stuck).toHaveLength(1);
   });
 
+  test('shows the first page early and stops paging once aborted', async () => {
+    const all = Array.from({ length: 6 }, (_, i) => row({ id: i + 1, domain: `${i}.example` }));
+    const early: number[][] = [];
+    const controller = new AbortController();
+    let pages = 0;
+    const loaded = await loadFacetRows(
+      async (offset, limit) => {
+        pages += 1;
+        if (pages === 2) controller.abort();
+        return { logs: all.slice(offset, offset + limit), totalCount: all.length };
+      },
+      {
+        pageSize: 2,
+        cap: 10,
+        onFirstPage: (rows) => early.push(rows.map((item) => item.id)),
+        signal: controller.signal,
+      },
+    );
+    expect(early).toEqual([[1, 2]]);
+    expect(pages).toBe(2);
+    expect(loaded.map((item) => item.id)).toEqual([1, 2, 3, 4]);
+
+    // A single page needs no early showing.
+    const single: number[][] = [];
+    await loadFacetRows(async () => ({ logs: all.slice(0, 2), totalCount: 2 }), {
+      pageSize: 5,
+      onFirstPage: (rows) => single.push(rows.map((item) => item.id)),
+    });
+    expect(single).toEqual([]);
+  });
+
   test('labels well-known ports by service and others by number', () => {
     expect(serviceLabel(443, 'TCP')).toEqual({ label: 'HTTPS', detail: '443' });
     expect(serviceLabel(49152, 'TCP')).toEqual({ label: '49152' });
