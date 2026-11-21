@@ -96,6 +96,12 @@ describe('connection logs', () => {
     expect(neutralizeFormula('plain')).toBe('plain');
     expect(neutralizeFormula('=1+1')).toBe("'=1+1");
     expect(neutralizeFormula('@SUM(A1)')).toBe("'@SUM(A1)");
+    // Leading white space does not hide a formula from a spreadsheet that trims it.
+    expect(neutralizeFormula(' =1+1')).toBe("' =1+1");
+    expect(neutralizeFormula('\n=HYPERLINK("http://e")')).toBe('\'\n=HYPERLINK("http://e")');
+    expect(neutralizeFormula('\t-1')).toBe("'\t-1");
+    expect(neutralizeFormula('a = b')).toBe('a = b');
+    expect(neutralizeFormula('example.com')).toBe('example.com');
   });
 
   it('quotes awkward CSV values', () => {

@@ -129,10 +129,11 @@ export function appSummariesToDto(page: ApplicationLogSummaryResponse) {
 
 /**
  * Defuses spreadsheet formulas: cell values come from network traffic, so a
- * remote party controls them and a leading `=`, `+`, `-` or `@` would run.
+ * remote party controls them and a leading `=`, `+`, `-` or `@` would run. Some
+ * spreadsheets drop leading white space first, so that does not hide one.
  */
 export function neutralizeFormula(value: string): string {
-  return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /^\s*[=+\-@]|^[\t\r\n]/.test(value) ? `'${value}` : value;
 }
 
 /** Quotes a field only when needed, like the `csv` crate's default writer. */
