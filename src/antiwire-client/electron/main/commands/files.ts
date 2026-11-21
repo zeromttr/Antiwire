@@ -2,6 +2,7 @@ import { dialog, type BrowserWindow, type FileFilter } from 'electron';
 import path from 'node:path';
 import { z } from 'zod';
 import { approvedSavePaths } from '../approved-paths';
+import { localAbsolutePath } from '../local-path';
 import { arg, command, type CommandTable } from './define';
 
 const extension = z.string().regex(/^(\*|[A-Za-z0-9]{1,16})$/);
@@ -48,7 +49,10 @@ export const fileCommands = {
     async (a, ctx) => {
       const options: Electron.OpenDialogOptions = {
         title: a.title || undefined,
-        defaultPath: a.defaultPath || undefined,
+        // Where the dialog opens, and only a local place: opening it at a network path
+        // would have Windows contact that server with the user's credentials before the
+        // user chose anything.
+        defaultPath: localAbsolutePath(a.defaultPath) ?? undefined,
         filters: a.filters,
         properties: ['openFile'],
       };
