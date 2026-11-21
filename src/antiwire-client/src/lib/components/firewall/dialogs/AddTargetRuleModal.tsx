@@ -17,7 +17,7 @@ import {
 } from '#lib/components/firewall/form/rule-form.ts';
 import type { RuleDirection } from '#lib/types/index.ts';
 import { COUNTRY_ENTRIES, getCountryCidrs, type CountryEntry } from '#lib/models/country-cidrs.ts';
-import { isValidCidr, isValidDomain, isValidIpv4 } from '#lib/utils/network-target.ts';
+import { isValidCidr, isValidDomain, isValidIp } from '#lib/utils/network-target.ts';
 import { m } from '#lib/i18n/messages.ts';
 import styles from './AddTargetRuleModal.module.css';
 
@@ -93,7 +93,7 @@ export function AddTargetRuleModal({
   const canSubmit = (() => {
     if (submitting || countryLoading) return false;
     if (kind === 'Domain') return isValidDomain(targetValue);
-    if (kind === 'IP') return isValidIpv4(targetValue);
+    if (kind === 'IP') return isValidIp(targetValue);
     if (kind === 'CIDR') return isValidCidr(targetValue);
     // Country CIDRs load lazily: allow submit with just a selection so the
     // submit path can (re)fetch them, e.g. retrying after a failed chunk
