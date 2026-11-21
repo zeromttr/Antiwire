@@ -247,7 +247,7 @@ describe('SettingsWorkspace.saveSettings', () => {
     expect(toasts[0]?.[0]).toBe(m.settings_toast_saved_title());
   });
 
-  test('does not mark saved when the form changes during the write', async () => {
+  test('edits made during the write stay unsaved, and the save is still reported', async () => {
     let finishSave: (result: SettingsSaveResult) => void = () => {};
     const { set, toasts } = workspace({
       client: {
@@ -266,7 +266,33 @@ describe('SettingsWorkspace.saveSettings', () => {
     finishSave(saved);
     await pending;
     expect(set.isDirty).toBe(true);
-    expect(toasts).toEqual([]);
+    expect(set.settings?.notifyThreatDetected).toBe(false);
+    expect(toasts.map((toast) => toast[0])).toEqual([m.settings_toast_saved_title()]);
+  });
+
+  test('a secret saved while the form was being edited leaves the form', async () => {
+    let finishSave: (result: SettingsSaveResult) => void = () => {};
+    const { set } = workspace({
+      client: {
+        updateSettings: mock(
+          () =>
+            new Promise<SettingsSaveResult>((resolve) => {
+              finishSave = resolve;
+            }),
+        ),
+        getSettings: mock(async () => dto({ aiApiKeySet: true })),
+      },
+    });
+    await set.loadSettings();
+    set.patchSecret('aiApiKey', 'clearAiApiKey', 'sk-secret');
+    const pending = set.saveSettings();
+    set.patch('notifyNewApp', false);
+    finishSave(saved);
+    await pending;
+    expect(set.settings?.aiApiKey).toBe('');
+    expect(set.settings?.aiApiKeySet).toBe(true);
+    expect(set.settings?.notifyNewApp).toBe(false);
+    expect(set.isDirty).toBe(true);
   });
 
   test('a reload keeps unsaved edits and takes the fields left alone', async () => {

@@ -222,23 +222,20 @@ export class SettingsWorkspace extends TrackedReactive {
       const before = this.savedSettings;
       this.savedSettings = submittedSettings;
       this.host.saved?.(before, submittedSettings);
-      if (this.editRevision === submittedRevision) {
-        this.savedRevision = this.editRevision;
-        if (result.notApplied.length > 0) {
-          this.host.toast(
-            m.settings_toast_not_applied_title(),
-            result.notApplied.join('\n'),
-            'var(--warn)',
-          );
-        } else {
-          this.host.toast(
-            m.settings_toast_saved_title(),
-            m.settings_toast_saved_body(),
-            'var(--ok)',
-          );
-        }
-        await this.loadSettings();
+      // Edits made while the daemon worked are still unsaved; the rest of the form is clean.
+      if (this.editRevision === submittedRevision) this.savedRevision = this.editRevision;
+      if (result.notApplied.length > 0) {
+        this.host.toast(
+          m.settings_toast_not_applied_title(),
+          result.notApplied.join('\n'),
+          'var(--warn)',
+        );
+      } else {
+        this.host.toast(m.settings_toast_saved_title(), m.settings_toast_saved_body(), 'var(--ok)');
       }
+      // The daemon's copy replaces what was sent, so a secret just saved leaves the form
+      // and its removal flag goes back down, edits made meanwhile or not.
+      await this.loadSettings();
     } catch (error) {
       this.host.toast(
         m.settings_toast_save_failed_title(),
