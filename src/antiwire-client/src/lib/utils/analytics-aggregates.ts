@@ -1,3 +1,4 @@
+import { recordStateTone } from '#lib/components/records/detail/record-detail.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
 import { formatBytes, formatTimestamp } from './format';
 import { m } from '#lib/i18n/messages.ts';
@@ -62,8 +63,21 @@ const PORT_BAR_MIN_HEIGHT = 8;
 const MAX_PORT_BARS = 10;
 const MAX_DNS_ENTRIES = 8;
 
+/** What the rows of one host add up to, before it is drawn. */
+interface HostTotals {
+  host: string;
+  resolved: boolean;
+  geo: string;
+  sockets: number;
+  total: number;
+  /** Any of its connections was blocked. */
+  flagged: boolean;
+  /** The latest time any of them started, in unix seconds. */
+  seenAt: number;
+}
+
 export function aggregateAnalyticsLogs(logs: ConnectionLog[]): AnalyticsAggregates {
-  const hosts = new Map<string, AnalyticsHostRow>();
+  const hosts = new Map<string, HostTotals>();
   const portCounts = new Map<number, number>();
   const dns = new Map<string, { q: number; blocked: number }>();
   const countryCounts: Record<string, number> = {};
@@ -71,28 +85,26 @@ export function aggregateAnalyticsLogs(logs: ConnectionLog[]): AnalyticsAggregat
 
   for (const log of logs) {
     const bytes = log.bytesSent + log.bytesReceived;
-    const flagged = log.action.toLowerCase().includes('block');
+    const flagged = recordStateTone(log.action) === 'blocked';
     const hostKey = log.domain || log.destinationIp;
-    const existingHost = hosts.get(hostKey);
-    if (existingHost) {
-      existingHost.sockets += 1;
-      existingHost.total += bytes;
+    // Every row counts towards its host, not only the first one seen: a host is flagged
+    // when any connection to it was blocked, wherever that row falls in the sample.
+    const host = hosts.get(hostKey);
+    if (host) {
+      host.sockets += 1;
+      host.total += bytes;
+      host.flagged ||= flagged;
+      host.seenAt = Math.max(host.seenAt, log.timestamp);
+      host.geo ||= log.countryCode;
     } else {
       hosts.set(hostKey, {
         host: hostKey,
-        org: log.domain ? m.analytics_org_resolved() : m.analytics_org_unattributed(),
-        geo: log.countryCode || m.common_em_dash(),
+        resolved: Boolean(log.domain),
+        geo: log.countryCode,
         sockets: 1,
         total: bytes,
-        totalLabel: '',
-        pct: 0,
-        color: flagged ? 'var(--bad)' : 'var(--acc)',
-        seen: formatTimestamp(log.timestamp),
-        rep: flagged ? m.analytics_rep_flagged() : m.analytics_rep_trusted(),
-        repFg: flagged ? 'var(--bad)' : 'var(--ok)',
-        repBg: flagged
-          ? 'color-mix(in oklab, var(--bad) 13%, transparent)'
-          : 'color-mix(in oklab, var(--ok) 12%, transparent)',
+        flagged,
+        seenAt: log.timestamp,
       });
     }
 
@@ -113,12 +125,24 @@ export function aggregateAnalyticsLogs(logs: ConnectionLog[]): AnalyticsAggregat
     }
   }
 
-  const hostRows = [...hosts.values()].sort((a, b) => b.total - a.total);
-  const hostMax = Math.max(...hostRows.map((h) => h.total), 1);
-  for (const host of hostRows) {
-    host.pct = Math.round((host.total / hostMax) * 100);
-    host.totalLabel = formatBytes(host.total);
-  }
+  const hostTotals = [...hosts.values()].sort((a, b) => b.total - a.total);
+  const hostMax = Math.max(...hostTotals.map((h) => h.total), 1);
+  const hostRows = hostTotals.map((host): AnalyticsHostRow => ({
+    host: host.host,
+    org: host.resolved ? m.analytics_org_resolved() : m.analytics_org_unattributed(),
+    geo: host.geo || m.common_em_dash(),
+    sockets: host.sockets,
+    total: host.total,
+    totalLabel: formatBytes(host.total),
+    pct: Math.round((host.total / hostMax) * 100),
+    color: host.flagged ? 'var(--bad)' : 'var(--acc)',
+    seen: formatTimestamp(host.seenAt),
+    rep: host.flagged ? m.analytics_rep_flagged() : m.analytics_rep_trusted(),
+    repFg: host.flagged ? 'var(--bad)' : 'var(--ok)',
+    repBg: host.flagged
+      ? 'color-mix(in oklab, var(--bad) 13%, transparent)'
+      : 'color-mix(in oklab, var(--ok) 12%, transparent)',
+  }));
 
   const portEntries = [...portCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, MAX_PORT_BARS);
   const portMax = Math.max(...portEntries.map(([, count]) => count), 1);
