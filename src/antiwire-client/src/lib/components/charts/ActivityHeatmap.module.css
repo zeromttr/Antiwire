@@ -176,30 +176,33 @@
   box-shadow: 0 2px 5px color-mix(in oklab, var(--bg) 40%, transparent);
 }
 /*
- * The slot still filling (now): the hover outline, in the accent, blinking every
- * 2 seconds. Hovering or focusing the cell shows the usual outline instead.
+ * The slot still filling (now): a ring where the hover outline sits, in the accent,
+ * blinking every 2 seconds. Hovering or focusing the cell shows the usual outline
+ * instead. The ring fades rather than the outline changing colour: an opacity
+ * animation runs on the compositor, where a colour one repaints the grid each frame.
  */
 .cell.live {
   z-index: 1;
-  outline: 2px solid transparent;
-  outline-offset: 1px;
+}
+.cell.live::after {
+  content: '';
+  position: absolute;
+  /* The outline's 1px offset and 2px width. */
+  inset: -3px;
+  border: 2px solid var(--acc);
+  border-radius: 6px;
+  pointer-events: none;
+  opacity: 0;
   animation: liveSlot 2s var(--ease-in-out) infinite;
 }
-.cell.live.chosen,
-.cell.live:focus-visible {
+.cell.live.chosen::after,
+.cell.live:focus-visible::after {
   animation: none;
-}
-/* .cell.live comes after .cell.chosen, so its transparent outline would hide the hover one. */
-.cell.live.chosen {
-  outline-color: var(--t1);
+  opacity: 0;
 }
 @keyframes liveSlot {
-  0%,
-  100% {
-    outline-color: transparent;
-  }
   50% {
-    outline-color: var(--acc);
+    opacity: 1;
   }
 }
 .cell:focus-visible {
@@ -317,10 +320,10 @@
   .grid-scroll.loading .cell {
     animation: none;
   }
-  /* A steady accent outline instead of the blink. */
-  .cell.live {
+  /* A steady accent ring instead of the blink. */
+  .cell.live::after {
     animation: none;
-    outline-color: var(--acc);
+    opacity: 1;
   }
   .cell.chosen {
     transform: none;
@@ -333,6 +336,6 @@
 
 /* Background mode (app.css): decorative motion stops while the window is unfocused. */
 :global(:root[data-window='background']) .grid-scroll.loading .cell,
-:global(:root[data-window='background']) .cell.live {
+:global(:root[data-window='background']) .cell.live::after {
   animation-play-state: paused;
 }
