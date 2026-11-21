@@ -2,6 +2,31 @@ import { randomBytes } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+/** Waits between attempts to rename over a destination Windows reports as in use. */
+const RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100, 200];
+const IN_USE_CODES: ReadonlySet<string> = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+/**
+ * `fs.rename`, tried again on Windows while another process holds the destination: a
+ * virus scanner or the search indexer opens a file just written and makes the rename
+ * fail for a few milliseconds.
+ */
+async function renameOver(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await fs.rename(from, to);
+      return;
+    } catch (error) {
+      const delay = RENAME_RETRY_DELAYS_MS[attempt];
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      if (process.platform !== 'win32' || delay === undefined || !IN_USE_CODES.has(code)) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+  }
+}
+
 /**
  * A file written beside its destination and renamed over it on `commit`, so
  * a reader never sees a partial file and a failed write leaves the old one.
@@ -34,7 +59,7 @@ export class AtomicFile {
   async commit(): Promise<void> {
     await this.handle.sync();
     await this.handle.close();
-    await fs.rename(this.temporary, this.destination);
+    await renameOver(this.temporary, this.destination);
   }
 
   /** Discards the partial file. Safe to call after `commit` failed. */
