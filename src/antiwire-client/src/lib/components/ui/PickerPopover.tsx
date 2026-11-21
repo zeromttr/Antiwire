@@ -3,6 +3,7 @@ import { ChevronDown } from 'lucide-react';
 import {
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentType,
@@ -50,7 +51,11 @@ interface Props {
   children?: ReactNode;
 }
 
-/** The trigger-plus-panel shell shared by DateInput and TimeInput. The panel stays mounted. */
+/**
+ * The trigger-plus-panel shell shared by DateInput and TimeInput. The panel's content
+ * renders from its first opening on and then stays mounted, so a picker never opened
+ * (most, on most screens) does not build its calendar or clock on every render.
+ */
 export function PickerPopover({
   ref,
   open = false,
@@ -73,18 +78,20 @@ export function PickerPopover({
   const trigger = useRef<HTMLButtonElement | null>(null);
   const panel = useRef<HTMLDivElement | null>(null);
   const [placement, setPlacement] = useState<'above' | 'below'>('above');
+  const [opened, setOpened] = useState(open);
+  if (open && !opened) setOpened(true);
 
-  function measurePlacement() {
-    if (!trigger.current || !panel.current) return;
+  // Measured once the open panel has its content, before it paints.
+  useLayoutEffect(() => {
+    if (!open || !trigger.current || !panel.current) return;
     setPlacement(
       trigger.current.getBoundingClientRect().top > panel.current.offsetHeight + 12
         ? 'above'
         : 'below',
     );
-  }
+  }, [open]);
 
   function openPanel() {
-    measurePlacement();
     onOpenChange?.(true);
     onOpen?.();
   }
@@ -184,7 +191,7 @@ export function PickerPopover({
         aria-label={panelLabel}
         onKeyDown={handlePanelKeyDown}
       >
-        {children}
+        {opened && children}
       </div>
     </div>
   );
