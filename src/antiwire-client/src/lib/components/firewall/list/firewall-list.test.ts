@@ -139,6 +139,30 @@ describe('firewallAppRows', () => {
   });
 });
 
+describe('firewallAppRows for rules without traffic', () => {
+  test('lists an application only a rule names, so its block can be seen and removed', () => {
+    const chrome = summary({ applicationName: 'Chrome' });
+    const rules = [
+      rule({ id: 1, targetType: 'APPLICATION', targetValue: 'C:\\APPS\\Chrome.exe' }),
+      rule({ id: 2, targetType: 'APPLICATION', targetValue: 'c:\\tools\\sync.exe' }),
+      rule({ id: 3, targetType: 'APPLICATION', targetValue: 'c:\\tools\\sync.exe' }),
+      rule({ id: 4, targetType: 'DNS', targetValue: 'c:\\tools\\other.exe' }),
+    ];
+    const rows = firewallAppRows([chrome], rules, {});
+    expect(rows.map((row) => [row.name, row.path, row.allow, row.conns])).toEqual([
+      ['Chrome', 'C:\\Apps\\chrome.exe', false, 2],
+      ['sync.exe', 'c:\\tools\\sync.exe', false, 0],
+    ]);
+  });
+
+  test('keeps blocked applications listed after the history is deleted', () => {
+    const rules = [
+      rule({ id: 1, targetType: 'APPLICATION', targetValue: '/usr/bin/curl', action: 'BLOCK' }),
+    ];
+    expect(firewallAppRows([], rules, {}).map((row) => row.name)).toEqual(['curl']);
+  });
+});
+
 describe('filterNetworkRules', () => {
   test('keeps only the selected type and action, and matches query text', () => {
     const domainBlock = rule({ id: 1, targetType: 'DNS', targetValue: 'ads.example' });

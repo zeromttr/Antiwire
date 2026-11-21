@@ -127,7 +127,8 @@ const AppRow = memo(function AppRow({
         )}
         <Toggle
           checked={app.allow}
-          disabled={!connected || toggling || !hasExecutablePath(app.path)}
+          // Unblocking works for any rule; blocking needs a path the daemon can enforce.
+          disabled={!connected || toggling || (app.allow && !hasExecutablePath(app.path))}
           ariaLabel={m.firewall_toggle_app_aria({ name })}
           onCheckedChange={() => onToggleApp({ key: app.key, name: app.name, path: app.path })}
         />

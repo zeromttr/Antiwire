@@ -16,7 +16,8 @@ function ruleTypeOf(rule: Rule): string {
   return (rule.targetType || '').toUpperCase();
 }
 
-function normalizeApplicationTarget(value: string): string {
+/** The form two application targets are compared in: the daemon ignores case too. */
+export function normalizeApplicationTarget(value: string): string {
   return value.trim().toLowerCase();
 }
 
@@ -38,13 +39,16 @@ export function indexApplicationRules(rules: readonly Rule[]): ReadonlyMap<strin
   return index;
 }
 
-/** The rules `indexApplicationRules` holds for the path, oldest first. */
+/**
+ * The rules `indexApplicationRules` holds for the path, oldest first. Any target is
+ * looked up, enforceable or not: a rule typed in with only a file name exists all the
+ * same, and has to be found to be removed.
+ */
 export function lookupApplicationRules(
   index: ReadonlyMap<string, readonly Rule[]>,
   path: string,
 ): readonly Rule[] {
-  const wanted = applicationRuleTarget(path);
-  return (wanted && index.get(normalizeApplicationTarget(wanted))) || NO_RULES;
+  return index.get(normalizeApplicationTarget(path)) ?? NO_RULES;
 }
 
 /** Every APPLICATION rule whose target equals the path, oldest first. */
