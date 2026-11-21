@@ -64,6 +64,7 @@ import {
   formatPercent,
   formatThroughput,
 } from '#lib/utils/index.ts';
+import { cachedIntl } from '#lib/utils/intl-cache.ts';
 import { recordsApplicationUrl } from '#lib/utils/records-url.ts';
 import styles from './DashboardPage.module.css';
 
@@ -211,10 +212,12 @@ const BlockedCell = memo(function BlockedCell() {
       bars: hourlyBlockedSeries(activityBuckets, now, 12),
     };
   }, [activityBuckets]);
-  const sinceTime = new Intl.DateTimeFormat(getLocale(), {
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(new Date(recent.sinceSec * 1000));
+  const locale = getLocale();
+  const sinceTime = cachedIntl(
+    'blocked-since',
+    locale,
+    () => new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' }),
+  ).format(recent.sinceSec * 1000);
   return (
     <StatCell
       label={m.dashboard_stat_blocked_today()}

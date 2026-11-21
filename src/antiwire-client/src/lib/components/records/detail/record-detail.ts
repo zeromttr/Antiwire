@@ -1,4 +1,5 @@
 import { formatBlocklistNames } from '#lib/models/blocklists.ts';
+import { cachedIntl } from '#lib/utils/intl-cache.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
 
 function firstNonEmpty(...values: string[]): string {
@@ -65,7 +66,12 @@ export function recordCountryLabel(code: string, locale = 'en'): string {
   const trimmed = code.trim().toUpperCase();
   if (!trimmed) return '';
   try {
-    const name = new Intl.DisplayNames([locale], { type: 'region' }).of(trimmed);
+    const names = cachedIntl(
+      'region-names',
+      locale,
+      () => new Intl.DisplayNames([locale], { type: 'region' }),
+    );
+    const name = names.of(trimmed);
     if (name && name !== trimmed && !name.toLowerCase().includes('unknown')) {
       return `${trimmed} · ${name}`;
     }
