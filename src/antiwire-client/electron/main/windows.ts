@@ -176,6 +176,14 @@ export function createMainWindow(): BrowserWindow {
   });
   window.on('maximize', () => emitTo(window, 'window://maximized', true));
   window.on('unmaximize', () => emitTo(window, 'window://maximized', false));
+  // Reported from the window's own events, so that every way of hiding it or bringing
+  // it back counts: the tray, the taskbar, the window manager, and this file.
+  const reportVisibility = () =>
+    emitTo(window, 'window://visibility', window.isVisible() && !window.isMinimized());
+  window.on('show', reportVisibility);
+  window.on('hide', reportVisibility);
+  window.on('minimize', reportVisibility);
+  window.on('restore', reportVisibility);
   window.on('closed', () => {
     if (mainWindow === window) mainWindow = null;
   });
@@ -188,7 +196,6 @@ export function showMainWindow(): void {
   if (window.isMinimized()) window.restore();
   window.show();
   window.focus();
-  emitTo(window, 'window://visibility', true);
 }
 
 /** Hides the main window to the tray, or minimizes it where there may be no tray. */
@@ -197,7 +204,6 @@ export function hideMainWindow(): void {
   if (!window) return;
   if (hidesToTray(process.platform)) window.hide();
   else window.minimize();
-  emitTo(window, 'window://visibility', false);
 }
 
 /** Opens the packet inspector, or focuses it if already open. */
