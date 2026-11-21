@@ -15,12 +15,17 @@ export type LookupEntry<T> =
   /** The daemon call itself failed (disconnected, timed out). */
   | { state: 'error'; message: string };
 
+/** Names each cache keeps; a user opens records one at a time, so this is many sessions' worth. */
+export const LOOKUP_CACHE_MAX = 200;
+
 /**
  * Answers for this session, keyed by the name they describe. A lookup is only
  * ever started by the user; nothing here asks a remote server on its own.
  *
  * Every write stores a new entry object and notifies, so a selector returning
- * `cache.get(key)` sees a new reference when that key's answer changes.
+ * `cache.get(key)` sees a new reference when that key's answer changes. An
+ * expired answer is dropped when it is next read, and a cache holding more than
+ * `LOOKUP_CACHE_MAX` names drops the one written longest ago.
  */
 abstract class BaseLookupCache<T> extends Reactive {
   #entries = new Map<string, LookupEntry<T>>();
@@ -35,7 +40,11 @@ abstract class BaseLookupCache<T> extends Reactive {
 
   readonly get = (key: string): LookupEntry<T> | undefined => {
     const entry = this.#entries.get(key);
-    if (entry?.state === 'done' && Date.now() - entry.at > this.#ttlMs) return undefined;
+    if (entry?.state === 'done' && Date.now() - entry.at > this.#ttlMs) {
+      // Readers already saw no answer, so dropping it changes nothing they see; no notify.
+      this.#entries.delete(key);
+      return undefined;
+    }
     return entry;
   };
 
@@ -58,7 +67,12 @@ abstract class BaseLookupCache<T> extends Reactive {
   }
 
   #set(key: string, entry: LookupEntry<T>) {
+    // Delete first so the key moves to the end of the Map's order: the oldest write is first.
+    this.#entries.delete(key);
     this.#entries.set(key, entry);
+    if (this.#entries.size > LOOKUP_CACHE_MAX) {
+      this.#entries.delete(this.#entries.keys().next().value as string);
+    }
     this.changed();
   }
 }
