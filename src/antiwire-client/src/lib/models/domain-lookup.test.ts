@@ -178,8 +178,17 @@ describe('registration extras', () => {
       expect([url, safeWebUrl(url)]).toEqual([url, '']);
     }
     expect(safeMailto('abuse@registrar.example')).toBe('mailto:abuse@registrar.example');
-    expect(safeMailto('abuse@registrar.example?cc=x@y.z')).toBe('');
-    expect(safeMailto('REDACTED')).toBe('');
+    expect(safeMailto(' abuse+dns@registrar.example ')).toBe('mailto:abuse+dns@registrar.example');
+    for (const address of [
+      'abuse@registrar.example?cc=x@y.z',
+      'abuse@registrar.example?subject=Urgent&body=Pay',
+      'abuse@registrar.example&attach=C:/secret.txt',
+      'abuse@registrar.example#x',
+      'abuse%0Acc:x@registrar.example',
+      'REDACTED',
+    ]) {
+      expect([address, safeMailto(address)]).toEqual([address, '']);
+    }
   });
 
   test('compares calendar days', () => {

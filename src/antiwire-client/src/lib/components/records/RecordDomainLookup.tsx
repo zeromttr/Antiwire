@@ -321,8 +321,15 @@ export function RecordDomainLookup({ domain, connected }: Props) {
               <dt>{m.records_lookup_abuse_email()}</dt>
               <dd className={styles.small}>
                 {safeMailto(registration.abuseEmail) ? (
-                  <a className={styles.link} href={safeMailto(registration.abuseEmail)}>
-                    {registration.abuseEmail}
+                  // A new window, which the main process hands to the mail program: a
+                  // plain navigation away from the app is refused, so the link did nothing.
+                  <a
+                    className={styles.link}
+                    href={safeMailto(registration.abuseEmail)}
+                    target="_blank"
+                    rel="noreferrer noopener"
+                  >
+                    {displayText(registration.abuseEmail)}
                   </a>
                 ) : (
                   registration.abuseEmail
