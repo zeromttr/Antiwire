@@ -10,10 +10,17 @@ export interface CredentialHost {
   env: NodeJS.ProcessEnv;
   platform: NodeJS.Platform;
   homedir: string;
+  /**
+   * A packaged client. It reads the token only where a release daemon writes it, the
+   * machine-wide directory, and not from the per-user directories a debug daemon uses:
+   * anything running as the user can write those, and with the daemon stopped could
+   * stand in for it with a token and certificate of its own.
+   */
+  packaged?: boolean;
 }
 
-export function defaultHost(): CredentialHost {
-  return { env: process.env, platform: process.platform, homedir: os.homedir() };
+export function defaultHost(packaged = false): CredentialHost {
+  return { env: process.env, platform: process.platform, homedir: os.homedir(), packaged };
 }
 
 function pathsFor(platform: NodeJS.Platform): typeof path.posix {
@@ -29,9 +36,9 @@ function modifiedTime(file: string): number | null {
 }
 
 /**
- * Token files to try, newest first. `ANTIWIRE_IPC_TOKEN` replaces the search.
- * Only files that exist are returned; one this account cannot read still
- * counts, so `connect` can tell "not in the group" from "no daemon".
+ * Token files to try, newest first. `ANTIWIRE_IPC_TOKEN` replaces the search, as it
+ * does in the daemon. Only files that exist are returned; one this account cannot
+ * read still counts, so `connect` can tell "not in the group" from "no daemon".
  */
 export function candidateTokenPaths(host: CredentialHost = defaultHost()): string[] {
   const override = host.env.ANTIWIRE_IPC_TOKEN;
@@ -40,12 +47,14 @@ export function candidateTokenPaths(host: CredentialHost = defaultHost()): strin
   const p = pathsFor(host.platform);
   const paths: string[] = [];
   if (host.platform === 'win32') {
-    const local = host.env.LOCALAPPDATA || p.join(host.homedir, 'AppData', 'Local');
-    paths.push(p.join(local, 'Antiwire', 'Antiwire', 'data', 'ipc.token'));
-    paths.push(p.join(local, 'Antiwire', 'ipc.token'));
+    if (!host.packaged) {
+      const local = host.env.LOCALAPPDATA || p.join(host.homedir, 'AppData', 'Local');
+      paths.push(p.join(local, 'Antiwire', 'Antiwire', 'data', 'ipc.token'));
+      paths.push(p.join(local, 'Antiwire', 'ipc.token'));
+    }
     if (host.env.PROGRAMDATA) paths.push(p.join(host.env.PROGRAMDATA, 'Antiwire', 'ipc.token'));
   } else {
-    paths.push(p.join(host.homedir, '.antiwire', 'ipc.token'));
+    if (!host.packaged) paths.push(p.join(host.homedir, '.antiwire', 'ipc.token'));
     paths.push('/var/lib/antiwire/ipc.token');
   }
 

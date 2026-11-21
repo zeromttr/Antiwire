@@ -75,7 +75,11 @@ including when resized. Linux requires a compositor that supports transparent wi
 ## IPC
 
 The client reads `ipc.token` and `ipc.crt` from standard Antiwire data directories and connects
-to the daemon gRPC API with the `x-antiwire-token` header.
+to the daemon gRPC API with the `x-antiwire-token` header. A packaged client reads them only
+from the machine-wide directory a release daemon writes (`%PROGRAMDATA%\Antiwire`,
+`/var/lib/antiwire`); a development run also looks under the developer's profile, where a
+debug daemon keeps them. `ANTIWIRE_IPC_TOKEN`, `ANTIWIRE_IPC_CERT` and `ANTIWIRE_IPC_SOCKET`
+name other locations, for the client as for the daemon.
 
 A release daemon makes `ipc.token` readable only by administrators and one local group:
 `Antiwire Users` on Windows, `antiwire` on Linux and macOS. On Linux and macOS the IPC
