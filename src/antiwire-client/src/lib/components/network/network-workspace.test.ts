@@ -288,3 +288,29 @@ describe('NetworkWorkspace reactivity', () => {
     );
   });
 });
+
+describe('NetworkWorkspace reads around a change', () => {
+  test('a poll that left before the devices were cleared does not put them back', async () => {
+    type State = ReturnType<typeof mappingState>;
+    const answers: Array<(state: State) => void> = [];
+    const getNetworkMappingState = mock(
+      () => new Promise<State>((resolve) => answers.push(resolve)),
+    );
+    const { net } = mountedWorkspace({ client: { getNetworkMappingState } });
+
+    const poll = net.loadState();
+    const cleared = net.clearDevices();
+    // The poll answers with what the daemon held before the clear.
+    answers[0]?.(mappingState());
+    await poll;
+    expect(net.devices).toEqual([]);
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(getNetworkMappingState).toHaveBeenCalledTimes(2);
+    answers[1]?.(mappingState({ devices: [] }));
+    await cleared;
+    expect(net.devices).toEqual([]);
+    expect(net.ready).toBe(true);
+  });
+});

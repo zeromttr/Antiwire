@@ -77,7 +77,12 @@ export class NetworkWorkspace extends TrackedReactive {
   private mounted = false;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
   private stopWindowWatch: (() => void) | null = null;
-  private pollInFlight = false;
+  /** The read of the daemon's state under way. */
+  private loading: Promise<void> | null = null;
+  /** The read that follows it, for callers that changed something meanwhile. */
+  private queued: Promise<void> | null = null;
+  /** Set when the read under way started before a change, so its answer is dropped. */
+  private stale = false;
   private readonly lastSeenTimestamp = createLastSeenCache();
 
   constructor(
@@ -160,7 +165,7 @@ export class NetworkWorkspace extends TrackedReactive {
 
   /** The poll waits while the window is hidden (see `schedulePoll`); catch up when it is back. */
   private onWindowChange = () => {
-    if (windowActivity.visible && !this.pollTimer && !this.pollInFlight) void this.loadState();
+    if (windowActivity.visible && !this.pollTimer && !this.loading) void this.loadState();
   };
 
   /** Same as `unmount`: stops the poll timer and ignores late responses. */
@@ -178,12 +183,34 @@ export class NetworkWorkspace extends TrackedReactive {
     });
   };
 
-  loadState = async () => {
-    if (!this.mounted || !this.connected || this.pollInFlight) return;
-    this.pollInFlight = true;
+  /**
+   * Reads the daemon's state. A call made while a read is under way gets a read of its
+   * own after it, and that one's answer is dropped: it may have left the daemon before
+   * the change the caller made (a scan started, the devices cleared), and would put the
+   * old state back until the next poll.
+   */
+  loadState = (): Promise<void> => {
+    if (!this.mounted || !this.connected) return Promise.resolve();
+    if (this.loading) {
+      this.stale = true;
+      this.queued ??= this.loading.then(() => {
+        this.queued = null;
+        return this.loadState();
+      });
+      return this.queued;
+    }
+    this.stale = false;
+    this.loading = this.readState().finally(() => {
+      this.loading = null;
+      if (this.mounted && !this.queued) this.schedulePoll();
+    });
+    return this.loading;
+  };
+
+  private readState = async () => {
     try {
       const state = await this.client.getNetworkMappingState();
-      if (!this.mounted || !this.connected) return;
+      if (!this.mounted || !this.connected || this.stale) return;
       this.supported = state.supported;
       this.isScanning = state.isScanning;
       this.message = state.message;
@@ -195,12 +222,9 @@ export class NetworkWorkspace extends TrackedReactive {
       );
       this.ready = true;
     } catch (error) {
-      if (!this.mounted || !this.connected) return;
+      if (!this.mounted || !this.connected || this.stale) return;
       this.message = error instanceof Error ? error.message : String(error);
       this.ready = true;
-    } finally {
-      this.pollInFlight = false;
-      if (this.mounted) this.schedulePoll();
     }
   };
 
