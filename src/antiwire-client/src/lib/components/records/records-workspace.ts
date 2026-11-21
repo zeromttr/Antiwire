@@ -117,6 +117,8 @@ export class RecordsWorkspace extends TrackedReactive {
   /** When each highlighted row's highlight ends; one timer serves them all. */
   private newRecordExpiry = new Map<string, number>();
   private newRecordTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Set while the kept page is hidden, between `dispose` and the next `startClock`. */
+  private suspended = false;
 
   get connected() {
     return this.host.connected;
@@ -597,7 +599,16 @@ export class RecordsWorkspace extends TrackedReactive {
     return true;
   }
 
+  /** Runs when the page mounts, and again each time the kept page is shown. */
   startClock = () => {
+    if (this.suspended) {
+      this.suspended = false;
+      // What the page holds went stale while it was hidden, or was deleted. Same page
+      // and filters; the skeleton shows only when there is nothing to keep on screen.
+      if (!this.recordsLoading) {
+        void this.load('return', undefined, { silent: this.host.logs.length > 0 });
+      }
+    }
     // A refresh deferred while unfocused runs as soon as the window is back.
     this.stopForeground = windowActivity.onForeground(() => {
       if (this.cancelDeferredRefresh()) void this.realtimeRefresh();
@@ -616,12 +627,15 @@ export class RecordsWorkspace extends TrackedReactive {
     this.cancelDeferredRefresh();
     this.stopForeground?.();
     this.stopForeground = null;
+    this.suspended = true;
     if (this.newRecordTimer) clearTimeout(this.newRecordTimer);
     this.newRecordTimer = null;
     this.newRecordExpiry.clear();
     if (this.filterDebounceTimer) {
       clearTimeout(this.filterDebounceTimer);
       this.filterDebounceTimer = null;
+      // The search typed just before leaving applies with the load on return.
+      this.pageOffset = 0;
     }
     if (this.clockTimer) {
       clearInterval(this.clockTimer);

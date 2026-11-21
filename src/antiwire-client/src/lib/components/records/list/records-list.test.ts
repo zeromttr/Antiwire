@@ -500,10 +500,11 @@ describe('records chrome helpers', () => {
     expect(recordsVisibleEnd(200, 12)).toBe(212);
   });
 
-  test('refreshes app summaries only for url, time, and manual loads', () => {
+  test('refreshes app summaries only for url, return, and manual loads', () => {
     expect(shouldRefreshSummaries('url-change')).toBe(true);
     expect(shouldRefreshSummaries('manual-refresh')).toBe(true);
-    expect(shouldRefreshSummaries('time-clear')).toBe(true);
+    expect(shouldRefreshSummaries('return')).toBe(true);
+    expect(shouldRefreshSummaries('reselect')).toBe(false);
     expect(shouldRefreshSummaries('filter-change')).toBe(false);
     expect(shouldRefreshSummaries('realtime')).toBe(false);
   });

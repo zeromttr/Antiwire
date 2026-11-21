@@ -400,4 +400,23 @@ describe('RecordsWorkspace paging across reveals and reselection', () => {
     expect(rec.pageOffset).toBe(0);
     expect(refreshRecords).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }));
   });
+
+  test('a page shown again reloads the page it was on', async () => {
+    const refreshRecords = mock(async () => undefined);
+    const { rec } = workspace({ refreshRecords, logsTotalCount: 500, logs: [log()] });
+    rec.onUrlChange('');
+    await flush();
+    await rec.goToNextPage();
+    const offset = rec.pageOffset;
+
+    rec.dispose();
+    rec.onUrlChange('');
+    rec.startClock();
+    await flush();
+    expect(refreshRecords).toHaveBeenCalledTimes(3);
+    expect(refreshRecords).toHaveBeenLastCalledWith(
+      expect.objectContaining({ offset, refreshSummaries: true }),
+    );
+    rec.dispose();
+  });
 });
