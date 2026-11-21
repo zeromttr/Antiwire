@@ -129,8 +129,8 @@ export function roleMayInvoke(role: WindowRole, command: CommandName): boolean {
 
 /** Events the main process pushes to renderers, with their payloads. */
 export interface EventPayloads {
-  /** A daemon notification (alert); see `NotificationEvent`. */
-  'daemon-notification': unknown;
+  /** Daemon notifications (alerts) in arrival order, batched per tick; see `NotificationEvent`. */
+  'daemon-notification': unknown[];
   /** The daemon's notification stream ended: the connection is gone. */
   'daemon://stream-closed': null;
   /**

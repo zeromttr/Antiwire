@@ -153,13 +153,15 @@ export function AppShell() {
 
   useEffect(() => {
     if (!isNative()) return;
-    return listen('daemon-notification', (raw) => {
-      const payload = raw as NotificationEvent;
-      daemon.addNotification(payload);
+    return listen('daemon-notification', (batch) => {
+      // One toast per batch, for the newest alert: a burst of blocked connections would
+      // otherwise replace toasts faster than anyone can read them. The Alerts page lists all.
+      const newest = daemon.addNotifications(batch as NotificationEvent[]).at(-1);
+      if (!newest) return;
       daemon.addToast(
-        payload.title,
-        payload.body,
-        payload.severity === 'warn' || payload.severity === 'bad' ? 'var(--warn)' : 'var(--ok)',
+        newest.title,
+        newest.body,
+        newest.severity === 'warn' || newest.severity === 'bad' ? 'var(--warn)' : 'var(--ok)',
       );
     });
   }, []);

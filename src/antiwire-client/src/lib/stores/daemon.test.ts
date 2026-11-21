@@ -114,11 +114,31 @@ describe('DaemonStore', () => {
   });
 
   test('notifications keep the alert count in step', () => {
-    store.addNotification({ id: 'a', severity: 'bad', timestamp: 2 } as never);
-    store.addNotification({ id: 'b', severity: 'info', timestamp: 1 } as never);
-    store.addNotification({ id: 'a', severity: 'bad', timestamp: 2 } as never);
+    store.addNotifications([{ id: 'a', severity: 'bad', timestamp: 2 } as never]);
+    store.addNotifications([{ id: 'b', severity: 'info', timestamp: 1 } as never]);
+    store.addNotifications([{ id: 'a', severity: 'bad', timestamp: 2 } as never]);
     expect(store.state.notifications.map((n) => n.id)).toEqual(['b', 'a']);
     expect(store.state.alertCount).toBe(1);
+  });
+
+  test('a batch of notifications lands newest first, in one update', () => {
+    store.addNotifications([{ id: 'held', severity: 'info', timestamp: 1 } as never]);
+    const before = store.version();
+    const added = store.addNotifications([
+      { id: 'a', severity: 'bad', timestamp: 2 } as never,
+      { id: 'held', severity: 'info', timestamp: 1 } as never,
+      { id: 'b', severity: 'warn', timestamp: 3 } as never,
+      { id: 'a', severity: 'bad', timestamp: 2 } as never,
+    ]);
+    expect(store.version()).toBe(before + 1);
+    expect(added.map((n) => n.id)).toEqual(['a', 'b']);
+    expect(store.state.notifications.map((n) => n.id)).toEqual(['b', 'a', 'held']);
+    expect(store.state.alertCount).toBe(2);
+    // Nothing new: no update at all.
+    expect(store.addNotifications([{ id: 'b', severity: 'warn', timestamp: 3 } as never])).toEqual(
+      [],
+    );
+    expect(store.version()).toBe(before + 1);
   });
 
   test('dispose stops the poll timer', async () => {

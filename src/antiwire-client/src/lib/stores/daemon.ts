@@ -761,9 +761,22 @@ export class DaemonStore extends Reactive {
     this.#patch({ notifications, alertCount: alertCountOf(notifications) });
   }
 
-  readonly addNotification = (n: NotificationEvent) => {
-    if (this.#state.notifications.some((notification) => notification.id === n.id)) return;
-    this.#setNotifications([n, ...this.#state.notifications].slice(0, 100));
+  /**
+   * Adds alerts from the live stream, given in arrival order, in one update. Returns
+   * the ones added, in the same order; alerts already held are skipped.
+   */
+  readonly addNotifications = (incoming: readonly NotificationEvent[]): NotificationEvent[] => {
+    const held = new Set(this.#state.notifications.map((notification) => notification.id));
+    const added: NotificationEvent[] = [];
+    for (const notification of incoming) {
+      if (held.has(notification.id)) continue;
+      held.add(notification.id);
+      added.push(notification);
+    }
+    if (added.length > 0) {
+      this.#setNotifications([...added].reverse().concat(this.#state.notifications).slice(0, 100));
+    }
+    return added;
   };
 
   readonly dismissNotification = async (id: string) => {
