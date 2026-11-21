@@ -125,4 +125,26 @@ describe('pumpBatched', () => {
     await done;
     expect(emits).toBe(1);
   });
+
+  it('converts only the items it sends, and keeps the newest in order', async () => {
+    const input = channel<number>();
+    const batches: number[][] = [];
+    const mapped: number[] = [];
+    const done = pumpBatched({
+      source: input.source,
+      signal: new AbortController().signal,
+      map: (n) => (mapped.push(n), n),
+      emit: (batch) => (batches.push(batch), true),
+      maxPending: 3,
+      intervalMs: 20,
+    });
+    for (let n = 1; n <= 8; n += 1) input.push(n);
+    await tick(50);
+    input.push(9);
+    await tick(50);
+    expect(batches).toEqual([[6, 7, 8], [9]]);
+    expect(mapped).toEqual([6, 7, 8, 9]);
+    input.end();
+    await done;
+  });
 });
