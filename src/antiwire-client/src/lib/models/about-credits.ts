@@ -9,7 +9,6 @@ export interface CreditEntry {
 export const ABOUT_PRODUCT = {
   name: 'Antiwire',
   clientLabel: 'Desktop Client',
-  version: '0.1.0',
   copyright: 'Copyright © 2026 Antiwire (zeromttr)',
   tagline: 'Open-source network monitor and firewall client for the Antiwire daemon.',
   description:
