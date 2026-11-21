@@ -60,9 +60,17 @@ export function parseThemeBootState(raw: string | null | undefined): Partial<The
   }
 }
 
-function persistThemeAppearance(appearance: ThemeAppearance) {
+/**
+ * Mirrors the theme to localStorage, where the boot script reads it before any module
+ * loads. Best effort: a refused write only costs the next start its first-paint theme.
+ */
+export function persistThemeAppearance(appearance: ThemeAppearance) {
   if (typeof localStorage === 'undefined') return;
-  localStorage.setItem(THEME_STORAGE_KEY, serializeThemeBootState(appearance));
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, serializeThemeBootState(appearance));
+  } catch {
+    // The preference itself is saved elsewhere; see above.
+  }
 }
 
 const resolvedListeners = new Set<(resolved: ResolvedTheme) => void>();

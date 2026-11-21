@@ -4,7 +4,7 @@ import {
   normalizeClientSettings,
   type ClientSettings,
 } from '#lib/models/client-settings.ts';
-import { THEME_STORAGE_KEY, serializeThemeBootState } from '#lib/models/theme.ts';
+import { persistThemeAppearance } from '#lib/models/theme.ts';
 import { isNative } from '#lib/utils/index.ts';
 
 /**
@@ -25,11 +25,6 @@ function browserLoad(): ClientSettings {
   } catch {
     return { ...DEFAULT_CLIENT_SETTINGS };
   }
-}
-
-function persistThemeBootKey(settings: ClientSettings) {
-  if (typeof localStorage === 'undefined') return;
-  localStorage.setItem(THEME_STORAGE_KEY, serializeThemeBootState({ theme: settings.theme }));
 }
 
 export async function readClientSettings(): Promise<ClientSettings> {
@@ -56,13 +51,13 @@ export function writeClientSettings(patch: Partial<ClientSettings>): Promise<Cli
       if (!isNative()) {
         const next = normalizeClientSettings({ ...browserLoad(), ...patch });
         localStorage.setItem(BROWSER_STORAGE_KEY, JSON.stringify(next));
-        persistThemeBootKey(next);
+        persistThemeAppearance({ theme: next.theme });
         return next;
       }
       const next = normalizeClientSettings(
         (await invoke<Partial<ClientSettings>>('set_client_settings', { patch })) ?? {},
       );
-      persistThemeBootKey(next);
+      persistThemeAppearance({ theme: next.theme });
       return next;
     });
   return writeQueue;

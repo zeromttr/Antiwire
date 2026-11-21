@@ -65,7 +65,11 @@ export function persistThemeSnapshot(
   snapshot: ThemeSnapshot | null = captureThemeSnapshot(),
 ): void {
   if (!snapshot || typeof localStorage === 'undefined') return;
-  localStorage.setItem(THEME_CSS_STORAGE_KEY, JSON.stringify(snapshot));
+  try {
+    localStorage.setItem(THEME_CSS_STORAGE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // Best effort: a refused write only costs the next start its first-paint colours.
+  }
 }
 
 export function readPersistedThemeSnapshot(): ThemeSnapshot | null {
