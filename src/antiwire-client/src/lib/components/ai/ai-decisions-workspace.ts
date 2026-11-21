@@ -84,7 +84,10 @@ export class AiDecisionsWorkspace extends TrackedReactive {
 
   unmount = () => {
     this.mounted = false;
+    // The request under way is dropped, so nothing else would end its busy state.
     this.generation++;
+    this.loading = false;
+    this.loadingMore = false;
     this.clearSearchTimer();
   };
 
