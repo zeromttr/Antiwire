@@ -665,3 +665,16 @@ describe('restoreActiveCapture', () => {
     expect(streams).toEqual(['start cap-9', 'stop cap-9', 'start cap-9']);
   });
 });
+
+describe('a capture across tab switches and failures', () => {
+  it('keeps the packets when the page is hidden', () => {
+    const { controller } = createHarness();
+    controller.mount(false);
+    controller.enqueueSessionPackets([packet(1), packet(2)]);
+
+    controller.unmount();
+    controller.mount(false);
+
+    expect(controller.capturedPackets.map((item) => item.sequence)).toEqual([1, 2]);
+  });
+});

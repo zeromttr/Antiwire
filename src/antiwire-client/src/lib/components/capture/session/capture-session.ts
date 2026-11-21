@@ -195,7 +195,11 @@ export class CaptureSessionController extends TrackedReactive {
   unmount(): void {
     this.mounted = false;
     this.stopPolling();
-    this.resetCapturedPackets();
+    // The packets stay for when the page is shown again: the daemon hands each one out
+    // once, so a finished capture's list could never be filled a second time. The ones
+    // still buffered join the list now, since no frame runs for a hidden page.
+    if (this.packetFlushFrame !== 0) this.cancelScheduledFlush(this.packetFlushFrame);
+    this.flushPacketBuffer();
     // A hidden page stops listening, so stop the stream too: otherwise the main
     // process keeps sending packets nobody reads until the capture ends. Showing
     // the page again restarts it (`restoreActiveCapture`).
@@ -204,7 +208,7 @@ export class CaptureSessionController extends TrackedReactive {
     }
   }
 
-  /** Same as `unmount`: stops polling and drops buffered packets. */
+  /** Same as `unmount`. */
   dispose(): void {
     this.unmount();
   }
