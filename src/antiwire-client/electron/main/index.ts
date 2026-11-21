@@ -7,7 +7,8 @@ import { installApplicationMenu, suppressDefaultMenu } from './menu';
 import { registerAppScheme, serveRenderer } from './protocol';
 import { DEV_SERVER_URL, hardenApp, hardenSession } from './security';
 import { createMainWindow, showMainWindow } from './windows';
-import { setupTray } from './tray';
+import { destroyTray, setupTray } from './tray';
+import { removePendingFilesSync } from './atomic-file';
 import { daemon, shutdownDaemon } from './daemon/connection';
 
 // One client per account: a second launch focuses the running one.
@@ -47,5 +48,11 @@ if (!app.requestSingleInstanceLock()) {
   // The tray keeps the app alive with no windows; quitting goes through the tray menu.
   app.on('window-all-closed', () => {});
   app.on('activate', showWhenReady);
-  app.on('will-quit', () => shutdownDaemon());
+  app.on('will-quit', () => {
+    shutdownDaemon();
+    // A write cut short by quitting (a capture download) leaves its partial file behind.
+    removePendingFilesSync();
+    // Windows keeps a dead icon in the tray until the pointer passes over it.
+    destroyTray();
+  });
 }

@@ -1,6 +1,25 @@
 import { randomBytes } from 'node:crypto';
+import { rmSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+
+/** Partial files of writes still under way. */
+const pendingFiles = new Set<string>();
+
+/**
+ * Deletes the partial file of every write still under way. For quitting, when those
+ * writes will never finish and nothing asynchronous is left to clean up after them.
+ */
+export function removePendingFilesSync(): void {
+  for (const file of pendingFiles) {
+    try {
+      rmSync(file, { force: true });
+    } catch {
+      // Left behind; it is a hidden temporary file beside the destination.
+    }
+  }
+  pendingFiles.clear();
+}
 
 /** Waits between attempts to rename over a destination Windows reports as in use. */
 const RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100, 200];
@@ -48,6 +67,7 @@ export class AtomicFile {
       `.${path.basename(destination)}.${randomBytes(6).toString('hex')}.tmp`,
     );
     const handle = await fs.open(temporary, 'wx', 0o600);
+    pendingFiles.add(temporary);
     return new AtomicFile(destination, temporary, handle);
   }
 
@@ -60,12 +80,14 @@ export class AtomicFile {
     await this.handle.sync();
     await this.handle.close();
     await renameOver(this.temporary, this.destination);
+    pendingFiles.delete(this.temporary);
   }
 
   /** Discards the partial file. Safe to call after `commit` failed. */
   async discard(): Promise<void> {
     await this.handle.close().catch(() => {});
     await fs.rm(this.temporary, { force: true }).catch(() => {});
+    pendingFiles.delete(this.temporary);
   }
 }
 
