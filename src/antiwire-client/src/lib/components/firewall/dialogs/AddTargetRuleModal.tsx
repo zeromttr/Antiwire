@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Button from '#lib/components/ui/Button.tsx';
 import SettingsInput from '#lib/components/ui/SettingsInput.tsx';
 import SegmentedControl from '#lib/components/ui/SegmentedControl.tsx';
@@ -188,13 +188,6 @@ export function AddTargetRuleModal({
     });
   }
 
-  function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Enter' && canSubmit) {
-      event.preventDefault();
-      void submit();
-    }
-  }
-
   return (
     <FirewallDialog
       open={open}
@@ -202,7 +195,7 @@ export function AddTargetRuleModal({
       kicker={m.firewall_add_target_kicker()}
       title={title}
       describedBy="target-rule-dialog-desc"
-      onKeyDown={handleKeyDown}
+      onSubmit={() => void submit()}
     >
       {({ close }) => (
         <div className={styles['form-shell']}>

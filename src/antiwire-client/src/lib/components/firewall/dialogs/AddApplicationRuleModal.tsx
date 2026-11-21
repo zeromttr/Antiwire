@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { FolderOpen } from 'lucide-react';
-import { useMemo, useState, type KeyboardEvent } from 'react';
+import { useMemo, useState } from 'react';
 import Button from '#lib/components/ui/Button.tsx';
 import SettingsInput from '#lib/components/ui/SettingsInput.tsx';
 import AppAvatar from '#lib/components/ui/AppAvatar.tsx';
@@ -144,13 +144,6 @@ export function AddApplicationRuleModal({
     }
   }
 
-  function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Enter' && canSubmit) {
-      event.preventDefault();
-      void submit();
-    }
-  }
-
   return (
     <FirewallDialog
       open={open}
@@ -158,7 +151,7 @@ export function AddApplicationRuleModal({
       kicker={m.firewall_add_app_kicker()}
       title={m.firewall_add_app_title()}
       describedBy="app-rule-dialog-desc"
-      onKeyDown={handleKeyDown}
+      onSubmit={() => void submit()}
     >
       {({ close }) => (
         <>
