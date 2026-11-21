@@ -133,10 +133,13 @@ const RateCell = memo(function RateCell({ direction }: { direction: 'download' |
   );
   const bars = useSparkBars(series);
   const throughput = formatThroughput(rate);
-  const delta = averageDelta(
-    rate,
-    averageRateOverWindow(activityBuckets, isDown ? 'bytesReceived' : 'bytesSent', nowMs()),
+  // Keyed on the buckets (refetched every 30 s), not the rate (every second). React
+  // Compiler folds a plain statement into the rate's scope, so this one is memoized by hand.
+  const average = useMemo(
+    () => averageRateOverWindow(activityBuckets, isDown ? 'bytesReceived' : 'bytesSent', nowMs()),
+    [activityBuckets, isDown],
   );
+  const delta = averageDelta(rate, average);
   const color = isDown ? 'var(--acc)' : 'var(--acc-sub)';
   return (
     <StatCell
