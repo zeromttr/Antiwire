@@ -423,11 +423,11 @@ export const api = {
   }) => call<unknown>('get_ai_decisions', opts).then(normalizeAiDecisionsPage),
   deleteAiDecision: (domain: string) => mutation('delete_ai_decision', { domain }),
   refreshAiDecision: (domain: string) =>
-    call<unknown>('refresh_ai_decision', { domain }).then((row) =>
+    call<unknown>('refresh_ai_decision', { domain }, LONG_IPC_TIMEOUT_MS).then((row) =>
       normalizeAiDecision((row && typeof row === 'object' ? row : {}) as Record<string, unknown>),
     ),
   advancedAiDecision: (domain: string) =>
-    call<unknown>('advanced_ai_decision', { domain }).then((row) =>
+    call<unknown>('advanced_ai_decision', { domain }, LONG_IPC_TIMEOUT_MS).then((row) =>
       normalizeAiDecision((row && typeof row === 'object' ? row : {}) as Record<string, unknown>),
     ),
   dismissAlert: (id: string) => call<boolean>('dismiss_alert', { id }),
