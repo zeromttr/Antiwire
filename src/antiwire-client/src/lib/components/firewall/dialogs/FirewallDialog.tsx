@@ -8,6 +8,8 @@ interface Props {
   title?: string;
   kicker?: string;
   describedBy?: string;
+  /** While true the dialog cannot be dismissed: a rule is on its way to the daemon. */
+  submitting?: boolean;
   /** Enter in a text field. */
   onSubmit?: () => void;
   children?: (api: DialogApi) => ReactNode;
@@ -19,6 +21,7 @@ export function FirewallDialog({
   title = '',
   kicker = '',
   describedBy,
+  submitting = false,
   onSubmit,
   children,
 }: Props) {
@@ -38,6 +41,7 @@ export function FirewallDialog({
       title={title}
       kicker={kicker}
       describedBy={describedBy}
+      submitting={submitting}
       onKeyDown={handleKeyDown}
     >
       {children}

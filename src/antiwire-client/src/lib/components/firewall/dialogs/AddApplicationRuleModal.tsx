@@ -151,6 +151,7 @@ export function AddApplicationRuleModal({
       kicker={m.firewall_add_app_kicker()}
       title={m.firewall_add_app_title()}
       describedBy="app-rule-dialog-desc"
+      submitting={submitting || browsing}
       onSubmit={() => void submit()}
     >
       {({ close }) => (

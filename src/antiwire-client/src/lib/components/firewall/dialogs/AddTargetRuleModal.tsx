@@ -195,6 +195,7 @@ export function AddTargetRuleModal({
       kicker={m.firewall_add_target_kicker()}
       title={title}
       describedBy="target-rule-dialog-desc"
+      submitting={submitting}
       onSubmit={() => void submit()}
     >
       {({ close }) => (
