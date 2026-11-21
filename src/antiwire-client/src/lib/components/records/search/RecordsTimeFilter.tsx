@@ -108,12 +108,15 @@ export function RecordsTimeFilter({
 
   const active = Boolean(start && end);
   const label = start && end ? formatTimeWindowShort(start, end) : m.records_time_any();
+  // Built only while the popover shows: the rows and buckets change in the background.
+  const shown = open || popoverPresent;
   const data = useMemo(() => {
+    if (!shown) return null;
     const weekEnd = new Date(now);
     weekEnd.setHours(12, 0, 0, 0);
     weekEnd.setDate(weekEnd.getDate() - weekOffset);
     return buildTimeFilterData(logs, weekEnd, selectedDate, activityBuckets);
-  }, [logs, now, weekOffset, selectedDate, activityBuckets]);
+  }, [shown, logs, now, weekOffset, selectedDate, activityBuckets]);
   const current = new Date(now);
   const timeMax =
     selectedDate === dateKey(current)
@@ -242,7 +245,7 @@ export function RecordsTimeFilter({
           )}
         </div>
 
-        {popoverPresent && (
+        {popoverPresent && data && (
           <div
             ref={popoverRef}
             id="records-time-filter"
