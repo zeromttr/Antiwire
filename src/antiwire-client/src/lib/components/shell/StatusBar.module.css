@@ -77,24 +77,3 @@
 .update-failed {
   color: var(--warn);
 }
-.update-dialog {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.update-dialog p {
-  margin: 0;
-  font-size: 14px;
-  line-height: 1.45;
-  color: var(--t2);
-}
-.update-label {
-  font-size: 12px;
-  color: var(--t3);
-}
-.update-notes {
-  white-space: pre-line;
-}
-.update-dialog .update-failure {
-  color: var(--warn);
-}
