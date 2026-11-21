@@ -14,6 +14,9 @@ export const supportsViewTransitions =
  * Wraps a router navigate function so pathname changes animate. Query-only
  * changes (filters, deep links within a page) stay put.
  */
+/** The transition whose direction `--nav-dir` holds; a newer one takes it over. */
+let current: ViewTransition | null = null;
+
 export function withViewTransition(
   navigate: (to: string, options?: NavigateOptions) => void,
 ): (to: string, options?: NavigateOptions) => void {
@@ -31,6 +34,15 @@ export function withViewTransition(
     const transition = document.startViewTransition(() => {
       flushSync(() => navigate(to, options));
     });
-    void transition.finished.finally(() => root.style.removeProperty('--nav-dir'));
+    current = transition;
+    // A second switch skips this transition while it runs: `ready` then rejects, which
+    // is expected, and the direction now belongs to the newer one.
+    transition.ready.catch(() => {});
+    const done = () => {
+      if (current !== transition) return;
+      current = null;
+      root.style.removeProperty('--nav-dir');
+    };
+    void transition.finished.then(done, done);
   };
 }
