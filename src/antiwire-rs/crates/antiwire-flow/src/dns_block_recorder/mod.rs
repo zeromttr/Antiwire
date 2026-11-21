@@ -5,6 +5,10 @@
 //! requesting application for direct DNS and the system resolver (e.g.
 //! Dnscache) for mediated queries — so a block is labelled unattributed only
 //! when the platform offered no owner at all.
+//!
+//! One lookup reaches the resolver as several queries, so history gets one row
+//! for an application's blocks of a name inside [`DNS_BLOCK_COLLAPSE_MS`], not
+//! one per query.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +21,9 @@ use antiwire_dns::DnsBlockSink;
 use antiwire_events::{AlertPublisher, CollectorHealth};
 use antiwire_platform::SiemExporter;
 use antiwire_store::Store;
-use antiwire_tuning::{Backoff, DNS_BLOCK_DEDUP_MS, DNS_BLOCK_RECONCILIATION_MS};
+use antiwire_tuning::{
+    Backoff, DNS_BLOCK_COLLAPSE_MS, DNS_BLOCK_DEDUP_MS, DNS_BLOCK_RECONCILIATION_MS,
+};
 use arc_swap::ArcSwapOption;
 use netmetrics::Ownership;
 use parking_lot::Mutex;
@@ -101,6 +107,24 @@ struct PendingBlock {
 struct DnsBlockKey {
     pid: u32,
     domain: String,
+}
+
+/// What a history row shows of a blocked query: the application and the name.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RecordedBlockKey {
+    app_path: String,
+    app_name: String,
+    domain: String,
+}
+
+impl RecordedBlockKey {
+    fn of(block: &PreparedBlock) -> Self {
+        Self {
+            app_path: block.app_path.clone(),
+            app_name: block.app_name.clone(),
+            domain: block.domain.clone(),
+        }
+    }
 }
 
 /// Records blocked DNS queries into `connection_logs`, with SIEM and notification fan-out.
@@ -443,16 +467,38 @@ fn is_daemon_executable(daemon_path: Option<&Path>, app_path: &str) -> bool {
 }
 
 struct RecentLru {
+    /// When each caller's block of a name last notified the user.
     map: lru::LruCache<DnsBlockKey, Instant>,
+    /// The block time of the row last written for each application and name.
+    recorded: lru::LruCache<RecordedBlockKey, OffsetDateTime>,
 }
 
 impl RecentLru {
     fn new(capacity: usize) -> Self {
+        let capacity = std::num::NonZeroUsize::new(capacity.max(1)).expect("positive capacity");
         Self {
-            map: lru::LruCache::new(
-                std::num::NonZeroUsize::new(capacity.max(1)).expect("positive capacity"),
-            ),
+            map: lru::LruCache::new(capacity),
+            recorded: lru::LruCache::new(capacity),
         }
+    }
+
+    /// Whether a block at `at` belongs to a lookup that already has its row:
+    /// one was written for `key` less than [`DNS_BLOCK_COLLAPSE_MS`] before or
+    /// after it. A block that does not is remembered as that row.
+    ///
+    /// The blocks' own times are compared, not when the worker reached them:
+    /// of two queries sent together, one can wait out the reconciliation delay.
+    /// A repeat does not move the remembered time, so an application that asks
+    /// without pause still gets a row for every window.
+    fn repeats_recorded(&mut self, key: RecordedBlockKey, at: OffsetDateTime) -> bool {
+        let window = Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
+        if let Some(&recorded) = self.recorded.peek(&key) {
+            if (at - recorded).unsigned_abs() < window {
+                return true;
+            }
+        }
+        self.recorded.put(key, at);
+        false
     }
 
     fn should_admit(&mut self, key: DnsBlockKey, now: Instant, window: Duration) -> bool {

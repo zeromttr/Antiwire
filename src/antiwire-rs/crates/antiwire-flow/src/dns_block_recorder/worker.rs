@@ -16,9 +16,9 @@ use super::attribution::{
 };
 use super::{
     dns_dedup_window, is_daemon_executable, BatchRetry, DnsBlockKey, DnsBlockWorker, DnsWriteBatch,
-    PendingBlock, PreparedBlock, ReceiveResult, RecentLru, RetryState, ShutdownState,
-    SHUTDOWN_WRITE_RETRY_ATTEMPTS, WORKER_STOP_POLL, WRITE_BATCH_SIZE, WRITE_QUEUE_CAPACITY,
-    WRITE_RETRY_BACKOFF,
+    PendingBlock, PreparedBlock, ReceiveResult, RecentLru, RecordedBlockKey, RetryState,
+    ShutdownState, SHUTDOWN_WRITE_RETRY_ATTEMPTS, WORKER_STOP_POLL, WRITE_BATCH_SIZE,
+    WRITE_QUEUE_CAPACITY, WRITE_RETRY_BACKOFF,
 };
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
 use crate::timestamps::unix_secs;
@@ -571,13 +571,18 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
+        let mut prepared = self.prepare_dns_block(item, correlation);
+        // The other queries of a lookup that has its row add nothing to history,
+        // SIEM or the activity totals: see `DNS_BLOCK_COLLAPSE_MS`.
+        if recent.repeats_recorded(RecordedBlockKey::of(&prepared), item.timestamp) {
+            return;
+        }
         let key = DnsBlockKey {
             pid: attributed_owner_pid(correlation, item.ownership),
             domain: item.domain.clone(),
         };
-        let mut prepared = self.prepare_dns_block(item, correlation);
-        // History keeps every event: the dedup window only throttles the user
-        // notification, never the persisted row, SIEM event, or sighting.
+        // A later lookup inside the dedup window keeps its row, SIEM event and
+        // sighting: that window only throttles the user notification.
         let notify_admitted = recent.should_admit(key, Instant::now(), dedup_window);
         prepared.suppress_notification |= !notify_admitted;
         batch.push(prepared);
