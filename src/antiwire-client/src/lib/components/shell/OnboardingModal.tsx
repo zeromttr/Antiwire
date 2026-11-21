@@ -60,6 +60,10 @@ export default function OnboardingModal({
   const connected = useSelector(daemon, (d) => d.state.connected);
   const current = steps[step];
 
+  /** Bumped by "Try again", to run the settings load once more after it failed. */
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [loadFailed, setLoadFailed] = useState(false);
+
   // Every opening starts the wizard over.
   const [wasOpen, setWasOpen] = useState(false);
   if (open !== wasOpen) {
@@ -71,6 +75,7 @@ export default function OnboardingModal({
       setSettings(null);
       setChoices(null);
       setError('');
+      setLoadFailed(false);
     }
   }
 
@@ -90,13 +95,21 @@ export default function OnboardingModal({
         setChoices(onboardingChoicesFromSettings(loaded, preferRecommended.current));
         setError('');
       } catch (cause) {
-        if (!cancelled) setError(errorText(cause));
+        if (cancelled) return;
+        setError(errorText(cause));
+        setLoadFailed(true);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [needsSettings]);
+  }, [needsSettings, loadAttempt]);
+
+  function retryLoad() {
+    setError('');
+    setLoadFailed(false);
+    setLoadAttempt((attempt) => attempt + 1);
+  }
 
   const stepRef = useEnterMotion<HTMLDivElement>(stepIn({ direction }), step);
 
@@ -172,7 +185,14 @@ export default function OnboardingModal({
       );
     }
     if (!choices) {
-      return (
+      // A failed load has nothing to spin for: the error is below, with a way to retry.
+      return loadFailed ? (
+        <div className={styles.state}>
+          <Button variant="secondary" onClick={retryLoad}>
+            {m.settings_retry()}
+          </Button>
+        </div>
+      ) : (
         <div className={styles.state}>
           <Spinner />
           <strong>{m.onboarding_loading_settings()}</strong>
