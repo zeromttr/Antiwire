@@ -508,8 +508,12 @@ export async function userIconThemes(
 /** Finds icon files by name, following the Icon Theme Specification's lookup. */
 export class IconThemes {
   #themes = new Map<string, Promise<Theme>>();
-  /** Whether each theme directory exists. Most are in one base directory and not the others. */
-  #dirs = new Map<string, Promise<boolean>>();
+  /**
+   * The names in each icon folder, listed once. A lookup checks a folder's names instead of
+   * asking the file system about every size, theme and extension; most folders are in one
+   * base directory and missing (listed as empty) from the others.
+   */
+  #folders = new Map<string, Promise<Set<string>>>();
   /** `$HOME/.icons`, each data directory's `icons`, in the specification's order. */
   readonly #bases: string[];
 
@@ -523,13 +527,23 @@ export class IconThemes {
     this.#bases = unique([p.join(home, '.icons'), ...dirs.map((dir) => p.join(dir, 'icons'))]);
   }
 
-  #hasDir(dir: string): Promise<boolean> {
-    let exists = this.#dirs.get(dir);
-    if (!exists) {
-      exists = this.files.isDirectory(dir);
-      this.#dirs.set(dir, exists);
+  #folder(dir: string): Promise<Set<string>> {
+    let names = this.#folders.get(dir);
+    if (!names) {
+      names = this.files.list(dir).then((list) => new Set(list));
+      this.#folders.set(dir, names);
     }
-    return exists;
+    return names;
+  }
+
+  /** `name` with the first usable extension `dir` has, as a file (a listed name can be a broken link). */
+  async #inFolder(dir: string, name: string): Promise<string | null> {
+    const names = await this.#folder(dir);
+    for (const extension of ICON_EXTENSIONS) {
+      const file = `${name}.${extension}`;
+      if (names.has(file) && (await this.files.isFile(p.join(dir, file)))) return p.join(dir, file);
+    }
+    return null;
   }
 
   #theme(name: string): Promise<Theme> {
@@ -579,20 +593,14 @@ export class IconThemes {
     for (const theme of await this.#themeOrder()) {
       for (const dir of (await this.#theme(theme)).dirs) {
         for (const base of this.#bases) {
-          const folder = p.join(base, theme, dir);
-          if (!(await this.#hasDir(folder))) continue;
-          for (const extension of ICON_EXTENSIONS) {
-            const file = p.join(folder, `${name}.${extension}`);
-            if (await this.files.isFile(file)) return file;
-          }
+          const file = await this.#inFolder(p.join(base, theme, dir), name);
+          if (file) return file;
         }
       }
     }
     for (const base of [...this.#bases, '/usr/share/pixmaps']) {
-      for (const extension of ICON_EXTENSIONS) {
-        const file = p.join(base, `${name}.${extension}`);
-        if (await this.files.isFile(file)) return file;
-      }
+      const file = await this.#inFolder(base, name);
+      if (file) return file;
     }
     return null;
   }
