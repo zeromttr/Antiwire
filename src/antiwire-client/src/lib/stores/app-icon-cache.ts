@@ -1,37 +1,40 @@
-/** Max decoded icons kept in the in-memory store. Disk cache is not evicted. */
-export const APP_ICON_CACHE_MAX = 64;
+/**
+ * Max decoded icons kept in the in-memory store. Disk cache is not evicted.
+ * Kept pages leave their avatars mounted, so this covers several screens of them.
+ */
+export const APP_ICON_CACHE_MAX = 256;
 /** Max missing icon keys kept in the in-memory store to prevent unbounded memory growth. */
 export const APP_ICON_MISSING_CACHE_MAX = 256;
 
+/** Least recently used keys first. A Map keeps insertion order, so every operation is O(1). */
 export class IconSrcLru {
-  #order: string[] = [];
+  #order = new Map<string, true>();
 
   constructor(private readonly max: number = APP_ICON_CACHE_MAX) {}
 
   get size(): number {
-    return this.#order.length;
+    return this.#order.size;
   }
 
   keys(): string[] {
-    return [...this.#order];
+    return [...this.#order.keys()];
   }
 
   touch(key: string) {
-    const index = this.#order.indexOf(key);
-    if (index >= 0) this.#order.splice(index, 1);
-    this.#order.push(key);
+    this.#order.delete(key);
+    this.#order.set(key, true);
   }
 
   remove(key: string) {
-    const index = this.#order.indexOf(key);
-    if (index >= 0) this.#order.splice(index, 1);
+    this.#order.delete(key);
   }
 
   evict(): string[] {
     const evicted: string[] = [];
-    while (this.#order.length > this.max) {
-      const key = this.#order.shift();
-      if (key) evicted.push(key);
+    for (const key of this.#order.keys()) {
+      if (this.#order.size <= this.max) break;
+      this.#order.delete(key);
+      evicted.push(key);
     }
     return evicted;
   }
