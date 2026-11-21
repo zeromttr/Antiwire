@@ -487,23 +487,14 @@ export class DaemonStore extends Reactive {
 
     const current = (async () => {
       try {
-        const [
-          statsResult,
-          rulesResult,
-          summariesResult,
-          countryResult,
-          activityResult,
-          alertsResult,
-          ruleSupportResult,
-        ] = await Promise.allSettled([
-          api.getStats().then((stats) => ({ stats, sampledAt: Date.now() })),
-          api.getRules(),
-          api.getAppSummaries(),
-          api.getCountryRules(),
-          api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }),
-          api.getAlerts(),
-          api.getRuleSupport(),
-        ]);
+        const [statsResult, rulesResult, summariesResult, activityResult, alertsResult] =
+          await Promise.allSettled([
+            api.getStats().then((stats) => ({ stats, sampledAt: Date.now() })),
+            api.getRulesState(),
+            api.getAppSummaries(),
+            api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }),
+            api.getAlerts(),
+          ]);
 
         const patch: Partial<DaemonState> = {};
 
@@ -520,20 +511,14 @@ export class DaemonStore extends Reactive {
         }
 
         if (rulesResult.status === 'fulfilled') {
-          patch.rules = [...rulesResult.value];
+          patch.rules = rulesResult.value.rules;
+          patch.countryRules = rulesResult.value.countryRules;
+          patch.applicationRulesSupported = rulesResult.value.support.applicationRules;
         }
 
         if (summariesResult.status === 'fulfilled') {
           patch.appSummaries = [...(summariesResult.value.applications ?? [])];
           this.#recordsSummaryKey = null;
-        }
-
-        if (countryResult.status === 'fulfilled') {
-          patch.countryRules = [...countryResult.value];
-        }
-
-        if (ruleSupportResult.status === 'fulfilled') {
-          patch.applicationRulesSupported = ruleSupportResult.value.applicationRules;
         }
 
         if (alertsResult.status === 'fulfilled') {

@@ -57,19 +57,18 @@ describe('sample backend', () => {
 
   test('mutations update only one session and return detached data', () => {
     const backend = createPreviewBackend(() => now);
-    const initial = backend.call('get_rules') as { id: number }[];
+    const rules = (from = backend) => (from.call('get_rules_state') as { rules: unknown[] }).rules;
+    const initial = rules();
     backend.call('add_rule', {
       targetType: 'DOMAIN',
       targetValue: 'test.example',
       action: 'BLOCK',
       direction: 'OUTBOUND',
     });
-    expect((backend.call('get_rules') as unknown[]).length).toBe(initial.length + 1);
+    expect(rules().length).toBe(initial.length + 1);
     initial.length = 0;
-    expect((backend.call('get_rules') as unknown[]).length).toBeGreaterThan(1);
-    expect((createPreviewBackend(() => now).call('get_rules') as unknown[]).length).toBeGreaterThan(
-      0,
-    );
+    expect(rules().length).toBeGreaterThan(1);
+    expect(rules(createPreviewBackend(() => now)).length).toBeGreaterThan(0);
     backend.call('clear_alerts');
     expect(backend.call('get_alerts')).toEqual([]);
     expect(

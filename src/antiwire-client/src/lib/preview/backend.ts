@@ -276,8 +276,12 @@ export function createPreviewBackend(clock = Date.now) {
         }
         return fixtures.activity.slice(-Math.max(1, Number(args.days ?? 7)) * 48);
       }
-      case 'get_rules':
-        return fixtures.rules;
+      case 'get_rules_state':
+        return {
+          rules: fixtures.rules,
+          countryRules: fixtures.countryRules,
+          support: { applicationRules: true },
+        };
       case 'add_rule':
         fixtures.rules.push({
           id: nextId++,
@@ -290,10 +294,6 @@ export function createPreviewBackend(clock = Date.now) {
       case 'remove_rule':
         fixtures.rules = fixtures.rules.filter((row) => row.id !== args.id);
         return true;
-      case 'get_country_rules':
-        return fixtures.countryRules;
-      case 'get_rule_support':
-        return { applicationRules: true };
       case 'add_country_rule':
         fixtures.countryRules.push({
           id: nextId++,

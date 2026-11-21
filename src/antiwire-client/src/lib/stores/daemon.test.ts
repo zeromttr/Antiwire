@@ -42,10 +42,12 @@ beforeEach(() => {
   stub('connectDaemon', async () => true);
   stub('getConnectionStatus', async () => ({ connected: true }));
   stub('getStats', async () => currentStats);
-  stub('getRules', async () => [rule]);
+  stub('getRulesState', async () => ({
+    rules: [rule],
+    countryRules: [],
+    support: { applicationRules: true },
+  }));
   stub('getAppSummaries', async () => ({ applications: [], totalCount: 0, blockedCount: 0 }));
-  stub('getCountryRules', async () => []);
-  stub('getRuleSupport', async () => ({ applicationRules: true }));
   stub('getActivityBuckets', async () => []);
   stub('getAlerts', async () => []);
   store = new DaemonStore();

@@ -477,10 +477,22 @@ export const api = {
     call<unknown>('search_certificates', { host, domain }, LONG_IPC_TIMEOUT_MS).then(
       normalizeCertificateSearch,
     ),
-  getRules: () =>
-    call<(Rule & Record<string, unknown>)[]>('get_rules').then((rows) =>
-      Array.isArray(rows) ? rows.map(normalizeRule) : [],
-    ),
+  /**
+   * The rules, the country rules and the rule support, from one daemon call. Anything but
+   * an explicit `false` counts as supported, as it was before the daemon said.
+   */
+  getRulesState: () =>
+    call<{
+      rules?: (Rule & Record<string, unknown>)[];
+      countryRules?: (CountryRule & Record<string, unknown>)[];
+      support?: Partial<RuleSupport> | null;
+    } | null>('get_rules_state').then((state) => ({
+      rules: Array.isArray(state?.rules) ? state.rules.map(normalizeRule) : [],
+      countryRules: Array.isArray(state?.countryRules)
+        ? state.countryRules.map(normalizeCountryRule)
+        : [],
+      support: { applicationRules: state?.support?.applicationRules !== false } as RuleSupport,
+    })),
   addRule: (
     targetType: string,
     targetValue: string,
@@ -489,15 +501,6 @@ export const api = {
   ) => call<boolean>('add_rule', { targetType, targetValue, action, direction }),
   removeRule: (id: number, targetType: string, targetValue: string, action: string) =>
     mutation('remove_rule', { id, targetType, targetValue, action }),
-  getCountryRules: () =>
-    call<(CountryRule & Record<string, unknown>)[]>('get_country_rules').then((rows) =>
-      Array.isArray(rows) ? rows.map(normalizeCountryRule) : [],
-    ),
-  /** Anything but an explicit `false` counts as supported, as it was before the daemon said. */
-  getRuleSupport: () =>
-    call<Partial<RuleSupport> | null>('get_rule_support').then((support): RuleSupport => ({
-      applicationRules: support?.applicationRules !== false,
-    })),
   addCountryRule: (
     countryCode: string,
     cidrs: string[],

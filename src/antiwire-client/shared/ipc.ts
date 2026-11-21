@@ -51,13 +51,11 @@ export const COMMANDS = [
   'get_stats',
   'get_active_applications',
   // Rules
-  'get_rules',
+  'get_rules_state',
   'add_rule',
   'remove_rule',
-  'get_country_rules',
   'add_country_rule',
   'remove_country_rule',
-  'get_rule_support',
   // Settings
   'get_settings',
   'update_settings',

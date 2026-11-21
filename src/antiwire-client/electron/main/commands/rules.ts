@@ -20,7 +20,15 @@ const countryAction = ({ success, message }: { success: boolean; message: string
 });
 
 export const ruleCommands = {
-  get_rules: noArgs(async () => rulesToDto(await daemon.unary('GetRules', {}))),
+  /** The rules, the country rules and what this platform supports, from one GetRules call. */
+  get_rules_state: noArgs(async () => {
+    const response = await daemon.unary('GetRules', {});
+    return {
+      rules: rulesToDto(response),
+      countryRules: countryRulesToDto(response),
+      support: ruleSupportToDto(response),
+    };
+  }),
 
   add_rule: command(
     { targetType: arg.text(32), targetValue: arg.text(4096), action, direction },
@@ -50,10 +58,6 @@ export const ruleCommands = {
         })
       ).success,
   ),
-
-  get_country_rules: noArgs(async () => countryRulesToDto(await daemon.unary('GetRules', {}))),
-
-  get_rule_support: noArgs(async () => ruleSupportToDto(await daemon.unary('GetRules', {}))),
 
   add_country_rule: command({ countryCode, cidrs, action, direction }, async (a) =>
     countryAction(
