@@ -21,9 +21,19 @@ class DashboardStatHistoryStore extends Reactive {
     return this.#blocked;
   }
 
+  /** Adds a sample. One that leaves a full, flat history as it was is skipped. */
   readonly record = (activeConnections: number, blockedConnections: number) => {
-    this.#sockets = roll(this.#sockets, Math.max(0, activeConnections));
-    this.#blocked = roll(this.#blocked, Math.max(0, blockedConnections));
+    const sockets = Math.max(0, activeConnections);
+    const blocked = Math.max(0, blockedConnections);
+    if (
+      this.#sockets.length === DASHBOARD_STAT_HISTORY_MAX &&
+      this.#sockets.every((value) => value === sockets) &&
+      this.#blocked.every((value) => value === blocked)
+    ) {
+      return;
+    }
+    this.#sockets = roll(this.#sockets, sockets);
+    this.#blocked = roll(this.#blocked, blocked);
     this.changed();
   };
 

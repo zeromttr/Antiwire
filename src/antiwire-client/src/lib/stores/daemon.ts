@@ -199,6 +199,8 @@ export class DaemonStore extends Reactive {
    * deleted, so its answer is dropped.
    */
   #historyEpoch = 0;
+  /** Whether a socket count has been read on this connection. */
+  #socketCountKnown = false;
   #activityPollTick = 0;
   #windowVisible = true;
   #prevReceived = 0;
@@ -334,6 +336,7 @@ export class DaemonStore extends Reactive {
       this.#session += 1;
       this.#patch({ connected: true });
       this.#backoffMs = 5000;
+      this.#socketCountKnown = false;
       this.#prevReceived = 0;
       this.#prevSent = 0;
       this.#previousStatsAt = 0;
@@ -482,13 +485,18 @@ export class DaemonStore extends Reactive {
           };
           if (stats.activeConnectionsAvailable) {
             patch.socketCount = sockets;
-            dashboardStatHistory.record(sockets, blocked);
-          } else if (this.#lastPushedActiveAvailable) {
-            dashboardStatHistory.record(this.#lastPushedSockets, blocked);
+            this.#socketCountKnown = true;
           }
           this.#patch(patch);
-          throughputChart.record(dl, ul);
         }
+        // The histories hold one sample per poll, so a poll that changed nothing still
+        // adds one: otherwise the last burst of traffic would sit at the live edge for
+        // as long as the machine stays idle. Each skips a sample that would draw the
+        // same picture. A failed socket count repeats the last one read.
+        if (this.#socketCountKnown) {
+          dashboardStatHistory.record(this.#state.socketCount, blocked);
+        }
+        throughputChart.record(dl, ul);
 
         this.#activityPollTick += 1;
         if (this.#activityPollTick % 30 === 0) {
@@ -572,6 +580,7 @@ export class DaemonStore extends Reactive {
         patch.stats = stats;
         if (stats.activeConnectionsAvailable) {
           patch.socketCount = stats.activeConnections;
+          this.#socketCountKnown = true;
           dashboardStatHistory.record(stats.activeConnections, stats.blockedConnections);
         }
         this.#prevReceived = stats.bytesReceived;

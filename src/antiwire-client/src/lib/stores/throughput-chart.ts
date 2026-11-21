@@ -29,7 +29,10 @@ class ThroughputChartStore extends Reactive {
     return this.#samples;
   }
 
+  /** Adds a sample. An idle one is skipped while the whole window is idle: nothing moves. */
   readonly record = (download: number, upload: number) => {
+    const idle = download <= 0 && upload <= 0;
+    if (idle && !this.#samples.some((sample) => sample.download > 0 || sample.upload > 0)) return;
     this.#samples = rollSamples(this.#samples, Math.max(0, download), Math.max(0, upload));
     this.changed();
   };
