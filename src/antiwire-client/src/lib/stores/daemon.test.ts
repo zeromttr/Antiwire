@@ -40,7 +40,6 @@ beforeEach(() => {
   globals.window = { antiwire: { invoke: mock(), on: () => () => {}, platform: 'win32' } };
   currentStats = stats();
   stub('connectDaemon', async () => true);
-  stub('getConnectionStatus', async () => ({ connected: true }));
   stub('getStats', async () => currentStats);
   stub('getRulesState', async () => ({
     rules: [rule],

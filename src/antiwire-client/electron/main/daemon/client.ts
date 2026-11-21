@@ -118,10 +118,6 @@ export class GrpcClient {
     this.#resolver = new IpcCredentialResolver(host);
   }
 
-  isConnected(): boolean {
-    return this.#client !== null;
-  }
-
   /**
    * Loads grpc-js and the service definition. `connect` awaits it; calling it
    * early (at start-up) only moves the work off the first connection's path.

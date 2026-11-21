@@ -52,7 +52,6 @@ export function createPreviewBackend(clock = Date.now) {
   const started = clock();
   const fixtures = createFixtures(started);
   let nextId = 100;
-  let connected = true;
   let scanUntil = 0;
   let inspector: CapturedPacketDto = previewPacket('preview-inspector', 1, started);
   const captures = new Map<
@@ -141,13 +140,9 @@ export function createPreviewBackend(clock = Date.now) {
   function dispatch(command: string, args: Record<string, unknown>): unknown {
     switch (command) {
       case 'connect_daemon':
-        connected = true;
         return true;
       case 'disconnect_daemon':
-        connected = false;
         return;
-      case 'get_connection_status':
-        return { connected };
       case 'get_stats': {
         const seconds = Math.max(0, (clock() - started) / 1000);
         return {

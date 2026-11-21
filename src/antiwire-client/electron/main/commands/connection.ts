@@ -40,8 +40,6 @@ async function runNotificationStream(signal: AbortSignal): Promise<void> {
 }
 
 export const connectionCommands = {
-  get_connection_status: noArgs(() => ({ connected: daemon.isConnected() })),
-
   connect_daemon: noArgs(async () => {
     // Stopped first: closing the old channel ends its stream, which must not
     // be mistaken for the new connection dropping.

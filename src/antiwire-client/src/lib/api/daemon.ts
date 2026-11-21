@@ -154,10 +154,6 @@ export function normalizeAiDecisionsPage(data: unknown): AiDecisionsPage {
   };
 }
 
-export interface ConnectionStatus {
-  connected: boolean;
-}
-
 export interface ConnectionLogsPage {
   logs: ConnectionLog[];
   totalCount: number;
@@ -402,7 +398,6 @@ function connectDaemon(): Promise<boolean> {
 export const api = {
   getCountryStatistics: () =>
     call<unknown>('get_country_statistics').then(normalizeCountryStatistics),
-  getConnectionStatus: () => call<ConnectionStatus>('get_connection_status'),
   connectDaemon,
   disconnectDaemon: () => call<void>('disconnect_daemon'),
   startRealtimeTraffic: () => call<void>('start_realtime_traffic'),

@@ -39,7 +39,6 @@ export const COMMANDS = [
   'dismiss_alert',
   'clear_alerts',
   // Connection
-  'get_connection_status',
   'connect_daemon',
   'disconnect_daemon',
   'start_realtime_traffic',

@@ -304,10 +304,8 @@ export class DaemonStore extends Reactive {
     this.#cancelReconnect();
     this.#patch({ connecting: true, error: null, nextReconnectAt: null });
     try {
-      await api.connectDaemon();
-      const status = await api.getConnectionStatus();
       // A connect that returns without a connection has failed too, and is retried.
-      if (!status.connected) throw new Error('Daemon not connected');
+      if (!(await api.connectDaemon())) throw new Error('Daemon not connected');
       this.#patch({ connected: true });
       this.#backoffMs = 5000;
       this.#prevReceived = 0;
