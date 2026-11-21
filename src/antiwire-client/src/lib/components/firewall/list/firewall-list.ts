@@ -98,43 +98,48 @@ export function resolveAppRuleAction(
   return appAccess(key, findApplicationRule(rules, path), optimistic);
 }
 
-export function filterFirewallApps(
+/** Every application with its access resolved, busiest first. */
+export function firewallAppRows(
   summaries: readonly AppSummary[],
   rules: readonly Rule[],
-  options: { query: string; filter: ActionFilter; optimistic: Readonly<Record<string, string>> },
+  optimistic: Readonly<Record<string, string>>,
 ): FirewallAppRow[] {
-  const q = options.query.trim().toLowerCase();
   const ruleIndex = indexApplicationRules(rules);
-  let apps = [...summaries].sort((a, b) => b.totalBytes - a.totalBytes);
-  if (q) {
-    apps = apps.filter((a) => {
-      const name = (a.applicationName ?? '').toLowerCase();
-      const path = (a.applicationPath ?? '').toLowerCase();
-      return name.includes(q) || path.includes(q);
+  return [...summaries]
+    .sort((a, b) => b.totalBytes - a.totalBytes)
+    .map((a) => {
+      const name = a.applicationName || m.firewall_unknown_app();
+      const path = a.applicationPath;
+      const key = appSummaryKey(name, path);
+      const allow = appAccess(key, lookupApplicationRule(ruleIndex, path), optimistic) === 'allow';
+      return {
+        name,
+        path,
+        key,
+        inbound: formatBytes(a.bytesReceived),
+        outbound: formatBytes(a.bytesSent),
+        bytesReceived: a.bytesReceived,
+        bytesSent: a.bytesSent,
+        conns: a.connectionCount,
+        ruleLabel: allow ? m.firewall_badge_allowed() : m.firewall_badge_blocked(),
+        allow,
+      };
     });
-  }
-  const rows = apps.map((a) => {
-    const name = a.applicationName || m.firewall_unknown_app();
-    const path = a.applicationPath;
-    const key = appSummaryKey(name, path);
-    const allow =
-      appAccess(key, lookupApplicationRule(ruleIndex, path), options.optimistic) === 'allow';
-    return {
-      name,
-      path,
-      key,
-      inbound: formatBytes(a.bytesReceived),
-      outbound: formatBytes(a.bytesSent),
-      bytesReceived: a.bytesReceived,
-      bytesSent: a.bytesSent,
-      conns: a.connectionCount,
-      ruleLabel: allow ? m.firewall_badge_allowed() : m.firewall_badge_blocked(),
-      allow,
-    };
-  });
-  if (options.filter !== 'allowed' && options.filter !== 'blocked') return rows;
-  const wantAllow = options.filter === 'allowed';
-  return rows.filter((row) => row.allow === wantAllow);
+}
+
+/** The rows whose name or path contains `query`, and whose access matches `filter`. */
+export function filterFirewallAppRows(
+  rows: readonly FirewallAppRow[],
+  query: string,
+  filter: ActionFilter,
+): FirewallAppRow[] {
+  const q = query.trim().toLowerCase();
+  const wantAllow = filter === 'allowed' ? true : filter === 'blocked' ? false : null;
+  return rows.filter(
+    (row) =>
+      (wantAllow === null || row.allow === wantAllow) &&
+      (!q || row.name.toLowerCase().includes(q) || row.path.toLowerCase().includes(q)),
+  );
 }
 
 export function filterNetworkRules(

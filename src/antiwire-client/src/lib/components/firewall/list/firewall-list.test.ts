@@ -7,7 +7,8 @@ import {
   canRemoveFirewallRules,
   countryLabel,
   filterCountryRules,
-  filterFirewallApps,
+  filterFirewallAppRows,
+  firewallAppRows,
   filterNetworkRules,
   firewallAppKey,
   firewallColumnDefs,
@@ -103,15 +104,15 @@ describe('resolveAppRuleAction', () => {
   });
 });
 
-describe('filterFirewallApps', () => {
+describe('firewallAppRows', () => {
   test('sorts by total bytes and maps display fields', () => {
-    const rows = filterFirewallApps(
+    const rows = firewallAppRows(
       [
         summary({ applicationName: 'Small', totalBytes: 10, bytesReceived: 1536 }),
         summary({ applicationName: 'Big', totalBytes: 50, bytesReceived: 2048 }),
       ],
       [],
-      { query: '', filter: 'all', optimistic: {} },
+      {},
     );
     expect(rows.map((row) => row.name)).toEqual(['Big', 'Small']);
     expect(rows[0]?.allow).toBe(true);
@@ -134,21 +135,10 @@ describe('filterFirewallApps', () => {
       }),
     ];
 
-    expect(
-      filterFirewallApps([chrome, edge], blocked, {
-        query: 'edge',
-        filter: 'all',
-        optimistic: {},
-      }).map((row) => row.name),
-    ).toEqual(['Edge']);
-
-    expect(
-      filterFirewallApps([chrome, edge], blocked, {
-        query: '',
-        filter: 'blocked',
-        optimistic: {},
-      }).map((row) => row.name),
-    ).toEqual(['Chrome']);
+    const rows = firewallAppRows([chrome, edge], blocked, {});
+    expect(filterFirewallAppRows(rows, 'edge', 'all').map((row) => row.name)).toEqual(['Edge']);
+    expect(filterFirewallAppRows(rows, '', 'blocked').map((row) => row.name)).toEqual(['Chrome']);
+    expect(filterFirewallAppRows(rows, '', 'allowed').map((row) => row.name)).toEqual(['Edge']);
   });
 });
 
