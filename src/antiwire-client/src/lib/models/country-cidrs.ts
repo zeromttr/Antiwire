@@ -36,7 +36,12 @@ function cidrsUrl(code: string): URL {
   return new URL(`../assets/country-cidrs/${code}.json`, import.meta.url);
 }
 
-const cidrsByCountry = new Map<string, Promise<string[]>>();
+/**
+ * Lists being fetched, so callers asking at once share one fetch. A list is not kept once
+ * it arrives: the caller holds the one it needs, a large country's runs to tens of
+ * thousands of networks, and fetching the bundled file again is quick.
+ */
+const fetching = new Map<string, Promise<string[]>>();
 
 async function fetchCidrs(code: string): Promise<string[]> {
   const response = await fetch(cidrsUrl(code));
@@ -52,12 +57,12 @@ async function fetchCidrs(code: string): Promise<string[]> {
 export function getCountryCidrs(code: string): Promise<string[]> {
   const normalized = code.trim().toUpperCase();
   if (!knownCodes.has(normalized)) return Promise.resolve([]);
-  let pending = cidrsByCountry.get(normalized);
+  let pending = fetching.get(normalized);
   if (!pending) {
     pending = fetchCidrs(normalized);
-    cidrsByCountry.set(normalized, pending);
-    // A failed fetch must not poison later calls: forget it so the next call retries.
-    pending.catch(() => cidrsByCountry.delete(normalized));
+    fetching.set(normalized, pending);
+    const settled = () => fetching.delete(normalized);
+    pending.then(settled, settled);
   }
   return pending;
 }
