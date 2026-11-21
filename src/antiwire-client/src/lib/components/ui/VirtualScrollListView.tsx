@@ -39,7 +39,10 @@ export function VirtualScrollListView<T>({
   pinnedIndex,
 }: VirtualScrollListProps<T>) {
   const scrollEl = useRef<HTMLDivElement | null>(null);
-  const scrollIdleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** The element marked as scrolling and the timer that ends it; null while idle. */
+  const scrolling = useRef<{ el: HTMLDivElement; timer: ReturnType<typeof setTimeout> } | null>(
+    null,
+  );
 
   const estimate = useCallback(() => estimateSize, [estimateSize]);
   const itemKey = useCallback(
@@ -72,16 +75,23 @@ export function VirtualScrollListView<T>({
     const el = scrollEl.current;
     if (!el) return;
     el.classList.add(styles.isScrolling);
-    if (scrollIdleTimer.current) clearTimeout(scrollIdleTimer.current);
-    scrollIdleTimer.current = setTimeout(() => {
+    if (scrolling.current) clearTimeout(scrolling.current.timer);
+    const timer = setTimeout(() => {
       el.classList.remove(styles.isScrolling);
-      scrollIdleTimer.current = null;
+      scrolling.current = null;
     }, SCROLL_IDLE_MS);
+    scrolling.current = { el, timer };
   }
 
+  // A kept page is hidden with its DOM intact: the class must not outlive the timer
+  // that would have removed it, or the rows take no clicks when the page is back.
   useEffect(
     () => () => {
-      if (scrollIdleTimer.current) clearTimeout(scrollIdleTimer.current);
+      const active = scrolling.current;
+      if (!active) return;
+      clearTimeout(active.timer);
+      active.el.classList.remove(styles.isScrolling);
+      scrolling.current = null;
     },
     [],
   );
