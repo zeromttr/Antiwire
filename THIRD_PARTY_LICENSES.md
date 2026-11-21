@@ -71,7 +71,6 @@ Shipped in the application:
 | [@tanstack/react-virtual](https://github.com/TanStack/virtual) | 3.14.24 | MIT |
 | [lucide-react](https://github.com/lucide-icons/lucide) | 1.66.0 | ISC |
 | [clsx](https://github.com/lukeed/clsx) | 2.1.1 | MIT |
-| [@internationalized/date](https://github.com/adobe/react-spectrum) | 3.12.4 | Apache-2.0 |
 | [@inlang/paraglide-js](https://github.com/opral/paraglide-js) | 2.29.3 | MIT |
 | [@grpc/grpc-js, @grpc/proto-loader](https://github.com/grpc/grpc-node) | 1.14.7, 0.8.1 | Apache-2.0 |
 | [zod](https://github.com/colinhacks/zod) | 4.6.7 | MIT |
