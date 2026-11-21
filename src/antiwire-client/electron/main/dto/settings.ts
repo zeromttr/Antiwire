@@ -143,10 +143,15 @@ export function settingsToDto(s: SettingsResponse): SettingsDto {
   return dto as SettingsDto;
 }
 
-/** `geoipDatabaseLastUpdated` is daemon-owned: deliberately absent from the request. */
+/**
+ * `geoipDatabaseLastUpdated` is daemon-owned: deliberately absent from the request.
+ * So is `hostsBlocklistLastUpdated`, which the daemon keeps when the request leaves it
+ * empty: the form's copy may be older than a sync that ran since it loaded.
+ */
 export function settingsToRequest(s: SettingsDto): SettingsRequest {
   const request: SettingsRequest = {};
   for (const name of FIELD_NAMES) request[name] = s[name];
+  request.hostsBlocklistLastUpdated = '';
   request.clearAiApiKey = s.clearAiApiKey;
   request.clearSiemAuthToken = s.clearSiemAuthToken;
   return request;
