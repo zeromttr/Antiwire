@@ -107,6 +107,8 @@ export class GrpcClient {
   #service: ServiceDefinition | null = null;
   /** Set by the first `connect`; every call needs a connection, so it is set before any call. */
   #grpc: GrpcRuntime['grpc'] | null = null;
+  /** The load in progress or done, so start-up and the first `connect` share one. */
+  #prepared: Promise<void> | null = null;
   readonly #resolver: IpcCredentialResolver;
 
   constructor(
@@ -124,9 +126,16 @@ export class GrpcClient {
    * Loads grpc-js and the service definition. `connect` awaits it; calling it
    * early (at start-up) only moves the work off the first connection's path.
    */
-  async prepare(): Promise<void> {
-    this.#grpc ??= (await loadGrpcRuntime()).grpc;
-    this.#service ??= await this.loadService();
+  prepare(): Promise<void> {
+    this.#prepared ??= (async () => {
+      this.#grpc = (await loadGrpcRuntime()).grpc;
+      this.#service = await this.loadService();
+    })().catch((error: unknown) => {
+      // A failed load is tried again by the next caller.
+      this.#prepared = null;
+      throw error;
+    });
+    return this.#prepared;
   }
 
   #method(name: string): AnyMethod {
