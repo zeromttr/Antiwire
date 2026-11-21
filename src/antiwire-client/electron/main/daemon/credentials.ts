@@ -52,7 +52,8 @@ export function candidateTokenPaths(host: CredentialHost = defaultHost()): strin
       paths.push(p.join(local, 'Antiwire', 'Antiwire', 'data', 'ipc.token'));
       paths.push(p.join(local, 'Antiwire', 'ipc.token'));
     }
-    if (host.env.PROGRAMDATA) paths.push(p.join(host.env.PROGRAMDATA, 'Antiwire', 'ipc.token'));
+    // The daemon falls back to the same directory when the variable is not set.
+    paths.push(p.join(host.env.PROGRAMDATA || 'C:\\ProgramData', 'Antiwire', 'ipc.token'));
   } else {
     if (!host.packaged) paths.push(p.join(host.homedir, '.antiwire', 'ipc.token'));
     paths.push('/var/lib/antiwire/ipc.token');
