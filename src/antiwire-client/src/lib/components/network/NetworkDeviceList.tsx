@@ -17,6 +17,7 @@ import {
   type NetworkDeviceRow,
 } from '#lib/models/network-watch.ts';
 import { m } from '#lib/i18n/messages.ts';
+import { displayText } from '#lib/utils/index.ts';
 import { DEVICE_ROW_HEIGHT, networkDeviceKey } from './list/network-list';
 import type { NetworkWorkspace } from './network-workspace';
 import styles from './NetworkDeviceList.module.css';
@@ -41,7 +42,8 @@ const DeviceRow = memo(function DeviceRow({
   onOpenRemoveWatch: (dev: NetworkDeviceRow, watch: DeviceWatch) => void;
   onOpenWatchSettings: (dev: NetworkDeviceRow) => void;
 }) {
-  const label = dev.mdnsName || m.network_unnamed_device();
+  // The name and vendor are what a device on the network says about itself.
+  const label = displayText(dev.mdnsName) || m.network_unnamed_device();
   return (
     <div className={clsx(styles.row, styles['device-grid'], watch && styles.watched)}>
       <div className={styles.identity}>
@@ -51,7 +53,9 @@ const DeviceRow = memo(function DeviceRow({
             <span className={clsx(styles.name, !dev.mdnsName && styles.unnamed)}>{label}</span>
           </Tooltip>
           <Tooltip text={dev.manufacturer} label={m.network_tooltip_vendor()}>
-            <span className={styles.vendor}>{dev.manufacturer || m.network_vendor_unknown()}</span>
+            <span className={styles.vendor}>
+              {displayText(dev.manufacturer) || m.network_vendor_unknown()}
+            </span>
           </Tooltip>
         </div>
       </div>
@@ -75,8 +79,8 @@ const DeviceRow = memo(function DeviceRow({
           size="sm"
           aria-label={
             watch
-              ? m.network_unwatch_aria({ device: dev.mdnsName || dev.ipAddress })
-              : m.network_watch_aria({ device: dev.mdnsName || dev.ipAddress })
+              ? m.network_unwatch_aria({ device: label })
+              : m.network_watch_aria({ device: label })
           }
           onClick={() => (watch ? onOpenRemoveWatch(dev, watch) : onOpenWatchSettings(dev))}
         >

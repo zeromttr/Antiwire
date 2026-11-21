@@ -9,6 +9,7 @@ import {
   normalizeInspectorPacket,
 } from '#lib/components/capture/inspector/packet-inspector.ts';
 import { m } from '#lib/i18n/messages.ts';
+import { displayText } from '#lib/utils/index.ts';
 import { browserPreviewMode } from '#lib/preview/runtime.ts';
 import styles from './InspectorPage.module.css';
 
@@ -71,9 +72,12 @@ export default function InspectorPage() {
   }
 
   const dash = m.common_em_dash();
-  const protocol = packet.protocol || m.capture_inspector_unknown_protocol();
-  const source = formatPacketEndpoint(packet.source, packet.sourcePort, dash);
-  const destination = formatPacketEndpoint(packet.destination, packet.destinationPort, dash);
+  // The summary fields are decoded from the packet, so they are a stranger's text too.
+  const protocol = displayText(packet.protocol) || m.capture_inspector_unknown_protocol();
+  const source = displayText(formatPacketEndpoint(packet.source, packet.sourcePort, dash));
+  const destination = displayText(
+    formatPacketEndpoint(packet.destination, packet.destinationPort, dash),
+  );
   const previewBytes =
     packet.data.length < packet.capturedLength
       ? m.capture_inspector_preview_bytes_partial({
@@ -102,7 +106,7 @@ export default function InspectorPage() {
         <li>{m.capture_inspector_original_length({ value: packet.originalLength })}</li>
         <li>{previewBytes}</li>
         <li>{m.capture_inspector_link_layer({ value: packet.linkLayer })}</li>
-        <li>{m.capture_inspector_info({ value: packet.info || dash })}</li>
+        <li>{m.capture_inspector_info({ value: displayText(packet.info) || dash })}</li>
       </ul>
 
       <section className={styles['hex-panel']} aria-label={m.capture_inspector_hex_heading()}>

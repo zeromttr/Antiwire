@@ -60,7 +60,7 @@ function dateOrDash(ts: number): string {
 }
 
 function countryLabel(code: string): string {
-  return code.length === 2 ? recordCountryLabel(code, getLocale()) : code;
+  return code.length === 2 ? recordCountryLabel(code, getLocale()) : displayText(code);
 }
 
 function hostOf(url: string): string {
@@ -136,7 +136,7 @@ export function RecordDomainLookup({ domain, connected }: Props) {
     const newly = isNewlyRegistered(registration, now);
     const expired = isExpired(registration, now);
     const registrantLocation = [
-      registration.registrantRegion,
+      displayText(registration.registrantRegion),
       countryLabel(registration.registrantCountry),
     ]
       .filter(Boolean)
@@ -184,7 +184,7 @@ export function RecordDomainLookup({ domain, connected }: Props) {
           {registration.handle && (
             <div>
               <dt>{m.records_lookup_handle()}</dt>
-              <dd className={clsx('mono', styles.small)}>{registration.handle}</dd>
+              <dd className={clsx('mono', styles.small)}>{displayText(registration.handle)}</dd>
             </div>
           )}
           <div>
@@ -241,13 +241,13 @@ export function RecordDomainLookup({ domain, connected }: Props) {
             {registration.registrantOrganization && (
               <div>
                 <dt>{m.records_lookup_organization()}</dt>
-                <dd>{registration.registrantOrganization}</dd>
+                <dd>{displayText(registration.registrantOrganization)}</dd>
               </div>
             )}
             {registration.registrantName && (
               <div>
                 <dt>{m.records_lookup_name()}</dt>
-                <dd>{registration.registrantName}</dd>
+                <dd>{displayText(registration.registrantName)}</dd>
               </div>
             )}
             {registrantLocation && (
@@ -280,7 +280,7 @@ export function RecordDomainLookup({ domain, connected }: Props) {
           <div>
             <dt>{m.records_lookup_name()}</dt>
             <dd>
-              {registration.registrar || m.common_em_dash()}
+              {displayText(registration.registrar) || m.common_em_dash()}
               {registration.registrarId ? (
                 <>
                   {' '}
@@ -332,7 +332,7 @@ export function RecordDomainLookup({ domain, connected }: Props) {
                     {displayText(registration.abuseEmail)}
                   </a>
                 ) : (
-                  registration.abuseEmail
+                  displayText(registration.abuseEmail)
                 )}
               </dd>
             </div>
@@ -340,7 +340,7 @@ export function RecordDomainLookup({ domain, connected }: Props) {
           {registration.abusePhone && (
             <div>
               <dt>{m.records_lookup_abuse_phone()}</dt>
-              <dd className={clsx('mono', styles.small)}>{registration.abusePhone}</dd>
+              <dd className={clsx('mono', styles.small)}>{displayText(registration.abusePhone)}</dd>
             </div>
           )}
           {safeWebUrl(registration.abuseUrl) && (
@@ -422,7 +422,7 @@ export function RecordDomainLookup({ domain, connected }: Props) {
             {safeWebUrl(registration.registrySource) ? (
               <Link url={registration.registrySource} label={m.records_lookup_registry_record()} />
             ) : registration.registrySource ? (
-              <span className="mono">{registration.registrySource}</span>
+              <span className="mono">{displayText(registration.registrySource)}</span>
             ) : null}
             {safeWebUrl(registration.registrarSource) ? (
               <Link
@@ -430,7 +430,7 @@ export function RecordDomainLookup({ domain, connected }: Props) {
                 label={m.records_lookup_registrar_record()}
               />
             ) : registration.registrarSource ? (
-              <span className="mono">{registration.registrarSource}</span>
+              <span className="mono">{displayText(registration.registrarSource)}</span>
             ) : null}
           </p>
         </div>
