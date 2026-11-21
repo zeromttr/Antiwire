@@ -32,6 +32,8 @@ import {
 
 const FILTER_DEBOUNCE_MS = 300;
 const RELATIVE_TIME_MS = 30_000;
+/** Realtime reloads at most this often while the window is focused. */
+const REALTIME_FOREGROUND_MS = 1_000;
 /** Realtime reloads at most this often while the window is unfocused. */
 const REALTIME_BACKGROUND_MS = 3_000;
 /** Keep the arrival highlight on a row for a beat after its entrance animation. */
@@ -439,8 +441,9 @@ export class RecordsWorkspace extends TrackedReactive {
   /**
    * Latest-wins refresh: at most one query in flight and one queued, so a burst
    * of traffic events cannot stack queries. The daemon pushes events; the only
-   * timer defers a refresh while the window is unfocused, to at most one every
-   * `REALTIME_BACKGROUND_MS`.
+   * timer defers a refresh to at most one every `REALTIME_FOREGROUND_MS`, or
+   * `REALTIME_BACKGROUND_MS` while the window is unfocused, so steady traffic
+   * does not run the queries back to back.
    */
   realtimeRefresh = async () => {
     if (!this.realtime || !this.host.connected) return;
@@ -448,15 +451,14 @@ export class RecordsWorkspace extends TrackedReactive {
       this.realtimePending = true;
       return;
     }
-    if (windowActivity.background) {
-      const wait = REALTIME_BACKGROUND_MS - (Date.now() - this.realtimeLastAt);
-      if (wait > 0) {
-        this.realtimeDeferTimer ??= setTimeout(() => {
-          this.realtimeDeferTimer = null;
-          void this.realtimeRefresh();
-        }, wait);
-        return;
-      }
+    const spacing = windowActivity.background ? REALTIME_BACKGROUND_MS : REALTIME_FOREGROUND_MS;
+    const wait = spacing - (Date.now() - this.realtimeLastAt);
+    if (wait > 0) {
+      this.realtimeDeferTimer ??= setTimeout(() => {
+        this.realtimeDeferTimer = null;
+        void this.realtimeRefresh();
+      }, wait);
+      return;
     }
     if (this.recordsLoading) return;
     if (this.realtimeRefreshing) {
