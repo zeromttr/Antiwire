@@ -22,7 +22,12 @@ if (!app.requestSingleInstanceLock()) {
   registerAppScheme();
   suppressDefaultMenu();
 
-  app.on('second-instance', () => showMainWindow());
+  // Either can arrive before the app is ready, when no window can be made yet; start-up
+  // opens the window itself.
+  const showWhenReady = () => {
+    if (app.isReady()) showMainWindow();
+  };
+  app.on('second-instance', showWhenReady);
 
   void app.whenReady().then(() => {
     hardenSession();
@@ -41,6 +46,6 @@ if (!app.requestSingleInstanceLock()) {
 
   // The tray keeps the app alive with no windows; quitting goes through the tray menu.
   app.on('window-all-closed', () => {});
-  app.on('activate', () => showMainWindow());
+  app.on('activate', showWhenReady);
   app.on('will-quit', () => shutdownDaemon());
 }
