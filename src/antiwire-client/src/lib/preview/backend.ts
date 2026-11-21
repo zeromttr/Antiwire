@@ -718,6 +718,7 @@ export function createPreviewBackend(clock = Date.now) {
       case 'get_capture_status':
         return captureStatus(String(args.captureId));
       case 'start_capture_packet_stream':
+      case 'stop_capture_packet_stream':
         return;
       case 'open_domain_reputation': {
         const service = reputationService(String(args.service));

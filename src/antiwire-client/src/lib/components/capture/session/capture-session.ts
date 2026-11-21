@@ -196,6 +196,12 @@ export class CaptureSessionController extends TrackedReactive {
     this.mounted = false;
     this.stopPolling();
     this.resetCapturedPackets();
+    // A hidden page stops listening, so stop the stream too: otherwise the main
+    // process keeps sending packets nobody reads until the capture ends. Showing
+    // the page again restarts it (`restoreActiveCapture`).
+    if (this.capturing && this.captureId) {
+      this.ipc.stopPacketStream(this.captureId).catch(() => {});
+    }
   }
 
   /** Same as `unmount`: stops polling and drops buffered packets. */

@@ -87,6 +87,7 @@ export const COMMANDS = [
   'stop_capture',
   'get_capture_status',
   'start_capture_packet_stream',
+  'stop_capture_packet_stream',
   'download_capture',
   // Network mapping
   'get_network_mapping_state',

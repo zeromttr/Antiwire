@@ -21,6 +21,7 @@ export interface CaptureIpc {
   stopCapture: typeof api.stopCapture;
   getStatus: typeof api.getCaptureStatus;
   startPacketStream: typeof api.startCapturePacketStream;
+  stopPacketStream: typeof api.stopCapturePacketStream;
   downloadCapture: typeof api.downloadCapture;
   openPacketInspector: typeof api.openPacketInspector;
   /** Native save dialog. Returns `null` when cancelled; throws an `Error` on failure. */
@@ -39,6 +40,7 @@ export function createCaptureIpc(overrides?: Partial<CaptureIpc>): CaptureIpc {
     stopCapture: (...args) => api.stopCapture(...args),
     getStatus: (...args) => api.getCaptureStatus(...args),
     startPacketStream: (...args) => api.startCapturePacketStream(...args),
+    stopPacketStream: (...args) => api.stopCapturePacketStream(...args),
     downloadCapture: (...args) => api.downloadCapture(...args),
     openPacketInspector: (...args) => api.openPacketInspector(...args),
     pickSavePath: async (defaultPath, filterName) => {

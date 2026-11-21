@@ -601,6 +601,8 @@ export const api = {
     call<CaptureStatusDto>('get_capture_status', { captureId }),
   startCapturePacketStream: (captureId: string) =>
     call<void>('start_capture_packet_stream', { captureId }),
+  stopCapturePacketStream: (captureId: string) =>
+    call<void>('stop_capture_packet_stream', { captureId }),
   /**
    * Native save dialog owned by the backend. Only a path returned here is accepted
    * by `downloadCapture` and `exportLogs`. Resolves `null` when cancelled.
