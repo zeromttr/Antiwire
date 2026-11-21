@@ -159,10 +159,25 @@ export const ThroughputChart = memo(function ThroughputChart({ downloadRate, upl
   const latest = samples[samples.length - 1];
 
   // Latest values for the imperative painters, without re-binding handlers.
-  const live = useRef({ samples, plotWidth, plotHeight, yScale, step });
+  const live = useRef({ samples, plotWidth, plotHeight, yScale, step, size });
   useLayoutEffect(() => {
-    live.current = { samples, plotWidth, plotHeight, yScale, step };
+    live.current = { samples, plotWidth, plotHeight, yScale, step, size };
   });
+
+  // The tip's size, kept by an observer so a scrub positions it without reading layout
+  // right after writing to the DOM (a forced reflow on every pointer move).
+  const tipSize = useRef({ width: 0, height: 0 });
+  useLayoutEffect(() => {
+    const tip = tipRef.current;
+    if (!tip) return;
+    tipSize.current = { width: tip.offsetWidth, height: tip.offsetHeight };
+    const observer = new ResizeObserver(([entry]) => {
+      const box = entry?.borderBoxSize[0];
+      if (box) tipSize.current = { width: box.inlineSize, height: box.blockSize };
+    });
+    observer.observe(tip);
+    return () => observer.disconnect();
+  }, []);
 
   // Glide: start one step to the right (where the data sat before this sample)
   // and slide to rest. A sample arriving mid-glide continues from where the
@@ -250,10 +265,8 @@ export const ThroughputChart = memo(function ThroughputChart({ downloadRate, upl
     if (tipUpRef.current) tipUpRef.current.textContent = formatThroughput(sample.upload).label;
 
     // Anchored top-left at the sample and pointer; flipped to stay inside the chart.
-    const tipWidth = tip.offsetWidth;
-    const tipHeight = tip.offsetHeight;
-    const containerWidth = container.clientWidth;
-    const containerHeight = container.clientHeight;
+    const { width: tipWidth, height: tipHeight } = tipSize.current;
+    const { width: containerWidth, height: containerHeight } = live.current.size;
     const anchorX = PADDING.left + dataX;
     let left = anchorX + TIP_OFFSET_X;
     if (left + tipWidth > containerWidth) left = anchorX - TIP_OFFSET_X - tipWidth;
