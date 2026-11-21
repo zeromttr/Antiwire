@@ -101,7 +101,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
       return;
     }
     queueMicrotask(() => {
-      if (this.mounted) void this.reload();
+      if (this.mounted) void this.refresh();
     });
   };
 
@@ -239,12 +239,28 @@ export class AiDecisionsWorkspace extends TrackedReactive {
   reload = async () => {
     this.clearSearchTimer();
     const page = await this.fetch(0, () => (this.loading = true));
-    if (!page) return;
+    if (page) this.showFromStart(page);
+  };
+
+  /** Shows `page` as the list from its first row, keeping the selection when it survived. */
+  private showFromStart(page: AiDecisionsPage) {
     this.decisions = page.decisions;
-    // Keep the selection when it survived the reload; otherwise show the first row.
     if (!page.decisions.some((row) => row.domain === this.selectedDomain)) {
       this.selectedDomain = page.decisions[0]?.domain ?? null;
     }
+  }
+
+  /**
+   * Fetches again as many rows as are loaded, for a (re)connect or the tab being shown
+   * again (kept pages rerun their effects). A plain `reload` would drop every page "Load
+   * more" fetched, and the list would jump back to the first hundred.
+   */
+  private refresh = async () => {
+    const shown = this.decisions.length;
+    // With rows on screen, refresh them quietly instead of showing the loading state.
+    const markBusy = shown > 0 ? () => {} : () => (this.loading = true);
+    const page = await this.fetch(0, markBusy, Math.max(AI_DECISIONS_PAGE_SIZE, shown));
+    if (page) this.showFromStart(page);
   };
 
   loadMore = async () => {
@@ -257,14 +273,18 @@ export class AiDecisionsWorkspace extends TrackedReactive {
   };
 
   /** Resolves `null` when the request failed or a newer request superseded it. */
-  private async fetch(offset: number, markBusy: () => void): Promise<AiDecisionsPage | null> {
+  private async fetch(
+    offset: number,
+    markBusy: () => void,
+    limit = AI_DECISIONS_PAGE_SIZE,
+  ): Promise<AiDecisionsPage | null> {
     if (!this.mounted || !this.connected) return null;
     const generation = ++this.generation;
     markBusy();
     const current = () => this.mounted && this.connected && generation === this.generation;
     try {
       const page = await this.client.getAiDecisions({
-        limit: AI_DECISIONS_PAGE_SIZE,
+        limit,
         offset,
         verdictFilter: this.verdictFilter,
         searchQuery: this.searchQuery.trim(),
