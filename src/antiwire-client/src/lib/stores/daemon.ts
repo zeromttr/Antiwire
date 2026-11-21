@@ -23,6 +23,7 @@ import { Reactive } from '#lib/state/reactive.ts';
 import { catchAsyncError, debugError, debugLog, isNative } from '#lib/utils/index.ts';
 import { throughputChart } from './throughput-chart.ts';
 import { dashboardStatHistory } from './dashboard-stat-history.ts';
+import { seenSubdomainLookups } from './domain-lookups.ts';
 import { livePace, windowActivity } from './window-activity.ts';
 
 /*
@@ -100,6 +101,29 @@ const defaultStats: Stats = {
   databaseSizeBytes: null,
 };
 
+/** The parts of the state read from the history: emptied when history is deleted. */
+function emptyHistoryViews(): Pick<
+  DaemonState,
+  | 'recordsLogs'
+  | 'recordsLogsTotalCount'
+  | 'recordsAppSummaries'
+  | 'analyticsLogs'
+  | 'analyticsCountryStatistics'
+> {
+  return {
+    recordsLogs: [],
+    recordsLogsTotalCount: 0,
+    recordsAppSummaries: [],
+    analyticsLogs: [],
+    analyticsCountryStatistics: {
+      countryCounts: {},
+      totalCount: 0,
+      unknownCount: 0,
+      unknownPct: 0,
+    },
+  };
+}
+
 function initialState(): DaemonState {
   return {
     connected: false,
@@ -111,16 +135,7 @@ function initialState(): DaemonState {
     countryRules: [],
     applicationRulesSupported: true,
     appSummaries: [],
-    recordsLogs: [],
-    recordsLogsTotalCount: 0,
-    recordsAppSummaries: [],
-    analyticsLogs: [],
-    analyticsCountryStatistics: {
-      countryCounts: {},
-      totalCount: 0,
-      unknownCount: 0,
-      unknownPct: 0,
-    },
+    ...emptyHistoryViews(),
     activityBuckets: [],
     activityWeekOffset: 0,
     activityWeekBuckets: [],
@@ -179,6 +194,11 @@ export class DaemonStore extends Reactive {
    * for a connection that is gone: its failure must not drop the current one.
    */
   #session = 0;
+  /**
+   * Counts history deletions. A read that started before one may still hold what was
+   * deleted, so its answer is dropped.
+   */
+  #historyEpoch = 0;
   #activityPollTick = 0;
   #windowVisible = true;
   #prevReceived = 0;
@@ -472,9 +492,10 @@ export class DaemonStore extends Reactive {
 
         this.#activityPollTick += 1;
         if (this.#activityPollTick % 30 === 0) {
+          const historyEpoch = this.#historyEpoch;
           void catchAsyncError(
             api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }).then((buckets) => {
-              if (session !== this.#session) return;
+              if (session !== this.#session || historyEpoch !== this.#historyEpoch) return;
               this.#patch(this.#activityPatch(buckets));
             }),
             (error) => debugError('daemon', 'pollThroughput:activity-failed', error),
@@ -530,6 +551,7 @@ export class DaemonStore extends Reactive {
 
   async #runRefreshAll(): Promise<void> {
     const session = this.#session;
+    const historyEpoch = this.#historyEpoch;
     try {
       const [statsResult, rulesResult, summariesResult, activityResult, alertsResult] =
         await Promise.allSettled([
@@ -540,6 +562,8 @@ export class DaemonStore extends Reactive {
           api.getAlerts(),
         ]);
       if (session !== this.#session) return;
+      // History deleted meanwhile: these answers may hold it, and the deletion refreshes.
+      const historyCurrent = historyEpoch === this.#historyEpoch;
 
       const patch: Partial<DaemonState> = {};
 
@@ -561,12 +585,12 @@ export class DaemonStore extends Reactive {
         patch.applicationRulesSupported = rulesResult.value.support.applicationRules;
       }
 
-      if (summariesResult.status === 'fulfilled') {
+      if (summariesResult.status === 'fulfilled' && historyCurrent) {
         patch.appSummaries = [...(summariesResult.value.applications ?? [])];
         this.#recordsSummaryKey = null;
       }
 
-      if (alertsResult.status === 'fulfilled') {
+      if (alertsResult.status === 'fulfilled' && historyCurrent) {
         const merged = new Map<string, NotificationEvent>();
         for (const notification of this.#state.notifications) {
           merged.set(notification.id, notification);
@@ -582,7 +606,7 @@ export class DaemonStore extends Reactive {
 
       this.#patch(patch);
 
-      if (activityResult.status === 'fulfilled') {
+      if (activityResult.status === 'fulfilled' && historyCurrent) {
         if (this.#state.activityWeekStartSec == null) {
           this.#patch({
             activityWeekStartSec: activityWeekStartSecForOffset(Date.now(), 0),
@@ -652,6 +676,7 @@ export class DaemonStore extends Reactive {
   async #runRecordsRefresh(request: PendingRecordsRefresh) {
     const { opts } = request;
     const fetchId = ++this.#recordsFetchId;
+    const historyEpoch = this.#historyEpoch;
     const summaryKey = this.#recordsSummaryCacheKey(opts);
     const shouldRefreshSummaries =
       opts?.refreshSummaries === true || this.#recordsSummaryKey !== summaryKey;
@@ -690,6 +715,12 @@ export class DaemonStore extends Reactive {
             })
           : Promise.resolve(null),
       ]);
+
+      // History deleted meanwhile: the answer may hold it. The page loads again when shown.
+      if (historyEpoch !== this.#historyEpoch) {
+        request.resolve();
+        return;
+      }
 
       if (logsResult.status === 'fulfilled') {
         this.#patch({
@@ -821,11 +852,18 @@ export class DaemonStore extends Reactive {
 
   /**
    * Deletes history in the daemon, then drops the local copies of it: alerts
-   * are merged rather than replaced on refresh, and past activity weeks are
-   * cached, so neither would otherwise go away. Resolves to the rows removed.
+   * are merged rather than replaced on refresh, past activity weeks are cached,
+   * and the records and analytics pages keep what they last loaded while hidden,
+   * so none would otherwise go away. Those two pages load again when shown.
+   * Resolves to the rows removed.
    */
   readonly deleteHistory = async (range: HistoryDeletionRange): Promise<number> => {
     const deleted = await api.deleteHistory(range);
+    // Reads already under way may answer with the deleted rows.
+    this.#historyEpoch += 1;
+    this.#analyticsFetchId += 1;
+    this.#patch(emptyHistoryViews());
+    seenSubdomainLookups.clear();
     this.#setNotifications(
       range.all
         ? []
