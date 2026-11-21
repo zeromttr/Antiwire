@@ -63,20 +63,27 @@ export function hardenWebContents(contents: WebContents): void {
   });
 }
 
-/** Permissions the UI actually uses. Everything else (camera, geolocation, …) is refused. */
-const ALLOWED_PERMISSIONS = new Set(['clipboard-sanitized-write', 'notifications']);
+/**
+ * The one permission the main window uses: copying text. Everything else (camera,
+ * geolocation, web notifications, …) is refused; desktop notifications are raised by
+ * the main process, not by a page.
+ */
+const MAIN_PERMISSIONS: ReadonlySet<string> = new Set(['clipboard-sanitized-write']);
+/** The inspector copies nothing and asks for nothing. */
+const NO_PERMISSIONS: ReadonlySet<string> = new Set();
 
 /** Session-wide defences. Call once, after `app` is ready. */
 export function hardenSession(): void {
-  for (const ses of appSessions()) hardenOneSession(ses);
+  hardenOneSession(session.defaultSession, MAIN_PERMISSIONS);
+  hardenOneSession(session.fromPartition(INSPECTOR_PARTITION), NO_PERMISSIONS);
 }
 
-function hardenOneSession(ses: Session): void {
-  ses.setPermissionRequestHandler((contents, permission, callback) => {
-    callback(ALLOWED_PERMISSIONS.has(permission) && isAppUrl(contents.getURL()));
+function hardenOneSession(ses: Session, permissions: ReadonlySet<string>): void {
+  ses.setPermissionRequestHandler((_contents, permission, callback, details) => {
+    callback(permissions.has(permission) && isAppUrl(details.requestingUrl));
   });
   ses.setPermissionCheckHandler((_contents, permission, origin) => {
-    return ALLOWED_PERMISSIONS.has(permission) && isAppUrl(origin);
+    return permissions.has(permission) && isAppUrl(origin);
   });
   // Nothing in the app downloads through Chromium; native saves go through dialogs.
   ses.on('will-download', (event) => event.preventDefault());

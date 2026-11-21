@@ -43,13 +43,14 @@ bun run dev
   the custom `app://antiwire` origin with a strict Content Security Policy.
 - Navigation, new windows, webviews, downloads and permission prompts are refused; every
   network request that is not an app resource is cancelled. The renderer talks to the daemon
-  only through the main process.
+  only through the main process. The one permission a page gets is writing to the clipboard,
+  and only in the main window.
 - A link opens in the system browser or mail program only from the main window, and only as
   an `https:` or `mailto:` URL without credentials in it.
 - Each IPC call is checked for its sender (top frame of an app window), the window's role
   (the packet inspector gets a smaller command set), and arguments (strict zod schemas).
 - The packet inspector, which draws bytes captured off the network, runs in a session of its
-  own: it shares no storage with the main window.
+  own: it shares no storage with the main window, has no permissions and opens no links.
 - The IPC token never leaves the main process.
 - File writes accept only a path the native save dialog just returned, once.
 - Packaged builds flip Electron fuses (`scripts/after-pack.mjs`): no `ELECTRON_RUN_AS_NODE`,
