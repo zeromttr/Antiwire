@@ -34,11 +34,18 @@ export default function InspectorPage() {
       return;
     }
     if (!isNative()) return;
+    // A packet pushed while the first one loads is the newer of the two.
+    let pushed = false;
     void api
       .getPacketInspectorPacket()
-      .then(applyPacket)
+      .then((value) => {
+        if (!pushed) applyPacket(value);
+      })
       .catch(() => {});
-    return listen('packet-inspector://packet', applyPacket);
+    return listen('packet-inspector://packet', (value) => {
+      pushed = true;
+      applyPacket(value);
+    });
   }, []);
 
   useEffect(() => {
