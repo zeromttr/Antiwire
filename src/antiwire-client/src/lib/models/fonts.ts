@@ -7,6 +7,7 @@ import {
   type SystemFont,
   type TextScale,
 } from '#shared/appearance.ts';
+import { labelCollator } from '#lib/utils/collators.ts';
 
 /** The two font settings: running text, and figures such as addresses and rates. */
 export type FontRole = 'interface' | 'monospace';
@@ -81,9 +82,7 @@ export function drawableFonts(
     }
     for (const name of font.alternatives) if (canDraw(name)) add(name, font.monospace);
   }
-  return [...found.values()].sort((a, b) =>
-    a.family.localeCompare(b.family, undefined, { sensitivity: 'base' }),
-  );
+  return [...found.values()].sort((a, b) => labelCollator.compare(a.family, b.family));
 }
 
 /** The fonts the picker lists for `role`: every one for text, monospace ones for figures. */

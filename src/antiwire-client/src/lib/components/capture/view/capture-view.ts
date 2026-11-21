@@ -5,10 +5,8 @@ import {
   captureDurationLabel,
   captureSizeLabel,
 } from '#lib/models/capture.ts';
+import { labelCollator } from '#lib/utils/collators.ts';
 import { cachedIntl } from '#lib/utils/intl-cache.ts';
-
-/** One collator for the application sort: localeCompare with options builds one per call. */
-const labelCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
 
 export const PACKET_ROW_HEIGHT = 33;
 export const CHART_SAMPLE_LIMIT = 48;
