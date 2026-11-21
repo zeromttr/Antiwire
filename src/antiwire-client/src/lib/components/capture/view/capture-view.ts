@@ -7,6 +7,9 @@ import {
 } from '#lib/models/capture.ts';
 import { cachedIntl } from '#lib/utils/intl-cache.ts';
 
+/** One collator for the application sort: localeCompare with options builds one per call. */
+const labelCollator = new Intl.Collator(undefined, { sensitivity: 'base' });
+
 export const PACKET_ROW_HEIGHT = 33;
 export const CHART_SAMPLE_LIMIT = 48;
 export const RECENT_SAMPLE_LIMIT = 10;
@@ -114,7 +117,7 @@ export function applicationDropdownOptions(
   if (selected.path && !choices.some((choice) => choice.value === selected.path)) {
     choices.push({ value: selected.path, label: selected.name || selected.path });
   }
-  choices.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }));
+  choices.sort((a, b) => labelCollator.compare(a.label, b.label));
   return [{ value: '', label: allLabel }, ...choices];
 }
 

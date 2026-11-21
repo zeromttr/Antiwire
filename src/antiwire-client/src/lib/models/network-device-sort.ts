@@ -1,5 +1,8 @@
 export type NetworkDeviceSortKey = 'device' | 'identity' | 'status' | 'lastSeen';
 
+/** One collator for the sort: localeCompare with options builds one per comparison. */
+const numericCollator = new Intl.Collator(undefined, { numeric: true });
+
 export function compareNetworkDevices(
   left: {
     ipAddress: string;
@@ -23,8 +26,8 @@ export function compareNetworkDevices(
   switch (key) {
     case 'device':
       return (
-        left.ipAddress.localeCompare(right.ipAddress, undefined, { numeric: true }) ||
-        left.macAddress.localeCompare(right.macAddress, undefined, { numeric: true })
+        numericCollator.compare(left.ipAddress, right.ipAddress) ||
+        numericCollator.compare(left.macAddress, right.macAddress)
       );
     case 'identity': {
       const leftLabel = (left.mdnsName || left.manufacturer || left.ipAddress).toLowerCase();
