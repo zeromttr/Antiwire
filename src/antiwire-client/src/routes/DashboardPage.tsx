@@ -52,6 +52,7 @@ import { shallowEqual, useSelector } from '#lib/state/reactive.ts';
 import { daemon } from '#lib/stores/daemon.ts';
 import { dashboardStatHistory } from '#lib/stores/dashboard-stat-history.ts';
 import { throughputChart } from '#lib/stores/throughput-chart.ts';
+import { windowActivity } from '#lib/stores/window-activity.ts';
 import type { AppSummary } from '#lib/types/index.ts';
 import { useFloatingTip, type FloatingTip } from '#lib/utils/floating-tip.ts';
 import {
@@ -390,8 +391,10 @@ const TopApplications = memo(function TopApplications({
   const { show, move, hide, hover, placement, tipRef } = appTip;
   const rowTip = useMemo(() => ({ show, move, hide }), [show, move, hide]);
 
+  // Polls only while the window is on screen, and catches up as soon as it is back.
+  const visible = useSelector(windowActivity, (w) => w.visible);
   useEffect(() => {
-    if (!connected) return;
+    if (!connected || !visible) return;
     let cancelled = false;
     const load = () =>
       loadDaySummaries().then((summaries) => {
@@ -403,7 +406,7 @@ const TopApplications = memo(function TopApplications({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [connected]);
+  }, [connected, visible]);
 
   return (
     <>
