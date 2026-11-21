@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import {
   deviceWatchTarget,
+  deviceWatchLookup,
   formatWatchInterval,
-  matchingDeviceWatch,
   mergeDevicesWithWatches,
   WATCH_INTERVALS,
   type DeviceWatch,
@@ -24,18 +24,17 @@ describe('network presence watches', () => {
   });
 
   test('matches a discovered device by IP or case-insensitive MAC', () => {
-    expect(
-      matchingDeviceWatch([watch], {
-        ipAddress: '192.168.1.99',
-        macAddress: '00:1b:63:00:00:07',
-      }),
-    ).toBe(watch);
-    expect(
-      matchingDeviceWatch([watch], {
-        ipAddress: '192.168.1.7',
-        macAddress: 'AA:BB:CC:DD:EE:FF',
-      }),
-    ).toBe(watch);
+    const watchFor = deviceWatchLookup([watch]);
+    expect(watchFor({ ipAddress: '192.168.1.99', macAddress: '00:1b:63:00:00:07' })).toBe(watch);
+    expect(watchFor({ ipAddress: '192.168.1.7', macAddress: 'AA:BB:CC:DD:EE:FF' })).toBe(watch);
+    expect(watchFor({ ipAddress: '192.168.1.8', macAddress: '' })).toBeUndefined();
+  });
+
+  test('takes the first watch when a device matches several', () => {
+    const byIp = { ...watch, id: 8, macAddress: '' };
+    const byMac = { ...watch, id: 9, ipAddress: '' };
+    expect(deviceWatchLookup([byIp, byMac])(watch)).toBe(byIp);
+    expect(deviceWatchLookup([byMac, byIp])(watch)).toBe(byMac);
   });
 
   test('formats an identity without empty punctuation', () => {
@@ -49,6 +48,22 @@ describe('network presence watches', () => {
     expect(formatWatchInterval(60)).toBe('1 hour');
     expect(formatWatchInterval(5, true)).toBe('5M');
     expect(formatWatchInterval(60, true)).toBe('1H');
+  });
+
+  test('adds one row for watches no device matches', () => {
+    const twin = { ...watch, id: 8 };
+    const rows = mergeDevicesWithWatches([], [watch, twin]);
+    expect(rows).toHaveLength(1);
+    const device = {
+      ipAddress: watch.ipAddress,
+      macAddress: '',
+      manufacturer: 'Acme',
+      mdnsName: '',
+      isPresent: true,
+      lastSeen: '',
+      isWatched: false,
+    };
+    expect(mergeDevicesWithWatches([device], [watch])).toEqual([{ ...device, isWatched: true }]);
   });
 
   test('keeps an unmatched saved watch manageable in the main device list', () => {

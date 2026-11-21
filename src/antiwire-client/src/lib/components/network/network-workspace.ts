@@ -4,6 +4,7 @@ import { scanSuggestions, type NetworkScanRange } from '#lib/models/network-scan
 import { sortNetworkDevices, type NetworkDeviceSortKey } from '#lib/models/network-device-sort.ts';
 import { windowActivity } from '#lib/stores/window-activity.ts';
 import {
+  deviceWatchLookup,
   formatWatchInterval,
   mergeDevicesWithWatches,
   type DeviceWatch,
@@ -102,6 +103,12 @@ export class NetworkWorkspace extends TrackedReactive {
 
   get suggestedRanges() {
     return scanSuggestions(this.scanRanges);
+  }
+
+  /** A device's watch, from an index of the watches built once per change of them. */
+  get watchFor() {
+    const { deviceWatches } = this;
+    return this.memo('watchFor', [deviceWatches], () => deviceWatchLookup(deviceWatches));
   }
 
   get sortedDevices() {

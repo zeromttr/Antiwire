@@ -13,7 +13,6 @@ import VirtualScrollList from '#lib/components/ui/VirtualScrollList.tsx';
 import EmptyState from '#lib/components/ui/EmptyState.tsx';
 import {
   formatWatchInterval,
-  matchingDeviceWatch,
   type DeviceWatch,
   type NetworkDeviceRow,
 } from '#lib/models/network-watch.ts';
@@ -98,20 +97,20 @@ const DeviceRow = memo(function DeviceRow({
 });
 
 export function NetworkDeviceList({ net }: Props) {
-  const { deviceWatches, lastSeenLabel, lastSeenTitle, openRemoveWatch, openWatchSettings } = net;
+  const { watchFor, lastSeenLabel, lastSeenTitle, openRemoveWatch, openWatchSettings } = net;
 
   const deviceRow = useCallback(
     ({ item }: { item: NetworkDeviceRow }) => (
       <DeviceRow
         dev={item}
-        watch={matchingDeviceWatch(deviceWatches, item)}
+        watch={watchFor(item)}
         lastSeenLabel={lastSeenLabel(item.lastSeen)}
         lastSeenTitle={lastSeenTitle(item.lastSeen)}
         onOpenRemoveWatch={openRemoveWatch}
         onOpenWatchSettings={openWatchSettings}
       />
     ),
-    [deviceWatches, lastSeenLabel, lastSeenTitle, openRemoveWatch, openWatchSettings],
+    [watchFor, lastSeenLabel, lastSeenTitle, openRemoveWatch, openWatchSettings],
   );
 
   return (

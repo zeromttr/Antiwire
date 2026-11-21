@@ -26,19 +26,28 @@ export interface NetworkDeviceRow extends NetworkDeviceIdentity {
   isWatched: boolean;
 }
 
-function watchMatchesDevice(watch: DeviceWatch, device: NetworkDeviceIdentity): boolean {
-  return (
-    (watch.macAddress !== '' &&
-      watch.macAddress.toLowerCase() === device.macAddress.toLowerCase()) ||
-    (watch.ipAddress !== '' && watch.ipAddress === device.ipAddress)
-  );
-}
-
-export function matchingDeviceWatch(
-  watches: DeviceWatch[],
-  device: NetworkDeviceIdentity,
-): DeviceWatch | undefined {
-  return watches.find((watch) => watchMatchesDevice(watch, device));
+/**
+ * Finds a device's watch: the first that names its MAC (any case) or its IP. The
+ * watches are indexed once, so matching every device costs one pass over each list
+ * rather than one over the watches per device.
+ */
+export function deviceWatchLookup(
+  watches: readonly DeviceWatch[],
+): (device: NetworkDeviceIdentity) => DeviceWatch | undefined {
+  const byMac = new Map<string, number>();
+  const byIp = new Map<string, number>();
+  watches.forEach((watch, index) => {
+    const mac = watch.macAddress.toLowerCase();
+    if (mac && !byMac.has(mac)) byMac.set(mac, index);
+    if (watch.ipAddress && !byIp.has(watch.ipAddress)) byIp.set(watch.ipAddress, index);
+  });
+  return (device) => {
+    const index = Math.min(
+      byMac.get(device.macAddress.toLowerCase()) ?? Number.POSITIVE_INFINITY,
+      byIp.get(device.ipAddress) ?? Number.POSITIVE_INFINITY,
+    );
+    return Number.isFinite(index) ? watches[index] : undefined;
+  };
 }
 
 export function deviceWatchTarget(watch: Pick<DeviceWatch, 'ipAddress' | 'macAddress'>): string {
@@ -68,13 +77,20 @@ export function mergeDevicesWithWatches(
   devices: NetworkDeviceRow[],
   watches: DeviceWatch[],
 ): NetworkDeviceRow[] {
+  const watchFor = deviceWatchLookup(watches);
   const rows = devices.map((device) => ({
     ...device,
-    isWatched: matchingDeviceWatch(watches, device) !== undefined,
+    isWatched: watchFor(device) !== undefined,
   }));
 
+  // A watch no row matches gets a row of its own; the sets grow with those rows too.
+  const macs = new Set(rows.map((row) => row.macAddress.toLowerCase()).filter(Boolean));
+  const ips = new Set(rows.map((row) => row.ipAddress).filter(Boolean));
   for (const watch of watches) {
-    if (rows.some((device) => watchMatchesDevice(watch, device))) continue;
+    const mac = watch.macAddress.toLowerCase();
+    if ((mac && macs.has(mac)) || (watch.ipAddress && ips.has(watch.ipAddress))) continue;
+    if (mac) macs.add(mac);
+    if (watch.ipAddress) ips.add(watch.ipAddress);
     rows.push({
       ipAddress: watch.ipAddress,
       macAddress: watch.macAddress,
