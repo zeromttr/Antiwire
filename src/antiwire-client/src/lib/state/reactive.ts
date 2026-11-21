@@ -52,6 +52,38 @@ export function shallowEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
+/** What `useSelector` computed last, and from what. */
+export interface Selection<S, T> {
+  store: S;
+  select: (store: S) => T;
+  version: number;
+  value: T;
+}
+
+/**
+ * The value `select` picks from `store`, reusing `cache` while the store's
+ * version, the store, and the selector are all unchanged. A selector that
+ * reads a prop (`(s) => s.get(key)`) is a new function when the prop changes,
+ * so it runs again even though the store did not move. A recomputed value
+ * that `isEqual` matches keeps the old identity.
+ */
+export function readSelection<S extends Reactive, T>(
+  cache: { current: Selection<S, T> | null },
+  store: S,
+  select: (store: S) => T,
+  isEqual: (a: T, b: T) => boolean,
+): T {
+  const version = store.version();
+  const cached = cache.current;
+  if (cached && cached.version === version && cached.store === store && cached.select === select) {
+    return cached.value;
+  }
+  const next = select(store);
+  const value = cached && isEqual(cached.value, next) ? cached.value : next;
+  cache.current = { store, select, version, value };
+  return value;
+}
+
 /**
  * Subscribes to the part of `store` that `select` returns. The component
  * re-renders only when that value changes under `isEqual` (default
@@ -62,23 +94,10 @@ export function useSelector<S extends Reactive, T>(
   select: (store: S) => T,
   isEqual: (a: T, b: T) => boolean = Object.is,
 ): T {
-  // The cache keeps the previous value while the store's version is unchanged,
-  // and keeps its identity when `isEqual` says a recomputed value is the same,
-  // so useSyncExternalStore sees a stable snapshot. A new `select` each render
-  // is fine: it only runs when the version moved.
-  const cache = useRef<{ version: number; value: T } | null>(null);
-  const getSnapshot = () => {
-    const version = store.version();
-    const cached = cache.current;
-    if (cached && cached.version === version) return cached.value;
-    const next = select(store);
-    if (cached && isEqual(cached.value, next)) {
-      cache.current = { version, value: cached.value };
-      return cached.value;
-    }
-    cache.current = { version, value: next };
-    return next;
-  };
+  // A render with a new `select` runs it once; within a render, and between
+  // renders while nothing changed, the snapshot stays stable for useSyncExternalStore.
+  const cache = useRef<Selection<S, T> | null>(null);
+  const getSnapshot = () => readSelection(cache, store, select, isEqual);
   return useSyncExternalStore(store.subscribe, getSnapshot, getSnapshot);
 }
 
