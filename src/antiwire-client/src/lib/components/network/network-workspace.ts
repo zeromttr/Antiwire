@@ -2,6 +2,7 @@ import { api } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
 import { scanSuggestions, type NetworkScanRange } from '#lib/models/network-scan.ts';
 import { sortNetworkDevices, type NetworkDeviceSortKey } from '#lib/models/network-device-sort.ts';
+import { windowActivity } from '#lib/stores/window-activity.ts';
 import {
   formatWatchInterval,
   mergeDevicesWithWatches,
@@ -66,6 +67,7 @@ export class NetworkWorkspace extends TrackedReactive {
 
   private mounted = false;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopWindowWatch: (() => void) | null = null;
   private pollInFlight = false;
   private readonly lastSeenTimestamp = createLastSeenCache();
 
@@ -131,11 +133,19 @@ export class NetworkWorkspace extends TrackedReactive {
 
   mount = () => {
     this.mounted = true;
+    this.stopWindowWatch = windowActivity.subscribe(this.onWindowChange);
   };
 
   unmount = () => {
     this.mounted = false;
     this.stopPolling();
+    this.stopWindowWatch?.();
+    this.stopWindowWatch = null;
+  };
+
+  /** The poll waits while the window is hidden (see `schedulePoll`); catch up when it is back. */
+  private onWindowChange = () => {
+    if (windowActivity.visible && !this.pollTimer && !this.pollInFlight) void this.loadState();
   };
 
   /** Same as `unmount`: stops the poll timer and ignores late responses. */
@@ -308,7 +318,8 @@ export class NetworkWorkspace extends TrackedReactive {
   };
 
   private schedulePoll = () => {
-    if (!this.mounted || !this.connected || this.pollTimer) return;
+    // A window minimized or hidden to the tray shows no devices; the poll resumes when it is back.
+    if (!this.mounted || !this.connected || this.pollTimer || !windowActivity.visible) return;
     this.pollTimer = setTimeout(() => {
       this.pollTimer = null;
       void this.loadState();
