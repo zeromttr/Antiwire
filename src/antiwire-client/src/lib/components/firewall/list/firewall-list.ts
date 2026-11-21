@@ -2,7 +2,11 @@ import type { AppSummary, CountryRule, Rule } from '#lib/types/index.ts';
 import { COUNTRY_ENTRIES } from '#lib/models/country-cidrs.ts';
 import { formatBytes } from '#lib/utils/format.ts';
 import { m } from '#lib/i18n/messages.ts';
-import { findApplicationRule } from '../rules/application-rule-match';
+import {
+  findApplicationRule,
+  indexApplicationRules,
+  lookupApplicationRule,
+} from '../rules/application-rule-match';
 import { matchesActionFilter, type ActionFilter } from './action-filter';
 import { ruleDirectionLabel } from '../form/rule-form';
 import type { FirewallSortKey } from './firewall-sort';
@@ -72,6 +76,18 @@ function ruleTypeOf(rule: Rule): string {
   return (rule.targetType || '').toUpperCase();
 }
 
+/** An application's access: a change still on its way to the daemon, else its rule. */
+function appAccess(
+  key: string,
+  rule: Rule | undefined,
+  optimistic: Readonly<Record<string, string>>,
+): 'allow' | 'block' {
+  const pending = optimistic[key];
+  if (pending === 'allow' || pending === 'block') return pending;
+  if (!rule) return 'allow';
+  return rule.action.toLowerCase().includes('block') ? 'block' : 'allow';
+}
+
 export function resolveAppRuleAction(
   key: string,
   _name: string,
@@ -79,11 +95,7 @@ export function resolveAppRuleAction(
   rules: readonly Rule[],
   optimistic: Readonly<Record<string, string>>,
 ): 'allow' | 'block' {
-  const pending = optimistic[key];
-  if (pending === 'allow' || pending === 'block') return pending;
-  const rule = findApplicationRule(rules, path);
-  if (!rule) return 'allow';
-  return rule.action.toLowerCase().includes('block') ? 'block' : 'allow';
+  return appAccess(key, findApplicationRule(rules, path), optimistic);
 }
 
 export function filterFirewallApps(
@@ -92,6 +104,7 @@ export function filterFirewallApps(
   options: { query: string; filter: ActionFilter; optimistic: Readonly<Record<string, string>> },
 ): FirewallAppRow[] {
   const q = options.query.trim().toLowerCase();
+  const ruleIndex = indexApplicationRules(rules);
   let apps = [...summaries].sort((a, b) => b.totalBytes - a.totalBytes);
   if (q) {
     apps = apps.filter((a) => {
@@ -100,22 +113,12 @@ export function filterFirewallApps(
       return name.includes(q) || path.includes(q);
     });
   }
-  if (options.filter === 'allowed' || options.filter === 'blocked') {
-    const wanted = options.filter === 'allowed' ? 'allow' : 'block';
-    apps = apps.filter((a) => {
-      const name = a.applicationName ?? '';
-      const path = a.applicationPath ?? '';
-      return (
-        resolveAppRuleAction(appSummaryKey(name, path), name, path, rules, options.optimistic) ===
-        wanted
-      );
-    });
-  }
-  return apps.map((a) => {
+  const rows = apps.map((a) => {
     const name = a.applicationName || m.firewall_unknown_app();
     const path = a.applicationPath;
     const key = appSummaryKey(name, path);
-    const allow = resolveAppRuleAction(key, name, path, rules, options.optimistic) === 'allow';
+    const allow =
+      appAccess(key, lookupApplicationRule(ruleIndex, path), options.optimistic) === 'allow';
     return {
       name,
       path,
@@ -129,6 +132,9 @@ export function filterFirewallApps(
       allow,
     };
   });
+  if (options.filter !== 'allowed' && options.filter !== 'blocked') return rows;
+  const wantAllow = options.filter === 'allowed';
+  return rows.filter((row) => row.allow === wantAllow);
 }
 
 export function filterNetworkRules(

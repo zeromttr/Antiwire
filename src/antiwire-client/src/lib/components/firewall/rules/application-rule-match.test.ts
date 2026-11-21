@@ -4,6 +4,8 @@ import {
   applicationRuleTarget,
   findApplicationRule,
   hasExecutablePath,
+  indexApplicationRules,
+  lookupApplicationRule,
 } from './application-rule-match';
 
 function rule(overrides: Partial<Rule>): Rule {
@@ -31,5 +33,16 @@ describe('application-rule-match', () => {
     const older = rule({ id: 2, targetValue: path, action: 'ALLOW' });
     const newer = rule({ id: 3, targetValue: path, action: 'BLOCK' });
     expect(findApplicationRule([nameRule, older, newer], path)).toEqual(newer);
+  });
+
+  it('answers many lookups from one index, ignoring case and other rule types', () => {
+    const chrome = rule({ id: 1, targetValue: '/opt/apps/Chrome' });
+    const edge = rule({ id: 2, targetValue: '/opt/apps/edge', action: 'ALLOW' });
+    const domain = rule({ id: 3, targetType: 'DNS', targetValue: '/opt/apps/code' });
+    const index = indexApplicationRules([chrome, edge, domain]);
+    expect(lookupApplicationRule(index, '/OPT/apps/chrome')).toEqual(chrome);
+    expect(lookupApplicationRule(index, '/opt/apps/edge')).toEqual(edge);
+    expect(lookupApplicationRule(index, '/opt/apps/code')).toBeUndefined();
+    expect(lookupApplicationRule(index, 'Chrome')).toBeUndefined();
   });
 });
