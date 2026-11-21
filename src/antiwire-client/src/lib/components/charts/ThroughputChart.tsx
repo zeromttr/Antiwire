@@ -16,6 +16,7 @@ import { prefersReducedMotion } from '#lib/motion.ts';
 import { throughputAxisDomain, throughputAxisTicks } from '#lib/models/throughput.ts';
 import { useSelector } from '#lib/state/reactive.ts';
 import { client } from '#lib/stores/client.ts';
+import { windowActivity } from '#lib/stores/window-activity.ts';
 import {
   MAX_THROUGHPUT_SAMPLES,
   throughputChart,
@@ -179,13 +180,15 @@ export const ThroughputChart = memo(function ThroughputChart({ downloadRate, upl
     glide.current.lastAt = now;
     const running = glide.current.animation;
     // Nothing to glide from on the first paint. A hidden window does not advance
-    // animations, so gliding there would only pile up offset to replay on show.
+    // animations, so gliding there would only pile up offset to replay on show;
+    // an unfocused one is in background mode, where decorative motion stops.
     if (
       !lastAt ||
       !el ||
       distance <= 0 ||
       scrub.current ||
       document.hidden ||
+      windowActivity.background ||
       prefersReducedMotion()
     ) {
       running?.finish();
