@@ -41,9 +41,10 @@ export function sanitizeClientSettings(raw: unknown): ClientSettingsPatch {
   return out as ClientSettingsPatch;
 }
 
-async function readSettingsFile(file: string): Promise<ClientSettingsPatch> {
+/** The settings in `file`'s text; a file that is not JSON holds none. */
+function parseSettings(text: string): ClientSettingsPatch {
   try {
-    return sanitizeClientSettings(JSON.parse(await fs.readFile(file, 'utf8')));
+    return sanitizeClientSettings(JSON.parse(text));
   } catch {
     return {};
   }
@@ -62,21 +63,41 @@ export class ClientSettingsStore {
     private readonly legacyFile?: string,
   ) {}
 
+  /** The stored settings; the renderer's defaults apply when they cannot be read. */
   async read(): Promise<ClientSettingsPatch> {
     try {
-      return sanitizeClientSettings(JSON.parse(await fs.readFile(this.file, 'utf8')));
-    } catch (error) {
-      const missing = (error as NodeJS.ErrnoException).code === 'ENOENT';
-      if (missing && this.legacyFile) return readSettingsFile(this.legacyFile);
-      // Corrupt: start from the renderer's defaults.
+      return await this.#load();
+    } catch {
       return {};
     }
   }
 
-  /** Applies `patch` over the stored settings and returns the merged result. */
+  /**
+   * The stored settings. Throws when the file exists but cannot be read (locked by a
+   * scanner or a backup, say): that is not the same as holding nothing, and `update`
+   * must not write over settings it could not see.
+   */
+  async #load(): Promise<ClientSettingsPatch> {
+    try {
+      return parseSettings(await fs.readFile(this.file, 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    if (!this.legacyFile) return {};
+    try {
+      return parseSettings(await fs.readFile(this.legacyFile, 'utf8'));
+    } catch {
+      return {};
+    }
+  }
+
+  /**
+   * Applies `patch` over the stored settings and returns the merged result. Rejects,
+   * leaving the file alone, when the stored settings cannot be read.
+   */
   update(patch: ClientSettingsPatch): Promise<ClientSettingsPatch> {
     const next = this.#queue.then(async () => {
-      const merged = { ...(await this.read()), ...sanitizeClientSettings(patch) };
+      const merged = { ...(await this.#load()), ...sanitizeClientSettings(patch) };
       await fs.mkdir(path.dirname(this.file), { recursive: true });
       await writeFileAtomic(this.file, JSON.stringify(merged, null, 2));
       return merged;

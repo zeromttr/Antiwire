@@ -31,6 +31,16 @@ describe('ClientSettingsStore', () => {
     });
   });
 
+  it('refuses to write over settings it could not read', async () => {
+    // A directory in the file's place fails the read with an error that is not "missing".
+    const file = path.join(dir, 'unreadable.json');
+    fs.mkdirSync(file);
+    const store = new ClientSettingsStore(file);
+    expect(await store.read()).toEqual({});
+    await expect(store.update({ theme: 'dark' })).rejects.toThrow();
+    expect(fs.statSync(file).isDirectory()).toBe(true);
+  });
+
   it('serializes concurrent writes', async () => {
     const store = new ClientSettingsStore(path.join(dir, 's.json'));
     await Promise.all([
