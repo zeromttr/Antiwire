@@ -197,3 +197,8 @@
     padding-inline: 18px;
   }
 }
+
+/* Background mode (app.css): decorative motion stops while the window is unfocused. */
+:global(:root[data-window='background']) .state-dot {
+  animation-play-state: paused;
+}

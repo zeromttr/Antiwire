@@ -187,3 +187,8 @@
     animation: none;
   }
 }
+
+/* Background mode (app.css): decorative motion stops while the window is unfocused. */
+:global(:root[data-window='background']) .pulse {
+  animation-play-state: paused;
+}
