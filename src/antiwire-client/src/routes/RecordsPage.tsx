@@ -14,7 +14,6 @@ import RecordInspector from '#lib/components/records/RecordInspector.tsx';
 import RecordsAppsPanel from '#lib/components/records/RecordsAppsPanel.tsx';
 import RecordsTablePanel from '#lib/components/records/RecordsTablePanel.tsx';
 import { RecordsWorkspace, type RecordsHost } from '#lib/components/records/records-workspace.ts';
-import type { RecordsAppFilter } from '#lib/components/records/list/records-list.ts';
 import { daemon } from '#lib/stores/daemon.ts';
 import { api } from '#lib/api/daemon.ts';
 import { isNative, listen } from '#lib/bridge.ts';
@@ -192,12 +191,12 @@ export default function RecordsPage() {
           <div className={clsx(styles.grid, !!inspected && styles.inspecting)}>
             <RecordsAppsPanel
               appQuery={rec.appQuery}
-              onAppQueryChange={(value) => setField(rec, 'appQuery', value)}
+              onAppQueryChange={rec.setAppQuery}
               apps={rec.appList}
               selectedName={rec.selectedApp === 'ALL' ? undefined : rec.selectedApp}
               filter={rec.appFilter}
               counts={rec.appFilterCounts}
-              onFilterChange={(next: RecordsAppFilter) => setField(rec, 'appFilter', next)}
+              onFilterChange={rec.setAppFilter}
               showSkeleton={showSidebarSkeleton}
               noAppMatch={rec.noAppMatch}
               onSelectApp={rec.selectApp}
@@ -230,7 +229,7 @@ export default function RecordsPage() {
               canGoForward={rec.canGoForward}
               visibleCountLabel={rec.visibleCountLabel}
               totalCountLabel={rec.totalCountLabel}
-              onRefresh={() => void rec.refresh()}
+              onRefresh={rec.refreshFromPanel}
               onToggleRealtime={rec.toggleRealtime}
               onFilterInput={rec.onFilterInput}
               onFacet={rec.setFacet}
@@ -247,8 +246,8 @@ export default function RecordsPage() {
               <div className={styles.inspectorSlot}>
                 <RecordInspector
                   record={inspected}
-                  onclose={() => setField(rec, 'detailOpen', false)}
-                  onmutated={() => void rec.load('rule-toggle')}
+                  onclose={rec.closeDetail}
+                  onmutated={rec.reloadAfterRuleChange}
                 />
               </div>
             )}

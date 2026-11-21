@@ -167,7 +167,10 @@ export class RecordsWorkspace extends TrackedReactive {
   }
 
   get appFilterCounts() {
-    return recordsAppFilterCounts(this.summaries, this.liveIndex);
+    const { summaries, liveIndex } = this;
+    return this.memo('appFilterCounts', [summaries, liveIndex], () =>
+      recordsAppFilterCounts(summaries, liveIndex),
+    );
   }
 
   get noAppMatch() {
@@ -220,7 +223,8 @@ export class RecordsWorkspace extends TrackedReactive {
   }
 
   get colDefs() {
-    return recordsColumnDefs(this.showApplicationColumn);
+    const showApplication = this.showApplicationColumn;
+    return this.memo('colDefs', [showApplication], () => recordsColumnDefs(showApplication));
   }
 
   get wantsSidebarSkeleton() {
@@ -383,6 +387,27 @@ export class RecordsWorkspace extends TrackedReactive {
     if (!this.canGoForward || this.recordsLoading) return;
     this.pageOffset += RECORDS_PAGE_SIZE;
     return this.load('page-forward');
+  };
+
+  // Stable handlers for the page's memoized panels.
+  setAppQuery = (value: string) => {
+    this.appQuery = value;
+  };
+
+  setAppFilter = (next: RecordsAppFilter) => {
+    this.appFilter = next;
+  };
+
+  closeDetail = () => {
+    this.detailOpen = false;
+  };
+
+  refreshFromPanel = () => {
+    void this.refresh();
+  };
+
+  reloadAfterRuleChange = () => {
+    void this.load('rule-toggle');
   };
 
   refresh = async () => {

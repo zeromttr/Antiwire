@@ -1,6 +1,6 @@
 import clsx from 'clsx';
 import { AppWindow, ArrowDown, ArrowUp, Ban, Check, Copy, Globe, Network, X } from 'lucide-react';
-import { useEffect, useState, type KeyboardEvent } from 'react';
+import { memo, useEffect, useState, type KeyboardEvent } from 'react';
 import Button from '#lib/components/ui/Button.tsx';
 import Status from '#lib/components/ui/Status.tsx';
 import AppAvatar from '#lib/components/ui/AppAvatar.tsx';
@@ -59,7 +59,11 @@ function kindName(kind: RecordRuleKind): string {
   return m.records_detail_kind_ip();
 }
 
-export function RecordInspector({ record, onclose, onmutated }: Props) {
+export const RecordInspector = memo(function RecordInspector({
+  record,
+  onclose,
+  onmutated,
+}: Props) {
   const [inFlight, setInFlight] = useState<RecordRuleKind | null>(null);
   const [copied, setCopied] = useState(false);
   const rules = useSelector(daemon, (d) => d.state.rules);
@@ -348,6 +352,6 @@ export function RecordInspector({ record, onclose, onmutated }: Props) {
       </div>
     </aside>
   );
-}
+});
 
 export default RecordInspector;
