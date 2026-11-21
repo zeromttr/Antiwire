@@ -4,6 +4,7 @@ import { providerOptionsForProtocol } from '#lib/models/dns-providers.ts';
 import {
   isValidOptionalHostname,
   isValidOptionalHttpUrl,
+  isValidOptionalResolverUrl,
   isValidPort,
 } from '#lib/models/settings-validation.ts';
 
@@ -53,19 +54,20 @@ export function applyDnsProtocol(settings: SettingsDto, protocol: string): Setti
   return next;
 }
 
+/*
+ * A field is only checked while the form shows it: a value nobody can see must not
+ * block saving. The resolver's fields are hidden while the resolver is off, and a
+ * sink's while that sink is off; the daemon reads neither then.
+ */
 export function customResolverInvalid(settings: SettingsDto | null): boolean {
   return (
     settings != null &&
+    settings.dnsResolverEnabled &&
     settings.dohProvider === 'custom' &&
-    !isValidOptionalHttpUrl(settings.dohCustomUrl)
+    !isValidOptionalResolverUrl(settings.dohCustomUrl)
   );
 }
 
-/*
- * A sink's fields are only checked while that sink is on: the form hides a
- * disabled sink's fields, and a value nobody can see must not block saving.
- * The daemon only reads a sink's fields when the sink is enabled.
- */
 export function siemHostInvalid(settings: SettingsDto | null): boolean {
   return (
     settings != null &&
