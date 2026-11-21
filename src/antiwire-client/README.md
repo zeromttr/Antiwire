@@ -46,6 +46,8 @@ bun run dev
   only through the main process.
 - Each IPC call is checked for its sender (top frame of an app window), the window's role
   (the packet inspector gets a smaller command set), and arguments (strict zod schemas).
+- The packet inspector, which draws bytes captured off the network, runs in a session of its
+  own: it shares no storage with the main window.
 - The IPC token never leaves the main process.
 - File writes accept only a path the native save dialog just returned, once.
 - Packaged builds flip Electron fuses (`scripts/after-pack.mjs`): no `ELECTRON_RUN_AS_NODE`,

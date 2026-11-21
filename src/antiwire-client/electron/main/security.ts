@@ -1,5 +1,11 @@
-import { app, session, shell, type WebContents } from 'electron';
-import { APP_HOST, APP_ORIGIN, APP_SCHEME, contentSecurityPolicyFor, isAppUrlFor } from './app-url';
+import { app, session, shell, type Session, type WebContents } from 'electron';
+import {
+  APP_HOST,
+  APP_ORIGIN,
+  APP_SCHEME,
+  contentSecurityPolicyFor,
+  isAppUrlFor,
+} from './app-url';
 
 export { APP_HOST, APP_ORIGIN, APP_SCHEME };
 
@@ -14,6 +20,20 @@ export function contentSecurityPolicy(dev: boolean, nonce?: string): string {
 /** True when `url` is one of the app's own documents; see `isAppUrlFor`. */
 export function isAppUrl(url: string): boolean {
   return isAppUrlFor(url, DEV_SERVER_URL);
+}
+
+/**
+ * The packet inspector's own session. Its window draws bytes captured off the network,
+ * so it shares nothing with the main window: on the default session the two would share
+ * one origin's storage, and a page that got control of the inspector could rewrite what
+ * the main window starts from (its theme, its capture settings, its debug switch).
+ * Persistent, so the inspector opens in the theme it last showed.
+ */
+export const INSPECTOR_PARTITION = 'persist:inspector';
+
+/** Every session an app window uses. Call after `app` is ready. */
+export function appSessions(): Session[] {
+  return [session.defaultSession, session.fromPartition(INSPECTOR_PARTITION)];
 }
 
 /** Only these schemes may leave the app for the system browser. */
@@ -50,7 +70,10 @@ const ALLOWED_PERMISSIONS = new Set(['clipboard-sanitized-write', 'notifications
 
 /** Session-wide defences. Call once, after `app` is ready. */
 export function hardenSession(): void {
-  const ses = session.defaultSession;
+  for (const ses of appSessions()) hardenOneSession(ses);
+}
+
+function hardenOneSession(ses: Session): void {
   ses.setPermissionRequestHandler((contents, permission, callback) => {
     callback(ALLOWED_PERMISSIONS.has(permission) && isAppUrl(contents.getURL()));
   });
