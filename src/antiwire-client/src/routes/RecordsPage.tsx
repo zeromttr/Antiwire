@@ -244,7 +244,10 @@ export default function RecordsPage() {
             />
             {inspected && (
               <div className={styles.inspectorSlot}>
+                {/* Keyed, so one record's filter, expanded lists and copy tick do not carry
+                    over to the next. */}
                 <RecordInspector
+                  key={inspected.id}
                   record={inspected}
                   onclose={rec.closeDetail}
                   onmutated={rec.reloadAfterRuleChange}
