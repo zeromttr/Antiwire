@@ -174,7 +174,9 @@ export class CaptureSessionController extends TrackedReactive {
       this.devicesAvailable &&
       Boolean(this.selectedDevice) &&
       !this.capturing &&
-      !this.starting
+      !this.starting &&
+      // The daemon holds one capture: a new one would replace the file being saved.
+      !this.downloading
     );
   }
 
@@ -360,21 +362,17 @@ export class CaptureSessionController extends TrackedReactive {
   }
 
   async downloadCurrentCapture(defaultPath: string): Promise<void> {
-    if (!this.captureId || this.capturing || this.downloading) return;
-    // The native dialog is part of the guarded action: a dialog failure
-    // must surface as user feedback, never as an unhandled rejection.
-    let path: string | null;
-    try {
-      path = await this.ipc.pickSavePath(defaultPath, this.texts.saveFilterName());
-    } catch (error) {
-      const message = formatErrorMessage(error);
-      this.events.notify(this.texts.toastSaveFailedTitle(), message, 'var(--bad)');
-      return;
-    }
-    if (!path) return;
+    // The capture this action is for, whatever the session holds once the dialog closes.
+    const captureId = this.captureId;
+    if (!captureId || this.capturing || this.downloading) return;
+    // The native dialog is part of the guarded action: a second press must not stack
+    // another dialog over it, and a dialog failure must surface as user feedback,
+    // never as an unhandled rejection.
     this.downloading = true;
     try {
-      await this.ipc.downloadCapture(this.captureId, path);
+      const path = await this.ipc.pickSavePath(defaultPath, this.texts.saveFilterName());
+      if (!path) return;
+      await this.ipc.downloadCapture(captureId, path);
       this.events.notify(this.texts.toastSavedTitle(), path, 'var(--ok)');
     } catch (error) {
       this.events.notify(

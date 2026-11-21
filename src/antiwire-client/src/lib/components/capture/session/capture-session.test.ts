@@ -702,4 +702,26 @@ describe('a capture across tab switches and failures', () => {
     expect(controller.captureState).toBe('faulted');
     expect(stored).toBeNull();
   });
+
+  it('does not open a second save dialog while one is up', async () => {
+    let choose: (path: string | null) => void = () => {};
+    const { controller, saveDialogs, downloads } = createHarness({
+      getStatus: async () => stoppedStatus(),
+      pickSavePath: () => new Promise<string | null>((resolve) => (choose = resolve)),
+    });
+    controller.mount(true);
+    await settle();
+    await controller.startCapture();
+
+    const first = controller.downloadCurrentCapture('a.pcap');
+    expect(controller.downloading).toBe(true);
+    expect(controller.canStart).toBe(false);
+    await controller.downloadCurrentCapture('a.pcap');
+    expect(saveDialogs).toHaveLength(1);
+
+    choose('/tmp/a.pcap');
+    await first;
+    expect(downloads).toEqual([{ captureId: 'cap-1', path: '/tmp/a.pcap' }]);
+    expect(controller.downloading).toBe(false);
+  });
 });
