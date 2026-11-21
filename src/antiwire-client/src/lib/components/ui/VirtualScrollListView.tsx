@@ -1,4 +1,4 @@
-import { useVirtualizer } from '@tanstack/react-virtual';
+import { defaultRangeExtractor, useVirtualizer, type Range } from '@tanstack/react-virtual';
 import clsx from 'clsx';
 import { useCallback, useEffect, useRef, type ReactNode } from 'react';
 import { resolveVirtualItemKey, type VirtualItemKeyFn } from './virtual-scroll-list';
@@ -19,6 +19,11 @@ export interface VirtualScrollListProps<T> {
   /** Shown instead of the list while `items` is empty (was the `empty` snippet). */
   empty?: ReactNode;
   className?: string;
+  /**
+   * A row to render even while it is scrolled out of view, such as a menu's
+   * focused option, so the caller can focus it and scroll it into view.
+   */
+  pinnedIndex?: number;
 }
 
 const SCROLL_IDLE_MS = 100;
@@ -31,6 +36,7 @@ export function VirtualScrollListView<T>({
   row,
   empty,
   className = '',
+  pinnedIndex,
 }: VirtualScrollListProps<T>) {
   const scrollEl = useRef<HTMLDivElement | null>(null);
   const scrollIdleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -40,6 +46,16 @@ export function VirtualScrollListView<T>({
     (index: number) => resolveVirtualItemKey(index, items, getItemKey),
     [items, getItemKey],
   );
+  const rangeExtractor = useCallback(
+    (range: Range) => {
+      const indexes = defaultRangeExtractor(range);
+      if (pinnedIndex === undefined || pinnedIndex < 0 || pinnedIndex >= range.count)
+        return indexes;
+      if (indexes.includes(pinnedIndex)) return indexes;
+      return [...indexes, pinnedIndex].sort((a, b) => a - b);
+    },
+    [pinnedIndex],
+  );
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns mutable instance methods; this component is not compiled by React Compiler.
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: items.length,
@@ -47,6 +63,7 @@ export function VirtualScrollListView<T>({
     estimateSize: estimate,
     overscan,
     getItemKey: itemKey,
+    rangeExtractor,
   });
 
   // Pointer events pause while scrolling so rows do not run hover work under

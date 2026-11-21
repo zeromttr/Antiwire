@@ -86,16 +86,7 @@ export function drawableFonts(
   );
 }
 
-/** The fonts the picker lists for `role` (monospace ones only for figures), filtered by `query`. */
-export function fontsForRole(
-  fonts: readonly InstalledFont[],
-  role: FontRole,
-  query: string,
-): InstalledFont[] {
-  const needle = query.trim().toLowerCase();
-  return fonts.filter(
-    (font) =>
-      (role === 'interface' || font.monospace) &&
-      (!needle || font.family.toLowerCase().includes(needle)),
-  );
+/** The fonts the picker lists for `role`: every one for text, monospace ones for figures. */
+export function fontsForRole(fonts: readonly InstalledFont[], role: FontRole): InstalledFont[] {
+  return role === 'interface' ? [...fonts] : fonts.filter((font) => font.monospace);
 }

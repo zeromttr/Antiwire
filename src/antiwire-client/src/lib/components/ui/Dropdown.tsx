@@ -1,11 +1,20 @@
 import clsx from 'clsx';
 import { Check, ChevronDown } from 'lucide-react';
-import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  memo,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type RefObject,
+} from 'react';
 import { m } from '#lib/i18n/messages.ts';
 import { popoverIn, popoverOut } from '#lib/motion.ts';
 import { usePresence } from '#lib/use-presence.ts';
 import { fireUiAction } from '#lib/utils/ui-action.ts';
 import { moveActiveIndex } from './listbox-nav';
+import VirtualScrollList from './VirtualScrollList.tsx';
 import styles from './Dropdown.module.css';
 
 export interface DropdownOption {
@@ -13,6 +22,34 @@ export interface DropdownOption {
   label: string;
   /** Shown dimmed at the end of the option's row, e.g. a count. */
   detail?: string;
+  /** A CSS `font-family` to draw the label in, e.g. to preview a font. */
+  font?: string;
+}
+
+/** Menus longer than this render only the rows in view. */
+const VIRTUAL_AFTER = 50;
+/** `.menu-item`'s height; the virtual menu positions rows by it. */
+const MENU_ITEM_HEIGHT = 30;
+/** Frames to wait for a virtual menu to render the row about to take focus. */
+const FOCUS_ATTEMPTS = 4;
+
+/**
+ * Focuses option `index` and scrolls it into the menu's view. A virtual menu
+ * renders the row only once it has measured itself, so a missing row is
+ * retried for a few frames.
+ */
+function focusMenuOption(
+  menu: RefObject<HTMLElement | null>,
+  index: number,
+  attempts = FOCUS_ATTEMPTS,
+): void {
+  const option = menu.current?.querySelector<HTMLButtonElement>(`[data-index="${index}"]`);
+  if (option) {
+    option.focus({ preventScroll: true });
+    option.scrollIntoView({ block: 'nearest' });
+  } else if (attempts > 0) {
+    requestAnimationFrame(() => focusMenuOption(menu, index, attempts - 1));
+  }
 }
 
 interface Props {
@@ -61,19 +98,11 @@ export const Dropdown = memo(function Dropdown({
   const displayLabel = selected?.label ?? hint;
   const menuId = `${id ?? 'dropdown'}-menu`;
 
-  function focusOptionEl(index: number) {
-    menu.ref.current
-      ?.querySelector<HTMLButtonElement>(`[data-index="${index}"]`)
-      ?.focus({ preventScroll: true });
-  }
-
   useLayoutEffect(() => {
     if (!open || pendingFocus.current === null) return;
     const index = pendingFocus.current;
     pendingFocus.current = null;
-    menu.ref.current
-      ?.querySelector<HTMLButtonElement>(`[data-index="${index}"]`)
-      ?.focus({ preventScroll: true });
+    focusMenuOption(menu.ref, index);
   }, [open, menu.ref]);
 
   function openMenu(focusIndex?: number) {
@@ -113,7 +142,7 @@ export const Dropdown = memo(function Dropdown({
   function focusOption(index: number) {
     if (index < 0 || index >= options.length) return;
     setActiveIndex(index);
-    focusOptionEl(index);
+    focusMenuOption(menu.ref, index);
   }
 
   function onMenuKeyDown(e: KeyboardEvent<HTMLDivElement>) {
@@ -188,6 +217,37 @@ export const Dropdown = memo(function Dropdown({
     };
   }, [open]);
 
+  function renderOption(option: DropdownOption, index: number) {
+    const isSelected = option.value === value;
+    return (
+      <button
+        type="button"
+        role="option"
+        id={`${menuId}-option-${index}`}
+        data-index={index}
+        aria-selected={isSelected}
+        className={clsx(
+          styles.menuItem,
+          isSelected && styles.selected,
+          index === activeIndex && styles.active,
+        )}
+        tabIndex={-1}
+        onMouseEnter={() => setActiveIndex(index)}
+        onFocus={() => setActiveIndex(index)}
+        onClick={() => select(index)}
+      >
+        <span
+          className={styles.itemLabel}
+          style={option.font ? { fontFamily: option.font } : undefined}
+        >
+          {option.label}
+        </span>
+        {option.detail !== undefined && <span className={styles.itemDetail}>{option.detail}</span>}
+        {isSelected && <Check size={14} strokeWidth={2.5} className="check" />}
+      </button>
+    );
+  }
+
   return (
     <div
       className={clsx(
@@ -211,7 +271,12 @@ export const Dropdown = memo(function Dropdown({
         onClick={toggle}
         onKeyDown={onTriggerKeyDown}
       >
-        <span className={clsx(styles.value, !selected && styles.placeholder)}>{displayLabel}</span>
+        <span
+          className={clsx(styles.value, !selected && styles.placeholder)}
+          style={selected?.font ? { fontFamily: selected.font } : undefined}
+        >
+          {displayLabel}
+        </span>
         <ChevronDown size={15} strokeWidth={2} className={clsx('chevron', open && 'rotated')} />
       </button>
 
@@ -226,42 +291,29 @@ export const Dropdown = memo(function Dropdown({
           onKeyDown={onMenuKeyDown}
         >
           {menuTitle && <div className={styles.menuTitle}>{menuTitle}</div>}
-          <ul className={styles.menuList}>
-            {options.length === 0 ? (
-              <li className={styles.empty}>{m.common_no_options()}</li>
-            ) : (
-              options.map((option, index) => {
-                const isSelected = option.value === value;
-                const isActive = index === activeIndex;
-                return (
+          {options.length > VIRTUAL_AFTER ? (
+            <VirtualScrollList
+              items={options}
+              estimateSize={MENU_ITEM_HEIGHT}
+              getItemKey={(option) => option.value}
+              // Keeps the option under the keyboard rendered, so it can take focus.
+              pinnedIndex={activeIndex}
+              row={({ item, index }) => renderOption(item, index)}
+              className={styles.virtualMenu}
+            />
+          ) : (
+            <ul className={styles.menuList}>
+              {options.length === 0 ? (
+                <li className={styles.empty}>{m.common_no_options()}</li>
+              ) : (
+                options.map((option, index) => (
                   <li key={option.value} role="presentation">
-                    <button
-                      type="button"
-                      role="option"
-                      id={`${menuId}-option-${index}`}
-                      data-index={index}
-                      aria-selected={isSelected}
-                      className={clsx(
-                        styles.menuItem,
-                        isSelected && styles.selected,
-                        isActive && styles.active,
-                      )}
-                      tabIndex={-1}
-                      onMouseEnter={() => setActiveIndex(index)}
-                      onFocus={() => setActiveIndex(index)}
-                      onClick={() => select(index)}
-                    >
-                      <span className={styles.itemLabel}>{option.label}</span>
-                      {option.detail !== undefined && (
-                        <span className={styles.itemDetail}>{option.detail}</span>
-                      )}
-                      {isSelected && <Check size={14} strokeWidth={2.5} className="check" />}
-                    </button>
+                    {renderOption(option, index)}
                   </li>
-                );
-              })
-            )}
-          </ul>
+                ))
+              )}
+            </ul>
+          )}
         </div>
       )}
     </div>

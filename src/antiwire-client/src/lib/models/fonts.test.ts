@@ -57,20 +57,15 @@ describe('fonts', () => {
     ]);
   });
 
-  it('lists only monospace fonts for figures, and filters by name', () => {
+  it('lists every font for text and only monospace ones for figures', () => {
     const fonts = [
       { family: 'Cascadia Mono', monospace: true },
       { family: 'Segoe UI', monospace: false },
     ];
-    expect(fontsForRole(fonts, 'interface', '').map((font) => font.family)).toEqual([
+    expect(fontsForRole(fonts, 'interface').map((font) => font.family)).toEqual([
       'Cascadia Mono',
       'Segoe UI',
     ]);
-    expect(fontsForRole(fonts, 'monospace', '').map((font) => font.family)).toEqual([
-      'Cascadia Mono',
-    ]);
-    expect(fontsForRole(fonts, 'interface', ' segoe ').map((font) => font.family)).toEqual([
-      'Segoe UI',
-    ]);
+    expect(fontsForRole(fonts, 'monospace').map((font) => font.family)).toEqual(['Cascadia Mono']);
   });
 });
