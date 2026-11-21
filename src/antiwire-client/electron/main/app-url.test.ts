@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'bun:test';
 import path from 'node:path';
-import { contentSecurityPolicyFor, isAppUrlFor, resolveInside, withStyleNonce } from './app-url';
+import {
+  contentSecurityPolicyFor,
+  externalUrl,
+  isAppUrlFor,
+  resolveInside,
+  withStyleNonce,
+} from './app-url';
 
 const DEV = 'http://localhost:5173/';
 const NONCE = 'q0Zc3+uP/8bN2kVw1xYtEg==';
@@ -30,6 +36,30 @@ describe('isAppUrlFor', () => {
       'not a url',
     ]) {
       expect([url, isAppUrlFor(url, DEV)]).toEqual([url, false]);
+    }
+  });
+});
+
+describe('externalUrl', () => {
+  it('passes https and mailto, written out from the parsed URL', () => {
+    expect(externalUrl('https://example.com/a b')).toBe('https://example.com/a%20b');
+    expect(externalUrl('HTTPS://Example.COM')).toBe('https://example.com/');
+    expect(externalUrl('mailto:abuse@example.com')).toBe('mailto:abuse@example.com');
+  });
+
+  it('refuses every other scheme, credentials, and text that is not a URL', () => {
+    for (const url of [
+      'http://example.com/',
+      'file:///C:/Windows/win.ini',
+      'javascript:alert(1)',
+      'ms-settings:privacy',
+      'smb://server/share',
+      'https://trusted.example@evil.example/',
+      'https://user:secret@example.com/',
+      'not a url',
+      '',
+    ]) {
+      expect([url, externalUrl(url)]).toEqual([url, null]);
     }
   });
 });

@@ -4,6 +4,7 @@ import {
   APP_ORIGIN,
   APP_SCHEME,
   contentSecurityPolicyFor,
+  externalUrl,
   isAppUrlFor,
 } from './app-url';
 
@@ -36,20 +37,15 @@ export function appSessions(): Session[] {
   return [session.defaultSession, session.fromPartition(INSPECTOR_PARTITION)];
 }
 
-/** Only these schemes may leave the app for the system browser. */
-const EXTERNAL_SCHEMES = new Set(['https:', 'http:', 'mailto:']);
-
+/** Opens `url` in the system browser or mail program, if it is one that may leave the app. */
 export function openExternalSafely(url: string): void {
-  try {
-    if (EXTERNAL_SCHEMES.has(new URL(url).protocol)) void shell.openExternal(url);
-  } catch {
-    /* not a URL: ignore */
-  }
+  const safe = externalUrl(url);
+  if (safe) void shell.openExternal(safe);
 }
 
 /**
- * Locks a webContents to the app: no navigation away, no new windows (links
- * go to the system browser), no webviews, no permission prompts.
+ * Locks a webContents to the app: no navigation away, no new windows (the main
+ * window's links go to the system browser), no webviews, no permission prompts.
  */
 export function hardenWebContents(contents: WebContents): void {
   contents.on('will-navigate', (event, url) => {
@@ -60,7 +56,9 @@ export function hardenWebContents(contents: WebContents): void {
   });
   contents.on('will-attach-webview', (event) => event.preventDefault());
   contents.setWindowOpenHandler(({ url }) => {
-    openExternalSafely(url);
+    // Only the main window has links to follow. The inspector has none, so whatever
+    // asks to open one from there is not the app.
+    if (contents.session === session.defaultSession) openExternalSafely(url);
     return { action: 'deny' };
   });
 }

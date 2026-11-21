@@ -34,6 +34,26 @@ export function isAppUrlFor(url: string, devServerUrl: string | undefined): bool
   return false;
 }
 
+/** Only these schemes may leave the app for the system browser or mail program. */
+const EXTERNAL_SCHEMES: ReadonlySet<string> = new Set(['https:', 'mailto:']);
+
+/**
+ * `url` as it may be handed to the operating system, or `null`. Only `https:` and
+ * `mailto:`, and never with credentials in it. The result is the parsed URL written
+ * out again, so the system is given what was checked, not the renderer's spelling of it.
+ */
+export function externalUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (!EXTERNAL_SCHEMES.has(parsed.protocol)) return null;
+  if (parsed.username || parsed.password) return null;
+  return parsed.href;
+}
+
 /**
  * Content Security Policy for every app document. No inline script, no eval,
  * no remote content: the renderer talks to the world only through the preload
