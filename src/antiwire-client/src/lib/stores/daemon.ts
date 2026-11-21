@@ -449,7 +449,6 @@ export class DaemonStore extends Reactive {
             downloadRate: dl,
             uploadRate: ul,
             stats,
-            bytesToday: sumActivityBytesForLocalDay(this.#state.activityBuckets),
           };
           if (stats.activeConnectionsAvailable) {
             patch.socketCount = sockets;
