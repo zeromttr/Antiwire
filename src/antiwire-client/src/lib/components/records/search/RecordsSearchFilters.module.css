@@ -142,18 +142,25 @@
   font-weight: 500;
 }
 
+/* Sized by RecordsSearchFilters.tsx; the virtual list inside scrolls. */
 .options {
+  display: flex;
+  flex-direction: column;
   min-height: 0;
-  max-height: min(320px, 42vh);
-  overflow-y: auto;
+}
+
+.options-scroll {
   overscroll-behavior: contain;
 }
 
+/* RecordsSearchFilters.tsx's OPTION_HEIGHT repeats this height for the virtual list. */
 .option {
   display: flex;
   flex-direction: column;
+  justify-content: center;
   gap: 5px;
   width: 100%;
+  height: 38px;
   padding: 6px 8px 7px;
   border-radius: 7px;
   color: var(--t2);

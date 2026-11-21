@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { api } from '#lib/api/daemon.ts';
 import SearchBox from '#lib/components/ui/SearchBox.tsx';
 import SegmentedControl from '#lib/components/ui/SegmentedControl.tsx';
+import VirtualScrollList from '#lib/components/ui/VirtualScrollList.tsx';
 import { popoverIn, popoverOut } from '#lib/motion.ts';
 import { usePresence } from '#lib/use-presence.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
@@ -45,6 +46,10 @@ const ICONS = { port: Plug, country: Flag, host: Server } as const;
 const ORDER: FacetKind[] = ['port', 'country', 'host'];
 
 const NO_OPTIONS: FacetOptions = { services: [], countries: [], destinations: [] };
+/** `.option`'s height. Every distinct value is listed, so only the rows in view render. */
+const OPTION_HEIGHT = 38;
+/** A group is at most this tall (and 42% of the window); it scrolls beyond. */
+const GROUP_MAX_HEIGHT = 320;
 
 function catalogKey(range: FacetWindow, name?: string, id?: number): string {
   return `${range}|${name ?? ''}|${id ?? ''}`;
@@ -256,36 +261,48 @@ export function RecordsSearchFilters({
               <section key={group.kind} className={styles.group} aria-label={group.label}>
                 <h3>{group.label}</h3>
                 {group.items.length ? (
-                  <div className={styles.options}>
-                    {(group.items as FacetOption<string | number>[]).map((option) => {
-                      const active = isActive(group.kind, option);
-                      return (
-                        <button
-                          key={option.value}
-                          type="button"
-                          className={clsx(styles.option, active && styles.active)}
-                          aria-pressed={active}
-                          onClick={() => toggle(group.kind, option)}
-                        >
-                          <span className={styles.optionLine}>
-                            <span className={styles.optionLabel}>
-                              {displayText(option.label)}
-                              {option.detail && (
-                                <span className={clsx(styles.detail, 'mono')}>{option.detail}</span>
+                  <div
+                    className={styles.options}
+                    style={{
+                      height: `min(${group.items.length * OPTION_HEIGHT}px, ${GROUP_MAX_HEIGHT}px, 42vh)`,
+                    }}
+                  >
+                    <VirtualScrollList
+                      items={group.items as FacetOption<string | number>[]}
+                      estimateSize={OPTION_HEIGHT}
+                      getItemKey={(option) => String(option.value)}
+                      className={styles.optionsScroll}
+                      row={({ item: option }) => {
+                        const active = isActive(group.kind, option);
+                        return (
+                          <button
+                            type="button"
+                            className={clsx(styles.option, active && styles.active)}
+                            aria-pressed={active}
+                            onClick={() => toggle(group.kind, option)}
+                          >
+                            <span className={styles.optionLine}>
+                              <span className={styles.optionLabel}>
+                                {displayText(option.label)}
+                                {option.detail && (
+                                  <span className={clsx(styles.detail, 'mono')}>
+                                    {option.detail}
+                                  </span>
+                                )}
+                              </span>
+                              {active ? (
+                                <Check size={13} strokeWidth={2.4} className={styles.optionCheck} />
+                              ) : (
+                                <span className={clsx(styles.count, 'mono')}>{option.count}</span>
                               )}
                             </span>
-                            {active ? (
-                              <Check size={13} strokeWidth={2.4} className={styles.optionCheck} />
-                            ) : (
-                              <span className={clsx(styles.count, 'mono')}>{option.count}</span>
-                            )}
-                          </span>
-                          <span className={styles.share} aria-hidden="true">
-                            <span style={{ '--share': option.share } as CSSProperties}></span>
-                          </span>
-                        </button>
-                      );
-                    })}
+                            <span className={styles.share} aria-hidden="true">
+                              <span style={{ '--share': option.share } as CSSProperties}></span>
+                            </span>
+                          </button>
+                        );
+                      }}
+                    />
                   </div>
                 ) : (
                   <span className={styles.empty}>{m.records_quick_no_data()}</span>
