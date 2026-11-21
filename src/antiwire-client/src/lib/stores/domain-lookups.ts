@@ -100,8 +100,14 @@ const MINUTE = 60_000;
 /** Registration records change rarely; reopening a record should not ask again. Keyed by hostname. */
 export const domainLookups = new RegistrationLookups('domain-lookup', 10 * MINUTE);
 
-/** DNS answers change within minutes. Keyed by hostname. */
-export const dnsLookups = new LookupCache<DnsRecords>('dns-lookup', 2 * MINUTE);
+/**
+ * DNS answers change within minutes. Keyed by hostname, with the address the reverse lookup
+ * was asked for: two records of one name can reach different addresses.
+ */
+export const dnsLookups = new LookupCache<DnsRecords & { address: string }>(
+  'dns-lookup',
+  2 * MINUTE,
+);
 /** Local history grows as the machine connects. Keyed by hostname. */
 export const seenSubdomainLookups = new LookupCache<SeenSubdomains>('seen-subdomains', MINUTE);
 /** crt.sh is slow and rate limited; keep its answer for the session. Keyed by hostname. */

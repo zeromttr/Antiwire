@@ -62,7 +62,11 @@ export function RecordDnsRecords({ domain, address, connected }: Props) {
   function lookup(force = false) {
     if (!host || !connected) return;
     const hint = knownDomain(host);
-    void dnsLookups.lookup(host, () => api.lookupDnsRecords(host, hint, address), force);
+    void dnsLookups.lookup(
+      host,
+      () => api.lookupDnsRecords(host, hint, address).then((found) => ({ ...found, address })),
+      force,
+    );
   }
 
   if (!host) return null;
@@ -145,7 +149,8 @@ export function RecordDnsRecords({ domain, address, connected }: Props) {
           {m.records_dns_dkim_checked({ count: DKIM_SELECTOR_COUNT })}
         </p>
 
-        {address && (
+        {/* The cached answer may be another record's, with that record's address. */}
+        {address && records.address === address && (
           <>
             <h4>
               {m.records_dns_group_reverse()}{' '}
