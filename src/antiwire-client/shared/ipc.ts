@@ -136,8 +136,11 @@ export interface EventPayloads {
   'daemon-notification': unknown;
   /** The daemon's notification stream ended: the connection is gone. */
   'daemon://stream-closed': null;
-  /** Live traffic, coalesced into one batch per tick. */
-  'traffic://event': unknown[];
+  /**
+   * Live traffic arrived: how many events since the last tick (at most the
+   * pump's limit). The Records page reloads its rows itself, so no rows cross.
+   */
+  'traffic://event': number;
   /** Captured packets for the active capture, batched. */
   'capture://packets': unknown[];
   'capture://stream-error': { captureId: string; message: string };

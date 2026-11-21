@@ -7,12 +7,11 @@ import {
 } from '../daemon/connection';
 import { pumpBatched } from '../daemon/stream-pump';
 import { eventToDto } from '../dto/alerts';
-import { trafficToDto } from '../dto/traffic';
 import { showDesktopNotification } from '../notifications';
 import { emitToMain } from '../windows';
 import { noArgs, type CommandTable } from './define';
 
-/** Live traffic events held between ticks; beyond this the oldest are dropped. */
+/** Live traffic events counted per tick; beyond this the count stops growing. */
 const MAX_PENDING_TRAFFIC = 500;
 
 /**
@@ -66,9 +65,11 @@ export const connectionCommands = {
   }),
 
   /**
-   * Forwards the daemon's live traffic stream as batched `traffic://event`
-   * payloads (an array per 100ms tick). Events only flow while the daemon has
-   * subscribers, so the UI can stop the stream when its real-time toggle is off.
+   * Signals the daemon's live traffic as `traffic://event`, one count per
+   * 100ms tick. The Records page only needs to know traffic arrived (it reloads
+   * its rows), so the events are not converted or sent. Events only flow while
+   * the daemon has subscribers, so the UI can stop the stream when its
+   * real-time toggle is off.
    */
   start_realtime_traffic: noArgs(async () => {
     const signal = trafficStreamTask.replace();
@@ -79,8 +80,8 @@ export const connectionCommands = {
     void pumpBatched({
       source: stream,
       signal,
-      map: trafficToDto,
-      emit: (batch) => emitToMain('traffic://event', batch),
+      map: () => null,
+      emit: (batch) => emitToMain('traffic://event', batch.length),
       maxPending: MAX_PENDING_TRAFFIC,
     }).finally(() => trafficStreamTask.finish(signal));
   }),
