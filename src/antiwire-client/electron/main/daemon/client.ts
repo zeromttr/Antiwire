@@ -26,6 +26,8 @@ import type { AnyMethod } from './proto';
 export const TOKEN_HEADER = 'x-antiwire-token';
 
 const RPC_TIMEOUT_MS = 10_000;
+/** How long the daemon has to accept a stream, which has no deadline once it runs. */
+const STREAM_ACCEPT_TIMEOUT_MS = RPC_TIMEOUT_MS;
 /**
  * For requests that wait on servers outside this machine (domain registries,
  * the DNS upstream, crt.sh and the AI backend), and for the daemon's own slow
@@ -259,8 +261,9 @@ export class GrpcClient {
   /**
    * Starts a server stream and resolves once the daemon has accepted it (its
    * response headers arrived), so a refused stream fails the command that
-   * started it. Aborting `signal` cancels the call. Read the result with
-   * `for await`; errors after acceptance surface there.
+   * started it, as does one the daemon has not accepted within
+   * `STREAM_ACCEPT_TIMEOUT_MS`. Aborting `signal` cancels the call. Read the
+   * result with `for await`; errors after acceptance surface there.
    */
   openStream<M extends keyof StreamRpcs>(
     name: M,
@@ -299,11 +302,16 @@ export class GrpcClient {
       const settle = (error: unknown) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
         call.off('metadata', onMetadata);
         call.off('status', onStatus);
         if (error) reject(toDaemonError(error));
         else resolve(messages());
       };
+      const timer = setTimeout(() => {
+        cancel();
+        settle(new DaemonError('the daemon did not accept the stream in time'));
+      }, STREAM_ACCEPT_TIMEOUT_MS);
       // A stream the daemon refuses sends its headers and its failing status together.
       // The status is handled later in the same turn, so the stream counts as accepted
       // only if the turn ends without one.
