@@ -514,9 +514,10 @@ export const api = {
       LONG_IPC_TIMEOUT_MS,
     ),
   syncHostsBlocklist: () => mutation('sync_hosts_blocklist', undefined, LONG_IPC_TIMEOUT_MS),
+  /** `offset` and `limit` are required: the main process refuses a request without them. */
   getConnectionLogs: (opts: {
-    offset?: number;
-    limit?: number;
+    offset: number;
+    limit: number;
     applicationName?: string;
     applicationId?: number;
     actionFilter?: string;

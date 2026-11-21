@@ -34,6 +34,7 @@ interface Props {
 async function loadRecentBlocks(): Promise<ConnectionLog[] | null> {
   try {
     const page = await api.getConnectionLogs({
+      offset: 0,
       actionFilter: 'Blocked',
       limit: RECENT_BLOCKS_LIMIT,
       timeFilterSeconds: RECENT_BLOCKS_WINDOW_SECONDS,
