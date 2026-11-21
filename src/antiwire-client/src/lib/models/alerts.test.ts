@@ -72,6 +72,19 @@ describe('alerts model', () => {
     expect(alertTimeMs('')).toBeNull();
   });
 
+  it('gives a day one group even when an older alert arrives late', () => {
+    const groups = groupAlertsByDay(
+      [
+        alert('late', 'late', secondsAgo(26 * 3600)),
+        alert('A', 'a', secondsAgo(60)),
+        alert('C', 'c', secondsAgo(24 * 3600)),
+      ],
+      NOON,
+    );
+    expect(groups.map((g) => g.alerts.map((a) => a.id))).toEqual([['late', 'c'], ['a']]);
+    expect(new Set(groups.map((g) => g.key)).size).toBe(groups.length);
+  });
+
   it('still calls the day before a clock change yesterday', () => {
     const zone = process.env.TZ;
     process.env.TZ = 'Europe/Berlin';
