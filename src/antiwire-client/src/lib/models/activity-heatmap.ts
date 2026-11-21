@@ -32,6 +32,12 @@ export interface ActivityHeatmapCell {
   bucketStart: number;
   /** Slot length in seconds; larger than the base 30 minutes when aggregated. */
   bucketSeconds: number;
+  /**
+   * The slot's date and time range (`formatBucketTimeRange`), formatted once when the rows
+   * are built: a row's 48 cells label themselves on every render of the row, and hovering
+   * re-renders two rows.
+   */
+  rangeLabel: string;
   intensity: number;
   eventCount: number;
   bytesSent: number;
@@ -250,6 +256,7 @@ function buildRows(
       cells.push({
         bucketStart,
         bucketSeconds: intervalSec,
+        rangeLabel: formatBucketTimeRange(bucketStart, intervalSec),
         intensity,
         eventCount,
         bytesSent,
