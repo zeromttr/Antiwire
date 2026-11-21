@@ -117,7 +117,8 @@ describe('aggregateAnalyticsLogs', () => {
       },
     ]);
 
-    expect(aggregates.dnsSummary).toEqual({ lookups: 3, blocked: 2 });
+    // Only the lookup that was blocked counts as blocked, not every lookup of its domain.
+    expect(aggregates.dnsSummary).toEqual({ lookups: 3, blocked: 1 });
   });
 
   it('ranks countries by count with their share of the known total', () => {

@@ -65,7 +65,7 @@ const MAX_DNS_ENTRIES = 8;
 export function aggregateAnalyticsLogs(logs: ConnectionLog[]): AnalyticsAggregates {
   const hosts = new Map<string, AnalyticsHostRow>();
   const portCounts = new Map<number, number>();
-  const dns = new Map<string, { q: number; blocked: boolean }>();
+  const dns = new Map<string, { q: number; blocked: number }>();
   const countryCounts: Record<string, number> = {};
   let unknownCount = 0;
 
@@ -99,13 +99,10 @@ export function aggregateAnalyticsLogs(logs: ConnectionLog[]): AnalyticsAggregat
     portCounts.set(log.port, (portCounts.get(log.port) ?? 0) + 1);
 
     if (log.domain) {
-      const existingDns = dns.get(log.domain);
-      if (existingDns) {
-        existingDns.q += 1;
-        if (flagged) existingDns.blocked = true;
-      } else {
-        dns.set(log.domain, { q: 1, blocked: flagged });
-      }
+      const lookups = dns.get(log.domain) ?? { q: 0, blocked: 0 };
+      lookups.q += 1;
+      if (flagged) lookups.blocked += 1;
+      dns.set(log.domain, lookups);
     }
 
     if (isUnknownCountryCode(log.countryCode)) {
@@ -137,7 +134,7 @@ export function aggregateAnalyticsLogs(logs: ConnectionLog[]): AnalyticsAggregat
   let blockedLookups = 0;
   for (const { q, blocked } of dns.values()) {
     lookups += q;
-    if (blocked) blockedLookups += q;
+    blockedLookups += blocked;
   }
 
   const dnsEntries = [...dns.entries()]
