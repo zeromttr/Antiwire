@@ -84,10 +84,14 @@ export const AppAvatar = memo(function AppAvatar({
     return () => observer.disconnect();
   }, [inView]);
 
+  // Not keyed on the icon's status: when the cache evicts this icon, fetching it
+  // again here would evict another mounted one, and with more icons on screen
+  // than the cache holds that never settled. An evicted icon shows initials
+  // until the avatar mounts again.
   useEffect(() => {
     if (!inView) return;
     appIcons.ensure(path, name);
-  }, [inView, path, name, icon.status]);
+  }, [inView, path, name]);
 
   const style = {
     width: `${size}px`,
