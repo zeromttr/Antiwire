@@ -269,6 +269,22 @@ describe('SettingsWorkspace.saveSettings', () => {
     expect(toasts).toEqual([]);
   });
 
+  test('a reload keeps unsaved edits and takes the fields left alone', async () => {
+    const getSettings = mock(async () => dto());
+    const { set } = workspace({ client: { getSettings } });
+    await set.loadSettings();
+    set.patch('notifyNewApp', false);
+    getSettings.mockImplementation(async () =>
+      dto({ hostsBlocklistLastUpdated: '2026-01-02T03:04:05Z' }),
+    );
+    await set.loadSettings();
+    expect(set.settings?.notifyNewApp).toBe(false);
+    expect(set.settings?.hostsBlocklistLastUpdated).toBe('2026-01-02T03:04:05Z');
+    expect(set.isDirty).toBe(true);
+    set.revertField('notifyNewApp');
+    expect(set.isDirty).toBe(false);
+  });
+
   test('toasts when the daemon rejects or throws', async () => {
     const rejected = workspace({
       client: { updateSettings: mock(async () => ({ success: false, notApplied: [] })) },

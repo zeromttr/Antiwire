@@ -23,6 +23,22 @@ export type SettingsApiClient = Pick<typeof api, 'getSettings' | 'updateSettings
 type SecretKey = 'aiApiKey' | 'siemAuthToken';
 type SecretClearKey = 'clearAiApiKey' | 'clearSiemAuthToken';
 
+/**
+ * `mine` with every field the user has not changed since `base` taken from `theirs`:
+ * a fresh copy from the daemon moves the untouched fields and keeps the edits.
+ */
+function rebase(mine: SettingsDto, base: SettingsDto, theirs: SettingsDto): SettingsDto {
+  const next: Record<string, unknown> = { ...theirs };
+  for (const key of Object.keys(mine) as (keyof SettingsDto)[]) {
+    if (!Object.is(mine[key], base[key])) next[key] = mine[key];
+  }
+  return next as unknown as SettingsDto;
+}
+
+function sameSettings(a: SettingsDto, b: SettingsDto): boolean {
+  return (Object.keys(b) as (keyof SettingsDto)[]).every((key) => Object.is(a[key], b[key]));
+}
+
 export type SettingsHost = {
   readonly connected: boolean;
   toast(title: string, body: string, color: string): void;
@@ -148,17 +164,28 @@ export class SettingsWorkspace extends TrackedReactive {
     return siemProtocolValue(this.settings?.wazuhProtocol ?? '');
   }
 
+  /**
+   * Reads the settings from the daemon. Unsaved edits survive it: the page loads again
+   * each time its tab is shown and after a blocklist sync, and a load must not take
+   * back what the user typed. Only the fields they have not touched move.
+   */
   loadSettings = async () => {
     if (!this.connected) return;
     const generation = ++this.loadGeneration;
-    const revision = this.editRevision;
     this.loading = true;
     this.loadFailed = false;
     try {
       const loaded = await this.client.getSettings();
       if (generation !== this.loadGeneration) return;
+      const base = this.savedSettings;
       this.savedSettings = { ...loaded };
-      if (revision !== this.editRevision) return;
+      if (this.isDirty && this.settings) {
+        if (!base) return;
+        const merged = rebase(this.settings, base, loaded);
+        this.settings = merged;
+        if (sameSettings(merged, loaded)) this.savedRevision = this.editRevision;
+        return;
+      }
       this.settings = loaded;
       this.savedRevision = this.editRevision;
     } catch (error) {
@@ -239,10 +266,7 @@ export class SettingsWorkspace extends TrackedReactive {
     const settings: SettingsDto = { ...this.settings, [key]: saved[key] };
     this.settings = settings;
     this.editRevision++;
-    const keys = Object.keys(saved) as (keyof SettingsDto)[];
-    if (keys.every((name) => Object.is(settings[name], saved[name]))) {
-      this.savedRevision = this.editRevision;
-    }
+    if (sameSettings(settings, saved)) this.savedRevision = this.editRevision;
   };
 
   /** Typing a new secret replaces the stored one and cancels a pending removal. */
