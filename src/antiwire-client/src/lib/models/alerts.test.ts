@@ -72,6 +72,20 @@ describe('alerts model', () => {
     expect(alertTimeMs('')).toBeNull();
   });
 
+  it('still calls the day before a clock change yesterday', () => {
+    const zone = process.env.TZ;
+    process.env.TZ = 'Europe/Berlin';
+    try {
+      // Clocks went forward on Sunday 29 March 2026, a 23-hour day.
+      const monday = new Date(2026, 2, 30, 9).getTime();
+      const sundayEvening = String(Math.floor(new Date(2026, 2, 29, 20).getTime() / 1000));
+      const groups = groupAlertsByDay([alert('S', 's', sundayEvening)], monday);
+      expect(groups[0]).toMatchObject({ label: 'Yesterday' });
+    } finally {
+      process.env.TZ = zone;
+    }
+  });
+
   it('groups consecutive alerts by local day', () => {
     const groups = groupAlertsByDay(
       [

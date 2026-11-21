@@ -122,7 +122,9 @@ export function groupAlertsByDay(
   nowMs: number = Date.now(),
 ): AlertDayGroup[] {
   const today = startOfDay(nowMs);
-  const yesterday = today - 86_400_000;
+  // The day before by the calendar: it is 23 or 25 hours long where the clocks change.
+  const now = new Date(nowMs);
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
   const groups: AlertDayGroup[] = [];
   for (const alert of alerts) {
     const ms = alertTimeMs(alert.timestamp);
