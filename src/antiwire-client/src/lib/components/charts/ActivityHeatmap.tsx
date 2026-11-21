@@ -236,6 +236,16 @@ export const ActivityHeatmap = memo(function ActivityHeatmap({
     [interval, hideTip],
   );
 
+  // Opening a slot's records hides the kept dashboard without a leave or blur event.
+  useEffect(
+    () => () => {
+      setHoveredCell(null);
+      setFocusedCell(null);
+      hideTip();
+    },
+    [hideTip],
+  );
+
   const handlers = useMemo<RowHandlers>(
     () => ({
       onEnter: (cell, event) => {
