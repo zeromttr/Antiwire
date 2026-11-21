@@ -175,20 +175,31 @@
   outline-offset: 1px;
   box-shadow: 0 2px 5px color-mix(in oklab, var(--bg) 40%, transparent);
 }
-/* The slot still filling (now): blinks the accent every 2 seconds. */
+/*
+ * The slot still filling (now): the hover outline, in the accent, blinking every
+ * 2 seconds. Hovering or focusing the cell shows the usual outline instead.
+ */
 .cell.live {
+  z-index: 1;
+  outline: 2px solid transparent;
+  outline-offset: 1px;
   animation: liveSlot 2s var(--ease-in-out) infinite;
+}
+.cell.live.chosen,
+.cell.live:focus-visible {
+  animation: none;
+}
+/* .cell.live comes after .cell.chosen, so its transparent outline would hide the hover one. */
+.cell.live.chosen {
+  outline-color: var(--t1);
 }
 @keyframes liveSlot {
   0%,
   100% {
-    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--acc) 50%, transparent);
+    outline-color: transparent;
   }
   50% {
-    background: var(--acc-fill);
-    box-shadow:
-      0 0 0 2px color-mix(in oklab, var(--acc) 35%, transparent),
-      inset 0 0 0 1px var(--acc);
+    outline-color: var(--acc);
   }
 }
 .cell:focus-visible {
@@ -306,10 +317,10 @@
   .grid-scroll.loading .cell {
     animation: none;
   }
-  /* Marked by a steady accent ring instead of the blink. */
+  /* A steady accent outline instead of the blink. */
   .cell.live {
     animation: none;
-    box-shadow: inset 0 0 0 1.5px var(--acc);
+    outline-color: var(--acc);
   }
   .cell.chosen {
     transform: none;
