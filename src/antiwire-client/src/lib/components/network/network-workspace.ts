@@ -44,6 +44,14 @@ export type NetworkHost = {
 };
 
 /**
+ * `current` when `next` holds the same data, else `next`. A poll that changed nothing then
+ * keeps every identity, and the tracked fields (which skip identical values) notify no one.
+ */
+function unlessSame<T>(current: T, next: T): T {
+  return JSON.stringify(current) === JSON.stringify(next) ? current : next;
+}
+
+/**
  * Network route state and daemon writes. The page owns connect/mount
  * effects; this class owns polling, scan controls, and the watch dialog
  * so those stay testable without a DOM.
@@ -179,9 +187,12 @@ export class NetworkWorkspace extends TrackedReactive {
       this.supported = state.supported;
       this.isScanning = state.isScanning;
       this.message = state.message;
-      this.scanRanges = state.scanRanges;
-      this.deviceWatches = state.deviceWatches;
-      this.devices = mergeDevicesWithWatches(state.devices, state.deviceWatches);
+      this.scanRanges = unlessSame(this.scanRanges, state.scanRanges);
+      this.deviceWatches = unlessSame(this.deviceWatches, state.deviceWatches);
+      this.devices = unlessSame(
+        this.devices,
+        mergeDevicesWithWatches(state.devices, state.deviceWatches),
+      );
       this.ready = true;
     } catch (error) {
       if (!this.mounted || !this.connected) return;
