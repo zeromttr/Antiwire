@@ -3,9 +3,10 @@ import { COUNTRY_ENTRIES } from '#lib/models/country-cidrs.ts';
 import { formatBytes } from '#lib/utils/format.ts';
 import { m } from '#lib/i18n/messages.ts';
 import {
-  findApplicationRule,
+  findApplicationRules,
   indexApplicationRules,
-  lookupApplicationRule,
+  isBlockingRule,
+  lookupApplicationRules,
 } from '../rules/application-rule-match';
 import { matchesActionFilter, type ActionFilter } from './action-filter';
 import { ruleDirectionLabel } from '../form/rule-form';
@@ -76,26 +77,24 @@ function ruleTypeOf(rule: Rule): string {
   return (rule.targetType || '').toUpperCase();
 }
 
-/** An application's access: a change still on its way to the daemon, else its rule. */
+/** An application's access: a change still on its way to the daemon, else its rules. */
 function appAccess(
   key: string,
-  rule: Rule | undefined,
+  rules: readonly Rule[],
   optimistic: Readonly<Record<string, string>>,
 ): 'allow' | 'block' {
   const pending = optimistic[key];
   if (pending === 'allow' || pending === 'block') return pending;
-  if (!rule) return 'allow';
-  return rule.action.toLowerCase().includes('block') ? 'block' : 'allow';
+  return rules.some(isBlockingRule) ? 'block' : 'allow';
 }
 
 export function resolveAppRuleAction(
   key: string,
-  _name: string,
   path: string,
   rules: readonly Rule[],
   optimistic: Readonly<Record<string, string>>,
 ): 'allow' | 'block' {
-  return appAccess(key, findApplicationRule(rules, path), optimistic);
+  return appAccess(key, findApplicationRules(rules, path), optimistic);
 }
 
 /** Every application with its access resolved, busiest first. */
@@ -111,7 +110,7 @@ export function firewallAppRows(
       const name = a.applicationName || m.firewall_unknown_app();
       const path = a.applicationPath;
       const key = appSummaryKey(name, path);
-      const allow = appAccess(key, lookupApplicationRule(ruleIndex, path), optimistic) === 'allow';
+      const allow = appAccess(key, lookupApplicationRules(ruleIndex, path), optimistic) === 'allow';
       return {
         name,
         path,

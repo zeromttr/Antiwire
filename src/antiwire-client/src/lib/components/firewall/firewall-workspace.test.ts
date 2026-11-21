@@ -212,6 +212,22 @@ describe('FirewallWorkspace.toggleApp', () => {
     expect(fw.appRules).toEqual({});
     expect(fw.togglingAppKey).toBeNull();
   });
+
+  test('unblocking removes every block on the app, in each direction', async () => {
+    const path = 'C:\\Apps\\chrome.exe';
+    const { fw, client, toasts } = workspace({
+      rules: [
+        rule({ id: 1, targetType: 'APPLICATION', targetValue: path, direction: 'INBOUND' }),
+        rule({ id: 2, targetType: 'APPLICATION', targetValue: path, action: 'ALLOW' }),
+        rule({ id: 3, targetType: 'APPLICATION', targetValue: path, direction: 'OUTBOUND' }),
+      ],
+    });
+    await fw.toggleApp({ key: `Chrome::${path}`, name: 'Chrome', path });
+    expect(client.removeRule).toHaveBeenCalledTimes(2);
+    expect(client.removeRule).toHaveBeenCalledWith(1, 'APPLICATION', path, 'BLOCK');
+    expect(client.removeRule).toHaveBeenCalledWith(3, 'APPLICATION', path, 'BLOCK');
+    expect(toasts[0]?.[0]).toBe(m.firewall_toast_traffic_allowed_title());
+  });
 });
 
 describe('FirewallWorkspace.confirmRemoveRule', () => {

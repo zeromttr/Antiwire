@@ -20,30 +20,47 @@ function normalizeApplicationTarget(value: string): string {
   return value.trim().toLowerCase();
 }
 
+const NO_RULES: readonly Rule[] = [];
+
 /**
- * Every target's last APPLICATION rule, matching the daemon's last-wins, so looking up
- * many applications costs one pass over the rules instead of one per application.
+ * Every target's APPLICATION rules, oldest first, so looking up many applications costs
+ * one pass over the rules instead of one per application.
  */
-export function indexApplicationRules(rules: readonly Rule[]): ReadonlyMap<string, Rule> {
-  const index = new Map<string, Rule>();
+export function indexApplicationRules(rules: readonly Rule[]): ReadonlyMap<string, Rule[]> {
+  const index = new Map<string, Rule[]>();
   for (const rule of rules) {
-    if (ruleTypeOf(rule) === 'APPLICATION') {
-      index.set(normalizeApplicationTarget(rule.targetValue), rule);
-    }
+    if (ruleTypeOf(rule) !== 'APPLICATION') continue;
+    const target = normalizeApplicationTarget(rule.targetValue);
+    const held = index.get(target);
+    if (held) held.push(rule);
+    else index.set(target, [rule]);
   }
   return index;
 }
 
-/** The rule `indexApplicationRules` holds for the path, if any. */
-export function lookupApplicationRule(
-  index: ReadonlyMap<string, Rule>,
+/** The rules `indexApplicationRules` holds for the path, oldest first. */
+export function lookupApplicationRules(
+  index: ReadonlyMap<string, readonly Rule[]>,
   path: string,
-): Rule | undefined {
+): readonly Rule[] {
   const wanted = applicationRuleTarget(path);
-  return wanted ? index.get(normalizeApplicationTarget(wanted)) : undefined;
+  return (wanted && index.get(normalizeApplicationTarget(wanted))) || NO_RULES;
 }
 
-/** Last APPLICATION rule whose target equals the path. Matches daemon last-wins. */
-export function findApplicationRule(rules: readonly Rule[], path: string): Rule | undefined {
-  return lookupApplicationRule(indexApplicationRules(rules), path);
+/** Every APPLICATION rule whose target equals the path, oldest first. */
+export function findApplicationRules(rules: readonly Rule[], path: string): readonly Rule[] {
+  return lookupApplicationRules(indexApplicationRules(rules), path);
+}
+
+export function isBlockingRule(rule: Rule): boolean {
+  return rule.action.toLowerCase().includes('block');
+}
+
+/**
+ * The rules that block, out of the rules on one application or address. The host firewall
+ * holds every one of them, and there a block beats an allow whichever came last: the target
+ * is blocked while this is not empty, and unblocking it takes removing them all.
+ */
+export function blockingRules(rules: readonly Rule[]): Rule[] {
+  return rules.filter(isBlockingRule);
 }

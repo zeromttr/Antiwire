@@ -29,9 +29,8 @@ import RecordDomainLookup from './RecordDomainLookup';
 import RecordSubdomains from './RecordSubdomains';
 import {
   canTargetRecordRule,
-  findRecordRule,
-  isBlockingRule,
   planRecordRuleToggle,
+  recordBlockingRules,
   recordRuleTarget,
   type RecordRuleKind,
 } from './rules/record-rules';
@@ -112,7 +111,7 @@ export const RecordInspector = memo(function RecordInspector({
    */
   const blockOptions = RULE_KINDS.filter((kind) => applicationRules || kind !== 'application').map(
     (kind) => {
-      const blocked = isBlockingRule(findRecordRule(kind, record, rules));
+      const blocked = recordBlockingRules(kind, record, rules).length > 0;
       const action = kindLabel(kind, blocked);
       return {
         kind,
@@ -144,23 +143,23 @@ export const RecordInspector = memo(function RecordInspector({
           plan.direction,
         );
         if (!ok) throw new Error('daemon rejected rule');
-        daemon.addToast(m.records_detail_toast_blocked_title(), plan.targetValue, 'var(--bad)');
       } else {
-        await api.removeRule(
-          plan.rule.id,
-          plan.rule.targetType,
-          plan.rule.targetValue,
-          plan.rule.action,
-        );
-        daemon.addToast(
-          m.records_detail_toast_unblocked_title(),
-          plan.rule.targetValue,
-          'var(--ok)',
-        );
+        for (const rule of plan.rules) {
+          await api.removeRule(rule.id, rule.targetType, rule.targetValue, rule.action);
+        }
       }
       await daemon.refreshRules();
+      daemon.addToast(
+        plan.op === 'add'
+          ? m.records_detail_toast_blocked_title()
+          : m.records_detail_toast_unblocked_title(),
+        recordRuleTarget(kind, record),
+        plan.op === 'add' ? 'var(--bad)' : 'var(--ok)',
+      );
       onmutated?.();
     } catch (error) {
+      // Some of the change may have reached the daemon: show what it holds now.
+      await daemon.refreshRules().catch(() => {});
       daemon.addToast(
         m.records_detail_toast_failed_title(),
         error instanceof Error ? error.message : String(error),

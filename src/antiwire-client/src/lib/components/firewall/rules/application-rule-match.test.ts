@@ -2,10 +2,11 @@ import { describe, expect, it } from 'bun:test';
 import type { Rule } from '#lib/types/index.ts';
 import {
   applicationRuleTarget,
-  findApplicationRule,
+  blockingRules,
+  findApplicationRules,
   hasExecutablePath,
   indexApplicationRules,
-  lookupApplicationRule,
+  lookupApplicationRules,
 } from './application-rule-match';
 
 function rule(overrides: Partial<Rule>): Rule {
@@ -27,12 +28,12 @@ describe('application-rule-match', () => {
     expect(applicationRuleTarget('C:\\Apps\\app.exe')).toBe('C:\\Apps\\app.exe');
   });
 
-  it('matches the last exact path rule only', () => {
+  it('finds every rule on the exact path, oldest first', () => {
     const path = 'C:\\Apps\\app.exe';
     const nameRule = rule({ id: 1, targetValue: 'app.exe' });
     const older = rule({ id: 2, targetValue: path, action: 'ALLOW' });
     const newer = rule({ id: 3, targetValue: path, action: 'BLOCK' });
-    expect(findApplicationRule([nameRule, older, newer], path)).toEqual(newer);
+    expect(findApplicationRules([nameRule, older, newer], path)).toEqual([older, newer]);
   });
 
   it('answers many lookups from one index, ignoring case and other rule types', () => {
@@ -40,9 +41,17 @@ describe('application-rule-match', () => {
     const edge = rule({ id: 2, targetValue: '/opt/apps/edge', action: 'ALLOW' });
     const domain = rule({ id: 3, targetType: 'DNS', targetValue: '/opt/apps/code' });
     const index = indexApplicationRules([chrome, edge, domain]);
-    expect(lookupApplicationRule(index, '/OPT/apps/chrome')).toEqual(chrome);
-    expect(lookupApplicationRule(index, '/opt/apps/edge')).toEqual(edge);
-    expect(lookupApplicationRule(index, '/opt/apps/code')).toBeUndefined();
-    expect(lookupApplicationRule(index, 'Chrome')).toBeUndefined();
+    expect(lookupApplicationRules(index, '/OPT/apps/chrome')).toEqual([chrome]);
+    expect(lookupApplicationRules(index, '/opt/apps/edge')).toEqual([edge]);
+    expect(lookupApplicationRules(index, '/opt/apps/code')).toEqual([]);
+    expect(lookupApplicationRules(index, 'Chrome')).toEqual([]);
+  });
+
+  it('keeps every blocking rule, whichever direction and wherever an allow sits', () => {
+    const inbound = rule({ id: 1, direction: 'INBOUND' });
+    const allow = rule({ id: 2, action: 'ALLOW' });
+    const outbound = rule({ id: 3, direction: 'OUTBOUND' });
+    expect(blockingRules([inbound, allow, outbound])).toEqual([inbound, outbound]);
+    expect(blockingRules([allow])).toEqual([]);
   });
 });

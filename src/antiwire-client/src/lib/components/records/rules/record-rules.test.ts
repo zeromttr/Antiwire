@@ -2,13 +2,10 @@ import { describe, expect, it } from 'bun:test';
 import type { ConnectionLog, Rule } from '#lib/types/index.ts';
 import {
   canTargetRecordRule,
-  findApplicationRule,
-  findDomainRule,
-  findIpRule,
-  isBlockingRule,
   normalizeDomainTarget,
   normalizeIpTarget,
   planRecordRuleToggle,
+  recordBlockingRules,
 } from './record-rules';
 
 function log(overrides: Partial<ConnectionLog> = {}): ConnectionLog {
@@ -72,44 +69,34 @@ describe('canTargetRecordRule', () => {
   });
 });
 
-describe('findApplicationRule', () => {
-  it('matches a rule by exact executable path only', () => {
-    const pathRule = rule({
-      id: 4,
-      targetType: 'APPLICATION',
-      targetValue: 'C:\\Program Files\\Google\\Chrome\\chrome.exe',
-    });
-    expect(findApplicationRule([pathRule], pathRule.targetValue)).toEqual(pathRule);
+describe('recordBlockingRules', () => {
+  const path = 'C:\\Program Files\\Google\\Chrome\\chrome.exe';
 
+  it('matches an application rule by exact executable path only', () => {
+    const pathRule = rule({ id: 4, targetType: 'APPLICATION', targetValue: path });
     const nameRule = rule({ id: 5, targetType: 'APPLICATION', targetValue: 'chrome.exe' });
+    expect(recordBlockingRules('application', log(), [nameRule, pathRule])).toEqual([pathRule]);
+    expect(recordBlockingRules('application', log(), [nameRule])).toEqual([]);
+  });
+
+  it('counts an application as blocked by an older block under a newer allow', () => {
+    const block = rule({ id: 1, targetType: 'APPLICATION', targetValue: path });
+    const allow = rule({ id: 2, targetType: 'APPLICATION', targetValue: path, action: 'ALLOW' });
+    expect(recordBlockingRules('application', log(), [block, allow])).toEqual([block]);
+  });
+
+  it('takes the newest rule on a domain, the same way the daemon does', () => {
+    const allow = rule({ id: 1, action: 'ALLOW' });
+    const block = rule({ id: 2, action: 'BLOCK' });
     expect(
-      findApplicationRule([nameRule], 'C:\\Program Files\\Google\\Chrome\\chrome.exe'),
-    ).toBeUndefined();
-  });
-
-  it('returns the last matching path rule', () => {
-    const path = 'C:\\Program Files\\Google\\Chrome\\chrome.exe';
-    const older = rule({ id: 1, targetType: 'APPLICATION', targetValue: path, action: 'ALLOW' });
-    const newer = rule({ id: 2, targetType: 'APPLICATION', targetValue: path, action: 'BLOCK' });
-    expect(findApplicationRule([older, newer], path)).toEqual(newer);
-  });
-});
-
-describe('findDomainRule / findIpRule', () => {
-  it('uses the latest matching rule, the same way the daemon does', () => {
-    const older = rule({ id: 1, action: 'ALLOW' });
-    const newer = rule({ id: 2, action: 'BLOCK' });
-    expect(findDomainRule([older, newer], 'ADS.example.com.')).toEqual(newer);
-    expect(isBlockingRule(newer)).toBe(true);
+      recordBlockingRules('domain', log({ domain: 'ADS.example.com.' }), [allow, block]),
+    ).toEqual([block]);
+    expect(recordBlockingRules('domain', log(), [block, allow])).toEqual([]);
   });
 
   it('matches a host IP against a stored /32 rule', () => {
-    const ipRule = rule({
-      id: 9,
-      targetType: 'IP',
-      targetValue: '93.184.216.34/32',
-    });
-    expect(findIpRule([ipRule], '93.184.216.34')).toEqual(ipRule);
+    const ipRule = rule({ id: 9, targetType: 'IP', targetValue: '93.184.216.34/32' });
+    expect(recordBlockingRules('ip', log(), [ipRule])).toEqual([ipRule]);
   });
 });
 
@@ -153,7 +140,7 @@ describe('planRecordRuleToggle', () => {
     expect(planRecordRuleToggle('domain', log(), [existing])).toEqual({
       op: 'remove',
       kind: 'domain',
-      rule: existing,
+      rules: [existing],
     });
   });
 
@@ -168,15 +155,20 @@ describe('planRecordRuleToggle', () => {
     ).toBeNull();
   });
 
-  it('removes the latest path rule, not a name-only chrome.exe rule', () => {
+  it('removes every block on the path, not a name-only chrome.exe rule', () => {
     const path = 'C:\\Program Files\\Google\\Chrome\\chrome.exe';
     const nameRule = rule({ id: 3, targetType: 'APPLICATION', targetValue: 'chrome.exe' });
-    const olderPath = rule({ id: 4, targetType: 'APPLICATION', targetValue: path });
-    const newerPath = rule({ id: 5, targetType: 'APPLICATION', targetValue: path });
-    expect(planRecordRuleToggle('application', log(), [nameRule, olderPath, newerPath])).toEqual({
+    const inbound = rule({
+      id: 4,
+      targetType: 'APPLICATION',
+      targetValue: path,
+      direction: 'INBOUND',
+    });
+    const outbound = rule({ id: 5, targetType: 'APPLICATION', targetValue: path });
+    expect(planRecordRuleToggle('application', log(), [nameRule, inbound, outbound])).toEqual({
       op: 'remove',
       kind: 'application',
-      rule: newerPath,
+      rules: [inbound, outbound],
     });
   });
 });
