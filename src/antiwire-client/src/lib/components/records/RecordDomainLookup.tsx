@@ -35,10 +35,20 @@ interface Props {
   connected: boolean;
 }
 
-/** Registry-supplied URLs pass safeWebUrl, so only http(s) ever reaches href. */
+/**
+ * Registry-supplied URLs pass safeWebUrl, so only https ever reaches href. The label is
+ * often generic ("Contact form"), so the address itself is the link's tooltip.
+ */
 function Link({ url, label }: { url: string; label: string }) {
+  const href = safeWebUrl(url);
   return (
-    <a className={styles.link} href={safeWebUrl(url)} target="_blank" rel="noreferrer noopener">
+    <a
+      className={styles.link}
+      href={href}
+      title={displayText(href)}
+      target="_blank"
+      rel="noreferrer noopener"
+    >
       {label}
       <ExternalLink size={11} strokeWidth={2} aria-hidden="true" />
     </a>

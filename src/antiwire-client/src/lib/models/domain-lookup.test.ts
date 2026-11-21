@@ -161,10 +161,22 @@ describe('registration extras', () => {
 
   test('only opens web and mail links', () => {
     expect(safeWebUrl('https://registrar.example/abuse')).toBe('https://registrar.example/abuse');
-    expect(safeWebUrl('http://www.markmonitor.com')).toBe('http://www.markmonitor.com/');
-    expect(safeWebUrl('javascript:alert(1)')).toBe('');
-    expect(safeWebUrl('file:///etc/passwd')).toBe('');
-    expect(safeWebUrl('not a url')).toBe('');
+    // WHOIS lists many registrars under http; the link opens over https.
+    expect(safeWebUrl('http://www.markmonitor.com')).toBe('https://www.markmonitor.com/');
+    for (const url of [
+      'javascript:alert(1)',
+      'file:///etc/passwd',
+      'not a url',
+      'https://trusted.example@evil.example/',
+      'https://user:secret@registrar.example/',
+      'https://localhost/admin',
+      'https://127.0.0.1/',
+      'http://192.168.1.1/apply.cgi',
+      'https://2130706433/',
+      'https://[::1]/',
+    ]) {
+      expect([url, safeWebUrl(url)]).toEqual([url, '']);
+    }
     expect(safeMailto('abuse@registrar.example')).toBe('mailto:abuse@registrar.example');
     expect(safeMailto('abuse@registrar.example?cc=x@y.z')).toBe('');
     expect(safeMailto('REDACTED')).toBe('');
