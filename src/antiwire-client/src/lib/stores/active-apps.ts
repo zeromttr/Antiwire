@@ -43,6 +43,7 @@ class ActiveAppsStore extends Reactive {
   #holders = 0;
   #timer: ReturnType<typeof setInterval> | null = null;
   #stopForeground: (() => void) | null = null;
+  #stopWindowWatch: (() => void) | null = null;
   #inFlight = false;
   #lastLoad = 0;
 
@@ -61,7 +62,7 @@ class ActiveAppsStore extends Reactive {
   }
 
   #load = async () => {
-    if (this.#inFlight || document.hidden || !daemon.state.connected) return;
+    if (this.#inFlight || !windowActivity.visible || !daemon.state.connected) return;
     this.#inFlight = true;
     this.#lastLoad = Date.now();
     try {
@@ -86,8 +87,20 @@ class ActiveAppsStore extends Reactive {
     }
   };
 
-  #onVisible = () => {
-    if (!document.hidden) void this.#load();
+  /**
+   * Runs the timer only while the window is on screen, so a window minimized or hidden to
+   * the tray does not wake every 2 s, and fetches at once when it comes back.
+   * `document.hidden` alone misses the tray (see window-activity.ts).
+   */
+  #onWindowChange = () => {
+    const visible = windowActivity.visible;
+    if (visible && !this.#timer) {
+      this.#timer = setInterval(this.#tick, ACTIVE_APPS_POLL_MS);
+      void this.#load();
+    } else if (!visible && this.#timer) {
+      clearInterval(this.#timer);
+      this.#timer = null;
+    }
   };
 
   /** Ticks at the foreground pace; a background window skips ticks until its own pace is due. */
@@ -99,15 +112,16 @@ class ActiveAppsStore extends Reactive {
 
   #start() {
     void this.#load();
-    this.#timer = setInterval(this.#tick, ACTIVE_APPS_POLL_MS);
-    document.addEventListener('visibilitychange', this.#onVisible);
+    if (windowActivity.visible) this.#timer = setInterval(this.#tick, ACTIVE_APPS_POLL_MS);
+    this.#stopWindowWatch = windowActivity.subscribe(this.#onWindowChange);
     this.#stopForeground = windowActivity.onForeground(() => void this.#load());
   }
 
   #stop() {
     if (this.#timer) clearInterval(this.#timer);
     this.#timer = null;
-    document.removeEventListener('visibilitychange', this.#onVisible);
+    this.#stopWindowWatch?.();
+    this.#stopWindowWatch = null;
     this.#stopForeground?.();
     this.#stopForeground = null;
     // Polls stop here, so a later view would otherwise join old points to new ones.
