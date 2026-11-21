@@ -5,7 +5,7 @@ import {
   hasExecutablePath,
   isBlockingRule,
 } from '#lib/components/firewall/rules/application-rule-match.ts';
-import { isValidDomain, isValidIp } from '#lib/utils/network-target.ts';
+import { canonicalDomain, isValidDomain, isValidIp } from '#lib/utils/network-target.ts';
 import type { ConnectionLog, Rule, RuleDirection } from '#lib/types/index.ts';
 
 export type RecordRuleKind = 'application' | 'domain' | 'ip';
@@ -30,8 +30,9 @@ function ruleTypeOf(rule: Rule): string {
   return (rule.targetType || '').toUpperCase();
 }
 
+/** A domain the way the daemon stores a rule's: lowercase punycode, no trailing dot. */
 export function normalizeDomainTarget(value: string): string {
-  return value.trim().replace(/\.+$/, '').toLowerCase();
+  return canonicalDomain(value) ?? value.trim().replace(/\.+$/, '').toLowerCase();
 }
 
 export function normalizeIpTarget(value: string): string {

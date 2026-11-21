@@ -47,6 +47,10 @@ describe('normalize targets', () => {
     expect(normalizeDomainTarget('  Ads.Example.COM. ')).toBe('ads.example.com');
   });
 
+  it('compares an internationalized domain in the punycode the daemon stores', () => {
+    expect(normalizeDomainTarget('пример.рф')).toBe('xn--e1afmkfd.xn--p1ai');
+  });
+
   it('treats host IPs and /32 networks as the same target', () => {
     expect(normalizeIpTarget('93.184.216.34/32')).toBe('93.184.216.34');
     expect(normalizeIpTarget('93.184.216.34')).toBe('93.184.216.34');
@@ -92,6 +96,11 @@ describe('recordBlockingRules', () => {
       recordBlockingRules('domain', log({ domain: 'ADS.example.com.' }), [allow, block]),
     ).toEqual([block]);
     expect(recordBlockingRules('domain', log(), [block, allow])).toEqual([]);
+  });
+
+  it('matches an internationalized domain against its punycode rule', () => {
+    const block = rule({ id: 3, targetValue: 'xn--e1afmkfd.xn--p1ai' });
+    expect(recordBlockingRules('domain', log({ domain: 'пример.рф' }), [block])).toEqual([block]);
   });
 
   it('matches a host IP against a stored /32 rule', () => {
