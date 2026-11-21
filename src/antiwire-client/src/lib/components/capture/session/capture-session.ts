@@ -280,6 +280,8 @@ export class CaptureSessionController extends TrackedReactive {
     this.resetCapturedPackets();
     this.sessionStartedAt = this.now();
     this.recordedSessionKey = '';
+    // The last capture's failed polls are not this one's.
+    this.pollFailures = 0;
     this.events.persistConfiguration({ ...this.configuration });
     try {
       this.captureId = await this.ipc.startCapture({
@@ -473,6 +475,8 @@ export class CaptureSessionController extends TrackedReactive {
         this.captureState = 'faulted';
         this.capturing = false;
         this.stopPolling();
+        // Forgotten, or every later visit would restore it and fault again.
+        this.events.rememberActiveCapture(null);
         this.finalizeSession(this.texts.unavailableOutcome());
       }
     } finally {
@@ -498,12 +502,11 @@ export class CaptureSessionController extends TrackedReactive {
     this.captureId = storedId;
     this.captureState = 'starting';
     this.capturing = true;
-    try {
-      await this.beginPacketStream();
-      await this.pollStatus();
-    } catch {
-      this.events.rememberActiveCapture(null);
-    }
+    this.pollFailures = 0;
+    // Neither rejects: a stream that will not open is reported, and a capture the daemon
+    // no longer knows faults the session after a few polls, which forgets it.
+    await this.beginPacketStream();
+    await this.pollStatus();
   }
 
   private async beginPacketStream(): Promise<void> {

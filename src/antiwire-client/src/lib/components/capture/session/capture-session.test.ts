@@ -677,4 +677,29 @@ describe('a capture across tab switches and failures', () => {
 
     expect(controller.capturedPackets.map((item) => item.sequence)).toEqual([1, 2]);
   });
+
+  it('forgets a restored capture the daemon no longer knows, instead of faulting on every visit', async () => {
+    let stored: string | null = 'cap-gone';
+    const { controller } = createHarness(
+      {
+        getStatus: async () => {
+          throw new Error('unknown capture');
+        },
+      },
+      {
+        readActiveCapture: () => stored,
+        rememberActiveCapture: (captureId) => {
+          stored = captureId;
+        },
+      },
+    );
+    controller.mount(true);
+    await settle();
+    // The first poll came with the restore; two more reach the fault threshold.
+    await controller.pollStatus();
+    await controller.pollStatus();
+
+    expect(controller.captureState).toBe('faulted');
+    expect(stored).toBeNull();
+  });
 });
