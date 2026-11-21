@@ -630,7 +630,9 @@ export class RecordsWorkspace extends TrackedReactive {
     this.suspended = true;
     if (this.newRecordTimer) clearTimeout(this.newRecordTimer);
     this.newRecordTimer = null;
+    // No timer is left to end the highlights, so they end now.
     this.newRecordExpiry.clear();
+    if (this.newRecordKeys.size > 0) this.newRecordKeys = new Set();
     if (this.filterDebounceTimer) {
       clearTimeout(this.filterDebounceTimer);
       this.filterDebounceTimer = null;
