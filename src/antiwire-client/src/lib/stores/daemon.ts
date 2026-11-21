@@ -639,8 +639,8 @@ export class DaemonStore extends Reactive {
     orderBy?: string;
     sortDescending?: boolean;
     protocolFilter?: string;
-  }): Promise<boolean> => {
-    if (!this.#state.connected) return false;
+  }): Promise<void> => {
+    if (!this.#state.connected) return;
     const fetchId = ++this.#analyticsFetchId;
     try {
       const [page, countryStatistics] = await Promise.all([
@@ -659,11 +659,10 @@ export class DaemonStore extends Reactive {
         }),
         api.getCountryStatistics(),
       ]);
-      if (fetchId !== this.#analyticsFetchId) return false;
+      if (fetchId !== this.#analyticsFetchId) return;
       this.#patch({ analyticsLogs: [...page.logs], analyticsCountryStatistics: countryStatistics });
-      return true;
     } catch (e) {
-      if (fetchId !== this.#analyticsFetchId) return false;
+      if (fetchId !== this.#analyticsFetchId) return;
       debugError('daemon', 'loadConnectionLogs:failed', e);
       throw e;
     }
