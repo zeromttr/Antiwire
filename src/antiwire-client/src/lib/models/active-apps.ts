@@ -19,8 +19,8 @@ export interface ActiveAppsPage {
   available: boolean;
 }
 
-/** Rows visible before the list scrolls; matches Top applications so the panels line up. */
-export const ACTIVE_APPS_VISIBLE_ROWS = 5;
+/** Rows the list shows at least; it grows with the panel's height beyond that. */
+export const ACTIVE_APPS_MIN_ROWS = 5;
 /** How often the Dashboard refreshes the list; also the daemon's rate window. */
 export const ACTIVE_APPS_POLL_MS = 2_000;
 /** Poll pace while the window is unfocused. */

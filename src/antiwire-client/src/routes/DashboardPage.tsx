@@ -39,7 +39,7 @@ import {
   type AverageDelta,
 } from '#lib/models/dashboard-stats.ts';
 import {
-  TOP_APPS_VISIBLE_ROWS,
+  TOP_APPS_MIN_ROWS,
   TOP_APPS_WINDOW_SECONDS,
   topApplications,
   type TopApp,
@@ -287,18 +287,20 @@ const HeatmapSection = memo(function HeatmapSection() {
     [weekOffset],
   );
   return (
-    <ErrorBoundary kind="chart">
-      <ActivityHeatmap
-        buckets={week.buckets}
-        weekStartSec={week.weekStartSec}
-        loading={week.loading}
-        canGoPrev={weekOffset > -MAX_ACTIVITY_HISTORY_WEEKS}
-        canGoNext={weekOffset < 0}
-        onPrev={onPrev}
-        onNext={onNext}
-        onSelectDate={onSelectDate}
-      />
-    </ErrorBoundary>
+    <div className={styles.heatmap}>
+      <ErrorBoundary kind="chart">
+        <ActivityHeatmap
+          buckets={week.buckets}
+          weekStartSec={week.weekStartSec}
+          loading={week.loading}
+          canGoPrev={weekOffset > -MAX_ACTIVITY_HISTORY_WEEKS}
+          canGoNext={weekOffset < 0}
+          onPrev={onPrev}
+          onNext={onNext}
+          onSelectDate={onSelectDate}
+        />
+      </ErrorBoundary>
+    </div>
   );
 });
 
@@ -375,7 +377,11 @@ const TopApplications = memo(function TopApplications({
 
   return (
     <>
-      <section className={clsx('panel', styles.topApps)} aria-labelledby="top-apps-title">
+      <section
+        className={clsx('panel', styles.topApps)}
+        aria-labelledby="top-apps-title"
+        data-motion-stage="3"
+      >
         <div className={styles.sectionHeader}>
           <h2 className={styles.sectionTitle} id="top-apps-title">
             {m.dashboard_top_apps_title()}
@@ -387,7 +393,7 @@ const TopApplications = memo(function TopApplications({
           </Link>
         </div>
         {topApps === null ? (
-          Array.from({ length: TOP_APPS_VISIBLE_ROWS }, (_, index) => (
+          Array.from({ length: TOP_APPS_MIN_ROWS }, (_, index) => (
             <div key={index} className={clsx(styles.appRow, styles.placeholder)} aria-hidden="true">
               <span className={styles.phAvatar}></span>
               <span className={styles.phText}></span>
@@ -398,7 +404,7 @@ const TopApplications = memo(function TopApplications({
         ) : topApps.length === 0 ? (
           <p className={styles.appsEmpty}>{m.dashboard_top_apps_empty()}</p>
         ) : (
-          <ScrollFade visibleRows={TOP_APPS_VISIBLE_ROWS} rowHeight={44} bleed={8}>
+          <ScrollFade minRows={TOP_APPS_MIN_ROWS} rowHeight={44} bleed={8}>
             {topApps.map((app) => (
               <TopAppRow
                 key={app.path || app.name}
@@ -482,20 +488,24 @@ export default function DashboardPage() {
     <div className={styles.page} data-testid="page-dashboard" data-page-motion="dashboard">
       <div className={clsx(styles.scroll, 'scroll')}>
         <CollectorNotice />
-        <div className={clsx(styles.statStrip, 'panel')} data-motion-stage="1">
-          <RateCell direction="download" />
-          <RateCell direction="upload" />
-          <ConnectionsCell />
-          <BlockedCell />
-        </div>
+        <div className={styles.layout}>
+          <div className={clsx(styles.statStrip, 'panel')} data-motion-stage="1">
+            <RateCell direction="download" />
+            <RateCell direction="upload" />
+            <ConnectionsCell />
+            <BlockedCell />
+          </div>
 
-        <ThroughputPanel Chart={Chart} />
+          <ThroughputPanel Chart={Chart} />
 
-        <HeatmapSection />
+          <HeatmapSection />
 
-        <div className={styles.bottomGrid} data-motion-stage="3">
           <TopApplications connected={connected} onOpen={openAppRecords} />
-          <ActiveApplicationsPanel connected={connected} onOpen={openAppRecords} />
+          <ActiveApplicationsPanel
+            className={styles.activeApps}
+            connected={connected}
+            onOpen={openAppRecords}
+          />
         </div>
       </div>
     </div>

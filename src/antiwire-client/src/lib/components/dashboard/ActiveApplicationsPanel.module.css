@@ -1,4 +1,7 @@
 .active-apps {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
   padding: 16px 18px;
 }
 

@@ -3,8 +3,8 @@ import type { AppSummary } from '#lib/types/index.ts';
 /** Rolling window for the Dashboard's top applications. */
 export const TOP_APPS_WINDOW_SECONDS = 24 * 60 * 60;
 export const TOP_APPS_LIMIT = 10;
-/** Rows visible before the list scrolls; matches Active now so the panels line up. */
-export const TOP_APPS_VISIBLE_ROWS = 5;
+/** Rows the list shows at least; it grows with the panel's height beyond that. */
+export const TOP_APPS_MIN_ROWS = 5;
 
 export interface TopApp {
   name: string;

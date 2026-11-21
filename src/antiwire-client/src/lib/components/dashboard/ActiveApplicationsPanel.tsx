@@ -17,7 +17,7 @@ import { AppAvatar } from '#lib/components/ui/AppAvatar.tsx';
 import { ScrollFade } from '#lib/components/ui/ScrollFade.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import {
-  ACTIVE_APPS_VISIBLE_ROWS,
+  ACTIVE_APPS_MIN_ROWS,
   destinationSummary,
   isNewlyActive,
   rankActiveApps,
@@ -32,6 +32,8 @@ import styles from './ActiveApplicationsPanel.module.css';
 interface Props {
   connected: boolean;
   onOpen: (applicationName: string) => void;
+  /** Places the panel in the page's layout; the list fills whatever height it gets. */
+  className?: string;
 }
 
 function nowMs(): number {
@@ -145,6 +147,7 @@ function useListMotion(keys: readonly string[]) {
 export const ActiveApplicationsPanel = memo(function ActiveApplicationsPanel({
   connected,
   onOpen,
+  className,
 }: Props) {
   const page = useSelector(activeApps, (store) => store.page);
   const fetchedAt = useSelector(activeApps, (store) => store.fetchedAt);
@@ -193,7 +196,11 @@ export const ActiveApplicationsPanel = memo(function ActiveApplicationsPanel({
   }, [connected]);
 
   return (
-    <section className={clsx('panel', styles.activeApps)} aria-labelledby="active-apps-title">
+    <section
+      className={clsx('panel', styles.activeApps, className)}
+      aria-labelledby="active-apps-title"
+      data-motion-stage="3"
+    >
       <div className={styles.sectionHeader}>
         <h2 className={styles.sectionTitle} id="active-apps-title">
           {m.dashboard_active_title()}
@@ -214,7 +221,7 @@ export const ActiveApplicationsPanel = memo(function ActiveApplicationsPanel({
       </div>
 
       {page === null ? (
-        Array.from({ length: ACTIVE_APPS_VISIBLE_ROWS }, (_, index) => (
+        Array.from({ length: ACTIVE_APPS_MIN_ROWS }, (_, index) => (
           <div key={index} className={clsx(styles.row, styles.placeholder)} aria-hidden="true">
             <span className={styles.phAvatar}></span>
             <span className={styles.phLines}>
@@ -229,7 +236,7 @@ export const ActiveApplicationsPanel = memo(function ActiveApplicationsPanel({
       ) : rows.length === 0 ? (
         <p className={styles.note}>{m.dashboard_active_empty()}</p>
       ) : (
-        <ScrollFade visibleRows={ACTIVE_APPS_VISIBLE_ROWS} rowHeight={44} bleed={8}>
+        <ScrollFade minRows={ACTIVE_APPS_MIN_ROWS} rowHeight={44} bleed={8}>
           <ul
             className={styles.rows}
             onPointerEnter={holdOrder}
