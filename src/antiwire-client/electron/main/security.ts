@@ -6,6 +6,7 @@ import {
   contentSecurityPolicyFor,
   externalUrl,
   isAppUrlFor,
+  isDevSocketUrl,
 } from './app-url';
 
 export { APP_HOST, APP_ORIGIN, APP_SCHEME };
@@ -96,7 +97,7 @@ function hardenOneSession(ses: Session, permissions: ReadonlySet<string>): void 
       url.startsWith('data:') ||
       url.startsWith('blob:') ||
       url.startsWith('devtools:') ||
-      (DEV_SERVER_URL !== undefined && url.startsWith('ws:'));
+      isDevSocketUrl(url, DEV_SERVER_URL);
     callback({ cancel: !allowed });
   });
   if (DEV_SERVER_URL) {

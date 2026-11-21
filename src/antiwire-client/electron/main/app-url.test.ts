@@ -4,6 +4,7 @@ import {
   contentSecurityPolicyFor,
   externalUrl,
   isAppUrlFor,
+  isDevSocketUrl,
   resolveInside,
   withStyleNonce,
 } from './app-url';
@@ -64,11 +65,24 @@ describe('externalUrl', () => {
   });
 });
 
+describe('isDevSocketUrl', () => {
+  it("allows only the dev server's own socket", () => {
+    expect(isDevSocketUrl('ws://localhost:5173/', DEV)).toBe(true);
+    expect(isDevSocketUrl('ws://localhost:5173/?token=x', DEV)).toBe(true);
+    for (const url of ['ws://localhost:5174/', 'ws://evil.example/', 'wss://localhost:5173/']) {
+      expect([url, isDevSocketUrl(url, DEV)]).toEqual([url, false]);
+    }
+    expect(isDevSocketUrl('ws://localhost:5173/', undefined)).toBe(false);
+  });
+});
+
 describe('contentSecurityPolicyFor', () => {
   it('allows inline script only in dev', () => {
     expect(contentSecurityPolicyFor(false, undefined)).toContain("script-src 'self';");
     expect(contentSecurityPolicyFor(true, DEV)).toContain("script-src 'self' 'unsafe-inline'");
-    expect(contentSecurityPolicyFor(true, DEV)).toContain('http://localhost:5173 ws:');
+    expect(contentSecurityPolicyFor(true, DEV)).toContain(
+      "connect-src 'self' http://localhost:5173 ws://localhost:5173;",
+    );
   });
 
   it('allows inline styles only in dev, or with the document nonce', () => {
