@@ -64,14 +64,15 @@ Shipped in the application:
 
 | Package | Version | License |
 | --- | --- | --- |
-| [electron](https://github.com/electron/electron) | 45.2.1 | MIT |
+| [electron](https://github.com/electron/electron) | 45.5.0 | MIT |
 | [react, react-dom](https://github.com/facebook/react) | 19.3.1 | MIT |
-| [react-router](https://github.com/remix-run/react-router) | 8.5.1 | MIT |
+| [react-router](https://github.com/remix-run/react-router) | 8.5.3 | MIT |
 | [@radix-ui/react-alert-dialog, @radix-ui/react-dialog](https://github.com/radix-ui/primitives) | 1.2.1, 1.3.1 | MIT |
-| [@tanstack/react-virtual](https://github.com/TanStack/virtual) | 3.14.24 | MIT |
-| [lucide-react](https://github.com/lucide-icons/lucide) | 1.66.0 | ISC |
+| [@tanstack/react-virtual](https://github.com/TanStack/virtual) | 3.14.28 | MIT |
+| [@visx/curve, @visx/gradient, @visx/shape](https://github.com/airbnb/visx) | 4.0.0 | MIT |
+| [lucide-react](https://github.com/lucide-icons/lucide) | 1.81.0 | ISC |
 | [clsx](https://github.com/lukeed/clsx) | 2.1.1 | MIT |
-| [@inlang/paraglide-js](https://github.com/opral/paraglide-js) | 2.29.3 | MIT |
+| [@inlang/paraglide-js](https://github.com/opral/paraglide-js) | 3.2.2 | MIT |
 | [@grpc/grpc-js, @grpc/proto-loader](https://github.com/grpc/grpc-node) | 1.14.7, 0.8.1 | Apache-2.0 |
 | [zod](https://github.com/colinhacks/zod) | 4.6.7 | MIT |
 
@@ -85,18 +86,17 @@ Build and development tools (not shipped):
 | [electron-builder](https://github.com/electron-userland/electron-builder) | 26.18.0 | MIT |
 | [electron-vite](https://github.com/alex8088/electron-vite) | 6.0.0 | MIT |
 | [@electron/fuses](https://github.com/electron/fuses) | 2.1.3 | MIT |
-| [vite](https://github.com/vitejs/vite) | 8.3.5 | MIT |
-| [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react) | 6.1.2 | MIT |
+| [vite](https://github.com/vitejs/vite) | 8.3.8 | MIT |
+| [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react) | 6.3.0 | MIT |
 | [typescript](https://github.com/microsoft/TypeScript) | 6.0.2 | Apache-2.0 |
-| [eslint](https://github.com/eslint/eslint), [@eslint/js](https://github.com/eslint/eslint) | 10.14.0, 10.0.1 | MIT |
+| [eslint](https://github.com/eslint/eslint), [@eslint/js](https://github.com/eslint/eslint) | 10.15.0, 10.0.1 | MIT |
 | [eslint-plugin-react-hooks](https://github.com/facebook/react) | 7.1.1 | MIT |
-| [typescript-eslint](https://github.com/typescript-eslint/typescript-eslint) | 8.72.1 | MIT |
-| [globals](https://github.com/sindresorhus/globals) | 17.13.0 | MIT |
-| [prettier](https://github.com/prettier/prettier) | 3.9.10 | MIT |
-| [@inlang/plugin-m-function-matcher](https://github.com/opral/inlang) | 2.4.0 | MIT |
-| [@inlang/plugin-message-format](https://github.com/opral/inlang) | 4.5.6 | MIT |
-| [@playwright/test](https://github.com/microsoft/playwright) | 1.64.1 | Apache-2.0 |
-| [@types/node](https://github.com/DefinitelyTyped/DefinitelyTyped), [@types/react, @types/react-dom](https://github.com/DefinitelyTyped/DefinitelyTyped) | 26.6.5, 19.3.0 | MIT |
+| [typescript-eslint](https://github.com/typescript-eslint/typescript-eslint) | 8.74.0 | MIT |
+| [globals](https://github.com/sindresorhus/globals) | 17.14.0 | MIT |
+| [@inlang/plugin-m-function-matcher](https://github.com/opral/inlang) | 2.4.4 | MIT |
+| [@inlang/plugin-message-format](https://github.com/opral/inlang) | 4.6.2 | MIT |
+| [@playwright/test](https://github.com/microsoft/playwright) | 1.65.1 | Apache-2.0 |
+| [@types/node](https://github.com/DefinitelyTyped/DefinitelyTyped), [@types/react, @types/react-dom](https://github.com/DefinitelyTyped/DefinitelyTyped) | 26.6.6, 19.3.3, 19.3.0 | MIT |
 | [bun-types](https://github.com/oven-sh/bun) | 1.4.5 | MIT |
 
 ## Rust crates
