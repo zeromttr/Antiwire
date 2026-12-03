@@ -8,19 +8,8 @@ interface Props {
   rows?: number;
 }
 
-const GRID_CELLS = [
-  'app',
-  'host',
-  'sip',
-  'ip',
-  'port',
-  'proto',
-  'state',
-  'up',
-  'down',
-  'seen',
-  'geo',
-];
+/** One placeholder per column of `.grid-row`. */
+const GRID_CELLS = Array.from({ length: 11 }, (_, index) => index);
 
 export const RecordsPanelSkeleton = memo(function RecordsPanelSkeleton({
   variant,
@@ -29,7 +18,7 @@ export const RecordsPanelSkeleton = memo(function RecordsPanelSkeleton({
   const indexes = Array.from({ length: rows }, (_, index) => index);
   if (variant === 'sidebar') {
     return (
-      <div className={clsx(styles.skeletonList, styles.sidebar)} aria-hidden="true">
+      <div className={styles.skeletonList} aria-hidden="true">
         {indexes.map((index) => (
           <div key={index} className={clsx(styles.skeletonRow, styles.sidebarRow)}>
             <Shimmer className={styles.avatar} />
@@ -41,11 +30,11 @@ export const RecordsPanelSkeleton = memo(function RecordsPanelSkeleton({
     );
   }
   return (
-    <div className={clsx(styles.skeletonList, styles.grid)} aria-hidden="true">
+    <div className={styles.skeletonList} aria-hidden="true">
       {indexes.map((index) => (
         <div key={index} className={clsx(styles.skeletonRow, styles.gridRow)}>
           {GRID_CELLS.map((cell) => (
-            <Shimmer key={cell} className={clsx(styles.cell, styles[cell])} />
+            <Shimmer key={cell} className={styles.cell} />
           ))}
         </div>
       ))}
