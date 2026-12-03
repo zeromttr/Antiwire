@@ -44,6 +44,8 @@ function workspace(options?: {
   rules?: Rule[];
   countryRules?: CountryRule[];
   appSummaries?: AppSummary[];
+  rulesLoaded?: boolean;
+  appSummariesLoaded?: boolean;
   applicationRulesSupported?: boolean;
   client?: Partial<FirewallApiClient>;
 }) {
@@ -61,6 +63,12 @@ function workspace(options?: {
     },
     get appSummaries() {
       return options?.appSummaries ?? [];
+    },
+    get rulesLoaded() {
+      return options?.rulesLoaded ?? true;
+    },
+    get appSummariesLoaded() {
+      return options?.appSummariesLoaded ?? true;
     },
     get applicationRulesSupported() {
       return options?.applicationRulesSupported ?? true;
@@ -273,6 +281,26 @@ describe('FirewallWorkspace.confirmRemoveRule', () => {
 });
 
 describe('FirewallWorkspace lists', () => {
+  test('every list waits for the rules before it shows rows or its empty text', () => {
+    const { fw } = workspace({ rulesLoaded: false });
+    for (const type of fw.listTypes) {
+      fw.setListType(type);
+      expect(fw.listLoading).toBe(true);
+    }
+  });
+
+  test('the applications wait for either answer with the applications', async () => {
+    const { fw } = workspace({ appSummariesLoaded: false });
+    expect(fw.listLoading).toBe(true);
+    fw.setListType('Domain');
+    expect(fw.listLoading).toBe(false);
+    fw.setListType('Application');
+    await fw.refreshSummaries();
+    expect(fw.listLoading).toBe(false);
+
+    expect(workspace().fw.listLoading).toBe(false);
+  });
+
   test('filters visible apps from the summary snapshot', () => {
     const { fw } = workspace({
       appSummaries: [

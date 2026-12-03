@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { Reactive, readSelection, shallowEqual, type Selection } from './reactive.ts';
+import { flushChanges, Reactive, readSelection, shallowEqual, type Selection } from './reactive.ts';
 
 class Counter extends Reactive {
   count = 0;
@@ -21,6 +21,31 @@ describe('Reactive', () => {
     await Promise.resolve();
     expect(calls).toBe(1);
     expect(counter.count).toBe(3);
+  });
+
+  test('flushChanges notifies at once, and the microtask does not notify again', async () => {
+    const counter = new Counter();
+    let calls = 0;
+    counter.subscribe(() => calls++);
+    counter.bump();
+    counter.bump();
+    flushChanges();
+    expect(calls).toBe(1);
+    await Promise.resolve();
+    expect(calls).toBe(1);
+  });
+
+  test('a change after flushChanges is still notified', async () => {
+    const counter = new Counter();
+    let calls = 0;
+    counter.subscribe(() => calls++);
+    counter.bump();
+    flushChanges();
+    counter.bump();
+    await Promise.resolve();
+    expect(calls).toBe(2);
+    flushChanges();
+    expect(calls).toBe(2);
   });
 
   test('version changes on every change and unsubscribe stops notifications', async () => {

@@ -2,6 +2,7 @@ import clsx from 'clsx';
 import { ChevronDown, Search, X } from 'lucide-react';
 import type { ChangeEvent, KeyboardEvent, ReactNode } from 'react';
 import { m } from '#lib/i18n/messages.ts';
+import { flushChanges } from '#lib/state/reactive.ts';
 import styles from './SearchBox.module.css';
 
 type SearchBoxVariant = 'field' | 'panel-header';
@@ -63,6 +64,8 @@ export function SearchBox({
     onValueChange?.(next);
     onInput?.(event);
     onChange?.(next);
+    // Or a field bound to a store loses its caret.
+    flushChanges();
   }
 
   function clear() {

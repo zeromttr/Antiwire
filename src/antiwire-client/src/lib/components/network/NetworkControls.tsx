@@ -8,6 +8,7 @@ import ChoiceCard from '#lib/components/ui/ChoiceCard.tsx';
 import Button from '#lib/components/ui/Button.tsx';
 import Status from '#lib/components/ui/Status.tsx';
 import { m } from '#lib/i18n/messages.ts';
+import { flushChanges } from '#lib/state/reactive.ts';
 import { rangeHelpText } from './list/network-list';
 import type { NetworkWorkspace } from './network-workspace';
 import styles from './NetworkControls.module.css';
@@ -84,7 +85,11 @@ export function NetworkControls({ net }: Props) {
               aria-label={m.network_custom_cidr_aria()}
               placeholder={m.network_custom_cidr_placeholder()}
               value={net.customCidr}
-              onChange={(event) => setField(net, 'customCidr', event.currentTarget.value)}
+              onChange={(event) => {
+                setField(net, 'customCidr', event.currentTarget.value);
+                // Or the field loses its caret.
+                flushChanges();
+              }}
               spellCheck={false}
               autoComplete="off"
             />

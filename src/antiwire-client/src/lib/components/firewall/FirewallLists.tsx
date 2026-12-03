@@ -8,6 +8,7 @@ import VirtualScrollList from '#lib/components/ui/VirtualScrollList.tsx';
 import AppAvatar from '#lib/components/ui/AppAvatar.tsx';
 import EmptyState from '#lib/components/ui/EmptyState.tsx';
 import Toggle from '#lib/components/ui/Toggle.tsx';
+import Shimmer from '#lib/components/ui/Shimmer.tsx';
 import { displayText } from '#lib/utils/index.ts';
 import { recordsApplicationUrl } from '#lib/utils/records-url.ts';
 import { navigate } from '#lib/navigation.ts';
@@ -39,6 +40,8 @@ interface Props {
   apps: readonly FirewallAppRow[];
   rules: readonly Rule[];
   countryRules: readonly CountryRule[];
+  /** The daemon has not answered yet: placeholder rows instead of the list or its empty text. */
+  loading: boolean;
   emptyText: string;
   connected: boolean;
   togglingAppKey: string | null;
@@ -54,6 +57,9 @@ interface Props {
 
 const APP_GRID = { gridTemplateColumns: APP_GRID_COLUMNS };
 const RULE_GRID = { gridTemplateColumns: RULE_GRID_COLUMNS };
+const APP_PLACEHOLDER_ROW = { ...APP_GRID, height: APP_ROW_HEIGHT };
+const RULE_PLACEHOLDER_ROW = { ...RULE_GRID, height: RULE_ROW_HEIGHT };
+const PLACEHOLDER_ROWS = Array.from({ length: 14 }, (_, index) => index);
 
 function isBlock(action: string): boolean {
   return action.toLowerCase().includes('block');
@@ -216,11 +222,51 @@ const NetworkRuleRow = memo(function NetworkRuleRow({
   );
 });
 
+/** Rows in the shape of the list's own, shimmering while the daemon has not answered. */
+function PlaceholderRows({ applications }: { applications: boolean }) {
+  return (
+    <div className={styles.placeholder} aria-hidden="true">
+      {PLACEHOLDER_ROWS.map((index) =>
+        applications ? (
+          <div key={index} className={styles['rules-row']} style={APP_PLACEHOLDER_ROW}>
+            <div className={styles['app-identity']}>
+              <Shimmer className={styles['placeholder-avatar']} />
+              <div className={styles['placeholder-meta']}>
+                <Shimmer className={clsx(styles['placeholder-line'], styles['placeholder-name'])} />
+                <Shimmer className={clsx(styles['placeholder-line'], styles['placeholder-path'])} />
+              </div>
+            </div>
+            <Shimmer className={clsx(styles['placeholder-line'], styles['placeholder-count'])} />
+            <div className={styles.traffic}>
+              <Shimmer className={styles['placeholder-bar']} />
+              <Shimmer
+                className={clsx(styles['placeholder-line'], styles['placeholder-traffic'])}
+              />
+            </div>
+            <div className={styles.access}>
+              <Shimmer className={clsx(styles['placeholder-line'], styles['placeholder-status'])} />
+              <Shimmer className={styles['placeholder-toggle']} />
+            </div>
+          </div>
+        ) : (
+          <div key={index} className={styles['rules-row']} style={RULE_PLACEHOLDER_ROW}>
+            <Shimmer className={clsx(styles['placeholder-line'], styles['placeholder-target'])} />
+            <Shimmer className={clsx(styles['placeholder-line'], styles['placeholder-status'])} />
+            <Shimmer className={clsx(styles['placeholder-line'], styles['placeholder-detail'])} />
+            <Shimmer className={clsx(styles['placeholder-line'], styles['placeholder-detail'])} />
+          </div>
+        ),
+      )}
+    </div>
+  );
+}
+
 export function FirewallLists({
   listType,
   apps,
   rules,
   countryRules,
+  loading,
   emptyText,
   connected,
   togglingAppKey,
@@ -300,13 +346,17 @@ export function FirewallLists({
             {m.firewall_toggle_app_aria({ name: m.firewall_tab_applications() })}
           </span>
         </div>
-        <VirtualScrollList
-          items={apps}
-          estimateSize={APP_ROW_HEIGHT}
-          getItemKey={firewallAppKey}
-          row={appRow}
-          empty={listEmpty}
-        />
+        {loading ? (
+          <PlaceholderRows applications />
+        ) : (
+          <VirtualScrollList
+            items={apps}
+            estimateSize={APP_ROW_HEIGHT}
+            getItemKey={firewallAppKey}
+            row={appRow}
+            empty={listEmpty}
+          />
+        )}
       </div>
     );
   }
@@ -320,13 +370,17 @@ export function FirewallLists({
         </div>
         {/* One row per country, never one per network: a large
             country covers tens of thousands of them. */}
-        <VirtualScrollList
-          items={countryRules}
-          estimateSize={RULE_ROW_HEIGHT}
-          getItemKey={firewallCountryRuleKey}
-          row={countryRuleRow}
-          empty={listEmpty}
-        />
+        {loading ? (
+          <PlaceholderRows applications={false} />
+        ) : (
+          <VirtualScrollList
+            items={countryRules}
+            estimateSize={RULE_ROW_HEIGHT}
+            getItemKey={firewallCountryRuleKey}
+            row={countryRuleRow}
+            empty={listEmpty}
+          />
+        )}
       </div>
     );
   }
@@ -337,13 +391,17 @@ export function FirewallLists({
         {sortHeaders}
         {canRemoveRules && <span className={styles['sr-only']}>{m.firewall_col_remove_sr()}</span>}
       </div>
-      <VirtualScrollList
-        items={rules}
-        estimateSize={RULE_ROW_HEIGHT}
-        getItemKey={firewallRuleKey}
-        row={networkRuleRow}
-        empty={listEmpty}
-      />
+      {loading ? (
+        <PlaceholderRows applications={false} />
+      ) : (
+        <VirtualScrollList
+          items={rules}
+          estimateSize={RULE_ROW_HEIGHT}
+          getItemKey={firewallRuleKey}
+          row={networkRuleRow}
+          empty={listEmpty}
+        />
+      )}
     </div>
   );
 }

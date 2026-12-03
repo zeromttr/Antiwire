@@ -9,6 +9,11 @@
   padding: 14px 0 12px;
 }
 
+/* The gap to the limit meter below, whose own top margin is `auto`. */
+.configuration .toggle-wrap {
+  margin-bottom: 4px;
+}
+
 .panel-heading {
   display: flex;
   align-items: center;
@@ -74,7 +79,8 @@
 }
 
 .limit {
-  margin-top: 4px;
+  /* The panel is as tall as the window allows; the meter stays at its foot. */
+  margin-top: auto;
   padding-top: 12px;
   border-top: 1px solid var(--ln);
   display: flex;

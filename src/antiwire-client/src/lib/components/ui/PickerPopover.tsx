@@ -1,16 +1,15 @@
 import clsx from 'clsx';
 import { ChevronDown } from 'lucide-react';
 import {
-  useEffect,
   useImperativeHandle,
-  useLayoutEffect,
   useRef,
-  useState,
   type ComponentType,
   type KeyboardEvent,
   type ReactNode,
   type Ref,
 } from 'react';
+import { createPortal } from 'react-dom';
+import { useAnchoredPopover } from './anchored-popover';
 import styles from './PickerPopover.module.css';
 
 /** Imperative API (was `bind:this` + exported functions). */
@@ -53,8 +52,8 @@ interface Props {
 
 /**
  * The trigger-plus-panel shell shared by DateInput and TimeInput. The panel's content
- * renders from its first opening on and then stays mounted, so a picker never opened
- * (most, on most screens) does not build its calendar or clock on every render.
+ * renders only while it is open, so a picker never opened (most, on most screens) does
+ * not build its calendar or clock on every render.
  */
 export function PickerPopover({
   ref,
@@ -76,20 +75,20 @@ export function PickerPopover({
 }: Props) {
   const root = useRef<HTMLDivElement | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
-  const panel = useRef<HTMLDivElement | null>(null);
-  const [placement, setPlacement] = useState<'above' | 'below'>('above');
-  const [opened, setOpened] = useState(open);
-  if (open && !opened) setOpened(true);
-
-  // Measured once the open panel has its content, before it paints.
-  useLayoutEffect(() => {
-    if (!open || !trigger.current || !panel.current) return;
-    setPlacement(
-      trigger.current.getBoundingClientRect().top > panel.current.offsetHeight + 12
-        ? 'above'
-        : 'below',
-    );
-  }, [open]);
+  const {
+    present: panelPresent,
+    ref: panelRef,
+    style: panelStyle,
+    side: panelSide,
+  } = useAnchoredPopover<HTMLDivElement>({
+    open,
+    anchor: root,
+    trigger,
+    gap: 8,
+    // A picker opens upward when there is room, clear of what it is picking for.
+    prefer: 'above',
+    onDismiss: () => onOpenChange?.(false),
+  });
 
   function openPanel() {
     onOpenChange?.(true);
@@ -127,34 +126,6 @@ export function PickerPopover({
     onPanelKeyDown?.(event);
   }
 
-  const closeRef = useRef(onOpenChange);
-  useEffect(() => {
-    closeRef.current = onOpenChange;
-  });
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: PointerEvent) => {
-      if (root.current && !root.current.contains(event.target as Node)) {
-        closeRef.current?.(false);
-      }
-    };
-    const onResize = () => {
-      if (!trigger.current || !panel.current) return;
-      setPlacement(
-        trigger.current.getBoundingClientRect().top > panel.current.offsetHeight + 12
-          ? 'above'
-          : 'below',
-      );
-    };
-    window.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('resize', onResize);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('resize', onResize);
-    };
-  }, [open]);
-
   return (
     <div
       className={clsx(styles.picker, className, open && styles.open, bare && styles.bare)}
@@ -181,18 +152,27 @@ export function PickerPopover({
         <ChevronDown className="chevron" size={13} strokeWidth={2.2} aria-hidden="true" />
       </button>
 
-      <div
-        className={clsx(styles.panel, 'panel', placement === 'below' && styles.below)}
-        style={{ width: `${panelWidth}px` }}
-        ref={panel}
-        id={panelId}
-        role="dialog"
-        tabIndex={-1}
-        aria-label={panelLabel}
-        onKeyDown={handlePanelKeyDown}
-      >
-        {opened && children}
-      </div>
+      {panelPresent &&
+        createPortal(
+          <div
+            className={clsx(
+              styles.panel,
+              'panel',
+              'anchored-popover',
+              panelSide === 'below' && styles.below,
+            )}
+            style={{ ...panelStyle, width: `${panelWidth}px` }}
+            ref={panelRef}
+            id={panelId}
+            role="dialog"
+            tabIndex={-1}
+            aria-label={panelLabel}
+            onKeyDown={handlePanelKeyDown}
+          >
+            <div className={styles.content}>{children}</div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

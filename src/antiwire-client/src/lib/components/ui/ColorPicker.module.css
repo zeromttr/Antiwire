@@ -6,9 +6,9 @@
   cursor: pointer;
 }
 
+/* Rendered into the body; `anchored-popover.ts` places it. */
 .popover {
-  position: fixed;
-  z-index: 1000;
+  overflow-y: auto;
   width: 240px;
   padding: 12px;
   display: flex;

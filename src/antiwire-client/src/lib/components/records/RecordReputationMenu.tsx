@@ -1,12 +1,11 @@
 import clsx from 'clsx';
 import { ChevronDown, ExternalLink, ShieldCheck } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react';
+import { useId, useRef, useState, type KeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { api } from '#lib/api/daemon.ts';
+import { useAnchoredPopover } from '#lib/components/ui/anchored-popover.ts';
 import Button from '#lib/components/ui/Button.tsx';
 import { m } from '#lib/i18n/messages.ts';
-import { popoverIn, popoverOut } from '#lib/motion.ts';
-import { usePresence } from '#lib/use-presence.ts';
 import { REPUTATION_SERVICES, type ReputationService } from '#lib/models/reputation.ts';
 import { daemon } from '#lib/stores/daemon.ts';
 import { displayText } from '#lib/utils/index.ts';
@@ -17,32 +16,26 @@ interface Props {
   domain: string;
 }
 
-const GAP = 6;
-const EDGE = 12;
-/** Roughly the full menu; below this much room, it opens upward instead. */
-const PREFERRED_HEIGHT = 380;
-
-type Placement = { up: boolean; offset: number; right: number; maxHeight: number };
-
 export function RecordReputationMenu({ domain }: Props) {
   const menuId = useId();
   const [open, setOpen] = useState(false);
-  const [placement, setPlacement] = useState<Placement>({
-    up: false,
-    offset: 0,
-    right: 0,
-    maxHeight: 0,
-  });
   const wrapEl = useRef<HTMLDivElement>(null);
   const triggerEl = useRef<HTMLButtonElement>(null);
-  const { present: menuPresent, ref: menuRef } = usePresence<HTMLDivElement>(
+  const {
+    present: menuPresent,
+    ref: menuRef,
+    element: menuEl,
+    style: menuStyle,
+  } = useAnchoredPopover<HTMLDivElement>({
     open,
-    popoverIn({ from: placement.up ? 'bottom' : 'top' }),
-    popoverOut({ from: placement.up ? 'bottom' : 'top' }),
-  );
+    anchor: wrapEl,
+    trigger: triggerEl,
+    align: 'end',
+    onDismiss: () => setOpen(false),
+  });
 
   function items(): HTMLButtonElement[] {
-    return [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('button') ?? [])];
+    return [...(menuEl.current?.querySelectorAll<HTMLButtonElement>('button') ?? [])];
   }
 
   function close(focusTrigger = false) {
@@ -50,26 +43,7 @@ export function RecordReputationMenu({ domain }: Props) {
     if (focusTrigger) queueMicrotask(() => triggerEl.current?.focus());
   }
 
-  // Anchored to the viewport. The node is portaled to `document.body`: the
-  // inspector is `contain: layout` and the page is `contain: paint`, so a
-  // fixed menu left in the tree stays trapped in the scroller and paints
-  // under the records table.
-  function place() {
-    const rect = wrapEl.current?.getBoundingClientRect();
-    if (!rect) return;
-    const below = window.innerHeight - rect.bottom - GAP - EDGE;
-    const above = rect.top - GAP - EDGE;
-    const up = below < PREFERRED_HEIGHT && above > below;
-    setPlacement({
-      up,
-      offset: up ? window.innerHeight - rect.top + GAP : rect.bottom + GAP,
-      right: Math.max(EDGE, window.innerWidth - rect.right),
-      maxHeight: up ? above : below,
-    });
-  }
-
   function toggle() {
-    if (!open) place();
     const next = !open;
     setOpen(next);
     if (next) requestAnimationFrame(() => items()[0]?.focus());
@@ -90,13 +64,17 @@ export function RecordReputationMenu({ domain }: Props) {
   }
 
   function onMenuKeydown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Escape' || event.key === 'Tab') {
+    if (event.key === 'Escape') {
       // Close only the menu: the inspector also closes on Escape.
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-      }
-      close(event.key === 'Escape');
+      event.preventDefault();
+      event.stopPropagation();
+      close(true);
+      return;
+    }
+    if (event.key === 'Tab') {
+      // A menu closes on Tab, and focus moves on from its trigger.
+      triggerEl.current?.focus();
+      close();
       return;
     }
     if (!['ArrowUp', 'ArrowDown', 'Home', 'End'].includes(event.key)) return;
@@ -112,28 +90,6 @@ export function RecordReputationMenu({ domain }: Props) {
           : (index + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length;
     buttons[next]?.focus();
   }
-
-  useEffect(() => {
-    if (!open) return;
-    const closeOutside = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (wrapEl.current?.contains(target) || menuRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    // A fixed menu would drift from its trigger, so moving anything closes it.
-    const closeOnScroll = (event: Event) => {
-      if (!menuRef.current?.contains(event.target as Node)) setOpen(false);
-    };
-    const closeOnResize = () => setOpen(false);
-    window.addEventListener('pointerdown', closeOutside);
-    window.addEventListener('scroll', closeOnScroll, true);
-    window.addEventListener('resize', closeOnResize);
-    return () => {
-      window.removeEventListener('pointerdown', closeOutside);
-      window.removeEventListener('scroll', closeOnScroll, true);
-      window.removeEventListener('resize', closeOnResize);
-    };
-  }, [open, menuRef]);
 
   return (
     <div className={styles.wrap} ref={wrapEl}>
@@ -161,15 +117,10 @@ export function RecordReputationMenu({ domain }: Props) {
           <div
             ref={menuRef}
             id={menuId}
-            className={styles.menu}
+            className={clsx(styles.menu, 'anchored-popover')}
             role="menu"
             aria-label={m.records_reputation_menu({ domain: displayText(domain) })}
-            style={{
-              top: placement.up ? undefined : `${placement.offset}px`,
-              bottom: placement.up ? `${placement.offset}px` : undefined,
-              right: `${placement.right}px`,
-              maxHeight: `${placement.maxHeight}px`,
-            }}
+            style={menuStyle}
             onKeyDown={onMenuKeydown}
           >
             <p className={styles.caption} aria-hidden="true">

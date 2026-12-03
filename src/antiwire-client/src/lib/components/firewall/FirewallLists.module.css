@@ -181,3 +181,68 @@
   white-space: nowrap;
   border: 0;
 }
+
+/* Placeholder rows, shaped like the list's own, while the daemon has not answered. */
+.placeholder {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.placeholder-avatar {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+}
+.placeholder-meta {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.placeholder-line {
+  height: 10px;
+  border-radius: 4px;
+}
+.placeholder-name {
+  width: 40%;
+}
+.placeholder-path {
+  width: 65%;
+  height: 8px;
+}
+.placeholder-count {
+  width: 24px;
+}
+.placeholder-bar {
+  width: 85%;
+  height: 4px;
+  border-radius: 2px;
+}
+.placeholder-traffic {
+  width: 45%;
+}
+.placeholder-status {
+  width: 56px;
+}
+.placeholder-toggle {
+  flex: none;
+  width: 32px;
+  height: 18px;
+  border-radius: 9px;
+}
+.placeholder-target {
+  width: 45%;
+}
+.placeholder-detail {
+  width: 60px;
+}
+/* Some variety, so the rows read as a list rather than a pattern. */
+.placeholder .rules-row:nth-child(3n + 2) :is(.placeholder-name, .placeholder-target) {
+  width: 30%;
+}
+.placeholder .rules-row:nth-child(3n) :is(.placeholder-name, .placeholder-target) {
+  width: 52%;
+}

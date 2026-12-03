@@ -48,6 +48,10 @@ export type FirewallHost = {
   readonly rules: readonly Rule[];
   readonly countryRules: readonly CountryRule[];
   readonly appSummaries: readonly AppSummary[];
+  /** Whether the daemon has answered for `rules` and `countryRules` yet. */
+  readonly rulesLoaded: boolean;
+  /** Whether the daemon has answered for `appSummaries` yet. */
+  readonly appSummariesLoaded: boolean;
   /** Whether the daemon can enforce a rule on an application. */
   readonly applicationRulesSupported: boolean;
   /** Refetches the rules after one changed. */
@@ -177,6 +181,16 @@ export class FirewallWorkspace extends TrackedReactive {
 
   get activeSortDir(): 1 | -1 {
     return this.sortStates[this.listType].dir;
+  }
+
+  /** Whether the list shown still waits for the daemon's first answer, and shows placeholders. */
+  get listLoading(): boolean {
+    if (!this.host.rulesLoaded) return true;
+    return (
+      this.listType === 'Application' &&
+      this.fwAppSummaries === null &&
+      !this.host.appSummariesLoaded
+    );
   }
 
   get listEmptyText() {

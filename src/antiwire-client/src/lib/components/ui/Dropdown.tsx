@@ -9,10 +9,10 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { m } from '#lib/i18n/messages.ts';
-import { popoverIn, popoverOut } from '#lib/motion.ts';
-import { usePresence } from '#lib/use-presence.ts';
 import { fireUiAction } from '#lib/utils/ui-action.ts';
+import { useAnchoredPopover } from './anchored-popover';
 import { moveActiveIndex } from './listbox-nav';
 import VirtualScrollList from './VirtualScrollList.tsx';
 import styles from './Dropdown.module.css';
@@ -91,7 +91,22 @@ export const Dropdown = memo(function Dropdown({
   const triggerEl = useRef<HTMLButtonElement | null>(null);
   /** Option to focus once the menu has rendered. */
   const pendingFocus = useRef<number | null>(null);
-  const menu = usePresence<HTMLDivElement>(open, popoverIn(), popoverOut());
+  const inline = variant === 'inline';
+  const {
+    present: menuPresent,
+    ref: menuRef,
+    element: menuEl,
+    style: menuStyle,
+  } = useAnchoredPopover<HTMLDivElement>({
+    open,
+    anchor: rootEl,
+    trigger: triggerEl,
+    // A field's menu is as wide as the field; an inline one hangs from its right edge.
+    align: inline ? 'end' : 'stretch',
+    gap: inline ? 8 : 6,
+    overhang: inline ? 4 : 0,
+    onDismiss: () => closeMenu(),
+  });
 
   const selected = options.find((o) => o.value === value);
   const selectedIndex = options.findIndex((o) => o.value === value);
@@ -102,8 +117,8 @@ export const Dropdown = memo(function Dropdown({
     if (!open || pendingFocus.current === null) return;
     const index = pendingFocus.current;
     pendingFocus.current = null;
-    focusMenuOption(menu.ref, index);
-  }, [open, menu.ref]);
+    focusMenuOption(menuEl, index);
+  }, [open, menuEl]);
 
   function openMenu(focusIndex?: number) {
     if (disabled) return;
@@ -131,7 +146,7 @@ export const Dropdown = memo(function Dropdown({
     if (!option || disabled) return;
     // DOM focus lives on the option buttons, so only return focus to the
     // trigger when the selection came from keyboard navigation.
-    const hadFocus = menu.ref.current?.contains(document.activeElement) ?? false;
+    const hadFocus = menuEl.current?.contains(document.activeElement) ?? false;
     closeMenu();
     if (option.value !== value) {
       fireUiAction(() => onChange?.(option.value), { onError });
@@ -142,7 +157,7 @@ export const Dropdown = memo(function Dropdown({
   function focusOption(index: number) {
     if (index < 0 || index >= options.length) return;
     setActiveIndex(index);
-    focusMenuOption(menu.ref, index);
+    focusMenuOption(menuEl, index);
   }
 
   function onMenuKeyDown(e: KeyboardEvent<HTMLDivElement>) {
@@ -173,9 +188,6 @@ export const Dropdown = memo(function Dropdown({
         e.preventDefault();
         closeMenu(true);
         break;
-      case 'Tab':
-        closeMenu();
-        break;
     }
   }
 
@@ -195,13 +207,6 @@ export const Dropdown = memo(function Dropdown({
 
   useEffect(() => {
     if (!open) return;
-    const onDoc = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (rootEl.current && !rootEl.current.contains(target)) {
-        setOpen(false);
-        setActiveIndex(-1);
-      }
-    };
     const onKey = (e: globalThis.KeyboardEvent) => {
       if (e.key === 'Escape') {
         setOpen(false);
@@ -209,12 +214,8 @@ export const Dropdown = memo(function Dropdown({
         triggerEl.current?.focus();
       }
     };
-    document.addEventListener('mousedown', onDoc);
     document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('mousedown', onDoc);
-      document.removeEventListener('keydown', onKey);
-    };
+    return () => document.removeEventListener('keydown', onKey);
   }, [open]);
 
   function renderOption(option: DropdownOption, index: number) {
@@ -252,7 +253,7 @@ export const Dropdown = memo(function Dropdown({
     <div
       className={clsx(
         styles.dropdown,
-        variant === 'inline' && styles.inline,
+        inline && styles.inline,
         open && styles.open,
         disabled && styles.disabled,
       )}
@@ -280,42 +281,45 @@ export const Dropdown = memo(function Dropdown({
         <ChevronDown size={15} strokeWidth={2} className={clsx('chevron', open && 'rotated')} />
       </button>
 
-      {menu.present && (
-        <div
-          className={styles.menu}
-          ref={menu.ref}
-          role="listbox"
-          id={menuId}
-          aria-labelledby={id}
-          tabIndex={-1}
-          onKeyDown={onMenuKeyDown}
-        >
-          {menuTitle && <div className={styles.menuTitle}>{menuTitle}</div>}
-          {options.length > VIRTUAL_AFTER ? (
-            <VirtualScrollList
-              items={options}
-              estimateSize={MENU_ITEM_HEIGHT}
-              getItemKey={(option) => option.value}
-              // Keeps the option under the keyboard rendered, so it can take focus.
-              pinnedIndex={activeIndex}
-              row={({ item, index }) => renderOption(item, index)}
-              className={styles.virtualMenu}
-            />
-          ) : (
-            <ul className={styles.menuList}>
-              {options.length === 0 ? (
-                <li className={styles.empty}>{m.common_no_options()}</li>
-              ) : (
-                options.map((option, index) => (
-                  <li key={option.value} role="presentation">
-                    {renderOption(option, index)}
-                  </li>
-                ))
-              )}
-            </ul>
-          )}
-        </div>
-      )}
+      {menuPresent &&
+        createPortal(
+          <div
+            className={clsx(styles.menu, inline && styles.inlineMenu, 'anchored-popover')}
+            ref={menuRef}
+            style={menuStyle}
+            role="listbox"
+            id={menuId}
+            aria-labelledby={id}
+            tabIndex={-1}
+            onKeyDown={onMenuKeyDown}
+          >
+            {menuTitle && <div className={styles.menuTitle}>{menuTitle}</div>}
+            {options.length > VIRTUAL_AFTER ? (
+              <VirtualScrollList
+                items={options}
+                estimateSize={MENU_ITEM_HEIGHT}
+                getItemKey={(option) => option.value}
+                // Keeps the option under the keyboard rendered, so it can take focus.
+                pinnedIndex={activeIndex}
+                row={({ item, index }) => renderOption(item, index)}
+                className={styles.virtualMenu}
+              />
+            ) : (
+              <ul className={styles.menuList}>
+                {options.length === 0 ? (
+                  <li className={styles.empty}>{m.common_no_options()}</li>
+                ) : (
+                  options.map((option, index) => (
+                    <li key={option.value} role="presentation">
+                      {renderOption(option, index)}
+                    </li>
+                  ))
+                )}
+              </ul>
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 });

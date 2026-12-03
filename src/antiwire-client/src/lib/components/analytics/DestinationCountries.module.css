@@ -29,34 +29,25 @@
   color: var(--t3);
 }
 
+/* No scroll of its own: the list folds its tail, and the column scrolls when it is shown. */
 .countries {
-  max-height: min(32vh, 280px);
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
 }
 
 .countries li {
   display: grid;
-  grid-template-columns: 30px minmax(0, 1fr) minmax(60px, 110px) 70px;
+  grid-template-columns: 22px minmax(0, 1fr) minmax(60px, 110px) 56px;
   align-items: center;
   gap: 10px;
-  height: 28px;
+  height: 30px;
   font-size: 13px;
 }
 
 .code {
-  justify-self: start;
-  display: inline-flex;
-  align-items: center;
-  height: 19px;
-  padding: 0 5px;
-  border-radius: 5px;
-  border: 1px solid var(--ln);
-  background: color-mix(in oklab, var(--t1) 5%, transparent);
-  color: var(--t2);
+  color: var(--t3);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11px;
 }
 
 .name {
@@ -82,6 +73,16 @@
   transform-origin: left center;
   transform: scaleX(var(--pct, 0));
   transition: transform var(--dur-data) var(--ease-standard);
+}
+
+/* The countries past the listed ones, as one row. */
+.folded .name {
+  color: var(--t2);
+}
+
+.toggle {
+  align-self: flex-start;
+  margin: -6px 0 0 -8px;
 }
 
 .share {

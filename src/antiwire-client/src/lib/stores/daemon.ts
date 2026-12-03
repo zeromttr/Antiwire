@@ -49,10 +49,17 @@ export interface DaemonState {
   stats: Stats;
   rules: Rule[];
   countryRules: CountryRule[];
+  /**
+   * Whether the daemon has answered for `rules` and `countryRules`. Until it has, they are
+   * empty because nothing is known yet, not because there are none.
+   */
+  rulesLoaded: boolean;
   /** Whether the daemon can enforce a rule on an application; true until it says otherwise. */
   applicationRulesSupported: boolean;
   /** Unfiltered app rollups for the dashboard and as a firewall fallback. */
   appSummaries: AppSummary[];
+  /** Whether the daemon has answered for `appSummaries`. */
+  appSummariesLoaded: boolean;
   /** Records-page logs for the current filter/page. Isolated from analytics. */
   recordsLogs: ConnectionLog[];
   recordsLogsTotalCount: number;
@@ -133,8 +140,10 @@ function initialState(): DaemonState {
     stats: { ...defaultStats },
     rules: [],
     countryRules: [],
+    rulesLoaded: false,
     applicationRulesSupported: true,
     appSummaries: [],
+    appSummariesLoaded: false,
     ...emptyHistoryViews(),
     activityBuckets: [],
     activityWeekOffset: 0,
@@ -530,7 +539,12 @@ export class DaemonStore extends Reactive {
   readonly refreshRules = async (): Promise<void> => {
     if (!this.#state.connected) return;
     const { rules, countryRules, support } = await api.getRulesState();
-    this.#patch({ rules, countryRules, applicationRulesSupported: support.applicationRules });
+    this.#patch({
+      rules,
+      countryRules,
+      rulesLoaded: true,
+      applicationRulesSupported: support.applicationRules,
+    });
   };
 
   /**
@@ -591,11 +605,13 @@ export class DaemonStore extends Reactive {
       if (rulesResult.status === 'fulfilled') {
         patch.rules = rulesResult.value.rules;
         patch.countryRules = rulesResult.value.countryRules;
+        patch.rulesLoaded = true;
         patch.applicationRulesSupported = rulesResult.value.support.applicationRules;
       }
 
       if (summariesResult.status === 'fulfilled' && historyCurrent) {
         patch.appSummaries = [...(summariesResult.value.applications ?? [])];
+        patch.appSummariesLoaded = true;
         this.#recordsSummaryKey = null;
       }
 

@@ -51,35 +51,3 @@
   height: 10px;
   border-radius: 4px;
 }
-
-.shimmer {
-  position: relative;
-  overflow: hidden;
-  background: color-mix(in oklab, var(--t1) 6%, transparent);
-}
-
-.shimmer::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  transform: translate3d(-100%, 0, 0);
-  /* GPU: no will-change — up to ~110 shimmer nodes would each pin a layer; transform animates on-compositor anyway. */
-  background: linear-gradient(
-    90deg,
-    transparent,
-    color-mix(in oklab, var(--t1) 8%, transparent),
-    transparent
-  );
-  animation: shimmer 1.2s var(--ease-in-out) infinite;
-}
-
-@keyframes shimmer {
-  100% {
-    transform: translate3d(100%, 0, 0);
-  }
-}
-
-/* Background mode (app.css): decorative motion stops while the window is unfocused. */
-:global(:root[data-window='background']) .shimmer::after {
-  animation-play-state: paused;
-}

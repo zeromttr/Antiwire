@@ -1,5 +1,6 @@
 import clsx from 'clsx';
 import { memo } from 'react';
+import Shimmer from '#lib/components/ui/Shimmer.tsx';
 import styles from './RecordsPanelSkeleton.module.css';
 
 interface Props {
@@ -31,9 +32,9 @@ export const RecordsPanelSkeleton = memo(function RecordsPanelSkeleton({
       <div className={clsx(styles.skeletonList, styles.sidebar)} aria-hidden="true">
         {indexes.map((index) => (
           <div key={index} className={clsx(styles.skeletonRow, styles.sidebarRow)}>
-            <span className={clsx(styles.shimmer, styles.avatar)}></span>
-            <span className={clsx(styles.shimmer, styles.line, styles.name)}></span>
-            <span className={clsx(styles.shimmer, styles.line, styles.count)}></span>
+            <Shimmer className={styles.avatar} />
+            <Shimmer className={clsx(styles.line, styles.name)} />
+            <Shimmer className={clsx(styles.line, styles.count)} />
           </div>
         ))}
       </div>
@@ -44,7 +45,7 @@ export const RecordsPanelSkeleton = memo(function RecordsPanelSkeleton({
       {indexes.map((index) => (
         <div key={index} className={clsx(styles.skeletonRow, styles.gridRow)}>
           {GRID_CELLS.map((cell) => (
-            <span key={cell} className={clsx(styles.shimmer, styles.cell, styles[cell])}></span>
+            <Shimmer key={cell} className={clsx(styles.cell, styles[cell])} />
           ))}
         </div>
       ))}

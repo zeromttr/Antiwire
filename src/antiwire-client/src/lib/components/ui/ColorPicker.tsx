@@ -1,6 +1,5 @@
 import clsx from 'clsx';
 import {
-  useEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -11,8 +10,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { m } from '#lib/i18n/messages.ts';
-import { popoverIn, popoverOut } from '#lib/motion.ts';
-import { usePresence } from '#lib/use-presence.ts';
+import { useAnchoredPopover } from './anchored-popover';
 import { clamp01, hexToHsv, hsvToHex, normalizeHex, stepFor, type Hsv } from './color-picker';
 import styles from './ColorPicker.module.css';
 
@@ -31,10 +29,6 @@ interface Props {
   children?: ReactNode;
 }
 
-const POPOVER_WIDTH = 240;
-const POPOVER_HEIGHT = 246;
-const GAP = 8;
-
 export function ColorPicker({
   value,
   label,
@@ -47,17 +41,21 @@ export function ColorPicker({
   const [open, setOpen] = useState(false);
   const [hsv, setHsv] = useState<Hsv>(() => hexToHsv('#000000'));
   const [hexDraft, setHexDraft] = useState('');
-  const [position, setPosition] = useState({ top: 0, left: 0 });
-  /** The popover grows from the edge nearest its trigger. */
-  const [growFrom, setGrowFrom] = useState<'top' | 'bottom'>('top');
   const triggerEl = useRef<HTMLButtonElement | null>(null);
   const areaEl = useRef<HTMLDivElement | null>(null);
   const hueEl = useRef<HTMLDivElement | null>(null);
-  const { present: popoverPresent, ref: popoverRef } = usePresence<HTMLDivElement>(
+  const {
+    present: popoverPresent,
+    ref: popoverRef,
+    style: popoverStyle,
+  } = useAnchoredPopover<HTMLDivElement>({
     open,
-    popoverIn({ from: growFrom }),
-    popoverOut({ from: growFrom }),
-  );
+    anchor: triggerEl,
+    trigger: triggerEl,
+    align: 'center',
+    gap: 8,
+    onDismiss: () => setOpen(false),
+  });
 
   /** Latest values for pointer handlers that outlive a render. */
   const latest = useRef({ hsv, onPreview, onChange });
@@ -76,29 +74,8 @@ export function ColorPicker({
     setHexDraft(normalizeHex(value) ?? value);
   }
 
-  function place() {
-    const trigger = triggerEl.current;
-    if (!trigger) return;
-    const rect = trigger.getBoundingClientRect();
-    const below = rect.bottom + GAP;
-    const fitsBelow = below + POPOVER_HEIGHT <= window.innerHeight - GAP;
-    const top = fitsBelow ? below : Math.max(GAP, rect.top - GAP - POPOVER_HEIGHT);
-    setGrowFrom(fitsBelow ? 'top' : 'bottom');
-    const left = Math.min(
-      Math.max(GAP, rect.left + rect.width / 2 - POPOVER_WIDTH / 2),
-      window.innerWidth - POPOVER_WIDTH - GAP,
-    );
-    setPosition({ top, left });
-  }
-
-  const placeRef = useRef(place);
-  useLayoutEffect(() => {
-    placeRef.current = place;
-  });
-
   function show() {
     syncFromValue();
-    place();
     setOpen(true);
   }
 
@@ -240,24 +217,6 @@ export function ColorPicker({
     }
   }
 
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (popoverRef.current?.contains(target) || triggerEl.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const onViewport = () => placeRef.current();
-    document.addEventListener('pointerdown', onDown, true);
-    window.addEventListener('resize', onViewport);
-    window.addEventListener('scroll', onViewport, true);
-    return () => {
-      document.removeEventListener('pointerdown', onDown, true);
-      window.removeEventListener('resize', onViewport);
-      window.removeEventListener('scroll', onViewport, true);
-    };
-  }, [open, popoverRef]);
-
   return (
     <>
       <button
@@ -277,18 +236,12 @@ export function ColorPicker({
       {popoverPresent &&
         createPortal(
           <div
-            className={styles.popover}
+            className={clsx(styles.popover, 'anchored-popover')}
             role="dialog"
             aria-label={label}
             tabIndex={-1}
             ref={popoverRef}
-            style={
-              {
-                top: `${position.top}px`,
-                left: `${position.left}px`,
-                '--hue': hueColor,
-              } as CSSProperties
-            }
+            style={{ ...popoverStyle, '--hue': hueColor } as CSSProperties}
             onKeyDown={onPopoverKey}
           >
             <div
