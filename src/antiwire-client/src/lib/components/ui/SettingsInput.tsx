@@ -2,6 +2,7 @@ import clsx from 'clsx';
 import { ChevronDown, ChevronUp } from 'lucide-react';
 import type { ChangeEvent, InputHTMLAttributes } from 'react';
 import { m } from '#lib/i18n/messages.ts';
+import { flushChanges } from '#lib/state/reactive.ts';
 import styles from './SettingsInput.module.css';
 
 type Props = Omit<
@@ -57,6 +58,8 @@ export function SettingsInput({
     const raw = event.currentTarget.value;
     onValueChange?.(type === 'number' ? (raw === '' ? undefined : Number(raw)) : raw);
     onInput?.(event);
+    // Or a field bound to a store loses its caret.
+    flushChanges();
   }
 
   function adjust(delta: number) {

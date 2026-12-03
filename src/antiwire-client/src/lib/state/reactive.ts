@@ -1,5 +1,23 @@
 import { useRef, useSyncExternalStore } from 'react';
 
+/** The notifications of every store that changed since its listeners last heard. */
+const pendingNotifications = new Set<() => void>();
+
+/**
+ * Tells the listeners of every changed store now instead of in the coming
+ * microtask. A text field bound to a store calls it at the end of its change
+ * handler.
+ *
+ * Right after that handler returns, React writes the `value` prop of a
+ * controlled input back into the DOM, unless React state changed during the
+ * event. A store's microtask comes too late: React would put the old text back
+ * and then the new, and each write moves the caret to the end. Telling the
+ * listeners inside the event gets the new `value` rendered before React looks.
+ */
+export function flushChanges(): void {
+  for (const notify of [...pendingNotifications]) notify();
+}
+
 /**
  * The one reactivity primitive in the renderer. A store is a plain class that
  * extends `Reactive`, mutates its own fields, and calls `changed()` afterwards.
@@ -9,22 +27,23 @@ import { useRef, useSyncExternalStore } from 'react';
  * Stores must replace arrays and objects rather than mutate them in place, so
  * a selector returning `store.rows` sees a new reference when rows change.
  * Notifications are coalesced into one per microtask, so a burst of field
- * writes costs one render.
+ * writes costs one render. `flushChanges` delivers them sooner.
  */
 export class Reactive {
   #listeners = new Set<() => void>();
   #version = 0;
-  #scheduled = false;
+
+  readonly #notify = () => {
+    if (!pendingNotifications.delete(this.#notify)) return;
+    for (const listener of [...this.#listeners]) listener();
+  };
 
   /** Call after mutating fields. Cheap to call repeatedly. */
   protected changed(): void {
     this.#version++;
-    if (this.#scheduled) return;
-    this.#scheduled = true;
-    queueMicrotask(() => {
-      this.#scheduled = false;
-      for (const listener of [...this.#listeners]) listener();
-    });
+    if (pendingNotifications.has(this.#notify)) return;
+    pendingNotifications.add(this.#notify);
+    queueMicrotask(this.#notify);
   }
 
   readonly subscribe = (listener: () => void): (() => void) => {
