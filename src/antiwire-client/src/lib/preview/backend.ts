@@ -3,6 +3,22 @@ import type { CapturedPacketDto, SettingsDto } from '../api/daemon';
 import { reputationService } from '../models/reputation';
 import { createFixtures, previewPacket } from './fixtures';
 import { computeRegionStats } from '../utils/region-stats';
+import type { SystemFont } from '#shared/appearance.ts';
+
+/** Fonts common across systems; Settings shows the ones this browser can draw. */
+const PREVIEW_SYSTEM_FONTS: SystemFont[] = [
+  { family: 'Arial', alternatives: ['Arial Black'], monospace: false },
+  { family: 'Consolas', alternatives: [], monospace: true },
+  { family: 'Courier New', alternatives: [], monospace: true },
+  { family: 'DejaVu Sans', alternatives: [], monospace: false },
+  { family: 'DejaVu Sans Mono', alternatives: [], monospace: true },
+  { family: 'Georgia', alternatives: [], monospace: false },
+  { family: 'Helvetica Neue', alternatives: [], monospace: false },
+  { family: 'Menlo', alternatives: [], monospace: true },
+  { family: 'Segoe UI', alternatives: ['Segoe UI Semibold'], monospace: false },
+  { family: 'Times New Roman', alternatives: [], monospace: false },
+  { family: 'Verdana', alternatives: [], monospace: false },
+];
 
 /** In-memory daemon substitute. No IPC, network requests, filesystem or persistent writes. */
 const PREVIEW_LOOKUP_DELAY_MS: Record<string, number> = {
@@ -716,6 +732,9 @@ export function createPreviewBackend(clock = Date.now) {
         return inspector;
       case 'get_packet_inspector_theme':
         return null;
+      case 'list_system_fonts':
+        // Common fonts; the renderer keeps those this browser can draw.
+        return PREVIEW_SYSTEM_FONTS;
       default:
         throw new Error(
           `Browser preview: '${command}' is unavailable; native file and window operations require the desktop app.`,

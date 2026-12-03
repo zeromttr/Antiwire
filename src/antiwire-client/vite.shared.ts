@@ -34,9 +34,27 @@ export function projectRepository(root: string): string {
   throw new Error('src/antiwire-rs/Cargo.toml has no [workspace.package] repository');
 }
 
+/**
+ * The product version, from the client's package.json. It is one of the three places the
+ * version is stated; scripts/set-version.mjs writes all three and scripts/check-versions.mjs
+ * fails when they differ.
+ */
+export function projectVersion(root: string): string {
+  const { version } = JSON.parse(readFileSync(path.resolve(root, 'package.json'), 'utf8')) as {
+    version?: unknown;
+  };
+  if (typeof version !== 'string' || !version) {
+    throw new Error('package.json has no version');
+  }
+  return version;
+}
+
 /** Build-time constants for code under `shared/` and the renderer (see shared/project.ts). */
 export function projectDefines(root: string): Record<string, string> {
-  return { __ANTIWIRE_REPOSITORY__: JSON.stringify(projectRepository(root)) };
+  return {
+    __ANTIWIRE_REPOSITORY__: JSON.stringify(projectRepository(root)),
+    __ANTIWIRE_VERSION__: JSON.stringify(projectVersion(root)),
+  };
 }
 
 /**

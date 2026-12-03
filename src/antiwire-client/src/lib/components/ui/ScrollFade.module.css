@@ -1,7 +1,8 @@
 .scroll-fade {
   --fade-top: 0px;
   --fade-bottom: 0px;
-  max-height: calc(var(--visible-rows) * var(--row-height));
+  flex: 1 1 0;
+  min-height: calc(var(--min-rows) * var(--row-height));
   margin: 0 calc(var(--bleed) * -1);
   padding: 0 var(--bleed);
   overflow-y: auto;

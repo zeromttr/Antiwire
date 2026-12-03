@@ -55,7 +55,24 @@ describe('client-settings', () => {
       theme: 'system',
       onboardingDone: false,
       locale: 'en',
+      interfaceFont: 'default',
+      monospaceFont: 'default',
+      textScale: 100,
     });
+  });
+
+  test('normalizeClientSettings keeps valid fonts and text sizes only', () => {
+    const settings = normalizeClientSettings({
+      interfaceFont: 'Segoe UI',
+      monospaceFont: 'Arial", serif',
+      textScale: 125,
+    });
+    expect(settings).toMatchObject({
+      interfaceFont: 'Segoe UI',
+      monospaceFont: 'default',
+      textScale: 125,
+    });
+    expect(normalizeClientSettings({ textScale: 133 }).textScale).toBe(100);
   });
 
   test('normalizeClientSettings normalizes locale', () => {
@@ -83,8 +100,11 @@ describe('client-settings', () => {
     expect(settings.theme).toBe('dark');
     expect(Object.keys(settings).sort()).toEqual([
       'accentColorId',
+      'interfaceFont',
       'locale',
+      'monospaceFont',
       'onboardingDone',
+      'textScale',
       'theme',
     ]);
   });

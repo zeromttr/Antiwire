@@ -15,7 +15,7 @@ import {
   type CreditEntry,
 } from '#lib/models/about-credits.ts';
 import { daemon } from '#lib/stores/daemon.ts';
-import { REPOSITORY_URL } from '#shared/project.ts';
+import { CLIENT_VERSION, REPOSITORY_URL } from '#shared/project.ts';
 import { copyText } from '#lib/utils/clipboard.ts';
 import styles from './AboutSettingsTab.module.css';
 
@@ -133,7 +133,7 @@ export function AboutSettingsTab() {
             <p className={clsx(styles.productVersion, 'mono')}>
               {m.settings_about_version({
                 client: ABOUT_PRODUCT.clientLabel,
-                version: ABOUT_PRODUCT.version,
+                version: CLIENT_VERSION,
               })}
             </p>
             <p className={styles.productTagline}>{m.settings_about_tagline()}</p>

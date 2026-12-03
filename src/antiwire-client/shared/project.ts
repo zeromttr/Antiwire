@@ -7,6 +7,7 @@
  */
 
 declare const __ANTIWIRE_REPOSITORY__: string | undefined;
+declare const __ANTIWIRE_VERSION__: string | undefined;
 
 /**
  * `https://github.com/{owner}/{name}`. Empty where nothing defined it (unit tests), so a
@@ -14,6 +15,13 @@ declare const __ANTIWIRE_REPOSITORY__: string | undefined;
  */
 export const REPOSITORY_URL: string =
   typeof __ANTIWIRE_REPOSITORY__ === 'string' ? __ANTIWIRE_REPOSITORY__ : '';
+
+/**
+ * The product version this client was built as, from its package.json (vite.shared.ts).
+ * Empty where nothing defined it (unit tests).
+ */
+export const CLIENT_VERSION: string =
+  typeof __ANTIWIRE_VERSION__ === 'string' ? __ANTIWIRE_VERSION__ : '';
 
 /** The GitHub release page of `version`, or empty when the repository is unknown. */
 export function releaseUrl(version: string, repository: string = REPOSITORY_URL): string {

@@ -10,8 +10,8 @@ import {
 import styles from './ScrollFade.module.css';
 
 interface Props {
-  /** Rows visible before the content scrolls. */
-  visibleRows: number;
+  /** Rows the viewport shows at least; it grows with its flex container beyond that. */
+  minRows: number;
   /** Height of one row, in pixels. */
   rowHeight: number;
   /**
@@ -24,11 +24,12 @@ interface Props {
 }
 
 /**
- * A list viewport a fixed number of rows tall. Edge fades appear only on the
- * side that has more to scroll, so the list reads as scrollable without a
- * visible scrollbar fighting the design.
+ * A list viewport that fills the rest of its column flex container, and is at
+ * least `minRows` rows tall. Edge fades appear only on the side that has more
+ * to scroll, so the list reads as scrollable without a visible scrollbar
+ * fighting the design.
  */
-export function ScrollFade({ visibleRows, rowHeight, bleed = 0, className = '', children }: Props) {
+export function ScrollFade({ minRows, rowHeight, bleed = 0, className = '', children }: Props) {
   const viewport = useRef<HTMLDivElement | null>(null);
   const content = useRef<HTMLDivElement | null>(null);
   const [edges, setEdges] = useState({ above: false, below: false });
@@ -64,7 +65,7 @@ export function ScrollFade({ visibleRows, rowHeight, bleed = 0, className = '', 
       )}
       style={
         {
-          '--visible-rows': visibleRows,
+          '--min-rows': minRows,
           '--row-height': `${rowHeight}px`,
           '--bleed': `${bleed}px`,
         } as CSSProperties

@@ -1,11 +1,17 @@
 export const THEME_CSS_STORAGE_KEY = 'antiwire-theme-css';
 
 /**
- * Only the user's accent is snapshotted: surface and text colors come from
- * app.css per `data-theme`, and restoring them inline would pin one theme's
- * values over the other's.
+ * Only the user's accent and fonts are snapshotted: surface and text colors
+ * come from app.css per `data-theme`, and restoring them inline would pin one
+ * theme's values over the other's. static/theme-boot.js repeats this list.
  */
-export const THEME_SNAPSHOT_VARS = ['--acc-base', '--acc-sub-base', '--on-acc'] as const;
+export const THEME_SNAPSHOT_VARS = [
+  '--acc-base',
+  '--acc-sub-base',
+  '--on-acc',
+  '--font-sans',
+  '--font-mono',
+] as const;
 
 export interface ThemeSnapshot {
   theme: 'light' | 'dark';

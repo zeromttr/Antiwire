@@ -6,9 +6,10 @@
   user-select: none;
   -webkit-user-select: none;
 }
+/* The chart takes the height its grid row gives the panel, never less than 220px. */
 .throughput-chart-mount {
-  width: 100%;
-  height: 220px;
+  flex: 1 1 0;
+  min-height: 220px;
   display: flex;
 }
 .scroll {
@@ -19,8 +20,48 @@
   flex-direction: column;
   gap: 14px;
 }
+/*
+ * Fills the window's height: the throughput chart and the bottom lists share
+ * whatever the fixed-height sections leave, and the page scrolls only once
+ * their minimum sizes no longer fit. Wide windows move Active now into a
+ * column of its own, so nothing stretches across the whole screen.
+ */
+.layout {
+  flex: 1 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  grid-template-rows: auto 1fr auto 1fr 1fr;
+  grid-template-areas:
+    'stats stats'
+    'throughput throughput'
+    'heatmap heatmap'
+    'top active'
+    'blocks active';
+  gap: 14px;
+}
+@media (min-width: 1440px) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr) minmax(400px, 0.45fr);
+    grid-template-rows: auto 1fr auto 1fr;
+    grid-template-areas:
+      'stats stats'
+      'throughput active'
+      'heatmap active'
+      'top blocks';
+  }
+}
+.heatmap {
+  grid-area: heatmap;
+}
+.active-apps {
+  grid-area: active;
+}
+.recent-blocks {
+  grid-area: blocks;
+}
 /* One card, four cells split by hairlines. */
 .stat-strip {
+  grid-area: stats;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
@@ -52,6 +93,9 @@
   }
 }
 .throughput {
+  grid-area: throughput;
+  display: flex;
+  flex-direction: column;
   padding: 16px 18px 12px;
 }
 .tp-header {
@@ -88,69 +132,12 @@
   border-radius: 1px;
   background: var(--acc-sub);
 }
-.bottom-grid {
-  display: grid;
-  grid-template-columns: 1.25fr 1fr;
-  gap: 14px;
-}
 .top-apps {
-  padding: 16px 18px;
+  grid-area: top;
 }
-.section-header {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-.section-title {
-  margin: 0;
-  color: var(--t1);
-  font-size: 13px;
-  font-weight: 600;
-}
-.section-sub {
-  color: var(--t3);
-  font-size: 12px;
-}
-.link {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  margin-left: auto;
-  color: var(--t2);
-  font-size: 12px;
-  text-decoration: none;
-  transition: color var(--dur-fast) var(--ease-standard);
-}
-.link:hover {
-  color: var(--t1);
-}
-.link:focus-visible {
-  outline: none;
-  border-radius: 4px;
-  box-shadow: var(--focus-ring);
-}
-/* Avatar, name, share of the busiest app, total. */
+/* Avatar, name, share of the busiest app, total; a wide panel adds the details before the total. */
 .app-row {
-  display: grid;
-  grid-template-columns: 22px minmax(0, 120px) minmax(0, 1fr) 72px;
-  align-items: center;
-  gap: 12px;
-  width: calc(100% + 16px);
-  height: 44px;
-  margin: 0 -8px;
-  padding: 0 8px;
-  border-radius: 8px;
-  color: inherit;
-  text-align: left;
-  transition: background-color var(--dur-fast) var(--ease-standard);
-}
-button.app-row:hover {
-  background: var(--hover);
-}
-button.app-row:focus-visible {
-  outline: none;
-  box-shadow: var(--focus-ring);
+  grid-template-columns: 24px minmax(0, 120px) minmax(0, 1fr) 72px;
 }
 .app-name {
   overflow: hidden;
@@ -162,6 +149,7 @@ button.app-row:focus-visible {
 }
 .bar {
   display: block;
+  max-width: 560px;
   height: 4px;
   border-radius: 2px;
   background: var(--track);
@@ -173,6 +161,50 @@ button.app-row:focus-visible {
   border-radius: 2px;
   opacity: 0.85;
   transition: width var(--dur-data) var(--ease-out);
+}
+/* Received, sent, connections, blocked: fixed widths, so the columns line up across rows. */
+.details {
+  display: none;
+}
+@container (min-width: 600px) {
+  .app-row {
+    grid-template-columns: 24px minmax(0, 180px) minmax(60px, 1fr) auto 72px;
+  }
+  .details {
+    display: flex;
+    gap: 8px;
+  }
+  .ph-text.short {
+    grid-column: -2;
+  }
+}
+.detail {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 3px;
+  width: 76px;
+  color: var(--t2);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.detail.down :global(svg) {
+  color: var(--acc);
+}
+.detail.up :global(svg) {
+  color: var(--acc-sub);
+}
+.detail.tally {
+  width: 52px;
+}
+.detail.tally :global(svg) {
+  color: var(--t3);
+}
+.detail.bad,
+.detail.bad :global(svg) {
+  color: var(--bad);
 }
 .total {
   color: var(--t2);
@@ -260,27 +292,14 @@ button.app-row:focus-visible {
     transform: translate3d(var(--tip-x, 0px), var(--tip-y, 0px), 0) translate(-50%, -4px);
   }
 }
-.apps-empty {
-  margin: 0;
-  padding: 14px 0 6px;
-  color: var(--t3);
-  font-size: 12px;
-}
-.placeholder span {
-  display: block;
+/* Loading rows: the shared placeholder's avatar, then name, bar and total. */
+.ph-text {
   height: 8px;
-  border-radius: 4px;
-  background: var(--track);
 }
-.placeholder .ph-avatar {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-}
-.placeholder .ph-text.short {
+.ph-text.short {
   width: 60%;
   justify-self: end;
 }
-.placeholder .ph-bar {
+.ph-bar {
   height: 4px;
 }

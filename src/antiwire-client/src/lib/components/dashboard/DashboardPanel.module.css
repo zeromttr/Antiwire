@@ -1,0 +1,132 @@
+/*
+ * What the Dashboard's list panels (Top applications, Active now, Recent
+ * blocks) share. Each panel adds its own row columns.
+ */
+
+/* Fills its grid area; the list inside (a ScrollFade) takes the height left under the header. */
+.panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 16px 18px;
+  container-type: inline-size;
+}
+
+.header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.title {
+  margin: 0;
+  color: var(--t1);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--t3);
+  font-size: 12px;
+}
+
+.link {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: auto;
+  color: var(--t2);
+  font-size: 12px;
+  text-decoration: none;
+  transition: color var(--dur-fast) var(--ease-standard);
+}
+
+.link:hover {
+  color: var(--t1);
+}
+
+.link:focus-visible {
+  outline: none;
+  border-radius: 4px;
+  box-shadow: var(--focus-ring);
+}
+
+/* Empty or unavailable list. */
+.note {
+  margin: 0;
+  padding: 14px 0 6px;
+  color: var(--t3);
+  font-size: 12px;
+}
+
+/* The `ul` of rows inside the panel's ScrollFade. */
+.rows {
+  display: flex;
+  flex-direction: column;
+}
+
+/* A 44px row whose hover fill bleeds 8px past the text, matching ScrollFade's `bleed`. */
+.row {
+  display: grid;
+  align-items: center;
+  gap: 12px;
+  width: calc(100% + 16px);
+  height: 44px;
+  margin: 0 -8px;
+  padding: 0 8px;
+  border-radius: 8px;
+  color: inherit;
+  text-align: left;
+  transition: background-color var(--dur-fast) var(--ease-standard);
+}
+
+button.row:hover {
+  background: var(--hover);
+}
+
+button.row:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+/* Loading rows: an avatar, two lines of text, and a stub in the last column. */
+.placeholder {
+  pointer-events: none;
+}
+
+.placeholder span {
+  display: block;
+  border-radius: 4px;
+  background: var(--track);
+}
+
+.placeholder .ph-avatar {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+
+.placeholder .ph-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: none;
+}
+
+.placeholder .ph-lines span {
+  width: 70%;
+  height: 8px;
+}
+
+.placeholder .ph-lines .short {
+  width: 45%;
+}
+
+.placeholder .ph-end {
+  grid-column: -2;
+  height: 8px;
+}

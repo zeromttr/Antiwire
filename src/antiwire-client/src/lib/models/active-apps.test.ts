@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  activeAppKey,
+  appendRateHistory,
   destinationSummary,
   isNewlyActive,
   normalizeActiveApps,
@@ -73,5 +75,25 @@ describe('active applications', () => {
     expect(isNewlyActive(app(1_700_000_070), now)).toBe(true);
     expect(isNewlyActive(app(1_700_000_000), now)).toBe(false);
     expect(isNewlyActive(app(0), now)).toBe(false);
+  });
+
+  it('keys an application by its path, or its name without one', () => {
+    expect(activeAppKey({ path: '/usr/bin/a', name: 'A' })).toBe('/usr/bin/a');
+    expect(activeAppKey({ path: '', name: 'A' })).toBe('A');
+  });
+
+  it('keeps a bounded rate history per application and drops departed ones', () => {
+    const page = (rates: Record<string, number>) =>
+      normalizeActiveApps({
+        applications: Object.entries(rates).map(([appName, downloadRate]) => ({
+          appName,
+          downloadRate,
+          uploadRate: 1,
+        })),
+      }).applications;
+    let history = appendRateHistory(new Map(), page({ A: 9, B: 4 }), 2);
+    history = appendRateHistory(history, page({ A: 19, B: 0 }), 2);
+    history = appendRateHistory(history, page({ A: 29 }), 2);
+    expect([...history]).toEqual([['A', [20, 30]]]);
   });
 });

@@ -1,0 +1,13 @@
+.hint,
+.error {
+  margin: 0;
+  font-size: 12px;
+}
+
+.hint {
+  color: var(--t3);
+}
+
+.error {
+  color: var(--bad);
+}

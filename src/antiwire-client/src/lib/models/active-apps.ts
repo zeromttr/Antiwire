@@ -19,14 +19,40 @@ export interface ActiveAppsPage {
   available: boolean;
 }
 
-/** Rows visible before the list scrolls; matches Top applications so the panels line up. */
-export const ACTIVE_APPS_VISIBLE_ROWS = 5;
+/** Rows the list shows at least; it grows with the panel's height beyond that. */
+export const ACTIVE_APPS_MIN_ROWS = 5;
+/** Polls each row's throughput sparkline keeps: a minute at the foreground pace. */
+export const ACTIVE_APP_HISTORY_POINTS = 30;
 /** How often the Dashboard refreshes the list; also the daemon's rate window. */
 export const ACTIVE_APPS_POLL_MS = 2_000;
 /** Poll pace while the window is unfocused. */
 export const ACTIVE_APPS_BACKGROUND_POLL_MS = 6_000;
 /** A connection opened this recently marks its application as new. */
 export const NEW_CONNECTION_WINDOW_SECONDS = 60;
+
+/** Identifies an application across polls: its path, or its name when the path is unknown. */
+export function activeAppKey(app: { path: string; name: string }): string {
+  return app.path || app.name;
+}
+
+/**
+ * Appends each application's current throughput (down plus up) to its
+ * history, keeping the newest `limit` points. Applications no longer in
+ * `apps` are dropped, so the map holds only what the list shows.
+ */
+export function appendRateHistory(
+  history: ReadonlyMap<string, readonly number[]>,
+  apps: readonly ActiveApp[],
+  limit: number = ACTIVE_APP_HISTORY_POINTS,
+): Map<string, number[]> {
+  const next = new Map<string, number[]>();
+  for (const app of apps) {
+    const key = activeAppKey(app);
+    const points = [...(history.get(key) ?? []), app.downloadRate + app.uploadRate];
+    next.set(key, points.slice(-limit));
+  }
+  return next;
+}
 
 function num(value: unknown): number {
   const n = Number(value);

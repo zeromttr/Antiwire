@@ -1,9 +1,12 @@
 import { app } from 'electron';
 import path from 'node:path';
+import { DEFAULT_TEXT_SCALE } from '#shared/appearance';
 import { ClientSettingsStore, clientSettingsPatchSchema } from '../client-settings-store';
 import { daemon, setDesktopNotificationsEnabled } from '../daemon/connection';
 import { rejected } from '../daemon/errors';
 import { settingsSchema, settingsToDto, settingsToRequest } from '../dto/settings';
+import { listSystemFonts } from '../system-fonts';
+import { setTextScale } from '../windows';
 import { command, noArgs, type CommandTable } from './define';
 
 const SETTINGS_FILE = 'client-settings.json';
@@ -27,6 +30,12 @@ function clientSettingsStore(): ClientSettingsStore {
     legacySettingsFile(),
   );
   return clientSettings;
+}
+
+/** Puts the saved text size into effect; call it before the first window opens. */
+export async function applySavedTextScale(): Promise<void> {
+  const { textScale } = await clientSettingsStore().read();
+  setTextScale(textScale ?? DEFAULT_TEXT_SCALE);
 }
 
 export const settingsCommands = {
@@ -63,7 +72,12 @@ export const settingsCommands = {
 
   get_client_settings: noArgs(() => clientSettingsStore().read()),
 
-  set_client_settings: command({ patch: clientSettingsPatchSchema }, ({ patch }) =>
-    clientSettingsStore().update(patch),
-  ),
+  set_client_settings: command({ patch: clientSettingsPatchSchema }, async ({ patch }) => {
+    const next = await clientSettingsStore().update(patch);
+    if (patch.textScale !== undefined) setTextScale(next.textScale ?? DEFAULT_TEXT_SCALE);
+    return next;
+  }),
+
+  /** Installed font families for Settings > General; scanned once per run. */
+  list_system_fonts: noArgs(() => listSystemFonts()),
 } satisfies Partial<CommandTable>;

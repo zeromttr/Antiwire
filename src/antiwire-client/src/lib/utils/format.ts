@@ -170,6 +170,14 @@ export function formatTimeAgo(ts: number, now = Date.now()): string {
   return m.common_format_time_ago_y({ count: years });
 }
 
+/** `fraction` as a whole percentage in the app's locale, e.g. `125%` or `125 %`. */
+export function formatPercent(fraction: number): string {
+  return new Intl.NumberFormat(intlLocale(), {
+    style: 'percent',
+    maximumFractionDigits: 0,
+  }).format(fraction);
+}
+
 export function formatCompactCount(n: number): string {
   const value = Number(n);
   if (!Number.isFinite(value)) return '0';

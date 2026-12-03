@@ -6,6 +6,7 @@ import {
   normalizeSeenSubdomains,
 } from '#lib/models/domain-records.ts';
 import { invoke } from '#lib/bridge.ts';
+import type { SystemFont } from '#shared/appearance.ts';
 import type { CommandName } from '#shared/ipc.ts';
 import { browserPreviewMode, callBrowserPreview } from '#lib/preview/runtime.ts';
 import { isNative } from '#lib/utils/index.ts';
@@ -514,9 +515,10 @@ export const api = {
       LONG_IPC_TIMEOUT_MS,
     ),
   syncHostsBlocklist: () => mutation('sync_hosts_blocklist', undefined, LONG_IPC_TIMEOUT_MS),
+  /** `offset` and `limit` are required: the main process refuses a request without them. */
   getConnectionLogs: (opts: {
-    offset?: number;
-    limit?: number;
+    offset: number;
+    limit: number;
     applicationName?: string;
     applicationId?: number;
     actionFilter?: string;
@@ -672,4 +674,6 @@ export const api = {
     }),
   getPacketInspectorPacket: () => call<CapturedPacketDto | null>('get_packet_inspector_packet'),
   getPacketInspectorTheme: () => call<unknown>('get_packet_inspector_theme'),
+  /** Installed font families, from the main process; it scans once per run. */
+  listSystemFonts: () => call<SystemFont[]>('list_system_fonts'),
 };

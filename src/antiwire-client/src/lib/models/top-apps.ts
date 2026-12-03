@@ -3,8 +3,8 @@ import type { AppSummary } from '#lib/types/index.ts';
 /** Rolling window for the Dashboard's top applications. */
 export const TOP_APPS_WINDOW_SECONDS = 24 * 60 * 60;
 export const TOP_APPS_LIMIT = 10;
-/** Rows visible before the list scrolls; matches Active now so the panels line up. */
-export const TOP_APPS_VISIBLE_ROWS = 5;
+/** Rows the list shows at least; it grows with the panel's height beyond that. */
+export const TOP_APPS_MIN_ROWS = 5;
 
 export interface TopApp {
   name: string;
@@ -12,6 +12,9 @@ export interface TopApp {
   totalBytes: number;
   bytesReceived: number;
   bytesSent: number;
+  /** Connections and blocked connections in the window. */
+  connections: number;
+  blocked: number;
   /** 0..1 of the busiest application's total, for the bar. */
   scale: number;
   /** 0..1 of all applications' combined total. */
@@ -36,6 +39,8 @@ export function topApplications(
     totalBytes: summary.totalBytes,
     bytesReceived: summary.bytesReceived,
     bytesSent: summary.bytesSent,
+    connections: summary.connectionCount,
+    blocked: summary.blockedCount,
     scale: max > 0 ? summary.totalBytes / max : 0,
     share: total > 0 ? summary.totalBytes / total : 0,
   }));
