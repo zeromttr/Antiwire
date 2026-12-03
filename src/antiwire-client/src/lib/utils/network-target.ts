@@ -52,16 +52,27 @@ export function isValidIp(value: string): boolean {
   return isValidIpv4(value) || isValidIpv6(value);
 }
 
+/** An IPv4 or IPv6 network in `address/prefix` form. */
 export function isValidCidr(value: string): boolean {
-  return CIDR_RE.test(value.trim());
+  const trimmed = value.trim();
+  if (CIDR_RE.test(trimmed)) return true;
+  const slash = trimmed.lastIndexOf('/');
+  if (slash < 0) return false;
+  const prefix = trimmed.slice(slash + 1);
+  return /^\d{1,3}$/.test(prefix) && Number(prefix) <= 128 && isValidIpv6(trimmed.slice(0, slash));
 }
 
 export function isValidDomain(value: string): boolean {
-  const canonical = canonicalizeDomainInput(value);
+  const canonical = canonicalDomain(value);
   return canonical !== null && DOMAIN_RE.test(canonical);
 }
 
-function canonicalizeDomainInput(value: string): string | null {
+/**
+ * A domain or `*.` wildcard the way the daemon stores a rule's target: lowercase ASCII
+ * (punycode for an internationalized name), no leading or trailing dots. Null when the
+ * value cannot be a host name.
+ */
+export function canonicalDomain(value: string): string | null {
   const trimmed = value.trim();
   const wildcard = trimmed.startsWith('*.');
   const host = (wildcard ? trimmed.slice(2) : trimmed).replace(/\.+$/u, '').replace(/^\.+/u, '');

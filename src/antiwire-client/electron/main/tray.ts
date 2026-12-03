@@ -10,7 +10,8 @@ let tray: Tray | null = null;
 
 async function syncBlocklist(): Promise<void> {
   try {
-    const { success } = await daemon.unary('SyncHostsBlocklist', {});
+    // Every enabled list is downloaded before the daemon answers.
+    const { success } = await daemon.unary('SyncHostsBlocklist', {}, 'slow');
     if (success) {
       showDesktopNotification('Antiwire', 'Blocklist sync triggered successfully.');
     } else {

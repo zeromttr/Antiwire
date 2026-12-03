@@ -83,24 +83,21 @@ describe('firewall list keys', () => {
 });
 
 describe('resolveAppRuleAction', () => {
-  test('defaults to allow and uses the last matching path rule', () => {
+  test('defaults to allow, and blocks while any rule on the path blocks', () => {
     const path = 'C:\\Apps\\chrome.exe';
-    expect(resolveAppRuleAction('Chrome::' + path, 'Chrome', path, [], {})).toBe('allow');
-    expect(
-      resolveAppRuleAction(
-        'Chrome::' + path,
-        'Chrome',
-        path,
-        [rule({ targetType: 'APPLICATION', targetValue: path, action: 'BLOCK' })],
-        {},
-      ),
-    ).toBe('block');
+    const block = rule({ targetType: 'APPLICATION', targetValue: path, action: 'BLOCK' });
+    const allow = rule({ id: 2, targetType: 'APPLICATION', targetValue: path, action: 'ALLOW' });
+    expect(resolveAppRuleAction('Chrome::' + path, path, [], {})).toBe('allow');
+    expect(resolveAppRuleAction('Chrome::' + path, path, [block], {})).toBe('block');
+    // The host firewall holds both rules, and there the block wins.
+    expect(resolveAppRuleAction('Chrome::' + path, path, [block, allow], {})).toBe('block');
+    expect(resolveAppRuleAction('Chrome::' + path, path, [allow], {})).toBe('allow');
   });
 
   test('optimistic overrides win until the daemon row is refreshed', () => {
     const path = 'C:\\Apps\\chrome.exe';
     const key = appSummaryKey('Chrome', path);
-    expect(resolveAppRuleAction(key, 'Chrome', path, [], { [key]: 'block' })).toBe('block');
+    expect(resolveAppRuleAction(key, path, [], { [key]: 'block' })).toBe('block');
   });
 });
 
@@ -139,6 +136,30 @@ describe('firewallAppRows', () => {
     expect(filterFirewallAppRows(rows, 'edge', 'all').map((row) => row.name)).toEqual(['Edge']);
     expect(filterFirewallAppRows(rows, '', 'blocked').map((row) => row.name)).toEqual(['Chrome']);
     expect(filterFirewallAppRows(rows, '', 'allowed').map((row) => row.name)).toEqual(['Edge']);
+  });
+});
+
+describe('firewallAppRows for rules without traffic', () => {
+  test('lists an application only a rule names, so its block can be seen and removed', () => {
+    const chrome = summary({ applicationName: 'Chrome' });
+    const rules = [
+      rule({ id: 1, targetType: 'APPLICATION', targetValue: 'C:\\APPS\\Chrome.exe' }),
+      rule({ id: 2, targetType: 'APPLICATION', targetValue: 'c:\\tools\\sync.exe' }),
+      rule({ id: 3, targetType: 'APPLICATION', targetValue: 'c:\\tools\\sync.exe' }),
+      rule({ id: 4, targetType: 'DNS', targetValue: 'c:\\tools\\other.exe' }),
+    ];
+    const rows = firewallAppRows([chrome], rules, {});
+    expect(rows.map((row) => [row.name, row.path, row.allow, row.conns])).toEqual([
+      ['Chrome', 'C:\\Apps\\chrome.exe', false, 2],
+      ['sync.exe', 'c:\\tools\\sync.exe', false, 0],
+    ]);
+  });
+
+  test('keeps blocked applications listed after the history is deleted', () => {
+    const rules = [
+      rule({ id: 1, targetType: 'APPLICATION', targetValue: '/usr/bin/curl', action: 'BLOCK' }),
+    ];
+    expect(firewallAppRows([], rules, {}).map((row) => row.name)).toEqual(['curl']);
   });
 });
 

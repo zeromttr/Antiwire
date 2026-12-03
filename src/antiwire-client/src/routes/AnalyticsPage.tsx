@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { memo, useEffect, useMemo, useRef, type CSSProperties } from 'react';
+import { memo, useEffect, useMemo, type CSSProperties } from 'react';
 import { DestinationCountries } from '#lib/components/analytics/DestinationCountries.tsx';
 import { EmptyState } from '#lib/components/ui/EmptyState.tsx';
 import DaemonOffline from '#lib/components/shell/DaemonOffline.tsx';
@@ -69,20 +69,11 @@ export default function AnalyticsPage() {
     ? `${Math.round(((dnsSummary.lookups - dnsSummary.blocked) / dnsSummary.lookups) * 100)}%`
     : m.common_em_dash();
 
-  const loadedWhileConnected = useRef(false);
+  // Loads on each connection and each time the tab is shown again: the page has no
+  // refresh of its own, and its sample goes stale, or is deleted, while it is hidden.
   useEffect(() => {
-    if (!connected) {
-      loadedWhileConnected.current = false;
-      return;
-    }
-    if (loadedWhileConnected.current) return;
-    // Latch only after an applied fetch so a reconnect retries; a failure write would loop.
-    void daemon.loadConnectionLogs({ limit: 300 }).then(
-      (applied) => {
-        if (applied) loadedWhileConnected.current = true;
-      },
-      () => {},
-    );
+    if (!connected) return;
+    void daemon.loadConnectionLogs({ limit: 300 }).catch(() => {});
   }, [connected]);
 
   return (

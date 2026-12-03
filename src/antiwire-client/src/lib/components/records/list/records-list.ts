@@ -438,7 +438,7 @@ export function recordsVisibleEnd(offset: number, visibleCount: number): number 
  * refetch them on their own, slower schedule (`RecordsWorkspace`).
  */
 export function shouldRefreshSummaries(reason: string): boolean {
-  return reason === 'manual-refresh' || reason === 'url-change' || reason === 'time-clear';
+  return reason === 'manual-refresh' || reason === 'url-change' || reason === 'return';
 }
 
 /**

@@ -1,12 +1,12 @@
 import {
   applicationRuleTarget,
-  findApplicationRule,
+  blockingRules,
+  findApplicationRules,
   hasExecutablePath,
+  isBlockingRule,
 } from '#lib/components/firewall/rules/application-rule-match.ts';
-import { isValidDomain, isValidIp } from '#lib/utils/network-target.ts';
+import { canonicalDomain, isValidDomain, isValidIp } from '#lib/utils/network-target.ts';
 import type { ConnectionLog, Rule, RuleDirection } from '#lib/types/index.ts';
-
-export { applicationRuleTarget, findApplicationRule, hasExecutablePath };
 
 export type RecordRuleKind = 'application' | 'domain' | 'ip';
 
@@ -22,15 +22,17 @@ export type RecordRulePlan =
   | {
       op: 'remove';
       kind: RecordRuleKind;
-      rule: Rule;
+      /** Every rule that blocks the target; removing only some would leave it blocked. */
+      rules: Rule[];
     };
 
 function ruleTypeOf(rule: Rule): string {
   return (rule.targetType || '').toUpperCase();
 }
 
+/** A domain the way the daemon stores a rule's: lowercase punycode, no trailing dot. */
 export function normalizeDomainTarget(value: string): string {
-  return value.trim().replace(/\.+$/, '').toLowerCase();
+  return canonicalDomain(value) ?? value.trim().replace(/\.+$/, '').toLowerCase();
 }
 
 export function normalizeIpTarget(value: string): string {
@@ -58,45 +60,38 @@ export function canTargetRecordRule(kind: RecordRuleKind, record: ConnectionLog)
   return true;
 }
 
-export function isBlockingRule(rule: Rule | undefined): boolean {
-  return Boolean(rule && rule.action.toLowerCase().includes('block'));
-}
-
-function lastMatchingRule(
+function rulesOn(
   rules: readonly Rule[],
   type: 'DNS' | 'IP',
   matches: (value: string) => boolean,
-): Rule | undefined {
-  for (let index = rules.length - 1; index >= 0; index -= 1) {
-    const rule = rules[index];
-    if (!rule || ruleTypeOf(rule) !== type) continue;
-    if (matches(rule.targetValue)) return rule;
-  }
-  return undefined;
+): Rule[] {
+  return rules.filter((rule) => ruleTypeOf(rule) === type && matches(rule.targetValue));
 }
 
-export function findDomainRule(rules: readonly Rule[], domain: string): Rule | undefined {
-  const wanted = normalizeDomainTarget(domain);
-  if (!wanted) return undefined;
-  return lastMatchingRule(rules, 'DNS', (value) => normalizeDomainTarget(value) === wanted);
-}
-
-export function findIpRule(rules: readonly Rule[], ip: string): Rule | undefined {
-  const wanted = normalizeIpTarget(ip);
-  if (!wanted) return undefined;
-  return lastMatchingRule(rules, 'IP', (value) => normalizeIpTarget(value) === wanted);
-}
-
-export function findRecordRule(
+/**
+ * The rules that block the record's application, domain or address; empty when it is not
+ * blocked. An application or address is blocked by any blocking rule on it, as the host
+ * firewall decides. A domain rule never reaches the host firewall, and the daemon takes
+ * the newest rule on the name, so a domain is blocked only when that one blocks.
+ */
+export function recordBlockingRules(
   kind: RecordRuleKind,
   record: ConnectionLog,
   rules: readonly Rule[],
-): Rule | undefined {
+): Rule[] {
   if (kind === 'application') {
-    return findApplicationRule(rules, record.applicationPath);
+    return blockingRules(findApplicationRules(rules, record.applicationPath));
   }
-  if (kind === 'domain') return findDomainRule(rules, record.domain);
-  return findIpRule(rules, record.destinationIp);
+  if (kind === 'ip') {
+    const wanted = normalizeIpTarget(record.destinationIp);
+    if (!wanted) return [];
+    return blockingRules(rulesOn(rules, 'IP', (value) => normalizeIpTarget(value) === wanted));
+  }
+  const wanted = normalizeDomainTarget(record.domain);
+  if (!wanted) return [];
+  const onDomain = rulesOn(rules, 'DNS', (value) => normalizeDomainTarget(value) === wanted);
+  const newest = onDomain.at(-1);
+  return newest && isBlockingRule(newest) ? blockingRules(onDomain) : [];
 }
 
 export function planRecordRuleToggle(
@@ -106,9 +101,9 @@ export function planRecordRuleToggle(
 ): RecordRulePlan | null {
   if (!canTargetRecordRule(kind, record)) return null;
 
-  const existing = findRecordRule(kind, record, rules);
-  if (isBlockingRule(existing) && existing) {
-    return { op: 'remove', kind, rule: existing };
+  const blocking = recordBlockingRules(kind, record, rules);
+  if (blocking.length > 0) {
+    return { op: 'remove', kind, rules: blocking };
   }
 
   const targetValue = recordRuleTarget(kind, record);

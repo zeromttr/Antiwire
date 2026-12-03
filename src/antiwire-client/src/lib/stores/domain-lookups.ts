@@ -66,6 +66,13 @@ abstract class BaseLookupCache<T> extends Reactive {
     }
   }
 
+  /** Drops every answer, for when what they describe was deleted. */
+  readonly clear = () => {
+    if (this.#entries.size === 0) return;
+    this.#entries.clear();
+    this.changed();
+  };
+
   #set(key: string, entry: LookupEntry<T>) {
     // Delete first so the key moves to the end of the Map's order: the oldest write is first.
     this.#entries.delete(key);

@@ -3,7 +3,7 @@
 'use no memo';
 
 import { Plus } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import DaemonOffline from '#lib/components/shell/DaemonOffline.tsx';
 import Button from '#lib/components/ui/Button.tsx';
 import UnderlineTabs from '#lib/components/ui/UnderlineTabs.tsx';
@@ -98,14 +98,10 @@ export default function FirewallPage() {
     }
   }, [fw, removeConfirmOpen, removingRuleId]);
 
-  const loadedWhileConnected = useRef(false);
+  // Runs on each connection and each time the tab is shown again: a kept page's effects
+  // are torn down while it is hidden, and the applications may have changed meanwhile.
   useEffect(() => {
-    if (!connected) {
-      loadedWhileConnected.current = false;
-      return;
-    }
-    if (loadedWhileConnected.current) return;
-    loadedWhileConnected.current = true;
+    if (!connected) return;
     // The page's own summaries query covers the applications; refreshAll would run it too.
     void daemon.refreshRules().catch(() => {});
     void fw.refreshSummaries();

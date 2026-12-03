@@ -26,6 +26,8 @@ import type { AnyMethod } from './proto';
 export const TOKEN_HEADER = 'x-antiwire-token';
 
 const RPC_TIMEOUT_MS = 10_000;
+/** How long the daemon has to accept a stream, which has no deadline once it runs. */
+const STREAM_ACCEPT_TIMEOUT_MS = RPC_TIMEOUT_MS;
 /**
  * For requests that wait on servers outside this machine (domain registries,
  * the DNS upstream, crt.sh and the AI backend), and for the daemon's own slow
@@ -259,15 +261,16 @@ export class GrpcClient {
   /**
    * Starts a server stream and resolves once the daemon has accepted it (its
    * response headers arrived), so a refused stream fails the command that
-   * started it. Aborting `signal` cancels the call. Read the result with
-   * `for await`; errors after acceptance surface there.
+   * started it, as does one the daemon has not accepted within
+   * `STREAM_ACCEPT_TIMEOUT_MS`. Aborting `signal` cancels the call. Read the
+   * result with `for await`; errors after acceptance surface there.
    */
   openStream<M extends keyof StreamRpcs>(
     name: M,
     request: StreamRpcs[M][0],
     signal: AbortSignal,
     speed: CallSpeed = 'stream',
-  ): Promise<ClientReadableStream<StreamRpcs[M][1]>> {
+  ): Promise<AsyncIterable<StreamRpcs[M][1]>> {
     const method = this.#method(name);
     const call = this.#requireClient().makeServerStreamRequest(
       method.path,
@@ -277,23 +280,42 @@ export class GrpcClient {
       this.#metadata(),
       { deadline: deadlineFor(speed) },
     ) as ClientReadableStream<StreamRpcs[M][1]>;
-    // Errors are read through the async iterator; this keeps one that arrives
-    // before iteration starts from being an unhandled 'error' event.
-    call.on('error', () => {});
+    // grpc-js reports a failed call by ending the stream and then emitting 'error'. A
+    // reader that starts after that sees only a clean end, so the failure is kept here
+    // and `messages` throws it once the stream runs out.
+    let failure: Error | null = null;
+    call.on('error', (error: Error) => {
+      failure ??= error;
+    });
     const cancel = () => call.cancel();
     if (signal.aborted) cancel();
     else signal.addEventListener('abort', cancel, { once: true });
     call.once('close', () => signal.removeEventListener('abort', cancel));
 
+    async function* messages(): AsyncGenerator<StreamRpcs[M][1]> {
+      for await (const message of call) yield message as StreamRpcs[M][1];
+      if (failure) throw failure;
+    }
+
     return new Promise((resolve, reject) => {
+      let settled = false;
       const settle = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         call.off('metadata', onMetadata);
         call.off('status', onStatus);
-        call.off('error', onError);
         if (error) reject(toDaemonError(error));
-        else resolve(call);
+        else resolve(messages());
       };
-      const onMetadata = () => settle(null);
+      const timer = setTimeout(() => {
+        cancel();
+        settle(new DaemonError('the daemon did not accept the stream in time'));
+      }, STREAM_ACCEPT_TIMEOUT_MS);
+      // A stream the daemon refuses sends its headers and its failing status together.
+      // The status is handled later in the same turn, so the stream counts as accepted
+      // only if the turn ends without one.
+      const onMetadata = () => setImmediate(() => settle(failure));
       const onStatus = (status: StatusObject) =>
         settle(
           status.code === GrpcStatus.OK
@@ -303,10 +325,8 @@ export class GrpcClient {
                 details: status.details,
               }),
         );
-      const onError = (error: Error) => settle(error);
       call.on('metadata', onMetadata);
       call.on('status', onStatus);
-      call.on('error', onError);
     });
   }
 }

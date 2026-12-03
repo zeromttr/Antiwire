@@ -126,6 +126,26 @@ describe('pumpBatched', () => {
     expect(emits).toBe(1);
   });
 
+  it('returns as soon as it stops, without waiting for another message', async () => {
+    const input = channel<number>();
+    let settled = false;
+    const done = pumpBatched({
+      source: input.source,
+      signal: new AbortController().signal,
+      map: (n) => n,
+      emit: () => false,
+      maxPending: 3,
+      intervalMs: 10,
+    }).then(() => {
+      settled = true;
+    });
+    input.push(1);
+    // The source stays idle after the batch that nobody took.
+    await tick(40);
+    expect(settled).toBe(true);
+    await done;
+  });
+
   it('converts only the items it sends, and keeps the newest in order', async () => {
     const input = channel<number>();
     const batches: number[][] = [];

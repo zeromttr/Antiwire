@@ -8,7 +8,10 @@ interface Props {
   title?: string;
   kicker?: string;
   describedBy?: string;
-  onKeyDown?: (event: KeyboardEvent<HTMLDivElement>) => void;
+  /** While true the dialog cannot be dismissed: a rule is on its way to the daemon. */
+  submitting?: boolean;
+  /** Enter in a text field. */
+  onSubmit?: () => void;
   children?: (api: DialogApi) => ReactNode;
 }
 
@@ -18,9 +21,19 @@ export function FirewallDialog({
   title = '',
   kicker = '',
   describedBy,
-  onKeyDown,
+  submitting = false,
+  onSubmit,
   children,
 }: Props) {
+  function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+    // Only from a text field: on Cancel, Browse or a choice, Enter presses that control,
+    // and must not create a rule.
+    if (!(event.target instanceof HTMLInputElement)) return;
+    event.preventDefault();
+    onSubmit?.();
+  }
+
   return (
     <DialogModal
       open={open}
@@ -28,7 +41,8 @@ export function FirewallDialog({
       title={title}
       kicker={kicker}
       describedBy={describedBy}
-      onKeyDown={onKeyDown}
+      submitting={submitting}
+      onKeyDown={handleKeyDown}
     >
       {children}
     </DialogModal>

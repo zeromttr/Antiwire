@@ -117,6 +117,8 @@ export class RecordsWorkspace extends TrackedReactive {
   /** When each highlighted row's highlight ends; one timer serves them all. */
   private newRecordExpiry = new Map<string, number>();
   private newRecordTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Set while the kept page is hidden, between `dispose` and the next `startClock`. */
+  private suspended = false;
 
   get connected() {
     return this.host.connected;
@@ -272,6 +274,11 @@ export class RecordsWorkspace extends TrackedReactive {
     this.pageOffset = 0;
   };
 
+  /**
+   * Puts the selection in the URL, whose change loads it. A selection the URL already
+   * names (the same application or time window picked again) loads here instead: its
+   * caller went back to the first page, and the rows shown must follow.
+   */
   syncUrl = () => {
     const next = recordsHref(
       this.selectedApp,
@@ -283,20 +290,24 @@ export class RecordsWorkspace extends TrackedReactive {
     const current = `${url.pathname}${url.search}`;
     if (next !== current) {
       this.host.goto(next);
+    } else {
+      void this.load('reselect');
     }
   };
 
   onUrlChange = (search: string) => {
-    this.applyUrlFilters(search);
-
     if (!this.host.connected) {
+      this.applyUrlFilters(search);
       this.lastUrlLoadKey = '';
       this.recordsLoading = false;
       return;
     }
 
+    // The same URL again (the kept page shown again, a reconnect) changes nothing:
+    // applying it would go back to the first page while the rows of another stay up.
     const loadKey = recordsUrlLoadKey(search);
     if (loadKey === this.lastUrlLoadKey) return;
+    this.applyUrlFilters(search);
     this.lastUrlLoadKey = loadKey;
     void this.load('url-change', search);
   };
@@ -441,6 +452,14 @@ export class RecordsWorkspace extends TrackedReactive {
       this.realtimeUnlisten = unlisten;
     } catch (e) {
       debugError('records', 'realtime-subscribe-failed', e);
+      if (!this.realtime || token !== this.realtimeToken) return;
+      // No stream: the control must not stay lit as if rows were arriving.
+      this.toggleRealtime();
+      this.host.toast(
+        m.records_toast_load_failed_title(),
+        e instanceof Error ? e.message : String(e),
+        'var(--bad)',
+      );
     }
   }
 
@@ -588,7 +607,16 @@ export class RecordsWorkspace extends TrackedReactive {
     return true;
   }
 
+  /** Runs when the page mounts, and again each time the kept page is shown. */
   startClock = () => {
+    if (this.suspended) {
+      this.suspended = false;
+      // What the page holds went stale while it was hidden, or was deleted. Same page
+      // and filters; the skeleton shows only when there is nothing to keep on screen.
+      if (!this.recordsLoading) {
+        void this.load('return', undefined, { silent: this.host.logs.length > 0 });
+      }
+    }
     // A refresh deferred while unfocused runs as soon as the window is back.
     this.stopForeground = windowActivity.onForeground(() => {
       if (this.cancelDeferredRefresh()) void this.realtimeRefresh();
@@ -607,12 +635,17 @@ export class RecordsWorkspace extends TrackedReactive {
     this.cancelDeferredRefresh();
     this.stopForeground?.();
     this.stopForeground = null;
+    this.suspended = true;
     if (this.newRecordTimer) clearTimeout(this.newRecordTimer);
     this.newRecordTimer = null;
+    // No timer is left to end the highlights, so they end now.
     this.newRecordExpiry.clear();
+    if (this.newRecordKeys.size > 0) this.newRecordKeys = new Set();
     if (this.filterDebounceTimer) {
       clearTimeout(this.filterDebounceTimer);
       this.filterDebounceTimer = null;
+      // The search typed just before leaving applies with the load on return.
+      this.pageOffset = 0;
     }
     if (this.clockTimer) {
       clearInterval(this.clockTimer);

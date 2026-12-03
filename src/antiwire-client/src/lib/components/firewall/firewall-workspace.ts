@@ -3,7 +3,11 @@ import type { AppSummary, CountryRule, Rule } from '#lib/types/index.ts';
 import { hasApplicationPath } from '#lib/utils/application-path.ts';
 import { m } from '#lib/i18n/messages.ts';
 import type { ActionFilter } from './list/action-filter';
-import { applicationRuleTarget, findApplicationRule } from './rules/application-rule-match';
+import {
+  applicationRuleTarget,
+  blockingRules,
+  findApplicationRules,
+} from './rules/application-rule-match';
 import { canMutateFirewallRule } from './rules/app-toggle';
 import {
   addTargetInitialType,
@@ -390,33 +394,27 @@ export class FirewallWorkspace extends TrackedReactive {
   toggleApp = async (app: Pick<FirewallAppRow, 'key' | 'name' | 'path'>) => {
     if (!canMutateFirewallRule(this.connected, this.togglingAppKey)) return;
 
-    const targetValue = applicationRuleTarget(app.path);
-    if (!targetValue) return;
-
-    const current = resolveAppRuleAction(app.key, app.name, app.path, this.rules, this.appRules);
+    const current = resolveAppRuleAction(app.key, app.path, this.rules, this.appRules);
     const next = current === 'allow' ? 'block' : 'allow';
+    // Blocking needs a path the daemon can enforce; unblocking only needs the rules.
+    const targetValue = applicationRuleTarget(app.path);
+    if (next === 'block' && !targetValue) return;
 
     this.appRules = { ...this.appRules, [app.key]: next };
     this.togglingAppKey = app.key;
 
     try {
-      if (next === 'block') {
+      if (next === 'block' && targetValue) {
         const ok = await this.client.addRule('APPLICATION', targetValue, 'BLOCK', 'BOTH');
         if (!ok) {
           throw new Error('daemon rejected rule');
         }
-      } else {
-        const existing = findApplicationRule(this.rules, app.path);
-        if (existing) {
-          await this.client.removeRule(
-            existing.id,
-            existing.targetType,
-            existing.targetValue,
-            existing.action,
-          );
-        } else {
-          void this.host.refreshRules().catch(() => {});
-          throw new Error('Active firewall rule not found; state resynchronized from daemon');
+      } else if (next === 'allow') {
+        // Every block on the application goes, or one left behind keeps it blocked.
+        const blocking = blockingRules(findApplicationRules(this.rules, app.path));
+        if (blocking.length === 0) throw new Error('Active firewall rule not found');
+        for (const rule of blocking) {
+          await this.client.removeRule(rule.id, rule.targetType, rule.targetValue, rule.action);
         }
       }
 
@@ -432,6 +430,8 @@ export class FirewallWorkspace extends TrackedReactive {
         next === 'block' ? 'var(--bad)' : 'var(--ok)',
       );
     } catch {
+      // Some of the change may have reached the daemon: show what it holds now.
+      await this.host.refreshRules().catch(() => {});
       const { [app.key]: _, ...rest } = this.appRules;
       this.appRules = rest;
       this.host.toast(

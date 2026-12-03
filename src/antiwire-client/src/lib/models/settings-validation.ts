@@ -5,6 +5,30 @@ export function isValidOptionalHttpUrl(value: string): boolean {
   return isValidBlocklistUrl(value);
 }
 
+const RESOLVER_SCHEMES: ReadonlySet<string> = new Set(['https:', 'tls:', 'dot:', 'quic:']);
+
+/**
+ * A DNS upstream the daemon can dial, or empty (the provider's default is used): an
+ * `https://` URL for DNS over HTTPS, `tls://` or `dot://` for DNS over TLS, `quic://`
+ * for DNS over QUIC, or a bare `host` or `host:port` on the selected protocol. The
+ * daemon refuses plain `http://`.
+ */
+export function isValidOptionalResolverUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return true;
+  if (!trimmed.includes('://')) {
+    const port = /:(\d{1,5})$/.exec(trimmed);
+    const host = port ? trimmed.slice(0, port.index) : trimmed;
+    return isValidOptionalHostname(host) && (!port || isValidPort(Number(port[1])));
+  }
+  try {
+    const url = new URL(trimmed);
+    return RESOLVER_SCHEMES.has(url.protocol) && url.hostname !== '';
+  } catch {
+    return false;
+  }
+}
+
 /** Hostname, IPv4, or bracketed IPv6 — empty is valid for an optional field. */
 export function isValidOptionalHostname(value: string): boolean {
   const trimmed = value.trim();

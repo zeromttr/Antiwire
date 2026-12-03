@@ -212,6 +212,41 @@ describe('FirewallWorkspace.toggleApp', () => {
     expect(fw.appRules).toEqual({});
     expect(fw.togglingAppKey).toBeNull();
   });
+
+  test('unblocking removes every block on the app, in each direction', async () => {
+    const path = 'C:\\Apps\\chrome.exe';
+    const { fw, client, toasts } = workspace({
+      rules: [
+        rule({ id: 1, targetType: 'APPLICATION', targetValue: path, direction: 'INBOUND' }),
+        rule({ id: 2, targetType: 'APPLICATION', targetValue: path, action: 'ALLOW' }),
+        rule({ id: 3, targetType: 'APPLICATION', targetValue: path, direction: 'OUTBOUND' }),
+      ],
+    });
+    await fw.toggleApp({ key: `Chrome::${path}`, name: 'Chrome', path });
+    expect(client.removeRule).toHaveBeenCalledTimes(2);
+    expect(client.removeRule).toHaveBeenCalledWith(1, 'APPLICATION', path, 'BLOCK');
+    expect(client.removeRule).toHaveBeenCalledWith(3, 'APPLICATION', path, 'BLOCK');
+    expect(toasts[0]?.[0]).toBe(m.firewall_toast_traffic_allowed_title());
+  });
+
+  test('unblocks a rule that names only a file, which cannot be blocked again from here', async () => {
+    const { fw, client } = workspace({
+      rules: [rule({ id: 6, targetType: 'APPLICATION', targetValue: 'sync.exe' })],
+    });
+    const [row] = fw.allApps;
+    expect(row).toMatchObject({ name: 'sync.exe', path: 'sync.exe', allow: false });
+    await fw.toggleApp(row!);
+    expect(client.removeRule).toHaveBeenCalledWith(6, 'APPLICATION', 'sync.exe', 'BLOCK');
+    expect(client.addRule).not.toHaveBeenCalled();
+  });
+
+  test('lists a blocked application that has no recorded traffic', () => {
+    const { fw } = workspace({
+      rules: [rule({ id: 1, targetType: 'APPLICATION', targetValue: 'c:\\tools\\sync.exe' })],
+    });
+    expect(fw.allApps.map((app) => [app.name, app.allow])).toEqual([['sync.exe', false]]);
+    expect(fw.blockedAppCount).toBe(1);
+  });
 });
 
 describe('FirewallWorkspace.confirmRemoveRule', () => {

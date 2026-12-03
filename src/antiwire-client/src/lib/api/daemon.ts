@@ -423,11 +423,11 @@ export const api = {
   }) => call<unknown>('get_ai_decisions', opts).then(normalizeAiDecisionsPage),
   deleteAiDecision: (domain: string) => mutation('delete_ai_decision', { domain }),
   refreshAiDecision: (domain: string) =>
-    call<unknown>('refresh_ai_decision', { domain }).then((row) =>
+    call<unknown>('refresh_ai_decision', { domain }, LONG_IPC_TIMEOUT_MS).then((row) =>
       normalizeAiDecision((row && typeof row === 'object' ? row : {}) as Record<string, unknown>),
     ),
   advancedAiDecision: (domain: string) =>
-    call<unknown>('advanced_ai_decision', { domain }).then((row) =>
+    call<unknown>('advanced_ai_decision', { domain }, LONG_IPC_TIMEOUT_MS).then((row) =>
       normalizeAiDecision((row && typeof row === 'object' ? row : {}) as Record<string, unknown>),
     ),
   dismissAlert: (id: string) => call<boolean>('dismiss_alert', { id }),
@@ -501,9 +501,14 @@ export const api = {
     cidrs: string[],
     action: string,
     direction: RuleDirection = 'OUTBOUND',
-  ) => call<CountryActionResult>('add_country_rule', { countryCode, cidrs, action, direction }),
+  ) =>
+    call<CountryActionResult>(
+      'add_country_rule',
+      { countryCode, cidrs, action, direction },
+      LONG_IPC_TIMEOUT_MS,
+    ),
   removeCountryRule: (id: number, countryCode: string) =>
-    call<CountryActionResult>('remove_country_rule', { id, countryCode }),
+    call<CountryActionResult>('remove_country_rule', { id, countryCode }, LONG_IPC_TIMEOUT_MS),
   getSettings: () =>
     call<SettingsDto & Record<string, unknown>>('get_settings').then(normalizeSettings),
   updateSettings: (settings: SettingsDto) =>

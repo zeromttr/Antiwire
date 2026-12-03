@@ -23,6 +23,7 @@ import { Reactive } from '#lib/state/reactive.ts';
 import { catchAsyncError, debugError, debugLog, isNative } from '#lib/utils/index.ts';
 import { throughputChart } from './throughput-chart.ts';
 import { dashboardStatHistory } from './dashboard-stat-history.ts';
+import { seenSubdomainLookups } from './domain-lookups.ts';
 import { livePace, windowActivity } from './window-activity.ts';
 
 /*
@@ -100,6 +101,29 @@ const defaultStats: Stats = {
   databaseSizeBytes: null,
 };
 
+/** The parts of the state read from the history: emptied when history is deleted. */
+function emptyHistoryViews(): Pick<
+  DaemonState,
+  | 'recordsLogs'
+  | 'recordsLogsTotalCount'
+  | 'recordsAppSummaries'
+  | 'analyticsLogs'
+  | 'analyticsCountryStatistics'
+> {
+  return {
+    recordsLogs: [],
+    recordsLogsTotalCount: 0,
+    recordsAppSummaries: [],
+    analyticsLogs: [],
+    analyticsCountryStatistics: {
+      countryCounts: {},
+      totalCount: 0,
+      unknownCount: 0,
+      unknownPct: 0,
+    },
+  };
+}
+
 function initialState(): DaemonState {
   return {
     connected: false,
@@ -111,16 +135,7 @@ function initialState(): DaemonState {
     countryRules: [],
     applicationRulesSupported: true,
     appSummaries: [],
-    recordsLogs: [],
-    recordsLogsTotalCount: 0,
-    recordsAppSummaries: [],
-    analyticsLogs: [],
-    analyticsCountryStatistics: {
-      countryCounts: {},
-      totalCount: 0,
-      unknownCount: 0,
-      unknownPct: 0,
-    },
+    ...emptyHistoryViews(),
     activityBuckets: [],
     activityWeekOffset: 0,
     activityWeekBuckets: [],
@@ -173,6 +188,17 @@ export class DaemonStore extends Reactive {
   #throughputTimer: ReturnType<typeof setTimeout> | null = null;
   #throughputPollInFlight = false;
   #refreshAllPromise: Promise<void> | null = null;
+  #refreshAllQueued: Promise<void> | null = null;
+  /**
+   * Counts connections made and lost. A call that started under another count answers
+   * for a connection that is gone: its failure must not drop the current one.
+   */
+  #session = 0;
+  /**
+   * Counts history deletions. A read that started before one may still hold what was
+   * deleted, so its answer is dropped.
+   */
+  #historyEpoch = 0;
   #activityPollTick = 0;
   #windowVisible = true;
   #prevReceived = 0;
@@ -305,6 +331,7 @@ export class DaemonStore extends Reactive {
     try {
       // A connect that returns without a connection has failed too, and is retried.
       if (!(await api.connectDaemon())) throw new Error('Daemon not connected');
+      this.#session += 1;
       this.#patch({ connected: true });
       this.#backoffMs = 5000;
       this.#prevReceived = 0;
@@ -384,6 +411,7 @@ export class DaemonStore extends Reactive {
   /** The connection dropped (a failed poll, or the main process saying so): reconnect. */
   readonly connectionLost = () => {
     if (!this.#state.connected) return;
+    this.#session += 1;
     this.#patch({ connected: false });
     this.#stopThroughputTimer();
     this.#scheduleReconnect();
@@ -400,8 +428,10 @@ export class DaemonStore extends Reactive {
   async #pollThroughput() {
     if (!this.#state.connected || this.#throughputPollInFlight) return;
     this.#throughputPollInFlight = true;
+    const session = this.#session;
     try {
       const stats = await api.getStats();
+      if (session !== this.#session) return;
       const sampledAt = Date.now();
       const elapsed = sampledAt - this.#previousStatsAt;
       const dl =
@@ -462,8 +492,10 @@ export class DaemonStore extends Reactive {
 
         this.#activityPollTick += 1;
         if (this.#activityPollTick % 30 === 0) {
+          const historyEpoch = this.#historyEpoch;
           void catchAsyncError(
             api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }).then((buckets) => {
+              if (session !== this.#session || historyEpoch !== this.#historyEpoch) return;
               this.#patch(this.#activityPatch(buckets));
             }),
             (error) => debugError('daemon', 'pollThroughput:activity-failed', error),
@@ -471,7 +503,7 @@ export class DaemonStore extends Reactive {
         }
       }
     } catch {
-      this.connectionLost();
+      if (session === this.#session) this.connectionLost();
     } finally {
       this.#throughputPollInFlight = false;
       this.#scheduleThroughputPoll();
@@ -493,89 +525,107 @@ export class DaemonStore extends Reactive {
     this.#patch({ rules, countryRules, applicationRulesSupported: support.applicationRules });
   };
 
+  /**
+   * Refetches everything the shell shows. A call made while one is in flight gets a run
+   * of its own after it, shared with any other waiting caller: the one in flight may
+   * have read the daemon before the change the caller wants to see.
+   */
   readonly refreshAll = (): Promise<void> => {
     if (!this.#state.connected) return Promise.resolve();
-    if (this.#refreshAllPromise) return this.#refreshAllPromise;
+    if (this.#refreshAllPromise) {
+      this.#refreshAllQueued ??= this.#refreshAllPromise.then(() => {
+        this.#refreshAllQueued = null;
+        this.#refreshAllPromise = null;
+        return this.refreshAll();
+      });
+      return this.#refreshAllQueued;
+    }
 
-    const current = (async () => {
-      try {
-        const [statsResult, rulesResult, summariesResult, activityResult, alertsResult] =
-          await Promise.allSettled([
-            api.getStats().then((stats) => ({ stats, sampledAt: Date.now() })),
-            api.getRulesState(),
-            api.getAppSummaries(),
-            api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }),
-            api.getAlerts(),
-          ]);
-
-        const patch: Partial<DaemonState> = {};
-
-        if (statsResult.status === 'fulfilled') {
-          const { stats, sampledAt } = statsResult.value;
-          patch.stats = stats;
-          if (stats.activeConnectionsAvailable) {
-            patch.socketCount = stats.activeConnections;
-            dashboardStatHistory.record(stats.activeConnections, stats.blockedConnections);
-          }
-          this.#prevReceived = stats.bytesReceived;
-          this.#prevSent = stats.bytesSent;
-          this.#previousStatsAt = sampledAt;
-        }
-
-        if (rulesResult.status === 'fulfilled') {
-          patch.rules = rulesResult.value.rules;
-          patch.countryRules = rulesResult.value.countryRules;
-          patch.applicationRulesSupported = rulesResult.value.support.applicationRules;
-        }
-
-        if (summariesResult.status === 'fulfilled') {
-          patch.appSummaries = [...(summariesResult.value.applications ?? [])];
-          this.#recordsSummaryKey = null;
-        }
-
-        if (alertsResult.status === 'fulfilled') {
-          const merged = new Map<string, NotificationEvent>();
-          for (const notification of this.#state.notifications) {
-            merged.set(notification.id, notification);
-          }
-          for (const notification of alertsResult.value) {
-            merged.set(notification.id, notification);
-          }
-          patch.notifications = [...merged.values()]
-            .sort((a, b) => Number(b.timestamp) - Number(a.timestamp))
-            .slice(0, 100);
-          patch.alertCount = alertCountOf(patch.notifications);
-        }
-
-        this.#patch(patch);
-
-        if (activityResult.status === 'fulfilled') {
-          if (this.#state.activityWeekStartSec == null) {
-            this.#patch({
-              activityWeekStartSec: activityWeekStartSecForOffset(Date.now(), 0),
-            });
-          }
-          this.#patch(this.#activityPatch([...activityResult.value]));
-        }
-
-        if (
-          statsResult.status === 'rejected' &&
-          rulesResult.status === 'rejected' &&
-          summariesResult.status === 'rejected'
-        ) {
-          throw statsResult.reason;
-        }
-      } catch (e) {
-        this.#patch({ error: e instanceof Error ? e.message : String(e) });
-      }
-    })();
-
+    const current = this.#runRefreshAll();
     this.#refreshAllPromise = current;
     void current.finally(() => {
       if (this.#refreshAllPromise === current) this.#refreshAllPromise = null;
     });
     return current;
   };
+
+  async #runRefreshAll(): Promise<void> {
+    const session = this.#session;
+    const historyEpoch = this.#historyEpoch;
+    try {
+      const [statsResult, rulesResult, summariesResult, activityResult, alertsResult] =
+        await Promise.allSettled([
+          api.getStats().then((stats) => ({ stats, sampledAt: Date.now() })),
+          api.getRulesState(),
+          api.getAppSummaries(),
+          api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }),
+          api.getAlerts(),
+        ]);
+      if (session !== this.#session) return;
+      // History deleted meanwhile: these answers may hold it, and the deletion refreshes.
+      const historyCurrent = historyEpoch === this.#historyEpoch;
+
+      const patch: Partial<DaemonState> = {};
+
+      if (statsResult.status === 'fulfilled') {
+        const { stats, sampledAt } = statsResult.value;
+        patch.stats = stats;
+        if (stats.activeConnectionsAvailable) {
+          patch.socketCount = stats.activeConnections;
+          dashboardStatHistory.record(stats.activeConnections, stats.blockedConnections);
+        }
+        this.#prevReceived = stats.bytesReceived;
+        this.#prevSent = stats.bytesSent;
+        this.#previousStatsAt = sampledAt;
+      }
+
+      if (rulesResult.status === 'fulfilled') {
+        patch.rules = rulesResult.value.rules;
+        patch.countryRules = rulesResult.value.countryRules;
+        patch.applicationRulesSupported = rulesResult.value.support.applicationRules;
+      }
+
+      if (summariesResult.status === 'fulfilled' && historyCurrent) {
+        patch.appSummaries = [...(summariesResult.value.applications ?? [])];
+        this.#recordsSummaryKey = null;
+      }
+
+      if (alertsResult.status === 'fulfilled' && historyCurrent) {
+        const merged = new Map<string, NotificationEvent>();
+        for (const notification of this.#state.notifications) {
+          merged.set(notification.id, notification);
+        }
+        for (const notification of alertsResult.value) {
+          merged.set(notification.id, notification);
+        }
+        patch.notifications = [...merged.values()]
+          .sort((a, b) => Number(b.timestamp) - Number(a.timestamp))
+          .slice(0, 100);
+        patch.alertCount = alertCountOf(patch.notifications);
+      }
+
+      this.#patch(patch);
+
+      if (activityResult.status === 'fulfilled' && historyCurrent) {
+        if (this.#state.activityWeekStartSec == null) {
+          this.#patch({
+            activityWeekStartSec: activityWeekStartSecForOffset(Date.now(), 0),
+          });
+        }
+        this.#patch(this.#activityPatch([...activityResult.value]));
+      }
+
+      if (
+        statsResult.status === 'rejected' &&
+        rulesResult.status === 'rejected' &&
+        summariesResult.status === 'rejected'
+      ) {
+        throw statsResult.reason;
+      }
+    } catch (e) {
+      this.#patch({ error: e instanceof Error ? e.message : String(e) });
+    }
+  }
 
   readonly loadConnectionLogs = async (opts?: {
     offset?: number;
@@ -589,8 +639,8 @@ export class DaemonStore extends Reactive {
     orderBy?: string;
     sortDescending?: boolean;
     protocolFilter?: string;
-  }): Promise<boolean> => {
-    if (!this.#state.connected) return false;
+  }): Promise<void> => {
+    if (!this.#state.connected) return;
     const fetchId = ++this.#analyticsFetchId;
     try {
       const [page, countryStatistics] = await Promise.all([
@@ -609,11 +659,10 @@ export class DaemonStore extends Reactive {
         }),
         api.getCountryStatistics(),
       ]);
-      if (fetchId !== this.#analyticsFetchId) return false;
+      if (fetchId !== this.#analyticsFetchId) return;
       this.#patch({ analyticsLogs: [...page.logs], analyticsCountryStatistics: countryStatistics });
-      return true;
     } catch (e) {
-      if (fetchId !== this.#analyticsFetchId) return false;
+      if (fetchId !== this.#analyticsFetchId) return;
       debugError('daemon', 'loadConnectionLogs:failed', e);
       throw e;
     }
@@ -626,6 +675,7 @@ export class DaemonStore extends Reactive {
   async #runRecordsRefresh(request: PendingRecordsRefresh) {
     const { opts } = request;
     const fetchId = ++this.#recordsFetchId;
+    const historyEpoch = this.#historyEpoch;
     const summaryKey = this.#recordsSummaryCacheKey(opts);
     const shouldRefreshSummaries =
       opts?.refreshSummaries === true || this.#recordsSummaryKey !== summaryKey;
@@ -664,6 +714,12 @@ export class DaemonStore extends Reactive {
             })
           : Promise.resolve(null),
       ]);
+
+      // History deleted meanwhile: the answer may hold it. The page loads again when shown.
+      if (historyEpoch !== this.#historyEpoch) {
+        request.resolve();
+        return;
+      }
 
       if (logsResult.status === 'fulfilled') {
         this.#patch({
@@ -761,9 +817,22 @@ export class DaemonStore extends Reactive {
     this.#patch({ notifications, alertCount: alertCountOf(notifications) });
   }
 
-  readonly addNotification = (n: NotificationEvent) => {
-    if (this.#state.notifications.some((notification) => notification.id === n.id)) return;
-    this.#setNotifications([n, ...this.#state.notifications].slice(0, 100));
+  /**
+   * Adds alerts from the live stream, given in arrival order, in one update. Returns
+   * the ones added, in the same order; alerts already held are skipped.
+   */
+  readonly addNotifications = (incoming: readonly NotificationEvent[]): NotificationEvent[] => {
+    const held = new Set(this.#state.notifications.map((notification) => notification.id));
+    const added: NotificationEvent[] = [];
+    for (const notification of incoming) {
+      if (held.has(notification.id)) continue;
+      held.add(notification.id);
+      added.push(notification);
+    }
+    if (added.length > 0) {
+      this.#setNotifications([...added].reverse().concat(this.#state.notifications).slice(0, 100));
+    }
+    return added;
   };
 
   readonly dismissNotification = async (id: string) => {
@@ -782,11 +851,18 @@ export class DaemonStore extends Reactive {
 
   /**
    * Deletes history in the daemon, then drops the local copies of it: alerts
-   * are merged rather than replaced on refresh, and past activity weeks are
-   * cached, so neither would otherwise go away. Resolves to the rows removed.
+   * are merged rather than replaced on refresh, past activity weeks are cached,
+   * and the records and analytics pages keep what they last loaded while hidden,
+   * so none would otherwise go away. Those two pages load again when shown.
+   * Resolves to the rows removed.
    */
   readonly deleteHistory = async (range: HistoryDeletionRange): Promise<number> => {
     const deleted = await api.deleteHistory(range);
+    // Reads already under way may answer with the deleted rows.
+    this.#historyEpoch += 1;
+    this.#analyticsFetchId += 1;
+    this.#patch(emptyHistoryViews());
+    seenSubdomainLookups.clear();
     this.#setNotifications(
       range.all
         ? []

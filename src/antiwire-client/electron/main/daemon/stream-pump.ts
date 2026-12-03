@@ -38,11 +38,20 @@ export async function pumpBatched<M, T>(options: BatchedPumpOptions<M, T>): Prom
   let count = 0;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let stopped = false;
-  let stopSource: (() => void) | null = null;
+  /**
+   * Settles when the pump stops itself. The read loop races each read against it:
+   * `return()` on an iterator waits behind a `next()` already pending, so on an idle
+   * stream it alone would leave the pump, and the call under it, open until the next
+   * message. The caller cancels the call once the pump returns.
+   */
+  let wake: () => void = () => {};
+  const woken = new Promise<null>((resolve) => {
+    wake = () => resolve(null);
+  });
 
   const stop = () => {
     stopped = true;
-    stopSource?.();
+    wake();
   };
   const flush = () => {
     if (timer) clearTimeout(timer);
@@ -78,11 +87,14 @@ export async function pumpBatched<M, T>(options: BatchedPumpOptions<M, T>): Prom
     timer ??= setTimeout(flush, intervalMs);
   };
 
+  const iterator = source[Symbol.asyncIterator]();
   try {
-    const iterator = source[Symbol.asyncIterator]();
-    stopSource = () => void iterator.return?.();
     while (!stopped && !signal.aborted) {
-      const next = await iterator.next();
+      const read = iterator.next();
+      // Abandoned when the pump stops first; its failure then has nowhere to go.
+      read.catch(() => {});
+      const next = await Promise.race([read, woken]);
+      if (next === null) break;
       if (next.done) {
         if (!signal.aborted && !stopped) options.onEnd?.(flush);
         break;
@@ -93,5 +105,7 @@ export async function pumpBatched<M, T>(options: BatchedPumpOptions<M, T>): Prom
     if (!signal.aborted && !stopped) options.onError?.(error);
   } finally {
     if (timer) clearTimeout(timer);
+    // Releases the source once its pending read, if any, settles.
+    void Promise.resolve(iterator.return?.()).catch(() => {});
   }
 }

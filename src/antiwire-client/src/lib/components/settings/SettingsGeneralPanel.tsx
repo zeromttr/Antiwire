@@ -15,6 +15,7 @@ import { SettingsToggleRow as ToggleRow } from '#lib/components/settings/form/Se
 import { TextSizePicker } from '#lib/components/settings/form/TextSizePicker.tsx';
 import { ThemePicker } from '#lib/components/settings/form/ThemePicker.tsx';
 import { m } from '#lib/i18n/messages.ts';
+import { retentionDaysInvalid } from './form/settings-form.ts';
 import type { SettingsWorkspace } from './settings-workspace.ts';
 import styles from './SettingsGeneralPanel.module.css';
 
@@ -39,8 +40,7 @@ export function SettingsGeneralPanel({ set }: Props) {
 
   const settings = set.settings;
   if (!settings) return null;
-  const retentionInvalid =
-    !Number.isInteger(settings.logRetentionDays) || settings.logRetentionDays < 1;
+  const retentionInvalid = retentionDaysInvalid(settings);
 
   return (
     <div className="settings-groups">

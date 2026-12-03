@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import Button from '#lib/components/ui/Button.tsx';
 import SettingsInput from '#lib/components/ui/SettingsInput.tsx';
 import SegmentedControl from '#lib/components/ui/SegmentedControl.tsx';
@@ -17,7 +17,7 @@ import {
 } from '#lib/components/firewall/form/rule-form.ts';
 import type { RuleDirection } from '#lib/types/index.ts';
 import { COUNTRY_ENTRIES, getCountryCidrs, type CountryEntry } from '#lib/models/country-cidrs.ts';
-import { isValidCidr, isValidDomain, isValidIpv4 } from '#lib/utils/network-target.ts';
+import { isValidCidr, isValidDomain, isValidIp } from '#lib/utils/network-target.ts';
 import { m } from '#lib/i18n/messages.ts';
 import styles from './AddTargetRuleModal.module.css';
 
@@ -69,8 +69,10 @@ export function AddTargetRuleModal({
       setCountryLoading(false);
     }
   }
+  // Closing counts too: a network list still loading must not block the country after
+  // the dialog was cancelled.
   useEffect(() => {
-    if (open) countrySelectGeneration.current += 1;
+    countrySelectGeneration.current += 1;
   }, [open]);
 
   const title = m.firewall_add_target_title({ kind: networkRuleKindLabel(kind).toLowerCase() });
@@ -91,7 +93,7 @@ export function AddTargetRuleModal({
   const canSubmit = (() => {
     if (submitting || countryLoading) return false;
     if (kind === 'Domain') return isValidDomain(targetValue);
-    if (kind === 'IP') return isValidIpv4(targetValue);
+    if (kind === 'IP') return isValidIp(targetValue);
     if (kind === 'CIDR') return isValidCidr(targetValue);
     // Country CIDRs load lazily: allow submit with just a selection so the
     // submit path can (re)fetch them, e.g. retrying after a failed chunk
@@ -152,18 +154,21 @@ export function AddTargetRuleModal({
     if (kind === 'Country' && selectedCountry) {
       const country = selectedCountry;
       const generationAtSubmit = countrySelectGeneration.current;
-      let cidrs: string[];
-      try {
-        cidrs =
-          selectedCountryCidrs.length > 0
-            ? selectedCountryCidrs
-            : await getCountryCidrs(country.code);
-      } catch {
+      let cidrs = selectedCountryCidrs;
+      if (cidrs.length === 0) {
+        // Loading disables the submit button, so a second press cannot add the rule twice.
+        setCountryLoading(true);
+        try {
+          cidrs = await getCountryCidrs(country.code);
+        } catch {
+          if (generationAtSubmit !== countrySelectGeneration.current) return;
+          setCountryLoading(false);
+          setCountryError(m.firewall_add_target_load_cidrs_failed({ code: country.code }));
+          return;
+        }
         if (generationAtSubmit !== countrySelectGeneration.current) return;
-        setCountryError(m.firewall_add_target_load_cidrs_failed({ code: country.code }));
-        return;
+        setCountryLoading(false);
       }
-      if (generationAtSubmit !== countrySelectGeneration.current) return;
       if (cidrs.length === 0) {
         setCountryError(m.firewall_add_target_no_cidrs({ code: country.code }));
         return;
@@ -188,13 +193,6 @@ export function AddTargetRuleModal({
     });
   }
 
-  function handleKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Enter' && canSubmit) {
-      event.preventDefault();
-      void submit();
-    }
-  }
-
   return (
     <FirewallDialog
       open={open}
@@ -202,7 +200,8 @@ export function AddTargetRuleModal({
       kicker={m.firewall_add_target_kicker()}
       title={title}
       describedBy="target-rule-dialog-desc"
-      onKeyDown={handleKeyDown}
+      submitting={submitting}
+      onSubmit={() => void submit()}
     >
       {({ close }) => (
         <div className={styles['form-shell']}>

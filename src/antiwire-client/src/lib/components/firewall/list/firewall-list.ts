@@ -2,10 +2,13 @@ import type { AppSummary, CountryRule, Rule } from '#lib/types/index.ts';
 import { COUNTRY_ENTRIES } from '#lib/models/country-cidrs.ts';
 import { formatBytes } from '#lib/utils/format.ts';
 import { m } from '#lib/i18n/messages.ts';
+import { applicationFileName } from '#lib/utils/application-path.ts';
 import {
-  findApplicationRule,
+  findApplicationRules,
   indexApplicationRules,
-  lookupApplicationRule,
+  isBlockingRule,
+  lookupApplicationRules,
+  normalizeApplicationTarget,
 } from '../rules/application-rule-match';
 import { matchesActionFilter, type ActionFilter } from './action-filter';
 import { ruleDirectionLabel } from '../form/rule-form';
@@ -76,55 +79,86 @@ function ruleTypeOf(rule: Rule): string {
   return (rule.targetType || '').toUpperCase();
 }
 
-/** An application's access: a change still on its way to the daemon, else its rule. */
+/** An application's access: a change still on its way to the daemon, else its rules. */
 function appAccess(
   key: string,
-  rule: Rule | undefined,
+  rules: readonly Rule[],
   optimistic: Readonly<Record<string, string>>,
 ): 'allow' | 'block' {
   const pending = optimistic[key];
   if (pending === 'allow' || pending === 'block') return pending;
-  if (!rule) return 'allow';
-  return rule.action.toLowerCase().includes('block') ? 'block' : 'allow';
+  return rules.some(isBlockingRule) ? 'block' : 'allow';
 }
 
 export function resolveAppRuleAction(
   key: string,
-  _name: string,
   path: string,
   rules: readonly Rule[],
   optimistic: Readonly<Record<string, string>>,
 ): 'allow' | 'block' {
-  return appAccess(key, findApplicationRule(rules, path), optimistic);
+  return appAccess(key, findApplicationRules(rules, path), optimistic);
 }
 
-/** Every application with its access resolved, busiest first. */
+/**
+ * Every application with its access resolved, busiest first: the ones with recorded
+ * traffic, then the ones only a rule names. A rule can be on an application that has not
+ * connected yet, or whose history was deleted, and it is still enforced, so its row must
+ * stay here to be seen and removed.
+ */
 export function firewallAppRows(
   summaries: readonly AppSummary[],
   rules: readonly Rule[],
   optimistic: Readonly<Record<string, string>>,
 ): FirewallAppRow[] {
-  const ruleIndex = indexApplicationRules(rules);
-  return [...summaries]
+  const ruleIndex = new Map(indexApplicationRules(rules));
+  const rows = [...summaries]
     .sort((a, b) => b.totalBytes - a.totalBytes)
     .map((a) => {
       const name = a.applicationName || m.firewall_unknown_app();
       const path = a.applicationPath;
-      const key = appSummaryKey(name, path);
-      const allow = appAccess(key, lookupApplicationRule(ruleIndex, path), optimistic) === 'allow';
-      return {
+      const targetRules = lookupApplicationRules(ruleIndex, path);
+      ruleIndex.delete(normalizeApplicationTarget(path));
+      return appRow(
         name,
         path,
-        key,
-        inbound: formatBytes(a.bytesReceived),
-        outbound: formatBytes(a.bytesSent),
-        bytesReceived: a.bytesReceived,
-        bytesSent: a.bytesSent,
-        conns: a.connectionCount,
-        ruleLabel: allow ? m.firewall_badge_allowed() : m.firewall_badge_blocked(),
-        allow,
-      };
+        a.bytesReceived,
+        a.bytesSent,
+        a.connectionCount,
+        targetRules,
+        optimistic,
+      );
     });
+  for (const targetRules of ruleIndex.values()) {
+    const path = targetRules[0]?.targetValue ?? '';
+    const name = applicationFileName(path) || m.firewall_unknown_app();
+    rows.push(appRow(name, path, 0, 0, 0, targetRules, optimistic));
+  }
+  return rows;
+}
+
+function appRow(
+  name: string,
+  path: string,
+  bytesReceived: number,
+  bytesSent: number,
+  conns: number,
+  rules: readonly Rule[],
+  optimistic: Readonly<Record<string, string>>,
+): FirewallAppRow {
+  const key = appSummaryKey(name, path);
+  const allow = appAccess(key, rules, optimistic) === 'allow';
+  return {
+    name,
+    path,
+    key,
+    inbound: formatBytes(bytesReceived),
+    outbound: formatBytes(bytesSent),
+    bytesReceived,
+    bytesSent,
+    conns,
+    ruleLabel: allow ? m.firewall_badge_allowed() : m.firewall_badge_blocked(),
+    allow,
+  };
 }
 
 /** The rows whose name or path contains `query`, and whose access matches `filter`. */

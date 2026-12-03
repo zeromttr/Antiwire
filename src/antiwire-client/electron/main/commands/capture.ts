@@ -29,11 +29,13 @@ export const captureCommands = {
       appPath: arg.text(4096),
       appName: arg.text(512),
     },
-    async (a) => (await daemon.unary('StartCapture', { ...a, readTimeoutMs: 1000 })).captureId,
+    // Opening a device can take the daemon longer than an ordinary call.
+    async (a) =>
+      (await daemon.unary('StartCapture', { ...a, readTimeoutMs: 1000 }, 'slow')).captureId,
   ),
 
   stop_capture: command(captureId, async ({ captureId }) => {
-    const response = await daemon.unary('StopCapture', { captureId });
+    const response = await daemon.unary('StopCapture', { captureId }, 'slow');
     // Only tear down the stream once the daemon stopped this capture, and
     // only if the stream is this capture's.
     captureStreamTask.abortIf(captureId);

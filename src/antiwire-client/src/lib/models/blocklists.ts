@@ -264,10 +264,13 @@ export function parseCustomBlocklistUrls(value: string): string[] {
   return urls.length > 0 ? urls : [''];
 }
 
-/** Serializes single-URL fields back to daemon storage (`;`-separated). */
+/**
+ * Serializes single-URL fields back to daemon storage (`;`-separated). A `;` inside a URL
+ * is percent-encoded, which names the same resource, so it cannot split the URL in two.
+ */
 export function serializeCustomBlocklistUrls(urls: Iterable<string>): string {
   return [...urls]
-    .map((entry) => entry.trim())
+    .map((entry) => entry.trim().replaceAll(';', '%3B'))
     .filter(Boolean)
     .join(';');
 }

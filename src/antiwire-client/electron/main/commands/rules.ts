@@ -59,27 +59,39 @@ export const ruleCommands = {
       ).success,
   ),
 
+  /**
+   * A country is tens of thousands of networks for the host firewall to load or drop,
+   * so both get the slow deadline.
+   */
   add_country_rule: command({ countryCode, cidrs, action, direction }, async (a) =>
     countryAction(
-      await daemon.unary('AddCountryRule', {
-        id: 0,
-        countryCode: a.countryCode,
-        action: a.action,
-        direction: a.direction ?? '',
-        cidrs: a.cidrs,
-      }),
+      await daemon.unary(
+        'AddCountryRule',
+        {
+          id: 0,
+          countryCode: a.countryCode,
+          action: a.action,
+          direction: a.direction ?? '',
+          cidrs: a.cidrs,
+        },
+        'slow',
+      ),
     ),
   ),
 
   remove_country_rule: command({ id: arg.u32(), countryCode }, async (a) =>
     countryAction(
-      await daemon.unary('RemoveCountryRule', {
-        id: a.id,
-        countryCode: a.countryCode,
-        action: '',
-        direction: '',
-        cidrs: [],
-      }),
+      await daemon.unary(
+        'RemoveCountryRule',
+        {
+          id: a.id,
+          countryCode: a.countryCode,
+          action: '',
+          direction: '',
+          cidrs: [],
+        },
+        'slow',
+      ),
     ),
   ),
 } satisfies Partial<CommandTable>;

@@ -158,10 +158,19 @@ describe('settings field validity and save chrome', () => {
   });
 
   test('flags an invalid custom resolver and SIEM fields', () => {
-    expect(customResolverInvalid(dto({ dohProvider: 'custom', dohCustomUrl: 'not-a-url' }))).toBe(
-      true,
-    );
-    expect(customResolverInvalid(dto({ dohProvider: 'custom', dohCustomUrl: '' }))).toBe(false);
+    const custom = (dohCustomUrl: string, extra: Partial<SettingsDto> = {}) =>
+      customResolverInvalid(dto({ dohProvider: 'custom', dohCustomUrl, ...extra }));
+    expect(custom('not a url')).toBe(true);
+    // The daemon refuses a plain http:// upstream.
+    expect(custom('http://dns.example.com/dns-query')).toBe(true);
+    expect(custom('ftp://dns.example.com')).toBe(true);
+    expect(custom('')).toBe(false);
+    expect(custom('https://dns.example.com/dns-query')).toBe(false);
+    expect(custom('tls://dns.example.com:853')).toBe(false);
+    expect(custom('quic://resolver.example.com')).toBe(false);
+    expect(custom('dns.example.com:853')).toBe(false);
+    // The resolver's fields are hidden while it is off.
+    expect(custom('not a url', { dnsResolverEnabled: false })).toBe(false);
     expect(customResolverInvalid(dto({ dohProvider: 'cloudflare', dohCustomUrl: 'nope' }))).toBe(
       false,
     );

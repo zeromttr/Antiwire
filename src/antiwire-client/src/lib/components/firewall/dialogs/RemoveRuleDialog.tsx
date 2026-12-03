@@ -62,6 +62,7 @@ export function RemoveRuleDialog({
       kicker={dialogKicker}
       title={dialogTitle}
       describedBy="remove-rule-dialog-desc"
+      submitting={submitting}
     >
       {({ close }) => (
         <>

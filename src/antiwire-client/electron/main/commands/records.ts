@@ -105,7 +105,8 @@ export const recordCommands = {
     if (!request.all && request.since === 0) {
       throw new DaemonError('A start time is required to delete recent history');
     }
-    return (await daemon.unary('DeleteHistory', request)).deletedCount;
+    // Deleting a large history takes the daemon longer than an ordinary call.
+    return (await daemon.unary('DeleteHistory', request, 'slow')).deletedCount;
   }),
 
   export_logs: command({ path: arg.text(4096), format: arg.text(8) }, async ({ path, format }) => {

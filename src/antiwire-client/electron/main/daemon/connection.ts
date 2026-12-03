@@ -41,10 +41,19 @@ export function desktopNotificationsAreEnabled(): boolean {
   return desktopNotificationsEnabled;
 }
 
-/** Stops every stream and drops the connection. Called when the app quits. */
-export function shutdownDaemon(): void {
+/**
+ * Stops every stream. Each belongs to the connection, and to the page, that started it:
+ * left running across a reconnect or a page reload it would keep its call open and send
+ * events nobody subscribed to.
+ */
+export function stopDaemonStreams(): void {
   notificationTask.abort();
   captureStreamTask.abort();
   trafficStreamTask.abort();
+}
+
+/** Stops every stream and drops the connection. */
+export function shutdownDaemon(): void {
+  stopDaemonStreams();
   daemon.disconnect();
 }

@@ -12,6 +12,11 @@ describe('network-target', () => {
     expect(isValidCidr('192.168.1.0/24')).toBe(true);
     expect(isValidCidr('10.0.0.1')).toBe(false);
     expect(isValidCidr('10.0.0.0/33')).toBe(false);
+    expect(isValidCidr('2001:db8::/32')).toBe(true);
+    expect(isValidCidr('fe80::1/128')).toBe(true);
+    expect(isValidCidr('2001:db8::/129')).toBe(false);
+    expect(isValidCidr('2001:db8::')).toBe(false);
+    expect(isValidCidr('10.0.0.0/64')).toBe(false);
   });
 
   test('validates ipv6 hosts the same way the daemon does', () => {

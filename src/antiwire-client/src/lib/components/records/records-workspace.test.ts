@@ -369,3 +369,67 @@ describe('RecordsWorkspace real-time', () => {
     rec.dispose();
   });
 });
+
+describe('RecordsWorkspace paging across reveals and reselection', () => {
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  test('the same URL again keeps the page instead of claiming the first one', async () => {
+    const refreshRecords = mock(async () => undefined);
+    const { rec } = workspace({ refreshRecords, logsTotalCount: 500 });
+    rec.onUrlChange('');
+    await flush();
+    await rec.goToNextPage();
+    const offset = rec.pageOffset;
+    expect(offset).toBeGreaterThan(0);
+
+    rec.onUrlChange('');
+    expect(rec.pageOffset).toBe(offset);
+    expect(refreshRecords).toHaveBeenCalledTimes(2);
+  });
+
+  test('picking the selected application again loads its first page', async () => {
+    const refreshRecords = mock(async () => undefined);
+    const { rec, hrefs } = workspace({ refreshRecords, logsTotalCount: 500 });
+    rec.onUrlChange('');
+    await flush();
+    await rec.goToNextPage();
+
+    rec.selectApp('ALL');
+    await flush();
+    expect(hrefs).toEqual([]);
+    expect(rec.pageOffset).toBe(0);
+    expect(refreshRecords).toHaveBeenLastCalledWith(expect.objectContaining({ offset: 0 }));
+  });
+
+  test('a page shown again reloads the page it was on', async () => {
+    const refreshRecords = mock(async () => undefined);
+    const { rec } = workspace({ refreshRecords, logsTotalCount: 500, logs: [log()] });
+    rec.onUrlChange('');
+    await flush();
+    await rec.goToNextPage();
+    const offset = rec.pageOffset;
+
+    rec.dispose();
+    rec.onUrlChange('');
+    rec.startClock();
+    await flush();
+    expect(refreshRecords).toHaveBeenCalledTimes(3);
+    expect(refreshRecords).toHaveBeenLastCalledWith(
+      expect.objectContaining({ offset, refreshSummaries: true }),
+    );
+    rec.dispose();
+  });
+
+  test('a real-time stream that cannot open turns the control back off', async () => {
+    const { rec, toasts } = workspace({
+      subscribeTraffic: async () => {
+        throw new Error('stream refused');
+      },
+    });
+    rec.toggleRealtime();
+    await flush();
+    expect(rec.realtime).toBe(false);
+    expect(toasts[0]?.[1]).toBe('stream refused');
+    rec.dispose();
+  });
+});

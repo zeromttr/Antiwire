@@ -4,6 +4,7 @@ import { providerOptionsForProtocol } from '#lib/models/dns-providers.ts';
 import {
   isValidOptionalHostname,
   isValidOptionalHttpUrl,
+  isValidOptionalResolverUrl,
   isValidPort,
 } from '#lib/models/settings-validation.ts';
 
@@ -53,19 +54,43 @@ export function applyDnsProtocol(settings: SettingsDto, protocol: string): Setti
   return next;
 }
 
+/*
+ * A field is only checked while the form shows it: a value nobody can see must not
+ * block saving. The resolver's fields are hidden while the resolver is off, and a
+ * sink's while that sink is off; the daemon reads neither then.
+ */
 export function customResolverInvalid(settings: SettingsDto | null): boolean {
   return (
     settings != null &&
+    settings.dnsResolverEnabled &&
     settings.dohProvider === 'custom' &&
-    !isValidOptionalHttpUrl(settings.dohCustomUrl)
+    !isValidOptionalResolverUrl(settings.dohCustomUrl)
   );
 }
 
-/*
- * A sink's fields are only checked while that sink is on: the form hides a
- * disabled sink's fields, and a value nobody can see must not block saving.
- * The daemon only reads a sink's fields when the sink is enabled.
- */
+function validRetentionDays(days: number): boolean {
+  return Number.isInteger(days) && days >= 1;
+}
+
+export function retentionDaysInvalid(settings: SettingsDto | null): boolean {
+  return (
+    settings != null &&
+    settings.logRetentionEnabled &&
+    !validRetentionDays(settings.logRetentionDays)
+  );
+}
+
+/** The scan interval is always on screen. The daemon raises a short one to its minimum. */
+export function scanIntervalInvalid(settings: SettingsDto | null): boolean {
+  return (
+    settings != null &&
+    !(
+      Number.isInteger(settings.networkMappingIntervalMinutes) &&
+      settings.networkMappingIntervalMinutes >= 0
+    )
+  );
+}
+
 export function siemHostInvalid(settings: SettingsDto | null): boolean {
   return (
     settings != null &&
@@ -86,14 +111,29 @@ export function siemUrlInvalid(settings: SettingsDto | null): boolean {
 
 export function settingsFieldsValid(settings: SettingsDto | null): boolean {
   return (
-    (settings === null ||
-      !settings.logRetentionEnabled ||
-      (Number.isInteger(settings.logRetentionDays) && settings.logRetentionDays >= 1)) &&
+    !retentionDaysInvalid(settings) &&
+    !scanIntervalInvalid(settings) &&
     !customResolverInvalid(settings) &&
     !siemHostInvalid(settings) &&
     !siemPortInvalid(settings) &&
     !siemUrlInvalid(settings)
   );
+}
+
+/**
+ * The settings as they are sent. A number that is not valid in a field the form hides
+ * goes back to its saved value: nobody can see it to correct it, the daemon does not
+ * read it, and the main process refuses a request that carries it.
+ */
+export function settingsToSubmit(settings: SettingsDto, saved: SettingsDto | null): SettingsDto {
+  const next = { ...settings };
+  if (!settings.logRetentionEnabled && !validRetentionDays(settings.logRetentionDays)) {
+    next.logRetentionDays = saved?.logRetentionDays ?? 1;
+  }
+  if (!settings.siemSyslogEnabled && !isValidPort(settings.wazuhManagerPort)) {
+    next.wazuhManagerPort = saved?.wazuhManagerPort ?? 0;
+  }
+  return next;
 }
 
 export function showSave(input: {

@@ -1,4 +1,5 @@
 import { formatBlocklistNames } from '#lib/models/blocklists.ts';
+import { applicationFileName } from '#lib/utils/application-path.ts';
 import { cachedIntl } from '#lib/utils/intl-cache.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
 
@@ -19,7 +20,7 @@ export function recordDetailTitle(record: ConnectionLog): string {
 export function recordExecutableName(record: ConnectionLog): string {
   const path = record.applicationPath.trim();
   if (path && path !== '—') {
-    const base = path.replace(/\\/g, '/').split('/').pop();
+    const base = applicationFileName(path);
     if (base) return base;
   }
   return record.applicationName.trim();
