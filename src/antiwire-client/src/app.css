@@ -295,6 +295,16 @@ select {
   contain: paint;
 }
 
+/* A menu or picker rendered into the body, where neither of the two above can
+   trap or clip it; `anchored-popover.ts` places it. Toasts sit at 100 and
+   dialogs and tooltips at 200 and up, so this stays under those. */
+.anchored-popover {
+  position: fixed;
+  z-index: 80;
+  /* It can cover the title bar, which would otherwise take its clicks as a window drag. */
+  -webkit-app-region: no-drag;
+}
+
 .panel-gradient {
   background: linear-gradient(180deg, var(--p-grad-from), var(--p-grad-to));
   border: 1px solid var(--ln);

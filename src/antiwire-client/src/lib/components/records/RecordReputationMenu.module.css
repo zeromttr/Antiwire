@@ -11,11 +11,8 @@
   transform: rotate(180deg);
 }
 
+/* Rendered into the body; `anchored-popover.ts` places it and may cap its height. */
 .menu {
-  position: fixed;
-  /* Above the records table (a transformed layer inside the page). Toasts
-     sit at 100 and dialogs at 200, so this stays under those. */
-  z-index: 80;
   display: flex;
   flex-direction: column;
   gap: 1px;

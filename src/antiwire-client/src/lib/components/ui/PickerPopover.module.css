@@ -1,5 +1,4 @@
 .picker {
-  position: relative;
   min-width: 0;
 }
 
@@ -100,11 +99,12 @@
   transform: rotate(180deg);
 }
 
+/* Rendered into the body; `anchored-popover.ts` places it, above its trigger or below.
+   When it caps the height, `.content` scrolls: the panel cannot, or it would clip its
+   accent line. */
 .panel {
-  position: absolute;
-  z-index: 30;
-  left: 0;
-  bottom: calc(100% + 8px);
+  display: flex;
+  flex-direction: column;
   padding: 10px;
   border: 1px solid var(--ln-strong);
   border-radius: 12px;
@@ -112,35 +112,14 @@
   box-shadow: var(--sh-pop);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  opacity: 0;
-  visibility: hidden;
-  pointer-events: none;
-  transform: translateY(6px) scale(0.97);
-  transform-origin: bottom left;
-  transition:
-    opacity var(--dur-base) var(--ease-standard),
-    transform var(--dur-base) var(--ease-out),
-    visibility 0s linear 200ms;
 }
 
-.panel.below {
-  bottom: auto;
-  top: calc(100% + 8px);
-  transform: translateY(-6px) scale(0.97);
-  transform-origin: top left;
+.content {
+  min-height: 0;
+  overflow-y: auto;
 }
 
-.picker.open .panel {
-  opacity: 1;
-  visibility: visible;
-  pointer-events: auto;
-  transform: translateY(0) scale(1);
-  transition:
-    opacity var(--dur-base) var(--ease-standard),
-    transform var(--dur-slow) var(--ease-out),
-    visibility 0s;
-}
-
+/* An accent line on the edge that faces the trigger. */
 .panel::after {
   content: '';
   position: absolute;
@@ -152,16 +131,10 @@
     color-mix(in oklab, var(--acc) 55%, transparent),
     transparent
   );
-  opacity: 0;
-  transition: opacity var(--dur-slow) var(--ease-standard);
 }
 
 .panel.below::after {
   inset: -1px 16px auto;
-}
-
-.picker.open .panel::after {
-  opacity: 1;
 }
 
 @keyframes valueIn {
@@ -175,9 +148,7 @@
   .field,
   .field :global(.glyph),
   .field :global(.chevron),
-  .value-text,
-  .panel,
-  .panel::after {
+  .value-text {
     animation: none;
     transition: none;
   }

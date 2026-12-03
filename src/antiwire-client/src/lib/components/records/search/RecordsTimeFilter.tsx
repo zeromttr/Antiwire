@@ -6,8 +6,7 @@ import Button from '#lib/components/ui/Button.tsx';
 import DateInput from '#lib/components/ui/DateInput.tsx';
 import TimeInput from '#lib/components/ui/TimeInput.tsx';
 import { toTimeKey } from '#lib/components/ui/time-input.ts';
-import { popoverIn, popoverOut } from '#lib/motion.ts';
-import { usePresence } from '#lib/use-presence.ts';
+import { useAnchoredPopover } from '#lib/components/ui/anchored-popover.ts';
 import { useFloatingTip } from '#lib/utils/floating-tip.ts';
 import { cellBackground, ACTIVITY_LEVELS } from '#lib/models/activity-heatmap.ts';
 import type { ActivityBucket } from '#lib/models/activity-heatmap.ts';
@@ -100,11 +99,18 @@ export function RecordsTimeFilter({
   const [endTime, setEndTime] = useState('23:59');
   const [invalidTime, setInvalidTime] = useState(false);
   const [weekOffset, setWeekOffset] = useState(0);
-  const { present: popoverPresent, ref: popoverRef } = usePresence<HTMLDivElement>(
+  const trigger = useRef<HTMLButtonElement>(null);
+  const {
+    present: popoverPresent,
+    ref: popoverRef,
+    style: popoverStyle,
+  } = useAnchoredPopover<HTMLDivElement>({
     open,
-    popoverIn(),
-    popoverOut(),
-  );
+    anchor: root,
+    trigger,
+    gap: 8,
+    onDismiss: () => setOpen(false),
+  });
 
   const active = Boolean(start && end);
   const label = start && end ? formatTimeWindowShort(start, end) : m.records_time_any();
@@ -201,15 +207,6 @@ export function RecordsTimeFilter({
   }
 
   useEffect(() => {
-    if (!open) return;
-    const closeOutside = (event: PointerEvent) => {
-      if (!root.current?.contains(event.target as Node)) setOpen(false);
-    };
-    window.addEventListener('pointerdown', closeOutside);
-    return () => window.removeEventListener('pointerdown', closeOutside);
-  }, [open]);
-
-  useEffect(() => {
     // Closing the popover unmounts the hovered buttons without a mouseleave.
     if (!open) hideTip();
   }, [open, hideTip]);
@@ -219,6 +216,7 @@ export function RecordsTimeFilter({
       <div className={styles.timeFilter} ref={root}>
         <div className={clsx(styles.triggerWrap, active && styles.active)}>
           <button
+            ref={trigger}
             type="button"
             className={styles.trigger}
             aria-label={m.records_time_button_aria()}
@@ -245,160 +243,164 @@ export function RecordsTimeFilter({
           )}
         </div>
 
-        {popoverPresent && data && (
-          <div
-            ref={popoverRef}
-            id="records-time-filter"
-            className={styles.popover}
-            role="dialog"
-            tabIndex={-1}
-            aria-label={m.records_time_filter_title()}
-            onKeyDown={(event) => {
-              if (event.key === 'Escape') setOpen(false);
-            }}
-          >
-            <div className={styles.head}>
-              <div>
-                <strong>{m.records_time_filter_title()}</strong>
-                <span>{m.records_time_filter_desc()}</span>
+        {popoverPresent &&
+          data &&
+          createPortal(
+            <div
+              ref={popoverRef}
+              style={popoverStyle}
+              id="records-time-filter"
+              className={clsx(styles.popover, 'anchored-popover')}
+              role="dialog"
+              tabIndex={-1}
+              aria-label={m.records_time_filter_title()}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') setOpen(false);
+              }}
+            >
+              <div className={styles.head}>
+                <div>
+                  <strong>{m.records_time_filter_title()}</strong>
+                  <span>{m.records_time_filter_desc()}</span>
+                </div>
+                <div className={styles.legend} aria-hidden="true">
+                  <span>{m.records_time_less()}</span>
+                  {LEVELS.map((level) => (
+                    <i key={level} style={{ background: cellBackground(level, 0, 1) }}></i>
+                  ))}
+                  <span>{m.records_time_more()}</span>
+                </div>
               </div>
-              <div className={styles.legend} aria-hidden="true">
-                <span>{m.records_time_less()}</span>
-                {LEVELS.map((level) => (
-                  <i key={level} style={{ background: cellBackground(level, 0, 1) }}></i>
-                ))}
-                <span>{m.records_time_more()}</span>
-              </div>
-            </div>
 
-            <div className={styles.weekNav}>
-              <Button
-                variant="ghost"
-                size="sm"
-                iconOnly
-                aria-label={m.records_time_previous_week()}
-                disabled={weekOffset >= MAX_WEEK_OFFSET_DAYS}
-                onClick={() => stepWeek(-WEEK_DAYS)}
-              >
-                <ChevronLeft size={14} strokeWidth={2.2} aria-hidden="true" />
-              </Button>
-              <div className={styles.days}>
-                {data.days.map((day) => {
-                  const selected = isSelectedDay(day);
-                  return (
-                    <button
-                      key={day.key}
-                      type="button"
-                      className={clsx(
-                        selected && styles.selected,
-                        day.key === selectedDate && styles.current,
-                      )}
-                      aria-pressed={selected}
-                      aria-label={m.records_time_day_aria({
-                        date: day.key,
-                        direction: directionLabel(day.direction),
-                      })}
-                      aria-describedby={hover?.bucket.key === day.key ? tooltipId : undefined}
-                      onMouseEnter={(event) => showTip(dayTip(day), event)}
-                      onMouseLeave={hideTip}
-                      onFocus={(event) => showTip(dayTip(day), event)}
-                      onBlur={hideTip}
-                      onClick={() => chooseDay(day)}
-                    >
-                      <span className={styles.weekday}>
-                        {weekdayFormatter.format(new Date(`${day.key}T12:00`))}
-                      </span>
-                      <strong>{Number(day.key.slice(-2))}</strong>
-                      <i style={{ background: shade(day) }}></i>
-                    </button>
-                  );
-                })}
-              </div>
-              <Button
-                variant="ghost"
-                size="sm"
-                iconOnly
-                aria-label={m.records_time_next_week()}
-                disabled={weekOffset === 0}
-                onClick={() => stepWeek(WEEK_DAYS)}
-              >
-                <ChevronRight size={14} strokeWidth={2.2} aria-hidden="true" />
-              </Button>
-            </div>
-
-            <div className={styles.hours} role="group" aria-label={m.records_time_filter_desc()}>
-              {data.hours.map((hour, index) => (
-                <button
-                  key={hour.key}
-                  type="button"
-                  className={clsx(isSelectedHour(index) && styles.selected)}
-                  aria-label={m.records_time_hour_aria({
-                    date: selectedDate,
-                    hour: index,
-                    direction: directionLabel(hour.direction),
-                  })}
-                  aria-describedby={hover?.bucket.key === hour.key ? tooltipId : undefined}
-                  onMouseEnter={(event) => showTip(hourTip(hour, index), event)}
-                  onMouseLeave={hideTip}
-                  onFocus={(event) => showTip(hourTip(hour, index), event)}
-                  onBlur={hideTip}
-                  onClick={() => chooseHour(index)}
+              <div className={styles.weekNav}>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  aria-label={m.records_time_previous_week()}
+                  disabled={weekOffset >= MAX_WEEK_OFFSET_DAYS}
+                  onClick={() => stepWeek(-WEEK_DAYS)}
                 >
-                  <i style={{ background: shade(hour) }}></i>
-                  <span>{index % 6 === 0 ? String(index).padStart(2, '0') : ''}</span>
-                </button>
-              ))}
-            </div>
-
-            <div className={styles.customTime}>
-              <DateInput
-                value={selectedDate}
-                ariaLabel={m.records_time_filter_title()}
-                onValueChange={(next) => {
-                  setSelectedDate(next);
-                  setInvalidTime(false);
-                }}
-              />
-              <div className={styles.timeField}>
-                <span>{m.records_time_from()}</span>
-                <TimeInput
-                  value={startTime}
-                  ariaLabel={m.records_time_from()}
-                  max={timeMax}
-                  onValueChange={setStartTime}
-                />
+                  <ChevronLeft size={14} strokeWidth={2.2} aria-hidden="true" />
+                </Button>
+                <div className={styles.days}>
+                  {data.days.map((day) => {
+                    const selected = isSelectedDay(day);
+                    return (
+                      <button
+                        key={day.key}
+                        type="button"
+                        className={clsx(
+                          selected && styles.selected,
+                          day.key === selectedDate && styles.current,
+                        )}
+                        aria-pressed={selected}
+                        aria-label={m.records_time_day_aria({
+                          date: day.key,
+                          direction: directionLabel(day.direction),
+                        })}
+                        aria-describedby={hover?.bucket.key === day.key ? tooltipId : undefined}
+                        onMouseEnter={(event) => showTip(dayTip(day), event)}
+                        onMouseLeave={hideTip}
+                        onFocus={(event) => showTip(dayTip(day), event)}
+                        onBlur={hideTip}
+                        onClick={() => chooseDay(day)}
+                      >
+                        <span className={styles.weekday}>
+                          {weekdayFormatter.format(new Date(`${day.key}T12:00`))}
+                        </span>
+                        <strong>{Number(day.key.slice(-2))}</strong>
+                        <i style={{ background: shade(day) }}></i>
+                      </button>
+                    );
+                  })}
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  iconOnly
+                  aria-label={m.records_time_next_week()}
+                  disabled={weekOffset === 0}
+                  onClick={() => stepWeek(WEEK_DAYS)}
+                >
+                  <ChevronRight size={14} strokeWidth={2.2} aria-hidden="true" />
+                </Button>
               </div>
-              <div className={styles.timeField}>
-                <span>{m.records_time_to()}</span>
-                <TimeInput
-                  value={endTime}
-                  ariaLabel={m.records_time_to()}
-                  max={timeMax}
-                  onValueChange={setEndTime}
-                />
-              </div>
-              <Button variant="secondary" size="sm" onClick={applyCustomTime}>
-                {m.records_time_apply()}
-              </Button>
-            </div>
-            {invalidTime && (
-              <p className={styles.timeError} role="alert">
-                {m.records_time_invalid()}
-              </p>
-            )}
 
-            <div className={styles.foot}>
-              <span className={styles.showing}>
-                {start && end
-                  ? m.records_time_showing({ range: formatTimeWindowShort(start, end) })
-                  : null}
-              </span>
-              <Button variant="primary" size="sm" onClick={() => setOpen(false)}>
-                {m.records_time_done()}
-              </Button>
-            </div>
-          </div>
-        )}
+              <div className={styles.hours} role="group" aria-label={m.records_time_filter_desc()}>
+                {data.hours.map((hour, index) => (
+                  <button
+                    key={hour.key}
+                    type="button"
+                    className={clsx(isSelectedHour(index) && styles.selected)}
+                    aria-label={m.records_time_hour_aria({
+                      date: selectedDate,
+                      hour: index,
+                      direction: directionLabel(hour.direction),
+                    })}
+                    aria-describedby={hover?.bucket.key === hour.key ? tooltipId : undefined}
+                    onMouseEnter={(event) => showTip(hourTip(hour, index), event)}
+                    onMouseLeave={hideTip}
+                    onFocus={(event) => showTip(hourTip(hour, index), event)}
+                    onBlur={hideTip}
+                    onClick={() => chooseHour(index)}
+                  >
+                    <i style={{ background: shade(hour) }}></i>
+                    <span>{index % 6 === 0 ? String(index).padStart(2, '0') : ''}</span>
+                  </button>
+                ))}
+              </div>
+
+              <div className={styles.customTime}>
+                <DateInput
+                  value={selectedDate}
+                  ariaLabel={m.records_time_filter_title()}
+                  onValueChange={(next) => {
+                    setSelectedDate(next);
+                    setInvalidTime(false);
+                  }}
+                />
+                <div className={styles.timeField}>
+                  <span>{m.records_time_from()}</span>
+                  <TimeInput
+                    value={startTime}
+                    ariaLabel={m.records_time_from()}
+                    max={timeMax}
+                    onValueChange={setStartTime}
+                  />
+                </div>
+                <div className={styles.timeField}>
+                  <span>{m.records_time_to()}</span>
+                  <TimeInput
+                    value={endTime}
+                    ariaLabel={m.records_time_to()}
+                    max={timeMax}
+                    onValueChange={setEndTime}
+                  />
+                </div>
+                <Button variant="secondary" size="sm" onClick={applyCustomTime}>
+                  {m.records_time_apply()}
+                </Button>
+              </div>
+              {invalidTime && (
+                <p className={styles.timeError} role="alert">
+                  {m.records_time_invalid()}
+                </p>
+              )}
+
+              <div className={styles.foot}>
+                <span className={styles.showing}>
+                  {start && end
+                    ? m.records_time_showing({ range: formatTimeWindowShort(start, end) })
+                    : null}
+                </span>
+                <Button variant="primary" size="sm" onClick={() => setOpen(false)}>
+                  {m.records_time_done()}
+                </Button>
+              </div>
+            </div>,
+            document.body,
+          )}
       </div>
 
       {hover &&

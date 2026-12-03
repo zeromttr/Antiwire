@@ -1,5 +1,4 @@
 .time-filter {
-  position: relative;
   flex: none;
 }
 
@@ -75,11 +74,10 @@
   color: var(--t1);
 }
 
+/* Rendered into the body; `anchored-popover.ts` places it and may cap its height. */
 .popover {
-  position: absolute;
-  z-index: 20;
-  top: calc(100% + 8px);
-  left: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
   width: 520px;
   max-width: calc(100vw - 48px);
   padding: 14px;
