@@ -48,27 +48,3 @@
   min-height: 0;
   gap: 12px;
 }
-
-.fw-view {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-  gap: 10px;
-  animation: fwViewIn var(--dur-slow) var(--ease-out) both;
-}
-
-.hint {
-  flex: none;
-  margin: 0;
-  color: var(--t3);
-  font-size: 12px;
-  text-align: center;
-}
-
-@keyframes fwViewIn {
-  from {
-    opacity: 0;
-    transform: translateY(6px);
-  }
-}

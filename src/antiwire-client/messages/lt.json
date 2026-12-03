@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Srautas",
   "firewall_col_access": "Prieiga",
   "firewall_traffic_in_out": "{in} gauta · {out} išsiųsta",
-  "firewall_apps_hint": "Programos čia atsiranda, kai pirmą kartą atidaro ryšį.",
   "firewall_view_connections_aria": "Rodyti {name} ryšius",
   "firewall_tooltip_application_path": "PROGRAMOS KELIAS",
   "firewall_toggle_app_aria": "Perjungti {name}",

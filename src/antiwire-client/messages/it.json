@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Traffico",
   "firewall_col_access": "Accesso",
   "firewall_traffic_in_out": "{in} in entrata · {out} in uscita",
-  "firewall_apps_hint": "Le applicazioni compaiono qui la prima volta che aprono una connessione.",
   "firewall_view_connections_aria": "Visualizza le connessioni di {name}",
   "firewall_tooltip_application_path": "PERCORSO APPLICAZIONE",
   "firewall_toggle_app_aria": "Attiva/disattiva {name}",

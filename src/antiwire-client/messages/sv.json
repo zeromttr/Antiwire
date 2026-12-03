@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Trafik",
   "firewall_col_access": "Åtkomst",
   "firewall_traffic_in_out": "{in} in · {out} ut",
-  "firewall_apps_hint": "Program visas här första gången de öppnar en anslutning.",
   "firewall_view_connections_aria": "Visa anslutningar för {name}",
   "firewall_tooltip_application_path": "PROGRAMSÖKVÄG",
   "firewall_toggle_app_aria": "Växla {name}",

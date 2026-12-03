@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Prevádzka",
   "firewall_col_access": "Prístup",
   "firewall_traffic_in_out": "{in} prichádzajúce · {out} odchádzajúce",
-  "firewall_apps_hint": "Aplikácie sa tu zobrazia, keď prvýkrát otvoria pripojenie.",
   "firewall_view_connections_aria": "Zobraziť pripojenia aplikácie {name}",
   "firewall_tooltip_application_path": "CESTA K APLIKÁCII",
   "firewall_toggle_app_aria": "Prepnúť {name}",

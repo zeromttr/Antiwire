@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Liikenne",
   "firewall_col_access": "Käyttö",
   "firewall_traffic_in_out": "{in} sisään · {out} ulos",
-  "firewall_apps_hint": "Sovellukset näkyvät täällä, kun ne avaavat ensimmäisen yhteytensä.",
   "firewall_view_connections_aria": "Näytä sovelluksen {name} yhteydet",
   "firewall_tooltip_application_path": "SOVELLUKSEN POLKU",
   "firewall_toggle_app_aria": "Vaihda {name}",

@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Трафік",
   "firewall_col_access": "Доступ",
   "firewall_traffic_in_out": "{in} вхідний · {out} вихідний",
-  "firewall_apps_hint": "Застосунки з’являються тут, щойно вперше відкривають з’єднання.",
   "firewall_view_connections_aria": "Переглянути з’єднання {name}",
   "firewall_tooltip_application_path": "ШЛЯХ ПРОГРАМИ",
   "firewall_toggle_app_aria": "Перемкнути {name}",

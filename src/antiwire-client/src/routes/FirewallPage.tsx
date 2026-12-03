@@ -59,6 +59,12 @@ const firewallHost: FirewallHost = {
   get appSummaries() {
     return daemon.state.appSummaries ?? [];
   },
+  get rulesLoaded() {
+    return daemon.state.rulesLoaded;
+  },
+  get appSummariesLoaded() {
+    return daemon.state.appSummariesLoaded;
+  },
   get applicationRulesSupported() {
     return daemon.state.applicationRulesSupported;
   },
@@ -76,6 +82,8 @@ export default function FirewallPage() {
       rules: d.state.rules,
       countryRules: d.state.countryRules,
       appSummaries: d.state.appSummaries,
+      rulesLoaded: d.state.rulesLoaded,
+      appSummariesLoaded: d.state.appSummariesLoaded,
       applicationRulesSupported: d.state.applicationRulesSupported,
     }),
     shallowEqual,
@@ -190,28 +198,26 @@ export default function FirewallPage() {
                 visibleCount={fw.visibleCount}
                 onFilterChange={fw.setFilter}
               />
-              <div key={fw.listType} className={styles['fw-view']}>
-                <FirewallLists
-                  listType={fw.listType}
-                  apps={fw.filteredApps}
-                  rules={fw.filteredRules}
-                  countryRules={fw.filteredCountryRules}
-                  emptyText={fw.listEmptyText}
-                  connected={fw.connected}
-                  togglingAppKey={fw.togglingAppKey}
-                  removingRuleId={fw.removingRuleId}
-                  colDefs={fw.colDefs}
-                  sortKey={fw.activeSortKey}
-                  sortDir={fw.activeSortDir}
-                  onToggleSort={fw.toggleSort}
-                  onToggleApp={onToggleApp}
-                  onRemoveCountry={fw.requestRemoveCountry}
-                  onRemoveRule={fw.requestRemoveRule}
-                />
-                {fw.listType === 'Application' && fw.filteredApps.length > 0 && (
-                  <p className={styles.hint}>{m.firewall_apps_hint()}</p>
-                )}
-              </div>
+              {/* Keyed so each list starts at its top. */}
+              <FirewallLists
+                key={fw.listType}
+                listType={fw.listType}
+                apps={fw.filteredApps}
+                rules={fw.filteredRules}
+                countryRules={fw.filteredCountryRules}
+                loading={fw.listLoading}
+                emptyText={fw.listEmptyText}
+                connected={fw.connected}
+                togglingAppKey={fw.togglingAppKey}
+                removingRuleId={fw.removingRuleId}
+                colDefs={fw.colDefs}
+                sortKey={fw.activeSortKey}
+                sortDir={fw.activeSortDir}
+                onToggleSort={fw.toggleSort}
+                onToggleApp={onToggleApp}
+                onRemoveCountry={fw.requestRemoveCountry}
+                onRemoveRule={fw.requestRemoveRule}
+              />
             </div>
           </>
         )}

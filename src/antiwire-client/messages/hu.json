@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Forgalom",
   "firewall_col_access": "Hozzáférés",
   "firewall_traffic_in_out": "{in} be · {out} ki",
-  "firewall_apps_hint": "Az alkalmazások az első kapcsolatuk megnyitásakor jelennek meg itt.",
   "firewall_view_connections_aria": "{name} kapcsolatainak megtekintése",
   "firewall_tooltip_application_path": "ALKALMAZÁS ÚTVONALA",
   "firewall_toggle_app_aria": "{name} váltása",

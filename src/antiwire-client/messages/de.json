@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Datenverkehr",
   "firewall_col_access": "Zugriff",
   "firewall_traffic_in_out": "{in} ein · {out} aus",
-  "firewall_apps_hint": "Anwendungen erscheinen hier, sobald sie zum ersten Mal eine Verbindung öffnen.",
   "firewall_view_connections_aria": "Verbindungen von {name} anzeigen",
   "firewall_tooltip_application_path": "ANWENDUNGSPFAD",
   "firewall_toggle_app_aria": "{name} umschalten",

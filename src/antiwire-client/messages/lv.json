@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Datplūsma",
   "firewall_col_access": "Piekļuve",
   "firewall_traffic_in_out": "{in} ienākošie · {out} izejošie",
-  "firewall_apps_hint": "Lietotnes šeit parādās, kad tās pirmo reizi atver savienojumu.",
   "firewall_view_connections_aria": "Skatīt {name} savienojumus",
   "firewall_tooltip_application_path": "LIETOTNES CEĻŠ",
   "firewall_toggle_app_aria": "Pārslēgt {name}",

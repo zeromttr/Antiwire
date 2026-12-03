@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Trafik",
   "firewall_col_access": "Adgang",
   "firewall_traffic_in_out": "{in} ind · {out} ud",
-  "firewall_apps_hint": "Programmer vises her, første gang de åbner en forbindelse.",
   "firewall_view_connections_aria": "Vis forbindelser for {name}",
   "firewall_tooltip_application_path": "PROGRAMSTI",
   "firewall_toggle_app_aria": "Skift {name}",

@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Provoz",
   "firewall_col_access": "Přístup",
   "firewall_traffic_in_out": "{in} příchozí · {out} odchozí",
-  "firewall_apps_hint": "Aplikace se zde objeví, jakmile poprvé otevřou připojení.",
   "firewall_view_connections_aria": "Zobrazit připojení aplikace {name}",
   "firewall_tooltip_application_path": "CESTA K APLIKACI",
   "firewall_toggle_app_aria": "Přepnout {name}",

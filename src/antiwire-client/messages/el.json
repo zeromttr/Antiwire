@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Κίνηση",
   "firewall_col_access": "Πρόσβαση",
   "firewall_traffic_in_out": "{in} εισερχόμενα · {out} εξερχόμενα",
-  "firewall_apps_hint": "Οι εφαρμογές εμφανίζονται εδώ την πρώτη φορά που ανοίγουν σύνδεση.",
   "firewall_view_connections_aria": "Προβολή συνδέσεων για {name}",
   "firewall_tooltip_application_path": "ΔΙΑΔΡΟΜΗ ΕΦΑΡΜΟΓΗΣ",
   "firewall_toggle_app_aria": "Εναλλαγή {name}",

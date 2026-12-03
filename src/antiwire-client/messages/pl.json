@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Ruch",
   "firewall_col_access": "Dostęp",
   "firewall_traffic_in_out": "{in} przychodzące · {out} wychodzące",
-  "firewall_apps_hint": "Aplikacje pojawiają się tutaj, gdy po raz pierwszy otworzą połączenie.",
   "firewall_view_connections_aria": "Pokaż połączenia aplikacji {name}",
   "firewall_tooltip_application_path": "ŚCIEŻKA APLIKACJI",
   "firewall_toggle_app_aria": "Przełącz {name}",

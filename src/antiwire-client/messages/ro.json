@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Trafic",
   "firewall_col_access": "Acces",
   "firewall_traffic_in_out": "{in} intrare · {out} ieșire",
-  "firewall_apps_hint": "Aplicațiile apar aici prima dată când deschid o conexiune.",
   "firewall_view_connections_aria": "Vezi conexiunile pentru {name}",
   "firewall_tooltip_application_path": "CALE APLICAȚIE",
   "firewall_toggle_app_aria": "Comută {name}",

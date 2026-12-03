@@ -575,7 +575,6 @@
   "firewall_col_traffic": "Liiklus",
   "firewall_col_access": "Juurdepääs",
   "firewall_traffic_in_out": "{in} sisse · {out} välja",
-  "firewall_apps_hint": "Rakendused ilmuvad siia, kui nad esimest korda ühenduse avavad.",
   "firewall_view_connections_aria": "Kuva rakenduse {name} ühendused",
   "firewall_tooltip_application_path": "RAKENDUSE TEE",
   "firewall_toggle_app_aria": "Lülita {name}",
