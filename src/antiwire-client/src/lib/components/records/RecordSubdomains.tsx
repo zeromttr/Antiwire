@@ -48,10 +48,9 @@ function isValid(expiry: number, now: number): boolean {
 export function RecordSubdomains({ domain, connected }: Props) {
   const titleId = useId();
   const host = lookupHostname(domain);
-  // `knownDomain` reads both the registration and the DNS caches.
-  useSelector(domainLookups, (c) => (host ? c.get(host) : undefined));
-  useSelector(dnsLookups, (c) => (host ? c.get(host) : undefined));
-  const hint = host ? knownDomain(host) : '';
+  const registration = useSelector(domainLookups, (c) => (host ? c.get(host) : undefined));
+  const dns = useSelector(dnsLookups, (c) => (host ? c.get(host) : undefined));
+  const hint = host ? knownDomain(host, registration, dns) : '';
   const local = useSelector(seenSubdomainLookups, (c) => (host ? c.get(host) : undefined));
   const certs = useSelector(certificateSearches, (c) => (host ? c.get(host) : undefined));
   const localResult = local?.state === 'done' ? local.result : null;

@@ -72,6 +72,33 @@ describe('alerts model', () => {
     expect(alertTimeMs('')).toBeNull();
   });
 
+  it('gives a day one group even when an older alert arrives late', () => {
+    const groups = groupAlertsByDay(
+      [
+        alert('late', 'late', secondsAgo(26 * 3600)),
+        alert('A', 'a', secondsAgo(60)),
+        alert('C', 'c', secondsAgo(24 * 3600)),
+      ],
+      NOON,
+    );
+    expect(groups.map((g) => g.alerts.map((a) => a.id))).toEqual([['late', 'c'], ['a']]);
+    expect(new Set(groups.map((g) => g.key)).size).toBe(groups.length);
+  });
+
+  it('still calls the day before a clock change yesterday', () => {
+    const zone = process.env.TZ;
+    process.env.TZ = 'Europe/Berlin';
+    try {
+      // Clocks went forward on Sunday 29 March 2026, a 23-hour day.
+      const monday = new Date(2026, 2, 30, 9).getTime();
+      const sundayEvening = String(Math.floor(new Date(2026, 2, 29, 20).getTime() / 1000));
+      const groups = groupAlertsByDay([alert('S', 's', sundayEvening)], monday);
+      expect(groups[0]).toMatchObject({ label: 'Yesterday' });
+    } finally {
+      process.env.TZ = zone;
+    }
+  });
+
   it('groups consecutive alerts by local day', () => {
     const groups = groupAlertsByDay(
       [

@@ -174,7 +174,9 @@ export class CaptureSessionController extends TrackedReactive {
       this.devicesAvailable &&
       Boolean(this.selectedDevice) &&
       !this.capturing &&
-      !this.starting
+      !this.starting &&
+      // The daemon holds one capture: a new one would replace the file being saved.
+      !this.downloading
     );
   }
 
@@ -195,7 +197,11 @@ export class CaptureSessionController extends TrackedReactive {
   unmount(): void {
     this.mounted = false;
     this.stopPolling();
-    this.resetCapturedPackets();
+    // The packets stay for when the page is shown again: the daemon hands each one out
+    // once, so a finished capture's list could never be filled a second time. The ones
+    // still buffered join the list now, since no frame runs for a hidden page.
+    if (this.packetFlushFrame !== 0) this.cancelScheduledFlush(this.packetFlushFrame);
+    this.flushPacketBuffer();
     // A hidden page stops listening, so stop the stream too: otherwise the main
     // process keeps sending packets nobody reads until the capture ends. Showing
     // the page again restarts it (`restoreActiveCapture`).
@@ -204,7 +210,7 @@ export class CaptureSessionController extends TrackedReactive {
     }
   }
 
-  /** Same as `unmount`: stops polling and drops buffered packets. */
+  /** Same as `unmount`. */
   dispose(): void {
     this.unmount();
   }
@@ -276,6 +282,8 @@ export class CaptureSessionController extends TrackedReactive {
     this.resetCapturedPackets();
     this.sessionStartedAt = this.now();
     this.recordedSessionKey = '';
+    // The last capture's failed polls are not this one's.
+    this.pollFailures = 0;
     this.events.persistConfiguration({ ...this.configuration });
     try {
       this.captureId = await this.ipc.startCapture({
@@ -354,21 +362,17 @@ export class CaptureSessionController extends TrackedReactive {
   }
 
   async downloadCurrentCapture(defaultPath: string): Promise<void> {
-    if (!this.captureId || this.capturing || this.downloading) return;
-    // The native dialog is part of the guarded action: a dialog failure
-    // must surface as user feedback, never as an unhandled rejection.
-    let path: string | null;
-    try {
-      path = await this.ipc.pickSavePath(defaultPath, this.texts.saveFilterName());
-    } catch (error) {
-      const message = formatErrorMessage(error);
-      this.events.notify(this.texts.toastSaveFailedTitle(), message, 'var(--bad)');
-      return;
-    }
-    if (!path) return;
+    // The capture this action is for, whatever the session holds once the dialog closes.
+    const captureId = this.captureId;
+    if (!captureId || this.capturing || this.downloading) return;
+    // The native dialog is part of the guarded action: a second press must not stack
+    // another dialog over it, and a dialog failure must surface as user feedback,
+    // never as an unhandled rejection.
     this.downloading = true;
     try {
-      await this.ipc.downloadCapture(this.captureId, path);
+      const path = await this.ipc.pickSavePath(defaultPath, this.texts.saveFilterName());
+      if (!path) return;
+      await this.ipc.downloadCapture(captureId, path);
       this.events.notify(this.texts.toastSavedTitle(), path, 'var(--ok)');
     } catch (error) {
       this.events.notify(
@@ -469,6 +473,8 @@ export class CaptureSessionController extends TrackedReactive {
         this.captureState = 'faulted';
         this.capturing = false;
         this.stopPolling();
+        // Forgotten, or every later visit would restore it and fault again.
+        this.events.rememberActiveCapture(null);
         this.finalizeSession(this.texts.unavailableOutcome());
       }
     } finally {
@@ -494,12 +500,11 @@ export class CaptureSessionController extends TrackedReactive {
     this.captureId = storedId;
     this.captureState = 'starting';
     this.capturing = true;
-    try {
-      await this.beginPacketStream();
-      await this.pollStatus();
-    } catch {
-      this.events.rememberActiveCapture(null);
-    }
+    this.pollFailures = 0;
+    // Neither rejects: a stream that will not open is reported, and a capture the daemon
+    // no longer knows faults the session after a few polls, which forgets it.
+    await this.beginPacketStream();
+    await this.pollStatus();
   }
 
   private async beginPacketStream(): Promise<void> {

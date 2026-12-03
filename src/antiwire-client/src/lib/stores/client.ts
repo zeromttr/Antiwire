@@ -70,9 +70,16 @@ function applyDocumentLocale(locale: AppLocale) {
   document.documentElement.lang = locale;
 }
 
-function syncParaglideLocalStorage(locale: AppLocale) {
-  if (typeof localStorage === 'undefined') return;
-  localStorage.setItem(localStorageKey, locale);
+/** Stores the locale where Paraglide reads it at start-up. False when it did not stick. */
+function syncParaglideLocalStorage(locale: AppLocale): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  try {
+    localStorage.setItem(localStorageKey, locale);
+    return localStorage.getItem(localStorageKey) === locale;
+  } catch {
+    // Storage is full or refused; the preference itself is in the settings file.
+    return false;
+  }
 }
 
 export type ChartColors = { download: string; upload: string };
@@ -145,9 +152,19 @@ export class ClientStore extends Reactive {
     const settings = await readClientSettings();
     this.#setState(settings);
     const locale = normalizeLocale(settings.locale);
-    syncParaglideLocalStorage(locale);
     applyDocumentLocale(locale);
-    if (getLocale() !== locale) {
+    const rendered = getLocale();
+    const stored = syncParaglideLocalStorage(locale);
+    if (rendered !== locale) {
+      // The first render used the locale Paraglide found in localStorage, which was not
+      // the saved one. Strings already drawn are not drawn again when the catalog is
+      // swapped, so the page starts over, now that Paraglide will find the saved locale.
+      // Without that (storage refused the write) a reload would repeat forever: swap the
+      // catalog in place and accept that drawn strings change as their pages re-render.
+      if (stored && typeof window !== 'undefined') {
+        window.location.reload();
+        return;
+      }
       setLocale(locale, { reload: false });
     }
     await loadMessages(locale);

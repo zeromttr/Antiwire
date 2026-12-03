@@ -22,6 +22,11 @@ async function syncBlocklist(): Promise<void> {
   }
 }
 
+export function destroyTray(): void {
+  tray?.destroy();
+  tray = null;
+}
+
 export function setupTray(): void {
   if (tray) return;
   let icon = nativeImage.createFromPath(appIconPath('32x32.png'));

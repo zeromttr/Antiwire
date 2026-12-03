@@ -1,10 +1,9 @@
-import { describe, expect, it } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import {
   ACTIVITY_BUCKET_SECONDS,
   ACTIVITY_BUCKETS_PER_DAY,
   ACTIVITY_DAYS,
   ACTIVITY_INTERVAL_SECONDS,
-  ACTIVITY_WEEK_SECONDS,
   MAX_ACTIVITY_HISTORY_WEEKS,
   activityWeekOffsetForDate,
   activityWeekOffsetForDateKey,
@@ -24,6 +23,9 @@ import {
   startOfLocalWeekMondayMs,
   sumActivityBytesForLocalDay,
 } from './activity-heatmap';
+
+/** A week of 24-hour days: what a week is away from a clock change. */
+const WEEK_SECONDS = 7 * 86_400;
 
 /** The heatmap tokens of the two themes, as defined in app.css. */
 const THEME_TOKENS = [
@@ -209,12 +211,12 @@ describe('activity-heatmap', () => {
     const weekStartSec = activityWeekStartSecForOffset(wednesday, 0);
     expect(weekStartSec).toBe(Math.floor(mondayMs / 1000));
     const prevStartSec = activityWeekStartSecForOffset(wednesday, -1);
-    expect(weekStartSec - prevStartSec).toBe(ACTIVITY_WEEK_SECONDS);
+    expect(weekStartSec - prevStartSec).toBe(WEEK_SECONDS);
     // Future offsets clamp to the current week.
     expect(activityWeekStartSecForOffset(wednesday, 3)).toBe(weekStartSec);
 
     const { since, until } = activityWeekRangeSec(weekStartSec);
-    expect(until - since).toBe(ACTIVITY_WEEK_SECONDS);
+    expect(until - since).toBe(WEEK_SECONDS);
     expect(formatActivityWeekLabel(weekStartSec)).toContain('–');
   });
 
@@ -397,7 +399,7 @@ describe('activity-heatmap', () => {
     expect(liveCell(build(thisWeek, '1d'), now)?.bucketStart).toBe(
       new Date(2026, 10, 20).getTime() / 1000,
     );
-    expect(liveCell(build(thisWeek - ACTIVITY_WEEK_SECONDS * 1000, '30m'), now)).toBeNull();
+    expect(liveCell(build(thisWeek - WEEK_SECONDS * 1000, '30m'), now)).toBeNull();
   });
 });
 
@@ -475,3 +477,59 @@ function contrastRatio(a: { r: number; g: number; b: number }, b: string): numbe
   const darker = Math.min(l1, l2);
   return (lighter + 0.05) / (darker + 0.05);
 }
+
+describe('activity heatmap where the clocks change', () => {
+  // Europe/Berlin in 2026: clocks go forward on Sunday 29 March, back on Sunday 25 October.
+  const zone = process.env.TZ;
+  beforeAll(() => {
+    process.env.TZ = 'Europe/Berlin';
+  });
+  afterAll(() => {
+    process.env.TZ = zone;
+  });
+
+  it('pages to a winter week from summer and still lands on Monday midnight', () => {
+    const summer = new Date(2026, 6, 15, 12).getTime();
+    for (const offset of [-1, -16, -20, -30]) {
+      const monday = new Date(activityWeekStartSecForOffset(summer, offset) * 1000);
+      expect([offset, monday.getDay(), monday.getHours()]).toEqual([offset, 1, 0]);
+    }
+    const winter = new Date(2026, 0, 14, 12).getTime();
+    const summerMonday = new Date(2025, 6, 14).getTime();
+    expect(activityWeekOffsetForDate(summerMonday, winter)).toBe(-26);
+  });
+
+  it('gives the week the clocks go back all 169 of its hours', () => {
+    const since = new Date(2026, 9, 19).getTime() / 1000;
+    const range = activityWeekRangeSec(since);
+    expect(range.until).toBe(new Date(2026, 9, 26).getTime() / 1000);
+    expect(range.until - range.since).toBe(169 * 3600);
+  });
+
+  it('builds seven distinct days, each from its own midnight, across the change', () => {
+    const tuesdayAfter = new Date(2026, 2, 31, 12).getTime();
+    const rolling = buildActivityHeatmapRows([], tuesdayAfter);
+    const starts = rolling.map((row) => new Date((row.cells[0]?.bucketStart ?? 0) * 1000));
+    expect(starts.map((day) => day.getHours())).toEqual([0, 0, 0, 0, 0, 0, 0]);
+    expect(starts.map((day) => day.getDate())).toEqual([25, 26, 27, 28, 29, 30, 31]);
+
+    const week = buildActivityHeatmapRowsForWeek(
+      [],
+      new Date(2026, 2, 23).getTime(),
+      tuesdayAfter,
+      ACTIVITY_INTERVAL_SECONDS['1h'],
+    );
+    const weekStarts = week.map((row) => new Date((row.cells[0]?.bucketStart ?? 0) * 1000));
+    expect(weekStarts.map((day) => [day.getDate(), day.getHours()])).toEqual([
+      [23, 0],
+      [24, 0],
+      [25, 0],
+      [26, 0],
+      [27, 0],
+      [28, 0],
+      [29, 0],
+    ]);
+    // Sunday lost an hour at 02:00; the noon slot still starts at noon.
+    expect(week[6]?.cells[12]?.bucketStart).toBe(new Date(2026, 2, 29, 12).getTime() / 1000);
+  });
+});

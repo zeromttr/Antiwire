@@ -26,14 +26,27 @@ export class UpdatesStore extends Reactive {
   /** Why the daemon refused the last Install click, shown until the dialog is reopened. */
   installError = '';
 
+  /**
+   * Counts manual checks and installs, started and finished. A background refresh that
+   * began under another count read the status before one of them changed it.
+   */
+  #actions = 0;
+
   constructor(private readonly client: UpdatesClient) {
     super();
   }
 
-  /** Keeps the last status on failure: the daemon is usually restarting while an update installs. */
+  /**
+   * Keeps the last status on failure: the daemon is usually restarting while an update
+   * installs. Also keeps it when a check or an install ran meanwhile, whose own answer
+   * is the newer one.
+   */
   refresh = async (): Promise<void> => {
+    const actions = this.#actions;
     try {
-      this.status = await this.client.getUpdateStatus();
+      const status = await this.client.getUpdateStatus();
+      if (actions !== this.#actions) return;
+      this.status = status;
       this.changed();
     } catch (error) {
       debugError('updates', 'status-failed', error);
@@ -45,6 +58,7 @@ export class UpdatesStore extends Reactive {
     if (this.checking) return;
     this.checking = true;
     this.checkFailure = '';
+    this.#actions += 1;
     this.changed();
     try {
       this.status = await this.client.checkForUpdates();
@@ -53,6 +67,7 @@ export class UpdatesStore extends Reactive {
       this.checkFailure = daemonErrorMessage(formatErrorMessage(error));
     } finally {
       this.checking = false;
+      this.#actions += 1;
       this.changed();
     }
   };
@@ -69,6 +84,7 @@ export class UpdatesStore extends Reactive {
     if (!version || this.installSubmitting) return;
     this.installSubmitting = true;
     this.installError = '';
+    this.#actions += 1;
     this.changed();
     try {
       const result = await this.client.installUpdate(version);
@@ -82,6 +98,7 @@ export class UpdatesStore extends Reactive {
       this.installError = daemonErrorMessage(formatErrorMessage(error));
     } finally {
       this.installSubmitting = false;
+      this.#actions += 1;
       this.changed();
     }
     await this.refresh();

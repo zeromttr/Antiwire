@@ -665,3 +665,63 @@ describe('restoreActiveCapture', () => {
     expect(streams).toEqual(['start cap-9', 'stop cap-9', 'start cap-9']);
   });
 });
+
+describe('a capture across tab switches and failures', () => {
+  it('keeps the packets when the page is hidden', () => {
+    const { controller } = createHarness();
+    controller.mount(false);
+    controller.enqueueSessionPackets([packet(1), packet(2)]);
+
+    controller.unmount();
+    controller.mount(false);
+
+    expect(controller.capturedPackets.map((item) => item.sequence)).toEqual([1, 2]);
+  });
+
+  it('forgets a restored capture the daemon no longer knows, instead of faulting on every visit', async () => {
+    let stored: string | null = 'cap-gone';
+    const { controller } = createHarness(
+      {
+        getStatus: async () => {
+          throw new Error('unknown capture');
+        },
+      },
+      {
+        readActiveCapture: () => stored,
+        rememberActiveCapture: (captureId) => {
+          stored = captureId;
+        },
+      },
+    );
+    controller.mount(true);
+    await settle();
+    // The first poll came with the restore; two more reach the fault threshold.
+    await controller.pollStatus();
+    await controller.pollStatus();
+
+    expect(controller.captureState).toBe('faulted');
+    expect(stored).toBeNull();
+  });
+
+  it('does not open a second save dialog while one is up', async () => {
+    let choose: (path: string | null) => void = () => {};
+    const { controller, saveDialogs, downloads } = createHarness({
+      getStatus: async () => stoppedStatus(),
+      pickSavePath: () => new Promise<string | null>((resolve) => (choose = resolve)),
+    });
+    controller.mount(true);
+    await settle();
+    await controller.startCapture();
+
+    const first = controller.downloadCurrentCapture('a.pcap');
+    expect(controller.downloading).toBe(true);
+    expect(controller.canStart).toBe(false);
+    await controller.downloadCurrentCapture('a.pcap');
+    expect(saveDialogs).toHaveLength(1);
+
+    choose('/tmp/a.pcap');
+    await first;
+    expect(downloads).toEqual([{ captureId: 'cap-1', path: '/tmp/a.pcap' }]);
+    expect(controller.downloading).toBe(false);
+  });
+});

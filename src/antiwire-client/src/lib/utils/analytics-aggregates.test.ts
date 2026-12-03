@@ -91,8 +91,10 @@ describe('aggregateAnalyticsLogs', () => {
       total: 180,
       totalLabel: formatBytes(180),
       pct: 100,
-      color: 'var(--acc)',
-      seen: formatTimestamp(1_700_000_000),
+      // One of its two connections was blocked, and the later one is the last seen.
+      color: 'var(--bad)',
+      rep: 'Flagged',
+      seen: formatTimestamp(1_700_000_100),
       geo: 'US',
     });
 
@@ -117,7 +119,16 @@ describe('aggregateAnalyticsLogs', () => {
       },
     ]);
 
-    expect(aggregates.dnsSummary).toEqual({ lookups: 3, blocked: 2 });
+    // Only the lookup that was blocked counts as blocked, not every lookup of its domain.
+    expect(aggregates.dnsSummary).toEqual({ lookups: 3, blocked: 1 });
+  });
+
+  it('flags a host whose connection was denied', () => {
+    const { hosts } = aggregateAnalyticsLogs([
+      log({ destinationIp: '5.5.5.5', action: 'Allowed' }),
+      log({ destinationIp: '5.5.5.5', action: 'DENY' }),
+    ]);
+    expect(hosts[0]).toMatchObject({ host: '5.5.5.5', rep: 'Flagged' });
   });
 
   it('ranks countries by count with their share of the known total', () => {

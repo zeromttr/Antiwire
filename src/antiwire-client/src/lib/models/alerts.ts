@@ -116,20 +116,26 @@ const groupDateFmt = new Intl.DateTimeFormat(undefined, {
   day: 'numeric',
 });
 
-/** Consecutive runs of alerts on the same local day, newest first as given. */
+/**
+ * The alerts by local day, in the order each day first appears (newest first as given).
+ * A day has one group even when its alerts are not next to each other: one that arrives
+ * late lands at the front of the list, among a newer day's.
+ */
 export function groupAlertsByDay(
   alerts: NotificationEvent[],
   nowMs: number = Date.now(),
 ): AlertDayGroup[] {
   const today = startOfDay(nowMs);
-  const yesterday = today - 86_400_000;
-  const groups: AlertDayGroup[] = [];
+  // The day before by the calendar: it is 23 or 25 hours long where the clocks change.
+  const now = new Date(nowMs);
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
+  const groups = new Map<string, AlertDayGroup>();
   for (const alert of alerts) {
     const ms = alertTimeMs(alert.timestamp);
     const day = ms == null ? null : startOfDay(ms);
     const key = day == null ? 'recent' : String(day);
-    let group = groups.at(-1);
-    if (!group || group.key !== key) {
+    let group = groups.get(key);
+    if (!group) {
       const label =
         day == null
           ? m.alerts_group_recent()
@@ -139,11 +145,11 @@ export function groupAlertsByDay(
               ? m.alerts_group_yesterday()
               : groupDateFmt.format(day);
       group = { key, label, alerts: [] };
-      groups.push(group);
+      groups.set(key, group);
     }
     group.alerts.push(alert);
   }
-  return groups;
+  return [...groups.values()];
 }
 
 const clockFmt = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });

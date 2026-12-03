@@ -136,12 +136,19 @@ export const Tooltip = memo(function Tooltip({ text, label = 'DETAILS', children
     });
   }, [updatePosition]);
 
+  // Also runs when a kept page is hidden. No timer is left to close the tip then, so it
+  // closes now: a pinned "Copied" would otherwise still be up when the page is back.
   useEffect(
     () => () => {
       clearTimer(showTimer);
       clearTimer(hideTimer);
       clearTimer(resetTimer);
       if (positionFrame.current != null) cancelAnimationFrame(positionFrame.current);
+      setCopied(false);
+      setPinned(false);
+      setVisible(false);
+      setHovered(false);
+      triggerEl.current = null;
     },
     [],
   );

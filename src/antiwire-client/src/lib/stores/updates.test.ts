@@ -108,3 +108,17 @@ describe('UpdatesStore', () => {
     expect(client.installUpdate).not.toHaveBeenCalled();
   });
 });
+
+describe('UpdatesStore status ordering', () => {
+  test('a background refresh that began before a check does not undo its answer', async () => {
+    let answerRefresh: (value: UpdateStatus) => void = () => {};
+    const { updates } = store({
+      getUpdateStatus: () => new Promise<UpdateStatus>((resolve) => (answerRefresh = resolve)),
+    });
+    const refreshing = updates.refresh();
+    await updates.check();
+    answerRefresh(status({ lastCheckedAt: 1 }));
+    await refreshing;
+    expect(updates.status?.lastCheckedAt).toBe(1_700_000_000);
+  });
+});

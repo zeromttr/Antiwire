@@ -28,13 +28,15 @@ export function getInspectorWindow(): BrowserWindow | null {
   return inspectorWindow && !inspectorWindow.isDestroyed() ? inspectorWindow : null;
 }
 
-/** Sends `event` to one window. */
+/** Sends `event` to one window. False when it has no page to receive it. */
 export function emitTo<E extends EventName>(
   window: BrowserWindow | null,
   event: E,
   payload: EventPayloads[E],
 ): boolean {
   if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return false;
+  // A crashed page takes nothing; the streams feeding it stop until it is back.
+  if (window.webContents.isCrashed()) return false;
   window.webContents.send(EVENT_CHANNEL, event, payload);
   return true;
 }
@@ -69,6 +71,52 @@ function frameOptions(): Electron.BrowserWindowConstructorOptions {
     frame: false,
     backgroundColor: windowBackground(),
   };
+}
+
+/** Reloads allowed within `RECOVERY_WINDOW_MS` before a window that keeps failing is closed. */
+const MAX_RECOVERIES = 3;
+const RECOVERY_WINDOW_MS = 60_000;
+const LOAD_RETRY_DELAY_MS = 1000;
+/** Chromium's code for a load a newer one replaced; not a failure. */
+const ERR_ABORTED = -3;
+
+/** Windows whose page stopped answering; closing one destroys it instead of hiding it. */
+const hungWindows = new WeakSet<BrowserWindow>();
+
+/**
+ * Loads `url`, and loads it again when the page's process dies or the load fails. The
+ * windows have no frame of their own, so a dead page would otherwise leave a blank
+ * window with no working buttons that every "show" just brings back. One that keeps
+ * failing is destroyed, and the next "show" makes a new window.
+ */
+function loadWithRecovery(window: BrowserWindow, url: string): void {
+  const recoveries: number[] = [];
+  // A failed load is reported through `did-fail-load`, which retries it.
+  const load = () => void window.loadURL(url).catch(() => {});
+  const recover = () => {
+    if (window.isDestroyed()) return;
+    const now = Date.now();
+    while (recoveries.length > 0 && now - (recoveries[0] ?? 0) > RECOVERY_WINDOW_MS) {
+      recoveries.shift();
+    }
+    if (recoveries.length >= MAX_RECOVERIES) {
+      window.destroy();
+      return;
+    }
+    recoveries.push(now);
+    hungWindows.delete(window);
+    load();
+  };
+  window.webContents.on('render-process-gone', (_event, details) => {
+    if (details.reason !== 'clean-exit') recover();
+  });
+  window.webContents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
+    if (!isMainFrame || code === ERR_ABORTED) return;
+    setTimeout(recover, LOAD_RETRY_DELAY_MS);
+  });
+  window.on('unresponsive', () => hungWindows.add(window));
+  window.on('responsive', () => hungWindows.delete(window));
+  load();
 }
 
 function createWindow(role: WindowRole, options: Electron.BrowserWindowConstructorOptions) {
@@ -116,16 +164,30 @@ export function createMainWindow(): BrowserWindow {
   mainWindow = window;
   window.on('close', (event) => {
     if (quitting) return;
-    // Closing puts the window away; the firewall UI keeps receiving alerts.
     event.preventDefault();
+    // A page that stopped answering cannot be put away and brought back: drop the
+    // window, so showing Antiwire again starts a fresh one.
+    if (hungWindows.has(window)) {
+      window.destroy();
+      return;
+    }
+    // Closing puts the window away; the firewall UI keeps receiving alerts.
     hideMainWindow();
   });
   window.on('maximize', () => emitTo(window, 'window://maximized', true));
   window.on('unmaximize', () => emitTo(window, 'window://maximized', false));
+  // Reported from the window's own events, so that every way of hiding it or bringing
+  // it back counts: the tray, the taskbar, the window manager, and this file.
+  const reportVisibility = () =>
+    emitTo(window, 'window://visibility', window.isVisible() && !window.isMinimized());
+  window.on('show', reportVisibility);
+  window.on('hide', reportVisibility);
+  window.on('minimize', reportVisibility);
+  window.on('restore', reportVisibility);
   window.on('closed', () => {
     if (mainWindow === window) mainWindow = null;
   });
-  void window.loadURL(appUrl('/'));
+  loadWithRecovery(window, appUrl('/'));
   return window;
 }
 
@@ -134,7 +196,6 @@ export function showMainWindow(): void {
   if (window.isMinimized()) window.restore();
   window.show();
   window.focus();
-  emitTo(window, 'window://visibility', true);
 }
 
 /** Hides the main window to the tray, or minimizes it where there may be no tray. */
@@ -143,7 +204,6 @@ export function hideMainWindow(): void {
   if (!window) return;
   if (hidesToTray(process.platform)) window.hide();
   else window.minimize();
-  emitTo(window, 'window://visibility', false);
 }
 
 /** Opens the packet inspector, or focuses it if already open. */
@@ -170,7 +230,7 @@ export function openInspectorWindow(): BrowserWindow {
   window.on('closed', () => {
     if (inspectorWindow === window) inspectorWindow = null;
   });
-  void window.loadURL(appUrl('/inspector'));
+  loadWithRecovery(window, appUrl('/inspector'));
   return window;
 }
 

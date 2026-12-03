@@ -1,8 +1,6 @@
 export const ACTIVITY_BUCKET_SECONDS = 30 * 60;
 export const ACTIVITY_BUCKETS_PER_DAY = 48;
 export const ACTIVITY_DAYS = 7;
-/** One calendar week in seconds; history pages by this stride. */
-export const ACTIVITY_WEEK_SECONDS = 7 * 86_400;
 /** Hard cap on week-pager depth so unlimited retention cannot page forever. */
 export const MAX_ACTIVITY_HISTORY_WEEKS = 52;
 
@@ -50,8 +48,13 @@ export interface ActivityHeatmapRow {
   cells: ActivityHeatmapCell[];
 }
 
-function startOfLocalDay(date: Date): Date {
-  return new Date(date.getFullYear(), date.getMonth(), date.getDate());
+/**
+ * Local midnight `days` calendar days from `date`'s day. By the calendar, not by adding
+ * 24-hour days: a day is 23 or 25 hours long where the clocks change, and a fixed step
+ * lands an hour off midnight from there on, on the wrong day or the wrong hour.
+ */
+function localDayOffset(date: Date, days: number): Date {
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days);
 }
 
 function localDayKey(date: Date): string {
@@ -108,10 +111,9 @@ export function buildActivityHeatmapRows(
   intervalSec: number = ACTIVITY_BUCKET_SECONDS,
 ): ActivityHeatmapRow[] {
   const now = new Date(nowMs);
-  const todayStart = startOfLocalDay(now);
   const dayStarts: Date[] = [];
   for (let offset = ACTIVITY_DAYS - 1; offset >= 0; offset -= 1) {
-    dayStarts.push(new Date(todayStart.getTime() - offset * 86_400_000));
+    dayStarts.push(localDayOffset(now, -offset));
   }
 
   return buildRows(dayStarts, buckets, now, intervalSec);
@@ -121,7 +123,7 @@ export function buildActivityHeatmapRows(
 export function startOfLocalWeekMondayMs(nowMs: number = Date.now()): number {
   const now = new Date(nowMs);
   const mondayOffset = (now.getDay() + 6) % 7;
-  return startOfLocalDay(now).getTime() - mondayOffset * 86_400_000;
+  return localDayOffset(now, -mondayOffset).getTime();
 }
 
 /**
@@ -133,14 +135,17 @@ export function startOfLocalWeekMondayMs(nowMs: number = Date.now()): number {
 export function activityWeekStartSecForOffset(nowMs: number = Date.now(), offsetWeeks = 0): number {
   const requested = Math.trunc(offsetWeeks);
   const clamped = Number.isFinite(requested) ? Math.min(0, requested) : 0;
-  return Math.floor(
-    (startOfLocalWeekMondayMs(nowMs) + clamped * ACTIVITY_WEEK_SECONDS * 1000) / 1000,
-  );
+  const monday = new Date(startOfLocalWeekMondayMs(nowMs));
+  return Math.floor(localDayOffset(monday, clamped * ACTIVITY_DAYS).getTime() / 1000);
 }
 
-/** Inclusive-`since` / exclusive-`until` range (unix seconds) for a week. */
+/**
+ * Inclusive-`since` / exclusive-`until` range (unix seconds) for the week starting at
+ * the local Monday `weekStartSec`: up to the next local Monday, however many hours that is.
+ */
 export function activityWeekRangeSec(weekStartSec: number): { since: number; until: number } {
-  return { since: weekStartSec, until: weekStartSec + ACTIVITY_WEEK_SECONDS };
+  const nextMonday = localDayOffset(new Date(weekStartSec * 1000), ACTIVITY_DAYS);
+  return { since: weekStartSec, until: Math.floor(nextMonday.getTime() / 1000) };
 }
 
 /**
@@ -152,7 +157,8 @@ export function activityWeekOffsetForDate(targetMs: number, nowMs: number = Date
   if (!Number.isFinite(targetMs) || !Number.isFinite(nowMs)) return 0;
   const currentMonday = startOfLocalWeekMondayMs(nowMs);
   const targetMonday = startOfLocalWeekMondayMs(targetMs);
-  const raw = Math.round((targetMonday - currentMonday) / (ACTIVITY_WEEK_SECONDS * 1000));
+  // Rounded: two Mondays are a whole number of weeks apart, give or take a clock change.
+  const raw = Math.round((targetMonday - currentMonday) / (ACTIVITY_DAYS * 86_400_000));
   if (!Number.isFinite(raw)) return 0;
   return Math.max(-MAX_ACTIVITY_HISTORY_WEEKS, Math.min(0, raw));
 }
@@ -183,7 +189,7 @@ export function activityWeekOffsetForDateKey(
 /** Localized "Mar 3 – Mar 9" label for a week starting Monday. */
 export function formatActivityWeekLabel(weekStartSec: number): string {
   const start = new Date(weekStartSec * 1000);
-  const end = new Date((weekStartSec + 6 * 86_400) * 1000);
+  const end = localDayOffset(start, ACTIVITY_DAYS - 1);
   if (start.getFullYear() !== end.getFullYear()) {
     return `${weekDayYearFmt.format(start)} – ${weekDayYearFmt.format(end)}`;
   }
@@ -204,9 +210,10 @@ export function buildActivityHeatmapRowsForWeek(
   nowMs: number = Date.now(),
   intervalSec: number = ACTIVITY_BUCKET_SECONDS,
 ): ActivityHeatmapRow[] {
+  const weekStart = new Date(weekStartMs);
   const dayStarts: Date[] = [];
   for (let offset = 0; offset < ACTIVITY_DAYS; offset += 1) {
-    dayStarts.push(new Date(weekStartMs + offset * 86_400_000));
+    dayStarts.push(localDayOffset(weekStart, offset));
   }
   return buildRows(dayStarts, buckets, new Date(nowMs), intervalSec);
 }
@@ -252,7 +259,17 @@ function buildRows(
       const inactive = isInactiveCell(bytesSent, bytesReceived);
       const intensity =
         inactive || eventCount === 0 || maxCount === 0 ? 0 : Math.pow(eventCount / maxCount, 0.72);
-      const bucketStart = Math.floor(dayStart.getTime() / 1000) + slot * intervalSec;
+      // By the wall clock, as `bucketLocalSlot` files the buckets: on the day the
+      // clocks change, a slot after the change is not `slot` intervals after midnight.
+      const bucketStart = Math.floor(
+        new Date(
+          dayStart.getFullYear(),
+          dayStart.getMonth(),
+          dayStart.getDate(),
+          0,
+          (slot * intervalSec) / 60,
+        ).getTime() / 1000,
+      );
       cells.push({
         bucketStart,
         bucketSeconds: intervalSec,
