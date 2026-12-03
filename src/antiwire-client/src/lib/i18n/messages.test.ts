@@ -16,6 +16,19 @@ describe('message locale loaders', () => {
     expect<string>(m.error_status({ status: 500 })).toBe('Error 500');
   });
 
+  test('reuses one function per key, which follows a locale switch', async () => {
+    await loadMessages('en');
+    const title = m.error_page_title;
+    expect(m.error_page_title).toBe(title);
+    await loadMessages('de');
+    try {
+      expect<string>(title()).not.toBe('Something went wrong');
+    } finally {
+      await loadMessages('en');
+    }
+    expect<string>(title()).toBe('Something went wrong');
+  });
+
   test('missing keys and failed locale chunks fall back to english instead of throwing', async () => {
     expect<string>(m.common_em_dash()).toBe('—');
     expect((m as Record<string, (...args: unknown[]) => unknown>).not_a_real_message()).toBe(

@@ -93,7 +93,9 @@ export default function SettingsPage() {
         </div>
       );
     }
-    if (set.loading || !set.settings) {
+    // Only before the first load: a reload (returning to the tab, after a save) keeps the
+    // panel on screen instead of swapping it for this placeholder.
+    if (!set.settings) {
       return <EmptyState text={m.settings_empty_loading()} panel />;
     }
     const settings = set.settings;

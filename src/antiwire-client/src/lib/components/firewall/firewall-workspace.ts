@@ -9,7 +9,8 @@ import {
   addTargetInitialType,
   countryLabel,
   filterCountryRules,
-  filterFirewallApps,
+  filterFirewallAppRows,
+  firewallAppRows,
   filterNetworkRules,
   firewallColumnDefs,
   firewallListCounts,
@@ -121,17 +122,12 @@ export class FirewallWorkspace extends TrackedReactive {
 
   // The lists below are read several times per render (the list, its count,
   // the tab badges), so each is memoized on the values it is computed from.
+  /** `allApps` narrowed by the search and the filter, then sorted. */
   get filteredApps() {
-    const { summariesWithPath, rules, debouncedQuery: query, filter, appRules: optimistic } = this;
+    const { allApps, debouncedQuery: query, filter } = this;
     const sort = this.sortStates.Application;
-    return this.memo(
-      'filteredApps',
-      [summariesWithPath, rules, query, filter, optimistic, sort],
-      () =>
-        sortFirewallApps(
-          filterFirewallApps(summariesWithPath, rules, { query, filter, optimistic }),
-          sort,
-        ),
+    return this.memo('filteredApps', [allApps, query, filter, sort], () =>
+      sortFirewallApps(filterFirewallAppRows(allApps, query, filter), sort),
     );
   }
 
@@ -155,7 +151,7 @@ export class FirewallWorkspace extends TrackedReactive {
   get allApps() {
     const { summariesWithPath, rules, appRules: optimistic } = this;
     return this.memo('allApps', [summariesWithPath, rules, optimistic], () =>
-      filterFirewallApps(summariesWithPath, rules, { query: '', filter: 'all', optimistic }),
+      firewallAppRows(summariesWithPath, rules, optimistic),
     );
   }
 

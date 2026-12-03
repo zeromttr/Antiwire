@@ -52,6 +52,7 @@ import { shallowEqual, useSelector } from '#lib/state/reactive.ts';
 import { daemon } from '#lib/stores/daemon.ts';
 import { dashboardStatHistory } from '#lib/stores/dashboard-stat-history.ts';
 import { throughputChart } from '#lib/stores/throughput-chart.ts';
+import { windowActivity } from '#lib/stores/window-activity.ts';
 import type { AppSummary } from '#lib/types/index.ts';
 import { useFloatingTip, type FloatingTip } from '#lib/utils/floating-tip.ts';
 import {
@@ -63,6 +64,7 @@ import {
   formatPercent,
   formatThroughput,
 } from '#lib/utils/index.ts';
+import { cachedIntl } from '#lib/utils/intl-cache.ts';
 import { recordsApplicationUrl } from '#lib/utils/records-url.ts';
 import styles from './DashboardPage.module.css';
 
@@ -132,10 +134,13 @@ const RateCell = memo(function RateCell({ direction }: { direction: 'download' |
   );
   const bars = useSparkBars(series);
   const throughput = formatThroughput(rate);
-  const delta = averageDelta(
-    rate,
-    averageRateOverWindow(activityBuckets, isDown ? 'bytesReceived' : 'bytesSent', nowMs()),
+  // Keyed on the buckets (refetched every 30 s), not the rate (every second). React
+  // Compiler folds a plain statement into the rate's scope, so this one is memoized by hand.
+  const average = useMemo(
+    () => averageRateOverWindow(activityBuckets, isDown ? 'bytesReceived' : 'bytesSent', nowMs()),
+    [activityBuckets, isDown],
   );
+  const delta = averageDelta(rate, average);
   const color = isDown ? 'var(--acc)' : 'var(--acc-sub)';
   return (
     <StatCell
@@ -207,10 +212,12 @@ const BlockedCell = memo(function BlockedCell() {
       bars: hourlyBlockedSeries(activityBuckets, now, 12),
     };
   }, [activityBuckets]);
-  const sinceTime = new Intl.DateTimeFormat(getLocale(), {
-    hour: '2-digit',
-    minute: '2-digit',
-  }).format(new Date(recent.sinceSec * 1000));
+  const locale = getLocale();
+  const sinceTime = cachedIntl(
+    'blocked-since',
+    locale,
+    () => new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' }),
+  ).format(recent.sinceSec * 1000);
   return (
     <StatCell
       label={m.dashboard_stat_blocked_today()}
@@ -390,8 +397,10 @@ const TopApplications = memo(function TopApplications({
   const { show, move, hide, hover, placement, tipRef } = appTip;
   const rowTip = useMemo(() => ({ show, move, hide }), [show, move, hide]);
 
+  // Polls only while the window is on screen, and catches up as soon as it is back.
+  const visible = useSelector(windowActivity, (w) => w.visible);
   useEffect(() => {
-    if (!connected) return;
+    if (!connected || !visible) return;
     let cancelled = false;
     const load = () =>
       loadDaySummaries().then((summaries) => {
@@ -403,7 +412,7 @@ const TopApplications = memo(function TopApplications({
       cancelled = true;
       clearInterval(timer);
     };
-  }, [connected]);
+  }, [connected, visible]);
 
   return (
     <>

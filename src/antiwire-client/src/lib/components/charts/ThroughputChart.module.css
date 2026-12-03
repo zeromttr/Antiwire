@@ -39,9 +39,22 @@
   shape-rendering: crispEdges;
 }
 
-/* Moved by the glide (Web Animations) between samples. */
+/* Clips the series; the glide moves `.slide` inside it. */
+.plot {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+/* Moved by the glide (Web Animations) between samples, on its own layer. */
 .slide {
   will-change: transform;
+}
+
+/* The sample that scrolled off sits left of the plot; the plot clips it, not the svg. */
+.series {
+  display: block;
+  overflow: visible;
 }
 
 .line {
@@ -58,14 +71,37 @@
   paint-order: stroke;
 }
 
+.live-dots {
+  position: absolute;
+  pointer-events: none;
+  transition: opacity 150ms linear;
+}
+
 /* The newest sample: eases to each new value while the line glides in. */
 .live-dot {
+  position: absolute;
+  left: 0;
+  top: 0;
   transition: transform 700ms var(--ease-out);
 }
 
+.marker,
 .pulse {
-  transform-box: fill-box;
-  transform-origin: center;
+  position: absolute;
+  left: -4px;
+  top: -4px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dot-color);
+}
+
+/* The 1px ring `.dot` draws outside the fill. */
+.marker {
+  box-shadow: 0 0 0 1px var(--p-grad-to);
+}
+
+.pulse {
   opacity: 0;
   animation: pulse 2.4s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
@@ -89,6 +125,9 @@
 
 /* Crosshair and hover dots; hidden until the pointer scrubs. */
 .hover {
+  position: absolute;
+  left: 0;
+  top: 0;
   visibility: hidden;
   pointer-events: none;
 }
@@ -99,10 +138,6 @@
 
 .throughput-chart.scrubbing .live-dots {
   opacity: 0.35;
-}
-
-.live-dots {
-  transition: opacity 150ms linear;
 }
 
 .crosshair {
@@ -186,4 +221,9 @@
   .pulse {
     animation: none;
   }
+}
+
+/* Background mode (app.css): decorative motion stops while the window is unfocused. */
+:global(:root[data-window='background']) .pulse {
+  animation-play-state: paused;
 }

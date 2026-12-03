@@ -11,10 +11,19 @@ import { Reactive } from '#lib/state/reactive.ts';
  */
 class WindowActivity extends Reactive {
   #focused = true;
+  #visible = true;
 
   /** The window has keyboard focus and is visible. */
   get focused(): boolean {
     return this.#focused;
+  }
+
+  /**
+   * The window is on screen, focused or not: not minimized or hidden to the tray. Work
+   * nobody can see waits while it is false.
+   */
+  get visible(): boolean {
+    return this.#visible;
   }
 
   get background() {
@@ -40,10 +49,13 @@ class WindowActivity extends Reactive {
     // visibility does not always change when the native window is hidden.
     let nativeVisible = true;
     const sync = () => {
-      const focused = windowFocused && nativeVisible && document.visibilityState === 'visible';
+      const visible = nativeVisible && document.visibilityState === 'visible';
+      const focused = windowFocused && visible;
+      if (focused === this.#focused && visible === this.#visible) return;
+      this.#visible = visible;
+      this.changed();
       if (focused === this.#focused) return;
       this.#focused = focused;
-      this.changed();
       document.documentElement.dataset.window = focused ? 'foreground' : 'background';
       if (focused) for (const callback of this.#onForeground) callback();
     };

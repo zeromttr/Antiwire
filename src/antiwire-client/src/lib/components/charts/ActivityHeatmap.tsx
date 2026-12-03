@@ -24,7 +24,6 @@ import {
   buildActivityHeatmapRowsForWeek,
   cellBackground,
   formatActivityWeekLabel,
-  formatBucketTimeRange,
   isInactiveCell,
   liveCell,
   type ActivityBucket,
@@ -131,7 +130,7 @@ const HeatmapRow = memo(function HeatmapRow({
                 '--slot-col': slot,
               } as CSSProperties
             }
-            aria-label={`${row.label} ${formatBucketTimeRange(cell.bucketStart, cell.bucketSeconds)}`}
+            aria-label={`${row.label} ${cell.rangeLabel}`}
             aria-describedby={tipStart === cell.bucketStart ? tooltipId : undefined}
             onMouseEnter={(event) => handlers.onEnter(cell, event)}
             onFocus={(event) => handlers.onFocus(cell, event)}
@@ -319,9 +318,7 @@ export const ActivityHeatmap = memo(function ActivityHeatmap({
           )}
           <div className={clsx(styles.axis, 'mono')}>
             <span className={clsx(styles.axisText, selectedCell && styles.inspecting)}>
-              {selectedCell
-                ? formatBucketTimeRange(selectedCell.bucketStart, selectedCell.bucketSeconds)
-                : m.dashboard_activity_axis()}
+              {selectedCell ? selectedCell.rangeLabel : m.dashboard_activity_axis()}
             </span>
           </div>
         </div>
@@ -368,9 +365,7 @@ export const ActivityHeatmap = memo(function ActivityHeatmap({
             id={tooltipId}
             role="tooltip"
           >
-            <div className={styles.tipTime}>
-              {formatBucketTimeRange(tip.hover.bucketStart, tip.hover.bucketSeconds)}
-            </div>
+            <div className={styles.tipTime}>{tip.hover.rangeLabel}</div>
             <div className={styles.tipRow}>
               <span className={clsx(styles.tipSwatch, styles.down)}></span>
               <span className={styles.tipLabel}>{m.dashboard_activity_tip_down()}</span>

@@ -338,18 +338,18 @@ select {
  * the always-running decorative motion stops — live and "new" pulses, the
  * realtime glow, skeleton shimmer — and data updates skip their easing.
  * Spinners keep turning: they mean work is in progress. Everything resumes
- * when the window is focused again.
+ * when the window is focused again. The rules below reach the global class
+ * names; a CSS module pauses its own (hashed) animations with the same
+ * `:global(:root[data-window='background'])` prefix.
  */
 :root[data-window='background'] {
   /* Nobody is watching values ease between updates; show them at once. */
   --dur-data: 0ms;
 }
 
-:root[data-window='background'] :is(.live-dot, .new-dot, .pulse-dot, .state-dot, .realtime-live),
+:root[data-window='background'] :is(.live-dot, .new-dot, .realtime-live),
 :root[data-window='background'] .live .dot,
-:root[data-window='background'] .live-dot::after,
-:root[data-window='background'] .shimmer::after,
-:root[data-window='background'] .grid-scroll.loading .cell {
+:root[data-window='background'] .live-dot::after {
   animation-play-state: paused;
 }
 

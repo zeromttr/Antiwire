@@ -3,6 +3,10 @@ import { drawableFonts, type InstalledFont } from '#lib/models/fonts.ts';
 import { Reactive } from '#lib/state/reactive.ts';
 import { isFontAvailable } from '#lib/utils/font-available.ts';
 import { debugError } from '#lib/utils/index.ts';
+import { timeSlicer } from '#lib/utils/time-slice.ts';
+
+/** How long the font check runs before letting the window paint and take input. */
+const FONT_CHECK_SLICE_MS = 12;
 
 /**
  * The installed fonts Settings offers. Loaded the first time a font picker
@@ -31,9 +35,13 @@ class SystemFontsStore extends Reactive {
 
   async #fetch() {
     try {
-      // Checking each name against the renderer's fonts takes a moment for a few hundred
-      // families, so it runs once here rather than in every render.
-      this.#fonts = drawableFonts(await api.listSystemFonts(), isFontAvailable);
+      // Checking a name loads its font: 0.3 s for this machine's 106 names, seconds for a
+      // designer's thousand. It runs once, in slices, so the window keeps painting.
+      this.#fonts = await drawableFonts(
+        await api.listSystemFonts(),
+        isFontAvailable,
+        timeSlicer(FONT_CHECK_SLICE_MS),
+      );
       this.#failed = false;
     } catch (error) {
       debugError('settings', 'system-fonts-load-failed', error);

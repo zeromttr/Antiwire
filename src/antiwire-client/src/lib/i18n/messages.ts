@@ -103,6 +103,9 @@ function resolveMessageFn(prop: string | symbol): ((...args: unknown[]) => unkno
   return typeof current === 'function' ? (current as (...args: unknown[]) => unknown) : undefined;
 }
 
+/** One wrapper per key, made on first access, so reading `m.foo` allocates nothing. */
+const wrappers = new Map<string | symbol, (...args: unknown[]) => unknown>();
+
 /**
  * Looks up the current catalog on every call so stored `m.foo` references
  * stay valid after `loadMessages()` swaps the locale without a reload.
@@ -112,20 +115,18 @@ function resolveMessageFn(prop: string | symbol): ((...args: unknown[]) => unkno
  */
 export const m = new Proxy({} as MessageCatalog, {
   get(_target, prop) {
-    const wrapped = (...args: unknown[]) => {
-      const currentFn = resolveMessageFn(prop);
-      if (!currentFn) return String(prop);
-      try {
-        return currentFn(...args);
-      } catch {
-        return String(prop);
-      }
-    };
-    if (typeof prop === 'string') {
-      const value = resolveMessageFn(prop);
-      if (value) {
-        return Object.assign(wrapped, value);
-      }
+    let wrapped = wrappers.get(prop);
+    if (!wrapped) {
+      wrapped = (...args: unknown[]) => {
+        const currentFn = resolveMessageFn(prop);
+        if (!currentFn) return String(prop);
+        try {
+          return currentFn(...args);
+        } catch {
+          return String(prop);
+        }
+      };
+      wrappers.set(prop, wrapped);
     }
     return wrapped;
   },

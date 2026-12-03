@@ -145,6 +145,12 @@ export function AppShell() {
     };
   }, []);
 
+  // The notification stream is the connection's heartbeat; main says when it ends.
+  useEffect(() => {
+    if (!isNative()) return;
+    return listen('daemon://stream-closed', () => daemon.connectionLost());
+  }, []);
+
   useEffect(() => {
     if (!isNative()) return;
     return listen('daemon-notification', (raw) => {

@@ -137,22 +137,36 @@ export function ColorPicker({
     if (!el || event.button !== 0) return;
     event.preventDefault();
     el.setPointerCapture(event.pointerId);
-    const move = (e: PointerEvent) => {
-      const rect = el.getBoundingClientRect();
+    // Measured once: the panel does not move during a drag.
+    const rect = el.getBoundingClientRect();
+    const apply = (e: PointerEvent) =>
       update(
         clamp01((e.clientX - rect.left) / rect.width),
         clamp01((e.clientY - rect.top) / rect.height),
       );
+    // Pointer events can outnumber frames; apply the latest once per frame.
+    let latestMove: PointerEvent | null = null;
+    let frame = 0;
+    const flush = () => {
+      frame = 0;
+      if (latestMove) apply(latestMove);
+      latestMove = null;
+    };
+    const move = (e: PointerEvent) => {
+      latestMove = e;
+      frame ||= requestAnimationFrame(flush);
     };
     const up = (e: PointerEvent) => {
       el.releasePointerCapture(e.pointerId);
       el.removeEventListener('pointermove', move);
       el.removeEventListener('pointerup', up);
+      cancelAnimationFrame(frame);
+      flush();
       commit();
     };
     el.addEventListener('pointermove', move);
     el.addEventListener('pointerup', up);
-    move(event.nativeEvent);
+    apply(event.nativeEvent);
   }
 
   function onAreaPointer(event: ReactPointerEvent<HTMLDivElement>) {

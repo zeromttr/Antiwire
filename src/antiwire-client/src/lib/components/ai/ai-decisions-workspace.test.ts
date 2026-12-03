@@ -119,6 +119,28 @@ describe('AiDecisionsWorkspace', () => {
     expect(ws.hasMore).toBe(false);
   });
 
+  test('showing the tab again refreshes every loaded row, not just the first page', async () => {
+    const rows = Array.from({ length: AI_DECISIONS_PAGE_SIZE + 20 }, (_, i) => `${i}.example`);
+    const { ws, client } = workspace(async ({ offset = 0, limit = AI_DECISIONS_PAGE_SIZE }) =>
+      page(rows.slice(offset, offset + limit), rows.length),
+    );
+    await ws.reload();
+    await ws.loadMore();
+    expect(ws.decisions).toHaveLength(rows.length);
+
+    ws.unmount();
+    ws.mount();
+    ws.onConnectionChange();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(client.getAiDecisions.mock.calls.at(-1)?.[0]).toMatchObject({
+      offset: 0,
+      limit: rows.length,
+    });
+    expect(ws.decisions).toHaveLength(rows.length);
+    expect(ws.loading).toBe(false);
+  });
+
   test('a superseded response is discarded', async () => {
     const slow = deferred<AiDecisionsPage>();
     let call = 0;

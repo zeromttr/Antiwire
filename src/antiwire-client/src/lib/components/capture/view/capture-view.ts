@@ -5,6 +5,8 @@ import {
   captureDurationLabel,
   captureSizeLabel,
 } from '#lib/models/capture.ts';
+import { labelCollator } from '#lib/utils/collators.ts';
+import { cachedIntl } from '#lib/utils/intl-cache.ts';
 
 export const PACKET_ROW_HEIGHT = 33;
 export const CHART_SAMPLE_LIMIT = 48;
@@ -20,12 +22,17 @@ export function capturePacketKey(packet: { captureId: string; sequence: number }
 }
 
 export function formatCaptureClock(timestampMs: number, locale: string): string {
-  return new Date(timestampMs).toLocaleTimeString(locale, {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  });
+  return cachedIntl(
+    'capture-clock',
+    locale,
+    () =>
+      new Intl.DateTimeFormat(locale, {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }),
+  ).format(timestampMs);
 }
 
 export function formatPacketClock(timestampUs: number, locale: string): string {
@@ -108,7 +115,7 @@ export function applicationDropdownOptions(
   if (selected.path && !choices.some((choice) => choice.value === selected.path)) {
     choices.push({ value: selected.path, label: selected.name || selected.path });
   }
-  choices.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }));
+  choices.sort((a, b) => labelCollator.compare(a.label, b.label));
   return [{ value: '', label: allLabel }, ...choices];
 }
 

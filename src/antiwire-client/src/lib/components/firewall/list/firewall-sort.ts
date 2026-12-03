@@ -24,8 +24,11 @@ export function nextFirewallSort(
   return { key: null, dir: -1 };
 }
 
+/** One collator for every comparison: localeCompare with options builds one per call. */
+const textCollator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
 function compareText(a: string, b: string): number {
-  return a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+  return textCollator.compare(a, b);
 }
 
 function compareNumber(a: number, b: number): number {

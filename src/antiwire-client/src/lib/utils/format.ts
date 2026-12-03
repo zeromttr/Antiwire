@@ -1,5 +1,6 @@
 import { m } from '#lib/i18n/messages.ts';
 import { getLocale } from '#lib/paraglide/runtime.js';
+import { cachedIntl } from './intl-cache';
 
 const BYTES_PER_KB = 1024;
 const BYTES_PER_MB = 1024 * 1024;
@@ -115,32 +116,51 @@ export function toEpochMs(ts: number): number {
 export function formatTimestamp(ts: number): string {
   const ms = toEpochMs(ts);
   if (!ms) return m.common_em_dash();
-  return new Date(ms).toLocaleTimeString(intlLocale(), { hour12: false });
+  const locale = intlLocale();
+  // The fields toLocaleTimeString fills in by default.
+  return cachedIntl(
+    'timestamp',
+    locale,
+    () =>
+      new Intl.DateTimeFormat(locale, {
+        hour: 'numeric',
+        minute: 'numeric',
+        second: 'numeric',
+        hour12: false,
+      }),
+  ).format(ms);
 }
 
 export function formatDateTime(ts: number): string {
   const ms = toEpochMs(ts);
   if (!ms) return '';
-  return new Date(ms).toLocaleString(intlLocale(), {
-    year: 'numeric',
-    month: 'short',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  });
+  const locale = intlLocale();
+  return cachedIntl(
+    'date-time',
+    locale,
+    () =>
+      new Intl.DateTimeFormat(locale, {
+        year: 'numeric',
+        month: 'short',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+        hour12: false,
+      }),
+  ).format(ms);
 }
 
 /** Calendar date only, e.g. `14 Aug 1995`; `''` for a missing timestamp. */
 export function formatDate(ts: number): string {
   const ms = toEpochMs(ts);
   if (!ms) return '';
-  return new Date(ms).toLocaleDateString(intlLocale(), {
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric',
-  });
+  const locale = intlLocale();
+  return cachedIntl(
+    'date',
+    locale,
+    () => new Intl.DateTimeFormat(locale, { year: 'numeric', month: 'short', day: 'numeric' }),
+  ).format(ms);
 }
 
 export function formatTimeAgo(ts: number, now = Date.now()): string {
@@ -172,10 +192,12 @@ export function formatTimeAgo(ts: number, now = Date.now()): string {
 
 /** `fraction` as a whole percentage in the app's locale, e.g. `125%` or `125 %`. */
 export function formatPercent(fraction: number): string {
-  return new Intl.NumberFormat(intlLocale(), {
-    style: 'percent',
-    maximumFractionDigits: 0,
-  }).format(fraction);
+  const locale = intlLocale();
+  return cachedIntl(
+    'percent',
+    locale,
+    () => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 0 }),
+  ).format(fraction);
 }
 
 export function formatCompactCount(n: number): string {

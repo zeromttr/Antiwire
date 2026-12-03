@@ -2,7 +2,9 @@ import { api } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
 import { scanSuggestions, type NetworkScanRange } from '#lib/models/network-scan.ts';
 import { sortNetworkDevices, type NetworkDeviceSortKey } from '#lib/models/network-device-sort.ts';
+import { windowActivity } from '#lib/stores/window-activity.ts';
 import {
+  deviceWatchLookup,
   formatWatchInterval,
   mergeDevicesWithWatches,
   type DeviceWatch,
@@ -42,6 +44,14 @@ export type NetworkHost = {
 };
 
 /**
+ * `current` when `next` holds the same data, else `next`. A poll that changed nothing then
+ * keeps every identity, and the tracked fields (which skip identical values) notify no one.
+ */
+function unlessSame<T>(current: T, next: T): T {
+  return JSON.stringify(current) === JSON.stringify(next) ? current : next;
+}
+
+/**
  * Network route state and daemon writes. The page owns connect/mount
  * effects; this class owns polling, scan controls, and the watch dialog
  * so those stay testable without a DOM.
@@ -66,6 +76,7 @@ export class NetworkWorkspace extends TrackedReactive {
 
   private mounted = false;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopWindowWatch: (() => void) | null = null;
   private pollInFlight = false;
   private readonly lastSeenTimestamp = createLastSeenCache();
 
@@ -102,6 +113,12 @@ export class NetworkWorkspace extends TrackedReactive {
     return scanSuggestions(this.scanRanges);
   }
 
+  /** A device's watch, from an index of the watches built once per change of them. */
+  get watchFor() {
+    const { deviceWatches } = this;
+    return this.memo('watchFor', [deviceWatches], () => deviceWatchLookup(deviceWatches));
+  }
+
   get sortedDevices() {
     const { devices, sortKey, sortDir } = this;
     return this.memo('sortedDevices', [devices, sortKey, sortDir], () =>
@@ -131,11 +148,19 @@ export class NetworkWorkspace extends TrackedReactive {
 
   mount = () => {
     this.mounted = true;
+    this.stopWindowWatch = windowActivity.subscribe(this.onWindowChange);
   };
 
   unmount = () => {
     this.mounted = false;
     this.stopPolling();
+    this.stopWindowWatch?.();
+    this.stopWindowWatch = null;
+  };
+
+  /** The poll waits while the window is hidden (see `schedulePoll`); catch up when it is back. */
+  private onWindowChange = () => {
+    if (windowActivity.visible && !this.pollTimer && !this.pollInFlight) void this.loadState();
   };
 
   /** Same as `unmount`: stops the poll timer and ignores late responses. */
@@ -162,9 +187,12 @@ export class NetworkWorkspace extends TrackedReactive {
       this.supported = state.supported;
       this.isScanning = state.isScanning;
       this.message = state.message;
-      this.scanRanges = state.scanRanges;
-      this.deviceWatches = state.deviceWatches;
-      this.devices = mergeDevicesWithWatches(state.devices, state.deviceWatches);
+      this.scanRanges = unlessSame(this.scanRanges, state.scanRanges);
+      this.deviceWatches = unlessSame(this.deviceWatches, state.deviceWatches);
+      this.devices = unlessSame(
+        this.devices,
+        mergeDevicesWithWatches(state.devices, state.deviceWatches),
+      );
       this.ready = true;
     } catch (error) {
       if (!this.mounted || !this.connected) return;
@@ -308,7 +336,8 @@ export class NetworkWorkspace extends TrackedReactive {
   };
 
   private schedulePoll = () => {
-    if (!this.mounted || !this.connected || this.pollTimer) return;
+    // A window minimized or hidden to the tray shows no devices; the poll resumes when it is back.
+    if (!this.mounted || !this.connected || this.pollTimer || !windowActivity.visible) return;
     this.pollTimer = setTimeout(() => {
       this.pollTimer = null;
       void this.loadState();

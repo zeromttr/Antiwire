@@ -2,7 +2,11 @@ import type { AppSummary, CountryRule, Rule } from '#lib/types/index.ts';
 import { COUNTRY_ENTRIES } from '#lib/models/country-cidrs.ts';
 import { formatBytes } from '#lib/utils/format.ts';
 import { m } from '#lib/i18n/messages.ts';
-import { findApplicationRule } from '../rules/application-rule-match';
+import {
+  findApplicationRule,
+  indexApplicationRules,
+  lookupApplicationRule,
+} from '../rules/application-rule-match';
 import { matchesActionFilter, type ActionFilter } from './action-filter';
 import { ruleDirectionLabel } from '../form/rule-form';
 import type { FirewallSortKey } from './firewall-sort';
@@ -72,6 +76,18 @@ function ruleTypeOf(rule: Rule): string {
   return (rule.targetType || '').toUpperCase();
 }
 
+/** An application's access: a change still on its way to the daemon, else its rule. */
+function appAccess(
+  key: string,
+  rule: Rule | undefined,
+  optimistic: Readonly<Record<string, string>>,
+): 'allow' | 'block' {
+  const pending = optimistic[key];
+  if (pending === 'allow' || pending === 'block') return pending;
+  if (!rule) return 'allow';
+  return rule.action.toLowerCase().includes('block') ? 'block' : 'allow';
+}
+
 export function resolveAppRuleAction(
   key: string,
   _name: string,
@@ -79,56 +95,51 @@ export function resolveAppRuleAction(
   rules: readonly Rule[],
   optimistic: Readonly<Record<string, string>>,
 ): 'allow' | 'block' {
-  const pending = optimistic[key];
-  if (pending === 'allow' || pending === 'block') return pending;
-  const rule = findApplicationRule(rules, path);
-  if (!rule) return 'allow';
-  return rule.action.toLowerCase().includes('block') ? 'block' : 'allow';
+  return appAccess(key, findApplicationRule(rules, path), optimistic);
 }
 
-export function filterFirewallApps(
+/** Every application with its access resolved, busiest first. */
+export function firewallAppRows(
   summaries: readonly AppSummary[],
   rules: readonly Rule[],
-  options: { query: string; filter: ActionFilter; optimistic: Readonly<Record<string, string>> },
+  optimistic: Readonly<Record<string, string>>,
 ): FirewallAppRow[] {
-  const q = options.query.trim().toLowerCase();
-  let apps = [...summaries].sort((a, b) => b.totalBytes - a.totalBytes);
-  if (q) {
-    apps = apps.filter((a) => {
-      const name = (a.applicationName ?? '').toLowerCase();
-      const path = (a.applicationPath ?? '').toLowerCase();
-      return name.includes(q) || path.includes(q);
+  const ruleIndex = indexApplicationRules(rules);
+  return [...summaries]
+    .sort((a, b) => b.totalBytes - a.totalBytes)
+    .map((a) => {
+      const name = a.applicationName || m.firewall_unknown_app();
+      const path = a.applicationPath;
+      const key = appSummaryKey(name, path);
+      const allow = appAccess(key, lookupApplicationRule(ruleIndex, path), optimistic) === 'allow';
+      return {
+        name,
+        path,
+        key,
+        inbound: formatBytes(a.bytesReceived),
+        outbound: formatBytes(a.bytesSent),
+        bytesReceived: a.bytesReceived,
+        bytesSent: a.bytesSent,
+        conns: a.connectionCount,
+        ruleLabel: allow ? m.firewall_badge_allowed() : m.firewall_badge_blocked(),
+        allow,
+      };
     });
-  }
-  if (options.filter === 'allowed' || options.filter === 'blocked') {
-    const wanted = options.filter === 'allowed' ? 'allow' : 'block';
-    apps = apps.filter((a) => {
-      const name = a.applicationName ?? '';
-      const path = a.applicationPath ?? '';
-      return (
-        resolveAppRuleAction(appSummaryKey(name, path), name, path, rules, options.optimistic) ===
-        wanted
-      );
-    });
-  }
-  return apps.map((a) => {
-    const name = a.applicationName || m.firewall_unknown_app();
-    const path = a.applicationPath;
-    const key = appSummaryKey(name, path);
-    const allow = resolveAppRuleAction(key, name, path, rules, options.optimistic) === 'allow';
-    return {
-      name,
-      path,
-      key,
-      inbound: formatBytes(a.bytesReceived),
-      outbound: formatBytes(a.bytesSent),
-      bytesReceived: a.bytesReceived,
-      bytesSent: a.bytesSent,
-      conns: a.connectionCount,
-      ruleLabel: allow ? m.firewall_badge_allowed() : m.firewall_badge_blocked(),
-      allow,
-    };
-  });
+}
+
+/** The rows whose name or path contains `query`, and whose access matches `filter`. */
+export function filterFirewallAppRows(
+  rows: readonly FirewallAppRow[],
+  query: string,
+  filter: ActionFilter,
+): FirewallAppRow[] {
+  const q = query.trim().toLowerCase();
+  const wantAllow = filter === 'allowed' ? true : filter === 'blocked' ? false : null;
+  return rows.filter(
+    (row) =>
+      (wantAllow === null || row.allow === wantAllow) &&
+      (!q || row.name.toLowerCase().includes(q) || row.path.toLowerCase().includes(q)),
+  );
 }
 
 export function filterNetworkRules(

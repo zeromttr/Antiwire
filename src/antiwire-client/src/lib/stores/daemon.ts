@@ -81,7 +81,6 @@ const TOAST_DURATION_MS = 4000;
 const ACTIVE_POLL_MS = 1000;
 /** Visible but unfocused: the rates stay live without redrawing every second. */
 const BACKGROUND_POLL_MS = 3000;
-const HIDDEN_POLL_MS = 15_000;
 /** Four weeks of 30-minute buckets: the heatmap shows one week, the records
  *  quick filters scrub back three more. Retention drops what it cannot keep. */
 const ACTIVITY_FETCH_DAYS = 28;
@@ -366,28 +365,36 @@ export class DaemonStore extends Reactive {
     this.#throughputTimer = null;
   }
 
-  #throughputPollDelay() {
-    return this.#windowVisible ? livePace(ACTIVE_POLL_MS, BACKGROUND_POLL_MS) : HIDDEN_POLL_MS;
+  /**
+   * Schedules the next stats poll. A hidden window polls nothing: the main process reports
+   * a lost connection itself (`daemon://stream-closed`, see `connectionLost`), and showing
+   * the window polls at once.
+   */
+  #scheduleThroughputPoll() {
+    if (!this.#state.connected || this.#throughputTimer || !this.#windowVisible) return;
+    this.#throughputTimer = setTimeout(
+      () => {
+        this.#throughputTimer = null;
+        void this.#pollThroughput();
+      },
+      livePace(ACTIVE_POLL_MS, BACKGROUND_POLL_MS),
+    );
   }
 
-  #scheduleThroughputPoll() {
-    if (!this.#state.connected || this.#throughputTimer) return;
-    this.#throughputTimer = setTimeout(() => {
-      this.#throughputTimer = null;
-      void this.#pollThroughput();
-    }, this.#throughputPollDelay());
-  }
+  /** The connection dropped (a failed poll, or the main process saying so): reconnect. */
+  readonly connectionLost = () => {
+    if (!this.#state.connected) return;
+    this.#patch({ connected: false });
+    this.#stopThroughputTimer();
+    this.#scheduleReconnect();
+  };
 
   readonly setWindowVisible = (visible: boolean) => {
     if (this.#windowVisible === visible) return;
     this.#windowVisible = visible;
     this.#stopThroughputTimer();
     if (!this.#state.connected) return;
-    if (visible) {
-      void this.#pollThroughput();
-    } else {
-      this.#scheduleThroughputPoll();
-    }
+    if (visible) void this.#pollThroughput();
   };
 
   async #pollThroughput() {
@@ -442,7 +449,6 @@ export class DaemonStore extends Reactive {
             downloadRate: dl,
             uploadRate: ul,
             stats,
-            bytesToday: sumActivityBytesForLocalDay(this.#state.activityBuckets),
           };
           if (stats.activeConnectionsAvailable) {
             patch.socketCount = sockets;
@@ -465,9 +471,7 @@ export class DaemonStore extends Reactive {
         }
       }
     } catch {
-      this.#patch({ connected: false });
-      this.#stopThroughputTimer();
-      this.#scheduleReconnect();
+      this.connectionLost();
     } finally {
       this.#throughputPollInFlight = false;
       this.#scheduleThroughputPoll();

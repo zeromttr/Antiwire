@@ -20,16 +20,30 @@ function normalizeApplicationTarget(value: string): string {
   return value.trim().toLowerCase();
 }
 
+/**
+ * Every target's last APPLICATION rule, matching the daemon's last-wins, so looking up
+ * many applications costs one pass over the rules instead of one per application.
+ */
+export function indexApplicationRules(rules: readonly Rule[]): ReadonlyMap<string, Rule> {
+  const index = new Map<string, Rule>();
+  for (const rule of rules) {
+    if (ruleTypeOf(rule) === 'APPLICATION') {
+      index.set(normalizeApplicationTarget(rule.targetValue), rule);
+    }
+  }
+  return index;
+}
+
+/** The rule `indexApplicationRules` holds for the path, if any. */
+export function lookupApplicationRule(
+  index: ReadonlyMap<string, Rule>,
+  path: string,
+): Rule | undefined {
+  const wanted = applicationRuleTarget(path);
+  return wanted ? index.get(normalizeApplicationTarget(wanted)) : undefined;
+}
+
 /** Last APPLICATION rule whose target equals the path. Matches daemon last-wins. */
 export function findApplicationRule(rules: readonly Rule[], path: string): Rule | undefined {
-  const wanted = applicationRuleTarget(path);
-  if (!wanted) return undefined;
-  const wantedLower = normalizeApplicationTarget(wanted);
-
-  for (let index = rules.length - 1; index >= 0; index -= 1) {
-    const rule = rules[index];
-    if (!rule || ruleTypeOf(rule) !== 'APPLICATION') continue;
-    if (normalizeApplicationTarget(rule.targetValue) === wantedLower) return rule;
-  }
-  return undefined;
+  return lookupApplicationRule(indexApplicationRules(rules), path);
 }

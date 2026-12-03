@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type PointerEvent,
 } from 'react';
 import { m } from '#lib/i18n/messages.ts';
@@ -16,6 +17,7 @@ import { prefersReducedMotion } from '#lib/motion.ts';
 import { throughputAxisDomain, throughputAxisTicks } from '#lib/models/throughput.ts';
 import { useSelector } from '#lib/state/reactive.ts';
 import { client } from '#lib/stores/client.ts';
+import { windowActivity } from '#lib/stores/window-activity.ts';
 import {
   MAX_THROUGHPUT_SAMPLES,
   throughputChart,
@@ -76,7 +78,7 @@ export const ThroughputChart = memo(function ThroughputChart({ downloadRate, upl
   const id = useId().replace(/:/g, '');
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const slideRef = useRef<SVGGElement | null>(null);
+  const slideRef = useRef<HTMLDivElement | null>(null);
   const crosshairRef = useRef<SVGLineElement | null>(null);
   const hoverDownRef = useRef<SVGCircleElement | null>(null);
   const hoverUpRef = useRef<SVGCircleElement | null>(null);
@@ -158,10 +160,25 @@ export const ThroughputChart = memo(function ThroughputChart({ downloadRate, upl
   const latest = samples[samples.length - 1];
 
   // Latest values for the imperative painters, without re-binding handlers.
-  const live = useRef({ samples, plotWidth, plotHeight, yScale, step });
+  const live = useRef({ samples, plotWidth, plotHeight, yScale, step, size });
   useLayoutEffect(() => {
-    live.current = { samples, plotWidth, plotHeight, yScale, step };
+    live.current = { samples, plotWidth, plotHeight, yScale, step, size };
   });
+
+  // The tip's size, kept by an observer so a scrub positions it without reading layout
+  // right after writing to the DOM (a forced reflow on every pointer move).
+  const tipSize = useRef({ width: 0, height: 0 });
+  useLayoutEffect(() => {
+    const tip = tipRef.current;
+    if (!tip) return;
+    tipSize.current = { width: tip.offsetWidth, height: tip.offsetHeight };
+    const observer = new ResizeObserver(([entry]) => {
+      const box = entry?.borderBoxSize[0];
+      if (box) tipSize.current = { width: box.inlineSize, height: box.blockSize };
+    });
+    observer.observe(tip);
+    return () => observer.disconnect();
+  }, []);
 
   // Glide: start one step to the right (where the data sat before this sample)
   // and slide to rest. A sample arriving mid-glide continues from where the
@@ -179,13 +196,15 @@ export const ThroughputChart = memo(function ThroughputChart({ downloadRate, upl
     glide.current.lastAt = now;
     const running = glide.current.animation;
     // Nothing to glide from on the first paint. A hidden window does not advance
-    // animations, so gliding there would only pile up offset to replay on show.
+    // animations, so gliding there would only pile up offset to replay on show;
+    // an unfocused one is in background mode, where decorative motion stops.
     if (
       !lastAt ||
       !el ||
       distance <= 0 ||
       scrub.current ||
       document.hidden ||
+      windowActivity.background ||
       prefersReducedMotion()
     ) {
       running?.finish();
@@ -247,10 +266,8 @@ export const ThroughputChart = memo(function ThroughputChart({ downloadRate, upl
     if (tipUpRef.current) tipUpRef.current.textContent = formatThroughput(sample.upload).label;
 
     // Anchored top-left at the sample and pointer; flipped to stay inside the chart.
-    const tipWidth = tip.offsetWidth;
-    const tipHeight = tip.offsetHeight;
-    const containerWidth = container.clientWidth;
-    const containerHeight = container.clientHeight;
+    const { width: tipWidth, height: tipHeight } = tipSize.current;
+    const { width: containerWidth, height: containerHeight } = live.current.size;
     const anchorX = PADDING.left + dataX;
     let left = anchorX + TIP_OFFSET_X;
     if (left + tipWidth > containerWidth) left = anchorX - TIP_OFFSET_X - tipWidth;
@@ -304,135 +321,164 @@ export const ThroughputChart = memo(function ThroughputChart({ downloadRate, upl
   const ready = size.width > 0;
   const baseline = Math.round(plotHeight) + 0.5;
 
+  const plotOrigin = `translate(${PADDING.left},${PADDING.top})`;
+
   return (
     <div className={styles.throughputChart} ref={containerRef} data-testid="throughput-chart">
       {ready && (
-        <svg
-          className={styles.svg}
-          width={size.width}
-          height={size.height}
-          role="img"
-          aria-label={m.dashboard_throughput_title()}
-        >
-          <defs>
-            <clipPath id={`${id}-clip`}>
-              <rect x={0} y={-2} width={plotWidth} height={plotHeight + 4} />
-            </clipPath>
-            <LinearGradient
-              id={`${id}-download`}
-              from={downloadColor}
-              to={downloadColor}
-              fromOpacity={0.3}
-              toOpacity={0}
-            />
-            <LinearGradient
-              id={`${id}-upload`}
-              from={uploadColor}
-              to={uploadColor}
-              fromOpacity={0.08}
-              toOpacity={0}
-            />
-          </defs>
-          <g transform={`translate(${PADDING.left},${PADDING.top})`}>
-            <g>
-              {valueTicks.map((tick) => {
-                const y = Math.round(yScale(tick)) + 0.5;
-                return (
-                  <line
-                    key={tick}
-                    className={styles.gridLine}
-                    x1={0}
-                    x2={plotWidth}
-                    y1={y}
-                    y2={y}
-                  />
-                );
-              })}
-            </g>
-            {/* Plain text rather than @visx/axis, whose label component bundles a CSS calc() parser. */}
-            <g>
-              {valueTicks.map((tick) => (
-                <text
-                  key={tick}
-                  className={styles.yTick}
-                  x={-8}
-                  y={yScale(tick)}
-                  textAnchor="end"
-                  dominantBaseline="central"
-                >
-                  {formatThroughputAxisTick(tick)}
-                </text>
-              ))}
-            </g>
-
-            <g clipPath={`url(#${id}-clip)`}>
-              <g ref={slideRef} className={styles.slide}>
-                <Area<Point>
-                  data={points}
-                  x={xOf}
-                  y0={plotHeight}
-                  y1={yUpload}
-                  curve={curveMonotoneX}
-                  fill={`url(#${id}-upload)`}
-                  stroke="none"
-                />
-                <Area<Point>
-                  data={points}
-                  x={xOf}
-                  y0={plotHeight}
-                  y1={yDownload}
-                  curve={curveMonotoneX}
-                  fill={`url(#${id}-download)`}
-                  stroke="none"
-                />
-                <LinePath<Point>
-                  className={styles.line}
-                  data={points}
-                  x={xOf}
-                  y={yUpload}
-                  curve={curveMonotoneX}
-                  stroke={uploadColor}
-                />
-                <LinePath<Point>
-                  className={styles.line}
-                  data={points}
-                  x={xOf}
-                  y={yDownload}
-                  curve={curveMonotoneX}
-                  stroke={downloadColor}
-                />
+        <>
+          <svg
+            className={styles.svg}
+            width={size.width}
+            height={size.height}
+            role="img"
+            aria-label={m.dashboard_throughput_title()}
+          >
+            <g transform={plotOrigin}>
+              <g>
+                {valueTicks.map((tick) => {
+                  const y = Math.round(yScale(tick)) + 0.5;
+                  return (
+                    <line
+                      key={tick}
+                      className={styles.gridLine}
+                      x1={0}
+                      x2={plotWidth}
+                      y1={y}
+                      y2={y}
+                    />
+                  );
+                })}
               </g>
-            </g>
-
-            <line className={styles.ruleLine} x1={0} x2={plotWidth} y1={baseline} y2={baseline} />
-
-            {latest && (
-              <g className={styles.liveDots} aria-hidden="true">
-                {(
-                  [
-                    ['upload', uploadColor, latest.upload],
-                    ['download', downloadColor, latest.download],
-                  ] as const
-                ).map(([key, color, value]) => (
-                  <g
-                    key={key}
-                    className={styles.liveDot}
-                    style={{ transform: `translate(${plotWidth}px, ${yScale(value)}px)` }}
+              {/* Plain text rather than @visx/axis, whose label component bundles a CSS calc() parser. */}
+              <g>
+                {valueTicks.map((tick) => (
+                  <text
+                    key={tick}
+                    className={styles.yTick}
+                    x={-8}
+                    y={yScale(tick)}
+                    textAnchor="end"
+                    dominantBaseline="central"
                   >
-                    <circle className={styles.pulse} r={4} fill={color} />
-                    <circle className={styles.dot} r={4} fill={color} />
-                  </g>
+                    {formatThroughputAxisTick(tick)}
+                  </text>
                 ))}
               </g>
-            )}
+              <line className={styles.ruleLine} x1={0} x2={plotWidth} y1={baseline} y2={baseline} />
+            </g>
+          </svg>
 
-            <g className={styles.hover} aria-hidden="true">
+          {/*
+           * The series, the glide and the live dots are HTML layers rather than SVG
+           * elements: Chromium runs animations on SVG elements on the main thread, a
+           * repaint every frame, and animations on HTML layers on the compositor.
+           * The plot clips 2px past the top and bottom so the lines' stroke shows.
+           */}
+          <div
+            className={styles.plot}
+            style={{
+              left: PADDING.left,
+              top: PADDING.top - 2,
+              width: plotWidth,
+              height: plotHeight + 4,
+            }}
+          >
+            <div ref={slideRef} className={styles.slide}>
+              <svg className={styles.series} width={plotWidth} height={plotHeight + 4}>
+                <defs>
+                  <LinearGradient
+                    id={`${id}-download`}
+                    from={downloadColor}
+                    to={downloadColor}
+                    fromOpacity={0.3}
+                    toOpacity={0}
+                  />
+                  <LinearGradient
+                    id={`${id}-upload`}
+                    from={uploadColor}
+                    to={uploadColor}
+                    fromOpacity={0.08}
+                    toOpacity={0}
+                  />
+                </defs>
+                <g transform="translate(0,2)">
+                  <Area<Point>
+                    data={points}
+                    x={xOf}
+                    y0={plotHeight}
+                    y1={yUpload}
+                    curve={curveMonotoneX}
+                    fill={`url(#${id}-upload)`}
+                    stroke="none"
+                  />
+                  <Area<Point>
+                    data={points}
+                    x={xOf}
+                    y0={plotHeight}
+                    y1={yDownload}
+                    curve={curveMonotoneX}
+                    fill={`url(#${id}-download)`}
+                    stroke="none"
+                  />
+                  <LinePath<Point>
+                    className={styles.line}
+                    data={points}
+                    x={xOf}
+                    y={yUpload}
+                    curve={curveMonotoneX}
+                    stroke={uploadColor}
+                  />
+                  <LinePath<Point>
+                    className={styles.line}
+                    data={points}
+                    x={xOf}
+                    y={yDownload}
+                    curve={curveMonotoneX}
+                    stroke={downloadColor}
+                  />
+                </g>
+              </svg>
+            </div>
+          </div>
+
+          {latest && (
+            <div
+              className={styles.liveDots}
+              style={{ left: PADDING.left, top: PADDING.top }}
+              aria-hidden="true"
+            >
+              {(
+                [
+                  ['upload', uploadColor, latest.upload],
+                  ['download', downloadColor, latest.download],
+                ] as const
+              ).map(([key, color, value]) => (
+                <span
+                  key={key}
+                  className={styles.liveDot}
+                  style={
+                    {
+                      transform: `translate(${plotWidth}px, ${yScale(value)}px)`,
+                      '--dot-color': color,
+                    } as CSSProperties
+                  }
+                >
+                  <span className={styles.pulse}></span>
+                  <span className={styles.marker}></span>
+                </span>
+              ))}
+            </div>
+          )}
+
+          <svg className={styles.hover} width={size.width} height={size.height} aria-hidden="true">
+            <g transform={plotOrigin}>
               <line ref={crosshairRef} className={styles.crosshair} y1={0} y2={plotHeight} />
               <circle ref={hoverUpRef} className={styles.dot} r={4} fill={uploadColor} />
               <circle ref={hoverDownRef} className={styles.dot} r={4} fill={downloadColor} />
             </g>
-          </g>
-        </svg>
+          </svg>
+        </>
       )}
 
       <div className={styles.chartTip} ref={tipRef} aria-hidden="true">
