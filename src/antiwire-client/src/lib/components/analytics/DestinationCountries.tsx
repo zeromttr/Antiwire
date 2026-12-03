@@ -1,4 +1,5 @@
-import { memo, useMemo, type CSSProperties } from 'react';
+import { memo, useMemo, useState, type CSSProperties } from 'react';
+import Button from '#lib/components/ui/Button.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import { getLocale } from '#lib/paraglide/runtime.js';
 import type { AnalyticsCountryShare } from '#lib/utils/analytics-aggregates.ts';
@@ -14,6 +15,8 @@ interface Props {
 }
 
 const NO_COUNTRIES: AnalyticsCountryShare[] = [];
+/** Countries listed by name; the rest share one row until the user asks for all of them. */
+const LISTED_COUNTRIES = 6;
 
 export const DestinationCountries = memo(function DestinationCountries({
   countryCounts,
@@ -23,6 +26,7 @@ export const DestinationCountries = memo(function DestinationCountries({
   countries = NO_COUNTRIES,
 }: Props) {
   const locale = getLocale();
+  const [showAll, setShowAll] = useState(false);
   const regionNames = useMemo(
     () =>
       typeof Intl.DisplayNames === 'function'
@@ -31,7 +35,7 @@ export const DestinationCountries = memo(function DestinationCountries({
     [locale],
   );
   const shareFormatter = useMemo(
-    () => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 2 }),
+    () => new Intl.NumberFormat(locale, { style: 'percent', maximumFractionDigits: 1 }),
     [locale],
   );
 
@@ -39,8 +43,8 @@ export const DestinationCountries = memo(function DestinationCountries({
   const topShare = countries.reduce((max, country) => Math.max(max, country.share), 0) || 1;
 
   function countryShare(share: number): string {
-    return share > 0 && share < 0.01
-      ? '<' + shareFormatter.format(0.0001)
+    return share > 0 && share < 0.1
+      ? '<' + shareFormatter.format(0.001)
       : shareFormatter.format(share / 100);
   }
 
@@ -55,13 +59,21 @@ export const DestinationCountries = memo(function DestinationCountries({
   const knownCount = totalCount - unknownCount;
   const countryCount = Object.keys(countryCounts).length;
   const geoMissing = totalCount > 0 && knownCount === 0;
+  // One country alone is not folded: its own row says more than "1 other country".
+  const foldable = countries.length > LISTED_COUNTRIES + 1;
+  const listed = foldable && !showAll ? countries.slice(0, LISTED_COUNTRIES) : countries;
+  const folded = countries.slice(listed.length);
+  const foldedShare = folded.reduce((sum, country) => sum + country.share, 0);
 
   return (
     <div className={styles.countriesCard}>
       <div className={styles.head}>
         <h2>{m.analytics_region_title()}</h2>
         <span className={styles.dim}>
-          {m.analytics_region_meta({ known: knownCount, countries: countryCount })}
+          {m.analytics_region_meta({
+            known: knownCount.toLocaleString(locale),
+            countries: countryCount.toLocaleString(locale),
+          })}
         </span>
       </div>
 
@@ -69,7 +81,7 @@ export const DestinationCountries = memo(function DestinationCountries({
 
       {countries.length > 0 && (
         <ol className={styles.countries}>
-          {countries.map((country) => (
+          {listed.map((country) => (
             <li key={country.code}>
               <span className={styles.code}>{country.code}</span>
               <span className={styles.name}>{countryName(country.code)}</span>
@@ -79,14 +91,41 @@ export const DestinationCountries = memo(function DestinationCountries({
               <span className={styles.share}>{countryShare(country.share)}</span>
             </li>
           ))}
+          {folded.length > 0 && (
+            <li className={styles.folded}>
+              <span></span>
+              <span className={styles.name}>
+                {m.analytics_region_other_countries({ count: folded.length })}
+              </span>
+              <span className={styles.bar}>
+                <span style={{ '--pct': foldedShare / topShare } as CSSProperties}></span>
+              </span>
+              <span className={styles.share}>{countryShare(foldedShare)}</span>
+            </li>
+          )}
         </ol>
+      )}
+
+      {foldable && (
+        <Button
+          variant="ghost"
+          size="sm"
+          className={styles.toggle}
+          aria-expanded={showAll}
+          onClick={() => setShowAll(!showAll)}
+        >
+          {showAll ? m.common_show_fewer() : m.common_show_all({ count: countries.length })}
+        </Button>
       )}
 
       <div className={styles.unknownRow}>
         <div className={styles.unknownLabel}>
           <span>{m.analytics_unknown_label()}</span>
           <span className={styles.dim}>
-            {m.analytics_unknown_meta({ count: unknownCount, pct: unknownPct })}
+            {m.analytics_unknown_meta({
+              count: unknownCount.toLocaleString(locale),
+              pct: unknownPct,
+            })}
           </span>
         </div>
         <div className={styles.unknownBar}>

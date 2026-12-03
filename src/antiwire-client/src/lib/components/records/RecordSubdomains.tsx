@@ -164,7 +164,7 @@ export function RecordSubdomains({ domain, connected }: Props) {
         {!showAllLocal && localRows.length > PAGE && (
           <div>
             <Button variant="ghost" size="sm" onClick={() => setShowAllLocal(true)}>
-              {m.records_subdomains_show_all({ count: localRows.length })}
+              {m.common_show_all({ count: localRows.length })}
             </Button>
           </div>
         )}
@@ -260,7 +260,7 @@ export function RecordSubdomains({ domain, connected }: Props) {
         {!showAllCerts && certRows.length > PAGE && (
           <div>
             <Button variant="ghost" size="sm" onClick={() => setShowAllCerts(true)}>
-              {m.records_subdomains_show_all({ count: certRows.length })}
+              {m.common_show_all({ count: certRows.length })}
             </Button>
           </div>
         )}
