@@ -1,3 +1,9 @@
+[install]
+# Resolve only package versions published at least a week ago (seconds): a compromised
+# release is usually found and pulled within days. `bun install --frozen-lockfile` reads the
+# lockfile and resolves nothing, so this applies when a dependency is added or updated.
+minimumReleaseAge = 604800
+
 [test]
 root = "."
 preload = ["./src/lib/i18n/preload-test.ts"]
