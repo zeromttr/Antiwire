@@ -61,6 +61,25 @@ async function bundleIcon(bundle: string): Promise<NativeImage | null> {
   }
 }
 
+/**
+ * The bytes of the regular file at `file`, or `null` when it is empty, larger than `limit`,
+ * or not a regular file. The size is checked before anything is read: a desktop entry
+ * names its own icon, and one that names a device or a huge file must not be read whole.
+ */
+async function readIconFile(file: string, limit: number): Promise<Buffer | null> {
+  let handle: fs.FileHandle | null = null;
+  try {
+    handle = await fs.open(file, 'r');
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size === 0 || stat.size > limit) return null;
+    return await handle.readFile();
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
 function pngUrl(image: NativeImage | null): string | null {
   return !image || image.isEmpty() ? null : image.toDataURL();
 }
@@ -76,13 +95,12 @@ async function linuxIcon(exe: string): Promise<string | null> {
   const file = await linuxIcons.iconFile(exe);
   if (!file) return null;
   if (file.toLowerCase().endsWith('.svg')) {
-    const svg = await fs.readFile(file);
-    if (svg.length === 0 || svg.length > MAX_SVG_BYTES) return null;
-    return `data:image/svg+xml;base64,${svg.toString('base64')}`;
+    const svg = await readIconFile(file, MAX_SVG_BYTES);
+    return svg && `data:image/svg+xml;base64,${svg.toString('base64')}`;
   }
   // Read asynchronously: createFromPath would block the main process on the disk read.
-  const png = await fs.readFile(file);
-  if (png.length === 0 || png.length > MAX_PNG_BYTES) return null;
+  const png = await readIconFile(file, MAX_PNG_BYTES);
+  if (!png) return null;
   const image = nativeImage.createFromBuffer(png);
   const { width, height } = image.getSize();
   const oversized = Math.max(width, height) > MAX_ICON_PIXELS;

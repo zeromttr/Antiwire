@@ -1,6 +1,7 @@
 import { app } from 'electron';
 import path from 'node:path';
 import { GrpcClient } from './client';
+import { defaultHost } from './credentials';
 import { loadService } from './proto';
 import { TaskSlot } from './task-slot';
 
@@ -18,7 +19,7 @@ export function protoPath(): string {
 }
 
 /** The one daemon connection the app holds. */
-export const daemon = new GrpcClient(() => loadService(protoPath()));
+export const daemon = new GrpcClient(() => loadService(protoPath()), defaultHost(app.isPackaged));
 
 /** The notification stream, which doubles as the connection's heartbeat. */
 export const notificationTask = new TaskSlot();

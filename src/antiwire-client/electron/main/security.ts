@@ -1,5 +1,13 @@
-import { app, session, shell, type WebContents } from 'electron';
-import { APP_HOST, APP_ORIGIN, APP_SCHEME, contentSecurityPolicyFor, isAppUrlFor } from './app-url';
+import { app, session, shell, type Session, type WebContents } from 'electron';
+import {
+  APP_HOST,
+  APP_ORIGIN,
+  APP_SCHEME,
+  contentSecurityPolicyFor,
+  externalUrl,
+  isAppUrlFor,
+  isDevSocketUrl,
+} from './app-url';
 
 export { APP_HOST, APP_ORIGIN, APP_SCHEME };
 
@@ -16,20 +24,29 @@ export function isAppUrl(url: string): boolean {
   return isAppUrlFor(url, DEV_SERVER_URL);
 }
 
-/** Only these schemes may leave the app for the system browser. */
-const EXTERNAL_SCHEMES = new Set(['https:', 'http:', 'mailto:']);
+/**
+ * The packet inspector's own session. Its window draws bytes captured off the network,
+ * so it shares nothing with the main window: on the default session the two would share
+ * one origin's storage, and a page that got control of the inspector could rewrite what
+ * the main window starts from (its theme, its capture settings, its debug switch).
+ * Persistent, so the inspector opens in the theme it last showed.
+ */
+export const INSPECTOR_PARTITION = 'persist:inspector';
 
+/** Every session an app window uses. Call after `app` is ready. */
+export function appSessions(): Session[] {
+  return [session.defaultSession, session.fromPartition(INSPECTOR_PARTITION)];
+}
+
+/** Opens `url` in the system browser or mail program, if it is one that may leave the app. */
 export function openExternalSafely(url: string): void {
-  try {
-    if (EXTERNAL_SCHEMES.has(new URL(url).protocol)) void shell.openExternal(url);
-  } catch {
-    /* not a URL: ignore */
-  }
+  const safe = externalUrl(url);
+  if (safe) void shell.openExternal(safe);
 }
 
 /**
- * Locks a webContents to the app: no navigation away, no new windows (links
- * go to the system browser), no webviews, no permission prompts.
+ * Locks a webContents to the app: no navigation away, no new windows (the main
+ * window's links go to the system browser), no webviews, no permission prompts.
  */
 export function hardenWebContents(contents: WebContents): void {
   contents.on('will-navigate', (event, url) => {
@@ -40,22 +57,34 @@ export function hardenWebContents(contents: WebContents): void {
   });
   contents.on('will-attach-webview', (event) => event.preventDefault());
   contents.setWindowOpenHandler(({ url }) => {
-    openExternalSafely(url);
+    // Only the main window has links to follow. The inspector has none, so whatever
+    // asks to open one from there is not the app.
+    if (contents.session === session.defaultSession) openExternalSafely(url);
     return { action: 'deny' };
   });
 }
 
-/** Permissions the UI actually uses. Everything else (camera, geolocation, …) is refused. */
-const ALLOWED_PERMISSIONS = new Set(['clipboard-sanitized-write', 'notifications']);
+/**
+ * The one permission the main window uses: copying text. Everything else (camera,
+ * geolocation, web notifications, …) is refused; desktop notifications are raised by
+ * the main process, not by a page.
+ */
+const MAIN_PERMISSIONS: ReadonlySet<string> = new Set(['clipboard-sanitized-write']);
+/** The inspector copies nothing and asks for nothing. */
+const NO_PERMISSIONS: ReadonlySet<string> = new Set();
 
 /** Session-wide defences. Call once, after `app` is ready. */
 export function hardenSession(): void {
-  const ses = session.defaultSession;
-  ses.setPermissionRequestHandler((contents, permission, callback) => {
-    callback(ALLOWED_PERMISSIONS.has(permission) && isAppUrl(contents.getURL()));
+  hardenOneSession(session.defaultSession, MAIN_PERMISSIONS);
+  hardenOneSession(session.fromPartition(INSPECTOR_PARTITION), NO_PERMISSIONS);
+}
+
+function hardenOneSession(ses: Session, permissions: ReadonlySet<string>): void {
+  ses.setPermissionRequestHandler((_contents, permission, callback, details) => {
+    callback(permissions.has(permission) && isAppUrl(details.requestingUrl));
   });
   ses.setPermissionCheckHandler((_contents, permission, origin) => {
-    return ALLOWED_PERMISSIONS.has(permission) && isAppUrl(origin);
+    return permissions.has(permission) && isAppUrl(origin);
   });
   // Nothing in the app downloads through Chromium; native saves go through dialogs.
   ses.on('will-download', (event) => event.preventDefault());
@@ -68,7 +97,7 @@ export function hardenSession(): void {
       url.startsWith('data:') ||
       url.startsWith('blob:') ||
       url.startsWith('devtools:') ||
-      (DEV_SERVER_URL !== undefined && url.startsWith('ws:'));
+      isDevSocketUrl(url, DEV_SERVER_URL);
     callback({ cancel: !allowed });
   });
   if (DEV_SERVER_URL) {

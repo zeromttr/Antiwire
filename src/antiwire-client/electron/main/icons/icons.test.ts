@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import { IconCache } from './icon-cache';
-import { macosIconSource, normalizeIconPath, stripNtPathPrefix } from './icon-path';
+import { localAbsolutePath, stripNtPathPrefix } from '../local-path';
+import { macosIconSource, normalizeIconPath } from './icon-path';
 
 describe('normalizeIconPath', () => {
   it('strips the svchost service and rundll32 module suffixes', () => {
@@ -38,6 +39,18 @@ describe('normalizeIconPath', () => {
     ]) {
       expect([p, normalizeIconPath(p, 'win32')]).toEqual([p, null]);
     }
+  });
+
+  it('takes an icon only from a program on Windows', () => {
+    for (const p of [
+      'C:\\Users\\me\\Downloads\\invoice.lnk',
+      'C:\\Users\\me\\Desktop\\site.url',
+      'C:\\Windows\\win.ini',
+      'C:\\Windows\\System32',
+    ]) {
+      expect([p, normalizeIconPath(p, 'win32')]).toEqual([p, null]);
+    }
+    expect(normalizeIconPath('C:\\Apps\\Tool.EXE', 'win32')).toBe('C:\\Apps\\Tool.EXE');
   });
 
   it('uses the enclosing app bundle on macOS', () => {
@@ -84,6 +97,36 @@ describe('normalizeIconPath', () => {
       '\\\\server\\share\\app.exe',
     );
     expect(stripNtPathPrefix('C:\\Apps\\tool.exe')).toBe('C:\\Apps\\tool.exe');
+  });
+});
+
+describe('localAbsolutePath', () => {
+  it('accepts a path on a local drive, with or without an NT prefix', () => {
+    expect(localAbsolutePath('C:\\Program Files\\App', 'win32')).toBe('C:\\Program Files\\App');
+    expect(localAbsolutePath('\\\\?\\D:\\Tools\\a.exe', 'win32')).toBe('D:\\Tools\\a.exe');
+    expect(localAbsolutePath('/usr/bin', 'linux')).toBe('/usr/bin');
+  });
+
+  it("refuses network locations, which Windows would contact with the user's credentials", () => {
+    for (const p of [
+      '\\\\server\\share',
+      '\\\\server\\share\\app.exe',
+      '//server/share',
+      '\\\\?\\UNC\\server\\share',
+      '\\??\\UNC\\server\\share',
+      '\\\\server@SSL\\DavWWWRoot\\x',
+      '\\\\server@8080\\share',
+      '\\\\.\\pipe\\x',
+    ]) {
+      expect([p, localAbsolutePath(p, 'win32')]).toEqual([p, null]);
+    }
+  });
+
+  it('refuses relative and driveless paths', () => {
+    for (const p of ['', '  ', 'app.exe', 'a\\b.exe', '\\Windows\\x.exe', 'C:app.exe']) {
+      expect([p, localAbsolutePath(p, 'win32')]).toEqual([p, null]);
+    }
+    expect(localAbsolutePath('bin/tool', 'linux')).toBeNull();
   });
 });
 

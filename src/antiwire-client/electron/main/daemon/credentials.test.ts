@@ -46,6 +46,27 @@ describe('candidateTokenPaths', () => {
     expect(candidateTokenPaths(host)).toEqual([dev, data, service]);
   });
 
+  it.skipIf(process.platform !== 'win32')(
+    'a packaged client reads only the machine-wide token on Windows',
+    () => {
+      const service = path.join(root, 'programdata', 'Antiwire', 'ipc.token');
+      write(service, 'a', 1_000);
+      // Newer, and writable by anything running as the user.
+      write(path.join(root, 'local', 'Antiwire', 'ipc.token'), 'b', 3_000);
+      write(path.join(root, 'local', 'Antiwire', 'Antiwire', 'data', 'ipc.token'), 'c', 2_000);
+      expect(candidateTokenPaths({ ...windowsHost(), packaged: true })).toEqual([service]);
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'a packaged client ignores the home token on unix',
+    () => {
+      write(path.join(root, '.antiwire', 'ipc.token'), 't', 1_000);
+      const host: CredentialHost = { platform: 'linux', homedir: root, env: {}, packaged: true };
+      expect(candidateTokenPaths(host)).not.toContain(path.join(root, '.antiwire', 'ipc.token'));
+    },
+  );
+
   it.skipIf(process.platform === 'win32')('lists the home token on unix', () => {
     const token = path.join(root, '.antiwire', 'ipc.token');
     write(token, 't', 1_000);

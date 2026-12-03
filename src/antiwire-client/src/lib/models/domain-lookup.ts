@@ -245,22 +245,37 @@ export function formatRegistrationStatus(status: string): string {
 }
 
 /**
- * A registry-supplied link safe to open: only `http:`/`https:`, so a hostile
- * record cannot smuggle `javascript:` or `file:` into an anchor.
+ * A registry-supplied link safe to open, as an `https:` URL, or `''`.
+ *
+ * A record can say anything, so only a web address of a named host is followed: not
+ * `javascript:` or `file:`, not one carrying credentials (`https://trusted@evil.example`),
+ * and not this machine or an address on the local network. WHOIS still lists many
+ * registrars under `http:`; those open over https, which the main process requires.
  */
 export function safeWebUrl(value: string): string {
   try {
     const url = new URL(value.trim());
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : '';
+    if (url.protocol === 'http:') url.protocol = 'https:';
+    if (url.protocol !== 'https:' || url.username || url.password) return '';
+    return isPublicHostname(url.hostname) ? url.href : '';
   } catch {
     return '';
   }
 }
 
-/** A `mailto:` link for a plain address, or `''`. */
+/** A host name that is not an address literal and does not name this machine. */
+function isPublicHostname(hostname: string): boolean {
+  if (!hostname || hostname.startsWith('[') || /^[\d.]+$/.test(hostname)) return false;
+  return hostname !== 'localhost' && !hostname.endsWith('.localhost');
+}
+
+/**
+ * A `mailto:` link for a plain address, or `''`. Nothing but the address: a record's
+ * "abuse@example.com?subject=…&body=…&cc=…" would otherwise fill in the message.
+ */
 export function safeMailto(value: string): string {
   const address = value.trim();
-  return /^[^\s@<>()"',;:]+@[^\s@<>()"',;:]+\.[^\s@<>()"',;:]+$/.test(address)
+  return /^[A-Za-z0-9._+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/.test(address)
     ? `mailto:${address}`
     : '';
 }

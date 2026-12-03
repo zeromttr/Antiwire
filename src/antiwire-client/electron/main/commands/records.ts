@@ -109,12 +109,15 @@ export const recordCommands = {
     return (await daemon.unary('DeleteHistory', request, 'slow')).deletedCount;
   }),
 
-  export_logs: command({ path: arg.text(4096), format: arg.text(8) }, async ({ path, format }) => {
-    approvedSavePaths.require(path);
-    const page = await fetchConnectionLogs({ limit: EXPORT_LIMIT });
-    await writeFileAtomic(path, format === 'json' ? logsToJson(page.logs) : logsToCsv(page.logs));
-    return true;
-  }),
+  export_logs: command(
+    { path: arg.text(4096), format: z.enum(['csv', 'json']) },
+    async ({ path, format }) => {
+      approvedSavePaths.require(path);
+      const page = await fetchConnectionLogs({ limit: EXPORT_LIMIT });
+      await writeFileAtomic(path, format === 'json' ? logsToJson(page.logs) : logsToCsv(page.logs));
+      return true;
+    },
+  ),
 
   // Registry RDAP/WHOIS, the DNS upstream and crt.sh are outside this machine.
   lookup_domain: command({ domain: arg.text(253) }, async ({ domain }) =>

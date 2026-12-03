@@ -18,7 +18,14 @@ if (!response.ok) {
 const buffer = Buffer.from(await response.arrayBuffer());
 const tar = gunzipSync(buffer);
 
+/** A country code is two letters. It names the output file, so nothing else is accepted. */
+const COUNTRY_CODE = /^[A-Z]{2}$/;
+/** An IPv4 or IPv6 network: digits, hex, dots and colons, then a prefix length. */
+const CIDR = /^[0-9a-fA-F.:]{2,45}\/\d{1,3}$/;
+
 const countryCidrs = {};
+/** What the archive held that it should not; any of it stops the run before a file is written. */
+const problems = [];
 let totalCidrs = 0;
 let offset = 0;
 
@@ -36,18 +43,31 @@ while (offset + 512 <= tar.length) {
   if (name.endsWith('/aggregated.json')) {
     try {
       const data = JSON.parse(content);
-      const code = (data.countryCode || '').toUpperCase();
-      if (code) {
+      const code = String(data.countryCode || '').toUpperCase();
+      if (COUNTRY_CODE.test(code)) {
         const v4 = data.prefixes?.ipv4 || [];
         const v6 = data.prefixes?.ipv6 || [];
         const combined = [...v4, ...v6];
+        const invalid = combined.find((cidr) => typeof cidr !== 'string' || !CIDR.test(cidr));
+        if (invalid !== undefined) {
+          problems.push(`${name}: not a network: ${JSON.stringify(invalid)}`);
+        }
         countryCidrs[code] = combined;
         totalCidrs += combined.length;
+      } else if (code) {
+        // The code becomes a file name, so one that is not two letters could name any path.
+        problems.push(`${name}: unexpected country code ${JSON.stringify(code)}`);
       }
     } catch (e) {
       console.error(`Failed to parse ${name}:`, e);
     }
   }
+}
+
+if (problems.length > 0) {
+  // The release is a moving "latest" with nothing to verify it against, so what it holds
+  // is checked instead, and the data already in the repository stays if any of it is off.
+  throw new Error(`The archive is not what was expected:\n  ${problems.join('\n  ')}`);
 }
 
 // Sort keys alphabetically for deterministic output

@@ -43,9 +43,14 @@ bun run dev
   the custom `app://antiwire` origin with a strict Content Security Policy.
 - Navigation, new windows, webviews, downloads and permission prompts are refused; every
   network request that is not an app resource is cancelled. The renderer talks to the daemon
-  only through the main process.
+  only through the main process. The one permission a page gets is writing to the clipboard,
+  and only in the main window.
+- A link opens in the system browser or mail program only from the main window, and only as
+  an `https:` or `mailto:` URL without credentials in it.
 - Each IPC call is checked for its sender (top frame of an app window), the window's role
   (the packet inspector gets a smaller command set), and arguments (strict zod schemas).
+- The packet inspector, which draws bytes captured off the network, runs in a session of its
+  own: it shares no storage with the main window, has no permissions and opens no links.
 - The IPC token never leaves the main process.
 - File writes accept only a path the native save dialog just returned, once.
 - Packaged builds flip Electron fuses (`scripts/after-pack.mjs`): no `ELECTRON_RUN_AS_NODE`,
@@ -70,7 +75,11 @@ including when resized. Linux requires a compositor that supports transparent wi
 ## IPC
 
 The client reads `ipc.token` and `ipc.crt` from standard Antiwire data directories and connects
-to the daemon gRPC API with the `x-antiwire-token` header.
+to the daemon gRPC API with the `x-antiwire-token` header. A packaged client reads them only
+from the machine-wide directory a release daemon writes (`%PROGRAMDATA%\Antiwire`,
+`/var/lib/antiwire`); a development run also looks under the developer's profile, where a
+debug daemon keeps them. `ANTIWIRE_IPC_TOKEN`, `ANTIWIRE_IPC_CERT` and `ANTIWIRE_IPC_SOCKET`
+name other locations, for the client as for the daemon.
 
 A release daemon makes `ipc.token` readable only by administrators and one local group:
 `Antiwire Users` on Windows, `antiwire` on Linux and macOS. On Linux and macOS the IPC

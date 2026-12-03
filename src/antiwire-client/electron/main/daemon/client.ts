@@ -83,7 +83,8 @@ export function transportFor(
       },
     };
   }
-  const socket = host.env.ANTIWIRE_IPC_SOCKET ?? '/var/run/antiwire.sock';
+  // An empty value counts as unset, as it does in the daemon.
+  const socket = host.env.ANTIWIRE_IPC_SOCKET || '/var/run/antiwire.sock';
   return { target: `unix:${socket}`, credentials: credentials.createInsecure(), options };
 }
 

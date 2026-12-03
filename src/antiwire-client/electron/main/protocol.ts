@@ -3,7 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { resolveInside, withStyleNonce } from './app-url';
-import { APP_HOST, APP_SCHEME, contentSecurityPolicy } from './security';
+import { APP_HOST, APP_SCHEME, appSessions, contentSecurityPolicy } from './security';
 
 export { resolveInside };
 
@@ -35,11 +35,16 @@ function isRoutePath(requestPath: string): boolean {
 }
 
 /**
- * Serves the built renderer from `root` on `app://antiwire/`. Unknown routes
- * fall back to `index.html`; anything outside `root`, or another host, is a 404.
+ * Serves the built renderer from `root` on `app://antiwire/`, in every session an app
+ * window uses: a protocol handler belongs to one session. Unknown routes fall back to
+ * `index.html`; anything outside `root`, or another host, is a 404.
  */
 export function serveRenderer(root: string): void {
-  protocol.handle(APP_SCHEME, async (request) => {
+  for (const ses of appSessions()) ses.protocol.handle(APP_SCHEME, rendererHandler(root));
+}
+
+function rendererHandler(root: string): (request: Request) => Promise<Response> {
+  return async (request) => {
     const url = new URL(request.url);
     if (url.host !== APP_HOST || request.method !== 'GET') {
       return new Response('Not found', { status: 404 });
@@ -73,5 +78,5 @@ export function serveRenderer(root: string): void {
     // A view over the file's bytes, not a copy of them. readFile's buffer is never shared memory.
     const bytes = new Uint8Array(body.buffer as ArrayBuffer, body.byteOffset, body.byteLength);
     return new Response(bytes, { status: 200, headers });
-  });
+  };
 }

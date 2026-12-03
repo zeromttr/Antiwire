@@ -2,7 +2,7 @@ import { app, BrowserWindow, nativeTheme, type WebContents } from 'electron';
 import path from 'node:path';
 import { EVENT_CHANNEL, type EventName, type EventPayloads, type WindowRole } from '#shared/ipc';
 import { TRAFFIC_LIGHT_POSITION, hidesToTray } from '#shared/window-frame';
-import { APP_ORIGIN, DEV_SERVER_URL } from './security';
+import { APP_ORIGIN, DEV_SERVER_URL, INSPECTOR_PARTITION } from './security';
 
 const roles = new Map<number, WindowRole>();
 /** Settings > General > Text size, as a zoom factor every app window shares. */
@@ -141,6 +141,8 @@ function createWindow(role: WindowRole, options: Electron.BrowserWindowConstruct
       backgroundThrottling: true,
       devTools: !app.isPackaged,
       zoomFactor,
+      // Undefined is the default session, which the main window uses.
+      partition: role === 'inspector' ? INSPECTOR_PARTITION : undefined,
     },
   });
   const id = window.webContents.id;

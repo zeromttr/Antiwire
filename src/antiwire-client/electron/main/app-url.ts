@@ -34,6 +34,37 @@ export function isAppUrlFor(url: string, devServerUrl: string | undefined): bool
   return false;
 }
 
+/** Only these schemes may leave the app for the system browser or mail program. */
+const EXTERNAL_SCHEMES: ReadonlySet<string> = new Set(['https:', 'mailto:']);
+
+/**
+ * `url` as it may be handed to the operating system, or `null`. Only `https:` and
+ * `mailto:`, and never with credentials in it. The result is the parsed URL written
+ * out again, so the system is given what was checked, not the renderer's spelling of it.
+ */
+export function externalUrl(url: string): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (!EXTERNAL_SCHEMES.has(parsed.protocol)) return null;
+  if (parsed.username || parsed.password) return null;
+  return parsed.href;
+}
+
+/** True when `url` is a WebSocket to the dev server, which Vite's hot reload opens. */
+export function isDevSocketUrl(url: string, devServerUrl: string | undefined): boolean {
+  if (!devServerUrl) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'ws:' && parsed.host === new URL(devServerUrl).host;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Content Security Policy for every app document. No inline script, no eval,
  * no remote content: the renderer talks to the world only through the preload
@@ -53,7 +84,11 @@ export function contentSecurityPolicyFor(
   devServerUrl: string | undefined,
   nonce?: string,
 ): string {
-  const devConnect = dev && devServerUrl ? ` ${new URL(devServerUrl).origin} ws:` : '';
+  // The dev server and its hot-reload socket, and no other host.
+  const devConnect =
+    dev && devServerUrl
+      ? ` ${new URL(devServerUrl).origin} ws://${new URL(devServerUrl).host}`
+      : '';
   const scriptSrc = dev ? "'self' 'unsafe-inline'" : "'self'";
   const styleSrc = dev ? "'self' 'unsafe-inline'" : nonce ? `'self' 'nonce-${nonce}'` : "'self'";
   return [

@@ -16,6 +16,7 @@ import {
 import { createPortal } from 'react-dom';
 import { m } from '#lib/i18n/messages.ts';
 import { copyText } from '#lib/utils/clipboard.ts';
+import { displayText } from '#lib/utils/index.ts';
 import { onPointerOutside } from '#lib/utils/floating-tip.ts';
 import styles from './Tooltip.module.css';
 
@@ -321,7 +322,8 @@ export const Tooltip = memo(function Tooltip({ text, label = 'DETAILS', children
             <div className={styles.tooltipBody}>
               <div className={clsx(styles.tooltipDetail, copied && styles.hide)}>
                 <span className={styles.tooltipLabel}>{label}</span>
-                <span className={styles.tooltipText}>{text}</span>
+                {/* Shown safely whatever the caller passed; a click copies `text` itself. */}
+                <span className={styles.tooltipText}>{displayText(text)}</span>
               </div>
               <div className={clsx(styles.copiedRow, copied && styles.show)}>
                 <Check size={12} strokeWidth={2.5} aria-hidden="true" />

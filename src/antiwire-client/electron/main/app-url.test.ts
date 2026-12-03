@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'bun:test';
 import path from 'node:path';
-import { contentSecurityPolicyFor, isAppUrlFor, resolveInside, withStyleNonce } from './app-url';
+import {
+  contentSecurityPolicyFor,
+  externalUrl,
+  isAppUrlFor,
+  isDevSocketUrl,
+  resolveInside,
+  withStyleNonce,
+} from './app-url';
 
 const DEV = 'http://localhost:5173/';
 const NONCE = 'q0Zc3+uP/8bN2kVw1xYtEg==';
@@ -34,11 +41,48 @@ describe('isAppUrlFor', () => {
   });
 });
 
+describe('externalUrl', () => {
+  it('passes https and mailto, written out from the parsed URL', () => {
+    expect(externalUrl('https://example.com/a b')).toBe('https://example.com/a%20b');
+    expect(externalUrl('HTTPS://Example.COM')).toBe('https://example.com/');
+    expect(externalUrl('mailto:abuse@example.com')).toBe('mailto:abuse@example.com');
+  });
+
+  it('refuses every other scheme, credentials, and text that is not a URL', () => {
+    for (const url of [
+      'http://example.com/',
+      'file:///C:/Windows/win.ini',
+      'javascript:alert(1)',
+      'ms-settings:privacy',
+      'smb://server/share',
+      'https://trusted.example@evil.example/',
+      'https://user:secret@example.com/',
+      'not a url',
+      '',
+    ]) {
+      expect([url, externalUrl(url)]).toEqual([url, null]);
+    }
+  });
+});
+
+describe('isDevSocketUrl', () => {
+  it("allows only the dev server's own socket", () => {
+    expect(isDevSocketUrl('ws://localhost:5173/', DEV)).toBe(true);
+    expect(isDevSocketUrl('ws://localhost:5173/?token=x', DEV)).toBe(true);
+    for (const url of ['ws://localhost:5174/', 'ws://evil.example/', 'wss://localhost:5173/']) {
+      expect([url, isDevSocketUrl(url, DEV)]).toEqual([url, false]);
+    }
+    expect(isDevSocketUrl('ws://localhost:5173/', undefined)).toBe(false);
+  });
+});
+
 describe('contentSecurityPolicyFor', () => {
   it('allows inline script only in dev', () => {
     expect(contentSecurityPolicyFor(false, undefined)).toContain("script-src 'self';");
     expect(contentSecurityPolicyFor(true, DEV)).toContain("script-src 'self' 'unsafe-inline'");
-    expect(contentSecurityPolicyFor(true, DEV)).toContain('http://localhost:5173 ws:');
+    expect(contentSecurityPolicyFor(true, DEV)).toContain(
+      "connect-src 'self' http://localhost:5173 ws://localhost:5173;",
+    );
   });
 
   it('allows inline styles only in dev, or with the document nonce', () => {
