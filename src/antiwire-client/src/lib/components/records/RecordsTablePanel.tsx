@@ -191,7 +191,7 @@ const SocketRow = memo(function SocketRow({
   );
 });
 
-export function RecordsTablePanel({
+export const RecordsTablePanel = memo(function RecordsTablePanel({
   filter = '',
   now,
   logs,
@@ -424,6 +424,6 @@ export function RecordsTablePanel({
       </div>
     </div>
   );
-}
+});
 
 export default RecordsTablePanel;

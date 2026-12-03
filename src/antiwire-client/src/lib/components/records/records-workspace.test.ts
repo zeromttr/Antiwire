@@ -268,6 +268,35 @@ describe('RecordsWorkspace real-time', () => {
     expect(unlisten).toHaveBeenCalledTimes(1);
   });
 
+  test('spaces real-time reloads instead of running them back to back', async () => {
+    const refreshRecords = mock(async () => undefined);
+    let handler = null as (() => void) | null;
+    const { rec } = workspace({
+      refreshRecords,
+      subscribeTraffic: async (next) => {
+        handler = next;
+        return () => {};
+      },
+    });
+    rec.recordsLoading = false;
+    rec.toggleRealtime();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    for (let i = 0; i < 5; i += 1) {
+      handler?.();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    // One reload at once; the rest of the burst waits for the cooldown.
+    expect(refreshRecords).toHaveBeenCalledTimes(1);
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    expect(refreshRecords).toHaveBeenCalledTimes(2);
+    // The rows follow the traffic; the summaries wait for their own, slower turn.
+    expect(refreshRecords).toHaveBeenLastCalledWith(
+      expect.objectContaining({ refreshSummaries: false }),
+    );
+    rec.dispose();
+  });
+
   test('real-time refresh failures do not toast', async () => {
     let handler = null as (() => void) | null;
     const { rec, toasts } = workspace({
@@ -302,6 +331,9 @@ describe('RecordsWorkspace real-time', () => {
 
     expect(rec.newRecordKeys.has(recordsLogItemKey(arrival))).toBe(true);
     expect(rec.newRecordKeys.size).toBe(1);
+    // The highlight ends on its own after a beat.
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    expect(rec.newRecordKeys.size).toBe(0);
     rec.dispose();
   });
 

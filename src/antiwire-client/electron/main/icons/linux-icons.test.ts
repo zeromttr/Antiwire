@@ -27,9 +27,10 @@ function fakeFs(files: Record<string, string>, links: Record<string, string> = {
   };
   const isDirectory = (dir: string) => Object.keys(files).some((f) => f.startsWith(`${dir}/`));
   const fs: IconFs = {
+    // A directory lists its links too, as readdir does.
     list: async (dir) => [
       ...new Set(
-        Object.keys(files)
+        [...Object.keys(files), ...Object.keys(links)]
           .filter((f) => f.startsWith(`${dir}/`))
           .map((f) => f.slice(dir.length + 1).split('/')[0]),
       ),
@@ -312,6 +313,27 @@ describe('IconThemes', () => {
     );
   });
 
+  it('lists each folder once instead of checking every size, theme and extension', async () => {
+    const { fs } = fakeFs(tree);
+    let lists = 0;
+    let checks = 0;
+    const counted: IconFs = {
+      ...fs,
+      list: (dir) => (lists++, fs.list(dir)),
+      isFile: (file) => (checks++, fs.isFile(file)),
+    };
+    const lookup = new IconThemes(counted, ['/home/me/.local/share', '/usr/share'], '/home/me', []);
+    expect(await lookup.find('antiwire')).toBe(
+      '/usr/share/icons/hicolor/128x128/apps/antiwire.png',
+    );
+    // Only the file found is checked.
+    expect(checks).toBe(1);
+    // A name found sooner in the same folders lists nothing new.
+    const listed = lists;
+    expect(await lookup.find('gvim')).toBe('/usr/share/icons/hicolor/48x48/apps/gvim.png');
+    expect(lists).toBe(listed);
+  });
+
   it('finds an icon the user installed, and one that is only in pixmaps', async () => {
     expect(await themes().find('mine')).toBe(
       '/home/me/.local/share/icons/hicolor/256x256/apps/mine.png',
@@ -517,7 +539,7 @@ describe('LinuxAppIcons', () => {
     expect(await icons.iconFile('/usr/bin/curl')).toBeNull();
   });
 
-  it('reads the desktop entries once for many lookups, and again after a minute', async () => {
+  it('reads the desktop entries once for many lookups, and again after ten minutes', async () => {
     let now = 0;
     const { fs, reads } = fakeFs(tree, links);
     const icons = new LinuxAppIcons(fs, { PATH: '/usr/bin' }, '/home/me', noSetting, () => now);
@@ -531,7 +553,11 @@ describe('LinuxAppIcons', () => {
     await icons.iconFile('/usr/bin/alacritty');
     expect(entryReads()).toBe(1);
 
-    now = 61_000;
+    now = 9 * 60_000;
+    await icons.iconFile('/usr/bin/alacritty');
+    expect(entryReads()).toBe(1);
+
+    now = 10 * 60_000 + 1_000;
     await icons.iconFile('/usr/bin/alacritty');
     expect(entryReads()).toBe(2);
   });

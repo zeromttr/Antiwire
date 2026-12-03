@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { Reactive, shallowEqual } from './reactive.ts';
+import { Reactive, readSelection, shallowEqual, type Selection } from './reactive.ts';
 
 class Counter extends Reactive {
   count = 0;
@@ -43,5 +43,34 @@ describe('shallowEqual', () => {
     expect(shallowEqual([1, 2], [1, 2])).toBe(true);
     expect(shallowEqual({ a: {} }, { a: {} })).toBe(false);
     expect(shallowEqual([1], { 0: 1 })).toBe(false);
+  });
+});
+
+describe('readSelection', () => {
+  class Entries extends Reactive {
+    values = new Map([
+      ['a', 1],
+      ['b', 2],
+    ]);
+  }
+
+  test('runs a selector for a new key even when the store did not change', () => {
+    const store = new Entries();
+    const cache: { current: Selection<Entries, number | undefined> | null } = { current: null };
+    const forKey = (key: string) => (s: Entries) => s.values.get(key);
+    expect(readSelection(cache, store, forKey('a'), Object.is)).toBe(1);
+    expect(readSelection(cache, store, forKey('b'), Object.is)).toBe(2);
+  });
+
+  test('reuses the value while the store and selector are unchanged', () => {
+    const store = new Entries();
+    const cache: { current: Selection<Entries, number[]> | null } = { current: null };
+    let runs = 0;
+    const select = (s: Entries) => (runs++, [...s.values.values()]);
+    const first = readSelection(cache, store, select, shallowEqual);
+    expect(readSelection(cache, store, select, shallowEqual)).toBe(first);
+    expect(runs).toBe(1);
+    // A new selector that picks an equal value keeps the old identity.
+    expect(readSelection(cache, store, (s) => [...s.values.values()], shallowEqual)).toBe(first);
   });
 });

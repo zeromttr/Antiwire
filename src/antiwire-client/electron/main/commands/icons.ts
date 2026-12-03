@@ -21,6 +21,9 @@ const MAX_ICON_PIXELS = 64;
 /** An application icon drawn as SVG is a few kilobytes. Larger is not an icon. */
 const MAX_SVG_BYTES = 256 * 1024;
 
+/** A theme's largest PNG (512px) is well under a megabyte. Larger is not an icon. */
+const MAX_PNG_BYTES = 4 * 1024 * 1024;
+
 /**
  * When the icon source last changed, or `null` when no icon can come from it.
  *
@@ -77,7 +80,10 @@ async function linuxIcon(exe: string): Promise<string | null> {
     if (svg.length === 0 || svg.length > MAX_SVG_BYTES) return null;
     return `data:image/svg+xml;base64,${svg.toString('base64')}`;
   }
-  const image = nativeImage.createFromPath(file);
+  // Read asynchronously: createFromPath would block the main process on the disk read.
+  const png = await fs.readFile(file);
+  if (png.length === 0 || png.length > MAX_PNG_BYTES) return null;
+  const image = nativeImage.createFromBuffer(png);
   const { width, height } = image.getSize();
   const oversized = Math.max(width, height) > MAX_ICON_PIXELS;
   return pngUrl(

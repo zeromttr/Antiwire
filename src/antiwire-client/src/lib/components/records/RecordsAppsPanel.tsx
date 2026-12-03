@@ -120,7 +120,7 @@ const AppRow = memo(function AppRow({
   );
 });
 
-export function RecordsAppsPanel({
+export const RecordsAppsPanel = memo(function RecordsAppsPanel({
   appQuery = '',
   onAppQueryChange,
   apps,
@@ -326,6 +326,6 @@ export function RecordsAppsPanel({
         )}
     </>
   );
-}
+});
 
 export default RecordsAppsPanel;

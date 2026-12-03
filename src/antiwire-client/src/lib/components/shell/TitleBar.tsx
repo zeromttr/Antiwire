@@ -4,7 +4,8 @@ import { api } from '#lib/api/daemon.ts';
 import { isNative, listen } from '#lib/bridge.ts';
 import { windowPlatform } from '#lib/utils/window-platform.ts';
 import { WindowControls } from './WindowControls.tsx';
-import applicationIcon from '../../../../resources/icons/128x128.png?inline';
+// A file, not inlined: as a data URL the PNG added 24 KB to the start-up script.
+import applicationIcon from '../../../../resources/icons/128x128.png';
 import styles from './TitleBar.module.css';
 
 interface Props {

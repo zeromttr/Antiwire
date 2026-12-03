@@ -304,10 +304,8 @@ export class DaemonStore extends Reactive {
     this.#cancelReconnect();
     this.#patch({ connecting: true, error: null, nextReconnectAt: null });
     try {
-      await api.connectDaemon();
-      const status = await api.getConnectionStatus();
       // A connect that returns without a connection has failed too, and is retried.
-      if (!status.connected) throw new Error('Daemon not connected');
+      if (!(await api.connectDaemon())) throw new Error('Daemon not connected');
       this.#patch({ connected: true });
       this.#backoffMs = 5000;
       this.#prevReceived = 0;
@@ -481,29 +479,30 @@ export class DaemonStore extends Reactive {
     this.#scheduleThroughputPoll();
   }
 
+  /**
+   * Refetches only the rules, the country rules and the rule support: what a rule change
+   * moves. One daemon call, where `refreshAll` makes five.
+   */
+  readonly refreshRules = async (): Promise<void> => {
+    if (!this.#state.connected) return;
+    const { rules, countryRules, support } = await api.getRulesState();
+    this.#patch({ rules, countryRules, applicationRulesSupported: support.applicationRules });
+  };
+
   readonly refreshAll = (): Promise<void> => {
     if (!this.#state.connected) return Promise.resolve();
     if (this.#refreshAllPromise) return this.#refreshAllPromise;
 
     const current = (async () => {
       try {
-        const [
-          statsResult,
-          rulesResult,
-          summariesResult,
-          countryResult,
-          activityResult,
-          alertsResult,
-          ruleSupportResult,
-        ] = await Promise.allSettled([
-          api.getStats().then((stats) => ({ stats, sampledAt: Date.now() })),
-          api.getRules(),
-          api.getAppSummaries(),
-          api.getCountryRules(),
-          api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }),
-          api.getAlerts(),
-          api.getRuleSupport(),
-        ]);
+        const [statsResult, rulesResult, summariesResult, activityResult, alertsResult] =
+          await Promise.allSettled([
+            api.getStats().then((stats) => ({ stats, sampledAt: Date.now() })),
+            api.getRulesState(),
+            api.getAppSummaries(),
+            api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }),
+            api.getAlerts(),
+          ]);
 
         const patch: Partial<DaemonState> = {};
 
@@ -520,20 +519,14 @@ export class DaemonStore extends Reactive {
         }
 
         if (rulesResult.status === 'fulfilled') {
-          patch.rules = [...rulesResult.value];
+          patch.rules = rulesResult.value.rules;
+          patch.countryRules = rulesResult.value.countryRules;
+          patch.applicationRulesSupported = rulesResult.value.support.applicationRules;
         }
 
         if (summariesResult.status === 'fulfilled') {
           patch.appSummaries = [...(summariesResult.value.applications ?? [])];
           this.#recordsSummaryKey = null;
-        }
-
-        if (countryResult.status === 'fulfilled') {
-          patch.countryRules = [...countryResult.value];
-        }
-
-        if (ruleSupportResult.status === 'fulfilled') {
-          patch.applicationRulesSupported = ruleSupportResult.value.applicationRules;
         }
 
         if (alertsResult.status === 'fulfilled') {

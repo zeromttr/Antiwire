@@ -39,7 +39,6 @@ export const COMMANDS = [
   'dismiss_alert',
   'clear_alerts',
   // Connection
-  'get_connection_status',
   'connect_daemon',
   'disconnect_daemon',
   'start_realtime_traffic',
@@ -51,13 +50,11 @@ export const COMMANDS = [
   'get_stats',
   'get_active_applications',
   // Rules
-  'get_rules',
+  'get_rules_state',
   'add_rule',
   'remove_rule',
-  'get_country_rules',
   'add_country_rule',
   'remove_country_rule',
-  'get_rule_support',
   // Settings
   'get_settings',
   'update_settings',
@@ -87,6 +84,7 @@ export const COMMANDS = [
   'stop_capture',
   'get_capture_status',
   'start_capture_packet_stream',
+  'stop_capture_packet_stream',
   'download_capture',
   // Network mapping
   'get_network_mapping_state',
@@ -135,8 +133,11 @@ export interface EventPayloads {
   'daemon-notification': unknown;
   /** The daemon's notification stream ended: the connection is gone. */
   'daemon://stream-closed': null;
-  /** Live traffic, coalesced into one batch per tick. */
-  'traffic://event': unknown[];
+  /**
+   * Live traffic arrived: how many events since the last tick (at most the
+   * pump's limit). The Records page reloads its rows itself, so no rows cross.
+   */
+  'traffic://event': number;
   /** Captured packets for the active capture, batched. */
   'capture://packets': unknown[];
   'capture://stream-error': { captureId: string; message: string };

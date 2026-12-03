@@ -62,7 +62,7 @@ const firewallHost: FirewallHost = {
   get applicationRulesSupported() {
     return daemon.state.applicationRulesSupported;
   },
-  refreshAll: () => daemon.refreshAll(),
+  refreshRules: () => daemon.refreshRules(),
   toast: (title, body, color) => daemon.addToast(title, body, color),
 };
 
@@ -106,7 +106,8 @@ export default function FirewallPage() {
     }
     if (loadedWhileConnected.current) return;
     loadedWhileConnected.current = true;
-    void daemon.refreshAll();
+    // The page's own summaries query covers the applications; refreshAll would run it too.
+    void daemon.refreshRules().catch(() => {});
     void fw.refreshSummaries();
   }, [fw, connected]);
 

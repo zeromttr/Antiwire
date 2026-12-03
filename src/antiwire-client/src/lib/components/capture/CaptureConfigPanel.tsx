@@ -34,6 +34,33 @@ interface Props {
   cap: CaptureWorkspace;
 }
 
+/**
+ * How much of the capture's size or time limit is used. Its own component, so
+ * the status poll that moves it each second re-renders only the meter, not the
+ * whole (locked) form.
+ */
+const LimitMeter = memo(function LimitMeter({ cap }: Props) {
+  const limitProgress = useSelector(cap, (c) => c.limitProgress);
+  return (
+    <div className={styles.limit}>
+      <div className={styles['limit-head']}>
+        <span>{m.capture_limit_label()}</span>
+        <span className={styles['limit-value']}>{limitProgress.toFixed(0)}%</span>
+      </div>
+      <div
+        className={styles['limit-track']}
+        role="progressbar"
+        aria-label={m.capture_limit_progress_aria()}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(limitProgress)}
+      >
+        <span style={{ '--pct': limitProgress / 100 } as CSSProperties}></span>
+      </div>
+    </div>
+  );
+});
+
 export const CaptureConfigPanel = memo(function CaptureConfigPanel({ cap }: Props) {
   const s = useSelector(
     cap,
@@ -44,15 +71,14 @@ export const CaptureConfigPanel = memo(function CaptureConfigPanel({ cap }: Prop
       devices: c.devices,
       devicesAvailable: c.devicesAvailable,
       selectedDevice: c.selectedDevice,
-      limitProgress: c.limitProgress,
     }),
     shallowEqual,
   );
   const { configuration, capturing } = s;
   const appsPage = useSelector(activeApps, (a) => a.page);
 
-  // The shared poll runs while the configuration is on screen.
-  useEffect(() => activeApps.retain(), []);
+  // The shared poll runs while the application can be chosen; a running capture locks it.
+  useEffect(() => (capturing ? undefined : activeApps.retain()), [capturing]);
 
   const appsAvailable = appsPage?.available !== false;
   const appOptions = useMemo(
@@ -237,22 +263,7 @@ export const CaptureConfigPanel = memo(function CaptureConfigPanel({ cap }: Prop
         />
       </div>
 
-      <div className={styles.limit}>
-        <div className={styles['limit-head']}>
-          <span>{m.capture_limit_label()}</span>
-          <span className={styles['limit-value']}>{s.limitProgress.toFixed(0)}%</span>
-        </div>
-        <div
-          className={styles['limit-track']}
-          role="progressbar"
-          aria-label={m.capture_limit_progress_aria()}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={Math.round(s.limitProgress)}
-        >
-          <span style={{ '--pct': s.limitProgress / 100 } as CSSProperties}></span>
-        </div>
-      </div>
+      <LimitMeter cap={cap} />
     </aside>
   );
 });

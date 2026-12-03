@@ -183,19 +183,28 @@ function programAndArgs(exec: string): { program: string; args: number } {
   return { program: words[start] ?? '', args: rest.length };
 }
 
-async function resolveProgram(
+/**
+ * Resolves the program a desktop entry starts. A bare name is looked up in the listing of
+ * each `PATH` directory, read once, rather than by following a link in each directory.
+ */
+async function programResolver(
   files: IconFs,
-  program: string,
   searchDirs: string[],
-): Promise<string | null> {
-  if (!program) return null;
-  if (p.isAbsolute(program)) return files.realpath(program);
-  if (program.includes('/')) return null;
-  for (const dir of searchDirs) {
-    const found = await files.realpath(p.join(dir, program));
-    if (found) return found;
-  }
-  return null;
+): Promise<(program: string) => Promise<string | null>> {
+  const listings = await Promise.all(
+    searchDirs.map(async (dir) => ({ dir, names: new Set(await files.list(dir)) })),
+  );
+  return async (program) => {
+    if (!program) return null;
+    if (p.isAbsolute(program)) return files.realpath(program);
+    if (program.includes('/')) return null;
+    for (const { dir, names } of listings) {
+      if (!names.has(program)) continue;
+      const found = await files.realpath(p.join(dir, program));
+      if (found) return found;
+    }
+    return null;
+  };
 }
 
 /** Desktop entries sit at most this deep under `applications`; vendors use one level. */
@@ -222,37 +231,46 @@ async function desktopFiles(
   return found;
 }
 
+/** Desktop entries read at once; enough to overlap the reads without flooding the thread pool. */
+const PARALLEL_DESKTOP_READS = 16;
+
 /**
  * Every application desktop entry that names an icon, from `dirs` in order. Where an ID
  * appears twice the first stands, and one marked `Hidden` counts as deleted, as the
- * specification says.
+ * specification says. Files are read a batch at a time and taken in order.
  */
 export async function readDesktopEntries(
   files: IconFs,
   dirs: string[],
   searchDirs: string[],
 ): Promise<DesktopEntry[]> {
+  const candidates: { id: string; file: string }[] = [];
+  for (const dir of dirs) {
+    candidates.push(...(await desktopFiles(files, p.join(dir, 'applications'))));
+  }
+  const resolve = await programResolver(files, searchDirs);
   const entries: DesktopEntry[] = [];
   const seen = new Set<string>();
-  for (const dir of dirs) {
-    for (const { id, file } of await desktopFiles(files, p.join(dir, 'applications'))) {
-      if (seen.has(id) || seen.size >= MAX_DESKTOP_ENTRIES) continue;
-      const text = await files.read(file);
-      if (text === null) continue;
+  for (let start = 0; start < candidates.length; start += PARALLEL_DESKTOP_READS) {
+    if (seen.size >= MAX_DESKTOP_ENTRIES) break;
+    const batch = candidates.slice(start, start + PARALLEL_DESKTOP_READS);
+    const texts = await Promise.all(
+      batch.map(({ id, file }) => (seen.has(id) ? null : files.read(file))),
+    );
+    const found: Omit<DesktopEntry, 'target'>[] = [];
+    batch.forEach(({ id }, index) => {
+      const text = texts[index];
+      if (text === null || seen.has(id) || seen.size >= MAX_DESKTOP_ENTRIES) return;
       seen.add(id);
       const entry = parseKeyFile(text).get('Desktop Entry');
       const icon = entry?.get('Icon') ?? '';
-      if (!entry || !icon) continue;
-      if (entry.get('Type') !== 'Application' || entry.get('Hidden') === 'true') continue;
+      if (!entry || !icon) return;
+      if (entry.get('Type') !== 'Application' || entry.get('Hidden') === 'true') return;
       const { program, args } = programAndArgs(entry.get('Exec') ?? '');
-      entries.push({
-        id,
-        program,
-        target: await resolveProgram(files, program, searchDirs),
-        args,
-        icon,
-      });
-    }
+      found.push({ id, program, args, icon });
+    });
+    const targets = await Promise.all(found.map((entry) => resolve(entry.program)));
+    found.forEach((entry, index) => entries.push({ ...entry, target: targets[index] }));
   }
   return entries;
 }
@@ -508,8 +526,12 @@ export async function userIconThemes(
 /** Finds icon files by name, following the Icon Theme Specification's lookup. */
 export class IconThemes {
   #themes = new Map<string, Promise<Theme>>();
-  /** Whether each theme directory exists. Most are in one base directory and not the others. */
-  #dirs = new Map<string, Promise<boolean>>();
+  /**
+   * The names in each icon folder, listed once. A lookup checks a folder's names instead of
+   * asking the file system about every size, theme and extension; most folders are in one
+   * base directory and missing (listed as empty) from the others.
+   */
+  #folders = new Map<string, Promise<Set<string>>>();
   /** `$HOME/.icons`, each data directory's `icons`, in the specification's order. */
   readonly #bases: string[];
 
@@ -523,13 +545,23 @@ export class IconThemes {
     this.#bases = unique([p.join(home, '.icons'), ...dirs.map((dir) => p.join(dir, 'icons'))]);
   }
 
-  #hasDir(dir: string): Promise<boolean> {
-    let exists = this.#dirs.get(dir);
-    if (!exists) {
-      exists = this.files.isDirectory(dir);
-      this.#dirs.set(dir, exists);
+  #folder(dir: string): Promise<Set<string>> {
+    let names = this.#folders.get(dir);
+    if (!names) {
+      names = this.files.list(dir).then((list) => new Set(list));
+      this.#folders.set(dir, names);
     }
-    return exists;
+    return names;
+  }
+
+  /** `name` with the first usable extension `dir` has, as a file (a listed name can be a broken link). */
+  async #inFolder(dir: string, name: string): Promise<string | null> {
+    const names = await this.#folder(dir);
+    for (const extension of ICON_EXTENSIONS) {
+      const file = `${name}.${extension}`;
+      if (names.has(file) && (await this.files.isFile(p.join(dir, file)))) return p.join(dir, file);
+    }
+    return null;
   }
 
   #theme(name: string): Promise<Theme> {
@@ -579,34 +611,32 @@ export class IconThemes {
     for (const theme of await this.#themeOrder()) {
       for (const dir of (await this.#theme(theme)).dirs) {
         for (const base of this.#bases) {
-          const folder = p.join(base, theme, dir);
-          if (!(await this.#hasDir(folder))) continue;
-          for (const extension of ICON_EXTENSIONS) {
-            const file = p.join(folder, `${name}.${extension}`);
-            if (await this.files.isFile(file)) return file;
-          }
+          const file = await this.#inFolder(p.join(base, theme, dir), name);
+          if (file) return file;
         }
       }
     }
     for (const base of [...this.#bases, '/usr/share/pixmaps']) {
-      for (const extension of ICON_EXTENSIONS) {
-        const file = p.join(base, `${name}.${extension}`);
-        if (await this.files.isFile(file)) return file;
-      }
+      const file = await this.#inFolder(base, name);
+      if (file) return file;
     }
     return null;
   }
 }
 
-/** How long the desktop entries read from disk are used before they are read again. */
-const INDEX_TTL_MS = 60_000;
+/**
+ * How long the desktop entries and icon folder listings are used before they are read
+ * again. Applications are rarely installed while the app runs, and the renderer keeps an
+ * icon it was refused for the session anyway, so rebuilding often buys little.
+ */
+const INDEX_TTL_MS = 10 * 60_000;
 
 interface Index {
   entries: DesktopEntry[];
   themes: IconThemes;
 }
 
-/** Finds application icon files, reading the installed desktop entries once a minute at most. */
+/** Finds application icon files, reading the installed desktop entries every ten minutes at most. */
 export class LinuxAppIcons {
   #index: Promise<Index> | undefined;
   #expires = 0;

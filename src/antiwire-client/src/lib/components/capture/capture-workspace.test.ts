@@ -19,7 +19,7 @@ function packet(overrides: Partial<CapturedPacketDto> = {}): CapturedPacketDto {
     sourcePort: 443,
     destinationPort: 443,
     info: 'syn',
-    data: [],
+    data: new Uint8Array(),
     ...overrides,
   };
 }

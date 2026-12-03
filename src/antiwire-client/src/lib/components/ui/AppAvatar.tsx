@@ -1,7 +1,7 @@
 import clsx from 'clsx';
 import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { shallowEqual, useSelector } from '#lib/state/reactive.ts';
-import { appIcons, appIconCacheKey } from '#lib/stores/app-icons.ts';
+import { useSelector } from '#lib/state/reactive.ts';
+import { appIcons, appIconCacheKey, normalizeIconPath } from '#lib/stores/app-icons.ts';
 import { appTint, displayText, initials } from '#lib/utils/index.ts';
 import styles from './AppAvatar.module.css';
 
@@ -35,19 +35,17 @@ export const AppAvatar = memo(function AppAvatar({
   className = '',
 }: Props) {
   const cacheKey = appIconCacheKey(path, name);
-  const icon = useSelector(
-    appIcons,
-    (store) => {
-      const entry = store.get(cacheKey);
-      return { status: entry.status, src: entry.src };
-    },
-    shallowEqual,
-  );
+  // Entries are immutable and replaced on change, so identity is enough.
+  const icon = useSelector(appIcons, (store) => store.get(cacheKey));
   const label = initials(displayText(name));
   const showIcon = icon.status === 'ready' && Boolean(icon.src);
 
   const root = useRef<HTMLDivElement | null>(null);
-  const [inView, setInView] = useState(false);
+  // Only an icon still to be fetched waits for the avatar to scroll into view; a
+  // cached one, or an app with no path to fetch from, skips the layout reads below.
+  const [inView, setInView] = useState(
+    () => icon.status !== 'idle' || normalizeIconPath(path) === null,
+  );
 
   useEffect(() => {
     const node = root.current;
@@ -84,10 +82,14 @@ export const AppAvatar = memo(function AppAvatar({
     return () => observer.disconnect();
   }, [inView]);
 
+  // Not keyed on the icon's status: when the cache evicts this icon, fetching it
+  // again here would evict another mounted one, and with more icons on screen
+  // than the cache holds that never settled. An evicted icon shows initials
+  // until the avatar mounts again.
   useEffect(() => {
     if (!inView) return;
     appIcons.ensure(path, name);
-  }, [inView, path, name, icon.status]);
+  }, [inView, path, name]);
 
   const style = {
     width: `${size}px`,

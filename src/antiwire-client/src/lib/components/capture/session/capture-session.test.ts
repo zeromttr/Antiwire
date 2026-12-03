@@ -54,7 +54,7 @@ function packet(sequence: number): CapturedPacketDto {
     sourcePort: 1234,
     destinationPort: 80,
     info: '',
-    data: [],
+    data: new Uint8Array(),
   };
 }
 
@@ -139,6 +139,7 @@ function createHarness(
     stopCapture: async () => {},
     getStatus: async () => activeStatus(),
     startPacketStream: async () => {},
+    stopPacketStream: async () => {},
     downloadCapture: async (captureId, path) => {
       downloads.push({ captureId, path });
       return true;
@@ -642,5 +643,25 @@ describe('restoreActiveCapture', () => {
     expect(controller.captureId).toBe('cap-9');
     expect(controller.capturing).toBe(true);
     expect(controller.packets).toBe(7);
+  });
+
+  it('stops the packet stream when hidden and restarts it when shown', async () => {
+    const streams: string[] = [];
+    const { controller } = createHarness(
+      {
+        getStatus: async (captureId) => activeStatus({ captureId }),
+        startPacketStream: async (captureId) => void streams.push(`start ${captureId}`),
+        stopPacketStream: async (captureId) => void streams.push(`stop ${captureId}`),
+      },
+      { readActiveCapture: () => 'cap-9' },
+    );
+
+    controller.mount(true);
+    await settle();
+    controller.unmount();
+    controller.mount(true);
+    await settle();
+
+    expect(streams).toEqual(['start cap-9', 'stop cap-9', 'start cap-9']);
   });
 });

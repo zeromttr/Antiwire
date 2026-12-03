@@ -68,6 +68,15 @@ export const captureCommands = {
     }).finally(() => captureStreamTask.finish(signal));
   }),
 
+  /**
+   * Stops forwarding a capture's packets; the capture itself keeps running.
+   * The Capture page calls it when it is hidden, and starts the stream again
+   * when it is shown.
+   */
+  stop_capture_packet_stream: command(captureId, ({ captureId }) => {
+    captureStreamTask.abortIf(captureId);
+  }),
+
   download_capture: command(
     { captureId: arg.text(128), path: arg.text(4096) },
     async ({ captureId, path }) => {

@@ -52,7 +52,6 @@ export function createPreviewBackend(clock = Date.now) {
   const started = clock();
   const fixtures = createFixtures(started);
   let nextId = 100;
-  let connected = true;
   let scanUntil = 0;
   let inspector: CapturedPacketDto = previewPacket('preview-inspector', 1, started);
   const captures = new Map<
@@ -141,13 +140,9 @@ export function createPreviewBackend(clock = Date.now) {
   function dispatch(command: string, args: Record<string, unknown>): unknown {
     switch (command) {
       case 'connect_daemon':
-        connected = true;
         return true;
       case 'disconnect_daemon':
-        connected = false;
         return;
-      case 'get_connection_status':
-        return { connected };
       case 'get_stats': {
         const seconds = Math.max(0, (clock() - started) / 1000);
         return {
@@ -276,8 +271,12 @@ export function createPreviewBackend(clock = Date.now) {
         }
         return fixtures.activity.slice(-Math.max(1, Number(args.days ?? 7)) * 48);
       }
-      case 'get_rules':
-        return fixtures.rules;
+      case 'get_rules_state':
+        return {
+          rules: fixtures.rules,
+          countryRules: fixtures.countryRules,
+          support: { applicationRules: true },
+        };
       case 'add_rule':
         fixtures.rules.push({
           id: nextId++,
@@ -290,10 +289,6 @@ export function createPreviewBackend(clock = Date.now) {
       case 'remove_rule':
         fixtures.rules = fixtures.rules.filter((row) => row.id !== args.id);
         return true;
-      case 'get_country_rules':
-        return fixtures.countryRules;
-      case 'get_rule_support':
-        return { applicationRules: true };
       case 'add_country_rule':
         fixtures.countryRules.push({
           id: nextId++,
@@ -718,6 +713,7 @@ export function createPreviewBackend(clock = Date.now) {
       case 'get_capture_status':
         return captureStatus(String(args.captureId));
       case 'start_capture_packet_stream':
+      case 'stop_capture_packet_stream':
         return;
       case 'open_domain_reputation': {
         const service = reputationService(String(args.service));

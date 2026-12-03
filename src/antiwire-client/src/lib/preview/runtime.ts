@@ -18,7 +18,6 @@ export async function callBrowserPreview(
   if (!browserPreviewMode) throw new Error('Browser preview is disabled');
   if (browserPreviewMode === 'offline') {
     if (command === 'connect_daemon') return false;
-    if (command === 'get_connection_status') return { connected: false };
     throw new Error('Browser preview: offline scenario');
   }
   const { previewBackend } = await import('./backend');

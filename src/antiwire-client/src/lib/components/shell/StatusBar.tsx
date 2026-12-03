@@ -1,11 +1,8 @@
 import clsx from 'clsx';
 import { ArrowDown, ArrowUp, Download, SlidersHorizontal } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { invoke, isNative } from '#lib/bridge.ts';
 import { AnimatedText } from '#lib/components/ui/AnimatedText.tsx';
-import { Button } from '#lib/components/ui/Button.tsx';
-import { DialogModal } from '#lib/components/ui/DialogModal.tsx';
-import { Tooltip } from '#lib/components/ui/Tooltip.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import {
   UPDATE_CHECK_MS,
@@ -18,6 +15,10 @@ import { updates } from '#lib/stores/updates.ts';
 import { formatBytes, formatThroughput } from '#lib/utils/index.ts';
 import styles from './StatusBar.module.css';
 
+// Both show only once an update needs attention, so they load then, not at start-up.
+const UpdateInstallDialog = lazy(() => import('./UpdateInstallDialog.tsx'));
+const Tooltip = lazy(() => import('#lib/components/ui/Tooltip.tsx'));
+
 interface Props {
   /** Re-opens the setup wizard; the button only shows in debug builds. */
   onShowSetup?: () => void;
@@ -26,17 +27,14 @@ interface Props {
 export function StatusBar({ onShowSetup }: Props) {
   const update = useSelector(
     updates,
-    (u) => ({
-      status: u.status,
-      dialogOpen: u.installDialogOpen,
-      submitting: u.installSubmitting,
-      error: u.installError,
-    }),
+    (u) => ({ status: u.status, dialogOpen: u.installDialogOpen }),
     shallowEqual,
   );
   const updateStatus = update.status;
+  // Kept once opened, so the dialog's closing animation still plays.
+  const [dialogLoaded, setDialogLoaded] = useState(false);
+  if (update.dialogOpen && !dialogLoaded) setDialogLoaded(true);
   const updateView = updateFooterView(updateStatus);
-  const availableVersion = updateStatus?.availableVersion ?? '';
   const installing = updateStatus?.state === 'installing';
   const [debugBuild, setDebugBuild] = useState<boolean>(import.meta.env.DEV);
 
@@ -159,60 +157,20 @@ export function StatusBar({ onShowSetup }: Props) {
             </button>
           ) : updateView.kind === 'failed' ? (
             <span className={styles.updateFailed}>
-              <Tooltip text={updateView.detail}>{m.settings_updates_failed()}</Tooltip>
+              <Suspense fallback={m.settings_updates_failed()}>
+                <Tooltip text={updateView.detail}>{m.settings_updates_failed()}</Tooltip>
+              </Suspense>
             </span>
           ) : null}
           <span>{m.shell_today({ bytes: today })}</span>
         </div>
       </footer>
 
-      <DialogModal
-        open={update.dialogOpen}
-        onOpenChange={updates.setInstallDialogOpen}
-        title={m.shell_update_dialog_title({ version: availableVersion })}
-        icon={Download}
-        describedBy="update-dialog-desc"
-        maxWidth="440px"
-        submitting={update.submitting}
-        footer={
-          <>
-            <Button
-              variant="secondary"
-              disabled={update.submitting}
-              onClick={() => updates.setInstallDialogOpen(false)}
-            >
-              {m.shell_update_dialog_later()}
-            </Button>
-            {/* The status can change while the dialog is open, to a failure with nothing to retry. */}
-            <Button
-              variant="primary"
-              disabled={update.submitting || !availableVersion}
-              onClick={() => void updates.install()}
-            >
-              {m.shell_update_dialog_install()}
-            </Button>
-          </>
-        }
-      >
-        <div id="update-dialog-desc" className={styles.updateDialog}>
-          {updateStatus?.notes && (
-            <>
-              <span className={styles.updateLabel}>{m.shell_update_dialog_notes()}</span>
-              <p className={styles.updateNotes}>{updateStatus.notes}</p>
-            </>
-          )}
-          {update.error ? (
-            <p className={styles.updateFailure}>
-              {m.shell_update_dialog_failed({ detail: update.error })}
-            </p>
-          ) : updateStatus?.state === 'failed' ? (
-            <p className={styles.updateFailure}>
-              {m.shell_update_dialog_failed({ detail: updateStatus.detail })}
-            </p>
-          ) : null}
-          <p>{m.shell_update_dialog_body()}</p>
-        </div>
-      </DialogModal>
+      {dialogLoaded && (
+        <Suspense fallback={null}>
+          <UpdateInstallDialog />
+        </Suspense>
+      )}
     </>
   );
 }

@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { api } from '#lib/api/daemon.ts';
 import SearchBox from '#lib/components/ui/SearchBox.tsx';
 import SegmentedControl from '#lib/components/ui/SegmentedControl.tsx';
+import VirtualScrollList from '#lib/components/ui/VirtualScrollList.tsx';
 import { popoverIn, popoverOut } from '#lib/motion.ts';
 import { usePresence } from '#lib/use-presence.ts';
 import type { ConnectionLog } from '#lib/types/index.ts';
@@ -18,6 +19,7 @@ import {
   rowsInFacetWindow,
   serviceLabel,
   type FacetOption,
+  type FacetOptions,
   type FacetWindow,
 } from './records-quick-filters';
 import styles from './RecordsSearchFilters.module.css';
@@ -43,6 +45,12 @@ const ICONS = { port: Plug, country: Flag, host: Server } as const;
 // Removal order for Backspace: the most specific filter first.
 const ORDER: FacetKind[] = ['port', 'country', 'host'];
 
+const NO_OPTIONS: FacetOptions = { services: [], countries: [], destinations: [] };
+/** `.option`'s height. Every distinct value is listed, so only the rows in view render. */
+const OPTION_HEIGHT = 38;
+/** A group is at most this tall (and 42% of the window); it scrolls beyond. */
+const GROUP_MAX_HEIGHT = 320;
+
 function catalogKey(range: FacetWindow, name?: string, id?: number): string {
   return `${range}|${name ?? ''}|${id ?? ''}`;
 }
@@ -60,13 +68,12 @@ export function RecordsSearchFilters({
 }: Props) {
   const [open, setOpen] = useState(false);
   const [facetWindow, setFacetWindow] = useState<FacetWindow>('week');
-  /** Rows loaded for the open range, with the range they belong to. Null until that request succeeds. */
-  const [catalog, setCatalog] = useState<{
-    rows: readonly ConnectionLog[];
-    key: string;
-  } | null>(null);
+  /**
+   * Options built from every row in the open range, with the range they belong
+   * to. Only the options are kept, not the rows. Null until that request succeeds.
+   */
+  const [catalog, setCatalog] = useState<{ options: FacetOptions; key: string } | null>(null);
   const root = useRef<HTMLDivElement>(null);
-  const facetRequest = useRef(0);
   const { present: menuPresent, ref: menuRef } = usePresence<HTMLDivElement>(
     open,
     popoverIn(),
@@ -81,12 +88,18 @@ export function RecordsSearchFilters({
   ];
 
   const sourceKey = catalogKey(facetWindow, applicationName, applicationId);
-  // The loaded page fills in until the range's own query returns.
-  const source = connected && catalog !== null && catalog.key === sourceKey ? catalog.rows : logs;
-  const options = useMemo(
-    () => buildFacetOptions(rowsInFacetWindow(source, facetWindow, now ?? mountedAt)),
-    [source, facetWindow, now, mountedAt],
+  const loaded =
+    connected && catalog !== null && catalog.key === sourceKey ? catalog.options : null;
+  const shown = open || menuPresent;
+  // The table's page fills in until the range's own query returns; only built while shown.
+  const fallback = useMemo(
+    () =>
+      shown && !loaded
+        ? buildFacetOptions(rowsInFacetWindow(logs, facetWindow, now ?? mountedAt))
+        : NO_OPTIONS,
+    [shown, loaded, logs, facetWindow, now, mountedAt],
   );
+  const options = loaded ?? fallback;
 
   function onWindow(next: string) {
     if (next === 'day' || next === 'week' || next === 'month') setFacetWindow(next);
@@ -146,13 +159,15 @@ export function RecordsSearchFilters({
   // in the selected range (for the selected application) so the lists are complete.
   useEffect(() => {
     if (!open || !connected) return;
-    const token = ++facetRequest.current;
+    // Closing the menu or changing the range stops the walk before its next page.
+    const controller = new AbortController();
     const since = facetWindowStart(facetWindow);
     const until = Math.floor(Date.now() / 1000) + 60;
     const key = catalogKey(facetWindow, applicationName, applicationId);
+    const range = facetWindow;
     const apply = (rows: readonly ConnectionLog[]) => {
-      if (token !== facetRequest.current) return;
-      setCatalog({ rows, key });
+      if (controller.signal.aborted) return;
+      setCatalog({ options: buildFacetOptions(rowsInFacetWindow(rows, range)), key });
     };
     void loadFacetRows(
       (offset, limit) =>
@@ -166,15 +181,16 @@ export function RecordsSearchFilters({
           applicationName,
           applicationId,
         }),
-      { onPage: apply },
+      { onFirstPage: apply, signal: controller.signal },
     )
       .then(apply)
       .catch(() => {
         // Keep a page that already arrived; only the empty failure falls back.
-        if (token === facetRequest.current) {
+        if (!controller.signal.aborted) {
           setCatalog((prev) => (prev?.key === key ? prev : null));
         }
       });
+    return () => controller.abort();
   }, [open, connected, facetWindow, applicationName, applicationId]);
 
   const chipList = chips.map((chip) => {
@@ -245,36 +261,48 @@ export function RecordsSearchFilters({
               <section key={group.kind} className={styles.group} aria-label={group.label}>
                 <h3>{group.label}</h3>
                 {group.items.length ? (
-                  <div className={styles.options}>
-                    {(group.items as FacetOption<string | number>[]).map((option) => {
-                      const active = isActive(group.kind, option);
-                      return (
-                        <button
-                          key={option.value}
-                          type="button"
-                          className={clsx(styles.option, active && styles.active)}
-                          aria-pressed={active}
-                          onClick={() => toggle(group.kind, option)}
-                        >
-                          <span className={styles.optionLine}>
-                            <span className={styles.optionLabel}>
-                              {displayText(option.label)}
-                              {option.detail && (
-                                <span className={clsx(styles.detail, 'mono')}>{option.detail}</span>
+                  <div
+                    className={styles.options}
+                    style={{
+                      height: `min(${group.items.length * OPTION_HEIGHT}px, ${GROUP_MAX_HEIGHT}px, 42vh)`,
+                    }}
+                  >
+                    <VirtualScrollList
+                      items={group.items as FacetOption<string | number>[]}
+                      estimateSize={OPTION_HEIGHT}
+                      getItemKey={(option) => String(option.value)}
+                      className={styles.optionsScroll}
+                      row={({ item: option }) => {
+                        const active = isActive(group.kind, option);
+                        return (
+                          <button
+                            type="button"
+                            className={clsx(styles.option, active && styles.active)}
+                            aria-pressed={active}
+                            onClick={() => toggle(group.kind, option)}
+                          >
+                            <span className={styles.optionLine}>
+                              <span className={styles.optionLabel}>
+                                {displayText(option.label)}
+                                {option.detail && (
+                                  <span className={clsx(styles.detail, 'mono')}>
+                                    {option.detail}
+                                  </span>
+                                )}
+                              </span>
+                              {active ? (
+                                <Check size={13} strokeWidth={2.4} className={styles.optionCheck} />
+                              ) : (
+                                <span className={clsx(styles.count, 'mono')}>{option.count}</span>
                               )}
                             </span>
-                            {active ? (
-                              <Check size={13} strokeWidth={2.4} className={styles.optionCheck} />
-                            ) : (
-                              <span className={clsx(styles.count, 'mono')}>{option.count}</span>
-                            )}
-                          </span>
-                          <span className={styles.share} aria-hidden="true">
-                            <span style={{ '--share': option.share } as CSSProperties}></span>
-                          </span>
-                        </button>
-                      );
-                    })}
+                            <span className={styles.share} aria-hidden="true">
+                              <span style={{ '--share': option.share } as CSSProperties}></span>
+                            </span>
+                          </button>
+                        );
+                      }}
+                    />
                   </div>
                 ) : (
                   <span className={styles.empty}>{m.records_quick_no_data()}</span>

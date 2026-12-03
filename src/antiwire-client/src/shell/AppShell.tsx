@@ -160,6 +160,8 @@ export function AppShell() {
 
   useEffect(() => {
     let cancelled = false;
+    // The connection does not depend on the client settings, so it starts while they load.
+    void daemon.connect();
     void (async () => {
       try {
         await client.init();
@@ -167,7 +169,6 @@ export function AppShell() {
         console.error('[antiwire] client settings failed to load', e);
       }
       if (cancelled) return;
-      void daemon.connect();
       if (!client.state.onboardingDone && !browserPreviewMode) {
         setShowOnboarding(true);
       }

@@ -65,7 +65,7 @@ function workspace(options?: {
     get applicationRulesSupported() {
       return options?.applicationRulesSupported ?? true;
     },
-    refreshAll: async () => {
+    refreshRules: async () => {
       refreshed += 1;
     },
     toast: (title, body, color) => {

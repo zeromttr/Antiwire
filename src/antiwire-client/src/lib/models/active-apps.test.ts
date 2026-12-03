@@ -5,6 +5,7 @@ import {
   destinationSummary,
   isNewlyActive,
   normalizeActiveApps,
+  sameActiveApps,
   rankActiveApps,
 } from './active-apps';
 
@@ -95,5 +96,19 @@ describe('active applications', () => {
     history = appendRateHistory(history, page({ A: 19, B: 0 }), 2);
     history = appendRateHistory(history, page({ A: 29 }), 2);
     expect([...history]).toEqual([['A', [20, 30]]]);
+  });
+
+  it('treats an unchanged poll as the same, unless an app stops counting as new', () => {
+    const page = (connectionCount: number) =>
+      normalizeActiveApps({
+        available: true,
+        applications: [
+          { appName: 'A', connectionCount, topDestinations: ['a.example'], newestOpenedAt: 1_000 },
+        ],
+      });
+    expect(sameActiveApps(page(2), page(2), 1_010_000, 1_020_000)).toBe(true);
+    expect(sameActiveApps(page(2), page(3), 1_010_000, 1_020_000)).toBe(false);
+    // Opened at 1,000 s: new at 1,010 s, no longer at 1,070 s.
+    expect(sameActiveApps(page(2), page(2), 1_010_000, 1_070_000)).toBe(false);
   });
 });

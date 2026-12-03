@@ -32,8 +32,15 @@ import {
 
 const FILTER_DEBOUNCE_MS = 300;
 const RELATIVE_TIME_MS = 30_000;
+/** Realtime reloads at most this often while the window is focused. */
+const REALTIME_FOREGROUND_MS = 1_000;
 /** Realtime reloads at most this often while the window is unfocused. */
 const REALTIME_BACKGROUND_MS = 3_000;
+/**
+ * Realtime reloads refetch the app summaries (a query over the whole history)
+ * at most this often; the rows themselves follow the traffic.
+ */
+const REALTIME_SUMMARIES_MS = 10_000;
 /** Keep the arrival highlight on a row for a beat after its entrance animation. */
 const NEW_RECORD_HIGHLIGHT_MS = 900;
 
@@ -102,11 +109,14 @@ export class RecordsWorkspace extends TrackedReactive {
   private realtimeRefreshing = false;
   private realtimePending = false;
   private realtimeLastAt = 0;
+  private realtimeSummariesAt = 0;
   private realtimeDeferTimer: ReturnType<typeof setTimeout> | null = null;
   private stopForeground: (() => void) | null = null;
   /** Base-identity occurrence counts from the last load (see recordsLogKeys). */
   private knownRecordCounts = new Map<string, number>();
-  private newRecordTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** When each highlighted row's highlight ends; one timer serves them all. */
+  private newRecordExpiry = new Map<string, number>();
+  private newRecordTimer: ReturnType<typeof setTimeout> | null = null;
 
   get connected() {
     return this.host.connected;
@@ -157,7 +167,10 @@ export class RecordsWorkspace extends TrackedReactive {
   }
 
   get appFilterCounts() {
-    return recordsAppFilterCounts(this.summaries, this.liveIndex);
+    const { summaries, liveIndex } = this;
+    return this.memo('appFilterCounts', [summaries, liveIndex], () =>
+      recordsAppFilterCounts(summaries, liveIndex),
+    );
   }
 
   get noAppMatch() {
@@ -210,7 +223,8 @@ export class RecordsWorkspace extends TrackedReactive {
   }
 
   get colDefs() {
-    return recordsColumnDefs(this.showApplicationColumn);
+    const showApplication = this.showApplicationColumn;
+    return this.memo('colDefs', [showApplication], () => recordsColumnDefs(showApplication));
   }
 
   get wantsSidebarSkeleton() {
@@ -375,6 +389,27 @@ export class RecordsWorkspace extends TrackedReactive {
     return this.load('page-forward');
   };
 
+  // Stable handlers for the page's memoized panels.
+  setAppQuery = (value: string) => {
+    this.appQuery = value;
+  };
+
+  setAppFilter = (next: RecordsAppFilter) => {
+    this.appFilter = next;
+  };
+
+  closeDetail = () => {
+    this.detailOpen = false;
+  };
+
+  refreshFromPanel = () => {
+    void this.refresh();
+  };
+
+  reloadAfterRuleChange = () => {
+    void this.load('rule-toggle');
+  };
+
   refresh = async () => {
     if (!this.host.connected || this.recordsLoading) return;
     await this.load('manual-refresh');
@@ -439,8 +474,9 @@ export class RecordsWorkspace extends TrackedReactive {
   /**
    * Latest-wins refresh: at most one query in flight and one queued, so a burst
    * of traffic events cannot stack queries. The daemon pushes events; the only
-   * timer defers a refresh while the window is unfocused, to at most one every
-   * `REALTIME_BACKGROUND_MS`.
+   * timer defers a refresh to at most one every `REALTIME_FOREGROUND_MS`, or
+   * `REALTIME_BACKGROUND_MS` while the window is unfocused, so steady traffic
+   * does not run the queries back to back.
    */
   realtimeRefresh = async () => {
     if (!this.realtime || !this.host.connected) return;
@@ -448,15 +484,14 @@ export class RecordsWorkspace extends TrackedReactive {
       this.realtimePending = true;
       return;
     }
-    if (windowActivity.background) {
-      const wait = REALTIME_BACKGROUND_MS - (Date.now() - this.realtimeLastAt);
-      if (wait > 0) {
-        this.realtimeDeferTimer ??= setTimeout(() => {
-          this.realtimeDeferTimer = null;
-          void this.realtimeRefresh();
-        }, wait);
-        return;
-      }
+    const spacing = windowActivity.background ? REALTIME_BACKGROUND_MS : REALTIME_FOREGROUND_MS;
+    const wait = spacing - (Date.now() - this.realtimeLastAt);
+    if (wait > 0) {
+      this.realtimeDeferTimer ??= setTimeout(() => {
+        this.realtimeDeferTimer = null;
+        void this.realtimeRefresh();
+      }, wait);
+      return;
     }
     if (this.recordsLoading) return;
     if (this.realtimeRefreshing) {
@@ -477,23 +512,35 @@ export class RecordsWorkspace extends TrackedReactive {
   };
 
   private markNewRecords(keys: string[]) {
+    const until = Date.now() + NEW_RECORD_HIGHLIGHT_MS;
     const next = new Set(this.newRecordKeys);
     for (const key of keys) {
       next.add(key);
-      const existing = this.newRecordTimers.get(key);
-      if (existing) clearTimeout(existing);
-      this.newRecordTimers.set(
-        key,
-        setTimeout(() => {
-          this.newRecordTimers.delete(key);
-          const remaining = new Set(this.newRecordKeys);
-          remaining.delete(key);
-          this.newRecordKeys = remaining;
-        }, NEW_RECORD_HIGHLIGHT_MS),
-      );
+      this.newRecordExpiry.set(key, until);
     }
     this.newRecordKeys = next;
+    this.scheduleHighlightExpiry();
   }
+
+  /** Arms the one timer for the earliest highlight to end, if none is armed. */
+  private scheduleHighlightExpiry() {
+    if (this.newRecordTimer || this.newRecordExpiry.size === 0) return;
+    const earliest = Math.min(...this.newRecordExpiry.values());
+    this.newRecordTimer = setTimeout(this.expireHighlights, Math.max(0, earliest - Date.now()));
+  }
+
+  private expireHighlights = () => {
+    this.newRecordTimer = null;
+    const now = Date.now();
+    const remaining = new Set(this.newRecordKeys);
+    for (const [key, until] of this.newRecordExpiry) {
+      if (until > now) continue;
+      this.newRecordExpiry.delete(key);
+      remaining.delete(key);
+    }
+    this.newRecordKeys = remaining;
+    this.scheduleHighlightExpiry();
+  };
 
   private trackRecordArrivals(reason: string) {
     const logs = this.host.logs;
@@ -560,8 +607,9 @@ export class RecordsWorkspace extends TrackedReactive {
     this.cancelDeferredRefresh();
     this.stopForeground?.();
     this.stopForeground = null;
-    for (const timer of this.newRecordTimers.values()) clearTimeout(timer);
-    this.newRecordTimers.clear();
+    if (this.newRecordTimer) clearTimeout(this.newRecordTimer);
+    this.newRecordTimer = null;
+    this.newRecordExpiry.clear();
     if (this.filterDebounceTimer) {
       clearTimeout(this.filterDebounceTimer);
       this.filterDebounceTimer = null;
@@ -605,10 +653,14 @@ export class RecordsWorkspace extends TrackedReactive {
       selectedApp: this.selectedApp,
     });
 
+    const realtimeSummaries =
+      reason === 'realtime' && Date.now() - this.realtimeSummariesAt >= REALTIME_SUMMARIES_MS;
+    if (realtimeSummaries) this.realtimeSummariesAt = Date.now();
+
     try {
       await this.host.refreshRecords({
         ...refreshOptions,
-        refreshSummaries: shouldRefreshSummaries(reason),
+        refreshSummaries: shouldRefreshSummaries(reason) || realtimeSummaries,
       });
       if (requestId !== this.loadRequestId) {
         debugWarn('records', `load stale (${reason})`, {

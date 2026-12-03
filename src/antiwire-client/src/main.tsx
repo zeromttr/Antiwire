@@ -15,6 +15,12 @@ if (isNative()) {
   document.documentElement.dataset.windowFrame = 'native';
 }
 
+// The dashboard is the first page: fetch its code while the messages load, rather than
+// after the first render asks for it. The route's own lazy import reuses this load.
+if (window.location.pathname === '/') {
+  void import('./routes/DashboardPage.tsx').catch(() => {});
+}
+
 // The first locale chunk loads before the first render so no string flashes in English.
 void loadMessages()
   .catch((error) => console.error('[antiwire] failed to load messages', error))

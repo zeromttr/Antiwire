@@ -433,13 +433,12 @@ export function recordsVisibleEnd(offset: number, visibleCount: number): number 
   return visibleCount === 0 ? 0 : offset + visibleCount;
 }
 
+/**
+ * Whether a load of this kind refetches the app summaries. Real-time loads
+ * refetch them on their own, slower schedule (`RecordsWorkspace`).
+ */
 export function shouldRefreshSummaries(reason: string): boolean {
-  return (
-    reason === 'manual-refresh' ||
-    reason === 'url-change' ||
-    reason === 'time-clear' ||
-    reason === 'realtime'
-  );
+  return reason === 'manual-refresh' || reason === 'url-change' || reason === 'time-clear';
 }
 
 /**
