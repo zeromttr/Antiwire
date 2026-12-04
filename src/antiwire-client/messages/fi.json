@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "Mukautettu resolverin URL",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "https://-, tls://-, quic://-, udp://- tai tcp://-URL. Pelkkä isäntänimi tai IP-osoite, portin kanssa tai ilman, käyttää yllä valittua protokollaa. Resolveri voi toimia tällä tietokoneella, lähiverkossasi tai pilvessä.",
+  "settings_custom_resolver_url_hint": "https://-, tls://-, quic://-, udp://- tai tcp://-URL. Pelkkä isäntänimi tai IP-osoite, portin kanssa tai ilman, käyttää yllä valittua protokollaa; jos perässä on polku, käytetään DNS over HTTPS -yhteyttä. Resolveri voi toimia tällä tietokoneella, lähiverkossasi tai pilvessä.",
   "settings_custom_resolver_bootstrap_label": "Bootstrap-IP-osoitteet",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Osoitteet, joihin yhdistetään, kun URL nimeää isäntänimen. Antiwire ei voi selvittää oman resolverinsa isäntää, joten niitä tarvitaan jokaiselle isännälle, jota se ei jo tunne, paitsi localhostille ja .localhost-päätteisille nimille, jotka tarkoittavat tätä tietokonetta. Erota useat pilkuilla.",

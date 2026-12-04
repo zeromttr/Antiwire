@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "Vlastná URL resolvera",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "URL https://, tls://, quic://, udp:// alebo tcp://. Samotný názov hostiteľa alebo IP adresa, s portom alebo bez neho, použije protokol zvolený vyššie. Resolver môže bežať na tomto počítači, vo vašej lokálnej sieti alebo v cloude.",
+  "settings_custom_resolver_url_hint": "URL https://, tls://, quic://, udp:// alebo tcp://. Samotný názov hostiteľa alebo IP adresa, s portom alebo bez neho, použije protokol zvolený vyššie; ak nasleduje cesta, použije DNS cez HTTPS. Resolver môže bežať na tomto počítači, vo vašej lokálnej sieti alebo v cloude.",
   "settings_custom_resolver_bootstrap_label": "Bootstrap IP adresy",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Adresy, ku ktorým sa pripojí, keď URL uvádza názov hostiteľa. Antiwire nemôže vyhľadať hostiteľa vlastného resolvera, preto sú potrebné pre každého hostiteľa, ktorého ešte nepozná, okrem localhost a názvov končiacich na .localhost, ktoré označujú tento počítač. Viac adries oddeľte čiarkami.",

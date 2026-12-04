@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "Персонализиран URL на resolver",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "URL адрес с https://, tls://, quic://, udp:// или tcp://. Име на хост или IP адрес самостоятелно, със или без порт, използва протокола по-горе. Резолверът може да работи на този компютър, в локалната ви мрежа или в облака.",
+  "settings_custom_resolver_url_hint": "URL адрес с https://, tls://, quic://, udp:// или tcp://. Име на хост или IP адрес самостоятелно, със или без порт, използва протокола по-горе; последван от път, използва DNS през HTTPS. Резолверът може да работи на този компютър, в локалната ви мрежа или в облака.",
   "settings_custom_resolver_bootstrap_label": "Bootstrap IP адреси",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Адресите, към които се свързва, когато URL адресът посочва име на хост. Antiwire не може да намери хоста на собствения си резолвер, затова те са нужни за всеки хост, който още не познава, освен localhost и имената, завършващи на .localhost, които са този компютър. Разделете няколко със запетаи.",

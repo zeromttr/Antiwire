@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "URL prilagojenega resolverja",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "URL https://, tls://, quic://, udp:// ali tcp://. Samo ime gostitelja ali naslov IP, z vrati ali brez njih, uporablja zgoraj izbrani protokol. Resolver lahko teče na tem računalniku, v vašem lokalnem omrežju ali v oblaku.",
+  "settings_custom_resolver_url_hint": "URL https://, tls://, quic://, udp:// ali tcp://. Samo ime gostitelja ali naslov IP, z vrati ali brez njih, uporablja zgoraj izbrani protokol; če mu sledi pot, uporablja DNS prek HTTPS. Resolver lahko teče na tem računalniku, v vašem lokalnem omrežju ali v oblaku.",
   "settings_custom_resolver_bootstrap_label": "Zagonski naslovi IP",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Naslovi, s katerimi se poveže, ko URL navaja ime gostitelja. Antiwire ne more poiskati gostitelja lastnega resolverja, zato so potrebni za vsakega gostitelja, ki ga še ne pozna, razen za localhost in imena, ki se končajo s .localhost, saj pomenijo ta računalnik. Več naslovov ločite z vejicami.",

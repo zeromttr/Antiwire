@@ -375,6 +375,10 @@ mod tests {
         for (protocol, url) in [
             ("dot", "xyxwzlb4i56zjr3iryra.molecrab.localhost"),
             ("doq", "xyxwzlb4i56zjr3iryra.molecrab.localhost"),
+            (
+                "doh",
+                "molecrab.localhost:8443/dns-query/xyxwzlb4i56zjr3iryra",
+            ),
         ] {
             let settings = DaemonSetting {
                 dns_protocol: protocol.to_owned(),

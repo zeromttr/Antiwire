@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "URL власного резолвера",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "URL https://, tls://, quic://, udp:// або tcp://. Саме ім’я хоста чи IP-адреса, з портом або без нього, використовує протокол вище. Резолвер може працювати на цьому комп’ютері, у вашій локальній мережі або в хмарі.",
+  "settings_custom_resolver_url_hint": "URL https://, tls://, quic://, udp:// або tcp://. Саме ім’я хоста чи IP-адреса, з портом або без нього, використовує протокол вище; якщо далі йде шлях, використовується DNS через HTTPS. Резолвер може працювати на цьому комп’ютері, у вашій локальній мережі або в хмарі.",
   "settings_custom_resolver_bootstrap_label": "Bootstrap IP-адреси",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Адреси, до яких виконується підключення, коли URL вказує ім’я хоста. Antiwire не може знайти хост власного резолвера, тож вони потрібні для будь-якого хоста, якого він ще не знає, крім localhost та імен, що закінчуються на .localhost, які означають цей комп’ютер. Розділяйте кілька комами.",

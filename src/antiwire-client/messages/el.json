@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "Προσαρμοσμένο URL resolver",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "Ένα URL https://, tls://, quic://, udp:// ή tcp://. Ένα σκέτο όνομα κεντρικού υπολογιστή ή μια διεύθυνση IP, με ή χωρίς θύρα, χρησιμοποιεί το παραπάνω πρωτόκολλο. Ο επιλυτής μπορεί να εκτελείται σε αυτόν τον υπολογιστή, στο τοπικό σας δίκτυο ή στο cloud.",
+  "settings_custom_resolver_url_hint": "Ένα URL https://, tls://, quic://, udp:// ή tcp://. Ένα σκέτο όνομα κεντρικού υπολογιστή ή μια διεύθυνση IP, με ή χωρίς θύρα, χρησιμοποιεί το παραπάνω πρωτόκολλο· αν ακολουθεί διαδρομή, χρησιμοποιεί DNS μέσω HTTPS. Ο επιλυτής μπορεί να εκτελείται σε αυτόν τον υπολογιστή, στο τοπικό σας δίκτυο ή στο cloud.",
   "settings_custom_resolver_bootstrap_label": "Διευθύνσεις IP εκκίνησης",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Οι διευθύνσεις στις οποίες γίνεται σύνδεση όταν το URL αναφέρει όνομα κεντρικού υπολογιστή. Το Antiwire δεν μπορεί να επιλύσει τον κεντρικό υπολογιστή του δικού του επιλυτή, οπότε χρειάζονται για κάθε κεντρικό υπολογιστή που δεν γνωρίζει ήδη, εκτός από το localhost και τα ονόματα που τελειώνουν σε .localhost, που είναι αυτός ο υπολογιστής. Διαχωρίστε πολλές με κόμματα.",

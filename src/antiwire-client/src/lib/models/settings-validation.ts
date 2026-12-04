@@ -18,12 +18,14 @@ const RESOLVER_SCHEMES: ReadonlySet<string> = new Set([
  * A DNS upstream the daemon can dial, or empty (the provider's default is used): an
  * `https://` URL for DNS over HTTPS, `tls://` or `dot://` for DNS over TLS, `quic://`
  * for DNS over QUIC, `udp://` or `tcp://` for plain DNS, or a bare `host` or
- * `host:port` on the selected protocol. The daemon refuses plain `http://`.
+ * `host:port` on the selected protocol. A bare entry with a path is an `https://`
+ * URL, as the daemon reads it. The daemon refuses plain `http://`.
  */
 export function isValidOptionalResolverUrl(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return true;
   if (!trimmed.includes('://')) {
+    if (trimmed.includes('/')) return isValidOptionalResolverUrl(`https://${trimmed}`);
     const port = /:(\d{1,5})$/.exec(trimmed);
     const host = port ? trimmed.slice(0, port.index) : trimmed;
     return isValidOptionalHostname(host) && (!port || isValidPort(Number(port[1])));

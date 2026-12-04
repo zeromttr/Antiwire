@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "Anpassad resolver-URL",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "En https://-, tls://-, quic://-, udp://- eller tcp://-URL. Ett värdnamn eller en IP-adress för sig, med eller utan port, använder protokollet ovan. Resolvern kan köras på den här datorn, i ditt lokala nätverk eller i molnet.",
+  "settings_custom_resolver_url_hint": "En https://-, tls://-, quic://-, udp://- eller tcp://-URL. Ett värdnamn eller en IP-adress för sig, med eller utan port, använder protokollet ovan; följt av en sökväg används DNS över HTTPS. Resolvern kan köras på den här datorn, i ditt lokala nätverk eller i molnet.",
   "settings_custom_resolver_bootstrap_label": "Bootstrap-IP-adresser",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Adresserna som ansluts till när URL:en anger ett värdnamn. Antiwire kan inte slå upp värden för sin egen resolver, så de behövs för alla värdar den inte redan känner till, utom localhost och namn som slutar på .localhost, som är den här datorn. Separera flera med kommatecken.",

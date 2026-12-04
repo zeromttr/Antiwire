@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "Kohandatud resolveri URL",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "https://, tls://, quic://, udp:// või tcp:// URL. Pelgalt hosti nimi või IP-aadress, pordiga või ilma, kasutab ülal valitud protokolli. Resolver võib töötada selles arvutis, sinu kohtvõrgus või pilves.",
+  "settings_custom_resolver_url_hint": "https://, tls://, quic://, udp:// või tcp:// URL. Pelgalt hosti nimi või IP-aadress, pordiga või ilma, kasutab ülal valitud protokolli; kui sellele järgneb tee, kasutatakse DNS-i üle HTTPS-i. Resolver võib töötada selles arvutis, sinu kohtvõrgus või pilves.",
   "settings_custom_resolver_bootstrap_label": "Alglaadimise IP-aadressid",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Aadressid, millega ühendutakse, kui URL nimetab hosti nime. Antiwire ei saa oma resolveri hosti üles otsida, seega on need vajalikud iga hosti jaoks, mida ta veel ei tea, välja arvatud localhost ja .localhost-lõpulised nimed, mis tähistavad seda arvutit. Eralda mitu komadega.",

@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "Brugerdefineret resolver-URL",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "En https://-, tls://-, quic://-, udp://- eller tcp://-URL. Et værtsnavn eller en IP-adresse alene, med eller uden port, bruger protokollen ovenfor. Resolveren kan køre på denne computer, på dit lokale netværk eller i skyen.",
+  "settings_custom_resolver_url_hint": "En https://-, tls://-, quic://-, udp://- eller tcp://-URL. Et værtsnavn eller en IP-adresse alene, med eller uden port, bruger protokollen ovenfor; efterfulgt af en sti bruger det DNS over HTTPS. Resolveren kan køre på denne computer, på dit lokale netværk eller i skyen.",
   "settings_custom_resolver_bootstrap_label": "Bootstrap-IP-adresser",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "De adresser, der forbindes til, når URL'en angiver et værtsnavn. Antiwire kan ikke slå værten for sin egen resolver op, så de er nødvendige for enhver vært, den ikke allerede kender, undtagen localhost og navne, der ender på .localhost, som er denne computer. Adskil flere med kommaer.",

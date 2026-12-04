@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "Egyéni resolver URL",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "Egy https://, tls://, quic://, udp:// vagy tcp:// URL. Egy önmagában megadott gazdagépnév vagy IP-cím, porttal vagy anélkül, a fent kiválasztott protokollt használja. A resolver futhat ezen a számítógépen, a helyi hálózaton vagy a felhőben.",
+  "settings_custom_resolver_url_hint": "Egy https://, tls://, quic://, udp:// vagy tcp:// URL. Egy önmagában megadott gazdagépnév vagy IP-cím, porttal vagy anélkül, a fent kiválasztott protokollt használja; ha útvonal követi, HTTPS-en keresztüli DNS-t használ. A resolver futhat ezen a számítógépen, a helyi hálózaton vagy a felhőben.",
   "settings_custom_resolver_bootstrap_label": "Bootstrap IP-címek",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "A címek, amelyekhez csatlakozik, ha az URL gazdagépnevet ad meg. Az Antiwire nem tudja feloldani a saját resolverének gazdagépét, ezért ezek minden olyan gazdagéphez szükségesek, amelyet még nem ismer, kivéve a localhost nevet és a .localhost végű neveket, amelyek ezt a számítógépet jelentik. Több címet vesszővel válasszon el.",

@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "Prilagođeni URL resolvera",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "URL https://, tls://, quic://, udp:// ili tcp://. Sam naziv hosta ili IP adresa, s portom ili bez njega, koristi gore odabrani protokol. Resolver može raditi na ovom računalu, u vašoj lokalnoj mreži ili u oblaku.",
+  "settings_custom_resolver_url_hint": "URL https://, tls://, quic://, udp:// ili tcp://. Sam naziv hosta ili IP adresa, s portom ili bez njega, koristi gore odabrani protokol; ako slijedi putanja, koristi DNS preko HTTPS-a. Resolver može raditi na ovom računalu, u vašoj lokalnoj mreži ili u oblaku.",
   "settings_custom_resolver_bootstrap_label": "Bootstrap IP adrese",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Adrese na koje se spaja kada URL navodi naziv hosta. Antiwire ne može razriješiti host vlastitog resolvera, pa su potrebne za svaki host koji još ne poznaje, osim za localhost i nazive koji završavaju na .localhost, a koji označuju ovo računalo. Više adresa odvojite zarezima.",

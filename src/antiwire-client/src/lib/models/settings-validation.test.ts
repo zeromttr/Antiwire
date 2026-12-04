@@ -35,10 +35,16 @@ describe('settings validation', () => {
       '10.0.0.53:53',
       'xyxwzlb4i56zjr3iryra.molecrab.localhost',
       'dns.example.com:8853',
+      'molecrab.localhost:8443/dns-query/xyxwzlb4i56zjr3iryra',
     ]) {
       expect(isValidOptionalResolverUrl(url)).toBe(true);
     }
-    for (const url of ['http://dns.example.com', 'ftp://192.168.1.10', 'udp://']) {
+    for (const url of [
+      'http://dns.example.com',
+      'ftp://192.168.1.10',
+      'udp://',
+      'dns example.com/dns-query',
+    ]) {
       expect(isValidOptionalResolverUrl(url)).toBe(false);
     }
   });

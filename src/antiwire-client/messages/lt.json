@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "Pasirinktinis resolver URL",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "https://, tls://, quic://, udp:// arba tcp:// URL. Vienas pagrindinio kompiuterio vardas ar IP adresas, su prievadu arba be jo, naudoja aukščiau pasirinktą protokolą. Vardų sprendiklis gali veikti šiame kompiuteryje, jūsų vietiniame tinkle arba debesyje.",
+  "settings_custom_resolver_url_hint": "https://, tls://, quic://, udp:// arba tcp:// URL. Vienas pagrindinio kompiuterio vardas ar IP adresas, su prievadu arba be jo, naudoja aukščiau pasirinktą protokolą; jei po jo eina kelias, naudojamas DNS per HTTPS. Vardų sprendiklis gali veikti šiame kompiuteryje, jūsų vietiniame tinkle arba debesyje.",
   "settings_custom_resolver_bootstrap_label": "Pradiniai IP adresai",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Adresai, prie kurių jungiamasi, kai URL nurodo pagrindinio kompiuterio vardą. „Antiwire“ negali surasti savo vardų sprendiklio pagrindinio kompiuterio, todėl jų reikia bet kuriam dar nežinomam pagrindiniam kompiuteriui, išskyrus localhost ir vardus, kurie baigiasi .localhost ir reiškia šį kompiuterį. Kelis atskirkite kableliais.",

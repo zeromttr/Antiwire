@@ -295,7 +295,7 @@
   "settings_custom_resolver_url_label": "URL de resolver personalizado",
   "settings_custom_resolver_url_placeholder": "https://dns.example.com/dns-query",
   "settings_custom_resolver_host_placeholder": "dns.example.com",
-  "settings_custom_resolver_url_hint": "Um URL https://, tls://, quic://, udp:// ou tcp://. Um nome de anfitrião ou endereço IP sozinho, com ou sem porta, usa o protocolo acima. O resolvedor pode estar neste computador, na sua rede local ou na nuvem.",
+  "settings_custom_resolver_url_hint": "Um URL https://, tls://, quic://, udp:// ou tcp://. Um nome de anfitrião ou endereço IP sozinho, com ou sem porta, usa o protocolo acima; seguido de um caminho, usa DNS sobre HTTPS. O resolvedor pode estar neste computador, na sua rede local ou na nuvem.",
   "settings_custom_resolver_bootstrap_label": "Endereços IP de arranque",
   "settings_custom_resolver_bootstrap_placeholder": "203.0.113.5, 2001:db8::5",
   "settings_custom_resolver_bootstrap_hint": "Os endereços aos quais ligar quando o URL indica um nome de anfitrião. O Antiwire não consegue resolver o anfitrião do seu próprio resolvedor, por isso são necessários para qualquer anfitrião que ainda não conheça, exceto localhost e os nomes terminados em .localhost, que são este computador. Separe vários com vírgulas.",

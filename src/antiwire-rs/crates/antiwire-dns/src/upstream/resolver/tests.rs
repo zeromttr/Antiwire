@@ -1424,6 +1424,37 @@ fn a_localhost_name_is_dialled_on_loopback() {
     );
 }
 
+/// Without a scheme, a path makes the entry a `DoH` URL: only `DoH` has paths.
+/// `DoH3` keeps HTTP/3; every other protocol selected gives way to `DoH`.
+#[test]
+fn a_host_with_a_path_and_no_scheme_is_doh() {
+    const UPSTREAM: &str = "molecrab.localhost:8443/dns-query/xyxwzlb4i56zjr3iryra";
+    for (selected, dialled) in [
+        (DnsProtocol::Https, DnsProtocol::Https),
+        (DnsProtocol::H3, DnsProtocol::H3),
+        (DnsProtocol::Tls, DnsProtocol::Https),
+        (DnsProtocol::Quic, DnsProtocol::Https),
+    ] {
+        let endpoints = parse_upstream_endpoints(UPSTREAM, selected, &[]).expect("parse");
+        assert_eq!(
+            endpoints.iter().map(|e| e.socket_addr).collect::<Vec<_>>(),
+            [
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 8443)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, 8443)),
+            ],
+            "{selected:?}"
+        );
+        for endpoint in &endpoints {
+            assert_eq!(endpoint.protocol, dialled, "{selected:?}");
+            assert_eq!(endpoint.tls_dns_name.as_deref(), Some("molecrab.localhost"));
+            assert_eq!(
+                endpoint.http_endpoint.as_deref(),
+                Some("/dns-query/xyxwzlb4i56zjr3iryra")
+            );
+        }
+    }
+}
+
 /// Plain DNS to `localhost` on port 53 would be this resolver asking itself.
 #[test]
 fn a_localhost_name_on_this_resolvers_port_is_refused() {
