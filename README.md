@@ -25,8 +25,9 @@ Antiwire is at version `0.1.0` and under active development.
 - Live traffic, active connections per application, and connection history.
 - Firewall rules for domains, IP addresses, CIDR ranges, and countries, and on Windows for
   applications.
-- DNS filtering with encrypted upstreams (DoH, DoT, DoQ), optional community blocklists, and
-  optional blocking of newly registered domains.
+- DNS filtering with encrypted upstreams (DoH, DoT, DoQ) or a resolver of your own, on this
+  computer, your network, or a server, optional community blocklists, and optional blocking of
+  newly registered domains.
 - GeoIP lookup, local network mapping, activity analytics, and on-demand packet capture.
 - Optional SIEM forwarding (Wazuh, syslog, HTTP webhook).
 - Everything is stored locally, with sensitive settings encrypted.
@@ -267,7 +268,7 @@ These are the only connections Antiwire makes to the internet.
 
 | What | Where to | What is sent | Why |
 | --- | --- | --- | --- |
-| Encrypted DNS | Cloudflare (`1.1.1.1`) by default; you can pick another provider | The domain names your computer looks up | Resolves domains privately over DNS-over-HTTPS instead of plain DNS |
+| Encrypted DNS | Cloudflare (`1.1.1.1`) by default; you can pick another provider, or enter a resolver of your own on this computer, your network, or a server | The domain names your computer looks up | Resolves domains privately over DNS-over-HTTPS instead of plain DNS. A resolver of your own is reached at the URL and bootstrap addresses you enter, and gets your lookups unencrypted if you choose `udp://` or `tcp://`, or open to anyone on the path if you skip its certificate check |
 | Update check (release builds) | `github.com`, which serves the files from `*.githubusercontent.com` | Nothing | Reads the signed release manifests of your update channel and the more stable ones, every 6 hours. Nothing is downloaded or installed until you click Install |
 
 **Only if you turn it on**

@@ -3,6 +3,7 @@ import { m } from '#lib/i18n/messages.ts';
 import { resetPowerUserOptions } from '#lib/models/settings-mapper.ts';
 import {
   applyDnsProtocol,
+  customBootstrapInvalid,
   customResolverInvalid,
   dnsProtocol,
   dnsProviderOptionList,
@@ -117,6 +118,10 @@ export class SettingsWorkspace extends TrackedReactive {
 
   get customResolverInvalid() {
     return customResolverInvalid(this.settings);
+  }
+
+  get customBootstrapInvalid() {
+    return customBootstrapInvalid(this.settings);
   }
 
   get siemHostInvalid() {

@@ -90,6 +90,12 @@ export function normalizeSettings(data: SettingsDto & Record<string, unknown>): 
     dohBlockingEnabled: bool(data, 'dohBlockingEnabled', 'doh_blocking_enabled'),
     dohProvider: str(data, 'dohProvider', 'doh_provider'),
     dohCustomUrl: str(data, 'dohCustomUrl', 'doh_custom_url'),
+    dohCustomBootstrap: str(data, 'dohCustomBootstrap', 'doh_custom_bootstrap'),
+    dohCustomSkipCertVerification: bool(
+      data,
+      'dohCustomSkipCertVerification',
+      'doh_custom_skip_cert_verification',
+    ),
     dnsResolverEnabled: bool(data, 'dnsResolverEnabled', 'dns_resolver_enabled'),
     dnsProtocol: str(data, 'dnsProtocol', 'dns_protocol') || 'doh',
     wazuhTransport: str(data, 'wazuhTransport', 'wazuh_transport'),

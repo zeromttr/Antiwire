@@ -253,6 +253,10 @@ export interface SettingsDto {
   dohBlockingEnabled: boolean;
   dohProvider: string;
   dohCustomUrl: string;
+  /** With a custom provider: the IP addresses to dial for the host its URL names, separated by commas. */
+  dohCustomBootstrap: string;
+  /** With a custom provider: accept its certificate unchecked, so a self-signed one can be used. */
+  dohCustomSkipCertVerification: boolean;
   dnsResolverEnabled: boolean;
   dnsProtocol: string;
   wazuhTransport: string;

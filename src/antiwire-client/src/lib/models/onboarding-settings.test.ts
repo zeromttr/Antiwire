@@ -45,6 +45,8 @@ const settings: SettingsDto = {
   dohBlockingEnabled: false,
   dohProvider: 'google',
   dohCustomUrl: '',
+  dohCustomBootstrap: '',
+  dohCustomSkipCertVerification: false,
   dnsResolverEnabled: true,
   dnsProtocol: 'doh',
   wazuhTransport: '',

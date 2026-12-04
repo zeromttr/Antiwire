@@ -48,6 +48,8 @@ export const SETTINGS_FIELDS = {
   dohBlockingEnabled: 'bool',
   dohProvider: 'string',
   dohCustomUrl: 'string',
+  dohCustomBootstrap: 'string',
+  dohCustomSkipCertVerification: 'bool',
   dnsResolverEnabled: 'bool',
   dnsProtocol: 'string',
   wazuhTransport: 'string',

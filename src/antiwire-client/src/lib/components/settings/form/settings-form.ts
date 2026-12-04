@@ -2,6 +2,7 @@ import type { SettingsDto } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
 import { providerOptionsForProtocol } from '#lib/models/dns-providers.ts';
 import {
+  isValidOptionalAddressList,
   isValidOptionalHostname,
   isValidOptionalHttpUrl,
   isValidOptionalResolverUrl,
@@ -68,6 +69,15 @@ export function customResolverInvalid(settings: SettingsDto | null): boolean {
   );
 }
 
+export function customBootstrapInvalid(settings: SettingsDto | null): boolean {
+  return (
+    settings != null &&
+    settings.dnsResolverEnabled &&
+    settings.dohProvider === 'custom' &&
+    !isValidOptionalAddressList(settings.dohCustomBootstrap)
+  );
+}
+
 function validRetentionDays(days: number): boolean {
   return Number.isInteger(days) && days >= 1;
 }
@@ -114,6 +124,7 @@ export function settingsFieldsValid(settings: SettingsDto | null): boolean {
     !retentionDaysInvalid(settings) &&
     !scanIntervalInvalid(settings) &&
     !customResolverInvalid(settings) &&
+    !customBootstrapInvalid(settings) &&
     !siemHostInvalid(settings) &&
     !siemPortInvalid(settings) &&
     !siemUrlInvalid(settings)

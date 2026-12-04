@@ -7,6 +7,7 @@ import {
   DEFAULT_DNS_PROVIDER,
   DOQ_FALLBACK_PROVIDER,
   applyDnsProtocol,
+  customBootstrapInvalid,
   customResolverInvalid,
   dnsProtocol,
   dnsProviderOptionList,
@@ -60,6 +61,8 @@ function dto(overrides: Partial<SettingsDto> = {}): SettingsDto {
     dohBlockingEnabled: false,
     dohProvider: 'cloudflare',
     dohCustomUrl: '',
+    dohCustomBootstrap: '',
+    dohCustomSkipCertVerification: false,
     dnsResolverEnabled: true,
     dnsProtocol: 'doh',
     wazuhTransport: '',
@@ -151,6 +154,7 @@ describe('settings DNS helpers', () => {
 describe('settings field validity and save chrome', () => {
   test('treats a missing settings object as valid', () => {
     expect(customResolverInvalid(null)).toBe(false);
+    expect(customBootstrapInvalid(null)).toBe(false);
     expect(siemHostInvalid(null)).toBe(false);
     expect(siemPortInvalid(null)).toBe(false);
     expect(siemUrlInvalid(null)).toBe(false);
@@ -168,10 +172,22 @@ describe('settings field validity and save chrome', () => {
     expect(custom('https://dns.example.com/dns-query')).toBe(false);
     expect(custom('tls://dns.example.com:853')).toBe(false);
     expect(custom('quic://resolver.example.com')).toBe(false);
+    expect(custom('udp://192.168.1.10')).toBe(false);
+    expect(custom('tcp://127.0.0.1:5335')).toBe(false);
     expect(custom('dns.example.com:853')).toBe(false);
     // The resolver's fields are hidden while it is off.
     expect(custom('not a url', { dnsResolverEnabled: false })).toBe(false);
     expect(customResolverInvalid(dto({ dohProvider: 'cloudflare', dohCustomUrl: 'nope' }))).toBe(
+      false,
+    );
+    const bootstrap = (dohCustomBootstrap: string, extra: Partial<SettingsDto> = {}) =>
+      customBootstrapInvalid(dto({ dohProvider: 'custom', dohCustomBootstrap, ...extra }));
+    expect(bootstrap('')).toBe(false);
+    expect(bootstrap('203.0.113.5, 2001:db8::5')).toBe(false);
+    expect(bootstrap('resolver.lan')).toBe(true);
+    expect(bootstrap('resolver.lan', { dnsResolverEnabled: false })).toBe(false);
+    expect(bootstrap('resolver.lan', { dohProvider: 'quad9' })).toBe(false);
+    expect(settingsFieldsValid(dto({ dohProvider: 'custom', dohCustomBootstrap: 'x' }))).toBe(
       false,
     );
     const syslog = { siemSyslogEnabled: true };

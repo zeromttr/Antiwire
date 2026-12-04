@@ -77,19 +77,43 @@ export function SettingsDnsPanel({ set, settings }: Props) {
               </p>
             </div>
             {settings.dohProvider === 'custom' && (
-              <div className="field">
-                <SettingsFieldLabel
-                  htmlFor="doh-custom-url"
-                  label={m.settings_custom_resolver_url_label()}
+              <>
+                <div className="field">
+                  <SettingsFieldLabel
+                    htmlFor="doh-custom-url"
+                    label={m.settings_custom_resolver_url_label()}
+                  />
+                  <SettingsInput
+                    id="doh-custom-url"
+                    value={settings.dohCustomUrl}
+                    invalid={set.customResolverInvalid}
+                    onInput={(e) => set.patch('dohCustomUrl', e.currentTarget.value)}
+                    placeholder={m.settings_custom_resolver_url_placeholder()}
+                  />
+                  <p className="field-hint">{m.settings_custom_resolver_url_hint()}</p>
+                </div>
+                <div className="field">
+                  <SettingsFieldLabel
+                    htmlFor="doh-custom-bootstrap"
+                    label={m.settings_custom_resolver_bootstrap_label()}
+                  />
+                  <SettingsInput
+                    id="doh-custom-bootstrap"
+                    value={settings.dohCustomBootstrap}
+                    invalid={set.customBootstrapInvalid}
+                    onInput={(e) => set.patch('dohCustomBootstrap', e.currentTarget.value)}
+                    placeholder={m.settings_custom_resolver_bootstrap_placeholder()}
+                  />
+                  <p className="field-hint">{m.settings_custom_resolver_bootstrap_hint()}</p>
+                </div>
+                <ToggleRow
+                  label={m.settings_custom_resolver_skip_cert_label()}
+                  description={m.settings_custom_resolver_skip_cert_desc()}
+                  warning={m.settings_custom_resolver_skip_cert_warning()}
+                  checked={settings.dohCustomSkipCertVerification}
+                  onCheckedChange={(v) => set.patch('dohCustomSkipCertVerification', v)}
                 />
-                <SettingsInput
-                  id="doh-custom-url"
-                  value={settings.dohCustomUrl}
-                  invalid={set.customResolverInvalid}
-                  onInput={(e) => set.patch('dohCustomUrl', e.currentTarget.value)}
-                  placeholder={m.settings_custom_resolver_url_placeholder()}
-                />
-              </div>
+              </>
             )}
           </>
         )}

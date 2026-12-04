@@ -42,6 +42,8 @@ function dto(overrides: Partial<SettingsDto> = {}): SettingsDto {
     dohBlockingEnabled: false,
     dohProvider: 'cloudflare',
     dohCustomUrl: '',
+    dohCustomBootstrap: '',
+    dohCustomSkipCertVerification: false,
     dnsResolverEnabled: true,
     dnsProtocol: 'doh',
     wazuhTransport: '',

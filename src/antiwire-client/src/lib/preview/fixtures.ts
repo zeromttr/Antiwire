@@ -159,6 +159,8 @@ export function createFixtures(now: number) {
     dohBlockingEnabled: true,
     dohProvider: 'cloudflare',
     dohCustomUrl: '',
+    dohCustomBootstrap: '',
+    dohCustomSkipCertVerification: false,
     dnsResolverEnabled: true,
     dnsProtocol: 'doh',
     wazuhTransport: 'file',

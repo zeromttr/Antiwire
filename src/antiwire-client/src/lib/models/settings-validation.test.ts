@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  isValidOptionalAddressList,
   isValidOptionalHostname,
   isValidOptionalHttpUrl,
+  isValidOptionalResolverUrl,
   isValidPort,
 } from './settings-validation';
 
@@ -20,6 +22,33 @@ describe('settings validation', () => {
     expect(isValidOptionalHostname('[::1]')).toBe(true);
     expect(isValidOptionalHostname('https://siem.internal')).toBe(false);
     expect(isValidOptionalHostname('host/path')).toBe(false);
+  });
+
+  it('accepts resolver urls on every transport the daemon dials', () => {
+    for (const url of [
+      '',
+      'https://dns.example.com/dns-query',
+      'tls://192.168.1.10',
+      'quic://dns.example.com:8853',
+      'udp://192.168.1.10',
+      'tcp://127.0.0.1:5335',
+      '10.0.0.53:53',
+    ]) {
+      expect(isValidOptionalResolverUrl(url)).toBe(true);
+    }
+    for (const url of ['http://dns.example.com', 'ftp://192.168.1.10', 'udp://']) {
+      expect(isValidOptionalResolverUrl(url)).toBe(false);
+    }
+  });
+
+  it('accepts lists of IP addresses, and nothing else', () => {
+    expect(isValidOptionalAddressList('')).toBe(true);
+    expect(isValidOptionalAddressList('203.0.113.5')).toBe(true);
+    expect(isValidOptionalAddressList('203.0.113.5, 2001:db8::5')).toBe(true);
+    expect(isValidOptionalAddressList(' 203.0.113.5 [2001:db8::5],')).toBe(true);
+    expect(isValidOptionalAddressList('203.0.113.5, resolver.lan')).toBe(false);
+    expect(isValidOptionalAddressList('203.0.113.5:53')).toBe(false);
+    expect(isValidOptionalAddressList('256.0.0.1')).toBe(false);
   });
 
   it('accepts TCP/UDP ports in the 1-65535 range', () => {

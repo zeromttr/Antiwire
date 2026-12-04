@@ -5,13 +5,20 @@ export function isValidOptionalHttpUrl(value: string): boolean {
   return isValidBlocklistUrl(value);
 }
 
-const RESOLVER_SCHEMES: ReadonlySet<string> = new Set(['https:', 'tls:', 'dot:', 'quic:']);
+const RESOLVER_SCHEMES: ReadonlySet<string> = new Set([
+  'https:',
+  'tls:',
+  'dot:',
+  'quic:',
+  'udp:',
+  'tcp:',
+]);
 
 /**
  * A DNS upstream the daemon can dial, or empty (the provider's default is used): an
  * `https://` URL for DNS over HTTPS, `tls://` or `dot://` for DNS over TLS, `quic://`
- * for DNS over QUIC, or a bare `host` or `host:port` on the selected protocol. The
- * daemon refuses plain `http://`.
+ * for DNS over QUIC, `udp://` or `tcp://` for plain DNS, or a bare `host` or
+ * `host:port` on the selected protocol. The daemon refuses plain `http://`.
  */
 export function isValidOptionalResolverUrl(value: string): boolean {
   const trimmed = value.trim();
@@ -27,6 +34,20 @@ export function isValidOptionalResolverUrl(value: string): boolean {
   } catch {
     return false;
   }
+}
+
+/**
+ * IP addresses separated by commas or spaces, an IPv6 one bracketed or not, or empty
+ * (an optional field). The daemon dials a custom resolver's host at these.
+ */
+export function isValidOptionalAddressList(value: string): boolean {
+  return value
+    .split(/[\s,]+/)
+    .filter((entry) => entry !== '')
+    .every((entry) => {
+      const bare = entry.startsWith('[') && entry.endsWith(']') ? entry.slice(1, -1) : entry;
+      return isIpv4(bare) || isIpv6(bare);
+    });
 }
 
 /** Hostname, IPv4, or bracketed IPv6 — empty is valid for an optional field. */
