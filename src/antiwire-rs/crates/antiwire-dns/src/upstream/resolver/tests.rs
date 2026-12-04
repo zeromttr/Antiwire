@@ -2,7 +2,7 @@
 
 mod backpressure;
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1353,6 +1353,92 @@ fn bootstrap_addresses_do_not_replace_an_address_in_the_url() {
         endpoints[0].socket_addr,
         "192.168.1.10:853".parse().unwrap()
     );
+}
+
+/// A `localhost` name is this host, so a resolver there needs no bootstrap
+/// address. Without a scheme it rides the selected protocol, and the handshake
+/// names the host, which a local proxy may pick its upstream by.
+#[test]
+fn a_localhost_name_is_dialled_on_loopback() {
+    const HOST: &str = "xyxwzlb4i56zjr3iryra.molecrab.localhost";
+    let tls = Some(HOST);
+    for (upstream, selected, dialled, port, tls_name) in [
+        (
+            HOST.to_owned(),
+            DnsProtocol::Tls,
+            DnsProtocol::Tls,
+            853,
+            tls,
+        ),
+        (
+            HOST.to_owned(),
+            DnsProtocol::Quic,
+            DnsProtocol::Quic,
+            853,
+            tls,
+        ),
+        (
+            format!("{HOST}:8853"),
+            DnsProtocol::Quic,
+            DnsProtocol::Quic,
+            8853,
+            tls,
+        ),
+        (
+            format!("tls://{HOST}"),
+            DnsProtocol::Https,
+            DnsProtocol::Tls,
+            853,
+            tls,
+        ),
+        (
+            "LocalHost:5353".to_owned(),
+            DnsProtocol::Udp,
+            DnsProtocol::Udp,
+            5353,
+            None,
+        ),
+    ] {
+        let endpoints = parse_upstream_endpoints(&upstream, selected, &[]).expect(&upstream);
+        let addresses: Vec<SocketAddr> = endpoints.iter().map(|e| e.socket_addr).collect();
+        assert_eq!(
+            addresses,
+            [
+                SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+                SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+            ],
+            "{upstream}"
+        );
+        for endpoint in &endpoints {
+            assert_eq!(endpoint.protocol, dialled, "{upstream}");
+            assert_eq!(endpoint.tls_dns_name.as_deref(), tls_name, "{upstream}");
+        }
+    }
+
+    let endpoints = parse_upstream_endpoints(HOST, DnsProtocol::Tls, &["127.0.0.2".to_owned()])
+        .expect("bootstrap");
+    assert_eq!(
+        endpoints.iter().map(|e| e.socket_addr).collect::<Vec<_>>(),
+        [SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), 853))],
+        "bootstrap addresses still come first"
+    );
+}
+
+/// Plain DNS to `localhost` on port 53 would be this resolver asking itself.
+#[test]
+fn a_localhost_name_on_this_resolvers_port_is_refused() {
+    let error =
+        parse_upstream_endpoints("localhost", DnsProtocol::Udp, &[]).expect_err("own address");
+    assert!(error.to_string().contains("own address"), "{error}");
+}
+
+/// Only `localhost` and the names below it are this host.
+#[test]
+fn a_name_that_only_mentions_localhost_still_needs_bootstrap_addresses() {
+    for upstream in ["localhost.example.test", "notlocalhost"] {
+        let error = parse_upstream_endpoints(upstream, DnsProtocol::Tls, &[]).expect_err(upstream);
+        assert!(error.to_string().contains("bootstrap"), "{error}");
+    }
 }
 
 #[test]

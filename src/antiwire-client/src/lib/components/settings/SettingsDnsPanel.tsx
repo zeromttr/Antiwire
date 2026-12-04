@@ -88,7 +88,11 @@ export function SettingsDnsPanel({ set, settings }: Props) {
                     value={settings.dohCustomUrl}
                     invalid={set.customResolverInvalid}
                     onInput={(e) => set.patch('dohCustomUrl', e.currentTarget.value)}
-                    placeholder={m.settings_custom_resolver_url_placeholder()}
+                    placeholder={
+                      set.dnsProtocol === 'dot' || set.dnsProtocol === 'doq'
+                        ? m.settings_custom_resolver_host_placeholder()
+                        : m.settings_custom_resolver_url_placeholder()
+                    }
                   />
                   <p className="field-hint">{m.settings_custom_resolver_url_hint()}</p>
                 </div>

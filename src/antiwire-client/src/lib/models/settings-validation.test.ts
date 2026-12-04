@@ -33,6 +33,8 @@ describe('settings validation', () => {
       'udp://192.168.1.10',
       'tcp://127.0.0.1:5335',
       '10.0.0.53:53',
+      'xyxwzlb4i56zjr3iryra.molecrab.localhost',
+      'dns.example.com:8853',
     ]) {
       expect(isValidOptionalResolverUrl(url)).toBe(true);
     }

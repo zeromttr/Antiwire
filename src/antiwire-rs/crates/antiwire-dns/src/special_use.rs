@@ -217,7 +217,9 @@ pub(crate) fn match_special_use_domain(
     ))
 }
 
-fn is_localhost(domain: &str) -> bool {
+/// Whether `domain` is `localhost` or a name below it, which always means this
+/// host (RFC 6761 §6.3).
+pub(crate) fn is_localhost(domain: &str) -> bool {
     is_at_or_below(domain, "localhost")
 }
 

@@ -1,6 +1,6 @@
 //! Configured-upstream parsing into dialable endpoints.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -9,6 +9,7 @@ use url::Url;
 
 use crate::listener::{dns_listen_addr, dns_listen_addr_v6};
 use crate::settings::DnsProtocol;
+use crate::special_use::is_localhost;
 use crate::{DnsError, Result};
 
 use super::super::providers::{bootstrap_ipv4_for_host, tls_name_for_address};
@@ -233,9 +234,8 @@ fn parse_url_upstream(
     )
 }
 
-/// The endpoints for `host` on `port`. An address is dialled as it is. A host is
-/// dialled at `bootstrap` when that is not empty, and otherwise at the addresses
-/// its resolver service publishes; the handshake still names the host.
+/// The endpoints for `host` on `port`. An address is dialled as it is, and a
+/// host at its [`host_addresses`]; the handshake still names the host.
 fn expand_host_endpoints(
     host: &str,
     port: u16,
@@ -280,7 +280,8 @@ fn expand_host_endpoints(
 ///
 /// System DNS points at this resolver once it runs, so it cannot look up its
 /// own upstream: a host is dialled at the bootstrap addresses the user gave for
-/// it, or else at those its resolver service publishes.
+/// it, or else at those its resolver service publishes. A `localhost` name needs
+/// neither: it is this host's loopback addresses, as this resolver answers it.
 fn host_addresses(host: &str, bootstrap: &[String]) -> Result<Vec<IpAddr>> {
     if !bootstrap.is_empty() {
         return bootstrap
@@ -292,6 +293,9 @@ fn host_addresses(host: &str, bootstrap: &[String]) -> Result<Vec<IpAddr>> {
                 })
             })
             .collect();
+    }
+    if is_localhost(host) {
+        return Ok(vec![Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into()]);
     }
     let published = bootstrap_ipv4_for_host(host).ok_or_else(|| {
         DnsError::Config(format!(

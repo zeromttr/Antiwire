@@ -369,4 +369,20 @@ mod tests {
             .expect_err("a bootstrap entry must be an address");
         assert!(error.contains("resolver.lan"), "{error}");
     }
+
+    #[test]
+    fn a_localhost_resolver_needs_no_scheme_or_bootstrap_addresses() {
+        for (protocol, url) in [
+            ("dot", "xyxwzlb4i56zjr3iryra.molecrab.localhost"),
+            ("doq", "xyxwzlb4i56zjr3iryra.molecrab.localhost"),
+        ] {
+            let settings = DaemonSetting {
+                dns_protocol: protocol.to_owned(),
+                doh_provider: "custom".to_owned(),
+                doh_custom_url: url.to_owned(),
+                ..DaemonSetting::default()
+            };
+            assert!(validate(&settings).is_ok(), "{protocol} {url}");
+        }
+    }
 }
