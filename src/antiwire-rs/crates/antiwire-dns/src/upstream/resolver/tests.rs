@@ -1185,3 +1185,61 @@ fn plain_http_upstream_is_a_config_error() {
         .expect_err("http upstream refused");
     assert!(error.to_string().contains("https://"), "{error}");
 }
+
+/// A resolver on this host or the local network often speaks only plain DNS.
+/// Its scheme says so, whatever transport the settings name.
+#[test]
+fn udp_and_tcp_urls_are_plain_dns_on_port_53() {
+    for (url, protocol, address) in [
+        ("udp://192.168.1.10", DnsProtocol::Udp, "192.168.1.10:53"),
+        ("tcp://192.168.1.10", DnsProtocol::Tcp, "192.168.1.10:53"),
+        ("udp://127.0.0.1:5335", DnsProtocol::Udp, "127.0.0.1:5335"),
+        ("tcp://[fd00::53]:5353", DnsProtocol::Tcp, "[fd00::53]:5353"),
+    ] {
+        let endpoints = parse_upstream_endpoints(url, DnsProtocol::Https).expect(url);
+        assert_eq!(endpoints.len(), 1, "{url}");
+        assert_eq!(endpoints[0].protocol, protocol, "{url}");
+        assert_eq!(
+            endpoints[0].socket_addr,
+            address.parse::<SocketAddr>().expect("address"),
+            "{url}"
+        );
+        assert_eq!(endpoints[0].http_endpoint, None, "{url}");
+    }
+}
+
+/// A scheme the resolver has no transport for is refused, not dialled on the
+/// transport the settings name.
+#[test]
+fn an_unknown_scheme_is_a_config_error() {
+    for url in ["ftp://192.0.2.53", "dns://192.0.2.53", "h3://192.0.2.53"] {
+        let error = parse_upstream_endpoints(url, DnsProtocol::Tls).expect_err(url);
+        assert!(error.to_string().contains("udp://"), "{url}: {error}");
+    }
+}
+
+/// Resolvers on the local network, by address, on every transport.
+#[test]
+fn local_network_resolvers_are_dialled_by_address() {
+    for (upstream, protocol, address) in [
+        ("192.168.1.10", DnsProtocol::Tls, "192.168.1.10:853"),
+        (
+            "https://10.0.0.53/dns-query",
+            DnsProtocol::Https,
+            "10.0.0.53:443",
+        ),
+        (
+            "quic://172.16.0.53:8853",
+            DnsProtocol::Quic,
+            "172.16.0.53:8853",
+        ),
+        ("tls://[fe80::53]", DnsProtocol::Tls, "[fe80::53]:853"),
+    ] {
+        let endpoints = parse_upstream_endpoints(upstream, protocol).expect(upstream);
+        assert_eq!(
+            endpoints[0].socket_addr,
+            address.parse::<SocketAddr>().expect("address"),
+            "{upstream}"
+        );
+    }
+}

@@ -118,6 +118,8 @@ message SettingsRequest {
   uint32 log_retention_days = 9;
   bool doh_blocking_enabled = 10;
   string doh_provider = 11;   // cloudflare | google | quad9 | opendns | custom
+  // With `custom`: an https://, tls://, quic://, udp:// or tcp:// URL, or a host or
+  // host:port on `dns_protocol`.
   string doh_custom_url = 12;
   // With `custom`: the IP addresses to dial for the host `doh_custom_url` names, separated
   // by commas. The resolver cannot look up its own upstream, so a host it publishes no

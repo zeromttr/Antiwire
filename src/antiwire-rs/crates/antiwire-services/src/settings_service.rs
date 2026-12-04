@@ -351,5 +351,7 @@ mod tests {
         assert!(error.contains("dns.example.test"), "{error}");
         assert!(validate(&custom("https://192.0.2.53/dns-query")).is_ok());
         assert!(validate(&custom("https://dns.quad9.net/dns-query")).is_ok());
+        assert!(validate(&custom("udp://192.168.1.10")).is_ok());
+        assert!(validate(&custom("ftp://192.168.1.10")).is_err());
     }
 }

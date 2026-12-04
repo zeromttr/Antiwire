@@ -116,7 +116,7 @@ impl UpstreamEndpoint {
 /// Parses one upstream entry into dialable endpoints (may expand hostnames to bootstrap IPs).
 ///
 /// An entry that leads back to this resolver is refused. Another resolver on this host is a
-/// valid upstream, on any other loopback address or port.
+/// valid upstream, on any other loopback address or port, and so is one on the local network.
 pub(super) fn parse_upstream_endpoints(
     input: &str,
     protocol: DnsProtocol,
@@ -197,7 +197,7 @@ fn parse_url_upstream(input: &str, protocol: DnsProtocol) -> Result<Vec<Upstream
             "plain http:// DNS upstreams are not supported; use https://".to_owned(),
         ));
     }
-    let (upstream_protocol, default_port) = protocol_from_scheme(scheme, protocol);
+    let (upstream_protocol, default_port) = protocol_from_scheme(scheme, protocol)?;
     let port = url.port().unwrap_or(default_port);
     let path = url.path();
     let http_endpoint = match scheme {
@@ -318,16 +318,27 @@ fn endpoint_for_socket(
     }
 }
 
-fn protocol_from_scheme(scheme: &str, settings_protocol: DnsProtocol) -> (DnsProtocol, u16) {
-    match scheme {
-        "https" => match settings_protocol {
-            DnsProtocol::H3 => (DnsProtocol::H3, 443),
-            _ => (DnsProtocol::Https, 443),
-        },
-        "quic" => (DnsProtocol::Quic, 853),
-        "tls" | "dot" => (DnsProtocol::Tls, 853),
-        _ => (settings_protocol, default_port_for(settings_protocol)),
-    }
+/// The transport a URL's scheme names, and its default port. `https` follows the
+/// settings between HTTP/2 and HTTP/3. `udp` and `tcp` are plain DNS, for a
+/// resolver on this host or the local network that speaks nothing else.
+fn protocol_from_scheme(
+    scheme: &str,
+    settings_protocol: DnsProtocol,
+) -> Result<(DnsProtocol, u16)> {
+    let protocol = match scheme {
+        "https" if settings_protocol == DnsProtocol::H3 => DnsProtocol::H3,
+        "https" => DnsProtocol::Https,
+        "quic" => DnsProtocol::Quic,
+        "tls" | "dot" => DnsProtocol::Tls,
+        "udp" => DnsProtocol::Udp,
+        "tcp" => DnsProtocol::Tcp,
+        _ => {
+            return Err(DnsError::Config(format!(
+                "{scheme}:// DNS upstreams are not supported; use https://, tls://, quic://, udp:// or tcp://"
+            )))
+        }
+    };
+    Ok((protocol, default_port_for(protocol)))
 }
 
 fn default_port_for(protocol: DnsProtocol) -> u16 {
