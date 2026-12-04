@@ -102,10 +102,27 @@ fn tls_error(error: &dyn std::fmt::Display) -> DnsError {
     ))
 }
 
+/// Server settings with a certificate no authority vouches for, issued for
+/// another name: what a self-signed resolver on a LAN presents when dialled by
+/// its address.
+#[cfg(test)]
+pub(super) fn self_signed_server_config() -> rustls::ServerConfig {
+    let identity =
+        rcgen::generate_simple_self_signed(vec!["resolver.lan".to_owned()]).expect("identity");
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![identity.cert.der().clone()], key.into())
+        .expect("server settings")
+}
+
 #[cfg(test)]
 mod tests {
     use rustls::client::danger::ServerCertVerifier;
-    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
     use super::*;
 
@@ -116,21 +133,8 @@ mod tests {
         }
     }
 
-    /// A server with a certificate no authority vouches for, issued for another
-    /// name: what a self-signed resolver on a LAN presents when dialled by its
-    /// address.
     fn self_signed_server() -> rustls::Connection {
-        let identity =
-            rcgen::generate_simple_self_signed(vec!["resolver.lan".to_owned()]).expect("identity");
-        let key = PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("versions")
-            .with_no_client_auth()
-            .with_single_cert(vec![identity.cert.der().clone()], key.into())
-            .expect("server settings");
-        rustls::ServerConnection::new(Arc::new(config))
+        rustls::ServerConnection::new(Arc::new(self_signed_server_config()))
             .expect("server")
             .into()
     }

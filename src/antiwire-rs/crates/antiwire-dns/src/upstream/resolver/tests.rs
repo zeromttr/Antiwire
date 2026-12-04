@@ -1,6 +1,7 @@
 //! Tests for the upstream resolver module tree.
 
 mod backpressure;
+mod self_signed;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
@@ -66,6 +67,21 @@ fn tiers_of(groups: &[(DnsProtocol, &[SocketAddr])]) -> UpstreamDns {
     .expect("tiered upstream")
 }
 
+/// An answer to `request`: its first question, with one address.
+fn answer(request: &Message) -> Message {
+    let mut response = Message::response(request.metadata.id, OpCode::Query);
+    response.metadata.recursion_available = true;
+    if let Some(question) = request.queries.first() {
+        response.add_query(question.clone());
+        response.add_answer(hickory_proto::rr::Record::from_rdata(
+            question.name().clone(),
+            30,
+            hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A(Ipv4Addr::new(192, 0, 2, 5))),
+        ));
+    }
+    response
+}
+
 /// A UDP socket that is bound but never answers.
 async fn silent_udp() -> (tokio::net::UdpSocket, SocketAddr) {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
@@ -108,19 +124,7 @@ impl SwitchableUdp {
                     if !flag.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let mut response = Message::response(request.metadata.id, OpCode::Query);
-                    response.metadata.recursion_available = true;
-                    if let Some(question) = request.queries.first() {
-                        response.add_query(question.clone());
-                        response.add_answer(hickory_proto::rr::Record::from_rdata(
-                            question.name().clone(),
-                            30,
-                            hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A(
-                                std::net::Ipv4Addr::new(192, 0, 2, 5),
-                            )),
-                        ));
-                    }
-                    if let Ok(wire) = crate::messages::encode_message(&response) {
+                    if let Ok(wire) = crate::messages::encode_message(&answer(&request)) {
                         let _ = socket.send_to(&wire, peer).await;
                     }
                 }
