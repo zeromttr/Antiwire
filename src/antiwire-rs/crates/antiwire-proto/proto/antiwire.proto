@@ -119,6 +119,14 @@ message SettingsRequest {
   bool doh_blocking_enabled = 10;
   string doh_provider = 11;   // cloudflare | google | quad9 | opendns | custom
   string doh_custom_url = 12;
+  // With `custom`: the IP addresses to dial for the host `doh_custom_url` names, separated
+  // by commas. The resolver cannot look up its own upstream, so a host it publishes no
+  // addresses for needs these.
+  string doh_custom_bootstrap = 87;
+  // With `custom`: accept the upstream's certificate without checking it, so a resolver
+  // with a self-signed certificate can be used. Off by default: anyone on the path to it
+  // could then read and change its answers.
+  bool doh_custom_skip_cert_verification = 88;
   bool dns_resolver_enabled = 13; // master switch for the built-in DNS resolver
   string dns_protocol = 36; // "doh" or "doq"
 
@@ -239,6 +247,8 @@ message SettingsResponse {
   bool doh_blocking_enabled = 10;
   string doh_provider = 11;
   string doh_custom_url = 12;
+  string doh_custom_bootstrap = 87;
+  bool doh_custom_skip_cert_verification = 88;
   bool dns_resolver_enabled = 13; // master switch for the built-in DNS resolver
   string dns_protocol = 36; // "doh" or "doq"
 

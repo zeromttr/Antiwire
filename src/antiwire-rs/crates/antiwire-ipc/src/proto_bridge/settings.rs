@@ -64,6 +64,8 @@ pub(crate) fn settings_to_proto(settings: &DaemonSetting) -> SettingsResponse {
         doh_blocking_enabled: settings.doh_blocking_enabled,
         doh_provider: settings.doh_provider.clone(),
         doh_custom_url: settings.doh_custom_url.clone(),
+        doh_custom_bootstrap: settings.doh_custom_bootstrap.clone(),
+        doh_custom_skip_cert_verification: settings.doh_custom_skip_cert_verification,
         hosts_blocklist_enabled: settings.hosts_blocklist_enabled,
         hosts_blocklist_selected_lists: settings.hosts_blocklist_selected_lists.clone(),
         hosts_blocklist_update_frequency: settings.hosts_blocklist_update_frequency.clone(),
@@ -194,6 +196,8 @@ pub(crate) fn settings_merge_request(
     settings.doh_blocking_enabled = request.doh_blocking_enabled;
     settings.doh_provider = request.doh_provider;
     settings.doh_custom_url = request.doh_custom_url;
+    settings.doh_custom_bootstrap = request.doh_custom_bootstrap;
+    settings.doh_custom_skip_cert_verification = request.doh_custom_skip_cert_verification;
     settings.hosts_blocklist_enabled = request.hosts_blocklist_enabled;
     settings.hosts_blocklist_selected_lists = request.hosts_blocklist_selected_lists;
     settings.hosts_blocklist_update_frequency = request.hosts_blocklist_update_frequency;

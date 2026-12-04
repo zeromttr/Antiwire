@@ -274,6 +274,20 @@ pub struct DaemonSetting {
     pub doh_provider: String,
     #[serde(default)]
     pub doh_custom_url: String,
+    /// The IP addresses to dial for the host `doh_custom_url` names, separated by commas.
+    /// The resolver cannot look up its own upstream, since the system's DNS points back at
+    /// it, so a host it publishes no addresses for needs these. Read only while
+    /// `doh_provider` is `custom`.
+    #[serde(default)]
+    pub doh_custom_bootstrap: String,
+    /// Accepts the certificate of a custom encrypted upstream without checking it, so a
+    /// resolver with a self-signed certificate can be used. Read only while `doh_provider`
+    /// is `custom`.
+    ///
+    /// Off unless the user turns it on: anyone on the path to that resolver could then read
+    /// and change its answers.
+    #[serde(default)]
+    pub doh_custom_skip_cert_verification: bool,
     #[serde(default)]
     pub hosts_blocklist_enabled: bool,
     #[serde(default = "default_hosts_lists")]
@@ -574,6 +588,8 @@ impl Default for DaemonSetting {
             doh_blocking_enabled: true,
             doh_provider: default_doh_provider(),
             doh_custom_url: String::new(),
+            doh_custom_bootstrap: String::new(),
+            doh_custom_skip_cert_verification: false,
             hosts_blocklist_enabled: false,
             hosts_blocklist_selected_lists: default_hosts_lists(),
             hosts_blocklist_update_frequency: default_hosts_frequency(),

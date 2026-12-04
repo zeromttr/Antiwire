@@ -951,29 +951,83 @@ fn dns_bypass_blocking_starts_off_and_saves() {
     assert_eq!(saved.dns_bypass(), DnsBypass::Open);
 }
 
+/// The settings columns each migration after the baseline added.
+const SETTINGS_COLUMNS_ADDED: &[(i64, &[&str])] = &[
+    (2, &["windivert_enabled", "dns_bypass_blocking_enabled"]),
+    (
+        3,
+        &["doh_custom_bootstrap", "doh_custom_skip_cert_verification"],
+    ),
+];
+
+/// Turns `store` back into a database from before migration `version`: the
+/// settings columns it and every later migration added are dropped, and their
+/// versions forgotten. Migrating then applies them again.
+fn rewind_to_before(store: &Store, version: i64) {
+    for (_, columns) in SETTINGS_COLUMNS_ADDED
+        .iter()
+        .filter(|(added_by, _)| *added_by >= version)
+    {
+        for column in *columns {
+            store
+                .db
+                .execute(
+                    &format!("ALTER TABLE daemon_settings DROP COLUMN {column}"),
+                    [],
+                )
+                .expect("drop the column");
+        }
+    }
+    store
+        .db
+        .execute(
+            "DELETE FROM schema_migrations WHERE version >= ?1",
+            [version],
+        )
+        .expect("forget the migrations");
+}
+
 /// A database from before the two settings existed gains them, switched off.
 #[test]
 fn a_database_without_the_newer_settings_gains_them_switched_off() {
     let (_file, store) = temp_store();
-    for column in ["windivert_enabled", "dns_bypass_blocking_enabled"] {
-        store
-            .db
-            .execute(
-                &format!("ALTER TABLE daemon_settings DROP COLUMN {column}"),
-                [],
-            )
-            .expect("drop the column");
-    }
-    store
-        .db
-        .execute("DELETE FROM schema_migrations WHERE version = 2", [])
-        .expect("forget the migration");
+    rewind_to_before(&store, 2);
 
     store.migrate().expect("migrate");
 
     let settings = store.get_settings().expect("settings");
     assert!(!settings.windivert_enabled);
     assert!(!settings.dns_bypass_blocking_enabled);
+}
+
+#[test]
+fn custom_resolver_access_starts_empty_and_saves() {
+    let (_file, store) = temp_store();
+    let mut settings = store.get_settings().expect("settings");
+    assert_eq!(settings.doh_custom_bootstrap, "");
+    assert!(!settings.doh_custom_skip_cert_verification);
+
+    settings.doh_custom_bootstrap = "203.0.113.5, 2001:db8::5".to_owned();
+    settings.doh_custom_skip_cert_verification = true;
+    store.update_settings(&settings).expect("save");
+
+    let saved = store.get_settings().expect("reload");
+    assert_eq!(saved.doh_custom_bootstrap, "203.0.113.5, 2001:db8::5");
+    assert!(saved.doh_custom_skip_cert_verification);
+}
+
+/// A database from before custom resolver access existed gains it empty, with
+/// certificates checked.
+#[test]
+fn a_database_without_custom_resolver_access_gains_it_checked() {
+    let (_file, store) = temp_store();
+    rewind_to_before(&store, 3);
+
+    store.migrate().expect("migrate");
+
+    let settings = store.get_settings().expect("settings");
+    assert_eq!(settings.doh_custom_bootstrap, "");
+    assert!(!settings.doh_custom_skip_cert_verification);
 }
 
 #[test]

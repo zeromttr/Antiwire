@@ -294,6 +294,8 @@ fn response_round_trip_leaves_settings_unchanged() {
     // Saved as allowed only where the driver can be used.
     previous.windivert_enabled = antiwire_dns::windivert_supported();
     previous.dns_bypass_blocking_enabled = true;
+    previous.doh_custom_bootstrap = "203.0.113.5".to_owned();
+    previous.doh_custom_skip_cert_verification = true;
     let response = settings_to_proto(&previous);
     let request = SettingsRequest {
         siem_enabled: response.siem_enabled,
@@ -347,6 +349,8 @@ fn response_round_trip_leaves_settings_unchanged() {
         doh_blocking_enabled: response.doh_blocking_enabled,
         doh_provider: response.doh_provider,
         doh_custom_url: response.doh_custom_url,
+        doh_custom_bootstrap: response.doh_custom_bootstrap,
+        doh_custom_skip_cert_verification: response.doh_custom_skip_cert_verification,
         hosts_blocklist_enabled: response.hosts_blocklist_enabled,
         hosts_blocklist_selected_lists: response.hosts_blocklist_selected_lists,
         hosts_blocklist_update_frequency: response.hosts_blocklist_update_frequency,
