@@ -66,6 +66,7 @@ windows = { workspace = true, features = [
 antiwire-dns-redirect = { workspace = true, features = ["test-support"] }
 antiwire-secrets = { workspace = true }
 antiwire-store = { workspace = true, features = ["test-support"] }
+rcgen = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }
 

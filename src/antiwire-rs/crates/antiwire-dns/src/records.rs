@@ -622,6 +622,13 @@ mod tests {
             .await
             .expect("pool");
         assert!(!Arc::ptr_eq(&first, &tcp));
+
+        let unchecked = UpstreamAccess {
+            certificates: crate::upstream::CertificateCheck::Skip,
+            ..UpstreamAccess::default()
+        };
+        let skipping = pool(DnsProtocol::Tcp, unchecked).await.expect("pool");
+        assert!(!Arc::ptr_eq(&tcp, &skipping));
     }
 
     #[tokio::test]

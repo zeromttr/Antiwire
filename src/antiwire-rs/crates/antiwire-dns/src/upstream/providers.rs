@@ -20,7 +20,7 @@ use antiwire_store::DaemonSetting;
 use crate::dns_name::is_at_or_below;
 use crate::settings::DnsProtocol;
 
-use super::UpstreamAccess;
+use super::{CertificateCheck, UpstreamAccess};
 
 /// How a resolver answers a name it withholds, as distinct from one that does
 /// not exist.
@@ -508,9 +508,10 @@ pub(crate) fn resolve_upstream_urls(
 /// The protocol, upstream URLs, and upstream access daemon `settings` select,
 /// parsed once.
 ///
-/// A built-in provider is dialled at the addresses its service publishes. Only
-/// a custom upstream reads the bootstrap addresses, so they cannot redirect a
-/// provider the user did not enter.
+/// A built-in provider is dialled at the addresses its service publishes, with
+/// its certificate checked. Only a custom upstream reads the bootstrap
+/// addresses and the certificate setting, so neither can weaken a provider the
+/// user did not enter.
 pub(crate) fn upstreams_for_settings(
     settings: &DaemonSetting,
 ) -> (DnsProtocol, Vec<String>, UpstreamAccess) {
@@ -535,6 +536,11 @@ fn custom_access(settings: &DaemonSetting) -> UpstreamAccess {
             .filter(|address| !address.is_empty())
             .map(str::to_owned)
             .collect(),
+        certificates: if settings.doh_custom_skip_cert_verification {
+            CertificateCheck::Skip
+        } else {
+            CertificateCheck::Verify
+        },
     }
 }
 
@@ -805,20 +811,22 @@ mod tests {
         }
     }
 
-    fn custom_settings(url: &str, bootstrap: &str) -> DaemonSetting {
+    fn custom_settings(url: &str, bootstrap: &str, skip: bool) -> DaemonSetting {
         DaemonSetting {
             doh_provider: "custom".to_owned(),
             doh_custom_url: url.to_owned(),
             doh_custom_bootstrap: bootstrap.to_owned(),
+            doh_custom_skip_cert_verification: skip,
             ..DaemonSetting::default()
         }
     }
 
     #[test]
-    fn a_custom_upstream_reads_its_bootstrap_addresses() {
+    fn a_custom_upstream_reads_its_bootstrap_addresses_and_certificate_setting() {
         let (_, urls, access) = upstreams_for_settings(&custom_settings(
             "https://dns.example.test/dns-query",
             " 203.0.113.5,2001:db8::5  198.51.100.7 ,",
+            true,
         ));
         assert_eq!(urls, ["https://dns.example.test/dns-query"]);
         assert_eq!(
@@ -829,6 +837,7 @@ mod tests {
                     "2001:db8::5".to_owned(),
                     "198.51.100.7".to_owned(),
                 ],
+                certificates: CertificateCheck::Skip,
             }
         );
     }
@@ -841,7 +850,7 @@ mod tests {
         for (provider, url) in [("quad9", ""), ("custom", ""), ("custom", "   ")] {
             let settings = DaemonSetting {
                 doh_provider: provider.to_owned(),
-                ..custom_settings(url, "203.0.113.5")
+                ..custom_settings(url, "203.0.113.5", true)
             };
             let (_, _, access) = upstreams_for_settings(&settings);
             assert_eq!(access, UpstreamAccess::default(), "{provider} {url:?}");

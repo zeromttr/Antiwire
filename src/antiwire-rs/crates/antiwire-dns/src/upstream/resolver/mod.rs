@@ -38,16 +38,19 @@ use self::tier::Tier;
 pub(crate) use self::exchange::UpstreamAnswer;
 #[cfg(test)]
 pub(crate) use self::tier::RecoveryHold;
+pub(crate) use self::tls::CertificateCheck;
 
-/// How the resolver reaches its upstreams, beyond the URLs themselves. A
-/// built-in provider always has the default: the addresses its service
-/// publishes. Only a custom upstream sets it.
+/// How the resolver reaches and trusts its upstreams, beyond the URLs
+/// themselves. A built-in provider always has the default: the addresses its
+/// service publishes, and certificates checked. Only a custom upstream sets
+/// either.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct UpstreamAccess {
     /// The addresses to dial for an upstream named by a host. The resolver
     /// cannot look up its own upstream, since the system's DNS points back at
     /// it.
     pub(crate) bootstrap: Vec<String>,
+    pub(crate) certificates: CertificateCheck,
 }
 
 /// Servers a tier's pool queries in parallel for each request; the first
@@ -188,7 +191,7 @@ pub(crate) fn build_upstream_dns(
     let groups: Vec<&[UpstreamEndpoint]> = configured
         .chunk_by(|left, right| left.protocol == right.protocol)
         .collect();
-    build_from_tiers(protocol, &groups, config_warnings)
+    build_from_tiers(protocol, &groups, config_warnings, access.certificates)
 }
 
 /// Builds the handle from endpoint groups that are already split into tiers.
@@ -196,6 +199,7 @@ fn build_from_tiers(
     protocol: DnsProtocol,
     groups: &[&[UpstreamEndpoint]],
     config_warnings: Vec<String>,
+    certificates: CertificateCheck,
 ) -> Result<UpstreamDns> {
     let opts = resolver_opts_from_tuning();
     let request_options = request_options_from_resolver_opts(&opts);
@@ -203,7 +207,10 @@ fn build_from_tiers(
     // Nothing in the context is mutated at runtime — opportunistic encryption
     // stays disabled — so one context backs every tier. That also shares one
     // rustls `ClientConfig`, and with it one session-resumption cache.
-    let pool_context = Arc::new(PoolContext::new(opts, tls::upstream_tls_config()?));
+    let pool_context = Arc::new(PoolContext::new(
+        opts,
+        tls::upstream_tls_config(certificates)?,
+    ));
     let provider = UpstreamRuntime::new();
     let tiers: Vec<Arc<Tier>> = groups
         .iter()
@@ -224,6 +231,12 @@ fn build_from_tiers(
             protocol = protocol_tag,
             detail = %warning,
             "configured dns upstream was skipped; the remaining endpoints will serve"
+        );
+    }
+    if certificates == CertificateCheck::Skip {
+        warn!(
+            protocol = protocol_tag,
+            "dns upstream certificates are not checked, as the settings ask"
         );
     }
     info!(

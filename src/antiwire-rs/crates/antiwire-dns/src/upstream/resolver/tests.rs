@@ -57,7 +57,13 @@ fn tiers_of(groups: &[(DnsProtocol, &[SocketAddr])]) -> UpstreamDns {
         })
         .collect();
     let tiers: Vec<&[_]> = groups.iter().map(Vec::as_slice).collect();
-    build_from_tiers(DnsProtocol::Udp, &tiers, Vec::new()).expect("tiered upstream")
+    build_from_tiers(
+        DnsProtocol::Udp,
+        &tiers,
+        Vec::new(),
+        CertificateCheck::Verify,
+    )
+    .expect("tiered upstream")
 }
 
 /// A UDP socket that is bound but never answers.

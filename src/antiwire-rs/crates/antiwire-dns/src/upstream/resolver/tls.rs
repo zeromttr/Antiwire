@@ -24,6 +24,10 @@
 //! root removed from the OS store stays trusted here. Revocation is not
 //! checked. The platform check did not enforce it either: a response it could
 //! not fetch was ignored.
+//!
+//! A custom upstream can be told not to have its certificate checked at all, so
+//! a resolver with a self-signed certificate can be used: see
+//! [`CertificateCheck::Skip`].
 
 use std::sync::Arc;
 
@@ -33,9 +37,31 @@ use tracing::debug;
 
 use crate::{DnsError, Result};
 
+/// Whether the certificate an encrypted upstream presents is checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum CertificateCheck {
+    /// Its chain must lead to a trusted authority, and it must be issued for the
+    /// name dialled.
+    #[default]
+    Verify,
+    /// Any certificate is accepted, a self-signed one included. The server must
+    /// still prove it holds the key of the certificate it presents, but anyone
+    /// on the path can present one of their own, then read and change every
+    /// answer. Only a custom upstream the user chose this for is dialled so.
+    Skip,
+}
+
 /// TLS client settings for every encrypted upstream connection.
-pub(super) fn upstream_tls_config() -> Result<TlsConfig> {
-    tls_config_trusting(with_compiled_in_roots(os_trust_store()))
+pub(super) fn upstream_tls_config(check: CertificateCheck) -> Result<TlsConfig> {
+    match check {
+        CertificateCheck::Verify => tls_config_trusting(with_compiled_in_roots(os_trust_store())),
+        CertificateCheck::Skip => {
+            // No root is consulted, so none is read.
+            let mut config = tls_config_trusting(RootCertStore::empty())?;
+            config.insecure_skip_verify();
+            Ok(config)
+        }
+    }
 }
 
 /// `roots`, plus every Mozilla root compiled into the daemon.
@@ -79,13 +105,81 @@ fn tls_error(error: &dyn std::fmt::Display) -> DnsError {
 #[cfg(test)]
 mod tests {
     use rustls::client::danger::ServerCertVerifier;
-    use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 
     use super::*;
 
     #[test]
     fn the_settings_build_on_this_host() {
-        upstream_tls_config().expect("upstream TLS settings");
+        for check in [CertificateCheck::Verify, CertificateCheck::Skip] {
+            upstream_tls_config(check).expect("upstream TLS settings");
+        }
+    }
+
+    /// A server with a certificate no authority vouches for, issued for another
+    /// name: what a self-signed resolver on a LAN presents when dialled by its
+    /// address.
+    fn self_signed_server() -> rustls::Connection {
+        let identity =
+            rcgen::generate_simple_self_signed(vec!["resolver.lan".to_owned()]).expect("identity");
+        let key = PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![identity.cert.der().clone()], key.into())
+            .expect("server settings");
+        rustls::ServerConnection::new(Arc::new(config))
+            .expect("server")
+            .into()
+    }
+
+    /// Moves what `from` has to send into `to`, and has `to` process it.
+    fn deliver(
+        from: &mut rustls::Connection,
+        to: &mut rustls::Connection,
+    ) -> std::result::Result<(), rustls::Error> {
+        let mut sent = Vec::new();
+        while from.wants_write() {
+            from.write_tls(&mut sent).expect("write to memory");
+        }
+        let mut received = sent.as_slice();
+        while !received.is_empty() {
+            to.read_tls(&mut received).expect("read from memory");
+            to.process_new_packets()?;
+        }
+        Ok(())
+    }
+
+    /// Runs a handshake in memory with upstream settings that `check`
+    /// certificates, against a self-signed server.
+    fn handshake(check: CertificateCheck) -> std::result::Result<(), rustls::Error> {
+        let settings = upstream_tls_config(check).expect("settings");
+        let name = ServerName::try_from("192.0.2.53").expect("name");
+        let mut client: rustls::Connection =
+            rustls::ClientConnection::new(Arc::new(settings.config), name)
+                .expect("client")
+                .into();
+        let mut server = self_signed_server();
+        while client.is_handshaking() || server.is_handshaking() {
+            deliver(&mut client, &mut server)?;
+            deliver(&mut server, &mut client)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_self_signed_upstream_is_refused_while_certificates_are_checked() {
+        assert!(matches!(
+            handshake(CertificateCheck::Verify),
+            Err(rustls::Error::InvalidCertificate(_))
+        ));
+    }
+
+    #[test]
+    fn a_self_signed_upstream_is_reached_when_the_check_is_skipped() {
+        handshake(CertificateCheck::Skip).expect("the handshake completes");
     }
 
     /// A host whose OS store holds no usable root still verifies against the

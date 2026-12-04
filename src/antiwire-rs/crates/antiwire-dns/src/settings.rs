@@ -73,7 +73,7 @@ pub fn check_upstream_settings(settings: &antiwire_store::DaemonSetting) -> crat
 pub(crate) struct DnsConfig {
     pub(crate) protocol: DnsProtocol,
     pub(crate) upstreams: Vec<String>,
-    /// How the upstreams are dialled; only a custom one changes it.
+    /// How the upstreams are dialled and trusted; only a custom one changes it.
     pub(crate) upstream_access: UpstreamAccess,
     pub(crate) block_mode: crate::block::BlockResponseMode,
     pub(crate) custom_block_ip: Option<IpAddr>,
@@ -372,7 +372,8 @@ mod tests {
         assert!(dns_config_changed(&enabled, &longer));
     }
 
-    /// The resolver restarts to dial a custom upstream at new addresses.
+    /// The resolver restarts to dial a custom upstream at new addresses, or to
+    /// check its certificate differently.
     #[test]
     fn dns_config_change_follows_the_custom_upstream_access() {
         let prev = antiwire_store::DaemonSetting {
@@ -384,13 +385,17 @@ mod tests {
         let mut moved = prev.clone();
         moved.doh_custom_bootstrap = "203.0.113.6".to_owned();
         assert!(dns_config_changed(&prev, &moved));
+        let mut unchecked = prev.clone();
+        unchecked.doh_custom_skip_cert_verification = true;
+        assert!(dns_config_changed(&prev, &unchecked));
 
-        // A built-in provider does not read them.
+        // A built-in provider reads neither.
         let mut built_in = prev.clone();
         built_in.doh_provider = "quad9".to_owned();
-        let mut built_in_moved = built_in.clone();
-        built_in_moved.doh_custom_bootstrap = "203.0.113.6".to_owned();
-        assert!(!dns_config_changed(&built_in, &built_in_moved));
+        let mut built_in_unchecked = built_in.clone();
+        built_in_unchecked.doh_custom_skip_cert_verification = true;
+        built_in_unchecked.doh_custom_bootstrap = "203.0.113.6".to_owned();
+        assert!(!dns_config_changed(&built_in, &built_in_unchecked));
     }
 
     #[test]

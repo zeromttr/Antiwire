@@ -213,6 +213,7 @@ dependencies = [
  "parking_lot",
  "psl",
  "quinn",
+ "rcgen",
  "rustls",
  "rustls-native-certs",
  "smallvec",
