@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::str::FromStr;
 
-use crate::upstream::upstreams_for_settings;
+use crate::upstream::{upstreams_for_settings, UpstreamAccess};
 
 /// Upstream transport selected from daemon settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -64,8 +64,8 @@ pub fn is_known_dns_protocol(value: &str) -> bool {
 ///
 /// Returns [`crate::DnsError::Config`] naming the upstream that cannot be used.
 pub fn check_upstream_settings(settings: &antiwire_store::DaemonSetting) -> crate::Result<()> {
-    let (protocol, upstreams) = upstreams_for_settings(settings);
-    crate::upstream::check_upstream_endpoints(protocol, &upstreams)
+    let (protocol, upstreams, access) = upstreams_for_settings(settings);
+    crate::upstream::check_upstream_endpoints(protocol, &upstreams, &access)
 }
 
 /// Runtime configuration for [`crate::query_engine::QueryEngine`].
@@ -73,6 +73,8 @@ pub fn check_upstream_settings(settings: &antiwire_store::DaemonSetting) -> crat
 pub(crate) struct DnsConfig {
     pub(crate) protocol: DnsProtocol,
     pub(crate) upstreams: Vec<String>,
+    /// How the upstreams are dialled; only a custom one changes it.
+    pub(crate) upstream_access: UpstreamAccess,
     pub(crate) block_mode: crate::block::BlockResponseMode,
     pub(crate) custom_block_ip: Option<IpAddr>,
     pub(crate) rebinding_protection_enabled: bool,
@@ -87,6 +89,7 @@ impl Default for DnsConfig {
         Self {
             protocol: DnsProtocol::Udp,
             upstreams: vec!["1.1.1.1:53".to_owned()],
+            upstream_access: UpstreamAccess::default(),
             block_mode: crate::block::BlockResponseMode::Sinkhole,
             custom_block_ip: None,
             rebinding_protection_enabled: false,
@@ -117,6 +120,7 @@ impl DnsConfig {
         Self {
             protocol,
             upstreams: upstreams.to_vec(),
+            upstream_access: UpstreamAccess::default(),
             block_mode,
             custom_block_ip,
             rebinding_protection_enabled,
@@ -129,7 +133,7 @@ impl DnsConfig {
 /// Builds stub configuration from daemon settings.
 #[must_use]
 pub(crate) fn dns_config_from_settings(settings: &antiwire_store::DaemonSetting) -> DnsConfig {
-    let (protocol, upstreams) = upstreams_for_settings(settings);
+    let (protocol, upstreams, upstream_access) = upstreams_for_settings(settings);
     let config = DnsConfig::from_settings(
         protocol,
         &upstreams,
@@ -141,6 +145,7 @@ pub(crate) fn dns_config_from_settings(settings: &antiwire_store::DaemonSetting)
         !settings.power_user_settings_enabled || settings.dns_answer_local_names_enabled,
     );
     DnsConfig {
+        upstream_access,
         new_domain_max_age_days: settings
             .dns_new_domain_blocking_enabled
             .then(|| new_domain_max_age_days(settings.dns_new_domain_max_age_days)),
@@ -264,7 +269,11 @@ mod tests {
         let settings = antiwire_store::DaemonSetting::default();
         let config = dns_config_from_settings(&settings);
         assert_eq!(config.protocol, DnsProtocol::Https);
-        let dialled = crate::upstream::dialled_addresses(config.protocol, &config.upstreams);
+        let dialled = crate::upstream::dialled_addresses(
+            config.protocol,
+            &config.upstreams,
+            &config.upstream_access,
+        );
         assert!(
             dialled.contains(&"1.1.1.1".parse().expect("ip")),
             "{dialled:?}"
@@ -279,7 +288,11 @@ mod tests {
         };
         let config = dns_config_from_settings(&settings);
         assert_eq!(config.protocol, DnsProtocol::Tls);
-        let dialled = crate::upstream::dialled_addresses(config.protocol, &config.upstreams);
+        let dialled = crate::upstream::dialled_addresses(
+            config.protocol,
+            &config.upstreams,
+            &config.upstream_access,
+        );
         assert!(
             dialled.contains(&"1.1.1.1".parse().expect("ip")),
             "{dialled:?}"
@@ -357,6 +370,27 @@ mod tests {
         let mut longer = enabled.clone();
         longer.dns_new_domain_max_age_days = 90;
         assert!(dns_config_changed(&enabled, &longer));
+    }
+
+    /// The resolver restarts to dial a custom upstream at new addresses.
+    #[test]
+    fn dns_config_change_follows_the_custom_upstream_access() {
+        let prev = antiwire_store::DaemonSetting {
+            doh_provider: "custom".to_owned(),
+            doh_custom_url: "tls://dns.example.test".to_owned(),
+            doh_custom_bootstrap: "203.0.113.5".to_owned(),
+            ..antiwire_store::DaemonSetting::default()
+        };
+        let mut moved = prev.clone();
+        moved.doh_custom_bootstrap = "203.0.113.6".to_owned();
+        assert!(dns_config_changed(&prev, &moved));
+
+        // A built-in provider does not read them.
+        let mut built_in = prev.clone();
+        built_in.doh_provider = "quad9".to_owned();
+        let mut built_in_moved = built_in.clone();
+        built_in_moved.doh_custom_bootstrap = "203.0.113.6".to_owned();
+        assert!(!dns_config_changed(&built_in, &built_in_moved));
     }
 
     #[test]

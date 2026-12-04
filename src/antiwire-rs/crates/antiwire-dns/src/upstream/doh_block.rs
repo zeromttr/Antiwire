@@ -83,8 +83,8 @@ pub fn doh_block_targets(in_use: &[&DaemonSetting]) -> Vec<String> {
     let dialled: Vec<IpAddr> = in_use
         .iter()
         .flat_map(|settings| {
-            let (protocol, upstreams) = upstreams_for_settings(settings);
-            dialled_addresses(protocol, &upstreams)
+            let (protocol, upstreams, access) = upstreams_for_settings(settings);
+            dialled_addresses(protocol, &upstreams, &access)
         })
         .collect();
     RESOLVER_FAMILIES
@@ -233,6 +233,21 @@ mod tests {
             let targets = doh_block_targets(&[&settings("doh", "custom", url)]);
             assert!(!blocks(&targets, spared), "{url} blocked {spared}");
         }
+    }
+
+    /// A custom host is dialled at the bootstrap addresses the user gave, so
+    /// those are what must stay open.
+    #[test]
+    fn a_custom_host_spares_its_bootstrap_addresses() {
+        let setting = DaemonSetting {
+            doh_custom_bootstrap: "9.9.9.9, 149.112.112.112".to_owned(),
+            ..settings("doh", "custom", "https://dns.example.test/dns-query")
+        };
+        let targets = doh_block_targets(&[&setting]);
+        for spared in ["9.9.9.9", "149.112.112.112"] {
+            assert!(!blocks(&targets, spared), "{spared} is dialled");
+        }
+        assert!(blocks(&targets, "1.1.1.1"));
     }
 
     #[test]

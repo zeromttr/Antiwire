@@ -354,4 +354,19 @@ mod tests {
         assert!(validate(&custom("udp://192.168.1.10")).is_ok());
         assert!(validate(&custom("ftp://192.168.1.10")).is_err());
     }
+
+    #[test]
+    fn a_custom_host_is_accepted_with_bootstrap_addresses_that_are_addresses() {
+        let custom = |bootstrap: &str| DaemonSetting {
+            dns_protocol: "doh".to_owned(),
+            doh_provider: "custom".to_owned(),
+            doh_custom_url: "https://dns.example.test/dns-query".to_owned(),
+            doh_custom_bootstrap: bootstrap.to_owned(),
+            ..DaemonSetting::default()
+        };
+        assert!(validate(&custom("203.0.113.5, 2001:db8::5")).is_ok());
+        let error = validate(&custom("203.0.113.5, resolver.lan"))
+            .expect_err("a bootstrap entry must be an address");
+        assert!(error.contains("resolver.lan"), "{error}");
+    }
 }

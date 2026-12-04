@@ -14,16 +14,18 @@ use crate::{DnsError, Result};
 use super::super::providers::{bootstrap_ipv4_for_host, tls_name_for_address};
 
 /// Parses each configured upstream, collecting the failures of the ones that
-/// did not yield any dialable endpoint.
+/// did not yield any dialable endpoint. An upstream named by a host is dialled
+/// at `bootstrap` when that is not empty.
 pub(super) fn collect_upstream_endpoints(
     protocol: DnsProtocol,
     upstreams: &[String],
+    bootstrap: &[String],
 ) -> Result<(Vec<UpstreamEndpoint>, Vec<String>)> {
     let mut collected = Vec::new();
     let mut errors = Vec::new();
 
     for (index, upstream) in upstreams.iter().enumerate() {
-        match parse_upstream_endpoints(upstream, protocol) {
+        match parse_upstream_endpoints(upstream, protocol, bootstrap) {
             Ok(endpoints) => collected.extend(endpoints),
             Err(error) => errors.push(format!("upstream {}: {error}", index + 1)),
         }
@@ -120,8 +122,9 @@ impl UpstreamEndpoint {
 pub(super) fn parse_upstream_endpoints(
     input: &str,
     protocol: DnsProtocol,
+    bootstrap: &[String],
 ) -> Result<Vec<UpstreamEndpoint>> {
-    let endpoints = parse_endpoints(input, protocol)?;
+    let endpoints = parse_endpoints(input, protocol, bootstrap)?;
     match endpoints
         .iter()
         .find(|endpoint| reaches_this_resolver(endpoint.socket_addr))
@@ -146,18 +149,22 @@ fn reaches_this_resolver(address: SocketAddr) -> bool {
                 .any(|listener| listener.port() == address.port()))
 }
 
-fn parse_endpoints(input: &str, protocol: DnsProtocol) -> Result<Vec<UpstreamEndpoint>> {
+fn parse_endpoints(
+    input: &str,
+    protocol: DnsProtocol,
+    bootstrap: &[String],
+) -> Result<Vec<UpstreamEndpoint>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
 
     if trimmed.contains("://") {
-        return parse_url_upstream(trimmed, protocol);
+        return parse_url_upstream(trimmed, protocol, bootstrap);
     }
 
     if trimmed.contains('/') {
-        return parse_url_upstream(&format!("https://{trimmed}"), protocol);
+        return parse_url_upstream(&format!("https://{trimmed}"), protocol, bootstrap);
     }
 
     if let Ok(addr) = SocketAddr::from_str(trimmed) {
@@ -172,14 +179,18 @@ fn parse_endpoints(input: &str, protocol: DnsProtocol) -> Result<Vec<UpstreamEnd
             .parse::<u16>()
             .map_err(|error| DnsError::Config(format!("invalid upstream port: {error}")))?;
         let tls_hint = tls_name_for_hostname(protocol, host);
-        return expand_host_endpoints(host, port, protocol, None, tls_hint);
+        return expand_host_endpoints(host, port, protocol, None, tls_hint, bootstrap);
     }
 
     let default_port = default_port_for(protocol);
-    expand_host_endpoints(trimmed, default_port, protocol, None, None)
+    expand_host_endpoints(trimmed, default_port, protocol, None, None, bootstrap)
 }
 
-fn parse_url_upstream(input: &str, protocol: DnsProtocol) -> Result<Vec<UpstreamEndpoint>> {
+fn parse_url_upstream(
+    input: &str,
+    protocol: DnsProtocol,
+    bootstrap: &[String],
+) -> Result<Vec<UpstreamEndpoint>> {
     let url = Url::parse(input)
         .map_err(|error| DnsError::Config(format!("invalid upstream URL: {error}")))?;
 
@@ -212,15 +223,26 @@ fn parse_url_upstream(input: &str, protocol: DnsProtocol) -> Result<Vec<Upstream
         Some(host.to_owned())
     };
 
-    expand_host_endpoints(host, port, upstream_protocol, http_endpoint, tls_hint)
+    expand_host_endpoints(
+        host,
+        port,
+        upstream_protocol,
+        http_endpoint,
+        tls_hint,
+        bootstrap,
+    )
 }
 
+/// The endpoints for `host` on `port`. An address is dialled as it is. A host is
+/// dialled at `bootstrap` when that is not empty, and otherwise at the addresses
+/// its resolver service publishes; the handshake still names the host.
 fn expand_host_endpoints(
     host: &str,
     port: u16,
     protocol: DnsProtocol,
     http_endpoint: Option<String>,
     tls_hint: Option<String>,
+    bootstrap: &[String],
 ) -> Result<Vec<UpstreamEndpoint>> {
     let hostname_tls = tls_hint.or_else(|| tls_name_for_hostname(protocol, host));
 
@@ -235,52 +257,51 @@ fn expand_host_endpoints(
         )]);
     }
 
-    let bootstrap = bootstrap_ipv4_for_host(host);
-    let ips: Vec<String> = if let Some(ips) = bootstrap {
-        ips
-    } else {
-        vec![host.to_owned()]
-    };
+    // IPv6 endpoints are kept like any other: hickory dials them, and the
+    // health registry sinks unreachable ones instead of this parser silently
+    // discarding reachability.
+    Ok(host_addresses(host, bootstrap)?
+        .into_iter()
+        .map(|ip| {
+            let tls = hostname_tls.clone().or_else(|| {
+                tls_name_for_address(&ip.to_string()).map(std::borrow::ToOwned::to_owned)
+            });
+            endpoint_for_socket(
+                SocketAddr::new(ip, port),
+                protocol,
+                tls,
+                http_endpoint.clone(),
+            )
+        })
+        .collect())
+}
 
-    let mut endpoints = Vec::new();
-    let mut last_error = None;
-
-    for ip_str in ips {
-        let ip = if let Ok(ip) = IpAddr::from_str(&ip_str) {
-            ip
-        } else if let Ok(addr) = SocketAddr::from_str(&ip_str) {
-            addr.ip()
-        } else {
-            // System DNS points at this resolver once it runs, so it cannot
-            // look up its own upstream: only known resolver hosts and IP
-            // addresses can be dialled.
-            last_error = Some(DnsError::Config(format!(
-                "upstream host {host} is not a known resolver; use its IP address instead"
-            )));
-            continue;
-        };
-
-        // IPv6 endpoints are kept like any other: hickory dials them, and the
-        // health registry sinks unreachable ones instead of this parser
-        // silently discarding reachability.
-        let tls = hostname_tls
-            .clone()
-            .or_else(|| tls_name_for_address(&ip_str).map(std::borrow::ToOwned::to_owned));
-        endpoints.push(endpoint_for_socket(
-            SocketAddr::new(ip, port),
-            protocol,
-            tls,
-            http_endpoint.clone(),
-        ));
+/// The addresses to dial for `host`.
+///
+/// System DNS points at this resolver once it runs, so it cannot look up its
+/// own upstream: a host is dialled at the bootstrap addresses the user gave for
+/// it, or else at those its resolver service publishes.
+fn host_addresses(host: &str, bootstrap: &[String]) -> Result<Vec<IpAddr>> {
+    if !bootstrap.is_empty() {
+        return bootstrap
+            .iter()
+            .map(|address| {
+                let bare = address.trim().trim_start_matches('[').trim_end_matches(']');
+                IpAddr::from_str(bare).map_err(|_| {
+                    DnsError::Config(format!("bootstrap address {address} is not an IP address"))
+                })
+            })
+            .collect();
     }
-
-    if endpoints.is_empty() {
-        return Err(last_error.unwrap_or_else(|| {
-            DnsError::Config(format!("no dialable upstream endpoints for host {host}"))
-        }));
-    }
-
-    Ok(endpoints)
+    let published = bootstrap_ipv4_for_host(host).ok_or_else(|| {
+        DnsError::Config(format!(
+            "upstream host {host} is not a known resolver, so it cannot be looked up; give its IP address as a bootstrap address"
+        ))
+    })?;
+    Ok(published
+        .iter()
+        .filter_map(|address| IpAddr::from_str(address).ok())
+        .collect())
 }
 
 fn tls_dns_name_for_addr(protocol: DnsProtocol, addr: SocketAddr) -> Option<String> {

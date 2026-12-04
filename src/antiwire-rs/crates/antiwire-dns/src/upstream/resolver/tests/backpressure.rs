@@ -96,7 +96,12 @@ impl Drop for HeldTcp {
 async fn saturated_tier_rejects_locally_without_reconnecting_or_going_down() {
     let server = HeldTcp::start().await;
     let upstream = Arc::new(
-        build_upstream_dns(DnsProtocol::Tcp, &[server.addr.to_string()]).expect("upstream"),
+        build_upstream_dns(
+            DnsProtocol::Tcp,
+            &[server.addr.to_string()],
+            &crate::upstream::UpstreamAccess::default(),
+        )
+        .expect("upstream"),
     );
     let admission = Arc::new(UpstreamAdmission::new(Arc::clone(&upstream)));
     admission
@@ -176,7 +181,12 @@ async fn saturated_tier_rejects_locally_without_reconnecting_or_going_down() {
 async fn a_burst_past_the_tier_slots_queues_within_its_deadline() {
     let server = HeldTcp::start().await;
     let upstream = Arc::new(
-        build_upstream_dns(DnsProtocol::Tcp, &[server.addr.to_string()]).expect("upstream"),
+        build_upstream_dns(
+            DnsProtocol::Tcp,
+            &[server.addr.to_string()],
+            &crate::upstream::UpstreamAccess::default(),
+        )
+        .expect("upstream"),
     );
     let admission = Arc::new(UpstreamAdmission::new(Arc::clone(&upstream)));
     admission
@@ -473,7 +483,12 @@ async fn an_attempt_queued_for_a_slot_gives_up_its_admission_once_answered() {
 async fn an_attempt_queued_while_its_tier_goes_down_is_not_sent() {
     let server = HeldTcp::start().await;
     let upstream = Arc::new(
-        build_upstream_dns(DnsProtocol::Tcp, &[server.addr.to_string()]).expect("upstream"),
+        build_upstream_dns(
+            DnsProtocol::Tcp,
+            &[server.addr.to_string()],
+            &crate::upstream::UpstreamAccess::default(),
+        )
+        .expect("upstream"),
     );
     let admission = Arc::new(UpstreamAdmission::new(Arc::clone(&upstream)));
     burst(&admission, "warm", 1)

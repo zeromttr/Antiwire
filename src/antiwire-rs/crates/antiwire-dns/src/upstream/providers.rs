@@ -20,6 +20,8 @@ use antiwire_store::DaemonSetting;
 use crate::dns_name::is_at_or_below;
 use crate::settings::DnsProtocol;
 
+use super::UpstreamAccess;
+
 /// How a resolver answers a name it withholds, as distinct from one that does
 /// not exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -437,13 +439,19 @@ enum Selection<'a> {
     },
 }
 
+/// The custom upstream URL a provider setting selects, if it selects one. A
+/// blank one selects the defaults instead.
+fn custom_upstream<'a>(provider: &str, custom_url: &'a str) -> Option<&'a str> {
+    let custom_url = custom_url.trim();
+    (provider.trim().eq_ignore_ascii_case("custom") && !custom_url.is_empty()).then_some(custom_url)
+}
+
 impl<'a> Selection<'a> {
     fn new(transport: Transport, provider: &str, custom_url: &'a str) -> Self {
-        let provider = provider.trim();
-        let custom_url = custom_url.trim();
-        if provider.eq_ignore_ascii_case("custom") && !custom_url.is_empty() {
+        if let Some(custom_url) = custom_upstream(provider, custom_url) {
             return Self::Custom(custom_url);
         }
+        let provider = provider.trim();
         // An empty, unknown, or blank `custom` selection uses the transport's
         // defaults; so does a provider that does not serve the transport.
         let chosen = provider_by_id(provider);
@@ -497,12 +505,37 @@ pub(crate) fn resolve_upstream_urls(
     urls
 }
 
-/// The protocol and upstream URLs daemon `settings` select, parsed once.
-pub(crate) fn upstreams_for_settings(settings: &DaemonSetting) -> (DnsProtocol, Vec<String>) {
+/// The protocol, upstream URLs, and upstream access daemon `settings` select,
+/// parsed once.
+///
+/// A built-in provider is dialled at the addresses its service publishes. Only
+/// a custom upstream reads the bootstrap addresses, so they cannot redirect a
+/// provider the user did not enter.
+pub(crate) fn upstreams_for_settings(
+    settings: &DaemonSetting,
+) -> (DnsProtocol, Vec<String>, UpstreamAccess) {
     let protocol = DnsProtocol::from_settings(&settings.dns_protocol);
     let upstreams =
         resolve_upstream_urls(protocol, &settings.doh_provider, &settings.doh_custom_url);
-    (protocol, upstreams)
+    let access = if custom_upstream(&settings.doh_provider, &settings.doh_custom_url).is_some() {
+        custom_access(settings)
+    } else {
+        UpstreamAccess::default()
+    };
+    (protocol, upstreams, access)
+}
+
+/// The access a custom upstream's settings ask for. Bootstrap addresses are
+/// separated by commas, spaces, or both.
+fn custom_access(settings: &DaemonSetting) -> UpstreamAccess {
+    UpstreamAccess {
+        bootstrap: settings
+            .doh_custom_bootstrap
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|address| !address.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -769,6 +802,49 @@ mod tests {
                 ],
                 "{provider:?}"
             );
+        }
+    }
+
+    fn custom_settings(url: &str, bootstrap: &str) -> DaemonSetting {
+        DaemonSetting {
+            doh_provider: "custom".to_owned(),
+            doh_custom_url: url.to_owned(),
+            doh_custom_bootstrap: bootstrap.to_owned(),
+            ..DaemonSetting::default()
+        }
+    }
+
+    #[test]
+    fn a_custom_upstream_reads_its_bootstrap_addresses() {
+        let (_, urls, access) = upstreams_for_settings(&custom_settings(
+            "https://dns.example.test/dns-query",
+            " 203.0.113.5,2001:db8::5  198.51.100.7 ,",
+        ));
+        assert_eq!(urls, ["https://dns.example.test/dns-query"]);
+        assert_eq!(
+            access,
+            UpstreamAccess {
+                bootstrap: vec![
+                    "203.0.113.5".to_owned(),
+                    "2001:db8::5".to_owned(),
+                    "198.51.100.7".to_owned(),
+                ],
+            }
+        );
+    }
+
+    /// What a custom upstream's access settings ask for must not reach a
+    /// provider the user did not enter, not even the defaults a blank custom
+    /// URL falls back to.
+    #[test]
+    fn built_in_providers_ignore_the_custom_access_settings() {
+        for (provider, url) in [("quad9", ""), ("custom", ""), ("custom", "   ")] {
+            let settings = DaemonSetting {
+                doh_provider: provider.to_owned(),
+                ..custom_settings(url, "203.0.113.5")
+            };
+            let (_, _, access) = upstreams_for_settings(&settings);
+            assert_eq!(access, UpstreamAccess::default(), "{provider} {url:?}");
         }
     }
 

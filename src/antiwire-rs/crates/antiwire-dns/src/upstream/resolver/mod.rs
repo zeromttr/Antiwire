@@ -39,6 +39,17 @@ pub(crate) use self::exchange::UpstreamAnswer;
 #[cfg(test)]
 pub(crate) use self::tier::RecoveryHold;
 
+/// How the resolver reaches its upstreams, beyond the URLs themselves. A
+/// built-in provider always has the default: the addresses its service
+/// publishes. Only a custom upstream sets it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct UpstreamAccess {
+    /// The addresses to dial for an upstream named by a host. The resolver
+    /// cannot look up its own upstream, since the system's DNS points back at
+    /// it.
+    pub(crate) bootstrap: Vec<String>,
+}
+
 /// Servers a tier's pool queries in parallel for each request; the first
 /// answer wins. Two covers the paired endpoints every multi-endpoint provider
 /// publishes, and replaces a delayed hedge with no delay at all.
@@ -142,13 +153,21 @@ impl UpstreamDns {
 
 /// Checks that `upstreams` give [`build_upstream_dns`] at least one endpoint it
 /// can dial, without building anything.
-pub(crate) fn check_upstream_endpoints(protocol: DnsProtocol, upstreams: &[String]) -> Result<()> {
-    collect_upstream_endpoints(protocol, upstreams).map(|_| ())
+pub(crate) fn check_upstream_endpoints(
+    protocol: DnsProtocol,
+    upstreams: &[String],
+    access: &UpstreamAccess,
+) -> Result<()> {
+    collect_upstream_endpoints(protocol, upstreams, &access.bootstrap).map(|_| ())
 }
 
 /// The addresses [`build_upstream_dns`] would dial for `upstreams`.
-pub(crate) fn dialled_addresses(protocol: DnsProtocol, upstreams: &[String]) -> Vec<IpAddr> {
-    collect_upstream_endpoints(protocol, upstreams)
+pub(crate) fn dialled_addresses(
+    protocol: DnsProtocol,
+    upstreams: &[String],
+    access: &UpstreamAccess,
+) -> Vec<IpAddr> {
+    collect_upstream_endpoints(protocol, upstreams, &access.bootstrap)
         .map(|(endpoints, _)| {
             endpoints
                 .iter()
@@ -162,8 +181,10 @@ pub(crate) fn dialled_addresses(protocol: DnsProtocol, upstreams: &[String]) -> 
 pub(crate) fn build_upstream_dns(
     protocol: DnsProtocol,
     upstreams: &[String],
+    access: &UpstreamAccess,
 ) -> Result<UpstreamDns> {
-    let (configured, config_warnings) = collect_upstream_endpoints(protocol, upstreams)?;
+    let (configured, config_warnings) =
+        collect_upstream_endpoints(protocol, upstreams, &access.bootstrap)?;
     let groups: Vec<&[UpstreamEndpoint]> = configured
         .chunk_by(|left, right| left.protocol == right.protocol)
         .collect();

@@ -21,7 +21,7 @@ use hickory_proto::rr::{Name, RData, RecordType};
 use crate::dns_name::is_at_or_below;
 use crate::error::{DnsError, Result};
 use crate::settings::{dns_config_from_settings, DnsProtocol};
-use crate::upstream::{build_upstream_dns, UpstreamDns};
+use crate::upstream::{build_upstream_dns, UpstreamAccess, UpstreamDns};
 
 /// Time allowed for each query.
 const QUERY_BUDGET: Duration = Duration::from_secs(5);
@@ -39,6 +39,7 @@ const POOL_REUSE: Duration = Duration::from_secs(60);
 struct SharedPool {
     protocol: DnsProtocol,
     upstreams: Vec<String>,
+    access: UpstreamAccess,
     built_at: Instant,
     dns: Arc<UpstreamDns>,
 }
@@ -269,17 +270,22 @@ async fn connect(settings: &DaemonSetting) -> Result<(Arc<UpstreamDns>, String)>
     .trim()
     .to_owned();
     Ok((
-        shared_pool(config.protocol, config.upstreams).await?,
+        shared_pool(config.protocol, config.upstreams, config.upstream_access).await?,
         upstream,
     ))
 }
 
 /// An upstream pool for `upstreams`: the one lookups last built when it fits,
 /// is younger than [`POOL_REUSE`], and has a tier up, else a new one.
-async fn shared_pool(protocol: DnsProtocol, upstreams: Vec<String>) -> Result<Arc<UpstreamDns>> {
+async fn shared_pool(
+    protocol: DnsProtocol,
+    upstreams: Vec<String>,
+    access: UpstreamAccess,
+) -> Result<Arc<UpstreamDns>> {
     let reusable = SHARED_POOL.lock().as_ref().and_then(|pool| {
         (pool.protocol == protocol
             && pool.upstreams == upstreams
+            && pool.access == access
             && pool.built_at.elapsed() < POOL_REUSE
             && !pool.dns.endpoints_degraded())
         .then(|| Arc::clone(&pool.dns))
@@ -288,13 +294,17 @@ async fn shared_pool(protocol: DnsProtocol, upstreams: Vec<String>) -> Result<Ar
         return Ok(dns);
     }
     let endpoints = upstreams.clone();
-    let dns = tokio::task::spawn_blocking(move || build_upstream_dns(protocol, &endpoints))
-        .await
-        .map_err(|error| DnsError::Config(format!("upstream build task failed: {error}")))??;
+    let build_access = access.clone();
+    let dns = tokio::task::spawn_blocking(move || {
+        build_upstream_dns(protocol, &endpoints, &build_access)
+    })
+    .await
+    .map_err(|error| DnsError::Config(format!("upstream build task failed: {error}")))??;
     let dns = Arc::new(dns);
     *SHARED_POOL.lock() = Some(SharedPool {
         protocol,
         upstreams,
+        access,
         built_at: Instant::now(),
         dns: Arc::clone(&dns),
     });
@@ -599,15 +609,16 @@ mod tests {
     #[tokio::test]
     async fn lookups_share_a_pool_until_the_settings_change() {
         let upstreams = vec!["192.0.2.53".to_owned()];
-        let first = shared_pool(DnsProtocol::Udp, upstreams.clone())
+        let pool = |protocol, access| shared_pool(protocol, upstreams.clone(), access);
+        let first = pool(DnsProtocol::Udp, UpstreamAccess::default())
             .await
             .expect("pool");
-        let again = shared_pool(DnsProtocol::Udp, upstreams.clone())
+        let again = pool(DnsProtocol::Udp, UpstreamAccess::default())
             .await
             .expect("pool");
         assert!(Arc::ptr_eq(&first, &again));
 
-        let tcp = shared_pool(DnsProtocol::Tcp, upstreams)
+        let tcp = pool(DnsProtocol::Tcp, UpstreamAccess::default())
             .await
             .expect("pool");
         assert!(!Arc::ptr_eq(&first, &tcp));

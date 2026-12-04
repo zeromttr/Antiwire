@@ -34,7 +34,9 @@ use crate::new_domain::{NewDomainGuard, RegistrationDates};
 use crate::provider_block::ProviderFilter;
 use crate::response_cache::ResponseCache;
 use crate::settings::{DnsConfig, DnsProtocol};
-use crate::upstream::{build_upstream_dns, SharedUpstreamAdmission, UpstreamAdmission};
+use crate::upstream::{
+    build_upstream_dns, SharedUpstreamAdmission, UpstreamAccess, UpstreamAdmission,
+};
 use crate::{DnsError, Result};
 
 use self::local::FailFastBudget;
@@ -61,6 +63,7 @@ pub(crate) struct QueryEngine<P> {
     upstream: Arc<RwLock<SharedUpstreamAdmission>>,
     upstream_protocol: DnsProtocol,
     upstream_endpoints: RwLock<Vec<String>>,
+    upstream_access: UpstreamAccess,
     /// Derived from `upstream_endpoints`, and replaced with them.
     provider_filter: RwLock<ProviderFilter>,
     block_signals: Arc<BlockSignalLogger>,
@@ -100,7 +103,11 @@ where
             block_sink,
             registration_dates,
         } = services;
-        let upstream_dns = Arc::new(build_upstream_dns(config.protocol, &config.upstreams)?);
+        let upstream_dns = Arc::new(build_upstream_dns(
+            config.protocol,
+            &config.upstreams,
+            &config.upstream_access,
+        )?);
         let upstream_config_warnings = upstream_dns.config_warnings().to_vec();
         let upstream = UpstreamAdmission::new(upstream_dns);
 
@@ -121,6 +128,7 @@ where
             upstream: Arc::new(RwLock::new(Arc::new(upstream))),
             upstream_protocol: config.protocol,
             upstream_endpoints: RwLock::new(config.upstreams.clone()),
+            upstream_access: config.upstream_access.clone(),
             provider_filter: RwLock::new(ProviderFilter::for_endpoints(&config.upstreams)),
             block_signals: Arc::new(BlockSignalLogger::new(block_sink)),
             fail_fast_replies: FailFastBudget::new(),
@@ -236,22 +244,24 @@ where
     pub(crate) async fn reset_after_network_change(&self) -> Result<()> {
         let protocol = self.upstream_protocol;
         let endpoints = self.upstream_endpoints.read().clone();
-        let rebuilt =
-            match tokio::task::spawn_blocking(move || build_upstream_dns(protocol, &endpoints))
-                .await
-            {
-                Ok(Ok(rebuilt)) => rebuilt,
-                Ok(Err(error)) => {
-                    self.response_cache.bump_generation();
-                    return Err(error);
-                }
-                Err(error) => {
-                    self.response_cache.bump_generation();
-                    return Err(DnsError::Upstream(format!(
-                        "upstream rebuild task failed: {error}"
-                    )));
-                }
-            };
+        let access = self.upstream_access.clone();
+        let rebuilt = match tokio::task::spawn_blocking(move || {
+            build_upstream_dns(protocol, &endpoints, &access)
+        })
+        .await
+        {
+            Ok(Ok(rebuilt)) => rebuilt,
+            Ok(Err(error)) => {
+                self.response_cache.bump_generation();
+                return Err(error);
+            }
+            Err(error) => {
+                self.response_cache.bump_generation();
+                return Err(DnsError::Upstream(format!(
+                    "upstream rebuild task failed: {error}"
+                )));
+            }
+        };
         let rebuilt = Arc::new(rebuilt);
         let admission = Arc::new(UpstreamAdmission::new(rebuilt));
 

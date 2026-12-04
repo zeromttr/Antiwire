@@ -188,6 +188,7 @@ mod tests {
             build_upstream_dns(
                 crate::settings::DnsProtocol::Udp,
                 &["127.0.0.1:1".to_owned()],
+                &crate::upstream::UpstreamAccess::default(),
             )
             .expect("upstream"),
         );
@@ -214,6 +215,7 @@ mod tests {
             build_upstream_dns(
                 crate::settings::DnsProtocol::Udp,
                 &[silent.local_addr().expect("addr").to_string()],
+                &crate::upstream::UpstreamAccess::default(),
             )
             .expect("upstream"),
         );
@@ -255,6 +257,7 @@ mod tests {
             build_upstream_dns(
                 crate::settings::DnsProtocol::Udp,
                 &["127.0.0.1:1".to_owned()],
+                &crate::upstream::UpstreamAccess::default(),
             )
             .expect("upstream"),
         );
@@ -279,6 +282,7 @@ mod tests {
             build_upstream_dns(
                 crate::settings::DnsProtocol::Udp,
                 &["127.0.0.1:1".to_owned()],
+                &crate::upstream::UpstreamAccess::default(),
             )
             .expect("upstream"),
         );
@@ -307,6 +311,7 @@ mod tests {
             build_upstream_dns(
                 crate::settings::DnsProtocol::Udp,
                 &["127.0.0.1:1".to_owned()],
+                &crate::upstream::UpstreamAccess::default(),
             )
             .expect("upstream"),
         );
@@ -329,6 +334,7 @@ mod tests {
             build_upstream_dns(
                 crate::settings::DnsProtocol::Udp,
                 &["127.0.0.1:1".to_owned()],
+                &crate::upstream::UpstreamAccess::default(),
             )
             .expect("upstream"),
         );

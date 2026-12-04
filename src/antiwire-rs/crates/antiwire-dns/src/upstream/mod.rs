@@ -12,7 +12,8 @@ pub(crate) use providers::resolve_upstream_urls;
 pub(crate) use providers::upstreams_for_settings;
 pub(crate) use providers::{withhold_shape, WithholdShape};
 pub(crate) use resolver::{
-    build_upstream_dns, check_upstream_endpoints, dialled_addresses, UpstreamAnswer, UpstreamDns,
+    build_upstream_dns, check_upstream_endpoints, dialled_addresses, UpstreamAccess,
+    UpstreamAnswer, UpstreamDns,
 };
 #[cfg(test)]
 pub(crate) use resolver::{RecoveryHold, MAX_IN_FLIGHT_PER_TIER};

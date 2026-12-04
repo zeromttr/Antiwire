@@ -51,7 +51,7 @@ fn tiers_of(groups: &[(DnsProtocol, &[SocketAddr])]) -> UpstreamDns {
             servers
                 .iter()
                 .flat_map(|server| {
-                    parse_upstream_endpoints(&server.to_string(), *protocol).expect("endpoint")
+                    parse_upstream_endpoints(&server.to_string(), *protocol, &[]).expect("endpoint")
                 })
                 .collect()
         })
@@ -145,6 +145,7 @@ fn tiers_follow_transport_boundaries_in_configured_order() {
     let dot = build_upstream_dns(
         DnsProtocol::Tls,
         &crate::upstream::resolve_upstream_urls(DnsProtocol::Tls, "cloudflare", ""),
+        &UpstreamAccess::default(),
     )
     .expect("dot upstream");
     let labels: Vec<&str> = dot.tiers.iter().map(|tier| tier.label.as_ref()).collect();
@@ -159,6 +160,7 @@ fn tiers_follow_transport_boundaries_in_configured_order() {
     let doh = build_upstream_dns(
         DnsProtocol::Https,
         &providers::resolve_upstream_urls(DnsProtocol::Https, "cloudflare", ""),
+        &UpstreamAccess::default(),
     )
     .expect("doh upstream");
     assert_eq!(doh.tiers.len(), 1, "one transport is one tier");
@@ -387,8 +389,14 @@ async fn a_clients_tcp_keepalive_option_is_not_forwarded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_cold_start_gate_opens_one_connection_for_a_burst() {
     let (addr, accepted) = spawn_counting_tcp_upstream().await;
-    let upstream =
-        Arc::new(build_upstream_dns(DnsProtocol::Tcp, &[addr.to_string()]).expect("tcp upstream"));
+    let upstream = Arc::new(
+        build_upstream_dns(
+            DnsProtocol::Tcp,
+            &[addr.to_string()],
+            &UpstreamAccess::default(),
+        )
+        .expect("tcp upstream"),
+    );
 
     let tasks: Vec<_> = (0..32u16)
         .map(|id| {
@@ -420,7 +428,8 @@ async fn hickory_opens_a_connection_per_concurrent_cold_query() {
     use hickory_resolver::{NameServerPool, PoolContext, TlsConfig};
 
     let (addr, accepted) = spawn_counting_tcp_upstream().await;
-    let endpoints = parse_upstream_endpoints(&addr.to_string(), DnsProtocol::Tcp).expect("parse");
+    let endpoints =
+        parse_upstream_endpoints(&addr.to_string(), DnsProtocol::Tcp, &[]).expect("parse");
     let opts = resolver_opts_from_tuning();
     let request_options = request_options_from_resolver_opts(&opts);
     let context = Arc::new(PoolContext::new(opts, TlsConfig::new().expect("tls")));
@@ -553,7 +562,12 @@ impl TruncatingUdp {
 #[tokio::test]
 async fn a_truncated_udp_answer_is_asked_again_over_tcp() {
     let server = TruncatingUdp::start(false).await;
-    let upstream = build_upstream_dns(DnsProtocol::Udp, &[server.addr.to_string()]).expect("udp");
+    let upstream = build_upstream_dns(
+        DnsProtocol::Udp,
+        &[server.addr.to_string()],
+        &UpstreamAccess::default(),
+    )
+    .expect("udp");
 
     let answer = upstream
         .exchange(&query(1, "large.test."), None)
@@ -571,7 +585,12 @@ async fn a_truncated_udp_answer_is_asked_again_over_tcp() {
 #[tokio::test]
 async fn truncated_answers_do_not_take_a_tier_down() {
     let server = TruncatingUdp::start(true).await;
-    let upstream = build_upstream_dns(DnsProtocol::Udp, &[server.addr.to_string()]).expect("udp");
+    let upstream = build_upstream_dns(
+        DnsProtocol::Udp,
+        &[server.addr.to_string()],
+        &UpstreamAccess::default(),
+    )
+    .expect("udp");
 
     let attempts = u16::try_from(antiwire_tuning::DOH_ENDPOINT_FAILURE_THRESHOLD).expect("small");
     for id in 0..=attempts {
@@ -628,6 +647,7 @@ fn ipv6_upstreams_are_kept_on_every_parse_path() {
     let url = parse_upstream_endpoints(
         "https://[2606:4700:4700::1111]/dns-query",
         DnsProtocol::Https,
+        &[],
     )
     .expect("parse");
     assert_eq!(url.len(), 1);
@@ -636,8 +656,8 @@ fn ipv6_upstreams_are_kept_on_every_parse_path() {
         "[2606:4700:4700::1111]:443".parse().expect("v6 addr")
     );
 
-    let socket =
-        parse_upstream_endpoints("[2606:4700:4700::1111]:853", DnsProtocol::Tls).expect("parse");
+    let socket = parse_upstream_endpoints("[2606:4700:4700::1111]:853", DnsProtocol::Tls, &[])
+        .expect("parse");
     assert_eq!(socket.len(), 1);
     assert_eq!(
         socket[0].socket_addr,
@@ -657,7 +677,7 @@ fn an_upstream_that_is_this_resolver_is_refused() {
         ("0.0.0.0:53", DnsProtocol::Udp),
         ("https://127.0.0.1:53/dns-query", DnsProtocol::Https),
     ] {
-        let error = parse_upstream_endpoints(own, protocol).expect_err(own);
+        let error = parse_upstream_endpoints(own, protocol, &[]).expect_err(own);
         assert!(error.to_string().contains("own address"), "{own}: {error}");
     }
     for (local, protocol) in [
@@ -667,7 +687,7 @@ fn an_upstream_that_is_this_resolver_is_refused() {
         ("https://127.0.0.1:8443/dns-query", DnsProtocol::Https),
     ] {
         assert_eq!(
-            parse_upstream_endpoints(local, protocol)
+            parse_upstream_endpoints(local, protocol, &[])
                 .expect(local)
                 .len(),
             1
@@ -681,7 +701,7 @@ fn an_upstream_that_is_this_resolver_is_refused() {
 fn bare_ipv6_upstream_uses_the_default_port() {
     for (protocol, port) in [(DnsProtocol::Tls, 853), (DnsProtocol::Udp, 53)] {
         let endpoints =
-            parse_upstream_endpoints("2606:4700:4700::1111", protocol).expect("bare ipv6");
+            parse_upstream_endpoints("2606:4700:4700::1111", protocol, &[]).expect("bare ipv6");
         assert_eq!(endpoints.len(), 1);
         assert_eq!(
             endpoints[0].socket_addr,
@@ -698,6 +718,7 @@ fn partially_invalid_upstreams_build_with_warnings() {
             "127.0.0.1:5353".to_owned(),
             "definitely not an upstream".to_owned(),
         ],
+        &UpstreamAccess::default(),
     )
     .expect("one valid endpoint is enough to serve");
 
@@ -709,16 +730,25 @@ fn partially_invalid_upstreams_build_with_warnings() {
     );
 
     // All-valid and all-invalid configurations keep their old behavior.
-    let all_valid =
-        build_upstream_dns(DnsProtocol::Udp, &["127.0.0.1:5353".to_owned()]).expect("valid");
+    let all_valid = build_upstream_dns(
+        DnsProtocol::Udp,
+        &["127.0.0.1:5353".to_owned()],
+        &UpstreamAccess::default(),
+    )
+    .expect("valid");
     assert_eq!(all_valid.config_warnings(), [] as [String; 0]);
-    assert!(build_upstream_dns(DnsProtocol::Udp, &["also bad".to_owned()]).is_err());
+    assert!(build_upstream_dns(
+        DnsProtocol::Udp,
+        &["also bad".to_owned()],
+        &UpstreamAccess::default()
+    )
+    .is_err());
 }
 
 #[test]
 fn invalid_upstream_diagnostics_do_not_echo_credentials_or_tokens() {
     let sensitive = "https://user:password@[invalid?token=secret".to_owned();
-    let error = build_upstream_dns(DnsProtocol::Https, &[sensitive])
+    let error = build_upstream_dns(DnsProtocol::Https, &[sensitive], &UpstreamAccess::default())
         .err()
         .expect("invalid upstream must fail")
         .to_string();
@@ -729,9 +759,12 @@ fn invalid_upstream_diagnostics_do_not_echo_credentials_or_tokens() {
 
 #[test]
 fn endpoint_labels_do_not_expose_custom_paths() {
-    let endpoints =
-        parse_upstream_endpoints("https://1.1.1.1/private/token-value", DnsProtocol::Https)
-            .expect("valid upstream");
+    let endpoints = parse_upstream_endpoints(
+        "https://1.1.1.1/private/token-value",
+        DnsProtocol::Https,
+        &[],
+    )
+    .expect("valid upstream");
 
     let label = endpoints[0].label();
     assert!(!label.contains("private"));
@@ -746,8 +779,12 @@ async fn single_endpoint_exchange_has_the_forward_deadline() {
         .await
         .expect("blackhole bind");
     let endpoint = blackhole.local_addr().expect("blackhole address");
-    let upstream =
-        build_upstream_dns(DnsProtocol::Udp, &[endpoint.to_string()]).expect("single upstream");
+    let upstream = build_upstream_dns(
+        DnsProtocol::Udp,
+        &[endpoint.to_string()],
+        &UpstreamAccess::default(),
+    )
+    .expect("single upstream");
     let mut query = Message::new(1, MessageType::Query, OpCode::Query);
     query.add_query(Query::query(
         hickory_proto::rr::Name::from_ascii("timeout.test.").expect("query name"),
@@ -769,8 +806,12 @@ async fn exchange_honors_a_shorter_caller_budget() {
         .await
         .expect("blackhole bind");
     let endpoint = blackhole.local_addr().expect("blackhole address");
-    let upstream =
-        build_upstream_dns(DnsProtocol::Udp, &[endpoint.to_string()]).expect("single upstream");
+    let upstream = build_upstream_dns(
+        DnsProtocol::Udp,
+        &[endpoint.to_string()],
+        &UpstreamAccess::default(),
+    )
+    .expect("single upstream");
     let mut query = Message::new(1, MessageType::Query, OpCode::Query);
     query.add_query(Query::query(
         hickory_proto::rr::Name::from_ascii("short-budget.test.").expect("query name"),
@@ -801,7 +842,12 @@ async fn first_packet_loss_recovers_inside_the_client_deadline() {
         .await
         .expect("bind");
     let endpoint = socket.local_addr().expect("addr");
-    let upstream = build_upstream_dns(DnsProtocol::Udp, &[endpoint.to_string()]).expect("upstream");
+    let upstream = build_upstream_dns(
+        DnsProtocol::Udp,
+        &[endpoint.to_string()],
+        &UpstreamAccess::default(),
+    )
+    .expect("upstream");
     let mut query = Message::new(7, MessageType::Query, OpCode::Query);
     query.add_query(Query::query(
         Name::from_ascii("retry.test.").expect("name"),
@@ -857,7 +903,7 @@ fn plain_dns_settings_build_a_plain_dns_tier() {
     for (setting, protocol) in [("udp", DnsProtocol::Udp), ("tcp", DnsProtocol::Tcp)] {
         let urls = providers::resolve_upstream_urls(protocol, "quad9", "");
         let (endpoints, warnings) =
-            super::endpoint::collect_upstream_endpoints(protocol, &urls).expect("endpoints");
+            super::endpoint::collect_upstream_endpoints(protocol, &urls, &[]).expect("endpoints");
         assert!(warnings.is_empty(), "{warnings:?}");
         let first = &endpoints[0];
         assert_eq!(first.protocol, protocol, "{setting}");
@@ -872,15 +918,15 @@ fn plain_dns_settings_build_a_plain_dns_tier() {
 
 #[test]
 fn parses_host_port_upstream() {
-    let endpoints = parse_upstream_endpoints("1.1.1.1:53", DnsProtocol::Udp).expect("parse");
+    let endpoints = parse_upstream_endpoints("1.1.1.1:53", DnsProtocol::Udp, &[]).expect("parse");
     assert_eq!(endpoints.len(), 1);
     assert_eq!(endpoints[0].socket_addr.port(), 53);
 }
 
 #[test]
 fn parses_doh_ip_url_with_tls_name() {
-    let endpoints =
-        parse_upstream_endpoints("https://1.1.1.1/dns-query", DnsProtocol::Https).expect("parse");
+    let endpoints = parse_upstream_endpoints("https://1.1.1.1/dns-query", DnsProtocol::Https, &[])
+        .expect("parse");
     assert_eq!(endpoints.len(), 1);
     assert_eq!(endpoints[0].socket_addr, "1.1.1.1:443".parse().unwrap());
     assert_eq!(endpoints[0].protocol, DnsProtocol::Https);
@@ -893,8 +939,9 @@ fn parses_doh_ip_url_with_tls_name() {
 
 #[test]
 fn parses_doh_hostname_via_bootstrap() {
-    let endpoints = parse_upstream_endpoints("https://dns.quad9.net/dns-query", DnsProtocol::Https)
-        .expect("parse");
+    let endpoints =
+        parse_upstream_endpoints("https://dns.quad9.net/dns-query", DnsProtocol::Https, &[])
+            .expect("parse");
     assert_ne!(endpoints, []);
     assert_eq!(
         endpoints[0].socket_addr.ip(),
@@ -905,7 +952,7 @@ fn parses_doh_hostname_via_bootstrap() {
 
 #[test]
 fn parses_dot_ip_with_tls_name() {
-    let endpoints = parse_upstream_endpoints("1.1.1.1:853", DnsProtocol::Tls).expect("parse");
+    let endpoints = parse_upstream_endpoints("1.1.1.1:853", DnsProtocol::Tls, &[]).expect("parse");
     assert_eq!(endpoints.len(), 1);
     assert_eq!(endpoints[0].socket_addr, "1.1.1.1:853".parse().unwrap());
     assert_eq!(endpoints[0].protocol, DnsProtocol::Tls);
@@ -919,7 +966,7 @@ fn parses_dot_ip_with_tls_name() {
 #[test]
 fn parses_tls_url_upstream() {
     let endpoints =
-        parse_upstream_endpoints("tls://dns.quad9.net:853", DnsProtocol::Tls).expect("parse");
+        parse_upstream_endpoints("tls://dns.quad9.net:853", DnsProtocol::Tls, &[]).expect("parse");
     assert_ne!(endpoints, []);
     assert_eq!(endpoints[0].protocol, DnsProtocol::Tls);
     assert_eq!(endpoints[0].tls_dns_name.as_deref(), Some("dns.quad9.net"));
@@ -927,7 +974,7 @@ fn parses_tls_url_upstream() {
 
 #[test]
 fn endpoint_label_includes_tls_without_custom_path() {
-    let endpoint = parse_upstream_endpoints("https://1.1.1.1/dns-query", DnsProtocol::Https)
+    let endpoint = parse_upstream_endpoints("https://1.1.1.1/dns-query", DnsProtocol::Https, &[])
         .expect("parse")
         .pop()
         .expect("endpoint");
@@ -1069,7 +1116,8 @@ fn transport_retry_policy_is_two_ordinary_sends() {
 #[ignore = "requires external network access"]
 async fn cloudflare_doh_upstream_resolves_public_name() {
     let upstreams = providers::resolve_upstream_urls(DnsProtocol::Https, "cloudflare", "");
-    let upstream = build_upstream_dns(DnsProtocol::Https, &upstreams).expect("upstream");
+    let upstream = build_upstream_dns(DnsProtocol::Https, &upstreams, &UpstreamAccess::default())
+        .expect("upstream");
 
     let name = Name::from_ascii("cloudflare.com.").expect("name");
     let mut query = Message::new(0, MessageType::Query, OpCode::Query);
@@ -1101,7 +1149,8 @@ async fn encrypted_upstreams_resolve_public_name() {
             providers::resolve_upstream_urls(DnsProtocol::Quic, "adguard", ""),
         ),
     ] {
-        let upstream = build_upstream_dns(protocol, &upstreams).expect("upstream");
+        let upstream =
+            build_upstream_dns(protocol, &upstreams, &UpstreamAccess::default()).expect("upstream");
 
         let name = Name::from_ascii("cloudflare.com.").expect("name");
         let mut query = Message::new(0, MessageType::Query, OpCode::Query);
@@ -1119,7 +1168,7 @@ async fn encrypted_upstreams_resolve_public_name() {
 
 #[test]
 fn empty_upstreams_fail() {
-    match build_upstream_dns(DnsProtocol::Https, &[]) {
+    match build_upstream_dns(DnsProtocol::Https, &[], &UpstreamAccess::default()) {
         Err(error) => assert!(error.to_string().contains("no upstream")),
         Ok(_) => panic!("expected empty upstream list to fail"),
     }
@@ -1181,7 +1230,7 @@ async fn spawn_counting_tcp_upstream() -> (std::net::SocketAddr, Arc<AtomicUsize
 /// port 80, which can never complete a TLS handshake.
 #[test]
 fn plain_http_upstream_is_a_config_error() {
-    let error = parse_upstream_endpoints("http://1.1.1.1/dns-query", DnsProtocol::Https)
+    let error = parse_upstream_endpoints("http://1.1.1.1/dns-query", DnsProtocol::Https, &[])
         .expect_err("http upstream refused");
     assert!(error.to_string().contains("https://"), "{error}");
 }
@@ -1196,7 +1245,7 @@ fn udp_and_tcp_urls_are_plain_dns_on_port_53() {
         ("udp://127.0.0.1:5335", DnsProtocol::Udp, "127.0.0.1:5335"),
         ("tcp://[fd00::53]:5353", DnsProtocol::Tcp, "[fd00::53]:5353"),
     ] {
-        let endpoints = parse_upstream_endpoints(url, DnsProtocol::Https).expect(url);
+        let endpoints = parse_upstream_endpoints(url, DnsProtocol::Https, &[]).expect(url);
         assert_eq!(endpoints.len(), 1, "{url}");
         assert_eq!(endpoints[0].protocol, protocol, "{url}");
         assert_eq!(
@@ -1213,7 +1262,7 @@ fn udp_and_tcp_urls_are_plain_dns_on_port_53() {
 #[test]
 fn an_unknown_scheme_is_a_config_error() {
     for url in ["ftp://192.0.2.53", "dns://192.0.2.53", "h3://192.0.2.53"] {
-        let error = parse_upstream_endpoints(url, DnsProtocol::Tls).expect_err(url);
+        let error = parse_upstream_endpoints(url, DnsProtocol::Tls, &[]).expect_err(url);
         assert!(error.to_string().contains("udp://"), "{url}: {error}");
     }
 }
@@ -1235,11 +1284,100 @@ fn local_network_resolvers_are_dialled_by_address() {
         ),
         ("tls://[fe80::53]", DnsProtocol::Tls, "[fe80::53]:853"),
     ] {
-        let endpoints = parse_upstream_endpoints(upstream, protocol).expect(upstream);
+        let endpoints = parse_upstream_endpoints(upstream, protocol, &[]).expect(upstream);
         assert_eq!(
             endpoints[0].socket_addr,
             address.parse::<SocketAddr>().expect("address"),
             "{upstream}"
         );
     }
+}
+
+/// A host the resolver publishes no addresses for is dialled at the bootstrap
+/// addresses, and the handshake still names the host, so its certificate can
+/// be checked.
+#[test]
+fn a_custom_host_is_dialled_at_its_bootstrap_addresses() {
+    let bootstrap = ["203.0.113.5".to_owned(), "[2001:db8::5]".to_owned()];
+    for (url, protocol, port) in [
+        ("https://dns.example.test/abc123", DnsProtocol::Https, 443),
+        ("tls://dns.example.test", DnsProtocol::Tls, 853),
+        ("quic://dns.example.test:8853", DnsProtocol::Quic, 8853),
+        ("dns.example.test:5353", DnsProtocol::Udp, 5353),
+    ] {
+        let endpoints = parse_upstream_endpoints(url, protocol, &bootstrap).expect(url);
+        let dialled: Vec<SocketAddr> = endpoints.iter().map(|e| e.socket_addr).collect();
+        assert_eq!(
+            dialled,
+            [
+                SocketAddr::new("203.0.113.5".parse().expect("v4"), port),
+                SocketAddr::new("2001:db8::5".parse().expect("v6"), port),
+            ],
+            "{url}"
+        );
+        if protocol != DnsProtocol::Udp {
+            assert!(
+                endpoints
+                    .iter()
+                    .all(|e| e.tls_dns_name.as_deref() == Some("dns.example.test")),
+                "{url}"
+            );
+        }
+    }
+    let doh = parse_upstream_endpoints(
+        "https://dns.example.test/abc123",
+        DnsProtocol::Https,
+        &bootstrap,
+    )
+    .expect("doh");
+    assert_eq!(doh[0].http_endpoint.as_deref(), Some("/abc123"));
+}
+
+/// An address in the URL is dialled as it is; there is nothing to bootstrap.
+#[test]
+fn bootstrap_addresses_do_not_replace_an_address_in_the_url() {
+    let endpoints = parse_upstream_endpoints(
+        "tls://192.168.1.10",
+        DnsProtocol::Tls,
+        &["203.0.113.5".to_owned()],
+    )
+    .expect("parse");
+    assert_eq!(endpoints.len(), 1);
+    assert_eq!(
+        endpoints[0].socket_addr,
+        "192.168.1.10:853".parse().unwrap()
+    );
+}
+
+#[test]
+fn an_unknown_host_without_bootstrap_addresses_is_refused() {
+    let error = parse_upstream_endpoints("https://dns.example.test/q", DnsProtocol::Https, &[])
+        .expect_err("cannot be looked up");
+    let message = error.to_string();
+    assert!(message.contains("dns.example.test"), "{message}");
+    assert!(message.contains("bootstrap"), "{message}");
+}
+
+#[test]
+fn a_bootstrap_entry_that_is_not_an_address_is_refused() {
+    let error = parse_upstream_endpoints(
+        "tls://dns.example.test",
+        DnsProtocol::Tls,
+        &["203.0.113.5".to_owned(), "router.lan".to_owned()],
+    )
+    .expect_err("a name cannot be dialled");
+    assert!(error.to_string().contains("router.lan"), "{error}");
+}
+
+/// A bootstrap address leading back to this resolver would have it answer its
+/// own queries, as an upstream URL would.
+#[test]
+fn a_bootstrap_address_that_is_this_resolver_is_refused() {
+    let error = parse_upstream_endpoints(
+        "dns.example.test",
+        DnsProtocol::Udp,
+        &["127.0.0.1".to_owned()],
+    )
+    .expect_err("own address");
+    assert!(error.to_string().contains("own address"), "{error}");
 }
