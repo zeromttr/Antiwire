@@ -760,6 +760,37 @@ fn doh_to_an_ipv6_address_without_a_name_is_refused() {
     assert!(parse_upstream_endpoints("[fd00::53]:853", DnsProtocol::Tls, &[]).is_ok());
 }
 
+/// A `DoH` URL's query, such as an access token, is sent with every request. It stays
+/// out of logs, as the path does.
+#[test]
+fn a_doh_query_string_is_kept_with_the_path() {
+    let endpoints = parse_upstream_endpoints(
+        "https://dns.example.test/dns-query?token=abc",
+        DnsProtocol::Https,
+        &["192.0.2.53".to_owned()],
+    )
+    .expect("query");
+    assert_eq!(
+        endpoints[0].http_endpoint.as_deref(),
+        Some("/dns-query?token=abc")
+    );
+    assert!(!endpoints[0].label().contains("token"));
+}
+
+/// Resolver lists publish a `DoH` endpoint as an RFC 8484 URI template. Its variable
+/// stands for a GET request's query, which the POST Hickory sends has none of.
+#[test]
+fn a_pasted_doh_uri_template_is_dropped() {
+    for (input, path) in [
+        ("https://1.1.1.1/dns-query{?dns}", "/dns-query"),
+        ("https://1.1.1.1/dns-query?x=1{&dns}", "/dns-query?x=1"),
+        ("1.1.1.1/dns-query{?dns}", "/dns-query"),
+    ] {
+        let endpoints = parse_upstream_endpoints(input, DnsProtocol::Https, &[]).expect(input);
+        assert_eq!(endpoints[0].http_endpoint.as_deref(), Some(path), "{input}");
+    }
+}
+
 #[test]
 fn partially_invalid_upstreams_build_with_warnings() {
     let upstream = build_upstream_dns(

@@ -36,8 +36,10 @@ describe('settings validation', () => {
       'xyxwzlb4i56zjr3iryra.molecrab.localhost',
       'dns.example.com:8853',
       'molecrab.localhost:8443/dns-query/xyxwzlb4i56zjr3iryra',
+      'https://dns.example.com/dns-query?token=abc',
+      'https://dns.example.com/dns-query{?dns}',
     ]) {
-      expect(isValidOptionalResolverUrl(url)).toBe(true);
+      expect([url, isValidOptionalResolverUrl(url)]).toEqual([url, true]);
     }
     for (const url of [
       'http://dns.example.com',
@@ -45,7 +47,7 @@ describe('settings validation', () => {
       'udp://',
       'dns example.com/dns-query',
     ]) {
-      expect(isValidOptionalResolverUrl(url)).toBe(false);
+      expect([url, isValidOptionalResolverUrl(url)]).toEqual([url, false]);
     }
   });
 

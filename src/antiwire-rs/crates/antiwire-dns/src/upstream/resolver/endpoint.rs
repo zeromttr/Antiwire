@@ -212,12 +212,22 @@ fn parse_endpoints(
     expand_host_endpoints(trimmed, default_port, protocol, None, None, bootstrap)
 }
 
+/// `input` without the variable RFC 8484 publishes a `DoH` endpoint with, as the URI
+/// template `{?dns}`, or `{&dns}` after a query of its own. It stands for the query a
+/// GET request carries; Hickory sends POST, which has none.
+fn without_doh_template(input: &str) -> &str {
+    input
+        .strip_suffix("{?dns}")
+        .or_else(|| input.strip_suffix("{&dns}"))
+        .unwrap_or(input)
+}
+
 fn parse_url_upstream(
     input: &str,
     protocol: DnsProtocol,
     bootstrap: &[String],
 ) -> Result<Vec<UpstreamEndpoint>> {
-    let url = Url::parse(input)
+    let url = Url::parse(without_doh_template(input))
         .map_err(|error| DnsError::Config(format!("invalid upstream URL: {error}")))?;
 
     let scheme = url.scheme();
@@ -236,12 +246,17 @@ fn parse_url_upstream(
     }
     let (upstream_protocol, default_port) = protocol_from_scheme(scheme, protocol)?;
     let port = url.port().unwrap_or(default_port);
-    let path = url.path();
-    let http_endpoint = match scheme {
-        "https" if path.is_empty() || path == "/" => Some("/dns-query".to_owned()),
-        "https" => Some(path.to_owned()),
-        _ => None,
-    };
+    // A query, such as an access token, goes with the path.
+    let http_endpoint = (scheme == "https").then(|| {
+        let path = match url.path() {
+            "" | "/" => "/dns-query",
+            path => path,
+        };
+        match url.query().filter(|query| !query.is_empty()) {
+            Some(query) => format!("{path}?{query}"),
+            None => path.to_owned(),
+        }
+    });
 
     let tls_hint = if IpAddr::from_str(host).is_ok() {
         tls_name_for_address(host).map(std::borrow::ToOwned::to_owned)
