@@ -32,6 +32,8 @@ use crate::settings::DnsProtocol;
 pub(super) struct Tier {
     /// Transport and endpoints, for logs.
     pub(super) label: Arc<str>,
+    /// The transport its endpoints are dialled over, as [`transport_tag`] names it.
+    pub(super) transport: &'static str,
     handle: RetryDnsHandle<NameServerPool<UpstreamRuntime>>,
     request_options: DnsRequestOptions,
     pub(super) health: TierHealth,
@@ -68,9 +70,9 @@ impl Tier {
         let protocol = endpoints
             .first()
             .map_or(DnsProtocol::Udp, |endpoint| endpoint.protocol);
+        let transport = transport_tag(protocol);
         let label = format!(
-            "{} {}",
-            transport_tag(protocol),
+            "{transport} {}",
             endpoints
                 .iter()
                 .map(UpstreamEndpoint::label)
@@ -86,6 +88,7 @@ impl Tier {
         );
         Self {
             label: Arc::from(label),
+            transport,
             handle: RetryDnsHandle::new(pool, retry_attempts),
             request_options,
             health: TierHealth::new(),

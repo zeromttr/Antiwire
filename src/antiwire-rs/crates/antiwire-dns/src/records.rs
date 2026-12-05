@@ -262,17 +262,12 @@ fn hostname(host: &str) -> Result<String> {
 /// A fresh upstream client from the saved settings, and its description.
 async fn connect(settings: &DaemonSetting) -> Result<(Arc<UpstreamDns>, String)> {
     let config = dns_config_from_settings(settings);
-    let upstream = format!(
-        "{} {}",
-        protocol_name(config.protocol),
-        config.upstreams.first().map_or("", String::as_str)
-    )
-    .trim()
-    .to_owned();
-    Ok((
-        shared_pool(config.protocol, config.upstreams, config.upstream_access).await?,
-        upstream,
-    ))
+    let first = config.upstreams.first().cloned().unwrap_or_default();
+    let dns = shared_pool(config.protocol, config.upstreams, config.upstream_access).await?;
+    // The transport the pool dials, which a custom URL's scheme can make another
+    // than the one the settings select.
+    let upstream = format!("{} {first}", dns.transport()).trim().to_owned();
+    Ok((dns, upstream))
 }
 
 /// An upstream pool for `upstreams`: the one lookups last built when it fits,
@@ -362,17 +357,6 @@ fn soa_owner(message: &Message) -> Option<String> {
                 .trim_end_matches('.')
                 .to_ascii_lowercase()
         })
-}
-
-fn protocol_name(protocol: DnsProtocol) -> &'static str {
-    match protocol {
-        DnsProtocol::Https => "DoH",
-        DnsProtocol::H3 => "DoH3",
-        DnsProtocol::Quic => "DoQ",
-        DnsProtocol::Tls => "DoT",
-        DnsProtocol::Tcp => "TCP",
-        DnsProtocol::Udp => "UDP",
-    }
 }
 
 fn request(query: &PlannedQuery) -> Option<Message> {

@@ -831,6 +831,26 @@ fn a_pasted_doh_uri_template_is_dropped() {
     }
 }
 
+/// The transport named in logs and record lookups is the one the first tier dials,
+/// which a custom URL's scheme decides over the settings.
+#[test]
+fn the_transport_is_the_one_the_first_tier_dials() {
+    let custom = build_upstream_dns(
+        DnsProtocol::Https,
+        &["udp://192.0.2.53:5335".to_owned()],
+        &UpstreamAccess::default(),
+    )
+    .expect("custom");
+    assert_eq!(custom.transport(), "UDP");
+    let doh3 = build_upstream_dns(
+        DnsProtocol::H3,
+        &["https://1.1.1.1/dns-query".to_owned()],
+        &UpstreamAccess::default(),
+    )
+    .expect("doh3");
+    assert_eq!(doh3.transport(), "DoH3");
+}
+
 #[test]
 fn partially_invalid_upstreams_build_with_warnings() {
     let upstream = build_upstream_dns(

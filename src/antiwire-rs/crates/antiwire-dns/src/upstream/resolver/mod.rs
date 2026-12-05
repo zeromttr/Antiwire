@@ -99,6 +99,13 @@ pub(crate) struct UpstreamDns {
 }
 
 impl UpstreamDns {
+    /// The transport of the tier tried first: `DoH`, `DoH3`, `DoT`, `DoQ`, `TCP`
+    /// or `UDP`.
+    #[must_use]
+    pub(crate) fn transport(&self) -> &'static str {
+        self.protocol
+    }
+
     /// True when every tier is down, so an exchange cannot be attempted and a
     /// stale answer should be served at once.
     #[must_use]
@@ -225,7 +232,11 @@ fn build_from_tiers(
         })
         .collect();
 
-    let protocol_tag = transport_tag(protocol);
+    // The first tier is tried first. A custom URL's scheme can give it another
+    // transport than the one the settings select.
+    let protocol_tag = tiers
+        .first()
+        .map_or(transport_tag(protocol), |tier| tier.transport);
     for warning in &config_warnings {
         warn!(
             protocol = protocol_tag,
@@ -254,11 +265,11 @@ fn build_from_tiers(
     })
 }
 
-/// Exact wire transport tag used in logs.
+/// The name of a wire transport, as logs and record lookups show it.
 fn transport_tag(protocol: DnsProtocol) -> &'static str {
     match protocol {
         DnsProtocol::Https => "DoH",
-        DnsProtocol::H3 => "H3",
+        DnsProtocol::H3 => "DoH3",
         DnsProtocol::Quic => "DoQ",
         DnsProtocol::Tls => "DoT",
         DnsProtocol::Tcp => "TCP",
