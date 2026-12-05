@@ -705,19 +705,26 @@ fn an_upstream_that_is_this_resolver_is_refused() {
     }
 }
 
-/// A bare IPv6 literal has no port to split off; it gets the transport's
-/// default port, as a bare IPv4 literal does.
+/// An IPv6 literal with no port, bracketed or not, has no port to split off; it gets
+/// the transport's default port, as a bare IPv4 literal does.
 #[test]
 fn bare_ipv6_upstream_uses_the_default_port() {
-    for (protocol, port) in [(DnsProtocol::Tls, 853), (DnsProtocol::Udp, 53)] {
-        let endpoints =
-            parse_upstream_endpoints("2606:4700:4700::1111", protocol, &[]).expect("bare ipv6");
-        assert_eq!(endpoints.len(), 1);
-        assert_eq!(
-            endpoints[0].socket_addr,
-            SocketAddr::new("2606:4700:4700::1111".parse().expect("v6"), port)
-        );
+    for input in ["2606:4700:4700::1111", "[2606:4700:4700::1111]"] {
+        for (protocol, port) in [(DnsProtocol::Tls, 853), (DnsProtocol::Udp, 53)] {
+            let endpoints = parse_upstream_endpoints(input, protocol, &[]).expect(input);
+            assert_eq!(endpoints.len(), 1);
+            assert_eq!(
+                endpoints[0].socket_addr,
+                SocketAddr::new("2606:4700:4700::1111".parse().expect("v6"), port),
+                "{input}"
+            );
+        }
     }
+    let lan = parse_upstream_endpoints("[fd00::53]", DnsProtocol::Tls, &[]).expect("lan");
+    assert_eq!(
+        lan[0].socket_addr,
+        "[fd00::53]:853".parse::<SocketAddr>().expect("v6")
+    );
 }
 
 /// No form of an IPv6 address serves Hickory as both the TLS name and the HTTP
@@ -758,6 +765,39 @@ fn doh_to_an_ipv6_address_without_a_name_is_refused() {
     );
     // DoT and DoQ give the handshake the address alone, which it takes.
     assert!(parse_upstream_endpoints("[fd00::53]:853", DnsProtocol::Tls, &[]).is_ok());
+}
+
+/// A fully qualified name's trailing dot is dropped: a TLS server name must not carry
+/// one, and the bootstrap and `localhost` tables are keyed without it.
+#[test]
+fn a_trailing_dot_on_an_upstream_host_is_dropped() {
+    for (input, protocol) in [
+        ("dns.quad9.net.", DnsProtocol::Tls),
+        ("dns.quad9.net.:853", DnsProtocol::Tls),
+        ("tls://dns.quad9.net.", DnsProtocol::Tls),
+        ("https://dns.quad9.net./dns-query", DnsProtocol::Https),
+    ] {
+        let endpoints = parse_upstream_endpoints(input, protocol, &[]).expect(input);
+        assert_eq!(
+            endpoints[0].socket_addr.ip(),
+            IpAddr::from_str("9.9.9.9").expect("v4"),
+            "{input}"
+        );
+        assert_eq!(
+            endpoints[0].tls_dns_name.as_deref(),
+            Some("dns.quad9.net"),
+            "{input}"
+        );
+    }
+    let local =
+        parse_upstream_endpoints("localhost.:5353", DnsProtocol::Udp, &[]).expect("localhost.");
+    assert!(
+        local
+            .iter()
+            .all(|endpoint| endpoint.socket_addr.ip().is_loopback()),
+        "{local:?}"
+    );
+    assert!(parse_upstream_endpoints(".", DnsProtocol::Tls, &[]).is_err());
 }
 
 /// A `DoH` URL's query, such as an access token, is sent with every request. It stays

@@ -19,16 +19,21 @@ const RESOLVER_SCHEMES: ReadonlySet<string> = new Set([
  * `https://` URL for DNS over HTTPS, `tls://` or `dot://` for DNS over TLS, `quic://`
  * for DNS over QUIC, `udp://` or `tcp://` for plain DNS, or a bare `host` or
  * `host:port` on the selected protocol. A bare entry with a path is an `https://`
- * URL, as the daemon reads it. The daemon refuses plain `http://`.
+ * URL, as the daemon reads it. An IPv6 address may stand alone or bracketed, and a
+ * name may end in the dot of a fully qualified name. The daemon refuses plain
+ * `http://`, and DNS over HTTPS to an IPv6 address it has no name for.
  */
 export function isValidOptionalResolverUrl(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return true;
   if (!trimmed.includes('://')) {
     if (trimmed.includes('/')) return isValidOptionalResolverUrl(`https://${trimmed}`);
+    // An IPv6 address alone has colons of its own, and takes the protocol's default port.
+    if (isIpv6(trimmed)) return true;
     const port = /:(\d{1,5})$/.exec(trimmed);
     const host = port ? trimmed.slice(0, port.index) : trimmed;
-    return isValidOptionalHostname(host) && (!port || isValidPort(Number(port[1])));
+    const name = host.endsWith('.') ? host.slice(0, -1) : host;
+    return name !== '' && isValidOptionalHostname(name) && (!port || isValidPort(Number(port[1])));
   }
   try {
     const url = new URL(trimmed);
@@ -80,8 +85,14 @@ function isIpv4(value: string): boolean {
   });
 }
 
+/** An IPv6 address without brackets or a zone, as the daemon parses one. */
 function isIpv6(value: string): boolean {
-  return /^[0-9a-f:]+$/i.test(value) && value.includes(':');
+  if (!/^[0-9a-f:.]+$/i.test(value) || !value.includes(':')) return false;
+  try {
+    return new URL(`http://[${value}]`).hostname !== '';
+  } catch {
+    return false;
+  }
 }
 
 function isDnsHostname(value: string): boolean {

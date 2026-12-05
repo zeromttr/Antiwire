@@ -198,18 +198,35 @@ fn parse_endpoints(
         return Ok(vec![endpoint_for_socket(addr, protocol, tls, None)]);
     }
 
-    // A bare IPv6 literal has colons but no port; it takes the default below.
-    let bare_ip = IpAddr::from_str(trimmed).is_ok();
-    if let Some((host, port)) = trimmed.split_once(':').filter(|_| !bare_ip) {
+    // A host or an address alone takes the default port below. An IPv6 address has
+    // colons of its own, bracketed or not.
+    let alone = bare_host(trimmed);
+    let address = IpAddr::from_str(alone).is_ok();
+    if let Some((host, port)) = trimmed.split_once(':').filter(|_| !address) {
         let port = port
             .parse::<u16>()
             .map_err(|error| DnsError::Config(format!("invalid upstream port: {error}")))?;
+        let host = bare_host(host);
         let tls_hint = tls_name_for_hostname(protocol, host);
         return expand_host_endpoints(host, port, protocol, None, tls_hint, bootstrap);
     }
 
     let default_port = default_port_for(protocol);
-    expand_host_endpoints(trimmed, default_port, protocol, None, None, bootstrap)
+    expand_host_endpoints(alone, default_port, protocol, None, None, bootstrap)
+}
+
+/// `host` as the parsers below take it: without the trailing dot a fully qualified
+/// name may carry, which a TLS server name must not (RFC 6066 §3), and an IPv6
+/// address without its brackets.
+fn bare_host(host: &str) -> &str {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    match host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+    {
+        Some(inner) if Ipv6Addr::from_str(inner).is_ok() => inner,
+        _ => host,
+    }
 }
 
 /// `input` without the variable RFC 8484 publishes a `DoH` endpoint with, as the URI
@@ -234,10 +251,10 @@ fn parse_url_upstream(
     let host = url
         .host_str()
         .ok_or_else(|| DnsError::Config("upstream URL missing host".to_owned()))?;
-    // `url` serializes IPv6 hosts bracketed ("[2001:db8::1]"); every parser
-    // below — `IpAddr::from_str`, the bootstrap table, TLS naming — wants the
-    // bare address.
-    let host = host.trim_start_matches('[').trim_end_matches(']');
+    // `url` serializes IPv6 hosts bracketed ("[2001:db8::1]"), and keeps a name's
+    // trailing dot; every parser below — `IpAddr::from_str`, the bootstrap table,
+    // TLS naming — wants neither.
+    let host = bare_host(host);
 
     if scheme == "http" {
         return Err(DnsError::Config(
@@ -284,6 +301,9 @@ fn expand_host_endpoints(
     tls_hint: Option<String>,
     bootstrap: &[String],
 ) -> Result<Vec<UpstreamEndpoint>> {
+    if host.is_empty() {
+        return Err(DnsError::Config("upstream names no host".to_owned()));
+    }
     let hostname_tls = tls_hint.or_else(|| tls_name_for_hostname(protocol, host));
 
     if let Ok(ip) = IpAddr::from_str(host) {

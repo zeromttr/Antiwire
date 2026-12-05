@@ -366,7 +366,11 @@ mod tests {
         let error = validate(&custom("doh", "https://[fd00::53]/dns-query"))
             .expect_err("DoH needs a name for an IPv6 address");
         assert!(error.contains("bootstrap"), "{error}");
-        for (protocol, url) in [("dot", "fd00::53"), ("doq", "[fd00::53]:853")] {
+        for (protocol, url) in [
+            ("dot", "[fd00::53]"),
+            ("dot", "fd00::53"),
+            ("doq", "[fd00::53]:853"),
+        ] {
             assert!(validate(&custom(protocol, url)).is_ok(), "{protocol} {url}");
         }
     }

@@ -36,6 +36,11 @@ describe('settings validation', () => {
       'xyxwzlb4i56zjr3iryra.molecrab.localhost',
       'dns.example.com:8853',
       'molecrab.localhost:8443/dns-query/xyxwzlb4i56zjr3iryra',
+      'fd00::53',
+      '[fd00::53]',
+      '[fd00::53]:853',
+      'dns.example.com.',
+      'dns.example.com.:853',
       'https://dns.example.com/dns-query?token=abc',
       'https://dns.example.com/dns-query{?dns}',
     ]) {
@@ -46,6 +51,10 @@ describe('settings validation', () => {
       'ftp://192.168.1.10',
       'udp://',
       'dns example.com/dns-query',
+      '.',
+      ':853',
+      'fd00:::53',
+      '[fd00::53',
     ]) {
       expect([url, isValidOptionalResolverUrl(url)]).toEqual([url, false]);
     }
@@ -59,6 +68,8 @@ describe('settings validation', () => {
     expect(isValidOptionalAddressList('203.0.113.5, resolver.lan')).toBe(false);
     expect(isValidOptionalAddressList('203.0.113.5:53')).toBe(false);
     expect(isValidOptionalAddressList('256.0.0.1')).toBe(false);
+    expect(isValidOptionalAddressList('2001:db8:::5')).toBe(false);
+    expect(isValidOptionalAddressList('::ffff:203.0.113.5')).toBe(true);
   });
 
   it('accepts TCP/UDP ports in the 1-65535 range', () => {
