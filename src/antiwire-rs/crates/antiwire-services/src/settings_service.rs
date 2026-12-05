@@ -356,6 +356,22 @@ mod tests {
     }
 
     #[test]
+    fn an_ipv6_resolver_is_refused_only_where_it_needs_a_name() {
+        let custom = |protocol: &str, url: &str| DaemonSetting {
+            dns_protocol: protocol.to_owned(),
+            doh_provider: "custom".to_owned(),
+            doh_custom_url: url.to_owned(),
+            ..DaemonSetting::default()
+        };
+        let error = validate(&custom("doh", "https://[fd00::53]/dns-query"))
+            .expect_err("DoH needs a name for an IPv6 address");
+        assert!(error.contains("bootstrap"), "{error}");
+        for (protocol, url) in [("dot", "fd00::53"), ("doq", "[fd00::53]:853")] {
+            assert!(validate(&custom(protocol, url)).is_ok(), "{protocol} {url}");
+        }
+    }
+
+    #[test]
     fn a_custom_host_is_accepted_with_bootstrap_addresses_that_are_addresses() {
         let custom = |bootstrap: &str| DaemonSetting {
             dns_protocol: "doh".to_owned(),

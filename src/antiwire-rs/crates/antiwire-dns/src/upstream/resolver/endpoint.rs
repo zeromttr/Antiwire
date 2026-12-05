@@ -84,6 +84,19 @@ impl UpstreamEndpoint {
         }
     }
 
+    /// Whether this is DNS over HTTPS to an IPv6 address with no name to give it.
+    ///
+    /// Hickory 0.26 uses the one server name both for the TLS handshake, which takes an
+    /// IPv6 address only without brackets, and as the authority of every HTTP request,
+    /// which takes one only with them (`hickory-net` `h2.rs` and `http.rs`,
+    /// `RequestContext::build`; `http` `uri::Authority`). No form of the address serves
+    /// both, so every request to it would fail.
+    fn is_unnamed_https_on_ipv6(&self) -> bool {
+        matches!(self.protocol, DnsProtocol::Https | DnsProtocol::H3)
+            && self.socket_addr.is_ipv6()
+            && self.tls_dns_name.is_none()
+    }
+
     fn http_path(&self) -> Option<Arc<str>> {
         self.http_endpoint
             .as_deref()
@@ -120,22 +133,34 @@ impl UpstreamEndpoint {
 ///
 /// An entry that leads back to this resolver is refused. Another resolver on this host is a
 /// valid upstream, on any other loopback address or port, and so is one on the local network.
+/// So is DNS over HTTPS to an IPv6 address with no name: see
+/// [`UpstreamEndpoint::is_unnamed_https_on_ipv6`].
 pub(super) fn parse_upstream_endpoints(
     input: &str,
     protocol: DnsProtocol,
     bootstrap: &[String],
 ) -> Result<Vec<UpstreamEndpoint>> {
     let endpoints = parse_endpoints(input, protocol, bootstrap)?;
-    match endpoints
+    if let Some(own) = endpoints
         .iter()
         .find(|endpoint| reaches_this_resolver(endpoint.socket_addr))
     {
-        Some(own) => Err(DnsError::Config(format!(
+        return Err(DnsError::Config(format!(
             "upstream {} is this resolver's own address, so it would answer its own queries",
             own.socket_addr
-        ))),
-        None => Ok(endpoints),
+        )));
     }
+    if let Some(unnamed) = endpoints
+        .iter()
+        .find(|endpoint| endpoint.is_unnamed_https_on_ipv6())
+    {
+        return Err(DnsError::Config(format!(
+            "DNS over HTTPS cannot reach {} by its IPv6 address alone; name the resolver by a host name and give {} as its bootstrap address",
+            unnamed.socket_addr,
+            unnamed.socket_addr.ip()
+        )));
+    }
+    Ok(endpoints)
 }
 
 /// Whether a query sent to `address` comes back to this resolver: one of the two sockets it

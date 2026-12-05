@@ -720,6 +720,46 @@ fn bare_ipv6_upstream_uses_the_default_port() {
     }
 }
 
+/// No form of an IPv6 address serves Hickory as both the TLS name and the HTTP
+/// authority, so `DoH` to one it has no name for is refused when saved, with what to
+/// give instead, rather than failing every query.
+#[test]
+fn doh_to_an_ipv6_address_without_a_name_is_refused() {
+    for (input, protocol) in [
+        ("https://[fd00::53]/dns-query", DnsProtocol::Https),
+        ("https://[fd00::53]/dns-query", DnsProtocol::H3),
+        ("[fd00::53]:443", DnsProtocol::Https),
+        ("fd00::53", DnsProtocol::Https),
+    ] {
+        let error = parse_upstream_endpoints(input, protocol, &[])
+            .expect_err(input)
+            .to_string();
+        assert!(error.contains("fd00::53"), "{input}: {error}");
+        assert!(error.contains("bootstrap"), "{input}: {error}");
+        assert!(!error.contains("dns-query"), "{input}: {error}");
+    }
+
+    // What the message asks for: the resolver by name, with the address to dial it at.
+    let named = parse_upstream_endpoints(
+        "https://resolver.lan/dns-query",
+        DnsProtocol::Https,
+        &["fd00::53".to_owned()],
+    )
+    .expect("named");
+    assert_eq!(
+        named[0].socket_addr,
+        "[fd00::53]:443".parse::<SocketAddr>().expect("v6")
+    );
+    assert_eq!(named[0].tls_dns_name.as_deref(), Some("resolver.lan"));
+    // A provider's address is named by the provider.
+    assert!(
+        parse_upstream_endpoints("https://[2620:fe::fe]/dns-query", DnsProtocol::Https, &[])
+            .is_ok()
+    );
+    // DoT and DoQ give the handshake the address alone, which it takes.
+    assert!(parse_upstream_endpoints("[fd00::53]:853", DnsProtocol::Tls, &[]).is_ok());
+}
+
 #[test]
 fn partially_invalid_upstreams_build_with_warnings() {
     let upstream = build_upstream_dns(
