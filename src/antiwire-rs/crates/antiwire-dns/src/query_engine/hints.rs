@@ -47,7 +47,7 @@ where
         if self
             .provider_filter
             .read()
-            .is_block(&answer.cached.parsed_message)
+            .is_block(answer.cached.message())
         {
             return;
         }

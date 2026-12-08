@@ -447,7 +447,7 @@ async fn a_new_generation_never_adopts_a_stale_inflight_answer() {
     .expect("new generation resolves");
 
     assert_eq!(fetched.load(Ordering::SeqCst), 1, "stale cell was adopted");
-    assert_eq!(entry.parsed_message.answers[0].data, answer.answers[0].data);
+    assert_eq!(entry.message().answers[0].data, answer.answers[0].data);
     assert!(cache.inflight.is_empty());
 }
 
@@ -611,7 +611,7 @@ fn a_negative_answer_is_held_and_handed_out_for_no_longer_than_the_negative_limi
     );
 
     let entry = ResponseCache::entry_from_message(&upstream, true).expect("entry");
-    let handed_out = &entry.parsed_message;
+    let handed_out = entry.message();
     assert!(handed_out
         .authorities
         .iter()
@@ -739,7 +739,7 @@ fn record_ttls_are_capped_at_the_cache_lifetime() {
         })
         .expect("entry"),
     ] {
-        let stored = &entry.parsed_message;
+        let stored = entry.message();
         assert_eq!(stored.answers[0].ttl, max, "served within the first second");
         assert_eq!(stored.additionals[0].ttl, max);
 

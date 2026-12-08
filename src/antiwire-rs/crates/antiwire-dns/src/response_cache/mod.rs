@@ -32,7 +32,7 @@ use self::prefetch::{new_backoff_cache, PrefetchBackoff};
 
 pub(crate) use self::aging::{AgedSections, ServedAnswer};
 pub(crate) use self::coalesce::{Fetched, SharedOutcome, FETCH_GENERATION_ATTEMPTS};
-pub(crate) use self::entry::{CacheProbe, CachedAnswer};
+pub(crate) use self::entry::{CacheProbe, CachedAnswer, StoredAnswer};
 pub(crate) use self::key::{CacheKey, QueryFlags};
 pub(crate) use self::prefetch::PrefetchReservation;
 

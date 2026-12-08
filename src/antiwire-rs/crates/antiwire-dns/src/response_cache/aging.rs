@@ -73,14 +73,14 @@ impl CachedAnswer {
     /// section is ever cloned.
     fn aged_sections(&self, elapsed: u32, serving_stale: bool) -> Arc<AgedSections> {
         {
-            let guard = self.aged.lock();
+            let guard = self.stored.aged.lock();
             if let Some(bucket) = guard.as_ref() {
                 if bucket.elapsed_secs == elapsed && bucket.serving_stale == serving_stale {
                     return Arc::clone(&bucket.sections);
                 }
             }
         }
-        let message = &*self.parsed_message;
+        let message = self.message();
         let negative =
             message.metadata.response_code == ResponseCode::NXDomain || message.answers.is_empty();
         let mut sections = AgedSections {
@@ -106,7 +106,7 @@ impl CachedAnswer {
         age_records(&mut sections.authorities, elapsed, authorities);
         age_records(&mut sections.additionals, elapsed, additionals);
         let sections = Arc::new(sections);
-        *self.aged.lock() = Some(AgedBucket {
+        *self.stored.aged.lock() = Some(AgedBucket {
             elapsed_secs: elapsed,
             serving_stale,
             sections: Arc::clone(&sections),
@@ -125,7 +125,7 @@ impl ServedAnswer {
     /// worked out once per entry and elapsed second, not on every hit.
     #[must_use]
     pub(crate) fn hint(&self) -> Option<AnswerHint> {
-        let message = &*self.cached.parsed_message;
+        let message = self.cached.message();
         match &self.sections {
             Some(sections) => sections
                 .hint
@@ -135,6 +135,7 @@ impl ServedAnswer {
                 .clone(),
             None => self
                 .cached
+                .stored
                 .unaged_hint
                 .get_or_init(|| answered_addresses(message, &message.answers, &message.additionals))
                 .clone(),
