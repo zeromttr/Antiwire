@@ -47,7 +47,10 @@ and attached.
   fallback copy twice, and setting `TCP_QUICKACK` passes 1 having read nothing. LRU map
   `TCP_READ_SEQ` holds each socket's last position, set when the connection is
   established and removed when it closes. A socket without one, established before the
-  programs were attached, has its first call counted by the length
+  programs were attached, has its first call counted by the length. The reader is not
+  always the owner: readers driven from `sk_data_ready` (sockmap, kTLS, strparser) run in
+  softirq or a kernel thread. So the record names the owner `SEND_OWNERS` holds, and the
+  running task only when it holds none
 - paired kprobe/kretprobe `track_udp_recvmsg`/`trace_udp_recvmsg`, which emit a
   positive return value as received bytes, and kprobe `trace_skb_consume_udp` on
   `skb_consume_udp`, which the receive functions call once they have copied a datagram
@@ -69,10 +72,14 @@ and attached.
   the kernel assigns a cookie only when asked. They need Linux 5.12, and the `fentry`
   ones an architecture with BPF trampolines; a socket none of them reached is reported
   without a cookie
-- tracepoints `trace_process_exec` on `sched/sched_process_exec` and `trace_process_exit`
-  on `sched/sched_process_exit`, which emit a process record (kinds 6 and 7) with the
-  PID, start time and name of the thread group. The exit record is emitted once per
-  process, when its last thread exits
+- `trace_process_exec_btf` (`tp_btf/sched_process_exec`) and `trace_process_exit` on
+  `sched/sched_process_exit`, which emit a process record (kinds 6 and 7) with the PID,
+  start time and name of the thread group. The exec record also names the program's file
+  (its mount namespace, `s_dev` and inode, from `mm->exe_file`) and the path exec was
+  given for it (`bprm->interp`), with which the loader names a process from a path it
+  read once for that file. Without kernel BTF the loader attaches `trace_process_exec`
+  (the `sched/sched_process_exec` tracepoint) instead, whose records carry no path. The
+  exit record is emitted once per process, when its last thread exits
 - read-only globals `LOADER_PIDNS_DEV` and `LOADER_PIDNS_INO`, the device and inode of the
   loader's `/proc/self/ns/pid`. The loader sets them only when it runs outside the initial
   PID namespace, as in a container or WSL. Every record then carries the PID that namespace
@@ -91,6 +98,10 @@ and attached.
   records and supplies the owner where the running task is not one, and an entry is
   removed when its socket closes
 
+A kernel thread (`PF_KTHREAD`) is never a socket's owner: a record made in one names PID 0,
+or the owner `SEND_OWNERS` holds where the record takes it from there. Kernel threads use
+sockets for the kernel itself, as NFS, SMB, iSCSI and NVMe/TCP do
+
 Probe capabilities are attached independently. Entry/return pairs are transactional,
 and the loader tries both IPv4 and IPv6 UDP symbols. A missing TCP state tracepoint
 enables periodic procfs reconciliation, and a missing exit tracepoint a periodic check of
@@ -100,8 +111,8 @@ when its socket is, and stays until the flow table evicts it. The backend falls 
 completely only when no byte capability or an essential object/ring resource is available.
 
 Every ring record starts with the `NMT1` magic, a version and a kind, and is decoded by
-`netmetrics_sys::WireRecord`: a flow record (`WireFlowRecord`, 76 bytes at version 3) or a
-process record (`WireProcessRecord`, 44 bytes). Keeping the kernel program as a separately
+`netmetrics_sys::WireRecord`: a flow record (`WireFlowRecord`, 76 bytes) or a process
+record (`WireProcessRecord`, 324 bytes), both at version 4. Keeping the kernel program as a separately
 built CO-RE artifact avoids binding the userspace crate to one kernel's
 `vmlinux.h`. If loading or privilege checks fail, the backend emits explicit
 `SourceUnavailable` and `SnapshotOnly` degradation events before using procfs.

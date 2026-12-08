@@ -17,6 +17,7 @@ mod ebpf;
 mod process;
 mod procfs;
 
+pub use process::process_executable;
 use procfs::ProcfsListing;
 pub use procfs::{active_socket_count, socket_owner_scan};
 
@@ -45,7 +46,8 @@ impl Backend for LinuxBackend {
         stop: StopFlag,
     ) -> Result<(), BackendError> {
         // The sniffer reads its own socket with its own filter and names a query's sender
-        // from /proc, so it runs once for the whole run, whichever flow source is up.
+        // from whichever flow source is up: the eBPF owner history, or /proc in procfs
+        // mode. So it runs once for the whole run.
         // Dropping it, on return or unwind, stops it and waits for it.
         let _dns_sniffer = if config.dns_hints {
             match dns_sniffer::spawn(

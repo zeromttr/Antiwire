@@ -36,18 +36,21 @@ pub enum BackendEvent {
         /// Unix epoch milliseconds.
         timestamp: u64,
     },
-    /// Socket identity learned for a flow that some other source reports the lifecycle of.
+    /// Owner, and socket identity when it is known, learned for a flow that some other
+    /// source reports the lifecycle of.
     ///
     /// Enrichment only: it never creates a flow. Backends where identity arrives from a
     /// side channel (the Windows owner-module poller) use this so that polling the whole
     /// system socket table does not start tracking flows the lifecycle source never saw.
+    /// Linux sends it when a process connects, accepts or sends, without a cookie where
+    /// the kernel assigns none (before 5.12).
     CookieResolved {
         /// Flow key.
         key: FlowKey,
         /// Owning PID reported alongside the identity, or zero when unknown.
         pid: u32,
-        /// Resolved per-socket identity.
-        cookie: SocketCookie,
+        /// Resolved per-socket identity, or `None` when the source has none.
+        cookie: Option<SocketCookie>,
         /// Unix epoch milliseconds.
         timestamp: u64,
     },

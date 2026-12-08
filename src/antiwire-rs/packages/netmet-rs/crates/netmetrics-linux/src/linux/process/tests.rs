@@ -73,3 +73,76 @@ fn a_start_in_nanoseconds_is_whole_ticks_since_boot() {
         "a fraction of a tick is dropped, as do_task_stat drops it"
     );
 }
+
+/// `proc_pid_exe(5)`: the link of a process whose executable was unlinked reads as the
+/// path with " (deleted)" appended. It is still the program the process runs, so the
+/// suffix is dropped (L2), once. A live program whose own name ends that way keeps it, and
+/// only the program itself counts as live: another file put at that path, a decoy, does
+/// not, nor does a symlink there to the program. The path is checked as the kernel's
+/// bytes, which need not be UTF-8.
+#[test]
+fn a_deleted_executable_keeps_its_path() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("netmetrics-deleted-{}", std::process::id()));
+    let programs = root.join("programs");
+    fs::create_dir_all(&programs).expect("create fixture programs");
+    // A process whose `exe` links to `program`, in a root that is the host's or a
+    // directory of its own.
+    let add = |pid: u32, program: &Path, process_root: Option<&Path>| {
+        let process = root.join(pid.to_string());
+        fs::create_dir_all(&process).expect("create fixture process");
+        symlink(program, process.join("exe")).expect("link exe");
+        match process_root {
+            Some(own) => fs::create_dir_all(process.join("root").join(own)).expect("create root"),
+            None => symlink("/", process.join("root")).expect("link root"),
+        }
+    };
+    add(7, Path::new("/opt/app/h11 (deleted)"), None);
+    let odd = programs.join("odd (deleted)");
+    fs::write(&odd, "").expect("write live binary");
+    add(8, &odd, None);
+    // The program was unlinked, and another file now sits where its link points.
+    let evil = programs.join("evil (deleted)");
+    fs::write(&evil, "").expect("write running program");
+    let in_own_root = programs.strip_prefix("/").expect("absolute fixture path");
+    add(9, &evil, Some(in_own_root));
+    fs::write(
+        root.join("9/root").join(in_own_root).join("evil (deleted)"),
+        "decoy",
+    )
+    .expect("write decoy");
+    add(10, Path::new("/opt/app/x (deleted) (deleted)"), None);
+    // The program was unlinked, and a symlink to it now sits where its link points.
+    let running = programs.join("sneak-running");
+    fs::write(&running, "").expect("write running program");
+    let sneak = programs.join("sneak (deleted)");
+    symlink(&running, &sneak).expect("link the decoy to the program");
+    add(12, &sneak, None);
+    let unreadable = programs.join(std::ffi::OsStr::from_bytes(b"odd\xff (deleted)"));
+    fs::write(&unreadable, "").expect("write live binary with a non-UTF-8 name");
+    add(11, &unreadable, None);
+
+    let boot = BootTime::new(&root);
+    let executable = |pid| {
+        read_process(&root, pid, &boot)
+            .map(|reading| reading.identity)
+            .expect("the process")
+    };
+    let deleted = executable(7);
+    let [named, decoyed, twice, not_utf8, linked] =
+        [8, 9, 10, 11, 12].map(|pid| executable(pid).executable);
+    fs::remove_dir_all(&root).expect("remove fixture root");
+
+    assert_eq!(deleted.executable, "/opt/app/h11");
+    assert_eq!(
+        deleted.name, "h11",
+        "named from the path without the suffix"
+    );
+    assert_eq!(named, odd.to_string_lossy());
+    assert_eq!(decoyed, programs.join("evil").to_string_lossy());
+    assert_eq!(twice, "/opt/app/x (deleted)");
+    assert_eq!(not_utf8, unreadable.to_string_lossy());
+    assert_eq!(linked, programs.join("sneak").to_string_lossy());
+}

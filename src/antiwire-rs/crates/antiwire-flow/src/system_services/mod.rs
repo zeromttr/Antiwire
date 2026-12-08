@@ -241,10 +241,16 @@ impl Signature {
 enum OwnerKind {
     /// Executable filename that must live directly under one of the directories.
     /// A same-named binary anywhere else (temp, profile, downloads) never matches.
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     DirBoundName {
         name: &'static str,
         dirs: &'static [&'static str],
     },
+    /// Windows executable that must be the image directly in the system directory,
+    /// `<SystemRoot>\System32` or `<SystemRoot>\SysWOW64`, wherever Windows is
+    /// installed. A same-named binary anywhere else never matches.
+    #[cfg(any(test, target_os = "windows"))]
+    SystemBinary(&'static str),
     /// Windows service-host identity: the disambiguated `path::{label}` form produced by
     /// SCM enumeration, so the tag names a real hosted service rather than a filename.
     #[cfg(any(test, target_os = "windows"))]
@@ -320,6 +326,7 @@ impl SystemProfile {
     /// Whether `dir` (always stored with a trailing separator) is the immediate
     /// parent directory: subdirectories, `..` segments, and bare filenames
     /// never match.
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     fn dir_is_parent(&self, normalized: &str, dir: &str) -> bool {
         parent_dir(normalized).is_some_and(|parent| self.eq(parent, dir))
     }
@@ -406,6 +413,7 @@ impl SystemProfile {
 impl OwnerKind {
     fn matches(&self, profile: &SystemProfile, path: &str, name: &str) -> bool {
         match self {
+            #[cfg(any(test, target_os = "linux", target_os = "macos"))]
             Self::DirBoundName {
                 name: expected,
                 dirs,
@@ -422,6 +430,11 @@ impl OwnerKind {
                 })
             }
             #[cfg(any(test, target_os = "windows"))]
+            Self::SystemBinary(file) => {
+                profile.name_corroborates(name, file)
+                    && is_system_host_binary(profile.normalize(path), file)
+            }
+            #[cfg(any(test, target_os = "windows"))]
             Self::SvchostService(tag) => profile.matches_svchost_service(path, name, tag),
         }
     }
@@ -431,12 +444,14 @@ impl OwnerKind {
 const KERNEL_NAME_MIN_BYTES: usize = 15;
 
 /// Parent directory of a normalized path, with trailing separator.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn parent_dir(normalized: &str) -> Option<&str> {
     let index = normalized.rfind(['\\', '/'])?;
     normalized.get(..=index)
 }
 
 /// Executable filename of a normalized path.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn file_name(normalized: &str) -> Option<&str> {
     let file = normalized.rsplit(['\\', '/']).next()?;
     (!file.is_empty()).then_some(file)
@@ -1440,5 +1455,15 @@ mod tests {
             r"c:\windows\system32\dns.exe",
             "dns.exe"
         ));
+    }
+
+    /// Windows can be installed anywhere, so no Windows owner may name a fixed directory:
+    /// a hardcoded `C:\Windows` never verified the services of any other install (#30).
+    #[test]
+    fn no_windows_owner_is_bound_to_a_fixed_directory() {
+        assert!(windows()
+            .allowlist
+            .iter()
+            .all(|owner| !matches!(owner.kind, OwnerKind::DirBoundName { .. })));
     }
 }

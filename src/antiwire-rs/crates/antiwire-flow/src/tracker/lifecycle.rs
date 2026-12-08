@@ -4,7 +4,7 @@ use super::attribution::SocketTables;
 use super::attribution::{
     application_identity, attributable_process_start_ts, closed_owner_kind,
     identity_upgrade_acceptable, is_unknown_attribution, needs_socket_attribution, replaces_system,
-    should_upgrade_cookie, touch_unknown_state,
+    same_owner, should_upgrade_cookie, touch_unknown_state,
 };
 use super::persistence::protocol_label;
 use super::FlowTracker;
@@ -219,7 +219,10 @@ impl<S: FlowStore> FlowTracker<S> {
                     flow.cookie = meta.cookie;
                 }
                 flow.last_seen = now;
-                if !app_path.is_empty()
+                // Another process's open names another socket on the tuple: its
+                // identity is not this flow's.
+                if same_owner(flow.pid, meta.pid)
+                    && !app_path.is_empty()
                     && !app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
                 {
                     // An ownerless System inference is late evidence for an unknown
@@ -565,12 +568,6 @@ impl<S: FlowStore> FlowTracker<S> {
         }
     }
 
-    /// Re-attempts PID resolution at flow close when open-time attribution failed.
-    ///
-    /// Unknown rows and the path placeholder both get this final
-    /// chance. Placeholder upgrades keep the strict same-instance rule: an
-    /// authoritative path plus matching process creation evidence, so a
-    /// recycled PID observed only by the socket table cannot rename the flow.
     /// The application `meta` names for the flow at `key`, with its name normalized, and the
     /// creation time of its process when known.
     fn incoming_application(
@@ -605,6 +602,12 @@ impl<S: FlowStore> FlowTracker<S> {
         (application, incoming_start_ts)
     }
 
+    /// Re-attempts PID resolution at flow close when open-time attribution failed.
+    ///
+    /// Unknown rows and the path placeholder both get this final
+    /// chance. Placeholder upgrades keep the strict same-instance rule: an
+    /// authoritative path plus matching process creation evidence, so a
+    /// recycled PID observed only by the socket table cannot rename the flow.
     pub(super) fn maybe_reresolve_flow(
         &self,
         mut flow: ActiveFlow,
@@ -631,7 +634,7 @@ impl<S: FlowStore> FlowTracker<S> {
             return flow;
         }
 
-        if flow.pid != 0 && meta.pid != 0 && flow.pid != meta.pid {
+        if !same_owner(flow.pid, meta.pid) {
             return flow;
         }
         if flow.pid != 0 && meta.pid == 0 {

@@ -4,6 +4,7 @@ use super::packet::{
     stub_for,
 };
 use super::*;
+use netmetrics_core::endpoint_owner::SocketClaim;
 use socket2::{Domain, Socket, Type};
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
@@ -232,14 +233,15 @@ fn the_flow_listener_answers_ownership_without_a_socket_table_read() {
     let established = Instant::now();
     feed.received(
         established,
-        Some((
-            Protocol::Udp,
-            LocalEndpoint {
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: LocalEndpoint {
                 address: view.src,
                 port,
             },
-            our_pid,
-        )),
+            pid: our_pid,
+            cookie: None,
+        }),
         established,
     );
     let sent = Instant::now();
@@ -275,8 +277,26 @@ fn a_system_flow_owner_defers_to_the_socket_table() {
     let sent = Instant::now();
     let established = sent.checked_sub(Duration::from_millis(10)).expect("past");
     let echoed = sent.checked_sub(Duration::from_millis(5)).expect("past");
-    feed.received(established, Some((Protocol::Udp, endpoint, our_pid)), sent);
-    feed.received(echoed, Some((Protocol::Udp, endpoint, SYSTEM_PID)), sent);
+    feed.received(
+        established,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint,
+            pid: our_pid,
+            cookie: None,
+        }),
+        sent,
+    );
+    feed.received(
+        echoed,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint,
+            pid: SYSTEM_PID,
+            cookie: None,
+        }),
+        sent,
+    );
     feed.received(sent + Duration::from_millis(1), None, sent);
     let owner = owned_by_us(&view, our_pid, sent);
     withdraw(&feed);

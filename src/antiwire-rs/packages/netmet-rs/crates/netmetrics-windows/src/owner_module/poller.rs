@@ -34,7 +34,7 @@ pub(crate) fn tcp_table_event(
         BackendEvent::CookieResolved {
             key,
             pid,
-            cookie,
+            cookie: Some(cookie),
             timestamp,
         }
     }

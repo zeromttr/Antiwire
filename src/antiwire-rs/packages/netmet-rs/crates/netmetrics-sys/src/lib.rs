@@ -39,7 +39,8 @@ pub use socket_scan::{SocketScan, requested_protocols};
 pub use stop::StopFlag;
 pub use total::{RunningTotal, TotalDelta};
 pub use wire::{
-    WireFlowKind, WireFlowRecord, WireProcessKind, WireProcessRecord, WireRecord, WireRecordError,
+    ExecutableFile, WireFlowKind, WireFlowRecord, WireProcessKind, WireProcessRecord, WireRecord,
+    WireRecordError,
 };
 
 use std::borrow::Cow;

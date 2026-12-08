@@ -1,4 +1,5 @@
 use super::*;
+use netmetrics_core::endpoint_owner::SocketClaim;
 use netmetrics_core::{EndpointOwner, Protocol};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
@@ -23,15 +24,34 @@ fn a_reinjected_loopback_flow_hides_the_owner_instead_of_naming_system() {
         address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
         port: 445,
     };
-    feed.received(ms(base, 10), Some((Protocol::Udp, loopback6, 3032)), base);
     feed.received(
-        ms(base, 20),
-        Some((Protocol::Udp, loopback6, SYSTEM_PID)),
+        ms(base, 10),
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: loopback6,
+            pid: 3032,
+            cookie: None,
+        }),
         base,
     );
     feed.received(
         ms(base, 20),
-        Some((Protocol::Tcp, adapter, SYSTEM_PID)),
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: loopback6,
+            pid: SYSTEM_PID,
+            cookie: None,
+        }),
+        base,
+    );
+    feed.received(
+        ms(base, 20),
+        Some(SocketClaim {
+            protocol: Protocol::Tcp,
+            endpoint: adapter,
+            pid: SYSTEM_PID,
+            cookie: None,
+        }),
         base,
     );
     feed.received(ms(base, 40), None, base);

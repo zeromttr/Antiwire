@@ -41,9 +41,11 @@ type Unattached = Vec<String>;
 
 /// Attaches every probe group, reporting each one's outcome to `sink`.
 pub(super) fn attach_probes(bpf: &mut Ebpf, sink: &EventSink) -> CapabilityMatrix {
+    // Read once for every program that needs it.
+    let btf = Btf::from_sys_fs().map_err(|error| format!("kernel BTF: {error}"));
     // Before the lifecycle tracepoint: probes on one tracepoint run in the order they were
     // attached, and the open record reads the cookie this one makes the kernel assign.
-    attach_cookie_assignment(bpf, sink);
+    attach_cookie_assignment(bpf, sink, btf.as_ref());
     let lifecycle = report_capability(
         sink,
         "tcp-lifecycle",
@@ -114,11 +116,7 @@ pub(super) fn attach_probes(bpf: &mut Ebpf, sink: &EventSink) -> CapabilityMatri
         "tcp-accept-owner",
         attach_single_kprobe(bpf, "trace_inet_csk_accept", &["inet_csk_accept"]),
     );
-    report_capability(
-        sink,
-        "process-exec",
-        attach_tracepoint(bpf, "trace_process_exec", "sched", "sched_process_exec"),
-    );
+    report_capability(sink, "process-exec", attach_exec(bpf, btf.as_ref()));
     let process_exit = report_capability(
         sink,
         "process-exit",
@@ -137,15 +135,11 @@ pub(super) fn attach_probes(bpf: &mut Ebpf, sink: &EventSink) -> CapabilityMatri
 /// Attaches the programs that make the kernel assign socket cookies. Each needs kernel
 /// BTF and a kernel that lets a tracing program ask for a cookie; without one, sockets
 /// are reported with whatever cookie something else gave them, often none.
-fn attach_cookie_assignment(bpf: &mut Ebpf, sink: &EventSink) {
-    let btf = match Btf::from_sys_fs() {
+fn attach_cookie_assignment(bpf: &mut Ebpf, sink: &EventSink, btf: Result<&Btf, &String>) {
+    let btf = match btf {
         Ok(btf) => btf,
         Err(error) => {
-            report_capability(
-                sink,
-                "socket-cookie",
-                Err(loader_error(format!("kernel BTF: {error}"))),
-            );
+            report_capability(sink, "socket-cookie", Err(loader_error(error.clone())));
             return;
         }
     };
@@ -154,7 +148,7 @@ fn attach_cookie_assignment(bpf: &mut Ebpf, sink: &EventSink) {
         "tcp-cookie",
         program::<BtfTracePoint>(bpf, "assign_tcp_cookie").and_then(|program| {
             program
-                .load("inet_sock_set_state", &btf)
+                .load("inet_sock_set_state", btf)
                 .and_then(|()| program.attach())
                 .map(|_| Unattached::new())
                 .map_err(|error| loader_error(error.to_string()))
@@ -172,13 +166,36 @@ fn attach_cookie_assignment(bpf: &mut Ebpf, sink: &EventSink) {
         attach_each(udp_entries.iter().map(|(program_name, function)| {
             let attached = program::<FEntry>(bpf, program_name).and_then(|program| {
                 program
-                    .load(function, &btf)
+                    .load(function, btf)
                     .and_then(|()| program.attach().map(drop))
                     .map_err(|error| loader_error(error.to_string()))
             });
             (*function, attached)
         })),
     );
+}
+
+/// Attaches the exec record's program: the BTF one, whose records carry the path exec was
+/// given, or where that cannot load, the plain tracepoint, whose records do not.
+fn attach_exec(bpf: &mut Ebpf, btf: Result<&Btf, &String>) -> Result<Unattached, BackendError> {
+    let with_path = btf.map_err(Clone::clone).and_then(|btf| {
+        let program: &mut BtfTracePoint =
+            program(bpf, "trace_process_exec_btf").map_err(|error| error.to_string())?;
+        program
+            .load("sched_process_exec", btf)
+            .and_then(|()| program.attach())
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+    match with_path {
+        Ok(()) => Ok(Unattached::new()),
+        Err(error) => attach_tracepoint(bpf, "trace_process_exec", "sched", "sched_process_exec")
+            .map(|_| {
+                vec![format!(
+                    "tp_btf/sched_process_exec, so no exec path: {error}"
+                )]
+            }),
+    }
 }
 
 /// Reports a capability group that attached to only some of its kernel functions, or to

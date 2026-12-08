@@ -455,7 +455,7 @@ impl<S: FlowStore> FlowTracker<S> {
     fn cached_owner_pid(&self, flow: &ActiveFlow, key: &FlowKey) -> Option<u32> {
         // Release the cache lock before falling back to the endpoint-owner table.
         let cached = self.port_pid_cache.lock().lookup(key);
-        cached.or_else(|| recorded_owner_pid(flow, key))
+        cached.or_else(|| recorded_owner_pid(flow.last_seen, key))
     }
 
     /// Fills a missing owner from [`Self::cached_owner_pid`], so a flow it
@@ -617,10 +617,6 @@ fn observed_process_start_ts(meta: &FlowMeta) -> Option<u64> {
         .filter(|start_ts| *start_ts > 0)
 }
 
-/// Creation timestamp attributable to a process instance: ownerless metadata
-/// carries none. A PID-less event must neither prove continuity (adopting a
-/// foreign identity) nor poison it (blocking a later real owner with a bogus
-/// timestamp that matches nothing observable).
 /// Whether a flow owned by `current` takes `incoming` as its owner although it has one: on
 /// Windows, a flow first owned by the System process, which sends for others, takes the
 /// first user owner netmet names, with that owner's identity. Mirrors netmet's `FlowTable`.
@@ -630,6 +626,18 @@ pub(super) fn replaces_system(current: u32, incoming: u32) -> bool {
         && !process_resolver::is_windows_system(incoming)
 }
 
+/// Whether evidence from process `incoming` speaks for a flow owned by `known`: either
+/// is unknown, or they are one process. A different known PID is another socket reusing
+/// the tuple, never a correction; [`replaces_system`] is the one exception, and its caller
+/// applies it first. Mirrors netmet's `should_update_process`.
+pub(super) fn same_owner(known: u32, incoming: u32) -> bool {
+    known == 0 || incoming == 0 || known == incoming
+}
+
+/// Creation timestamp attributable to a process instance: ownerless metadata
+/// carries none. A PID-less event must neither prove continuity (adopting a
+/// foreign identity) nor poison it (blocking a later real owner with a bogus
+/// timestamp that matches nothing observable).
 pub(super) fn attributable_process_start_ts(meta: &FlowMeta) -> Option<u64> {
     if system_services::has_owner_evidence(meta) {
         observed_process_start_ts(meta)
@@ -723,18 +731,29 @@ fn instant_at(at: OffsetDateTime, now_utc: OffsetDateTime, now: Instant) -> Inst
 const RECORDED_OWNER_SLACK: Duration = Duration::from_millis(50);
 
 /// Owner the FLOW listener recorded for `key`'s local endpoint while the flow
-/// was last seen. Exact after the socket has closed, which a socket table
+/// was `last_seen`. Exact after the socket has closed, which a socket table
 /// scan cannot be. Never waits; `None` without a listener or a record.
-fn recorded_owner_pid(flow: &ActiveFlow, key: &FlowKey) -> Option<u32> {
-    let at = recorded_lookup_instant(flow.last_seen, OffsetDateTime::now_utc(), Instant::now());
+///
+/// Asked first a little after `last_seen`, then at `last_seen` itself: where
+/// the history ends an owner at its socket's close, as on Linux, a close
+/// within the slack leaves no owner at the later instant.
+fn recorded_owner_pid(last_seen: OffsetDateTime, key: &FlowKey) -> Option<u32> {
+    let (now_utc, now) = (OffsetDateTime::now_utc(), Instant::now());
     let endpoint = netmetrics_core::LocalEndpoint {
         address: key.local_addr,
         port: key.local_port,
     };
-    match netmetrics::endpoint_owner::owner_at(key.protocol, endpoint, at, Duration::ZERO) {
-        netmetrics::endpoint_owner::EndpointOwner::Resolved(pid) => Some(pid),
-        _ => None,
-    }
+    [
+        recorded_lookup_instant(last_seen, now_utc, now),
+        instant_at(last_seen, now_utc, now),
+    ]
+    .into_iter()
+    .find_map(|at| {
+        match netmetrics::endpoint_owner::owner_at(key.protocol, endpoint, at, Duration::ZERO) {
+            netmetrics::endpoint_owner::EndpointOwner::Resolved(pid) => Some(pid),
+            _ => None,
+        }
+    })
 }
 
 /// The monotonic instant `last_seen` names, plus [`RECORDED_OWNER_SLACK`].
@@ -837,6 +856,40 @@ mod recorded_owner_tests {
             now + RECORDED_OWNER_SLACK,
             "a future last_seen is now"
         );
+    }
+
+    /// A socket that closed just after the flow was last seen has no owner
+    /// in the history from its close on, which the lookup's slack can reach.
+    /// The owner while it was last seen still answers.
+    #[test]
+    fn a_flow_that_closed_just_after_it_was_last_seen_keeps_its_recorded_owner() {
+        use netmetrics_core::endpoint_owner::{publish, withdraw, EndpointOwnerFeed, SocketClaim};
+        let feed = std::sync::Arc::new(EndpointOwnerFeed::default());
+        publish(&feed);
+        let (now, now_utc) = (Instant::now(), OffsetDateTime::now_utc());
+        let key = FlowKey {
+            protocol: netmetrics::Protocol::Tcp,
+            local_addr: std::net::Ipv4Addr::LOCALHOST.into(),
+            local_port: 50_917,
+            remote_addr: std::net::Ipv4Addr::LOCALHOST.into(),
+            remote_port: 443,
+        };
+        let endpoint = netmetrics_core::LocalEndpoint {
+            address: key.local_addr,
+            port: key.local_port,
+        };
+        let ago = |ms| now.checked_sub(Duration::from_millis(ms)).expect("past");
+        let claim = SocketClaim {
+            protocol: key.protocol,
+            endpoint,
+            pid: 4242,
+            cookie: None,
+        };
+        feed.received(ago(500), Some(claim), now);
+        feed.ended(ago(280), claim, now);
+        let owner = recorded_owner_pid(now_utc - time::Duration::milliseconds(300), &key);
+        withdraw(&feed);
+        assert_eq!(owner, Some(4242));
     }
 
     #[test]

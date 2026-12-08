@@ -39,7 +39,7 @@ pub(crate) fn parse_bpf_buffer<S: ProcessSource>(
     for record in records.by_ref() {
         if let Some(packet) = pktap::decode(record.packet) {
             if let Some(event_at) = record.timestamp.and_then(&clock.event_time) {
-                owners.record(packet.key, packet.pid, event_at);
+                owners.record(packet.key, packet.pid, None, event_at);
             }
             let seen = SeenPacket {
                 key: packet.key,

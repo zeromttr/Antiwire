@@ -88,7 +88,7 @@ fn learning_a_cookie_never_creates_an_untracked_flow() {
     // ETW never reported. Those must not become flows.
     assert!(
         table
-            .learn_cookie(key(1), 42, |_| None, cookie(5), 10)
+            .learn_cookie(key(1), 42, |_| None, Some(cookie(5)), 10)
             .is_none()
     );
     assert_eq!(table.entries.len(), 0);
@@ -101,7 +101,7 @@ fn learning_a_cookie_enriches_a_tracked_flow_without_reopening_it() {
     table.add_bytes(key(1), 11);
 
     let outcome = table
-        .learn_cookie(key(1), 42, |_| None, cookie(5), 12)
+        .learn_cookie(key(1), 42, |_| None, Some(cookie(5)), 12)
         .expect("tracked");
     assert!(outcome.cookie_learned);
     assert!(!outcome.inserted);
@@ -118,7 +118,7 @@ fn learning_a_contradicting_cookie_still_splits_a_tracked_flow() {
     table.add_bytes(key(1), 11);
 
     let outcome = table
-        .learn_cookie(key(1), 42, |_| None, cookie(6), 12)
+        .learn_cookie(key(1), 42, |_| None, Some(cookie(6)), 12)
         .expect("tracked");
     let superseded = outcome
         .superseded
@@ -198,7 +198,7 @@ fn a_contradicting_cookie_learned_for_the_reversed_tuple_is_ignored() {
     table.open(key(1), 42, |_| None, Some(cookie(1)), 10);
     assert!(
         table
-            .learn_cookie(key(1).reverse(), 43, |_| None, cookie(2), 12)
+            .learn_cookie(key(1).reverse(), 43, |_| None, Some(cookie(2)), 12)
             .is_none()
     );
     let flow = table.get(&key(1)).expect("the flow");
@@ -226,7 +226,7 @@ fn the_other_end_of_a_connection_on_this_host_never_touches_this_end() {
         let other = local.reverse();
         assert!(
             table
-                .learn_cookie(other, 43, |_| None, cookie(2), 11)
+                .learn_cookie(other, 43, |_| None, Some(cookie(2)), 11)
                 .is_none()
         );
         assert!(!table.adopt_pid_if_present(other, 43, None));

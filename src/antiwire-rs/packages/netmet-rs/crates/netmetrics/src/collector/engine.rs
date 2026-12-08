@@ -315,7 +315,7 @@ impl Engine {
         &mut self,
         key: FlowKey,
         pid: u32,
-        cookie: SocketCookie,
+        cookie: Option<SocketCookie>,
         timestamp: u64,
         out: &mut Vec<FlowEvent>,
     ) {

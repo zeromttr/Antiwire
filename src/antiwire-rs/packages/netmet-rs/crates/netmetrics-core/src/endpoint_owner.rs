@@ -4,6 +4,7 @@
 //! snapshots must not be fed here: an owner seen now does not prove past ownership.
 
 use crate::expiring_map::ExpiringMap;
+use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -21,11 +22,13 @@ mod tests;
 const RETENTION: Duration = Duration::from_secs(120);
 /// Bound on endpoints with retained owners.
 const CAPACITY: usize = 8_192;
-/// Owners kept per endpoint, newest last.
+/// Claims kept per endpoint, newest last.
 const HISTORY: usize = 4;
 /// How long the listener must sit in an empty receive, after the query
 /// arrived, before a waiting lookup treats it as caught up. A queued event
 /// wakes the receive within microseconds; this leaves room for scheduling.
+/// Where the buffer can be asked for unread events, it is instead the margin
+/// for an event timed before the query to reach the buffer.
 const IDLE_PROOF: Duration = Duration::from_millis(1);
 /// Recorded in place of an owner the event cannot be trusted for.
 const UNKNOWN_OWNER: u32 = 0;
@@ -47,11 +50,34 @@ impl EndpointKey {
     }
 }
 
-/// Bounded `endpoint -> recent owners` memory. Each history holds
-/// `(observed_at, pid)` pairs, oldest first.
+/// A socket's claim to a local endpoint, as a native event names it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SocketClaim {
+    /// The endpoint's protocol.
+    pub protocol: Protocol,
+    /// The local endpoint.
+    pub endpoint: LocalEndpoint,
+    /// The process that owns the socket. Zero names none.
+    pub pid: u32,
+    /// The kernel's socket cookie, where the source has one. It tells two
+    /// sockets of one process apart, which the PID cannot.
+    pub cookie: Option<u64>,
+}
+
+/// One socket's ownership of an endpoint: from when its owner was recorded,
+/// until its close when that has been seen.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Claim {
+    established_at: Instant,
+    ended_at: Option<Instant>,
+    pid: u32,
+    cookie: Option<u64>,
+}
+
+/// Bounded `endpoint -> recent claims` memory, each history oldest first.
 #[derive(Debug)]
 struct Owners {
-    entries: ExpiringMap<EndpointKey, Vec<(Instant, u32)>>,
+    entries: ExpiringMap<EndpointKey, Vec<Claim>>,
 }
 
 impl Default for Owners {
@@ -63,9 +89,16 @@ impl Default for Owners {
 }
 
 impl Owners {
-    /// Records that `pid` established a flow on `key`. [`UNKNOWN_OWNER`] still
-    /// supersedes earlier owners, so lookups after it find none.
-    fn record(&mut self, key: EndpointKey, established_at: Instant, pid: u32, now: Instant) {
+    /// Records that `pid`, on the socket `cookie` names, established a flow on
+    /// `key`. [`UNKNOWN_OWNER`] still supersedes earlier owners, so lookups
+    /// after it find none.
+    fn record(
+        &mut self,
+        key: EndpointKey,
+        established_at: Instant,
+        (pid, cookie): (u32, Option<u64>),
+        now: Instant,
+    ) {
         self.entries.expire(now);
         let expires_at = now.checked_add(RETENTION).unwrap_or(now);
         if !self.entries.contains_key(&key) {
@@ -75,22 +108,86 @@ impl Owners {
         let Some(history) = self.entries.get_mut(&key) else {
             return;
         };
-        // Events arrive in kernel order, so this is normally the end.
-        let position = history.partition_point(|(at, _)| *at <= established_at);
-        // Repeated I/O must not evict history of earlier owners.
-        if position > 0 && history[position - 1].1 == pid {
-            self.entries.set_deadline(&key, expires_at);
+        // The kernel never gives two sockets one cookie, so I/O on a socket
+        // whose close is recorded is the closed socket's: an observation
+        // delivered out of order, or a read of what it had queued. It reopens
+        // nothing.
+        if cookie.is_some()
+            && history
+                .iter()
+                .any(|claim| claim.cookie == cookie && claim.ended_at.is_some())
+        {
             return;
         }
-        history.insert(position, (established_at, pid));
-        if history.len() > HISTORY {
-            history.remove(0);
+        // Events arrive in kernel order, so this is normally the end.
+        let position = history.partition_point(|claim| claim.established_at <= established_at);
+        // Repeated I/O on one socket must not evict history of earlier owners.
+        // I/O timed before a claim's close is that socket's, delivered late;
+        // after it, without a cookie, it is the owner's next socket.
+        if let Some(previous) = position.checked_sub(1).map(|at| &mut history[at])
+            && previous
+                .ended_at
+                .is_none_or(|ended_at| established_at < ended_at)
+            && previous.pid == pid
+            && previous
+                .cookie
+                .zip(cookie)
+                .is_none_or(|(own, new)| own == new)
+        {
+            previous.cookie = previous.cookie.or(cookie);
+        } else {
+            history.insert(
+                position,
+                Claim {
+                    established_at,
+                    ended_at: None,
+                    pid,
+                    cookie,
+                },
+            );
+            if history.len() > HISTORY {
+                history.remove(0);
+            }
         }
         self.entries.set_deadline(&key, expires_at);
     }
 
-    /// The newest owner established at or before `at`, which can be
-    /// [`UNKNOWN_OWNER`].
+    /// Records that the socket `(pid, cookie)` names on `key` closed at
+    /// `ended_at`, ending the newest open claim from before then that has its
+    /// cookie, or else that has its owner and no other cookie. A close can be
+    /// reported after the port's next socket recorded its owner, since the
+    /// kernel frees the port first, so it never ends another socket's claim
+    /// that a cookie or an owner tells apart. One that names neither an owner
+    /// nor a cookie ends nothing. The close does not extend retention.
+    fn end(
+        &mut self,
+        key: EndpointKey,
+        ended_at: Instant,
+        (pid, cookie): (u32, Option<u64>),
+        now: Instant,
+    ) {
+        self.entries.expire(now);
+        let Some(history) = self.entries.get_mut(&key) else {
+            return;
+        };
+        let newest = |names: &dyn Fn(&Claim) -> bool| {
+            history.iter().rposition(|claim| {
+                claim.established_at <= ended_at && claim.ended_at.is_none() && names(claim)
+            })
+        };
+        let by_cookie = cookie.and_then(|cookie| newest(&|claim| claim.cookie == Some(cookie)));
+        let closed = by_cookie.or_else(|| {
+            newest(&|claim| {
+                claim.cookie.zip(cookie).is_none() && pid != UNKNOWN_OWNER && claim.pid == pid
+            })
+        });
+        if let Some(at) = closed {
+            history[at].ended_at = Some(ended_at);
+        }
+    }
+
+    /// The owner of the newest claim established at or before `at`, unless
+    /// that claim had ended by then. It can be [`UNKNOWN_OWNER`].
     fn owner_at(&mut self, key: EndpointKey, at: Instant, now: Instant) -> Option<u32> {
         self.entries.expire(now);
         // Unconnected UDP sockets can remain wildcard-bound in kernel I/O
@@ -101,10 +198,16 @@ impl Owners {
         // do not extend either: the closed one must age out so the live one,
         // which keeps producing events, answers again.
         let candidate = |key: &EndpointKey| {
-            self.entries
-                .get(key)
-                .and_then(|history| history.iter().rev().find(|(seen, _)| *seen <= at))
-                .copied()
+            let claim = self
+                .entries
+                .get(key)?
+                .iter()
+                .rev()
+                .find(|claim| claim.established_at <= at)?;
+            claim
+                .ended_at
+                .is_none_or(|ended_at| ended_at > at)
+                .then_some((claim.established_at, claim.pid))
         };
         let exact = candidate(&key);
         let fallback = wildcards_covering(key.address)
@@ -157,12 +260,14 @@ struct FeedState {
 }
 
 impl FeedState {
-    fn caught_up(&self, received_at: Instant, now: Instant) -> bool {
+    fn caught_up(&self, received_at: Instant, now: Instant, backlog: Option<&Backlog>) -> bool {
         self.processed_through.is_some_and(|at| at >= received_at)
             || match self.reader {
                 Reader::Closed => true,
                 Reader::Receiving(since) => {
-                    idle_proof(since, received_at).is_some_and(|proof| now >= proof)
+                    idle_proof(since, received_at, backlog.is_some())
+                        .is_some_and(|proof| now >= proof)
+                        && !backlog.is_some_and(Backlog::unread)
                 }
                 Reader::Processing => false,
             }
@@ -180,9 +285,33 @@ impl FeedState {
     }
 }
 
-/// When an idle receive that began at `since` proves `received_at` covered.
-fn idle_proof(since: Instant, received_at: Instant) -> Option<Instant> {
-    since.max(received_at).checked_add(IDLE_PROOF)
+/// When a receive that began at `since` proves `received_at` covered: once it
+/// has been idle for [`IDLE_PROOF`] since the query, or, when the buffer can be
+/// asked, once the query is that old and the buffer holds nothing unread. A
+/// reader can be slow to wake for an event, so only the buffer can tell that
+/// none is waiting for it.
+fn idle_proof(since: Instant, received_at: Instant, asks_buffer: bool) -> Option<Instant> {
+    let from = if asks_buffer {
+        received_at
+    } else {
+        since.max(received_at)
+    };
+    from.checked_add(IDLE_PROOF)
+}
+
+/// Asks whether the native buffer holds events its reader has not taken yet.
+struct Backlog(Box<dyn Fn() -> bool + Send + Sync>);
+
+impl Backlog {
+    fn unread(&self) -> bool {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for Backlog {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Backlog")
+    }
 }
 
 /// Endpoint owners fed by one native reader, and its progress through events.
@@ -191,6 +320,7 @@ pub struct EndpointOwnerFeed {
     state: Mutex<FeedState>,
     progressed: Condvar,
     owner_filter: fn(LocalEndpoint, u32) -> u32,
+    backlog: Option<Backlog>,
 }
 
 impl Default for EndpointOwnerFeed {
@@ -206,6 +336,17 @@ impl EndpointOwnerFeed {
             state: Mutex::default(),
             progressed: Condvar::new(),
             owner_filter,
+            backlog: None,
+        }
+    }
+
+    /// Lets lookups ask the native buffer whether it holds events the reader
+    /// has not taken: `unread` returns true when it does, or cannot tell.
+    #[must_use]
+    pub fn with_backlog(self, unread: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            backlog: Some(Backlog(Box::new(unread))),
+            ..self
         }
     }
 
@@ -224,25 +365,20 @@ impl EndpointOwnerFeed {
     }
 
     /// The listener processed an event from `event_at`. `established` names
-    /// the local endpoint and owner when the event established a flow.
+    /// the socket's claim when the event established a flow.
     ///
     /// Events must be passed in time order: one from after a query proves that
     /// every owner from before it is recorded. Use [`Self::observed`] for
     /// events that can arrive out of order.
-    pub fn received(
-        &self,
-        event_at: Instant,
-        established: Option<(Protocol, LocalEndpoint, u32)>,
-        now: Instant,
-    ) {
+    pub fn received(&self, event_at: Instant, established: Option<SocketClaim>, now: Instant) {
         {
             let mut state = self.lock();
             state.set_reader(Reader::Processing);
-            if let Some((protocol, endpoint, pid)) = established {
+            if let Some(claim) = established {
                 state.owners.record(
-                    EndpointKey::new(protocol, endpoint),
+                    EndpointKey::new(claim.protocol, claim.endpoint),
                     event_at,
-                    (self.owner_filter)(endpoint, pid),
+                    self.owner_of(claim),
                     now,
                 );
             }
@@ -258,20 +394,38 @@ impl EndpointOwnerFeed {
     /// Records an owner from an event that may arrive out of time order, such
     /// as a byte count reported when a send returns. It adds history but is
     /// no evidence of progress, so it never lets a lookup stop waiting.
-    pub fn observed(
-        &self,
-        event_at: Instant,
-        protocol: Protocol,
-        endpoint: LocalEndpoint,
-        pid: u32,
-        now: Instant,
-    ) {
+    pub fn observed(&self, event_at: Instant, claim: SocketClaim, now: Instant) {
         self.lock().owners.record(
-            EndpointKey::new(protocol, endpoint),
+            EndpointKey::new(claim.protocol, claim.endpoint),
             event_at,
-            (self.owner_filter)(endpoint, pid),
+            self.owner_of(claim),
             now,
         );
+    }
+
+    /// Records that the socket `claim` names closed at `event_at`: its owner
+    /// no longer owns the endpoint after it. Like [`Self::observed`], it may
+    /// arrive out of time order and is no evidence of progress.
+    ///
+    /// The close ends only that socket's claim, matched by its cookie, or by
+    /// its owner where either side has no cookie. If that claim is the
+    /// endpoint's newest, the endpoint stays unowned until its next owner is
+    /// recorded, even when another socket shares it (`SO_REUSEPORT`, or TCP
+    /// connections on one local port), so a lookup in between finds no owner
+    /// rather than a wrong one.
+    pub fn ended(&self, event_at: Instant, claim: SocketClaim, now: Instant) {
+        self.lock().owners.end(
+            EndpointKey::new(claim.protocol, claim.endpoint),
+            event_at,
+            self.owner_of(claim),
+            now,
+        );
+    }
+
+    /// The owner and cookie `claim` gives, its owner checked by the platform's
+    /// policy.
+    fn owner_of(&self, claim: SocketClaim) -> (u32, Option<u64>) {
+        ((self.owner_filter)(claim.endpoint, claim.pid), claim.cookie)
     }
 
     /// The listener stopped; waiting lookups answer from what was recorded.
@@ -329,16 +483,19 @@ impl EndpointOwnerFeed {
         let mut state = self.lock();
         loop {
             let now = Instant::now();
-            let caught_up = state.caught_up(received_at, now);
+            let backlog = self.backlog.as_ref();
+            let caught_up = state.caught_up(received_at, now, backlog);
             if caught_up || now >= deadline {
                 let pid = state.owners.owner_at(key, received_at, now);
                 return (caught_up, state.closed(), pid);
             }
-            // Wake for the next event, or when an idle receive becomes proof.
+            // Wake for the next event, or when an idle receive becomes proof. A
+            // buffer with events unread waits for the reader to take them.
             let wake = match state.reader {
-                Reader::Receiving(since) => idle_proof(since, received_at),
+                Reader::Receiving(since) => idle_proof(since, received_at, backlog.is_some()),
                 Reader::Processing | Reader::Closed => None,
             }
+            .filter(|proof| *proof > now)
             .map_or(deadline, |proof| proof.min(deadline));
             state = self
                 .progressed

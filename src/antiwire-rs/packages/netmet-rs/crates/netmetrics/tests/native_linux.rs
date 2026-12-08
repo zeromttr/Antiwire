@@ -142,8 +142,9 @@ fn start_ebpf(builder: CollectorBuilder) -> (Collector, Arc<Mutex<Vec<FlowEvent>
 /// `::ffff:127.0.0.1`, a listener on `[::]` accepts it, the client sends [`PAYLOAD_LEN`]
 /// bytes and the server reads them all. Linux keeps both sockets' addresses in the
 /// IPv4-mapped form (`ipv6(7)`). Returns the connection as the client sees it, under the
-/// plain IPv4 addresses the collector must report.
-fn dual_stack_exchange() -> FlowKey {
+/// plain IPv4 addresses the collector must report, and when the client had written its
+/// payload, before it closed.
+fn dual_stack_exchange() -> (FlowKey, Instant) {
     let mapped_loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
     let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).expect("listen on [::]");
     let port = listener.local_addr().expect("listener address").port();
@@ -161,19 +162,21 @@ fn dual_stack_exchange() -> FlowKey {
     client
         .write_all(&vec![7_u8; PAYLOAD_LEN])
         .expect("write payload");
+    let written = Instant::now();
     drop(client);
     assert_eq!(
         server.join().expect("server"),
         PAYLOAD_LEN as u64,
         "the server read the payload"
     );
-    FlowKey {
+    let connection = FlowKey {
         protocol: Protocol::Tcp,
         local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         local_port: client_address.port(),
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: port,
-    }
+    };
+    (connection, written)
 }
 
 /// The flow keys `events` report for `connection`'s ports, either way round and in any
@@ -209,17 +212,25 @@ fn bytes_reported(events: &[FlowEvent], wanted: FlowKey) -> ByteDelta {
         })
 }
 
-/// Waits until the eBPF source has read every record of `connection`, which it has once
-/// the endpoint history names the client's owner for a moment after the exchange.
-fn assert_owner_recorded(connection: FlowKey) {
+/// Waits until the eBPF source has read every record of `connection`: the endpoint history
+/// names the client's owner when it had `written` its payload, and has caught up with now.
+/// The client has closed by now, which ends its claim once the source reads the close.
+fn assert_owner_recorded(connection: FlowKey, written: Instant) {
+    use endpoint_owner::EndpointOwner::{NotFound, Resolved};
     let client = LocalEndpoint {
         address: connection.local_addr,
         port: connection.local_port,
     };
+    let owner = Resolved(std::process::id());
     assert_eq!(
-        endpoint_owner::owner_at(Protocol::Tcp, client, Instant::now(), WAIT),
-        endpoint_owner::EndpointOwner::Resolved(std::process::id()),
+        endpoint_owner::owner_at(Protocol::Tcp, client, written, WAIT),
+        owner,
         "the endpoint history does not name this process for {client:?}"
+    );
+    let now = endpoint_owner::owner_at(Protocol::Tcp, client, Instant::now(), WAIT);
+    assert!(
+        [owner, NotFound].contains(&now),
+        "the endpoint history did not catch up for {client:?}: {now:?}"
     );
 }
 
@@ -230,9 +241,9 @@ fn assert_owner_recorded(connection: FlowKey) {
 #[ignore = "requires Linux BTF plus BPF/PERFMON (or SYS_ADMIN) capabilities"]
 fn elevated_a_dual_stack_connection_is_one_ipv4_flow_per_end() {
     let (mut collector, events) = start_ebpf(Collector::builder().ignore_loopback(false));
-    let connection = dual_stack_exchange();
+    let (connection, written) = dual_stack_exchange();
     let accepted = connection.reverse();
-    assert_owner_recorded(connection);
+    assert_owner_recorded(connection, written);
     wait_until(WAIT, || {
         let events = events.lock().expect("events");
         bytes_reported(&events, connection).sent >= PAYLOAD_LEN as u64
@@ -274,10 +285,10 @@ fn elevated_a_dual_stack_connection_is_one_ipv4_flow_per_end() {
 #[ignore = "requires Linux BTF plus BPF/PERFMON (or SYS_ADMIN) capabilities"]
 fn elevated_dual_stack_loopback_is_filtered_by_default() {
     let (mut collector, events) = start_ebpf(Collector::builder());
-    let connection = dual_stack_exchange();
+    let (connection, written) = dual_stack_exchange();
     // The eBPF source has emitted every record of the exchange by now; give the
     // collector several of its publication intervals to report any of them.
-    assert_owner_recorded(connection);
+    assert_owner_recorded(connection, written);
     thread::sleep(Duration::from_millis(500));
     collector.stop().expect("stop");
 
@@ -701,7 +712,7 @@ fn close_positions(events: &[FlowEvent], key: FlowKey) -> Vec<usize> {
 #[ignore = "requires Linux BTF plus BPF/PERFMON (or SYS_ADMIN) capabilities"]
 fn elevated_a_closed_connection_is_reported_closed_at_each_end() {
     let (mut collector, events) = start_ebpf(Collector::builder().ignore_loopback(false));
-    let connection = dual_stack_exchange();
+    let (connection, _) = dual_stack_exchange();
     let accepted = connection.reverse();
     let closes = |key| close_positions(&events.lock().expect("events"), key).len();
     wait_until(WAIT, || closes(connection) > 0 && closes(accepted) > 0);
@@ -828,8 +839,8 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
         "endpoint owners must be available once eBPF runs"
     );
 
-    let connection = dual_stack_exchange();
-    assert_owner_recorded(connection);
+    let (connection, written) = dual_stack_exchange();
+    assert_owner_recorded(connection, written);
     wait_until(WAIT, || {
         bytes_reported(&events.lock().expect("events"), connection).sent >= PAYLOAD_LEN as u64
     });

@@ -298,7 +298,8 @@ pub enum DegradeReason {
     /// could not hold: events in the collector's ingress queue, records in the eBPF ring on
     /// Linux, events in an ETW session's buffers on Windows, or packets in the kernel's
     /// capture buffer on macOS. Byte totals fall short by what was discarded, and a flow
-    /// whose close was discarded stays open.
+    /// whose close was discarded stays open. On Linux it also counts DNS packets the
+    /// capture read and had no room to queue, which leave no DNS hints.
     BufferOverflow {
         /// Events or packets discarded since the preceding report. On Windows this is the
         /// least that was lost: a buffer of events ETW could not deliver counts as one.

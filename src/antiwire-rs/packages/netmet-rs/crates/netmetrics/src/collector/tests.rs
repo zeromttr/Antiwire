@@ -307,7 +307,7 @@ fn loopback_events_are_filtered() {
             BackendEvent::CookieResolved {
                 key,
                 pid: 1,
-                cookie: windows_cookie(7),
+                cookie: Some(windows_cookie(7)),
                 timestamp: 2,
             },
             BackendEvent::Bytes {
@@ -1130,7 +1130,7 @@ fn cookie_enrichment_republishes_the_flow_and_keeps_its_bytes() {
                 BackendEvent::CookieResolved {
                     key,
                     pid: 42,
-                    cookie: windows_cookie(777),
+                    cookie: Some(windows_cookie(777)),
                     timestamp: 3,
                 }
             ),
@@ -1150,7 +1150,13 @@ fn cookie_enrichment_republishes_the_flow_and_keeps_its_bytes() {
 /// Windows from the System process, PID 4 (#27).
 #[test]
 fn a_cookie_that_gives_a_flow_its_owner_names_the_owners_process() {
-    for (first, expected) in [(0, 42), (4, if cfg!(windows) { 42 } else { 4 })] {
+    let owners = [(0, 42), (4, if cfg!(windows) { 42 } else { 4 })];
+    // Linux sends the owner without a cookie on a kernel that assigns none (L7).
+    let cookies = [Some(windows_cookie(777)), None];
+    for ((first, expected), cookie) in owners
+        .into_iter()
+        .flat_map(|owner| cookies.map(|cookie| (owner, cookie)))
+    {
         let key = test_key(false, 50_011);
         let events = trace(vec![
             Event(1_000, started(42, identity(1_000))),
@@ -1168,7 +1174,7 @@ fn a_cookie_that_gives_a_flow_its_owner_names_the_owners_process() {
                 BackendEvent::CookieResolved {
                     key,
                     pid: 42,
-                    cookie: windows_cookie(777),
+                    cookie,
                     timestamp: 1_200,
                 },
             ),
@@ -1231,7 +1237,7 @@ fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
                 BackendEvent::CookieResolved {
                     key: key.reverse(),
                     pid: server,
-                    cookie: linux_cookie(2),
+                    cookie: Some(linux_cookie(2)),
                     timestamp: 1_337,
                 },
             ),

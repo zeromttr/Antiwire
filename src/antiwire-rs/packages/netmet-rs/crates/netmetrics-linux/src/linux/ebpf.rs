@@ -2,7 +2,7 @@
 
 use super::StartFailure;
 use super::procfs::ProcfsListing;
-use aya::maps::{Array, MapData, RingBuf};
+use aya::maps::{Array, Map, MapData, RingBuf};
 use aya::{Ebpf, EbpfLoader};
 use netmetrics_core::{DegradeReason, unix_now_ms};
 use netmetrics_sys::endpoint_owner::{ClockSample, EndpointOwnerSource};
@@ -13,7 +13,7 @@ use netmetrics_sys::{
 use std::error::Error;
 use std::io;
 use std::iter;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -97,23 +97,31 @@ pub(super) fn start(object: &Path, sink: &EventSink) -> Result<Probes, StartFail
             detail: "TCP and UDP send probes are both required".to_owned(),
         }));
     }
-    let ring = programs
+    let events = programs
         .take_map("EVENTS")
         .ok_or_else(|| loader_error("BPF object does not contain an EVENTS ring buffer".to_owned()))
-        .and_then(|map| {
-            RingBuf::try_from(map).map_err(|error| {
-                BackendError::new(
-                    BackendErrorKind::Unavailable,
-                    "aya-ringbuf",
-                    error.to_string(),
-                )
-            })
+        .map_err(repeats)?;
+    // Lookups ask the ring itself whether the reader has taken every record. Without a
+    // descriptor of their own for it, they go by how long the reader has waited.
+    let lookups_ring = match &events {
+        Map::RingBuf(data) => data.fd().as_fd().try_clone_to_owned().ok(),
+        _ => None,
+    };
+    let ring = RingBuf::try_from(events)
+        .map_err(|error| {
+            BackendError::new(
+                BackendErrorKind::Unavailable,
+                "aya-ringbuf",
+                error.to_string(),
+            )
         })
         .map_err(repeats)?;
     let diagnostics = take_counters(&mut programs, "SEND_DIAGNOSTICS").map_err(repeats)?;
     let lost_records = take_counters(&mut programs, "LOST_RECORDS").map_err(repeats)?;
     Ok(Probes {
-        owners: owners_supported.then(EndpointOwnerSource::default),
+        owners: owners_supported.then(|| {
+            lookups_ring.map_or_else(EndpointOwnerSource::default, EndpointOwnerSource::reading)
+        }),
         programs,
         ring,
         diagnostics,
@@ -166,7 +174,10 @@ pub(super) fn read(
         capabilities,
     } = probes;
     let mut lost = TotalDelta::default();
-    let mut processes = Processes::adopting(listing.take_processes());
+    let mut processes = Processes::adopting(
+        listing.take_processes(),
+        !capabilities.needs_process_sweep(),
+    );
     let mut next_process_sweep = Instant::now();
     let mut reported_decode_error = false;
     let mut reported_send_context_loss = false;
@@ -313,7 +324,9 @@ fn emit_record(
 ///
 /// Owner records are timed before they take their ring position, so they
 /// arrive in time order and prove progress. Byte records are timed when the
-/// call returns, out of order, so they only add history. I/O probes run in
+/// call returns, out of order, so they only add history. A close ends the
+/// owner's claim to its endpoint, so a later owner of the port is never
+/// answered with the one that closed it. I/O probes run in
 /// the owning task; state tracepoints can run in softirq context, whose
 /// current PID is not the socket owner, so they are not used.
 fn record_owner(owners: &EndpointOwnerSource, record: &WireFlowRecord, clock: &BatchClock) {
@@ -325,15 +338,20 @@ fn record_owner(owners: &EndpointOwnerSource, record: &WireFlowRecord, clock: &B
     match record.kind {
         WireFlowKind::Owner => {
             if let Some(event_at) = event_at() {
-                owners.record(record.key, record.pid, event_at);
+                owners.record(record.key, record.pid, record.cookie(), event_at);
             }
         }
         WireFlowKind::Sent | WireFlowKind::Received => {
             if let Some(event_at) = event_at() {
-                owners.observe(record.key, record.pid, event_at);
+                owners.observe(record.key, record.pid, record.cookie(), event_at);
             }
         }
-        WireFlowKind::Open | WireFlowKind::Close | WireFlowKind::Finishing => {}
+        WireFlowKind::Close => {
+            if let Some(event_at) = event_at() {
+                owners.closed(record.key, record.pid, record.cookie(), event_at);
+            }
+        }
+        WireFlowKind::Open | WireFlowKind::Finishing => {}
     }
 }
 

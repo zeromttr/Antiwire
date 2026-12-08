@@ -8,6 +8,16 @@ fn endpoint(port: u16) -> LocalEndpoint {
     }
 }
 
+/// The UDP socket on `port`, owned by `pid`.
+fn claim(port: u16, pid: u32, cookie: Option<u64>) -> SocketClaim {
+    SocketClaim {
+        protocol: Protocol::Udp,
+        endpoint: endpoint(port),
+        pid,
+        cookie,
+    }
+}
+
 fn key(port: u16) -> EndpointKey {
     EndpointKey::new(Protocol::Udp, endpoint(port))
 }
@@ -22,12 +32,230 @@ fn ms(base: Instant, offset: u64) -> Instant {
 fn a_reused_port_keeps_the_owner_from_when_the_query_arrived() {
     let base = Instant::now();
     let mut owners = Owners::default();
-    owners.record(key(50_000), ms(base, 10), 1111, base);
-    owners.record(key(50_000), ms(base, 30), 2222, base);
+    owners.record(key(50_000), ms(base, 10), (1111, None), base);
+    owners.record(key(50_000), ms(base, 30), (2222, None), base);
     assert_eq!(owners.owner_at(key(50_000), ms(base, 20), base), Some(1111));
     assert_eq!(owners.owner_at(key(50_000), ms(base, 40), base), Some(2222));
     assert_eq!(owners.owner_at(key(50_000), ms(base, 5), base), None);
     assert_eq!(owners.owner_at(key(50_001), ms(base, 40), base), None);
+}
+
+/// A close ends its socket's claim to the endpoint: a query after it resolves
+/// to the port's next owner or to none, never to the owner that closed it.
+#[test]
+fn a_closed_owner_is_not_named_after_its_close() {
+    let base = Instant::now();
+    let mut owners = Owners::default();
+    owners.record(key(50_000), ms(base, 10), (1111, None), base);
+    owners.end(key(50_000), ms(base, 20), (1111, None), base);
+    owners.record(key(50_000), ms(base, 30), (2222, None), base);
+    assert_eq!(owners.owner_at(key(50_000), ms(base, 15), base), Some(1111));
+    assert_eq!(owners.owner_at(key(50_000), ms(base, 25), base), None);
+    assert_eq!(owners.owner_at(key(50_000), ms(base, 35), base), Some(2222));
+}
+
+/// The kernel frees a port before it reports the close of the socket that
+/// held it, so the port's next socket can record its owner first. That close
+/// ends only its own socket's claim: by cookie, or by owner without one.
+#[test]
+fn a_close_reported_after_the_ports_next_owner_ends_only_its_own_claim() {
+    let base = Instant::now();
+    for (first, second) in [(Some(1), Some(2)), (None, None)] {
+        let mut owners = Owners::default();
+        owners.record(key(50_010), ms(base, 10), (1111, first), base);
+        owners.record(key(50_010), ms(base, 30), (2222, second), base);
+        owners.end(key(50_010), ms(base, 40), (1111, first), base);
+        assert_eq!(
+            owners.owner_at(key(50_010), ms(base, 50), base),
+            Some(2222),
+            "cookies {first:?}, {second:?}"
+        );
+    }
+}
+
+/// Two sockets of one process on the port are told apart by their cookies:
+/// the first one's close, reported after the second recorded its owner, ends
+/// only the first.
+#[test]
+fn a_close_ends_only_its_own_socket_of_a_process_with_two() {
+    let base = Instant::now();
+    let mut owners = Owners::default();
+    owners.record(key(50_014), ms(base, 10), (1111, Some(1)), base);
+    owners.record(key(50_014), ms(base, 30), (1111, Some(2)), base);
+    owners.end(key(50_014), ms(base, 40), (1111, Some(1)), base);
+    assert_eq!(owners.owner_at(key(50_014), ms(base, 50), base), Some(1111));
+    owners.end(key(50_014), ms(base, 60), (1111, Some(2)), base);
+    assert_eq!(owners.owner_at(key(50_014), ms(base, 70), base), None);
+}
+
+/// I/O on a socket can be reported after its close: an observation timed
+/// before it, delivered out of order, or a read of what the socket had
+/// queued, timed after it. Neither reopens the closed socket's claim, so the
+/// port's next owner is still the one named after it.
+#[test]
+fn late_io_on_a_closed_socket_does_not_reopen_its_claim() {
+    let base = Instant::now();
+    for late in [12, 20, 25] {
+        let mut owners = Owners::default();
+        owners.record(key(50_015), ms(base, 10), (1111, Some(1)), base);
+        owners.end(key(50_015), ms(base, 15), (1111, Some(1)), base);
+        if late != 25 {
+            owners.record(key(50_015), ms(base, late), (1111, Some(1)), base);
+        }
+        owners.record(key(50_015), ms(base, 18), (2222, Some(2)), base);
+        if late == 25 {
+            owners.record(key(50_015), ms(base, late), (1111, Some(1)), base);
+        }
+        assert_eq!(owners.owner_at(key(50_015), ms(base, 13), base), Some(1111));
+        assert_eq!(
+            owners.owner_at(key(50_015), ms(base, 16), base),
+            None,
+            "{late}"
+        );
+        assert_eq!(
+            owners.owner_at(key(50_015), ms(base, 30), base),
+            Some(2222),
+            "{late}"
+        );
+    }
+    // Without a cookie, only I/O timed before the close is known to be the
+    // closed socket's.
+    let mut owners = Owners::default();
+    owners.record(key(50_016), ms(base, 10), (1111, None), base);
+    owners.end(key(50_016), ms(base, 15), (1111, None), base);
+    owners.record(key(50_016), ms(base, 12), (1111, None), base);
+    assert_eq!(owners.owner_at(key(50_016), ms(base, 16), base), None);
+}
+
+/// A close with a cookie and no owner names a socket, not every socket no
+/// owner was recorded for.
+#[test]
+fn a_close_with_only_a_cookie_does_not_end_an_unknown_owners_claim() {
+    let base = Instant::now();
+    let mut owners = Owners::default();
+    owners.record(key(50_017), ms(base, 10), (UNKNOWN_OWNER, None), base);
+    owners.end(key(50_017), ms(base, 20), (UNKNOWN_OWNER, Some(5)), base);
+    assert_eq!(
+        owners.owner_at(key(50_017), ms(base, 30), base),
+        Some(UNKNOWN_OWNER)
+    );
+}
+
+/// A close with a cookie ends the claim with that cookie, before a newer one
+/// of the same process that has no cookie.
+#[test]
+fn a_close_ends_the_claim_its_cookie_names_before_one_its_owner_does() {
+    let base = Instant::now();
+    let mut owners = Owners::default();
+    owners.record(key(50_018), ms(base, 10), (1111, Some(1)), base);
+    owners.record(key(50_018), ms(base, 15), (2222, None), base);
+    owners.record(key(50_018), ms(base, 20), (1111, None), base);
+    owners.end(key(50_018), ms(base, 30), (1111, Some(1)), base);
+    assert_eq!(owners.owner_at(key(50_018), ms(base, 35), base), Some(1111));
+}
+
+/// A close that names neither an owner nor a cookie cannot say whose claim
+/// it ends, so it ends none.
+#[test]
+fn a_close_naming_no_socket_ends_nothing() {
+    let base = Instant::now();
+    let mut owners = Owners::default();
+    owners.record(key(50_011), ms(base, 10), (1111, None), base);
+    owners.end(key(50_011), ms(base, 20), (0, None), base);
+    assert_eq!(owners.owner_at(key(50_011), ms(base, 30), base), Some(1111));
+}
+
+/// Each closed claim keeps its place in the history: closes take no slots of
+/// their own, so the four owners before them are all still known.
+#[test]
+fn closes_take_no_history_slots() {
+    let base = Instant::now();
+    let mut owners = Owners::default();
+    for (pid, opened) in [(1, 10), (2, 20), (3, 30), (4, 40)] {
+        owners.record(key(50_012), ms(base, opened), (pid, None), base);
+        owners.end(key(50_012), ms(base, opened + 5), (pid, None), base);
+    }
+    assert_eq!(owners.owner_at(key(50_012), ms(base, 12), base), Some(1));
+    assert_eq!(owners.owner_at(key(50_012), ms(base, 47), base), None);
+}
+
+/// A process's next socket on the port is a claim of its own, not more I/O on
+/// the one that closed.
+#[test]
+fn a_closed_claim_is_not_extended_by_its_owners_next_socket() {
+    let base = Instant::now();
+    let mut owners = Owners::default();
+    owners.record(key(50_013), ms(base, 10), (1111, None), base);
+    owners.end(key(50_013), ms(base, 15), (1111, None), base);
+    owners.record(key(50_013), ms(base, 20), (1111, None), base);
+    assert_eq!(owners.owner_at(key(50_013), ms(base, 17), base), None);
+    assert_eq!(owners.owner_at(key(50_013), ms(base, 25), base), Some(1111));
+}
+
+/// The query of a port's next owner, whose owner record is timed a little
+/// after the query, finds no owner once the feed caught up, not the old one.
+#[test]
+fn a_reused_port_whose_new_owner_is_late_is_not_named_for_the_old_one() {
+    let base = Instant::now();
+    let feed = EndpointOwnerFeed::default();
+    feed.received(
+        ms(base, 10),
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: endpoint(50_001),
+            pid: 1111,
+            cookie: None,
+        }),
+        base,
+    );
+    feed.ended(
+        ms(base, 20),
+        SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: endpoint(50_001),
+            pid: 1111,
+            cookie: None,
+        },
+        base,
+    );
+    feed.received(
+        ms(base, 31),
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: endpoint(50_001),
+            pid: 2222,
+            cookie: None,
+        }),
+        base,
+    );
+    assert_eq!(
+        feed.owner_at(Protocol::Udp, endpoint(50_001), ms(base, 30), ms(base, 30)),
+        EndpointOwner::NotFound
+    );
+    assert_eq!(
+        feed.owner_at(Protocol::Udp, endpoint(50_001), ms(base, 32), ms(base, 32)),
+        EndpointOwner::Resolved(2222)
+    );
+}
+
+/// An unconnected socket's records name the wildcard address it is bound to.
+/// Once it closes, it no longer contests the owner of a concrete address on
+/// the same port.
+#[test]
+fn a_closed_wildcard_owner_does_not_contest_a_concrete_one() {
+    let base = Instant::now();
+    let mut owners = Owners::default();
+    let wildcard = EndpointKey::new(
+        Protocol::Udp,
+        LocalEndpoint {
+            address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 50_002,
+        },
+    );
+    owners.record(wildcard, ms(base, 10), (1111, None), base);
+    owners.end(wildcard, ms(base, 20), (1111, None), base);
+    owners.record(key(50_002), ms(base, 30), (2222, None), base);
+    assert_eq!(owners.owner_at(key(50_002), ms(base, 40), base), Some(2222));
 }
 
 #[test]
@@ -38,7 +266,16 @@ fn an_event_without_an_owner_is_never_resolved_to_pid_zero() {
         address: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
         port: 50_000,
     };
-    feed.received(ms(base, 10), Some((Protocol::Udp, adapter, 0)), base);
+    feed.received(
+        ms(base, 10),
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: adapter,
+            pid: 0,
+            cookie: None,
+        }),
+        base,
+    );
     feed.received(ms(base, 20), None, base);
     assert_eq!(
         feed.owner_at(Protocol::Udp, adapter, ms(base, 15), ms(base, 15)),
@@ -51,14 +288,14 @@ fn out_of_order_events_are_sorted_and_history_is_bounded() {
     let base = Instant::now();
     let mut owners = Owners::default();
     for (offset, pid) in [(50, 5), (10, 1), (30, 3), (20, 2), (40, 4)] {
-        owners.record(key(1), ms(base, offset), pid, base);
+        owners.record(key(1), ms(base, offset), (pid, None), base);
     }
     let history: Vec<u32> = owners
         .entries
         .get(&key(1))
         .expect("history")
         .iter()
-        .map(|(_, pid)| *pid)
+        .map(|claim| claim.pid)
         .collect();
     assert_eq!(history, vec![2, 3, 4, 5]);
     assert_eq!(owners.owner_at(key(1), ms(base, 35), base), Some(3));
@@ -72,7 +309,12 @@ fn ipv4_mapped_and_plain_addresses_are_one_endpoint() {
         address: IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()),
         port: 7,
     };
-    owners.record(EndpointKey::new(Protocol::Udp, mapped), base, 9, base);
+    owners.record(
+        EndpointKey::new(Protocol::Udp, mapped),
+        base,
+        (9, None),
+        base,
+    );
     assert_eq!(owners.owner_at(key(7), base, base), Some(9));
     assert_eq!(
         owners.owner_at(EndpointKey::new(Protocol::Tcp, endpoint(7)), base, base),
@@ -85,7 +327,7 @@ fn ipv4_mapped_and_plain_addresses_are_one_endpoint() {
 fn a_lookup_hit_keeps_a_busy_endpoint_past_its_retention() {
     let base = Instant::now();
     let mut owners = Owners::default();
-    owners.record(key(1), base, 42, base);
+    owners.record(key(1), base, (42, None), base);
     let later = (base + RETENTION)
         .checked_sub(Duration::from_secs(1))
         .expect("within retention");
@@ -107,11 +349,11 @@ fn capacity_evicts_the_endpoint_closest_to_expiry() {
         owners.record(
             key(port + 1),
             base,
-            1,
+            (1, None),
             base + Duration::from_millis(u64::from(port)),
         );
     }
-    owners.record(key(60_000), base, 2, base + Duration::from_secs(10));
+    owners.record(key(60_000), base, (2, None), base + Duration::from_secs(10));
     assert_eq!(owners.entries.len(), CAPACITY);
     assert!(!owners.entries.contains_key(&key(1)));
     assert!(owners.entries.contains_key(&key(60_000)));
@@ -121,7 +363,16 @@ fn capacity_evicts_the_endpoint_closest_to_expiry() {
 fn a_later_event_proves_the_feed_caught_up() {
     let feed = EndpointOwnerFeed::default();
     let base = Instant::now();
-    feed.received(base, Some((Protocol::Udp, endpoint(53_000), 77)), base);
+    feed.received(
+        base,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: endpoint(53_000),
+            pid: 77,
+            cookie: None,
+        }),
+        base,
+    );
     let arrived = base + Duration::from_millis(1);
     feed.received(arrived + Duration::from_millis(1), None, base);
     let started = Instant::now();
@@ -151,7 +402,12 @@ fn a_lookup_waits_for_an_event_still_on_its_way() {
                 arrived
                     .checked_sub(Duration::from_millis(1))
                     .expect("representable"),
-                Some((Protocol::Udp, endpoint(53_001), 88)),
+                Some(SocketClaim {
+                    protocol: Protocol::Udp,
+                    endpoint: endpoint(53_001),
+                    pid: 88,
+                    cookie: None,
+                }),
                 Instant::now(),
             );
             feed.receiving(Instant::now());
@@ -171,7 +427,16 @@ fn a_lookup_waits_for_an_event_still_on_its_way() {
 fn a_current_owner_needs_a_running_listener_that_caught_up() {
     let feed = EndpointOwnerFeed::default();
     let base = Instant::now();
-    feed.received(base, Some((Protocol::Udp, endpoint(53_002), 77)), base);
+    feed.received(
+        base,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: endpoint(53_002),
+            pid: 77,
+            cookie: None,
+        }),
+        base,
+    );
     let arrived = base + Duration::from_millis(1);
     let soon = || Instant::now() + Duration::from_millis(20);
     assert_eq!(
@@ -196,7 +461,16 @@ fn a_current_owner_needs_a_running_listener_that_caught_up() {
 fn a_receive_that_returned_is_no_proof_while_its_event_is_handled() {
     let feed = EndpointOwnerFeed::default();
     let base = Instant::now();
-    feed.received(base, Some((Protocol::Udp, endpoint(53_003), 1111)), base);
+    feed.received(
+        base,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: endpoint(53_003),
+            pid: 1111,
+            cookie: None,
+        }),
+        base,
+    );
     let arrived = base + Duration::from_millis(1);
     feed.receiving(arrived);
     // The receive returns an event for the port's new owner; resolving its
@@ -209,7 +483,16 @@ fn a_receive_that_returned_is_no_proof_while_its_event_is_handled() {
         None,
         "the previous owner must not be certified while the new one is recorded"
     );
-    feed.received(arrived, Some((Protocol::Udp, endpoint(53_003), 2222)), base);
+    feed.received(
+        arrived,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: endpoint(53_003),
+            pid: 2222,
+            cookie: None,
+        }),
+        base,
+    );
     feed.receiving(Instant::now());
     let soon = Instant::now() + Duration::from_millis(20);
     assert_eq!(
@@ -222,7 +505,16 @@ fn a_receive_that_returned_is_no_proof_while_its_event_is_handled() {
 fn a_closed_feed_stays_closed() {
     let feed = EndpointOwnerFeed::default();
     let base = Instant::now();
-    feed.received(base, Some((Protocol::Udp, endpoint(53_004), 77)), base);
+    feed.received(
+        base,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: endpoint(53_004),
+            pid: 77,
+            cookie: None,
+        }),
+        base,
+    );
     feed.close();
     feed.receiving(Instant::now());
     feed.processing();
@@ -250,6 +542,79 @@ fn an_idle_listener_proves_the_feed_caught_up() {
             Protocol::Udp,
             endpoint(1),
             base,
+            started + Duration::from_secs(5)
+        ),
+        EndpointOwner::NotFound
+    );
+    let waited = started.elapsed();
+    assert!(waited < Duration::from_millis(500), "waited {waited:?}");
+}
+
+/// A reader waiting in its receive has not caught up while the buffer holds an
+/// event it has yet to take, however long it is slow to wake: that event can
+/// be the query's new owner.
+#[test]
+fn a_reader_that_wakes_late_for_a_queued_event_has_not_caught_up() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let unread = Arc::new(AtomicBool::new(false));
+    let feed = Arc::new(EndpointOwnerFeed::default().with_backlog({
+        let unread = Arc::clone(&unread);
+        move || unread.load(Ordering::SeqCst)
+    }));
+    let base = Instant::now();
+    feed.received(
+        base,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: endpoint(53_005),
+            pid: 1111,
+            cookie: None,
+        }),
+        base,
+    );
+    feed.receiving(base);
+    // The port's new owner is queued just before the query arrives.
+    let queued_at = Instant::now();
+    unread.store(true, Ordering::SeqCst);
+    let arrived = Instant::now();
+    let reader = {
+        let feed = Arc::clone(&feed);
+        std::thread::spawn(move || {
+            std::thread::sleep(IDLE_PROOF * 20);
+            feed.processing();
+            unread.store(false, Ordering::SeqCst);
+            let owner = Some(SocketClaim {
+                protocol: Protocol::Udp,
+                endpoint: endpoint(53_005),
+                pid: 2222,
+                cookie: None,
+            });
+            feed.received(queued_at, owner, Instant::now());
+            feed.receiving(Instant::now());
+        })
+    };
+    let owner = feed.owner_at(
+        Protocol::Udp,
+        endpoint(53_005),
+        arrived,
+        Instant::now() + Duration::from_secs(5),
+    );
+    reader.join().expect("reader");
+    assert_eq!(owner, EndpointOwner::Resolved(2222));
+}
+
+/// With nothing left in the buffer, a reader waiting in its receive has
+/// recorded everything from before the query, whenever it began to wait.
+#[test]
+fn an_empty_buffer_proves_a_waiting_reader_caught_up() {
+    let feed = EndpointOwnerFeed::default().with_backlog(|| false);
+    feed.receiving(Instant::now());
+    let started = Instant::now();
+    assert_eq!(
+        feed.owner_at(
+            Protocol::Udp,
+            endpoint(1),
+            started,
             started + Duration::from_secs(5)
         ),
         EndpointOwner::NotFound
@@ -320,9 +685,9 @@ pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 fn repeated_packet_observations_preserve_previous_owners() {
     let base = Instant::now();
     let mut owners = Owners::default();
-    owners.record(key(50_000), base, 11, base);
+    owners.record(key(50_000), base, (11, None), base);
     for offset in 1..100 {
-        owners.record(key(50_000), ms(base, offset), 22, base);
+        owners.record(key(50_000), ms(base, offset), (22, None), base);
     }
     assert_eq!(owners.entries.get(&key(50_000)).unwrap().len(), 2);
     assert_eq!(owners.owner_at(key(50_000), base, base), Some(11));
@@ -333,7 +698,16 @@ fn repeated_packet_observations_preserve_previous_owners() {
 fn default_policy_does_not_treat_unix_pid_four_as_windows_system() {
     let base = Instant::now();
     let feed = EndpointOwnerFeed::default();
-    feed.received(base, Some((Protocol::Udp, endpoint(53_000), 4)), base);
+    feed.received(
+        base,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: endpoint(53_000),
+            pid: 4,
+            cookie: None,
+        }),
+        base,
+    );
     assert_eq!(
         feed.owner_at(Protocol::Udp, endpoint(53_000), base, base),
         EndpointOwner::Resolved(4)
@@ -349,9 +723,9 @@ fn wildcard_udp_owners_resolve_but_conflicting_exact_owners_are_untrusted() {
         address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         ..exact
     };
-    owners.record(wildcard, ms(base, 10), 11, base);
-    owners.record(exact, ms(base, 30), 22, base);
-    owners.record(wildcard, ms(base, 50), 33, base);
+    owners.record(wildcard, ms(base, 10), (11, None), base);
+    owners.record(exact, ms(base, 30), (22, None), base);
+    owners.record(wildcard, ms(base, 50), (33, None), base);
     assert_eq!(owners.owner_at(exact, ms(base, 20), base), Some(11));
     assert_eq!(
         owners.owner_at(exact, ms(base, 40), base),
@@ -379,13 +753,13 @@ fn an_ipv6_wildcard_owner_answers_for_ipv4_unless_an_ipv4_wildcard_does() {
         address: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
         ..exact
     };
-    owners.record(any_ipv6, ms(base, 10), 11, base);
+    owners.record(any_ipv6, ms(base, 10), (11, None), base);
     assert_eq!(owners.owner_at(exact, ms(base, 20), base), Some(11));
     let any_ipv4 = EndpointKey {
         address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         ..exact
     };
-    owners.record(any_ipv4, ms(base, 30), 22, base);
+    owners.record(any_ipv4, ms(base, 30), (22, None), base);
     assert_eq!(
         owners.owner_at(exact, ms(base, 40), base),
         Some(22),
@@ -413,8 +787,8 @@ fn a_conflicting_wildcard_owner_ages_out_while_the_exact_owner_stays_live() {
         address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         ..exact
     };
-    owners.record(wildcard, ms(base, 10), 11, base);
-    owners.record(exact, ms(base, 30), 22, base);
+    owners.record(wildcard, ms(base, 10), (11, None), base);
+    owners.record(exact, ms(base, 30), (22, None), base);
     let late = base + Duration::from_secs(60);
     for _ in 0..3 {
         assert_eq!(
@@ -423,7 +797,7 @@ fn a_conflicting_wildcard_owner_ages_out_while_the_exact_owner_stays_live() {
         );
     }
     // The live socket keeps sending; the closed one does not.
-    owners.record(exact, late, 22, late);
+    owners.record(exact, late, (22, None), late);
     let after_retention = base + RETENTION + Duration::from_secs(1);
     assert_eq!(
         owners.owner_at(exact, ms(base, 40), after_retention),
@@ -437,8 +811,8 @@ fn a_conflicting_wildcard_owner_ages_out_while_the_exact_owner_stays_live() {
 fn an_out_of_order_observation_records_history_without_proving_progress() {
     let base = Instant::now();
     let feed = EndpointOwnerFeed::default();
-    feed.observed(ms(base, 10), Protocol::Udp, endpoint(50_000), 7, base);
-    feed.observed(ms(base, 50), Protocol::Udp, endpoint(50_001), 8, base);
+    feed.observed(ms(base, 10), claim(50_000, 7, None), base);
+    feed.observed(ms(base, 50), claim(50_001, 8, None), base);
     assert_eq!(
         feed.owner_at(
             Protocol::Udp,

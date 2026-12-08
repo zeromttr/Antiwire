@@ -1,6 +1,6 @@
 //! Lifetime and timestamp conversion for native endpoint ownership sources.
 
-use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, publish, withdraw};
+use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, SocketClaim, publish, withdraw};
 use netmetrics_core::{FlowKey, LocalEndpoint};
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos", test))]
@@ -15,13 +15,29 @@ pub struct EndpointOwnerSource {
 
 impl Default for EndpointOwnerSource {
     fn default() -> Self {
-        let feed = Arc::new(EndpointOwnerFeed::default());
-        publish(&feed);
-        Self { feed }
+        Self::publishing(EndpointOwnerFeed::default())
     }
 }
 
 impl EndpointOwnerSource {
+    fn publishing(feed: EndpointOwnerFeed) -> Self {
+        let feed = Arc::new(feed);
+        publish(&feed);
+        Self { feed }
+    }
+
+    /// Publishes the reader of the ring buffer `ring`. A lookup then takes the
+    /// ring being empty, once the reader waits, as proof every owner from
+    /// before the query is recorded, rather than how long the reader has
+    /// waited: a reader slow to wake for an event in the ring has not caught up.
+    #[cfg(target_os = "linux")]
+    pub fn reading(ring: std::os::fd::OwnedFd) -> Self {
+        use std::os::fd::AsFd;
+        Self::publishing(
+            EndpointOwnerFeed::default().with_backlog(move || crate::poll::has_data(ring.as_fd())),
+        )
+    }
+
     /// Call before reading or processing a batch of native events.
     pub fn processing(&self) {
         self.feed.processing();
@@ -37,29 +53,43 @@ impl EndpointOwnerSource {
     /// Events must arrive in time order, since each one is also proof of
     /// progress; use [`Self::observe`] for any that may not. PID 0 names no
     /// process, so it advances progress without replacing a known owner.
-    pub fn record(&self, key: FlowKey, pid: u32, event_at: Instant) {
-        let established = (pid != 0).then(|| (key.protocol, local_endpoint(key), pid));
+    /// `cookie` is the socket's, where the source has one.
+    pub fn record(&self, key: FlowKey, pid: u32, cookie: Option<u64>, event_at: Instant) {
+        let established = (pid != 0).then(|| claim(key, pid, cookie));
         self.feed.received(event_at, established, Instant::now());
     }
 
     /// Adds an owner to history from an event that may arrive out of time
     /// order. It never lets a lookup stop waiting. PID 0 is ignored.
-    pub fn observe(&self, key: FlowKey, pid: u32, event_at: Instant) {
+    pub fn observe(&self, key: FlowKey, pid: u32, cookie: Option<u64>, event_at: Instant) {
         if pid != 0 {
-            self.feed.observed(
-                event_at,
-                key.protocol,
-                local_endpoint(key),
-                pid,
-                Instant::now(),
-            );
+            self.feed
+                .observed(event_at, claim(key, pid, cookie), Instant::now());
         }
+    }
+
+    /// Records that the socket of `pid` and `cookie` on `key`'s local endpoint
+    /// closed at `event_at`, which ends that socket's claim to it. It may
+    /// arrive out of time order.
+    pub fn closed(&self, key: FlowKey, pid: u32, cookie: Option<u64>, event_at: Instant) {
+        self.feed
+            .ended(event_at, claim(key, pid, cookie), Instant::now());
     }
 }
 
 impl Drop for EndpointOwnerSource {
     fn drop(&mut self) {
         withdraw(&self.feed);
+    }
+}
+
+/// The claim of the socket `pid` and `cookie` name to `key`'s local endpoint.
+fn claim(key: FlowKey, pid: u32, cookie: Option<u64>) -> SocketClaim {
+    SocketClaim {
+        protocol: key.protocol,
+        endpoint: local_endpoint(key),
+        pid,
+        cookie,
     }
 }
 
@@ -90,10 +120,17 @@ fn instant_from_sample(timestamp: Duration, sampled: Duration, now: Instant) -> 
     now.checked_sub(sampled.checked_sub(timestamp)?)
 }
 
+/// How many times [`ClockSample`] reads the clocks, at most, for a narrow bracket.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const BRACKET_TRIES: usize = 3;
+/// A bracket narrow enough to keep: a few clock reads, with no preemption between them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const NARROW_BRACKET: Duration = Duration::from_micros(20);
+
 /// The clock a native timestamp is on and the lookup clock, read together, so that a
-/// native time from no later than the reading maps onto the lookup clock. On Linux the
-/// native clock is `CLOCK_MONOTONIC`, which `bpf_ktime_get_ns` reads; on macOS it is the
-/// Unix time a BPF capture is stamped with.
+/// native time from no later than the reading maps onto the lookup clock. The native
+/// clock is `CLOCK_MONOTONIC` for Linux eBPF records, which `bpf_ktime_get_ns` reads, and
+/// Unix time for captured packets, which the kernel stamps on Linux and BPF on macOS.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClockSample {
@@ -107,22 +144,48 @@ impl ClockSample {
     /// cannot be read.
     #[cfg(target_os = "linux")]
     pub fn monotonic() -> Option<Self> {
-        let now = Instant::now();
-        Some(Self {
-            sampled: monotonic_now()?,
-            now,
-        })
+        Self::paired_with(monotonic_now)
     }
 
     /// Reads the Unix time and the lookup clock, or `None` when the system clock is
     /// before the Unix epoch.
-    #[cfg(target_os = "macos")]
+    ///
+    /// The Unix time can be set. A time stamped before the clock was set back looks later
+    /// than this reading, and maps to nothing: [`Self::event_time`] returns `None`, and a
+    /// caller then uses the time it read the event instead. One stamped before the clock
+    /// was set forward maps that much earlier than it was.
     pub fn realtime() -> Option<Self> {
-        let now = Instant::now();
-        let sampled = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        Some(Self { sampled, now })
+        Self::paired_with(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+        })
+    }
+
+    /// Pairs `read`, a reading of the native clock, with the lookup clock. The two cannot
+    /// be read at once, and a thread can be preempted between them, so `read` runs between
+    /// two readings of the lookup clock and is paired with their middle: a time mapped
+    /// through the sample is off by at most half that bracket, either way, rather than
+    /// always earlier by the whole of it. Of up to [`BRACKET_TRIES`] tries the narrowest is
+    /// kept, and one within [`NARROW_BRACKET`] ends them.
+    fn paired_with(read: impl Fn() -> Option<Duration>) -> Option<Self> {
+        let mut narrowest: Option<(Duration, Self)> = None;
+        for _ in 0..BRACKET_TRIES {
+            let before = Instant::now();
+            let sampled = read()?;
+            let width = before.elapsed();
+            let sample = Self {
+                sampled,
+                now: before + width / 2,
+            };
+            if narrowest.is_none_or(|(narrowest, _)| width < narrowest) {
+                narrowest = Some((width, sample));
+            }
+            if width <= NARROW_BRACKET {
+                break;
+            }
+        }
+        narrowest.map(|(_, sample)| sample)
     }
 
     /// Whether the kernel time `nanos` is no later than this reading.
@@ -161,6 +224,36 @@ pub fn monotonic_now() -> Option<Duration> {
 mod tests {
     use super::*;
 
+    /// A native clock read that takes a while, as one does when the thread is preempted
+    /// in it, is paired with the middle of that while on the lookup clock, not its start:
+    /// a time mapped through the sample is then off by at most half of it, either way.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_slow_clock_read_is_paired_with_the_middle_of_its_bracket() {
+        const READ: Duration = Duration::from_millis(20);
+        let start = Instant::now();
+        let sample = ClockSample::paired_with(|| {
+            std::thread::sleep(READ);
+            Some(Duration::from_secs(100))
+        })
+        .expect("a sample");
+        let end = Instant::now();
+        let paired = sample
+            .event_time(Duration::from_secs(100))
+            .expect("the sampled time");
+        let middle_of_some_read = |at: Instant| {
+            // Of the tries, the narrowest read is kept: it began after `start` and ended
+            // before `end`, and is at least READ long.
+            at >= start + READ / 2 && at + READ / 2 <= end
+        };
+        assert!(
+            middle_of_some_read(paired),
+            "paired {:?} after the start, {:?} before the end",
+            paired.duration_since(start),
+            end.duration_since(paired)
+        );
+    }
+
     #[test]
     fn delayed_events_keep_capture_time_and_invalid_times_are_rejected() {
         let now = Instant::now();
@@ -192,9 +285,9 @@ mod tests {
         let now = Instant::now();
         let first = now.checked_sub(Duration::from_millis(20)).unwrap();
         let later = now.checked_sub(Duration::from_millis(10)).unwrap();
-        source.record(key, 42, first);
-        source.record(key, 0, later);
-        source.observe(key, 0, later);
+        source.record(key, 42, None, first);
+        source.record(key, 0, None, later);
+        source.observe(key, 0, None, later);
         source.drained();
         assert_eq!(
             netmetrics_core::endpoint_owner::endpoint_owner_at(

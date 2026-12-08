@@ -264,10 +264,7 @@ static WINDOWS_ALLOWLIST: &[ServiceOwner] = &[
     },
     ServiceOwner {
         service: SystemService::SystemDns,
-        kind: OwnerKind::DirBoundName {
-            name: "dns.exe",
-            dirs: &["C:\\Windows\\System32\\"],
-        },
+        kind: OwnerKind::SystemBinary("dns.exe"),
     },
     ServiceOwner {
         service: SystemService::Mdns,
@@ -275,10 +272,7 @@ static WINDOWS_ALLOWLIST: &[ServiceOwner] = &[
     },
     ServiceOwner {
         service: SystemService::Mdns,
-        kind: OwnerKind::DirBoundName {
-            name: "mDNSResponder.exe",
-            dirs: &["C:\\Windows\\System32\\", "C:\\Windows\\SysWOW64\\"],
-        },
+        kind: OwnerKind::SystemBinary("mDNSResponder.exe"),
     },
     ServiceOwner {
         service: SystemService::Llmnr,

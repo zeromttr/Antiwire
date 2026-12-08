@@ -22,6 +22,7 @@ use crate::flow_owner::{FlowOwner, FlowOwnerCache};
 use crate::process_image::{file_name, resolve_process_image};
 use crate::windivert_handle::{Divert, DivertAddress};
 use netmetrics_core::canonicalize_ip;
+use netmetrics_core::endpoint_owner::SocketClaim;
 
 #[cfg(test)]
 mod tests;
@@ -139,7 +140,12 @@ fn record_event(
                 address: key.local_addr,
                 port: key.local_port,
             };
-            (key.protocol, local, pid)
+            SocketClaim {
+                protocol: key.protocol,
+                endpoint: local,
+                pid,
+                cookie: None,
+            }
         }),
         now,
     );

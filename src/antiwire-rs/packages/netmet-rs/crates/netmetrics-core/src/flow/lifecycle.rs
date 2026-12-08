@@ -148,7 +148,8 @@ impl FlowTable {
         }
     }
 
-    /// Applies a cookie learned from a side channel to an already-tracked flow.
+    /// Applies an owner, and the socket's cookie when it is known, learned from a side
+    /// channel to an already-tracked flow.
     ///
     /// Unlike [`FlowTable::open`] this never inserts: a cookie source that enumerates the
     /// whole system socket table must not start tracking flows the lifecycle source never
@@ -161,17 +162,20 @@ impl FlowTable {
         key: FlowKey,
         pid: u32,
         process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
-        cookie: SocketCookie,
+        cookie: Option<SocketCookie>,
         timestamp: u64,
     ) -> Option<UpsertOutcome> {
         let resolved = self.resolve_existing_key(key);
         let stored = self.entries.get(&resolved)?.meta.cookie;
-        if resolved != key && stored.is_some_and(|stored| stored.contradicts(cookie)) {
+        let contradicts = stored
+            .zip(cookie)
+            .is_some_and(|(stored, cookie)| stored.contradicts(cookie));
+        if resolved != key && contradicts {
             return None;
         }
         // `pid` matters most when the cookie contradicts: the replacement row would otherwise
         // start unattributed even though the caller knows who owns the new socket.
-        Some(self.open(resolved, pid, process_at, Some(cookie), timestamp))
+        Some(self.open(resolved, pid, process_at, cookie, timestamp))
     }
 
     /// Closes every flow whose local bind matches `protocol`, `local_addr`, and `local_port`.

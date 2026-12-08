@@ -28,8 +28,8 @@ fn native_history_survives_socket_closure_and_port_reuse_through_the_public_api(
     let query = now.checked_sub(Duration::from_millis(20)).unwrap();
     let reused = now.checked_sub(Duration::from_millis(10)).unwrap();
     // Delivery is delayed; event time, not processing time, selects the owner.
-    source.record(key, 111, old);
-    source.record(key, 222, reused);
+    source.record(key, 111, None, old);
+    source.record(key, 222, None, reused);
     source.drained();
     let endpoint = LocalEndpoint {
         address: key.local_addr,

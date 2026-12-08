@@ -4202,6 +4202,67 @@ fn a_flow_first_owned_by_system_takes_a_user_owner_from_its_close() {
     assert_eq!(writes[0].app_id, expected);
 }
 
+/// A later open from another process is another socket on the tuple: the flow keeps its
+/// identity along with its PID, whether that process is the System process or any other.
+/// The other process started within the tolerance of the owner's start, so the start
+/// times alone cannot tell the two apart.
+#[test]
+fn another_processs_open_keeps_the_flows_identity() {
+    let (_dir, store) = system_test_store();
+    let tracker = system_tracker(&store);
+    let key = sample_key();
+    let (owner, other) = (459_242, 459_243);
+    tracker
+        .processes_for_test()
+        .process_started(owner, UPGRADE_PATH, "upgrade.exe", 1_000);
+    tracker
+        .processes_for_test()
+        .process_started(other, BROWSER_PATH, "browser.exe", 1_500);
+    let open = |pid, process| {
+        tracker.handle_event(&FlowEvent::Opened(
+            key,
+            FlowMeta {
+                pid,
+                process,
+                open_ts: 3_000,
+                cookie: None,
+            },
+        ));
+    };
+    open(
+        owner,
+        Some(ProcessIdentity {
+            executable: UPGRADE_PATH.to_owned(),
+            name: "upgrade.exe".to_owned(),
+            start_ts: 1_000,
+        }),
+    );
+    let (_, path, _) = tracker.flow_identity_for_test(&key).expect("flow");
+    assert_eq!(path, UPGRADE_PATH);
+
+    let identity = || {
+        let (_, path, name) = tracker.flow_identity_for_test(&key).expect("flow");
+        (tracker.flow_pid_for_test(&key), path, name)
+    };
+    let owners = (
+        Some(owner),
+        UPGRADE_PATH.to_owned(),
+        "upgrade.exe".to_owned(),
+    );
+
+    open(
+        other,
+        Some(ProcessIdentity {
+            executable: BROWSER_PATH.to_owned(),
+            name: "browser.exe".to_owned(),
+            start_ts: 1_500,
+        }),
+    );
+    assert_eq!(identity(), owners, "after another process's open");
+    open(4, None);
+    assert_eq!(identity(), owners, "after PID 4's open");
+}
+
 /// A flush that never touched the store must not be mistaken for recovery.
 #[test]
 fn an_empty_flush_does_not_clear_a_lasting_outage() {

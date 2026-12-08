@@ -38,5 +38,7 @@ pub use netmetrics_core::{
     LocalEndpoint, MetricsError, OwnerDisagreement, OwnerEvidenceStats, Ownership, ProcessIdentity,
     ProcessInfo, Protocol, SocketCookie, SocketOwnerSnapshot,
 };
+#[cfg(target_os = "linux")]
+pub use netmetrics_linux::process_executable;
 pub use owner_cache::SocketOwnerCache;
 pub use sockets::socket_owner_snapshot_for;
