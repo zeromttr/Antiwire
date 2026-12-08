@@ -12,7 +12,7 @@
 //! Timestamp resolution is coarse, so two sockets created on one tuple within a single tick
 //! are indistinguishable. That produces a *missed* split rather than a false one.
 
-use netmetrics_core::{CookieSource, FlowKey, SocketCookie, SocketCount, unspecified_address};
+use netmetrics_core::{CookieSource, FlowKey, SocketCookie, SocketCount, wildcards_covering};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::IpAddr;
@@ -224,14 +224,19 @@ impl TcpOwnerSnapshot {
         {
             return Some(owned(&closed.owner));
         }
-        // Else the process that owns the local port. A listener is weaker evidence than an
-        // exact 5-tuple and has no per-connection identity, so the returned owner carries
-        // `created == 0` and must never contribute a cookie.
+        // Else the process that owns the local port, bound to the address or to a wildcard
+        // that receives it. A listener is weaker evidence than an exact 5-tuple and has no
+        // per-connection identity, so the returned owner carries `created == 0` and must
+        // never contribute a cookie.
         let (addr, port) = (key.local_addr, key.local_port);
         let listener = self
             .listeners
             .get(&(addr, port))
-            .or_else(|| self.listeners.get(&(unspecified_address(addr), port)))
+            .or_else(|| {
+                wildcards_covering(addr)
+                    .iter()
+                    .find_map(|&wildcard| self.listeners.get(&(wildcard, port)))
+            })
             .copied()
             .flatten()?;
         owners
@@ -323,7 +328,11 @@ impl UdpOwnerSnapshot {
         event_time: i64,
     ) -> Option<OwnedUdpEndpoint> {
         self.lookup_bind(addr, port, event_time)
-            .or_else(|| self.lookup_bind(unspecified_address(addr), port, event_time))
+            .or_else(|| {
+                wildcards_covering(addr)
+                    .iter()
+                    .find_map(|&wildcard| self.lookup_bind(wildcard, port, event_time))
+            })
             .and_then(UdpBind::gone)
     }
 

@@ -4142,6 +4142,66 @@ fn a_different_nonzero_pid_does_not_overwrite_a_known_pid() {
     assert_eq!(tracker.flow_pid_for_test(&key), Some(111));
 }
 
+/// On Windows the System process, PID 4, sends for others: a flow first owned by it takes
+/// the first user owner netmet republishes it with, and keeps that one, as `FlowTable` does
+/// (#27). Elsewhere PID 4 is a process like any other.
+#[test]
+fn a_flow_first_owned_by_system_takes_a_later_user_owner_once() {
+    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    let key = sample_key();
+    for (pid, open_ts) in [(4, 1), (42, 2), (4, 3), (43, 4)] {
+        tracker.handle_event(&FlowEvent::Opened(
+            key,
+            FlowMeta {
+                pid,
+                process: None,
+                open_ts,
+                cookie: None,
+            },
+        ));
+    }
+
+    let expected = if cfg!(windows) { 42 } else { 4 };
+    assert_eq!(tracker.flow_pid_for_test(&key), Some(expected));
+    let (app_id, ..) = tracker.flow_identity_for_test(&key).expect("flow");
+    assert_eq!(
+        app_id,
+        i32::try_from(expected).expect("pid"),
+        "System's identity goes with its PID"
+    );
+    assert_eq!(
+        tracker.port_pid_for_test(&key),
+        Some(expected),
+        "and so does the port's"
+    );
+}
+
+/// The same when the first user owner comes with the close (#27).
+#[test]
+fn a_flow_first_owned_by_system_takes_a_user_owner_from_its_close() {
+    let writes = Arc::new(StdMutex::new(Vec::new()));
+    let writes_clone = Arc::clone(&writes);
+    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
+        writes_clone.lock().expect("lock").extend_from_slice(logs);
+        Ok(())
+    });
+    let key = sample_key();
+    let meta = |pid| FlowMeta {
+        pid,
+        process: None,
+        open_ts: 1,
+        cookie: None,
+    };
+    tracker.handle_event(&FlowEvent::Opened(key, meta(4)));
+    tracker.handle_event(&FlowEvent::Closed(key, meta(42)));
+    tracker.flush().expect("flush");
+
+    let expected = if cfg!(windows) { 42 } else { 4 };
+    let writes = writes.lock().expect("lock");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].app_id, expected);
+}
+
 /// A flush that never touched the store must not be mistaken for recovery.
 #[test]
 fn an_empty_flush_does_not_clear_a_lasting_outage() {

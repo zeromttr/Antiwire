@@ -26,6 +26,11 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 
     #[cfg(test)]
+    pub(crate) fn port_pid_for_test(&self, key: &FlowKey) -> Option<u32> {
+        self.port_pid_cache.lock().lookup(key)
+    }
+
+    #[cfg(test)]
     pub(crate) fn remember_port_pid_for_test(&self, key: &FlowKey, pid: u32) {
         self.port_pid_cache.lock().remember(key, pid);
     }

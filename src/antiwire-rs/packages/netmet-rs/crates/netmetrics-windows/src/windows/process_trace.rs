@@ -3,14 +3,14 @@
 //! creation time that says which process with a reused PID ended.
 use super::orphan_sweep::start_sweeping_orphans;
 use super::session::{RunningTrace, SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
-use crate::filetime::{filetime_field, filetime_to_unix_ms};
+use crate::filetime::{event_unix_ms, filetime_field, filetime_to_unix_ms};
 use crate::process_image::file_name;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::{EventFilter, Provider};
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
-use netmetrics_core::{ProcessIdentity, ProcessInfo, unix_now_ms};
+use netmetrics_core::{ProcessIdentity, ProcessInfo};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 
 const PROCESS_GUID: &str = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716";
@@ -87,7 +87,7 @@ fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<Backen
     let stop_ts = filetime_field(&parser, "ExitTime")
         .and_then(filetime_to_unix_ms)
         .filter(|time| *time > 0)
-        .unwrap_or_else(unix_now_ms);
+        .unwrap_or_else(|| event_unix_ms(record));
     let executable = parser.try_parse::<String>("ImageName").unwrap_or_default();
     let name = file_name(&executable).to_owned();
     let identity = ProcessIdentity {
@@ -220,13 +220,13 @@ mod tests {
 
         // The process table accepts the child's own stop and would reject it
         // for a later process that reused the PID.
-        let mut current = ProcessTable::new(60_000, 4);
+        let mut current = ProcessTable::new(4);
         current.started(started.clone());
         assert_eq!(
             current.stopped_with_identity(child_pid, stop_ts, Some(identity.clone())),
             StopOutcome::Stopped
         );
-        let mut reused = ProcessTable::new(60_000, 4);
+        let mut reused = ProcessTable::new(4);
         let mut later = started;
         later.identity.start_ts = stop_ts + 1;
         reused.started(later);

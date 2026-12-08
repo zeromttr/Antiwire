@@ -3,7 +3,7 @@
 use super::dns_flush::DnsFlusher;
 use super::orphan_sweep::start_sweeping_orphans;
 use super::session::{RunningTrace, SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
-use crate::filetime::filetime_to_unix_ms;
+use crate::filetime::event_unix_ms;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::{EventFilter, Provider};
@@ -11,7 +11,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{
     DnsCallerIdentity, DnsCallerObservation, DnsCallerRecovery, DnsCorrelationId, DnsEventKind,
-    DnsQueryEvent, parse_dns_result_addresses_with_ttl, unix_now_ms,
+    DnsQueryEvent, parse_dns_result_addresses_with_ttl,
 };
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::net::IpAddr;
@@ -144,10 +144,7 @@ fn decode_dns_events(
         .or_else(|_| parser.try_parse::<u32>("QueryBlob").map(u64::from))
         .ok();
 
-    let timestamp = u64::try_from(record.raw_timestamp())
-        .ok()
-        .and_then(filetime_to_unix_ms)
-        .unwrap_or_else(unix_now_ms);
+    let timestamp = event_unix_ms(record);
 
     let correlation = DnsCorrelationId {
         activity_id,

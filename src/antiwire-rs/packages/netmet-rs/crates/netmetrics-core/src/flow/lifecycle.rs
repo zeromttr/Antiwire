@@ -1,6 +1,7 @@
 //! Flow opens, closes, and replacement when a socket cookie proves tuple reuse.
 
 use super::{FlowEntry, FlowTable, UpsertOutcome};
+use crate::process::started_by;
 use crate::socket::wildcards_covering;
 use crate::{FlowKey, FlowMeta, FlowRecord, ProcessIdentity, Protocol, SocketCookie};
 use std::collections::hash_map::Entry;
@@ -12,15 +13,15 @@ impl FlowTable {
     /// When `cookie` contradicts the cookie already stored for `key`, the tuple has been
     /// recycled onto a different socket: the previous row is closed and returned as
     /// [`UpsertOutcome::superseded`], and a new row takes its place.
-    pub fn open(
+    pub fn open<'a>(
         &mut self,
         key: FlowKey,
         pid: u32,
-        process: Option<&ProcessIdentity>,
+        process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
         cookie: Option<SocketCookie>,
         timestamp: u64,
     ) -> UpsertOutcome {
-        self.upsert(key, pid, process, cookie, timestamp, true)
+        self.upsert(key, pid, process_at, cookie, timestamp, true)
     }
 
     /// Records a byte observation and applies any PID/process attribution it carries,
@@ -32,26 +33,27 @@ impl FlowTable {
     /// Unlike [`FlowTable::open`], refreshing a row leaves the time it opened alone. A
     /// contradicting cookie splits the old identity, and the observation belongs to the
     /// replacement. Inferred opens adopt the cookie.
-    pub fn add_attributed_bytes_ref(
+    pub fn add_attributed_bytes_ref<'a>(
         &mut self,
         key: FlowKey,
         pid: u32,
-        process: Option<&ProcessIdentity>,
+        process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
         timestamp: u64,
         cookie: Option<SocketCookie>,
     ) -> UpsertOutcome {
-        self.upsert(key, pid, process, cookie, timestamp, false)
+        self.upsert(key, pid, process_at, cookie, timestamp, false)
     }
 
     /// Refreshes the row at `key`, or unless `refresh_open` at its reverse when only that is
     /// tracked: owner, process and cookie when they improve, and an earlier open time when
     /// `refresh_open`. A row `cookie` contradicts (a missing cookie never does) is superseded:
-    /// a new row opens at `timestamp` in its place, as it does for an untracked `key`.
-    fn upsert(
+    /// a new row opens at `timestamp` in its place, as it does for an untracked `key`. The
+    /// process is the one `process_at` gives for when the row it lands on opened.
+    fn upsert<'a>(
         &mut self,
         key: FlowKey,
         pid: u32,
-        process: Option<&ProcessIdentity>,
+        process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
         cookie: Option<SocketCookie>,
         timestamp: u64,
         refresh_open: bool,
@@ -69,20 +71,18 @@ impl FlowTable {
             }
             Entry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
-                let pid_changed = pid != 0 && entry.meta.pid == 0;
+                if refresh_open {
+                    entry.meta.open_ts = entry.meta.open_ts.min(timestamp);
+                }
+                let process = process_at(entry.meta.open_ts);
+                let pid_changed = Self::take_owner(&mut entry.meta, pid);
                 let process_changed = Self::should_update_process(&entry.meta, pid, process);
                 let cookie_learned = Self::should_upgrade_cookie(entry.meta.cookie, cookie);
-                if pid_changed {
-                    entry.meta.pid = pid;
-                }
                 if process_changed {
                     entry.meta.process = process.cloned();
                 }
                 if cookie_learned {
                     entry.meta.cookie = cookie;
-                }
-                if refresh_open {
-                    entry.meta.open_ts = entry.meta.open_ts.min(timestamp);
                 }
                 let generation = Self::next_generation(&mut self.generation);
                 entry.generation = generation;
@@ -97,8 +97,22 @@ impl FlowTable {
                 };
             }
             Entry::Vacant(_) => {
-                if !refresh_open && self.entries.contains_key(&key.reverse()) {
-                    return self.upsert(key.reverse(), pid, process, cookie, timestamp, false);
+                // Bytes or a close for the reversed tuple of a flow are that flow's, unless
+                // the connection stays on this host (see `resolve_existing_key`) or their
+                // cookie says they are another socket's, the other end of a connection
+                // between two addresses of this host. Those open a row of their own.
+                let reversed = key.reverse();
+                let routes = !refresh_open
+                    && !key.stays_on_host()
+                    && self.entries.get(&reversed).is_some_and(|flow| {
+                        !flow
+                            .meta
+                            .cookie
+                            .zip(cookie)
+                            .is_some_and(|(stored, incoming)| stored.contradicts(incoming))
+                    });
+                if routes {
+                    return self.upsert(reversed, pid, process_at, cookie, timestamp, false);
                 }
                 None
             }
@@ -111,10 +125,10 @@ impl FlowTable {
             FlowEntry {
                 meta: FlowMeta {
                     pid,
-                    // As in `should_update_process`: a process created after the flow
-                    // opened is a later holder of the PID, not the flow's owner.
-                    process: process
-                        .filter(|process| process.start_ts <= timestamp)
+                    // As in `should_update_process`: a process created over a second after
+                    // the flow opened is a later holder of the PID, not the flow's owner.
+                    process: process_at(timestamp)
+                        .filter(|process| started_by(process, timestamp))
                         .cloned(),
                     open_ts: timestamp,
                     cookie,
@@ -138,20 +152,26 @@ impl FlowTable {
     ///
     /// Unlike [`FlowTable::open`] this never inserts: a cookie source that enumerates the
     /// whole system socket table must not start tracking flows the lifecycle source never
-    /// reported. Returns `None` when `key` is untracked.
-    pub fn learn_cookie(
+    /// reported. Returns `None` when `key` is untracked, or when it is tracked only reversed
+    /// and the cookie contradicts that flow's: then it is another socket, the other end of a
+    /// connection between two addresses of this host. The process is the one `process_at`
+    /// gives for when the row opened, as for [`FlowTable::open`].
+    pub fn learn_cookie<'a>(
         &mut self,
         key: FlowKey,
         pid: u32,
+        process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
         cookie: SocketCookie,
         timestamp: u64,
     ) -> Option<UpsertOutcome> {
-        let key = self.resolve_existing_key(key);
+        let resolved = self.resolve_existing_key(key);
+        let stored = self.entries.get(&resolved)?.meta.cookie;
+        if resolved != key && stored.is_some_and(|stored| stored.contradicts(cookie)) {
+            return None;
+        }
         // `pid` matters most when the cookie contradicts: the replacement row would otherwise
         // start unattributed even though the caller knows who owns the new socket.
-        self.entries
-            .contains_key(&key)
-            .then(|| self.open(key, pid, None, Some(cookie), timestamp))
+        Some(self.open(resolved, pid, process_at, Some(cookie), timestamp))
     }
 
     /// Closes every flow whose local bind matches `protocol`, `local_addr`, and `local_port`.
@@ -215,16 +235,11 @@ impl FlowTable {
         self.entries.get(key).is_some_and(|entry| entry.finishing)
     }
 
-    /// Whether the flow tracked for `key` opened after `timestamp`.
-    ///
-    /// Something reported for that moment happened to an earlier socket on the same
-    /// addresses, not to this flow's: a close delivered after a new socket took them over.
+    /// When the flow tracked for `key` opened.
     #[must_use]
-    pub fn opened_after(&self, key: &FlowKey, timestamp: u64) -> bool {
+    pub fn open_ts(&self, key: &FlowKey) -> Option<u64> {
         let key = self.resolve_existing_key(*key);
-        self.entries
-            .get(&key)
-            .is_some_and(|entry| entry.meta.open_ts > timestamp)
+        self.entries.get(&key).map(|entry| entry.meta.open_ts)
     }
 
     /// Removes and returns a terminal record for a flow.

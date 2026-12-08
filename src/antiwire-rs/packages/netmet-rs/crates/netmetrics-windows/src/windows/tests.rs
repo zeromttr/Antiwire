@@ -232,6 +232,28 @@ fn flow_cache_supplies_pid_and_process_when_payload_pid_is_missing() {
     assert!(payload_process.is_none());
 }
 
+/// The System process sends for others, so a payload naming it gives way to a user process
+/// FLOW recorded for the flow (#27).
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_system_payload_pid_yields_to_the_recorded_user_owner() {
+    let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
+    let key = network_key(443);
+    let now = Instant::now();
+    let (owner, _) = prefer_flow_owner(4, &key, None, &cache, now);
+    assert_eq!(owner, None, "nothing else names the flow");
+    let browser = crate::flow_owner::FlowOwner {
+        pid: 42,
+        executable: r"C:\apps\browser.exe".to_owned(),
+        name: "browser.exe".to_owned(),
+        start_ts: 9,
+    };
+    cache.lock().expect("cache").insert(key, browser, now);
+    let (owner, process) = prefer_flow_owner(4, &key, Some((4, None)), &cache, now);
+    assert_eq!(owner.map(|(pid, _)| pid), Some(42));
+    assert_eq!(process.expect("the recorded image").pid, 42);
+}
+
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn a_snapshot_cookie_never_attaches_to_a_different_owner() {
@@ -341,6 +363,79 @@ fn connid_supplies_a_missing_payload_pid_from_the_same_connection() {
             cookie: Some(cookie),
         }
     );
+}
+
+/// A payload naming the System process gives way to a user owner from the owner lookup, or
+/// remembered for the connection; with neither, it stands (#27).
+#[test]
+fn a_system_payload_pid_yields_to_a_user_owner() {
+    let mut cache = ConnIdCache::default();
+    let now = Instant::now();
+    let key = network_key(443);
+    let cookie = test_cookie(key, 42, 100);
+    let owned = NetworkAttribution {
+        pid: 42,
+        cookie: Some(cookie),
+    };
+    assert_eq!(
+        cache.observe(Some(7), &key, 4, Some((42, Some(cookie))), now),
+        owned
+    );
+    assert_eq!(cache.observe(Some(7), &key, 4, None, now), owned);
+    assert_eq!(cache.observe(Some(7), &key, 4, Some((4, None)), now), owned);
+    let other = network_key(444);
+    assert_eq!(cache.observe(Some(8), &other, 4, None, now).pid, 4);
+    assert_eq!(
+        cache.observe(Some(9), &other, 4, Some((4, None)), now).pid,
+        4
+    );
+}
+
+/// A System owner from the snapshot or FLOW never replaces a user owner the connection
+/// already has, whatever the payload (#27).
+#[test]
+fn a_system_owner_never_replaces_a_cached_user_owner() {
+    let mut cache = ConnIdCache::default();
+    let now = Instant::now();
+    let key = network_key(443);
+    let cookie = test_cookie(key, 42, 100);
+    let owned = NetworkAttribution {
+        pid: 42,
+        cookie: Some(cookie),
+    };
+    assert_eq!(
+        cache.observe(Some(7), &key, 42, Some((42, Some(cookie))), now),
+        owned
+    );
+    assert_eq!(cache.observe(Some(7), &key, 0, Some((4, None)), now), owned);
+    assert_eq!(cache.observe(Some(7), &key, 0, None, now), owned);
+    let other = network_key(444);
+    assert_eq!(
+        cache.observe(Some(8), &other, 0, Some((4, None)), now).pid,
+        4,
+        "with no user owner, System is still the owner"
+    );
+}
+
+/// A user owner in the socket snapshot, with its cookie, wins over a System owner FLOW
+/// recorded when the payload names nobody (#27).
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_snapshot_user_owner_wins_over_a_recorded_system_owner() {
+    let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
+    let key = network_key(443);
+    let now = Instant::now();
+    let system = crate::flow_owner::FlowOwner {
+        pid: 4,
+        executable: String::new(),
+        name: String::new(),
+        start_ts: 0,
+    };
+    cache.lock().expect("cache").insert(key, system, now);
+    let cookie = Some(test_cookie(key, 42, 100));
+    let (owner, process) = prefer_flow_owner(0, &key, Some((42, cookie)), &cache, now);
+    assert_eq!(owner, Some((42, cookie)));
+    assert!(process.is_none());
 }
 
 #[test]

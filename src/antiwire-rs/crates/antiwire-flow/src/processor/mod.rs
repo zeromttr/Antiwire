@@ -286,15 +286,16 @@ impl FlowProcessor {
                 .processes()
                 .resolve(pid, meta_path, meta_name, meta_start_ts);
         // A process created after the flow opened took over the PID once the
-        // flow's own process had exited, so it is not the flow's owner.
+        // flow's own process had exited, so it is not the flow's owner, and
+        // the owner that had the PID then is gone (#25).
         if crate::process_resolver::started_after(identity.start_ts, meta.open_ts) {
-            return self
-                .app_resolver
-                .application_for(crate::process_resolver::ResolvedIdentity {
-                    path: String::new(),
-                    name: String::new(),
-                    start_ts: 0,
-                });
+            let (app_id, app_path, app_name) = self.app_resolver.unknown_exited();
+            return ResolvedApplication {
+                app_id,
+                app_path,
+                app_name,
+                start_ts: 0,
+            };
         }
         self.app_resolver.application_for(identity)
     }

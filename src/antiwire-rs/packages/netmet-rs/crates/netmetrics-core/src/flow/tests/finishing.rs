@@ -5,7 +5,7 @@ use super::*;
 #[test]
 fn a_finishing_flow_keeps_taking_bytes_until_it_closes() {
     let mut table = FlowTable::new(4);
-    table.open(key(1), 42, None, Some(cookie(7)), 1);
+    table.open(key(1), 42, |_| None, Some(cookie(7)), 1);
     assert!(!table.is_finishing(&key(1)));
 
     assert_eq!(table.finish(&key(1)), Some(key(1)));
@@ -24,7 +24,7 @@ fn a_finishing_flow_keeps_taking_bytes_until_it_closes() {
 #[test]
 fn a_flow_is_reported_finishing_once() {
     let mut table = FlowTable::new(4);
-    table.open(key(1), 42, None, None, 1);
+    table.open(key(1), 42, |_| None, None, 1);
     assert_eq!(table.finish(&key(1)), Some(key(1)));
     assert_eq!(table.finish(&key(1)), None);
     assert_eq!(table.finish(&key(2)), None, "an untracked flow");
@@ -34,7 +34,7 @@ fn a_flow_is_reported_finishing_once() {
 #[test]
 fn a_reversed_key_finishes_the_flow_it_names() {
     let mut table = FlowTable::new(4);
-    table.open(key(1), 42, None, None, 1);
+    table.open(key(1), 42, |_| None, None, 1);
     assert_eq!(table.finish(&key(1).reverse()), Some(key(1)));
     assert!(table.is_finishing(&key(1)));
 }
@@ -44,9 +44,9 @@ fn a_reversed_key_finishes_the_flow_it_names() {
 #[test]
 fn refreshing_a_finishing_flow_leaves_it_finishing() {
     let mut table = FlowTable::new(4);
-    table.open(key(1), 0, None, None, 1);
+    table.open(key(1), 0, |_| None, None, 1);
     table.finish(&key(1));
-    let outcome = table.open(key(1), 42, None, None, 3);
+    let outcome = table.open(key(1), 42, |_| None, None, 3);
     assert!(!outcome.inserted);
     assert!(table.is_finishing(&key(1)));
 }

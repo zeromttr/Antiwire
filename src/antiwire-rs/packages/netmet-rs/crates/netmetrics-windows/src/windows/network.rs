@@ -8,7 +8,8 @@ use ferrisetw::parser::Parser;
 use ferrisetw::schema_locator::SchemaLocator;
 use netmetrics_core::{
     ByteDelta, ClockLag, ClockLagGauge, FlowKey, OwnerDisagreement, OwnerEvidenceStats,
-    ProcessIdentity, ProcessInfo, Protocol, expiring_map::ExpiringMap, unix_now_ms,
+    ProcessIdentity, ProcessInfo, Protocol, WINDOWS_SYSTEM_PID as SYSTEM_PID,
+    expiring_map::ExpiringMap, unix_now_ms,
 };
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashMap;
@@ -56,10 +57,6 @@ pub(super) fn classify_network_opcode(protocol: Protocol, opcode: u8) -> Option<
         _ => None,
     }
 }
-
-/// The kernel's own PID, which an event carries when it was logged for work
-/// the kernel did and not for the process that owns the socket.
-const SYSTEM_PID: u32 = 4;
 
 /// Which of an event's two owner sources were present, and whether they agreed.
 #[derive(Clone, Copy)]
@@ -236,16 +233,20 @@ impl ConnIdCache {
                 stored == *key || stored == key.reverse()
             }
         });
+        // The System process sends for others, so a user owner, from the event's owner or
+        // else the connection's, wins over it by any path; System is the owner only when
+        // nothing names a user (#27).
         let mut pid = payload_pid;
-        if pid == 0 {
-            match owner {
-                Some((owner_pid, _)) if owner_pid > 0 => pid = owner_pid,
-                _ => {
-                    if let Some(entry) = cached.filter(|_| same_flow) {
-                        pid = entry.pid;
-                    }
-                }
-            }
+        if pid == 0 || pid == SYSTEM_PID {
+            let candidates = [
+                owner.map_or(0, |(owner_pid, _)| owner_pid),
+                cached.filter(|_| same_flow).map_or(0, |entry| entry.pid),
+            ];
+            let user = candidates
+                .into_iter()
+                .find(|&candidate| candidate != 0 && candidate != SYSTEM_PID);
+            let any = candidates.into_iter().find(|&candidate| candidate != 0);
+            pid = user.or(any.filter(|_| pid == 0)).unwrap_or(pid);
         }
         let mut cookie = owner
             .filter(|&(owner_pid, _)| owner_pid == pid)
@@ -335,11 +336,7 @@ pub(super) fn prefer_flow_owner_for(
         // loopback addresses), a record under the addresses swapped is the process at the
         // other end. It is no evidence of who owns this end, and no rival to the event's
         // own PID.
-        .filter(|found| {
-            !(found.reversed
-                && (key.local_addr == key.remote_addr
-                    || (key.local_addr.is_loopback() && key.remote_addr.is_loopback())))
-        });
+        .filter(|found| !(found.reversed && key.stays_on_host()));
     match (payload_pid, found.as_ref()) {
         (0, Some(_)) => count_owner_evidence(OwnerEvidence::RecordedOnly),
         (0, None) => count_owner_evidence(OwnerEvidence::Neither),
@@ -356,7 +353,12 @@ pub(super) fn prefer_flow_owner_for(
         }
     }
     let flow = found.map(|found| found.owner);
-    if payload_pid != 0 {
+    // The System process sends for others, so a user owner FLOW recorded wins over it (#27).
+    let system_for_user = payload_pid == SYSTEM_PID
+        && flow
+            .as_ref()
+            .is_some_and(|owner| owner.pid > 0 && owner.pid != SYSTEM_PID);
+    if payload_pid != 0 && !system_for_user {
         // The payload remains the owner. Retain a connect-time image only
         // when both sources agree; its creation time follows it through the
         // collector's generation checks instead of being queried after exit.
@@ -369,7 +371,10 @@ pub(super) fn prefer_flow_owner_for(
             .and_then(|owner| owner.process_info());
         return (snapshot, process);
     }
+    let snapshot_user = snapshot.is_some_and(|(pid, _)| pid != 0 && pid != SYSTEM_PID);
     match flow {
+        // A System owner FLOW recorded never displaces a user owner in the snapshot (#27).
+        Some(owner) if owner.pid == SYSTEM_PID && snapshot_user => (snapshot, None),
         // The snapshot's cookie belongs to the snapshot's owner; keep it only
         // when that is the owner FLOW recorded.
         Some(owner) if owner.pid > 0 => (

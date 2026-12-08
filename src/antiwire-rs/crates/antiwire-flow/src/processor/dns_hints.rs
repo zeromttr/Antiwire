@@ -101,10 +101,10 @@ impl FlowProcessor {
 
     /// The kind of process `pid` was at `at_ms`, when it was given an answer,
     /// and which executable it ran.
-    fn hint_process(&self, pid: u32, at_ms: u64) -> HintProcess {
+    pub(super) fn hint_process(&self, pid: u32, at_ms: u64) -> HintProcess {
         let (owner, executable) = if pid == 0 {
             (HintOwner::Unowned, 0)
-        } else if pid == 4 {
+        } else if crate::process_resolver::is_windows_system(pid) {
             (HintOwner::System, 0)
         } else if pid == std::process::id() {
             (HintOwner::Daemon, 0)

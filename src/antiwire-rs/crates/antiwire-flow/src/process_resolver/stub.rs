@@ -25,7 +25,7 @@ pub fn running_processes(mut seed: impl FnMut(u32, &ResolvedIdentity)) -> super:
         .processes()
         .keys()
         .map(|pid| pid.as_u32())
-        .filter(|pid| *pid > 4)
+        .filter(|&pid| super::has_own_image(pid))
         .collect();
 
     for pid in pids {

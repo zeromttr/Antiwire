@@ -3,7 +3,7 @@
 use super::attribution::SocketTables;
 use super::attribution::{
     application_identity, attributable_process_start_ts, closed_owner_kind,
-    identity_upgrade_acceptable, is_unknown_attribution, needs_socket_attribution,
+    identity_upgrade_acceptable, is_unknown_attribution, needs_socket_attribution, replaces_system,
     should_upgrade_cookie, touch_unknown_state,
 };
 use super::persistence::protocol_label;
@@ -178,24 +178,15 @@ impl<S: FlowStore> FlowTracker<S> {
         // a replacement cannot inherit persisted bytes from its previous session.
         let resolved_key = self.resolve_active_key(key);
         let now = OffsetDateTime::now_utc();
-        let ResolvedApplication {
-            app_id,
-            app_path,
-            app_name,
-            start_ts,
-        } = self
-            .processor
-            .as_ref()
-            .map(|processor| processor.resolve_flow_app(&resolved_key, meta))
-            .unwrap_or(ResolvedApplication {
-                app_id: i32::try_from(meta.pid).unwrap_or(0),
-                app_path: String::new(),
-                app_name: String::new(),
-                start_ts: 0,
-            });
-        let resolved_start_ts = (meta.pid > 0 && start_ts > 0).then_some(start_ts);
-        let incoming_start_ts = attributable_process_start_ts(meta).or(resolved_start_ts);
-        let (app_id, app_path, app_name) = self.normalize_unattributed(app_id, app_path, app_name);
+        let (
+            ResolvedApplication {
+                app_id,
+                app_path,
+                app_name,
+                start_ts,
+            },
+            incoming_start_ts,
+        ) = self.incoming_application(&resolved_key, meta);
         let lifecycle = self.flush_gate.lock();
         let mut retired = Vec::new();
 
@@ -211,11 +202,18 @@ impl<S: FlowStore> FlowTracker<S> {
             let mut active = self.active.lock();
             if let Some(flow) = active.get_mut(&resolved_key) {
                 // A known non-zero PID is sticky: a later open carrying a different PID is a
-                // different socket reusing the tuple, not a correction. Mirrors `FlowTable`.
-                if meta.pid > 0 && flow.pid == 0 {
+                // different socket reusing the tuple, not a correction. Mirrors `FlowTable`,
+                // with its exception for the System process (see `replaces_system`).
+                let from_system = replaces_system(flow.pid, meta.pid);
+                if meta.pid > 0 && (flow.pid == 0 || from_system) {
                     flow.pid = meta.pid;
                     flow.process_start_ts = incoming_start_ts;
                     adopted_pid = true;
+                }
+                if from_system {
+                    flow.app_id = app_id;
+                    flow.app_path.clone_from(&app_path);
+                    flow.app_name.clone_from(&app_name);
                 }
                 if should_upgrade_cookie(flow.cookie, meta.cookie) {
                     flow.cookie = meta.cookie;
@@ -573,6 +571,40 @@ impl<S: FlowStore> FlowTracker<S> {
     /// chance. Placeholder upgrades keep the strict same-instance rule: an
     /// authoritative path plus matching process creation evidence, so a
     /// recycled PID observed only by the socket table cannot rename the flow.
+    /// The application `meta` names for the flow at `key`, with its name normalized, and the
+    /// creation time of its process when known.
+    fn incoming_application(
+        &self,
+        key: &FlowKey,
+        meta: &FlowMeta,
+    ) -> (ResolvedApplication, Option<u64>) {
+        let ResolvedApplication {
+            app_id,
+            app_path,
+            app_name,
+            start_ts,
+        } = self
+            .processor
+            .as_ref()
+            .map(|processor| processor.resolve_flow_app(key, meta))
+            .unwrap_or(ResolvedApplication {
+                app_id: i32::try_from(meta.pid).unwrap_or(0),
+                app_path: String::new(),
+                app_name: String::new(),
+                start_ts: 0,
+            });
+        let resolved_start_ts = (meta.pid > 0 && start_ts > 0).then_some(start_ts);
+        let incoming_start_ts = attributable_process_start_ts(meta).or(resolved_start_ts);
+        let (app_id, app_path, app_name) = self.normalize_unattributed(app_id, app_path, app_name);
+        let application = ResolvedApplication {
+            app_id,
+            app_path,
+            app_name,
+            start_ts,
+        };
+        (application, incoming_start_ts)
+    }
+
     pub(super) fn maybe_reresolve_flow(
         &self,
         mut flow: ActiveFlow,
@@ -580,6 +612,15 @@ impl<S: FlowStore> FlowTracker<S> {
         meta: &FlowMeta,
     ) -> ActiveFlow {
         flow.attribution_lookup = AttributionLookup::Idle;
+        if replaces_system(flow.pid, meta.pid) {
+            let (application, start_ts) = self.incoming_application(key, meta);
+            flow.pid = meta.pid;
+            flow.process_start_ts = start_ts;
+            flow.app_id = application.app_id;
+            flow.app_path = application.app_path;
+            flow.app_name = application.app_name;
+            return flow;
+        }
         let placeholder = process_resolver::is_recoverable_placeholder(&flow.app_path);
         if !placeholder
             && !flow

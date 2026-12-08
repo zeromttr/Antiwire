@@ -136,8 +136,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
             let Some(event) = self.ingress.try_recv() else {
                 break;
             };
-            self.engine
-                .apply(event, now, &mut unix_now_ms, &mut self.staged);
+            self.engine.apply(event, now, &mut self.staged);
             drained += 1;
         }
         drained

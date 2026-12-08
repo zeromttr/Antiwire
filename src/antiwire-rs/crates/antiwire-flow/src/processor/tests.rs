@@ -1354,6 +1354,7 @@ fn system_never_folds_daemon_pid() {
     assert_ne!(app_name, "system");
 }
 
+#[cfg(windows)]
 #[test]
 fn system_pid_four_returns_system_without_further_rule() {
     let (_dir, _, _, _, processor) = system_test_fixture();
@@ -2396,9 +2397,12 @@ async fn a_process_created_after_the_flow_opened_is_not_its_owner() {
         "no open time, no check"
     );
 
+    // The process that held the PID when the flow opened has exited (#25).
     let earlier = processor.resolve_app(pid, &meta(current.start_ts - 60_000));
-    assert_eq!(earlier.app_id, 0);
-    assert_eq!(earlier.app_path, "");
+    assert_eq!(
+        (earlier.app_id, earlier.app_path, earlier.app_name),
+        processor.app_resolver.unknown_exited()
+    );
     // Within the one second of clock skew creation-time checks allow, the
     // live holder is still accepted.
     let skewed = processor.resolve_app(pid, &meta(current.start_ts - 500));
@@ -2546,4 +2550,15 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
         "arriving now, long after the opening, only a confirmation would do"
     );
     assert_eq!(name_after(Some(3_000)), "just-asked.example (inferred)");
+}
+
+/// A DNS hint from PID 4 is the System process's only on Windows (#24).
+#[test]
+fn a_hint_from_pid_four_is_system_only_on_windows() {
+    let (_dir, _, _, _, processor) = system_test_fixture();
+    let owner = processor.hint_process(4, 1_000).owner;
+    assert_eq!(
+        owner == crate::domain_stats::HintOwner::System,
+        cfg!(windows)
+    );
 }

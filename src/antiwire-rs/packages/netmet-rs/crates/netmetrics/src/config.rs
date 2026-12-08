@@ -10,8 +10,6 @@ pub(crate) struct CollectorConfig {
     /// Ignore flows that stay on this host: either endpoint is loopback, or both are the
     /// same address. See [`netmetrics_core::FlowKey::stays_on_host`].
     pub ignore_loopback: bool,
-    /// Retain exited process identity for deferred attribution.
-    pub process_grace_ms: u64,
     /// Enable the platform DNS side channel.
     pub dns_hints: bool,
     /// Maximum delay before pending byte deltas are published.
@@ -28,8 +26,6 @@ impl Default for CollectorConfig {
     fn default() -> Self {
         Self {
             ignore_loopback: true,
-            // Antiwire overrides this with antiwire-tuning `PROCESS_STOP_RETENTION_MS`.
-            process_grace_ms: 120_000,
             dns_hints: true,
             coalesce_interval_ms: 250,
             poll_interval_ms: 1_000,
@@ -85,12 +81,6 @@ impl CollectorBuilder {
         self
     }
 
-    /// Sets the process attribution grace period.
-    pub fn process_grace_ms(mut self, value: u64) -> Self {
-        self.config.process_grace_ms = value;
-        self
-    }
-
     /// Enables or disables DNS hint collection, which is on by default. Turn it off for a
     /// consumer that wants no DNS capture: it starts no DNS session, thread or socket.
     pub fn dns_hints(mut self, value: bool) -> Self {
@@ -132,7 +122,6 @@ mod tests {
         CollectorBuilder::new().build().expect("default collector");
         let config = CollectorConfig::default();
         assert!(config.dns_hints);
-        assert_eq!(config.process_grace_ms, 120_000);
         assert_eq!(config.maintenance_interval_ms, 250);
     }
 

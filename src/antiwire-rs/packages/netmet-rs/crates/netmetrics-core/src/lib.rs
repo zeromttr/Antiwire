@@ -64,7 +64,7 @@ pub use flow::{FlowTable, UpsertOutcome};
 #[doc(hidden)]
 pub use ip_packet::{IpTransport, locate_transport};
 #[doc(hidden)]
-pub use process::{ProcessTable, StopOutcome};
+pub use process::{ProcessTable, StopOutcome, WINDOWS_SYSTEM_PID};
 pub use socket::{EndpointOwner, LocalEndpoint, Ownership, SocketCount, SocketOwnerSnapshot};
 #[doc(hidden)]
 pub use socket::{unspecified_address, wildcards_covering};

@@ -221,9 +221,11 @@ pub const fn unspecified_address(address: IpAddr) -> IpAddr {
 /// The wildcard binds that receive traffic for `address`, the likelier owner first.
 ///
 /// IPv4 is also received by a socket bound to `::` unless it set `IPV6_V6ONLY`, which is
-/// off by default on Linux (`IPV6_V6ONLY(2const)`), and the socket tables do not say
-/// which sockets set it. An IPv4 socket on the port is the better owner, so `::` comes
-/// after `0.0.0.0`. An IPv6 address is never received by an IPv4 socket.
+/// off by default on Linux (`IPV6_V6ONLY(2const)`). On Windows it is on by default, and a
+/// dual-stack socket clears it ("Dual-Stack Sockets for IPv6 Winsock Applications",
+/// Microsoft Learn). No platform's socket tables say which sockets set it. An IPv4 socket
+/// on the port is the better owner, so `::` comes after `0.0.0.0`. An IPv6 address is never
+/// received by an IPv4 socket.
 #[doc(hidden)]
 #[must_use]
 pub const fn wildcards_covering(address: IpAddr) -> &'static [IpAddr] {

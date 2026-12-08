@@ -26,6 +26,7 @@ netmetrics-macos = { version = "0.1.0", path = "../netmetrics-macos" }
 
 [dev-dependencies]
 netmetrics-core = { workspace = true, features = ["test-support"] }
+proptest.workspace = true
 # `tests/native_linux.rs` reads with `MSG_WAITALL`, and `tests/attribution.rs` sends UDP from
 # a socket it never bound and listens dual-stack; `std` has no call for either.
 socket2 = "0.6"

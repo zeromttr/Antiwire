@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 
-use antiwire_tuning::PROCESS_STOP_RETENTION_MS;
 use netmetrics::{Collector, FlowConsumer};
 use netmetrics_core::{ByteDelta, FlowEvent, FlowKey};
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -50,10 +49,7 @@ impl NetmetBridge {
         self.collector = None;
 
         let (tx, rx) = mpsc::channel(capacity);
-        let mut collector = Collector::builder()
-            .process_grace_ms(PROCESS_STOP_RETENTION_MS)
-            .build()
-            .map_err(FlowError::Metrics)?;
+        let mut collector = Collector::builder().build().map_err(FlowError::Metrics)?;
         let forwarder = CollectorForwarder::new(tx).map_err(FlowError::WorkerSpawn)?;
         collector
             .start(Box::new(forwarder))

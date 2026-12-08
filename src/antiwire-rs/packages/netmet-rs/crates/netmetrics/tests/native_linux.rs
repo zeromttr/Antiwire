@@ -319,18 +319,12 @@ fn connection_read_with(read: impl FnOnce(TcpStream) + Send + 'static) -> FlowKe
     }
 }
 
-/// The bytes `events` report as received on `receiver`'s connection, under its key or the
-/// other end's.
+/// The bytes `events` report as received on `receiver`'s connection, under its own key.
 ///
-/// On loopback both ends are local. A TCP connection is opened at each end, so each has a
-/// flow. A UDP receiver that never sent has no flow of its own when its first bytes
-/// arrive, and the flow table then counts them on the flow the sender opened, as that
-/// flow's received bytes (`FlowTable::resolve_existing_key`). In these tests the sending
-/// end receives nothing, so the sum is what the receiver read.
+/// On loopback both ends are local, and each has a flow of its own: the flow table never
+/// counts one end's bytes on the other's (`FlowTable::resolve_existing_key`).
 fn received_on(events: &[FlowEvent], receiver: FlowKey) -> u64 {
-    bytes_reported(events, receiver)
-        .received
-        .saturating_add(bytes_reported(events, receiver.reverse()).received)
+    bytes_reported(events, receiver).received
 }
 
 /// Stops `collector` once it has reported [`READ_LEN`] bytes received on `receiver`'s

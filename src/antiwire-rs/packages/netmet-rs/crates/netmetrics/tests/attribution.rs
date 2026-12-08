@@ -233,8 +233,10 @@ fn slice<T>(list: Option<&Vec<T>>) -> &[T] {
 /// The collector's events and the truth lines, indexed for the join, and the run's volume.
 #[derive(Default)]
 struct Index<'a> {
-    owners: HashMap<Join, Vec<&'a FlowMeta>>,
-    uses: HashMap<Join, Vec<(u64, u64)>>,
+    /// Each event's owner, and whether the event was the close.
+    owners: HashMap<Join, Vec<(bool, &'a FlowMeta)>>,
+    /// Each helper's use of the endpoints: its PID, and when the use began and ended.
+    uses: HashMap<Join, Vec<(u32, u64, u64)>>,
     blamed: HashMap<String, Vec<Option<u32>>>,
     askers: HashMap<String, Vec<u32>>,
     volume: Option<String>,
@@ -246,7 +248,12 @@ impl<'a> Index<'a> {
         for event in events {
             let (name, pid) = match event {
                 FlowEvent::Opened(key, meta) | FlowEvent::Closed(key, meta) => {
-                    index.owners.entry(join(*key)).or_default().push(meta);
+                    let closed = matches!(event, FlowEvent::Closed(..));
+                    index
+                        .owners
+                        .entry(join(*key))
+                        .or_default()
+                        .push((closed, meta));
                     continue;
                 }
                 FlowEvent::DnsQuery(query) => (&query.name, query.caller.requesting_pid),
@@ -265,7 +272,7 @@ impl<'a> Index<'a> {
             match &truth.observed {
                 Observed::Flow(key) => {
                     let uses = index.uses.entry(join(*key)).or_default();
-                    uses.push((truth.first, truth.last));
+                    uses.push((truth.pid, truth.first, truth.last));
                 }
                 Observed::Dns(name) => {
                     let askers = index.askers.entry(name.clone()).or_default();
@@ -276,9 +283,8 @@ impl<'a> Index<'a> {
         index
     }
 
-    /// Scores a flow by the worst owner on its events that opened during its use (see
-    /// [`OPEN_BEFORE_MS`]), or Unknown; of the time between two uses, the earlier owns the
-    /// midpoint. Scores a DNS question with [`dns_score`].
+    /// Scores a flow by the worst owner on its events that opened during its use, or
+    /// Unknown. Scores a DNS question with [`dns_score`].
     fn score(&self, truth: &Truth) -> Score {
         let key = match &truth.observed {
             Observed::Flow(key) => join(*key),
@@ -287,24 +293,72 @@ impl<'a> Index<'a> {
                 return dns_score(truth, slice(self.blamed.get(name)), askers);
             }
         };
-        let (first, last) = (truth.first, truth.last);
-        let mut low = first.saturating_sub(OPEN_BEFORE_MS);
-        let mut high = last.saturating_add(OPEN_AFTER_MS);
-        for &(other_first, other_last) in slice(self.uses.get(&key)) {
-            if other_last < first {
-                low = low.max(other_last.midpoint(first) + 1);
-            } else if other_first > last {
-                high = high.min(last.midpoint(other_first));
-            }
-        }
-        let mut score = Score::Unknown;
-        for meta in slice(self.owners.get(&key)) {
-            if (low..=high).contains(&meta.open_ts) {
-                score = score.max(meta_score(truth, meta, self.volume.as_deref()));
-            }
-        }
-        score
+        let owners = slice(self.owners.get(&key)).iter();
+        let owners = owners.filter(|(_, meta)| self.counts(key, truth, meta));
+        let score = |(_, meta): &(bool, &FlowMeta)| meta_score(truth, meta, self.volume.as_deref());
+        owners.map(score).max().unwrap_or(Score::Unknown)
     }
+
+    /// One line for a line that scored badly: the truth, then each owner reported for its
+    /// flow, `*` marking those that count for it, or each PID blamed for its name.
+    fn explain(&self, truth: &Truth) -> String {
+        let key = match &truth.observed {
+            Observed::Flow(key) => join(*key),
+            Observed::Dns(name) => return format!("{truth} <- {:?}", slice(self.blamed.get(name))),
+        };
+        let owner = |&(closed, meta): &(bool, &FlowMeta)| {
+            let mark = if self.counts(key, truth, meta) {
+                "*"
+            } else {
+                ""
+            };
+            let event = if closed { "closed" } else { "opened" };
+            let (pid, open) = (meta.pid, meta.open_ts);
+            let process = meta.process.as_ref().map_or("none".into(), |p| {
+                let name = if p.executable.is_empty() {
+                    &p.name
+                } else {
+                    &p.executable
+                };
+                format!("{name} started {}", p.start_ts)
+            });
+            format!("{mark}{event} pid {pid} {process} open {open}")
+        };
+        let owners: Vec<_> = slice(self.owners.get(&key)).iter().map(owner).collect();
+        format!("{truth} <- {}", owners.join("; "))
+    }
+
+    /// Whether an owner reported for `key` counts for `truth`'s use of it. One that names
+    /// another helper and counts for that helper's own use is that helper's: two helpers
+    /// can be given one port at once.
+    fn counts(&self, key: Join, truth: &Truth, meta: &FlowMeta) -> bool {
+        let uses = slice(self.uses.get(&key));
+        if meta.pid != truth.pid
+            && uses
+                .iter()
+                .any(|&(pid, first, last)| pid == meta.pid && claims(uses, pid, first, last, meta))
+        {
+            return false;
+        }
+        claims(uses, truth.pid, truth.first, truth.last, meta)
+    }
+}
+
+/// Whether `meta` opened during `pid`'s use of the endpoints from `first` to `last` (see
+/// [`OPEN_BEFORE_MS`]). Of the time between two uses, the earlier owns the midpoint, and
+/// only the helper's own other uses bound its own owners.
+fn claims(uses: &[(u32, u64, u64)], pid: u32, first: u64, last: u64, meta: &FlowMeta) -> bool {
+    let own = meta.pid == pid;
+    let mut low = first.saturating_sub(OPEN_BEFORE_MS);
+    let mut high = last.saturating_add(OPEN_AFTER_MS);
+    for &(_, other_first, other_last) in uses.iter().filter(|&&(other, ..)| !own || other == pid) {
+        if other_last < first {
+            low = low.max(other_last.midpoint(first) + 1);
+        } else if other_first > last {
+            high = high.min(last.midpoint(other_first));
+        }
+    }
+    (low..=high).contains(&meta.open_ts)
 }
 
 /// A helper: reports ready, waits for its input to close, acts, prints its truth lines, and
@@ -686,7 +740,8 @@ fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>) {
     }
 }
 
-/// Prints each `Degraded` event, then each case's counts.
+/// Prints each `Degraded` event, then each case's counts, each under its first Wrong and
+/// Unknown lines explained.
 fn print_table(cases: &[(&str, Vec<Truth>)], events: &[FlowEvent], volume: Option<String>) {
     for event in events {
         if let FlowEvent::Degraded { reason } = event {
@@ -699,12 +754,25 @@ fn print_table(cases: &[(&str, Vec<Truth>)], events: &[FlowEvent], volume: Optio
     println!("{:<34}{}", "case", header.concat());
     for (name, truths) in cases {
         let mut counts = [0_usize; 4];
+        let mut explained = Vec::new();
         for truth in truths {
-            counts[index.score(truth) as usize] += 1;
+            let score = index.score(truth);
+            counts[score as usize] += 1;
+            let shown = match score {
+                Score::Wrong => 10,
+                Score::Unknown => 3,
+                _ => 0,
+            };
+            if counts[score as usize] <= shown {
+                explained.push(format!("  {score:?}: {}", index.explain(truth)));
+            }
         }
         let [unknown, partial, correct, wrong] = counts;
         let row = [truths.len(), correct, partial, unknown, wrong];
         println!("{name:<34}{}", row.map(|n| format!("{n:>9}")).concat());
+        for line in explained {
+            println!("{line}");
+        }
     }
 }
 
@@ -826,21 +894,49 @@ fn scorer_scores_flow_owners() {
         let meta = owner(40, bare, "", 0);
         assert_eq!(meta_score(&long, &meta, None), expected, "{bare}");
     }
-    // Another helper used the same endpoints from 1 000 500, and its flow opened at 1 000 400:
-    // past the midpoint, so it is not this flow, though within a second of it.
+    // Another helper used the same endpoints from 1 000 500. An owner no helper is, opened
+    // at 1 000 400, is past the midpoint, so it is that use's, though within a second of
+    // this one; at 1 000 300 it is this use's.
     let mut next = truth.clone();
     (next.pid, next.first, next.last) = (41, 1_000_500, 1_000_500);
-    let events = [right.clone(), at(&owner(41, "", "", 0), 1_000_400)];
-    let events = events.map(|meta| FlowEvent::Opened(key, meta));
-    let index = Index::new(&events, [&truth, &next]);
-    assert_eq!(index.score(&truth), Score::Correct);
-    assert_eq!(index.score(&next), Score::Partial);
-    // One 1 ms later: the last millisecond of this use is still this use's.
-    (next.first, next.last) = (1_000_201, 1_000_201);
+    let stranger = owner(99, "", "", 0);
+    for (open, this, that) in [
+        (1_000_400, Score::Correct, Score::Wrong),
+        (1_000_300, Score::Wrong, Score::Unknown),
+    ] {
+        let events = [right.clone(), at(&stranger, open)];
+        let events = events.map(|meta| FlowEvent::Opened(key, meta));
+        let index = Index::new(&events, [&truth, &next]);
+        assert_eq!(
+            (index.score(&truth), index.score(&next)),
+            (this, that),
+            "{open}"
+        );
+    }
+    // The same helper used them again 1 ms later: the last millisecond of this use is still
+    // this use's.
+    (next.pid, next.first, next.last) = (40, 1_000_201, 1_000_201);
     let events = [FlowEvent::Opened(key, at(&right, 1_000_200))];
     let index = Index::new(&events, [&truth, &next]);
     assert_eq!(index.score(&truth), Score::Correct);
     assert_eq!(index.score(&next), Score::Unknown);
+    // An owner naming another helper is that helper's only when it opened during that
+    // helper's use: one that used the endpoints ten seconds before is a stale owner here.
+    (next.pid, next.first, next.last) = (41, 990_000, 990_000);
+    let events = [right.clone(), at(&owner(41, path, "", 999_900), 1_000_150)];
+    let events = events.map(|meta| FlowEvent::Opened(key, meta));
+    let index = Index::new(&events, [&truth, &next]);
+    assert_eq!(index.score(&truth), Score::Wrong);
+    // Two helpers given one port within the same millisecond: each owner is its own helper's.
+    (next.first, next.last) = (truth.last, truth.last);
+    let events = [
+        at(&right, 1_000_200),
+        at(&owner(41, path, "", 999_900), 1_000_201),
+    ];
+    let events = events.map(|meta| FlowEvent::Opened(key, meta));
+    let index = Index::new(&events, [&truth, &next]);
+    assert_eq!(index.score(&truth), Score::Correct);
+    assert_eq!(index.score(&next), Score::Correct);
 
     let address = |text: &str| text.parse::<SocketAddr>().unwrap();
     let (helper, peer) = (address("10.0.0.2:50000"), address("[::ffff:10.0.0.9]:8080"));

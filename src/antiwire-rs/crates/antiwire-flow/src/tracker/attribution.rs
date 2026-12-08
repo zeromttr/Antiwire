@@ -621,6 +621,15 @@ fn observed_process_start_ts(meta: &FlowMeta) -> Option<u64> {
 /// carries none. A PID-less event must neither prove continuity (adopting a
 /// foreign identity) nor poison it (blocking a later real owner with a bogus
 /// timestamp that matches nothing observable).
+/// Whether a flow owned by `current` takes `incoming` as its owner although it has one: on
+/// Windows, a flow first owned by the System process, which sends for others, takes the
+/// first user owner netmet names, with that owner's identity. Mirrors netmet's `FlowTable`.
+pub(super) fn replaces_system(current: u32, incoming: u32) -> bool {
+    process_resolver::is_windows_system(current)
+        && incoming != 0
+        && !process_resolver::is_windows_system(incoming)
+}
+
 pub(super) fn attributable_process_start_ts(meta: &FlowMeta) -> Option<u64> {
     if system_services::has_owner_evidence(meta) {
         observed_process_start_ts(meta)

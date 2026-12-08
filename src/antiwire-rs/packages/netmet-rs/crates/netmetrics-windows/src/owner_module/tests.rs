@@ -694,6 +694,78 @@ fn listener_fallback_attributes_inbound_when_the_tuple_is_absent() {
     );
 }
 
+/// A listener bound to `[::]` without `IPV6_V6ONLY` accepts IPv4 too, so an IPv4 flow on
+/// its port is its when no IPv4 socket has the port (#28). An IPv4 wildcard comes first.
+#[test]
+fn listener_fallback_reaches_a_dual_stack_listener() {
+    let mut snapshot = listening_until(250);
+    let listen = |snapshot: &mut TcpOwnerSnapshot, address: IpAddr, pid| {
+        insert_tcp_listener(
+            &mut snapshot.listeners,
+            (address, 50_000),
+            TcpSeen {
+                pid,
+                created: 100,
+                established: false,
+            },
+        );
+    };
+    listen(&mut snapshot, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 6);
+    let inbound = FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        local_port: 50_000,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+        remote_port: 51_000,
+    };
+    let owner = |snapshot: &TcpOwnerSnapshot| snapshot.lookup(&inbound, 150).map(|owner| owner.pid);
+    assert_eq!(owner(&snapshot), Some(6));
+    listen(&mut snapshot, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 4_242);
+    assert_eq!(
+        owner(&snapshot),
+        Some(4_242),
+        "an IPv4 socket is the likelier owner"
+    );
+}
+
+/// The same for UDP: an IPv4 datagram reaches a `[::]` bind when no IPv4 bind has the port,
+/// and an IPv6 one never reaches `0.0.0.0` (#28).
+#[test]
+fn a_udp_bind_on_the_ipv6_wildcard_owns_ipv4_traffic() {
+    let wildcard = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    let mut live = HashMap::new();
+    live.insert(
+        (wildcard, 5_353),
+        UdpBind::Unique(OwnedUdpEndpoint {
+            local_addr: wildcard,
+            local_port: 5_353,
+            pid: 66,
+            created: 1,
+        }),
+    );
+    live.insert(
+        (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5_354),
+        UdpBind::Unique(OwnedUdpEndpoint {
+            local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            local_port: 5_354,
+            pid: 44,
+            created: 1,
+        }),
+    );
+    let mut snapshot = UdpOwnerSnapshot::default();
+    snapshot.repoll(&live, 200, Duration::ZERO);
+    let owner = |address: IpAddr, port| {
+        snapshot
+            .lookup(address, port, 150)
+            .map(|endpoint| endpoint.pid)
+    };
+    assert_eq!(
+        owner(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 5_353),
+        Some(66)
+    );
+    assert_eq!(owner("2001:db8::10".parse().expect("address"), 5_354), None);
+}
+
 #[test]
 fn exact_socket_owner_wins_over_a_listener_fallback() {
     let (mut snapshot, key) = tcp_owner_snapshot(100, 200);

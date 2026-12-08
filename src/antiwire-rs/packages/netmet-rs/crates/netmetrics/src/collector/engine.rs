@@ -25,7 +25,6 @@ const COALESCE_BYTE_THRESHOLD: u64 = 1024 * 1024;
 pub(super) struct Engine {
     ignore_loopback: bool,
     dns_hints: bool,
-    process_grace_ms: u64,
     flows: FlowTable,
     processes: ProcessTable,
     coalescer: IngressCoalescer,
@@ -49,9 +48,8 @@ impl Engine {
         Self {
             ignore_loopback: config.ignore_loopback,
             dns_hints: config.dns_hints,
-            process_grace_ms: config.process_grace_ms,
             flows: FlowTable::new(MAX_FLOWS),
-            processes: ProcessTable::new(config.process_grace_ms, MAX_FLOWS),
+            processes: ProcessTable::new(MAX_FLOWS),
             coalescer: IngressCoalescer::new(config.coalesce_interval_ms, COALESCE_BYTE_THRESHOLD),
             open_fallbacks: HashSet::new(),
             reported_dropped: 0,
@@ -60,12 +58,11 @@ impl Engine {
     }
 
     /// Applies one native event. `drain_at` is when the drain that took it began: a flow's
-    /// first pending bytes are timed from it. `wall_now` is read only for a process start.
+    /// first pending bytes are timed from it.
     pub(super) fn apply(
         &mut self,
         event: BackendEvent,
         drain_at: Instant,
-        wall_now: &mut impl FnMut() -> u64,
         out: &mut Vec<FlowEvent>,
     ) {
         if self.ignore_loopback && flow_key(&event).is_some_and(|key| key.stays_on_host()) {
@@ -83,14 +80,7 @@ impl Engine {
                 pid,
                 cookie,
                 timestamp,
-            } => {
-                // Enrichment only: an untracked key is ignored rather than opened, so a source
-                // that enumerates every socket on the machine cannot invent flows the
-                // lifecycle source never reported.
-                if let Some(outcome) = self.flows.learn_cookie(key, pid, cookie, timestamp) {
-                    self.publish_upsert(outcome, out);
-                }
-            }
+            } => self.learn_cookie(key, pid, cookie, timestamp, out),
             BackendEvent::Closed {
                 key,
                 timestamp,
@@ -128,7 +118,7 @@ impl Engine {
                     }
                 }
             }
-            BackendEvent::ProcessStarted(process) => self.start_process(process, wall_now(), out),
+            BackendEvent::ProcessStarted(process) => self.start_process(process, out),
             BackendEvent::ProcessStopped {
                 pid,
                 timestamp,
@@ -215,7 +205,7 @@ impl Engine {
         for record in self.flows.close_all() {
             out.push(FlowEvent::Closed(record.key, record.meta));
         }
-        self.processes = ProcessTable::new(self.process_grace_ms, MAX_FLOWS);
+        self.processes = ProcessTable::new(MAX_FLOWS);
         flushed
     }
 
@@ -233,8 +223,8 @@ impl Engine {
             let finished = self.flows.close(&key);
             self.close_displaced(finished, out);
         }
-        let process = self.processes.resolve_ref(pid, timestamp);
-        let outcome = self.flows.open(key, pid, process, cookie, timestamp);
+        let process_at = |open_ts| self.processes.at(pid, open_ts);
+        let outcome = self.flows.open(key, pid, process_at, cookie, timestamp);
         self.publish_upsert(outcome, out);
     }
 
@@ -242,11 +232,12 @@ impl Engine {
         // A close from before the flow opened is an earlier socket's on the same addresses,
         // delivered after a new socket took them. That socket's flow closed when the new one
         // replaced it, and the owner this close names is not the new flow's.
-        if self.flows.opened_after(&key, timestamp) {
+        // An untracked flow has nothing to close.
+        let Some(opened) = self.flows.open_ts(&key).filter(|&open| open <= timestamp) else {
             return;
-        }
+        };
         if pid > 0 {
-            let process = self.processes.resolve_ref(pid, timestamp);
+            let process = self.processes.at(pid, opened);
             self.flows.adopt_pid_if_present(key, pid, process);
         }
         let closed = self.flows.close(&key);
@@ -262,29 +253,24 @@ impl Engine {
         cookie: Option<SocketCookie>,
         out: &mut Vec<FlowEvent>,
     ) -> FlowKey {
-        let process = self.processes.resolve_ref(pid, timestamp);
+        let process_at = |open_ts| self.processes.at(pid, open_ts);
         let outcome = self
             .flows
-            .add_attributed_bytes_ref(key, pid, process, timestamp, cookie);
+            .add_attributed_bytes_ref(key, pid, process_at, timestamp, cookie);
         let resolved = outcome.key;
         self.publish_upsert(outcome, out);
         resolved
     }
 
-    fn start_process(&mut self, process: ProcessInfo, now: u64, out: &mut Vec<FlowEvent>) {
-        let (pid, start_ts) = (process.pid, process.identity.start_ts);
-        self.processes.started(process);
-        let Some(identity) = self.processes.resolve_ref(pid, now) else {
-            return;
-        };
-        // An ignored event for an older or unverified generation must not be republished
-        // using the current occupant of this PID.
-        if identity.start_ts != start_ts {
-            return;
+    fn start_process(&mut self, process: ProcessInfo, out: &mut Vec<FlowEvent>) {
+        let pid = process.pid;
+        // A start for an earlier, older or unverified generation is not republished.
+        let latest = self.processes.started(process).cloned();
+        self.flows
+            .update_process(pid, |open_ts| self.processes.at(pid, open_ts));
+        if let Some(identity) = latest {
+            out.push(FlowEvent::ProcessStarted(ProcessInfo { pid, identity }));
         }
-        let identity = identity.clone();
-        self.flows.update_process(pid, &identity);
-        out.push(FlowEvent::ProcessStarted(ProcessInfo { pid, identity }));
     }
 
     fn stop_process(
@@ -307,8 +293,9 @@ impl Engine {
         // A stop that names a process the table had not heard of is recorded as that process.
         // Consumers had not heard of it either, and a stop says only a PID and a time, so they
         // are told who started before they are told it stopped.
-        if first_heard && let Some(identity) = self.processes.resolve_ref(pid, timestamp) {
-            self.flows.update_process(pid, identity);
+        if first_heard && let Some(identity) = self.processes.at(pid, timestamp) {
+            self.flows
+                .update_process(pid, |open_ts| self.processes.at(pid, open_ts));
             out.push(FlowEvent::ProcessStarted(ProcessInfo {
                 pid,
                 identity: identity.clone(),
@@ -318,6 +305,27 @@ impl Engine {
             pid,
             stop_ts: timestamp,
         });
+    }
+
+    /// Gives a tracked flow the cookie a side channel learned, and its owner's process.
+    /// Enrichment only: an untracked key is ignored rather than opened, so a source that
+    /// enumerates every socket on the machine cannot invent flows the lifecycle source never
+    /// reported.
+    fn learn_cookie(
+        &mut self,
+        key: FlowKey,
+        pid: u32,
+        cookie: SocketCookie,
+        timestamp: u64,
+        out: &mut Vec<FlowEvent>,
+    ) {
+        let process_at = |open_ts| self.processes.at(pid, open_ts);
+        if let Some(outcome) = self
+            .flows
+            .learn_cookie(key, pid, process_at, cookie, timestamp)
+        {
+            self.publish_upsert(outcome, out);
+        }
     }
 
     /// Closes the rows an upsert displaced, then republishes the flow when its identity

@@ -141,7 +141,7 @@ fn every_callback_carries_at_most_256_events_in_order_each_once() {
             opened(numbered_flow(index), 1),
             traffic(numbered_flow(index), 42, 1, 0, 1),
         ] {
-            engine.apply(event, start, &mut || 1, &mut Vec::new());
+            engine.apply(event, start, &mut Vec::new());
         }
     }
     engine.end_generation(&mut staged);
@@ -954,6 +954,16 @@ fn opened(key: netmetrics_core::FlowKey, timestamp: u64) -> BackendEvent {
     }
 }
 
+/// [`opened`], for the socket with this Windows creation-time cookie.
+fn opened_by_socket(key: FlowKey, cookie: u64, timestamp: u64) -> BackendEvent {
+    BackendEvent::Opened {
+        key,
+        pid: 42,
+        cookie: Some(windows_cookie(cookie)),
+        timestamp,
+    }
+}
+
 /// One step of an engine script. Times are milliseconds into the script: the monotonic
 /// time of a drain or a timer, and the wall clock.
 enum Step {
@@ -974,13 +984,18 @@ use Step::{BackendEnded, Event, Maintenance, Stop, Timer};
 /// Runs `steps` through an engine with the default configuration and returns what it
 /// published, in order.
 fn trace(steps: Vec<Step>) -> Vec<FlowEvent> {
-    let mut engine = Engine::new(&CollectorConfig::default());
+    trace_with(&CollectorConfig::default(), steps)
+}
+
+/// [`trace`], with `config`.
+fn trace_with(config: &CollectorConfig, steps: Vec<Step>) -> Vec<FlowEvent> {
+    let mut engine = Engine::new(config);
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let mut out = Vec::new();
     for step in steps {
         match step {
-            Event(ms, event) => engine.apply(event, at(ms), &mut || ms, &mut out),
+            Event(ms, event) => engine.apply(event, at(ms), &mut out),
             Timer(ms) => engine.on_timer(at(ms), &mut out),
             Maintenance(ms, dropped) => engine.on_maintenance(ms, || dropped, &mut out),
             BackendEnded => {
@@ -1128,6 +1143,130 @@ fn cookie_enrichment_republishes_the_flow_and_keeps_its_bytes() {
             FlowEvent::Bytes(key, delta(15, 27)),
             FlowEvent::Closed(key, enriched),
         ]
+    );
+}
+
+/// A cookie that gives a flow its owner names the owner's process too: from no owner, and on
+/// Windows from the System process, PID 4 (#27).
+#[test]
+fn a_cookie_that_gives_a_flow_its_owner_names_the_owners_process() {
+    for (first, expected) in [(0, 42), (4, if cfg!(windows) { 42 } else { 4 })] {
+        let key = test_key(false, 50_011);
+        let events = trace(vec![
+            Event(1_000, started(42, identity(1_000))),
+            Event(
+                1_100,
+                BackendEvent::Opened {
+                    key,
+                    pid: first,
+                    cookie: None,
+                    timestamp: 1_100,
+                },
+            ),
+            Event(
+                1_200,
+                BackendEvent::CookieResolved {
+                    key,
+                    pid: 42,
+                    cookie: windows_cookie(777),
+                    timestamp: 1_200,
+                },
+            ),
+            Stop,
+        ]);
+        let latest = events.iter().rev().find_map(|event| match event {
+            FlowEvent::Opened(opened, meta) if *opened == key => Some(meta),
+            _ => None,
+        });
+        let latest = latest.expect("the flow was published");
+        assert_eq!(latest.pid, expected, "first owned by {first}");
+        if expected == 42 {
+            assert_eq!(
+                latest.process,
+                Some(identity(1_000)),
+                "first owned by {first}"
+            );
+        }
+    }
+}
+
+/// H10's Linux trace: a client connects to a listener on this host, and the listener's
+/// accept reports its end, `key.reverse()`, with its own cookie before that end is tracked.
+/// Each end stays its own process's: the server's records never land on the client's row,
+/// though one key is the other's reverse.
+#[test]
+fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
+    let (client, server) = (4_690, 4_677);
+    let key = FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        local_port: 39_180,
+        remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        remote_port: 42_061,
+    };
+    let linux_cookie = |value| netmetrics_core::SocketCookie {
+        value,
+        source: netmetrics_core::CookieSource::LinuxSockCookie,
+    };
+    let keeping = CollectorConfig {
+        ignore_loopback: false,
+        ..CollectorConfig::default()
+    };
+    let events = trace_with(
+        &keeping,
+        vec![
+            Event(1_000, started(server, identity(900))),
+            Event(1_000, started(client, identity(950))),
+            Event(
+                1_336,
+                BackendEvent::Opened {
+                    key,
+                    pid: client,
+                    cookie: Some(linux_cookie(1)),
+                    timestamp: 1_336,
+                },
+            ),
+            Event(
+                1_337,
+                BackendEvent::CookieResolved {
+                    key: key.reverse(),
+                    pid: server,
+                    cookie: linux_cookie(2),
+                    timestamp: 1_337,
+                },
+            ),
+            Event(
+                1_337,
+                BackendEvent::Bytes {
+                    key: key.reverse(),
+                    pid: server,
+                    delta: delta(0, 64),
+                    timestamp: 1_337,
+                    cookie: Some(linux_cookie(2)),
+                },
+            ),
+            Event(1_338, closed(key, client, 1_338)),
+            Stop,
+        ],
+    );
+    for event in &events {
+        if let FlowEvent::Opened(at, meta) | FlowEvent::Closed(at, meta) = event
+            && *at == key
+        {
+            assert_eq!(meta.pid, client, "{events:#?}");
+        }
+    }
+    assert!(
+        events.contains(&FlowEvent::Closed(
+            key,
+            FlowMeta {
+                pid: client,
+                process: Some(identity(950)),
+                open_ts: 1_336,
+                cookie: Some(linux_cookie(1)),
+            }
+        )),
+        "{events:#?}"
     );
 }
 
@@ -1348,18 +1487,19 @@ fn a_close_from_before_the_flow_opened_neither_closes_it_nor_names_its_owner() {
     );
 }
 
+/// A process started over a second after a flow opened, by any clock, is a later one.
 #[test]
 fn a_delayed_open_does_not_take_the_identity_of_a_later_process() {
     let key = test_key(false, 50_030);
     assert_eq!(
         trace(vec![
-            Event(200, started(42, identity(200))),
-            Event(200, opened(key, 100)),
+            Event(1_200, started(42, identity(1_200))),
+            Event(1_200, opened(key, 100)),
         ]),
         [
             FlowEvent::ProcessStarted(ProcessInfo {
                 pid: 42,
-                identity: identity(200),
+                identity: identity(1_200),
             }),
             FlowEvent::Opened(key, meta(42, 100)),
         ]
@@ -1449,19 +1589,25 @@ fn quick(executable: &str, start_ts: u64) -> ProcessIdentity {
     }
 }
 
-/// A start for an older or unverified generation of a PID is not republished as the
-/// process the table holds, and does not replace it.
+/// A start for an earlier, older or unverified generation of a PID is not republished as
+/// the process the table holds, and does not replace it.
 #[test]
 fn a_stale_process_start_is_not_republished_as_the_current_generation() {
     let key = test_key(false, 50_040);
     assert_eq!(
         trace(vec![
+            Event(11, started(42, quick("/bin/earlier", 10))),
             Event(21, started(42, quick("/bin/current", 20))),
-            Event(22, started(42, quick("/bin/old", 10))),
+            Event(22, started(42, quick("/bin/earlier", 10))),
+            Event(22, started(42, quick("/bin/old", 5))),
             Event(22, started(42, quick("quick", 0))),
             Event(22, opened(key, 22)),
         ]),
         [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: quick("/bin/earlier", 10),
+            }),
             FlowEvent::ProcessStarted(ProcessInfo {
                 pid: 42,
                 identity: quick("/bin/current", 20),
@@ -1471,17 +1617,15 @@ fn a_stale_process_start_is_not_republished_as_the_current_generation() {
     );
 }
 
-/// A later start of the same generation keeps the path already known, and is published
-/// only while the process is retained after its exit.
+/// A later start of the same generation, while the process is retained after its exit,
+/// keeps the path already known.
 #[test]
 fn a_repeated_process_start_keeps_its_path_within_retention() {
-    let retained_until = 30 + CollectorConfig::default().process_grace_ms;
     assert_eq!(
         trace(vec![
             Event(21, started(42, quick("/bin/current", 20))),
             Event(30, stopped(42, 30, None)),
             Event(50, started(42, quick("quick", 20))),
-            Event(retained_until + 1, started(42, quick("/bin/current", 20))),
         ]),
         [
             FlowEvent::ProcessStarted(ProcessInfo {
@@ -1496,6 +1640,146 @@ fn a_repeated_process_start_keeps_its_path_within_retention() {
                 pid: 42,
                 identity: quick("/bin/current", 20),
             }),
+        ]
+    );
+}
+
+/// A late start for a process that stopped does not name a flow opened over a second after
+/// it stopped; the next process with the PID does.
+#[test]
+fn a_late_start_does_not_name_a_flow_opened_after_its_process_stopped() {
+    let key = test_key(false, 50_041);
+    let (first, next) = (quick("/bin/first", 100), quick("/bin/next", 1_990));
+    assert_eq!(
+        trace(vec![
+            Event(100, started(42, first.clone())),
+            Event(150, stopped(42, 150, None)),
+            Event(2_000, opened(key, 2_000)),
+            Event(2_001, started(42, first.clone())),
+            Event(2_002, started(42, next.clone())),
+            Event(2_003, closed(key, 42, 2_003)),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: first.clone(),
+            }),
+            FlowEvent::ProcessStopped {
+                pid: 42,
+                stop_ts: 150,
+            },
+            FlowEvent::Opened(key, meta(42, 2_000)),
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: first,
+            }),
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: next.clone(),
+            }),
+            FlowEvent::Closed(key, named(42, next, 2_000)),
+        ]
+    );
+}
+
+/// A recycled tuple's new socket is named for the process that had the PID when it opened,
+/// not when the socket it replaces did.
+#[test]
+fn a_recycled_tuple_is_named_for_the_process_that_opened_it_again() {
+    let key = test_key(false, 50_044);
+    let (first, next) = (quick("/bin/first", 1_000), quick("/bin/next", 3_000));
+    let open = |cookie, timestamp| opened_by_socket(key, cookie, timestamp);
+    let owned = |process, cookie, open_ts| FlowMeta {
+        cookie: Some(windows_cookie(cookie)),
+        ..named(42, process, open_ts)
+    };
+    assert_eq!(
+        trace(vec![
+            Event(1_000, started(42, first.clone())),
+            Event(1_500, open(1, 1_500)),
+            Event(2_000, stopped(42, 2_000, None)),
+            Event(3_000, started(42, next.clone())),
+            Event(3_500, open(2, 3_500)),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: first.clone(),
+            }),
+            FlowEvent::Opened(key, owned(first.clone(), 1, 1_500)),
+            FlowEvent::ProcessStopped {
+                pid: 42,
+                stop_ts: 2_000,
+            },
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: next.clone(),
+            }),
+            FlowEvent::Closed(key, owned(first, 1, 1_500)),
+            FlowEvent::Opened(key, owned(next, 2, 3_500)),
+        ]
+    );
+}
+
+/// The far end of a connection is named for the process that had its PID when that end
+/// opened, not when the near end did.
+#[test]
+fn the_far_end_of_a_connection_is_named_for_when_it_opened() {
+    let near = test_key(false, 50_045);
+    let far = near.reverse();
+    let (client, gone, server) = (
+        quick("/bin/client", 900),
+        quick("/bin/gone", 500),
+        quick("/bin/server", 3_000),
+    );
+    let open = |key, pid, timestamp| BackendEvent::Opened {
+        key,
+        pid,
+        cookie: None,
+        timestamp,
+    };
+    let published = trace(vec![
+        Event(900, started(10, client.clone())),
+        Event(500, started(20, gone)),
+        Event(1_000, open(near, 10, 1_000)),
+        Event(1_500, stopped(20, 1_500, None)),
+        Event(3_000, started(20, server.clone())),
+        Event(3_500, open(far, 20, 3_500)),
+    ]);
+    let opened: Vec<_> = published
+        .into_iter()
+        .filter(|event| matches!(event, FlowEvent::Opened(..)))
+        .collect();
+    assert_eq!(
+        opened,
+        [
+            FlowEvent::Opened(near, named(10, client, 1_000)),
+            FlowEvent::Opened(far, named(20, server, 3_500)),
+        ]
+    );
+}
+
+/// Clocks disagree by up to a second, so a flow timed just before its process started is
+/// named for it, whether the start arrives first or after.
+#[test]
+fn a_flow_timed_just_before_its_process_started_is_named_for_it() {
+    let (before, after) = (test_key(false, 50_042), test_key(false, 50_043));
+    let process = quick("/bin/process", 1_500);
+    assert_eq!(
+        trace(vec![
+            Event(1_000, opened(before, 1_000)),
+            Event(1_500, started(42, process.clone())),
+            Event(1_500, opened(after, 1_100)),
+            Event(1_600, closed(before, 42, 1_600)),
+        ]),
+        [
+            FlowEvent::Opened(before, meta(42, 1_000)),
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: process.clone(),
+            }),
+            FlowEvent::Opened(after, named(42, process.clone(), 1_100)),
+            FlowEvent::Closed(before, named(42, process, 1_000)),
         ]
     );
 }
@@ -1536,4 +1820,115 @@ fn maintenance_reports_each_loss_once() {
     expected.extend(evicting(MAX_FLOWS + 2));
     expected.extend([overflow(65), eviction(1)]);
     assert!(trace(steps) == expected, "the trace differs");
+}
+
+/// One PID's generations, one after another: each starts, may exec into a second image, and
+/// stops, with its stop reported late or not at all and a second source repeating its start
+/// late; then the PID is reused. Each flow opens and closes within one generation, its events
+/// arrive up to a second late and are timed by a clock that may put them outside its process's
+/// run, though nearer it than its neighbours, and it may take over the tuple of a socket the
+/// generation before opened and never closed. A flow is named for its own generation by start
+/// time and one of its images, keeps that name, and is named whenever it opened before the
+/// table dropped its process; only the latest process with the PID is republished.
+#[test]
+fn a_flow_is_named_for_its_own_generation_of_a_reused_pid() {
+    use proptest::prelude::*;
+    let late = proptest::option::of(0_u64..1_500);
+    let generation = (1_u64..4_000, 1_u64..1_500, proptest::option::of(1_u64..100));
+    let generations = proptest::collection::vec((generation, late.clone(), late), 2..6);
+    let flow = (
+        0_usize..8,
+        0_u64..=100,
+        0_u64..=100,
+        0_u64..=1_000,
+        -999_i64..=999,
+        proptest::bool::ANY,
+    );
+    let flows = proptest::collection::vec(flow, 1..40);
+    let image =
+        |index: usize, exec: bool| format!("/bin/g{index}{}", ["", "-exec"][usize::from(exec)]);
+    proptest!(|(generations in generations, flows in flows)| {
+        let mut spans = Vec::new();
+        let mut start = 1_000;
+        for &((life, gap, _), ..) in &generations {
+            spans.push((start, start + life));
+            start += life + gap;
+        }
+        let mut arrivals = Vec::new();
+        for (index, (&((life, _, exec), stop, again), &(start, end))) in
+            generations.iter().zip(&spans).enumerate()
+        {
+            arrivals.push((start, 0, started(42, quick(&image(index, false), start))));
+            if let Some(percent) = exec {
+                let at = start + life * percent / 100;
+                arrivals.push((at, 0, started(42, quick(&image(index, true), start))));
+            }
+            if let Some(late) = stop {
+                arrivals.push((end + late, 0, stopped(42, end, None)));
+            }
+            if let Some(late) = again {
+                arrivals.push((start + late, 0, started(42, quick(&image(index, false), start))));
+            }
+        }
+        let mut owners = std::collections::HashMap::new();
+        for (flow, &(generation, open, close, late, skew, recycled)) in flows.iter().enumerate() {
+            let index = generation % spans.len();
+            let (start, end) = spans[index];
+            let at = |percent: u64| start + (end - start) * percent / 100;
+            let (open, close) = (at(open.min(close)), at(open.max(close)));
+            let next = |n: usize| spans.get(index + n).map(|&(start, _)| start);
+            // Opened before a third process with the PID dropped this one from the table.
+            let held = next(2).is_none_or(|third| open + late < third);
+            // Before the process started only once the one before reported its stop, while
+            // the table held that one.
+            let earliest = match index.checked_sub(1) {
+                None => start - 999,
+                Some(before) => match generations[before].1 {
+                    Some(stop) if spans[before].1 + stop <= open + late
+                        && next(1).is_none_or(|next| spans[before].1 + stop < next) =>
+                    {
+                        start - ((start - spans[before].1) / 2).min(999)
+                    }
+                    _ => start,
+                },
+            };
+            let latest = end + next(1).map_or(999, |next| ((next - end - 1) / 2).min(999));
+            let clock = |t: u64| t.saturating_add_signed(skew).clamp(earliest, latest);
+            let key = test_key(false, 1_000 + u16::try_from(flow).expect("port"));
+            let cookie = 2 * u64::try_from(flow).expect("flow") + 1;
+            if recycled && let Some(before) = index.checked_sub(1) {
+                let opened_before = spans[before].0;
+                arrivals.push((opened_before, 1, opened_by_socket(key, cookie + 1, opened_before)));
+                owners.insert(cookie + 1, (before, true));
+            }
+            arrivals.push((open + late, 1, opened_by_socket(key, cookie, clock(open))));
+            arrivals.push((close + late, 1, closed(key, 42, clock(close))));
+            owners.insert(cookie, (index, held));
+        }
+        arrivals.sort_by_key(|&(arrival, order, _)| (arrival, order));
+        let steps = arrivals.into_iter().map(|(arrival, _, event)| Event(arrival, event));
+        let (mut names, mut republished) = (std::collections::HashMap::new(), 0);
+        for event in trace(steps.collect()) {
+            let (key, meta) = match event {
+                FlowEvent::ProcessStarted(process) => {
+                    prop_assert!(process.identity.start_ts >= republished, "{process:?}");
+                    republished = process.identity.start_ts;
+                    continue;
+                }
+                FlowEvent::Opened(key, meta) | FlowEvent::Closed(key, meta) => (key, meta),
+                _ => continue,
+            };
+            let cookie = meta.cookie.expect("a cookie").value;
+            let (index, held) = owners[&cookie];
+            let Some(process) = meta.process else {
+                prop_assert!(!held, "{key:?} was not named");
+                continue;
+            };
+            prop_assert_eq!(process.start_ts, spans[index].0, "{:?}", key);
+            let images = [image(index, false), image(index, true)];
+            prop_assert!(images.contains(&process.executable), "{key:?}");
+            let first = names.entry(cookie).or_insert_with(|| process.executable.clone());
+            prop_assert_eq!(&process.executable, first, "{:?} was renamed", key);
+        }
+    });
 }

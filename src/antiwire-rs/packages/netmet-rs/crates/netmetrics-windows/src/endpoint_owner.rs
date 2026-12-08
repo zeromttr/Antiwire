@@ -5,7 +5,7 @@ pub(crate) use netmetrics_core::endpoint_owner::{
     EndpointOwnerFeed, current_endpoint_owner_at, publish, withdraw,
 };
 
-pub(crate) const SYSTEM_PID: u32 = 4;
+pub(crate) use netmetrics_core::WINDOWS_SYSTEM_PID as SYSTEM_PID;
 
 pub(crate) fn trusted_owner(endpoint: LocalEndpoint, pid: u32) -> u32 {
     if pid == SYSTEM_PID && endpoint.address.is_loopback() {

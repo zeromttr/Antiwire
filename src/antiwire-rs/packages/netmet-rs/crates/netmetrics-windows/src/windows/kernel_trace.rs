@@ -4,7 +4,7 @@ use super::network::{ConnIdCache, ProcessAnnouncements, decode_network_event, em
 use super::session::{
     EtwError, KERNEL_TRACE_BUFFER_MB, RunningTrace, report_decode_error_once, start_trace,
 };
-use crate::filetime::{filetime_field, filetime_to_unix_ms};
+use crate::filetime::{event_unix_ms, filetime_field, filetime_to_unix_ms};
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use crate::process_image::{file_name, resolve_process_image};
 use arc_swap::ArcSwap;
@@ -13,7 +13,7 @@ use ferrisetw::provider::{Provider, kernel_providers};
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::KernelTrace;
 use ferrisetw::{EventRecord, GUID};
-use netmetrics_core::{ProcessIdentity, ProcessInfo, Protocol, unix_now_ms};
+use netmetrics_core::{ProcessIdentity, ProcessInfo, Protocol};
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -150,7 +150,6 @@ fn decode_process_event(
         .try_parse::<u32>("ProcessId")
         .or_else(|_| parser.try_parse::<u32>("PID"))
         .unwrap_or_else(|_| record.process_id());
-    let timestamp = unix_now_ms();
     let stopped = matches!(record.opcode(), 2 | 4);
     let executable = parser
         .try_parse::<String>("ImageFileName")
@@ -165,7 +164,9 @@ fn decode_process_event(
     if stopped {
         return Ok(Some(BackendEvent::ProcessStopped {
             pid,
-            timestamp,
+            // The event's own time, in the clock flow events use, not when it was decoded: a
+            // stop decoded late must not cover the flows of a process that took the PID since.
+            timestamp: event_unix_ms(record),
             identity: identity.is_usable().then_some(identity),
         }));
     }

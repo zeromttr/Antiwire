@@ -199,7 +199,7 @@ pub fn enumerate_process_ids() -> Vec<u32> {
 pub fn running_processes(mut seed: impl FnMut(u32, &ResolvedIdentity)) -> super::BootstrapStats {
     let mut stats = super::BootstrapStats::default();
     for pid in enumerate_process_ids() {
-        if pid <= 4 {
+        if !super::has_own_image(pid) {
             continue;
         }
         stats.enumerated += 1;
