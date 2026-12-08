@@ -44,7 +44,6 @@ mod process_resolver {
     /// evict live flows' identities and fall back to repeated `OpenProcess` /
     /// `QueryFullProcessImageNameW` calls.
     pub const PROCESS_CACHE_CAP: u64 = 65_536;
-    pub const PROCESS_DEVICE_MAP_REBUILD_MS: u64 = 60_000;
 }
 
 // ---- FlowTracker ----

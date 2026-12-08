@@ -18,8 +18,8 @@ use moka::sync::Cache;
 
 use crate::sanitize;
 use path::{
-    executable_name, has_path_separators, is_basename_only, is_nt_device_path,
-    is_trusted_process_path, normalize_process_name, nt_path_to_dos_path, placeholder_path,
+    executable_name, has_path_separators, is_basename_only, is_trusted_process_path,
+    normalize_process_name, placeholder_path,
 };
 use stats::{ResolutionCounters, ResolutionFailure};
 use tracked::{TrackedIdentity, TrackedLookup, TrackedProcesses};
@@ -256,30 +256,20 @@ impl ProcessIdentities {
                 self.stats
                     .record_failure(ResolutionFailure::BasenameOnlyImage);
             } else if is_trusted_process_path(path) {
-                let dos_path = nt_path_to_dos_path(path);
-                if is_nt_device_path(&dos_path) {
-                    // The drive map does not know this volume (yet). A verbatim
-                    // NT string would fork a second application row for one file
-                    // the moment the DOS spelling arrives, so fall through to the
-                    // tracked/live sources and retry the conversion there.
-                    self.stats
-                        .record_failure(ResolutionFailure::PathConversionFailed);
-                } else {
-                    let name = meta_name.filter(|value| !value.is_empty()).map_or_else(
-                        || normalize_process_name(&executable_name(&dos_path)),
-                        normalize_process_name,
-                    );
-                    let identity = self.finalize(
-                        pid,
-                        ResolvedIdentity {
-                            path: dos_path,
-                            name,
-                            start_ts: expected_start_ts.unwrap_or(0),
-                        },
-                    );
-                    self.stats.record_authoritative_hit();
-                    return identity;
-                }
+                let name = meta_name.filter(|value| !value.is_empty()).map_or_else(
+                    || normalize_process_name(&executable_name(path)),
+                    normalize_process_name,
+                );
+                let identity = self.finalize(
+                    pid,
+                    ResolvedIdentity {
+                        path: path.to_owned(),
+                        name,
+                        start_ts: expected_start_ts.unwrap_or(0),
+                    },
+                );
+                self.stats.record_authoritative_hit();
+                return identity;
             }
         }
 
@@ -476,9 +466,7 @@ impl ProcessIdentities {
         if let Some(tracked) = tracked {
             return self.tracked_fallback(pid, tracked);
         }
-        if let Some((path, name)) = fallback_from_basename(meta_path, meta_name)
-            .or_else(|| fallback_from_unmapped_nt(meta_path, meta_name))
-        {
+        if let Some((path, name)) = fallback_from_basename(meta_path, meta_name) {
             let identity = self.finalize(
                 pid,
                 ResolvedIdentity {
@@ -572,27 +560,6 @@ fn fallback_from_basename(
     let name = meta_name
         .filter(|value| !value.is_empty())
         .map_or_else(|| normalize_process_name(basename), normalize_process_name);
-    if name.is_empty() {
-        return None;
-    }
-    Some((placeholder_path().to_owned(), name))
-}
-
-/// Name-keyed fallback for an NT device path the drive map cannot convert.
-///
-/// The file is real but its DOS spelling is unknown right now; reporting the
-/// verbatim NT string would fork a second application identity the moment the
-/// DOS spelling arrives. The placeholder is filed under its name's placeholder
-/// row instead, and the conversion is retried while the process is alive.
-fn fallback_from_unmapped_nt(
-    meta_path: Option<&str>,
-    meta_name: Option<&str>,
-) -> Option<(String, String)> {
-    let nt_path = meta_path.filter(|value| is_nt_device_path(value))?;
-    let name = meta_name.filter(|value| !value.is_empty()).map_or_else(
-        || normalize_process_name(&executable_name(nt_path)),
-        normalize_process_name,
-    );
     if name.is_empty() {
         return None;
     }
@@ -774,12 +741,7 @@ mod tests {
         let identities = ProcessIdentities::new();
         let pid = std::process::id();
         let live = live_lookup(pid).expect("own process");
-        identities.process_started(
-            pid,
-            r"\Device\AntiwireBogusVolume\tool.exe",
-            "tool.exe",
-            live.start_ts,
-        );
+        identities.process_started(pid, "", "tool.exe", live.start_ts);
         let (path, _) = resolve(&identities, pid, None, None, Some(live.start_ts));
         assert_eq!(path, live.path);
     }
@@ -1051,23 +1013,6 @@ mod tests {
         let (path, name) = resolve(&identities, pid, None, None, Some(0));
         assert_eq!(path, live.path);
         assert_eq!(name, live.name);
-    }
-
-    #[test]
-    fn unmapped_nt_meta_stays_name_keyed_instead_of_forking() {
-        let identities = ProcessIdentities::new();
-        let pid = 430_001;
-        let (path, name) = resolve(
-            &identities,
-            pid,
-            Some(r"\Device\AntiwireBogusVolume\dir\tool.exe"),
-            Some("tool.exe"),
-            None,
-        );
-        assert_eq!(path, placeholder_path());
-        assert_eq!(name, "tool.exe");
-        // ... and the fallback never caches, so a later conversion still heals.
-        assert!(identities.cache.get(&pid).is_none());
     }
 
     #[test]

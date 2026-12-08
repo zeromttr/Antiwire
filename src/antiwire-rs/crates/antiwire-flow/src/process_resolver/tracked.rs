@@ -8,21 +8,14 @@ use antiwire_tuning::{
 };
 use parking_lot::Mutex;
 
-use super::path::{
-    executable_name, has_path_separators, is_nt_device_path, normalize_process_name,
-    nt_path_to_dos_path, placeholder_path,
-};
-use super::{is_synthetic_path, start_ts_compatible, ResolvedIdentity};
+use super::path::{executable_name, has_path_separators, normalize_process_name, placeholder_path};
+use super::{start_ts_compatible, ResolvedIdentity};
 
 struct TrackedProcess {
     path: String,
     /// Empty only for a stop whose start has not arrived (see
     /// [`TrackedProcesses::stopped_at`]): such an entry names nobody.
     name: String,
-    /// Unconverted NT device path, kept while the drive map does not know the
-    /// volume. Retried on every resolve so a transient map gap heals without
-    /// ever publishing the NT string as its own application identity.
-    raw_nt: Option<String>,
     /// Process creation timestamp, in Unix epoch milliseconds, or zero when the
     /// lifecycle event did not carry one.
     start_ts: u64,
@@ -76,16 +69,13 @@ impl TrackedProcesses {
     pub(super) fn started(
         &self,
         pid: u32,
-        nt_or_dos_path: &str,
+        executable: &str,
         image_file_name: &str,
         start_ts: u64,
     ) -> bool {
         if pid == 0 {
             return false;
         }
-        // Convert before locking: on a device-map miss this queries every drive
-        // letter, which no other lifecycle event should wait behind.
-        let converted = nt_path_to_dos_path(nt_or_dos_path);
         let mut state = self.state.lock();
 
         let (mut stopped_at, mut stop_ts) = (None, 0);
@@ -97,16 +87,8 @@ impl TrackedProcesses {
             }
             if start_ts > 0
                 && existing.start_ts == start_ts
-                && !has_path_separators(nt_or_dos_path)
-                && (has_path_separators(&existing.path) || existing.raw_nt.is_some())
-            {
-                return false;
-            }
-            if start_ts > 0
-                && existing.start_ts == start_ts
-                && !is_synthetic_path(&existing.path)
-                && is_nt_device_path(nt_or_dos_path)
-                && is_nt_device_path(&converted)
+                && !has_path_separators(executable)
+                && has_path_separators(&existing.path)
             {
                 return false;
             }
@@ -125,7 +107,7 @@ impl TrackedProcesses {
             }
         }
 
-        let mut path = converted;
+        let mut path = executable.to_owned();
         if (path.is_empty() || !has_path_separators(&path)) && has_path_separators(image_file_name)
         {
             image_file_name.clone_into(&mut path);
@@ -139,15 +121,7 @@ impl TrackedProcesses {
             return true;
         }
         name = normalize_process_name(&name);
-        // An NT device path the map cannot convert yet must not be stored
-        // verbatim: the DOS spelling arriving later would fork a second
-        // application row for one file. Keep the name-keyed placeholder and
-        // the raw NT string, and retry the conversion on every resolve.
-        let mut raw_nt = None;
         if path.is_empty() {
-            placeholder_path().clone_into(&mut path);
-        } else if is_nt_device_path(&path) {
-            raw_nt = Some(path.clone());
             placeholder_path().clone_into(&mut path);
         }
 
@@ -156,7 +130,6 @@ impl TrackedProcesses {
             TrackedProcess {
                 path,
                 name,
-                raw_nt,
                 start_ts,
                 stopped_at,
                 stop_ts,
@@ -202,7 +175,6 @@ impl TrackedProcesses {
                 TrackedProcess {
                     path: String::new(),
                     name: String::new(),
-                    raw_nt: None,
                     start_ts: 0,
                     stopped_at: Some(Instant::now()),
                     stop_ts,
@@ -224,7 +196,7 @@ impl TrackedProcesses {
         let mut state = self.state.lock();
         let Some(entry) = state
             .entries
-            .get_mut(&pid)
+            .get(&pid)
             .filter(|entry| !entry.name.is_empty())
         else {
             return TrackedLookup::Missing;
@@ -240,17 +212,6 @@ impl TrackedProcesses {
                 state.entries.remove(&pid);
             }
             return TrackedLookup::Recycled;
-        }
-
-        // A previously unconvertible device path may map now (the device map
-        // refreshes independently of lifecycle events). Heal in place so the
-        // next sighting reports the real path instead of forking an identity.
-        if let Some(raw) = &entry.raw_nt {
-            let converted = nt_path_to_dos_path(raw);
-            if !is_nt_device_path(&converted) {
-                entry.path = converted;
-                entry.raw_nt = None;
-            }
         }
 
         let retention = Duration::from_millis(PROCESS_STOP_RETENTION_MS);
@@ -302,16 +263,6 @@ mod tests {
                 .get(&pid)
                 .expect("entry")
                 .stopped_at
-        }
-
-        fn raw_nt(&self, pid: u32) -> Option<String> {
-            self.state
-                .lock()
-                .entries
-                .get(&pid)
-                .expect("entry")
-                .raw_nt
-                .clone()
         }
     }
 
@@ -405,24 +356,6 @@ mod tests {
     }
 
     #[test]
-    fn basename_preserves_unmapped_nt_evidence_and_dos_path_keeps_quality() {
-        let tracked = TrackedProcesses::new();
-        let raw = r"\Device\AntiwireBogusVolume\dir\quick.exe";
-        tracked.started(910_004, raw, "quick.exe", 10_000);
-        tracked.started(910_004, "quick.exe", "quick.exe", 10_000);
-        assert_eq!(tracked.raw_nt(910_004).as_deref(), Some(raw));
-        tracked.started(910_004, r"C:\apps\quick.exe", "quick.exe", 10_000);
-        tracked.started(910_004, raw, "quick.exe", 10_000);
-        assert_eq!(
-            tracked
-                .identity(910_004, Some(10_000))
-                .expect("identity")
-                .path,
-            r"C:\apps\quick.exe"
-        );
-    }
-
-    #[test]
     fn start_replaces_reused_pid() {
         let tracked = TrackedProcesses::new();
         tracked.started(42_002, r"C:\Apps\first.exe", "first.exe", 1_000);
@@ -482,24 +415,6 @@ mod tests {
         assert_eq!(identity.path, "brave.exe");
         assert_eq!(identity.name, "brave.exe");
         assert!(!has_path_separators(&identity.path));
-    }
-
-    #[test]
-    fn unmapped_nt_path_stays_name_keyed_instead_of_forking() {
-        let tracked = TrackedProcesses::new();
-        // `\Device\...` that the drive map cannot convert must never be
-        // stored verbatim: the DOS spelling arriving later would fork a
-        // second application row for one file.
-        tracked.started(
-            42_008,
-            r"\Device\AntiwireBogusVolume\dir\tool.exe",
-            "tool.exe",
-            1_000,
-        );
-        let identity = tracked.identity(42_008, None).expect("tracked");
-        assert_eq!(identity.path, placeholder_path());
-        assert_eq!(identity.name, "tool.exe");
-        assert_eq!(identity.start_ts, 1_000);
     }
 
     #[test]

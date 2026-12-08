@@ -1,14 +1,7 @@
-//! Windows live process lookup and NT device path conversion.
+//! Windows live process lookup.
 
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
-
-use antiwire_tuning::PROCESS_DEVICE_MAP_REBUILD_MS;
-use parking_lot::Mutex;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, GetLastError, FILETIME, HANDLE, WIN32_ERROR};
-use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -16,24 +9,6 @@ use windows::Win32::System::Threading::{
 
 use super::path::{executable_name, normalize_process_name};
 use super::ResolvedIdentity;
-
-/// NT device name to drive letter, e.g. `\Device\HarddiskVolume3` to `C:`.
-type DeviceMap = HashMap<String, String>;
-
-/// The shortest interval between rebuilds forced by a path the map does not
-/// know, so a burst of unmappable paths queries the drive letters once.
-const DEVICE_MAP_MISS_REBUILD: Duration = Duration::from_secs(1);
-
-#[derive(Default)]
-struct DeviceMapState {
-    map: Arc<DeviceMap>,
-    built_at: Option<Instant>,
-}
-
-fn device_map_state() -> &'static Mutex<DeviceMapState> {
-    static STATE: OnceLock<Mutex<DeviceMapState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(DeviceMapState::default()))
-}
 
 const ERROR_ACCESS_DENIED: WIN32_ERROR = WIN32_ERROR(5);
 const ERROR_INSUFFICIENT_BUFFER: WIN32_ERROR = WIN32_ERROR(122);
@@ -320,143 +295,6 @@ impl Drop for ProcessHandleGuard {
     }
 }
 
-/// Converts an NT device path to a DOS path when a drive mapping is known.
-pub fn nt_path_to_dos_path(nt_path: &str) -> String {
-    if nt_path.is_empty() {
-        return String::new();
-    }
-    if let Some(dos_path) = object_alias_to_dos_path(nt_path) {
-        return dos_path;
-    }
-    if !has_prefix_ignore_ascii_case(nt_path, r"\Device\") {
-        return nt_path.to_owned();
-    }
-
-    let map = device_map(Rebuild::WhenStale);
-    if let Some(dos_path) = try_map_device(&map, nt_path) {
-        return dos_path;
-    }
-
-    // A volume mounted since the last rebuild is not in the map yet.
-    let map = device_map(Rebuild::AfterMiss);
-    try_map_device(&map, nt_path).unwrap_or_else(|| nt_path.to_owned())
-}
-
-/// Converts a path in the object manager's `\??\` alias directory, which names
-/// DOS devices directly: `\??\C:\dir` is `C:\dir` and `\??\UNC\server\share`
-/// is `\\server\share`. Any other alias, such as a volume GUID, is left alone.
-fn object_alias_to_dos_path(path: &str) -> Option<String> {
-    if !has_prefix_ignore_ascii_case(path, r"\??\") {
-        return None;
-    }
-    let rest = &path[4..];
-    if has_prefix_ignore_ascii_case(rest, r"UNC\") {
-        return Some(format!(r"\\{}", &rest[4..]));
-    }
-    let bytes = rest.as_bytes();
-    let drive = bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes.get(2), None | Some(b'\\'));
-    drive.then(|| rest.to_owned())
-}
-
-fn has_prefix_ignore_ascii_case(path: &str, prefix: &str) -> bool {
-    path.as_bytes()
-        .get(..prefix.len())
-        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
-}
-
-fn try_map_device(map: &DeviceMap, nt_path: &str) -> Option<String> {
-    let bytes = nt_path.as_bytes();
-    // The map is unordered, so a shorter device that is also a prefix of the
-    // path could win the iteration and shadow the real one. Pick the longest
-    // matching device deterministically.
-    let mut best: Option<(&str, &str)> = None;
-    for (device, drive) in map {
-        if bytes.len() < device.len() {
-            continue;
-        }
-        let prefix_matches = bytes
-            .get(..device.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(device.as_bytes()));
-        if !prefix_matches
-            || (bytes.len() != device.len() && !matches!(bytes.get(device.len()), Some(b'\\')))
-        {
-            continue;
-        }
-        if best.is_none_or(|(best_device, _)| device.len() > best_device.len()) {
-            best = Some((device, drive));
-        }
-    }
-    let (device, drive) = best?;
-    Some(format!("{drive}{}", nt_path.get(device.len()..)?))
-}
-
-/// When [`device_map`] queries the drive letters again.
-#[derive(Clone, Copy)]
-enum Rebuild {
-    /// Once the map is older than the regular rebuild interval.
-    WhenStale,
-    /// After a lookup missed: soon, but at most once per
-    /// [`DEVICE_MAP_MISS_REBUILD`].
-    AfterMiss,
-}
-
-/// Returns the current device map, rebuilding it first when `rebuild` asks.
-#[expect(unsafe_code, reason = "FFI call to QueryDosDeviceW")]
-fn device_map(rebuild: Rebuild) -> Arc<DeviceMap> {
-    let mut state = device_map_state().lock();
-    let max_age = match rebuild {
-        Rebuild::WhenStale => Duration::from_millis(PROCESS_DEVICE_MAP_REBUILD_MS),
-        Rebuild::AfterMiss => DEVICE_MAP_MISS_REBUILD,
-    };
-    if state
-        .built_at
-        .is_some_and(|built_at| built_at.elapsed() < max_age)
-    {
-        return Arc::clone(&state.map);
-    }
-
-    let mut map = HashMap::new();
-    let mut target = [0u16; 300];
-    for letter in b'A'..=b'Z' {
-        let device_name = format!("{}:", letter as char);
-        let mut device_name_wide: Vec<u16> = device_name.encode_utf16().chain([0]).collect();
-        // SAFETY: `device_name_wide` is NUL-terminated and `target` is large enough for sizing.
-        let result = unsafe {
-            QueryDosDeviceW(
-                windows::core::PCWSTR(device_name_wide.as_mut_ptr()),
-                Some(&mut target),
-            )
-        };
-        if result != 0 {
-            let end = target
-                .iter()
-                .position(|&ch| ch == 0)
-                .unwrap_or(target.len());
-            let device = String::from_utf16_lossy(&target[..end]);
-            if !device.is_empty() {
-                register_device(&mut map, device, device_name);
-            }
-        }
-    }
-
-    state.map = Arc::new(map);
-    state.built_at = Some(Instant::now());
-    Arc::clone(&state.map)
-}
-
-/// Records `device -> drive`, keeping the first (canonically lowest) drive letter.
-///
-/// A device can be reachable through more than one drive letter: a mounted
-/// volume also assigned a letter, or a `subst` alias. Overwriting on every
-/// letter let a later, higher letter replace the canonical one and changed the
-/// path string that feeds path-based policy. First mapping wins.
-fn register_device(map: &mut HashMap<String, String>, device: String, drive: String) {
-    map.entry(device).or_insert(drive);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,88 +314,5 @@ mod tests {
         // PID 0 can never be opened: the failure must surface as `None`, never
         // a panic, so callers keep the plain identity.
         assert_eq!(process_command_line(0), None);
-    }
-
-    #[test]
-    fn nt_path_conversion_passes_through_non_device_paths() {
-        assert_eq!(
-            nt_path_to_dos_path(r"C:\already\dos\path.exe"),
-            r"C:\already\dos\path.exe"
-        );
-        assert_eq!(nt_path_to_dos_path(""), "");
-    }
-
-    #[test]
-    fn nt_path_conversion_maps_system_drive_device() {
-        let map = device_map(Rebuild::AfterMiss);
-        let Some((device, drive)) = map.iter().next() else {
-            return;
-        };
-        let nt_path = format!("{device}\\Windows\\System32\\svchost.exe");
-        let dos_path = nt_path_to_dos_path(&nt_path);
-        assert_eq!(dos_path, format!("{drive}\\Windows\\System32\\svchost.exe"));
-    }
-
-    #[test]
-    fn object_alias_paths_convert_to_dos_paths() {
-        assert_eq!(
-            nt_path_to_dos_path(r"\??\C:\Program Files\app.exe"),
-            r"C:\Program Files\app.exe"
-        );
-        assert_eq!(
-            nt_path_to_dos_path(r"\??\unc\server\share\tool.exe"),
-            r"\\server\share\tool.exe"
-        );
-        let volume = r"\??\Volume{00000000-0000-0000-0000-000000000000}\tool.exe";
-        assert_eq!(nt_path_to_dos_path(volume), volume);
-    }
-
-    #[test]
-    fn unmappable_nt_path_is_kept_verbatim() {
-        let path = nt_path_to_dos_path(r"\Device\AntiwireBogusVolume\dir\tool.exe");
-        assert_eq!(path, r"\Device\AntiwireBogusVolume\dir\tool.exe");
-    }
-
-    #[test]
-    fn try_map_device_handles_multibyte_nt_paths() {
-        let mut map = HashMap::new();
-        map.insert(r"\Device\HarddiskVolume3".to_owned(), "C:".to_owned());
-        // The device name is 23 bytes; every boundary in these thirteen
-        // three-byte characters is a multiple of three, so the old prefix slice
-        // at byte 23 split a character.
-        let nt_path = "€€€€€€€€€€€€€";
-        assert_eq!(nt_path.len(), 39);
-        assert!(!nt_path.is_char_boundary(23));
-        assert!(try_map_device(&map, nt_path).is_none());
-    }
-
-    #[test]
-    fn device_registration_keeps_the_first_drive_letter() {
-        let mut map = HashMap::new();
-        register_device(
-            &mut map,
-            r"\Device\HarddiskVolume3".to_owned(),
-            "C:".to_owned(),
-        );
-        register_device(
-            &mut map,
-            r"\Device\HarddiskVolume3".to_owned(),
-            "Z:".to_owned(),
-        );
-        assert_eq!(
-            map.get(r"\Device\HarddiskVolume3").map(String::as_str),
-            Some("C:")
-        );
-    }
-
-    #[test]
-    fn try_map_device_prefers_the_longest_matching_device() {
-        let mut map = HashMap::new();
-        map.insert(r"\Device\A".to_owned(), "C:".to_owned());
-        map.insert(r"\Device\A\B".to_owned(), "D:".to_owned());
-        assert_eq!(
-            try_map_device(&map, r"\Device\A\B\tool.exe"),
-            Some(r"D:\tool.exe".to_owned())
-        );
     }
 }

@@ -108,23 +108,17 @@ pub fn is_trusted_process_path(path: &str) -> bool {
     is_absolute_path(path)
 }
 
-/// Windows executable paths are absolute when they name a DOS drive, a UNC or
-/// device namespace, or an NT device path (`\Device\...`, `\??\...`).
+/// Windows executable paths are absolute when they name a DOS drive or a UNC
+/// or device namespace. netmet gives no NT device path (`\Device\...`).
 #[cfg(windows)]
 fn is_absolute_path(path: &str) -> bool {
     let bytes = path.as_bytes();
-    let nt_device = path
-        .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\Device\"));
-    let nt_alias = path
-        .get(..4)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\??\"));
     let unc_or_device = path.starts_with(r"\\");
     let drive_absolute = bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/');
-    nt_device || nt_alias || unc_or_device || drive_absolute
+    unc_or_device || drive_absolute
 }
 
 /// On Unix an obtainable executable path is always rooted.
@@ -160,20 +154,6 @@ pub fn placeholder_path() -> &'static str {
     BASENAME_FALLBACK_PATH
 }
 
-/// Returns true when `path` is an NT device path whose DOS conversion can fail
-/// when the drive map does not (yet) know the volume.
-///
-/// Such paths must never become their own application identity: the same file
-/// can report as `C:\...` a moment later, which would fork a second row for
-/// one binary. Callers keep the name-keyed placeholder instead and retry the
-/// conversion while the process is alive.
-pub fn is_nt_device_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    let nt_device = bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"\\Device\\");
-    let nt_alias = bytes.len() >= 4 && bytes[..4].eq_ignore_ascii_case(b"\\??\\");
-    nt_device || nt_alias
-}
-
 /// Returns true when `path` is the basename fallback for a process whose name
 /// is known but whose executable path was unreachable.
 ///
@@ -202,18 +182,6 @@ pub fn is_synthetic_path(path: &str) -> bool {
 /// is its own identity: no-owner, exited, and access-denied rows must not merge.
 pub fn is_unknown_placeholder(path: &str) -> bool {
     antiwire_policy::is_unknown_placeholder(path)
-}
-
-/// Converts an NT device path (`\Device\HarddiskVolume3\...`) to a DOS path when possible.
-#[cfg(windows)]
-pub fn nt_path_to_dos_path(nt_path: &str) -> String {
-    super::windows::nt_path_to_dos_path(nt_path)
-}
-
-/// Non-Windows builds pass paths through unchanged.
-#[cfg(not(windows))]
-pub fn nt_path_to_dos_path(path: &str) -> String {
-    path.to_owned()
 }
 
 #[cfg(test)]
@@ -265,18 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn nt_device_paths_are_detected_without_slicing() {
-        assert!(is_nt_device_path(r"\Device\HarddiskVolume3\Windows\a.exe"));
-        assert!(is_nt_device_path(r"\device\HarddiskVolume3\Windows\a.exe"));
-        assert!(is_nt_device_path(r"\??\C:\Windows\a.exe"));
-        assert!(!is_nt_device_path(r"C:\Windows\a.exe"));
-        assert!(!is_nt_device_path(r"\\?\C:\Windows\a.exe"));
-        assert!(!is_nt_device_path(r"\\server\share\a.exe"));
-        assert!(!is_nt_device_path(""));
-        // Byte-level prefix comparison must not panic on multibyte input.
-        assert!(!is_nt_device_path("€€€€€€€€€€€€€"));
-    }
-    #[test]
     fn basename_only_detects_short_names() {
         assert!(is_basename_only("svchost.exe"));
         assert!(!is_basename_only(r"C:\Windows\System32\svchost.exe"));
@@ -327,9 +283,11 @@ mod tests {
         assert!(is_trusted_process_path(r"C:\Windows\System32\svchost.exe"));
         assert!(is_trusted_process_path(r"c:/windows/system32/svchost.exe"));
         assert!(is_trusted_process_path(
+            r"\\?\GLOBALROOT\Device\HarddiskVolume3\Windows\svchost.exe"
+        ));
+        assert!(!is_trusted_process_path(
             r"\Device\HarddiskVolume3\Windows\svchost.exe"
         ));
-        assert!(is_trusted_process_path(r"\??\C:\Windows\svchost.exe"));
         assert!(is_trusted_process_path(r"\\?\C:\Windows\svchost.exe"));
         assert!(is_trusted_process_path(r"\\server\share\tool.exe"));
         assert!(!is_trusted_process_path(r"\Windows\System32\svchost.exe"));

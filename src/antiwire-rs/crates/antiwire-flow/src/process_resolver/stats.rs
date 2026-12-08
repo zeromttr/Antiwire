@@ -27,9 +27,6 @@ pub(crate) enum ResolutionFailure {
     /// A cached, tracked, or live identity existed but its creation timestamp
     /// proved the PID has been recycled onto a different process.
     StartTsMismatch,
-    /// An NT device path could not be converted to a DOS path because the
-    /// drive map does not (yet) know the volume.
-    PathConversionFailed,
 }
 
 /// Cumulative resolution counters.
@@ -48,7 +45,6 @@ pub(crate) struct ResolutionStats {
     pub access_denied: u64,
     pub exited_process: u64,
     pub start_ts_mismatch: u64,
-    pub path_conversion_failed: u64,
 }
 
 /// Live resolution counters for one [`super::ProcessIdentities`].
@@ -63,7 +59,6 @@ pub(crate) struct ResolutionCounters {
     access_denied: AtomicU64,
     exited_process: AtomicU64,
     start_ts_mismatch: AtomicU64,
-    path_conversion_failed: AtomicU64,
 }
 
 impl ResolutionCounters {
@@ -90,7 +85,6 @@ impl ResolutionCounters {
             ResolutionFailure::AccessDenied => &self.access_denied,
             ResolutionFailure::ExitedProcess => &self.exited_process,
             ResolutionFailure::StartTsMismatch => &self.start_ts_mismatch,
-            ResolutionFailure::PathConversionFailed => &self.path_conversion_failed,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -107,7 +101,6 @@ impl ResolutionCounters {
             access_denied: self.access_denied.load(Ordering::Relaxed),
             exited_process: self.exited_process.load(Ordering::Relaxed),
             start_ts_mismatch: self.start_ts_mismatch.load(Ordering::Relaxed),
-            path_conversion_failed: self.path_conversion_failed.load(Ordering::Relaxed),
         }
     }
 }
