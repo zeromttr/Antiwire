@@ -330,7 +330,8 @@ mod tests {
     }
 
     /// A shell that replaces itself with another program keeps its PID and start time,
-    /// and the kernel reports the exec.
+    /// and the kernel reports the exec. macOS's `/bin/sh` first replaces itself with the
+    /// shell it stands for, which is reported the same way when the watch began before it.
     #[test]
     fn a_watched_child_that_execs_is_reported_replaced() {
         let (mut processes, _) = KernelProcesses::new();
@@ -339,10 +340,23 @@ mod tests {
         let before = processes.describe(pid).expect("the shell is running");
         assert_eq!(processes.watch(pid), Watch::Watching);
 
-        let changes = changes_of(&mut processes, pid, |seen| {
-            seen.contains(&ProcessChange::Replaced)
-        });
-        assert_eq!(changes, [ProcessChange::Replaced]);
+        let runs_sleep = |processes: &KernelProcesses| {
+            processes
+                .describe(pid)
+                .is_some_and(|program| program.executable == "/bin/sleep")
+        };
+        let deadline = Instant::now() + WAIT;
+        let mut changes = Vec::new();
+        while (changes.is_empty() || !runs_sleep(&processes)) && Instant::now() < deadline {
+            changes.extend(changes_of(&mut processes, pid, |seen| !seen.is_empty()));
+        }
+        assert!(!changes.is_empty(), "the exec is reported");
+        assert!(
+            changes
+                .iter()
+                .all(|change| *change == ProcessChange::Replaced),
+            "{changes:?}"
+        );
         let after = processes.describe(pid).expect("the program is running");
         assert_eq!(after.start_ts, before.start_ts);
         assert_eq!(after.executable, "/bin/sleep");
