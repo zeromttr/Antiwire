@@ -6,7 +6,9 @@
 //! and anything else that finds the queue full makes the collector wait for
 //! room, as it did before the queue existed. Lifecycle events are never
 //! discarded, because a lost open or close leaves the tracker with a flow it
-//! cannot account for.
+//! cannot account for. The forwarding thread then sends each batch to the
+//! tracker in queue order and waits for channel room, so one queue holds
+//! everything the tracker has not taken yet.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -16,8 +18,6 @@ use netmetrics::FlowConsumer;
 use netmetrics_core::{ByteDelta, FlowEvent, FlowKey};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use tokio::sync::mpsc;
-
-use super::BridgeConsumer;
 
 enum Queued {
     Control(FlowEvent),
@@ -170,21 +170,27 @@ impl CollectorForwarder {
             .name("antiwire-flow-forward".into())
             .spawn(move || {
                 let _close = CloseOnExit(Arc::clone(&worker_shared));
-                let mut consumer = BridgeConsumer::new(tx);
-                loop {
-                    let mut batch = {
+                'forward: loop {
+                    let batch = {
                         let mut queue = worker_shared.queue.lock();
                         while queue.order.is_empty() && !queue.closed {
                             worker_shared.ready.wait(&mut queue);
                         }
-                        if consumer.tx.is_closed() || (queue.closed && queue.order.is_empty()) {
+                        if queue.order.is_empty() {
                             break;
                         }
                         let batch = queue.take_batch();
                         worker_shared.space.notify_all();
                         batch
                     };
-                    consumer.on_batch(&mut batch);
+                    // Sent in queue order, waiting for room: bytes counted
+                    // before a flow's open or close reach the tracker first.
+                    for event in batch {
+                        if tx.blocking_send(event).is_err() {
+                            tracing::debug!("flow bridge receiver closed");
+                            break 'forward;
+                        }
+                    }
                 }
             })?;
         Ok(Self {
@@ -231,6 +237,50 @@ mod tests {
         }
     }
 
+    fn meta() -> FlowMeta {
+        FlowMeta {
+            owner: owner(42, None),
+            open_ts: 0,
+            cookie: None,
+        }
+    }
+
+    /// Bytes counted before a flow's open or close reach the tracker ahead of
+    /// it, and bytes counted after it never merge backwards across it.
+    #[test]
+    fn a_batch_reaches_the_tracker_in_collector_order() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut forwarder = CollectorForwarder::with_capacity(tx, 16).unwrap();
+        let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
+        let mut events = vec![
+            bytes(1),
+            FlowEvent::Opened(key(), meta()),
+            bytes(2),
+            bytes(3),
+            FlowEvent::Closed(key(), meta()),
+        ];
+        forwarder.on_batch(&mut events);
+        assert_eq!(events, []);
+        drop(forwarder);
+
+        let mut seen = Vec::new();
+        while let Some(event) = rx.blocking_recv() {
+            seen.push(event);
+        }
+        assert!(
+            matches!(
+                seen[..],
+                [
+                    FlowEvent::Bytes(_, ByteDelta { sent: 1, .. }),
+                    FlowEvent::Opened(..),
+                    FlowEvent::Bytes(_, ByteDelta { sent: 5, .. }),
+                    FlowEvent::Closed(..),
+                ]
+            ),
+            "got {seen:?}"
+        );
+    }
+
     #[test]
     fn collector_stays_nonblocking_and_final_bytes_precede_close() {
         let (tx, mut rx) = mpsc::channel(1);
@@ -245,14 +295,7 @@ mod tests {
                 },
             )]);
         }
-        forwarder.on_batch(&mut vec![FlowEvent::Closed(
-            key(),
-            FlowMeta {
-                owner: owner(42, None),
-                open_ts: 0,
-                cookie: None,
-            },
-        )]);
+        forwarder.on_batch(&mut vec![FlowEvent::Closed(key(), meta())]);
         drop(forwarder);
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -290,11 +333,7 @@ mod tests {
         let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
         let mut queue = Queue::new(2);
         assert!(queue.push(bytes(1)).is_none());
-        let closed = FlowMeta {
-            owner: owner(42, None),
-            open_ts: 0,
-            cookie: None,
-        };
+        let closed = meta();
         assert!(queue.push(FlowEvent::Closed(key(), closed)).is_none());
         // The flow's close ends merging into its bytes, so these need a slot.
         assert!(matches!(queue.push(bytes(2)), Some(FlowEvent::Bytes(..))));
@@ -333,11 +372,7 @@ mod tests {
                     local_port: port,
                     ..key()
                 },
-                FlowMeta {
-                    owner: owner(42, None),
-                    open_ts: 0,
-                    cookie: None,
-                },
+                meta(),
             )
         };
         assert!(shared.queue.lock().push(opened(1)).is_none());
@@ -387,14 +422,7 @@ mod tests {
                 local_port: port,
                 ..key()
             };
-            forwarder.on_batch(&mut vec![FlowEvent::Opened(
-                key,
-                FlowMeta {
-                    owner: owner(42, None),
-                    open_ts: 0,
-                    cookie: None,
-                },
-            )]);
+            forwarder.on_batch(&mut vec![FlowEvent::Opened(key, meta())]);
         }
         drop(forwarder);
         assert_eq!(receiver.join().unwrap(), (0..200).collect::<Vec<_>>());
