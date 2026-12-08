@@ -1,56 +1,18 @@
 //! Starting the `WinDivert` FLOW listener, starting it again, and stopping it, as
-//! [`crate::set_windivert_enabled`] says.
+//! [`crate::enable_windivert`] and [`crate::disable_windivert`] say.
 
 use crate::divert_error::DivertError;
 use crate::flow_owner::FlowOwnerCache;
+use crate::retry::RetrySchedule;
 use crate::windivert::{self, FlowListener};
 use crate::windivert_opt_in::windivert_enabled;
 use netmetrics_core::DegradeReason;
 use netmetrics_sys::{BackendEvent, BackgroundRead, EventSink};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// The listener's name in the events about it.
 const SOURCE: &str = "windivert-flow";
-/// How long after a start fails, or the listener exits, the next start is tried.
-const FIRST_RETRY: Duration = Duration::from_secs(1);
-/// The longest wait between two starts. A start can ask the package's site for the
-/// archive, so one that keeps failing asks no more than hourly.
-const LONGEST_RETRY: Duration = Duration::from_secs(60 * 60);
-
-/// When to try a start again: [`FIRST_RETRY`] after the first failure, then twice as long
-/// after each further one, up to [`LONGEST_RETRY`].
-#[derive(Debug)]
-struct RetrySchedule {
-    at: Option<Instant>,
-    delay: Duration,
-}
-
-impl Default for RetrySchedule {
-    fn default() -> Self {
-        Self {
-            at: None,
-            delay: FIRST_RETRY,
-        }
-    }
-}
-
-impl RetrySchedule {
-    /// Schedules the next start after a failure at `now`.
-    fn failed(&mut self, now: Instant) {
-        self.at = now.checked_add(self.delay);
-        self.delay = self.delay.saturating_mul(2).min(LONGEST_RETRY);
-    }
-
-    /// Whether a start is due at `now`. A due start is due once.
-    fn due(&mut self, now: Instant) -> bool {
-        let due = self.at.is_some_and(|at| now >= at);
-        if due {
-            self.at = None;
-        }
-        due
-    }
-}
 
 /// Starts the listener, which records into the cache it is given.
 type Start = fn(Arc<Mutex<FlowOwnerCache>>, EventSink) -> Result<FlowListener, DivertError>;
@@ -216,10 +178,11 @@ impl FlowListening {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::set_windivert_enabled;
+    use crate::disable_windivert;
     use crate::windivert_opt_in::testing;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::mpsc::{Receiver, sync_channel};
+    use std::time::Duration;
 
     /// How many starts [`failing_start`] has run.
     static STARTS: AtomicUsize = AtomicUsize::new(0);
@@ -270,7 +233,7 @@ mod tests {
         assert!(events.try_recv().is_err(), "being off is not a failure");
 
         // On: one start, and its failure is reported once.
-        set_windivert_enabled(true);
+        testing::turn_on();
         poll_until_started(&mut listening, &sink, 1);
         let Ok(BackendEvent::Degraded(DegradeReason::SourceUnavailable { source, detail })) =
             events.try_recv()
@@ -288,12 +251,12 @@ mod tests {
         assert!(events.try_recv().is_err());
 
         // Off: nothing more starts.
-        set_windivert_enabled(false);
+        disable_windivert();
         listening.poll(&sink);
         assert_eq!(STARTS.load(Ordering::SeqCst), 1);
 
         // On again: a new start, reported anew.
-        set_windivert_enabled(true);
+        testing::turn_on();
         poll_until_started(&mut listening, &sink, 2);
         assert!(matches!(
             events.try_recv(),
@@ -326,7 +289,7 @@ mod tests {
         let (sink, events) = sink();
         let mut listening = FlowListening::starting_with(owners, refused_once);
 
-        set_windivert_enabled(true);
+        testing::turn_on();
         poll_until_started(&mut listening, &sink, 2);
 
         let Ok(BackendEvent::Degraded(DegradeReason::SourceUnavailable { detail, .. })) =
@@ -352,7 +315,7 @@ mod tests {
         let owners = Arc::new(Mutex::new(FlowOwnerCache::default()));
         let (sink, _events) = sink();
         let mut listening = FlowListening::starting_with(Arc::clone(&owners), failing_start);
-        set_windivert_enabled(true);
+        testing::turn_on();
         listening.poll(&sink);
 
         let key = FlowKey {
@@ -372,33 +335,11 @@ mod tests {
         owners.lock().expect("owners").insert(key, owner, now);
         assert!(owners.lock().expect("owners").lookup(&key, now).is_some());
 
-        set_windivert_enabled(false);
+        disable_windivert();
         listening.poll(&sink);
         assert!(
             owners.lock().expect("owners").lookup(&key, now).is_none(),
             "owners recorded before it was turned off are stale"
         );
-    }
-
-    #[test]
-    fn each_failure_doubles_the_wait_up_to_the_longest() {
-        let start = Instant::now();
-        let mut retry = RetrySchedule::default();
-        assert!(!retry.due(start), "nothing is due before a failure");
-
-        retry.failed(start);
-        assert!(!retry.due(start));
-        assert!(retry.due(start + FIRST_RETRY));
-        assert!(!retry.due(start + FIRST_RETRY), "a due start is due once");
-
-        retry.failed(start);
-        assert!(!retry.due(start + FIRST_RETRY));
-        assert!(retry.due(start + FIRST_RETRY * 2));
-
-        for _ in 0..64 {
-            retry.failed(start);
-        }
-        assert!(!retry.due(start + LONGEST_RETRY / 2));
-        assert!(retry.due(start + LONGEST_RETRY));
     }
 }

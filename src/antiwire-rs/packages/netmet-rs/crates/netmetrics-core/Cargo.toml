@@ -2,9 +2,10 @@
 name = "netmetrics-core"
 description = "Platform-independent flow accounting primitives for netmetrics"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [features]
 # Packet fixtures for the tests of the crates that build on this one.

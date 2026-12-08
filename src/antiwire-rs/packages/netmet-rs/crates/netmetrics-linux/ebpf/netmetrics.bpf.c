@@ -102,9 +102,34 @@ struct recv_args {
     __u8 sender_addr[16];
 };
 
+// How far a UDP send has got, kept in the context its thread stored at entry. A datagram
+// an AF_INET6 socket sends to an IPv4 destination passes through both send functions:
+// udpv6_sendmsg() calls udp_sendmsg() for it, on the same thread and socket
+// (do_udp_sendmsg and the pending AF_INET case in net/ipv6/udp.c). The probes on the two
+// functions share one program pair and one context per thread, so the context says which
+// of the two calls an entry or a return belongs to.
+//
+// A missed return probe leaves its context behind, in any of the three states, and the
+// next entry on the thread replaces it. The one exception is a context left in
+// SEND_ENTERED for the AF_INET6 socket that sends next, which that send's first entry
+// takes for an outer call. If the send makes one call, its bytes are counted under the
+// destination the old context holds; if it makes two, the second entry replaces the
+// context and the outer return is counted as unmatched. The send after that is counted
+// as any other.
+enum send_nesting {
+    // One call has entered.
+    SEND_ENTERED = 0,
+    // udp_sendmsg() has entered inside udpv6_sendmsg(), and neither has returned.
+    SEND_NESTED = 1,
+    // The first of the two calls to return has emitted the bytes.
+    SEND_COUNTED = 2,
+};
+
 struct send_args {
     struct sock *sk;
     __u8 remote_family;
+    // An enum send_nesting. Only UDP sends nest.
+    __u8 nesting;
     __be16 remote_port;
     __u8 remote_addr[16];
 };
@@ -667,6 +692,15 @@ int BPF_KPROBE(
 ) {
     __u64 id = bpf_get_current_pid_tgid();
     emit_owner(sk, PROTO_UDP);
+    struct send_args *entered = bpf_map_lookup_elem(&UDP_SEND_ARGS, &id);
+    if (entered && entered->sk == sk && entered->nesting == SEND_ENTERED &&
+        BPF_CORE_READ(sk, __sk_common.skc_family) == AF_INET6_VALUE) {
+        // udp_sendmsg() inside udpv6_sendmsg(). The context keeps the destination the
+        // outer call was given. This call's is a sockaddr_in, and emit_send() would take
+        // its family for the record, whose local address is the socket's 16-byte one.
+        entered->nesting = SEND_NESTED;
+        return 0;
+    }
     struct send_args args = {.sk = sk};
     capture_msg_name(&args, msg);
     if (bpf_map_update_elem(&UDP_SEND_ARGS, &id, &args, BPF_ANY) != 0)
@@ -675,7 +709,10 @@ int BPF_KPROBE(
 }
 
 SEC("kretprobe/udp_sendmsg")
-// udp_sendmsg() returns int as well: see complete_tcp_sendmsg.
+// udp_sendmsg() returns int as well: see complete_tcp_sendmsg. udpv6_sendmsg() returns
+// what the udp_sendmsg() it called returned, so the first of the two returns counts the
+// send and the second only removes the context. Counting at the first also counts a send
+// whose other return probe was missed.
 int BPF_KRETPROBE(complete_udp_sendmsg, int sent) {
     __u64 id = bpf_get_current_pid_tgid();
     struct send_args *stored = bpf_map_lookup_elem(&UDP_SEND_ARGS, &id);
@@ -683,8 +720,15 @@ int BPF_KRETPROBE(complete_udp_sendmsg, int sent) {
         count_send_diagnostic(SEND_RETURN_CONTEXT_MISSING);
         return 0;
     }
+    if (stored->nesting == SEND_COUNTED) {
+        bpf_map_delete_elem(&UDP_SEND_ARGS, &id);
+        return 0;
+    }
     struct send_args args = *stored;
-    bpf_map_delete_elem(&UDP_SEND_ARGS, &id);
+    if (stored->nesting == SEND_NESTED)
+        stored->nesting = SEND_COUNTED;
+    else
+        bpf_map_delete_elem(&UDP_SEND_ARGS, &id);
     if (sent <= 0)
         return 0;
     return emit_send(&args, PROTO_UDP, sent);

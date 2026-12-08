@@ -8,6 +8,10 @@
 //!
 //! Adding objects needs Administrator: by default only the Administrators group has
 //! `FWPM_ACTRL_ADD` (<https://learn.microsoft.com/windows/win32/fwp/access-control>).
+#![allow(
+    unsafe_code,
+    reason = "this module is the calls into the Windows Filtering Platform"
+)]
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;

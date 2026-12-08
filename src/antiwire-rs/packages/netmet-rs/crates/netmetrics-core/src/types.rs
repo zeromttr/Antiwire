@@ -307,8 +307,6 @@ pub enum DegradeReason {
         /// Decoder or provider name.
         source: String,
     },
-    /// No backend exists for the current target.
-    UnsupportedPlatform,
 }
 
 /// Process identities observed around a DNS operation, with roles kept explicit.

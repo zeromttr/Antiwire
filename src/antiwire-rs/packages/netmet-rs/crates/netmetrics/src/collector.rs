@@ -220,14 +220,12 @@ fn collector_loop(
         Arc::clone(&ingress_dropped),
     );
     let backend_config = BackendConfig {
-        session_name: config.session_name.clone(),
         poll_interval_ms: config.poll_interval_ms,
         dns_hints: config.dns_hints,
     };
     let mut backend = spawn_backend(factory, &backend_config, &sink, stop.clone()).ok();
     let mut restart_at = None;
     let mut consecutive_failures = 0_u32;
-    let mut backend_terminal = false;
     let mut flow_table = FlowTable::new(MAX_FLOWS);
     let mut process_table = ProcessTable::new(config.process_grace_ms, MAX_FLOWS);
     let mut coalescer = IngressCoalescer::new(config.coalesce_interval_ms, COALESCE_BYTE_THRESHOLD);
@@ -310,10 +308,6 @@ fn collector_loop(
                 }
                 process_table = ProcessTable::new(config.process_grace_ms, MAX_FLOWS);
                 if !stop.is_stop_requested() {
-                    let retryable = match &result {
-                        Ok(()) => true,
-                        Err(error) => error.kind != netmetrics_sys::BackendErrorKind::Unsupported,
-                    };
                     let reason = result.as_ref().map_or_else(
                         |error| error.degrade_reason(name),
                         |()| DegradeReason::SessionLost {
@@ -322,22 +316,15 @@ fn collector_loop(
                         },
                     );
                     batch.push(FlowEvent::Degraded { reason });
-                    if retryable {
-                        backend_restarts.fetch_add(1, Ordering::Relaxed);
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        restart_at = Some(next_deadline(
-                            Instant::now(),
-                            restart_backoff(config.watchdog_backoff_ms, consecutive_failures),
-                        ));
-                    } else {
-                        backend_terminal = true;
-                        restart_at = None;
-                    }
+                    backend_restarts.fetch_add(1, Ordering::Relaxed);
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    restart_at = Some(next_deadline(
+                        Instant::now(),
+                        restart_backoff(config.watchdog_backoff_ms, consecutive_failures),
+                    ));
                 }
             }
-        } else if backend.is_none()
-            && !backend_terminal
-            && restart_at.is_none_or(|deadline| Instant::now() >= deadline)
+        } else if backend.is_none() && restart_at.is_none_or(|deadline| Instant::now() >= deadline)
         {
             match spawn_backend(factory, &backend_config, &sink, stop.clone()) {
                 Ok(run) => {
@@ -1781,52 +1768,6 @@ mod tests {
             .position(|event| matches!(event, FlowEvent::Closed(_, _)))
             .expect("generation close");
         assert!(bytes < closed);
-    }
-
-    struct UnsupportedBackend {
-        runs: Arc<AtomicU64>,
-    }
-
-    impl Backend for UnsupportedBackend {
-        fn name(&self) -> &'static str {
-            "unsupported-test"
-        }
-
-        fn run(
-            &mut self,
-            _config: &BackendConfig,
-            _sink: EventSink,
-            _stop: StopFlag,
-        ) -> Result<(), BackendError> {
-            self.runs.fetch_add(1, Ordering::Relaxed);
-            Err(BackendError::new(
-                BackendErrorKind::Unsupported,
-                "test",
-                "unsupported",
-            ))
-        }
-    }
-
-    #[test]
-    fn unsupported_backend_is_terminal_instead_of_retrying_forever() {
-        let runs = Arc::new(AtomicU64::new(0));
-        let factory_runs = Arc::clone(&runs);
-        let mut builder = CollectorBuilder::new();
-        builder.config.watchdog_backoff_ms = 1;
-        builder.config.coalesce_interval_ms = 1;
-        builder.backend_factory = Some(Arc::new(move || {
-            Box::new(UnsupportedBackend {
-                runs: Arc::clone(&factory_runs),
-            })
-        }));
-        let mut collector = builder.build().expect("collector");
-        collector
-            .start(each_event(|_event| {}))
-            .expect("collector start");
-        thread::sleep(Duration::from_millis(30));
-        collector.stop().expect("collector stop");
-        assert_eq!(runs.load(Ordering::Relaxed), 1);
-        assert_eq!(collector.backend_restarts.load(Ordering::Relaxed), 0);
     }
 
     #[test]

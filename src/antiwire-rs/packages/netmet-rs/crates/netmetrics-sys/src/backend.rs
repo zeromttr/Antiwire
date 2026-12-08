@@ -13,8 +13,6 @@ pub const MAX_FLOWS: usize = 65_536;
 /// Platform-neutral subset of collector configuration consumed by backends.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BackendConfig {
-    /// Native session or pin-path name.
-    pub session_name: String,
     /// Fallback polling interval.
     pub poll_interval_ms: u64,
     /// Whether the backend should start its DNS side channel.
@@ -179,8 +177,6 @@ pub enum BackendErrorKind {
     Unavailable,
     /// An established session was lost.
     SessionLost,
-    /// Target is unsupported.
-    Unsupported,
     /// Other I/O error.
     Io,
 }
@@ -224,7 +220,6 @@ impl BackendError {
                 backend: backend.to_owned(),
                 detail: self.detail.clone(),
             },
-            BackendErrorKind::Unsupported => DegradeReason::UnsupportedPlatform,
         }
     }
 }

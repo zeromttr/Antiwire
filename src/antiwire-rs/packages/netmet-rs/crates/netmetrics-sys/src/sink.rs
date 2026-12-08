@@ -363,7 +363,7 @@ mod tests {
         let (sender, _receiver) = sync_channel(1);
         let dropped = Arc::new(AtomicU64::new(0));
         let sink = EventSink::new(sender, dropped);
-        let event = BackendEvent::Degraded(DegradeReason::UnsupportedPlatform);
+        let event = BackendEvent::Degraded(DegradeReason::BufferOverflow { dropped: 1 });
         assert!(sink.emit(event.clone()));
         assert!(!sink.emit(event));
         assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);

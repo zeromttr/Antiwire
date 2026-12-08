@@ -1,12 +1,12 @@
-#![allow(missing_docs, unsafe_code)]
+#![allow(missing_docs)]
 #![cfg(windows)]
 
 //! Elevated Windows ETW integration coverage.
 
 use netmetrics::{Collector, DegradeReason, FlowEvent, FlowKey, Protocol};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -15,25 +15,10 @@ mod common;
 
 const PAYLOAD_LEN: usize = 64 * 1024;
 
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn IsUserAnAdmin() -> i32;
-}
-
-fn assert_elevated() {
-    assert_ne!(
-        // SAFETY: `IsUserAnAdmin` takes no arguments and returns a Boolean value.
-        unsafe { IsUserAnAdmin() },
-        0,
-        "run this ignored test from an elevated Windows shell"
-    );
-}
-
-fn start_collector(label: &str, dns_hints: bool) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
+fn start_collector(dns_hints: bool) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&events);
     let mut collector = Collector::builder()
-        .session_name(format!("{label}-{}", std::process::id()))
         .ignore_loopback(false)
         .dns_hints(dns_hints)
         .coalesce_interval_ms(25)
@@ -51,7 +36,10 @@ fn start_collector(label: &str, dns_hints: bool) -> (Collector, Arc<Mutex<Vec<Fl
     (collector, events)
 }
 
+/// Fails unless the collector read ETW, which it can only when elevated: without
+/// Administrator rights it reports why and lists sockets with IP Helper.
 fn assert_native_etw(events: &[FlowEvent]) {
+    const HINT: &str = "run this ignored test from an elevated Windows shell";
     assert!(
         !events.iter().any(|event| {
             matches!(
@@ -61,7 +49,7 @@ fn assert_native_etw(events: &[FlowEvent]) {
                 }
             )
         }),
-        "ETW reported PermissionDenied: {events:#?}"
+        "ETW reported PermissionDenied; {HINT}: {events:#?}"
     );
     assert!(
         !events.iter().any(|event| {
@@ -72,7 +60,40 @@ fn assert_native_etw(events: &[FlowEvent]) {
                 } if source == "windows-ip-helper"
             )
         }),
-        "collector silently used the IP Helper fallback: {events:#?}"
+        "the collector used the IP Helper fallback; {HINT}: {events:#?}"
+    );
+}
+
+/// [`assert_native_etw`], and that every session the collector started ran until the
+/// collector stopped. The process and DNS sessions report a failed start as `SessionLost`
+/// and an early end as `SourceUnavailable`, while the kernel session goes on counting
+/// bytes. Lost events (`BufferOverflow`) are not a failed session.
+///
+/// `SourceUnavailable` counts only from a source that is a session. The socket-owner tables
+/// report a failed read the same way (`windows-owner-module`), and one failed read costs a
+/// cookie, not a session.
+fn assert_every_session_ran(events: &[FlowEvent]) {
+    /// The sources of `SourceUnavailable` that are ETW sessions, as `netmetrics-windows`
+    /// names them: the run that could not name its sessions, the process session and the
+    /// DNS session.
+    const SESSIONS: [&str; 3] = [
+        "windows-etw-session",
+        "windows-process-image",
+        "windows-dns-client",
+    ];
+    assert_native_etw(events);
+    let failed = |event: &FlowEvent| match event {
+        FlowEvent::Degraded {
+            reason: DegradeReason::SessionLost { .. },
+        } => true,
+        FlowEvent::Degraded {
+            reason: DegradeReason::SourceUnavailable { source, .. },
+        } => SESSIONS.contains(&source.as_str()),
+        _ => false,
+    };
+    assert!(
+        !events.iter().any(failed),
+        "a session failed to start, or ended early: {events:#?}"
     );
 }
 
@@ -86,20 +107,9 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {
     }
 }
 
-/// Proves that elevated kernel ETW reports a precise TCP tuple, PID, byte
-/// deltas, and process lifecycle instead of falling back to IP Helper.
-#[test]
-#[ignore = "requires Windows sudo or another elevated Windows runner"]
-fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
-    assert_elevated();
-    let (mut collector, events) = start_collector("netmetrics-kernel-test", false);
-
-    let mut child = Command::new("cmd.exe")
-        .args(["/D", "/C", "ping -n 2 127.0.0.1 >NUL"])
-        .spawn()
-        .expect("spawn child process");
-    let child_pid = child.id();
-
+/// Sends [`PAYLOAD_LEN`] bytes over a new loopback TCP connection and returns the flow as
+/// the client sees it.
+fn send_loopback_payload() -> FlowKey {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
     let server_address = listener.local_addr().expect("server address");
     let server = thread::spawn(move || {
@@ -108,29 +118,58 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
     });
     let mut client = TcpStream::connect(server_address).expect("connect");
     let client_address = client.local_addr().expect("client address");
-    let expected = FlowKey {
-        protocol: Protocol::Tcp,
-        local_addr: client_address.ip(),
-        local_port: client_address.port(),
-        remote_addr: server_address.ip(),
-        remote_port: server_address.port(),
-    };
     client
         .write_all(&vec![7_u8; PAYLOAD_LEN])
         .expect("write payload");
     drop(client);
     server.join().expect("server");
+    FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: client_address.ip(),
+        local_port: client_address.port(),
+        remote_addr: server_address.ip(),
+        remote_port: server_address.port(),
+    }
+}
+
+/// The bytes `events` count as sent on `flow`.
+fn sent_bytes(events: &[FlowEvent], flow: &FlowKey) -> u64 {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::Bytes(key, delta) if key == flow => Some(delta.sent),
+            _ => None,
+        })
+        .fold(0_u64, u64::saturating_add)
+}
+
+/// Waits for a collector to count the whole payload as sent on `flow`, and returns what
+/// it counted.
+fn wait_for_payload(events: &Mutex<Vec<FlowEvent>>, flow: &FlowKey) -> u64 {
+    let sent = || sent_bytes(&events.lock().expect("events"), flow);
+    wait_until(Duration::from_secs(8), || sent() >= PAYLOAD_LEN as u64);
+    sent()
+}
+
+/// Proves that elevated kernel ETW reports a precise TCP tuple, PID, byte
+/// deltas, and process lifecycle instead of falling back to IP Helper.
+#[test]
+#[ignore = "requires Windows sudo or another elevated Windows runner"]
+fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
+    let (mut collector, events) = start_collector(false);
+
+    let mut child = Command::new("cmd.exe")
+        .args(["/D", "/C", "ping -n 2 127.0.0.1 >NUL"])
+        .spawn()
+        .expect("spawn child process");
+    let child_pid = child.id();
+
+    let expected = send_loopback_payload();
     assert!(child.wait().expect("wait for child").success());
 
     wait_until(Duration::from_secs(8), || {
         let events = events.lock().expect("events");
-        let sent = events
-            .iter()
-            .filter_map(|event| match event {
-                FlowEvent::Bytes(key, delta) if *key == expected => Some(delta.sent),
-                _ => None,
-            })
-            .fold(0_u64, u64::saturating_add);
+        let sent = sent_bytes(&events, &expected);
         let process_started = events
             .iter()
             .any(|event| matches!(event, FlowEvent::ProcessStarted(info) if info.pid == child_pid));
@@ -149,13 +188,7 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
         ),
         "missing attributed TCP open for {expected:?}: {events:#?}"
     );
-    let sent = events
-        .iter()
-        .filter_map(|event| match event {
-            FlowEvent::Bytes(key, delta) if *key == expected => Some(delta.sent),
-            _ => None,
-        })
-        .fold(0_u64, u64::saturating_add);
+    let sent = sent_bytes(&events, &expected);
     assert!(
         sent >= PAYLOAD_LEN as u64,
         "expected at least {PAYLOAD_LEN} sent bytes for {expected:?}, observed {sent}"
@@ -192,8 +225,7 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
 #[test]
 #[ignore = "requires Windows sudo, DNS access, and an elevated Windows runner"]
 fn elevated_dns_etw_emits_resolved_answers() {
-    assert_elevated();
-    let (mut collector, events) = start_collector("netmetrics-dns-test", true);
+    let (mut collector, events) = start_collector(true);
     let caller_pid = std::process::id();
     let queries = ["example.com", "iana.org", "one.one.one.one"];
     let mut resolved = false;
@@ -240,5 +272,116 @@ fn elevated_dns_etw_emits_resolved_answers() {
             )
         }),
         "no DNS query event kept this process as both its logging and requesting process: {events:#?}"
+    );
+}
+
+/// Proves that two collectors in one process, with nothing configured to tell them apart,
+/// each run their own kernel, process and DNS sessions: both count the same transfer,
+/// stopping one leaves the other counting, and no session of either fails.
+#[test]
+#[ignore = "requires an elevated Windows shell; runs two collectors' ETW sessions at once"]
+fn elevated_two_collectors_in_one_process_both_count_bytes() {
+    let (mut first, first_events) = start_collector(true);
+    let (mut second, second_events) = start_collector(true);
+
+    let together = send_loopback_payload();
+    let first_together = wait_for_payload(&first_events, &together);
+    let second_together = wait_for_payload(&second_events, &together);
+    second.stop().expect("stop the second collector");
+    let alone = send_loopback_payload();
+    let first_alone = wait_for_payload(&first_events, &alone);
+    first.stop().expect("stop the first collector");
+
+    assert_every_session_ran(&first_events.lock().expect("events"));
+    assert_every_session_ran(&second_events.lock().expect("events"));
+    assert!(
+        first_together >= PAYLOAD_LEN as u64,
+        "the first collector counted {first_together} bytes while the second ran"
+    );
+    assert!(
+        second_together >= PAYLOAD_LEN as u64,
+        "the second collector counted {second_together} bytes while the first ran"
+    );
+    assert!(
+        first_alone >= PAYLOAD_LEN as u64,
+        "the first collector counted {first_alone} bytes after the second stopped"
+    );
+}
+
+/// Set in the second process of [`elevated_two_processes_both_count_bytes`].
+const SECOND_PROCESS_ENV: &str = "NETMETRICS_NATIVE_WINDOWS_SECOND_PROCESS";
+/// What the second process writes before the bytes it counted.
+const SECOND_PROCESS_COUNTED: &str = "netmetrics-second-process-counted: ";
+
+/// Proves that collectors in two processes run at once: each counts a transfer while the
+/// other's sessions are running, the first still counts after the second has stopped, and
+/// no kernel, process or DNS session of either fails.
+///
+/// The second process is this test binary running this test with [`SECOND_PROCESS_ENV`]
+/// set. It starts the same collector as the first, counts a transfer, reports the count,
+/// and keeps its collector running until its input closes.
+#[test]
+#[ignore = "requires an elevated Windows shell; runs ETW sessions in this process and in a child"]
+fn elevated_two_processes_both_count_bytes() {
+    let (mut collector, events) = start_collector(true);
+
+    if std::env::var_os(SECOND_PROCESS_ENV).is_some() {
+        let counted = wait_for_payload(&events, &send_loopback_payload());
+        println!("{SECOND_PROCESS_COUNTED}{counted}");
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).expect("wait for the input");
+        collector.stop().expect("stop");
+        assert_every_session_ran(&events.lock().expect("events"));
+        return;
+    }
+
+    let mut second = Command::new(std::env::current_exe().expect("this test binary"))
+        .args([
+            "--exact",
+            "elevated_two_processes_both_count_bytes",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(SECOND_PROCESS_ENV, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn this test binary as the second process");
+    let mut output = BufReader::new(second.stdout.take().expect("child output")).lines();
+    // The test harness may write the test's name on the same line first.
+    let second_counted: u64 = output
+        .by_ref()
+        .find_map(|line| {
+            let line = line.expect("read the second process's output");
+            let (_, counted) = line.split_once(SECOND_PROCESS_COUNTED)?;
+            Some(counted.trim().parse().expect("a byte count"))
+        })
+        .expect("the second process exited before it counted a transfer");
+
+    let first_while_both_run = wait_for_payload(&events, &send_loopback_payload());
+    drop(second.stdin.take());
+    // Read to the end, so the second process can always write what remains.
+    for line in output {
+        line.expect("read the second process's output");
+    }
+    let second_status = second.wait().expect("wait for the second process");
+    let first_after = wait_for_payload(&events, &send_loopback_payload());
+    collector.stop().expect("stop");
+
+    assert_every_session_ran(&events.lock().expect("events"));
+    assert!(
+        second_status.success(),
+        "the second process failed: {second_status}"
+    );
+    assert!(
+        second_counted >= PAYLOAD_LEN as u64,
+        "the second process counted {second_counted} bytes while the first ran"
+    );
+    assert!(
+        first_while_both_run >= PAYLOAD_LEN as u64,
+        "the first process counted {first_while_both_run} bytes while the second ran"
+    );
+    assert!(
+        first_after >= PAYLOAD_LEN as u64,
+        "the first process counted {first_after} bytes after the second stopped"
     );
 }

@@ -16,9 +16,7 @@ impl FlowConsumer for Printer {
 }
 
 fn main() -> Result<(), MetricsError> {
-    let mut collector = Collector::builder()
-        .session_name(format!("netmetrics-example-{}", std::process::id()))
-        .build()?;
+    let mut collector = Collector::builder().build()?;
     collector.start(Box::new(Printer))?;
     thread::sleep(Duration::from_secs(10));
     collector.stop()

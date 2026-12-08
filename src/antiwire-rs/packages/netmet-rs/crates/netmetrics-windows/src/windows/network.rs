@@ -128,44 +128,63 @@ fn count_owner_evidence(evidence: OwnerEvidence) {
 /// this, further flows are counted in [`OwnerEvidenceStats`] only.
 const DISAGREEMENT_CAP: usize = 128;
 
-static DISAGREEMENTS: Mutex<Vec<OwnerDisagreement>> = Mutex::new(Vec::new());
+/// The flows whose owner sources disagreed since they were last taken. The process has
+/// one, [`DISAGREEMENTS`]; a test that reads what it noted has its own.
+pub(super) struct OwnerDisagreements(Mutex<Vec<OwnerDisagreement>>);
+
+static DISAGREEMENTS: OwnerDisagreements = OwnerDisagreements::new();
 
 /// Takes the flows whose kernel events carried a PID other than the owner
 /// recorded at establishment, seen since the last call.
 #[must_use]
 pub fn take_owner_disagreements() -> Vec<OwnerDisagreement> {
-    std::mem::take(
-        &mut *DISAGREEMENTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner),
-    )
+    DISAGREEMENTS.take()
 }
 
-fn note_disagreement(
-    key: &FlowKey,
-    event_pid: u32,
-    found: &crate::flow_owner::FoundOwner,
-    opcode: u8,
-) {
-    let mut seen = DISAGREEMENTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let same = |noted: &&mut OwnerDisagreement| {
-        noted.key == *key && noted.event_pid == event_pid && noted.recorded_pid == found.owner.pid
-    };
-    if let Some(noted) = seen.iter_mut().find(same) {
-        noted.events += 1;
-    } else if seen.len() < DISAGREEMENT_CAP {
-        seen.push(OwnerDisagreement {
-            key: *key,
-            event_pid,
-            recorded_pid: found.owner.pid,
-            recorded_executable: found.owner.executable.clone(),
-            reversed: found.reversed,
-            record_age_ms: u64::try_from(found.age.as_millis()).unwrap_or(u64::MAX),
-            opcode,
-            events: 1,
-        });
+impl OwnerDisagreements {
+    pub(super) const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    pub(super) fn take(&self) -> Vec<OwnerDisagreement> {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn note(
+        &self,
+        key: &FlowKey,
+        event_pid: u32,
+        found: &crate::flow_owner::FoundOwner,
+        opcode: u8,
+    ) {
+        let mut seen = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let same = |noted: &&mut OwnerDisagreement| {
+            noted.key == *key
+                && noted.event_pid == event_pid
+                && noted.recorded_pid == found.owner.pid
+        };
+        if let Some(noted) = seen.iter_mut().find(same) {
+            noted.events += 1;
+        } else if seen.len() < DISAGREEMENT_CAP {
+            seen.push(OwnerDisagreement {
+                key: *key,
+                event_pid,
+                recorded_pid: found.owner.pid,
+                recorded_executable: found.owner.executable.clone(),
+                reversed: found.reversed,
+                record_age_ms: u64::try_from(found.age.as_millis()).unwrap_or(u64::MAX),
+                opcode,
+                events: 1,
+            });
+        }
     }
 }
 
@@ -330,17 +349,26 @@ pub(super) fn prefer_flow_owner(
     Option<(u32, Option<netmetrics_core::SocketCookie>)>,
     Option<ProcessInfo>,
 ) {
-    prefer_flow_owner_for(0, payload_pid, key, snapshot, flow_owners, now)
+    prefer_flow_owner_for(
+        0,
+        payload_pid,
+        key,
+        snapshot,
+        flow_owners,
+        &OwnerDisagreements::new(),
+        now,
+    )
 }
 
-/// [`prefer_flow_owner`] for an event of kernel type `opcode`, which is noted
-/// when the event's PID and the recorded owner disagree.
-fn prefer_flow_owner_for(
+/// [`prefer_flow_owner`] for an event of kernel type `opcode`, which is noted in
+/// `disagreements` when the event's PID and the recorded owner disagree.
+pub(super) fn prefer_flow_owner_for(
     opcode: u8,
     payload_pid: u32,
     key: &FlowKey,
     snapshot: Option<(u32, Option<netmetrics_core::SocketCookie>)>,
     flow_owners: &Mutex<crate::flow_owner::FlowOwnerCache>,
+    disagreements: &OwnerDisagreements,
     now: Instant,
 ) -> (
     Option<(u32, Option<netmetrics_core::SocketCookie>)>,
@@ -365,7 +393,7 @@ fn prefer_flow_owner_for(
                 count_owner_evidence(OwnerEvidence::DisagreeEventSystem);
             }
             if let Some(found) = &found {
-                note_disagreement(key, event, found, opcode);
+                disagreements.note(key, event, found, opcode);
             }
         }
     }
@@ -454,6 +482,7 @@ pub(super) fn decode_network_event(
         &key,
         snapshot,
         flow_owners,
+        &DISAGREEMENTS,
         now,
     );
     let attribution = connids.observe(parse_connid(&parser), &key, payload_pid, owner, now);

@@ -2,9 +2,8 @@
 
 use super::network::{ConnIdCache, ProcessAnnouncements, decode_network_event, emit_decoded};
 use super::session::{
-    KERNEL_TRACE_BUFFER_MB, ProcessingWorker, RunningTrace, SessionOwners, TraceStartError,
-    etw_trace_properties, failed_start_may_own_session, report_decode_error_once,
-    stop_stale_session,
+    KERNEL_TRACE_BUFFER_MB, ProcessingWorker, RunningTrace, TraceStartError, etw_trace_properties,
+    failed_start_may_own_session, report_decode_error_once, stop_session,
 };
 use crate::filetime::filetime_to_unix_ms;
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
@@ -37,7 +36,6 @@ pub(super) struct KernelTraceState<'a> {
 /// consumes them, so the first attempt cannot be replayed.
 pub(super) fn start_kernel_trace(
     logger_name: &str,
-    owners: &SessionOwners,
     sink: &EventSink,
     state: &KernelTraceState<'_>,
 ) -> Result<RunningTrace<KernelTrace>, TraceStartError> {
@@ -125,7 +123,7 @@ pub(super) fn start_kernel_trace(
         Ok(started) => started,
         Err(error) => {
             if failed_start_may_own_session(&error) {
-                let _ = stop_stale_session(owners, logger_name);
+                let _ = stop_session(logger_name);
             }
             return Err(TraceStartError::Native(error));
         }

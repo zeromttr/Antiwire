@@ -1,16 +1,15 @@
 use super::dns_trace::{DNS_CLIENT_EVENT_IDS, classify_dns_caller};
 use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback};
-#[cfg(target_arch = "x86_64")]
-use super::network::prefer_flow_owner;
 use super::network::{
     CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, DecodedNetwork, NetworkAttribution,
     NetworkClass, PROCESS_REANNOUNCE, ProcessAnnouncements, classify_network_opcode, emit_decoded,
     orient_network_key, tuple_is_reversed,
 };
+#[cfg(target_arch = "x86_64")]
+use super::network::{OwnerDisagreements, prefer_flow_owner, prefer_flow_owner_for};
 use super::session::{
-    LossWatch, ProcessingWorker, SessionLosses, SessionOwner, SessionOwners, classify_trace_error,
-    etw_trace_properties, failed_start_may_own_session, is_session_collision, session_losses,
-    stop_stale_session,
+    LossWatch, ProcessingWorker, SessionLosses, classify_trace_error, etw_trace_properties,
+    failed_start_may_own_session, session_losses,
 };
 use super::*;
 use crate::owner_module::OwnedSocket;
@@ -765,13 +764,10 @@ fn access_errors_are_normalized() {
 }
 
 #[test]
-fn stale_recovery_only_handles_already_existing_sessions() {
-    assert!(is_session_collision(&TraceError::EtwNativeError(
-        EvntraceNativeError::AlreadyExist
-    )));
-    assert!(!is_session_collision(&TraceError::InvalidTraceName));
+fn a_failed_start_may_have_left_a_session_unless_etw_never_saw_the_name() {
     assert!(!failed_start_may_own_session(&TraceError::InvalidTraceName));
-    assert!(!failed_start_may_own_session(&TraceError::EtwNativeError(
+    // The name is this run's alone, so a session that already has it is this run's own.
+    assert!(failed_start_may_own_session(&TraceError::EtwNativeError(
         EvntraceNativeError::AlreadyExist
     )));
     assert!(failed_start_may_own_session(&TraceError::EtwNativeError(
@@ -802,105 +798,47 @@ fn processing_worker_exposes_success_and_failure() {
 }
 
 #[test]
-fn etw_logger_names_stay_inside_the_netmetrics_prefix() {
-    let names = SessionNames::new("Antiwire-Net", true).unwrap();
-    assert_eq!(names.kernel(), "netmetrics-Antiwire-Net");
-    assert_eq!(names.dns(), Some("netmetrics-Antiwire-Net-dns"));
-    let default_names = SessionNames::new("netmetrics", true).unwrap();
-    assert_eq!(default_names.kernel(), "netmetrics");
-    assert_eq!(default_names.dns(), Some("netmetrics-dns"));
-    let owners = SessionOwners::acquire(&names).unwrap();
-    assert_eq!(stop_stale_session(&owners, "NT Kernel Logger"), 4201);
-}
-
-#[test]
-fn derived_aliases_contend_for_the_same_live_owner() {
-    let first = SessionNames::new("owner-alias", true).unwrap();
-    let kernel_alias = SessionNames::new("NETMETRICS-OWNER-ALIAS", false).unwrap();
-    let dns_alias = SessionNames::new("owner-alias-dns", false).unwrap();
-    let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-    let (release_sender, release_receiver) = std::sync::mpsc::channel();
-    let worker = thread::spawn(move || {
-        let _owners = SessionOwners::acquire(&first).expect("first owner");
-        ready_sender.send(()).unwrap();
-        release_receiver.recv().unwrap();
-    });
-    ready_receiver.recv().unwrap();
-    assert!(SessionOwners::acquire(&kernel_alias).is_err());
-    assert!(SessionOwners::acquire(&dns_alias).is_err());
-    release_sender.send(()).unwrap();
-    worker.join().unwrap();
-}
-
-#[test]
-fn live_session_owner_cannot_be_displaced() {
-    let session_name = format!(
-        "netmetrics-owner-test-{}-{}",
-        std::process::id(),
-        unix_now_ms()
-    );
-    let worker_name = session_name.clone();
-    let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-    let (release_sender, release_receiver) = std::sync::mpsc::channel();
-    let worker = thread::spawn(move || {
-        let _owner = SessionOwner::acquire(&worker_name).expect("first owner");
-        ready_sender.send(()).expect("ready signal");
-        release_receiver.recv().expect("release signal");
-    });
-    ready_receiver.recv().expect("owner ready");
-    assert!(SessionOwner::acquire(&session_name).is_err());
-    release_sender.send(()).expect("release owner");
-    worker.join().expect("owner worker");
-    assert!(SessionOwner::acquire(&session_name).is_ok());
-}
-
-#[test]
-fn session_lock_failure_uses_ip_helper_instead_of_exiting() {
-    let session_name = format!(
-        "netmetrics-fallback-{}-{}",
-        std::process::id(),
-        unix_now_ms()
-    );
-    let _owner = SessionOwner::acquire(&session_name).expect("live owner");
-    let (sender, receiver) = std::sync::mpsc::sync_channel(256);
+fn a_failed_etw_start_uses_ip_helper_instead_of_exiting() {
+    let (sender, receiver) = std::sync::mpsc::sync_channel(65_536);
     let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
     let stop = StopFlag::new();
-    let config = BackendConfig {
-        session_name,
-        poll_interval_ms: 250,
-        dns_hints: false,
-    };
     let worker_stop = stop.clone();
-    let worker = thread::spawn(move || WindowsBackend.run(&config, sink, worker_stop));
+    let worker = thread::spawn(move || {
+        let mut reports = Vec::new();
+        let started =
+            start_or_poll_ip_helper(&sink, &worker_stop, Duration::from_millis(250), |report| {
+                reports.push(report);
+                None::<()>
+            });
+        (
+            started.map(|native| native.map(|(native, _)| native)),
+            reports,
+        )
+    });
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut saw_lock_failure = false;
     let mut saw_fallback = false;
-    while Instant::now() < deadline && !(saw_lock_failure && saw_fallback) {
-        let Ok(event) = receiver.recv_timeout(Duration::from_millis(50)) else {
-            continue;
-        };
-        match event {
-            BackendEvent::Degraded(DegradeReason::SourceUnavailable { source, .. })
-                if source == "windows-etw-session" =>
-            {
-                saw_lock_failure = true;
-            }
-            BackendEvent::Degraded(DegradeReason::SnapshotOnly { source })
-                if source == "windows-ip-helper" =>
-            {
-                saw_fallback = true;
-            }
-            _ => {}
-        }
+    while Instant::now() < deadline && !saw_fallback {
+        saw_fallback = matches!(
+            receiver.recv_timeout(Duration::from_millis(50)),
+            Ok(BackendEvent::Degraded(DegradeReason::SnapshotOnly { source }))
+                if source == IP_HELPER_SOURCE
+        );
     }
+    assert!(!worker.is_finished(), "a failed start must not end the run");
     stop.stop();
-    worker
-        .join()
-        .expect("backend thread")
-        .expect("fallback run");
-    assert!(saw_lock_failure, "mutex failure should be reported");
+    let (started, reports) = worker.join().expect("backend thread");
     assert!(saw_fallback, "IP Helper fallback should run");
+    assert_eq!(
+        started.expect("the fallback polls without error"),
+        None,
+        "the run ends only because it was stopped"
+    );
+    assert_eq!(
+        reports,
+        [true],
+        "the first failure is reported, and the next attempt is a minute away"
+    );
 }
 
 #[test]
@@ -953,18 +891,18 @@ fn a_flow_whose_owner_sources_disagree_is_noted_once_with_both_processes() {
         recorded,
     );
     let later = recorded + Duration::from_millis(1_500);
+    // A list of this test's own: the process's one is taken by whoever asks first.
+    let disagreements = OwnerDisagreements::new();
+    let prefer =
+        |event_pid| prefer_flow_owner_for(0, event_pid, &key, None, &cache, &disagreements, later);
     for _ in 0..3 {
-        let (owner, _) = prefer_flow_owner(7_777, &key, None, &cache, later);
+        let (owner, _) = prefer(7_777);
         assert_eq!(owner, None, "the event's own PID still stands");
     }
     // An event that agrees with the record is not a disagreement.
-    let _ = prefer_flow_owner(4_242, &key, None, &cache, later);
+    let _ = prefer(4_242);
 
-    // Other tests share the list; this flow's addresses are its own.
-    let noted: Vec<_> = super::network::take_owner_disagreements()
-        .into_iter()
-        .filter(|noted| noted.key == key)
-        .collect();
+    let noted = disagreements.take();
     assert_eq!(noted.len(), 1, "{noted:?}");
     let noted = &noted[0];
     assert_eq!((noted.event_pid, noted.recorded_pid), (7_777, 4_242));
@@ -1012,11 +950,11 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
     let (owner, _) = prefer_flow_owner(0, &server_side, table, &cache, now);
     assert_eq!(owner, table, "the socket table still answers for this end");
 
-    let _ = prefer_flow_owner(21_612, &server_side, None, &cache, now);
-    assert!(
-        super::network::take_owner_disagreements()
-            .iter()
-            .all(|noted| noted.key != server_side),
+    let disagreements = OwnerDisagreements::new();
+    let _ = prefer_flow_owner_for(0, 21_612, &server_side, None, &cache, &disagreements, now);
+    assert_eq!(
+        disagreements.take(),
+        [],
         "two ends with two owners do not disagree"
     );
 

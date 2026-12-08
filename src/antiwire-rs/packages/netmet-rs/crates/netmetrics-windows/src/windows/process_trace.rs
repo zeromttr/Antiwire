@@ -2,10 +2,10 @@
 //! image query can lose a race with process exit, and process stops with the
 //! creation time that says which process with a reused PID ended.
 use super::kernel_trace::process_create_time;
+use super::orphan_sweep::start_sweeping_orphans;
 use super::session::{
-    ProcessingWorker, RunningTrace, SIDE_TRACE_BUFFER_MB, SessionOwners, TraceStartError,
-    classify_trace_error, etw_trace_properties, failed_start_may_own_session,
-    report_decode_error_once, start_clearing_stale_session, stop_stale_session,
+    ProcessingWorker, RunningTrace, SIDE_TRACE_BUFFER_MB, TraceStartError, classify_trace_error,
+    etw_trace_properties, failed_start_may_own_session, report_decode_error_once, stop_session,
 };
 use crate::filetime::filetime_to_unix_ms;
 use ferrisetw::EventRecord;
@@ -22,20 +22,14 @@ const PROCESS_GUID: &str = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716";
 const PROCESS_START: u16 = 1;
 const PROCESS_STOP: u16 = 2;
 
-pub(super) fn start(
-    name: &str,
-    owners: &SessionOwners,
-    sink: &EventSink,
-) -> Result<RunningTrace<UserTrace>, BackendError> {
-    start_clearing_stale_session(owners, name, || build(name, owners, sink))
+/// Starts the process-image trace. When no more sessions can enable the provider, it stops
+/// the sessions dead collectors left behind and tries once more.
+pub(super) fn start(name: &str, sink: &EventSink) -> Result<RunningTrace<UserTrace>, BackendError> {
+    start_sweeping_orphans(|| build(name, sink))
         .map_err(|detail| classify_trace_error("process image ETW", &detail))
 }
 
-fn build(
-    name: &str,
-    owners: &SessionOwners,
-    sink: &EventSink,
-) -> Result<RunningTrace<UserTrace>, TraceStartError> {
+fn build(name: &str, sink: &EventSink) -> Result<RunningTrace<UserTrace>, TraceStartError> {
     let sink = sink.clone();
     let errors = Arc::new(AtomicU64::new(0));
     let callback =
@@ -59,7 +53,7 @@ fn build(
         .start()
         .map_err(|error| {
             if failed_start_may_own_session(&error) {
-                let _ = stop_stale_session(owners, name);
+                let _ = stop_session(name);
             }
             TraceStartError::Native(error)
         })?;
@@ -156,7 +150,7 @@ fn filetime_field(parser: &Parser<'_, '_>, field: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_names::SessionNames;
+    use crate::session_names::{SessionNames, SessionOwnerId};
     use std::process::{Command, Stdio};
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -164,12 +158,10 @@ mod tests {
     #[test]
     #[ignore = "requires Administrator; starts its own process-image ETW session"]
     fn exited_process_start_retains_full_image_path() {
-        let names =
-            SessionNames::new(&format!("image-test-{}", std::process::id()), false).expect("names");
-        let owners = SessionOwners::acquire(&names).expect("own test session");
+        let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
         let (sender, receiver) = mpsc::sync_channel(1024);
         let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
-        let trace = start(names.process(), &owners, &sink).expect("process trace");
+        let trace = start(names.process(), &sink).expect("process trace");
         assert!(
             crate::windows::session::session_losses(names.process()).is_some(),
             "a running session's statistics can be queried by its name"
@@ -220,12 +212,10 @@ mod tests {
     fn exited_process_stop_names_its_creation_time() {
         use netmetrics_core::{ProcessTable, StopOutcome};
 
-        let names = SessionNames::new(&format!("image-stop-test-{}", std::process::id()), false)
-            .expect("names");
-        let owners = SessionOwners::acquire(&names).expect("own test session");
+        let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
         let (sender, receiver) = mpsc::sync_channel(1024);
         let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
-        let trace = start(names.process(), &owners, &sink).expect("process trace");
+        let trace = start(names.process(), &sink).expect("process trace");
         let executable = std::env::current_exe().expect("test executable");
         let mut child = Command::new(&executable)
             .arg("--help")

@@ -197,6 +197,7 @@ mod tests {
     }
 
     /// Adds a live process called `name` that started ten seconds after boot.
+    #[expect(unsafe_code, reason = "calls sysconf(3)")]
     fn add_process(root: &Path, pid: u32, name: &str) {
         // SAFETY: sysconf with _SC_CLK_TCK has no pointer arguments or side effects.
         let ticks_per_second =

@@ -1,10 +1,10 @@
 //! DNS-Client tracing, caller recovery, and DNS answer decoding.
 
 use super::dns_flush::DnsFlusher;
+use super::orphan_sweep::start_sweeping_orphans;
 use super::session::{
-    ProcessingWorker, RunningTrace, SIDE_TRACE_BUFFER_MB, SessionOwners, TraceStartError,
-    classify_trace_error, etw_trace_properties, failed_start_may_own_session,
-    report_decode_error_once, start_clearing_stale_session, stop_stale_session,
+    ProcessingWorker, RunningTrace, SIDE_TRACE_BUFFER_MB, TraceStartError, classify_trace_error,
+    etw_trace_properties, failed_start_may_own_session, report_decode_error_once, stop_session,
 };
 use crate::filetime::filetime_to_unix_ms;
 use ferrisetw::EventRecord;
@@ -82,15 +82,10 @@ impl DnsTrace {
     }
 }
 
-/// Starts the DNS-Client trace, clearing a stale session of the same name first.
-///
-/// Shares the kernel session's failure mode: the name outlives the process that registered it.
-pub(super) fn start_dns_trace(
-    name: &str,
-    owners: &SessionOwners,
-    sink: &EventSink,
-) -> Result<DnsTrace, BackendError> {
-    let trace = start_clearing_stale_session(owners, name, || build_dns_trace(name, owners, sink))
+/// Starts the DNS-Client trace. When no more sessions can enable the provider, it stops the
+/// sessions dead collectors left behind and tries once more.
+pub(super) fn start_dns_trace(name: &str, sink: &EventSink) -> Result<DnsTrace, BackendError> {
+    let trace = start_sweeping_orphans(|| build_dns_trace(name, sink))
         .map_err(|detail| classify_trace_error("DNS-Client ETW", &detail))?;
     Ok(DnsTrace {
         flusher: DnsFlusher::start(name),
@@ -100,7 +95,6 @@ pub(super) fn start_dns_trace(
 
 fn build_dns_trace(
     name: &str,
-    owners: &SessionOwners,
     sink: &EventSink,
 ) -> Result<RunningTrace<UserTrace>, TraceStartError> {
     let decode_errors = Arc::new(AtomicU64::new(0));
@@ -132,7 +126,7 @@ fn build_dns_trace(
         Ok(started) => started,
         Err(error) => {
             if failed_start_may_own_session(&error) {
-                let _ = stop_stale_session(owners, name);
+                let _ = stop_session(name);
             }
             return Err(TraceStartError::Native(error));
         }

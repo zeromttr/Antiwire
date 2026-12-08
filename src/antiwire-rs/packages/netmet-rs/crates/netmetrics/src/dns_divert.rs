@@ -8,9 +8,30 @@
 //! Windows without it cannot: redirecting needs a kernel driver there. It refuses the
 //! traffic instead, so a program that names its own resolver fails to resolve where
 //! elsewhere it would get the stub's answer. See [`start`].
+//!
+//! # The state directory
+//!
+//! [`start`] and [`clear_leftover`] take the directory the divert keeps its state in: what a
+//! later process needs to finish removing a divert that this one leaves behind. This library
+//! chooses no directory of its own, and reads no environment variable to find one.
+//!
+//! Only macOS keeps anything there today: the token of the pf reference the divert holds
+//! (`pfctl -E`), in the file `pf-enable-token`, for as long as it holds it. A process that
+//! ends without dropping its divert leaves pf enabled on that reference, and
+//! [`clear_leftover`], given the same directory, releases it. The directory must exist, or
+//! nothing is recorded. Name one that only root can write to: what the file holds is
+//! released with `pfctl -X`, and only a decimal token is taken from it.
+//!
+//! Every platform refuses a path that is not absolute, so that a mistake shows wherever it
+//! is made.
+
+use std::path::Path;
 
 pub use netmetrics_core::DivertEvent;
 use netmetrics_core::{LocalEndpoint, Protocol};
+
+/// What the errors call the directory [`start`] and [`clear_leftover`] are given.
+const STATE_DIRECTORY: &str = "divert state directory";
 
 /// Returns the original local endpoint behind a Windows DNS redirect.
 ///
@@ -50,17 +71,23 @@ impl std::fmt::Debug for DnsDivert {
 
 /// Installs the divert, replacing anything a previous process left behind.
 ///
+/// `state_directory` is where the divert keeps its state: see [the module](self). Give
+/// [`clear_leftover`] the same directory.
+///
 /// `report` hears, on a thread the divert owns, each time the divert stops
 /// working after a successful start ([`DivertEvent::Lost`]), each time it works
 /// again ([`DivertEvent::Restored`]), and when putting it back failed
 /// ([`DivertEvent::RestoreFailed`]); in between, DNS that bypasses the stub is
-/// not redirected. On Windows that is the packet reader stopping and reopening.
+/// not redirected. On Windows that is the packet reader stopping and reopening:
+/// after a second, then after twice as long each time that fails, up to an hour,
+/// and not again after a failure that cannot pass, as when `WinDivert` has been
+/// turned off since. The divert then stays lost until it is dropped.
 /// On Linux and macOS, where any root process can remove kernel rules, the
 /// divert checks its rules every five seconds and puts them back
 /// when they are removed, emptied or, on macOS, pf is switched off.
 ///
 /// On Windows the form is chosen when this is called. With `WinDivert` turned on
-/// ([`crate::windivert::set_enabled`]), which only `x86_64` can do, bypassing DNS is sent
+/// (`windivert::enable`), which only `x86_64` can do, bypassing DNS is sent
 /// to the stub. Otherwise filters in the Windows Filtering Platform refuse outbound TCP
 /// and UDP to ports 53 and 853 for every program but this one and the service host that
 /// runs the system resolver, loopback excepted; no driver is involved, and Windows deletes
@@ -70,28 +97,22 @@ impl std::fmt::Debug for DnsDivert {
 ///
 /// # Errors
 ///
-/// Returns an error when the platform filter cannot be installed. The caller should keep
-/// resolving through the stub; a missing divert is not fatal.
-pub fn start(report: impl Fn(DivertEvent) + Send + 'static) -> Result<DnsDivert, String> {
-    clear_leftover();
-    install(Box::new(report))
-}
-
-#[cfg(windows)]
-fn install(report: netmetrics_core::DivertReport) -> Result<DnsDivert, String> {
+/// Returns an error when `state_directory` is not an absolute path, in which case what a
+/// previous process left behind is still removed and nothing is installed, and when the
+/// platform filter cannot be installed. The caller should keep resolving through the stub;
+/// a missing divert is not fatal.
+pub fn start(
+    state_directory: &Path,
+    report: impl Fn(DivertEvent) + Send + 'static,
+) -> Result<DnsDivert, String> {
+    clear_leftover(state_directory)?;
+    let report: netmetrics_core::DivertReport = Box::new(report);
+    #[cfg(windows)]
     let inner = netmetrics_windows::install_dns_divert(report)?;
-    Ok(DnsDivert { _inner: inner })
-}
-
-#[cfg(target_os = "linux")]
-fn install(report: netmetrics_core::DivertReport) -> Result<DnsDivert, String> {
+    #[cfg(target_os = "linux")]
     let inner = netmetrics_linux::install_dns_divert(report)?;
-    Ok(DnsDivert { _inner: inner })
-}
-
-#[cfg(target_os = "macos")]
-fn install(report: netmetrics_core::DivertReport) -> Result<DnsDivert, String> {
-    let inner = netmetrics_macos::install_dns_divert(report)?;
+    #[cfg(target_os = "macos")]
+    let inner = netmetrics_macos::install_dns_divert(state_directory, report)?;
     Ok(DnsDivert { _inner: inner })
 }
 
@@ -111,9 +132,42 @@ pub fn exempt_socket(socket: &impl std::os::fd::AsFd) -> std::io::Result<()> {
 }
 
 /// Removes a divert left behind after a crash or an already-finished session.
-pub fn clear_leftover() {
+///
+/// `state_directory` is the one [`start`] was given: see [the module](self). On macOS the
+/// pf reference recorded there is released, and its record removed.
+///
+/// # Errors
+///
+/// When `state_directory` is not an absolute path. The rules are removed all the same; what
+/// is left then is a pf reference recorded on macOS, which is not looked for.
+pub fn clear_leftover(state_directory: &Path) -> Result<(), String> {
+    let checked = netmetrics_sys::require_absolute(state_directory, STATE_DIRECTORY);
     #[cfg(target_os = "linux")]
     netmetrics_linux::clear_dns_divert();
     #[cfg(target_os = "macos")]
-    netmetrics_macos::clear_dns_divert();
+    netmetrics_macos::clear_dns_divert(checked.is_ok().then_some(state_directory));
+    checked
+}
+
+/// Windows keeps nothing in the state directory, and leaves nothing behind for
+/// [`clear_leftover`] to remove, so these calls change nothing on the host there. On Linux and
+/// macOS they would remove the divert of a daemon running beside the tests.
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_state_directory_that_is_not_absolute_is_refused() {
+        for path in ["", "state", r"..\state", "C:state", r"\state"] {
+            let refused = clear_leftover(Path::new(path)).expect_err(path);
+            assert!(refused.contains("divert state directory"), "{refused}");
+            let refused = start(Path::new(path), |_| ()).expect_err(path);
+            assert!(refused.contains("divert state directory"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_absolute_state_directory_is_taken() {
+        clear_leftover(&std::env::temp_dir()).expect("an absolute directory");
+    }
 }

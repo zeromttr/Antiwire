@@ -5,7 +5,10 @@ use super::packet::{
 };
 use super::*;
 use socket2::{Domain, Socket, Type};
+use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
+use std::sync::mpsc;
+use std::thread;
 
 static DIVERT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -433,6 +436,117 @@ fn redirect_alias_does_not_claim_an_existing_wildcard_client_port() {
     assert_ne!(
         port, client_port,
         "a redirect alias must not steal a live direct client's source port"
+    );
+}
+
+/// Opening the handle can take minutes, when the package has to be downloaded first, and
+/// the DNS listener asks for the origin of every query it receives meanwhile.
+#[test]
+fn a_query_origin_is_answered_while_the_divert_is_still_opening() {
+    let _guard = DIVERT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let (opening, is_opening) = mpsc::channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    let install = thread::spawn(move || {
+        install_with(
+            move || {
+                opening.send(()).expect("the test waits for the open");
+                let _ = finished.recv();
+                Err(DivertError::lasting("the test opens no driver"))
+            },
+            Box::new(|_| {}),
+        )
+        .map(drop)
+    });
+    is_opening
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the install reached its open");
+
+    let (answer, answered) = mpsc::channel();
+    let lookup = thread::spawn(move || {
+        let stub_client = LocalEndpoint {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 50_000,
+        };
+        let _ = answer.send(original_endpoint(Protocol::Udp, stub_client));
+    });
+    let origin = answered.recv_timeout(Duration::from_secs(5));
+    finish.send(()).expect("the open is still waiting");
+    lookup.join().expect("lookup");
+
+    assert_eq!(
+        install.join().expect("install"),
+        Err("the test opens no driver".to_owned())
+    );
+    assert_eq!(origin, Ok(None), "the lookup waited for the open to finish");
+}
+
+/// `WinDivert` turned off, and a driver that refuses this process, fail the same way at
+/// every attempt.
+#[test]
+fn a_reopen_that_cannot_pass_is_tried_once() {
+    let refusals: [fn() -> DivertError; 2] = [DivertError::turned_off, || {
+        DivertError::lasting("WinDivertOpen failed: access is denied")
+    }];
+    for refusal in refusals {
+        let supervisor = Supervisor::default();
+        let attempts = Cell::new(0_u32);
+        let reported = RefCell::new(Vec::new());
+        let reopened = reopen(
+            &supervisor,
+            &mut RetrySchedule::new(Duration::from_millis(1), Duration::from_millis(4)),
+            || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 3 {
+                    // Ends a supervisor that keeps trying, so that this test ends too.
+                    supervisor.lock().stopping = true;
+                }
+                Err::<(), _>(refusal())
+            },
+            &|event| reported.borrow_mut().push(event),
+        );
+        assert_eq!(reopened, None);
+        assert_eq!(attempts.get(), 1, "{}", refusal());
+        assert_eq!(
+            reported.into_inner(),
+            [DivertEvent::RestoreFailed(format!(
+                "WinDivert could not reopen, and it is not tried again: {}",
+                refusal()
+            ))]
+        );
+    }
+}
+
+/// A failure that can pass, as when the package's site cannot be reached, is tried
+/// again, after a wait twice as long as the last.
+#[test]
+fn a_reopen_that_can_pass_is_tried_until_it_opens() {
+    let supervisor = Supervisor::default();
+    let attempts = Cell::new(0_u32);
+    let reported = RefCell::new(Vec::new());
+    let mut retry = RetrySchedule::new(Duration::from_millis(1), Duration::from_secs(1));
+    let reopened = reopen(
+        &supervisor,
+        &mut retry,
+        || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() < 3 {
+                Err(DivertError::passing("the site cannot be reached"))
+            } else {
+                Ok(attempts.get())
+            }
+        },
+        &|event| reported.borrow_mut().push(event),
+    );
+    assert_eq!(reopened, Some(3));
+    let failed =
+        DivertEvent::RestoreFailed("WinDivert could not reopen: the site cannot be reached".into());
+    assert_eq!(reported.into_inner(), [failed.clone(), failed]);
+    assert_eq!(
+        retry.next_delay(),
+        Duration::from_millis(8),
+        "it waited three times, each wait twice the last"
     );
 }
 

@@ -38,7 +38,6 @@ fn start(builder: CollectorBuilder) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&events);
     let mut collector = builder
-        .session_name(format!("netmetrics-linux-test-{}", std::process::id()))
         .coalesce_interval_ms(25)
         .poll_interval_ms(250)
         .build()
@@ -507,6 +506,56 @@ fn elevated_a_datagram_received_over_ipv6_is_counted_under_the_sender() {
     let sender = UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("sender");
     let receiving_end = datagram_read_without_asking_its_sender(&receiver, &sender);
     assert_received_once(collector, &events, receiving_end);
+}
+
+/// An `AF_INET6` socket sends to an IPv4 destination through `udp_sendmsg()`, which
+/// `udpv6_sendmsg()` calls for it (`net/ipv6/udp.c`), so both send probes run for the one
+/// datagram. It is one send from the address the socket is bound to, and neither return
+/// probe lost its context.
+#[test]
+#[ignore = "requires Linux BTF plus BPF/PERFMON (or SYS_ADMIN) capabilities"]
+fn elevated_a_datagram_an_ipv6_socket_sends_over_ipv4_is_one_send_from_its_address() {
+    let (mut collector, events) = start_ebpf(Collector::builder().ignore_loopback(false));
+    let mapped_loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+    let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("receiver on IPv4");
+    let sender = UdpSocket::bind((mapped_loopback, 0)).expect("sender on IPv6");
+    let sent = FlowKey {
+        protocol: Protocol::Udp,
+        local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        local_port: sender.local_addr().expect("sender address").port(),
+        remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        remote_port: receiver.local_addr().expect("receiver address").port(),
+    };
+    sender
+        .send_to(&[7_u8; READ_LEN], (mapped_loopback, sent.remote_port))
+        .expect("send");
+    let mut buffer = vec![0_u8; READ_LEN];
+    assert_eq!(receiver.recv(&mut buffer).expect("read"), READ_LEN);
+    wait_until(WAIT, || {
+        bytes_reported(&events.lock().expect("events"), sent).sent >= READ_LEN as u64
+    });
+    // The eBPF source reads its count of lost send contexts once a second.
+    thread::sleep(Duration::from_millis(1500));
+    collector.stop().expect("stop");
+
+    let events = events.lock().expect("events");
+    assert_ebpf_was_used(&events);
+    assert!(
+        !events.iter().any(|event| {
+            matches!(
+                event,
+                FlowEvent::Degraded {
+                    reason: DegradeReason::SourceUnavailable { source, .. }
+                } if source == "linux-ebpf-send-context"
+            )
+        }),
+        "the nested send was reported as a lost send context: {events:#?}"
+    );
+    assert_eq!(
+        bytes_reported(&events, sent).sent,
+        READ_LEN as u64,
+        "the datagram, counted once from the sender's address: {events:#?}"
+    );
 }
 
 /// The `st` column of the `/proc/net/tcp` row for `127.0.0.1:local_port` to

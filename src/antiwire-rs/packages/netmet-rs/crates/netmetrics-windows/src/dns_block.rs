@@ -87,6 +87,7 @@ fn filter_plan(exempt: &[Vec<u8>]) -> Vec<FilterSpec<'_>> {
 /// The system directory, as Windows reports it. The environment is not asked: whoever
 /// starts this process chooses its variables.
 /// <https://learn.microsoft.com/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw>
+#[expect(unsafe_code, reason = "calls GetSystemDirectoryW")]
 fn system_directory() -> Result<PathBuf, String> {
     let mut buffer = [0_u16; 260];
     // SAFETY: the buffer is a live, writable slice, and the binding passes its length.

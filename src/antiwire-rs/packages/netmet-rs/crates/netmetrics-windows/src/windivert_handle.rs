@@ -4,11 +4,14 @@
 //! The DLL is loaded at run time from the verified package and never linked, so the
 //! LGPL library stays a separate component. Each [`Divert`] holds its own reference
 //! to the DLL and releases the handle, the DLL, and the file locks together on drop.
+#![allow(
+    unsafe_code,
+    reason = "this module is the calls into the WinDivert DLL"
+)]
 
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
-use std::iter;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
@@ -33,6 +36,10 @@ pub(crate) struct DivertAddress {
     pub(crate) reserved2: u32,
     pub(crate) data: [u8; 64],
 }
+// `WinDivertRecv` writes a whole `WINDIVERT_ADDRESS` through a pointer to this, and the
+// layer's data is read at the union's offset, so both have to be what `windivert.h` has.
+const _: () = assert!(size_of::<DivertAddress>() == 80);
+const _: () = assert!(std::mem::offset_of!(DivertAddress, data) == 16);
 
 impl DivertAddress {
     pub(crate) const fn zeroed() -> Self {
@@ -53,19 +60,50 @@ type ChecksumsFn = unsafe extern "system" fn(*mut u8, u32, *mut DivertAddress, u
 type ShutdownFn = unsafe extern "system" fn(HANDLE, u32) -> i32;
 type CloseFn = unsafe extern "system" fn(HANDLE) -> i32;
 
+/// `path` as the NUL-terminated string `LoadLibraryW` takes, when it can only name the one
+/// file to load.
+///
+/// [`LoadLibraryW`](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryw)
+/// "searches only that path for the module" when the string is a full path. For "a relative
+/// path or a module name without a path" it "uses a standard search strategy", which looks
+/// in directories this process did not choose. It asks for backslashes: "When specifying a
+/// path, be sure to use backslashes (\), not forward slashes (/)." And the string ends at
+/// its first NUL, so one inside the path would name another file than `path` does.
+///
+/// # Errors
+///
+/// When `path` is not absolute, or holds a `/` or a NUL.
+fn library_path(path: &Path) -> Result<Vec<u16>, String> {
+    netmetrics_sys::require_absolute(path, "library path")?;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    for (unit, name) in [(0, "a NUL"), (u16::from(b'/'), "a `/`")] {
+        if wide.contains(&unit) {
+            return Err(format!(
+                "the library path `{}` holds {name}",
+                path.display()
+            ));
+        }
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
 /// A loaded DLL, freed on drop.
 struct Library(HMODULE);
 
 impl Library {
-    fn load(path: &Path) -> Result<Self, String> {
-        let wide: Vec<u16> = path
-            .as_os_str()
-            .encode_wide()
-            .chain(iter::once(0))
-            .collect();
+    /// Loads the DLL at `path`.
+    ///
+    /// # Errors
+    ///
+    /// A path that [`library_path`] refuses is refused the same way every time. A load
+    /// that fails can pass.
+    fn load(path: &Path) -> Result<Self, DivertError> {
+        let wide = library_path(path)?;
         // SAFETY: `wide` is a NUL-terminated path that outlives the call.
-        let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }
-            .map_err(|error| format!("LoadLibrary {} failed: {error}", path.display()))?;
+        let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.map_err(|error| {
+            DivertError::passing(format!("LoadLibrary {} failed: {error}", path.display()))
+        })?;
         Ok(Self(module))
     }
 
@@ -113,14 +151,15 @@ pub(crate) struct Divert {
 }
 
 impl Divert {
-    /// Installs the official package if needed and opens a handle with `filter`.
+    /// Installs the official package if needed, under the directory `WinDivert` was turned
+    /// on with, and opens a handle with `filter`.
     ///
     /// The DLL and driver stay locked against replacement for as long as the handle is open.
     ///
     /// # Errors
     ///
     /// Refuses, before anything is fetched or loaded, while `WinDivert` is turned off
-    /// ([`crate::set_windivert_enabled`]).
+    /// ([`crate::enable_windivert`]).
     ///
     /// Otherwise says whether a later call could succeed. The manual lists the errors of
     /// `WinDivertOpen` (<https://reqrypt.org/windivert-doc.html#divert_open>): a caller
@@ -130,8 +169,8 @@ impl Divert {
     /// incompatible driver still loaded, a driver blocked by other software, and a Base
     /// Filtering Engine that is not running, which it is not yet early in boot.
     pub(crate) fn open(filter: &str, layer: u32, flags: u64) -> Result<Self, DivertError> {
-        refuse_unless_enabled()?;
-        let directory = crate::windivert_package::ensure_official_package()?;
+        let package_directory = refuse_unless_enabled()?;
+        let directory = crate::windivert_package::ensure_official_package(&package_directory)?;
         // The download can take minutes, and `WinDivert` may have been turned off
         // meanwhile. Nothing is loaded then.
         refuse_unless_enabled()?;
@@ -139,8 +178,7 @@ impl Divert {
         // again, by the next call.
         let files = crate::windivert_package::lock_verified_files(&directory)
             .map_err(DivertError::passing)?;
-        let library =
-            Library::load(&directory.join("WinDivert.dll")).map_err(DivertError::passing)?;
+        let library = Library::load(&directory.join("WinDivert.dll"))?;
         // SAFETY: each type matches the prototype in `windivert.h` 2.2, and every pointer
         // is stored beside `library`, which outlives all calls through them.
         let (open, recv, send, checksums, shutdown, close) = unsafe {
@@ -186,7 +224,9 @@ impl Divert {
         })
     }
 
-    /// Blocks for the next packet or event, returning the byte count `WinDivert` reported.
+    /// Blocks for the next packet or event, returning the byte count `WinDivert` reported,
+    /// held to the length of `packet`: a count is never taken for more bytes than there
+    /// are.
     ///
     /// An empty `packet` receives the event only, as at the FLOW layer. Returns `None`
     /// once the handle has been shut down or fails.
@@ -201,7 +241,7 @@ impl Divert {
         // SAFETY: `buffer` is null or writable for `len` bytes, `received` and `address`
         // are live, and `self` keeps the handle open for the call.
         let ok = unsafe { (self.recv)(self.handle, buffer, len, &raw mut received, address) };
-        (ok != 0).then_some(received as usize)
+        (ok != 0).then_some((received as usize).min(packet.len()))
     }
 
     /// Recomputes the IP and transport checksums of a packet about to be reinjected.
@@ -240,6 +280,44 @@ impl Drop for Divert {
         // closed once, here, before `_library` frees the code behind `close`.
         unsafe {
             (self.close)(self.handle);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::library_path;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::Path;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn a_full_path_with_backslashes_is_passed_on_with_its_nul() {
+        let path = r"C:\ProgramData\netmet\2.2.2\WinDivert.dll";
+        let mut terminated = wide(path);
+        terminated.push(0);
+        assert_eq!(library_path(Path::new(path)), Ok(terminated));
+    }
+
+    /// Each of these would let `LoadLibraryW` load another file than the one named.
+    #[test]
+    fn a_path_the_loader_could_take_for_another_file_is_refused() {
+        for (path, reason) in [
+            ("WinDivert.dll", "must be an absolute path"),
+            (r"netmet\WinDivert.dll", "must be an absolute path"),
+            (r"\netmet\WinDivert.dll", "must be an absolute path"),
+            (r"C:netmet\WinDivert.dll", "must be an absolute path"),
+            ("C:/netmet/WinDivert.dll", "holds a `/`"),
+            (r"C:\netmet/WinDivert.dll", "holds a `/`"),
+            ("C:\\netmet\\WinDivert.dll\0.txt", "holds a NUL"),
+        ] {
+            let path = OsString::from_wide(&wide(path));
+            let error = library_path(Path::new(&path)).expect_err("a path that is refused");
+            assert!(error.contains(reason), "{error}");
         }
     }
 }

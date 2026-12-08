@@ -59,6 +59,8 @@ case "$SUITE:$(uname -s)" in
     ;;
   netmet:Darwin)
     export NETMETRICS_PKTAP_INTERFACE=pktap0
+    run "netmetrics-macos BPF device" --manifest-path "$NETMET" -p netmetrics-macos --lib \
+      -- "${FLAGS[@]}"
     run "netmetrics endpoint owner" --manifest-path "$NETMET" -p netmetrics --test endpoint_owner \
       --features test-support -- "${FLAGS[@]}"
     run "netmetrics native Unix" --manifest-path "$NETMET" -p netmetrics --test native_unix \

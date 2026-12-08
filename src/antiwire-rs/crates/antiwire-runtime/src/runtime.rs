@@ -13,7 +13,7 @@ use antiwire_store::Store;
 use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, SHUTDOWN_DRAIN_TIMEOUT, SHUTDOWN_REVERT_TIMEOUT};
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::context::{assemble_daemon_context, build_update_service, DaemonContext};
 use crate::host_revert::OrphanedPending;
@@ -197,8 +197,11 @@ impl AntiwireRuntime {
         let settings = self.context.settings.current();
 
         // Before the resolver and the flow collector start: both use the driver only once
-        // this allows it.
-        antiwire_dns::apply_windivert_setting(&settings);
+        // this allows it. Where it cannot be allowed they start without it, and the
+        // resolver tells the user what that leaves unfiltered.
+        if let Err(error) = antiwire_dns::apply_windivert_setting(&settings) {
+            error!(%error, "WinDivert was not turned on");
+        }
 
         // Before DNS starts: ordinary DNS stays fail-closed until the
         // selected hosts blocklists load.
@@ -443,7 +446,7 @@ struct DrainParts {
 async fn revert_host_state(context: &DaemonContext) -> OrphanedPending {
     let dns = tokio::time::timeout(
         SHUTDOWN_REVERT_TIMEOUT,
-        shutdown_dns_interceptor(&context.dns_interceptor),
+        shutdown_dns_interceptor(&context.dns_interceptor, &context.services.dns.data_dir),
     );
 
     // `EnforcementClient::close` blocks on a reply from the firewall worker

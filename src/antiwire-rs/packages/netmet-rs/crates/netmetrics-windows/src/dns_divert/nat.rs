@@ -42,6 +42,7 @@ pub(super) struct PortReservation {
 }
 
 impl PortReservation {
+    #[expect(unsafe_code, reason = "calls setsockopt")]
     pub(super) fn bind(tcp: bool, address: IpAddr, port: u16) -> Option<Self> {
         let (domain, wildcard) = if address.is_ipv4() {
             (Domain::IPV4, IpAddr::V4(Ipv4Addr::UNSPECIFIED))

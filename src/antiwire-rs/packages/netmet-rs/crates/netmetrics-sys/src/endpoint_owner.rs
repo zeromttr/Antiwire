@@ -92,6 +92,7 @@ fn instant_from_sample(timestamp: Duration, sampled: Duration, now: Instant) -> 
 
 /// Converts Linux `bpf_ktime_get_ns` (`CLOCK_MONOTONIC`) to the lookup clock.
 #[cfg(target_os = "linux")]
+#[expect(unsafe_code, reason = "calls clock_gettime(2)")]
 pub fn monotonic_event_time(nanos: u64) -> Option<Instant> {
     let mut sample = std::mem::MaybeUninit::<libc::timespec>::uninit();
     let now = Instant::now();

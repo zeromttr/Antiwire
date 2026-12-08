@@ -1,7 +1,7 @@
 //! Collector lifecycle, retries, and polling for the Windows ETW backend.
 
 use crate::owner_module::{self, CookiePoller, TcpOwnerSnapshot, UdpOwnerSnapshot};
-use crate::session_names::SessionNames;
+use crate::session_names::{SessionNames, SessionOwnerId};
 use arc_swap::ArcSwap;
 use dns_trace::start_dns_trace;
 use fallback::{IP_HELPER_SOURCE, IpHelperFallback};
@@ -14,7 +14,8 @@ use netmetrics_sys::{
     NATIVE_RETRY_INTERVAL, SnapshotFallback, StopFlag,
 };
 use network::ETW_CLOCK_LAG;
-use session::{RunningTrace, SessionOwners, classify_trace_error, start_clearing_stale_session};
+use orphan_sweep::{start_sweeping_orphans, sweep_orphaned_sessions};
+use session::{RunningTrace, classify_trace_error};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -25,6 +26,7 @@ mod fallback;
 mod flow_listener;
 mod kernel_trace;
 mod network;
+mod orphan_sweep;
 mod process_trace;
 mod session;
 #[cfg(test)]
@@ -52,52 +54,36 @@ impl Backend for WindowsBackend {
         sink: EventSink,
         stop: StopFlag,
     ) -> Result<(), BackendError> {
-        // ETW session names are global. A process-owned named mutex distinguishes an orphaned
-        // trace from a live collector using the same configured name, so stale recovery never
-        // tears down another running instance. Failure here must not skip the IP Helper
-        // fallback: creating `Global\` mutexes requires the same elevation as kernel ETW, and
-        // a live owner of this name must not be displaced.
-        let names = match SessionNames::new(&config.session_name, config.dns_hints) {
-            Ok(names) => names,
-            Err(detail) => {
-                return Err(BackendError::new(
-                    BackendErrorKind::Unavailable,
-                    "windows-etw-session",
-                    detail,
-                ));
-            }
+        // ETW session names are global, so this run's sessions are named after this process
+        // and this run: no other collector, here or in another process, has the same names.
+        // The names are taken once, so a retry below uses the name its last attempt used.
+        let Some(owner) = SessionOwnerId::current() else {
+            return Err(BackendError::new(
+                BackendErrorKind::Unavailable,
+                "windows-etw-session",
+                "this process's creation time cannot be read, so its ETW sessions cannot be named",
+            ));
         };
-        // A start can fail for reasons that pass: another run still tearing down its
-        // session, or a transient ETW error. Snapshot polling covers the gap and gives ETW
-        // another chance every `NATIVE_RETRY_INTERVAL`, so one bad start does not cost byte
-        // accounting for the life of the daemon. Only the first failure is reported.
+        let names = SessionNames::for_run(owner);
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(250));
-        let mut fallback = SnapshotFallback::new(IP_HELPER_SOURCE);
-        let mut ip_helper = IpHelperFallback::default();
+        let Some((etw, ip_helper)) =
+            start_or_poll_ip_helper(&sink, &stop, poll_interval, |report| {
+                self.start_etw(&names, &sink, report)
+            })?
+        else {
+            return Ok(());
+        };
         let EtwStart {
-            session_owners,
             mut kernel_trace,
             tcp_owners,
             udp_owners,
             flow_owners,
             image_stops,
-        } = loop {
-            if let Some(etw) = self.start_etw(&names, &sink, !fallback.is_active()) {
-                fallback.native_started(&sink);
-                break etw;
-            }
-            match fallback.run(&sink, &stop, poll_interval, NATIVE_RETRY_INTERVAL, || {
-                ip_helper.poll(&sink)
-            })? {
-                FallbackExit::Stopped => return Ok(()),
-                FallbackExit::RetryNative => {}
-            }
-        };
+        } = etw;
 
         let mut flow_listening = FlowListening::new(flow_owners);
 
-        let mut process_trace = match process_trace::start(names.process(), &session_owners, &sink)
-        {
+        let mut process_trace = match process_trace::start(names.process(), &sink) {
             Ok(trace) => Some(trace),
             Err(error) => {
                 sink.emit(BackendEvent::Degraded(
@@ -112,11 +98,7 @@ impl Backend for WindowsBackend {
             .then(|| Instant::now() + Duration::from_secs(1));
 
         let mut dns_trace = if config.dns_hints {
-            match start_dns_trace(
-                names.dns().expect("DNS logger name"),
-                &session_owners,
-                &sink,
-            ) {
+            match start_dns_trace(names.dns(), &sink) {
                 Ok(trace) => Some(trace),
                 Err(error) => {
                     sink.emit(BackendEvent::Degraded(error.degrade_reason(self.name())));
@@ -157,7 +139,7 @@ impl Backend for WindowsBackend {
             if process_trace.is_none()
                 && next_process_retry.is_some_and(|deadline| Instant::now() >= deadline)
             {
-                match process_trace::start(names.process(), &session_owners, &sink) {
+                match process_trace::start(names.process(), &sink) {
                     Ok(trace) => {
                         process_trace = Some(trace);
                         image_stops.store(true, Ordering::Release);
@@ -199,11 +181,7 @@ impl Backend for WindowsBackend {
                 && let Some(deadline) = next_dns_retry
                 && Instant::now() >= deadline
             {
-                match start_dns_trace(
-                    names.dns().expect("DNS logger name"),
-                    &session_owners,
-                    &sink,
-                ) {
+                match start_dns_trace(names.dns(), &sink) {
                     Ok(trace) => {
                         dns_trace = Some(trace);
                         next_dns_retry = None;
@@ -257,9 +235,41 @@ impl Backend for WindowsBackend {
     }
 }
 
+/// Calls `start` until it yields a native source, and polls IP Helper between attempts.
+/// Returns the source with the fallback's state, or `None` when stop was requested first.
+///
+/// A start can fail for reasons that pass: no session slot is free, or a transient ETW
+/// error. Snapshot polling covers the gap and gives ETW another chance every
+/// `NATIVE_RETRY_INTERVAL`, so one bad start does not cost byte accounting for the life of
+/// the daemon. `start` is told whether to report its failure: only the first one is news.
+///
+/// # Errors
+///
+/// Returns the error of an IP Helper poll that failed.
+fn start_or_poll_ip_helper<T>(
+    sink: &EventSink,
+    stop: &StopFlag,
+    poll_interval: Duration,
+    mut start: impl FnMut(bool) -> Option<T>,
+) -> Result<Option<(T, IpHelperFallback)>, BackendError> {
+    let mut fallback = SnapshotFallback::new(IP_HELPER_SOURCE);
+    let mut ip_helper = IpHelperFallback::default();
+    loop {
+        if let Some(native) = start(!fallback.is_active()) {
+            fallback.native_started(sink);
+            return Ok(Some((native, ip_helper)));
+        }
+        match fallback.run(sink, stop, poll_interval, NATIVE_RETRY_INTERVAL, || {
+            ip_helper.poll(sink)
+        })? {
+            FallbackExit::Stopped => return Ok(None),
+            FallbackExit::RetryNative => {}
+        }
+    }
+}
+
 /// A started kernel ETW session and the owner state its callbacks share.
 struct EtwStart {
-    session_owners: SessionOwners,
     kernel_trace: RunningTrace<KernelTrace>,
     tcp_owners: Arc<ArcSwap<TcpOwnerSnapshot>>,
     udp_owners: Arc<ArcSwap<UdpOwnerSnapshot>>,
@@ -268,23 +278,19 @@ struct EtwStart {
 }
 
 impl WindowsBackend {
-    /// Acquires the session names and starts kernel ETW, clearing a stale session once.
+    /// Starts kernel ETW, then stops the sessions dead collectors left behind.
+    ///
+    /// The kernel session starts first. Only its start shows that this process may control
+    /// ETW sessions on this system, so nothing is swept before it, except when it fails for
+    /// want of a session slot: then the sweep runs, and the start is tried once more if the
+    /// sweep stopped anything. After any other failure, an unelevated collector's among
+    /// them, nothing is swept.
     ///
     /// Returns `None` when ETW is unavailable; the failure is reported only when `report`.
     fn start_etw(&self, names: &SessionNames, sink: &EventSink, report: bool) -> Option<EtwStart> {
         let degraded = |reason: DegradeReason| {
             if report {
                 sink.emit(BackendEvent::Degraded(reason));
-            }
-        };
-        let session_owners = match SessionOwners::acquire(names) {
-            Ok(owner) => owner,
-            Err(detail) => {
-                degraded(DegradeReason::SourceUnavailable {
-                    source: "windows-etw-session".to_owned(),
-                    detail,
-                });
-                return None;
             }
         };
         let tcp_owners = Arc::new(ArcSwap::from_pointee(TcpOwnerSnapshot::default()));
@@ -300,9 +306,7 @@ impl WindowsBackend {
             image_stops: &image_stops,
         };
         let kernel_trace =
-            match start_clearing_stale_session(&session_owners, names.kernel(), || {
-                start_kernel_trace(names.kernel(), &session_owners, sink, &state)
-            }) {
+            match start_sweeping_orphans(|| start_kernel_trace(names.kernel(), sink, &state)) {
                 Ok(trace) => trace,
                 Err(detail) => {
                     let error = classify_trace_error("kernel ETW", &detail);
@@ -310,8 +314,10 @@ impl WindowsBackend {
                     return None;
                 }
             };
+        // Before the process and DNS sessions start, so the slots orphans hold are free for
+        // them.
+        sweep_orphaned_sessions();
         Some(EtwStart {
-            session_owners,
             kernel_trace,
             tcp_owners,
             udp_owners,

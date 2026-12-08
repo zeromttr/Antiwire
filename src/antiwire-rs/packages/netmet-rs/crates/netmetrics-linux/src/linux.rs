@@ -220,11 +220,23 @@ fn find_bpf_object(configured: Option<PathBuf>) -> Option<PathBuf> {
     }
 }
 
-/// The DNS socket filter: the one beside the `configured` accounting object, and
-/// otherwise the installed one.
+/// Where the DNS socket filter belongs beside the `configured` accounting object: in its
+/// directory, when that path names a file. A path that names no file has nothing beside
+/// it: an empty one would mean the working directory and a directory would mean its
+/// parent, and neither is a place the configuration named.
+fn dns_filter_beside(configured: &Path) -> Option<PathBuf> {
+    configured
+        .is_file()
+        .then_some(configured)
+        .and_then(Path::parent)
+        .map(|directory| directory.join(DNS_FILTER_OBJECT))
+}
+
+/// The DNS socket filter: the one beside the `configured` accounting object, see
+/// [`dns_filter_beside`], and otherwise the installed one.
 fn find_dns_filter_object(configured: Option<&Path>) -> Option<PathBuf> {
     configured
-        .map(|object| object.with_file_name(DNS_FILTER_OBJECT))
+        .and_then(dns_filter_beside)
         .filter(|path| path.is_file())
         .or_else(|| installed_object(DNS_FILTER_OBJECT))
 }
@@ -270,18 +282,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_dns_filter_is_found_beside_the_configured_object() {
+    fn the_dns_filter_is_found_beside_a_configured_object_that_is_a_file() {
         let directory = env::temp_dir().join(format!("netmetrics-filter-{}", std::process::id()));
-        fs::create_dir_all(&directory).expect("create directory");
-        // The accounting object is not there, as before a test or an upgrade installs it.
+        let nested = directory.join("nested");
+        fs::create_dir_all(&nested).expect("create directories");
         let object = directory.join("netmetrics.bpf.o");
         let filter = directory.join(DNS_FILTER_OBJECT);
         fs::write(&filter, b"filter").expect("write filter");
-        let found = find_dns_filter_object(Some(&object));
-        let accounting = find_bpf_object(Some(object));
+
+        // The accounting object is not there, as before a test or an upgrade installs it.
+        let place_beside_missing = dns_filter_beside(&object);
+        let beside_missing = find_dns_filter_object(Some(&object));
+        let accounting = find_bpf_object(Some(object.clone()));
+        // A directory's parent holds a filter.
+        let place_beside_directory = dns_filter_beside(&nested);
+        let beside_directory = find_dns_filter_object(Some(&nested));
+        fs::write(&object, b"object").expect("write object");
+        let place_beside_file = dns_filter_beside(&object);
+        let beside_file = find_dns_filter_object(Some(&object));
         fs::remove_dir_all(&directory).expect("remove directory");
 
-        assert_eq!(found, Some(filter));
+        // Where the filter is looked for, whether or not one is there.
+        assert_eq!(
+            dns_filter_beside(Path::new("")),
+            None,
+            "an empty path names no file: the working directory is not beside it"
+        );
+        assert_eq!(place_beside_missing, None, "a path that names nothing");
+        assert_eq!(place_beside_directory, None, "a directory is not an object");
+        assert_eq!(place_beside_file.as_ref(), Some(&filter));
+        // What is found there, or installed.
+        assert_eq!(beside_file.as_ref(), Some(&filter));
+        assert_ne!(beside_missing.as_ref(), Some(&filter));
+        assert_ne!(beside_directory.as_ref(), Some(&filter));
         assert_eq!(
             accounting, None,
             "a configured path that names no file is not replaced by an installed object"

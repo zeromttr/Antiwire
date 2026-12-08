@@ -64,6 +64,10 @@ fn port_from_dword(value: u32) -> u16 {
 ///
 /// `FAMILY`, `CLASS`, and `TABLE_HEADER` must describe the table whose rows are `Self`:
 /// [`fetch_rows`] reinterprets that table's bytes as `Self` on their word.
+#[expect(
+    unsafe_code,
+    reason = "its constants say how a table's bytes are read as rows"
+)]
 pub(super) unsafe trait OwnerRow: Sized {
     const FAMILY: u16;
     const CLASS: TableClass;
@@ -98,6 +102,7 @@ fn ipv6(address: [u8; 16]) -> IpAddr {
 macro_rules! owner_row {
     ($row:ty, $table:ty, $family:expr, $class:expr, $address:ident, $local:ident) => {
         // SAFETY: `$table` is the table `$class` returns for `$family`, and its rows are `$row`.
+        #[expect(unsafe_code, reason = "ties a row type to its table")]
         unsafe impl OwnerRow for $row {
             const FAMILY: u16 = $family.0;
             const CLASS: TableClass = $class;
@@ -310,6 +315,7 @@ impl AlignedBuffer {
         self.words.as_mut_ptr().cast()
     }
 
+    #[expect(unsafe_code, reason = "views the buffer's words as bytes")]
     pub(super) fn as_bytes(&self) -> &[u8] {
         // SAFETY: `words` holds at least `len` bytes and `u8` has no alignment requirement.
         unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len) }
@@ -325,6 +331,10 @@ pub(super) enum TableClass {
     UdpOwnerModule,
 }
 
+#[expect(
+    unsafe_code,
+    reason = "calls GetExtendedTcpTable and GetExtendedUdpTable"
+)]
 fn fetch_into(family: u32, class: TableClass, buffer: &mut AlignedBuffer) -> Result<(), String> {
     fetch_into_with(buffer, |table, size| {
         // SAFETY: a null table pointer with a zero size is the documented sizing probe.
@@ -379,10 +389,19 @@ pub(super) fn fetch_into_with(
 }
 
 /// Reads the table whose rows are `R` into `buffer` and returns those rows.
+#[expect(unsafe_code, reason = "calls table_rows")]
 pub(super) fn fetch_rows<R: OwnerRow>(buffer: &mut AlignedBuffer) -> Result<&[R], String> {
+    const {
+        // `AlignedBuffer` is aligned for a `u64`, and the rows start `TABLE_HEADER` bytes
+        // into it, after the `u32` that counts them.
+        assert!(align_of::<R>() <= align_of::<u64>());
+        assert!(R::TABLE_HEADER.is_multiple_of(align_of::<R>()));
+        assert!(R::TABLE_HEADER >= size_of::<u32>());
+        assert!(size_of::<R>() > 0);
+    }
     fetch_into(R::FAMILY.into(), R::CLASS, buffer)?;
-    // SAFETY: `buffer` now holds the table `OwnerRow` ties to `R`, and `AlignedBuffer` is
-    // aligned for every row struct.
+    // SAFETY: `buffer` now holds the table `OwnerRow` ties to `R`, and the assertions above
+    // make its rows aligned for `R`.
     Ok(unsafe { table_rows(buffer.as_bytes(), R::TABLE_HEADER) })
 }
 
@@ -414,6 +433,7 @@ pub(super) fn tcp_table_size_ok(size: u32) -> Result<(), String> {
 /// # Safety
 ///
 /// `buffer` must be aligned for `R`. Callers pass [`AlignedBuffer::as_bytes`], which is.
+#[expect(unsafe_code, reason = "reads a table's bytes as rows")]
 pub(super) unsafe fn table_rows<R>(buffer: &[u8], header_len: usize) -> &[R] {
     if buffer.len() < header_len {
         return &[];

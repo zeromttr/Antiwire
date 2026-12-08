@@ -7,14 +7,16 @@
 ///
 /// Each event marks a change. While the divert is lost, DNS that bypasses the stub reaches the
 /// resolver it was sent to, and port 853 is open. On Linux and macOS a loss is reported once,
-/// and the first failure to restore it once; Windows reports every attempt that fails.
+/// and the first failure to restore it once; Windows reports every attempt that fails, and
+/// makes no more after a failure that cannot pass, such as `WinDivert` having been turned off.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DivertEvent {
     /// The divert stopped working, for the reason given, and is being put back.
     Lost(String),
     /// The divert works again after a loss.
     Restored,
-    /// Putting the divert back failed, for the reason given. It is tried again.
+    /// Putting the divert back failed, for the reason given. It is tried again, except on
+    /// Windows after a failure that cannot pass, which the reason then says.
     RestoreFailed(String),
 }
 

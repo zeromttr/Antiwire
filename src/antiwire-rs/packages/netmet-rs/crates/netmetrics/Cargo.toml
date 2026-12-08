@@ -2,9 +2,10 @@
 name = "netmetrics"
 description = "One cross-platform API for native network flow telemetry"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [features]
 # Settings and a counter that only this crate's integration tests use. No compatibility promise.

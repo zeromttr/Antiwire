@@ -118,6 +118,7 @@ fn proc_start_epoch_ms(proc_root: &Path, start_ticks: u64) -> Option<u64> {
 }
 
 /// The clock ticks in a second that proc(5) counts times in.
+#[expect(unsafe_code, reason = "calls sysconf(3)")]
 fn clock_ticks_per_second() -> Option<u64> {
     // SAFETY: sysconf with _SC_CLK_TCK has no pointer arguments or side effects.
     let ticks_per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };

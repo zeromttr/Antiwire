@@ -177,6 +177,5 @@ pub(super) fn degradation_key(reason: &DegradeReason) -> String {
         }
         DegradeReason::SnapshotOnly { source } => format!("snapshot_only:{source}"),
         DegradeReason::DecodeError { source } => format!("decode_error:{source}"),
-        DegradeReason::UnsupportedPlatform => "unsupported_platform".to_owned(),
     }
 }

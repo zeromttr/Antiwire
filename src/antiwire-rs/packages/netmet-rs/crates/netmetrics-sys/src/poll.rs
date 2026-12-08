@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 /// The wait is at least one millisecond, so a deadline already past still
 /// yields briefly instead of spinning. A failed `poll` returns early; the
 /// caller's next read reports whatever went wrong.
+#[expect(unsafe_code, reason = "calls poll(2)")]
 pub fn wait_readable<const N: usize>(fds: [RawFd; N], deadline: Instant, max_wait: Duration) {
     let wait = deadline
         .saturating_duration_since(Instant::now())
@@ -35,6 +36,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(unsafe_code, reason = "opens and closes a pipe with libc")]
     fn returns_once_the_deadline_passes_on_an_idle_descriptor() {
         let mut fds = [0; 2];
         // SAFETY: `fds` has room for the two descriptors `pipe` writes.

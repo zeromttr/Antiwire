@@ -138,7 +138,6 @@ workspaces.
 | [lru](https://github.com/jeromefroe/lru-rs) | 0.18.2 | MIT |
 | [maxminddb](https://github.com/oschwald/maxminddb-rust) | 0.30.3 | ISC |
 | [moka](https://github.com/moka-rs/moka) | 0.12 | (MIT OR Apache-2.0) AND Apache-2.0 |
-| [netstat2](https://github.com/ohadravid/netstat2-rs) | 0.11.2 | MIT OR Apache-2.0 |
 | [nftables](https://github.com/nftables-rs/nftables-rs) | 0.6.3 | MIT OR Apache-2.0 |
 | [parking_lot](https://github.com/Amanieu/parking_lot) | 0.12.5 | MIT OR Apache-2.0 |
 | [pfctl](https://github.com/mullvad/pfctl-rs) | 0.6.1 | MIT OR Apache-2.0 |

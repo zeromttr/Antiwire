@@ -7,8 +7,6 @@ use netmetrics_core::MetricsError;
 /// nothing sets are constants beside the code that uses them.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CollectorConfig {
-    /// ETW session name or eBPF pin namespace.
-    pub session_name: String,
     /// Ignore flows that stay on this host: either endpoint is loopback, or both are the
     /// same address. See [`netmetrics_core::FlowKey::stays_on_host`].
     pub ignore_loopback: bool,
@@ -29,7 +27,6 @@ pub(crate) struct CollectorConfig {
 impl Default for CollectorConfig {
     fn default() -> Self {
         Self {
-            session_name: "netmetrics".to_owned(),
             ignore_loopback: true,
             // Antiwire overrides this with antiwire-tuning `PROCESS_STOP_RETENTION_MS`.
             process_grace_ms: 120_000,
@@ -44,18 +41,6 @@ impl Default for CollectorConfig {
 
 impl CollectorConfig {
     pub(crate) fn validate(&self) -> Result<(), MetricsError> {
-        if self.session_name.trim().is_empty() {
-            return Err(MetricsError::InvalidConfig(
-                "session_name must not be empty".to_owned(),
-            ));
-        }
-        if self.session_name.encode_utf16().count() > 240 {
-            return Err(MetricsError::InvalidConfig(
-                "session_name must be at most 240 UTF-16 code units".to_owned(),
-            ));
-        }
-        #[cfg(windows)]
-        validate_windows_session_name(&self.session_name, self.dns_hints)?;
         for (name, value) in [
             ("coalesce_interval_ms", self.coalesce_interval_ms),
             ("poll_interval_ms", self.poll_interval_ms),
@@ -93,12 +78,6 @@ impl CollectorBuilder {
             config: CollectorConfig::default(),
             backend_factory: None,
         }
-    }
-
-    /// Sets the native session name.
-    pub fn session_name(mut self, value: impl Into<String>) -> Self {
-        self.config.session_name = value.into();
-        self
     }
 
     /// Enables or disables the filtering of flows that stay on this host.
@@ -139,19 +118,11 @@ impl CollectorBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`MetricsError::InvalidConfig`] when the session name is invalid or an
-    /// interval is zero.
+    /// Returns [`MetricsError::InvalidConfig`] when an interval is zero.
     pub fn build(self) -> Result<Collector, MetricsError> {
         self.config.validate()?;
         Ok(Collector::new(self.config, self.backend_factory))
     }
-}
-
-#[cfg(windows)]
-fn validate_windows_session_name(name: &str, dns_enabled: bool) -> Result<(), MetricsError> {
-    netmetrics_core::EtwLoggerNames::derive(name, dns_enabled)
-        .map(drop)
-        .map_err(MetricsError::InvalidConfig)
 }
 
 #[cfg(test)]
@@ -186,22 +157,5 @@ mod tests {
                 Err(MetricsError::InvalidConfig(_))
             ));
         }
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn rejects_windows_session_names_that_overflow_derived_etw_names() {
-        assert!(matches!(
-            CollectorBuilder::new()
-                .session_name("a".repeat(190))
-                .build(),
-            Err(MetricsError::InvalidConfig(_))
-        ));
-        assert!(matches!(
-            CollectorBuilder::new()
-                .session_name("valid\0invalid")
-                .build(),
-            Err(MetricsError::InvalidConfig(_))
-        ));
     }
 }

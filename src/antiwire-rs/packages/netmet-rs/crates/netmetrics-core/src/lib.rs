@@ -1,6 +1,7 @@
 //! Platform-independent state and event types for `netmetrics`.
 //!
 //! The core contains no OS APIs, async runtime, or packet-capture dependency.
+#![forbid(unsafe_code)]
 
 mod clock_lag;
 mod coalescer;
@@ -14,7 +15,6 @@ mod dns_transaction;
 #[doc(hidden)]
 pub mod endpoint_owner;
 mod error;
-mod etw_names;
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod expiring_map;
@@ -60,7 +60,6 @@ pub use dns_transaction::{
     parse_dns_packet,
 };
 pub use error::MetricsError;
-pub use etw_names::{ETW_LOGGER_LIMIT, ETW_LOGGER_PREFIX, EtwLoggerNames, has_owned_prefix};
 #[doc(hidden)]
 pub use flow::{FlowTable, UpsertOutcome};
 #[doc(hidden)]

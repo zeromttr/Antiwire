@@ -66,7 +66,7 @@ pub(super) fn attach_probes(bpf: &mut Ebpf, sink: &EventSink) -> CapabilityMatri
         "udp-receive-peek",
         attach_single_kprobe(bpf, "trace_skb_consume_udp", &["skb_consume_udp"]),
     );
-    let _udp_lifecycle = report_capability(
+    report_capability(
         sink,
         "udp-lifecycle",
         attach_single_kprobe(

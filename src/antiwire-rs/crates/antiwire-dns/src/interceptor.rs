@@ -1,5 +1,6 @@
 //! System DNS redirect lifecycle and local resolver start/stop.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
@@ -14,7 +15,9 @@ use crate::lifecycle::DnsDependencies;
 use crate::listener::DnsListener;
 use crate::network_watch::{NetworkEvent, NetworkWatcher, TransitionHook};
 use crate::policy_adapter::EnginePolicy;
-use crate::port53_divert::{DivertInstall, InstalledDivert, Port53Divert};
+use crate::port53_divert::{
+    bypass_in_reach, can_redirect, DivertInstall, InstalledDivert, Port53Divert,
+};
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::settings::dns_config_from_settings;
 use crate::{DnsError, Result};
@@ -47,6 +50,7 @@ impl DnsInterceptor {
             &dependencies.data_dir,
             arm_boot_recovery,
         );
+        let dns_divert = Port53Divert::on_host(&dependencies.data_dir);
         Self {
             dependencies,
             hint_sink: None,
@@ -54,7 +58,7 @@ impl DnsInterceptor {
             listener: None,
             network_watcher: None,
             redirect,
-            dns_divert: Port53Divert::on_host(),
+            dns_divert,
             dns_bypass: DnsBypass::Open,
             bind_listener: DnsListener::start_default,
         }
@@ -131,7 +135,10 @@ impl DnsInterceptor {
 
         let settings = self.settings().await?;
         match self.build_engine(&settings).await {
-            Ok(stub) => self.serve(stub, settings.dns_bypass()).await,
+            Ok(stub) => {
+                self.serve(stub, bypass_in_reach(&settings, can_redirect()))
+                    .await
+            }
             Err(error) => {
                 self.recover_after_failed_start().await;
                 Err(error)
@@ -162,13 +169,14 @@ impl DnsInterceptor {
             return self.start().await;
         }
         let settings = self.settings().await?;
-        if settings.dns_bypass() != self.dns_bypass {
+        let bypass = bypass_in_reach(&settings, can_redirect());
+        if bypass.unwrap_or(DnsBypass::Open) != self.dns_bypass {
             self.disable_dns_divert().await;
         }
         let stub = self.build_engine(&settings).await?;
         self.disable_dns_divert().await;
         self.shutdown_stack().await;
-        self.serve(stub, settings.dns_bypass()).await
+        self.serve(stub, bypass).await
     }
 
     /// The saved settings, read on a blocking thread: SQLite is synchronous.
@@ -217,8 +225,7 @@ impl DnsInterceptor {
     }
 
     /// Binds the listener for `stub`, then redirects OS DNS to it and installs the port 53
-    /// divert that `bypass` asks for (`DaemonSetting::dns_bypass`). Expects no stack to be
-    /// running.
+    /// divert that `bypass` asks for (`bypass_in_reach`). Expects no stack to be running.
     ///
     /// The divert takes its form from `netmetrics`: DNS sent past the system's settings is
     /// sent to the resolver, or, on Windows without `WinDivert`, refused.
@@ -228,13 +235,16 @@ impl DnsInterceptor {
     /// past the system's settings is then not filtered, by their choice, and is not
     /// reported as a gap.
     ///
+    /// With `None` nothing is installed either, against the settings: they ask for a
+    /// redirect this process cannot make, and not for the block. That is reported as a gap.
+    ///
     /// The install is waited for only briefly (`DNS_DIVERT_INSTALL_WAIT`): one that has to
     /// download the `WinDivert` package first carries on after this returns, and a failure
     /// then reaches the user as an alert of its own.
     async fn serve(
         &mut self,
         stub: Arc<QueryEngine<EnginePolicy>>,
-        bypass: DnsBypass,
+        bypass: Option<DnsBypass>,
     ) -> Result<()> {
         let listener = match (self.bind_listener)(Arc::clone(&stub)) {
             Ok(listener) => listener,
@@ -263,12 +273,7 @@ impl DnsInterceptor {
             }
         };
 
-        let divert = if bypass == DnsBypass::Open {
-            info!("port 53 bypass divert left out, as the settings say");
-            true
-        } else {
-            self.install_dns_divert(bypass).await
-        };
+        let divert = self.divert_bypassing_dns(bypass).await;
 
         self.report_enforcement_gaps(DnsEnforcement {
             redirect,
@@ -277,6 +282,27 @@ impl DnsInterceptor {
         });
         info!("dns interceptor started");
         Ok(())
+    }
+
+    /// Does what `bypass` says about DNS sent past the resolver (see [`Self::serve`]), and
+    /// returns whether that leaves no gap: the divert is in place or on its way, or the
+    /// settings ask for none.
+    async fn divert_bypassing_dns(&mut self, bypass: Option<DnsBypass>) -> bool {
+        match bypass {
+            Some(DnsBypass::Open) => {
+                info!("port 53 bypass divert left out, as the settings say");
+                true
+            }
+            Some(bypass) => self.install_dns_divert(bypass).await,
+            None => {
+                warn!(
+                    "port 53 bypass divert left out against the settings: they allow WinDivert, \
+                     which is not turned on or has no driver for this machine, and do not ask \
+                     for the block in its place"
+                );
+                false
+            }
+        }
     }
 
     /// Installs the port 53 divert to do what `bypass` says, and returns whether nothing
@@ -352,7 +378,11 @@ impl DnsInterceptor {
     async fn disable_dns_divert(&mut self) {
         self.dns_bypass = DnsBypass::Open;
         let divert = self.dns_divert.take();
-        if let Err(error) = blocking("port 53 divert release", move || release_divert(divert)).await
+        let data_dir = self.dependencies.data_dir.clone();
+        if let Err(error) = blocking("port 53 divert release", move || {
+            release_divert(divert, &data_dir);
+        })
+        .await
         {
             warn!(%error, "port 53 divert release did not finish");
         }
@@ -592,12 +622,12 @@ fn off_runtime(work: impl FnOnce() + Send + 'static) {
     }
 }
 
-/// Removes `divert`, then anything an earlier run left of one. On Windows
-/// that joins the divert's packet thread; on Linux and macOS it runs `nft`
-/// or `pfctl`.
-fn release_divert(divert: Option<InstalledDivert>) {
+/// Removes `divert`, then anything an earlier run left of one, with what it
+/// kept in `data_dir`. On Windows that joins the divert's packet thread; on
+/// Linux and macOS it runs `nft` or `pfctl`.
+fn release_divert(divert: Option<InstalledDivert>, data_dir: &Path) {
     drop(divert);
-    netmetrics::dns_divert::clear_leftover();
+    crate::port53_divert::clear_leftover(data_dir);
 }
 
 impl Drop for DnsInterceptor {
@@ -618,10 +648,11 @@ impl Drop for DnsInterceptor {
         // `self.redirect` restores whatever is still redirected as it drops,
         // after this, off the runtime: see `DnsRedirect`.
         let divert = self.dns_divert.take();
+        let data_dir = self.dependencies.data_dir.clone();
         let listener = self.listener.take();
         let stub = self.stub.take();
         off_runtime(move || {
-            release_divert(divert);
+            release_divert(divert, &data_dir);
             drop(listener);
             drop(stub);
         });
@@ -642,7 +673,7 @@ mod tests {
 
     use antiwire_dns_redirect::{AppliedRedirect, RedirectBackend};
 
-    use super::{off_runtime, DnsEnforcement, DnsInterceptor, RedirectOutcome};
+    use super::{off_runtime, DnsEnforcement, DnsInterceptor, RedirectOutcome, DIVERT_GAP};
     use crate::lifecycle::DnsDependencies;
     use crate::listener::DnsListener;
     use crate::policy_adapter::EnginePolicy;
@@ -658,7 +689,7 @@ mod tests {
         DnsDependencies {
             engine: Arc::new(RwLock::new(RuleEngine::new())),
             store: Arc::clone(store),
-            data_dir: store.path().parent().expect("data dir").to_path_buf(),
+            data_dir: crate::test_support::data_dir(store).to_path_buf(),
             block_sink: None,
             alerts,
             registration_dates: None,
@@ -809,10 +840,10 @@ mod tests {
         );
         let shared = Arc::new(crate::DnsInterceptorSlot::holding(interceptor));
 
-        crate::shutdown_dns_interceptor(&shared)
+        crate::shutdown_dns_interceptor(&shared, crate::test_support::data_dir(&store))
             .await
             .expect("stop");
-        crate::shutdown_dns_interceptor(&shared)
+        crate::shutdown_dns_interceptor(&shared, crate::test_support::data_dir(&store))
             .await
             .expect("already stopped");
 
@@ -970,6 +1001,100 @@ mod tests {
         assert!(interceptor.dns_divert.is_installed());
     }
 
+    /// An interceptor whose divert would install a stand-in, and what installing it sets.
+    fn interceptor_with_a_divert_to_install(
+        store: &Arc<Store>,
+    ) -> (DnsInterceptor, Arc<AtomicBool>) {
+        let installed = Arc::new(AtomicBool::new(false));
+        let install = Arc::clone(&installed);
+        let mut interceptor = interceptor(store);
+        interceptor.dns_divert = Port53Divert::installing_with(Arc::new(move |_| {
+            install.store(true, Ordering::SeqCst);
+            Ok(Box::new(()) as InstalledDivert)
+        }));
+        (interceptor, installed)
+    }
+
+    /// The settings allow `WinDivert`, it could not be turned on, and the user has not
+    /// chosen the block. `netmetrics` would install the block if it were asked, so it is not
+    /// asked, and the start hears of a gap, which it raises as an alert.
+    #[tokio::test]
+    async fn a_redirect_out_of_reach_installs_nothing_and_is_a_gap() {
+        let (_dir, store) = crate::test_support::temp_store();
+        let (mut interceptor, installed) = interceptor_with_a_divert_to_install(&store);
+
+        assert!(!interceptor.divert_bypassing_dns(None).await);
+
+        assert!(
+            !installed.load(Ordering::SeqCst),
+            "the divert was asked for"
+        );
+        assert!(!interceptor.dns_divert.is_installed());
+        assert_eq!(interceptor.dns_bypass, DnsBypass::Open);
+    }
+
+    /// The whole way: a start told that the redirect is out of reach tells the user that
+    /// DNS sent straight to port 53 is not filtered.
+    #[tokio::test]
+    async fn a_redirect_out_of_reach_reaches_the_user_as_an_alert() {
+        let (_dir, store) = crate::test_support::temp_store();
+        let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
+        let mut subscription = alerts.subscribe();
+        let dependencies = dependencies(&store, Some(alerts));
+        let stub = Arc::new(QueryEngine::new(
+            EnginePolicy::from_engine_lock(&dependencies.engine),
+            DnsConfig::default(),
+        ));
+        let mut interceptor = DnsInterceptor::new(dependencies, false);
+        interceptor.redirect.set_backend(RedirectBackend::INERT);
+        interceptor.dns_divert =
+            Port53Divert::installing_with(Arc::new(|_| Err("no divert in tests".to_owned())));
+        interceptor.bind_listener =
+            |stub| DnsListener::start_on(stub, "127.0.0.1:0".parse().expect("addr"));
+
+        interceptor.serve(stub, None).await.expect("serve");
+
+        let alert = tokio::time::timeout(Duration::from_secs(10), subscription.recv())
+            .await
+            .expect("an alert in time")
+            .expect("alert");
+        assert_eq!(alert.kind, AlertKind::DnsEnforcementIncomplete);
+        assert!(alert.message.contains(DIVERT_GAP), "{}", alert.message);
+        interceptor.stop().await.expect("stop");
+    }
+
+    /// The same, where the user has chosen the block: it is installed, and is no gap.
+    #[tokio::test]
+    async fn a_block_the_user_chose_is_installed_in_place_of_a_redirect_out_of_reach() {
+        let (_dir, store) = crate::test_support::temp_store();
+        let (mut interceptor, installed) = interceptor_with_a_divert_to_install(&store);
+
+        assert!(
+            interceptor
+                .divert_bypassing_dns(Some(DnsBypass::Refused))
+                .await
+        );
+
+        assert!(installed.load(Ordering::SeqCst));
+        assert!(interceptor.dns_divert.is_installed());
+        assert_eq!(interceptor.dns_bypass, DnsBypass::Refused);
+    }
+
+    /// Settings that ask for no divert are not a gap, and install nothing.
+    #[tokio::test]
+    async fn a_divert_the_settings_leave_out_is_no_gap() {
+        let (_dir, store) = crate::test_support::temp_store();
+        let (mut interceptor, installed) = interceptor_with_a_divert_to_install(&store);
+
+        assert!(
+            interceptor
+                .divert_bypassing_dns(Some(DnsBypass::Open))
+                .await
+        );
+
+        assert!(!installed.load(Ordering::SeqCst));
+    }
+
     /// A divert that cannot be installed is a gap the start reports with the others.
     #[tokio::test]
     async fn a_divert_that_fails_to_install_is_known_when_the_wait_ends() {
@@ -1054,7 +1179,7 @@ mod tests {
         interceptor.redirect.set_backend(restoring(fails_once));
         let shared = Arc::new(crate::DnsInterceptorSlot::holding(interceptor));
 
-        crate::shutdown_dns_interceptor(&shared)
+        crate::shutdown_dns_interceptor(&shared, crate::test_support::data_dir(&store))
             .await
             .expect("the retried restore landed, so the stop succeeded");
         assert!(store.get_dns_redirect().expect("record").is_none());
@@ -1081,7 +1206,11 @@ mod tests {
         interceptor.redirect.set_backend(restoring(always_fails));
         let shared = Arc::new(crate::DnsInterceptorSlot::holding(interceptor));
 
-        assert!(crate::shutdown_dns_interceptor(&shared).await.is_err());
+        assert!(
+            crate::shutdown_dns_interceptor(&shared, crate::test_support::data_dir(&store))
+                .await
+                .is_err()
+        );
         assert!(
             store.get_dns_redirect().expect("record").is_some(),
             "recovery state is kept"
@@ -1119,7 +1248,7 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(50),
-                crate::shutdown_dns_interceptor(&shared)
+                crate::shutdown_dns_interceptor(&shared, crate::test_support::data_dir(&store))
             )
             .await
             .is_err(),

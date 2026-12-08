@@ -1,4 +1,8 @@
 //! Process descriptions from libproc, and exec and exit notifications from kqueue.
+#![allow(
+    unsafe_code,
+    reason = "this module is the calls into libproc and kqueue"
+)]
 
 use crate::processes::{ProcessChange, ProcessDescription, ProcessSource, Watch};
 use libc::c_int;

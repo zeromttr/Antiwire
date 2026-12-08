@@ -4,6 +4,10 @@
 //! so a second caller waits and then reuses the files instead of downloading again.
 //! The archive comes from <https://reqrypt.org/download/WinDivert-2.2.2-A.zip>.
 //!
+//! The application names the directory the package is kept under
+//! ([`crate::enable_windivert`]), and this version's files go into a directory of their
+//! own there.
+//!
 //! The archive is checked and unpacked in memory, and only the x64 DLL and driver
 //! are written to disk. Windows Defender has flagged the archive itself
 //! (`Misleading:Win32/Malgent!AMTB`), not the DLL or driver, and nothing reads it
@@ -28,6 +32,9 @@ const ZIP_DLL: &str = "WinDivert-2.2.2-A/x64/WinDivert.dll";
 const ZIP_SYS: &str = "WinDivert-2.2.2-A/x64/WinDivert64.sys";
 /// The archive earlier versions saved beside the DLL and driver, and left there.
 const LEFTOVER_ARCHIVE: &str = "WinDivert-2.2.2-A.zip";
+/// The directory of this version's files under the application's package directory. Each
+/// version has its own, so none finds, or overwrites, the files of another.
+const VERSION_DIRECTORY: &str = "2.2.2-A";
 
 /// Flow tracking and the DNS divert both wait on the install lock, so a stalled
 /// server must not hold it for long.
@@ -38,21 +45,28 @@ const MAX_ARCHIVE_BYTES: u64 = 16 * 1024 * 1024;
 
 static INSTALL: Mutex<()> = Mutex::new(());
 
-/// Directory containing the checked official x64 DLL and driver.
+/// Directory containing the checked official x64 DLL and driver: this version's own, under
+/// `package_directory`. The files are fetched into it unless both are already there.
 ///
 /// Compiled only for `x86_64` (see `lib.rs`): `WinDivert` 2.2.2 has no ARM64 driver.
 /// Its one caller, `Divert::open`, refuses first while `WinDivert` is turned off, so
-/// nothing is fetched then.
+/// nothing is fetched then, and passes the directory `WinDivert` was turned on with, which
+/// [`crate::enable_windivert`] took only as an absolute path.
 ///
 /// # Errors
 ///
 /// Only a download that failed can pass. A package that does not match its hash is the
 /// same package at the next try, so it lasts, and is not fetched again.
-pub(crate) fn ensure_official_package() -> Result<PathBuf, DivertError> {
+pub(crate) fn ensure_official_package(package_directory: &Path) -> Result<PathBuf, DivertError> {
     let _guard = INSTALL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ensure_unlocked()
+    ensure_unlocked(version_directory(package_directory))
+}
+
+/// Where this version's DLL and driver are kept under `package_directory`.
+fn version_directory(package_directory: &Path) -> PathBuf {
+    package_directory.join(VERSION_DIRECTORY)
 }
 
 /// Holds both verified files open without write/delete sharing while the DLL and
@@ -80,8 +94,7 @@ fn lock_verified_file(path: &Path, expected_hash: &str) -> Result<fs::File, Stri
     Ok(file)
 }
 
-fn ensure_unlocked() -> Result<PathBuf, DivertError> {
-    let directory = install_directory()?;
+fn ensure_unlocked(directory: PathBuf) -> Result<PathBuf, DivertError> {
     remove_leftover_archive(&directory);
     let dll = directory.join("WinDivert.dll");
     let sys = directory.join("WinDivert64.sys");
@@ -106,14 +119,6 @@ fn ensure_unlocked() -> Result<PathBuf, DivertError> {
         ));
     }
     Ok(directory)
-}
-
-fn install_directory() -> Result<PathBuf, String> {
-    let root = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?;
-    Ok(PathBuf::from(root)
-        .join("antiwire")
-        .join("windivert")
-        .join("2.2.2-A"))
 }
 
 /// Deletes an archive an earlier version left beside the DLL and driver. Best
@@ -264,6 +269,25 @@ mod tests {
 
         assert_eq!(files_in(&directory), ["WinDivert.dll"]);
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    /// The files of the pinned version are kept where they were kept while this crate
+    /// chose the whole path: in `2.2.2-A` under the directory it is given. An application
+    /// that names the directory this crate used to choose finds the package it installed
+    /// then.
+    #[test]
+    fn this_versions_files_are_kept_in_a_directory_of_their_own_under_the_one_given() {
+        assert_eq!(
+            version_directory(Path::new(r"C:\ProgramData\Example\windivert")),
+            Path::new(r"C:\ProgramData\Example\windivert\2.2.2-A")
+        );
+        // The directory is named for the version the archive, and its hashes, are of.
+        for entry in [ZIP_DLL, ZIP_SYS] {
+            assert!(
+                entry.starts_with(&format!("WinDivert-{VERSION_DIRECTORY}/")),
+                "{entry}"
+            );
+        }
     }
 
     /// Fetches the real archive into memory and unpacks it into a scratch

@@ -3,36 +3,46 @@ use crate::flows::{KnownFlows, SeenPacket, SocketCoverage, SocketTable};
 use crate::pktap;
 use crate::process_watch::KernelProcesses;
 use crate::processes::Processes;
+use crate::socket_list;
 use libc::{
-    BIOCGBLEN, BIOCGDLT, BIOCGSTATS, BIOCIMMEDIATE, BIOCSBLEN, BIOCSETIF, F_GETFL, F_SETFL,
-    O_NONBLOCK, c_int, c_ulong, close, fcntl, ioctl, open, read,
+    BIOCGBLEN, BIOCGDLT, BIOCGSTATS, BIOCIMMEDIATE, BIOCSBLEN, BIOCSETIF, O_NONBLOCK, c_ulong,
+    ioctl,
 };
 use netmetrics_core::unix_now_ms;
 use netmetrics_core::{
-    CookieSource, DegradeReason, DnsCallerIdentity, FlowKey, LocalEndpoint, Protocol, SocketCookie,
+    CookieSource, DegradeReason, DnsCallerIdentity, LocalEndpoint, Protocol, SocketCookie,
     SocketOwnerSnapshot, TcpState,
 };
 use netmetrics_sys::endpoint_owner::EndpointOwnerSource;
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, BackgroundRead,
     DnsCapture, EventSink, FlowSources, MAX_FLOWS, NATIVE_RETRY_INTERVAL, StopFlag, TotalDelta,
-    run_with_fallback,
+    run_command, run_with_fallback,
 };
 use std::env;
-use std::ffi::CString;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read};
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::process::Command;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::ptr;
 use std::time::{Duration, Instant};
 
-/// `_IOC` from XNU's `bsd/sys/ioccom.h`: direction, parameter length, group and number.
+/// `IOCPARM_MASK` from XNU's `bsd/sys/ioccom.h`: a command's parameter length is 13 bits.
+const IOCPARM_MASK: c_ulong = 0x1fff;
+
+/// `_IOC` from the same header: direction, parameter length, group and number.
 const fn ioctl_command(direction: c_ulong, group: u8, number: u8, length: usize) -> c_ulong {
-    const IOCPARM_MASK: c_ulong = 0x1fff;
     direction
         | ((length as c_ulong & IOCPARM_MASK) << 16)
         | ((group as c_ulong) << 8)
         | number as c_ulong
+}
+
+/// `IOCPARM_LEN` from the same header: the parameter length `command` carries.
+const fn ioctl_parameter_len(command: c_ulong) -> usize {
+    ((command >> 16) & IOCPARM_MASK) as usize
 }
 const IOC_OUT: c_ulong = 0x4000_0000;
 const IOC_IN: c_ulong = 0x8000_0000;
@@ -161,7 +171,7 @@ struct PktapSources {
 /// A BPF device bound to the PKTAP interface, and the endpoint owners its packets name.
 /// Dropping it closes the device and withdraws the owners.
 struct BpfDevice {
-    descriptor: OwnedFd,
+    file: File,
     /// The read size `BIOCGBLEN` requires.
     buffer_len: usize,
     /// Endpoint owners come only from packets, so lookups can use them only while capture
@@ -186,12 +196,9 @@ impl FlowSources for PktapSources {
             ));
         }
         ensure_pktap_interface(&self.interface)?;
-        let (descriptor, buffer_len) = open_bpf(&self.interface)?;
-        // SAFETY: `open_bpf` returns a descriptor it opened and keeps no copy of, so this is
-        // its one owner.
-        let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+        let (file, buffer_len) = open_bpf(&self.interface)?;
         Ok(BpfDevice {
-            descriptor,
+            file,
             buffer_len,
             owners: EndpointOwnerSource::default(),
         })
@@ -205,12 +212,15 @@ impl FlowSources for PktapSources {
         stop: &StopFlag,
     ) -> Result<(), BackendError> {
         let owners = &device.owners;
-        let fd = device.descriptor.as_raw_fd();
+        let mut file = &device.file;
+        let fd = file.as_raw_fd();
         let mut buffer = vec![0_u8; device.buffer_len];
         // PKTAP captures DNS itself; it is decoded only when asked for.
         let mut dns_capture = self.dns_hints.then(|| DnsCapture::new(self.max_flows));
         let mut next_socket_poll = Instant::now();
         let mut reported_socket_error = false;
+        // A read that held malformed records is reported once for each capture.
+        let mut reported_malformed = false;
         let mut drops = TotalDelta::default();
         // Listing every socket of every process takes long enough for the kernel's capture
         // buffers to fill, and what arrives then is dropped. So it runs on a thread of its
@@ -236,7 +246,7 @@ impl FlowSources for PktapSources {
                 }
                 socket_listing.request();
                 self.processes.sweep(unix_now_ms(), sink);
-                report_capture_drops(fd, &mut drops, sink);
+                report_capture_drops(file, &mut drops, sink);
                 next_socket_poll = Instant::now() + self.poll_interval;
             }
             match socket_listing.take() {
@@ -258,26 +268,20 @@ impl FlowSources for PktapSources {
             }
             self.processes.apply_changes(unix_now_ms(), sink);
             owners.processing();
-            // SAFETY: buffer is writable for its full length and `fd` stays open while
-            // `device` lives.
-            let count = unsafe { read(fd, buffer.as_mut_ptr().cast(), buffer.len()) };
-            if count < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::WouldBlock {
-                    owners.drained();
-                    netmetrics_sys::wait_readable(
-                        [fd, self.processes.source().readiness_fd()],
-                        next_socket_poll,
-                        MAX_READ_WAIT,
-                    );
-                    continue;
+            // The whole buffer is offered: `bpf(4)` requires a read of exactly the length
+            // `BIOCGBLEN` gave. The device was opened with `O_NONBLOCK`, so a read with
+            // nothing waiting fails with `EWOULDBLOCK` and does not wait.
+            let count = match file.read(&mut buffer) {
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
+                Err(error) => {
+                    return Err(BackendError::new(
+                        BackendErrorKind::SessionLost,
+                        "pktap-bpf",
+                        error.to_string(),
+                    ));
                 }
-                return Err(BackendError::new(
-                    BackendErrorKind::SessionLost,
-                    "pktap-bpf",
-                    error.to_string(),
-                ));
-            }
+            };
             if count == 0 {
                 owners.drained();
                 netmetrics_sys::wait_readable(
@@ -287,14 +291,20 @@ impl FlowSources for PktapSources {
                 );
                 continue;
             }
-            parse_bpf_buffer(
-                &buffer[..usize::try_from(count).unwrap_or(0)],
+            let malformed = parse_bpf_buffer(
+                &buffer[..count],
                 owners,
                 sink,
                 flows,
                 &mut self.processes,
                 dns_capture.as_mut(),
             );
+            if malformed && !reported_malformed {
+                reported_malformed = true;
+                sink.emit(BackendEvent::Degraded(DegradeReason::DecodeError {
+                    source: "pktap-bpf".to_owned(),
+                }));
+            }
         }
         Ok(())
     }
@@ -323,7 +333,7 @@ struct SocketTablePoll {
 impl SocketTablePoll {
     fn poll(&mut self, flows: &mut KnownFlows, sink: &EventSink) {
         let timestamp = unix_now_ms();
-        match socket_table(netstat2::ProtocolFlags::TCP | netstat2::ProtocolFlags::UDP) {
+        match socket_table(None) {
             Ok(table) => {
                 self.reported_error = false;
                 flows.apply_snapshot(&table, timestamp, sink);
@@ -343,47 +353,27 @@ impl SocketTablePoll {
 
 /// Creates `interface` if it is missing, brings it up, and sets which interfaces it taps.
 fn ensure_pktap_interface(interface: &str) -> Result<(), BackendError> {
-    let exists = Command::new("/sbin/ifconfig")
-        .arg(interface)
-        .output()
-        .is_ok_and(|output| output.status.success());
-    if !exists {
+    // `ifconfig <interface>` fails for an interface that does not exist.
+    if run_command(Path::new(IFCONFIG), &[interface], None).is_err() {
         ifconfig(interface, "create")?;
     }
     ifconfig(interface, "up")?;
     set_pktap_filters(interface)
 }
 
-/// Runs `ifconfig <interface> <action>`. Its output is read, not inherited, so it never
-/// reaches the host process's own streams.
+const IFCONFIG: &str = "/sbin/ifconfig";
+
+/// Runs `ifconfig <interface> <action>`, as [`run_command`] runs a tool: with a time limit,
+/// and with its output read, so it never reaches the host process's own streams.
 fn ifconfig(interface: &str, action: &str) -> Result<(), BackendError> {
-    let output = Command::new("/sbin/ifconfig")
-        .args([interface, action])
-        .output()
-        .map_err(|error| {
-            BackendError::new(
-                BackendErrorKind::Unavailable,
-                "pktap-ifconfig",
-                error.to_string(),
-            )
-        })?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(BackendError::new(
-            BackendErrorKind::Unavailable,
-            "pktap-ifconfig",
-            format!(
-                "ifconfig {interface} {action} failed ({}): {}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            ),
-        ))
-    }
+    run_command(Path::new(IFCONFIG), &[interface, action], None)
+        .map(drop)
+        .map_err(|error| BackendError::new(BackendErrorKind::Unavailable, "pktap-ifconfig", error))
 }
 
 /// Sets the interface types `interface` taps to [`pktap::filters`], with the
 /// `PKTP_CMD_FILTER_SET` driver command (`pktap_setdrvspec` in XNU's `bsd/net/pktap.c`).
+#[expect(unsafe_code, reason = "calls socket(2) and ioctl(2)")]
 fn set_pktap_filters(interface: &str) -> Result<(), BackendError> {
     let mut filters = pktap::filters();
     let mut request = IfDrv {
@@ -431,85 +421,94 @@ fn pktap_filter_error(error: &io::Error) -> BackendError {
     )
 }
 
-fn open_bpf(interface: &str) -> Result<(c_int, usize), BackendError> {
-    let mut descriptor = None;
-    for index in 0..256 {
-        let path = CString::new(format!("/dev/bpf{index}")).expect("static path has no NUL");
-        // SAFETY: `path` is NUL terminated and flags request read-only capture.
-        let fd = unsafe { open(path.as_ptr(), libc::O_RDONLY) };
-        if fd >= 0 {
-            descriptor = Some(fd);
-            break;
-        }
+/// The argument of a BPF ioctl, of the type `bpf(4)` gives for its command.
+enum BpfArgument<'a> {
+    /// A `u_int`.
+    Word(&'a mut u32),
+    /// A `struct ifreq`.
+    Interface(&'a mut libc::ifreq),
+    /// A `struct bpf_stat`.
+    Stats(&'a mut BpfStat),
+}
+
+/// Runs `command` on a BPF device with `argument`.
+///
+/// A command carries the length of its argument, and that many bytes are what the kernel
+/// copies in from it, out to it, or both (`IOCPARM_LEN`, `IOC_IN` and `IOC_OUT` in XNU's
+/// `bsd/sys/ioccom.h`). A command that carries another length than `argument` has is
+/// refused, so the kernel never reads or writes past it.
+///
+/// # Errors
+///
+/// `InvalidInput` for such a command, without asking the kernel. Otherwise the error of
+/// `ioctl(2)`, which returns -1 and sets `errno` when it fails.
+#[expect(unsafe_code, reason = "calls ioctl(2)")]
+fn bpf_ioctl(device: &File, command: c_ulong, argument: BpfArgument<'_>) -> io::Result<()> {
+    fn raw<T>(argument: &mut T) -> (*mut libc::c_void, usize) {
+        (ptr::from_mut(argument).cast(), mem::size_of::<T>())
     }
-    let fd = descriptor.ok_or_else(|| {
-        BackendError::new(
-            BackendErrorKind::PermissionDenied,
-            "pktap-bpf",
-            "no readable /dev/bpf device; root or packet-capture entitlement is required",
-        )
-    })?;
-    // SAFETY: `ifreq` is plain data: a name array and a union of integers, addresses and a
-    // pointer, for each of which all zero bytes are a valid value.
-    let mut request: libc::ifreq = unsafe { mem::zeroed() };
+    let (argument, length) = match argument {
+        BpfArgument::Word(word) => raw(word),
+        BpfArgument::Interface(interface) => raw(interface),
+        BpfArgument::Stats(stats) => raw(stats),
+    };
+    if ioctl_parameter_len(command) != length {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("ioctl {command:#x} does not take an argument of {length} bytes"),
+        ));
+    }
+    // SAFETY: `argument` points to `length` bytes that the caller lent for this call, to
+    // read and to write, and the check above made `length` what the kernel copies. Each of
+    // the three types is plain data, so whatever the kernel writes leaves a valid value.
+    // `device` is open for as long as it is borrowed.
+    if unsafe { ioctl(device.as_raw_fd(), command, argument) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Opens a BPF device, makes it a reader of the PKTAP `interface`, and returns it with the
+/// length every read from it has to have.
+#[expect(unsafe_code, reason = "zeroes an ifreq")]
+fn open_bpf(interface: &str) -> Result<(File, usize), BackendError> {
     if !crate::is_safe_interface_name(interface) {
-        // SAFETY: descriptor is owned by this function.
-        unsafe {
-            close(fd);
-        }
         return Err(BackendError::new(
             BackendErrorKind::Unavailable,
             "pktap-bpf",
             "interface name must be 1-15 ASCII letters or digits, starting with a letter",
         ));
     }
+    // `bpf(4)`: a device is opened by one reader at a time, "if a file is in use, the open
+    // will fail and errno will be set to EBUSY", so each is tried in turn.
+    //
+    // `open(2)` says of `O_NONBLOCK` that it "has the effect of making all subsequent I/O
+    // on the open file non-blocking", which is what the read loop needs. The standard
+    // library adds `O_CLOEXEC`, with which a descriptor is "marked as close-on-exec": the
+    // `ifconfig` and `pfctl` this process starts do not inherit the device.
+    let device = (0..256)
+        .find_map(|index| {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(O_NONBLOCK)
+                .open(format!("/dev/bpf{index}"))
+                .ok()
+        })
+        .ok_or_else(|| {
+            BackendError::new(
+                BackendErrorKind::PermissionDenied,
+                "pktap-bpf",
+                "no readable /dev/bpf device; root or packet-capture entitlement is required",
+            )
+        })?;
+    // SAFETY: `ifreq` is plain data: a name array and a union of integers, addresses and a
+    // pointer, for each of which all zero bytes are a valid value.
+    let mut request: libc::ifreq = unsafe { mem::zeroed() };
     for (target, source) in request.ifr_name.iter_mut().zip(interface.bytes()) {
         *target = libc::c_char::try_from(source).expect("ASCII byte fits c_char");
     }
-    let mut enabled: u32 = 1;
-    // SAFETY: descriptor and pointer reference an initialized `u_int`, the ioctl's argument.
-    let wants_pktap = unsafe { ioctl(fd, BIOCSWANTPKTAP, &raw mut enabled) };
-    let configured = attach_with_buffer(fd, &request);
-    let mut immediate: u32 = 1;
-    // SAFETY: descriptor and pointer reference initialized ioctl ABI values.
-    let immediate_result = unsafe { ioctl(fd, BIOCIMMEDIATE, &mut immediate) };
-    let mut data_link_type = 0_u32;
-    // SAFETY: descriptor and pointer reference initialized ioctl ABI values.
-    let dlt_result = unsafe { ioctl(fd, BIOCGDLT, &raw mut data_link_type) };
-    let mut buffer_len = 0_u32;
-    // SAFETY: descriptor and pointer reference initialized ioctl ABI values.
-    let buffer_len_result = unsafe { ioctl(fd, BIOCGBLEN, &raw mut buffer_len) };
-    // SAFETY: `fd` is valid; retrieving and restoring flags does not alias memory.
-    let flags = unsafe { fcntl(fd, F_GETFL) };
-    // SAFETY: `fd` is valid and `flags` came from the preceding call.
-    let nonblocking = unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) };
-    if dlt_result >= 0
-        && let Err(error) = crate::bpf_records::validate_data_link(data_link_type)
-    {
-        // SAFETY: descriptor is owned by this function.
-        unsafe {
-            close(fd);
-        }
-        return Err(BackendError::new(
-            BackendErrorKind::Unavailable,
-            "pktap-bpf",
-            error.to_string(),
-        ));
-    }
-    if wants_pktap < 0
-        || configured < 0
-        || immediate_result < 0
-        || dlt_result < 0
-        || buffer_len_result < 0
-        || flags < 0
-        || nonblocking < 0
-    {
-        let error = io::Error::last_os_error();
-        // SAFETY: descriptor is owned by this function.
-        unsafe {
-            close(fd);
-        }
-        return Err(BackendError::new(
+    let (data_link_type, buffer_len) = attach_to_pktap(&device, &mut request).map_err(|error| {
+        BackendError::new(
             if error.kind() == io::ErrorKind::PermissionDenied {
                 BackendErrorKind::PermissionDenied
             } else {
@@ -517,15 +516,13 @@ fn open_bpf(interface: &str) -> Result<(c_int, usize), BackendError> {
             },
             "pktap-bpf",
             error.to_string(),
-        ));
-    }
+        )
+    })?;
+    crate::bpf_records::validate_data_link(data_link_type)
+        .map_err(|error| BackendError::new(BackendErrorKind::Unavailable, "pktap-bpf", error))?;
     // The kernel may give less than was asked for. A buffer too short for a whole packet
     // would lose every packet longer than it, without a word.
     if buffer_len < MIN_BUFFER_LEN {
-        // SAFETY: descriptor is owned by this function.
-        unsafe {
-            close(fd);
-        }
         return Err(BackendError::new(
             BackendErrorKind::Unavailable,
             "pktap-bpf",
@@ -534,34 +531,43 @@ fn open_bpf(interface: &str) -> Result<(c_int, usize), BackendError> {
             ),
         ));
     }
-    Ok((fd, usize::try_from(buffer_len).unwrap_or(usize::MAX)))
+    Ok((device, usize::try_from(buffer_len).unwrap_or(usize::MAX)))
 }
 
-/// Sets the descriptor's buffer length and attaches it to the interface `request` names.
-/// Returns what the last ioctl did, and leaves its error in `errno`.
+/// Attaches `device` to the PKTAP interface `request` names, and returns the data link
+/// type it then has (`BIOCGDLT`) and the length of its buffer (`BIOCGBLEN`). The first
+/// ioctl that fails ends it, and its error is the one returned.
+fn attach_to_pktap(device: &File, request: &mut libc::ifreq) -> io::Result<(u32, u32)> {
+    let mut wants_pktap = 1;
+    bpf_ioctl(device, BIOCSWANTPKTAP, BpfArgument::Word(&mut wants_pktap))?;
+    attach_with_buffer(device, request)?;
+    // `bpf(4)`: with `BIOCIMMEDIATE`, "reads return immediately upon packet reception",
+    // and do not wait for the buffer to fill.
+    let mut immediate = 1;
+    bpf_ioctl(device, BIOCIMMEDIATE, BpfArgument::Word(&mut immediate))?;
+    let mut data_link_type = 0;
+    bpf_ioctl(device, BIOCGDLT, BpfArgument::Word(&mut data_link_type))?;
+    let mut buffer_len = 0;
+    bpf_ioctl(device, BIOCGBLEN, BpfArgument::Word(&mut buffer_len))?;
+    Ok((data_link_type, buffer_len))
+}
+
+/// Sets the device's buffer length and attaches it to the interface `request` names.
 ///
 /// The length has to be set first: `bpf(4)` says of `BIOCSBLEN` that "the buffer must be
 /// set before the file is attached to an interface with BIOCSETIF", and the kernel refuses
 /// it afterwards. `BIOCSETIF` is what allocates the buffers (`bpf_allocbufs` in XNU's
 /// `bsd/net/bpf.c`). It fails with `ENOMEM` when it cannot, and older kernels with
 /// `ENOBUFS`, so each shorter length in [`BUFFER_LENGTHS`] is tried after such a failure.
-fn attach_with_buffer(fd: c_int, request: &libc::ifreq) -> c_int {
-    let mut attached = -1;
-    for length in BUFFER_LENGTHS {
-        let mut length = length;
-        // SAFETY: descriptor and pointer reference an initialized `u_int`, which the ioctl
-        // reads and writes the length it set back to.
-        if unsafe { ioctl(fd, BIOCSBLEN, &raw mut length) } < 0 {
-            return -1;
-        }
-        // SAFETY: descriptor and pointer reference an initialized `ifreq`, the ioctl's
-        // argument.
-        attached = unsafe { ioctl(fd, BIOCSETIF, request) };
-        let out_of_memory = matches!(
-            io::Error::last_os_error().raw_os_error(),
-            Some(libc::ENOMEM | libc::ENOBUFS)
-        );
-        if attached >= 0 || !out_of_memory {
+fn attach_with_buffer(device: &File, request: &mut libc::ifreq) -> io::Result<()> {
+    let mut attached = Ok(());
+    for mut length in BUFFER_LENGTHS {
+        bpf_ioctl(device, BIOCSBLEN, BpfArgument::Word(&mut length))?;
+        attached = bpf_ioctl(device, BIOCSETIF, BpfArgument::Interface(request));
+        let out_of_memory = attached
+            .as_ref()
+            .is_err_and(|error| matches!(error.raw_os_error(), Some(libc::ENOMEM | libc::ENOBUFS)));
+        if !out_of_memory {
             break;
         }
     }
@@ -572,11 +578,9 @@ fn attach_with_buffer(fd: c_int, request: &libc::ifreq) -> c_int {
 /// from the running total `BIOCGSTATS` gives in `bs_drop`, an unsigned 32-bit count. BPF
 /// drops a packet when the reader has not emptied the buffer in time (`bd_dcount` in
 /// `catchpacket`). Its bytes were counted nowhere, so flow totals fall short by them.
-fn report_capture_drops(fd: c_int, drops: &mut TotalDelta<u32>, sink: &EventSink) {
+fn report_capture_drops(device: &File, drops: &mut TotalDelta<u32>, sink: &EventSink) {
     let mut stat = BpfStat::default();
-    // SAFETY: descriptor and pointer reference an initialized `bpf_stat`, which the ioctl
-    // fills.
-    if unsafe { ioctl(fd, BIOCGSTATS, &raw mut stat) } < 0 {
+    if bpf_ioctl(device, BIOCGSTATS, BpfArgument::Stats(&mut stat)).is_err() {
         return;
     }
     let dropped = drops.since_last(stat.dropped);
@@ -590,6 +594,8 @@ fn report_capture_drops(fd: c_int, drops: &mut TotalDelta<u32>, sink: &EventSink
 /// Longest wait for packets before the loop checks its stop flag again.
 const MAX_READ_WAIT: Duration = Duration::from_millis(250);
 
+/// Counts the packets in one read from the device. Returns whether the read held bytes
+/// that are not a whole record: the packets from there on were not counted.
 fn parse_bpf_buffer(
     buffer: &[u8],
     owners: &EndpointOwnerSource,
@@ -597,11 +603,9 @@ fn parse_bpf_buffer(
     flows: &mut KnownFlows,
     processes: &mut Processes<KernelProcesses>,
     mut dns_capture: Option<&mut DnsCapture>,
-) {
-    for record in crate::bpf_records::records(buffer) {
-        let Ok(record) = record else {
-            break;
-        };
+) -> bool {
+    let mut records = crate::bpf_records::records(buffer);
+    for record in records.by_ref() {
         let timestamp = unix_now_ms();
         if let Some(packet) = pktap::decode(record.packet) {
             if let Some(event_at) = record
@@ -656,76 +660,28 @@ fn parse_bpf_buffer(
             }
         }
     }
+    records.malformed()
 }
 
-/// The state netstat2 reports for a TCP socket.
+/// Reads the socket table from the sockets of `protocol`, or of both for `None`: its
+/// established TCP connections and its bound UDP sockets.
 ///
-/// netstat2 reads it from `tcpsi_state` of the `tcp_sockinfo` that
-/// `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` fills, which holds a `TSI_S_*` value
-/// (`bsd/sys/proc_info.h` in Apple's XNU source): the kernel's own `TCPS_*` state
-/// (`bsd/netinet/tcp_fsm.h`). `None` for netstat2's `DeleteTcb` and `Unknown`, which no
-/// `TSI_S_*` value becomes.
-fn tcp_state(state: netstat2::TcpState) -> Option<TcpState> {
-    use netstat2::TcpState as Listed;
-
-    Some(match state {
-        Listed::Closed => TcpState::Closed,
-        Listed::Listen => TcpState::Listen,
-        Listed::SynSent => TcpState::SynSent,
-        Listed::SynReceived => TcpState::SynReceived,
-        Listed::Established => TcpState::Established,
-        Listed::FinWait1 => TcpState::FinWait1,
-        Listed::FinWait2 => TcpState::FinWait2,
-        Listed::CloseWait => TcpState::CloseWait,
-        Listed::Closing => TcpState::Closing,
-        Listed::LastAck => TcpState::LastAck,
-        Listed::TimeWait => TcpState::TimeWait,
-        Listed::DeleteTcb | Listed::Unknown => return None,
-    })
-}
-
-/// Reads the socket table: its established TCP connections and, when `protocols` has UDP,
-/// its bound UDP sockets.
-///
-/// netstat2 walks every process (`proc_listpids`), each of its descriptors
-/// (`proc_pidinfo(PROC_PIDLISTFDS)`) and each socket among those
-/// (`proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`), and returns one row per descriptor, naming
-/// that one process. So the table holds only sockets a process still has open, and a
-/// socket that several descriptors refer to appears once for each; [`SocketTable::list_tcp`]
-/// lists it once. A connection that no descriptor refers to is not seen: one a listener
-/// has not accepted yet, or one its application has closed.
-fn socket_table(protocols: netstat2::ProtocolFlags) -> io::Result<SocketTable> {
-    use netstat2::{AddressFamilyFlags, ProtocolSocketInfo, get_sockets_info};
-
-    let sockets = get_sockets_info(
-        AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6,
-        protocols,
-    )
-    .map_err(io::Error::other)?;
+/// [`socket_list::sockets`] returns one row for each descriptor of each process. So the
+/// table holds only sockets a process still has open, and a socket that several descriptors
+/// refer to appears once for each; [`SocketTable::list_tcp`] lists it once. A connection
+/// that no descriptor refers to is not seen: one a listener has not accepted yet, or one
+/// its application has closed.
+fn socket_table(protocol: Option<Protocol>) -> io::Result<SocketTable> {
     let mut table = SocketTable::default();
-    for socket in sockets {
-        match socket.protocol_socket_info {
-            ProtocolSocketInfo::Tcp(tcp) => {
-                let [pid] = socket.associated_pids.as_slice() else {
-                    continue;
-                };
-                table.list_tcp(
-                    FlowKey {
-                        protocol: Protocol::Tcp,
-                        local_addr: tcp.local_addr,
-                        local_port: tcp.local_port,
-                        remote_addr: tcp.remote_addr,
-                        remote_port: tcp.remote_port,
-                    },
-                    tcp_state(tcp.state),
-                    *pid,
-                );
-            }
+    for row in socket_list::sockets(protocol)? {
+        let key = row.key;
+        match key.protocol {
+            Protocol::Tcp => table.list_tcp(key, row.tcp_state, row.pid),
             // Only flows capture announced before it went down use these.
-            ProtocolSocketInfo::Udp(udp) if udp.local_port != 0 => {
-                table.udp_binds.insert(udp.local_addr, udp.local_port);
+            Protocol::Udp if key.local_port != 0 => {
+                table.udp_binds.insert(key.local_addr, key.local_port);
             }
-            ProtocolSocketInfo::Udp(_) => {}
+            Protocol::Udp => {}
         }
     }
     Ok(table)
@@ -733,33 +689,21 @@ fn socket_table(protocols: netstat2::ProtocolFlags) -> io::Result<SocketTable> {
 
 /// Reads the socket table for capture, which closes its flows by it.
 fn socket_coverage() -> io::Result<SocketCoverage> {
-    use netstat2::{AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo, get_sockets_info};
-
-    let sockets = get_sockets_info(
-        AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6,
-        ProtocolFlags::TCP | ProtocolFlags::UDP,
-    )
-    .map_err(io::Error::other)?;
     let mut coverage = SocketCoverage::default();
-    for socket in sockets {
-        match socket.protocol_socket_info {
-            ProtocolSocketInfo::Tcp(tcp_socket)
-                if tcp_socket.state != netstat2::TcpState::Listen
-                    && tcp_socket.local_port != 0
-                    && tcp_socket.remote_port != 0 =>
+    for row in socket_list::sockets(None)? {
+        let key = row.key;
+        match key.protocol {
+            Protocol::Tcp
+                if row.tcp_state != Some(TcpState::Listen)
+                    && key.local_port != 0
+                    && key.remote_port != 0 =>
             {
-                coverage.tcp.insert(FlowKey {
-                    protocol: Protocol::Tcp,
-                    local_addr: tcp_socket.local_addr,
-                    local_port: tcp_socket.local_port,
-                    remote_addr: tcp_socket.remote_addr,
-                    remote_port: tcp_socket.remote_port,
-                });
+                coverage.tcp.insert(key);
             }
-            ProtocolSocketInfo::Udp(udp) if udp.local_port != 0 => {
-                coverage.udp_binds.insert(udp.local_addr, udp.local_port);
+            Protocol::Udp if key.local_port != 0 => {
+                coverage.udp_binds.insert(key.local_addr, key.local_port);
             }
-            _ => {}
+            Protocol::Tcp | Protocol::Udp => {}
         }
     }
     Ok(coverage)
@@ -773,14 +717,14 @@ fn socket_coverage() -> io::Result<SocketCoverage> {
 ///
 /// Returns the reason when the socket table cannot be read; that is no count, not zero.
 pub fn active_socket_count() -> Result<u32, String> {
-    let table = socket_table(netstat2::ProtocolFlags::TCP).map_err(|error| error.to_string())?;
+    let table = socket_table(Some(Protocol::Tcp)).map_err(|error| error.to_string())?;
     Ok(u32::try_from(table.connections.len()).unwrap_or(u32::MAX))
 }
 
 /// TCP 5-tuple, TCP listener and UDP bind owners from the host socket table.
 #[must_use]
 pub fn socket_owner_snapshot() -> SocketOwnerSnapshot {
-    socket_owners(netstat2::ProtocolFlags::TCP | netstat2::ProtocolFlags::UDP)
+    socket_owners(None)
 }
 
 /// Owners of `protocol`'s sockets only.
@@ -789,62 +733,31 @@ pub fn socket_owner_snapshot() -> SocketOwnerSnapshot {
 /// same answer from this as from [`socket_owner_snapshot`].
 #[must_use]
 pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
-    socket_owners(match protocol {
-        Protocol::Tcp => netstat2::ProtocolFlags::TCP,
-        Protocol::Udp => netstat2::ProtocolFlags::UDP,
-    })
+    socket_owners(Some(protocol))
 }
 
-fn socket_owners(protocols: netstat2::ProtocolFlags) -> SocketOwnerSnapshot {
-    use netstat2::{AddressFamilyFlags, ProtocolSocketInfo, TcpState, get_sockets_info};
-
-    let Ok(sockets) = get_sockets_info(
-        AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6,
-        protocols,
-    ) else {
+fn socket_owners(protocol: Option<Protocol>) -> SocketOwnerSnapshot {
+    let Ok(rows) = socket_list::sockets(protocol) else {
         return SocketOwnerSnapshot::default();
     };
     let mut snapshot = SocketOwnerSnapshot::default();
-    for socket in sockets {
-        let [pid] = socket.associated_pids.as_slice() else {
-            continue;
+    for row in rows {
+        let key = row.key;
+        let local = LocalEndpoint {
+            address: key.local_addr,
+            port: key.local_port,
         };
-        match socket.protocol_socket_info {
-            ProtocolSocketInfo::Tcp(tcp)
-                if tcp.state != TcpState::Listen && tcp.local_port != 0 && tcp.remote_port != 0 =>
-            {
-                snapshot.insert_tcp(
-                    FlowKey {
-                        protocol: Protocol::Tcp,
-                        local_addr: tcp.local_addr,
-                        local_port: tcp.local_port,
-                        remote_addr: tcp.remote_addr,
-                        remote_port: tcp.remote_port,
-                    },
-                    *pid,
-                );
-            }
+        match key.protocol {
             // An inbound connection whose own row has already left the table is attributed
             // to the process listening on its local port.
-            ProtocolSocketInfo::Tcp(tcp) if tcp.state == TcpState::Listen => {
-                snapshot.insert_tcp_listener(
-                    LocalEndpoint {
-                        address: tcp.local_addr,
-                        port: tcp.local_port,
-                    },
-                    *pid,
-                );
+            Protocol::Tcp if row.tcp_state == Some(TcpState::Listen) => {
+                snapshot.insert_tcp_listener(local, row.pid);
             }
-            ProtocolSocketInfo::Udp(udp) if udp.local_port != 0 => {
-                snapshot.insert_udp(
-                    LocalEndpoint {
-                        address: udp.local_addr,
-                        port: udp.local_port,
-                    },
-                    *pid,
-                );
+            Protocol::Tcp if key.local_port != 0 && key.remote_port != 0 => {
+                snapshot.insert_tcp(key, row.pid);
             }
-            _ => {}
+            Protocol::Udp if key.local_port != 0 => snapshot.insert_udp(local, row.pid),
+            Protocol::Tcp | Protocol::Udp => {}
         }
     }
     snapshot
@@ -853,6 +766,7 @@ fn socket_owners(protocols: netstat2::ProtocolFlags) -> SocketOwnerSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netmetrics_core::FlowKey;
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
 
     /// The table as the kernel fills it: a connection this process holds is listed at each
@@ -865,7 +779,7 @@ mod tests {
         let (accepted, _) = listener.accept().expect("accept");
         let _second_descriptor = client.try_clone().expect("duplicate the client");
 
-        let table = socket_table(netstat2::ProtocolFlags::TCP).expect("read the socket table");
+        let table = socket_table(Some(Protocol::Tcp)).expect("read the socket table");
         for (end, socket) in [("client", &client), ("accepted", &accepted)] {
             let local = socket.local_addr().expect("local address");
             let remote = socket.peer_addr().expect("peer address");
@@ -882,5 +796,60 @@ mod tests {
                 "{end} end"
             );
         }
+    }
+
+    /// The capture loop reports a read whose bytes stop being records, so it has to be told
+    /// from a read that ends at the end of a record.
+    #[test]
+    fn a_read_that_holds_a_malformed_record_says_so() {
+        let (sender, _events) = std::sync::mpsc::sync_channel(8);
+        let sink = EventSink::new(sender, std::sync::Arc::default());
+        let owners = EndpointOwnerSource::default();
+        let mut flows = KnownFlows::new(8);
+        let mut processes = Processes::new(KernelProcesses::new().0, 8);
+        let mut malformed =
+            |read: &[u8]| parse_bpf_buffer(read, &owners, &sink, &mut flows, &mut processes, None);
+
+        // A header of the shortest length there is, before a packet of no bytes.
+        let mut whole = [0_u8; 18];
+        whole[16..].copy_from_slice(&18_u16.to_ne_bytes());
+        assert!(!malformed(&whole));
+        assert!(!malformed(&[]));
+        // The same header saying it is shorter than a header can be.
+        assert!(malformed(&[0_u8; 18]));
+    }
+
+    /// The kernel copies as many bytes as the command carries, so a command given an
+    /// argument of another length never reaches it.
+    #[test]
+    fn a_bpf_ioctl_is_refused_when_its_argument_is_not_as_long_as_the_command_says() {
+        let not_bpf = File::open("/dev/null").expect("open /dev/null");
+        let mut word = 0;
+        let refused = bpf_ioctl(&not_bpf, BIOCGSTATS, BpfArgument::Word(&mut word))
+            .expect_err("a command that fills a `bpf_stat`, given a word");
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(refused.raw_os_error(), None, "the kernel was asked");
+
+        // Given the argument it takes, the command reaches the kernel, which knows no such
+        // command for this device.
+        let mut stat = BpfStat::default();
+        let asked = bpf_ioctl(&not_bpf, BIOCGSTATS, BpfArgument::Stats(&mut stat))
+            .expect_err("a BPF command on a device that is not one");
+        assert!(asked.raw_os_error().is_some(), "{asked}");
+    }
+
+    /// `BIOCSETIF` fails with `ENXIO` for an interface that does not exist (`bpfioctl` in
+    /// XNU's `bsd/net/bpf.c`), and that is the error to report: not the `EINVAL` that
+    /// `BIOCGDLT` then fails with on a descriptor attached to nothing.
+    #[test]
+    #[ignore = "requires root: opens a /dev/bpf device"]
+    fn elevated_attaching_to_an_interface_that_does_not_exist_reports_that_failure() {
+        // A name no interface cloner matches, so no interface has it.
+        let error = open_bpf("nmnocapture0").expect_err("an interface that does not exist");
+        assert_eq!(error.kind, BackendErrorKind::Unavailable);
+        assert_eq!(
+            error.detail,
+            io::Error::from_raw_os_error(libc::ENXIO).to_string()
+        );
     }
 }

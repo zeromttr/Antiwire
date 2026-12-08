@@ -1,7 +1,7 @@
 //! What becomes of outbound DNS that bypasses the resolver, in whichever form this process
 //! may use.
 //!
-//! With `WinDivert` turned on ([`crate::set_windivert_enabled`]) it is sent back to the
+//! With `WinDivert` turned on ([`crate::enable_windivert`]) it is sent back to the
 //! stub, which answers it: [`crate::dns_divert`]. That needs the driver, so it exists only
 //! on `x86_64`. Otherwise it is refused with the Windows Filtering Platform, which needs
 //! no driver and works on every architecture: [`crate::dns_block`].

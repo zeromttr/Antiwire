@@ -722,6 +722,10 @@ fn buffers_satisfy_the_alignment_the_row_structs_require() {
 }
 
 #[test]
+#[expect(
+    unsafe_code,
+    reason = "writes a table by hand and reads it with table_rows"
+)]
 fn truncated_tables_yield_no_rows_instead_of_reading_out_of_bounds() {
     let header = std::mem::offset_of!(MIB_TCPTABLE_OWNER_MODULE, table);
     // Claims 100 rows but carries none.

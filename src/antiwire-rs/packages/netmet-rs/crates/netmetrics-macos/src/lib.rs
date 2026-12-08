@@ -14,6 +14,10 @@ mod pktap;
 mod process_watch;
 mod processes;
 
+#[cfg(target_os = "macos")]
+mod socket_list;
+mod socket_rows;
+
 mod dns_divert;
 pub use dns_divert::{
     ActiveDivert as DnsDivert, clear as clear_dns_divert, install as install_dns_divert,

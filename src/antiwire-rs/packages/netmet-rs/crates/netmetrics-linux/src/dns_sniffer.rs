@@ -47,6 +47,7 @@ pub(super) fn spawn(
         })
 }
 
+#[expect(unsafe_code, reason = "calls poll(2)")]
 fn run(socket: &OwnedFd, sink: &EventSink, stop: &AtomicBool, max_flows: usize) {
     let mut buffer = vec![0_u8; PACKET_BUFFER_LEN];
     let mut owners = DnsOwners::new();
@@ -71,6 +72,7 @@ fn run(socket: &OwnedFd, sink: &EventSink, stop: &AtomicBool, max_flows: usize) 
     }
 }
 
+#[expect(unsafe_code, reason = "calls recvfrom(2)")]
 fn recv_and_emit(
     fd: RawFd,
     buffer: &mut [u8],
@@ -180,6 +182,7 @@ impl DnsOwners {
 
 /// Opens a packet socket for every protocol, in both directions. `SOCK_DGRAM` hands over
 /// each packet from its network header, whichever way it travels.
+#[expect(unsafe_code, reason = "calls socket(2)")]
 fn open_packet_socket() -> io::Result<OwnedFd> {
     // SAFETY: socket(2) with AF_PACKET has no pointer arguments.
     let fd = unsafe {

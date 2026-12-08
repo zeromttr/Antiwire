@@ -31,7 +31,10 @@ and attached.
   `trace_udp_sendmsg`/`complete_udp_sendmsg`; only positive return values are
   emitted as sent bytes. The entry probes also emit an owner record (kind 5) naming
   the sending process before the packet can be delivered, at most once per 10 s per
-  socket while its owner and local endpoint are unchanged
+  socket while its owner and local endpoint are unchanged. An `AF_INET6` socket sends
+  to an IPv4 destination through both UDP functions, `udp_sendmsg` inside
+  `udpv6_sendmsg`: the pair counts that as one send, under the destination the outer
+  call was given
 - kprobe `trace_tcp_connect` on `tcp_connect` and kretprobe `trace_inet_csk_accept` on
   `inet_csk_accept`, which emit the same owner record when a process connects a TCP
   socket and when accept hands it one, before the connection carries data
@@ -92,10 +95,12 @@ and attached.
   stays unavailable until the object is rebuilt
 
 Probe capabilities are attached independently. Entry/return pairs are transactional,
-and the loader tries both IPv4 and IPv6 UDP symbols. Missing lifecycle probes enable
-periodic procfs reconciliation, and a missing exit tracepoint a periodic check of
-`/proc` for processes that are gone; the backend falls back completely only when no byte
-capability or an essential object/ring resource is available.
+and the loader tries both IPv4 and IPv6 UDP symbols. A missing TCP state tracepoint
+enables periodic procfs reconciliation, and a missing exit tracepoint a periodic check of
+`/proc` for processes that are gone. A missing `trace_udp_destroy_sock` is reported, as
+`linux-ebpf-udp-lifecycle`, and nothing stands in for it: a UDP flow is then not closed
+when its socket is, and stays until the flow table evicts it. The backend falls back
+completely only when no byte capability or an essential object/ring resource is available.
 
 Every ring record starts with the `NMT1` magic, a version and a kind, and is decoded by
 `netmetrics_sys::WireRecord`: a flow record (`WireFlowRecord`, 76 bytes at version 3) or a

@@ -42,7 +42,6 @@ impl Session {
         let events = Arc::new(Mutex::new(Vec::new()));
         let reported = Arc::clone(&events);
         let mut collector = Collector::builder()
-            .session_name(format!("netmetrics-unix-test-{}", std::process::id()))
             .ignore_loopback(false)
             .dns_hints(dns_hints)
             .coalesce_interval_ms(25)

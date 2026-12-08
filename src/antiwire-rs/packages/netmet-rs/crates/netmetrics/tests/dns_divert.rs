@@ -29,7 +29,7 @@ use netmetrics_sys::DIVERT_CHECK_INTERVAL;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -102,18 +102,78 @@ fn routed_families() -> Vec<Family> {
     }
 }
 
-fn start_divert() -> DnsDivert {
-    dns_divert::start(|event| eprintln!("divert: {event:?}")).expect("start the divert")
+/// Where the divert keeps its state in these tests: one directory, named the same in every
+/// run. Naming it touches nothing, so a guard may name it while a failed test unwinds.
+///
+/// On macOS the divert records the token of its pf reference there. A run that is killed
+/// leaves the token behind, and the next run's first start finds it under the same name and
+/// releases the reference; a name of the process's own would hide it from every later run.
+fn state_directory() -> PathBuf {
+    std::env::temp_dir().join("netmetrics-divert-state")
+}
+
+/// The state directory, made for a divert that is about to start. Dropping it removes the
+/// directory if nothing is left in it, so a run that ends leaves none behind, and a token
+/// that is still recorded there keeps it for the next start.
+struct StateDirectory(PathBuf);
+
+impl StateDirectory {
+    /// Makes the directory, for root alone (mode `0o700`).
+    ///
+    /// Any user can make a name in the temporary directory first. What is found under this
+    /// one must be a directory that root owns, not a link and not another user's: on macOS
+    /// the token read from it goes to `pfctl -X`.
+    fn prepare() -> Self {
+        let directory = state_directory();
+        fs::create_dir_all(&directory).expect("create the state directory");
+        let found = fs::symlink_metadata(&directory).expect("read the state directory");
+        assert!(
+            found.file_type().is_dir() && found.uid() == 0,
+            "{} is not a directory that root owns",
+            directory.display()
+        );
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+            .expect("close the state directory to other users");
+        Self(directory)
+    }
+}
+
+impl Drop for StateDirectory {
+    fn drop(&mut self) {
+        // Fails while a token is recorded there, which is when the directory must stay.
+        let _ = fs::remove_dir(&self.0);
+    }
+}
+
+/// The divert under test. Dropping it removes the divert, and then its state directory: the
+/// fields drop in this order.
+struct RunningDivert {
+    _divert: DnsDivert,
+    _state: StateDirectory,
+}
+
+impl RunningDivert {
+    fn start(report: impl Fn(DivertEvent) + Send + 'static) -> Self {
+        let state = StateDirectory::prepare();
+        let divert = dns_divert::start(&state.0, report).expect("start the divert");
+        Self {
+            _divert: divert,
+            _state: state,
+        }
+    }
+}
+
+fn start_divert() -> RunningDivert {
+    RunningDivert::start(|event| eprintln!("divert: {event:?}"))
 }
 
 /// Starts the divert, and hands the test every event it reports.
-fn start_reporting_divert() -> (DnsDivert, Receiver<DivertEvent>) {
+fn start_reporting_divert() -> (RunningDivert, Receiver<DivertEvent>) {
     let (sender, events) = mpsc::channel();
-    let divert = dns_divert::start(move |event| {
+    let divert = RunningDivert::start(move |event| {
         eprintln!("divert: {event:?}");
         let _ = sender.send(event);
-    })
-    .expect("start the divert");
+    });
     (divert, events)
 }
 
@@ -129,7 +189,13 @@ struct ClearLeftover;
 
 impl Drop for ClearLeftover {
     fn drop(&mut self) {
-        dns_divert::clear_leftover();
+        // No panic here: this runs while a failed test unwinds. The directory is only named,
+        // and a missing one is no error to the library.
+        let directory = state_directory();
+        if let Err(error) = dns_divert::clear_leftover(&directory) {
+            eprintln!("the leftover divert was not fully cleared: {error}");
+        }
+        let _ = fs::remove_dir(&directory);
     }
 }
 

@@ -246,6 +246,7 @@ struct KernelClock {
 }
 
 impl KernelClock {
+    #[expect(unsafe_code, reason = "calls QueryPerformanceFrequency")]
     fn new() -> Self {
         let mut frequency = 0;
         // SAFETY: the out-pointer is a live local. The call cannot fail on
@@ -256,6 +257,7 @@ impl KernelClock {
         }
     }
 
+    #[expect(unsafe_code, reason = "calls QueryPerformanceCounter")]
     fn instant_of(&self, timestamp: i64, now: Instant) -> Instant {
         let mut counter = 0;
         // SAFETY: as above.

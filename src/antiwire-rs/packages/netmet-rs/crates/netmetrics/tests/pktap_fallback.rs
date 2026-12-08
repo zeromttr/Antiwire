@@ -57,7 +57,6 @@ fn a_capture_that_cannot_start_falls_back_and_still_lists_connections() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let reported = Arc::clone(&events);
     let mut collector = Collector::builder()
-        .session_name(format!("netmetrics-fallback-test-{}", std::process::id()))
         .ignore_loopback(false)
         .dns_hints(false)
         .coalesce_interval_ms(25)

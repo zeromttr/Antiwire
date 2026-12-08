@@ -68,12 +68,10 @@ pub struct OrphanedRevert {
 /// Either one that fails is reported in [`OrphanedRevert::pending`] for the
 /// caller to retry; the DNS recovery record is kept until then.
 ///
-/// `ANTIWIRE_DATA_DIR` must already name `data_dir`: the macOS pf enable
-/// token is found through it. The daemon's `main` publishes it before any
-/// thread starts, since setting it here, with threads running, is not
-/// thread-safe on Unix.
+/// `data_dir` is the dead daemon's: the macOS pf enable token its divert
+/// recorded is found there.
 pub fn revert_orphaned_host_state(data_dir: &Path) -> OrphanedRevert {
-    clear_port53_divert();
+    clear_port53_divert(data_dir);
 
     let loaded = open_settings(data_dir);
     let pending = OrphanedPending {

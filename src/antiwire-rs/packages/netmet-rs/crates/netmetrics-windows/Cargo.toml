@@ -2,9 +2,10 @@
 name = "netmetrics-windows"
 description = "Windows ETW backend for netmetrics"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 # The crate is empty on every other target, so it depends on nothing there.
 [target.'cfg(windows)'.dependencies]
@@ -21,6 +22,7 @@ windows = { version = "0.57", features = [
     "Win32_System_Diagnostics_Etw",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
     "Win32_System_Rpc",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
