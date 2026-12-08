@@ -62,6 +62,34 @@ fn parses_socket_row_and_ignores_listeners() {
     );
 }
 
+/// `proc(5)` `/proc/net/tcp`: the inode is the tenth column. A row without one, or with a
+/// column that does not parse, is no socket.
+#[test]
+fn a_row_cut_short_or_malformed_is_no_socket() {
+    let row =
+        "0: 0100007F:C350 0200007F:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 12345";
+    assert_eq!(
+        SocketRow::parse(row, Protocol::Tcp, false).map(|row| row.inode),
+        Some(12_345),
+        "ten columns are enough"
+    );
+    let without_inode =
+        "0: 0100007F:C350 0200007F:01BB 01 00000000:00000000 00:00000000 00000000 1000 0";
+    let bad_state =
+        "0: 0100007F:C350 0200007F:01BB 1G 00000000:00000000 00:00000000 00000000 1000 0 1";
+    let bad_inode =
+        "0: 0100007F:C350 0200007F:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 x";
+    let bad_endpoint =
+        "0: 0100007F 0200007F:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 1";
+    for line in ["", without_inode, bad_state, bad_inode, bad_endpoint] {
+        assert_eq!(
+            SocketRow::parse(line, Protocol::Tcp, false),
+            None,
+            "{line:?}"
+        );
+    }
+}
+
 #[test]
 fn shared_inode_ownership_is_deterministically_unknown() {
     let mut owners = HashMap::new();

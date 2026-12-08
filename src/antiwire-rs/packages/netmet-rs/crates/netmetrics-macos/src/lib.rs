@@ -6,6 +6,8 @@
 
 mod bpf_records;
 
+mod capture;
+
 mod flows;
 
 mod pktap;

@@ -4,7 +4,6 @@
 //! that make no Linux system call, so their unit tests run on every host.
 #![cfg(any(target_os = "linux", test))]
 
-mod capability;
 mod load_retry;
 
 mod dns_divert;

@@ -109,6 +109,23 @@ impl<K: Clone + Eq + Hash + Ord, V, D: Copy + Ord> ExpiringMap<K, V, D> {
         true
     }
 
+    /// Keeps the entries `keep` returns true for and removes the rest, in no particular
+    /// order. `keep` may change a kept entry's value and its deadline.
+    pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V, &mut D) -> bool) {
+        let deadlines = &mut self.deadlines;
+        self.entries.retain(|key, (value, deadline)| {
+            let before = *deadline;
+            let kept = keep(key, value, deadline);
+            if !kept || *deadline != before {
+                deadlines.remove(&(before, key.clone()));
+                if kept {
+                    deadlines.insert((*deadline, key.clone()));
+                }
+            }
+            kept
+        });
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -216,6 +233,29 @@ mod tests {
         assert_eq!(due, [(3, "first"), (2, "due")]);
         assert_eq!((map.len(), map.deadline_count()), (1, 1));
         assert_eq!(map.deadline(&1), Some(30));
+    }
+
+    /// What `retain` removes loses its deadline, and a kept entry it moves expires and
+    /// makes room by its new one.
+    #[test]
+    fn retaining_removes_entries_and_moves_deadlines() {
+        let mut map = ExpiringMap::<u32, &str, u64>::new(4);
+        map.insert(1, "a", 10);
+        map.insert(2, "b", 20);
+        map.insert(3, "c", 30);
+        map.retain(|key, value, deadline| {
+            match key {
+                1 => *deadline = 40,
+                2 => return false,
+                _ => *value = "C",
+            }
+            true
+        });
+        assert_eq!((map.len(), map.deadline_count()), (2, 2));
+        assert_eq!(map.get(&2), None);
+        assert_eq!((map.deadline(&1), map.get(&3)), (Some(40), Some(&"C")));
+        let due: Vec<_> = map.pop_expired(u64::MAX).collect();
+        assert_eq!(due, [(3, "C"), (1, "a")]);
     }
 
     #[test]

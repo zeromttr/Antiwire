@@ -7,11 +7,27 @@ const PKTAP_MIN_HEADER: usize = 108;
 /// Offset of `pth_flowid` in `struct pktap_header` (XNU's `bsd/net/pktap.h`), the first
 /// field after those every header has.
 const PTH_FLOWID_OFFSET: usize = 108;
+/// Offset of `pth_type_next`, what follows the header.
+const PTH_TYPE_NEXT_OFFSET: usize = 4;
+/// `PTH_TYPE_PACKET`: a captured packet follows. `pktap_bpf_tap` in XNU's
+/// `bsd/net/pktap.c` writes it in every header it hands BPF.
+const PTH_TYPE_PACKET: u32 = 1;
+/// Offset of `pth_comm`, the name of the process behind the packet.
+const PTH_COMM_OFFSET: usize = 56;
+/// Offset of `pth_ecomm`, the name of the process a delegated socket acts for.
+const PTH_ECOMM_OFFSET: usize = 88;
+/// The length of `pth_comm` and `pth_ecomm`: `MAXCOMLEN + 1`, with `MAXCOMLEN` 16 in
+/// `bsd/sys/param.h`. The bytes after each are other fields (`pth_ipproto`,
+/// `pth_trace_tag`, and padding), not more of the name.
+const COMMAND_LEN: usize = 17;
 const DLT_NULL: u32 = 0;
 const DLT_EN10MB: u32 = 1;
 const DLT_RAW: u32 = 12;
 const PTH_FLAG_DIR_IN: u32 = 1;
 const PTH_FLAG_DIR_OUT: u32 = 2;
+/// `PTH_FLAG_V2_HDR`: the header is a `struct pktap_v2_hdr`, whose fields are not at the
+/// offsets read here.
+const PTH_FLAG_V2_HDR: u32 = 0x0008_0000;
 
 /// `PKTP_CMD_FILTER_SET` in XNU's `bsd/net/pktap.h`.
 #[cfg(target_os = "macos")]
@@ -88,29 +104,29 @@ impl TcpFlags {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PktapPacket<'a> {
-    pub key: FlowKey,
+    pub(crate) key: FlowKey,
     /// The process the packet is attributed to: the one its socket acts for when the
     /// socket is delegated, otherwise the socket's own.
-    pub pid: u32,
+    pub(crate) pid: u32,
     /// The process whose socket carried the packet, when it did so on behalf of `pid`.
     /// mDNSResponder sends every lookup this way, for the application that asked.
-    pub acting_pid: Option<u32>,
+    pub(crate) acting_pid: Option<u32>,
     /// The name of `pid`'s process (`comm`), empty when the header names none. It is all
     /// the header says about the process: `macos.rs` reads the rest while it still runs.
     /// Borrowed from the frame, so decoding a packet allocates nothing.
-    pub command: Cow<'a, str>,
+    pub(crate) command: Cow<'a, str>,
     /// The kernel's ID for the socket the packet belongs to, when the header carries one.
     /// `pktap_fill_proc_info` writes it for packets a socket sends, from the socket's
     /// `inp_flowhash`: a random number allocated per socket, unique among open sockets
     /// (`inp_calc_flowhash` in `bsd/netinet/in_pcb.c`).
-    pub flow_id: Option<u32>,
-    pub delta: ByteDelta,
+    pub(crate) flow_id: Option<u32>,
+    pub(crate) delta: ByteDelta,
     /// Whether this host sent the packet.
-    pub outbound: bool,
+    pub(crate) outbound: bool,
     /// The control bits of a TCP segment. A UDP datagram has none.
-    pub tcp_flags: Option<TcpFlags>,
+    pub(crate) tcp_flags: Option<TcpFlags>,
     /// The packet from its IP header, when it is to or from port 53.
-    pub dns: Option<&'a [u8]>,
+    pub(crate) dns: Option<&'a [u8]>,
 }
 
 pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
@@ -120,10 +136,14 @@ pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
     let pre_len = read_u32(frame, 44)? as usize;
     let post_len = read_u32(frame, 48)? as usize;
     let pid = read_i32(frame, 52)?;
-    let command = c_str_lossy(frame.get(56..76)?);
+    let command = c_str_lossy(chunk_at::<COMMAND_LEN>(frame, PTH_COMM_OFFSET)?);
     let effective_pid = read_i32(frame, 84)?;
-    let effective_command = c_str_lossy(frame.get(88..108)?);
+    let effective_command = c_str_lossy(chunk_at::<COMMAND_LEN>(frame, PTH_ECOMM_OFFSET)?);
+    // Anything but a version-one header before a packet is not what the offsets read
+    // here describe.
     if header_len < PKTAP_MIN_HEADER
+        || read_u32(frame, PTH_TYPE_NEXT_OFFSET)? != PTH_TYPE_PACKET
+        || flags & PTH_FLAG_V2_HDR != 0
         || header_len.checked_add(pre_len)?.checked_add(post_len)? > frame.len()
     {
         return None;
@@ -272,8 +292,69 @@ fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
     chunk_at(bytes, offset).copied().map(i32::from_ne_bytes)
 }
 
+/// PKTAP records as the kernel writes them, for the tests of this module and of the ones
+/// that read what it decodes.
+#[cfg(test)]
+pub(crate) mod frames {
+    use super::{
+        DLT_RAW, PKTAP_MIN_HEADER, PTH_FLAG_DIR_IN, PTH_FLAG_DIR_OUT, PTH_FLOWID_OFFSET,
+        PTH_TYPE_PACKET,
+    };
+
+    /// The process every record names.
+    pub(crate) const PID: u32 = 42;
+
+    /// A PKTAP record for `ip`, an IP packet sent by PID 42, `curl`, after the link header
+    /// `link_header` that `dlt` names, with the shortest header there is.
+    pub(crate) fn outgoing_record(dlt: u32, link_header: &[u8], ip: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0_u8; PKTAP_MIN_HEADER];
+        frame[0..4].copy_from_slice(
+            &u32::try_from(PKTAP_MIN_HEADER)
+                .expect("header length fits u32")
+                .to_ne_bytes(),
+        );
+        frame[4..8].copy_from_slice(&PTH_TYPE_PACKET.to_ne_bytes());
+        frame[8..12].copy_from_slice(&dlt.to_ne_bytes());
+        frame[36..40].copy_from_slice(&PTH_FLAG_DIR_OUT.to_ne_bytes());
+        frame[44..48].copy_from_slice(
+            &u32::try_from(link_header.len())
+                .expect("link header length fits u32")
+                .to_ne_bytes(),
+        );
+        frame[52..56].copy_from_slice(&i32::try_from(PID).expect("pid").to_ne_bytes());
+        frame[56..60].copy_from_slice(b"curl");
+        frame[84..88].copy_from_slice(&(-1_i32).to_ne_bytes());
+        frame.extend_from_slice(link_header);
+        frame.extend_from_slice(ip);
+        frame
+    }
+
+    /// A record of `ip`, an IP packet PID 42 sent, with no link header.
+    pub(crate) fn sent(ip: &[u8]) -> Vec<u8> {
+        outgoing_record(DLT_RAW, &[], ip)
+    }
+
+    /// A record of `ip`, an IP packet this host received for PID 42.
+    pub(crate) fn received(ip: &[u8]) -> Vec<u8> {
+        let mut frame = sent(ip);
+        frame[36..40].copy_from_slice(&PTH_FLAG_DIR_IN.to_ne_bytes());
+        frame
+    }
+
+    /// `frame` with the full header macOS writes, whose `pth_flowid` is `flow_id`.
+    pub(crate) fn with_flow_id(mut frame: Vec<u8>, flow_id: u32) -> Vec<u8> {
+        let full_header = 156_usize;
+        let mut rest = vec![0_u8; full_header - PKTAP_MIN_HEADER];
+        rest[PTH_FLOWID_OFFSET - PKTAP_MIN_HEADER..][..4].copy_from_slice(&flow_id.to_ne_bytes());
+        frame.splice(PKTAP_MIN_HEADER..PKTAP_MIN_HEADER, rest);
+        frame[0..4].copy_from_slice(&u32::try_from(full_header).expect("length").to_ne_bytes());
+        frame
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::frames::{outgoing_record, with_flow_id};
     use super::*;
     use netmetrics_core::test_support::{ipv4_tcp, ipv4_udp, mutate};
     use proptest::prelude::*;
@@ -314,29 +395,6 @@ mod tests {
     /// after the header, with `pth_frame_pre_length` counting the link header.
     fn outgoing_fixture(dlt: u32, link_header: &[u8]) -> Vec<u8> {
         outgoing_record(dlt, link_header, &ipv4_tcp(LOCAL, REMOTE, 0, 0, &[]))
-    }
-
-    /// A PKTAP record for `ip`, an IP packet sent by PID 42, `curl`.
-    fn outgoing_record(dlt: u32, link_header: &[u8], ip: &[u8]) -> Vec<u8> {
-        let mut frame = vec![0_u8; PKTAP_MIN_HEADER];
-        frame[0..4].copy_from_slice(
-            &u32::try_from(PKTAP_MIN_HEADER)
-                .expect("header length fits u32")
-                .to_ne_bytes(),
-        );
-        frame[8..12].copy_from_slice(&dlt.to_ne_bytes());
-        frame[36..40].copy_from_slice(&PTH_FLAG_DIR_OUT.to_ne_bytes());
-        frame[44..48].copy_from_slice(
-            &u32::try_from(link_header.len())
-                .expect("link header length fits u32")
-                .to_ne_bytes(),
-        );
-        frame[52..56].copy_from_slice(&42_i32.to_ne_bytes());
-        frame[56..60].copy_from_slice(b"curl");
-        frame[84..88].copy_from_slice(&(-1_i32).to_ne_bytes());
-        frame.extend_from_slice(link_header);
-        frame.extend_from_slice(ip);
-        frame
     }
 
     fn outgoing_ipv4_fixture() -> Vec<u8> {
@@ -420,12 +478,7 @@ mod tests {
     #[test]
     fn a_full_header_carries_the_flow_id_of_the_socket() {
         let ip = ipv4_tcp(LOCAL, REMOTE, 0, 0, &[]);
-        let mut frame = outgoing_record(DLT_RAW, &[], &ip);
-        let full_header = 156_usize;
-        let mut rest = vec![0_u8; full_header - PKTAP_MIN_HEADER];
-        rest[0..4].copy_from_slice(&0xfeed_beef_u32.to_ne_bytes());
-        frame.splice(PKTAP_MIN_HEADER..PKTAP_MIN_HEADER, rest);
-        frame[0..4].copy_from_slice(&u32::try_from(full_header).expect("length").to_ne_bytes());
+        let mut frame = with_flow_id(outgoing_record(DLT_RAW, &[], &ip), 0xfeed_beef);
         let packet = decode(&frame).expect("packet");
         assert_eq!(packet.flow_id, Some(0xfeed_beef));
         assert_eq!(
@@ -461,6 +514,35 @@ mod tests {
         assert_eq!(packet.pid, 77);
         assert_eq!(packet.acting_pid, Some(42));
         assert_eq!(packet.command, "Safari");
+    }
+
+    /// A name that fills its field is read to the field's end, and the fields after it
+    /// (`pth_ipproto`, `pth_trace_tag`, and the padding after `pth_ecomm`) are not read as
+    /// more of it.
+    #[test]
+    fn a_name_that_fills_its_field_ends_with_the_field() {
+        let mut frame = outgoing_ipv4_fixture();
+        frame[56..73].copy_from_slice(b"seventeen-letters");
+        frame[73..76].copy_from_slice(&[6, 0xab, 0xcd]);
+        assert_eq!(decode(&frame).expect("packet").command, "seventeen-letters");
+
+        frame[84..88].copy_from_slice(&77_i32.to_ne_bytes());
+        frame[88..105].copy_from_slice(b"seventeen-letters");
+        frame[105..108].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(decode(&frame).expect("packet").command, "seventeen-letters");
+    }
+
+    /// Only a version-one header before a captured packet is read: a header saying
+    /// something else follows, or that it is a version-two header, is refused.
+    #[test]
+    fn a_header_that_is_not_a_version_one_packet_header_is_refused() {
+        let mut frame = outgoing_ipv4_fixture();
+        frame[4..8].copy_from_slice(&0_u32.to_ne_bytes());
+        assert_eq!(decode(&frame), None, "PTH_TYPE_NONE");
+
+        let mut frame = outgoing_ipv4_fixture();
+        frame[36..40].copy_from_slice(&(PTH_FLAG_DIR_OUT | PTH_FLAG_V2_HDR).to_ne_bytes());
+        assert_eq!(decode(&frame), None, "PTH_FLAG_V2_HDR");
     }
 
     #[test]

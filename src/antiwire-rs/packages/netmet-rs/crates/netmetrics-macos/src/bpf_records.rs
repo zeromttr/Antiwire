@@ -154,9 +154,23 @@ impl<'a> Iterator for Records<'a> {
     }
 }
 
+/// A record as BPF writes it: a header of `header_len` bytes saying `caplen` bytes of a
+/// `datalen`-byte packet follow, then `payload`, then padding to four bytes.
+#[cfg(test)]
+pub(crate) fn record(caplen: u32, datalen: u32, header_len: u16, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0_u8; usize::from(header_len)];
+    bytes[8..12].copy_from_slice(&caplen.to_ne_bytes());
+    bytes[12..16].copy_from_slice(&datalen.to_ne_bytes());
+    bytes[16..18].copy_from_slice(&header_len.to_ne_bytes());
+    bytes.extend_from_slice(payload);
+    let aligned = bytes.len().div_ceil(4) * 4;
+    bytes.resize(aligned, 0);
+    bytes
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{BUFFER_LENGTHS, DLT_PKTAP, MIN_BUFFER_LEN, records, validate_data_link};
+    use super::{BUFFER_LENGTHS, DLT_PKTAP, MIN_BUFFER_LEN, record, records, validate_data_link};
     use proptest::prelude::*;
 
     #[test]
@@ -167,17 +181,6 @@ mod tests {
                 .all(|length| *length >= MIN_BUFFER_LEN)
         );
         assert!(BUFFER_LENGTHS.is_sorted_by(|larger, smaller| larger > smaller));
-    }
-
-    fn record(caplen: u32, datalen: u32, header_len: u16, payload: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![0_u8; usize::from(header_len)];
-        bytes[8..12].copy_from_slice(&caplen.to_ne_bytes());
-        bytes[12..16].copy_from_slice(&datalen.to_ne_bytes());
-        bytes[16..18].copy_from_slice(&header_len.to_ne_bytes());
-        bytes.extend_from_slice(payload);
-        let aligned = bytes.len().div_ceil(4) * 4;
-        bytes.resize(aligned, 0);
-        bytes
     }
 
     #[test]

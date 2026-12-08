@@ -2,21 +2,19 @@ use netmetrics_core::unix_now_ms;
 use netmetrics_core::unspecified_address;
 use netmetrics_core::{DnsCallerIdentity, DnsPacket, FlowKey, Protocol, SocketOwnerSnapshot};
 use netmetrics_sys::{DnsCapture, EventSink};
+use socket2::{Domain, Socket, Type};
 use std::io;
 use std::mem;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// `ETH_P_ALL` from `linux/if_ether.h`. packet(7): a socket opened with it receives every
-/// protocol, and it is the only kind handed the packets this host sends: the kernel offers
-/// those only to the taps registered for all protocols (`dev_queue_xmit_nit` in
-/// `net/core/dev.c`). A socket for one protocol sees a query arrive but never leave.
-const ETH_P_ALL: u16 = 0x0003;
 const REFRESH: Duration = Duration::from_millis(250);
+/// How long the capture waits for a packet before it looks at its stop flag again.
+const STOP_CHECK: Duration = Duration::from_millis(250);
 const MISS_REFRESH: Duration = Duration::from_millis(10);
 /// Room for the largest packet an interface hands over: the MTU of loopback is 65,536. A
 /// packet cut short by a smaller buffer is not parsed at all.
@@ -47,28 +45,25 @@ pub(super) fn spawn(
         })
 }
 
-#[expect(unsafe_code, reason = "calls poll(2)")]
+/// Reads the nonblocking `socket` until `stop` is set. A wait that ends without a packet
+/// leaves the read nothing to return, and it returns at once.
 fn run(socket: &OwnedFd, sink: &EventSink, stop: &AtomicBool, max_flows: usize) {
     let mut buffer = vec![0_u8; PACKET_BUFFER_LEN];
     let mut owners = DnsOwners::new();
     let mut capture = DnsCapture::new(max_flows);
     while !stop.load(Ordering::Acquire) {
-        let mut ready = libc::pollfd {
-            fd: socket.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        // SAFETY: `ready` is one valid pollfd for the duration of the call.
-        let count = unsafe { libc::poll(&raw mut ready, 1, 250) };
-        if count > 0 && ready.revents & libc::POLLIN != 0 {
-            recv_and_emit(
-                socket.as_raw_fd(),
-                &mut buffer,
-                sink,
-                &mut owners,
-                &mut capture,
-            );
-        }
+        netmetrics_sys::wait_readable(
+            [socket.as_raw_fd()],
+            Instant::now() + STOP_CHECK,
+            STOP_CHECK,
+        );
+        recv_and_emit(
+            socket.as_raw_fd(),
+            &mut buffer,
+            sink,
+            &mut owners,
+            &mut capture,
+        );
     }
 }
 
@@ -80,12 +75,21 @@ fn recv_and_emit(
     owners: &mut DnsOwners,
     capture: &mut DnsCapture,
 ) {
-    // SAFETY: all-zero is a valid `sockaddr_ll`, a struct of integers and a byte array.
-    let mut link: libc::sockaddr_ll = unsafe { mem::zeroed() };
+    let mut link = libc::sockaddr_ll {
+        sll_family: 0,
+        sll_protocol: 0,
+        sll_ifindex: 0,
+        sll_hatype: 0,
+        sll_pkttype: 0,
+        sll_halen: 0,
+        sll_addr: [0; 8],
+    };
     let mut link_len = libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_ll>())
         .expect("sockaddr_ll fits socklen_t");
-    // SAFETY: `buffer` is writable for its length, `link` for `link_len` bytes, and `fd` is
-    // a live packet socket. recvfrom(2) writes at most those lengths and sets `link_len`.
+    // SAFETY: recvfrom(2) writes at most `buffer.len()` bytes to `buffer`, which is
+    // writable for that length, and at most `link_len` bytes to `link`, which is that
+    // size, and sets `link_len`. `fd` is the caller's open socket. Its result, -1 on
+    // error, is checked below.
     let count = unsafe {
         libc::recvfrom(
             fd,
@@ -180,24 +184,23 @@ impl DnsOwners {
     }
 }
 
-/// Opens a packet socket for every protocol, in both directions. `SOCK_DGRAM` hands over
-/// each packet from its network header, whichever way it travels.
-#[expect(unsafe_code, reason = "calls socket(2)")]
+/// Opens a nonblocking packet socket for every protocol, in both directions. `SOCK_DGRAM`
+/// hands over each packet from its network header, whichever way it travels.
+///
+/// packet(7): a socket opened for `ETH_P_ALL` receives every protocol, and it is the only
+/// kind handed the packets this host sends: the kernel offers those only to the taps
+/// registered for all protocols (`dev_queue_xmit_nit` in `net/core/dev.c`). A socket for
+/// one protocol sees a query arrive but never leave. The protocol is in network byte
+/// order.
 fn open_packet_socket() -> io::Result<OwnedFd> {
-    // SAFETY: socket(2) with AF_PACKET has no pointer arguments.
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_PACKET,
-            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
-            i32::from(ETH_P_ALL.to_be()),
-        )
-    };
-    if fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        // SAFETY: the successful `socket` call returned a new owned descriptor.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
+    let all_protocols = u16::try_from(libc::ETH_P_ALL)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ETH_P_ALL is not 16 bits"))?;
+    Socket::new(
+        Domain::PACKET,
+        Type::DGRAM.nonblocking(),
+        Some(i32::from(all_protocols.to_be()).into()),
+    )
+    .map(OwnedFd::from)
 }
 
 fn load_dns_filter(path: &Path, socket: &OwnedFd) -> io::Result<aya::Ebpf> {
@@ -261,6 +264,33 @@ mod tests {
             Some(scanned),
             "a fresh snapshot is reused"
         );
+    }
+
+    /// The capture ends when its own stop flag is set. The backend sets it once the flow
+    /// sources have returned, with an error or not, so it never waits on the collector's
+    /// stop, which a source that failed leaves unset.
+    #[test]
+    fn the_capture_ends_once_its_own_stop_flag_is_set() {
+        // A UDP socket stands in for the packet socket, which needs CAP_NET_RAW.
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        socket.set_nonblocking(true).expect("nonblocking");
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("sender")
+            .send_to(b"not a DNS packet", socket.local_addr().expect("address"))
+            .expect("send");
+        let (sink, events) = EventSink::channel(16);
+        let stop = Arc::new(AtomicBool::new(false));
+        let capture = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || run(&OwnedFd::from(socket), &sink, &stop, 16))
+        };
+        thread::sleep(Duration::from_millis(100));
+        assert!(!capture.is_finished(), "it runs until stopped");
+        stop.store(true, Ordering::Release);
+        let stopped = Instant::now();
+        capture.join().expect("capture");
+        assert!(stopped.elapsed() < Duration::from_secs(2));
+        assert!(events.try_iter().next().is_none(), "no DNS was captured");
     }
 
     #[test]

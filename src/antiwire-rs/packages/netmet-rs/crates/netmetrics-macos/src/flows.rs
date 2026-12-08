@@ -6,10 +6,14 @@
 //! goes, so a switch neither repeats nor strands a flow.
 
 use crate::pktap::TcpFlags;
-use netmetrics_core::{ByteDelta, FlowKey, Protocol, SocketCookie, TcpState, unspecified_address};
+use crate::socket_rows::SocketRow;
+use netmetrics_core::expiring_map::ExpiringMap;
+use netmetrics_core::{
+    ByteDelta, FlowKey, LocalEndpoint, Ownership, Protocol, SocketCookie, SocketOwnerSnapshot,
+    TcpState,
+};
 use netmetrics_sys::{BackendEvent, EventSink};
-use std::collections::{HashMap, HashSet};
-use std::net::IpAddr;
+use std::collections::HashMap;
 
 /// How long a captured UDP flow may go without a packet before it is closed, bound or not.
 const FLOW_IDLE_MS: u64 = 300_000;
@@ -17,62 +21,69 @@ const FLOW_IDLE_MS: u64 = 300_000;
 /// stays open.
 const SOCKET_GONE_GRACE_MS: u64 = 2_000;
 
-/// The local address and port of each bound UDP socket on the host.
-#[derive(Debug, Default)]
-pub(crate) struct UdpBinds(HashSet<(IpAddr, u16)>);
-
-impl UdpBinds {
-    /// Records a bound socket.
-    pub(crate) fn insert(&mut self, address: IpAddr, port: u16) {
-        self.0.insert((address, port));
-    }
-
-    /// Whether the socket a UDP flow uses is still bound, to its own address or to the
-    /// wildcard.
-    fn hold(&self, key: &FlowKey) -> bool {
-        self.0.contains(&(key.local_addr, key.local_port))
-            || self
-                .0
-                .contains(&(unspecified_address(key.local_addr), key.local_port))
-    }
-}
-
-/// The sockets the table lists, as capture checks its flows against them.
-#[derive(Debug, Default)]
-pub(crate) struct SocketCoverage {
-    /// Connected TCP sockets, listeners left out.
-    pub(crate) tcp: HashSet<FlowKey>,
-    /// Bound UDP sockets.
-    pub(crate) udp_binds: UdpBinds,
-}
-
-/// The socket table as the fallback reads it. Its connections are the flows the fallback
-/// lists, and their number is the count of active connections.
+/// The socket table, read once for whichever of its uses asks: capture closes its flows by
+/// it, the fallback lists its connections as flows, and owner lookups read its owners.
+///
+/// The table has a row for each descriptor of each process, so a socket that several
+/// descriptors refer to, in one process or in several, has several rows.
 #[derive(Debug, Default)]
 pub(crate) struct SocketTable {
-    /// Established TCP connections ([`TcpState::is_established`]), each with a process
-    /// that holds it.
+    /// Established TCP connections ([`TcpState::is_established`]), in canonical form
+    /// ([`FlowKey::canonical`]), each with a process that holds it. A connection with
+    /// several rows is listed once, under the process of the row read last. Their number
+    /// is the count of active connections.
     pub(crate) connections: HashMap<FlowKey, u32>,
-    /// Bound UDP sockets.
-    pub(crate) udp_binds: UdpBinds,
+    /// The owners of every connected TCP socket, whatever its state, of every listener and
+    /// of every bound UDP socket.
+    pub(crate) owners: SocketOwnerSnapshot,
 }
 
 impl SocketTable {
-    /// Lists the TCP socket of one table row when it is an established connection: `key`
-    /// is its addresses, `state` its state when the row names one, and `pid` the process
-    /// whose descriptor the row was read through.
-    ///
-    /// The table has a row for each descriptor of each process, so a socket that several
-    /// descriptors refer to, in one process or in several, has several rows. It is listed
-    /// once, under the process of the row read last.
-    pub(crate) fn list_tcp(&mut self, key: FlowKey, state: Option<TcpState>, pid: u32) {
-        if state.is_some_and(TcpState::is_established)
-            && key.local_port != 0
-            && key.remote_port != 0
-            && pid != 0
-        {
-            self.connections.insert(key, pid);
+    /// Adds one row. A row without a local port, or a TCP row without a remote port that
+    /// is not a listener, names no socket a flow can use and is left out.
+    pub(crate) fn add(&mut self, row: &SocketRow) {
+        let key = row.key;
+        let local = LocalEndpoint {
+            address: key.local_addr,
+            port: key.local_port,
+        };
+        match (key.protocol, row.tcp_state) {
+            // An inbound connection whose own row has already left the table is attributed
+            // to the process listening on its local port.
+            (Protocol::Tcp, Some(TcpState::Listen)) => {
+                self.owners.insert_tcp_listener(local, row.pid);
+            }
+            (Protocol::Tcp, Some(state)) => self.list_tcp(key, state, row.pid),
+            (Protocol::Tcp, None) => {}
+            (Protocol::Udp, _) => self.owners.insert_udp(local, row.pid),
         }
+    }
+
+    /// Lists a connected TCP socket: `key` is its addresses, `state` its state, and `pid`
+    /// the process whose descriptor the row was read through.
+    fn list_tcp(&mut self, key: FlowKey, state: TcpState, pid: u32) {
+        if key.local_port == 0 || key.remote_port == 0 || pid == 0 {
+            return;
+        }
+        self.owners.insert_tcp(key, pid);
+        if state.is_established() {
+            self.connections.insert(key.canonical(), pid);
+        }
+    }
+
+    /// Whether the table still lists the TCP socket of `key`, in either direction.
+    fn lists_tcp(&self, key: &FlowKey) -> bool {
+        self.owners.contains_established_tcp(key)
+    }
+
+    /// Whether the socket a UDP flow uses is still bound: to its own address, or to a
+    /// wildcard that receives for it, `::` among them for an IPv4 address.
+    fn holds_udp(&self, key: &FlowKey) -> bool {
+        let local = LocalEndpoint {
+            address: key.local_addr,
+            port: key.local_port,
+        };
+        self.owners.local_endpoint_owner(Protocol::Udp, local) != Ownership::NotFound
     }
 }
 
@@ -94,8 +105,6 @@ struct KnownFlow {
     pid: u32,
     /// The identity of its socket, once a packet or the fallback has given one.
     cookie: Option<SocketCookie>,
-    /// When it was last seen, in Unix epoch milliseconds.
-    last_seen: u64,
     phase: Phase,
 }
 
@@ -140,7 +149,9 @@ pub(crate) struct SeenPacket {
 /// - It is closed when its socket leaves the socket table.
 #[derive(Debug)]
 pub(crate) struct KnownFlows {
-    flows: HashMap<FlowKey, KnownFlow>,
+    /// Each flow, ordered by when it was last seen, in Unix epoch milliseconds, so the one
+    /// seen least recently makes room, and of flows seen at one moment the lesser key.
+    flows: ExpiringMap<FlowKey, KnownFlow, u64>,
     /// Flows capture keeps before it drops the one seen least recently.
     capacity: usize,
 }
@@ -149,7 +160,7 @@ impl KnownFlows {
     /// An empty table for at most `capacity` captured flows.
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
-            flows: HashMap::new(),
+            flows: ExpiringMap::new(usize::MAX),
             capacity,
         }
     }
@@ -163,7 +174,9 @@ impl KnownFlows {
         timestamp: u64,
         sink: &EventSink,
     ) -> ByteDelta {
-        let key = packet.key;
+        // The form the socket table and the collector use, so a packet and a listing of
+        // one socket name one flow.
+        let key = packet.key.canonical();
         // This host begins a connection here, so an announced flow on the same addresses
         // belonged to an earlier one, whose socket has gone.
         if packet.outbound
@@ -177,18 +190,26 @@ impl KnownFlows {
                 timestamp,
             });
         }
-        if !self.flows.contains_key(&key) {
-            self.make_room(timestamp, sink);
+        match self.flows.deadline(&key) {
+            Some(last_seen) if last_seen == timestamp => {}
+            Some(_) => {
+                self.flows.set_deadline(&key, timestamp);
+            }
+            None => {
+                self.make_room(timestamp, sink);
+                let flow = KnownFlow {
+                    pid: packet.pid,
+                    cookie: packet.cookie,
+                    phase: Phase::Handshake {
+                        held: ByteDelta::default(),
+                    },
+                };
+                self.flows.insert(key, flow, timestamp);
+            }
         }
-        let flow = self.flows.entry(key).or_insert(KnownFlow {
-            pid: packet.pid,
-            cookie: packet.cookie,
-            last_seen: timestamp,
-            phase: Phase::Handshake {
-                held: ByteDelta::default(),
-            },
-        });
-        flow.last_seen = timestamp;
+        let Some(flow) = self.flows.get_mut(&key) else {
+            return ByteDelta::default();
+        };
         if flow.pid == 0 {
             flow.pid = packet.pid;
         }
@@ -232,18 +253,10 @@ impl KnownFlows {
         if self.flows.len() < self.capacity {
             return;
         }
-        let Some(evicted) = self
-            .flows
-            .iter()
-            .min_by_key(|(key, flow)| (flow.last_seen, **key))
-            .map(|(key, _)| *key)
-        else {
-            return;
-        };
-        if self
-            .flows
-            .remove(&evicted)
-            .is_some_and(|flow| flow.announced())
+        // Every flow is due by the end of the clock, so this takes the one seen least
+        // recently.
+        if let Some((evicted, flow)) = self.flows.pop_expired(u64::MAX).next()
+            && flow.announced()
         {
             sink.emit(BackendEvent::Closed {
                 pid: 0,
@@ -253,30 +266,20 @@ impl KnownFlows {
         }
     }
 
-    /// Closes the flows whose socket `coverage` no longer lists, once
+    /// Closes the flows whose socket `table` no longer lists, once
     /// [`SOCKET_GONE_GRACE_MS`] has passed since their last packet, and UDP flows that have
     /// gone [`FLOW_IDLE_MS`] without one.
     ///
-    /// `timestamp` is when `coverage` was read, which may be a while before it is applied.
+    /// `timestamp` is when `table` was read, which may be a while before it is applied.
     /// A flow is judged by how long before that reading its last packet came, so one that
     /// began, or sent a packet, after the reading is never closed by it.
-    pub(crate) fn close_missing(
-        &mut self,
-        coverage: &SocketCoverage,
-        timestamp: u64,
-        sink: &EventSink,
-    ) {
-        self.close_where(timestamp, sink, |key, flow| {
-            let age = timestamp.saturating_sub(flow.last_seen);
+    pub(crate) fn close_missing(&mut self, table: &SocketTable, timestamp: u64, sink: &EventSink) {
+        self.close_where(timestamp, sink, |key, _, last_seen| {
+            let age = timestamp.saturating_sub(*last_seen);
             match key.protocol {
-                Protocol::Tcp => {
-                    !coverage.tcp.contains(key)
-                        && !coverage.tcp.contains(&key.reverse())
-                        && age >= SOCKET_GONE_GRACE_MS
-                }
+                Protocol::Tcp => !table.lists_tcp(key) && age >= SOCKET_GONE_GRACE_MS,
                 Protocol::Udp => {
-                    (!coverage.udp_binds.hold(key) && age >= SOCKET_GONE_GRACE_MS)
-                        || age >= FLOW_IDLE_MS
+                    (!table.holds_udp(key) && age >= SOCKET_GONE_GRACE_MS) || age >= FLOW_IDLE_MS
                 }
             }
         });
@@ -285,9 +288,8 @@ impl KnownFlows {
     /// Closes UDP flows that have gone [`FLOW_IDLE_MS`] without a packet, for when capture
     /// cannot read the socket table.
     pub(crate) fn expire_idle_udp(&mut self, timestamp: u64, sink: &EventSink) {
-        self.close_where(timestamp, sink, |key, flow| {
-            key.protocol == Protocol::Udp
-                && timestamp.saturating_sub(flow.last_seen) >= FLOW_IDLE_MS
+        self.close_where(timestamp, sink, |key, _, last_seen| {
+            key.protocol == Protocol::Udp && timestamp.saturating_sub(*last_seen) >= FLOW_IDLE_MS
         });
     }
 
@@ -316,9 +318,9 @@ impl KnownFlows {
                 KnownFlow {
                     pid: *pid,
                     cookie,
-                    last_seen: timestamp,
                     phase: Phase::Open,
                 },
+                timestamp,
             );
             sink.emit(BackendEvent::Opened {
                 key: *key,
@@ -327,13 +329,13 @@ impl KnownFlows {
                 timestamp,
             });
         }
-        self.close_where(timestamp, sink, |key, flow| {
+        self.close_where(timestamp, sink, |key, _, last_seen| {
             let listed = match key.protocol {
                 Protocol::Tcp => table.connections.contains_key(key),
-                Protocol::Udp => table.udp_binds.hold(key),
+                Protocol::Udp => table.holds_udp(key),
             };
             if listed {
-                flow.last_seen = timestamp;
+                *last_seen = timestamp;
             }
             !listed
         });
@@ -341,19 +343,19 @@ impl KnownFlows {
 
     /// Closes every flow, for when the backend stops.
     pub(crate) fn close_all(&mut self, timestamp: u64, sink: &EventSink) {
-        self.close_where(timestamp, sink, |_, _| true);
+        self.close_where(timestamp, sink, |_, _, _| true);
     }
 
     /// Removes each flow `gone` picks, and reports it closed if it was announced. `gone`
-    /// may update the flows it keeps.
+    /// sees when each flow was last seen, and may change that for the flows it keeps.
     fn close_where(
         &mut self,
         timestamp: u64,
         sink: &EventSink,
-        mut gone: impl FnMut(&FlowKey, &mut KnownFlow) -> bool,
+        mut gone: impl FnMut(&FlowKey, &KnownFlow, &mut u64) -> bool,
     ) {
-        self.flows.retain(|key, flow| {
-            let closed = gone(key, flow);
+        self.flows.retain(|key, flow, last_seen| {
+            let closed = gone(key, flow, last_seen);
             if closed && flow.announced() {
                 sink.emit(BackendEvent::Closed {
                     key: *key,
@@ -369,8 +371,8 @@ impl KnownFlows {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netmetrics_core::CookieSource;
-    use std::net::Ipv4Addr;
+    use netmetrics_core::{CookieSource, unspecified_address};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     /// The process every fixture flow belongs to.
     const PID: u32 = 7;
@@ -501,11 +503,7 @@ mod tests {
         ] {
             reported.saturating_add_assign(flows.saw_packet(&packet, START, &sink));
         }
-        flows.close_missing(
-            &SocketCoverage::default(),
-            START + SOCKET_GONE_GRACE_MS,
-            &sink,
-        );
+        flows.close_missing(&SocketTable::default(), START + SOCKET_GONE_GRACE_MS, &sink);
         assert_eq!(reported, ByteDelta::default());
         assert!(events.try_iter().next().is_none());
         assert!(flows.flows.is_empty(), "the attempts are forgotten");
@@ -537,7 +535,7 @@ mod tests {
         assert!(opened(&reported).is_empty() && closed(&reported).is_empty());
 
         flows.close_missing(
-            &SocketCoverage::default(),
+            &SocketTable::default(),
             START + 3 + SOCKET_GONE_GRACE_MS,
             &sink,
         );
@@ -617,16 +615,34 @@ mod tests {
         }
     }
 
-    /// A socket table listing `connections`, each owned by [`PID`], and the binds of `udp`.
-    fn table(connections: &[FlowKey], udp: &[FlowKey]) -> SocketTable {
-        let mut table = SocketTable {
-            connections: connections.iter().map(|key| (*key, PID)).collect(),
-            udp_binds: UdpBinds::default(),
-        };
-        for key in udp {
-            table.udp_binds.insert(key.local_addr, key.local_port);
+    /// The row of a socket `pid` holds: a TCP one in `state`, a UDP one bound to `key`'s
+    /// local end (`tcp_state` is then `None`, as for every UDP row).
+    fn row(key: FlowKey, state: TcpState, pid: u32) -> SocketRow {
+        SocketRow {
+            pid,
+            key,
+            tcp_state: (key.protocol == Protocol::Tcp).then_some(state),
+        }
+    }
+
+    /// A socket table of `rows`.
+    fn table_of(rows: &[SocketRow]) -> SocketTable {
+        let mut table = SocketTable::default();
+        for row in rows {
+            table.add(row);
         }
         table
+    }
+
+    /// A socket table listing the established `connections` and the binds of `udp`, each
+    /// owned by [`PID`].
+    fn table(connections: &[FlowKey], udp: &[FlowKey]) -> SocketTable {
+        let rows: Vec<_> = connections
+            .iter()
+            .chain(udp)
+            .map(|key| row(*key, TcpState::Established, PID))
+            .collect();
+        table_of(&rows)
     }
 
     fn opened(events: &[BackendEvent]) -> Vec<FlowKey> {
@@ -651,9 +667,11 @@ mod tests {
         keys
     }
 
-    /// Of a row in every state, only the established and the close-wait one are listed.
+    /// Of a row in every state, only the established and the close-wait one are listed as
+    /// connections. Capture keeps a flow whose socket is in any state but listening, in
+    /// either direction.
     #[test]
-    fn the_table_lists_only_established_connections() {
+    fn the_table_lists_only_established_connections_and_covers_every_connected_socket() {
         let states = [
             (TcpState::Closed, false),
             (TcpState::Listen, false),
@@ -671,44 +689,131 @@ mod tests {
         let mut expected = HashMap::new();
         for (local_port, (state, listed)) in (50_000..).zip(states) {
             let key = key(Protocol::Tcp, local_port);
-            table.list_tcp(key, Some(state), PID);
+            table.add(&row(key, state, PID));
             if listed {
                 expected.insert(key, PID);
             }
         }
-        table.list_tcp(key(Protocol::Tcp, 51_000), None, PID);
         assert_eq!(table.connections, expected);
+        for (local_port, (state, _)) in (50_000..).zip(states) {
+            let key = key(Protocol::Tcp, local_port);
+            let covered = state != TcpState::Listen;
+            assert_eq!(table.lists_tcp(&key), covered, "{state:?}");
+            assert_eq!(
+                table.lists_tcp(&key.reverse()),
+                covered,
+                "{state:?} in reverse"
+            );
+        }
     }
 
-    /// A row without a port or a process is no connection, whatever state it names.
+    /// A row without a port or a process is no connection, whatever state it names, and
+    /// covers no flow.
     #[test]
     fn the_table_lists_no_row_without_both_ports_and_a_process() {
-        let established = Some(TcpState::Established);
-        let mut table = SocketTable::default();
-        table.list_tcp(key(Protocol::Tcp, 0), established, PID);
-        table.list_tcp(
-            FlowKey {
-                remote_port: 0,
-                ..key(Protocol::Tcp, 50_000)
-            },
-            established,
-            PID,
-        );
-        table.list_tcp(key(Protocol::Tcp, 50_001), established, 0);
-        assert!(table.connections.is_empty(), "{:?}", table.connections);
+        let no_local_port = key(Protocol::Tcp, 0);
+        let no_remote_port = FlowKey {
+            remote_port: 0,
+            ..key(Protocol::Tcp, 50_000)
+        };
+        let no_process = key(Protocol::Tcp, 50_001);
+        let table = table_of(&[
+            row(no_local_port, TcpState::Established, PID),
+            row(no_remote_port, TcpState::Established, PID),
+            row(no_process, TcpState::Established, 0),
+        ]);
+        assert_eq!(table.connections, HashMap::new());
+        for key in [no_local_port, no_remote_port, no_process] {
+            assert!(!table.lists_tcp(&key), "{key:?}");
+        }
     }
 
     /// A socket two descriptors refer to has two rows and is one connection.
     #[test]
     fn a_socket_with_several_descriptors_is_listed_once() {
         let shared = key(Protocol::Tcp, 50_000);
-        let mut table = SocketTable::default();
-        table.list_tcp(shared, Some(TcpState::Established), PID);
-        table.list_tcp(shared, Some(TcpState::Established), PID);
-        table.list_tcp(shared, Some(TcpState::Established), PID + 1);
-        table.list_tcp(key(Protocol::Tcp, 50_001), Some(TcpState::Established), PID);
+        let table = table_of(&[
+            row(shared, TcpState::Established, PID),
+            row(shared, TcpState::Established, PID),
+            row(shared, TcpState::Established, PID + 1),
+            row(key(Protocol::Tcp, 50_001), TcpState::Established, PID),
+        ]);
         assert_eq!(table.connections.len(), 2);
         assert_eq!(table.connections.get(&shared), Some(&(PID + 1)));
+    }
+
+    /// The row of a UDP socket bound to `address` and `port`.
+    fn udp_bind(address: IpAddr, port: u16) -> SocketRow {
+        row(
+            FlowKey {
+                protocol: Protocol::Udp,
+                local_addr: address,
+                local_port: port,
+                remote_addr: unspecified_address(address),
+                remote_port: 0,
+            },
+            TcpState::Closed,
+            PID,
+        )
+    }
+
+    /// A UDP flow is held by its socket's bind: to the flow's own address, or to a wildcard
+    /// that receives for it. A dual-stack socket bound to `::` receives IPv4, so it holds
+    /// an IPv4 flow; a bind to another address or port holds nothing.
+    #[test]
+    fn a_udp_flow_is_held_by_its_own_bind_or_a_wildcard_that_covers_it() {
+        let flow = key(Protocol::Udp, 50_001);
+        let port = flow.local_port;
+        for (address, held) in [
+            (flow.local_addr, true),
+            (Ipv4Addr::UNSPECIFIED.into(), true),
+            (Ipv6Addr::UNSPECIFIED.into(), true),
+            (Ipv4Addr::new(192, 0, 2, 11).into(), false),
+        ] {
+            let bound = table_of(&[udp_bind(address, port)]);
+            assert_eq!(bound.holds_udp(&flow), held, "{address}");
+        }
+        assert!(!table_of(&[udp_bind(flow.local_addr, port + 1)]).holds_udp(&flow));
+        assert!(
+            !table_of(&[udp_bind(flow.local_addr, 0)]).holds_udp(&flow),
+            "a socket with no port"
+        );
+    }
+
+    /// A flow capture saw on a socket bound to `::` stays open while the socket does, past
+    /// the grace that ends a flow whose socket is gone.
+    #[test]
+    fn capture_keeps_an_ipv4_flow_of_a_dual_stack_udp_socket() {
+        let (sink, events) = EventSink::channel(1_024);
+        let udp = key(Protocol::Udp, 50_001);
+        let mut flows = KnownFlows::new(8);
+        flows.saw_packet(&data(udp, None), START, &sink);
+        let _ = events.try_iter().count();
+
+        let dual_stack = table_of(&[udp_bind(Ipv6Addr::UNSPECIFIED.into(), udp.local_port)]);
+        flows.close_missing(&dual_stack, START + SOCKET_GONE_GRACE_MS, &sink);
+        assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), []);
+    }
+
+    /// A packet whose addresses are IPv4-mapped belongs to the flow of the plain IPv4 ones.
+    #[test]
+    fn a_packet_with_mapped_addresses_is_counted_on_the_ipv4_flow() {
+        let (sink, events) = EventSink::channel(1_024);
+        let udp = key(Protocol::Udp, 50_001);
+        let mapped = |address: IpAddr| match address {
+            IpAddr::V4(v4) => IpAddr::V6(v4.to_ipv6_mapped()),
+            IpAddr::V6(_) => address,
+        };
+        let mut flows = KnownFlows::new(8);
+        flows.saw_packet(&data(udp, None), START, &sink);
+        let as_mapped = FlowKey {
+            local_addr: mapped(udp.local_addr),
+            remote_addr: mapped(udp.remote_addr),
+            ..udp
+        };
+        flows.saw_packet(&data(as_mapped, None), START + 1, &sink);
+        assert_eq!(opened(&events.try_iter().collect::<Vec<_>>()), [udp]);
+        assert_eq!(flows.flows.len(), 1);
     }
 
     #[test]
@@ -756,8 +861,7 @@ mod tests {
 
         let back = START + 2 * FLOW_IDLE_MS;
         flows.apply_snapshot(&table(&[], &[udp]), back, &sink);
-        let mut coverage = SocketCoverage::default();
-        coverage.udp_binds.insert(udp.local_addr, udp.local_port);
+        let coverage = table(&[], &[udp]);
         flows.close_missing(&coverage, back + 1_000, &sink);
         assert!(events.try_iter().next().is_none(), "the flow is still open");
 
@@ -797,18 +901,13 @@ mod tests {
         flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);
         let _ = events.try_iter().count();
 
-        let mut coverage = SocketCoverage::default();
-        coverage.tcp.insert(tcp);
+        let coverage = table(&[tcp], &[]);
         flows.close_missing(&coverage, START + SOCKET_GONE_GRACE_MS, &sink);
         assert!(events.try_iter().next().is_none(), "its socket is listed");
 
-        flows.close_missing(&SocketCoverage::default(), START + 1, &sink);
+        flows.close_missing(&SocketTable::default(), START + 1, &sink);
         assert!(events.try_iter().next().is_none(), "within the grace");
-        flows.close_missing(
-            &SocketCoverage::default(),
-            START + SOCKET_GONE_GRACE_MS,
-            &sink,
-        );
+        flows.close_missing(&SocketTable::default(), START + SOCKET_GONE_GRACE_MS, &sink);
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [tcp]);
     }
 
@@ -849,25 +948,45 @@ mod tests {
         flows.saw_packet(&data(after, None), read_at + 1, &sink);
         let _ = events.try_iter().count();
 
-        flows.close_missing(&SocketCoverage::default(), read_at, &sink);
+        flows.close_missing(&SocketTable::default(), read_at, &sink);
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [before]);
     }
 
+    /// Of flows last seen at one moment, the one whose key orders first makes room. A flow
+    /// seen again is seen most recently, and one still in its handshake goes unreported.
     #[test]
-    fn a_full_table_closes_the_flow_seen_least_recently() {
+    fn a_full_table_evicts_by_last_sight_then_by_key_and_reports_only_announced_flows() {
         let (sink, events) = EventSink::channel(1_024);
-        let older = key(Protocol::Tcp, 50_000);
-        let newer = key(Protocol::Tcp, 50_001);
-        let arriving = key(Protocol::Tcp, 50_002);
-        let mut flows = KnownFlows::new(2);
-        flows.saw_packet(&data(older, None), START, &sink);
-        flows.saw_packet(&data(newer, None), START + 1, &sink);
+        let [first, second, third, fourth, fifth] =
+            [50_000, 50_001, 50_002, 50_003, 50_004].map(|port| key(Protocol::Tcp, port));
+        let mut flows = KnownFlows::new(3);
+        for flow in [third, first, second] {
+            flows.saw_packet(&data(flow, None), START, &sink);
+        }
         let _ = events.try_iter().count();
 
-        flows.saw_packet(&data(arriving, None), START + 2, &sink);
-        let events: Vec<_> = events.try_iter().collect();
-        assert_eq!(closed(&events), [older]);
-        assert_eq!(opened(&events), [arriving]);
+        flows.saw_packet(&data(fourth, None), START + 1, &sink);
+        assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [first]);
+
+        flows.saw_packet(&data(second, None), START + 2, &sink);
+        flows.saw_packet(&segment(fifth, SYN, None), START + 3, &sink);
+        assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [third]);
+
+        flows.saw_packet(&data(first, None), START + 4, &sink);
+        assert_eq!(
+            closed(&events.try_iter().collect::<Vec<_>>()),
+            [fourth],
+            "the flow in its handshake was seen later than the one evicted"
+        );
+        flows.saw_packet(&data(second, None), START + 5, &sink);
+        flows.saw_packet(&data(third, None), START + 6, &sink);
+        assert_eq!(
+            closed(&events.try_iter().collect::<Vec<_>>()),
+            [],
+            "the flow in its handshake made room, and was never announced"
+        );
+        assert!(!flows.flows.contains_key(&fifth));
+        assert_eq!(flows.flows.len(), 3);
     }
 
     #[test]

@@ -90,33 +90,71 @@ fn instant_from_sample(timestamp: Duration, sampled: Duration, now: Instant) -> 
     now.checked_sub(sampled.checked_sub(timestamp)?)
 }
 
-/// Converts Linux `bpf_ktime_get_ns` (`CLOCK_MONOTONIC`) to the lookup clock.
+/// The clock a native timestamp is on and the lookup clock, read together, so that a
+/// native time from no later than the reading maps onto the lookup clock. On Linux the
+/// native clock is `CLOCK_MONOTONIC`, which `bpf_ktime_get_ns` reads; on macOS it is the
+/// Unix time a BPF capture is stamped with.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClockSample {
+    sampled: Duration,
+    now: Instant,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ClockSample {
+    /// Reads `CLOCK_MONOTONIC` and the lookup clock, or `None` when `CLOCK_MONOTONIC`
+    /// cannot be read.
+    #[cfg(target_os = "linux")]
+    pub fn monotonic() -> Option<Self> {
+        let now = Instant::now();
+        Some(Self {
+            sampled: monotonic_now()?,
+            now,
+        })
+    }
+
+    /// Reads the Unix time and the lookup clock, or `None` when the system clock is
+    /// before the Unix epoch.
+    #[cfg(target_os = "macos")]
+    pub fn realtime() -> Option<Self> {
+        let now = Instant::now();
+        let sampled = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        Some(Self { sampled, now })
+    }
+
+    /// Whether the kernel time `nanos` is no later than this reading.
+    #[cfg(target_os = "linux")]
+    pub fn covers(&self, nanos: u64) -> bool {
+        Duration::from_nanos(nanos) <= self.sampled
+    }
+
+    /// The native time `timestamp` on the lookup clock: `None` for zero, or for a time
+    /// after this reading.
+    pub fn event_time(&self, timestamp: Duration) -> Option<Instant> {
+        instant_from_sample(timestamp, self.sampled, self.now)
+    }
+}
+
+/// Reads `CLOCK_MONOTONIC`, the clock `bpf_ktime_get_ns` reads (`bpf-helpers(7)`), or
+/// `None` when the call fails.
 #[cfg(target_os = "linux")]
 #[expect(unsafe_code, reason = "calls clock_gettime(2)")]
-pub fn monotonic_event_time(nanos: u64) -> Option<Instant> {
+pub fn monotonic_now() -> Option<Duration> {
     let mut sample = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    let now = Instant::now();
-    // SAFETY: clock_gettime initializes the pointed-to timespec on success.
+    // SAFETY: clock_gettime(2) writes one timespec through its pointer and returns 0 on
+    // success, -1 on failure; `sample` is a writable timespec for the duration of the call.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, sample.as_mut_ptr()) } != 0 {
         return None;
     }
-    // SAFETY: the successful call initialized the complete timespec.
+    // SAFETY: the call returned 0, so it initialized the complete timespec.
     let sample = unsafe { sample.assume_init() };
-    let sampled = Duration::new(
+    Some(Duration::new(
         u64::try_from(sample.tv_sec).ok()?,
         u32::try_from(sample.tv_nsec).ok()?,
-    );
-    instant_from_sample(Duration::from_nanos(nanos), sampled, now)
-}
-
-/// Converts a BPF capture's Unix timestamp to the monotonic lookup clock.
-#[cfg(target_os = "macos")]
-pub fn realtime_event_time(timestamp: Duration) -> Option<Instant> {
-    let now = Instant::now();
-    let sampled = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    instant_from_sample(timestamp, sampled, now)
+    ))
 }
 
 #[cfg(test)]

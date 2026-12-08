@@ -1,5 +1,6 @@
 use crate::bpf_records::{BUFFER_LENGTHS, MIN_BUFFER_LEN};
-use crate::flows::{KnownFlows, SeenPacket, SocketCoverage, SocketTable};
+use crate::capture::{ReadClock, parse_bpf_buffer};
+use crate::flows::{KnownFlows, SocketTable};
 use crate::pktap;
 use crate::process_watch::KernelProcesses;
 use crate::processes::Processes;
@@ -9,16 +10,14 @@ use libc::{
     ioctl,
 };
 use netmetrics_core::unix_now_ms;
-use netmetrics_core::{
-    CookieSource, DegradeReason, DnsCallerIdentity, LocalEndpoint, Protocol, SocketCookie,
-    SocketOwnerSnapshot, TcpState,
-};
-use netmetrics_sys::endpoint_owner::EndpointOwnerSource;
+use netmetrics_core::{DegradeReason, Protocol, SocketOwnerSnapshot};
+use netmetrics_sys::endpoint_owner::{ClockSample, EndpointOwnerSource};
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, BackgroundRead,
-    DnsCapture, EventSink, FlowSources, MAX_FLOWS, NATIVE_RETRY_INTERVAL, StopFlag, TotalDelta,
-    run_command, run_with_fallback,
+    DnsCapture, EventSink, FlowSources, MAX_FLOWS, NATIVE_RETRY_INTERVAL, SnapshotFallback,
+    StopFlag, TotalDelta, run_command, run_with_fallback,
 };
+use std::convert::Infallible;
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
@@ -106,12 +105,9 @@ impl Backend for MacosBackend {
         sink: EventSink,
         stop: StopFlag,
     ) -> Result<(), BackendError> {
-        let max_flows = MAX_FLOWS;
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(250));
+        let mut flows = KnownFlows::new(MAX_FLOWS);
         let Some(interface) = env::var_os("NETMETRICS_PKTAP_INTERFACE") else {
-            sink.emit(BackendEvent::Degraded(DegradeReason::SnapshotOnly {
-                source: SNAPSHOT_SOURCE.to_owned(),
-            }));
             if config.dns_hints {
                 sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
                     source: "macos-dns-hints".to_owned(),
@@ -119,11 +115,19 @@ impl Backend for MacosBackend {
                 }));
             }
             let mut snapshots = SocketTablePoll::default();
-            let mut flows = KnownFlows::new(max_flows);
-            while !stop.is_stop_requested() {
-                snapshots.poll(&mut flows, &sink);
-                stop.wait_timeout(poll_interval);
-            }
+            // Without capture to go back to, the fallback never ends before stop: a retry
+            // time past the end of the clock is never reached.
+            let Ok(_) = SnapshotFallback::new(SNAPSHOT_SOURCE).run(
+                &sink,
+                &stop,
+                poll_interval,
+                Duration::MAX,
+                || {
+                    snapshots.poll(&mut flows, &sink);
+                    Ok::<(), Infallible>(())
+                },
+            );
+            flows.close_all(unix_now_ms(), &sink);
             return Ok(());
         };
         let (kernel_processes, no_exit_reports) = KernelProcesses::new();
@@ -136,12 +140,10 @@ impl Backend for MacosBackend {
         let mut sources = PktapSources {
             interface: interface.to_string_lossy().into_owned(),
             dns_hints: config.dns_hints,
-            max_flows,
             poll_interval,
-            processes: Processes::new(kernel_processes, max_flows),
+            processes: Processes::new(kernel_processes, MAX_FLOWS),
             snapshots: SocketTablePoll::default(),
         };
-        let mut flows = KnownFlows::new(max_flows);
         let result = run_with_fallback(
             &mut sources,
             &mut flows,
@@ -160,7 +162,6 @@ struct PktapSources {
     /// The PKTAP interface `NETMETRICS_PKTAP_INTERFACE` names, not yet checked.
     interface: String,
     dns_hints: bool,
-    max_flows: usize,
     poll_interval: Duration,
     /// Kept across both sources: the kernel reports a process's exit whichever one is
     /// running, so a process that exits while capture is down is still reported stopped.
@@ -216,7 +217,7 @@ impl FlowSources for PktapSources {
         let fd = file.as_raw_fd();
         let mut buffer = vec![0_u8; device.buffer_len];
         // PKTAP captures DNS itself; it is decoded only when asked for.
-        let mut dns_capture = self.dns_hints.then(|| DnsCapture::new(self.max_flows));
+        let mut dns_capture = self.dns_hints.then(|| DnsCapture::new(MAX_FLOWS));
         let mut next_socket_poll = Instant::now();
         let mut reported_socket_error = false;
         // A read that held malformed records is reported once for each capture.
@@ -226,7 +227,7 @@ impl FlowSources for PktapSources {
         // buffers to fill, and what arrives then is dropped. So it runs on a thread of its
         // own, and this one only applies each listing when it is ready.
         let mut socket_listing = BackgroundRead::start("netmetrics-socket-table", || {
-            (unix_now_ms(), socket_coverage())
+            (unix_now_ms(), socket_table(None))
         })
         .map_err(|error| {
             BackendError::new(
@@ -250,8 +251,8 @@ impl FlowSources for PktapSources {
                 next_socket_poll = Instant::now() + self.poll_interval;
             }
             match socket_listing.take() {
-                Some((read_at, Ok(coverage))) => {
-                    flows.close_missing(&coverage, read_at, sink);
+                Some((read_at, Ok(table))) => {
+                    flows.close_missing(&table, read_at, sink);
                     reported_socket_error = false;
                 }
                 Some((_, Err(error))) => {
@@ -291,8 +292,13 @@ impl FlowSources for PktapSources {
                 );
                 continue;
             }
+            let sample = ClockSample::realtime();
             let malformed = parse_bpf_buffer(
                 &buffer[..count],
+                &ReadClock {
+                    unix_ms: unix_now_ms(),
+                    event_time: |captured| sample?.event_time(captured),
+                },
                 owners,
                 sink,
                 flows,
@@ -624,119 +630,19 @@ fn report_capture_drops(device: &File, drops: &mut TotalDelta<u32>, sink: &Event
 /// Longest wait for packets before the loop checks its stop flag again.
 const MAX_READ_WAIT: Duration = Duration::from_millis(250);
 
-/// Counts the packets in one read from the device. Returns whether the read held bytes
-/// that are not a whole record: the packets from there on were not counted.
-fn parse_bpf_buffer(
-    buffer: &[u8],
-    owners: &EndpointOwnerSource,
-    sink: &EventSink,
-    flows: &mut KnownFlows,
-    processes: &mut Processes<KernelProcesses>,
-    mut dns_capture: Option<&mut DnsCapture>,
-) -> bool {
-    let mut records = crate::bpf_records::records(buffer);
-    for record in records.by_ref() {
-        let timestamp = unix_now_ms();
-        if let Some(packet) = pktap::decode(record.packet) {
-            if let Some(event_at) = record
-                .timestamp
-                .and_then(netmetrics_sys::endpoint_owner::realtime_event_time)
-            {
-                owners.record(packet.key, packet.pid, event_at);
-            }
-            processes.saw(packet.pid, &packet.command, timestamp, sink);
-            let cookie = packet.flow_id.map(|flow_id| SocketCookie {
-                value: u64::from(flow_id),
-                source: CookieSource::MacosFlowId,
-            });
-            let delta = flows.saw_packet(
-                &SeenPacket {
-                    key: packet.key,
-                    pid: packet.pid,
-                    cookie,
-                    delta: packet.delta,
-                    outbound: packet.outbound,
-                    tcp_flags: packet.tcp_flags,
-                },
-                timestamp,
-                sink,
-            );
-            // Nothing is reported for a TCP connection until it is established: bytes
-            // would open a flow for it.
-            if !delta.is_zero() {
-                sink.emit(BackendEvent::Bytes {
-                    key: packet.key,
-                    pid: packet.pid,
-                    delta,
-                    timestamp,
-                    // A different flow ID on the same addresses is a new socket that
-                    // reused them, and the collector starts a new flow for it.
-                    cookie,
-                });
-            }
-            if let (Some(dns), Some(capture)) = (packet.dns, dns_capture.as_deref_mut()) {
-                // Only a packet this host sent names who asked. The same query arriving,
-                // on loopback or from another host, carries the process it was sent to.
-                let caller = if packet.outbound {
-                    DnsCallerIdentity {
-                        logging_pid: None,
-                        requesting_pid: Some(packet.pid).filter(|pid| *pid != 0),
-                        resolver_pid: packet.acting_pid,
-                    }
-                } else {
-                    DnsCallerIdentity::default()
-                };
-                capture.observe(dns, timestamp, sink, |_| caller);
-            }
-        }
-    }
-    records.malformed()
-}
-
-/// Reads the socket table from the sockets of `protocol`, or of both for `None`: its
-/// established TCP connections and its bound UDP sockets.
+/// Reads the socket table from the sockets of `protocol`, or of both for `None`.
 ///
 /// [`socket_list::sockets`] returns one row for each descriptor of each process. So the
 /// table holds only sockets a process still has open, and a socket that several descriptors
-/// refer to appears once for each; [`SocketTable::list_tcp`] lists it once. A connection
+/// refer to appears once for each; [`SocketTable`] lists each connection once. A connection
 /// that no descriptor refers to is not seen: one a listener has not accepted yet, or one
 /// its application has closed.
 fn socket_table(protocol: Option<Protocol>) -> io::Result<SocketTable> {
     let mut table = SocketTable::default();
     for row in socket_list::sockets(protocol)? {
-        let key = row.key;
-        match key.protocol {
-            Protocol::Tcp => table.list_tcp(key, row.tcp_state, row.pid),
-            // Only flows capture announced before it went down use these.
-            Protocol::Udp if key.local_port != 0 => {
-                table.udp_binds.insert(key.local_addr, key.local_port);
-            }
-            Protocol::Udp => {}
-        }
+        table.add(&row);
     }
     Ok(table)
-}
-
-/// Reads the socket table for capture, which closes its flows by it.
-fn socket_coverage() -> io::Result<SocketCoverage> {
-    let mut coverage = SocketCoverage::default();
-    for row in socket_list::sockets(None)? {
-        let key = row.key;
-        match key.protocol {
-            Protocol::Tcp
-                if row.tcp_state != Some(TcpState::Listen)
-                    && key.local_port != 0
-                    && key.remote_port != 0 =>
-            {
-                coverage.tcp.insert(key);
-            }
-            Protocol::Udp if key.local_port != 0 => {
-                coverage.udp_binds.insert(key.local_addr, key.local_port);
-            }
-            Protocol::Tcp | Protocol::Udp => {}
-        }
-    }
-    Ok(coverage)
 }
 
 /// Returns the number of established TCP connections processes on this host hold: the
@@ -766,31 +672,11 @@ pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
     socket_owners(Some(protocol))
 }
 
+/// The owners the socket table lists, or none when it cannot be read.
 fn socket_owners(protocol: Option<Protocol>) -> SocketOwnerSnapshot {
-    let Ok(rows) = socket_list::sockets(protocol) else {
-        return SocketOwnerSnapshot::default();
-    };
-    let mut snapshot = SocketOwnerSnapshot::default();
-    for row in rows {
-        let key = row.key;
-        let local = LocalEndpoint {
-            address: key.local_addr,
-            port: key.local_port,
-        };
-        match key.protocol {
-            // An inbound connection whose own row has already left the table is attributed
-            // to the process listening on its local port.
-            Protocol::Tcp if row.tcp_state == Some(TcpState::Listen) => {
-                snapshot.insert_tcp_listener(local, row.pid);
-            }
-            Protocol::Tcp if key.local_port != 0 && key.remote_port != 0 => {
-                snapshot.insert_tcp(key, row.pid);
-            }
-            Protocol::Udp if key.local_port != 0 => snapshot.insert_udp(local, row.pid),
-            Protocol::Tcp | Protocol::Udp => {}
-        }
-    }
-    snapshot
+    socket_table(protocol)
+        .map(|table| table.owners)
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -826,26 +712,6 @@ mod tests {
                 "{end} end"
             );
         }
-    }
-
-    /// The capture loop reports a read whose bytes stop being records, so it has to be told
-    /// from a read that ends at the end of a record.
-    #[test]
-    fn a_read_that_holds_a_malformed_record_says_so() {
-        let (sink, _events) = EventSink::channel(8);
-        let owners = EndpointOwnerSource::default();
-        let mut flows = KnownFlows::new(8);
-        let mut processes = Processes::new(KernelProcesses::new().0, 8);
-        let mut malformed =
-            |read: &[u8]| parse_bpf_buffer(read, &owners, &sink, &mut flows, &mut processes, None);
-
-        // A header of the shortest length there is, before a packet of no bytes.
-        let mut whole = [0_u8; 18];
-        whole[16..].copy_from_slice(&18_u16.to_ne_bytes());
-        assert!(!malformed(&whole));
-        assert!(!malformed(&[]));
-        // The same header saying it is shorter than a header can be.
-        assert!(malformed(&[0_u8; 18]));
     }
 
     /// The kernel copies as many bytes as the command carries, so a command given an

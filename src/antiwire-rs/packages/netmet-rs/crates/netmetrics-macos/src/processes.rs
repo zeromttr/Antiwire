@@ -4,6 +4,7 @@
 //! the packet does not carry, the executable path and the start time, is read once, and
 //! the kernel then says when the process execs or exits.
 
+use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{ProcessIdentity, ProcessInfo};
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashMap;
@@ -38,9 +39,9 @@ pub(crate) enum Watch {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ProcessDescription {
     /// Creation time, in Unix epoch milliseconds.
-    pub start_ts: u64,
+    pub(crate) start_ts: u64,
     /// Executable path, empty when it cannot be read.
-    pub executable: String,
+    pub(crate) executable: String,
 }
 
 /// The operating system's account of processes.
@@ -60,10 +61,11 @@ pub(crate) trait ProcessSource {
 
 #[derive(Debug)]
 struct Known {
+    /// What it was described as. Its `name` is the one its packets carried then.
     identity: ProcessIdentity,
-    /// The name its packets carried when it was described. Emptied when the kernel
-    /// reports an exec, so that the next packet describes it again.
-    command: String,
+    /// Set when the kernel reports an exec, so that its next packet describes it again,
+    /// whatever name that packet carries.
+    stale_name: bool,
     /// Whether the kernel reports its exit. If not, [`Processes::sweep`] looks for it.
     watched: bool,
 }
@@ -72,7 +74,8 @@ struct Known {
 #[derive(Debug)]
 pub(crate) struct Processes<S> {
     source: S,
-    known: HashMap<u32, Known>,
+    /// Each process, ordered by when it started, so the one that started first makes room.
+    known: ExpiringMap<u32, Known, u64>,
     /// PIDs found already gone, and when to look again.
     gone: HashMap<u32, u64>,
     capacity: usize,
@@ -83,7 +86,7 @@ impl<S: ProcessSource> Processes<S> {
     pub(crate) fn new(source: S, capacity: usize) -> Self {
         Self {
             source,
-            known: HashMap::new(),
+            known: ExpiringMap::new(usize::MAX),
             gone: HashMap::new(),
             capacity: capacity.max(1),
         }
@@ -94,21 +97,26 @@ impl<S: ProcessSource> Processes<S> {
         &self.source
     }
 
-    /// Reports the process a packet named, the first time it is seen and when its name
-    /// changes. A packet from a known process under the same name costs one map lookup.
-    pub(crate) fn saw(&mut self, pid: u32, command: &str, timestamp: u64, sink: &EventSink) {
-        if pid == 0 || command.is_empty() {
-            return;
-        }
-        if self
-            .known
-            .get(&pid)
-            .is_some_and(|known| known.command == command)
+    /// Whether a packet `pid` sent under the name `command` at `timestamp` says nothing
+    /// new about the process, so [`Self::saw`] would report nothing. It costs one map
+    /// lookup.
+    pub(crate) fn knows(&self, pid: u32, command: &str, timestamp: u64) -> bool {
+        pid == 0
+            || command.is_empty()
+            || self
+                .known
+                .get(&pid)
+                .is_some_and(|known| !known.stale_name && known.identity.name == command)
             || self
                 .gone
                 .get(&pid)
                 .is_some_and(|retry_at| timestamp < *retry_at)
-        {
+    }
+
+    /// Reports the process a packet named, the first time it is seen and when its name
+    /// changes. Describing one again takes the entry out, and puts back what it then is.
+    pub(crate) fn saw(&mut self, pid: u32, command: &str, timestamp: u64, sink: &EventSink) {
+        if self.knows(pid, command, timestamp) {
             return;
         }
         let Some(description) = self.source.describe(pid) else {
@@ -121,24 +129,24 @@ impl<S: ProcessSource> Processes<S> {
             name: command.to_owned(),
             start_ts: description.start_ts,
         };
-        match self.known.get(&pid) {
+        let watched = match self.known.remove(&pid) {
             // exec keeps the PID and the start time: the same process under a new program
             // replaces its identity in place and stays watched.
-            Some(known) if known.identity.start_ts == identity.start_ts => {}
+            Some(known) if known.identity.start_ts == identity.start_ts => Some(known.watched),
             // A later process on a reused PID. The earlier one's exit removed its watch.
             Some(known) => {
                 sink.emit(BackendEvent::ProcessStopped {
                     pid,
                     timestamp,
-                    identity: Some(known.identity.clone()),
+                    identity: Some(known.identity),
                 });
-                self.known.remove(&pid);
+                None
             }
-            None => {}
-        }
-        let watch = match self.known.get(&pid) {
-            Some(known) if known.watched => Watch::Watching,
-            Some(_) => Watch::Unavailable,
+            None => None,
+        };
+        let watch = match watched {
+            Some(true) => Watch::Watching,
+            Some(false) => Watch::Unavailable,
             None => {
                 self.make_room(timestamp, sink);
                 self.source.watch(pid)
@@ -157,13 +165,15 @@ impl<S: ProcessSource> Processes<S> {
             });
             return;
         }
+        let start_ts = identity.start_ts;
         self.known.insert(
             pid,
             Known {
                 identity,
-                command: command.to_owned(),
+                stale_name: false,
                 watched: watch == Watch::Watching,
             },
+            start_ts,
         );
     }
 
@@ -201,15 +211,9 @@ impl<S: ProcessSource> Processes<S> {
         if self.known.len() < self.capacity {
             return;
         }
-        let Some(evicted) = self
-            .known
-            .iter()
-            .min_by_key(|(pid, known)| (known.identity.start_ts, **pid))
-            .map(|(pid, _)| *pid)
-        else {
-            return;
-        };
-        let Some(known) = self.known.remove(&evicted) else {
+        // Every start time is due by the end of the clock, so this takes the earliest, and
+        // of those the lesser PID.
+        let Some((evicted, known)) = self.known.pop_expired(u64::MAX).next() else {
             return;
         };
         if known.watched {
@@ -229,7 +233,7 @@ impl<S: ProcessSource> Processes<S> {
                 continue;
             };
             match change {
-                ProcessChange::Replaced => known.command.clear(),
+                ProcessChange::Replaced => known.stale_name = true,
                 ProcessChange::Exited => {
                     // The exit of an earlier process with this PID can arrive after a
                     // later one was described under it. That one is still running.
@@ -254,43 +258,41 @@ impl<S: ProcessSource> Processes<S> {
     /// Reports the processes the kernel is not watching that are gone, or whose PID now
     /// names another. With every process watched this looks at nothing.
     pub(crate) fn sweep(&mut self, timestamp: u64, sink: &EventSink) {
-        let stale: Vec<u32> =
-            self.known
-                .iter()
-                .filter(|(pid, known)| {
-                    !known.watched
-                        && self.source.describe(**pid).is_none_or(|description| {
-                            description.start_ts != known.identity.start_ts
-                        })
-                })
-                .map(|(pid, _)| *pid)
-                .collect();
-        for pid in stale {
-            sink.emit(BackendEvent::ProcessStopped {
-                pid,
-                timestamp,
-                identity: self.known.remove(&pid).map(|known| known.identity),
-            });
-        }
+        let source = &self.source;
+        self.known.retain(|pid, known, _| {
+            let stale = !known.watched
+                && source
+                    .describe(*pid)
+                    .is_none_or(|description| description.start_ts != known.identity.start_ts);
+            if stale {
+                sink.emit(BackendEvent::ProcessStopped {
+                    pid: *pid,
+                    timestamp,
+                    identity: Some(known.identity.clone()),
+                });
+            }
+            !stale
+        });
     }
 }
 
+/// A process source for tests: a process table the test edits, with or without exit
+/// notifications.
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::mpsc::Receiver;
+pub(crate) mod fake {
+    use super::{ProcessChange, ProcessDescription, ProcessSource, Watch};
+    use std::collections::HashMap;
 
-    /// A process table the test edits, with or without exit notifications.
     #[derive(Default)]
-    struct FakeSource {
-        running: HashMap<u32, ProcessDescription>,
-        watched: Vec<u32>,
-        changes: Vec<(u32, ProcessChange)>,
-        polls_only: bool,
+    pub(crate) struct FakeSource {
+        pub(crate) running: HashMap<u32, ProcessDescription>,
+        pub(crate) watched: Vec<u32>,
+        pub(crate) changes: Vec<(u32, ProcessChange)>,
+        pub(crate) polls_only: bool,
     }
 
     impl FakeSource {
-        fn run(&mut self, pid: u32, start_ts: u64, executable: &str) {
+        pub(crate) fn run(&mut self, pid: u32, start_ts: u64, executable: &str) {
             self.running.insert(
                 pid,
                 ProcessDescription {
@@ -300,7 +302,7 @@ mod tests {
             );
         }
 
-        fn exit(&mut self, pid: u32) {
+        pub(crate) fn exit(&mut self, pid: u32) {
             self.running.remove(&pid);
             if self.watched.contains(&pid) {
                 self.changes.push((pid, ProcessChange::Exited));
@@ -333,6 +335,13 @@ mod tests {
             std::mem::take(&mut self.changes)
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::FakeSource;
+    use super::*;
+    use std::sync::mpsc::Receiver;
 
     /// Each event as `(started, pid, name, executable, start time)`.
     fn summary(events: &Receiver<BackendEvent>) -> Vec<(bool, u32, String, String, u64)> {
@@ -527,6 +536,42 @@ mod tests {
             ]
         );
         assert_eq!(processes.source().watched, [2]);
+    }
+
+    /// The process that started first makes room, whenever it was seen; of processes that
+    /// started together, the one with the lesser PID. Its watch ends with it.
+    #[test]
+    fn a_full_table_stops_the_process_that_started_first_then_the_lesser_pid() {
+        let (sink, events) = EventSink::channel(32);
+        let mut source = FakeSource::default();
+        for (pid, start) in [(5, 300), (9, 100), (4, 100), (6, 400)] {
+            source.run(pid, start, "/bin/p");
+        }
+        let mut processes = Processes::new(source, 3);
+        for pid in [5, 9, 4] {
+            processes.saw(pid, "p", 1_000, &sink);
+        }
+        let _ = summary(&events);
+
+        processes.saw(6, "p", 1_001, &sink);
+        assert_eq!(
+            summary(&events),
+            [
+                row(false, 4, "p", "/bin/p", 100),
+                row(true, 6, "p", "/bin/p", 400)
+            ]
+        );
+        processes.saw(4, "p", 1_002, &sink);
+        assert_eq!(
+            summary(&events),
+            [
+                row(false, 9, "p", "/bin/p", 100),
+                row(true, 4, "p", "/bin/p", 100)
+            ]
+        );
+        let mut watched = processes.source().watched.clone();
+        watched.sort_unstable();
+        assert_eq!(watched, [4, 5, 6]);
     }
 
     #[test]

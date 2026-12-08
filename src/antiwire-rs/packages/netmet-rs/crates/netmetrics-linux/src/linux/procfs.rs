@@ -161,21 +161,22 @@ struct SocketRow {
 }
 
 impl SocketRow {
+    /// Reads the columns `proc(5)` gives a row: `sl`, `local_address`, `rem_address`,
+    /// `st`, then five more before `inode`, the tenth.
     fn parse(line: &str, protocol: Protocol, ipv6: bool) -> Option<Self> {
-        let fields: Vec<_> = line.split_ascii_whitespace().collect();
-        if fields.len() < 10 {
-            return None;
-        }
-        let (local_addr, local_port) = parse_endpoint(fields[1], ipv6)?;
-        let (remote_addr, remote_port) = parse_endpoint(fields[2], ipv6)?;
+        let mut fields = line.split_ascii_whitespace().skip(1);
+        let (local_addr, local_port) = parse_endpoint(fields.next()?, ipv6)?;
+        let (remote_addr, remote_port) = parse_endpoint(fields.next()?, ipv6)?;
+        let state = u8::from_str_radix(fields.next()?, 16).ok()?;
+        let inode = fields.nth(5)?.parse().ok()?;
         Some(Self {
             protocol,
             local_addr,
             local_port,
             remote_addr,
             remote_port,
-            state: u8::from_str_radix(fields[3], 16).ok()?,
-            inode: fields[9].parse().ok()?,
+            state,
+            inode,
         })
     }
 

@@ -2,11 +2,10 @@
 
 use super::StartFailure;
 use super::procfs::ProcfsListing;
-use crate::capability::CapabilityMatrix;
 use aya::maps::{Array, MapData, RingBuf};
 use aya::{Ebpf, EbpfLoader};
 use netmetrics_core::{DegradeReason, unix_now_ms};
-use netmetrics_sys::endpoint_owner::EndpointOwnerSource;
+use netmetrics_sys::endpoint_owner::{ClockSample, EndpointOwnerSource};
 use netmetrics_sys::{
     BackendError, BackendErrorKind, BackendEvent, EventSink, StopFlag, TotalDelta, WireFlowKind,
     WireFlowRecord, WireRecord,
@@ -20,7 +19,7 @@ use std::time::{Duration, Instant};
 
 mod probes;
 mod processes;
-use probes::{attach_probes, loader_error};
+use probes::{CapabilityMatrix, attach_probes, loader_error};
 use processes::Processes;
 
 const RING_DRAIN_BUDGET: usize = 1_024;
@@ -169,13 +168,14 @@ pub(super) fn read(
     let mut next_reconciliation = Instant::now() + interval;
 
     'reading: while !stop.is_stop_requested() {
+        if let Some(owners) = &owners {
+            owners.processing();
+        }
+        let mut clock = BatchClock::read();
         let mut received = 0;
         while received < RING_DRAIN_BUDGET {
             if stop.is_stop_requested() {
                 break 'reading;
-            }
-            if let Some(owners) = &owners {
-                owners.processing();
             }
             let Some(item) = ring.next() else {
                 break;
@@ -184,7 +184,7 @@ pub(super) fn read(
             let record = match WireRecord::decode(&item) {
                 Ok(WireRecord::Flow(record)) => record,
                 Ok(WireRecord::Process(record)) => {
-                    processes.observe(&record, unix_now_ms(), sink);
+                    processes.observe(&record, clock.unix_ms, sink);
                     continue;
                 }
                 Err(_) => {
@@ -197,10 +197,11 @@ pub(super) fn read(
                     continue;
                 }
             };
+            let clock = clock.covering(record.timestamp);
             if let Some(owners) = &owners {
-                record_owner(owners, &record);
+                record_owner(owners, &record, clock);
             }
-            emit_record(record, capabilities, sink, &mut processes);
+            emit_record(record, capabilities, clock.unix_ms, sink, &mut processes);
         }
         if capabilities.needs_process_sweep() && Instant::now() >= next_process_sweep {
             processes.sweep(sink);
@@ -214,7 +215,9 @@ pub(super) fn read(
             if !reported_send_context_loss {
                 reported_send_context_loss = report_send_context_loss(&diagnostics, sink);
             }
-            report_lost_records(&lost_records, &mut lost, sink);
+            if report_lost_records(&lost_records, &mut lost, sink) {
+                processes.sweep(sink);
+            }
             next_diagnostic_poll = Instant::now() + Duration::from_secs(1);
         }
         if received == 0 {
@@ -254,18 +257,20 @@ fn report_send_context_loss(diagnostics: &Array<MapData, u64>, sink: &EventSink)
 }
 
 /// Reports the records the kernel programs could not put in the ring since the last report.
+/// Returns whether there were any.
 ///
 /// The ring is full when this reader has not emptied it in time, and a record with no room
-/// is gone: its bytes are counted nowhere, and a close it carried leaves its flow open.
-/// The kernel keeps no count of these, so the programs count them in `LOST_RECORDS`.
+/// is gone: its bytes are counted nowhere, a close it carried leaves its flow open, and an
+/// exit it carried leaves its process running. The kernel keeps no count of these, so the
+/// programs count them in `LOST_RECORDS`.
 fn report_lost_records(
     lost_records: &Array<MapData, u64>,
     lost: &mut TotalDelta<u64>,
     sink: &EventSink,
-) {
+) -> bool {
     // A count that cannot be read is no count: reading zero would look like a wrap.
     let Ok(total) = lost_records.get(&0, 0) else {
-        return;
+        return false;
     };
     let dropped = lost.since_last(total);
     if dropped > 0 {
@@ -273,6 +278,7 @@ fn report_lost_records(
             dropped,
         }));
     }
+    dropped > 0
 }
 
 /// Emits a flow record's collector event, reporting its process first.
@@ -283,10 +289,10 @@ fn report_lost_records(
 fn emit_record(
     record: WireFlowRecord,
     capabilities: CapabilityMatrix,
+    timestamp: u64,
     sink: &EventSink,
     processes: &mut Processes,
 ) {
-    let timestamp = unix_now_ms();
     let reread = record.kind == WireFlowKind::Open && capabilities.needs_process_sweep();
     if record.pid != 0 && (reread || !processes.knows(record.pid)) {
         processes.refresh(record.pid, timestamp, sink);
@@ -319,17 +325,57 @@ fn owner_records_supported(capabilities: CapabilityMatrix, sink: &EventSink) -> 
 /// call returns, out of order, so they only add history. I/O probes run in
 /// the owning task; state tracepoints can run in softirq context, whose
 /// current PID is not the socket owner, so they are not used.
-fn record_owner(owners: &EndpointOwnerSource, record: &WireFlowRecord) {
-    let Some(event_at) = netmetrics_sys::endpoint_owner::monotonic_event_time(record.timestamp)
-    else {
-        return;
+fn record_owner(owners: &EndpointOwnerSource, record: &WireFlowRecord, clock: &BatchClock) {
+    let event_at = || {
+        clock
+            .monotonic?
+            .event_time(Duration::from_nanos(record.timestamp))
     };
     match record.kind {
-        WireFlowKind::Owner => owners.record(record.key, record.pid, event_at),
+        WireFlowKind::Owner => {
+            if let Some(event_at) = event_at() {
+                owners.record(record.key, record.pid, event_at);
+            }
+        }
         WireFlowKind::Sent | WireFlowKind::Received => {
-            owners.observe(record.key, record.pid, event_at);
+            if let Some(event_at) = event_at() {
+                owners.observe(record.key, record.pid, event_at);
+            }
         }
         WireFlowKind::Open | WireFlowKind::Close | WireFlowKind::Finishing => {}
+    }
+}
+
+/// The clocks the reader times records by, read once for a batch of ring records and
+/// again for a record stamped after that reading.
+///
+/// The ring is live: while the reader works through a batch, the programs add records
+/// stamped after the batch began. Timed by the batch's reading, such a record's owner
+/// would be from the future and dropped.
+struct BatchClock {
+    /// The kernel's clock beside the lookup clock, `None` when it cannot be read.
+    monotonic: Option<ClockSample>,
+    /// Unix time, in milliseconds, for the events the records become.
+    unix_ms: u64,
+}
+
+impl BatchClock {
+    fn read() -> Self {
+        Self {
+            monotonic: ClockSample::monotonic(),
+            unix_ms: unix_now_ms(),
+        }
+    }
+
+    /// The clocks, read no earlier than `kernel_ns`, a record's `bpf_ktime_get_ns` time.
+    fn covering(&mut self, kernel_ns: u64) -> &Self {
+        if !self
+            .monotonic
+            .is_some_and(|sample| sample.covers(kernel_ns))
+        {
+            *self = Self::read();
+        }
+        self
     }
 }
 
@@ -409,5 +455,31 @@ mod tests {
             assert!(!passes(&failed_with(code)), "errno {code}");
         }
         assert!(!passes(&io::Error::other("not a system call error")));
+    }
+
+    /// The ring is live: while the reader works through a batch, the programs add records
+    /// stamped after the reader last read its clocks. Such a record is still timed, so its
+    /// owner reaches the history.
+    #[test]
+    fn a_record_stamped_after_the_clocks_were_read_is_timed() {
+        let mut clock = BatchClock::read();
+        let now = |clock: &BatchClock| clock.monotonic.expect("CLOCK_MONOTONIC");
+        let batch_began = now(&clock);
+        std::thread::sleep(Duration::from_millis(2));
+        let stamped = netmetrics_sys::endpoint_owner::monotonic_now().expect("CLOCK_MONOTONIC");
+        let stamped = u64::try_from(stamped.as_nanos()).expect("nanoseconds");
+        assert!(!batch_began.covers(stamped));
+
+        let event_at = now(clock.covering(stamped))
+            .event_time(Duration::from_nanos(stamped))
+            .expect("the record is timed");
+        assert!(event_at <= Instant::now());
+        let read_again = now(&clock);
+        assert_ne!(read_again, batch_began);
+        assert_eq!(
+            now(clock.covering(stamped)),
+            read_again,
+            "a record stamped before the reading reads no clock"
+        );
     }
 }

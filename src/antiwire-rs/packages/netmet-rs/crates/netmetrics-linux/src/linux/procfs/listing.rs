@@ -3,7 +3,7 @@
 
 use super::{inode_pid_map, read_proc_flows, snapshot_row_is_news};
 use crate::linux::io_error;
-use crate::linux::process::{ProcessReading, read_process};
+use crate::linux::process::{BootTime, ProcessReading, read_process};
 use netmetrics_core::{CookieSource, FlowKey, ProcessInfo, SocketCookie, unix_now_ms};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::collections::{HashMap, HashSet};
@@ -99,8 +99,10 @@ impl ProcfsListing {
     /// process, and each process reported before that no longer holds a socket as stopped.
     fn list_processes(&mut self, pids: HashSet<u32>, timestamp: u64, sink: &EventSink) {
         let mut current = HashMap::new();
+        let proc_root = Path::new("/proc");
+        let boot = BootTime::new(proc_root);
         for pid in pids {
-            if let Some(reading) = read_process(Path::new("/proc"), pid) {
+            if let Some(reading) = read_process(proc_root, pid, &boot) {
                 if self.processes.get(&pid).map(|known| &known.identity) != Some(&reading.identity)
                 {
                     sink.emit(BackendEvent::ProcessStarted(ProcessInfo {

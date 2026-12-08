@@ -34,24 +34,17 @@ pub fn wait_readable<const N: usize>(fds: [RawFd; N], deadline: Instant, max_wai
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     #[test]
-    #[expect(unsafe_code, reason = "opens and closes a pipe with libc")]
     fn returns_once_the_deadline_passes_on_an_idle_descriptor() {
-        let mut fds = [0; 2];
-        // SAFETY: `fds` has room for the two descriptors `pipe` writes.
-        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (reader, _writer) = std::io::pipe().expect("pipe");
         let started = Instant::now();
         wait_readable(
-            [fds[0], -1],
+            [reader.as_raw_fd(), -1],
             started + Duration::from_millis(20),
             Duration::from_secs(1),
         );
         assert!(started.elapsed() < Duration::from_millis(500));
-        // SAFETY: both descriptors came from `pipe` above and are closed once.
-        unsafe {
-            libc::close(fds[0]);
-            libc::close(fds[1]);
-        }
     }
 }
