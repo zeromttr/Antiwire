@@ -147,7 +147,13 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        let direct = self.sent_by_its_owner(&item);
+        // A sender no process start has named yet may still be named by the
+        // time its block is written, so the block waits rather than take
+        // caller-only evidence, which may name another caller of the name.
+        let Some(direct) = self.sent_by_its_owner(&item) else {
+            self.enqueue_pending(item, pending, recent, dedup_window, batch);
+            return;
+        };
         let correlation = correlate_block(&self.correlator, &item, direct);
         if direct || attributed_requesting_pid(correlation).is_some() {
             self.persist_item_with_correlation(&item, correlation, recent, dedup_window, batch);
@@ -159,16 +165,16 @@ impl DnsBlockWorker {
     /// Whether `item`'s socket owner, the process that had its PID when the
     /// query was sent, is taken to have sent the query itself (see
     /// [`sent_its_own_query`]), so its block need not wait for caller
-    /// evidence. A PID no process is known to have had then tells nothing
-    /// about the sender.
-    fn sent_by_its_owner(&self, item: &PendingBlock) -> bool {
+    /// evidence. `None` when no process is known to have had the PID then:
+    /// its start may not have been heard of yet.
+    fn sent_by_its_owner(&self, item: &PendingBlock) -> Option<bool> {
         let Some(pid) = item.ownership.resolved_pid() else {
-            return false;
+            return Some(false);
         };
         self.app_resolver
             .processes()
             .identity_at(pid, unix_ms(item.timestamp))
-            .is_some_and(|owner| sent_its_own_query(ResolverHost::CURRENT, &owner))
+            .map(|owner| sent_its_own_query(ResolverHost::CURRENT, &owner))
     }
 
     fn retry_batch(
@@ -576,11 +582,12 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        // A block waits here because it could not be written at once, or
-        // because it arrived while a shutdown write was being retried. The
-        // second kind was never judged, so a direct sender's block may take
-        // caller-only evidence too; that window is one retry long.
-        let correlation = correlate_block(&self.correlator, item, false);
+        // A block waits here because it could not be written at once, because
+        // its sender was not known yet, or because it arrived while a shutdown
+        // write was being retried. The last two kinds were never judged, so the
+        // sender is asked for again. One still unknown is not taken as direct.
+        let direct = self.sent_by_its_owner(item).unwrap_or(false);
+        let correlation = correlate_block(&self.correlator, item, direct);
         self.persist_item_with_correlation(item, correlation, recent, dedup_window, batch);
     }
 

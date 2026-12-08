@@ -1,9 +1,8 @@
 //! Flow lifecycle: event intake, the receive loop, open/byte/close handling, and the supervised task.
 
 use super::attribution::{
-    application_identity, attributable_process_start_ts, closed_owner_kind,
-    identity_upgrade_acceptable, is_unknown_attribution, replaces_system, same_owner,
-    should_upgrade_cookie,
+    application_identity, attributable_process_start_ts, closed_owner_kind, is_unknown_attribution,
+    should_upgrade_cookie, takes_owner,
 };
 use super::persistence::protocol_label;
 use super::FlowTracker;
@@ -12,7 +11,6 @@ use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
 use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
-use crate::system_services;
 use crate::timestamps::{from_unix_ms, unix_ms};
 use crate::Result;
 use antiwire_events::CollectorHealth;
@@ -161,10 +159,6 @@ impl<S: FlowStore> FlowTracker<S> {
         .expect("final flow tracker flush panicked")
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "supersede, cap-evict, adopt, and insert must stay in one place to keep their ordering auditable"
-    )]
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
         let owner_pid = ReportedOwner::of(&meta.owner).pid;
         // Native resolution runs before taking the lifecycle gate. Creation and
@@ -177,7 +171,7 @@ impl<S: FlowStore> FlowTracker<S> {
                 app_id,
                 app_path,
                 app_name,
-                start_ts,
+                ..
             },
             incoming_start_ts,
         ) = self.incoming_application(&resolved_key, meta);
@@ -193,60 +187,19 @@ impl<S: FlowStore> FlowTracker<S> {
         {
             let mut active = self.active.lock();
             if let Some(flow) = active.get_mut(&resolved_key) {
-                // A known non-zero PID is sticky: a later open carrying a different PID is a
-                // different socket reusing the tuple, not a correction. Mirrors `FlowTable`,
-                // with its exception for the System process (see `replaces_system`).
-                let from_system = replaces_system(flow.pid, owner_pid);
-                if owner_pid > 0 && (flow.pid == 0 || from_system) {
+                // netmet names an open flow again when it learns its owner better, so
+                // the flow takes the owner this open names.
+                if takes_owner(flow.pid, owner_pid) {
                     flow.pid = owner_pid;
                     flow.process_start_ts = incoming_start_ts;
-                }
-                if from_system {
                     flow.app_id = app_id;
-                    flow.app_path.clone_from(&app_path);
-                    flow.app_name.clone_from(&app_name);
+                    flow.app_path = app_path;
+                    flow.app_name = app_name;
                 }
                 if should_upgrade_cookie(flow.cookie, meta.cookie) {
                     flow.cookie = meta.cookie;
                 }
                 flow.last_seen = now;
-                // Another process's open names another socket on the tuple: its
-                // identity is not this flow's.
-                if same_owner(flow.pid, owner_pid)
-                    && !app_path.is_empty()
-                    && !app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
-                {
-                    // Adopt only same-instance evidence: when both sides carry
-                    // a creation timestamp they must agree, or a recycled
-                    // PID's new occupant would rename the previous instance's
-                    // flow. Missing timestamps learn rather than block.
-                    let incoming_ts = incoming_start_ts;
-                    let placeholder_upgrade =
-                        process_resolver::is_recoverable_placeholder(&flow.app_path)
-                            && (!process_resolver::is_synthetic_path(&app_path)
-                                || system_services::is_system_identity(&app_path, &app_name));
-                    let same_instance = if placeholder_upgrade {
-                        start_ts > 0
-                            && flow.process_start_ts.is_some_and(|known| {
-                                process_resolver::start_ts_compatible(start_ts, Some(known))
-                            })
-                    } else {
-                        match (flow.process_start_ts, incoming_ts) {
-                            (Some(known), Some(incoming)) => {
-                                process_resolver::start_ts_compatible(known, Some(incoming))
-                            }
-                            _ => true,
-                        }
-                    };
-                    if same_instance {
-                        flow.app_id = app_id;
-                        flow.app_path = app_path;
-                        flow.app_name = app_name;
-                        if flow.process_start_ts.is_none() {
-                            flow.process_start_ts = incoming_ts;
-                        }
-                    }
-                }
                 drop(active);
                 drop(lifecycle);
                 for (key, flow) in retired {
@@ -446,7 +399,7 @@ impl<S: FlowStore> FlowTracker<S> {
             };
             (resolved_key, flow)
         };
-        let flow = self.maybe_reresolve_flow(flow, &resolved_key, meta);
+        let flow = self.take_closing_owner(flow, &resolved_key, meta);
         self.finalize_and_queue_log(resolved_key, flow);
     }
 
@@ -496,112 +449,35 @@ impl<S: FlowStore> FlowTracker<S> {
         (application, incoming_start_ts)
     }
 
-    /// Takes the owner the close names, when the flow has none or only a name.
-    ///
-    /// Unknown rows and the path placeholder both get this final
-    /// chance. Placeholder upgrades keep the strict same-instance rule: a
-    /// real path plus matching process creation evidence, so another process
-    /// that took the PID over cannot rename the flow.
-    pub(super) fn maybe_reresolve_flow(
+    /// Gives the flow the owner its close names: netmet closes a flow with the owner it
+    /// ended with. A close that repeats the process the flow is named for is not resolved
+    /// again.
+    pub(super) fn take_closing_owner(
         &self,
         mut flow: ActiveFlow,
         key: &FlowKey,
         meta: &FlowMeta,
     ) -> ActiveFlow {
         let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        if replaces_system(flow.pid, owner_pid) {
-            let (application, start_ts) = self.incoming_application(key, meta);
-            flow.pid = owner_pid;
-            flow.process_start_ts = start_ts;
-            flow.app_id = application.app_id;
-            flow.app_path = application.app_path;
-            flow.app_name = application.app_name;
+        if !takes_owner(flow.pid, owner_pid) {
             return flow;
         }
-        let placeholder = process_resolver::is_recoverable_placeholder(&flow.app_path);
-        if !placeholder
-            && !flow
-                .app_name
-                .eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
-            && flow.app_id > 0
+        let named = flow.app_id > 0
+            && !is_unknown_attribution(&flow)
+            && !process_resolver::is_recoverable_placeholder(&flow.app_path);
+        if named
+            && flow.pid == owner_pid
+            && flow.process_start_ts == attributable_process_start_ts(meta)
         {
             return flow;
         }
-
-        // A close that names no process says nothing new of a flow that has one.
-        if !same_owner(flow.pid, owner_pid) || (flow.pid != 0 && owner_pid == 0) {
-            return flow;
-        }
-        let incoming_ts = attributable_process_start_ts(meta);
-        if let (Some(known), Some(incoming)) = (flow.process_start_ts, incoming_ts) {
-            if !process_resolver::start_ts_compatible(known, Some(incoming)) {
-                return flow;
-            }
-        }
-        // Untimestamped close metadata cannot prove it names the same process.
-        if placeholder && (flow.process_start_ts.is_none() || incoming_ts.is_none()) {
-            return flow;
-        }
-
-        let Some(processor) = &self.processor else {
-            return flow;
-        };
-
-        let ResolvedApplication {
-            app_id,
-            app_path,
-            app_name,
-            start_ts,
-        } = processor.resolve_flow_app(key, meta);
-        if placeholder {
-            if start_ts == 0
-                || !process_resolver::start_ts_compatible(start_ts, flow.process_start_ts)
-            {
-                return flow;
-            }
-            // A verified System fold is the one placeholder upgrade that needs
-            // no real path: the allowlist match is the proof of ownership.
-            if !identity_upgrade_acceptable(true, &app_path, &app_name)
-                && !system_services::is_system_identity(&app_path, &app_name)
-            {
-                return flow;
-            }
-        } else if app_path.is_empty()
-            || app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
-        {
-            if flow.pid != 0 || owner_pid == 0 || !is_unknown_attribution(&flow) {
-                return flow;
-            }
-            // The close is the first to say which process had the connection,
-            // and that process cannot be named. Who it was is kept all the same.
-            flow.pid = owner_pid;
-            flow.process_start_ts = attributable_process_start_ts(meta);
-            if app_id > 0 {
-                // It had an owner, so the row says why that owner is unknown.
-                flow.app_id = app_id;
-                flow.app_path = app_path;
-                flow.app_name = app_name;
-            }
-            return flow;
-        }
-
-        let pid = if flow.pid == 0 && owner_pid > 0 {
-            owner_pid
-        } else {
-            flow.pid
-        };
-        let process_start_ts = flow
-            .process_start_ts
-            .or_else(|| attributable_process_start_ts(meta))
-            .or_else(|| (pid > 0 && start_ts > 0).then_some(start_ts));
-        ActiveFlow {
-            app_id,
-            app_path,
-            app_name,
-            pid,
-            process_start_ts,
-            ..flow
-        }
+        let (application, start_ts) = self.incoming_application(key, meta);
+        flow.pid = owner_pid;
+        flow.process_start_ts = start_ts;
+        flow.app_id = application.app_id;
+        flow.app_path = application.app_path;
+        flow.app_name = application.app_name;
+        flow
     }
 }
 

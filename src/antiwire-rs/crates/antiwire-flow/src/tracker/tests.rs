@@ -1,6 +1,6 @@
 //! Unit tests for the flow tracker.
 
-use super::attribution::{application_identity, identity_upgrade_acceptable, is_unowned};
+use super::attribution::{application_identity, is_unowned};
 use super::degradation::degradation_key;
 use super::persistence::should_defer_unknown_persist;
 
@@ -2115,7 +2115,7 @@ fn close_of_fully_flushed_flow_records_close_in_store() {
 }
 
 #[test]
-fn reresolves_unknown_app_at_flow_close() {
+fn an_unknown_flow_takes_the_owner_its_close_names() {
     let writes = Arc::new(StdMutex::new(Vec::new()));
     let writes_clone = Arc::clone(&writes);
     let dir = tempdir().expect("tempdir");
@@ -2247,73 +2247,72 @@ fn placeholder_flow_upgrades_at_close_with_creation_time_evidence() {
 }
 
 #[test]
-fn identity_upgrade_acceptance_rules() {
-    assert!(identity_upgrade_acceptable(false, r"C:\a.exe", "a.exe"));
-    assert!(!identity_upgrade_acceptable(false, "", "a.exe"));
-    assert!(!identity_upgrade_acceptable(
-        false,
-        r"C:\a.exe",
-        crate::process_resolver::UNKNOWN_APP_NAME
+fn a_flow_takes_the_owner_netmet_names_it_again_for() {
+    let (_dir, store) = system_test_store();
+    let tracker = system_tracker(&store);
+    let key = sample_key();
+    let pid = 452_001;
+    let named = |pid: u32, executable: &str, name: &str, start_ts: u64| FlowMeta {
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                executable: executable.to_owned(),
+                name: name.to_owned(),
+                start_ts,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
+        open_ts: 0,
+        cookie: None,
+    };
+    let path = |tracker: &FlowTracker<StoreFlowAdapter>| {
+        tracker.flow_identity_for_test(&key).expect("flow").1
+    };
+    tracker.handle_event(&FlowEvent::Opened(
+        key,
+        named(pid, CLOSE_HEAL_PATH, "earlier.exe", 111_000),
     ));
-    // A placeholder already names the application: only a real path
-    // counts as an upgrade, never another stand-in.
-    assert!(identity_upgrade_acceptable(true, r"C:\a.exe", "a.exe"));
-    assert!(!identity_upgrade_acceptable(
-        true,
-        "Path unavailable",
-        "a.exe"
+    assert_eq!(path(&tracker), CLOSE_HEAL_PATH);
+
+    // The PID was reused, and the flow was opened by its later process, whose
+    // start netmet heard of late.
+    tracker.handle_event(&FlowEvent::Opened(
+        key,
+        named(pid, UPGRADE_PATH, "later.exe", 222_000),
     ));
-    assert!(!identity_upgrade_acceptable(
-        true,
-        "Unknown (Exited)",
-        crate::process_resolver::UNKNOWN_APP_NAME
-    ));
-    assert!(!identity_upgrade_acceptable(true, "", "a.exe"));
+    assert_eq!(path(&tracker), UPGRADE_PATH);
+    assert_eq!(
+        tracker
+            .active
+            .lock()
+            .get(&key)
+            .expect("flow")
+            .process_start_ts,
+        Some(222_000)
+    );
+
+    // Events that are not netmet's word on this flow: no process, and another's.
+    tracker.handle_event(&FlowEvent::Opened(key, ownerless_meta()));
+    let other = named(pid + 1, CLOSE_HEAL_PATH, "other.exe", 333_000);
+    tracker.handle_event(&FlowEvent::Opened(key, other.clone()));
+    assert_eq!(path(&tracker), UPGRADE_PATH);
+    assert_eq!(tracker.flow_pid_for_test(&key), Some(pid));
+
+    // The close has the owner the flow ended with.
+    let flow = tracker.active.lock().remove(&key).expect("flow");
+    let kept = tracker.take_closing_owner(flow, &key, &other);
+    assert_eq!(kept.app_path, UPGRADE_PATH, "another process's close");
+    let closed = tracker.take_closing_owner(kept, &key, &named(pid, "", "", 0));
+    assert_eq!(
+        closed.app_path, "Unknown (Exited)",
+        "the flow's process is one netmet knows nothing of"
+    );
+    assert_eq!(closed.pid, pid);
 }
 
 #[test]
-fn close_recovery_rejects_another_process_instance() {
-    let dir = tempdir().expect("tempdir");
-    let store = Arc::new(Store::open(dir.path().join("db.sqlite")).expect("store"));
-    let processor = Arc::new(test_processor(
-        Arc::clone(&store),
-        TrafficStreamingHub::with_capacity(4),
-    ));
-    let tracker = FlowTracker::with_processor(StoreFlowAdapter::new(store), Some(processor));
-    for (offset, close_pid, close_ts) in [
-        (0, 452_001, 222_000),
-        (1, 452_002, 0),
-        (2, 452_999, 111_000),
-    ] {
-        let pid = 452_001 + offset;
-        let key = sample_key();
-        open_placeholder_flow(&tracker, key, pid, "original.exe", 111_000);
-        let flow = tracker.active.lock().remove(&key).expect("flow");
-        let recovered = tracker.maybe_reresolve_flow(
-            flow,
-            &key,
-            &FlowMeta {
-                owner: owner(
-                    close_pid,
-                    Some(ProcessIdentity {
-                        executable: r"C:\apps\replacement.exe".to_owned(),
-                        name: "replacement.exe".to_owned(),
-                        start_ts: close_ts,
-                        replaced: false,
-                        start_key: 0,
-                    }),
-                ),
-                open_ts: 0,
-                cookie: None,
-            },
-        );
-        assert_eq!(recovered.app_path, "Path unavailable");
-        assert_eq!(recovered.app_name, "original.exe");
-    }
-}
-
-#[test]
-fn recovery_preserves_ids_held_by_unflushed_flows_and_cache() {
+fn a_renamed_flow_leaves_the_application_ids_other_flows_hold() {
     let dir = tempdir().expect("tempdir");
     let store = Arc::new(Store::open(dir.path().join("db.sqlite")).expect("store"));
     let processor = Arc::new(test_processor(
@@ -2364,7 +2363,7 @@ fn recovery_preserves_ids_held_by_unflushed_flows_and_cache() {
             .any(|app| app.id == old_id),
         "an unflushed flow still owns this ID"
     );
-    let cached = processor
+    let again = processor
         .resolve_app(&FlowMeta {
             owner: owner(
                 453_003,
@@ -2385,8 +2384,8 @@ fn recovery_preserves_ids_held_by_unflushed_flows_and_cache() {
             .list_applications()
             .expect("apps")
             .iter()
-            .any(|app| app.id == cached),
-        "cached IDs must still exist"
+            .any(|app| app.id == again),
+        "the placeholder's application still exists"
     );
 }
 

@@ -1,7 +1,7 @@
 use super::attribution::attributed_requesting_pid;
 use super::*;
 use crate::correlator::DnsAttributionStatus;
-use crate::test_support::{seed_own_process, seed_system_resolver, NO_SUCH_PID};
+use crate::test_support::{app_path, seed_own_process, seed_system_resolver, NO_SUCH_PID};
 use crate::timestamps::unix_ms;
 use antiwire_events::{AlertKind, NotificationHub};
 
@@ -364,6 +364,36 @@ fn a_direct_block_is_not_given_to_another_caller_of_the_name() {
     assert_eq!(recorder.pending_reconciliation_count(), 0);
 }
 
+/// A block can arrive before its sender's start has been heard of. It waits
+/// until it has, rather than go to another process that asked the same name.
+#[test]
+fn a_block_whose_sender_is_heard_of_late_is_still_its_own() {
+    let dir = tempdir().expect("tempdir");
+    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
+    let store =
+        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let correlator = Arc::new(DnsQueryCorrelator::default());
+    let (recorder, app_resolver) =
+        block_recorder_fixture(&store, &correlator, Duration::from_millis(500));
+    let other = 71_723;
+    app_resolver
+        .processes()
+        .started(other, r"C:\apps\other.exe", "other.exe", 0);
+    correlator.record_query(&query_event("github.com", None, other, now_ms() - 40));
+    let sender = Ownership::Resolved(std::process::id());
+
+    recorder.record_blocked_query("github.com", sender, &[], OffsetDateTime::now_utc());
+    let deadline = Instant::now() + Duration::from_millis(400);
+    while recorder.pending_reconciliation_count() == 0 {
+        assert!(Instant::now() < deadline, "the block never waited");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    seed_own_process(&app_resolver);
+
+    let (_, path) = wait_for_persisted_app(&store);
+    assert!(path.ends_with(&running_test_binary()), "{path}");
+}
+
 /// A block whose sender cannot be named, such as one that already exited,
 /// may have come from a resolver, so it waits for its caller's evidence.
 #[test]
@@ -570,10 +600,10 @@ fn shutdown_sheds_many_unresolved_records_without_delaying_known_record() {
     let (store, publisher, mut worker, shed, _siem_path) = retry_worker_fixture(dir.path());
     worker.reconciliation_delay = Duration::from_secs(60);
     let bad_pid = 5_300_020;
-    let bad_path = r"C:\apps\dns-shutdown-budget-bad.exe";
+    let bad_path = &app_path("dns-shutdown-budget-bad");
     let bad_name = "dns-shutdown-budget-bad.exe";
     let known_pid = 5_300_021;
-    let known_path = r"C:\apps\dns-shutdown-budget-known.exe";
+    let known_path = &app_path("dns-shutdown-budget-known");
     let known_name = "dns-shutdown-budget-known.exe";
     let processes = worker.app_resolver.processes();
     processes.started(bad_pid, bad_path, bad_name, 6_000);
@@ -592,7 +622,7 @@ fn shutdown_sheds_many_unresolved_records_without_delaying_known_record() {
         .execute_batch(
             r"CREATE TRIGGER fail_dns_application_insert_shutdown_budget
              BEFORE INSERT ON applications
-             WHEN NEW.app_path = 'C:\apps\dns-shutdown-budget-bad.exe'
+             WHEN NEW.app_name = 'dns-shutdown-budget-bad.exe'
              BEGIN SELECT RAISE(ABORT, 'injected shutdown application write failure'); END;",
         )
         .expect("install shutdown application fault");
@@ -1040,9 +1070,9 @@ fn failed_application_write_keeps_captured_identity_after_pid_reuse() {
         .expect("install application write fault");
 
     let pid = 5_200_002;
-    let old_path = format!(r"C:\apps\dns-old-{pid}.exe");
+    let old_path = app_path(&format!("dns-old-{pid}"));
     let old_name = format!("dns-old-{pid}.exe");
-    let new_path = format!(r"C:\apps\dns-new-{pid}.exe");
+    let new_path = app_path(&format!("dns-new-{pid}"));
     let new_name = format!("dns-new-{pid}.exe");
     let app_resolver = Arc::clone(&worker.app_resolver);
     app_resolver
@@ -1122,7 +1152,7 @@ fn mixed_shutdown_identities(worker: &DnsBlockWorker) -> (Vec<(u32, String, Stri
     let mut known = Vec::new();
     for index in 0..10_u32 {
         let pid = 5_300_001 + index;
-        let path = format!(r"C:\apps\dns-mixed-known-{index}.exe");
+        let path = app_path(&format!("dns-mixed-known-{index}"));
         let name = format!("dns-mixed-known-{index}.exe");
         processes.started(pid, &path, &name, 4_000 + u64::from(index));
         processes.process_stopped(pid, netmetrics_core::unix_now_ms());
@@ -1132,7 +1162,7 @@ fn mixed_shutdown_identities(worker: &DnsBlockWorker) -> (Vec<(u32, String, Stri
     }
 
     let unresolved_pid = 5_300_011;
-    let unresolved_path = r"C:\apps\dns-mixed-unresolved.exe".to_owned();
+    let unresolved_path = app_path("dns-mixed-unresolved");
     let unresolved_name = "dns-mixed-unresolved.exe".to_owned();
     processes.started(unresolved_pid, &unresolved_path, &unresolved_name, 5_000);
     processes.process_stopped(unresolved_pid, netmetrics_core::unix_now_ms());
@@ -1205,7 +1235,7 @@ fn shutdown_persists_resolved_subset_when_one_application_stays_unresolved() {
         .execute_batch(
             r"CREATE TRIGGER fail_dns_application_insert_mixed
              BEFORE INSERT ON applications
-             WHEN NEW.app_path = 'C:\apps\dns-mixed-unresolved.exe'
+             WHEN NEW.app_name = 'dns-mixed-unresolved.exe'
              BEGIN SELECT RAISE(ABORT, 'injected mixed application write failure'); END;",
         )
         .expect("install mixed application write fault");

@@ -1514,7 +1514,16 @@ fn upgrade_attempts_left(processor: &FlowProcessor) -> Vec<u8> {
         .collect()
 }
 
+/// Two applications, where each system keeps one: only an absolute location names an
+/// executable.
+#[cfg(windows)]
 const BROWSER: &str = r"C:\apps\browser\browser.exe";
+#[cfg(windows)]
+const EDITOR: &str = r"C:\apps\editor\editor.exe";
+#[cfg(not(windows))]
+const BROWSER: &str = "/apps/browser/browser.exe";
+#[cfg(not(windows))]
+const EDITOR: &str = "/apps/editor/editor.exe";
 
 /// Records a hint for `pid` as a process running `executable` would. A PID
 /// the host does not have cannot be resolved to its image, so the tests name
@@ -1713,6 +1722,48 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
         processor.hint_image(u32::MAX - 7, now_ms).executable,
         0,
         "a process that cannot be found shares its hints with no application"
+    );
+}
+
+/// An answer an earlier holder of a PID was given can be the first to arrive
+/// for the PID. The image remembered for the PID is still that of the process
+/// that has it now, whose hints are the ones to come.
+#[test]
+fn a_late_answer_to_an_earlier_holder_of_the_pid_is_not_remembered_as_its_image() {
+    let dir = tempdir().expect("tempdir");
+    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
+    let store =
+        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
+    let pid = 919_102;
+    let now_ms = netmetrics_core::unix_now_ms();
+    let started = |executable: &str, name: &str, started_at: u64| {
+        processor.handle_event(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
+            pid,
+            identity: ProcessIdentity {
+                executable: executable.to_owned(),
+                name: name.to_owned(),
+                start_ts: started_at,
+                replaced: false,
+                start_key: 0,
+            },
+        }));
+    };
+    started(EDITOR, "editor.exe", now_ms - 20_000);
+    processor.handle_event(&FlowEvent::ProcessStopped {
+        pid,
+        stop_ts: now_ms - 15_000,
+    });
+    started(BROWSER, "browser.exe", now_ms - 10_000);
+
+    assert_eq!(
+        processor.hint_image(pid, now_ms - 18_000).executable,
+        executable_key(EDITOR)
+    );
+    assert_eq!(
+        processor.hint_image(pid, now_ms - 1_000).executable,
+        executable_key(BROWSER),
+        "the browser has the PID now"
     );
 }
 
@@ -2343,7 +2394,6 @@ fn a_short_domain_upgrade_answer_retries_the_rest() {
 /// one's executable, and confirmed that name for its other processes.
 #[test]
 fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
-    const EDITOR: &str = r"C:\apps\editor\editor.exe";
     let dir = tempdir().expect("tempdir");
     let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
     let store =

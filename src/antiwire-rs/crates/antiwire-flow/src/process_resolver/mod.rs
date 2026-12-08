@@ -39,23 +39,8 @@ pub(crate) fn is_windows_system(pid: u32) -> bool {
 /// Display name of every unknown identity: no owner, exited, or access denied.
 pub(crate) use antiwire_policy::UNKNOWN_APP_NAME;
 
-/// Returns true when a stored creation timestamp can describe the process the
-/// caller is asking about. Creation timestamps compared across sources are allowed
-/// the skew netmet allows, [`PROCESS_CLOCK_SKEW_MS`].
-///
-/// Zero on either side means unknown and is never treated as a mismatch, so a
-/// backend that cannot report a creation time is no worse off than before.
-pub(crate) fn start_ts_compatible(stored: u64, expected: Option<u64>) -> bool {
-    match expected {
-        Some(expected) => {
-            stored == 0 || expected == 0 || stored.abs_diff(expected) < PROCESS_CLOCK_SKEW_MS
-        }
-        None => true,
-    }
-}
-
 /// Returns true when a process created at `start_ts` started after `at`, both
-/// Unix milliseconds, allowing the skew [`start_ts_compatible`] allows. Such a
+/// Unix milliseconds, allowing the skew netmet allows between creation times. Such a
 /// process is a later holder of a reused PID, not the one that was running at
 /// `at`. Zero on either side means unknown and never counts as later.
 pub(crate) fn started_after(start_ts: u64, at: u64) -> bool {
@@ -80,12 +65,6 @@ pub(crate) struct ProcessIdentities {
     /// hosts.
     #[cfg(test)]
     labelled: Mutex<std::collections::HashMap<u32, ResolvedIdentity>>,
-}
-
-impl Default for ProcessIdentities {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl ProcessIdentities {
@@ -152,22 +131,40 @@ impl ProcessIdentities {
     /// A process with a full path is that executable. One known by name only gets the
     /// `Path unavailable` placeholder with its name, and one known only by its PID is
     /// unknown. The Windows kernel is `System`. No owner is the empty identity.
+    #[cfg_attr(
+        not(any(windows, test)),
+        expect(
+            clippy::unused_self,
+            reason = "only Windows asks a host process what it hosts, which this remembers"
+        )
+    )]
     pub(crate) fn identity_of(&self, owner: &Owner) -> ResolvedIdentity {
-        match owner {
-            Owner::Process(ProcessInfo { pid, identity }) => self.named(
+        let (pid, identity) = match owner {
+            Owner::Process(ProcessInfo { pid, identity }) => (
                 *pid,
-                &identity.executable,
-                &identity.name,
-                identity.start_ts,
+                named(
+                    *pid,
+                    &identity.executable,
+                    &identity.name,
+                    identity.start_ts,
+                ),
             ),
             Owner::Partial {
                 pid,
                 name,
                 start_ts,
-            } => self.named(*pid, "", name.as_deref().unwrap_or(""), *start_ts),
-            Owner::Kernel if cfg!(windows) => windows_system(),
-            _ => no_owner(),
-        }
+            } => (
+                *pid,
+                named(*pid, "", name.as_deref().unwrap_or(""), *start_ts),
+            ),
+            Owner::Kernel if cfg!(windows) => return windows_system(),
+            _ => return no_owner(),
+        };
+        #[cfg(any(windows, test))]
+        let identity = self.told_apart(pid, identity);
+        #[cfg(not(any(windows, test)))]
+        let _ = pid;
+        identity
     }
 
     /// The process that had `pid` at `at_ms`, in Unix epoch milliseconds, or `None` when
@@ -183,52 +180,73 @@ impl ProcessIdentities {
             return None;
         }
         let process = self.table.lock().at(pid, at_ms).cloned()?;
-        Some(self.named(pid, &process.executable, &process.name, process.start_ts))
+        let identity = named(pid, &process.executable, &process.name, process.start_ts);
+        #[cfg(any(windows, test))]
+        let identity = self.told_apart(pid, identity);
+        Some(identity)
     }
 
-    /// The identity of process `pid`, from the path and name netmet gave for it.
-    ///
-    /// A path is taken only when it is an absolute location: anything else a source
-    /// gives as one is a bare file name, which names the process and no executable.
-    fn named(&self, pid: u32, executable: &str, name: &str, start_ts: u64) -> ResolvedIdentity {
-        if pid == 0 {
-            return no_owner();
+    /// Whether the process that had `pid` at `at_ms` has it now.
+    pub(crate) fn is_current(&self, pid: u32, at_ms: u64) -> bool {
+        let table = self.table.lock();
+        match (
+            table.at(pid, at_ms),
+            table.at(pid, netmetrics_core::unix_now_ms()),
+        ) {
+            (Some(then), Some(now)) => std::ptr::eq(then, now),
+            _ => false,
         }
-        if is_windows_system(pid) {
-            return windows_system();
-        }
+    }
+
+    /// `identity`, the identity of process `pid`, with what a host process hosts told
+    /// apart: Windows runs many services in processes of one image.
+    #[cfg(any(windows, test))]
+    fn told_apart(&self, pid: u32, identity: ResolvedIdentity) -> ResolvedIdentity {
         #[cfg(test)]
         if let Some(labelled) = self.labelled.lock().get(&pid) {
             return labelled.clone();
         }
-        let named = if name.is_empty() {
-            executable_name(executable)
-        } else {
-            name.to_owned()
-        };
-        let name = sanitize::trimmed(&normalize_process_name(&named), sanitize::MAX_NAME_CHARS);
-        if is_trusted_process_path(executable) {
-            let identity = ResolvedIdentity {
-                path: executable.to_owned(),
-                name,
-                start_ts,
-            };
-            #[cfg(windows)]
-            let identity = self.hosted.disambiguate(pid, identity);
-            return identity;
-        }
-        if name.is_empty() {
-            return ResolvedIdentity {
-                path: "Unknown (Exited)".to_owned(),
-                name: UNKNOWN_APP_NAME.to_owned(),
-                start_ts: 0,
-            };
-        }
-        ResolvedIdentity {
-            path: placeholder_path().to_owned(),
+        #[cfg(windows)]
+        let identity = self.hosted.disambiguate(pid, identity);
+        identity
+    }
+}
+
+/// The identity of process `pid`, from the path and name netmet gave for it.
+///
+/// A path is taken only when it is an absolute location: anything else a source
+/// gives as one is a bare file name, which names the process and no executable.
+fn named(pid: u32, executable: &str, name: &str, start_ts: u64) -> ResolvedIdentity {
+    if pid == 0 {
+        return no_owner();
+    }
+    if is_windows_system(pid) {
+        return windows_system();
+    }
+    let named = if name.is_empty() {
+        executable_name(executable)
+    } else {
+        name.to_owned()
+    };
+    let name = sanitize::trimmed(&normalize_process_name(&named), sanitize::MAX_NAME_CHARS);
+    if is_trusted_process_path(executable) {
+        return ResolvedIdentity {
+            path: executable.to_owned(),
             name,
             start_ts,
-        }
+        };
+    }
+    if name.is_empty() {
+        return ResolvedIdentity {
+            path: "Unknown (Exited)".to_owned(),
+            name: UNKNOWN_APP_NAME.to_owned(),
+            start_ts: 0,
+        };
+    }
+    ResolvedIdentity {
+        path: placeholder_path().to_owned(),
+        name,
+        start_ts,
     }
 }
 
@@ -410,17 +428,6 @@ mod tests {
         identities.process_started(&process(917_009, CURL_PATH, "curl", 10_000));
         identities.process_stopped(917_009, 20_000 + 61_000);
         assert_eq!(identities.identity_at(917_008, 15_000), None);
-    }
-
-    #[test]
-    fn start_timestamp_comparison_detects_reuse() {
-        assert!(start_ts_compatible(1_000, Some(1_500)));
-        assert!(!start_ts_compatible(1_000, Some(2_000)));
-        assert!(
-            start_ts_compatible(0, Some(2_000)),
-            "unknown is no mismatch"
-        );
-        assert!(start_ts_compatible(1_000, None));
     }
 
     #[test]

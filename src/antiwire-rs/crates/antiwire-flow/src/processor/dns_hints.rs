@@ -144,7 +144,8 @@ impl FlowProcessor {
                 return image;
             }
         }
-        let Some(identity) = self.app_resolver.processes().identity_at(pid, at_ms) else {
+        let processes = self.app_resolver.processes();
+        let Some(identity) = processes.identity_at(pid, at_ms) else {
             return HintImage::default();
         };
         // Only Windows has a DNS Client that asks on applications' behalf.
@@ -158,9 +159,9 @@ impl FlowProcessor {
             started_ms: identity.start_ts,
         };
         // A placeholder path says the image could not be read this time. And
-        // the process that has the PID now stays the one remembered: the
-        // hints still to come are its own.
-        if image.executable != 0 && remembered.is_none() {
+        // only the process that has the PID now is remembered: the hints still
+        // to come are its own, and an earlier holder's are late.
+        if image.executable != 0 && remembered.is_none() && processes.is_current(pid, at_ms) {
             self.hint_images.lock().put(pid, image);
         }
         image

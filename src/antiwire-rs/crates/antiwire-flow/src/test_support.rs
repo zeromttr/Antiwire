@@ -1,4 +1,4 @@
-//! Test fixtures and thread-local native query/allocation probes.
+//! Test fixtures and the thread-local allocation probe.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::Arc;
@@ -51,6 +51,16 @@ pub fn seed_system_resolver(resolver: &AppIdResolver) -> &'static str {
     let (path, name) = ("/usr/sbin/mDNSResponder".to_owned(), "mDNSResponder");
     resolver.processes().started(NO_SUCH_PID, &path, name, 1);
     name
+}
+
+/// Where an executable named `stem` would be on this system. Only an absolute
+/// location names an executable, and what is absolute differs by system.
+pub fn app_path(stem: &str) -> String {
+    if cfg!(windows) {
+        format!(r"C:\apps\{stem}.exe")
+    } else {
+        format!("/apps/{stem}.exe")
+    }
 }
 
 /// Tells `resolver` of this test process, as netmet reports every running process.

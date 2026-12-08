@@ -62,40 +62,21 @@ pub(super) fn is_unknown_attribution(flow: &ActiveFlow) -> bool {
         || flow.app_path.eq_ignore_ascii_case("Unknown (Exited)")
 }
 
-/// Acceptance rule for a later identity of a flow.
+/// Whether a flow owned by `known` takes the owner `incoming` that an event from netmet
+/// names for it, both PIDs, zero for none.
 ///
-/// Unknown rows take any named identity. A placeholder already carries a real
-/// name, so only a real path may replace it: a fallback or unknown result is
-/// never an upgrade.
-pub(super) fn identity_upgrade_acceptable(
-    placeholder: bool,
-    app_path: &str,
-    app_name: &str,
-) -> bool {
-    if app_path.is_empty() || app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME) {
-        return false;
-    }
-    if placeholder && process_resolver::is_synthetic_path(app_path) {
-        return false;
-    }
-    true
-}
-
-/// Whether a flow owned by `current` takes `incoming` as its owner although it has one: on
-/// Windows, a flow first owned by the System process, which sends for others, takes the
-/// first user owner netmet names, with that owner's identity. Mirrors netmet's `FlowTable`.
-pub(super) fn replaces_system(current: u32, incoming: u32) -> bool {
-    process_resolver::is_windows_system(current)
-        && incoming != 0
-        && !process_resolver::is_windows_system(incoming)
-}
-
-/// Whether evidence from process `incoming` speaks for a flow owned by `known`: either
-/// is unknown, or they are one process. A different known PID is another socket reusing
-/// the tuple, never a correction; [`replaces_system`] is the one exception, and its caller
-/// applies it first. Mirrors netmet's `should_update_process`.
-pub(super) fn same_owner(known: u32, incoming: u32) -> bool {
-    known == 0 || incoming == 0 || known == incoming
+/// netmet names a flow's owner when it opens, names it again when it learns the owner
+/// better, and closes it with the owner it ended with, so the latest event is the
+/// flow's owner, whatever the flow had: another process that had the PID when the flow
+/// opened, more of the same process, or less. Two events are not netmet's word on the
+/// flow. One that names no process says nothing of a flow that has one. And one that
+/// names another process is another socket reusing the tuple, except on Windows, where
+/// a flow first owned by the System process, which sends for others, takes the first
+/// user owner. Mirrors netmet's `FlowTable`.
+pub(super) fn takes_owner(known: u32, incoming: u32) -> bool {
+    let replaces_system = process_resolver::is_windows_system(known)
+        && !process_resolver::is_windows_system(incoming);
+    incoming != 0 && (known == 0 || known == incoming || replaces_system)
 }
 
 /// Creation timestamp of the process netmet names for the flow, when it gave one.
