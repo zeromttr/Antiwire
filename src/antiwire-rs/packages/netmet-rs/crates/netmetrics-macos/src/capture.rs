@@ -167,6 +167,7 @@ impl ByteRun {
                 // A different flow ID on the same addresses is a new socket that reused
                 // them, and the collector starts a new flow for it.
                 cookie: run.cookie,
+                start_key: 0,
             });
         }
     }

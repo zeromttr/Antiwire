@@ -3,9 +3,7 @@
 use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, SocketClaim, publish, withdraw};
 use netmetrics_core::{FlowKey, LocalEndpoint};
 use std::sync::Arc;
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Publishes one native reader and removes it on every exit path.
 #[derive(Debug)]
@@ -90,6 +88,7 @@ fn claim(key: FlowKey, pid: u32, cookie: Option<u64>) -> SocketClaim {
         endpoint: local_endpoint(key),
         pid,
         cookie,
+        start_key: 0,
     }
 }
 
@@ -110,9 +109,9 @@ pub(crate) fn take_publishing_turn() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Maps a native timestamp to the monotonic lookup clock using a nearby sample.
-/// Future or invalid timestamps do not establish historical ownership.
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
+/// Maps a native timestamp to the monotonic lookup clock using a nearby sample:
+/// `sampled` is the native clock's reading at `now`. Future or invalid timestamps do
+/// not establish historical ownership.
 fn instant_from_sample(timestamp: Duration, sampled: Duration, now: Instant) -> Option<Instant> {
     if timestamp.is_zero() {
         return None;
@@ -121,24 +120,21 @@ fn instant_from_sample(timestamp: Duration, sampled: Duration, now: Instant) -> 
 }
 
 /// How many times [`ClockSample`] reads the clocks, at most, for a narrow bracket.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const BRACKET_TRIES: usize = 3;
 /// A bracket narrow enough to keep: a few clock reads, with no preemption between them.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 const NARROW_BRACKET: Duration = Duration::from_micros(20);
 
 /// The clock a native timestamp is on and the lookup clock, read together, so that a
 /// native time from no later than the reading maps onto the lookup clock. The native
 /// clock is `CLOCK_MONOTONIC` for Linux eBPF records, which `bpf_ktime_get_ns` reads, and
-/// Unix time for captured packets, which the kernel stamps on Linux and BPF on macOS.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Unix time for captured packets, which the kernel stamps on Linux and BPF on macOS, and
+/// for the Windows ETW events whose `FILETIME`s are mapped to it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClockSample {
     sampled: Duration,
     now: Instant,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl ClockSample {
     /// Reads `CLOCK_MONOTONIC` and the lookup clock, or `None` when `CLOCK_MONOTONIC`
     /// cannot be read.
@@ -199,6 +195,18 @@ impl ClockSample {
     pub fn event_time(&self, timestamp: Duration) -> Option<Instant> {
         instant_from_sample(timestamp, self.sampled, self.now)
     }
+
+    /// The native time `timestamp` on the lookup clock, as [`Self::event_time`] gives it,
+    /// except that a time after this reading by no more than `skew` is taken for the
+    /// reading itself: the clock that stamped it ran up to `skew` ahead of the one read
+    /// here.
+    #[cfg(windows)]
+    pub fn event_time_within(&self, timestamp: Duration, skew: Duration) -> Option<Instant> {
+        match timestamp.checked_sub(self.sampled) {
+            Some(ahead) if !ahead.is_zero() => (ahead <= skew).then_some(self.now),
+            _ => self.event_time(timestamp),
+        }
+    }
 }
 
 /// Reads `CLOCK_MONOTONIC`, the clock `bpf_ktime_get_ns` reads (`bpf-helpers(7)`), or
@@ -227,7 +235,6 @@ mod tests {
     /// A native clock read that takes a while, as one does when the thread is preempted
     /// in it, is paired with the middle of that while on the lookup clock, not its start:
     /// a time mapped through the sample is then off by at most half of it, either way.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn a_slow_clock_read_is_paired_with_the_middle_of_its_bracket() {
         const READ: Duration = Duration::from_millis(20);

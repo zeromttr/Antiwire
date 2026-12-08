@@ -126,11 +126,12 @@ impl<T: TraceTrait> RunningTrace<T> {
         }
     }
 
-    /// Reports the events the session lost since the last report. Whatever they carried is
-    /// gone: bytes are counted nowhere, and a disconnect leaves its flow open.
-    pub(super) fn report_losses(&mut self, sink: &EventSink) {
+    /// Reports the events the session lost since the last report, and returns whether it
+    /// lost any. Whatever they carried is gone: bytes are counted nowhere, and a disconnect
+    /// leaves its flow open.
+    pub(super) fn report_losses(&mut self, sink: &EventSink) -> bool {
         let Some(losses) = session_losses(&self.name) else {
-            return;
+            return false;
         };
         let dropped = self.losses.since_last(losses);
         if dropped > 0 {
@@ -138,6 +139,7 @@ impl<T: TraceTrait> RunningTrace<T> {
                 dropped,
             }));
         }
+        dropped > 0
     }
 
     pub(super) fn processing_result(&self) -> Option<Result<(), String>> {
@@ -253,11 +255,12 @@ pub(super) fn start_trace<T: RealTimeTraceTrait>(
     builder: TraceBuilder<T>,
     name: &str,
     buffer_mb: u32,
+    buffers: Buffers,
     thread: &str,
 ) -> Result<RunningTrace<T>, EtwError> {
     let (trace, handle) = builder
         .named(name.to_owned())
-        .set_trace_properties(etw_trace_properties(buffer_mb))
+        .set_trace_properties(etw_trace_properties(buffer_mb, buffers))
         .start()
         .map_err(|error| {
             if failed_start_may_own_session(&error) {
@@ -288,15 +291,26 @@ pub(super) fn failed_start_may_own_session(error: &TraceError) -> bool {
 
 /// Buffer memory the kernel network session asks for, in megabytes.
 pub(super) const KERNEL_TRACE_BUFFER_MB: u32 = 32;
-/// Buffer memory the process and DNS sessions ask for: they carry far fewer events.
+/// Buffer memory the process, DNS and TCPIP sessions ask for: each carries far fewer events
+/// than the kernel network session, which logs every send and receive.
 pub(super) const SIDE_TRACE_BUFFER_MB: u32 = KERNEL_TRACE_BUFFER_MB / 4;
 
-/// Properties of every session this backend starts: real time, with one buffer for the
-/// events of every CPU.
+/// How a session buffers the events of the CPUs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Buffers {
+    /// One buffer for the events of every CPU, so the session delivers them in the order
+    /// they were logged.
+    Shared,
+    /// A buffer for each CPU, so logging an event takes no lock other CPUs contend for.
+    PerCpu,
+}
+
+/// Properties of every session this backend starts: real time, with `buffers` holding the
+/// events of the CPUs.
 ///
-/// The process-image session needs the common buffer. With a buffer for each CPU, a
-/// session delivers each buffer as it fills or is flushed, so the start of a process
-/// logged on one CPU can come after a later event logged on another, and the
+/// The process-image session needs the common buffer ([`Buffers::Shared`]). With a buffer
+/// for each CPU, a session delivers each buffer as it fills or is flushed, so the start of
+/// a process logged on one CPU can come after a later event logged on another, and the
 /// `ProcessEventsReached` the collector's hold waits for would claim a start it has not
 /// delivered yet. Microsoft says the mode "can eliminate" events appearing out of order
 /// across processors: in one buffer they go out in the order their space was taken. The
@@ -310,7 +324,9 @@ pub(super) const SIDE_TRACE_BUFFER_MB: u32 = KERNEL_TRACE_BUFFER_MB / 4;
 /// ferrisetw's default, which every session here has had from the start; it is spelled
 /// out so the hold does not rest on a default. The same page advises against it above
 /// about 1,000 events a second, which the kernel network session can pass on a busy host.
-pub(super) fn etw_trace_properties(total_buffer_mb: u32) -> TraceProperties {
+/// The TCPIP session, which logs every connect, accept and UDP bind and whose order
+/// nothing relies on, has a buffer for each CPU instead ([`Buffers::PerCpu`]).
+pub(super) fn etw_trace_properties(total_buffer_mb: u32, buffers: Buffers) -> TraceProperties {
     const BUFFER_KB: u32 = 64;
     let min_buffer = total_buffer_mb
         .saturating_mul(1024)
@@ -321,15 +337,28 @@ pub(super) fn etw_trace_properties(total_buffer_mb: u32) -> TraceProperties {
         min_buffer,
         max_buffer: min_buffer.saturating_mul(2).min(1024),
         flush_timer: Duration::from_secs(1),
-        log_file_mode: LoggingMode::EVENT_TRACE_REAL_TIME_MODE
-            | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
+        log_file_mode: match buffers {
+            Buffers::Shared => {
+                LoggingMode::EVENT_TRACE_REAL_TIME_MODE
+                    | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING
+            }
+            Buffers::PerCpu => LoggingMode::EVENT_TRACE_REAL_TIME_MODE,
+        },
     }
 }
 
-pub(super) fn report_decode_error_once(sink: &EventSink, reported: &mut bool, source: &str) {
+/// Reports, the first time only, that `source`'s session gave a record it could not decode:
+/// the record `detail` describes.
+pub(super) fn report_decode_error_once(
+    sink: &EventSink,
+    reported: &mut bool,
+    source: &str,
+    detail: impl FnOnce() -> String,
+) {
     if !std::mem::replace(reported, true) {
         sink.emit(BackendEvent::Degraded(DegradeReason::DecodeError {
             source: source.to_owned(),
+            detail: detail(),
         }));
     }
 }

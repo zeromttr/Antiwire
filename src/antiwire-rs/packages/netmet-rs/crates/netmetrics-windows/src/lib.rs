@@ -46,5 +46,6 @@ pub use windivert_opt_in::{
 };
 pub use windows::{
     WindowsBackend, active_socket_count, dns_event_flush_stats, etw_clock_lag,
-    request_dns_event_flush, request_process_event_flush, socket_owner_scan,
+    request_dns_event_flush, request_process_event_flush, request_tcpip_event_flush,
+    socket_owner_scan,
 };

@@ -311,6 +311,7 @@ impl FlowSources for PktapSources {
                 reported_malformed = true;
                 sink.emit(BackendEvent::Degraded(DegradeReason::DecodeError {
                     source: "pktap-bpf".to_owned(),
+                    detail: "a BPF read held bytes that are not a whole record".to_owned(),
                 }));
             }
         }

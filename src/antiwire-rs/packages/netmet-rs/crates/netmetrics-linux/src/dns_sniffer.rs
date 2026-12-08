@@ -838,6 +838,7 @@ mod tests {
                     endpoint,
                     pid: 4_242,
                     cookie: None,
+                    start_key: 0,
                 }),
                 Instant::now(),
             );

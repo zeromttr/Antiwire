@@ -189,7 +189,7 @@ pub(super) fn degradation_key(reason: &DegradeReason) -> String {
             format!("source_unavailable:{source}")
         }
         DegradeReason::SnapshotOnly { source } => format!("snapshot_only:{source}"),
-        DegradeReason::DecodeError { source } => format!("decode_error:{source}"),
+        DegradeReason::DecodeError { source, .. } => format!("decode_error:{source}"),
     }
 }
 

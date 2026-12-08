@@ -72,6 +72,7 @@ mod tests {
                 name: String::new(),
                 start_ts: 1,
                 replaced: false,
+                start_key: 0,
             },
         })
     }

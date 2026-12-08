@@ -233,6 +233,7 @@ impl KnownFlows {
                 unknown: None,
                 cookie: flow.cookie,
                 timestamp,
+                start_key: 0,
             });
         }
         if flow.phase == Phase::Open
@@ -326,6 +327,7 @@ impl KnownFlows {
                 unknown: None,
                 cookie,
                 timestamp,
+                start_key: 0,
             });
         }
         self.close_where(timestamp, sink, |key, _, last_seen| {

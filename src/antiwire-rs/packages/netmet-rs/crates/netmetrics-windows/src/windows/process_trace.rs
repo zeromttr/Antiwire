@@ -3,7 +3,7 @@
 //! creation time that says which process with a reused PID ended.
 use super::flush::{FlushedTrace, PROCESS_EVENTS};
 use super::orphan_sweep::start_sweeping_orphans;
-use super::session::{SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
+use super::session::{Buffers, SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
 use crate::filetime::{event_unix_ms, filetime_field, filetime_to_unix_ms};
 use crate::process_image::file_name;
 use ferrisetw::EventRecord;
@@ -27,6 +27,7 @@ pub(super) fn start(name: &str, sink: &EventSink) -> Result<FlushedTrace, Backen
             UserTrace::new().enable(provider(sink)),
             name,
             SIDE_TRACE_BUFFER_MB,
+            Buffers::Shared,
             "netmetrics-etw-process-image",
         )
     })?;
@@ -45,7 +46,9 @@ fn provider(sink: &EventSink) -> Provider {
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
             let decoded = decode(record, locator).map_err(|unseen| {
                 if unseen.is_decode_error() {
-                    report_decode_error_once(&sink, &mut reported, "windows-process-image");
+                    report_decode_error_once(&sink, &mut reported, "windows-process-image", || {
+                        format!("event {} version {}", record.event_id(), record.version())
+                    });
                 }
                 may_be_a_start(record.event_id())
             });
@@ -135,7 +138,7 @@ fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<Backen
         let executable = parser
             .try_parse::<String>("ImageName")
             .map_err(|_| Unseen::Undecodable)?;
-        return started_process(pid, start_ts, executable);
+        return started_process(pid, start_ts, executable, parsed_start_key(&parser));
     }
     // A stop carries the stopped process's creation time and its exit time,
     // both in the clock process creation times use, so the process table can
@@ -154,6 +157,7 @@ fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<Backen
         name,
         start_ts: created.unwrap_or(0),
         replaced: false,
+        start_key: parsed_start_key(&parser),
     };
     let usable = !identity.executable.is_empty() || identity.start_ts != 0;
     Ok(Some(BackendEvent::ProcessStopped {
@@ -163,13 +167,32 @@ fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<Backen
     }))
 }
 
-/// The start of process `pid`, created at `start_ts` from `executable`. The System and Idle
+/// The number Kernel-Process gives the process of a start or stop, unique since boot, which
+/// TCPIP names each socket's process by: its start key. Zero when the event gives none.
+fn parsed_start_key(parser: &Parser) -> u64 {
+    start_key(parser.try_parse("ProcessSequenceNumber").unwrap_or(0))
+}
+
+/// The bits of a process's number that are Kernel-Process's `ProcessSequenceNumber`: TCPIP's
+/// `ProcessStartKey` sets the rest the same for every process of one boot (AT0's E14).
+const START_KEY_MASK: u64 = (1 << 48) - 1;
+
+/// The start key of the process `raw` numbers, Kernel-Process's or TCPIP's: both sources'
+/// numbers go through it, so the keys of one process are equal however either sets the
+/// bits above its sequence number.
+pub(super) fn start_key(raw: u64) -> u64 {
+    raw & START_KEY_MASK
+}
+
+/// The start of process `pid`, created at `start_ts` from `executable`, with the start key
+/// `start_key` (zero when the event gives none). The System and Idle
 /// processes (PID 4 or less) are left out. A process that names no image is a start the
 /// collector cannot hold, and so a start it does not see ([`Unseen::NoImage`]).
 fn started_process(
     pid: u32,
     start_ts: u64,
     executable: String,
+    start_key: u64,
 ) -> Result<Option<BackendEvent>, Unseen> {
     if pid <= 4 {
         return Ok(None);
@@ -185,6 +208,7 @@ fn started_process(
             name,
             start_ts,
             replaced: false,
+            start_key,
         },
     })))
 }
@@ -204,6 +228,7 @@ mod tests {
                 name: "app.exe".to_owned(),
                 start_ts,
                 replaced: false,
+                start_key: 0,
             },
         })
     }
@@ -313,14 +338,25 @@ mod tests {
     #[test]
     fn a_start_with_no_image_is_unseen() {
         assert_eq!(
-            started_process(42, 1_000, String::new()),
+            started_process(42, 1_000, String::new(), 0),
             Err(Unseen::NoImage)
         );
-        assert_eq!(started_process(4, 1_000, String::new()), Ok(None));
+        assert_eq!(started_process(4, 1_000, String::new(), 0), Ok(None));
         assert_eq!(
-            started_process(42, 1_000, r"C:\app.exe".to_owned()),
+            started_process(42, 1_000, r"C:\app.exe".to_owned(), 0),
             Ok(Some(started_at(1_000)))
         );
+    }
+
+    /// A start keeps the start key its event gives.
+    #[test]
+    fn a_start_keeps_its_start_key() {
+        let Ok(Some(BackendEvent::ProcessStarted(started))) =
+            started_process(42, 1_000, r"C:\app.exe".to_owned(), 0x1234)
+        else {
+            panic!("a start");
+        };
+        assert_eq!(started.identity.start_key, 0x1234);
     }
 
     /// Runs this test executable to its exit, and returns its PID and path.
@@ -365,6 +401,7 @@ mod tests {
         let identity =
             captured.expect("OS start event must identify the exited child, not its parent");
         assert!(identity.start_ts > 0);
+        assert_ne!(identity.start_key, 0, "Kernel-Process numbers the start");
         // The session's word of its progress follows the start, stamped when the start was
         // logged, just after the creation time it carries. A second covers the two clocks.
         assert!(

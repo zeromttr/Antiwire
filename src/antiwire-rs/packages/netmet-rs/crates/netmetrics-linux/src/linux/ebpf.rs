@@ -205,11 +205,12 @@ pub(super) fn read(
                     processes.observe(&record, clock.unix_ms, sink);
                     continue;
                 }
-                Err(_) => {
+                Err(error) => {
                     if !reported_decode_error {
                         reported_decode_error = true;
                         sink.emit(BackendEvent::Degraded(DegradeReason::DecodeError {
                             source: "aya-ringbuf".to_owned(),
+                            detail: error.to_string(),
                         }));
                     }
                     continue;

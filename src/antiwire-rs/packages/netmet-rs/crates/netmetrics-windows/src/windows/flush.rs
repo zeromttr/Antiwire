@@ -69,6 +69,13 @@ pub(super) static PROCESS_EVENTS: FlushTarget = FlushTarget {
     thread_name: "netmetrics-etw-process-flush",
 };
 
+/// The running TCPIP traces.
+pub(super) static TCPIP_EVENTS: FlushTarget = FlushTarget {
+    active: Mutex::new(Vec::new()),
+    counts: None,
+    thread_name: "netmetrics-etw-tcpip-flush",
+};
+
 impl FlushTarget {
     fn active(&self) -> MutexGuard<'_, Vec<Arc<Shared>>> {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
@@ -77,7 +84,7 @@ impl FlushTarget {
     /// Asks every running trace of this kind to flush. Returns at once; the
     /// flushes run on other threads shortly after. Does nothing when no trace of
     /// this kind is running.
-    fn request(&self) {
+    pub(super) fn request(&self) {
         // Clone out of the registry so a request never holds it while signalling.
         let flushers = self.active().clone();
         if flushers.is_empty() {
@@ -116,6 +123,13 @@ pub fn request_dns_event_flush() {
 /// Returns at once, like [`request_dns_event_flush`].
 pub fn request_process_event_flush() {
     PROCESS_EVENTS.request();
+}
+
+/// Asks for the socket owners TCPIP logged so far (its connects, accepts and UDP binds) to
+/// be delivered now instead of on the session's flush timer, by every running TCPIP trace.
+/// Returns at once, like [`request_dns_event_flush`].
+pub fn request_tcpip_event_flush() {
+    TCPIP_EVENTS.request();
 }
 
 /// Cumulative flush requests and their outcomes since the process started.

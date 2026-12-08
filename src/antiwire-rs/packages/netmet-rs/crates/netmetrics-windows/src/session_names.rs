@@ -21,6 +21,9 @@ const PREFIX: &str = "netmetrics";
 const KERNEL_ROLE: &str = "kernel";
 const DNS_ROLE: &str = "dns";
 const PROCESS_ROLE: &str = "process";
+const TCPIP_ROLE: &str = "tcpip";
+/// The role of each session a collector's run may start, the last field of its name.
+pub(crate) const ROLES: [&str; 4] = [KERNEL_ROLE, DNS_ROLE, PROCESS_ROLE, TCPIP_ROLE];
 
 /// The process that owns a session: its identifier and its creation time.
 ///
@@ -60,10 +63,7 @@ impl SessionOwnerId {
         if fields.next().is_some() || !prefix.eq_ignore_ascii_case(PREFIX) {
             return None;
         }
-        if ![KERNEL_ROLE, DNS_ROLE, PROCESS_ROLE]
-            .iter()
-            .any(|known| role.eq_ignore_ascii_case(known))
-        {
+        if !ROLES.iter().any(|known| role.eq_ignore_ascii_case(known)) {
             return None;
         }
         let pid = decimal(pid)?;
@@ -91,6 +91,7 @@ pub(crate) struct SessionNames {
     kernel: String,
     dns: String,
     process: String,
+    tcpip: String,
 }
 
 impl SessionNames {
@@ -110,6 +111,7 @@ impl SessionNames {
             kernel: name(KERNEL_ROLE),
             dns: name(DNS_ROLE),
             process: name(PROCESS_ROLE),
+            tcpip: name(TCPIP_ROLE),
         }
     }
 
@@ -123,6 +125,10 @@ impl SessionNames {
 
     pub(crate) fn process(&self) -> &str {
         &self.process
+    }
+
+    pub(crate) fn tcpip(&self) -> &str {
+        &self.tcpip
     }
 }
 
@@ -144,7 +150,8 @@ mod tests {
             names.process(),
             "netmetrics-4242-01dc6f3a9b2c4d5e-7-process"
         );
-        for name in [names.kernel(), names.dns(), names.process()] {
+        assert_eq!(names.tcpip(), "netmetrics-4242-01dc6f3a9b2c4d5e-7-tcpip");
+        for name in [names.kernel(), names.dns(), names.process(), names.tcpip()] {
             assert_eq!(
                 SessionOwnerId::parse(name),
                 Some((OWNER.pid, OWNER.created))
@@ -165,7 +172,7 @@ mod tests {
         };
         let names = SessionNames::new(owner, u32::MAX);
         assert_eq!(names.process().len(), 57);
-        for name in [names.kernel(), names.dns(), names.process()] {
+        for name in [names.kernel(), names.dns(), names.process(), names.tcpip()] {
             assert!(name.is_ascii() && name.len() <= 57, "{name}");
             assert_eq!(SessionOwnerId::parse(name), Some((u32::MAX, u64::MAX)));
         }

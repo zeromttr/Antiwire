@@ -9,14 +9,51 @@ pub const WINDOWS_SYSTEM_PID: u32 = 4;
 const RETENTION_MS: u64 = 60_000;
 /// How far an event may be timed after its process stopped, or before it started: the
 /// clocks of different sources disagree by that much.
-const SKEW_MS: u64 = 1_000;
+pub const PROCESS_CLOCK_SKEW_MS: u64 = 1_000;
 /// The generations of one PID the table keeps: the latest and the one before it.
 const GENERATIONS: usize = 2;
 
 /// Whether `process` may have run at `t`: it had started by then, by the clock of whichever
 /// source timed `t`.
 pub(crate) fn started_by(process: &ProcessIdentity, t: u64) -> bool {
-    process.start_ts <= t.saturating_add(SKEW_MS)
+    process.start_ts <= t.saturating_add(PROCESS_CLOCK_SKEW_MS)
+}
+
+/// Whether two start keys can be of one process: they are equal, or either is unknown
+/// (zero). Two different known keys are two processes.
+#[must_use]
+pub fn start_keys_agree(a: u64, b: u64) -> bool {
+    a == 0 || b == 0 || a == b
+}
+
+/// What the process table holds of the process with a start key
+/// ([`ProcessTable::with_start_key`]).
+#[derive(Clone, Copy, Debug)]
+pub enum StartKeyMatch<'a> {
+    /// It holds that process.
+    Held(&'a ProcessIdentity),
+    /// It holds processes of the PID with other start keys only: the one with this key is
+    /// none of them.
+    Other,
+    /// It holds processes of the PID with other start keys, and some without one, which
+    /// may be the one with this key: the time decides among those.
+    Keyless,
+    /// The key is zero, or no process of the PID it holds has a start key, so the key
+    /// matches against nothing.
+    Unknown,
+}
+
+impl StartKeyMatch<'_> {
+    /// Whether the key settles which process it is: `Some(true)` when the table holds it,
+    /// `Some(false)` when it is none the table holds, and `None` when the key cannot tell.
+    #[must_use]
+    pub fn settled(self) -> Option<bool> {
+        match self {
+            Self::Held(_) => Some(true),
+            Self::Other => Some(false),
+            Self::Keyless | Self::Unknown => None,
+        }
+    }
 }
 
 /// One process that had a PID.
@@ -57,6 +94,13 @@ impl Holders {
         let stop = gone.stop_ts.unwrap_or(gone.identity.start_ts);
         self.evicted_stop = self.evicted_stop.max(stop);
         gone
+    }
+
+    /// The process with start key `start_key`, a known key.
+    fn with_start_key(&self, start_key: u64) -> Option<&Generation> {
+        self.generations
+            .iter()
+            .find(|held| held.identity.start_key == start_key)
     }
 }
 
@@ -103,6 +147,48 @@ impl Order {
     }
 }
 
+/// Places `identity`, the start of a process of `pid` created before the latest one
+/// `holders` keeps, among them by creation time: it stopped by the next one's start, and the
+/// one before it by its own. It is not kept when it is older than every process kept.
+fn insert_earlier(
+    order: &mut Order,
+    next_id: &mut u64,
+    holders: &mut Holders,
+    pid: u32,
+    identity: ProcessIdentity,
+) {
+    let start = identity.start_ts;
+    let position = holders
+        .generations
+        .iter()
+        .position(|held| held.identity.start_ts != 0 && held.identity.start_ts < start)
+        .unwrap_or(holders.generations.len());
+    let Some(next_start) = position
+        .checked_sub(1)
+        .filter(|_| position < GENERATIONS)
+        .and_then(|next| holders.generations.get(next))
+        .map(|next| next.identity.start_ts)
+    else {
+        return;
+    };
+    *next_id = next_id.wrapping_add(1);
+    let mut generation = Generation {
+        identity,
+        stop_ts: None,
+        id: *next_id,
+    };
+    order.insert(pid, &generation);
+    order.stop(pid, &mut generation, next_start);
+    if let Some(before) = holders.generations.get_mut(position) {
+        order.stop(pid, before, start);
+    }
+    holders.generations.insert(position, generation);
+    if holders.generations.len() > GENERATIONS {
+        let oldest = holders.remove(GENERATIONS);
+        order.remove(pid, &oldest);
+    }
+}
+
 /// What [`ProcessTable::stopped_with_identity`] did with a stop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StopOutcome {
@@ -146,7 +232,10 @@ impl ProcessTable {
 
     /// Records a process start. A start for a process the table holds, by creation time (an
     /// exec, or a second source), updates it without reviving it or trading a full path for
-    /// a basename; a start for an older or unverified process than the latest is ignored.
+    /// a basename. A start for an earlier process than the latest, delivered after it (the
+    /// later one named first by another source), is placed among the PID's processes by its
+    /// creation time ([`insert_earlier`]), so the time it ran is not given to the later one;
+    /// one with no creation time while the latest has one is ignored.
     /// Returns the identity now held when the start is the PID's latest process, or `None`
     /// when it was ignored or names an earlier one.
     pub fn started(&mut self, process: ProcessInfo) -> Option<&ProcessIdentity> {
@@ -157,6 +246,10 @@ impl ProcessTable {
             let latest = &generations[0];
             let unknown_start =
                 latest.identity.start_ts == 0 && latest.stop_ts.is_some_and(|stop| start <= stop);
+            // A creation time the latest lacks is matched by its stop, and the keys must
+            // not tell them apart.
+            let unknown_start =
+                unknown_start && start_keys_agree(latest.identity.start_key, identity.start_key);
             let known = generations
                 .iter()
                 .position(|held| held.identity.start_ts == start)
@@ -164,9 +257,18 @@ impl ProcessTable {
                 .filter(|_| start != 0);
             if let Some(index) = known {
                 let held = &mut generations[index].identity;
+                // The first key a process is given stays: a source that does not know it
+                // keeps it, and one that gives another for the same creation time is wrong
+                // about which process it names, which a key settles alone.
+                let start_key = if held.start_key == 0 {
+                    identity.start_key
+                } else {
+                    held.start_key
+                };
                 if !held.has_path() || identity.has_path() {
                     *held = identity;
                 }
+                held.start_key = start_key;
                 // A creation time learned late for the latest still ends the one before.
                 if index == 0
                     && let Some(previous) = generations.get_mut(1)
@@ -177,6 +279,9 @@ impl ProcessTable {
             }
             let latest = generations[0].identity.start_ts;
             if latest != 0 && (start == 0 || latest > start) {
+                if start != 0 {
+                    insert_earlier(&mut self.order, &mut self.next_id, holders, pid, identity);
+                }
                 return None;
             }
         } else {
@@ -204,8 +309,11 @@ impl ProcessTable {
         Some(&holders.generations[0].identity)
     }
 
-    /// Marks a process stopped: the one `identity`'s creation time names, or else the latest
-    /// that had started by `stop_ts`. Unknown PIDs are ignored unless `identity` is supplied.
+    /// Marks a process stopped: the one `identity`'s creation time and start key name, or
+    /// else the latest that had started by `stop_ts`. The process the stop names by its
+    /// creation time learns the stop's start key when it had none; one created before the
+    /// latest that the table does not hold is placed among the PID's processes as a start
+    /// would be. Unknown PIDs are ignored unless `identity` is supplied.
     /// A stop never moves later than one already recorded, which for an earlier process is
     /// no later than the next one's start.
     ///
@@ -218,9 +326,12 @@ impl ProcessTable {
         stop_ts: u64,
         identity: Option<ProcessIdentity>,
     ) -> StopOutcome {
-        let named = identity.as_ref().map_or(0, |identity| identity.start_ts);
+        let (named, named_key) = identity
+            .as_ref()
+            .map_or((0, 0), |identity| (identity.start_ts, identity.start_key));
+        let mut usable = identity.filter(ProcessIdentity::is_usable);
         if !self.entries.contains_key(&pid) {
-            let Some(identity) = identity.filter(ProcessIdentity::is_usable) else {
+            let Some(identity) = usable.take() else {
                 return StopOutcome::Untracked;
             };
             if identity.start_ts > stop_ts {
@@ -228,17 +339,40 @@ impl ProcessTable {
             }
             self.started(ProcessInfo { pid, identity });
         }
-        let Some(holders) = self.entries.get_mut(&pid) else {
+        let stopped = |holders: &Holders| {
+            holders.generations.iter().position(|held| {
+                let start = held.identity.start_ts;
+                start <= stop_ts
+                    && (named == 0 || start == 0 || start == named)
+                    && start_keys_agree(held.identity.start_key, named_key)
+            })
+        };
+        let Some(holders) = self.entries.get(&pid) else {
             return StopOutcome::Untracked;
         };
-        let Some(index) = holders.generations.iter().position(|held| {
-            let start = held.identity.start_ts;
-            start <= stop_ts && (named == 0 || start == 0 || start == named)
-        }) else {
+        let mut index = stopped(holders);
+        // A stop that names a process created before the latest, which the table does not
+        // hold (its start was lost), places it among the PID's processes, so the flows it
+        // opened can be named for it.
+        if index.is_none()
+            && named != 0
+            && named <= stop_ts
+            && named < holders.generations[0].identity.start_ts
+            && let Some(identity) = usable
+        {
+            self.started(ProcessInfo { pid, identity });
+            index = self.entries.get(&pid).and_then(stopped);
+        }
+        let (Some(holders), Some(index)) = (self.entries.get_mut(&pid), index) else {
             return StopOutcome::Stale;
         };
-        self.order
-            .stop(pid, &mut holders.generations[index], stop_ts);
+        let generation = &mut holders.generations[index];
+        // A process whose creation time is unknown may be another than the one stopped.
+        if generation.identity.start_key == 0 && named != 0 && generation.identity.start_ts == named
+        {
+            generation.identity.start_key = named_key;
+        }
+        self.order.stop(pid, generation, stop_ts);
         if index == 0 {
             StopOutcome::Stopped
         } else {
@@ -261,9 +395,89 @@ impl ProcessTable {
                 t >= start || (t > evicted && (evicted == 0 || t - evicted >= start - t))
             })
             .map(|(index, held)| (held.distance(t), index))
-            .filter(|&(distance, _)| distance <= SKEW_MS)
+            .filter(|&(distance, _)| distance <= PROCESS_CLOCK_SKEW_MS)
             .min()?;
         Some(&holders.generations[index].identity)
+    }
+
+    /// The process of `pid` whose start key is `start_key`, as far as the table knows it.
+    #[must_use]
+    pub fn with_start_key(&self, pid: u32, start_key: u64) -> StartKeyMatch<'_> {
+        self.key_match(pid, start_key).0
+    }
+
+    /// [`Self::with_start_key`], with the generation it holds when that is
+    /// [`StartKeyMatch::Held`].
+    fn key_match(&self, pid: u32, start_key: u64) -> (StartKeyMatch<'_>, Option<&Generation>) {
+        let Some(holders) = self.entries.get(&pid).filter(|_| start_key != 0) else {
+            return (StartKeyMatch::Unknown, None);
+        };
+        if let Some(held) = holders.with_start_key(start_key) {
+            return (StartKeyMatch::Held(&held.identity), Some(held));
+        }
+        let identities = || holders.generations.iter().map(|held| &held.identity);
+        let keyless = identities().any(|identity| identity.start_key == 0);
+        let matched = if !identities().any(|identity| identity.start_key != 0) {
+            StartKeyMatch::Unknown
+        } else if keyless {
+            StartKeyMatch::Keyless
+        } else {
+            StartKeyMatch::Other
+        };
+        (matched, None)
+    }
+
+    /// The process of `pid` with start key `start_key` that something it did at `t` is
+    /// named for: the one with that key, unless it had stopped more than the clocks can
+    /// disagree before `t` (the key is then a stale one, of an earlier socket), none when
+    /// the table holds others with keys only, the one that had `pid` at `t` ([`Self::at`])
+    /// when the key cannot tell, and that one only if it has no key when the key could be a
+    /// keyless one's.
+    #[must_use]
+    pub fn at_with_start_key(&self, pid: u32, start_key: u64, t: u64) -> Option<&ProcessIdentity> {
+        self.match_start_key(pid, start_key, t).1
+    }
+
+    /// [`Self::with_start_key`] and [`Self::at_with_start_key`], from one lookup.
+    pub(crate) fn match_start_key(
+        &self,
+        pid: u32,
+        start_key: u64,
+        t: u64,
+    ) -> (StartKeyMatch<'_>, Option<&ProcessIdentity>) {
+        let (matched, held) = self.key_match(pid, start_key);
+        let process = match matched {
+            StartKeyMatch::Held(identity) => held
+                .and_then(|held| held.stop_ts)
+                .is_none_or(|stop| stop.saturating_add(PROCESS_CLOCK_SKEW_MS) >= t)
+                .then_some(identity),
+            StartKeyMatch::Other => None,
+            StartKeyMatch::Keyless => self.at(pid, t).filter(|process| process.start_key == 0),
+            StartKeyMatch::Unknown => self.at(pid, t),
+        };
+        (matched, process)
+    }
+
+    /// Whether the table holds a process of `pid` with a start key.
+    #[must_use]
+    pub fn holds_start_keys(&self, pid: u32) -> bool {
+        self.entries.get(&pid).is_some_and(|holders| {
+            holders
+                .generations
+                .iter()
+                .any(|held| held.identity.start_key != 0)
+        })
+    }
+
+    /// Whether the table holds a process of `pid` created at `start_ts`, a known time.
+    pub(crate) fn holds_start(&self, pid: u32, start_ts: u64) -> bool {
+        start_ts != 0
+            && self.entries.get(&pid).is_some_and(|holders| {
+                holders
+                    .generations
+                    .iter()
+                    .any(|held| held.identity.start_ts == start_ts)
+            })
     }
 
     /// Removes the processes that stopped more than a minute before `now`, and returns how
@@ -325,6 +539,7 @@ mod tests {
                 name: format!("p{pid}"),
                 start_ts,
                 replaced: false,
+                start_key: 0,
             },
         }
     }
@@ -335,7 +550,156 @@ mod tests {
             name: name.to_owned(),
             start_ts,
             replaced: false,
+            start_key: 0,
         }
+    }
+
+    fn keyed(start_ts: u64, start_key: u64) -> ProcessInfo {
+        ProcessInfo {
+            pid: 42,
+            identity: ProcessIdentity {
+                start_key,
+                ..process(42, start_ts).identity
+            },
+        }
+    }
+
+    /// A start key matches a start of the PID with that key; against starts of the PID
+    /// with other keys only it does not; against none with a key, or as zero, it cannot be
+    /// matched, nor while a start without a key may be the one. A later reading of a start
+    /// without its key keeps the key.
+    #[test]
+    fn a_start_key_is_matched_only_against_starts_with_one() {
+        let mut table = ProcessTable::new(10);
+        table.started(process(42, 1_000));
+        assert_eq!(table.with_start_key(42, 7).settled(), None);
+        assert_eq!(table.with_start_key(43, 7).settled(), None);
+        table.started(keyed(2_000, 7));
+        let StartKeyMatch::Held(held) = table.with_start_key(42, 7) else {
+            panic!("the start with key 7 is held");
+        };
+        assert_eq!(held.start_ts, 2_000);
+        assert!(matches!(
+            table.with_start_key(42, 8),
+            StartKeyMatch::Keyless
+        ));
+        assert_eq!(table.with_start_key(42, 8).settled(), None);
+        assert_eq!(table.with_start_key(42, 0).settled(), None);
+        table.started(process(42, 2_000));
+        assert_eq!(table.with_start_key(42, 7).settled(), Some(true));
+        let mut keyed_only = ProcessTable::new(10);
+        keyed_only.started(keyed(2_000, 7));
+        assert_eq!(keyed_only.with_start_key(42, 8).settled(), Some(false));
+    }
+
+    /// A key that may be a keyless process's names that one by the time, and never a
+    /// process with another key.
+    #[test]
+    fn a_key_the_table_may_hold_without_it_is_named_by_the_time_among_keyless_processes() {
+        let mut table = ProcessTable::new(10);
+        table.started(keyed(1_000, 7));
+        table.started(process(42, 1_400));
+        assert_eq!(
+            table.at_with_start_key(42, 8, 1_500).map(|p| p.start_ts),
+            Some(1_400)
+        );
+        assert_eq!(table.at_with_start_key(42, 8, 1_100), None);
+    }
+
+    /// A start whose creation time the latest process lacks is matched to it by its stop
+    /// only when their keys agree: another key is the PID's next process.
+    #[test]
+    fn a_start_with_another_key_is_not_matched_to_a_process_of_unknown_creation_time() {
+        let mut table = ProcessTable::new(10);
+        table.started(keyed(0, 7));
+        table.stopped_with_identity(42, 2_000, None);
+        table.started(keyed(1_999, 8));
+        let StartKeyMatch::Held(earlier) = table.with_start_key(42, 7) else {
+            panic!("the process of unknown creation time keeps its key");
+        };
+        assert_eq!(earlier.start_ts, 0);
+        let StartKeyMatch::Held(next) = table.with_start_key(42, 8) else {
+            panic!("the next process is held");
+        };
+        assert_eq!(next.start_ts, 1_999);
+    }
+
+    /// Something keyed is named for the process with its key, whatever the time says, and
+    /// for none when the table holds the PID's processes with other keys only; without a
+    /// match to make, the time names it.
+    #[test]
+    fn a_start_key_names_its_process_before_the_time_does() {
+        let mut table = ProcessTable::new(10);
+        table.started(process(42, 1_000));
+        assert_eq!(
+            table.at_with_start_key(42, 8, 1_500).map(|p| p.start_ts),
+            Some(1_000)
+        );
+        table.started(keyed(1_000, 7));
+        assert!(table.at_with_start_key(42, 8, 1_500).is_none());
+        // B's creation time is a millisecond after its first connect, by another clock.
+        table.started(keyed(1_501, 8));
+        assert_eq!(table.at(42, 1_500).map(|p| p.start_ts), Some(1_000));
+        assert_eq!(
+            table.at_with_start_key(42, 8, 1_500).map(|p| p.start_ts),
+            Some(1_501)
+        );
+        assert_eq!(
+            table.at_with_start_key(42, 0, 1_500).map(|p| p.start_ts),
+            Some(1_000)
+        );
+    }
+
+    /// A start that gives another key for a creation time the table holds with one does not
+    /// rekey it, and adds no process: A's key, joined to B's creation time by a source whose
+    /// clocks disagree, neither names A's actions for B nor stops B or drops A.
+    #[test]
+    fn a_second_key_for_one_creation_time_changes_nothing() {
+        let mut table = ProcessTable::new(10);
+        table.started(keyed(1_000, 7));
+        table.started(keyed(1_500, 8));
+        assert!(table.started(keyed(1_500, 7)).is_some());
+        let StartKeyMatch::Held(a) = table.with_start_key(42, 7) else {
+            panic!("A is held by its key");
+        };
+        assert_eq!(a.start_ts, 1_000);
+        let StartKeyMatch::Held(b) = table.with_start_key(42, 8) else {
+            panic!("B keeps its key");
+        };
+        assert_eq!(b.start_ts, 1_500);
+        // B runs: a sweep long after does not remove it.
+        assert_eq!(table.sweep(1_500 + 10 * RETENTION_MS), 1);
+        assert_eq!(table.with_start_key(42, 8).settled(), Some(true));
+    }
+
+    /// A stop gives its start key only to the process its creation time names, not to one
+    /// whose creation time is unknown, which may be another.
+    #[test]
+    fn a_stop_does_not_key_a_process_of_unknown_creation_time() {
+        let mut table = ProcessTable::new(10);
+        table.started(process(42, 0));
+        table.stopped_with_identity(42, 2_000, Some(keyed(1_000, 7).identity));
+        assert_eq!(table.with_start_key(42, 7).settled(), None);
+    }
+
+    /// A stop gives its start key to the process it stops when that had none, and does not
+    /// stop a process with another key.
+    #[test]
+    fn a_stop_keys_the_process_it_stops() {
+        let mut table = ProcessTable::new(10);
+        table.started(process(42, 1_000));
+        let stop = |start_key| Some(keyed(1_000, start_key).identity);
+        assert_eq!(
+            table.stopped_with_identity(42, 2_000, stop(7)),
+            StopOutcome::Stopped
+        );
+        assert_eq!(table.with_start_key(42, 7).settled(), Some(true));
+        assert_eq!(table.with_start_key(42, 8).settled(), Some(false));
+        assert_eq!(
+            table.stopped_with_identity(42, 1_500, stop(8)),
+            StopOutcome::Stale
+        );
+        assert_eq!(table.with_start_key(42, 8).settled(), Some(false));
     }
 
     #[test]
@@ -473,6 +837,87 @@ mod tests {
             identity: second.clone(),
         });
         assert_eq!(table.at(7, 230), Some(&second));
+    }
+
+    /// A start delivered after the start of a later process with the PID, which another
+    /// source named first, is kept as the earlier process: the time it ran names it, not
+    /// the later one. One older than both processes kept is not kept.
+    #[test]
+    fn an_earlier_start_delivered_late_is_kept_before_the_later_one() {
+        let mut table = ProcessTable::new(4);
+        table.started(process(7, 1_027));
+        let earlier = identity("/bin/earlier", "earlier", 724);
+        assert!(
+            table
+                .started(ProcessInfo {
+                    pid: 7,
+                    identity: earlier.clone(),
+                })
+                .is_none()
+        );
+        assert_eq!(table.at(7, 728), Some(&earlier));
+        assert_eq!(table.at(7, 1_030).expect("the latest").start_ts, 1_027);
+        assert_eq!(
+            table.stopped_with_identity(7, 738, Some(earlier.clone())),
+            StopOutcome::Stale
+        );
+        assert_eq!(table.at(7, 740), Some(&earlier), "nearer its stop");
+
+        table.started(process(7, 2_000));
+        table.started(ProcessInfo {
+            pid: 7,
+            identity: identity("/bin/oldest", "oldest", 100),
+        });
+        assert_eq!(table.at(7, 100), None);
+        assert_eq!(table.at(7, 1_030).expect("kept").start_ts, 1_027);
+    }
+
+    /// A start delivered late between the two processes kept is placed between them: the
+    /// older is stopped by its start and leaves the table, and the time before that start is
+    /// given to neither.
+    #[test]
+    fn an_earlier_start_between_the_two_kept_evicts_the_older() {
+        let mut table = ProcessTable::new(4);
+        table.started(process(7, 500));
+        table.started(process(7, 1_027));
+        let between = identity("/bin/between", "between", 724);
+        table.started(ProcessInfo {
+            pid: 7,
+            identity: between.clone(),
+        });
+        assert_eq!(table.at(7, 728), Some(&between));
+        assert_eq!(table.at(7, 600), None, "the older one is gone");
+        assert_eq!(table.at(7, 1_030).expect("the latest").start_ts, 1_027);
+        assert_eq!(
+            table.stopped_with_identity(7, 1_100, None),
+            StopOutcome::Stopped
+        );
+        assert_eq!(table.sweep(1_100 + RETENTION_MS + 1), 2, "the two kept");
+        assert!(!table.contains(7));
+    }
+
+    /// A stop that names a process created before the latest one, whose start the table
+    /// never had, places it among the PID's processes, so the time it ran names it.
+    #[test]
+    fn a_stop_names_an_earlier_process_whose_start_was_lost() {
+        let mut table = ProcessTable::new(4);
+        table.started(process(7, 1_027));
+        assert_eq!(table.at(7, 728).expect("the slack").start_ts, 1_027);
+        let lost = ProcessIdentity {
+            start_key: 9,
+            ..identity("/bin/lost", "lost", 724)
+        };
+        assert_eq!(
+            table.stopped_with_identity(7, 738, Some(lost.clone())),
+            StopOutcome::Stale
+        );
+        assert_eq!(table.at(7, 728), Some(&lost));
+        assert_eq!(table.at(7, 1_030).expect("the latest").start_ts, 1_027);
+        assert_eq!(
+            table.stopped_with_identity(7, 1_100, None),
+            StopOutcome::Stopped,
+            "the latest still ran"
+        );
     }
 
     #[test]

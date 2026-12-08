@@ -629,6 +629,7 @@ fn a_later_process_does_not_date_a_connection_opened_before_it_started() {
                     name: "late-image.exe".to_owned(),
                     start_ts: opened_at - 1_000,
                     replaced: false,
+                    start_key: 0,
                 }),
             ),
             ..pid_only(pid, opened_at)
@@ -672,6 +673,7 @@ fn asking_about_an_earlier_process_keeps_what_is_known_of_the_current_one() {
                     name: String::new(),
                     start_ts: opened_at - 60_000,
                     replaced: false,
+                    start_key: 0,
                 }),
             ),
             ..pid_only(pid, opened_at - 50_000)

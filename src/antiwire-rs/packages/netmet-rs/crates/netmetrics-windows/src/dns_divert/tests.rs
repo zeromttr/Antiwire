@@ -241,6 +241,7 @@ fn the_flow_listener_answers_ownership_without_a_socket_table_read() {
             },
             pid: our_pid,
             cookie: None,
+            start_key: 0,
         }),
         established,
     );
@@ -284,6 +285,7 @@ fn a_system_flow_owner_defers_to_the_socket_table() {
             endpoint,
             pid: our_pid,
             cookie: None,
+            start_key: 0,
         }),
         sent,
     );
@@ -294,6 +296,7 @@ fn a_system_flow_owner_defers_to_the_socket_table() {
             endpoint,
             pid: SYSTEM_PID,
             cookie: None,
+            start_key: 0,
         }),
         sent,
     );

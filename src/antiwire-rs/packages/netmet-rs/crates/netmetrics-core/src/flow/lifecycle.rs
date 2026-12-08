@@ -78,8 +78,13 @@ impl FlowTable {
                 if refresh_open {
                     entry.meta.open_ts = entry.meta.open_ts.min(timestamp);
                 }
-                let named = named(entry.meta.open_ts);
-                let owner_changed = Self::take_owner(&mut entry.meta.owner, named);
+                // A flow with a start key is named for it alone.
+                let owner_changed = entry.start_key == 0
+                    && Self::take_owner(
+                        &mut entry.meta.owner,
+                        named(entry.meta.open_ts),
+                        self.counters,
+                    );
                 let cookie_learned = Self::should_upgrade_cookie(entry.meta.cookie, cookie);
                 if cookie_learned {
                     entry.meta.cookie = cookie;
@@ -130,6 +135,7 @@ impl FlowTable {
                 },
                 generation,
                 finishing: false,
+                start_key: 0,
             },
         );
         self.record_access(key, generation);

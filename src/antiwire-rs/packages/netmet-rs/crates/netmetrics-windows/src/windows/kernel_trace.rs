@@ -1,9 +1,12 @@
 //! Kernel provider setup and process/network callback wiring.
 
-use super::network::{ConnIdCache, ProcessAnnouncements, decode_network_event, emit_decoded};
-use super::session::{
-    EtwError, KERNEL_TRACE_BUFFER_MB, RunningTrace, report_decode_error_once, start_trace,
+use super::network::{
+    ConnIdCache, OwnerSources, ProcessAnnouncements, decode_network_event, emit_decoded,
 };
+use super::session::{
+    Buffers, EtwError, KERNEL_TRACE_BUFFER_MB, RunningTrace, report_decode_error_once, start_trace,
+};
+use super::tcpip_trace::TcpipOwners;
 use crate::filetime::{event_unix_ms, filetime_field, filetime_to_unix_ms};
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use crate::process_image::{file_name, resolve_process_image};
@@ -27,6 +30,8 @@ pub(super) struct KernelTraceState<'a> {
     pub(super) flow_owners: &'a Arc<Mutex<crate::flow_owner::FlowOwnerCache>>,
     /// Set while the process-image trace reports stops (see [`kernel_process_callback`]).
     pub(super) image_stops: &'a Arc<AtomicBool>,
+    /// What the TCPIP source tells the kernel session.
+    pub(super) tcpip_owners: &'a Arc<TcpipOwners>,
 }
 
 /// Builds the kernel providers and starts the trace.
@@ -43,6 +48,7 @@ pub(super) fn start_kernel_trace(
         udp_owners,
         flow_owners,
         image_stops,
+        tcpip_owners,
     } = *state;
     start_trace(
         KernelTrace::new()
@@ -53,6 +59,7 @@ pub(super) fn start_kernel_trace(
                         Some(Arc::clone(tcp_owners)),
                         None,
                         flow_owners,
+                        tcpip_owners,
                         sink,
                         "windows-kernel-tcpip",
                     ))
@@ -68,6 +75,7 @@ pub(super) fn start_kernel_trace(
                     None,
                     Some(Arc::clone(udp_owners)),
                     flow_owners,
+                    tcpip_owners,
                     sink,
                     "windows-kernel-udpip",
                 ))
@@ -80,6 +88,7 @@ pub(super) fn start_kernel_trace(
             ),
         logger_name,
         KERNEL_TRACE_BUFFER_MB,
+        Buffers::Shared,
         "netmetrics-etw-kernel",
     )
 }
@@ -91,10 +100,16 @@ fn network_callback(
     tcp_owners: Option<Arc<ArcSwap<TcpOwnerSnapshot>>>,
     udp_owners: Option<Arc<ArcSwap<UdpOwnerSnapshot>>>,
     flow_owners: &Arc<Mutex<crate::flow_owner::FlowOwnerCache>>,
+    tcpip_owners: &Arc<TcpipOwners>,
     sink: &EventSink,
     source: &'static str,
 ) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
-    let flow_owners = Arc::clone(flow_owners);
+    let owners = OwnerSources {
+        tcp: tcp_owners,
+        udp: udp_owners,
+        flows: Arc::clone(flow_owners),
+        tcpip: Arc::clone(tcpip_owners),
+    };
     let sink = sink.clone();
     let mut connids = ConnIdCache::default();
     let mut announced = ProcessAnnouncements::default();
@@ -103,14 +118,14 @@ fn network_callback(
         record,
         locator,
         protocol,
-        tcp_owners.as_deref(),
-        udp_owners.as_deref(),
-        &flow_owners,
+        &owners,
         &mut connids,
     ) {
         Ok(Some(decoded)) => emit_decoded(&sink, decoded, &mut announced),
         Ok(None) => {}
-        Err(()) => report_decode_error_once(&sink, &mut reported, source),
+        Err(()) => report_decode_error_once(&sink, &mut reported, source, || {
+            format!("event {} version {}", record.event_id(), record.version())
+        }),
     }
 }
 
@@ -133,7 +148,9 @@ fn kernel_process_callback(
             sink.emit(event);
         }
         Ok(None) => {}
-        Err(()) => report_decode_error_once(&sink, &mut reported, "windows-kernel-process"),
+        Err(()) => report_decode_error_once(&sink, &mut reported, "windows-kernel-process", || {
+            format!("event {} version {}", record.event_id(), record.version())
+        }),
     }
 }
 
@@ -161,6 +178,7 @@ fn decode_process_event(
         executable,
         start_ts: created.and_then(filetime_to_unix_ms).unwrap_or(0),
         replaced: false,
+        start_key: 0,
     };
     if stopped {
         return Ok(Some(BackendEvent::ProcessStopped {

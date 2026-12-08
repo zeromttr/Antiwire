@@ -123,6 +123,7 @@ fn metadata(pid: u32, path: &str, name: &str, start_ts: u64) -> FlowMeta {
                 name: name.to_owned(),
                 start_ts,
                 replaced: false,
+                start_key: 0,
             }),
         ),
         open_ts: 0,
@@ -285,6 +286,7 @@ fn forced_lifecycle_refresh_survives_an_in_flight_failed_lookup_at_the_retry_cap
             name: "captured.exe".to_owned(),
             start_ts: old_start,
             replaced: false,
+            start_key: 0,
         },
     });
     // The production dispatcher registers lifecycle evidence before the tracker.

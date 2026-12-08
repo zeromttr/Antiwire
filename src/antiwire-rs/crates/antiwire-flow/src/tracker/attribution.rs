@@ -236,6 +236,7 @@ impl<S: FlowStore> FlowTracker<S> {
                         name: identity.name,
                         start_ts: identity.start_ts,
                         replaced: false,
+                        start_key: 0,
                     },
                 })
             } else {
@@ -881,6 +882,7 @@ mod recorded_owner_tests {
             endpoint,
             pid: 4242,
             cookie: None,
+            start_key: 0,
         };
         feed.received(ago(500), Some(claim), now);
         feed.ended(ago(280), claim, now);

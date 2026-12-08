@@ -45,6 +45,7 @@ impl IpHelperFallback {
                     unknown: None,
                     cookie: Some(socket.cookie()),
                     timestamp,
+                    start_key: 0,
                 });
             }
         }

@@ -1,14 +1,16 @@
 use super::dns_trace::{DNS_CLIENT_EVENT_IDS, classify_dns_caller};
 use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 #[cfg(target_arch = "x86_64")]
+use super::network::PreferredOwner;
 use super::network::prefer_flow_owner;
 use super::network::{
     CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, DecodedNetwork, NetworkAttribution,
-    NetworkClass, PROCESS_REANNOUNCE, ProcessAnnouncements, classify_network_opcode, emit_decoded,
-    tuple_is_reversed, users_disagree,
+    NetworkClass, PROCESS_REANNOUNCE, ProcessAnnouncements, bound_start_key,
+    classify_network_opcode, emit_decoded, fallback_cause, tuple_is_reversed, udp_owner,
+    users_disagree,
 };
 use super::session::{
-    EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
+    Buffers, EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
     SessionLosses, etw_trace_properties, failed_start_may_own_session, session_losses,
 };
 use super::*;
@@ -32,6 +34,7 @@ fn a_flow_owner_identity_is_announced_once_until_it_changes_or_goes_stale() {
             name: "app.exe".to_owned(),
             start_ts,
             replaced: false,
+            start_key: 0,
         },
     };
     let packet = |start_ts| DecodedNetwork {
@@ -82,6 +85,7 @@ fn a_rejected_announcement_is_retried_on_the_next_packet() {
             name: "app.exe".to_owned(),
             start_ts: 10,
             replaced: false,
+            start_key: 0,
         },
     };
     emit_decoded(
@@ -191,19 +195,26 @@ fn flow_cache_supplies_image_for_matching_payload_pid() {
             executable: r"C:\apps\short-lived.exe".to_owned(),
             name: "short-lived.exe".to_owned(),
             start_ts: 9,
+            start_key: 0,
+            logged_at: 0,
         },
         now,
     );
     let snapshot = Some((42, None));
-    let (owner, process) = prefer_flow_owner(42, &key, snapshot, &cache, now);
+    let PreferredOwner { owner, process, .. } = prefer_flow_owner(42, &key, snapshot, &cache, now);
     assert_eq!(owner, snapshot);
     let process = process.expect("captured image must remain usable with a payload PID");
     assert_eq!(process.pid, 42);
     assert_eq!(process.identity.executable, r"C:\apps\short-lived.exe");
     assert_eq!(process.identity.start_ts, 9);
-    let (_, conflicting) = prefer_flow_owner(42, &key, Some((7, None)), &cache, now);
+    let PreferredOwner {
+        process: conflicting,
+        ..
+    } = prefer_flow_owner(42, &key, Some((7, None)), &cache, now);
     assert!(conflicting.is_none());
-    let (_, expired) = prefer_flow_owner(42, &key, snapshot, &cache, now + Duration::from_secs(31));
+    let PreferredOwner {
+        process: expired, ..
+    } = prefer_flow_owner(42, &key, snapshot, &cache, now + Duration::from_secs(31));
     assert!(expired.is_none());
 }
 
@@ -219,17 +230,23 @@ fn flow_cache_supplies_pid_and_process_when_payload_pid_is_missing() {
             executable: r"C:\apps\browser.exe".to_owned(),
             name: "browser.exe".to_owned(),
             start_ts: 9,
+            start_key: 0,
+            logged_at: 0,
         },
         Instant::now(),
     );
     let snapshot = Some((7, None));
-    let (owner, process) = prefer_flow_owner(0, &key, snapshot, &cache, Instant::now());
+    let PreferredOwner { owner, process, .. } =
+        prefer_flow_owner(0, &key, snapshot, &cache, Instant::now());
     assert_eq!(owner.map(|(pid, _)| pid), Some(42));
     let process = process.expect("process identity");
     assert_eq!(process.pid, 42);
     assert_eq!(process.identity.executable, r"C:\apps\browser.exe");
-    let (payload_owner, payload_process) =
-        prefer_flow_owner(11, &key, snapshot, &cache, Instant::now());
+    let PreferredOwner {
+        owner: payload_owner,
+        process: payload_process,
+        ..
+    } = prefer_flow_owner(11, &key, snapshot, &cache, Instant::now());
     assert_eq!(payload_owner.map(|(pid, _)| pid), Some(7));
     assert!(payload_process.is_none());
 }
@@ -242,16 +259,19 @@ fn a_system_payload_pid_yields_to_the_recorded_user_owner() {
     let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
     let key = network_key(443);
     let now = Instant::now();
-    let (owner, _) = prefer_flow_owner(4, &key, None, &cache, now);
+    let PreferredOwner { owner, .. } = prefer_flow_owner(4, &key, None, &cache, now);
     assert_eq!(owner, None, "nothing else names the flow");
     let browser = crate::flow_owner::FlowOwner {
         pid: 42,
         executable: r"C:\apps\browser.exe".to_owned(),
         name: "browser.exe".to_owned(),
         start_ts: 9,
+        start_key: 0,
+        logged_at: 0,
     };
     cache.lock().expect("cache").insert(key, browser, now);
-    let (owner, process) = prefer_flow_owner(4, &key, Some((4, None)), &cache, now);
+    let PreferredOwner { owner, process, .. } =
+        prefer_flow_owner(4, &key, Some((4, None)), &cache, now);
     assert_eq!(owner.map(|(pid, _)| pid), Some(42));
     assert_eq!(process.expect("the recorded image").pid, 42);
 }
@@ -275,16 +295,20 @@ fn a_snapshot_cookie_never_attaches_to_a_different_owner() {
             executable: String::new(),
             name: String::new(),
             start_ts: 0,
+            start_key: 0,
+            logged_at: 0,
         },
         now,
     );
-    let (owner, _) = prefer_flow_owner(0, &key, Some((7, cookie(700))), &cache, now);
+    let PreferredOwner { owner, .. } =
+        prefer_flow_owner(0, &key, Some((7, cookie(700))), &cache, now);
     assert_eq!(
         owner,
         Some((42, None)),
         "FLOW's owner keeps no foreign cookie"
     );
-    let (owner, _) = prefer_flow_owner(0, &key, Some((42, cookie(420))), &cache, now);
+    let PreferredOwner { owner, .. } =
+        prefer_flow_owner(0, &key, Some((42, cookie(420))), &cache, now);
     assert_eq!(owner, Some((42, cookie(420))));
 
     let mut connids = ConnIdCache::default();
@@ -432,10 +456,13 @@ fn a_snapshot_user_owner_wins_over_a_recorded_system_owner() {
         executable: String::new(),
         name: String::new(),
         start_ts: 0,
+        start_key: 0,
+        logged_at: 0,
     };
     cache.lock().expect("cache").insert(key, system, now);
     let cookie = Some(test_cookie(key, 42, 100));
-    let (owner, process) = prefer_flow_owner(0, &key, Some((42, cookie)), &cache, now);
+    let PreferredOwner { owner, process, .. } =
+        prefer_flow_owner(0, &key, Some((42, cookie)), &cache, now);
     assert_eq!(owner, Some((42, cookie)));
     assert!(process.is_none());
 }
@@ -987,7 +1014,7 @@ fn etw_buffer_counts_cover_the_memory_asked_for_within_their_bounds() {
         (64, 1024, 1024),
         (u32::MAX, 1024, 1024),
     ] {
-        let properties = etw_trace_properties(megabytes);
+        let properties = etw_trace_properties(megabytes, Buffers::Shared);
         assert_eq!(
             (properties.min_buffer, properties.max_buffer),
             (min_buffer, max_buffer),
@@ -996,19 +1023,23 @@ fn etw_buffer_counts_cover_the_memory_asked_for_within_their_bounds() {
     }
 }
 
-/// Every session is real time and logs the events of every CPU to one buffer, so the
-/// process session delivers them in the order they were logged, as the collector's hold
-/// relies on.
+/// Every session is real time. A shared one logs the events of every CPU to one buffer, so
+/// the process session delivers them in the order they were logged, as the collector's
+/// hold relies on; the TCPIP session has a buffer for each CPU.
 #[test]
-fn etw_sessions_are_real_time_with_one_buffer_for_every_cpu() {
+fn etw_sessions_are_real_time_with_the_buffers_asked_for() {
     for megabytes in [SIDE_TRACE_BUFFER_MB, KERNEL_TRACE_BUFFER_MB] {
         assert_eq!(
-            etw_trace_properties(megabytes).log_file_mode,
+            etw_trace_properties(megabytes, Buffers::Shared).log_file_mode,
             LoggingMode::EVENT_TRACE_REAL_TIME_MODE
                 | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
             "{megabytes} MB"
         );
     }
+    assert_eq!(
+        etw_trace_properties(SIDE_TRACE_BUFFER_MB, Buffers::PerCpu).log_file_mode,
+        LoggingMode::EVENT_TRACE_REAL_TIME_MODE
+    );
 }
 
 /// An event's own PID and the owner recorded for its flow disagree only when both are user
@@ -1054,19 +1085,23 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
             executable: r"C:\apps\client.exe".to_owned(),
             name: "client.exe".to_owned(),
             start_ts: 9,
+            start_key: 0,
+            logged_at: 0,
         },
         now,
     );
 
-    let (owner, process) = prefer_flow_owner(0, &server_side, None, &cache, now);
+    let PreferredOwner { owner, process, .. } =
+        prefer_flow_owner(0, &server_side, None, &cache, now);
     assert_eq!(owner, None, "the client does not own the server's end");
     assert!(process.is_none());
     let table = Some((21_612, None));
-    let (owner, _) = prefer_flow_owner(0, &server_side, table, &cache, now);
+    let PreferredOwner { owner, .. } = prefer_flow_owner(0, &server_side, table, &cache, now);
     assert_eq!(owner, table, "the socket table still answers for this end");
 
     // The client's own events still find the client's record.
-    let (owner, process) = prefer_flow_owner(0, &server_side.reverse(), None, &cache, now);
+    let PreferredOwner { owner, process, .. } =
+        prefer_flow_owner(0, &server_side.reverse(), None, &cache, now);
     assert_eq!(owner, Some((3_128, None)));
     assert!(process.is_some());
 
@@ -1084,10 +1119,15 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
             executable: r"C:\apps\client.exe".to_owned(),
             name: "client.exe".to_owned(),
             start_ts: 9,
+            start_key: 0,
+            logged_at: 0,
         },
         now,
     );
-    assert_eq!(prefer_flow_owner(0, &same_host, None, &cache, now).0, None);
+    assert_eq!(
+        prefer_flow_owner(0, &same_host, None, &cache, now).owner,
+        None
+    );
 }
 
 /// A side session whose processing has ended when `ended` holds a result.
@@ -1100,7 +1140,9 @@ impl SideSession for FakeSession {
         self.ended.clone()
     }
 
-    fn report_losses(&mut self, _sink: &EventSink) {}
+    fn report_losses(&mut self, _sink: &EventSink) -> bool {
+        false
+    }
 }
 
 fn degraded(receiver: &Receiver<BackendEvent>) -> Vec<DegradeReason> {
@@ -1182,4 +1224,93 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
         slot.poll(&sink, ended + second, || Ok(FakeSession { ended: None }));
         assert!(is_running(&slot));
     }
+}
+
+/// A flow no source names is in fallback mode while the TCPIP source is not read, and
+/// otherwise has no source; a flow with a PID has an owner.
+#[test]
+fn a_flow_without_a_pid_is_in_fallback_mode_until_tcpip_is_read() {
+    assert_eq!(
+        fallback_cause(0, false),
+        Some(netmetrics_core::UnknownCause::FallbackMode)
+    );
+    assert_eq!(fallback_cause(0, true), None);
+    assert_eq!(fallback_cause(42, false), None);
+}
+
+/// A flow's open carries the start key TCPIP recorded for its process, and none recorded
+/// for another process, on this host for the other end, or before the open by more than the
+/// clocks can disagree (an earlier socket's on the same addresses, perhaps of the PID's
+/// previous process, whose record lives 30 s).
+#[test]
+fn an_open_carries_the_start_key_recorded_for_its_process() {
+    let owners = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
+    let now = Instant::now();
+    let key = FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        local_port: 50_000,
+        remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        remote_port: 443,
+    };
+    let keyed = |pid| crate::flow_owner::FlowOwner {
+        pid,
+        executable: String::new(),
+        name: String::new(),
+        start_ts: 0,
+        start_key: 7,
+        logged_at: 1_000,
+    };
+    let start_key_at = |key: &FlowKey, pid, opened| {
+        prefer_flow_owner(pid, key, None, &owners, now).start_key_of(pid, opened)
+    };
+    let start_key = |key: &FlowKey, pid| start_key_at(key, pid, 1_500);
+    assert_eq!(start_key(&key, 42), 0);
+    owners.lock().unwrap().insert(key, keyed(42), now);
+    assert_eq!(start_key(&key, 42), 7);
+    assert_eq!(start_key(&key, 43), 0);
+    assert_eq!(start_key(&key.reverse(), 42), 0);
+    let skew = netmetrics_core::PROCESS_CLOCK_SKEW_MS;
+    assert_eq!(start_key_at(&key, 42, 1_000 + skew), 7);
+    assert_eq!(start_key_at(&key, 42, 1_001 + skew), 0);
+}
+
+/// A UDP flow's owner is the process TCPIP saw bind its socket before the socket table's,
+/// which keeps its cookie only for the same process.
+#[test]
+fn a_udp_flow_is_owned_by_the_process_tcpip_saw_bind_it() {
+    let cookie = Some(netmetrics_core::SocketCookie {
+        source: netmetrics_core::CookieSource::WindowsCreateTimestamp,
+        value: 9,
+    });
+    assert_eq!(udp_owner(0, None, Some((7, cookie))), Some((7, cookie)));
+    assert_eq!(
+        udp_owner(0, Some((42, 3)), Some((7, cookie))),
+        Some((42, None))
+    );
+    assert_eq!(
+        udp_owner(0, Some((42, 3)), Some((42, cookie))),
+        Some((42, cookie))
+    );
+    assert_eq!(udp_owner(0, Some((42, 3)), None), Some((42, None)));
+    assert_eq!(udp_owner(0, None, None), None);
+    // An event that names the table's process keeps the table's cookie, though another
+    // process bound the port last (a shared port).
+    assert_eq!(
+        udp_owner(7, Some((42, 3)), Some((7, cookie))),
+        Some((7, cookie))
+    );
+    assert_eq!(
+        udp_owner(42, Some((42, 3)), Some((7, cookie))),
+        Some((42, None))
+    );
+}
+
+/// UDP bytes carry the start key of the process TCPIP saw bind their socket, when their
+/// PID is that process's.
+#[test]
+fn udp_bytes_carry_the_start_key_of_their_socket_s_bind() {
+    assert_eq!(bound_start_key(Some((42, 3)), 42), 3);
+    assert_eq!(bound_start_key(Some((42, 3)), 7), 0);
+    assert_eq!(bound_start_key(None, 42), 0);
 }

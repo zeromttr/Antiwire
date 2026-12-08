@@ -8,7 +8,8 @@ rust-version.workspace = true
 repository.workspace = true
 
 [features]
-# Packet fixtures for the tests of the crates that build on this one.
+# Packet fixtures, and a flow table that counts apart (`FlowTable::counting_into`), for the
+# tests of the crates that build on this one.
 test-support = []
 
 [dependencies]

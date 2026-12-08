@@ -138,6 +138,10 @@ impl<K: Clone + Eq + Hash + Ord, V, D: Copy + Ord> ExpiringMap<K, V, D> {
         self.entries.values().map(|(value, _)| value)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.entries.iter().map(|(key, (value, _))| (key, value))
+    }
+
     fn pop_soonest(&mut self) -> Option<(K, V)> {
         let (_, key) = self.deadlines.pop_first()?;
         let (value, _) = self.entries.remove(&key)?;

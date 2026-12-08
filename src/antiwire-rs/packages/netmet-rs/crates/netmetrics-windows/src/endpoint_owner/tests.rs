@@ -31,6 +31,7 @@ fn a_reinjected_loopback_flow_hides_the_owner_instead_of_naming_system() {
             endpoint: loopback6,
             pid: 3032,
             cookie: None,
+            start_key: 0,
         }),
         base,
     );
@@ -41,6 +42,7 @@ fn a_reinjected_loopback_flow_hides_the_owner_instead_of_naming_system() {
             endpoint: loopback6,
             pid: SYSTEM_PID,
             cookie: None,
+            start_key: 0,
         }),
         base,
     );
@@ -51,6 +53,7 @@ fn a_reinjected_loopback_flow_hides_the_owner_instead_of_naming_system() {
             endpoint: adapter,
             pid: SYSTEM_PID,
             cookie: None,
+            start_key: 0,
         }),
         base,
     );

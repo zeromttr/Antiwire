@@ -1012,6 +1012,7 @@ fn app_meta(pid: u32, executable: &str, name: &str) -> FlowMeta {
                 name: name.to_owned(),
                 start_ts: 0,
                 replaced: false,
+                start_key: 0,
             }),
         ),
         open_ts: 0,
@@ -1032,6 +1033,7 @@ fn verified_dhcp_meta(pid: u32, start_ts: u64) -> FlowMeta {
                 name: String::new(),
                 start_ts,
                 replaced: false,
+                start_key: 0,
             }),
         ),
         open_ts: 0,
@@ -2190,6 +2192,7 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
             name: "browser.exe".to_owned(),
             start_ts: started_at,
             replaced: false,
+            start_key: 0,
         },
     }));
     assert_eq!(
@@ -2408,6 +2411,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
                 name: name.to_owned(),
                 start_ts: started_at,
                 replaced: false,
+                start_key: 0,
             },
         }));
         processor.handle_event(&FlowEvent::ProcessStopped {

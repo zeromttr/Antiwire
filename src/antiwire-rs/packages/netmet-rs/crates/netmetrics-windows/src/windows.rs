@@ -21,6 +21,7 @@ use session::RunningTrace;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tcpip_trace::{OwnerFeed, TcpipOwners, TcpipSource};
 
 mod dns_trace;
 mod fallback;
@@ -31,10 +32,14 @@ mod network;
 mod orphan_sweep;
 mod process_trace;
 mod session;
+mod tcpip_trace;
 #[cfg(test)]
 mod tests;
 
-pub use flush::{dns_event_flush_stats, request_dns_event_flush, request_process_event_flush};
+pub use flush::{
+    dns_event_flush_stats, request_dns_event_flush, request_process_event_flush,
+    request_tcpip_event_flush,
+};
 pub use network::etw_clock_lag;
 
 /// How often each running ETW session is asked what it has lost.
@@ -89,8 +94,10 @@ impl Backend for WindowsBackend {
             udp_owners,
             flow_owners,
             image_stops,
+            tcpip_owners,
         } = etw;
 
+        let tcpip_feed = OwnerFeed::new(tcpip_owners, Arc::clone(&flow_owners));
         let mut flow_listening = FlowListening::new(flow_owners);
 
         let start_process = || process_trace::start(names.process(), &sink);
@@ -101,6 +108,8 @@ impl Backend for WindowsBackend {
             image_stops,
             start_process,
         );
+        let mut tcpip =
+            TcpipSource::for_this_system(names.tcpip(), &sink, Instant::now(), tcpip_feed);
 
         let start_dns = || start_dns_trace(names.dns(), &sink);
         let mut dns_trace = config.dns_hints.then(|| {
@@ -127,6 +136,9 @@ impl Backend for WindowsBackend {
         while !stop.is_stop_requested() {
             flow_listening.poll(&sink);
             process_trace.poll(&sink, Instant::now(), start_process);
+            if let Some(tcpip) = tcpip.as_mut() {
+                tcpip.poll(names.tcpip(), &sink, Instant::now());
+            }
             if let Some(result) = kernel_trace.processing_result() {
                 let detail = match result {
                     Ok(()) => "kernel ETW processing exited unexpectedly".to_owned(),
@@ -165,12 +177,16 @@ impl Backend for WindowsBackend {
                 if let Some(trace) = dns_trace.as_mut() {
                     trace.report_losses(&sink);
                 }
+                if let Some(tcpip) = tcpip.as_mut() {
+                    tcpip.report_losses(&sink);
+                }
                 next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
             }
             let deadline = next_cookie_poll.min(next_loss_poll);
             stop.wait_deadline(deadline);
         }
 
+        drop(tcpip);
         drop(dns_trace);
         drop(process_trace);
         kernel_trace
@@ -214,7 +230,8 @@ fn side_trace_retry() -> RetrySchedule {
 /// What the collector does with a trace it runs beside the kernel one.
 trait SideSession {
     fn processing_result(&self) -> Option<Result<(), String>>;
-    fn report_losses(&mut self, sink: &EventSink);
+    /// Reports what the session lost since the last report, and returns whether it lost any.
+    fn report_losses(&mut self, sink: &EventSink) -> bool;
 }
 
 impl SideSession for FlushedTrace {
@@ -222,8 +239,8 @@ impl SideSession for FlushedTrace {
         self.trace.processing_result()
     }
 
-    fn report_losses(&mut self, sink: &EventSink) {
-        self.trace.report_losses(sink);
+    fn report_losses(&mut self, sink: &EventSink) -> bool {
+        self.trace.report_losses(sink)
     }
 }
 
@@ -309,10 +326,11 @@ impl<T: SideSession> SideTrace<T> {
         }
     }
 
-    fn report_losses(&mut self, sink: &EventSink) {
-        if let Some(trace) = self.trace.as_mut() {
-            trace.report_losses(sink);
-        }
+    /// Reports what the running trace lost, and returns whether it lost any.
+    fn report_losses(&mut self, sink: &EventSink) -> bool {
+        self.trace
+            .as_mut()
+            .is_some_and(|trace| trace.report_losses(sink))
     }
 }
 
@@ -356,6 +374,8 @@ struct EtwStart {
     udp_owners: Arc<ArcSwap<UdpOwnerSnapshot>>,
     flow_owners: Arc<Mutex<crate::flow_owner::FlowOwnerCache>>,
     image_stops: Arc<AtomicBool>,
+    /// What the TCPIP source tells the kernel session (see [`OwnerFeed`]).
+    tcpip_owners: Arc<TcpipOwners>,
 }
 
 impl WindowsBackend {
@@ -378,6 +398,7 @@ impl WindowsBackend {
         let udp_owners = Arc::new(ArcSwap::from_pointee(UdpOwnerSnapshot::default()));
         let flow_owners = Arc::new(Mutex::new(crate::flow_owner::FlowOwnerCache::default()));
         let image_stops = Arc::new(AtomicBool::new(false));
+        let tcpip_owners = Arc::new(TcpipOwners::default());
         // A new session converts its timestamps from a new reference.
         ETW_CLOCK_LAG.reset(unix_now_ms());
         let state = KernelTraceState {
@@ -385,6 +406,7 @@ impl WindowsBackend {
             udp_owners: &udp_owners,
             flow_owners: &flow_owners,
             image_stops: &image_stops,
+            tcpip_owners: &tcpip_owners,
         };
         let start = || start_kernel_trace(names.kernel(), sink, &state);
         let kernel_trace = match start_sweeping_orphans("kernel ETW", start) {
@@ -403,6 +425,7 @@ impl WindowsBackend {
             udp_owners,
             flow_owners,
             image_stops,
+            tcpip_owners,
         })
     }
 }

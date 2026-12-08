@@ -145,6 +145,7 @@ fn record_event(
                 endpoint: local,
                 pid,
                 cookie: None,
+                start_key: 0,
             }
         }),
         now,
@@ -192,6 +193,8 @@ fn flow_owner(pid: u32) -> FlowOwner {
         executable,
         name,
         start_ts,
+        start_key: 0,
+        logged_at: 0,
     }
 }
 

@@ -30,6 +30,7 @@ pub(crate) fn tcp_table_event(
             unknown: None,
             cookie: Some(cookie),
             timestamp,
+            start_key: 0,
         }
     } else {
         BackendEvent::CookieResolved {

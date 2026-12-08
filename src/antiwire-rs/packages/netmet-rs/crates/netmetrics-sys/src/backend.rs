@@ -36,8 +36,51 @@ pub enum BackendEvent {
         unknown: Option<UnknownCause>,
         /// Per-socket identity, or `None` when this backend cannot resolve one.
         cookie: Option<SocketCookie>,
+        /// The start key ([`ProcessIdentity::start_key`]) of the process `pid` names, or
+        /// zero when the source does not give one.
+        start_key: u64,
         /// Unix epoch milliseconds.
         timestamp: u64,
+    },
+    /// The start key ([`ProcessIdentity::start_key`]) of the process that opened a flow,
+    /// learned apart from the flow's own events (Windows TCPIP), which may come first.
+    /// Enrichment only: it never creates a flow.
+    OwnerKeyed {
+        /// Flow key.
+        key: FlowKey,
+        /// The PID of the process that opened it.
+        pid: u32,
+        /// That process's start key.
+        start_key: u64,
+        /// When the source logged the flow's open, in Unix epoch milliseconds.
+        timestamp: u64,
+    },
+    /// The process that bound a UDP socket to a local endpoint, with its start key, learned
+    /// apart from the socket's own events (Windows TCPIP), which usually come first. A
+    /// flow's first datagrams then carry no key: this gives it to the held UDP flows that
+    /// process opened on the endpoint since the bind, as [`Self::OwnerKeyed`] does for one
+    /// flow. Enrichment only: it never creates a flow.
+    UdpBound {
+        /// Local address; unspecified covers every address that wildcard receives for.
+        local_addr: IpAddr,
+        /// Local port.
+        local_port: u16,
+        /// The PID of the process that bound it.
+        pid: u32,
+        /// That process's start key.
+        start_key: u64,
+        /// When the source logged the bind, in Unix epoch milliseconds.
+        timestamp: u64,
+    },
+    /// Whether the source that gives flows their start keys ([`Self::OwnerKeyed`], and the
+    /// keys on [`Self::Opened`] and [`Self::Bytes`]) gives them from now on: Windows TCPIP,
+    /// while its self-test has passed. While it does, a new TCP flow without a key, of a PID
+    /// the process table holds processes with keys of, waits for its key, or for the hold's
+    /// limit, rather than for the process events' progress. None is expected until one says
+    /// so.
+    StartKeys {
+        /// Whether keys are given.
+        expected: bool,
     },
     /// Owner, and socket identity when it is known, learned for a flow that some other
     /// source reports the lifecycle of.
@@ -112,6 +155,10 @@ pub enum BackendEvent {
         /// The collector reconciles this cookie before applying the delta so a bind
         /// recycle splits the previous identity instead of charging the new bytes to it.
         cookie: Option<SocketCookie>,
+        /// The start key ([`ProcessIdentity::start_key`]) of the process `pid` names, as of
+        /// this event, or zero when the source does not give one (Windows TCPIP's UDP binds
+        /// do). A flow these bytes open is named for it, as by [`Self::Opened`]'s.
+        start_key: u64,
     },
     /// Process lifecycle start.
     ProcessStarted(ProcessInfo),
@@ -175,14 +222,16 @@ impl BackendEvent {
     pub(crate) fn canonicalize(&mut self) {
         match self {
             Self::Opened { key, .. }
+            | Self::OwnerKeyed { key, .. }
             | Self::CookieResolved { key, .. }
             | Self::Closed { key, .. }
             | Self::Finishing { key }
             | Self::Bytes { key, .. } => *key = key.canonical(),
-            Self::LocalEndpointClosed { local_addr, .. } => {
+            Self::LocalEndpointClosed { local_addr, .. } | Self::UdpBound { local_addr, .. } => {
                 *local_addr = canonicalize_ip(*local_addr);
             }
             Self::ProcessStarted(_)
+            | Self::StartKeys { .. }
             | Self::ProcessStopped { .. }
             | Self::ProcessEventsReached { .. }
             | Self::DnsQuery(_)

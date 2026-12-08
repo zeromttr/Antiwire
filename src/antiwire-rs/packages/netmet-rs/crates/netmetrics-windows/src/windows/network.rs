@@ -1,5 +1,6 @@
 //! Kernel network event decoding, owner attribution, and diagnostic counters.
 
+use super::tcpip_trace::TcpipOwners;
 use crate::filetime::filetime_to_unix_ms;
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use arc_swap::ArcSwap;
@@ -7,14 +8,14 @@ use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
 use ferrisetw::schema_locator::SchemaLocator;
 use netmetrics_core::{
-    ATTRIBUTION, AttributionCounters, ByteDelta, ClockLag, ClockLagGauge, FlowKey, ProcessIdentity,
-    ProcessInfo, Protocol, WINDOWS_SYSTEM_PID as SYSTEM_PID, expiring_map::ExpiringMap,
-    unix_now_ms,
+    ATTRIBUTION, AttributionCounters, ByteDelta, ClockLag, ClockLagGauge, FlowKey, LocalEndpoint,
+    PROCESS_CLOCK_SKEW_MS, ProcessIdentity, ProcessInfo, Protocol, UnknownCause,
+    WINDOWS_SYSTEM_PID as SYSTEM_PID, expiring_map::ExpiringMap, unix_now_ms,
 };
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,18 +191,28 @@ pub(super) struct DecodedNetwork {
     pub(super) process: Option<ProcessInfo>,
 }
 
+/// The owner [`prefer_flow_owner`] gives a flow.
+#[derive(Debug)]
+pub(super) struct PreferredOwner {
+    /// The owner's PID, and its socket's cookie when that is known.
+    pub(super) owner: Option<(u32, Option<netmetrics_core::SocketCookie>)>,
+    /// The process, when the flow listener captured its image.
+    pub(super) process: Option<ProcessInfo>,
+    /// The PID, start key (TCPIP's, or zero) and log time (Unix epoch milliseconds, or zero)
+    /// of the record found for the flow, if any.
+    pub(super) recorded: Option<(u32, u64, u64)>,
+}
+
 /// The owner of the flow `key` for an event that carried `payload_pid`, given `snapshot`,
-/// the socket table's owner, and what the flow listener recorded in `flow_owners`.
+/// the socket table's owner, and what the flow listener and TCPIP recorded in
+/// `flow_owners`.
 pub(super) fn prefer_flow_owner(
     payload_pid: u32,
     key: &FlowKey,
     snapshot: Option<(u32, Option<netmetrics_core::SocketCookie>)>,
     flow_owners: &Mutex<crate::flow_owner::FlowOwnerCache>,
     now: Instant,
-) -> (
-    Option<(u32, Option<netmetrics_core::SocketCookie>)>,
-    Option<ProcessInfo>,
-) {
+) -> PreferredOwner {
     let found = flow_owners
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -218,6 +229,9 @@ pub(super) fn prefer_flow_owner(
         AttributionCounters::count(&ATTRIBUTION.user_pid_disagreements);
     }
     let flow = found.map(|found| found.owner);
+    let recorded = flow
+        .as_ref()
+        .map(|owner| (owner.pid, owner.start_key, owner.logged_at));
     // The System process sends for others, so a user owner FLOW recorded wins over it (#27).
     let system_for_user = payload_pid == SYSTEM_PID
         && flow
@@ -234,10 +248,14 @@ pub(super) fn prefer_flow_owner(
                     && snapshot.is_none_or(|(pid, _)| pid == payload_pid)
             })
             .and_then(|owner| owner.process_info());
-        return (snapshot, process);
+        return PreferredOwner {
+            owner: snapshot,
+            process,
+            recorded,
+        };
     }
     let snapshot_user = snapshot.is_some_and(|(pid, _)| pid != 0 && pid != SYSTEM_PID);
-    match flow {
+    let (owner, process) = match flow {
         // A System owner FLOW recorded never displaces a user owner in the snapshot (#27).
         Some(owner) if owner.pid == SYSTEM_PID && snapshot_user => (snapshot, None),
         // The snapshot's cookie belongs to the snapshot's owner; keep it only
@@ -252,6 +270,32 @@ pub(super) fn prefer_flow_owner(
             owner.process_info(),
         ),
         _ => (snapshot, None),
+    };
+    PreferredOwner {
+        owner,
+        process,
+        recorded,
+    }
+}
+
+/// Why a flow whose events name `pid` has no owner, when that is PID 0, while the TCPIP
+/// source is `tcpip_verified` or not: without it, the backend names owners only from the
+/// event payload, the socket tables and the flow listener, a fallback.
+pub(super) fn fallback_cause(pid: u32, tcpip_verified: bool) -> Option<UnknownCause> {
+    (pid == 0 && !tcpip_verified).then_some(UnknownCause::FallbackMode)
+}
+
+impl PreferredOwner {
+    /// The start key recorded for `pid`'s process, for a flow event at `timestamp` (Unix
+    /// epoch milliseconds), or zero when the record found is another PID's, has none, or
+    /// was logged before the event by more than the clocks can disagree: then it is an
+    /// earlier socket's on the same addresses, perhaps of the PID's previous process.
+    pub(super) fn start_key_of(&self, pid: u32, timestamp: u64) -> u64 {
+        self.recorded
+            .filter(|&(owner, _, logged_at)| {
+                owner == pid && logged_at.saturating_add(PROCESS_CLOCK_SKEW_MS) >= timestamp
+            })
+            .map_or(0, |(_, key, _)| key)
     }
 }
 
@@ -263,15 +307,67 @@ pub(super) fn users_disagree(event_pid: u32, recorded_pid: u32) -> bool {
     user(event_pid) && user(recorded_pid) && event_pid != recorded_pid
 }
 
+/// Where a kernel network event's owner is looked up: the socket table of its protocol, the
+/// flow owners the flow listener and TCPIP recorded, and what else TCPIP tells, while it is
+/// read.
+pub(super) struct OwnerSources {
+    pub(super) tcp: Option<Arc<ArcSwap<TcpOwnerSnapshot>>>,
+    pub(super) udp: Option<Arc<ArcSwap<UdpOwnerSnapshot>>>,
+    pub(super) flows: Arc<Mutex<crate::flow_owner::FlowOwnerCache>>,
+    pub(super) tcpip: Arc<TcpipOwners>,
+}
+
+impl OwnerSources {
+    /// The process (its PID and start key) TCPIP saw bind the UDP socket of `key`'s flow, as
+    /// of an event at `timestamp` (its `FILETIME`); none for TCP.
+    fn bound(&self, key: &FlowKey, timestamp: i64) -> Option<(u32, u64)> {
+        let local = LocalEndpoint {
+            address: key.local_addr,
+            port: key.local_port,
+        };
+        (key.protocol == Protocol::Udp)
+            .then(|| self.tcpip.udp_owner_at(local, timestamp))
+            .flatten()
+    }
+
+    /// The owner of the socket of `key`'s flow for an event at `timestamp` (its `FILETIME`)
+    /// that names `payload_pid` (zero for none), with the socket's cookie: the socket
+    /// table's for TCP; for UDP as [`udp_owner`] decides, from `bound`, the process TCPIP saw
+    /// bind it ([`Self::bound`]), and the socket table's, which is the owner when the table
+    /// was read.
+    fn socket_owner(
+        &self,
+        key: &FlowKey,
+        timestamp: i64,
+        payload_pid: u32,
+        bound: Option<(u32, u64)>,
+    ) -> Option<(u32, Option<netmetrics_core::SocketCookie>)> {
+        match key.protocol {
+            Protocol::Tcp => tcp_snapshot_owner(self.tcp.as_deref(), key, timestamp),
+            Protocol::Udp => {
+                let table = self
+                    .udp
+                    .as_deref()
+                    .and_then(|owners| {
+                        owners
+                            .load()
+                            .lookup(key.local_addr, key.local_port, timestamp)
+                    })
+                    .map(|owner| (owner.pid, Some(owner.cookie())));
+                udp_owner(payload_pid, bound, table)
+            }
+        }
+    }
+}
+
 pub(super) fn decode_network_event(
     record: &EventRecord,
     locator: &SchemaLocator,
     protocol: Protocol,
-    tcp_owners: Option<&ArcSwap<TcpOwnerSnapshot>>,
-    udp_owners: Option<&ArcSwap<UdpOwnerSnapshot>>,
-    flow_owners: &Mutex<crate::flow_owner::FlowOwnerCache>,
+    owners: &OwnerSources,
     connids: &mut ConnIdCache,
 ) -> Result<Option<DecodedNetwork>, ()> {
+    let flow_owners = &*owners.flows;
     let Some(class) = classify_network_opcode(protocol, record.opcode()) else {
         return Ok(None);
     };
@@ -302,28 +398,23 @@ pub(super) fn decode_network_event(
     // threads (e.g. DPC/interrupt or worker threads). Resolve the owner from the event's
     // connection instead: the per-event socket table, then the connection id learned from an
     // earlier event of the same connection.
-    let snapshot = match protocol {
-        Protocol::Tcp => tcp_snapshot_owner(tcp_owners, &key, raw_timestamp),
-        Protocol::Udp => udp_owners
-            .and_then(|owners| {
-                owners
-                    .load()
-                    .lookup(key.local_addr, key.local_port, raw_timestamp)
-            })
-            .map(|owner| (owner.pid, Some(owner.cookie()))),
-    };
+    let bound = owners.bound(&key, raw_timestamp);
+    let snapshot = owners.socket_owner(&key, raw_timestamp, payload_pid, bound);
     let now = Instant::now();
-    let (owner, process) = prefer_flow_owner(payload_pid, &key, snapshot, flow_owners, now);
+    let preferred = prefer_flow_owner(payload_pid, &key, snapshot, flow_owners, now);
+    let owner = preferred.owner;
     let attribution = connids.observe(parse_connid(&parser), &key, payload_pid, owner, now);
     let pid = attribution.pid;
+    let unknown = fallback_cause(pid, owners.tcpip.verified());
 
     let event = match class {
         NetworkClass::Open { .. } => BackendEvent::Opened {
             key,
             pid,
-            unknown: None,
+            unknown,
             cookie: attribution.cookie,
             timestamp,
+            start_key: preferred.start_key_of(pid, timestamp),
         },
         NetworkClass::Close { .. } => BackendEvent::Closed {
             key,
@@ -350,14 +441,18 @@ pub(super) fn decode_network_event(
             BackendEvent::Bytes {
                 key,
                 pid,
-                unknown: None,
+                unknown,
                 delta,
                 timestamp,
                 cookie: attribution.cookie,
+                start_key: bound_start_key(bound, pid),
             }
         }
     };
-    Ok(Some(DecodedNetwork { event, process }))
+    Ok(Some(DecodedNetwork {
+        event,
+        process: preferred.process,
+    }))
 }
 
 /// Whether `saddr`/`sport` are the packet source rather than the local endpoint.
@@ -401,6 +496,38 @@ fn network_payload_pid(parser: &Parser<'_, '_>) -> u32 {
         .try_parse::<u32>("PID")
         .or_else(|_| parser.try_parse::<u32>("ProcessId"))
         .unwrap_or(0)
+}
+
+/// The start key UDP bytes of `pid` carry: that of the process TCPIP saw bind their socket,
+/// `bound`, when it is `pid`'s, which names a UDP flow its bytes open; zero otherwise, and
+/// for TCP, whose flows are named by their opens.
+pub(super) fn bound_start_key(bound: Option<(u32, u64)>, pid: u32) -> u64 {
+    bound
+        .filter(|&(owner, _)| owner == pid)
+        .map_or(0, |(_, start_key)| start_key)
+}
+
+/// The owner of a UDP flow for an event that names `payload_pid` (zero for none): the
+/// socket table's, `table`, with its cookie, when it names the event's process; otherwise
+/// the process TCPIP saw bind the socket, `bound` (its PID and start key), or else `table`.
+/// The table's cookie is kept whenever the table names the owner. A bound process never
+/// overrides the event's own PID: a port shared by several sockets (`SO_REUSEADDR`) has
+/// one newest bind, but each event's PID is its own socket's.
+pub(super) fn udp_owner(
+    payload_pid: u32,
+    bound: Option<(u32, u64)>,
+    table: Option<(u32, Option<netmetrics_core::SocketCookie>)>,
+) -> Option<(u32, Option<netmetrics_core::SocketCookie>)> {
+    if payload_pid != 0 && table.is_some_and(|(pid, _)| pid == payload_pid) {
+        return table;
+    }
+    let Some((pid, _)) = bound else {
+        return table;
+    };
+    let cookie = table
+        .filter(|&(owner, _)| owner == pid)
+        .and_then(|(_, cookie)| cookie);
+    Some((pid, cookie))
 }
 
 /// The socket table's owner of the TCP flow `key`, with its cookie.

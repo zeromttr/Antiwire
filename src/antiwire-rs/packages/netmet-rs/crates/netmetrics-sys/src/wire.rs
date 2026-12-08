@@ -180,6 +180,7 @@ impl WireFlowRecord {
                 unknown: self.unknown,
                 cookie,
                 timestamp,
+                start_key: 0,
             }),
             WireFlowKind::Close => {
                 if self.key.protocol == Protocol::Udp && self.key.local_port != 0 {
@@ -206,6 +207,7 @@ impl WireFlowRecord {
                     delta,
                     timestamp,
                     cookie,
+                    start_key: 0,
                 })
             }
             WireFlowKind::Finishing => Some(BackendEvent::Finishing { key: self.key }),
@@ -838,6 +840,7 @@ mod tests {
                 unknown: None,
                 cookie: Some(cookie),
                 timestamp: 50,
+                start_key: 0,
             })
         );
     }

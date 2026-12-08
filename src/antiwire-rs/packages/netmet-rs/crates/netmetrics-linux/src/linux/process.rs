@@ -95,6 +95,7 @@ pub(super) fn read_process(proc_root: &Path, pid: u32, boot: &BootTime) -> Optio
                 .and_then(|ticks| boot.epoch_ms(ticks))
                 .unwrap_or(0),
             replaced,
+            start_key: 0,
         },
         start_ticks,
     })
@@ -172,6 +173,7 @@ pub(super) fn recorded_process(
             .and_then(|ticks| boot.epoch_ms(ticks))
             .unwrap_or(0),
         replaced: false,
+        start_key: 0,
     })
 }
 

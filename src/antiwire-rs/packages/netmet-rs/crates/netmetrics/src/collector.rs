@@ -1,6 +1,8 @@
 use crate::config::{CollectorBuilder, CollectorConfig};
 mod engine;
 mod hold;
+#[cfg(feature = "test-support")]
+pub(crate) mod journal;
 mod supervisor;
 pub(crate) mod system_resolver;
 mod worker;

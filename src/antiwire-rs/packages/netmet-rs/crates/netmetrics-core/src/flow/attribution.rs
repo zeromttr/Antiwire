@@ -1,8 +1,10 @@
 //! Owners and cookies, each taken only when it names a flow better than what it has.
 
-use super::FlowTable;
-use crate::attribution_stats::{ATTRIBUTION, AttributionCounters};
-use crate::process::{ProcessTable, WINDOWS_SYSTEM_PID, started_by};
+use super::{FlowEntry, FlowTable};
+use crate::attribution_stats::AttributionCounters;
+use crate::process::{
+    ProcessTable, StartKeyMatch, WINDOWS_SYSTEM_PID, start_keys_agree, started_by,
+};
 use crate::{
     CookieSource, FlowKey, FlowRecord, Owner, ProcessIdentity, ProcessInfo, SocketCookie,
     UnknownCause,
@@ -94,7 +96,7 @@ impl<'a> Named<'a> {
     /// more: a path, a start time, a name, or that its program was replaced, and never loses
     /// any. A path other than the flow's for the same start time is an exec after the flow
     /// opened, so the flow keeps its path, and a name the flow has is not spelt another way.
-    fn taken(self, current: &Owner) -> Option<Owner> {
+    fn taken(self, current: &Owner, counters: &AttributionCounters) -> Option<Owner> {
         let replaces = match (current, self) {
             (Owner::Unknown(UnknownCause::NoSource), Self::Unknown(cause)) => {
                 cause != UnknownCause::NoSource
@@ -112,15 +114,16 @@ impl<'a> Named<'a> {
                 Self::Process(pid, process),
             ) => {
                 if other_process(*held_start, process.start_ts) {
-                    corrected()
+                    corrected(counters)
                 } else {
                     let held = ProcessIdentity {
                         executable: process.executable.clone(),
                         name: held_name.clone().unwrap_or_default(),
                         start_ts: *held_start,
                         replaced: false,
+                        start_key: 0,
                     };
-                    AttributionCounters::count(&ATTRIBUTION.partial_filled);
+                    AttributionCounters::count(&counters.partial_filled);
                     return Some(Owner::Process(ProcessInfo {
                         pid,
                         identity: learnt_identity(process, &held),
@@ -129,13 +132,14 @@ impl<'a> Named<'a> {
             }
             (Owner::Process(held), Self::Partial { name, start_ts, .. }) => {
                 if other_process(held.identity.start_ts, start_ts) {
-                    corrected()
+                    corrected(counters)
                 } else {
                     let partial = ProcessIdentity {
                         executable: held.identity.executable.clone(),
                         name: name.unwrap_or_default().to_owned(),
                         start_ts,
                         replaced: false,
+                        start_key: 0,
                     };
                     let learnt = Owner::Process(ProcessInfo {
                         pid: held.pid,
@@ -153,7 +157,7 @@ impl<'a> Named<'a> {
                 Self::Partial { name, start_ts, .. },
             ) => {
                 if other_process(*held_start, start_ts) {
-                    corrected()
+                    corrected(counters)
                 } else {
                     let learnt = Owner::Partial {
                         pid: *pid,
@@ -170,7 +174,7 @@ impl<'a> Named<'a> {
             (Owner::Process(held), Self::Process(_, process)) => {
                 let held_identity = &held.identity;
                 if other_process(held_identity.start_ts, process.start_ts) {
-                    corrected()
+                    corrected(counters)
                 } else if held_identity.executable == process.executable {
                     let learnt = Owner::Process(ProcessInfo {
                         pid: held.pid,
@@ -186,9 +190,10 @@ impl<'a> Named<'a> {
     }
 }
 
-/// Counts a flow renamed for the process that had its PID when it opened, which it now takes.
-fn corrected() -> bool {
-    AttributionCounters::count(&ATTRIBUTION.generation_corrected);
+/// Counts in `counters` a flow renamed for the process that had its PID when it opened,
+/// which it now takes.
+fn corrected(counters: &AttributionCounters) -> bool {
+    AttributionCounters::count(&counters.generation_corrected);
     true
 }
 
@@ -208,6 +213,9 @@ fn learnt_identity(held: &ProcessIdentity, process: &ProcessIdentity) -> Process
             held.start_ts
         },
         replaced: held.replaced || process.replaced,
+        // Not learnt: a flow's own start key names its owner (`FlowTable::name_by_start_key`),
+        // and a key learnt alone would republish the flow for nothing.
+        start_key: held.start_key,
     }
 }
 
@@ -236,6 +244,15 @@ impl From<ProcessInfo> for Owner {
     }
 }
 
+/// The creation time of the process `owner` names, zero when it names none or not its time.
+fn named_start(owner: &Owner) -> u64 {
+    match owner {
+        Owner::Process(info) => info.identity.start_ts,
+        Owner::Partial { start_ts, .. } => *start_ts,
+        Owner::Kernel | Owner::Unknown(_) => 0,
+    }
+}
+
 /// Whether two known start times are of different processes.
 fn other_process(held: u64, named: u64) -> bool {
     held != 0 && named != 0 && held != named
@@ -243,9 +260,13 @@ fn other_process(held: u64, named: u64) -> bool {
 
 impl FlowTable {
     /// Gives `owner` what `named` says when it names the flow better, and returns whether
-    /// it did.
-    pub(super) fn take_owner(owner: &mut Owner, named: Named) -> bool {
-        let taken = named.taken(owner);
+    /// it did, counting what it learnt in `counters`.
+    pub(super) fn take_owner(
+        owner: &mut Owner,
+        named: Named,
+        counters: &AttributionCounters,
+    ) -> bool {
+        let taken = named.taken(owner, counters);
         if let Some(taken) = taken {
             *owner = taken;
             true
@@ -280,31 +301,104 @@ impl FlowTable {
         process: Option<&ProcessIdentity>,
     ) -> bool {
         let key = self.resolve_existing_key(key);
-        let Some(entry) = self.entries.get_mut(&key) else {
+        let Some(entry) = self
+            .entries
+            .get_mut(&key)
+            .filter(|entry| entry.start_key == 0)
+        else {
             return false;
         };
         let named = Named::of(pid, process, entry.meta.open_ts, UnknownCause::NoSource);
-        Self::take_owner(&mut entry.meta.owner, named)
+        Self::take_owner(&mut entry.meta.owner, named, self.counters)
     }
 
-    /// Names again the active flows `pid` owns, each with the process `process_at` gives for
-    /// when it opened, and returns those it named better.
-    pub fn update_process<'a>(
+    /// Notes that the process of `pid` with start key `start_key` opened the flow at `key`
+    /// (or, between two hosts, at its reverse), and names the flow for that key
+    /// ([`Self::name_for_key`]). Returns the flow's key when its owner changed. A flow
+    /// another PID owns is not named for `pid`'s process, and a flow keeps the first key it
+    /// is given, refusing another.
+    pub fn name_by_start_key(
         &mut self,
+        key: FlowKey,
         pid: u32,
-        mut process_at: impl FnMut(u64) -> Option<&'a ProcessIdentity>,
-    ) -> Vec<FlowRecord> {
+        start_key: u64,
+        processes: &ProcessTable,
+    ) -> Option<FlowKey> {
+        let key = self.resolve_existing_key(key);
+        let entry = self.entries.get_mut(&key)?;
+        if start_key == 0
+            || entry.meta.owner.pid() != Some(pid)
+            || !start_keys_agree(entry.start_key, start_key)
+        {
+            return None;
+        }
+        entry.start_key = start_key;
+        Self::name_for_key(entry, pid, processes, self.counters).then_some(key)
+    }
+
+    /// Names the flow of `entry`, which `pid` owns, for the process `processes` says opened
+    /// it, and returns whether that changed its owner.
+    ///
+    /// A flow without a start key takes the process that had `pid` when it opened when that
+    /// names it better ([`Named::taken`]'s rules, which keep a path an exec replaced). A flow
+    /// with one is named for what its key and the time give
+    /// ([`ProcessTable::at_with_start_key`]), whatever it was named before: keys exist only
+    /// on Windows, where no exec replaces a program. So it is named for the process with its
+    /// key, unless the table shows that process stopped before the flow opened (the key is
+    /// then an earlier socket's), when it gets its PID alone. The one exception is a key the
+    /// table cannot match ([`StartKeyMatch::Keyless`] or [`StartKeyMatch::Unknown`]) when
+    /// the table knows no process of `pid` at the flow's time at all and does not hold the
+    /// one the flow is named for (it was dropped): the flow keeps what it knows. A rename to
+    /// another creation time is counted as corrected in `counters`.
+    fn name_for_key(
+        entry: &mut FlowEntry,
+        pid: u32,
+        processes: &ProcessTable,
+        counters: &AttributionCounters,
+    ) -> bool {
+        let open_ts = entry.meta.open_ts;
+        let (matched, process) = processes.match_start_key(pid, entry.start_key, open_ts);
+        if entry.start_key == 0 {
+            let named = Named::of(pid, process, open_ts, UnknownCause::NoSource);
+            return Self::take_owner(&mut entry.meta.owner, named, counters);
+        }
+        let held = named_start(&entry.meta.owner);
+        let unmatched = matches!(matched, StartKeyMatch::Keyless | StartKeyMatch::Unknown);
+        if unmatched
+            && process.is_none()
+            && processes.at(pid, open_ts).is_none()
+            && !processes.holds_start(pid, held)
+        {
+            return false;
+        }
+        let owner = Named::of(pid, process, open_ts, UnknownCause::NoSource).owner();
+        let changed = owner != entry.meta.owner;
+        let other = other_process(held, named_start(&owner));
+        entry.meta.owner = owner;
+        changed && (!other || corrected(counters))
+    }
+
+    /// Names again the active flows `pid` owns, each for the process `processes` now says
+    /// opened it ([`Self::name_for_key`]), and returns those whose owner changed.
+    pub fn update_process(&mut self, pid: u32, processes: &ProcessTable) -> Vec<FlowRecord> {
         let mut updated = Vec::new();
         for (key, entry) in &mut self.entries {
             if entry.meta.owner.pid() != Some(pid) {
                 continue;
             }
-            let open_ts = entry.meta.open_ts;
-            let named = Named::of(pid, process_at(open_ts), open_ts, UnknownCause::NoSource);
-            if Self::take_owner(&mut entry.meta.owner, named) {
+            let changed = Self::name_for_key(entry, pid, processes, self.counters);
+            if changed {
                 updated.push(entry.record(*key));
             }
         }
         updated
+    }
+
+    /// The start key of the process that opened the flow at `key`, zero when unknown or the
+    /// flow is untracked.
+    #[must_use]
+    pub fn start_key(&self, key: &FlowKey) -> u64 {
+        let key = self.resolve_existing_key(*key);
+        self.entries.get(&key).map_or(0, |entry| entry.start_key)
     }
 }

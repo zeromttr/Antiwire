@@ -382,6 +382,7 @@ mod tests {
                     unknown: None,
                     cookie: None,
                     timestamp: TIMESTAMP,
+                    start_key: 0,
                 });
             }
         }

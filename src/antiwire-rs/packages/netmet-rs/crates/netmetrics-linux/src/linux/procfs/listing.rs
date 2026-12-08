@@ -81,6 +81,7 @@ impl ProcfsListing {
                         source: CookieSource::LinuxInode,
                     }),
                     timestamp,
+                    start_key: 0,
                 });
             }
         }
@@ -210,6 +211,7 @@ mod tests {
                     name: "curl".to_owned(),
                     start_ts: TIMESTAMP,
                     replaced: false,
+                    start_key: 0,
                 },
                 start_ticks: Some(1),
             },

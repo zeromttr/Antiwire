@@ -8,26 +8,39 @@
 //! events, and the DNS events of a process it cannot yet name, until the process events
 //! have caught up with the flow, or for at most the backend's hold.
 //!
-//! On a quiet host no process event comes after most flows, so most holds run their full
-//! limit and end `Expired`.
+//! A flow whose source names the start key of the process that opened it (Windows TCPIP)
+//! is settled by that key instead, once the process table holds the start with it, and is
+//! named for that start whatever the time says. While the table knows no key of the
+//! flow's PID (a process that started before the collector), the key matches against
+//! nothing and the flow waits for the progress like one without a key. Those flows, on a
+//! quiet host where no process event comes after most of them, run their hold's full limit
+//! and end `Expired`.
 
 use netmetrics_core::expiring_map::ExpiringMap;
-use netmetrics_core::{AttributionCounters, ByteDelta, FlowKey};
+use netmetrics_core::{
+    AttributionCounters, ByteDelta, FlowKey, PROCESS_CLOCK_SKEW_MS, Protocol, start_keys_agree,
+    wildcards_covering,
+};
 use netmetrics_sys::BackendEvent;
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 /// Most flows held at once. When it is full the flow held longest is released.
 const MAX_HELD_FLOWS: usize = 4_096;
-/// Most DNS events held at once. When it is full the one held longest is released.
-const MAX_HELD_DNS: usize = 1_024;
+/// Most DNS events held at once. When it is full the one held longest is released. Each
+/// name asked gives about 15 events (Windows DNS-Client), and eight processes asking at once
+/// held more than 1,024 within the hold's 300 ms.
+const MAX_HELD_DNS: usize = 8_192;
 
 /// A flow whose events are held, and what it did while held.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HeldFlow {
     /// The PID its events named.
     pub(super) pid: u32,
+    /// The start key of the process that opened it, or zero when unknown.
+    pub(super) start_key: u64,
     /// When it opened, in Unix epoch milliseconds.
     pub(super) open_ts: u64,
     /// When the hold began.
@@ -36,6 +49,9 @@ pub(super) struct HeldFlow {
     pub(super) bytes: ByteDelta,
     /// Whether its connection stopped being established while it was held.
     pub(super) finishing: bool,
+    /// Whether it waits for its start key rather than the process events' progress
+    /// ([`Hold::take_reached`]), while it has none.
+    pub(super) awaits_key: bool,
     /// Whether it closed while held. The close waits in the flow table, so a start that
     /// arrives in the meantime still renames it.
     pub(super) closing: bool,
@@ -53,15 +69,36 @@ pub(super) struct HeldDns {
     pub(super) event: BackendEvent,
 }
 
-/// Why something held was released.
+/// Why something held was released. Public for the hold journal, which re-exports it under
+/// `test-support`; in this private module it is reachable through that re-export alone, and
+/// Rust cannot make an item public only when a feature is on without declaring it twice.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Release {
+pub enum Release {
     /// Its owner settled.
     Settled,
     /// The hold's limit ran out.
     Expired,
-    /// The hold was full, the flow ended another way, or the backend stopped.
-    Forced,
+    /// The hold held as many flows as it can.
+    FlowsFull,
+    /// The hold held as many DNS events as it can.
+    DnsFull,
+    /// The flow ended another way.
+    Ended,
+    /// The backend stopped.
+    Stopped,
+}
+
+#[cfg(feature = "test-support")]
+impl Release {
+    /// Every reason, in the order `as usize` numbers them.
+    pub const ALL: [Self; 6] = [
+        Self::Settled,
+        Self::Expired,
+        Self::FlowsFull,
+        Self::DnsFull,
+        Self::Ended,
+        Self::Stopped,
+    ];
 }
 
 /// What is held, and how far the process events have come.
@@ -77,6 +114,8 @@ pub(super) struct Hold {
     /// later of the progress that said so and the hold's limit after the loss. Progress
     /// does not settle anything in them.
     lost: Option<RangeInclusive<u64>>,
+    /// Whether the source of start keys gives them now ([`BackendEvent::StartKeys`]).
+    keys_expected: bool,
     /// Where releases are counted.
     counters: &'static AttributionCounters,
 }
@@ -90,19 +129,49 @@ impl Hold {
             dns: VecDeque::new(),
             process_events_reach: 0,
             lost: None,
+            keys_expected: false,
             counters,
         }
     }
 
-    /// Counts a release, and how long the hold lasted when it was not forced.
+    /// Notes whether the source of start keys gives them from now on.
+    pub(super) fn expect_keys(&mut self, expected: bool) {
+        self.keys_expected = expected;
+    }
+
+    /// Whether the source of start keys gives them now.
+    pub(super) fn keys_expected(&self) -> bool {
+        self.keys_expected
+    }
+
+    /// Counts a release, and how long the hold lasted when the release has a time.
     pub(super) fn count_release(&self, why: Release, since: Instant, now: Option<Instant>) {
         AttributionCounters::count(match why {
             Release::Settled => &self.counters.holds_settled,
             Release::Expired => &self.counters.holds_expired,
-            Release::Forced => &self.counters.holds_forced,
+            Release::FlowsFull => &self.counters.holds_flows_full,
+            Release::DnsFull => &self.counters.holds_dns_full,
+            Release::Ended => &self.counters.holds_ended,
+            Release::Stopped => &self.counters.holds_stopped,
         });
         if let Some(now) = now {
             self.counters.held_for(now.saturating_duration_since(since));
+        }
+    }
+
+    /// Counts how `held`, released for `why`, ended its wait for its key, if it waited.
+    pub(super) fn count_awaited(&self, held: &HeldFlow, why: Release) {
+        if !held.awaits_key {
+            return;
+        }
+        match why {
+            Release::Settled => {
+                AttributionCounters::count(&self.counters.holds_awaited_key_settled);
+            }
+            Release::Expired if held.start_key == 0 => {
+                AttributionCounters::count(&self.counters.holds_awaited_key_expired);
+            }
+            _ => {}
         }
     }
 
@@ -111,7 +180,13 @@ impl Hold {
         AttributionCounters::count(&self.counters.holds_corrected_late);
     }
 
-    /// Whether something `pid` did at `at` can be named now.
+    /// Whether something `pid` did at `at` can be named now. `keyed` is what the process
+    /// table says of the start key of the process that did it
+    /// (`StartKeyMatch::settled`): when it holds that start, it is settled; when it
+    /// holds starts of `pid` with other keys only, it is not, and waits for its own start.
+    /// When the key is unknown, or no start of `pid` in the table has one (a process
+    /// started before the collector, until a rundown gives running processes their keys),
+    /// it is settled as follows.
     ///
     /// A PID in the process table is not enough: the table may still hold the process that
     /// had the PID before, while the start of the one that has it now waits in the process
@@ -130,11 +205,10 @@ impl Hold {
     /// limit after it, or to the progress that reported the loss if that is later: it waits
     /// out the hold and ends `Expired`. Something later is settled by the progress like
     /// anything else, and so may still be named for the process before, as it is after a
-    /// start ETW itself lost (`EventsLost`), which the session does not see at all. Commit
-    /// 11's TCPIP source carries each flow's process start key, which turns this into an
-    /// exact check: the flow is settled once the start with its key is in the table.
-    pub(super) fn settled(&self, pid: u32, at: u64) -> bool {
-        pid == 0 || vouched(self.process_events_reach, self.lost.as_ref(), at)
+    /// start ETW itself lost (`EventsLost`), which the session does not see at all.
+    pub(super) fn settled(&self, pid: u32, at: u64, keyed: Option<bool>) -> bool {
+        pid == 0
+            || keyed.unwrap_or_else(|| vouched(self.process_events_reach, self.lost.as_ref(), at))
     }
 
     /// Notes that the process session delivered what it logged up to `at`, having lost an
@@ -156,22 +230,28 @@ impl Hold {
         advanced
     }
 
-    /// Holds the flow at `key`, which `pid` opened at `open_ts`, from `now`. Returns the
-    /// flow released to make room.
+    /// Holds the flow at `key`, which `pid`, by the process with start key `start_key` (zero
+    /// when unknown), opened at `open_ts`, from `now`, waiting for its key rather than the
+    /// progress when `awaits_key`. Returns the flow released to make room.
     pub(super) fn hold_flow(
         &mut self,
         key: FlowKey,
-        pid: u32,
-        open_ts: u64,
+        (pid, start_key, open_ts): (u32, u64, u64),
+        awaits_key: bool,
         now: Instant,
     ) -> Option<(FlowKey, HeldFlow)> {
+        if awaits_key {
+            AttributionCounters::count(&self.counters.holds_awaited_key);
+        }
         let held = HeldFlow {
             pid,
+            start_key,
             open_ts,
             since: now,
             bytes: ByteDelta::default(),
             finishing: false,
             closing: false,
+            awaits_key,
         };
         self.flows.insert(key, held, now + self.limit)
     }
@@ -209,6 +289,40 @@ impl Hold {
         }
     }
 
+    /// Where releases are counted.
+    pub(super) fn counters(&self) -> &'static AttributionCounters {
+        self.counters
+    }
+
+    /// The held UDP flows `pid` opened without a start key on `local_addr:local_port`, or on
+    /// an address that wildcard covers, no earlier than `bound_at` (Unix ms) by more than the
+    /// clocks can disagree: those a socket bound there then may have opened, the earliest
+    /// opened first.
+    pub(super) fn bound_flows(
+        &self,
+        local_addr: IpAddr,
+        local_port: u16,
+        pid: u32,
+        bound_at: u64,
+    ) -> Vec<FlowKey> {
+        let mut bound: Vec<_> = self
+            .flows
+            .iter()
+            .filter(|(key, held)| {
+                key.protocol == Protocol::Udp
+                    && key.local_port == local_port
+                    && (key.local_addr == local_addr
+                        || wildcards_covering(key.local_addr).contains(&local_addr))
+                    && held.pid == pid
+                    && held.start_key == 0
+                    && held.open_ts.saturating_add(PROCESS_CLOCK_SKEW_MS) >= bound_at
+            })
+            .map(|(key, held)| (*key, held))
+            .collect();
+        bound.sort_unstable_by_key(|(_, held)| (held.open_ts, held.since));
+        bound.into_iter().map(|(key, _)| key).collect()
+    }
+
     pub(super) fn flow_mut(&mut self, key: &FlowKey) -> Option<&mut HeldFlow> {
         self.flows.get_mut(key)
     }
@@ -233,32 +347,56 @@ impl Hold {
     }
 
     /// Takes the flows and DNS events the process session has now delivered the process
-    /// events for ([`Self::settled`]).
-    pub(super) fn take_reached(&mut self) -> (Vec<HeldDns>, Vec<(FlowKey, HeldFlow)>) {
+    /// events for ([`Self::settled`]), given what `keyed` says of each one's PID and start
+    /// key. A flow that waits for its key, and has none, is not taken while keys are given:
+    /// the progress does not show its process's start key is in the table, and the start of
+    /// the PID's next process may name it by time.
+    pub(super) fn take_reached(
+        &mut self,
+        keyed: impl Fn(u32, u64) -> Option<bool>,
+    ) -> (Vec<HeldDns>, Vec<(FlowKey, HeldFlow)>) {
         let reach = self.process_events_reach;
         let lost = self.lost.clone();
-        self.take_where(|_, at| vouched(reach, lost.as_ref(), at))
+        let keys_expected = self.keys_expected;
+        self.take_where(|pid, at, start_key, awaits_key| {
+            !(awaits_key && keys_expected && start_key == 0)
+                && keyed(pid, start_key).unwrap_or_else(|| vouched(reach, lost.as_ref(), at))
+        })
     }
 
     /// Takes the flows and DNS events of `pid` that `settles` says its start settled, given
-    /// when they happened.
+    /// when they happened and the start key of their process (zero when unknown).
     pub(super) fn take_started(
         &mut self,
         pid: u32,
-        settles: impl Fn(u64) -> bool,
+        settles: impl Fn(u64, u64) -> bool,
     ) -> (Vec<HeldDns>, Vec<(FlowKey, HeldFlow)>) {
-        self.take_where(|held_pid, at| held_pid == pid && settles(at))
+        self.take_where(|held_pid, at, start_key, _| held_pid == pid && settles(at, start_key))
     }
 
-    /// Takes the flows and DNS events `ready` picks, given the PID and the time of each.
+    /// Notes that the held flow at `key`, if `pid` opened it, was opened by the process with
+    /// start key `start_key`. Returns the key it is held under when it is. A flow keeps the
+    /// first key it is given: another is another process's, on the same addresses.
+    pub(super) fn key_flow(&mut self, key: FlowKey, pid: u32, start_key: u64) -> Option<FlowKey> {
+        let key = self.flow_key(key)?;
+        let held = self.flows.get_mut(&key).filter(|held| {
+            held.pid == pid && start_key != 0 && start_keys_agree(held.start_key, start_key)
+        })?;
+        held.start_key = start_key;
+        Some(key)
+    }
+
+    /// Takes the flows and DNS events `ready` picks, given the PID, the time, the start key
+    /// and whether it waits for its key, of each (a DNS event's key is always zero, and it
+    /// waits for none).
     fn take_where(
         &mut self,
-        ready: impl Fn(u32, u64) -> bool,
+        ready: impl Fn(u32, u64, u64, bool) -> bool,
     ) -> (Vec<HeldDns>, Vec<(FlowKey, HeldFlow)>) {
-        let dns = self.take_dns(|held| ready(held.pid, held.at));
+        let dns = self.take_dns(|held| ready(held.pid, held.at, 0, false));
         let mut flows = Vec::new();
         self.flows.retain(|key, held, _| {
-            let release = ready(held.pid, held.open_ts);
+            let release = ready(held.pid, held.open_ts, held.start_key, held.awaits_key);
             if release {
                 flows.push((*key, *held));
             }

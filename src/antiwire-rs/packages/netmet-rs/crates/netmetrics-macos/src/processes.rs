@@ -131,6 +131,7 @@ impl<S: ProcessSource> Processes<S> {
             name: command.to_owned(),
             start_ts: description.start_ts,
             replaced: false,
+            start_key: 0,
         };
         let watched = match self.known.remove(&pid) {
             // exec keeps the PID and the start time: the same process under a new program
@@ -191,6 +192,7 @@ impl<S: ProcessSource> Processes<S> {
                 name: command.to_owned(),
                 start_ts: 0,
                 replaced: false,
+                start_key: 0,
             };
             sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
                 pid,

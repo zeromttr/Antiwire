@@ -320,6 +320,8 @@ mod tests {
             executable: String::new(),
             name: String::new(),
             start_ts: 0,
+            start_key: 0,
+            logged_at: 0,
         };
         let now = Instant::now();
         owners.lock().expect("owners").insert(key, owner, now);

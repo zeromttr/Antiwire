@@ -35,7 +35,8 @@ pub struct AttributionStats {
     /// recorded for their flow (Windows only).
     pub user_pid_disagreements: u64,
     /// Owner records dropped because their time could not be placed on the lookup clock
-    /// (Linux and macOS).
+    /// (Linux and macOS; on Windows, TCPIP's UDP binds and closes, and the kernel events
+    /// whose owners are looked up among them).
     pub clock_drops: u64,
     /// Scans of every process's open files for the owner of a DNS socket (Linux only).
     pub procfs_fd_scans: u64,
@@ -44,12 +45,44 @@ pub struct AttributionStats {
     pub holds_settled: u64,
     /// Held flows and DNS events released when the hold's limit ran out (Windows only).
     pub holds_expired: u64,
-    /// Held flows and DNS events released early because the hold was full, the flow ended
-    /// otherwise, or the backend stopped (Windows only).
-    pub holds_forced: u64,
+    /// Held flows released early because the hold held as many flows as it can, and the
+    /// DNS events that may name them, released before them (Windows only).
+    pub holds_flows_full: u64,
+    /// Held DNS events released early because the hold held as many DNS events as it can
+    /// (Windows only).
+    pub holds_dns_full: u64,
+    /// Held flows released early because they ended another way: a new flow on their
+    /// addresses, or the flow table dropping them (Windows only).
+    pub holds_ended: u64,
+    /// Held flows and DNS events released because the backend stopped (Windows only).
+    pub holds_stopped: u64,
     /// Flows released when the hold's limit ran out and renamed later, when their
     /// process's start arrived (Windows only).
     pub holds_corrected_late: u64,
+    /// New TCP flows without a start key held to wait for their key, rather than the process
+    /// events' progress, since the source of keys gave them and the table held processes of
+    /// their PID with keys (Windows only).
+    pub holds_awaited_key: u64,
+    /// Of those, the flows released once their key, or their process's start, settled them
+    /// (Windows only).
+    pub holds_awaited_key_settled: u64,
+    /// Of those, the flows released with no key when the hold's limit ran out (Windows only).
+    pub holds_awaited_key_expired: u64,
+    /// UDP flows whose opening event carried their process's start key (Windows only).
+    pub udp_opened_keyed: u64,
+    /// UDP flows whose opening event carried no start key. Those of them never keyed are
+    /// this less [`Self::udp_keyed_late`]. Counted on every platform: on Linux and macOS,
+    /// where no event carries a key, it is every UDP flow.
+    pub udp_opened_keyless: u64,
+    /// UDP flows opened without a start key that were given one later, by their socket's
+    /// bind or by later datagrams (Windows only).
+    pub udp_keyed_late: u64,
+    /// Flushes of the TCPIP session asked for because a UDP datagram's socket had no bind
+    /// recorded, at most one for each port every few seconds (Windows only).
+    pub udp_bind_flushes: u64,
+    /// TCPIP's UDP closes that named no local address while TCPIP was read, each of a
+    /// socket taken to have had no bind, which ends no owner (Windows only).
+    pub udp_closes_unbound: u64,
     /// The longest a flow or DNS event was held before its owner settled or the limit ran
     /// out, in milliseconds (Windows only). A maximum, not a count.
     pub max_hold_ms: u64,
@@ -79,10 +112,32 @@ pub struct AttributionCounters {
     pub holds_settled: AtomicU64,
     /// See [`AttributionStats::holds_expired`].
     pub holds_expired: AtomicU64,
-    /// See [`AttributionStats::holds_forced`].
-    pub holds_forced: AtomicU64,
+    /// See [`AttributionStats::holds_flows_full`].
+    pub holds_flows_full: AtomicU64,
+    /// See [`AttributionStats::holds_dns_full`].
+    pub holds_dns_full: AtomicU64,
+    /// See [`AttributionStats::holds_ended`].
+    pub holds_ended: AtomicU64,
+    /// See [`AttributionStats::holds_stopped`].
+    pub holds_stopped: AtomicU64,
     /// See [`AttributionStats::holds_corrected_late`].
     pub holds_corrected_late: AtomicU64,
+    /// See [`AttributionStats::holds_awaited_key`].
+    pub holds_awaited_key: AtomicU64,
+    /// See [`AttributionStats::holds_awaited_key_settled`].
+    pub holds_awaited_key_settled: AtomicU64,
+    /// See [`AttributionStats::holds_awaited_key_expired`].
+    pub holds_awaited_key_expired: AtomicU64,
+    /// See [`AttributionStats::udp_opened_keyed`].
+    pub udp_opened_keyed: AtomicU64,
+    /// See [`AttributionStats::udp_opened_keyless`].
+    pub udp_opened_keyless: AtomicU64,
+    /// See [`AttributionStats::udp_keyed_late`].
+    pub udp_keyed_late: AtomicU64,
+    /// See [`AttributionStats::udp_bind_flushes`].
+    pub udp_bind_flushes: AtomicU64,
+    /// See [`AttributionStats::udp_closes_unbound`].
+    pub udp_closes_unbound: AtomicU64,
     max_hold_ms: AtomicU64,
 }
 
@@ -115,8 +170,19 @@ impl AttributionCounters {
             procfs_fd_scans: AtomicU64::new(0),
             holds_settled: AtomicU64::new(0),
             holds_expired: AtomicU64::new(0),
-            holds_forced: AtomicU64::new(0),
+            holds_flows_full: AtomicU64::new(0),
+            holds_dns_full: AtomicU64::new(0),
+            holds_ended: AtomicU64::new(0),
+            holds_stopped: AtomicU64::new(0),
             holds_corrected_late: AtomicU64::new(0),
+            holds_awaited_key: AtomicU64::new(0),
+            holds_awaited_key_settled: AtomicU64::new(0),
+            holds_awaited_key_expired: AtomicU64::new(0),
+            udp_opened_keyed: AtomicU64::new(0),
+            udp_opened_keyless: AtomicU64::new(0),
+            udp_keyed_late: AtomicU64::new(0),
+            udp_bind_flushes: AtomicU64::new(0),
+            udp_closes_unbound: AtomicU64::new(0),
             max_hold_ms: AtomicU64::new(0),
         }
     }
@@ -166,8 +232,19 @@ impl AttributionCounters {
             procfs_fd_scans: load(&self.procfs_fd_scans),
             holds_settled: load(&self.holds_settled),
             holds_expired: load(&self.holds_expired),
-            holds_forced: load(&self.holds_forced),
+            holds_flows_full: load(&self.holds_flows_full),
+            holds_dns_full: load(&self.holds_dns_full),
+            holds_ended: load(&self.holds_ended),
+            holds_stopped: load(&self.holds_stopped),
             holds_corrected_late: load(&self.holds_corrected_late),
+            holds_awaited_key: load(&self.holds_awaited_key),
+            holds_awaited_key_settled: load(&self.holds_awaited_key_settled),
+            holds_awaited_key_expired: load(&self.holds_awaited_key_expired),
+            udp_opened_keyed: load(&self.udp_opened_keyed),
+            udp_opened_keyless: load(&self.udp_opened_keyless),
+            udp_keyed_late: load(&self.udp_keyed_late),
+            udp_bind_flushes: load(&self.udp_bind_flushes),
+            udp_closes_unbound: load(&self.udp_closes_unbound),
             max_hold_ms: load(&self.max_hold_ms),
         }
     }
@@ -191,6 +268,7 @@ mod tests {
                 name: "example".to_owned(),
                 start_ts: 5,
                 replaced: false,
+                start_key: 0,
             },
         });
         let partial = Owner::Partial {

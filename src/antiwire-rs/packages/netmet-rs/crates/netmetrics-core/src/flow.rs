@@ -1,5 +1,6 @@
 //! Capacity-bounded flow storage shared by every platform backend.
 
+use crate::attribution_stats::{ATTRIBUTION, AttributionCounters};
 use crate::{FlowKey, FlowMeta, FlowRecord};
 use std::collections::{HashMap, VecDeque, hash_map::Entry};
 
@@ -15,6 +16,9 @@ struct FlowEntry {
     /// True once the backend reported the connection no longer established
     /// ([`FlowTable::finish`]).
     finishing: bool,
+    /// The start key of the process that opened it, or zero when unknown
+    /// ([`FlowTable::name_by_start_key`]).
+    start_key: u64,
 }
 
 impl FlowEntry {
@@ -54,6 +58,8 @@ pub struct FlowTable {
     max_flows: usize,
     /// Entries evicted because the table was full.
     evicted: u64,
+    /// Where naming flows is counted: [`ATTRIBUTION`], or a test's own.
+    counters: &'static AttributionCounters,
 }
 
 impl FlowTable {
@@ -70,6 +76,22 @@ impl FlowTable {
             generation: 0,
             max_flows,
             evicted: 0,
+            counters: &ATTRIBUTION,
+        }
+    }
+
+    /// [`Self::new`], counting naming flows into `counters` rather than [`ATTRIBUTION`], so
+    /// a test of the crates that build on this one counts apart from the others. No
+    /// compatibility promise.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `max_flows` is zero.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn counting_into(max_flows: usize, counters: &'static AttributionCounters) -> Self {
+        Self {
+            counters,
+            ..Self::new(max_flows)
         }
     }
 

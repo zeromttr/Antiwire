@@ -301,6 +301,7 @@ mod tests {
             },
             timestamp,
             cookie: None,
+            start_key: 0,
         }
     }
 
@@ -354,6 +355,7 @@ mod tests {
             },
             timestamp: 1,
             cookie: None,
+            start_key: 0,
         }));
         assert!(sink.emit(BackendEvent::LocalEndpointClosed {
             protocol: Protocol::Udp,

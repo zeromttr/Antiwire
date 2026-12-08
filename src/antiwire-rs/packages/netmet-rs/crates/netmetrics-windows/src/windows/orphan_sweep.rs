@@ -4,7 +4,7 @@
 //! active until the session is stopped, the computer is restarted, an I/O error occurs"
 //! (<https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-starttracew>). A
 //! collector that dies without stopping its sessions leaves them holding their buffers and
-//! three of the system's session slots. Every session name says which process started it
+//! a system session slot each. Every session name says which process started it
 //! (see [`crate::session_names`]), so any collector can tell such an orphan from a session
 //! in use, and stop it.
 
@@ -206,10 +206,10 @@ fn process_ids_within(first: usize, ceiling: usize) -> Option<Vec<u32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_names::SessionNames;
+    use crate::session_names::{ROLES, SessionNames};
     use crate::windows::WindowsBackend;
     use crate::windows::fallback::IP_HELPER_SOURCE;
-    use crate::windows::process_trace;
+    use crate::windows::{process_trace, tcpip_trace};
     use ferrisetw::native::EvntraceNativeError;
     use ferrisetw::trace::TraceError;
     use netmetrics_core::DegradeReason;
@@ -624,8 +624,8 @@ mod tests {
     }
 
     impl RunningBackend {
-        /// Starts a backend with DNS on, so it runs all three sessions, and waits until
-        /// one run of this process has all three listed that it did not have before.
+        /// Starts a backend with DNS on, so it runs every session, and waits until one run
+        /// of this process has all of them listed that it did not have before.
         /// Other tests in this process may start sessions of their own meanwhile.
         fn start() -> Self {
             let own = SessionOwnerId::current().expect("this process");
@@ -681,7 +681,7 @@ mod tests {
                     !snapshot_only,
                     "kernel ETW did not start: run this ignored test from an elevated shell"
                 );
-                // A name ends `-<run>-<role>`, and the three roles of a run share its number.
+                // A name ends `-<run>-<role>`, and the sessions of a run share its number.
                 let mut sessions_of_run = HashMap::<String, usize>::new();
                 for name in sessions_of(own) {
                     if let Some(run) = name.rsplit('-').nth(1)
@@ -690,11 +690,15 @@ mod tests {
                         *sessions_of_run.entry(run.to_owned()).or_default() += 1;
                     }
                 }
-                native && sessions_of_run.values().any(|sessions| *sessions == 3)
+                native
+                    && sessions_of_run
+                        .values()
+                        .any(|sessions| *sessions == sessions_per_collector())
             });
             assert!(
                 started,
-                "no run of this process started three sessions: before {before:?}, now {:?}",
+                "no run of this process started {} sessions: before {before:?}, now {:?}",
+                sessions_per_collector(),
                 sessions_of(own)
             );
             backend
@@ -740,6 +744,12 @@ mod tests {
                 "the backend fell back to IP Helper"
             );
         }
+    }
+
+    /// How many sessions a collector with DNS on runs on this system: one for each role,
+    /// but TCPIP's below the build it starts on.
+    fn sessions_per_collector() -> usize {
+        ROLES.len() - usize::from(!tcpip_trace::runs_on_this_system())
     }
 
     /// The running sessions whose names say `owner` started them.
@@ -820,7 +830,7 @@ mod tests {
     }
 
     impl ChildCollector {
-        /// Starts the child and waits until its collector runs all three sessions.
+        /// Starts the child and waits until its collector runs every session.
         fn spawn(test: &str) -> Self {
             // libtest names a unit test by its module path without the crate's name.
             let module = module_path!()
@@ -853,8 +863,8 @@ mod tests {
             collector.expect("ready");
             assert_eq!(
                 sessions_of(collector.owner).len(),
-                3,
-                "the child runs a kernel, a DNS and a process session"
+                sessions_per_collector(),
+                "the child runs a session for each role"
             );
             collector
         }
@@ -901,7 +911,7 @@ mod tests {
         }
     }
 
-    /// Plan test 3: a collector that is killed leaves its three sessions running, and
+    /// Plan test 3: a collector that is killed leaves its sessions running, and
     /// the next collector to start, in another process, stops them.
     #[test]
     #[ignore = "requires Administrator; starts kernel ETW sessions in this process and in a child it kills"]
@@ -911,7 +921,7 @@ mod tests {
         }
         let _alone = one_sweep_test_at_a_time();
         // Held to the end: if an assertion fails before the sweep under test has run, its
-        // drop stops the three sessions the killed child leaves.
+        // drop stops the sessions the killed child leaves.
         let mut child = ChildCollector::spawn(
             "a_killed_collectors_sessions_are_stopped_by_the_next_collector_to_start",
         );
@@ -926,11 +936,11 @@ mod tests {
         );
         assert_eq!(
             sessions_of(owner).len(),
-            3,
+            sessions_per_collector(),
             "ETW sessions outlive the process that started them"
         );
 
-        // Its kernel session starts, then it sweeps, then it starts the other two.
+        // Its kernel session starts, then it sweeps, then it starts the others.
         let backend = RunningBackend::start();
         assert!(
             sessions_end(owner),
@@ -960,7 +970,7 @@ mod tests {
         let stopped = sweep_orphaned_sessions();
         assert_eq!(
             sessions_of(owner).len(),
-            3,
+            sessions_per_collector(),
             "a sweep stopped a running collector's sessions (it reports {stopped} stopped)"
         );
 

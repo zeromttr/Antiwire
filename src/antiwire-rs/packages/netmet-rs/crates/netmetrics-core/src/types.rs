@@ -211,6 +211,11 @@ pub struct ProcessIdentity {
     /// The program's file was unlinked while the process ran it: `executable` is the path
     /// it ran from, which may since name another file or none. Only Linux tells.
     pub replaced: bool,
+    /// What the operating system numbers the process by, unique since boot: on Windows its
+    /// `ProcessSequenceNumber`, which TCPIP's events give for each socket's process. Zero
+    /// when unknown, and on every other platform. On a flow's owner it is the key the
+    /// collector knew for the process when it named the flow, not learnt later.
+    pub start_key: u64,
 }
 
 impl ProcessIdentity {
@@ -289,7 +294,9 @@ pub enum UnknownCause {
     /// No source named the flow's owner.
     NoSource,
     /// The native source is unavailable, and the socket-table fallback that reported the
-    /// flow ([`DegradeReason::SnapshotOnly`]) did not name its owner.
+    /// flow ([`DegradeReason::SnapshotOnly`]) did not name its owner. On Windows also: the
+    /// flow's events named no owner while the backend did not read Microsoft-Windows-TCPIP
+    /// (before build 26100, while its self-test has not passed, or after it failed).
     FallbackMode,
     /// A DNS query a system resolver (`systemd-resolved`, `dnsmasq`, `unbound`, `named`,
     /// `nscd`) sent for whichever process asked it. Only Linux tells, and only of DNS
@@ -396,10 +403,13 @@ pub enum DegradeReason {
         /// Fallback source name.
         source: String,
     },
-    /// A native record did not match its documented schema.
+    /// A native record did not match its documented schema. Reported once per source run,
+    /// for the first such record.
     DecodeError {
         /// Decoder or provider name.
         source: String,
+        /// What the first record that did not match was, and what of it did not.
+        detail: String,
     },
 }
 

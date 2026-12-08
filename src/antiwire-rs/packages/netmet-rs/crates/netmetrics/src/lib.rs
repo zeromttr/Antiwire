@@ -29,6 +29,11 @@ pub use active::{SocketCount, active_connection_count};
 pub use attribution::{
     attribution_stats, dns_event_flush_stats, event_clock_lag, request_dns_event_flush,
 };
+#[cfg(feature = "test-support")]
+pub use collector::journal::{
+    HoldCounts, HoldJournal, HoldRelease, Release as HoldReason, hold_counts, start_hold_journal,
+    take_hold_journal,
+};
 #[cfg(target_os = "linux")]
 pub use collector::system_resolver::is_system_resolver;
 pub use collector::{Collector, FlowConsumer};
