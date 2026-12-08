@@ -1,11 +1,13 @@
 //! Executable paths recorded by the OS at process creation, before a live
-//! image query can lose a race with process exit, and process stops with the
-//! creation time that says which process with a reused PID ended.
+//! image query can lose a race with process exit, spelled as Win32 paths, and
+//! process stops with the creation time that says which process with a reused
+//! PID ended.
 use super::flush::{FlushedTrace, PROCESS_EVENTS};
 use super::orphan_sweep::start_sweeping_orphans;
 use super::session::{
     Buffers, SIDE_TRACE_BUFFER_MB, capture_state, report_decode_error_once, start_trace,
 };
+use crate::device_path::DevicePaths;
 use crate::filetime::{event_unix_ms, filetime_field, filetime_to_unix_ms};
 use crate::process_image::file_name;
 use ferrisetw::EventRecord;
@@ -15,6 +17,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{DegradeReason, ProcessIdentity, ProcessInfo};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
+use std::time::Instant;
 use windows::core::GUID;
 
 /// Microsoft-Windows-Kernel-Process.
@@ -59,6 +62,7 @@ fn provider(sink: &EventSink) -> Provider {
     let sink = sink.clone();
     let mut reported = false;
     let mut lost_since = None;
+    let mut paths = DevicePaths::default();
     Provider::by_guid(PROCESS_GUID)
         .any(PROCESS_KEYWORD)
         .level(PROCESS_LEVEL)
@@ -68,7 +72,7 @@ fn provider(sink: &EventSink) -> Provider {
             PROCESS_RUNDOWN,
         ]))
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
-            let decoded = decode(record, locator).map_err(|unseen| {
+            let decoded = decode(record, locator, &mut paths).map_err(|unseen| {
                 if unseen.is_decode_error() {
                     report_decode_error_once(&sink, &mut reported, "windows-process-image", || {
                         format!("event {} version {}", record.event_id(), record.version())
@@ -160,7 +164,13 @@ fn may_be_a_start(event_id: u16) -> bool {
     event_id != PROCESS_STOP
 }
 
-fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<BackendEvent>, Unseen> {
+/// Decodes a start, a rundown or a stop. A start's image comes as an NT device path, and
+/// is given its Win32 spelling from `paths`.
+fn decode(
+    record: &EventRecord,
+    locator: &SchemaLocator,
+    paths: &mut DevicePaths,
+) -> Result<Option<BackendEvent>, Unseen> {
     let started = match record.event_id() {
         PROCESS_START | PROCESS_RUNDOWN => true,
         PROCESS_STOP => false,
@@ -180,9 +190,10 @@ fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<Backen
         let start_ts = created
             .filter(|time| *time > 0)
             .ok_or(Unseen::Undecodable)?;
-        let executable = parser
+        let image = parser
             .try_parse::<String>("ImageName")
             .map_err(|_| Unseen::Undecodable)?;
+        let executable = paths.win32(&image, Instant::now());
         return started_process(pid, start_ts, executable, parsed_start_key(&parser));
     }
     // A stop carries the stopped process's creation time and its exit time,
@@ -518,15 +529,13 @@ mod tests {
             "{progress:?} after a start created at {}",
             identity.start_ts
         );
-        assert!(identity.executable.starts_with(r"\Device\"));
         assert!(
-            identity.executable.ends_with(
-                executable
-                    .file_name()
-                    .expect("name")
-                    .to_str()
-                    .expect("UTF-8")
-            )
+            identity
+                .executable
+                .eq_ignore_ascii_case(executable.to_str().expect("UTF-8")),
+            "{} is not the Win32 path {}",
+            identity.executable,
+            executable.display()
         );
         println!(
             "exited PID {child_pid}: {} (created {})",

@@ -29,7 +29,7 @@ use std::env::consts::EXE_SUFFIX;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Lines, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -220,36 +220,19 @@ fn join(key: FlowKey) -> Join {
     (k.protocol, k.local_port, k.remote_addr, k.remote_port)
 }
 
-/// Whether `reported` is the truth's path; on Windows, ignoring case. Until the device map
-/// moves into netmetrics, Windows' process session reports the run's volume by its device,
-/// `\Device\HarddiskVolumeN`, so a path there matches only on `volume`, the run's own.
-fn same_path(reported: &str, truth: &str, volume: Option<&str>) -> bool {
-    if !cfg!(windows) {
-        return reported == truth;
+/// Whether `reported` is the truth's path; on Windows, ignoring case.
+fn same_path(reported: &str, truth: &str) -> bool {
+    if cfg!(windows) {
+        reported.eq_ignore_ascii_case(truth)
+    } else {
+        reported == truth
     }
-    let on_volume = || {
-        let tail = truth.split_once(":\\")?.1;
-        Some(reported.eq_ignore_ascii_case(&format!("{}\\{tail}", volume?)))
-    };
-    reported.eq_ignore_ascii_case(truth) || on_volume() == Some(true)
-}
-
-/// The NT device of the volume that holds `dir`, which the process session names it by:
-/// the `\\?\GLOBALROOT\Device\HarddiskVolumeN` through which `dir` opens. `None` off Windows.
-fn volume_of(dir: &Path) -> Option<String> {
-    if !cfg!(windows) {
-        return None;
-    }
-    let tail = dir.to_str()?.split_once(":\\")?.1;
-    let device = |n| format!(r"\Device\HarddiskVolume{n}");
-    let opens = |device: &String| Path::new(&format!(r"\\?\GLOBALROOT{device}\{tail}")).is_dir();
-    (1..100).map(device).find(opens)
 }
 
 /// Scores one event's owner: the PID, then the start time, then the path, or for a bare name
 /// (Windows' rundown and process stops, Linux's exit records) the file name it is cut from.
 /// A helper is a user process, so the kernel owning its flow or question is wrong (#27).
-fn owner_score(truth: &Truth, owner: &Owner, volume: Option<&str>) -> Score {
+fn owner_score(truth: &Truth, owner: &Owner) -> Score {
     let start = truth.started.saturating_sub(START_BEFORE_MS)..=truth.started + START_AFTER_MS;
     let started = |at: u64| at == 0 || start.contains(&at);
     let bare = match owner {
@@ -259,7 +242,7 @@ fn owner_score(truth: &Truth, owner: &Owner, volume: Option<&str>) -> Score {
         Owner::Process(ProcessInfo { identity, .. }) => {
             return match identity.start_ts {
                 at if !started(at) => Score::Wrong,
-                _ if !same_path(&identity.executable, &truth.path, volume) => Score::Wrong,
+                _ if !same_path(&identity.executable, &truth.path) => Score::Wrong,
                 0 => Score::Partial,
                 _ => Score::Correct,
             };
@@ -282,10 +265,10 @@ fn owner_score(truth: &Truth, owner: &Owner, volume: Option<&str>) -> Score {
 /// Scores a DNS question by the owner each event for its name blames: Unknown for another
 /// helper that asked the same name, and otherwise as [`owner_score`] scores a flow's owner;
 /// the worst, or Unknown.
-fn dns_score(truth: &Truth, blamed: &[&Owner], askers: &[u32], volume: Option<&str>) -> Score {
+fn dns_score(truth: &Truth, blamed: &[&Owner], askers: &[u32]) -> Score {
     let score = |owner: &&Owner| match owner.pid() {
         Some(pid) if pid != truth.pid && askers.contains(&pid) => Score::Unknown,
-        _ => owner_score(truth, owner, volume),
+        _ => owner_score(truth, owner),
     };
     blamed.iter().map(score).max().unwrap_or(Score::Unknown)
 }
@@ -294,7 +277,7 @@ fn slice<T>(list: Option<&Vec<T>>) -> &[T] {
     list.map_or(&[], Vec::as_slice)
 }
 
-/// The collector's events and the truth lines, indexed for the join, and the run's volume.
+/// The collector's events and the truth lines, indexed for the join.
 #[derive(Default)]
 struct Index<'a> {
     /// Each event's owner, and whether the event was the close.
@@ -305,7 +288,6 @@ struct Index<'a> {
     askers: HashMap<String, Vec<u32>>,
     /// How each held flow on the endpoints was released.
     releases: HashMap<Join, Vec<&'a HoldRelease>>,
-    volume: Option<String>,
 }
 
 impl<'a> Index<'a> {
@@ -354,13 +336,12 @@ impl<'a> Index<'a> {
             Observed::Dns(name) => {
                 let askers = slice(self.askers.get(name));
                 let blamed = slice(self.blamed.get(name));
-                return dns_score(truth, blamed, askers, self.volume.as_deref());
+                return dns_score(truth, blamed, askers);
             }
         };
         let owners = slice(self.owners.get(&key)).iter();
         let owners = owners.filter(|(_, meta)| self.counts(key, truth, meta));
-        let score =
-            |(_, meta): &(bool, &FlowMeta)| owner_score(truth, &meta.owner, self.volume.as_deref());
+        let score = |(_, meta): &(bool, &FlowMeta)| owner_score(truth, &meta.owner);
         owners.map(score).max().unwrap_or(Score::Unknown)
     }
 
@@ -658,7 +639,6 @@ struct Run {
     nonce: String,
     peer: SocketAddr,
     quota: usize,
-    volume: Option<String>,
 }
 
 impl Drop for Run {
@@ -682,16 +662,11 @@ impl Run {
         fs::create_dir(&dir).expect("create the run directory");
         let exe = std::env::current_exe().expect("this binary's path");
         fs::copy(exe, dir.join("base")).expect("copy this binary");
-        let volume = volume_of(&dir);
-        if cfg!(windows) && volume.is_none() {
-            println!("the run directory's volume is not found: device paths score Wrong");
-        }
         Self {
             dir,
             nonce,
             peer,
             quota,
-            volume,
         }
     }
 
@@ -850,19 +825,13 @@ fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>) {
 
 /// Prints each `Degraded` event, then each case's counts, each under its first Wrong and
 /// Unknown lines explained.
-fn print_table(
-    cases: &[Case],
-    events: &[FlowEvent],
-    journal: &HoldJournal,
-    volume: Option<String>,
-) {
+fn print_table(cases: &[Case], events: &[FlowEvent], journal: &HoldJournal) {
     for event in events {
         if let FlowEvent::Degraded { reason } = event {
             println!("degraded: {reason:?}");
         }
     }
     let mut index = Index::new(events, cases.iter().flat_map(|(_, truths, _)| truths));
-    index.volume = volume;
     if journal.dropped > 0 {
         println!(
             "hold journal: {} flow releases past its bound",
@@ -970,7 +939,7 @@ fn attribution() {
     collector.stop().expect("stop");
     let journal = take_hold_journal();
     let events = events.lock().expect("events");
-    print_table(&cases, &events, &journal, run.volume.clone());
+    print_table(&cases, &events, &journal);
 }
 
 /// PID 40, started at 1 000 000 from `C:\t\h1.exe` (or `/t/h1`), with a TCP flow from
@@ -1006,19 +975,17 @@ fn owner(pid: u32, executable: &str, name: &str, start_ts: u64) -> FlowMeta {
     }
 }
 
-/// The flow scorer through the index: each score, Wrong outranking the rest, volumes, bare
+/// The flow scorer through the index: each score, Wrong outranking the rest, paths, bare
 /// names, neighbouring uses, a dual-stack flow, and a truth line read back from its text.
 #[test]
 fn scorer_scores_flow_owners() {
     let (key, truth, line) = recorded_flow();
     assert_eq!(truth.to_string(), line);
-    let (truths, volume) = ([truth.clone()], Some(r"\Device\HarddiskVolume3".to_owned()));
+    let truths = [truth.clone()];
     let score = |owners: &[FlowMeta]| {
         let opened = |meta: &FlowMeta| FlowEvent::Opened(key, meta.clone());
         let events: Vec<_> = owners.iter().map(opened).collect();
-        let mut index = Index::new(&events, &truths);
-        index.volume = volume.clone();
-        index.score(&truth)
+        Index::new(&events, &truths).score(&truth)
     };
     let at = |meta: &FlowMeta, open_ts| FlowMeta {
         open_ts,
@@ -1052,14 +1019,12 @@ fn scorer_scores_flow_owners() {
         let pair = [right.clone(), wrong];
         assert_eq!(score(&pair), Score::Wrong, "{pair:?}");
     }
-    // The temporary directory's volume is found on Windows, and only there.
-    assert_eq!(volume_of(&temp_root()).is_some(), cfg!(windows));
+    // A path is compared without its case on Windows, and a device path is no Win32 path.
     if cfg!(windows) {
-        let device = r"\Device\HarddiskVolume3\T\H1.EXE";
-        assert_eq!(score(&[owner(40, device, "", 999_900)]), Score::Correct);
-        for elsewhere in [r"\Device\HarddiskVolume4\t\h1.exe", r"D:\t\h1.exe"] {
-            assert_eq!(score(&[owner(40, elsewhere, "", 999_900)]), Score::Wrong);
-        }
+        let upper = truth.path.to_uppercase();
+        assert_eq!(score(&[owner(40, &upper, "", 999_900)]), Score::Correct);
+        let device = r"\Device\HarddiskVolume3\t\h1";
+        assert_eq!(score(&[owner(40, device, "", 999_900)]), Score::Wrong);
     }
     // A bare name of 14 bytes or more may be the start of the file name; a shorter one may not.
     let mut long = truth.clone();
@@ -1070,7 +1035,7 @@ fn scorer_scores_flow_owners() {
         ("attribution-h", Score::Wrong),
     ] {
         let meta = owner(40, bare, "", 0);
-        assert_eq!(owner_score(&long, &meta.owner, None), expected, "{bare}");
+        assert_eq!(owner_score(&long, &meta.owner), expected, "{bare}");
     }
     // Another helper used the same endpoints from 1 000 500. An owner no helper is, opened
     // at 1 000 400, is past the midpoint, so it is that use's, though within a second of

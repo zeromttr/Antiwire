@@ -13,6 +13,7 @@
 //! The crate is empty on any other target.
 #![cfg(windows)]
 
+mod device_path;
 mod divert_error;
 mod dns_block;
 mod dns_bypass;
