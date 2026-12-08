@@ -398,15 +398,16 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_process_is_forgotten_a_minute_after_it_stopped() {
+    fn a_stopped_process_is_forgotten_once_its_retention_has_passed() {
         let identities = ProcessIdentities::new();
         identities.process_started(&process(917_008, CURL_PATH, "curl", 10_000));
         identities.process_stopped(917_008, 20_000);
         assert!(identities.identity_at(917_008, 15_000).is_some());
 
-        // Another process's stop, over a minute later, sweeps the first out.
+        // Another process's stop, longer after than a stopped process is kept, sweeps the
+        // first out.
         identities.process_started(&process(917_009, CURL_PATH, "curl", 10_000));
-        identities.process_stopped(917_009, 20_000 + 61_000);
+        identities.process_stopped(917_009, 20_000 + 16 * 60_000);
         assert_eq!(identities.identity_at(917_008, 15_000), None);
     }
 

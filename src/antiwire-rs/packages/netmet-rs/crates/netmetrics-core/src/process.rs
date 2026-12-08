@@ -5,8 +5,12 @@ use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 /// event that names it may be about a socket some user process owns.
 pub const WINDOWS_SYSTEM_PID: u32 = 4;
 
-/// How long a stopped process stays in the table, for its events that arrive late.
-const RETENTION_MS: u64 = 60_000;
+/// How long a stopped process stays in the table, for its events that arrive late. A
+/// source of flows can fall well behind the source of process events: on one host the
+/// kernel session's flows arrived 98 seconds after the processes that opened them had
+/// stopped, and a minute's retention left them with no process to be named for. A host
+/// that starts ten processes a second holds some nine thousand stopped ones at this length.
+const RETENTION_MS: u64 = 15 * 60_000;
 /// How far an event may be timed after its process stopped, or before it started: the
 /// clocks of different sources disagree by that much.
 pub const PROCESS_CLOCK_SKEW_MS: u64 = 1_000;
@@ -207,8 +211,8 @@ pub enum StopOutcome {
     Stale,
 }
 
-/// The processes that have had each PID: the latest two, each kept for a minute after it
-/// stops, so an event that arrives late is still attributed to the process that ran when it
+/// The processes that have had each PID: the latest few, each kept for a quarter of an hour
+/// after it stops, so an event that arrives late is still attributed to the process that ran when it
 /// happened rather than to the one that has the PID now.
 ///
 /// A process is known by its creation time, so every source must give one process the same
@@ -494,7 +498,7 @@ impl ProcessTable {
             })
     }
 
-    /// Removes the processes that stopped more than a minute before `now`, and returns how
+    /// Removes the processes that stopped longer than the retention before `now`, and returns how
     /// many it removed.
     pub fn sweep(&mut self, now: u64) -> usize {
         let mut removed = 0;
@@ -767,24 +771,24 @@ mod tests {
             table.at(42, 1_031).is_none(),
             "the enriched process stays stopped"
         );
-        assert_eq!(table.sweep(60_030), 0);
+        assert_eq!(table.sweep(30 + RETENTION_MS), 0);
         assert_eq!(
-            table.sweep(60_031),
+            table.sweep(31 + RETENTION_MS),
             1,
             "enrichment cannot restart the retention"
         );
     }
 
     #[test]
-    fn a_stopped_process_answers_for_a_second_and_stays_for_a_minute() {
+    fn a_stopped_process_answers_for_a_second_and_stays_for_the_retention() {
         let mut table = ProcessTable::new(4);
         table.started(process(7, 10));
         table.stopped_with_identity(7, 20, None);
         assert!(table.at(7, 1_020).is_some());
         assert!(table.at(7, 1_021).is_none());
         assert!(table.at(7, 9).is_some(), "a second before it started");
-        assert_eq!(table.sweep(60_020), 0);
-        assert_eq!(table.sweep(60_021), 1);
+        assert_eq!(table.sweep(20 + RETENTION_MS), 0);
+        assert_eq!(table.sweep(21 + RETENTION_MS), 1);
         assert!(table.entries.is_empty());
     }
 

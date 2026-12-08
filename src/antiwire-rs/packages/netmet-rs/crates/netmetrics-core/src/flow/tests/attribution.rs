@@ -811,10 +811,10 @@ fn a_keyed_flow_keeps_its_name_when_its_pid_is_reused_after_its_process_is_dropp
     );
     assert!(table.name_by_start_key(key(1), 42, 7, &processes).is_none());
     processes.stopped_with_identity(42, 2_000, None);
-    assert_eq!(processes.sweep(100_000), 1);
+    assert_eq!(processes.sweep(2_000_000), 1);
     processes.started(ProcessInfo {
         pid: 42,
-        identity: with_key(&program("/bin/reuser", "reuser", 100_000), 9),
+        identity: with_key(&program("/bin/reuser", "reuser", 2_000_000), 9),
     });
     assert_eq!(table.update_process(42, &processes), []);
     assert_eq!(owner(&table, key(1)), running(42, &opener));
