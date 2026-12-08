@@ -4,11 +4,11 @@ use super::attribution::{
     application_identity, attributable_process_start_ts, closed_owner_kind, is_unknown_attribution,
     should_upgrade_cookie, takes_owner,
 };
-use super::persistence::protocol_label;
 use super::FlowTracker;
 use super::{ActiveFlow, NameLookup, CLOSED_APP_BYTES_CAP, RECEIVE_BATCH_LIMIT};
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
+use crate::processor::protocol_label;
 use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
 use crate::timestamps::{from_unix_ms, unix_ms};
@@ -412,7 +412,7 @@ impl<S: FlowStore> FlowTracker<S> {
         flow.last_seen = OffsetDateTime::now_utc();
         self.closed_owners[closed_owner_kind(&flow.app_path, &flow.app_name)]
             .fetch_add(1, Ordering::Relaxed);
-        self.queue_log(key, &flow, true);
+        self.queue_closing_log(key, &flow);
     }
 
     /// The application `meta` names for the flow at `key`, with its name normalized, and the

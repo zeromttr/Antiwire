@@ -426,14 +426,17 @@ impl<S: FlowStore> FlowTracker<S> {
         }
     }
 
-    pub(super) fn queue_log(&self, key: FlowKey, flow: &ActiveFlow, closing: bool) {
+    /// Queues the last log of a flow that has closed. It always queues: a fully
+    /// flushed connection still has to record its end, even when the final
+    /// delta is empty.
+    pub(super) fn queue_closing_log(&self, key: FlowKey, flow: &ActiveFlow) {
         if let Some(attribution) = attribution_update(flow) {
             self.queue_attribution(attribution);
         }
         let delta_sent = flow.bytes_sent.saturating_sub(flow.persisted_sent);
         let delta_received = flow.bytes_received.saturating_sub(flow.persisted_received);
         let mut log = Self::build_connection_log(flow);
-        log.is_close = closing;
+        log.is_close = true;
 
         if let Some(processor) = &self.processor {
             // The last log for the row: look once more unless the name is final.
@@ -458,28 +461,14 @@ impl<S: FlowStore> FlowTracker<S> {
                 &mut log,
             );
             processor.publish_closed_flow(&flow.app_path, &flow.app_name, &log);
-            if closing {
-                processor.await_final_name(
-                    flow.pid,
-                    key.remote_addr,
-                    &flow.app_name,
-                    opening(flow),
-                    naming,
-                    &log,
-                );
-            }
-        }
-
-        let domain_changed = log.dst_domain != flow.persisted_domain;
-        // A close always queues: a fully flushed connection still has to record
-        // its end, even when the final delta is empty.
-        if delta_sent == 0
-            && delta_received == 0
-            && flow.db_row_created
-            && !domain_changed
-            && !closing
-        {
-            return;
+            processor.await_final_name(
+                flow.pid,
+                key.remote_addr,
+                &flow.app_name,
+                opening(flow),
+                naming,
+                &log,
+            );
         }
 
         log.bytes_sent = i64::try_from(delta_sent).unwrap_or(i64::MAX);
@@ -630,7 +619,7 @@ impl<S: FlowStore> FlowTracker<S> {
             blocklist_names: String::new(),
             conn_id: conn_id_to_i64(flow.conn_id),
             conn_pid: pid_to_i32(flow.open_pid),
-            // Set by `queue_log` when this flush finalizes a closed flow.
+            // Set by `queue_closing_log` for the log that ends a closed flow.
             is_close: false,
             replace_domain: false,
         }
@@ -709,13 +698,6 @@ fn established_tcp(since: Instant) -> Option<netmetrics_core::SocketOwnerSnapsho
         Ok(snapshot) => Some(snapshot.owners().clone()),
         Err(Pending::ScanFailed) => None,
         Err(_) => Some(netmetrics::socket_owner_snapshot_for(Protocol::Tcp)),
-    }
-}
-
-pub(super) fn protocol_label(protocol: Protocol) -> &'static str {
-    match protocol {
-        Protocol::Tcp => "TCP",
-        Protocol::Udp => "UDP",
     }
 }
 

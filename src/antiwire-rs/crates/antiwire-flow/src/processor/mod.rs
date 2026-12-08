@@ -438,7 +438,8 @@ impl ReportedOwner {
     }
 }
 
-fn protocol_label(protocol: Protocol) -> &'static str {
+/// The protocol name a connection log stores.
+pub(crate) fn protocol_label(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::Tcp => "TCP",
         Protocol::Udp => "UDP",
