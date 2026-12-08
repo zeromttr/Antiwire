@@ -1,5 +1,5 @@
 use crate::{ProcessIdentity, ProcessInfo};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, hash_map::Entry};
 
 #[derive(Clone, Debug)]
 struct ProcessEntry {
@@ -82,7 +82,16 @@ impl ProcessTable {
             self.evict_one();
         }
         if let Some(previous) = self.entries.remove(&process.pid) {
-            self.remove_index(process.pid, &previous);
+            if let Some(stop_ts) = previous.stop_ts {
+                self.stopped.remove(&(
+                    stop_ts.saturating_add(self.grace_ms),
+                    previous.generation,
+                    process.pid,
+                ));
+            } else {
+                self.active
+                    .remove(&(previous.identity.start_ts, previous.generation, process.pid));
+            }
         }
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
@@ -175,13 +184,14 @@ impl ProcessTable {
             let Some((_, generation, pid)) = self.stopped.pop_first() else {
                 break;
             };
-            if self.entries.get(&pid).is_some_and(|entry| {
-                entry.generation == generation
-                    && entry
-                        .stop_ts
-                        .is_some_and(|stop_ts| now.saturating_sub(stop_ts) > self.grace_ms)
-            }) {
-                self.entries.remove(&pid);
+            if let Entry::Occupied(entry) = self.entries.entry(pid)
+                && entry.get().generation == generation
+                && entry
+                    .get()
+                    .stop_ts
+                    .is_some_and(|stop_ts| now.saturating_sub(stop_ts) > self.grace_ms)
+            {
+                entry.remove();
             }
         }
         before - self.entries.len()
@@ -193,48 +203,17 @@ impl ProcessTable {
         self.entries.contains_key(&pid)
     }
 
-    /// Returns the number of retained PID rows.
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns true when no PID rows are retained.
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     fn evict_one(&mut self) {
-        while let Some((_, generation, pid)) = self.stopped.pop_first() {
-            if self
-                .entries
-                .get(&pid)
-                .is_some_and(|entry| entry.generation == generation && entry.stop_ts.is_some())
-            {
-                self.entries.remove(&pid);
-                return;
+        for (index, stopped) in [(&mut self.stopped, true), (&mut self.active, false)] {
+            while let Some((_, generation, pid)) = index.pop_first() {
+                if let Entry::Occupied(entry) = self.entries.entry(pid)
+                    && entry.get().generation == generation
+                    && entry.get().stop_ts.is_some() == stopped
+                {
+                    entry.remove();
+                    return;
+                }
             }
-        }
-        while let Some((_, generation, pid)) = self.active.pop_first() {
-            if self
-                .entries
-                .get(&pid)
-                .is_some_and(|entry| entry.generation == generation && entry.stop_ts.is_none())
-            {
-                self.entries.remove(&pid);
-                return;
-            }
-        }
-    }
-
-    fn remove_index(&mut self, pid: u32, entry: &ProcessEntry) {
-        if let Some(stop_ts) = entry.stop_ts {
-            self.stopped
-                .remove(&(stop_ts.saturating_add(self.grace_ms), entry.generation, pid));
-        } else {
-            self.active
-                .remove(&(entry.identity.start_ts, entry.generation, pid));
         }
     }
 }
@@ -315,7 +294,7 @@ mod tests {
         assert!(table.resolve_ref(7, 120).is_some());
         assert!(table.resolve_ref(7, 121).is_none());
         assert_eq!(table.sweep(121), 1);
-        assert!(table.is_empty());
+        assert!(table.entries.is_empty());
     }
 
     #[test]
@@ -346,7 +325,7 @@ mod tests {
             table.started(process(7, start_ts));
             table.stopped_with_identity(7, start_ts + 1, None);
         }
-        assert_eq!(table.len(), 1);
+        assert_eq!(table.entries.len(), 1);
         assert!(table.active.is_empty());
         assert_eq!(table.stopped.len(), 1);
     }
@@ -392,7 +371,7 @@ mod tests {
                 start_ts: 0,
             }),
         );
-        assert!(table.is_empty());
+        assert!(table.entries.is_empty());
     }
 
     #[test]
@@ -408,7 +387,7 @@ mod tests {
             }),
         );
 
-        assert!(table.is_empty());
+        assert!(table.entries.is_empty());
     }
 
     #[test]

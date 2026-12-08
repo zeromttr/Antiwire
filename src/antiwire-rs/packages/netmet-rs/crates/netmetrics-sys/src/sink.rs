@@ -104,7 +104,18 @@ impl OrderedQueue {
     }
 
     fn push(&self, event: BackendEvent) -> Result<(), BackendEvent> {
-        let control = is_control_event(&event);
+        let control = matches!(
+            event,
+            BackendEvent::Opened { .. }
+                | BackendEvent::CookieResolved { .. }
+                | BackendEvent::Closed { .. }
+                | BackendEvent::Finishing { .. }
+                | BackendEvent::LocalEndpointClosed { .. }
+                | BackendEvent::ProcessStarted(_)
+                | BackendEvent::ProcessStopped { .. }
+                | BackendEvent::Degraded(_)
+                | BackendEvent::Restored { .. }
+        );
         let class = self.class(control);
         if !class.try_reserve() {
             return Err(event);
@@ -257,21 +268,6 @@ impl EventSink {
             }
         }
     }
-}
-
-fn is_control_event(event: &BackendEvent) -> bool {
-    matches!(
-        event,
-        BackendEvent::Opened { .. }
-            | BackendEvent::CookieResolved { .. }
-            | BackendEvent::Closed { .. }
-            | BackendEvent::Finishing { .. }
-            | BackendEvent::LocalEndpointClosed { .. }
-            | BackendEvent::ProcessStarted(_)
-            | BackendEvent::ProcessStopped { .. }
-            | BackendEvent::Degraded(_)
-            | BackendEvent::Restored { .. }
-    )
 }
 
 #[cfg(test)]

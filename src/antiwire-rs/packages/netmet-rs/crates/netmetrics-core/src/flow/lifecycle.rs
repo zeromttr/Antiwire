@@ -3,8 +3,8 @@
 use super::{FlowEntry, FlowTable, UpsertOutcome};
 use crate::socket::wildcards_covering;
 use crate::{FlowKey, FlowMeta, FlowRecord, ProcessIdentity, Protocol, SocketCookie};
+use std::collections::hash_map::Entry;
 use std::net::IpAddr;
-use std::sync::Arc;
 
 impl FlowTable {
     /// Inserts or refreshes an open flow.
@@ -20,28 +20,71 @@ impl FlowTable {
         cookie: Option<SocketCookie>,
         timestamp: u64,
     ) -> UpsertOutcome {
-        let superseded = self.take_superseded(key, cookie);
-        if superseded.is_none() && self.entries.contains_key(&key) {
-            let generation = Self::next_generation(&mut self.generation);
-            if let Some(entry) = self.entries.get_mut(&key) {
+        self.upsert(key, pid, process, cookie, timestamp, true)
+    }
+
+    /// Records a byte observation and applies any PID/process attribution it carries,
+    /// borrowing the process identity from an attribution cache. The table keeps no byte
+    /// totals: the observation refreshes the row, under `key` or else under its reverse
+    /// orientation (UDP Recv, or a TCP event that missed Connect), or opens it at
+    /// `timestamp` as an unattributed row if lifecycle arrived out of order.
+    ///
+    /// Unlike [`FlowTable::open`], refreshing a row leaves the time it opened alone. A
+    /// contradicting cookie splits the old identity, and the observation belongs to the
+    /// replacement. Inferred opens adopt the cookie.
+    pub fn add_attributed_bytes_ref(
+        &mut self,
+        key: FlowKey,
+        pid: u32,
+        process: Option<&ProcessIdentity>,
+        timestamp: u64,
+        cookie: Option<SocketCookie>,
+    ) -> UpsertOutcome {
+        self.upsert(key, pid, process, cookie, timestamp, false)
+    }
+
+    /// Refreshes the row at `key`, or unless `refresh_open` at its reverse when only that is
+    /// tracked: owner, process and cookie when they improve, and an earlier open time when
+    /// `refresh_open`. A row `cookie` contradicts (a missing cookie never does) is superseded:
+    /// a new row opens at `timestamp` in its place, as it does for an untracked `key`.
+    fn upsert(
+        &mut self,
+        key: FlowKey,
+        pid: u32,
+        process: Option<&ProcessIdentity>,
+        cookie: Option<SocketCookie>,
+        timestamp: u64,
+        refresh_open: bool,
+    ) -> UpsertOutcome {
+        let superseded = match self.entries.entry(key) {
+            Entry::Occupied(occupied)
+                if occupied
+                    .get()
+                    .meta
+                    .cookie
+                    .zip(cookie)
+                    .is_some_and(|(stored, incoming)| stored.contradicts(incoming)) =>
+            {
+                Some(occupied.remove().record(key))
+            }
+            Entry::Occupied(mut occupied) => {
+                let entry = occupied.get_mut();
                 let pid_changed = pid != 0 && entry.meta.pid == 0;
                 let process_changed = Self::should_update_process(&entry.meta, pid, process);
                 let cookie_learned = Self::should_upgrade_cookie(entry.meta.cookie, cookie);
-                let open_ts = entry.meta.open_ts.min(timestamp);
-                if pid_changed || process_changed || cookie_learned || open_ts != entry.meta.open_ts
-                {
-                    let meta = Arc::make_mut(&mut entry.meta);
-                    if pid_changed {
-                        meta.pid = pid;
-                    }
-                    if process_changed {
-                        meta.process = process.cloned();
-                    }
-                    if cookie_learned {
-                        meta.cookie = cookie;
-                    }
-                    meta.open_ts = open_ts;
+                if pid_changed {
+                    entry.meta.pid = pid;
                 }
+                if process_changed {
+                    entry.meta.process = process.cloned();
+                }
+                if cookie_learned {
+                    entry.meta.cookie = cookie;
+                }
+                if refresh_open {
+                    entry.meta.open_ts = entry.meta.open_ts.min(timestamp);
+                }
+                let generation = Self::next_generation(&mut self.generation);
                 entry.generation = generation;
                 self.record_access(key, generation);
                 return UpsertOutcome {
@@ -53,24 +96,29 @@ impl FlowTable {
                     superseded: None,
                 };
             }
-        }
+            Entry::Vacant(_) => {
+                if !refresh_open && self.entries.contains_key(&key.reverse()) {
+                    return self.upsert(key.reverse(), pid, process, cookie, timestamp, false);
+                }
+                None
+            }
+        };
 
-        // As in `should_update_process`: a process created after the flow
-        // opened is a later holder of the PID, not the flow's owner.
-        let process = process
-            .filter(|process| process.start_ts <= timestamp)
-            .cloned();
         let evicted = self.ensure_capacity();
         let generation = Self::next_generation(&mut self.generation);
         self.entries.insert(
             key,
             FlowEntry {
-                meta: Arc::new(FlowMeta {
+                meta: FlowMeta {
                     pid,
-                    process,
+                    // As in `should_update_process`: a process created after the flow
+                    // opened is a later holder of the PID, not the flow's owner.
+                    process: process
+                        .filter(|process| process.start_ts <= timestamp)
+                        .cloned(),
                     open_ts: timestamp,
                     cookie,
-                }),
+                },
                 generation,
                 finishing: false,
             },
@@ -99,39 +147,11 @@ impl FlowTable {
         timestamp: u64,
     ) -> Option<UpsertOutcome> {
         let key = self.resolve_existing_key(key);
-        if !self.entries.contains_key(&key) {
-            return None;
-        }
         // `pid` matters most when the cookie contradicts: the replacement row would otherwise
         // start unattributed even though the caller knows who owns the new socket.
-        Some(self.open(key, pid, None, Some(cookie), timestamp))
-    }
-
-    /// Removes and closes the row at `key` when `cookie` proves it is a different socket.
-    ///
-    /// Returns `None` whenever either side is unknown, so a missing cookie never splits a
-    /// flow.
-    fn take_superseded(
-        &mut self,
-        key: FlowKey,
-        cookie: Option<SocketCookie>,
-    ) -> Option<FlowRecord> {
-        let incoming = cookie?;
-        let stored = self.entries.get(&key)?.meta.cookie?;
-        if !stored.contradicts(incoming) {
-            return None;
-        }
-        self.entries.remove(&key).map(|entry| entry.record(key))
-    }
-
-    pub(super) fn cookie_contradicts_stored(
-        stored: Option<SocketCookie>,
-        incoming: Option<SocketCookie>,
-    ) -> bool {
-        match (stored, incoming) {
-            (Some(stored), Some(incoming)) => stored.contradicts(incoming),
-            _ => false,
-        }
+        self.entries
+            .contains_key(&key)
+            .then(|| self.open(key, pid, None, Some(cookie), timestamp))
     }
 
     /// Closes every flow whose local bind matches `protocol`, `local_addr`, and `local_port`.

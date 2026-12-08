@@ -50,8 +50,30 @@ pub(super) fn spawn(
             "dns_filter.bpf.o is neither beside the accounting object nor installed",
         )
     })?;
-    let socket = open_packet_socket()?;
-    let filter = load_dns_filter(filter_object, &socket)?;
+    // A nonblocking packet socket for every protocol, in both directions. `SOCK_DGRAM` hands
+    // over each packet from its network header, whichever way it travels.
+    //
+    // packet(7): a socket opened for `ETH_P_ALL` receives every protocol, and it is the only
+    // kind handed the packets this host sends: the kernel offers those only to the taps
+    // registered for all protocols (`dev_queue_xmit_nit` in `net/core/dev.c`). A socket for
+    // one protocol sees a query arrive but never leave. The protocol is in network byte
+    // order.
+    let all_protocols = u16::try_from(libc::ETH_P_ALL)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ETH_P_ALL is not 16 bits"))?;
+    let socket = Socket::new(
+        Domain::PACKET,
+        Type::DGRAM.nonblocking(),
+        Some(i32::from(all_protocols.to_be()).into()),
+    )
+    .map(OwnedFd::from)?;
+    let mut filter = aya::Ebpf::load_file(filter_object).map_err(io::Error::other)?;
+    let program: &mut aya::programs::SocketFilter = filter
+        .program_mut("dns_packet_filter")
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing dns_packet_filter"))?
+        .try_into()
+        .map_err(io::Error::other)?;
+    program.load().map_err(io::Error::other)?;
+    program.attach(&socket).map_err(io::Error::other)?;
     let stop = Arc::new(AtomicBool::new(false));
     let thread = {
         let stop = Arc::clone(&stop);
@@ -185,7 +207,7 @@ impl DnsOwners {
     }
 
     fn refresh(&mut self) {
-        self.snapshot = super::socket_owner_snapshot();
+        self.snapshot = super::socket_owner_scan(None).owners;
         self.refreshed = Some(Instant::now());
     }
 
@@ -205,38 +227,6 @@ impl DnsOwners {
         }
         0
     }
-}
-
-/// Opens a nonblocking packet socket for every protocol, in both directions. `SOCK_DGRAM`
-/// hands over each packet from its network header, whichever way it travels.
-///
-/// packet(7): a socket opened for `ETH_P_ALL` receives every protocol, and it is the only
-/// kind handed the packets this host sends: the kernel offers those only to the taps
-/// registered for all protocols (`dev_queue_xmit_nit` in `net/core/dev.c`). A socket for
-/// one protocol sees a query arrive but never leave. The protocol is in network byte
-/// order.
-fn open_packet_socket() -> io::Result<OwnedFd> {
-    let all_protocols = u16::try_from(libc::ETH_P_ALL)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ETH_P_ALL is not 16 bits"))?;
-    Socket::new(
-        Domain::PACKET,
-        Type::DGRAM.nonblocking(),
-        Some(i32::from(all_protocols.to_be()).into()),
-    )
-    .map(OwnedFd::from)
-}
-
-fn load_dns_filter(path: &Path, socket: &OwnedFd) -> io::Result<aya::Ebpf> {
-    use aya::programs::SocketFilter;
-    let mut bpf = aya::Ebpf::load_file(path).map_err(io::Error::other)?;
-    let program: &mut SocketFilter = bpf
-        .program_mut("dns_packet_filter")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing dns_packet_filter"))?
-        .try_into()
-        .map_err(io::Error::other)?;
-    program.load().map_err(io::Error::other)?;
-    program.attach(socket).map_err(io::Error::other)?;
-    Ok(bpf)
 }
 
 #[cfg(test)]

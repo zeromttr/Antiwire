@@ -31,8 +31,6 @@ const EVENT_FLOW_ESTABLISHED: u32 = 1;
 const EVENT_FLOW_DELETED: u32 = 2;
 const FLAG_SNIFF: u64 = 0x0001;
 const FLAG_RECV_ONLY: u64 = 0x0004;
-const PROTOCOL_TCP: u8 = 6;
-const PROTOCOL_UDP: u8 = 17;
 
 /// FLOW-layer listener. Dropping it unblocks the receive thread and closes the handle.
 pub(crate) struct FlowListener {
@@ -281,11 +279,7 @@ fn process_id(address: &DivertAddress) -> u32 {
 
 /// Builds a flow key from a FLOW-layer address. IPv4 values arrive as mapped IPv6.
 fn flow_key_from_address(address: &DivertAddress) -> Option<FlowKey> {
-    let protocol = match address.data[56] {
-        PROTOCOL_TCP => Protocol::Tcp,
-        PROTOCOL_UDP => Protocol::Udp,
-        _ => return None,
-    };
+    let protocol = Protocol::from_ip_number(address.data[56])?;
     let local_addr = address_from_words(&read_words(address.data[20..].first_chunk()?))?;
     let remote_addr = address_from_words(&read_words(address.data[36..].first_chunk()?))?;
     let local_port = u16::from_ne_bytes(*address.data[52..].first_chunk()?);
@@ -295,9 +289,9 @@ fn flow_key_from_address(address: &DivertAddress) -> Option<FlowKey> {
     }
     Some(FlowKey {
         protocol,
-        local_addr: canonicalize_ip(local_addr),
+        local_addr,
         local_port,
-        remote_addr: canonicalize_ip(remote_addr),
+        remote_addr,
         remote_port,
     })
 }
@@ -318,12 +312,9 @@ fn address_from_words(words: &[u32; 4]) -> Option<std::net::IpAddr> {
     if value == 0 {
         return None;
     }
-    let address = std::net::Ipv6Addr::from(value);
-    Some(
-        address
-            .to_ipv4_mapped()
-            .map_or(std::net::IpAddr::V6(address), std::net::IpAddr::V4),
-    )
+    Some(canonicalize_ip(std::net::IpAddr::V6(
+        std::net::Ipv6Addr::from(value),
+    )))
 }
 
 fn lock_cache(cache: &Mutex<FlowOwnerCache>) -> std::sync::MutexGuard<'_, FlowOwnerCache> {

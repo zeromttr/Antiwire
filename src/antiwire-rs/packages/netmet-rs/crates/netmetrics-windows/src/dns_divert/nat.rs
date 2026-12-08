@@ -118,11 +118,7 @@ impl NatTable {
             return Some(key.port);
         }
         let (port, reservation) = (0..=(u16::MAX - 49_152)).find_map(|_| {
-            let port = if self.next_port < 49_152 {
-                49_152
-            } else {
-                self.next_port
-            };
+            let port = self.next_port.max(49_152);
             self.next_port = port.wrapping_add(1);
             let key = NatKey {
                 tcp: original.tcp,
@@ -166,10 +162,7 @@ impl NatTable {
         now: Instant,
     ) -> Option<LocalEndpoint> {
         self.expire(now);
-        let tcp = match protocol {
-            Protocol::Tcp => true,
-            Protocol::Udp => false,
-        };
+        let tcp = protocol == Protocol::Tcp;
         let entry = self
             .entries
             .get(&NatKey {

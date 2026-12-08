@@ -15,8 +15,6 @@ use netmetrics_core::{
 };
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 const DNS_CLIENT_GUID: &str = "1c95126e-7eea-49a9-a3fe-a378b03ddb4d";
 
@@ -58,26 +56,9 @@ pub(super) const DNS_CLIENT_EVENT_IDS: [u16; 25] = [
 /// A running DNS-Client trace and the thread that flushes it on request. Dropping it stops
 /// both.
 pub(super) struct DnsTrace {
-    flusher: Option<DnsFlusher>,
-    trace: RunningTrace<UserTrace>,
-}
-
-impl Drop for DnsTrace {
-    fn drop(&mut self) {
-        // Stop flushing before the session the flusher names is stopped.
-        drop(self.flusher.take());
-    }
-}
-
-impl DnsTrace {
-    pub(super) fn processing_result(&self) -> Option<Result<(), String>> {
-        self.trace.processing_result()
-    }
-
-    /// Reports the events the session lost since the last report.
-    pub(super) fn report_losses(&mut self, sink: &EventSink) {
-        self.trace.report_losses(sink);
-    }
+    // Declared before `trace` so it stops flushing before the session it names is stopped.
+    _flusher: Option<DnsFlusher>,
+    pub(super) trace: RunningTrace<UserTrace>,
 }
 
 /// Starts the DNS-Client trace. When no more sessions can enable the provider, it stops the
@@ -92,25 +73,23 @@ pub(super) fn start_dns_trace(name: &str, sink: &EventSink) -> Result<DnsTrace, 
         )
     })?;
     Ok(DnsTrace {
-        flusher: DnsFlusher::start(name),
+        _flusher: DnsFlusher::start(name),
         trace,
     })
 }
 
 /// The DNS-Client provider, with a callback that decodes its events into `sink`.
 fn dns_provider(sink: &EventSink) -> Provider {
-    let decode_errors = Arc::new(AtomicU64::new(0));
-    let callback_errors = Arc::clone(&decode_errors);
+    let mut reported = false;
     let sink = sink.clone();
     let mut recovery = DnsCallerRecovery::default();
-    let callback = move |record: &EventRecord, locator: &SchemaLocator| {
-        if decode_dns_events(record, locator, &mut recovery, &sink).is_err() {
-            report_decode_error_once(&sink, &callback_errors, "windows-dns-client");
-        }
-    };
     Provider::by_guid(DNS_CLIENT_GUID)
         .add_filter(EventFilter::ByEventIds(DNS_CLIENT_EVENT_IDS.to_vec()))
-        .add_callback(callback)
+        .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
+            if decode_dns_events(record, locator, &mut recovery, &sink).is_err() {
+                report_decode_error_once(&sink, &mut reported, "windows-dns-client");
+            }
+        })
         .build()
 }
 
@@ -155,11 +134,9 @@ fn decode_dns_events(
 
     let caller = classify_dns_caller(event_id, record.version(), record.process_id(), client_pid);
 
-    let activity_guid = record.activity_id();
-    let activity_id = if activity_guid.to_u128() != 0 {
-        Some(activity_guid.to_u128().to_le_bytes())
-    } else {
-        None
+    let activity_id = match record.activity_id().to_u128() {
+        0 => None,
+        id => Some(id.to_le_bytes()),
     };
 
     let query_blob = parser
@@ -220,7 +197,7 @@ fn decode_dns_events(
         ttl_ms,
         timestamp,
     };
-    for resolution in recovery.observe(observation) {
+    if let Some(resolution) = recovery.observe(&observation) {
         sink.emit(BackendEvent::DnsResolved {
             pid: resolution.pid,
             query: resolution.query,

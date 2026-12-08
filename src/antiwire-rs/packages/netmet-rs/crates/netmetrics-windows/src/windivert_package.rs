@@ -14,7 +14,6 @@
 //! once they are out.
 
 use std::fs;
-use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -131,8 +130,9 @@ fn lock_verified_file(path: &Path, expected_hash: &str) -> Result<fs::File, Unve
                 Unverified::Wrong(detail)
             }
         })?;
-    let hash = hash_file(&mut file).map_err(Unverified::Wrong)?;
-    if hash != expected_hash {
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|error| Unverified::Wrong(error.to_string()))?;
+    if format!("{:x}", hasher.finalize()) != expected_hash {
         return Err(Unverified::Wrong(format!(
             "{} does not match the official SHA-256",
             path.display()
@@ -226,19 +226,6 @@ fn extract_official_files(archive: &[u8], directory: &Path) -> Result<(), String
 
 fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
-}
-
-fn hash_file(file: &mut fs::File) -> Result<String, String> {
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 8 * 1024];
-    loop {
-        let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(format!("{:x}", hasher.finalize()))
 }
 
 #[cfg(test)]

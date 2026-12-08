@@ -72,7 +72,11 @@ impl FlowListening {
             if enabled {
                 self.turn_on(sink);
             } else {
-                self.turn_off();
+                // Dropping the listener joins the receive thread and withdraws its owner
+                // feed. The thread that runs the starts is kept: dropping it would wait for
+                // a download under way.
+                self.listener = None;
+                self.forget_owners();
             }
         }
         if !enabled {
@@ -146,14 +150,6 @@ impl FlowListening {
         if let Some(starter) = &mut self.starter {
             starter.request();
         }
-    }
-
-    /// Closes the listener. Dropping it joins the receive thread and withdraws its owner
-    /// feed. The thread that runs the starts is kept: dropping it would wait for a
-    /// download under way.
-    fn turn_off(&mut self) {
-        self.listener = None;
-        self.forget_owners();
     }
 
     /// Empties the cache a listener that has stopped recorded into. The flows it did not

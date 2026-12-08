@@ -14,7 +14,7 @@ fn put_address(bytes: &mut [u8], address: std::net::IpAddr) {
     }
 }
 
-fn address(protocol: u8, local_port: u16, remote_port: u16, local: [u8; 4]) -> DivertAddress {
+fn address(protocol: Protocol, local_port: u16, remote_port: u16, local: [u8; 4]) -> DivertAddress {
     let mut data = [0u8; 64];
     put_address(&mut data[20..36], std::net::Ipv4Addr::from(local).into());
     put_address(
@@ -23,7 +23,7 @@ fn address(protocol: u8, local_port: u16, remote_port: u16, local: [u8; 4]) -> D
     );
     data[52..54].copy_from_slice(&local_port.to_ne_bytes());
     data[54..56].copy_from_slice(&remote_port.to_ne_bytes());
-    data[56] = protocol;
+    data[56] = protocol.ip_number();
     data[16..20].copy_from_slice(&77u32.to_ne_bytes());
     DivertAddress {
         timestamp: 0,
@@ -44,25 +44,25 @@ fn kernel_ticks_convert_to_the_instant_they_name() {
 
 #[test]
 fn only_an_owned_established_flow_feeds_endpoint_owners() {
-    let established = address(PROTOCOL_UDP, 50_002, 53, [127, 0, 0, 1]);
+    let established = address(Protocol::Udp, 50_002, 53, [127, 0, 0, 1]);
     let (key, pid) = established_owner(&established).expect("established");
     assert_eq!(
         (key.local_port, key.protocol, pid),
         (50_002, Protocol::Udp, 77)
     );
 
-    let mut deleted = address(PROTOCOL_UDP, 50_002, 53, [127, 0, 0, 1]);
+    let mut deleted = address(Protocol::Udp, 50_002, 53, [127, 0, 0, 1]);
     deleted.layer_event = EVENT_FLOW_DELETED << 8;
     assert!(established_owner(&deleted).is_none());
 
-    let mut kernel = address(PROTOCOL_UDP, 50_002, 53, [127, 0, 0, 1]);
+    let mut kernel = address(Protocol::Udp, 50_002, 53, [127, 0, 0, 1]);
     kernel.data[16..20].copy_from_slice(&0u32.to_ne_bytes());
     assert!(established_owner(&kernel).is_none());
 }
 
 #[test]
 fn flow_address_decodes_mapped_ipv4_and_host_ports() {
-    let key = flow_key_from_address(&address(PROTOCOL_TCP, 50_000, 443, [198, 51, 100, 8]))
+    let key = flow_key_from_address(&address(Protocol::Tcp, 50_000, 443, [198, 51, 100, 8]))
         .expect("tcp flow");
     assert_eq!(key.protocol, Protocol::Tcp);
     assert_eq!(
@@ -71,7 +71,9 @@ fn flow_address_decodes_mapped_ipv4_and_host_ports() {
     );
     assert_eq!(key.local_port, 50_000);
     assert_eq!(key.remote_port, 443);
-    assert!(flow_key_from_address(&address(1, 1, 1, [1, 1, 1, 1])).is_none());
+    let mut unknown = address(Protocol::Tcp, 1, 1, [1, 1, 1, 1]);
+    unknown.data[56] = 1;
+    assert!(flow_key_from_address(&unknown).is_none());
 }
 
 /// Words captured from the driver for a `127.0.0.1` loopback flow, and an
@@ -98,9 +100,9 @@ fn flow_address_words_are_least_significant_first() {
 fn tcp_flow_deleted_is_a_close_and_udp_flow_deleted_is_not() {
     let cache = FlowOwnerCache::default();
     let (sink, rx) = netmetrics_sys::EventSink::channel(4);
-    let mut tcp = address(PROTOCOL_TCP, 50_000, 443, [198, 51, 100, 8]);
+    let mut tcp = address(Protocol::Tcp, 50_000, 443, [198, 51, 100, 8]);
     tcp.layer_event = EVENT_FLOW_DELETED << 8;
-    let mut udp = address(PROTOCOL_UDP, 50_001, 53, [198, 51, 100, 8]);
+    let mut udp = address(Protocol::Udp, 50_001, 53, [198, 51, 100, 8]);
     udp.layer_event = EVENT_FLOW_DELETED << 8;
     let mut cache = cache;
     apply_event(&mut cache, &sink, &tcp, Instant::now(), None);
@@ -116,7 +118,7 @@ fn tcp_flow_deleted_is_a_close_and_udp_flow_deleted_is_not() {
 }
 
 fn established_by(pid: u32, local_port: u16) -> DivertAddress {
-    let mut established = address(PROTOCOL_UDP, local_port, 853, [192, 168, 68, 50]);
+    let mut established = address(Protocol::Udp, local_port, 853, [192, 168, 68, 50]);
     established.data[16..20].copy_from_slice(&pid.to_ne_bytes());
     established
 }
@@ -184,7 +186,7 @@ fn system_flows_nobody_else_holds_and_new_owners_are_still_recorded() {
 #[test]
 fn a_system_flow_on_loopback_is_never_kept_as_the_flows_owner() {
     let on_loopback = |pid: u32, local_port: u16| {
-        let mut established = address(PROTOCOL_UDP, local_port, 53, [127, 0, 0, 1]);
+        let mut established = address(Protocol::Udp, local_port, 53, [127, 0, 0, 1]);
         established.data[16..20].copy_from_slice(&pid.to_ne_bytes());
         established
     };

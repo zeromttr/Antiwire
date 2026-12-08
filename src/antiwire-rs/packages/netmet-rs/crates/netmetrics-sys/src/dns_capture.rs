@@ -38,38 +38,28 @@ impl DnsCapture {
         mut caller: impl FnMut(&DnsPacket) -> DnsCallerIdentity,
     ) {
         for message in self.streams.observe(packet, now) {
-            self.publish(message, now, sink, &mut caller);
-        }
-    }
-
-    fn publish(
-        &mut self,
-        message: DnsPacket,
-        now: u64,
-        sink: &EventSink,
-        caller: &mut impl FnMut(&DnsPacket) -> DnsCallerIdentity,
-    ) {
-        let caller = if message.is_response {
-            DnsCallerIdentity::default()
-        } else {
-            caller(&message)
-        };
-        let Some(observation) = self.transactions.observe(message, caller, now) else {
-            return;
-        };
-        sink.emit(BackendEvent::DnsQuery(observation.query));
-        // An answer that may not be cached names no address worth remembering.
-        if let Some(resolution) = observation
-            .resolution
-            .filter(|resolution| resolution.ttl_ms > 0)
-        {
-            sink.emit(BackendEvent::DnsResolved {
-                pid: resolution.pid,
-                query: resolution.query,
-                answers: resolution.answers,
-                ttl_ms: resolution.ttl_ms,
-                timestamp: now,
-            });
+            let identity = if message.is_response {
+                DnsCallerIdentity::default()
+            } else {
+                caller(&message)
+            };
+            let Some(observation) = self.transactions.observe(message, identity, now) else {
+                continue;
+            };
+            sink.emit(BackendEvent::DnsQuery(observation.query));
+            // An answer that may not be cached names no address worth remembering.
+            if let Some(resolution) = observation
+                .resolution
+                .filter(|resolution| resolution.ttl_ms > 0)
+            {
+                sink.emit(BackendEvent::DnsResolved {
+                    pid: resolution.pid,
+                    query: resolution.query,
+                    answers: resolution.answers,
+                    ttl_ms: resolution.ttl_ms,
+                    timestamp: now,
+                });
+            }
         }
     }
 }

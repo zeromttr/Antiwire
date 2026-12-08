@@ -11,7 +11,7 @@ fn a_new_flow_does_not_take_a_process_created_after_it_opened() {
     table.open(key(1), 42, Some(&later), None, 100);
     assert_eq!(table.get(&key(1)).expect("flow").meta.process, None);
     // Inferred opens from bytes take the same path.
-    table.add_attributed_bytes(key(2), 42, Some(later.clone()), 100);
+    table.add_attributed_bytes_ref(key(2), 42, Some(&later), 100, None);
     assert_eq!(table.get(&key(2)).expect("flow").meta.process, None);
 
     let earlier = ProcessIdentity {
@@ -95,7 +95,7 @@ fn pid_reuse_does_not_relabel_an_existing_flow() {
 
     assert_eq!(table.update_process(42, &replacement), 0);
     table.open(key(1), 42, Some(&replacement), None, 21);
-    table.add_attributed_bytes(key(1), 42, Some(replacement), 22);
+    table.add_attributed_bytes_ref(key(1), 42, Some(&replacement), 22, None);
 
     assert_eq!(table.get(&key(1)).unwrap().meta.process, Some(old));
 }
@@ -141,7 +141,7 @@ fn process_enrichment_requires_compatible_lifetime_evidence() {
 #[test]
 fn attributed_bytes_create_flow_with_pid() {
     let mut table = FlowTable::new(2);
-    let outcome = table.add_attributed_bytes(key(1), 42, None, 10);
+    let outcome = table.add_attributed_bytes_ref(key(1), 42, None, 10, None);
 
     assert!(outcome.inserted);
     assert_eq!(outcome.key, key(1));
@@ -152,7 +152,7 @@ fn attributed_bytes_create_flow_with_pid() {
 fn attributed_bytes_upgrade_inferred_flow() {
     let mut table = FlowTable::new(2);
     table.add_bytes(key(1), 10);
-    let outcome = table.add_attributed_bytes(key(1).reverse(), 42, None, 11);
+    let outcome = table.add_attributed_bytes_ref(key(1).reverse(), 42, None, 11, None);
 
     assert!(!outcome.inserted);
     assert!(outcome.attribution_changed);
@@ -160,34 +160,37 @@ fn attributed_bytes_upgrade_inferred_flow() {
     let flow = table.get(&key(1)).expect("flow");
     assert_eq!(flow.meta.pid, 42);
     assert_eq!(flow.meta.open_ts, 10);
-    assert_eq!(table.len(), 1);
+    assert_eq!(table.entries.len(), 1);
 }
 
 #[test]
 fn repeated_borrowed_attribution_reuses_identity_storage() {
-    let mut table = FlowTable::new(2);
     let identity = ProcessIdentity {
         executable: "/bin/high-rate-process".to_owned(),
         name: "high-rate-process".to_owned(),
         start_ts: 1,
     };
-    table.open(key(1), 42, Some(&identity), None, 1);
-    let original = table
-        .entries
-        .get(&key(1))
-        .and_then(|entry| entry.meta.process.as_ref())
-        .map(|process| process.executable.as_ptr())
-        .expect("stored identity");
-    for timestamp in 2..10_000 {
-        table.add_attributed_bytes_ref(key(1), 42, Some(&identity), timestamp, None);
+    // Without a cookie, and with one that matches the stored cookie.
+    for socket in [None, Some(cookie(7))] {
+        let mut table = FlowTable::new(2);
+        table.open(key(1), 42, Some(&identity), socket, 1);
+        let original = table
+            .entries
+            .get(&key(1))
+            .and_then(|entry| entry.meta.process.as_ref())
+            .map(|process| process.executable.as_ptr())
+            .expect("stored identity");
+        for timestamp in 2..10_000 {
+            table.add_attributed_bytes_ref(key(1), 42, Some(&identity), timestamp, socket);
+        }
+        let current = table
+            .entries
+            .get(&key(1))
+            .and_then(|entry| entry.meta.process.as_ref())
+            .map(|process| process.executable.as_ptr())
+            .expect("stored identity");
+        assert_eq!(original, current);
     }
-    let current = table
-        .entries
-        .get(&key(1))
-        .and_then(|entry| entry.meta.process.as_ref())
-        .map(|process| process.executable.as_ptr())
-        .expect("stored identity");
-    assert_eq!(original, current);
 }
 
 #[test]

@@ -29,10 +29,7 @@ pub use dns_divert::{
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::{
-    MacosBackend, active_socket_count, socket_owner_scan, socket_owner_snapshot,
-    socket_owner_snapshot_for,
-};
+pub use macos::{MacosBackend, active_socket_count, socket_owner_scan};
 
 /// Returns true when `name` is safe to pass as an `ifconfig` operand.
 ///

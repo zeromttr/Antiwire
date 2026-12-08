@@ -220,11 +220,11 @@ impl SideSession for RunningTrace<UserTrace> {
 
 impl SideSession for DnsTrace {
     fn processing_result(&self) -> Option<Result<(), String>> {
-        Self::processing_result(self)
+        self.trace.processing_result()
     }
 
     fn report_losses(&mut self, sink: &EventSink) {
-        Self::report_losses(self, sink);
+        self.trace.report_losses(sink);
     }
 }
 
@@ -422,18 +422,6 @@ impl WindowsBackend {
 #[must_use]
 pub fn active_socket_count() -> SocketCount {
     owner_module::active_tcp_socket_count()
-}
-
-/// TCP 5-tuple and UDP bind owners from the IP Helper owner-module tables.
-#[must_use]
-pub fn socket_owner_snapshot() -> netmetrics_core::SocketOwnerSnapshot {
-    owner_module::socket_owner_snapshot()
-}
-
-/// [`socket_owner_snapshot`] limited to the tables of `protocol`.
-#[must_use]
-pub fn socket_owner_snapshot_for(protocol: Protocol) -> netmetrics_core::SocketOwnerSnapshot {
-    owner_module::socket_owner_snapshot_for(protocol)
 }
 
 /// The owners in every protocol's owner-module tables, or only in `only`'s, and the

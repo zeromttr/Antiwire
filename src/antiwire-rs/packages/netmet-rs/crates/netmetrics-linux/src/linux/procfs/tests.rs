@@ -366,7 +366,7 @@ fn a_dual_stack_connection_is_owned_under_its_ipv4_addresses() {
     );
 
     let pid = Some(std::process::id());
-    let snapshot = socket_owner_snapshot_for(Protocol::Tcp);
+    let snapshot = socket_owner_scan(Some(Protocol::Tcp)).owners;
     let connection = FlowKey {
         protocol: Protocol::Tcp,
         local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),

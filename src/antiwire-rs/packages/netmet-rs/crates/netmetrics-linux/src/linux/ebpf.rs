@@ -46,9 +46,21 @@ pub(super) struct Probes {
 ///
 /// A failed start releases whatever it had taken, as dropping [`Probes`] does.
 pub(super) fn start(object: &Path, sink: &EventSink) -> Result<Probes, StartFailure> {
-    let namespace = foreign_pid_namespace();
+    use std::os::unix::fs::MetadataExt as _;
+
+    // The programs take a task's PID from the kernel, which numbers it in the initial PID
+    // namespace. Inside another one, as in a container or WSL, `/proc` lists the same task
+    // under a different number (`pid_namespaces(7)`), so every PID in a record would name the
+    // wrong process or none. Given this process's namespace as `bpf_get_ns_current_pid_tgid()`
+    // names one, the device and inode of its `/proc/<pid>/ns/pid` file (bpf-helpers(7)), the
+    // programs report the PID it uses instead. In the initial namespace, where the two numbers
+    // agree, and when the file cannot be read, they keep the kernel's PIDs.
+    let namespace = std::fs::metadata("/proc/self/ns/pid")
+        .ok()
+        .filter(|metadata| metadata.ino() != INITIAL_PID_NAMESPACE_INODE)
+        .map(|metadata| (metadata.dev(), metadata.ino()));
     let mut loader = EbpfLoader::new();
-    if let Some(PidNamespace { device, inode }) = &namespace {
+    if let Some((device, inode)) = &namespace {
         loader
             .set_global("LOADER_PIDNS_DEV", device, true)
             .set_global("LOADER_PIDNS_INO", inode, true);
@@ -75,8 +87,29 @@ pub(super) fn start(object: &Path, sink: &EventSink) -> Result<Probes, StartFail
             "no viable eBPF byte-accounting capability group".to_owned(),
         )));
     }
-    let owners_supported = owner_records_supported(capabilities, sink);
-    let ring = take_ring(&mut programs).map_err(repeats)?;
+    // Owner records come from the connect, accept and send entry probes. Without the send
+    // probes, byte records alone would let a lookup return the previous owner of a reused
+    // port, so publish nothing and leave lookups `Unavailable`.
+    let owners_supported = capabilities.tcp_send && capabilities.udp_send;
+    if !owners_supported {
+        sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
+            source: "linux-ebpf-endpoint-owner".to_owned(),
+            detail: "TCP and UDP send probes are both required".to_owned(),
+        }));
+    }
+    let ring = programs
+        .take_map("EVENTS")
+        .ok_or_else(|| loader_error("BPF object does not contain an EVENTS ring buffer".to_owned()))
+        .and_then(|map| {
+            RingBuf::try_from(map).map_err(|error| {
+                BackendError::new(
+                    BackendErrorKind::Unavailable,
+                    "aya-ringbuf",
+                    error.to_string(),
+                )
+            })
+        })
+        .map_err(repeats)?;
     let diagnostics = take_counters(&mut programs, "SEND_DIAGNOSTICS").map_err(repeats)?;
     let lost_records = take_counters(&mut programs, "LOST_RECORDS").map_err(repeats)?;
     Ok(Probes {
@@ -89,35 +122,9 @@ pub(super) fn start(object: &Path, sink: &EventSink) -> Result<Probes, StartFail
     })
 }
 
-/// A PID namespace as `bpf_get_ns_current_pid_tgid()` names one: the device and inode of
-/// its `/proc/<pid>/ns/pid` file (bpf-helpers(7)).
-struct PidNamespace {
-    device: u64,
-    inode: u64,
-}
-
 /// Inode of the initial PID namespace, `PROC_PID_INIT_INO` in the kernel's
 /// `include/linux/proc_ns.h`. It is fixed, unlike that of every namespace created later.
 const INITIAL_PID_NAMESPACE_INODE: u64 = 0xEFFF_FFFC;
-
-/// This process's PID namespace when it is not the initial one, as in a container or WSL.
-///
-/// The programs take a task's PID from the kernel, which numbers it in the initial
-/// namespace. Inside another namespace `/proc` lists the same task under a different
-/// number (`pid_namespaces(7)`), so every PID in a record would name the wrong process or
-/// none. Given this namespace, the programs report the PID it uses instead.
-///
-/// `None` in the initial namespace, where the two numbers agree, and when the namespace
-/// file cannot be read: the programs then keep the kernel's PIDs.
-fn foreign_pid_namespace() -> Option<PidNamespace> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let metadata = std::fs::metadata("/proc/self/ns/pid").ok()?;
-    (metadata.ino() != INITIAL_PID_NAMESPACE_INODE).then(|| PidNamespace {
-        device: metadata.dev(),
-        inode: metadata.ino(),
-    })
-}
 
 /// Whether a load that failed with `error` could succeed with the same object: `bpf(2)` says
 /// `ENOMEM` is a lack of memory, and `EAGAIN`, from `BPF_PROG_LOAD`, a verification a pending
@@ -302,22 +309,6 @@ fn emit_record(
     }
 }
 
-/// Whether the attached probes can prove endpoint ownership.
-///
-/// Owner records come from the connect, accept and send entry probes. Without the send
-/// probes, byte records alone would let a lookup return the previous owner of a reused
-/// port, so publish nothing and leave lookups `Unavailable`.
-fn owner_records_supported(capabilities: CapabilityMatrix, sink: &EventSink) -> bool {
-    if capabilities.tcp_send && capabilities.udp_send {
-        return true;
-    }
-    sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-        source: "linux-ebpf-endpoint-owner".to_owned(),
-        detail: "TCP and UDP send probes are both required".to_owned(),
-    }));
-    false
-}
-
 /// Feeds a ring record's owner to the history.
 ///
 /// Owner records are timed before they take their ring position, so they
@@ -377,20 +368,6 @@ impl BatchClock {
         }
         self
     }
-}
-
-/// The `EVENTS` ring from the loaded object.
-fn take_ring(bpf: &mut Ebpf) -> Result<RingBuf<MapData>, BackendError> {
-    let map = bpf.take_map("EVENTS").ok_or_else(|| {
-        loader_error("BPF object does not contain an EVENTS ring buffer".to_owned())
-    })?;
-    RingBuf::try_from(map).map_err(|error| {
-        BackendError::new(
-            BackendErrorKind::Unavailable,
-            "aya-ringbuf",
-            error.to_string(),
-        )
-    })
 }
 
 /// The array of counters `name` from the loaded object: `SEND_DIAGNOSTICS` or

@@ -608,10 +608,7 @@ mod tests {
         for _ in 0..10_000 {
             tracker.observe(dns_packet(false, 5, 40_000, [0; 4]), caller(7), 0);
         }
-        assert_eq!(
-            (tracker.pending.len(), tracker.pending.deadline_count()),
-            (1, 1)
-        );
+        assert_eq!(tracker.pending.len(), 1);
     }
 
     #[test]

@@ -20,7 +20,7 @@ fn local_close_drains_matching_udp() {
         None,
     );
     assert_eq!(closed.len(), 1);
-    assert_eq!(table.len(), 1);
+    assert_eq!(table.entries.len(), 1);
 }
 
 /// A dual-stack UDP socket bound to `::` carries IPv4 flows, whose canonical local
@@ -59,7 +59,7 @@ fn an_ipv6_wildcard_close_drains_ipv4_flows_and_an_ipv4_one_spares_ipv6() {
         None,
     );
     assert_eq!(closed.len(), 2);
-    assert!(table.is_empty());
+    assert!(table.entries.is_empty());
 }
 
 #[test]

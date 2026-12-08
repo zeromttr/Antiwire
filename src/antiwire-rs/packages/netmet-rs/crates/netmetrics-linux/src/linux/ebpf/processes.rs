@@ -7,7 +7,7 @@ use crate::linux::process::{
 use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{ProcessInfo, unix_now_ms};
 use netmetrics_sys::{BackendEvent, EventSink, MAX_FLOWS, WireProcessKind, WireProcessRecord};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::path::Path;
 
 /// PIDs remembered as having used the network before `/proc` could name them.
@@ -86,8 +86,7 @@ impl Processes {
                     identity: Some(current.identity.clone()),
                 });
             }
-        }
-        if !self.named.contains_key(&pid) {
+        } else {
             self.make_room(timestamp, sink);
         }
         let identity = reading.identity.clone();
@@ -146,12 +145,10 @@ impl Processes {
                 // cannot move; the start times derived from them can differ for one
                 // process, and an exit that went unmatched would leave it running forever.
                 let exit_ticks = boottime_ticks(record.start_boottime_ns);
-                let is_known = self
-                    .named
-                    .get(&pid)
-                    .is_some_and(|known| same_start(known.start_ticks, exit_ticks) != Some(false));
-                let identity = if is_known {
-                    self.named.remove(&pid).map(|known| known.identity)
+                let identity = if let Entry::Occupied(known) = self.named.entry(pid)
+                    && same_start(known.get().start_ticks, exit_ticks) != Some(false)
+                {
+                    Some(known.remove().identity)
                 } else if self.unnamed.remove(&pid).is_some() {
                     // It used the network and exited before `/proc` was read. The record
                     // still names it, so its flows are not left without a process.
@@ -160,12 +157,11 @@ impl Processes {
                         record.start_boottime_ns,
                         &BootTime::new(proc_root),
                     )
-                    .map(|exited| {
+                    .inspect(|identity| {
                         sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
                             pid,
-                            identity: exited.identity.clone(),
+                            identity: identity.clone(),
                         }));
-                        exited.identity
                     })
                 } else {
                     None

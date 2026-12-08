@@ -103,20 +103,16 @@ pub(super) fn exited_process(
     name: &str,
     start_boottime_ns: u64,
     boot: &BootTime,
-) -> Option<ProcessReading> {
+) -> Option<ProcessIdentity> {
     if name.is_empty() {
         return None;
     }
-    let start_ticks = boottime_ticks(start_boottime_ns);
-    Some(ProcessReading {
-        identity: ProcessIdentity {
-            executable: String::new(),
-            name: name.to_owned(),
-            start_ts: start_ticks
-                .and_then(|ticks| boot.epoch_ms(ticks))
-                .unwrap_or(0),
-        },
-        start_ticks,
+    Some(ProcessIdentity {
+        executable: String::new(),
+        name: name.to_owned(),
+        start_ts: boottime_ticks(start_boottime_ns)
+            .and_then(|ticks| boot.epoch_ms(ticks))
+            .unwrap_or(0),
     })
 }
 

@@ -3,7 +3,7 @@ use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 use super::network::{
     CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, DecodedNetwork, NetworkAttribution,
     NetworkClass, PROCESS_REANNOUNCE, ProcessAnnouncements, classify_network_opcode, emit_decoded,
-    orient_network_key, tuple_is_reversed,
+    tuple_is_reversed,
 };
 #[cfg(target_arch = "x86_64")]
 use super::network::{OwnerDisagreements, prefer_flow_owner, prefer_flow_owner_for};
@@ -418,16 +418,13 @@ fn connid_refresh_extends_retention_without_growing_the_expiration_queue() {
         cache.observe(Some(1), &key, 42, None, start);
     }
     assert_eq!(cache.entries.len(), 1);
-    assert_eq!(cache.entries.deadline_count(), 1);
 
     let refreshed = start + Duration::from_secs(20);
     cache.observe(Some(1), &key, 42, None, refreshed);
-    assert_eq!(cache.entries.deadline_count(), 1);
 
     let still_live_at = start + CONNID_RETENTION + Duration::from_secs(1);
     let still_live = cache.observe(Some(1), &key, 0, None, still_live_at);
     assert_eq!(still_live.pid, 42);
-    assert_eq!(cache.entries.deadline_count(), 1);
 
     let expired = cache.observe(
         Some(1),
@@ -472,7 +469,6 @@ fn connid_mappings_are_bounded() {
         cache.observe(Some(connid), &key, 42, None, now);
     }
     assert!(cache.entries.len() <= CONNID_CACHE_CAPACITY);
-    assert!(cache.entries.deadline_count() <= CONNID_CACHE_CAPACITY);
 }
 
 #[test]
@@ -566,18 +562,12 @@ fn absent_connid_leaves_attribution_to_owner_evidence() {
 
 #[test]
 fn reconnect_and_copy_are_attribution_observations() {
-    for (opcode, ipv6, reverse) in [
-        (16, false, false),
-        (32, true, false),
-        (18, false, false),
-        (34, true, false),
-    ] {
+    for (opcode, ipv6) in [(16, false), (32, true), (18, false), (34, true)] {
         assert_eq!(
             classify_network_opcode(Protocol::Tcp, opcode),
             Some(NetworkClass::Open {
                 protocol: Protocol::Tcp,
-                ipv6,
-                reverse
+                ipv6
             })
         );
     }
@@ -597,7 +587,11 @@ fn udp_receive_first_uses_the_destination_as_local_bind() {
             remote_port: 12345,
         };
         let class = classify_network_opcode(Protocol::Udp, opcode).expect("UDP receive");
-        let key = orient_network_key(wire, tuple_is_reversed(class));
+        let key = if tuple_is_reversed(class) {
+            wire.reverse()
+        } else {
+            wire
+        };
         let mut owners = netmetrics_core::SocketOwnerSnapshot::default();
         owners.insert_udp(
             netmetrics_core::LocalEndpoint {
@@ -626,7 +620,11 @@ fn tcp_accept_keeps_saddr_as_the_local_listener() {
             remote_port: 51_000,
         };
         let class = classify_network_opcode(Protocol::Tcp, opcode).expect("TCP accept");
-        let key = orient_network_key(wire, tuple_is_reversed(class));
+        let key = if tuple_is_reversed(class) {
+            wire.reverse()
+        } else {
+            wire
+        };
         assert_eq!(key.local_addr, local.parse::<IpAddr>().unwrap());
         assert_eq!(key.local_port, 53);
         let mut owners = netmetrics_core::SocketOwnerSnapshot::default();
@@ -659,7 +657,11 @@ fn tcp_recv_keeps_saddr_as_local_so_upstream_dns_is_not_inverted() {
             matches!(class, NetworkClass::Bytes { received: true, .. }),
             "{opcode} must still count as received bytes"
         );
-        let key = orient_network_key(wire, tuple_is_reversed(class));
+        let key = if tuple_is_reversed(class) {
+            wire.reverse()
+        } else {
+            wire
+        };
         assert_eq!(key.local_addr, local.parse::<IpAddr>().unwrap());
         assert_eq!(key.local_port, 52_946);
         assert_eq!(key.remote_addr, remote.parse::<IpAddr>().unwrap());

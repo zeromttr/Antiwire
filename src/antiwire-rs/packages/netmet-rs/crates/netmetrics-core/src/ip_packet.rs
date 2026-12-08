@@ -76,9 +76,6 @@ fn locate_ipv6(packet: &[u8]) -> Option<IpTransport> {
                 total_len,
             });
         }
-        if matches!(protocol, 50 | 59) {
-            return None;
-        }
         // Every extension header is at least eight bytes: the next header, a length, and
         // for a fragment the offset and flags.
         let &[next, length, fragment_high, fragment_low] =

@@ -53,21 +53,18 @@ impl SocketTable {
             (Protocol::Tcp, Some(TcpState::Listen)) => {
                 self.owners.insert_tcp_listener(local, row.pid);
             }
-            (Protocol::Tcp, Some(state)) => self.list_tcp(key, state, row.pid),
+            // A connected TCP socket, listed for the process whose descriptor the row was
+            // read through.
+            (Protocol::Tcp, Some(state)) => {
+                if key.local_port != 0 && key.remote_port != 0 && row.pid != 0 {
+                    self.owners.insert_tcp(key, row.pid);
+                    if state.is_established() {
+                        self.connections.insert(key.canonical(), row.pid);
+                    }
+                }
+            }
             (Protocol::Tcp, None) => {}
             (Protocol::Udp, _) => self.owners.insert_udp(local, row.pid),
-        }
-    }
-
-    /// Lists a connected TCP socket: `key` is its addresses, `state` its state, and `pid`
-    /// the process whose descriptor the row was read through.
-    fn list_tcp(&mut self, key: FlowKey, state: TcpState, pid: u32) {
-        if key.local_port == 0 || key.remote_port == 0 || pid == 0 {
-            return;
-        }
-        self.owners.insert_tcp(key, pid);
-        if state.is_established() {
-            self.connections.insert(key.canonical(), pid);
         }
     }
 

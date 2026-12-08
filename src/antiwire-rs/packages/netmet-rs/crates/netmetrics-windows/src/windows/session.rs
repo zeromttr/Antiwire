@@ -5,7 +5,6 @@ use ferrisetw::trace::{RealTimeTraceTrait, TraceBuilder, TraceError, TraceProper
 use netmetrics_core::DegradeReason;
 use netmetrics_sys::{BackendError, BackendErrorKind, BackendEvent, EventSink, TotalDelta};
 use std::mem::offset_of;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -21,7 +20,7 @@ use windows::core::PCWSTR;
 
 pub(super) struct ProcessingWorker {
     receiver: Receiver<Result<(), String>>,
-    handle: Option<JoinHandle<()>>,
+    handle: JoinHandle<()>,
 }
 
 impl ProcessingWorker {
@@ -45,10 +44,7 @@ impl ProcessingWorker {
                 let _ = sender.send(job());
             })
             .map_err(|error| format!("spawning ETW processing worker failed: {error}"))?;
-        Ok(Self {
-            receiver,
-            handle: Some(handle),
-        })
+        Ok(Self { receiver, handle })
     }
 
     pub(super) fn poll(&self) -> Option<Result<(), String>> {
@@ -61,10 +57,8 @@ impl ProcessingWorker {
         }
     }
 
-    pub(super) fn join(mut self) -> Result<(), String> {
+    pub(super) fn join(self) -> Result<(), String> {
         self.handle
-            .take()
-            .expect("processing worker handle")
             .join()
             .map_err(|_| "ETW processing worker panicked".to_owned())
     }
@@ -310,8 +304,8 @@ pub(super) fn etw_trace_properties(total_buffer_mb: u32) -> TraceProperties {
     }
 }
 
-pub(super) fn report_decode_error_once(sink: &EventSink, errors: &AtomicU64, source: &str) {
-    if errors.fetch_add(1, Ordering::Relaxed) == 0 {
+pub(super) fn report_decode_error_once(sink: &EventSink, reported: &mut bool, source: &str) {
+    if !std::mem::replace(reported, true) {
         sink.emit(BackendEvent::Degraded(DegradeReason::DecodeError {
             source: source.to_owned(),
         }));

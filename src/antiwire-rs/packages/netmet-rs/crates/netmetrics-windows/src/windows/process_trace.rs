@@ -12,8 +12,6 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{ProcessIdentity, ProcessInfo, unix_now_ms};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
-use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 
 const PROCESS_GUID: &str = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716";
 const PROCESS_START: u16 = 1;
@@ -35,69 +33,57 @@ pub(super) fn start(name: &str, sink: &EventSink) -> Result<RunningTrace<UserTra
 /// The process provider, with a callback that decodes its events into `sink`.
 fn provider(sink: &EventSink) -> Provider {
     let sink = sink.clone();
-    let errors = Arc::new(AtomicU64::new(0));
-    let callback =
-        move |record: &EventRecord, locator: &SchemaLocator| match decode(record, locator) {
-            Ok(Some(event)) => {
-                sink.emit(event);
-            }
-            Ok(None) => {}
-            Err(()) => report_decode_error_once(&sink, &errors, "windows-process-image"),
-        };
+    let mut reported = false;
     Provider::by_guid(PROCESS_GUID)
         .any(0x10)
         .level(4)
         .add_filter(EventFilter::ByEventIds(vec![PROCESS_START, PROCESS_STOP]))
-        .add_callback(callback)
+        .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
+            match decode(record, locator) {
+                Ok(Some(event)) => {
+                    sink.emit(event);
+                }
+                Ok(None) => {}
+                Err(()) => report_decode_error_once(&sink, &mut reported, "windows-process-image"),
+            }
+        })
         .build()
 }
 
 fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<BackendEvent>, ()> {
-    match record.event_id() {
-        PROCESS_START => decode_start(record, locator),
-        PROCESS_STOP => decode_stop(record, locator),
-        _ => Ok(None),
-    }
-}
-
-fn decode_start(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<BackendEvent>, ()> {
+    let started = match record.event_id() {
+        PROCESS_START => true,
+        PROCESS_STOP => false,
+        _ => return Ok(None),
+    };
     let schema = locator.event_schema(record).map_err(|_| ())?;
     let parser = Parser::create(record, &schema);
-    // Manifest payload spelling is case-sensitive. The header PID is the
+    // Manifest payload spelling is case-sensitive. A start's header PID is the
     // creator, not the child; it must never be used as an ownership fallback.
     let pid = parser.try_parse::<u32>("ProcessID").map_err(|_| ())?;
-    let start_ts = filetime_field(&parser, "CreateTime")
-        .and_then(filetime_to_unix_ms)
-        .filter(|time| *time > 0)
-        .ok_or(())?;
-    let executable = parser.try_parse::<String>("ImageName").map_err(|_| ())?;
-    if pid <= 4 || executable.is_empty() {
-        return Ok(None);
+    let created = filetime_field(&parser, "CreateTime").and_then(filetime_to_unix_ms);
+    if started {
+        let start_ts = created.filter(|time| *time > 0).ok_or(())?;
+        let executable = parser.try_parse::<String>("ImageName").map_err(|_| ())?;
+        if pid <= 4 || executable.is_empty() {
+            return Ok(None);
+        }
+        let name = file_name(&executable).to_owned();
+        return Ok(Some(BackendEvent::ProcessStarted(ProcessInfo {
+            pid,
+            identity: ProcessIdentity {
+                executable,
+                name,
+                start_ts,
+            },
+        })));
     }
-    let name = file_name(&executable).to_owned();
-    Ok(Some(BackendEvent::ProcessStarted(ProcessInfo {
-        pid,
-        identity: ProcessIdentity {
-            executable,
-            name,
-            start_ts,
-        },
-    })))
-}
-
-/// A stop carrying the stopped process's creation time and its exit time,
-/// both in the clock process creation times use, so the process table can
-/// reject a stop for an earlier process with the same PID.
-fn decode_stop(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<BackendEvent>, ()> {
-    let schema = locator.event_schema(record).map_err(|_| ())?;
-    let parser = Parser::create(record, &schema);
-    let pid = parser.try_parse::<u32>("ProcessID").map_err(|_| ())?;
+    // A stop carries the stopped process's creation time and its exit time,
+    // both in the clock process creation times use, so the process table can
+    // reject a stop for an earlier process with the same PID.
     if pid <= 4 {
         return Ok(None);
     }
-    let start_ts = filetime_field(&parser, "CreateTime")
-        .and_then(filetime_to_unix_ms)
-        .unwrap_or(0);
     let stop_ts = filetime_field(&parser, "ExitTime")
         .and_then(filetime_to_unix_ms)
         .filter(|time| *time > 0)
@@ -107,7 +93,7 @@ fn decode_stop(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<B
     let identity = ProcessIdentity {
         executable,
         name,
-        start_ts,
+        start_ts: created.unwrap_or(0),
     };
     let usable = !identity.executable.is_empty() || identity.start_ts != 0;
     Ok(Some(BackendEvent::ProcessStopped {
@@ -124,6 +110,20 @@ mod tests {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    /// Runs this test executable to its exit, and returns its PID and path.
+    fn run_child_to_exit() -> (u32, std::path::PathBuf) {
+        let executable = std::env::current_exe().expect("test executable");
+        let mut child = Command::new(&executable)
+            .arg("--help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("child");
+        let child_pid = child.id();
+        assert!(child.wait().expect("child exit").success());
+        (child_pid, executable)
+    }
+
     #[test]
     #[ignore = "requires Administrator; starts its own process-image ETW session"]
     fn exited_process_start_retains_full_image_path() {
@@ -134,15 +134,7 @@ mod tests {
             crate::windows::session::session_losses(names.process()).is_some(),
             "a running session's statistics can be queried by its name"
         );
-        let executable = std::env::current_exe().expect("test executable");
-        let mut child = Command::new(&executable)
-            .arg("--help")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("child");
-        let child_pid = child.id();
-        assert!(child.wait().expect("child exit").success());
+        let (child_pid, executable) = run_child_to_exit();
         // Read only after exit: correctness must not depend on OpenProcess.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut captured = None;
@@ -183,15 +175,7 @@ mod tests {
         let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
         let (sink, receiver) = EventSink::channel(1024);
         let trace = start(names.process(), &sink).expect("process trace");
-        let executable = std::env::current_exe().expect("test executable");
-        let mut child = Command::new(&executable)
-            .arg("--help")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("child");
-        let child_pid = child.id();
-        assert!(child.wait().expect("child exit").success());
+        let (child_pid, executable) = run_child_to_exit();
         let deadline = Instant::now() + Duration::from_secs(5);
         let (mut started, mut stopped) = (None, None);
         while Instant::now() < deadline && (started.is_none() || stopped.is_none()) {

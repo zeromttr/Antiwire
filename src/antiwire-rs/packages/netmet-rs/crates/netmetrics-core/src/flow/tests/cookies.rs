@@ -1,33 +1,6 @@
 use super::*;
 
 #[test]
-fn matching_cookie_bytes_reuse_process_identity_storage() {
-    let mut table = FlowTable::new(2);
-    let identity = ProcessIdentity {
-        executable: "/bin/udp-client".to_owned(),
-        name: "udp-client".to_owned(),
-        start_ts: 1,
-    };
-    table.open(key(1), 42, Some(&identity), Some(cookie(7)), 1);
-    let original = table
-        .entries
-        .get(&key(1))
-        .and_then(|entry| entry.meta.process.as_ref())
-        .map(|process| process.executable.as_ptr())
-        .expect("stored identity");
-    for timestamp in 2..10_000 {
-        table.add_attributed_bytes_ref(key(1), 42, Some(&identity), timestamp, Some(cookie(7)));
-    }
-    let current = table
-        .entries
-        .get(&key(1))
-        .and_then(|entry| entry.meta.process.as_ref())
-        .map(|process| process.executable.as_ptr())
-        .expect("stored identity");
-    assert_eq!(original, current);
-}
-
-#[test]
 fn contradicting_cookie_supersedes_flow_with_a_new_one() {
     let mut table = FlowTable::new(4);
     table.open(key(1), 42, None, Some(cookie(7)), 10);
@@ -47,7 +20,7 @@ fn contradicting_cookie_supersedes_flow_with_a_new_one() {
     assert_eq!(row.meta.cookie, Some(cookie(8)));
     assert_eq!(row.meta.pid, 43);
     assert_eq!(row.meta.open_ts, 20);
-    assert_eq!(table.len(), 1);
+    assert_eq!(table.entries.len(), 1);
 }
 
 #[test]
@@ -114,7 +87,7 @@ fn learning_a_cookie_never_creates_an_untracked_flow() {
     // The Windows owner-module poller sees every socket on the machine, including ones
     // ETW never reported. Those must not become flows.
     assert!(table.learn_cookie(key(1), 42, cookie(5), 10).is_none());
-    assert_eq!(table.len(), 0);
+    assert_eq!(table.entries.len(), 0);
 }
 
 #[test]
@@ -205,7 +178,7 @@ fn a_contradicting_byte_cookie_on_the_reversed_tuple_splits_the_flow_under_its_o
     assert!(outcome.inserted);
     let old = outcome.superseded.expect("old");
     assert_eq!((old.key, old.meta.pid), (key(1), 42));
-    assert_eq!(table.len(), 1);
+    assert_eq!(table.entries.len(), 1);
     let new = table.get(&key(1)).expect("new");
     assert_eq!((new.meta.pid, new.meta.open_ts), (43, 12));
 }

@@ -34,7 +34,7 @@ pub(super) fn redirect_packet(
 ) -> Redirect {
     let outbound = address.layer_event & OUTBOUND_BIT != 0;
     let loopback = address.layer_event & LOOPBACK_BIT != 0;
-    if outbound && !loopback && view.dst_port == DNS_PORT && !is_stub(view.dst) {
+    if outbound && !loopback && view.dst_port == DNS_PORT && view.dst != stub_for(view.dst) {
         if ours {
             return Redirect::Unchanged;
         }
@@ -55,8 +55,8 @@ pub(super) fn redirect_packet(
         ) else {
             return Redirect::Unredirectable;
         };
-        if !rewrite_dest(packet, stub_for(view.dst))
-            || !rewrite_source(packet, stub_for(view.src))
+        if !rewrite_address(packet, stub_for(view.dst), false)
+            || !rewrite_address(packet, stub_for(view.src), true)
             || !rewrite_port(packet, view, true, mapped_port)
         {
             return Redirect::Unredirectable;
@@ -64,7 +64,7 @@ pub(super) fn redirect_packet(
         address.layer_event |= LOOPBACK_BIT;
         return Redirect::Rewritten;
     }
-    if outbound && loopback && view.src_port == DNS_PORT && is_stub(view.src) {
+    if outbound && loopback && view.src_port == DNS_PORT && view.src == stub_for(view.src) {
         let Some(entry) = nat.get(
             NatKey {
                 tcp: view.tcp,
@@ -75,15 +75,15 @@ pub(super) fn redirect_packet(
             return Redirect::Unchanged;
         };
         if !view.rewritable
-            || !rewrite_source(packet, entry.original.server)
-            || !rewrite_dest(packet, entry.original.client)
+            || !rewrite_address(packet, entry.original.server, true)
+            || !rewrite_address(packet, entry.original.client, false)
             || !rewrite_port(packet, view, false, entry.original.port)
         {
             return Redirect::Unredirectable;
         }
-        write_interface(address, entry.if_idx, entry.sub_if_idx);
-        address.layer_event &= !LOOPBACK_BIT;
-        address.layer_event &= !OUTBOUND_BIT;
+        address.data[0..4].copy_from_slice(&entry.if_idx.to_ne_bytes());
+        address.data[4..8].copy_from_slice(&entry.sub_if_idx.to_ne_bytes());
+        address.layer_event &= !(LOOPBACK_BIT | OUTBOUND_BIT);
         return Redirect::Rewritten;
     }
     Redirect::Unchanged
@@ -132,13 +132,6 @@ pub(super) fn bound_address_covers(bound: IpAddr, packet_src: IpAddr) -> bool {
     bound == packet_src || wildcards_covering(packet_src).contains(&bound)
 }
 
-fn is_stub(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(addr) => addr == Ipv4Addr::LOCALHOST,
-        IpAddr::V6(addr) => addr == Ipv6Addr::LOCALHOST,
-    }
-}
-
 pub(super) fn stub_for(addr: IpAddr) -> IpAddr {
     match addr {
         IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -149,11 +142,6 @@ pub(super) fn stub_for(addr: IpAddr) -> IpAddr {
 pub(super) fn interface_indices(address: &DivertAddress) -> (u32, u32) {
     let (words, _) = address.data.as_chunks::<4>();
     (u32::from_ne_bytes(words[0]), u32::from_ne_bytes(words[1]))
-}
-
-fn write_interface(address: &mut DivertAddress, if_idx: u32, sub_if_idx: u32) {
-    address.data[0..4].copy_from_slice(&if_idx.to_ne_bytes());
-    address.data[4..8].copy_from_slice(&sub_if_idx.to_ne_bytes());
 }
 
 pub(super) struct PacketView {
@@ -185,14 +173,6 @@ impl PacketView {
             rewritable: located.source.is_ipv4() || located.offset == 40,
         })
     }
-}
-
-fn rewrite_dest(packet: &mut [u8], dest: IpAddr) -> bool {
-    rewrite_address(packet, dest, false)
-}
-
-fn rewrite_source(packet: &mut [u8], source: IpAddr) -> bool {
-    rewrite_address(packet, source, true)
 }
 
 fn rewrite_port(packet: &mut [u8], view: &PacketView, source: bool, port: u16) -> bool {

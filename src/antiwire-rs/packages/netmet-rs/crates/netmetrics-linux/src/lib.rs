@@ -19,7 +19,4 @@ mod tcp_state;
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::{
-    LinuxBackend, active_socket_count, socket_owner_scan, socket_owner_snapshot,
-    socket_owner_snapshot_for,
-};
+pub use linux::{LinuxBackend, active_socket_count, socket_owner_scan};

@@ -1,7 +1,7 @@
 //! Procfs socket ownership, flow snapshots, and the polling fallback.
 
 use crate::tcp_state;
-use netmetrics_core::{FlowKey, LocalEndpoint, Protocol, SocketOwnerSnapshot, TcpState};
+use netmetrics_core::{FlowKey, LocalEndpoint, Protocol, TcpState};
 use netmetrics_sys::{SocketScan, requested_protocols};
 use std::collections::HashMap;
 use std::fs;
@@ -42,19 +42,6 @@ fn count_established_tcp_connections(net_root: &Path) -> io::Result<u32> {
     Ok(count)
 }
 
-/// Point-in-time TCP 5-tuple, TCP listener and UDP bind owners from `/proc/net`.
-pub fn socket_owner_snapshot() -> SocketOwnerSnapshot {
-    socket_owner_scan(None).owners
-}
-
-/// Owners of `protocol`'s sockets only, read from that protocol's `/proc/net` tables.
-///
-/// A lookup by local endpoint only ever matches rows of its own protocol, so it gets the
-/// same answer from this as from [`socket_owner_snapshot`].
-pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
-    socket_owner_scan(Some(protocol)).owners
-}
-
 /// Owners of every socket, or only of `only`'s, and the protocols whose tables could not
 /// be read. A walk of `/proc` that fails reads no protocol.
 pub fn socket_owner_scan(only: Option<Protocol>) -> SocketScan {
@@ -86,7 +73,11 @@ fn read_socket_owners(
                 Protocol::Tcp => {
                     if let Some(key) = row.connected_key() {
                         owners.insert_tcp(key, pid);
-                    } else if let Some(endpoint) = row.listening_endpoint() {
+                    } else if row.tcp_state() == Some(TcpState::Listen)
+                        && let Some(endpoint) = row.bound_endpoint()
+                    {
+                        // An inbound connection whose own row has already left the table
+                        // is attributed to the process listening here.
                         owners.insert_tcp_listener(endpoint, pid);
                     }
                 }
@@ -233,14 +224,6 @@ impl SocketRow {
             remote_addr: self.remote_addr,
             remote_port: self.remote_port,
         })
-    }
-
-    /// The endpoint a TCP listener accepts on. An inbound connection whose own row has
-    /// already left the table is attributed to the process listening here.
-    fn listening_endpoint(&self) -> Option<LocalEndpoint> {
-        (self.tcp_state() == Some(TcpState::Listen))
-            .then(|| self.bound_endpoint())
-            .flatten()
     }
 
     /// The bound local endpoint, connected or not.

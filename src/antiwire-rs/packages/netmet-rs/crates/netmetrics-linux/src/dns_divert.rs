@@ -138,18 +138,14 @@ impl DivertRules for NftDivert {
 
 impl Drop for NftDivert {
     fn drop(&mut self) {
-        delete_table(self.nft);
+        // nft fails when there is no table to delete, which is what a second removal finds.
+        let _ = run_command(self.nft, &linux_dns_divert_disable_args(), None);
     }
 }
 
 /// The divert's table as `nft list table` prints it. A missing table is an error.
 fn list_table(nft: &Path) -> Result<String, String> {
     Ok(run_command(nft, &linux_dns_divert_list_args(), None)?.stdout)
-}
-
-fn delete_table(nft: &Path) {
-    // nft fails when there is no table to delete, which is what a second removal finds.
-    let _ = run_command(nft, &linux_dns_divert_disable_args(), None);
 }
 
 /// The installed `nft`, found in the system directories distributions put it in.

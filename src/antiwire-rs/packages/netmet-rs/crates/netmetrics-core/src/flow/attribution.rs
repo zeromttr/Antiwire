@@ -2,7 +2,6 @@
 
 use super::FlowTable;
 use crate::{CookieSource, FlowKey, FlowMeta, ProcessIdentity, SocketCookie};
-use std::sync::Arc;
 
 impl FlowTable {
     pub(super) fn should_update_process(
@@ -63,10 +62,9 @@ impl FlowTable {
             return false;
         }
         let process_changed = Self::should_update_process(&entry.meta, pid, process);
-        let meta = Arc::make_mut(&mut entry.meta);
-        meta.pid = pid;
+        entry.meta.pid = pid;
         if process_changed {
-            meta.process = process.cloned();
+            entry.meta.process = process.cloned();
         }
         true
     }
@@ -77,7 +75,7 @@ impl FlowTable {
         for entry in self.entries.values_mut() {
             if entry.meta.pid == pid && Self::should_update_process(&entry.meta, pid, Some(process))
             {
-                Arc::make_mut(&mut entry.meta).process = Some(process.clone());
+                entry.meta.process = Some(process.clone());
                 updated += 1;
             }
         }

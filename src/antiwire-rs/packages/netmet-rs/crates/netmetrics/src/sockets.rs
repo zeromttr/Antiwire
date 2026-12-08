@@ -9,13 +9,12 @@ use netmetrics_core::{Protocol, SocketOwnerSnapshot};
 /// only that protocol's tables.
 #[must_use]
 pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
-    platform::socket_owner_snapshot_for(protocol)
+    platform::socket_owner_scan(Some(protocol)).owners
 }
 
 #[cfg(test)]
 mod tests {
     use super::socket_owner_snapshot_for;
-    use crate::platform::socket_owner_snapshot;
     use netmetrics_core::{FlowKey, LocalEndpoint, Ownership, Protocol};
     use std::net::{IpAddr, Ipv4Addr};
 
@@ -31,7 +30,9 @@ mod tests {
             remote_port: 53,
         };
         assert_eq!(
-            socket_owner_snapshot().lookup_owner_pid(&key),
+            crate::platform::socket_owner_scan(None)
+                .owners
+                .lookup_owner_pid(&key),
             Some(std::process::id())
         );
     }

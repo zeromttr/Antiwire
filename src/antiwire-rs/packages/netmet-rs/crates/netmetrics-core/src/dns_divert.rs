@@ -150,14 +150,6 @@ impl LinuxIptablesFamily {
             Self::V6 => "ip6tables-save",
         }
     }
-
-    /// The address the stub listens on in this family, as a network.
-    fn stub_network(self) -> &'static str {
-        match self {
-            Self::V4 => "127.0.0.1/32",
-            Self::V6 => "::1/128",
-        }
-    }
 }
 
 /// The tables the iptables form of the divert has a chain in.
@@ -184,7 +176,11 @@ pub const LINUX_IPTABLES_DIVERT_TABLES: [&str; 2] = ["nat", "filter"];
 #[must_use]
 pub fn linux_iptables_divert_script(family: LinuxIptablesFamily) -> String {
     let chain = LINUX_IPTABLES_DIVERT_CHAIN;
-    let stub = family.stub_network();
+    // The address the stub listens on in this family, as a network.
+    let stub = match family {
+        LinuxIptablesFamily::V4 => "127.0.0.1/32",
+        LinuxIptablesFamily::V6 => "::1/128",
+    };
     let exempt = LINUX_DNS_DIVERT_EXEMPT_MARK;
     format!(
         "*nat\n\

@@ -1,6 +1,5 @@
 //! eBPF capability groups and transactional attachment of kernel probes.
 
-use aya::programs::kprobe::KProbeLinkId;
 use aya::programs::{BtfTracePoint, FEntry, KProbe, Program, ProgramError, TracePoint};
 use aya::{Btf, Ebpf};
 use netmetrics_core::DegradeReason;
@@ -153,19 +152,32 @@ fn attach_cookie_assignment(bpf: &mut Ebpf, sink: &EventSink) {
     report_capability(
         sink,
         "tcp-cookie",
-        attach_btf_tracepoint(bpf, "assign_tcp_cookie", "inet_sock_set_state", &btf),
+        program::<BtfTracePoint>(bpf, "assign_tcp_cookie").and_then(|program| {
+            program
+                .load("inet_sock_set_state", &btf)
+                .and_then(|()| program.attach())
+                .map(|_| Unattached::new())
+                .map_err(|error| loader_error(error.to_string()))
+        }),
     );
+    // Each `(program, kernel function)` pair attaches at the function's entry. A program is
+    // bound to its function when it is loaded, so each function has a program of its own.
+    let udp_entries = [
+        ("assign_udp_cookie", "udp_sendmsg"),
+        ("assign_udp6_cookie", "udpv6_sendmsg"),
+    ];
     report_capability(
         sink,
         "udp-cookie",
-        attach_function_entries(
-            bpf,
-            &[
-                ("assign_udp_cookie", "udp_sendmsg"),
-                ("assign_udp6_cookie", "udpv6_sendmsg"),
-            ],
-            &btf,
-        ),
+        attach_each(udp_entries.iter().map(|(program_name, function)| {
+            let attached = program::<FEntry>(bpf, program_name).and_then(|program| {
+                program
+                    .load(function, &btf)
+                    .and_then(|()| program.attach().map(drop))
+                    .map_err(|error| loader_error(error.to_string()))
+            });
+            (*function, attached)
+        })),
     );
 }
 
@@ -220,7 +232,7 @@ where
     &'a mut P: TryFrom<&'a mut Program, Error = ProgramError>,
 {
     bpf.program_mut(name)
-        .ok_or_else(|| missing_program(name))?
+        .ok_or_else(|| loader_error(format!("BPF object does not contain program {name}")))?
         .try_into()
         .map_err(|error: ProgramError| loader_error(error.to_string()))
 }
@@ -274,15 +286,11 @@ fn attach_pair_symbol(
     match program::<KProbe>(bpf, return_name)?.attach(function, 0) {
         Ok(_) => Ok(()),
         Err(error) => {
-            detach_quietly(bpf, entry_name, entry_link);
+            if let Ok(program) = program::<KProbe>(bpf, entry_name) {
+                let _ = program.detach(entry_link);
+            }
             Err(loader_error(error.to_string()))
         }
-    }
-}
-
-fn detach_quietly(bpf: &mut Ebpf, program_name: &str, link: KProbeLinkId) {
-    if let Ok(program) = program::<KProbe>(bpf, program_name) {
-        let _ = program.detach(link);
     }
 }
 
@@ -298,52 +306,6 @@ fn attach_tracepoint(
         .and_then(|()| program.attach(category, event))
         .map(|_| Unattached::new())
         .map_err(|error| loader_error(error.to_string()))
-}
-
-fn attach_btf_tracepoint(
-    bpf: &mut Ebpf,
-    program_name: &str,
-    tracepoint: &str,
-    btf: &Btf,
-) -> Result<Unattached, BackendError> {
-    let program: &mut BtfTracePoint = program(bpf, program_name)?;
-    program
-        .load(tracepoint, btf)
-        .and_then(|()| program.attach())
-        .map(|_| Unattached::new())
-        .map_err(|error| loader_error(error.to_string()))
-}
-
-/// Attaches each `(program, kernel function)` pair at the function's entry. A program is
-/// bound to its function when it is loaded, so each function has a program of its own.
-fn attach_function_entries(
-    bpf: &mut Ebpf,
-    entries: &[(&str, &str)],
-    btf: &Btf,
-) -> Result<Unattached, BackendError> {
-    attach_each(entries.iter().map(|(program_name, function)| {
-        (
-            *function,
-            attach_function_entry(bpf, program_name, function, btf),
-        )
-    }))
-}
-
-fn attach_function_entry(
-    bpf: &mut Ebpf,
-    program_name: &str,
-    function: &str,
-    btf: &Btf,
-) -> Result<(), BackendError> {
-    let program: &mut FEntry = program(bpf, program_name)?;
-    program
-        .load(function, btf)
-        .and_then(|()| program.attach().map(drop))
-        .map_err(|error| loader_error(error.to_string()))
-}
-
-fn missing_program(name: &str) -> BackendError {
-    loader_error(format!("BPF object does not contain program {name}"))
 }
 
 pub(super) fn loader_error(detail: String) -> BackendError {

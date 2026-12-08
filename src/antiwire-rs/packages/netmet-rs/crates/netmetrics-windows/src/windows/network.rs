@@ -1,7 +1,7 @@
 //! Kernel network event decoding, owner attribution, and diagnostic counters.
 
 use crate::filetime::filetime_to_unix_ms;
-use crate::owner_module::{OwnedSocket, OwnedUdpEndpoint, TcpOwnerSnapshot, UdpOwnerSnapshot};
+use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use arc_swap::ArcSwap;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
@@ -22,7 +22,6 @@ pub(super) enum NetworkClass {
     Open {
         protocol: Protocol,
         ipv6: bool,
-        reverse: bool,
     },
     Close {
         protocol: Protocol,
@@ -36,68 +35,24 @@ pub(super) enum NetworkClass {
 }
 
 pub(super) fn classify_network_opcode(protocol: Protocol, opcode: u8) -> Option<NetworkClass> {
-    match (protocol, opcode) {
-        (Protocol::Tcp, 10 | 14) => Some(NetworkClass::Bytes {
-            protocol: Protocol::Tcp,
-            ipv6: false,
+    // Each IPv6 opcode is its IPv4 counterpart plus 16.
+    let ipv6 = opcode >= 26;
+    match (protocol, if ipv6 { opcode - 16 } else { opcode }) {
+        (Protocol::Tcp, 10 | 14) | (Protocol::Udp, 10) => Some(NetworkClass::Bytes {
+            protocol,
+            ipv6,
             received: false,
         }),
-        (Protocol::Tcp, 11) => Some(NetworkClass::Bytes {
-            protocol: Protocol::Tcp,
-            ipv6: false,
+        (Protocol::Tcp | Protocol::Udp, 11) => Some(NetworkClass::Bytes {
+            protocol,
+            ipv6,
             received: true,
         }),
         // Accept (15) and Copy (18) report saddr as the local endpoint. Copy is
         // receive-side attribution, not additional wire bytes, so it opens rather
         // than adding a delta.
-        (Protocol::Tcp, 12 | 15 | 16 | 18) => Some(NetworkClass::Open {
-            protocol: Protocol::Tcp,
-            ipv6: false,
-            reverse: false,
-        }),
-        (Protocol::Tcp, 13) => Some(NetworkClass::Close {
-            protocol: Protocol::Tcp,
-            ipv6: false,
-        }),
-        (Protocol::Tcp, 26 | 30) => Some(NetworkClass::Bytes {
-            protocol: Protocol::Tcp,
-            ipv6: true,
-            received: false,
-        }),
-        (Protocol::Tcp, 27) => Some(NetworkClass::Bytes {
-            protocol: Protocol::Tcp,
-            ipv6: true,
-            received: true,
-        }),
-        (Protocol::Tcp, 28 | 31 | 32 | 34) => Some(NetworkClass::Open {
-            protocol: Protocol::Tcp,
-            ipv6: true,
-            reverse: false,
-        }),
-        (Protocol::Tcp, 29) => Some(NetworkClass::Close {
-            protocol: Protocol::Tcp,
-            ipv6: true,
-        }),
-        (Protocol::Udp, 10) => Some(NetworkClass::Bytes {
-            protocol: Protocol::Udp,
-            ipv6: false,
-            received: false,
-        }),
-        (Protocol::Udp, 11) => Some(NetworkClass::Bytes {
-            protocol: Protocol::Udp,
-            ipv6: false,
-            received: true,
-        }),
-        (Protocol::Udp, 26) => Some(NetworkClass::Bytes {
-            protocol: Protocol::Udp,
-            ipv6: true,
-            received: false,
-        }),
-        (Protocol::Udp, 27) => Some(NetworkClass::Bytes {
-            protocol: Protocol::Udp,
-            ipv6: true,
-            received: true,
-        }),
+        (Protocol::Tcp, 12 | 15 | 16 | 18) => Some(NetworkClass::Open { protocol, ipv6 }),
+        (Protocol::Tcp, 13) => Some(NetworkClass::Close { protocol, ipv6 }),
         _ => None,
     }
 }
@@ -270,7 +225,17 @@ impl ConnIdCache {
         // A connid can be reused by a new socket after close. TCP must be the
         // same 5-tuple. One UDP socket keeps its connid across remotes, so the
         // local endpoint is enough.
-        let same_flow = cached.is_some_and(|entry| same_connid_flow(&entry.key, key));
+        let same_flow = cached.is_some_and(|ConnIdEntry { key: stored, .. }| {
+            if stored.protocol != key.protocol {
+                false
+            } else if stored.protocol == Protocol::Udp {
+                let stored_local = (stored.local_addr, stored.local_port);
+                stored_local == (key.local_addr, key.local_port)
+                    || stored_local == (key.remote_addr, key.remote_port)
+            } else {
+                stored == *key || stored == key.reverse()
+            }
+        });
         let mut pid = payload_pid;
         if pid == 0 {
             match owner {
@@ -293,25 +258,18 @@ impl ConnIdCache {
         if let Some(connid) = connid
             && pid > 0
         {
-            self.insert(connid, *key, pid, cookie, now);
+            let expires_at = now.checked_add(CONNID_RETENTION).unwrap_or(now);
+            let entry = ConnIdEntry {
+                pid,
+                key: *key,
+                cookie,
+            };
+            self.entries.insert(connid, entry, expires_at);
         }
         if pid == 0 {
             count_owner_evidence(OwnerEvidence::Unowned);
         }
         NetworkAttribution { pid, cookie }
-    }
-
-    fn insert(
-        &mut self,
-        connid: u64,
-        key: FlowKey,
-        pid: u32,
-        cookie: Option<netmetrics_core::SocketCookie>,
-        now: Instant,
-    ) {
-        let expires_at = now.checked_add(CONNID_RETENTION).unwrap_or(now);
-        self.entries
-            .insert(connid, ConnIdEntry { pid, key, cookie }, expires_at);
     }
 }
 
@@ -320,19 +278,6 @@ impl ConnIdCache {
 /// Classic MOF and manifest events both expose `connid` as a per-connection
 /// value; zero is treated as absent so an unmapped event cannot collide with a
 /// real connection.
-fn same_connid_flow(stored: &FlowKey, current: &FlowKey) -> bool {
-    if stored.protocol != current.protocol {
-        return false;
-    }
-    if stored.protocol == Protocol::Udp {
-        let stored_local = (stored.local_addr, stored.local_port);
-        let current_local = (current.local_addr, current.local_port);
-        let current_remote = (current.remote_addr, current.remote_port);
-        return stored_local == current_local || stored_local == current_remote;
-    }
-    stored == current || stored == &current.reverse()
-}
-
 fn parse_connid(parser: &Parser<'_, '_>) -> Option<u64> {
     parser
         .try_parse::<u64>("connid")
@@ -386,23 +331,28 @@ pub(super) fn prefer_flow_owner_for(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .find(key, now)
-        // Between two endpoints on this host, a record under the addresses
-        // swapped is the process at the other end. It is no evidence of who
-        // owns this end, and no rival to the event's own PID.
-        .filter(|found| !(found.reversed && both_ends_local(key)));
-    match (payload_pid, found.as_ref().map(|found| found.owner.pid)) {
+        // Between two endpoints on this host (the same address at each end, or two
+        // loopback addresses), a record under the addresses swapped is the process at the
+        // other end. It is no evidence of who owns this end, and no rival to the event's
+        // own PID.
+        .filter(|found| {
+            !(found.reversed
+                && (key.local_addr == key.remote_addr
+                    || (key.local_addr.is_loopback() && key.remote_addr.is_loopback())))
+        });
+    match (payload_pid, found.as_ref()) {
         (0, Some(_)) => count_owner_evidence(OwnerEvidence::RecordedOnly),
         (0, None) => count_owner_evidence(OwnerEvidence::Neither),
         (_, None) => count_owner_evidence(OwnerEvidence::EventOnly),
-        (event, Some(recorded)) if event == recorded => count_owner_evidence(OwnerEvidence::Agree),
-        (event, Some(_)) => {
+        (event, Some(found)) if event == found.owner.pid => {
+            count_owner_evidence(OwnerEvidence::Agree);
+        }
+        (event, Some(found)) => {
             count_owner_evidence(OwnerEvidence::Disagree);
             if event == SYSTEM_PID {
                 count_owner_evidence(OwnerEvidence::DisagreeEventSystem);
             }
-            if let Some(found) = &found {
-                disagreements.note(key, event, found, opcode);
-            }
+            disagreements.note(key, event, found, opcode);
         }
     }
     let flow = found.map(|found| found.owner);
@@ -452,7 +402,7 @@ pub(super) fn decode_network_event(
     let payload_pid = network_payload_pid(&parser);
     let reverse = tuple_is_reversed(class);
     let (protocol, ipv6) = match class {
-        NetworkClass::Open { protocol, ipv6, .. }
+        NetworkClass::Open { protocol, ipv6 }
         | NetworkClass::Close { protocol, ipv6 }
         | NetworkClass::Bytes { protocol, ipv6, .. } => (protocol, ipv6),
     };
@@ -460,18 +410,14 @@ pub(super) fn decode_network_event(
     let destination_addr = parse_address(&parser, "daddr", ipv6)?;
     let source_port = parse_port(&parser, "sport")?;
     let destination_port = parse_port(&parser, "dport")?;
-    let key = orient_network_key(
-        FlowKey {
-            protocol,
-            local_addr: source_addr,
-            local_port: source_port,
-            remote_addr: destination_addr,
-            remote_port: destination_port,
-        },
-        reverse,
-    );
-    let local_addr = key.local_addr;
-    let local_port = key.local_port;
+    let key = FlowKey {
+        protocol,
+        local_addr: source_addr,
+        local_port: source_port,
+        remote_addr: destination_addr,
+        remote_port: destination_port,
+    };
+    let key = if reverse { key.reverse() } else { key };
     let (raw_timestamp, timestamp) = network_event_time(record);
     // When network payload PID parsing fails, do NOT fall back to record.process_id() (the ETW
     // event header PID). Microsoft explicitly warns that network events may be logged by other
@@ -480,7 +426,12 @@ pub(super) fn decode_network_event(
     // earlier event of the same connection.
     let snapshot = match protocol {
         Protocol::Tcp => tcp_snapshot_owner(tcp_owners, &key, raw_timestamp),
-        Protocol::Udp => lookup_udp_owner(udp_owners, local_addr, local_port, raw_timestamp)
+        Protocol::Udp => udp_owners
+            .and_then(|owners| {
+                owners
+                    .load()
+                    .lookup(key.local_addr, key.local_port, raw_timestamp)
+            })
             .map(|owner| (owner.pid, Some(owner.cookie()))),
     };
     let now = Instant::now();
@@ -537,24 +488,19 @@ pub(super) fn decode_network_event(
     Ok(Some(DecodedNetwork { event, process }))
 }
 
-pub(super) fn orient_network_key(key: FlowKey, reverse: bool) -> FlowKey {
-    if reverse { key.reverse() } else { key }
-}
-
 /// Whether `saddr`/`sport` are the packet source rather than the local endpoint.
 ///
 /// Kernel TCP events report `saddr` as local. UDP Recv reports the packet
 /// source, so only that path flips the tuple.
 pub(super) const fn tuple_is_reversed(class: NetworkClass) -> bool {
-    match class {
-        NetworkClass::Open { reverse, .. } => reverse,
+    matches!(
+        class,
         NetworkClass::Bytes {
             protocol: Protocol::Udp,
             received: true,
             ..
-        } => true,
-        NetworkClass::Close { .. } | NetworkClass::Bytes { .. } => false,
-    }
+        }
+    )
 }
 
 /// How far kernel ETW event times run behind the system clock (see
@@ -585,42 +531,18 @@ fn network_payload_pid(parser: &Parser<'_, '_>) -> u32 {
         .unwrap_or(0)
 }
 
-/// Whether both ends of `key` are on this host, as far as its addresses
-/// alone can say: the same address at each end, or two loopback addresses.
-fn both_ends_local(key: &FlowKey) -> bool {
-    key.local_addr == key.remote_addr
-        || (key.local_addr.is_loopback() && key.remote_addr.is_loopback())
-}
-
 /// The socket table's owner of the TCP flow `key`, with its cookie.
 fn tcp_snapshot_owner(
     owners: Option<&ArcSwap<TcpOwnerSnapshot>>,
     key: &FlowKey,
     event_time: i64,
 ) -> Option<(u32, Option<netmetrics_core::SocketCookie>)> {
-    lookup_tcp_owner(owners, key, event_time).map(|owner| {
+    owners?.load().lookup(key, event_time).map(|owner| {
         // A listener-derived owner has no per-connection creation timestamp,
         // so it must not contribute a cookie that could split a flow.
         let cookie = (owner.created > 0).then(|| owner.cookie());
         (owner.pid, cookie)
     })
-}
-
-fn lookup_tcp_owner(
-    owners: Option<&ArcSwap<TcpOwnerSnapshot>>,
-    key: &FlowKey,
-    event_time: i64,
-) -> Option<OwnedSocket> {
-    owners?.load().lookup(key, event_time)
-}
-
-fn lookup_udp_owner(
-    owners: Option<&ArcSwap<UdpOwnerSnapshot>>,
-    local_addr: IpAddr,
-    local_port: u16,
-    event_time: i64,
-) -> Option<OwnedUdpEndpoint> {
-    owners?.load().lookup(local_addr, local_port, event_time)
 }
 
 fn parse_address(parser: &Parser<'_, '_>, name: &str, ipv6: bool) -> Result<IpAddr, ()> {

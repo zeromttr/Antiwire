@@ -16,54 +16,32 @@ pub fn canonicalize_ip(addr: IpAddr) -> IpAddr {
 pub fn parse_dns_result_addresses_with_ttl(text: &str) -> (Vec<IpAddr>, Option<u64>) {
     let mut answers = Vec::new();
     for token in text.split([';', ',', ' ', '\t', '\r', '\n']) {
-        let token = token.trim();
-        if token.is_empty()
-            || token.eq_ignore_ascii_case("ttl")
-            || token
-                .strip_suffix(':')
-                .is_some_and(|label| label.eq_ignore_ascii_case("ttl"))
-        {
-            continue;
-        }
-        if let Ok(address) = token.parse::<IpAddr>() {
+        if let Ok(address) = token.trim().parse::<IpAddr>() {
             let address = canonicalize_ip(address);
             if !answers.contains(&address) {
                 answers.push(address);
             }
         }
     }
-    (answers, parse_ttl_ms(text))
-}
-
-fn parse_ttl_ms(text: &str) -> Option<u64> {
     let mut rest = text;
     let mut ttl_ms = None::<u64>;
-    while let Some(index) = find_ttl_marker(rest) {
+    while let Some(index) = rest
+        .as_bytes()
+        .windows(4)
+        .position(|window| window.eq_ignore_ascii_case(b"ttl:"))
+    {
         rest = rest[index.saturating_add(4)..].trim_start();
         let digits_end = rest
-            .char_indices()
-            .find(|(_, ch)| !ch.is_ascii_digit())
-            .map_or(rest.len(), |(offset, _)| offset);
+            .bytes()
+            .position(|byte| !byte.is_ascii_digit())
+            .unwrap_or(rest.len());
         if let Ok(seconds) = rest[..digits_end].parse::<u64>() {
             let this_ttl = seconds.saturating_mul(1_000);
             ttl_ms = Some(ttl_ms.map_or(this_ttl, |current| current.min(this_ttl)));
         }
         rest = &rest[digits_end..];
     }
-    ttl_ms
-}
-
-fn find_ttl_marker(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    if bytes.len() < 4 {
-        return None;
-    }
-    bytes.windows(4).position(|window| {
-        window[0].eq_ignore_ascii_case(&b't')
-            && window[1].eq_ignore_ascii_case(&b't')
-            && window[2].eq_ignore_ascii_case(&b'l')
-            && window[3] == b':'
-    })
+    (answers, ttl_ms)
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use ferrisetw::trace::KernelTrace;
 use ferrisetw::{EventRecord, GUID};
 use netmetrics_core::{ProcessIdentity, ProcessInfo, Protocol, unix_now_ms};
 use netmetrics_sys::{BackendEvent, EventSink};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const UDP_IP_GUID: &str = "bf3a50c5-a9c9-4988-a005-2df0b7c80f80";
@@ -25,8 +25,7 @@ pub(super) struct KernelTraceState<'a> {
     pub(super) tcp_owners: &'a Arc<ArcSwap<TcpOwnerSnapshot>>,
     pub(super) udp_owners: &'a Arc<ArcSwap<UdpOwnerSnapshot>>,
     pub(super) flow_owners: &'a Arc<Mutex<crate::flow_owner::FlowOwnerCache>>,
-    /// Set while the process-image trace reports stops (see
-    /// [`kernel_process_callback`]).
+    /// Set while the process-image trace reports stops (see [`kernel_process_callback`]).
     pub(super) image_stops: &'a Arc<AtomicBool>,
 }
 
@@ -45,83 +44,74 @@ pub(super) fn start_kernel_trace(
         flow_owners,
         image_stops,
     } = *state;
-    let tcp_errors = Arc::new(AtomicU64::new(0));
-    let tcp_sink = sink.clone();
-    let callback_errors = Arc::clone(&tcp_errors);
-    let tcp_callback = {
-        let tcp_owners = Arc::clone(tcp_owners);
-        let flow_owners = Arc::clone(flow_owners);
-        let mut connids = ConnIdCache::default();
-        let mut announced = ProcessAnnouncements::default();
-        move |record: &EventRecord, locator: &SchemaLocator| match decode_network_event(
-            record,
-            locator,
-            Protocol::Tcp,
-            Some(&tcp_owners),
-            None,
-            &flow_owners,
-            &mut connids,
-        ) {
-            Ok(Some(decoded)) => emit_decoded(&tcp_sink, decoded, &mut announced),
-            Ok(None) => {}
-            Err(()) => {
-                report_decode_error_once(&tcp_sink, &callback_errors, "windows-kernel-tcpip");
-            }
-        }
-    };
-
-    let udp_errors = Arc::new(AtomicU64::new(0));
-    let udp_sink = sink.clone();
-    let callback_errors = Arc::clone(&udp_errors);
-    let udp_callback = {
-        let udp_owners = Arc::clone(udp_owners);
-        let flow_owners = Arc::clone(flow_owners);
-        let udp_sink = udp_sink.clone();
-        let mut connids = ConnIdCache::default();
-        let mut announced = ProcessAnnouncements::default();
-        move |record: &EventRecord, locator: &SchemaLocator| match decode_network_event(
-            record,
-            locator,
-            Protocol::Udp,
-            None,
-            Some(&udp_owners),
-            &flow_owners,
-            &mut connids,
-        ) {
-            Ok(Some(decoded)) => emit_decoded(&udp_sink, decoded, &mut announced),
-            Ok(None) => {}
-            Err(()) => {
-                report_decode_error_once(&udp_sink, &callback_errors, "windows-kernel-udpip");
-            }
-        }
-    };
-
-    let process_callback = kernel_process_callback(sink, image_stops);
-
-    let tcp_provider = Provider::kernel(&kernel_providers::TCP_IP_PROVIDER)
-        .add_callback(tcp_callback)
-        .build();
-    let udp_kernel_provider = kernel_providers::KernelProvider::new(
-        GUID::from(UDP_IP_GUID),
-        kernel_providers::TCP_IP_PROVIDER.flags,
-    );
-    let udp_provider = Provider::kernel(&udp_kernel_provider)
-        .add_callback(udp_callback)
-        .build();
-    let process_provider = Provider::kernel(&kernel_providers::PROCESS_PROVIDER)
-        .add_callback(process_callback)
-        .build();
-
-    let builder = KernelTrace::new()
-        .enable(tcp_provider)
-        .enable(udp_provider)
-        .enable(process_provider);
     start_trace(
-        builder,
+        KernelTrace::new()
+            .enable(
+                Provider::kernel(&kernel_providers::TCP_IP_PROVIDER)
+                    .add_callback(network_callback(
+                        Protocol::Tcp,
+                        Some(Arc::clone(tcp_owners)),
+                        None,
+                        flow_owners,
+                        sink,
+                        "windows-kernel-tcpip",
+                    ))
+                    .build(),
+            )
+            .enable(
+                Provider::kernel(&kernel_providers::KernelProvider::new(
+                    GUID::from(UDP_IP_GUID),
+                    kernel_providers::TCP_IP_PROVIDER.flags,
+                ))
+                .add_callback(network_callback(
+                    Protocol::Udp,
+                    None,
+                    Some(Arc::clone(udp_owners)),
+                    flow_owners,
+                    sink,
+                    "windows-kernel-udpip",
+                ))
+                .build(),
+            )
+            .enable(
+                Provider::kernel(&kernel_providers::PROCESS_PROVIDER)
+                    .add_callback(kernel_process_callback(sink, image_stops))
+                    .build(),
+            ),
         logger_name,
         KERNEL_TRACE_BUFFER_MB,
         "netmetrics-etw-kernel",
     )
+}
+
+/// Decodes `protocol`'s kernel network events into `sink`, owners taken from the table of
+/// that protocol.
+fn network_callback(
+    protocol: Protocol,
+    tcp_owners: Option<Arc<ArcSwap<TcpOwnerSnapshot>>>,
+    udp_owners: Option<Arc<ArcSwap<UdpOwnerSnapshot>>>,
+    flow_owners: &Arc<Mutex<crate::flow_owner::FlowOwnerCache>>,
+    sink: &EventSink,
+    source: &'static str,
+) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
+    let flow_owners = Arc::clone(flow_owners);
+    let sink = sink.clone();
+    let mut connids = ConnIdCache::default();
+    let mut announced = ProcessAnnouncements::default();
+    let mut reported = false;
+    move |record: &EventRecord, locator: &SchemaLocator| match decode_network_event(
+        record,
+        locator,
+        protocol,
+        tcp_owners.as_deref(),
+        udp_owners.as_deref(),
+        &flow_owners,
+        &mut connids,
+    ) {
+        Ok(Some(decoded)) => emit_decoded(&sink, decoded, &mut announced),
+        Ok(None) => {}
+        Err(()) => report_decode_error_once(&sink, &mut reported, source),
+    }
 }
 
 /// Decodes kernel process events. While `image_stops` is set it drops their
@@ -134,7 +124,7 @@ fn kernel_process_callback(
     image_stops: &Arc<AtomicBool>,
 ) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
     let sink = sink.clone();
-    let errors = Arc::new(AtomicU64::new(0));
+    let mut reported = false;
     let image_stops = Arc::clone(image_stops);
     move |record: &EventRecord, locator: &SchemaLocator| match decode_process_event(record, locator)
     {
@@ -143,7 +133,7 @@ fn kernel_process_callback(
             sink.emit(event);
         }
         Ok(None) => {}
-        Err(()) => report_decode_error_once(&sink, &errors, "windows-kernel-process"),
+        Err(()) => report_decode_error_once(&sink, &mut reported, "windows-kernel-process"),
     }
 }
 
@@ -162,7 +152,16 @@ fn decode_process_event(
         .unwrap_or_else(|_| record.process_id());
     let timestamp = unix_now_ms();
     let stopped = matches!(record.opcode(), 2 | 4);
-    let mut identity = parse_process_identity(&parser);
+    let executable = parser
+        .try_parse::<String>("ImageFileName")
+        .or_else(|_| parser.try_parse::<String>("ImageName"))
+        .unwrap_or_default();
+    let created = filetime_field(&parser, "CreateTime");
+    let mut identity = ProcessIdentity {
+        name: file_name(&executable).to_owned(),
+        executable,
+        start_ts: created.and_then(filetime_to_unix_ms).unwrap_or(0),
+    };
     if stopped {
         return Ok(Some(BackendEvent::ProcessStopped {
             pid,
@@ -170,7 +169,7 @@ fn decode_process_event(
             identity: identity.is_usable().then_some(identity),
         }));
     }
-    if let Some(image) = resolve_process_image(pid, filetime_field(&parser, "CreateTime")) {
+    if let Some(image) = resolve_process_image(pid, created) {
         file_name(&image.path).clone_into(&mut identity.name);
         identity.executable = image.path;
         identity.start_ts = image.start_unix_ms;
@@ -179,20 +178,4 @@ fn decode_process_event(
         pid,
         identity,
     })))
-}
-
-fn parse_process_identity(parser: &Parser<'_, '_>) -> ProcessIdentity {
-    let executable = parser
-        .try_parse::<String>("ImageFileName")
-        .or_else(|_| parser.try_parse::<String>("ImageName"))
-        .unwrap_or_default();
-    let name = file_name(&executable).to_owned();
-    let start_ts = filetime_field(parser, "CreateTime")
-        .and_then(filetime_to_unix_ms)
-        .unwrap_or(0);
-    ProcessIdentity {
-        executable,
-        name,
-        start_ts,
-    }
 }

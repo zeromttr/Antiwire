@@ -18,9 +18,7 @@ mod process;
 mod procfs;
 
 use procfs::ProcfsListing;
-pub use procfs::{
-    active_socket_count, socket_owner_scan, socket_owner_snapshot, socket_owner_snapshot_for,
-};
+pub use procfs::{active_socket_count, socket_owner_scan};
 
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_BPF: u32 = 39;
@@ -111,7 +109,16 @@ impl FlowSources for LinuxSources {
     /// could hold, so a start cannot fail for an instance that is still stopping.
     fn start_native(&mut self, sink: &EventSink) -> Result<ebpf::Probes, BackendError> {
         let Some(object) = find_bpf_object(configured_object()) else {
-            let detail = if has_bpf_capability() {
+            let capable = fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|status| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("CapEff:\t"))
+                        .and_then(|value| u64::from_str_radix(value, 16).ok())
+                })
+                .is_some_and(|value| value & ((1_u64 << CAP_SYS_ADMIN) | (1_u64 << CAP_BPF)) != 0);
+            let detail = if capable {
                 "NETMETRICS_BPF_OBJECT does not name a compiled CO-RE object"
             } else {
                 "CAP_BPF/CAP_SYS_ADMIN is unavailable and no BPF object was configured"
@@ -246,20 +253,6 @@ fn installed_object(name: &str) -> Option<PathBuf> {
         .map(|directory| Path::new(directory).join(name))
         .chain(beside_executable)
         .find(|path| path.is_file())
-}
-
-fn has_bpf_capability() -> bool {
-    let Ok(status) = fs::read_to_string("/proc/self/status") else {
-        return false;
-    };
-    let Some(value) = status
-        .lines()
-        .find_map(|line| line.strip_prefix("CapEff:\t"))
-        .and_then(|value| u64::from_str_radix(value, 16).ok())
-    else {
-        return false;
-    };
-    value & ((1_u64 << CAP_SYS_ADMIN) | (1_u64 << CAP_BPF)) != 0
 }
 
 fn io_error(source: &str, error: &io::Error) -> BackendError {

@@ -229,13 +229,6 @@ impl CookiePoller {
             .count();
         let count = u32::try_from(established).unwrap_or(u32::MAX);
         store_tcp_socket_count(count);
-        self.publish_tcp_snapshot(valid_through);
-        std::mem::swap(&mut self.seen_tcp, &mut self.working_tcp);
-        self.working_tcp.clear();
-        Ok(())
-    }
-
-    fn publish_tcp_snapshot(&mut self, valid_through: i64) {
         publish(&self.tcp_owners, &mut self.spare_tcp, |next, previous| {
             next.refresh(
                 previous,
@@ -246,6 +239,9 @@ impl CookiePoller {
                 self.poll_interval,
             );
         });
+        std::mem::swap(&mut self.seen_tcp, &mut self.working_tcp);
+        self.working_tcp.clear();
+        Ok(())
     }
 
     fn poll_udp(&mut self, sink: &EventSink) -> Result<(), String> {
@@ -267,7 +263,15 @@ impl CookiePoller {
                 .push(PendingUdpClose { key: *key, cookie });
         }
         self.emit_udp_closes(sink);
-        self.publish_udp_snapshot(valid_through);
+        publish(&self.udp_owners, &mut self.spare_udp, |next, previous| {
+            next.binds.refresh(
+                &previous.binds,
+                &self.working_udp,
+                valid_through,
+                Instant::now(),
+                self.poll_interval,
+            );
+        });
         std::mem::swap(&mut self.seen_udp, &mut self.working_udp);
         self.working_udp.clear();
         Ok(())
@@ -290,18 +294,6 @@ impl CookiePoller {
             .len()
             .saturating_sub(PENDING_UDP_CLOSE_CAPACITY);
         self.pending_udp_closes.drain(..excess);
-    }
-
-    fn publish_udp_snapshot(&mut self, valid_through: i64) {
-        publish(&self.udp_owners, &mut self.spare_udp, |next, previous| {
-            next.binds.refresh(
-                &previous.binds,
-                &self.working_udp,
-                valid_through,
-                Instant::now(),
-                self.poll_interval,
-            );
-        });
     }
 }
 

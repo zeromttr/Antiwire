@@ -138,11 +138,6 @@ impl<K: Clone + Eq + Hash + Ord, V, D: Copy + Ord> ExpiringMap<K, V, D> {
         self.entries.values().map(|(value, _)| value)
     }
 
-    /// Number of tracked deadlines, which always equals [`Self::len`].
-    pub fn deadline_count(&self) -> usize {
-        self.deadlines.len()
-    }
-
     fn pop_soonest(&mut self) -> Option<(K, V)> {
         let (_, key) = self.deadlines.pop_first()?;
         let (value, _) = self.entries.remove(&key)?;
@@ -165,7 +160,7 @@ mod tests {
         map.expire(now + Duration::from_secs(1));
         assert_eq!(map.get(&1), None);
         assert_eq!(map.get(&2), Some(&"b"));
-        assert_eq!(map.deadline_count(), map.len());
+        assert_eq!(map.deadlines.len(), map.len());
     }
 
     #[test]
@@ -176,7 +171,7 @@ mod tests {
         map.insert(1, 11, now + Duration::from_secs(5));
         assert!(map.set_deadline(&1, now + Duration::from_secs(3)));
         assert!(!map.set_deadline(&2, now));
-        assert_eq!((map.len(), map.deadline_count()), (1, 1));
+        assert_eq!((map.len(), map.deadlines.len()), (1, 1));
         assert_eq!(map.get(&1), Some(&11));
         assert_eq!(map.deadline(&1), Some(now + Duration::from_secs(3)));
     }
@@ -216,7 +211,7 @@ mod tests {
         map.insert(2, "b", 20);
         assert_eq!(map.remove(&1), Some("a"));
         assert_eq!(map.remove(&1), None);
-        assert_eq!((map.len(), map.deadline_count()), (1, 1));
+        assert_eq!((map.len(), map.deadlines.len()), (1, 1));
         // The removed entry's deadline expires nothing that is still there.
         map.expire(10);
         assert_eq!(map.get(&2), Some(&"b"));
@@ -231,7 +226,7 @@ mod tests {
         assert_eq!(map.pop_expired(9).next(), None);
         let due: Vec<_> = map.pop_expired(20).collect();
         assert_eq!(due, [(3, "first"), (2, "due")]);
-        assert_eq!((map.len(), map.deadline_count()), (1, 1));
+        assert_eq!((map.len(), map.deadlines.len()), (1, 1));
         assert_eq!(map.deadline(&1), Some(30));
     }
 
@@ -251,7 +246,7 @@ mod tests {
             }
             true
         });
-        assert_eq!((map.len(), map.deadline_count()), (2, 2));
+        assert_eq!((map.len(), map.deadlines.len()), (2, 2));
         assert_eq!(map.get(&2), None);
         assert_eq!((map.deadline(&1), map.get(&3)), (Some(40), Some(&"C")));
         let due: Vec<_> = map.pop_expired(u64::MAX).collect();
@@ -266,6 +261,6 @@ mod tests {
         let mut drained: Vec<_> = map.drain().collect();
         drained.sort_unstable();
         assert_eq!(drained, [(1, "a"), (2, "b")]);
-        assert_eq!((map.len(), map.deadline_count()), (0, 0));
+        assert_eq!((map.len(), map.deadlines.len()), (0, 0));
     }
 }

@@ -11,19 +11,7 @@ mod local_close;
 impl FlowTable {
     /// A byte observation that carries no attribution.
     fn add_bytes(&mut self, key: FlowKey, timestamp: u64) -> UpsertOutcome {
-        self.add_attributed_bytes(key, 0, None, timestamp)
-    }
-
-    /// A byte observation that carries a PID and perhaps a process, and no cookie.
-    #[allow(clippy::needless_pass_by_value)]
-    fn add_attributed_bytes(
-        &mut self,
-        key: FlowKey,
-        pid: u32,
-        process: Option<ProcessIdentity>,
-        timestamp: u64,
-    ) -> UpsertOutcome {
-        self.add_attributed_bytes_ref(key, pid, process.as_ref(), timestamp, None)
+        self.add_attributed_bytes_ref(key, 0, None, timestamp, None)
     }
 }
 

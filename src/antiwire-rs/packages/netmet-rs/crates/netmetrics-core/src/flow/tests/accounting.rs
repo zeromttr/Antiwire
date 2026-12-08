@@ -7,7 +7,7 @@ fn evicts_oldest_and_never_exceeds_capacity() {
     table.open(key(2), 2, None, None, 20);
     let outcome = table.open(key(3), 3, None, None, 30);
 
-    assert_eq!(table.len(), 2);
+    assert_eq!(table.entries.len(), 2);
     assert_eq!(outcome.evicted.map(|row| row.key), Some(key(1)));
     assert!(table.get(&key(1)).is_none());
     assert_eq!(table.evicted(), 1);
@@ -33,7 +33,7 @@ fn close_returns_the_terminal_record() {
     assert_eq!(closed.key, key(1));
     assert_eq!(closed.meta.pid, 42);
     assert_eq!(closed.meta.open_ts, 10);
-    assert!(table.is_empty());
+    assert!(table.entries.is_empty());
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn byte_events_merge_when_tuple_orientation_is_reversed() {
     let outcome = table.add_bytes(reversed, 12);
     assert_eq!(outcome.key, key(1));
     assert!(!outcome.inserted);
-    assert_eq!(table.len(), 1);
+    assert_eq!(table.entries.len(), 1);
     assert!(table.get(&reversed).is_none());
 }
 
@@ -81,7 +81,7 @@ fn close_all_returns_flows_in_key_order_after_closes_and_evictions() {
 
     let closed: Vec<_> = table.close_all().into_iter().map(|flow| flow.key).collect();
     assert_eq!(closed, vec![key(1), key(2), key(3), key(5)]);
-    assert!(table.is_empty());
+    assert!(table.entries.is_empty());
 }
 
 #[test]
@@ -90,7 +90,7 @@ fn close_resolves_reversed_tuple() {
     table.open(key(1), 42, None, None, 10);
     let closed = table.close(&key(1).reverse()).expect("closed");
     assert_eq!(closed.key, key(1));
-    assert!(table.is_empty());
+    assert!(table.entries.is_empty());
 }
 
 #[test]

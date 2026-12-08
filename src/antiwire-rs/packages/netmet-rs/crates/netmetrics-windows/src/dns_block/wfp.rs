@@ -203,53 +203,46 @@ impl Engine {
         check("FwpmTransactionBegin0", unsafe {
             FwpmTransactionBegin0(self.handle, 0)
         })?;
-        let added = self.add_all(filters).and_then(|ids| {
-            // SAFETY: `handle` is open, and the transaction begun above is in progress.
-            check("FwpmTransactionCommit0", unsafe {
-                FwpmTransactionCommit0(self.handle)
-            })?;
-            Ok(ids)
-        });
+        let added = GUID::new()
+            .map_err(|error| format!("no GUID for the sublayer: {error}"))
+            .and_then(|sublayer| {
+                // <https://learn.microsoft.com/windows/win32/api/fwpmu/nf-fwpmu-fwpmsublayeradd0>
+                let mut name = wide("netmetrics DNS block");
+                let mut description = wide("Refuses DNS that bypasses the local resolver");
+                let layer = FWPM_SUBLAYER0 {
+                    subLayerKey: sublayer,
+                    displayData: FWPM_DISPLAY_DATA0 {
+                        name: PWSTR(name.as_mut_ptr()),
+                        description: PWSTR(description.as_mut_ptr()),
+                    },
+                    weight: SUBLAYER_WEIGHT,
+                    ..FWPM_SUBLAYER0::default()
+                };
+                // SAFETY: `handle` is open. `layer` and the strings it points to live past
+                // the call, and a null security descriptor asks for the default one.
+                check("FwpmSubLayerAdd0", unsafe {
+                    FwpmSubLayerAdd0(
+                        self.handle,
+                        &raw const layer,
+                        PSECURITY_DESCRIPTOR::default(),
+                    )
+                })?;
+                let ids = filters
+                    .iter()
+                    .map(|filter| self.add_filter(sublayer, filter))
+                    .collect::<Result<_, _>>()?;
+                // SAFETY: `handle` is open, and the transaction begun above is in progress.
+                check("FwpmTransactionCommit0", unsafe {
+                    FwpmTransactionCommit0(self.handle)
+                })?;
+                Ok(ids)
+            });
         if added.is_err() {
             // SAFETY: `handle` is open. Aborting when the transaction has already ended
             // only returns an error, which changes nothing here: the first one is reported.
             let _ = unsafe { FwpmTransactionAbort0(self.handle) };
         }
         added
-    }
-
-    fn add_all(&self, filters: &[FilterSpec<'_>]) -> Result<Vec<u64>, String> {
-        let sublayer = GUID::new().map_err(|error| format!("no GUID for the sublayer: {error}"))?;
-        self.add_sublayer(sublayer)?;
-        filters
-            .iter()
-            .map(|filter| self.add_filter(sublayer, filter))
-            .collect()
-    }
-
-    /// <https://learn.microsoft.com/windows/win32/api/fwpmu/nf-fwpmu-fwpmsublayeradd0>
-    fn add_sublayer(&self, key: GUID) -> Result<(), String> {
-        let mut name = wide("netmetrics DNS block");
-        let mut description = wide("Refuses DNS that bypasses the local resolver");
-        let sublayer = FWPM_SUBLAYER0 {
-            subLayerKey: key,
-            displayData: FWPM_DISPLAY_DATA0 {
-                name: PWSTR(name.as_mut_ptr()),
-                description: PWSTR(description.as_mut_ptr()),
-            },
-            weight: SUBLAYER_WEIGHT,
-            ..FWPM_SUBLAYER0::default()
-        };
-        // SAFETY: `handle` is open. `sublayer` and the strings it points to live past the
-        // call, and a null security descriptor asks for the default one.
-        let status = unsafe {
-            FwpmSubLayerAdd0(
-                self.handle,
-                &raw const sublayer,
-                PSECURITY_DESCRIPTOR::default(),
-            )
-        };
-        check("FwpmSubLayerAdd0", status)
     }
 
     /// <https://learn.microsoft.com/windows/win32/api/fwpmu/nf-fwpmu-fwpmfilteradd0>

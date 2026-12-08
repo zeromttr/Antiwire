@@ -4,7 +4,7 @@ use ferrisetw::parser::Parser;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The Unix epoch as a `FILETIME` tick count.
-pub(crate) const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 
 /// Unix milliseconds for a `FILETIME`, or `None` when it is before 1970.
 pub(crate) fn filetime_to_unix_ms(filetime: u64) -> Option<u64> {

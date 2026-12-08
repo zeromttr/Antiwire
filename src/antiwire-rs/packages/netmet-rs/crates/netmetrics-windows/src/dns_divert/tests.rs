@@ -645,7 +645,7 @@ fn redirected_udp_query_retains_the_real_socket_owner() {
     drop(route);
     let client = UdpSocket::bind((adapter, 0)).expect("bind real adapter DNS client");
     let original = client.local_addr().expect("client endpoint");
-    let owners = crate::owner_module::socket_owner_snapshot();
+    let owners = crate::owner_module::socket_owner_scan(None).owners;
     let original_owner = owners.local_endpoint_owner(
         Protocol::Udp,
         LocalEndpoint {
@@ -698,7 +698,7 @@ fn redirected_udp_query_retains_the_real_socket_owner() {
             port: original.port()
         }
     );
-    let owners_after_redirect = crate::owner_module::socket_owner_snapshot();
+    let owners_after_redirect = crate::owner_module::socket_owner_scan(None).owners;
     let redirected_owner =
         owners_after_redirect.local_endpoint_owner(Protocol::Udp, recovered_endpoint);
     eprintln!(
@@ -759,8 +759,9 @@ fn live_bypassed_udp_query_reaches_stub_and_reply_keeps_original_resolver() {
         },
     )
     .expect("divert preserves the DNS client's original endpoint");
-    let owner =
-        crate::owner_module::socket_owner_snapshot().local_endpoint_owner(Protocol::Udp, origin);
+    let owner = crate::owner_module::socket_owner_scan(None)
+        .owners
+        .local_endpoint_owner(Protocol::Udp, origin);
     assert_eq!(
         owner,
         netmetrics_core::Ownership::Resolved(child.id()),
@@ -839,8 +840,9 @@ fn live_bypassed_tcp_query_reaches_stub_and_reply_keeps_original_resolver() {
         },
     )
     .expect("divert preserves the TCP client's original endpoint");
-    let owner =
-        crate::owner_module::socket_owner_snapshot().local_endpoint_owner(Protocol::Tcp, origin);
+    let owner = crate::owner_module::socket_owner_scan(None)
+        .owners
+        .local_endpoint_owner(Protocol::Tcp, origin);
     assert_eq!(
         owner,
         netmetrics_core::Ownership::Resolved(child.id()),

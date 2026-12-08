@@ -10,7 +10,7 @@ use libc::{
     ioctl,
 };
 use netmetrics_core::unix_now_ms;
-use netmetrics_core::{DegradeReason, Protocol, SocketOwnerSnapshot};
+use netmetrics_core::{DegradeReason, Protocol};
 use netmetrics_sys::endpoint_owner::{ClockSample, EndpointOwnerSource};
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, BackgroundRead,
@@ -39,10 +39,6 @@ const fn ioctl_command(direction: c_ulong, group: u8, number: u8, length: usize)
         | number as c_ulong
 }
 
-/// `IOCPARM_LEN` from the same header: the parameter length `command` carries.
-const fn ioctl_parameter_len(command: c_ulong) -> usize {
-    ((command >> 16) & IOCPARM_MASK) as usize
-}
 const IOC_OUT: c_ulong = 0x4000_0000;
 const IOC_IN: c_ulong = 0x8000_0000;
 const IOC_INOUT: c_ulong = 0xc000_0000;
@@ -196,7 +192,13 @@ impl FlowSources for PktapSources {
                 "NETMETRICS_PKTAP_INTERFACE must be 1-15 ASCII letters or digits, starting with a letter",
             ));
         }
-        ensure_pktap_interface(&self.interface)?;
+        // Creates the interface if it is missing, brings it up, and sets which interfaces it
+        // taps. `ifconfig <interface>` fails for an interface that does not exist.
+        if run_command(Path::new(IFCONFIG), &[&self.interface], None).is_err() {
+            ifconfig(&self.interface, "create")?;
+        }
+        ifconfig(&self.interface, "up")?;
+        set_pktap_filters(&self.interface)?;
         let (file, buffer_len) = open_bpf(&self.interface)?;
         Ok(BpfDevice {
             file,
@@ -357,16 +359,6 @@ impl SocketTablePoll {
     }
 }
 
-/// Creates `interface` if it is missing, brings it up, and sets which interfaces it taps.
-fn ensure_pktap_interface(interface: &str) -> Result<(), BackendError> {
-    // `ifconfig <interface>` fails for an interface that does not exist.
-    if run_command(Path::new(IFCONFIG), &[interface], None).is_err() {
-        ifconfig(interface, "create")?;
-    }
-    ifconfig(interface, "up")?;
-    set_pktap_filters(interface)
-}
-
 const IFCONFIG: &str = "/sbin/ifconfig";
 
 /// Runs `ifconfig <interface> <action>`, as [`run_command`] runs a tool: with a time limit,
@@ -388,7 +380,7 @@ fn set_pktap_filters(interface: &str) -> Result<(), BackendError> {
         length: filters.len(),
         data: filters.as_mut_ptr().cast(),
     };
-    // `ensure_pktap_interface`'s caller checked the name: 1-15 ASCII bytes, so it fits with
+    // `start_native` checked the name: 1-15 ASCII bytes, so it fits with
     // its NUL.
     for (target, source) in request.name.iter_mut().zip(interface.bytes()) {
         *target = libc::c_char::try_from(source).expect("ASCII byte fits c_char");
@@ -457,7 +449,8 @@ enum BpfIoctl<'a> {
 ///
 /// `InvalidInput` when the lengths differ.
 fn require_argument_len(command: c_ulong, length: usize) -> io::Result<()> {
-    if ioctl_parameter_len(command) == length {
+    // `IOCPARM_LEN` from the same header: the parameter length `command` carries.
+    if ((command >> 16) & IOCPARM_MASK) as usize == length {
         Ok(())
     } else {
         Err(io::Error::new(
@@ -576,26 +569,12 @@ fn open_bpf(interface: &str) -> Result<(File, usize), BackendError> {
 fn attach_to_pktap(device: &File, request: &mut libc::ifreq) -> io::Result<(u32, u32)> {
     let mut wants_pktap = 1;
     bpf_ioctl(device, BpfIoctl::WantPktap(&mut wants_pktap))?;
-    attach_with_buffer(device, request)?;
-    // `bpf(4)`: with `BIOCIMMEDIATE`, "reads return immediately upon packet reception",
-    // and do not wait for the buffer to fill.
-    let mut immediate = 1;
-    bpf_ioctl(device, BpfIoctl::Immediate(&mut immediate))?;
-    let mut data_link_type = 0;
-    bpf_ioctl(device, BpfIoctl::DataLinkType(&mut data_link_type))?;
-    let mut buffer_len = 0;
-    bpf_ioctl(device, BpfIoctl::BufferLen(&mut buffer_len))?;
-    Ok((data_link_type, buffer_len))
-}
-
-/// Sets the device's buffer length and attaches it to the interface `request` names.
-///
-/// The length has to be set first: `bpf(4)` says of `BIOCSBLEN` that "the buffer must be
-/// set before the file is attached to an interface with BIOCSETIF", and the kernel refuses
-/// it afterwards. `BIOCSETIF` is what allocates the buffers (`bpf_allocbufs` in XNU's
-/// `bsd/net/bpf.c`). It fails with `ENOMEM` when it cannot, and older kernels with
-/// `ENOBUFS`, so each shorter length in [`BUFFER_LENGTHS`] is tried after such a failure.
-fn attach_with_buffer(device: &File, request: &mut libc::ifreq) -> io::Result<()> {
+    // The buffer length has to be set before the device is attached to the interface
+    // `request` names: `bpf(4)` says of `BIOCSBLEN` that "the buffer must be set before the
+    // file is attached to an interface with BIOCSETIF", and the kernel refuses it afterwards.
+    // `BIOCSETIF` is what allocates the buffers (`bpf_allocbufs` in XNU's `bsd/net/bpf.c`).
+    // It fails with `ENOMEM` when it cannot, and older kernels with `ENOBUFS`, so each
+    // shorter length in [`BUFFER_LENGTHS`] is tried after such a failure.
     let mut attached = Ok(());
     for mut length in BUFFER_LENGTHS {
         bpf_ioctl(device, BpfIoctl::SetBufferLen(&mut length))?;
@@ -607,7 +586,16 @@ fn attach_with_buffer(device: &File, request: &mut libc::ifreq) -> io::Result<()
             break;
         }
     }
-    attached
+    attached?;
+    // `bpf(4)`: with `BIOCIMMEDIATE`, "reads return immediately upon packet reception",
+    // and do not wait for the buffer to fill.
+    let mut immediate = 1;
+    bpf_ioctl(device, BpfIoctl::Immediate(&mut immediate))?;
+    let mut data_link_type = 0;
+    bpf_ioctl(device, BpfIoctl::DataLinkType(&mut data_link_type))?;
+    let mut buffer_len = 0;
+    bpf_ioctl(device, BpfIoctl::BufferLen(&mut buffer_len))?;
+    Ok((data_link_type, buffer_len))
 }
 
 /// Reports the packets the kernel dropped from the capture buffer since the last report,
@@ -655,21 +643,6 @@ fn socket_table(protocol: Option<Protocol>) -> io::Result<SocketTable> {
 pub fn active_socket_count() -> Result<u32, String> {
     let table = socket_table(Some(Protocol::Tcp)).map_err(|error| error.to_string())?;
     Ok(u32::try_from(table.connections.len()).unwrap_or(u32::MAX))
-}
-
-/// TCP 5-tuple, TCP listener and UDP bind owners from the host socket table.
-#[must_use]
-pub fn socket_owner_snapshot() -> SocketOwnerSnapshot {
-    socket_owner_scan(None).owners
-}
-
-/// Owners of `protocol`'s sockets only.
-///
-/// A lookup by local endpoint only ever matches rows of its own protocol, so it gets the
-/// same answer from this as from [`socket_owner_snapshot`].
-#[must_use]
-pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
-    socket_owner_scan(Some(protocol)).owners
 }
 
 /// The owners of every socket, or only of `only`'s, that the socket table lists. One walk

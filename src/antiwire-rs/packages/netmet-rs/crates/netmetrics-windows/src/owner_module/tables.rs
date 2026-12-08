@@ -1,8 +1,7 @@
 //! IP Helper table reads, row decoding, and direct socket-owner queries.
 
 use super::{
-    ListenerOwner, OwnedSocket, OwnedUdpEndpoint, TcpSeen, UdpBind, insert_tcp_listener,
-    insert_udp_bind,
+    OwnedSocket, OwnedUdpEndpoint, TcpSeen, UdpBind, insert_tcp_listener, insert_udp_bind,
 };
 use netmetrics_core::{FlowKey, LocalEndpoint, Protocol, SocketOwnerSnapshot, TcpState};
 use netmetrics_sys::{SocketScan, requested_protocols};
@@ -243,7 +242,7 @@ pub(super) fn tcp_socket<R: TcpRow + CreatedRow>(row: &R) -> Option<OwnedSocket>
     })
 }
 
-fn tcp_listener<R: TcpRow + CreatedRow>(row: &R) -> Option<ListenerOwner> {
+fn tcp_listener<R: TcpRow + CreatedRow>(row: &R) -> Option<((IpAddr, u16), TcpSeen)> {
     if row.state() != Some(TcpState::Listen) || row.pid() == 0 || row.local_port() == 0 {
         return None;
     }
@@ -472,26 +471,16 @@ pub(super) fn established_sockets<R: TcpRow + CreatedRow>(
 }
 
 /// TCP owner-module table buffers kept between the IP Helper fallback's polls and
-/// [`socket_owner_snapshot_for`] calls, so a table that fits is read in one call.
+/// [`socket_owner_scan`] calls, so a table that fits is read in one call.
 static TCP_TABLE_BUFFERS: Mutex<(AlignedBuffer, AlignedBuffer)> =
     Mutex::new((AlignedBuffer::new(), AlignedBuffer::new()));
 
-/// UDP table buffers kept between [`socket_owner_snapshot_for`] and
+/// UDP table buffers kept between [`socket_owner_scan`] and
 /// [`owns_local_endpoint`] calls. A buffer already large enough reads its table
 /// in one call; a fresh one first needs a sizing call, which made up a third of
 /// a UDP scan.
 static UDP_TABLE_BUFFERS: Mutex<(AlignedBuffer, AlignedBuffer)> =
     Mutex::new((AlignedBuffer::new(), AlignedBuffer::new()));
-
-fn insert_tcp_owners(owners: &mut SocketOwnerSnapshot) -> Result<(), String> {
-    with_rows(
-        &TCP_TABLE_BUFFERS,
-        |rows4: &[MIB_TCPROW_OWNER_MODULE], rows6: &[MIB_TCP6ROW_OWNER_MODULE]| {
-            insert_tcp_rows(owners, rows4);
-            insert_tcp_rows(owners, rows6);
-        },
-    )
-}
 
 /// Adds each connection among `rows` by its tuple, and each listener by its local bind.
 fn insert_tcp_rows<R: TcpRow + CreatedRow>(owners: &mut SocketOwnerSnapshot, rows: &[R]) {
@@ -504,51 +493,39 @@ fn insert_tcp_rows<R: TcpRow + CreatedRow>(owners: &mut SocketOwnerSnapshot, row
     }
 }
 
-fn insert_udp_owners(owners: &mut SocketOwnerSnapshot) -> Result<(), String> {
-    with_rows(
-        &UDP_TABLE_BUFFERS,
-        |rows4: &[MIB_UDPROW_OWNER_MODULE], rows6: &[MIB_UDP6ROW_OWNER_MODULE]| {
-            let endpoints = rows4
-                .iter()
-                .filter_map(udp_endpoint)
-                .chain(rows6.iter().filter_map(udp_endpoint));
-            for endpoint in endpoints {
-                owners.insert_udp(
-                    LocalEndpoint {
-                        address: endpoint.local_addr,
-                        port: endpoint.local_port,
-                    },
-                    endpoint.pid,
-                );
-            }
-        },
-    )
-}
-
-/// Owners of `protocol`'s sockets only.
-///
-/// A lookup by local endpoint only ever matches rows of its own protocol, so
-/// it gets the same answer from this as from [`socket_owner_snapshot`] while
-/// reading half the tables or fewer: a UDP scan skips the TCP tables, which
-/// cost twice as much as the UDP ones.
-pub(crate) fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
-    socket_owner_scan(Some(protocol)).owners
-}
-
-/// TCP 5-tuple, TCP listener, and UDP bind owners from the IP Helper owner-module tables.
-pub(crate) fn socket_owner_snapshot() -> SocketOwnerSnapshot {
-    socket_owner_scan(None).owners
-}
-
 /// The owners in every protocol's tables, or only in `only`'s, and the protocols whose
 /// tables could not be read. Each protocol reads both its families, and a failure of
 /// either fails the protocol and leaves its sockets out.
 pub(crate) fn socket_owner_scan(only: Option<Protocol>) -> SocketScan {
     let mut scan = SocketScan::default();
     for protocol in requested_protocols(only) {
+        let owners = &mut scan.owners;
         let read = match protocol {
-            Protocol::Tcp => insert_tcp_owners(&mut scan.owners),
-            Protocol::Udp => insert_udp_owners(&mut scan.owners),
+            Protocol::Tcp => with_rows(
+                &TCP_TABLE_BUFFERS,
+                |rows4: &[MIB_TCPROW_OWNER_MODULE], rows6: &[MIB_TCP6ROW_OWNER_MODULE]| {
+                    insert_tcp_rows(owners, rows4);
+                    insert_tcp_rows(owners, rows6);
+                },
+            ),
+            Protocol::Udp => with_rows(
+                &UDP_TABLE_BUFFERS,
+                |rows4: &[MIB_UDPROW_OWNER_MODULE], rows6: &[MIB_UDP6ROW_OWNER_MODULE]| {
+                    let endpoints = rows4
+                        .iter()
+                        .filter_map(udp_endpoint)
+                        .chain(rows6.iter().filter_map(udp_endpoint));
+                    for endpoint in endpoints {
+                        owners.insert_udp(
+                            LocalEndpoint {
+                                address: endpoint.local_addr,
+                                port: endpoint.local_port,
+                            },
+                            endpoint.pid,
+                        );
+                    }
+                },
+            ),
         };
         if read.is_err() {
             scan.failed.push(protocol);
