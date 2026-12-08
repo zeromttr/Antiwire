@@ -147,28 +147,6 @@ pub struct FlowProcessor {
 
 impl FlowProcessor {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        app_resolver: Arc<AppIdResolver>,
-        geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
-        rule_engine: Arc<RwLock<RuleEngine>>,
-        store: Arc<impl DomainStore + 'static>,
-        traffic_hub: TrafficStreamingHub,
-        alerts: AlertPublisher,
-        siem: SiemExporter,
-    ) -> Self {
-        Self::with_correlator(
-            app_resolver,
-            geo,
-            rule_engine,
-            store,
-            traffic_hub,
-            alerts,
-            siem,
-            Arc::new(DnsQueryCorrelator::default()),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn with_correlator(
         app_resolver: Arc<AppIdResolver>,
         geo: Option<Arc<ArcSwap<GeoIpLookup>>>,

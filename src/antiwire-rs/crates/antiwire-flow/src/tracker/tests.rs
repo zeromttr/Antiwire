@@ -416,7 +416,7 @@ fn test_processor_and_hub(
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
     let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
     let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::new(
+    let processor = FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -428,6 +428,7 @@ fn test_processor_and_hub(
         traffic_hub,
         alerts.clone(),
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     );
     (processor, alerts)
 }
@@ -2441,7 +2442,7 @@ fn test_processor_with_policy(
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
     let rule_engine = Arc::new(RwLock::new(engine));
     let siem = SiemExporter::new(SiemConfig::default());
-    FlowProcessor::new(
+    FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -2453,6 +2454,7 @@ fn test_processor_with_policy(
         traffic_hub,
         alerts,
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     )
 }
 

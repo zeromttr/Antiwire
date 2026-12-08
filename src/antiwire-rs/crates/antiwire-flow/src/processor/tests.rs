@@ -60,7 +60,7 @@ fn test_processor(store: Arc<Store>, traffic_hub: TrafficStreamingHub) -> FlowPr
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
     let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
     let siem = SiemExporter::new(SiemConfig::default());
-    FlowProcessor::new(
+    FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -72,6 +72,7 @@ fn test_processor(store: Arc<Store>, traffic_hub: TrafficStreamingHub) -> FlowPr
         traffic_hub,
         alerts,
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     )
 }
 
@@ -794,7 +795,7 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
     engine.publish_blocklist(prepared);
     let rule_engine = Arc::new(RwLock::new(engine));
     let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::new(
+    let processor = FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -806,6 +807,7 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
         traffic_hub,
         alerts,
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     );
 
     let key = sample_key();
@@ -959,7 +961,7 @@ fn system_test_fixture() -> (
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
     let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
     let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::new(
+    let processor = FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -971,6 +973,7 @@ fn system_test_fixture() -> (
         traffic_hub.clone(),
         alerts.clone(),
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     );
     (dir, store, traffic_hub, alerts, processor)
 }
@@ -1425,7 +1428,7 @@ fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor
         dns_writes: AtomicU64::new(0),
     });
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
-    let processor = FlowProcessor::new(
+    let processor = FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             inner,
             alerts.clone(),
@@ -1437,6 +1440,7 @@ fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor
         TrafficStreamingHub::with_capacity(4),
         alerts,
         SiemExporter::new(SiemConfig::default()),
+        Arc::new(crate::DnsQueryCorrelator::default()),
     );
     (dir, flaky, processor)
 }

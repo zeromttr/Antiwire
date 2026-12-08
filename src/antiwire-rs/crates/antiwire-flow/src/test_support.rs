@@ -107,7 +107,7 @@ pub fn fixture() -> Fixture {
 }
 
 pub fn processor(f: &Fixture, traffic: TrafficStreamingHub) -> Arc<FlowProcessor> {
-    Arc::new(FlowProcessor::new(
+    Arc::new(FlowProcessor::with_correlator(
         f.resolver.clone(),
         None,
         Arc::new(RwLock::new(RuleEngine::new())),
@@ -115,6 +115,7 @@ pub fn processor(f: &Fixture, traffic: TrafficStreamingHub) -> Arc<FlowProcessor
         traffic,
         f.publisher.clone(),
         f.siem.clone(),
+        Arc::new(crate::DnsQueryCorrelator::default()),
     ))
 }
 

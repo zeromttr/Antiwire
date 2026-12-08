@@ -1413,7 +1413,13 @@ async fn records_blocked_dns_query_in_connection_logs() {
     assert!(app_id > 0);
 
     let siem = SiemExporter::new(SiemConfig::default());
-    let recorder = DnsBlockRecorder::new(app_resolver, Arc::clone(&store), alerts, siem);
+    let recorder = DnsBlockRecorder::with_correlator(
+        app_resolver,
+        Arc::clone(&store),
+        alerts,
+        siem,
+        Arc::new(DnsQueryCorrelator::default()),
+    );
 
     store
         .insert_dns_block_log(

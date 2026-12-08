@@ -184,22 +184,6 @@ struct DnsBlockWorker {
 
 impl DnsBlockRecorder {
     #[must_use]
-    pub fn new(
-        app_resolver: Arc<AppIdResolver>,
-        store: Arc<Store>,
-        alerts: AlertPublisher,
-        siem: SiemExporter,
-    ) -> Arc<Self> {
-        Self::with_correlator(
-            app_resolver,
-            store,
-            alerts,
-            siem,
-            Arc::new(DnsQueryCorrelator::default()),
-        )
-    }
-
-    #[must_use]
     pub fn with_correlator(
         app_resolver: Arc<AppIdResolver>,
         store: Arc<Store>,
