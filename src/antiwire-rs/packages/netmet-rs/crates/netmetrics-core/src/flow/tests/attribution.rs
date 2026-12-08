@@ -794,6 +794,32 @@ fn a_keyed_flow_keeps_its_name_when_the_table_knows_nothing_of_its_time() {
     assert_eq!(owner(&table, key(1)), running(42, &announced));
 }
 
+/// A keyed flow keeps its name after the table drops its process and the PID goes to a
+/// process with another key: the later process says nothing of the one that opened it.
+#[test]
+fn a_keyed_flow_keeps_its_name_when_its_pid_is_reused_after_its_process_is_dropped() {
+    let mut table = FlowTable::new(2);
+    let opener = with_key(&program("/bin/opener", "opener", 1_000), 7);
+    let mut processes = table_of(&[&opener]);
+    table.open(
+        key(1),
+        42,
+        |_| Some(&opener),
+        UnknownCause::NoSource,
+        None,
+        1_500,
+    );
+    assert!(table.name_by_start_key(key(1), 42, 7, &processes).is_none());
+    processes.stopped_with_identity(42, 2_000, None);
+    assert_eq!(processes.sweep(100_000), 1);
+    processes.started(ProcessInfo {
+        pid: 42,
+        identity: with_key(&program("/bin/reuser", "reuser", 100_000), 9),
+    });
+    assert_eq!(table.update_process(42, &processes), []);
+    assert_eq!(owner(&table, key(1)), running(42, &opener));
+}
+
 /// A key of a process the table shows stopped more than the clocks can disagree before a
 /// flow opened is an earlier socket's: it names no process. Within that, it names its own.
 #[test]
