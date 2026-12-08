@@ -1,10 +1,10 @@
 //! Naming a connection's remote address, recording new domains, and
-//! buffering DNS answers for one batched write per flush.
+//! recording DNS answers.
 
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 
-use antiwire_store::{DnsCacheEntry, DomainEvidence, NewConnectionLog, INFERRED_SUFFIX};
+use antiwire_store::{DomainEvidence, NewConnectionLog, INFERRED_SUFFIX};
 use netmetrics_core::FlowKey;
 
 use time::OffsetDateTime;
@@ -65,13 +65,6 @@ impl Judged {
         }
     }
 }
-
-/// DNS answers buffered between flushes before SQLite is contacted.
-///
-/// One transaction per DNS response ran inline on the tracker's event loop.
-/// Answers now accumulate here and are written in one batch on the flush tick
-/// (or early once this cap is reached).
-pub(super) const DNS_CACHE_PENDING_CAP: usize = 8_192;
 
 impl FlowProcessor {
     /// [`Self::name_connection`] for a connection that opens now, by a
@@ -206,11 +199,10 @@ impl FlowProcessor {
     /// The name the address-only tables give `ip`, which is always an
     /// inference: they do not say who asked.
     fn address_name(&self, ip: &IpAddr) -> (String, LookupOutcome) {
-        // Answers buffered for the next store flush are still valid mappings.
-        // Checking them here keeps lookups coherent with what was just observed
-        // without forcing a synchronous write.
-        if let Some(entry) = self.pending_dns.lock().get(ip) {
-            let domain = sanitize::text(&entry.domain, sanitize::MAX_DOMAIN_CHARS);
+        // Answers not yet in the store are still valid mappings. Checking
+        // them here keeps lookups coherent with what was just observed.
+        if let Some(domain) = self.dns_answers.domain_of(ip) {
+            let domain = sanitize::text(&domain, sanitize::MAX_DOMAIN_CHARS);
             return (format!("{domain}{INFERRED_SUFFIX}"), LookupOutcome::Pending);
         }
 
@@ -274,111 +266,17 @@ impl FlowProcessor {
             return;
         }
 
-        // Canonicalize for consistent keys (notably IPv6 spellings), drop
-        // non-addresses, and coalesce per IP so a repeated answer writes once.
-        // The batch is committed from `flush_dns_cache` rather than inline, so a
-        // DNS storm cannot run a transaction per response on the event loop.
-        let now = OffsetDateTime::now_utc();
-        let mut shed = 0;
-        let mut named = Vec::new();
-        let overflow = {
-            let mut pending = self.pending_dns.lock();
-            // While the store is failing, a full buffer waits for the flush tick
-            // rather than retrying the whole batch inline on every answer.
-            let backing_off = self.dns_cache_failing.load(Ordering::Relaxed);
-            for answer in answers {
-                let Ok(ip) = answer.parse::<IpAddr>() else {
-                    continue;
-                };
-                if backing_off
-                    && pending.len() >= DNS_CACHE_PENDING_CAP
-                    && !pending.contains_key(&ip)
-                {
-                    shed += 1;
-                    continue;
-                }
-                pending.insert(
-                    ip,
-                    DnsCacheEntry {
-                        id: ip.to_string(),
-                        domain: query.clone(),
-                        last_seen: now,
-                    },
-                );
-                named.push(ip);
-            }
-            (!backing_off && pending.len() >= DNS_CACHE_PENDING_CAP)
-                .then(|| pending.drain().map(|(_, entry)| entry).collect::<Vec<_>>())
-        };
-        self.note_dns_answers_shed(shed);
-        if let Some(entries) = overflow {
-            self.write_dns_cache_entries(entries);
-        }
-        // Buffered or written, the answers are now where a lookup reads them.
+        // Canonicalize for consistent keys (notably IPv6 spellings) and drop
+        // non-addresses. The buffer's own thread saves them: this runs on the
+        // DNS reply path, which must not wait on a transaction.
+        let addresses = answers
+            .iter()
+            .filter_map(|answer| answer.parse::<IpAddr>().ok());
+        let named = self
+            .dns_answers
+            .record(&query, addresses, OffsetDateTime::now_utc());
+        // Buffered, the answers are now where a lookup reads them.
         self.note_named(named);
-    }
-
-    /// Persists buffered DNS answers. Called on the tracker's flush tick and once
-    /// at shutdown; a failed write is requeued up to the pending cap.
-    pub(crate) fn flush_dns_cache(&self) {
-        let entries: Vec<DnsCacheEntry> = {
-            let mut pending = self.pending_dns.lock();
-            if pending.is_empty() {
-                return;
-            }
-            pending.drain().map(|(_, entry)| entry).collect()
-        };
-        self.write_dns_cache_entries(entries);
-    }
-
-    fn write_dns_cache_entries(&self, entries: Vec<DnsCacheEntry>) {
-        if entries.is_empty() {
-            return;
-        }
-        let Err(error) = self.store.upsert_dns_cache_batch(&entries) else {
-            self.dns_cache_failing.store(false, Ordering::Relaxed);
-            return;
-        };
-        warn!(
-            error = %error,
-            entries = entries.len(),
-            "dns cache batch upsert failed"
-        );
-        self.dns_cache_failing.store(true, Ordering::Relaxed);
-        // Requeue what fits, so a transient database failure does not drop a
-        // whole batch. An address observed again since the drain keeps its newer
-        // answer.
-        let mut shed = 0;
-        {
-            let mut pending = self.pending_dns.lock();
-            for entry in entries {
-                let Ok(ip) = entry.id.parse::<IpAddr>() else {
-                    continue;
-                };
-                if pending.contains_key(&ip) {
-                    continue;
-                }
-                if pending.len() >= DNS_CACHE_PENDING_CAP {
-                    shed += 1;
-                    continue;
-                }
-                pending.insert(ip, entry);
-            }
-        }
-        self.note_dns_answers_shed(shed);
-    }
-
-    fn note_dns_answers_shed(&self, count: u64) {
-        if count == 0 {
-            return;
-        }
-        let total = self.domain_stats.record_dns_answers_shed(count);
-        if (total - count).checked_ilog2() != total.checked_ilog2() {
-            warn!(
-                shed = total,
-                "dns cache buffer is full while the store is failing; dropping answers"
-            );
-        }
     }
 }
 

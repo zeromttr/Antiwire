@@ -3,6 +3,7 @@ use super::*;
 use crate::correlator::DnsAttributionStatus;
 use crate::test_support::{app_path, seed_own_process, seed_system_resolver, NO_SUCH_PID};
 use crate::timestamps::unix_ms;
+use crate::worker_join::WORKER_JOIN_TIMEOUT;
 use antiwire_events::{AlertKind, NotificationHub};
 
 /// Dropping the last reference must not wait for a worker stuck in a write:

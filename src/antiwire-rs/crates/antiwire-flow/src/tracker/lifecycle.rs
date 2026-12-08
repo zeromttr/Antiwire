@@ -116,11 +116,6 @@ impl<S: FlowStore> FlowTracker<S> {
                 }
                 _ = db_flush.tick() => {
                     self.offload_blocking(|tracker| {
-                        // Coalesced DNS answers ride the same tick, keeping their
-                        // SQLite transaction off the per-event path.
-                        if let Some(processor) = &tracker.processor {
-                            processor.flush_dns_cache();
-                        }
                         tracker.note_active_flush_outcome(tracker.flush_active_flows());
                         // The opportunistic paths above stand down while the store is
                         // failing — a backlog stuck above the batch threshold would
@@ -143,9 +138,6 @@ impl<S: FlowStore> FlowTracker<S> {
         // later retry and the caller is entitled to know the last window was lost.
         // Both halves run regardless, so a failure in one cannot skip the other.
         self.offload_blocking(|tracker| {
-            if let Some(processor) = &tracker.processor {
-                processor.flush_dns_cache();
-            }
             let active = tracker.flush_active_flows_final();
             let pending = tracker.flush();
             // A closed connection's later name waits for its row, which the
