@@ -7,9 +7,8 @@
 //! the package's site for the archive, nothing loads the DLL, and nothing opens the
 //! driver: [`refuse_unless_enabled`] stands in front of all three.
 //!
-//! The switch is one per process because the driver is one per machine: the FLOW listener
-//! and the port-53 divert both open it. Turning it on names the directory the package is
-//! kept under, so both load the same files.
+//! The switch is one per process because the driver is one per machine. Turning it on
+//! names the directory the package is kept under.
 
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -28,8 +27,8 @@ const ROLE: &str = "WinDivert package directory";
 /// Allows `WinDivert` for this process, and says where its package is kept. It is forbidden
 /// until this is called.
 ///
-/// Allowing it lets a running collector start its FLOW listener, which downloads the
-/// official package on first use, and makes the next port-53 divert a redirect.
+/// Allowing it makes the next port-53 divert a redirect, which downloads the official
+/// package on first use.
 ///
 /// The DLL and the signed driver are written to a directory of this version's own under
 /// `package_directory`, and loaded from there, so a package already there is used and not
@@ -109,8 +108,7 @@ fn require_drive_letter(package_directory: &Path) -> Result<(), String> {
 
 /// Forbids `WinDivert` for this process again.
 ///
-/// It stops a running collector's FLOW listener within one poll and refuses every later
-/// open. A port-53 divert that is already installed keeps its form until it is dropped.
+/// It refuses every later open. A port-53 divert that is already installed keeps its form until it is dropped.
 ///
 /// Closing the last handle does not unload the driver. The `WinDivert` manual
 /// (<https://reqrypt.org/windivert-doc.html>, "Driver Installation") says a running
@@ -360,7 +358,7 @@ mod tests {
         let _switch = testing::alone();
         assert!(!windivert_enabled());
         let refused = refuse_unless_enabled().expect_err("forbidden");
-        assert!(refused.is_turned_off());
+        assert!(refused.to_string().contains("turned off"), "{refused}");
         assert!(!refused.passes(), "nothing on this side changes it");
 
         testing::turn_on();
@@ -384,6 +382,6 @@ mod tests {
         let Err(refused) = crate::windivert_handle::Divert::open("true", 2, 0x0005) else {
             panic!("WinDivert opened while it was turned off");
         };
-        assert!(refused.is_turned_off(), "{refused}");
+        assert!(refused.to_string().contains("turned off"), "{refused}");
     }
 }

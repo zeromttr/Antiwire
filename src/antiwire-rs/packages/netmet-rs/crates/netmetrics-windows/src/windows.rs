@@ -7,7 +7,6 @@ use arc_swap::ArcSwap;
 use dns_trace::start_dns_trace;
 use fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 use ferrisetw::trace::KernelTrace;
-use flow_listener::FlowListening;
 use flush::FlushedTrace;
 use kernel_trace::{KernelTraceOwners, start_kernel_trace};
 use netmetrics_core::{DegradeReason, Protocol, SocketCount, unix_now_ms};
@@ -24,7 +23,6 @@ use tcpip_trace::{OwnerFeed, TcpipOwners, TcpipSource};
 
 mod dns_trace;
 mod fallback;
-mod flow_listener;
 mod flush;
 mod kernel_trace;
 mod network;
@@ -95,8 +93,7 @@ impl Backend for WindowsBackend {
             tcpip_owners,
         } = etw;
 
-        let tcpip_feed = OwnerFeed::new(tcpip_owners, Arc::clone(&flow_owners));
-        let mut flow_listening = FlowListening::new(flow_owners);
+        let tcpip_feed = OwnerFeed::new(tcpip_owners, flow_owners);
 
         let start_process = || process_trace::start(names.process(), &sink);
         let mut process_trace =
@@ -121,7 +118,6 @@ impl Backend for WindowsBackend {
         let mut reported_cookie_error = false;
         let mut next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
         while !stop.is_stop_requested() {
-            flow_listening.poll(&sink);
             process_trace.poll(&sink, Instant::now(), start_process);
             if let Some(tcpip) = tcpip.as_mut() {
                 tcpip.poll(names.tcpip(), &sink, Instant::now());

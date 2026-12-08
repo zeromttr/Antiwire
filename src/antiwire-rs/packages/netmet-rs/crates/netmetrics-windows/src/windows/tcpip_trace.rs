@@ -529,9 +529,6 @@ impl OwnerFeed {
         .canonical();
         let recorded = FlowOwner {
             pid: owner.pid,
-            executable: String::new(),
-            name: String::new(),
-            start_ts: 0,
             start_key: owner.start_key,
             logged_at,
         };

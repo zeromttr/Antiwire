@@ -9,11 +9,10 @@ use ferrisetw::parser::Parser;
 use ferrisetw::schema_locator::SchemaLocator;
 use netmetrics_core::{
     ATTRIBUTION, AttributionCounters, ByteDelta, ClockLag, ClockLagGauge, FlowKey, LocalEndpoint,
-    PROCESS_CLOCK_SKEW_MS, ProcessIdentity, ProcessInfo, Protocol, UnknownCause,
-    WINDOWS_SYSTEM_PID as SYSTEM_PID, expiring_map::ExpiringMap, unix_now_ms,
+    PROCESS_CLOCK_SKEW_MS, Protocol, UnknownCause, WINDOWS_SYSTEM_PID as SYSTEM_PID,
+    expiring_map::ExpiringMap, unix_now_ms,
 };
-use netmetrics_sys::{BackendEvent, EventSink};
-use std::collections::HashMap;
+use netmetrics_sys::BackendEvent;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -186,26 +185,18 @@ fn parse_connid(parser: &Parser<'_, '_>) -> Option<u64> {
         .filter(|connid| *connid != 0)
 }
 
-pub(super) struct DecodedNetwork {
-    pub(super) event: BackendEvent,
-    pub(super) process: Option<ProcessInfo>,
-}
-
 /// The owner [`prefer_flow_owner`] gives a flow.
 #[derive(Debug)]
 pub(super) struct PreferredOwner {
     /// The owner's PID, and its socket's cookie when that is known.
     pub(super) owner: Option<(u32, Option<netmetrics_core::SocketCookie>)>,
-    /// The process, when the flow listener captured its image.
-    pub(super) process: Option<ProcessInfo>,
     /// The PID, start key (TCPIP's, or zero) and log time (Unix epoch milliseconds, or zero)
     /// of the record found for the flow, if any.
     pub(super) recorded: Option<(u32, u64, u64)>,
 }
 
 /// The owner of the flow `key` for an event that carried `payload_pid`, given `snapshot`,
-/// the socket table's owner, and what the flow listener and TCPIP recorded in
-/// `flow_owners`.
+/// the socket table's owner, and what TCPIP recorded in `flow_owners`.
 pub(super) fn prefer_flow_owner(
     payload_pid: u32,
     key: &FlowKey,
@@ -232,55 +223,38 @@ pub(super) fn prefer_flow_owner(
     let recorded = flow
         .as_ref()
         .map(|owner| (owner.pid, owner.start_key, owner.logged_at));
-    // The System process sends for others, so a user owner FLOW recorded wins over it (#27).
+    // The System process sends for others, so a user owner TCPIP recorded wins over it (#27).
     let system_for_user = payload_pid == SYSTEM_PID
         && flow
             .as_ref()
             .is_some_and(|owner| owner.pid > 0 && owner.pid != SYSTEM_PID);
     if payload_pid != 0 && !system_for_user {
-        // The payload remains the owner. Retain a connect-time image only
-        // when both sources agree; its creation time follows it through the
-        // collector's generation checks instead of being queried after exit.
-        let process = flow
-            .filter(|owner| {
-                owner.pid == payload_pid
-                    && owner.start_ts > 0
-                    && snapshot.is_none_or(|(pid, _)| pid == payload_pid)
-            })
-            .and_then(|owner| owner.process_info());
+        // The payload remains the owner.
         return PreferredOwner {
             owner: snapshot,
-            process,
             recorded,
         };
     }
     let snapshot_user = snapshot.is_some_and(|(pid, _)| pid != 0 && pid != SYSTEM_PID);
-    let (owner, process) = match flow {
-        // A System owner FLOW recorded never displaces a user owner in the snapshot (#27).
-        Some(owner) if owner.pid == SYSTEM_PID && snapshot_user => (snapshot, None),
+    let owner = match flow {
+        // A System owner TCPIP recorded never displaces a user owner in the snapshot (#27).
+        Some(owner) if owner.pid == SYSTEM_PID && snapshot_user => snapshot,
         // The snapshot's cookie belongs to the snapshot's owner; keep it only
-        // when that is the owner FLOW recorded.
-        Some(owner) if owner.pid > 0 => (
-            Some((
-                owner.pid,
-                snapshot
-                    .filter(|&(pid, _)| pid == owner.pid)
-                    .and_then(|(_, cookie)| cookie),
-            )),
-            owner.process_info(),
-        ),
-        _ => (snapshot, None),
+        // when that is the owner TCPIP recorded.
+        Some(owner) if owner.pid > 0 => Some((
+            owner.pid,
+            snapshot
+                .filter(|&(pid, _)| pid == owner.pid)
+                .and_then(|(_, cookie)| cookie),
+        )),
+        _ => snapshot,
     };
-    PreferredOwner {
-        owner,
-        process,
-        recorded,
-    }
+    PreferredOwner { owner, recorded }
 }
 
 /// Why a flow whose events name `pid` has no owner, when that is PID 0, while the TCPIP
 /// source is `tcpip_verified` or not: without it, the backend names owners only from the
-/// event payload, the socket tables and the flow listener, a fallback.
+/// event payload and the socket tables, a fallback.
 pub(super) fn fallback_cause(pid: u32, tcpip_verified: bool) -> Option<UnknownCause> {
     (pid == 0 && !tcpip_verified).then_some(UnknownCause::FallbackMode)
 }
@@ -299,7 +273,7 @@ impl PreferredOwner {
     }
 }
 
-/// Whether an event's own PID and the owner the flow listener recorded for its flow are two
+/// Whether an event's own PID and the owner TCPIP recorded for its flow are two
 /// different user processes. The System process sends for others, so it differing is no
 /// disagreement (#27).
 pub(super) fn users_disagree(event_pid: u32, recorded_pid: u32) -> bool {
@@ -308,8 +282,7 @@ pub(super) fn users_disagree(event_pid: u32, recorded_pid: u32) -> bool {
 }
 
 /// Where a kernel network event's owner is looked up: the socket table of its protocol, the
-/// flow owners the flow listener and TCPIP recorded, and what else TCPIP tells, while it is
-/// read.
+/// flow owners TCPIP recorded, and what else TCPIP tells, while it is read.
 pub(super) struct OwnerSources {
     pub(super) tcp: Option<Arc<ArcSwap<TcpOwnerSnapshot>>>,
     pub(super) udp: Option<Arc<ArcSwap<UdpOwnerSnapshot>>>,
@@ -366,7 +339,7 @@ pub(super) fn decode_network_event(
     protocol: Protocol,
     owners: &OwnerSources,
     connids: &mut ConnIdCache,
-) -> Result<Option<DecodedNetwork>, ()> {
+) -> Result<Option<BackendEvent>, ()> {
     let flow_owners = &*owners.flows;
     let Some(class) = classify_network_opcode(protocol, record.opcode()) else {
         return Ok(None);
@@ -449,10 +422,7 @@ pub(super) fn decode_network_event(
             }
         }
     };
-    Ok(Some(DecodedNetwork {
-        event,
-        process: preferred.process,
-    }))
+    Ok(Some(event))
 }
 
 /// Whether `saddr`/`sport` are the packet source rather than the local endpoint.
@@ -574,53 +544,4 @@ fn parse_port(parser: &Parser<'_, '_>, name: &str) -> Result<u16, ()> {
     }
     let port = parser.try_parse::<u32>(name).map_err(|_| ())?;
     u16::try_from(port).map_err(|_| ())
-}
-
-pub(super) fn emit_decoded(
-    sink: &EventSink,
-    decoded: DecodedNetwork,
-    announced: &mut ProcessAnnouncements,
-) {
-    if let Some(process) = decoded.process
-        && announced.is_due(&process, Instant::now())
-        && sink.emit(BackendEvent::ProcessStarted(process.clone()))
-    {
-        announced.record(process, Instant::now());
-    }
-    sink.emit(decoded.event);
-}
-
-/// How long a network callback waits before repeating an announced identity.
-/// The repeat lets the collector relearn one it has evicted.
-pub(super) const PROCESS_REANNOUNCE: Duration = Duration::from_secs(30);
-/// Bound on identities a network callback remembers announcing.
-const PROCESS_ANNOUNCEMENT_CAPACITY: usize = 4_096;
-
-/// Identities a network callback has announced from the FLOW owner cache.
-///
-/// Without this every packet of an attributed flow repeats `ProcessStarted`.
-/// Each repeat makes the collector scan every active flow, and repeats take
-/// the queue capacity reserved for opens and closes.
-#[derive(Debug, Default)]
-pub(super) struct ProcessAnnouncements {
-    entries: HashMap<u32, (ProcessIdentity, Instant)>,
-}
-
-impl ProcessAnnouncements {
-    pub(super) fn is_due(&self, process: &ProcessInfo, now: Instant) -> bool {
-        self.entries.get(&process.pid).is_none_or(|(identity, at)| {
-            *identity != process.identity
-                || now.saturating_duration_since(*at) >= PROCESS_REANNOUNCE
-        })
-    }
-
-    pub(super) fn record(&mut self, process: ProcessInfo, now: Instant) {
-        if self.entries.len() >= PROCESS_ANNOUNCEMENT_CAPACITY
-            && !self.entries.contains_key(&process.pid)
-        {
-            // Forgetting only costs a repeated announcement.
-            self.entries.clear();
-        }
-        self.entries.insert(process.pid, (process.identity, now));
-    }
 }

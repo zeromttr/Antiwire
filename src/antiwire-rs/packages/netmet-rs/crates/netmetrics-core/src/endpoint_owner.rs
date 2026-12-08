@@ -479,31 +479,14 @@ impl fmt::Debug for Backlog {
 }
 
 /// Endpoint owners fed by one native reader, and its progress through events.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct EndpointOwnerFeed {
     state: Mutex<FeedState>,
     progressed: Condvar,
-    owner_filter: fn(LocalEndpoint, u32) -> u32,
     backlog: Option<Backlog>,
 }
 
-impl Default for EndpointOwnerFeed {
-    fn default() -> Self {
-        Self::new(|_, pid| pid)
-    }
-}
-
 impl EndpointOwnerFeed {
-    /// Creates a feed with a platform-specific owner validation policy.
-    pub fn new(owner_filter: fn(LocalEndpoint, u32) -> u32) -> Self {
-        Self {
-            state: Mutex::default(),
-            progressed: Condvar::new(),
-            owner_filter,
-            backlog: None,
-        }
-    }
-
     /// Lets lookups ask the native buffer whether it holds events the reader
     /// has not taken: `unread` returns true when it does, or cannot tell.
     #[must_use]
@@ -542,7 +525,7 @@ impl EndpointOwnerFeed {
                 state.owners.record(
                     EndpointKey::new(claim.protocol, claim.endpoint),
                     event_at,
-                    self.owner_of(claim),
+                    (claim.pid, claim.cookie, claim.start_key),
                     now,
                 );
             }
@@ -562,7 +545,7 @@ impl EndpointOwnerFeed {
         self.lock().owners.record(
             EndpointKey::new(claim.protocol, claim.endpoint),
             event_at,
-            self.owner_of(claim),
+            (claim.pid, claim.cookie, claim.start_key),
             now,
         );
     }
@@ -578,11 +561,10 @@ impl EndpointOwnerFeed {
     /// connections on one local port), so a lookup in between finds no owner
     /// rather than a wrong one.
     pub fn ended(&self, event_at: Instant, claim: SocketClaim, now: Instant) {
-        let (pid, cookie, _) = self.owner_of(claim);
         self.lock().owners.end(
             EndpointKey::new(claim.protocol, claim.endpoint),
             event_at,
-            (pid, cookie),
+            (claim.pid, claim.cookie),
             now,
         );
     }
@@ -596,7 +578,7 @@ impl EndpointOwnerFeed {
         self.lock().owners.bind(
             EndpointKey::new(claim.protocol, claim.endpoint),
             event_at,
-            self.owner_of(claim),
+            (claim.pid, claim.cookie, claim.start_key),
             now,
         );
     }
@@ -616,14 +598,6 @@ impl EndpointOwnerFeed {
         }
     }
 
-    /// The owner, cookie and start key `claim` gives, its owner checked by the platform's
-    /// policy. An owner the policy refuses keeps no start key.
-    fn owner_of(&self, claim: SocketClaim) -> (u32, Option<u64>, u64) {
-        let pid = (self.owner_filter)(claim.endpoint, claim.pid);
-        let start_key = if pid == claim.pid { claim.start_key } else { 0 };
-        (pid, claim.cookie, start_key)
-    }
-
     /// The listener stopped; waiting lookups answer from what was recorded.
     pub fn close(&self) {
         self.lock().reader = Reader::Closed;
@@ -641,27 +615,12 @@ impl EndpointOwnerFeed {
         received_at: Instant,
         deadline: Instant,
     ) -> EndpointOwner {
-        let (caught_up, _, owner) = self.lookup(protocol, endpoint, received_at, deadline);
+        let (caught_up, owner) = self.lookup(protocol, endpoint, received_at, deadline);
         match owner.map(|(pid, _)| pid) {
             Some(UNKNOWN_OWNER) => EndpointOwner::Untrusted,
             Some(pid) => EndpointOwner::Resolved(pid),
             None if caught_up => EndpointOwner::NotFound,
             None => EndpointOwner::Behind,
-        }
-    }
-
-    /// Like [`Self::owner_at`], but answers only once a running listener has
-    /// caught up: an owner recorded before then may already have been replaced.
-    fn current_owner_at(
-        &self,
-        protocol: Protocol,
-        endpoint: LocalEndpoint,
-        received_at: Instant,
-        deadline: Instant,
-    ) -> Option<u32> {
-        match self.lookup(protocol, endpoint, received_at, deadline) {
-            (true, false, Some((pid, _))) if pid != UNKNOWN_OWNER => Some(pid),
-            _ => None,
         }
     }
 
@@ -675,20 +634,20 @@ impl EndpointOwnerFeed {
         endpoint: LocalEndpoint,
         at: Instant,
     ) -> Option<(u32, u64)> {
-        let (_, _, owner) = self.lookup(protocol, endpoint, at, Instant::now());
+        let (_, owner) = self.lookup(protocol, endpoint, at, Instant::now());
         owner.filter(|&(pid, _)| pid != UNKNOWN_OWNER)
     }
 
     /// Waits for the listener to catch up with `received_at`, or for
-    /// `deadline`, then returns whether it caught up, whether it has closed,
-    /// and the recorded owner with its start key.
+    /// `deadline`, then returns whether it caught up, and the recorded owner with
+    /// its start key.
     fn lookup(
         &self,
         protocol: Protocol,
         endpoint: LocalEndpoint,
         received_at: Instant,
         deadline: Instant,
-    ) -> (bool, bool, Option<ClaimOwner>) {
+    ) -> (bool, Option<ClaimOwner>) {
         let key = EndpointKey::new(protocol, endpoint);
         let mut state = self.lock();
         loop {
@@ -697,7 +656,7 @@ impl EndpointOwnerFeed {
             let caught_up = state.caught_up(received_at, now, backlog);
             if caught_up || now >= deadline {
                 let owner = state.owners.owner_at(key, received_at, now);
-                return (caught_up, state.closed(), owner);
+                return (caught_up, owner);
             }
             // Wake for the next event, or when an idle receive becomes proof. A
             // buffer with events unread waits for the reader to take them.
@@ -747,22 +706,6 @@ pub fn withdraw(feed: &Arc<EndpointOwnerFeed>) {
 #[must_use]
 pub fn endpoint_owners_available() -> bool {
     active().is_some()
-}
-
-/// Owner of the local `endpoint` when a packet was captured at `received_at`,
-/// only if the native reader catches up with that moment within `timeout`.
-/// `None` means the caller needs another source.
-pub fn current_endpoint_owner_at(
-    protocol: Protocol,
-    endpoint: LocalEndpoint,
-    received_at: Instant,
-    timeout: Duration,
-) -> Option<u32> {
-    let feed = active().clone()?;
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .unwrap_or_else(Instant::now);
-    feed.current_owner_at(protocol, endpoint, received_at, deadline)
 }
 
 /// Owner of the local `endpoint` when a query arrived at `received_at`.

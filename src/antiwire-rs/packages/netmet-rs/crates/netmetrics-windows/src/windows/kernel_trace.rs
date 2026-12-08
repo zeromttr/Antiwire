@@ -1,8 +1,6 @@
 //! Kernel provider setup and network callback wiring.
 
-use super::network::{
-    ConnIdCache, OwnerSources, ProcessAnnouncements, decode_network_event, emit_decoded,
-};
+use super::network::{ConnIdCache, OwnerSources, decode_network_event};
 use super::session::{
     Buffers, EtwError, KERNEL_TRACE_BUFFER_MB, RunningTrace, report_decode_error_once, start_trace,
 };
@@ -100,7 +98,6 @@ fn network_callback(
     };
     let sink = sink.clone();
     let mut connids = ConnIdCache::default();
-    let mut announced = ProcessAnnouncements::default();
     let mut reported = false;
     move |record: &EventRecord, locator: &SchemaLocator| match decode_network_event(
         record,
@@ -109,7 +106,9 @@ fn network_callback(
         &owners,
         &mut connids,
     ) {
-        Ok(Some(decoded)) => emit_decoded(&sink, decoded, &mut announced),
+        Ok(Some(event)) => {
+            sink.emit(event);
+        }
         Ok(None) => {}
         Err(()) => report_decode_error_once(&sink, &mut reported, source, || {
             format!("event {} version {}", record.event_id(), record.version())

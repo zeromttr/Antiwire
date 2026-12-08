@@ -1,13 +1,10 @@
-//! Best-effort process-start image resolution with PID reuse validation.
+//! Process creation times, and the file name of an image path.
 
-use crate::filetime::filetime_to_unix_ms;
 use std::sync::OnceLock;
-use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::core::{Error, PWSTR};
 
 struct ProcessHandle(HANDLE);
 impl Drop for ProcessHandle {
@@ -16,14 +13,6 @@ impl Drop for ProcessHandle {
         // SAFETY: this guard uniquely owns a successfully opened process handle.
         let _ = unsafe { CloseHandle(self.0) };
     }
-}
-
-/// Image path and creation time for a process that is still running.
-pub(crate) struct LiveProcessImage {
-    /// Full executable path.
-    pub(crate) path: String,
-    /// Process creation time, Unix epoch milliseconds.
-    pub(crate) start_unix_ms: u64,
 }
 
 #[expect(unsafe_code, reason = "calls OpenProcess")]
@@ -95,78 +84,12 @@ pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit(['\\', '/']).next().unwrap_or_default()
 }
 
-/// Resolves the image path and creation time while `pid` is still alive, and only when
-/// its creation time is `created`, when that is given.
-///
-/// `created` is the raw event FILETIME, before conversion to milliseconds.
-pub(crate) fn resolve_process_image(pid: u32, created: Option<u64>) -> Option<LiveProcessImage> {
-    let (handle, actual) = open_process_image(pid)?;
-    if !creation_matches(created, Some(actual)) {
-        return None;
-    }
-    let path = query_full_image_path(&handle).ok()?;
-    Some(LiveProcessImage {
-        path,
-        start_unix_ms: filetime_to_unix_ms(actual).unwrap_or(0),
-    })
-}
-
-fn creation_matches(expected: Option<u64>, actual: Option<u64>) -> bool {
-    expected.is_none() || expected == actual
-}
-
-#[expect(unsafe_code, reason = "calls QueryFullProcessImageNameW")]
-fn query_full_image_path(handle: &ProcessHandle) -> Result<String, Error> {
-    let mut capacity = 1024u32;
-    loop {
-        let mut buffer = vec![0u16; capacity as usize];
-        let mut size = capacity;
-        // SAFETY: the guard keeps the handle alive and size describes the writable buffer.
-        match unsafe {
-            QueryFullProcessImageNameW(
-                handle.0,
-                PROCESS_NAME_WIN32,
-                PWSTR(buffer.as_mut_ptr()),
-                &raw mut size,
-            )
-        } {
-            // On success `size` is "the number of characters written to the buffer, not
-            // including the null-terminating character"
-            // (<https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew>).
-            // A count the buffer does not hold names no path.
-            Ok(()) => {
-                return buffer
-                    .get(..size as usize)
-                    .map(String::from_utf16_lossy)
-                    .ok_or_else(|| ERROR_INSUFFICIENT_BUFFER.into());
-            }
-            Err(error)
-                if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && capacity < 32_768 =>
-            {
-                capacity *= 2;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn creation_validation_rejects_reuse_and_failed_queries() {
-        assert!(creation_matches(None, None));
-        assert!(creation_matches(None, Some(123)));
-        assert!(creation_matches(Some(123), Some(123)));
-        assert!(!creation_matches(Some(123), Some(124)));
-        assert!(!creation_matches(Some(123), None));
-    }
-
-    #[test]
     fn sentinel_processes_do_not_query_handles() {
-        assert!(resolve_process_image(0, None).is_none());
-        assert!(resolve_process_image(4, None).is_none());
         assert_eq!(process_creation_time(0), None);
         assert_eq!(process_creation_time(4), None);
     }

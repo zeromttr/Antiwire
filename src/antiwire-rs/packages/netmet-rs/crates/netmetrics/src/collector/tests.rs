@@ -2830,6 +2830,45 @@ fn a_settled_flow_is_named_by_a_start_key_learned_after_it_was_released() {
     );
 }
 
+/// A flow whose own events named no process is not held, and takes the process TCPIP names
+/// for it afterwards, unless that was logged before the flow opened: then it is an earlier
+/// socket's on the same addresses.
+#[test]
+fn an_unowned_flow_takes_the_owner_named_for_it_later() {
+    let key = test_key(false, 51_039);
+    let stale = test_key(false, 51_040);
+    let unowned = |key, timestamp| BackendEvent::Opened {
+        key,
+        pid: 0,
+        unknown: None,
+        cookie: None,
+        timestamp,
+        start_key: 0,
+    };
+    let keyed_event = |key, timestamp| BackendEvent::OwnerKeyed {
+        key,
+        pid: 42,
+        start_key: 7,
+        timestamp,
+    };
+    let events = trace_held(vec![
+        Event(0, started(42, keyed(1_000, 7))),
+        Event(1, unowned(key, 1_500)),
+        Event(2, unowned(stale, 3_000)),
+        Event(3, keyed_event(key, 1_500)),
+        Event(4, keyed_event(stale, 1_000)),
+    ]);
+    assert_eq!(
+        events[1..],
+        [
+            FlowEvent::Opened(key, meta(0, 1_500)),
+            FlowEvent::Opened(stale, meta(0, 3_000)),
+            FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500)),
+        ],
+        "{events:#?}"
+    );
+}
+
 /// A held flow takes its start key whatever TCPIP's clock says against the kernel
 /// session's: the hold matches it by PID, so a key logged seconds "before" the open still
 /// settles it.

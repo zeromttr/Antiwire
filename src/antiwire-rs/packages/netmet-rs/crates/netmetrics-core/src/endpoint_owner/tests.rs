@@ -479,66 +479,20 @@ fn a_lookup_waits_for_an_event_still_on_its_way() {
 }
 
 #[test]
-fn a_current_owner_needs_a_running_listener_that_caught_up() {
-    let feed = EndpointOwnerFeed::default();
-    let base = Instant::now();
-    feed.received(
-        base,
-        Some(SocketClaim {
-            protocol: Protocol::Udp,
-            endpoint: endpoint(53_002),
-            pid: 77,
-            cookie: None,
-            start_key: 0,
-        }),
-        base,
-    );
-    let arrived = base + Duration::from_millis(1);
-    let soon = || Instant::now() + Duration::from_millis(20);
-    assert_eq!(
-        feed.current_owner_at(Protocol::Udp, endpoint(53_002), arrived, soon()),
-        None,
-        "a listener that has not caught up may not have seen a newer owner"
-    );
-    feed.received(arrived + Duration::from_millis(1), None, base);
-    assert_eq!(
-        feed.current_owner_at(Protocol::Udp, endpoint(53_002), arrived, soon()),
-        Some(77)
-    );
-    feed.close();
-    assert_eq!(
-        feed.current_owner_at(Protocol::Udp, endpoint(53_002), arrived, soon()),
-        None,
-        "a stopped listener no longer records new owners"
-    );
-}
-
-#[test]
 fn a_receive_that_returned_is_no_proof_while_its_event_is_handled() {
     let feed = EndpointOwnerFeed::default();
     let base = Instant::now();
-    feed.received(
-        base,
-        Some(SocketClaim {
-            protocol: Protocol::Udp,
-            endpoint: endpoint(53_003),
-            pid: 1111,
-            cookie: None,
-            start_key: 0,
-        }),
-        base,
-    );
     let arrived = base + Duration::from_millis(1);
     feed.receiving(arrived);
-    // The receive returns an event for the port's new owner; resolving its
-    // process image takes longer than the idle proof.
+    // The receive returns an event for the port's owner; handling it takes longer
+    // than the idle proof.
     feed.processing();
     std::thread::sleep(IDLE_PROOF * 5);
     let soon = Instant::now() + Duration::from_millis(20);
     assert_eq!(
-        feed.current_owner_at(Protocol::Udp, endpoint(53_003), arrived, soon),
-        None,
-        "the previous owner must not be certified while the new one is recorded"
+        feed.owner_at(Protocol::Udp, endpoint(53_003), arrived, soon),
+        EndpointOwner::Behind,
+        "the port must not be found unowned while its owner is recorded"
     );
     feed.received(
         arrived,
@@ -554,8 +508,8 @@ fn a_receive_that_returned_is_no_proof_while_its_event_is_handled() {
     feed.receiving(Instant::now());
     let soon = Instant::now() + Duration::from_millis(20);
     assert_eq!(
-        feed.current_owner_at(Protocol::Udp, endpoint(53_003), arrived, soon),
-        Some(2222)
+        feed.owner_at(Protocol::Udp, endpoint(53_003), arrived, soon),
+        EndpointOwner::Resolved(2222)
     );
 }
 
@@ -580,8 +534,9 @@ fn a_closed_feed_stays_closed() {
     let arrived = base + Duration::from_millis(1);
     let soon = Instant::now() + Duration::from_millis(20);
     assert_eq!(
-        feed.current_owner_at(Protocol::Udp, endpoint(53_004), arrived, soon),
-        None
+        feed.owner_at(Protocol::Udp, endpoint(53_005), arrived, Instant::now()),
+        EndpointOwner::NotFound,
+        "a closed feed has nothing more to wait for"
     );
     assert_eq!(
         feed.owner_at(Protocol::Udp, endpoint(53_004), arrived, soon),
@@ -888,24 +843,24 @@ fn an_out_of_order_observation_records_history_without_proving_progress() {
         EndpointOwner::Resolved(7)
     );
     assert_eq!(
-        feed.current_owner_at(
+        feed.owner_at(
             Protocol::Udp,
-            endpoint(50_000),
+            endpoint(50_002),
             ms(base, 20),
             Instant::now()
         ),
-        None,
+        EndpointOwner::Behind,
         "the newer observation is no proof the reader caught up"
     );
     feed.received(ms(base, 60), None, base);
     assert_eq!(
-        feed.current_owner_at(
+        feed.owner_at(
             Protocol::Udp,
-            endpoint(50_000),
+            endpoint(50_002),
             ms(base, 20),
             Instant::now()
         ),
-        Some(7)
+        EndpointOwner::NotFound
     );
 }
 

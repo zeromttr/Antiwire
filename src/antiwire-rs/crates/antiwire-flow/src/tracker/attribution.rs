@@ -459,7 +459,7 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 
     /// Owner already known without a socket table scan: the port cache, then
-    /// the owner the FLOW listener recorded for the flow's local endpoint.
+    /// the owner the event source recorded for the flow's local endpoint.
     fn cached_owner_pid(&self, flow: &ActiveFlow, key: &FlowKey) -> Option<u32> {
         // Release the cache lock before falling back to the endpoint-owner table.
         let cached = self.port_pid_cache.lock().lookup(key);
@@ -724,11 +724,11 @@ fn instant_at(at: OffsetDateTime, now_utc: OffsetDateTime, now: Instant) -> Inst
 }
 
 /// Margin past `last_seen` for the recorded-owner lookup. `last_seen` comes
-/// from the wall clock and the FLOW record's time from the kernel's, so a flow
+/// from the wall clock and the record's time from the kernel's, so a flow
 /// seen only at its start could otherwise look older than its own record.
 const RECORDED_OWNER_SLACK: Duration = Duration::from_millis(50);
 
-/// Owner the FLOW listener recorded for `key`'s local endpoint while the flow
+/// Owner the event source recorded for `key`'s local endpoint while the flow
 /// was `last_seen`. Exact after the socket has closed, which a socket table
 /// scan cannot be. Never waits; `None` without a listener or a record.
 ///

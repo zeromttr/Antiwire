@@ -485,7 +485,8 @@ impl Engine {
     }
 
     /// Notes the start key of the process that opened the flow at `key`, logged at `timestamp`
-    /// (Unix ms), and names the flow for it. A held flow is released, with the DNS events its
+    /// (Unix ms), and names the flow for it; a flow with no owner, or the kernel's, is given
+    /// that process first. A held flow is released, with the DNS events its
     /// process sent before it, when the process table holds that start. Another is
     /// republished when its name changes, unless the key was logged before it opened, by more
     /// than the clocks can disagree: that key is an earlier socket's on the same addresses,
@@ -518,18 +519,29 @@ impl Engine {
             }
             return;
         }
-        let logged_after_open = self
+        let Some(opened) = self
             .flows
             .open_ts(&key)
-            .is_some_and(|open| open <= timestamp.saturating_add(PROCESS_CLOCK_SKEW_MS));
-        if logged_after_open
-            && let Some(key) = self
+            .filter(|&open| open <= timestamp.saturating_add(PROCESS_CLOCK_SKEW_MS))
+        else {
+            return;
+        };
+        // A flow whose own events named no process, which is therefore not held, takes the
+        // one this names.
+        let adopted = self
+            .flows
+            .adopt_pid_if_present(key, pid, self.processes.at(pid, opened));
+        let renamed = self
+            .flows
+            .name_by_start_key(key, pid, start_key, &self.processes);
+        // The flow may be tracked under the key's addresses swapped.
+        if (adopted || renamed.is_some())
+            && let Some(record) = self
                 .flows
-                .name_by_start_key(key, pid, start_key, &self.processes)
-            && let Some(record) = self.flows.get(&key)
+                .get(&key)
+                .or_else(|| self.flows.get(&key.reverse()))
         {
-            let meta = record.meta.clone();
-            self.publish_renamed(key, meta, out);
+            self.publish_renamed(record.key, record.meta, out);
         }
     }
 

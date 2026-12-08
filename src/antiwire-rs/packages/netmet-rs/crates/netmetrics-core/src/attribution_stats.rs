@@ -31,8 +31,8 @@ pub struct AttributionStats {
     /// Times a flow named for one process with its PID was renamed for the process that
     /// had the PID when it opened.
     pub generation_corrected: u64,
-    /// Kernel events whose own user PID differed from the user owner the flow listener
-    /// recorded for their flow (Windows only).
+    /// Kernel events whose own user PID differed from the user owner TCPIP recorded for
+    /// their flow (Windows only).
     pub user_pid_disagreements: u64,
     /// Owner records dropped because their time could not be placed on the lookup clock
     /// (Linux and macOS; on Windows, TCPIP's UDP binds and closes, and the kernel events
