@@ -88,6 +88,10 @@ skip = [
     { crate = "thiserror@1.0.69", reason = "aya 0.13 still uses thiserror 1" },
     { crate = "thiserror-impl@1.0.69", reason = "paired with thiserror 1" },
     { crate = "prettyplease@0.2.37", reason = "tonic-build 0.14 still on prettyplease 0.2; prost-build 0.14 uses 0.3" },
+    { crate = "sha2@0.10.9", reason = "the workspace hashes with sha2 0.10; ed25519-dalek 3 uses the sha2 0.11 line" },
+    { crate = "digest@0.10.7", reason = "the workspace hashes with sha2 0.10; ed25519-dalek 3 uses the sha2 0.11 line" },
+    { crate = "block-buffer@0.10.4", reason = "the workspace hashes with sha2 0.10; ed25519-dalek 3 uses the sha2 0.11 line" },
+    { crate = "crypto-common@0.1.7", reason = "the workspace hashes with sha2 0.10; ed25519-dalek 3 uses the sha2 0.11 line" },
 ]
 
 skip-tree = [
