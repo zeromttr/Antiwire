@@ -119,7 +119,10 @@ mod notification {
 mod dns_interceptor {
     use super::Duration;
 
-    pub const RECENT_BLOCK_SIGNALS_CAP: i32 = 100_000;
+    /// How many blocked names the log throttle remembers. An entry matters for
+    /// `BLOCK_SIGNAL_THROTTLE_MS`, and the table is allocated whole at start. An evicted
+    /// entry costs one more log line.
+    pub const RECENT_BLOCK_SIGNALS_CAP: usize = 4_096;
     pub const BLOCK_SIGNAL_THROTTLE_MS: i64 = 30_000;
     pub const DNS_BLOCK_SIGNAL_QUEUE_CAPACITY: i32 = 4096;
     // Desktop scale. A single machine's working set of names is small; the
