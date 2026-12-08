@@ -99,12 +99,8 @@ impl BridgeConsumer {
             return;
         }
 
-        match &event {
-            FlowEvent::Opened(key, _) | FlowEvent::Closed(key, _) => self.flush_key_blocking(*key),
-            FlowEvent::ProcessStarted(_) | FlowEvent::ProcessStopped { .. } => {
-                self.flush_pending_bytes_blocking();
-            }
-            _ => {}
+        if let FlowEvent::Opened(key, _) | FlowEvent::Closed(key, _) = &event {
+            self.flush_key_blocking(*key);
         }
         if self.tx.blocking_send(event).is_err() {
             tracing::debug!("flow bridge receiver closed");
