@@ -10,6 +10,29 @@ pub enum Protocol {
     Udp,
 }
 
+impl Protocol {
+    /// The protocol's number in an IP header.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn ip_number(self) -> u8 {
+        match self {
+            Self::Tcp => 6,
+            Self::Udp => 17,
+        }
+    }
+
+    /// The protocol an IP header's protocol number names, when it is one of these.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn from_ip_number(number: u8) -> Option<Self> {
+        match number {
+            6 => Some(Self::Tcp),
+            17 => Some(Self::Udp),
+            _ => None,
+        }
+    }
+}
+
 /// Direction-independent identity of a network flow from the local host's view.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FlowKey {
@@ -152,11 +175,7 @@ impl SocketCookie {
     #[doc(hidden)]
     #[must_use]
     pub fn synthetic(key: FlowKey, pid: u32, first_seen_ts: u64) -> Self {
-        let protocol = match key.protocol {
-            Protocol::Tcp => 6u8,
-            Protocol::Udp => 17u8,
-        };
-        let mut hash = fnv1a(FNV_OFFSET_BASIS, &[protocol]);
+        let mut hash = fnv1a(FNV_OFFSET_BASIS, &[key.protocol.ip_number()]);
         hash = fold_addr(hash, key.local_addr);
         hash = fnv1a(hash, &key.local_port.to_be_bytes());
         hash = fold_addr(hash, key.remote_addr);

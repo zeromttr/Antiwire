@@ -52,14 +52,36 @@ pub fn dns_message(id: u16, name: &str, response: Option<u8>, answers: u16) -> V
     message
 }
 
-/// Appends an A record owned by the question name, through a pointer to it.
-pub fn push_a_record(message: &mut Vec<u8>, address: [u8; 4], ttl_seconds: u32) {
-    message.extend_from_slice(&0xc00c_u16.to_be_bytes());
-    message.extend_from_slice(&1_u16.to_be_bytes());
+/// The question name of a [`dns_message`], as a compression pointer to it.
+pub(crate) const QUESTION_NAME: [u8; 2] = [0xc0, 0x0c];
+
+/// Appends an Internet-class record: `owner` in wire form, the record type, and `data`.
+///
+/// # Panics
+///
+/// Panics when `data` is longer than a record's data can be.
+pub(crate) fn push_record(
+    message: &mut Vec<u8>,
+    owner: &[u8],
+    record_type: u16,
+    ttl_seconds: u32,
+    data: &[u8],
+) {
+    message.extend_from_slice(owner);
+    message.extend_from_slice(&record_type.to_be_bytes());
     message.extend_from_slice(&1_u16.to_be_bytes());
     message.extend_from_slice(&ttl_seconds.to_be_bytes());
-    message.extend_from_slice(&4_u16.to_be_bytes());
-    message.extend_from_slice(&address);
+    message.extend_from_slice(
+        &u16::try_from(data.len())
+            .expect("data fits its length field")
+            .to_be_bytes(),
+    );
+    message.extend_from_slice(data);
+}
+
+/// Appends an A record owned by the question name.
+pub fn push_a_record(message: &mut Vec<u8>, address: [u8; 4], ttl_seconds: u32) {
+    push_record(message, &QUESTION_NAME, 1, ttl_seconds, &address);
 }
 
 /// `message` as DNS over TCP carries it: its length in two bytes, then the message.

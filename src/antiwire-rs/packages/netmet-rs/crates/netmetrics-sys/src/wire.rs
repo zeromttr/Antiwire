@@ -117,11 +117,8 @@ impl WireFlowRecord {
             KIND_FLOW_FINISHING => WireFlowKind::Finishing,
             value => return Err(WireRecordError::Kind(value)),
         };
-        let protocol = match bytes[6] {
-            6 => Protocol::Tcp,
-            17 => Protocol::Udp,
-            value => return Err(WireRecordError::Protocol(value)),
-        };
+        let protocol =
+            Protocol::from_ip_number(bytes[6]).ok_or(WireRecordError::Protocol(bytes[6]))?;
         let family = bytes[7];
         let pid = u32::from_le_bytes(read_array::<4>(bytes, 8).ok_or(WireRecordError::Length {
             actual: bytes.len(),

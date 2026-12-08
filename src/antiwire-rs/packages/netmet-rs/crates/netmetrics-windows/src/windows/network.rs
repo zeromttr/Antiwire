@@ -228,9 +228,17 @@ pub(super) struct ConnIdEntry {
 /// owner-module poll window. A PID (and cookie) learned from any event of the
 /// connection is applied to later events that miss their payload PID, so a
 /// delayed or reordered byte event does not fall back to an unknown owner.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct ConnIdCache {
-    pub(super) entries: ExpiringMap<u64, ConnIdEntry, CONNID_CACHE_CAPACITY>,
+    pub(super) entries: ExpiringMap<u64, ConnIdEntry>,
+}
+
+impl Default for ConnIdCache {
+    fn default() -> Self {
+        Self {
+            entries: ExpiringMap::new(CONNID_CACHE_CAPACITY),
+        }
+    }
 }
 
 /// Owner evidence resolved for one network event.

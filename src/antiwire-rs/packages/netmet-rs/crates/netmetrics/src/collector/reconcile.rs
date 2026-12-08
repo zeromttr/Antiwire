@@ -61,7 +61,7 @@ pub(super) fn process_backend_event(
             if flow_table.is_finishing(&key) {
                 close_displaced(flow_table.close(&key), coalescer, batch);
             }
-            let process = process_table.resolve(pid, timestamp);
+            let process = process_table.resolve_ref(pid, timestamp);
             let outcome = flow_table.open(key, pid, process, cookie, timestamp);
             publish_upsert(flow_table, outcome, coalescer, batch);
         }
@@ -87,7 +87,7 @@ pub(super) fn process_backend_event(
             // this close names is not the new flow's.
             if !flow_table.opened_after(&key, timestamp) {
                 if pid > 0 {
-                    let process = process_table.resolve(pid, timestamp);
+                    let process = process_table.resolve_ref(pid, timestamp);
                     flow_table.adopt_pid_if_present(key, pid, process);
                 }
                 close_displaced(flow_table.close(&key), coalescer, batch);
@@ -294,7 +294,10 @@ mod process_start_tests {
         select_process_start(&mut table, &process("/bin/current", 20), 21).expect("current");
         assert!(select_process_start(&mut table, &process("/bin/old", 10), 22).is_none());
         assert!(select_process_start(&mut table, &process("quick", 0), 22).is_none());
-        assert_eq!(table.resolve(42, 22).unwrap().executable, "/bin/current");
+        assert_eq!(
+            table.resolve_ref(42, 22).unwrap().executable,
+            "/bin/current"
+        );
     }
 
     #[test]

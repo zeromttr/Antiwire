@@ -49,10 +49,18 @@ impl FlowOwner {
 }
 
 /// Bounded `5-tuple -> owner` memory shared by the flow listener and ETW decode.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct FlowOwnerCache {
     /// Each owner with the time it was recorded.
-    entries: ExpiringMap<FlowKey, (FlowOwner, Instant), CAPACITY>,
+    entries: ExpiringMap<FlowKey, (FlowOwner, Instant)>,
+}
+
+impl Default for FlowOwnerCache {
+    fn default() -> Self {
+        Self {
+            entries: ExpiringMap::new(CAPACITY),
+        }
+    }
 }
 
 /// An owner found for a flow, and how the record relates to it.

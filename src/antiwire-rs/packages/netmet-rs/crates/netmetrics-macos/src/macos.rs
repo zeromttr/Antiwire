@@ -421,47 +421,77 @@ fn pktap_filter_error(error: &io::Error) -> BackendError {
     )
 }
 
-/// The argument of a BPF ioctl, of the type `bpf(4)` gives for its command.
-enum BpfArgument<'a> {
-    /// A `u_int`.
-    Word(&'a mut u32),
-    /// A `struct ifreq`.
-    Interface(&'a mut libc::ifreq),
-    /// A `struct bpf_stat`.
+/// The BPF ioctls this module runs, each with the argument its command takes in XNU's
+/// `bsd/net/bpf.h` (`BIOCSWANTPKTAP` in `bsd/net/bpf_private.h`). No other command can be
+/// run: one whose argument holds a pointer the kernel follows would need a proof of its own.
+enum BpfIoctl<'a> {
+    /// `BIOCSWANTPKTAP`, `_IOWR('B', 127, u_int)`: whether the device wants `DLT_PKTAP`.
+    WantPktap(&'a mut u32),
+    /// `BIOCSBLEN`, `_IOWR('B', 102, u_int)`: the buffer length asked for, and given.
+    SetBufferLen(&'a mut u32),
+    /// `BIOCSETIF`, `_IOW('B', 108, struct ifreq)`: the interface named in `ifr_name`.
+    SetInterface(&'a mut libc::ifreq),
+    /// `BIOCIMMEDIATE`, `_IOW('B', 112, u_int)`: whether reads return at once.
+    Immediate(&'a mut u32),
+    /// `BIOCGDLT`, `_IOR('B', 106, u_int)`: the data link type.
+    DataLinkType(&'a mut u32),
+    /// `BIOCGBLEN`, `_IOR('B', 102, u_int)`: the buffer length.
+    BufferLen(&'a mut u32),
+    /// `BIOCGSTATS`, `_IOR('B', 111, struct bpf_stat)`: the packets received and dropped.
     Stats(&'a mut BpfStat),
 }
 
-/// Runs `command` on a BPF device with `argument`.
+/// Refuses `command` unless it carries `length` as the length of its argument.
 ///
 /// A command carries the length of its argument, and that many bytes are what the kernel
 /// copies in from it, out to it, or both (`IOCPARM_LEN`, `IOC_IN` and `IOC_OUT` in XNU's
-/// `bsd/sys/ioccom.h`). A command that carries another length than `argument` has is
-/// refused, so the kernel never reads or writes past it.
+/// `bsd/sys/ioccom.h`).
 ///
 /// # Errors
 ///
-/// `InvalidInput` for such a command, without asking the kernel. Otherwise the error of
+/// `InvalidInput` when the lengths differ.
+fn require_argument_len(command: c_ulong, length: usize) -> io::Result<()> {
+    if ioctl_parameter_len(command) == length {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("ioctl {command:#x} does not take an argument of {length} bytes"),
+        ))
+    }
+}
+
+/// Runs `request` on a BPF device.
+///
+/// # Errors
+///
+/// `InvalidInput`, without asking the kernel, when a command does not carry the length of
+/// the argument it is paired with ([`require_argument_len`]). Otherwise the error of
 /// `ioctl(2)`, which returns -1 and sets `errno` when it fails.
 #[expect(unsafe_code, reason = "calls ioctl(2)")]
-fn bpf_ioctl(device: &File, command: c_ulong, argument: BpfArgument<'_>) -> io::Result<()> {
+fn bpf_ioctl(device: &File, request: BpfIoctl<'_>) -> io::Result<()> {
     fn raw<T>(argument: &mut T) -> (*mut libc::c_void, usize) {
         (ptr::from_mut(argument).cast(), mem::size_of::<T>())
     }
-    let (argument, length) = match argument {
-        BpfArgument::Word(word) => raw(word),
-        BpfArgument::Interface(interface) => raw(interface),
-        BpfArgument::Stats(stats) => raw(stats),
+    let (command, (argument, length)) = match request {
+        BpfIoctl::WantPktap(word) => (BIOCSWANTPKTAP, raw(word)),
+        BpfIoctl::SetBufferLen(word) => (BIOCSBLEN, raw(word)),
+        BpfIoctl::SetInterface(interface) => (BIOCSETIF, raw(interface)),
+        BpfIoctl::Immediate(word) => (BIOCIMMEDIATE, raw(word)),
+        BpfIoctl::DataLinkType(word) => (BIOCGDLT, raw(word)),
+        BpfIoctl::BufferLen(word) => (BIOCGBLEN, raw(word)),
+        BpfIoctl::Stats(stats) => (BIOCGSTATS, raw(stats)),
     };
-    if ioctl_parameter_len(command) != length {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("ioctl {command:#x} does not take an argument of {length} bytes"),
-        ));
-    }
-    // SAFETY: `argument` points to `length` bytes that the caller lent for this call, to
-    // read and to write, and the check above made `length` what the kernel copies. Each of
-    // the three types is plain data, so whatever the kernel writes leaves a valid value.
-    // `device` is open for as long as it is borrowed.
+    require_argument_len(command, length)?;
+    // SAFETY: `ioctl(2)`: "An ioctl request has encoded in it whether the argument is an
+    // "in" parameter or "out" parameter, and the size of the argument argp in bytes." The
+    // check above made that size `length`, and `argument` points to `length` bytes the
+    // caller lent for this call, to read and to write. `command` is one of the seven above,
+    // each paired with the type XNU's headers give it ([`BpfIoctl`]), and `bpfioctl` in XNU's
+    // `bsd/net/bpf.c` only copies a `u_int`, a `struct bpf_stat`, or the `ifr_name` array of
+    // a `struct ifreq` in or out of that buffer: none follows a pointer inside it. Each type
+    // is plain data, so whatever the kernel writes leaves a valid value. `device` is open
+    // for as long as it is borrowed.
     if unsafe { ioctl(device.as_raw_fd(), command, argument) } < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -539,16 +569,16 @@ fn open_bpf(interface: &str) -> Result<(File, usize), BackendError> {
 /// ioctl that fails ends it, and its error is the one returned.
 fn attach_to_pktap(device: &File, request: &mut libc::ifreq) -> io::Result<(u32, u32)> {
     let mut wants_pktap = 1;
-    bpf_ioctl(device, BIOCSWANTPKTAP, BpfArgument::Word(&mut wants_pktap))?;
+    bpf_ioctl(device, BpfIoctl::WantPktap(&mut wants_pktap))?;
     attach_with_buffer(device, request)?;
     // `bpf(4)`: with `BIOCIMMEDIATE`, "reads return immediately upon packet reception",
     // and do not wait for the buffer to fill.
     let mut immediate = 1;
-    bpf_ioctl(device, BIOCIMMEDIATE, BpfArgument::Word(&mut immediate))?;
+    bpf_ioctl(device, BpfIoctl::Immediate(&mut immediate))?;
     let mut data_link_type = 0;
-    bpf_ioctl(device, BIOCGDLT, BpfArgument::Word(&mut data_link_type))?;
+    bpf_ioctl(device, BpfIoctl::DataLinkType(&mut data_link_type))?;
     let mut buffer_len = 0;
-    bpf_ioctl(device, BIOCGBLEN, BpfArgument::Word(&mut buffer_len))?;
+    bpf_ioctl(device, BpfIoctl::BufferLen(&mut buffer_len))?;
     Ok((data_link_type, buffer_len))
 }
 
@@ -562,8 +592,8 @@ fn attach_to_pktap(device: &File, request: &mut libc::ifreq) -> io::Result<(u32,
 fn attach_with_buffer(device: &File, request: &mut libc::ifreq) -> io::Result<()> {
     let mut attached = Ok(());
     for mut length in BUFFER_LENGTHS {
-        bpf_ioctl(device, BIOCSBLEN, BpfArgument::Word(&mut length))?;
-        attached = bpf_ioctl(device, BIOCSETIF, BpfArgument::Interface(request));
+        bpf_ioctl(device, BpfIoctl::SetBufferLen(&mut length))?;
+        attached = bpf_ioctl(device, BpfIoctl::SetInterface(request));
         let out_of_memory = attached
             .as_ref()
             .is_err_and(|error| matches!(error.raw_os_error(), Some(libc::ENOMEM | libc::ENOBUFS)));
@@ -580,7 +610,7 @@ fn attach_with_buffer(device: &File, request: &mut libc::ifreq) -> io::Result<()
 /// `catchpacket`). Its bytes were counted nowhere, so flow totals fall short by them.
 fn report_capture_drops(device: &File, drops: &mut TotalDelta<u32>, sink: &EventSink) {
     let mut stat = BpfStat::default();
-    if bpf_ioctl(device, BIOCGSTATS, BpfArgument::Stats(&mut stat)).is_err() {
+    if bpf_ioctl(device, BpfIoctl::Stats(&mut stat)).is_err() {
         return;
     }
     let dropped = drops.since_last(stat.dropped);
@@ -823,19 +853,33 @@ mod tests {
     /// argument of another length never reaches it.
     #[test]
     fn a_bpf_ioctl_is_refused_when_its_argument_is_not_as_long_as_the_command_says() {
-        let not_bpf = File::open("/dev/null").expect("open /dev/null");
-        let mut word = 0;
-        let refused = bpf_ioctl(&not_bpf, BIOCGSTATS, BpfArgument::Word(&mut word))
+        let refused = require_argument_len(BIOCGSTATS, mem::size_of::<u32>())
             .expect_err("a command that fills a `bpf_stat`, given a word");
         assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(refused.raw_os_error(), None, "the kernel was asked");
+        require_argument_len(BIOCGSTATS, mem::size_of::<BpfStat>()).expect("a `bpf_stat`");
+    }
 
-        // Given the argument it takes, the command reaches the kernel, which knows no such
-        // command for this device.
-        let mut stat = BpfStat::default();
-        let asked = bpf_ioctl(&not_bpf, BIOCGSTATS, BpfArgument::Stats(&mut stat))
-            .expect_err("a BPF command on a device that is not one");
-        assert!(asked.raw_os_error().is_some(), "{asked}");
+    /// Each command is paired with the argument it takes, so each reaches the kernel, which
+    /// knows no such command for a device that is not a BPF one.
+    #[test]
+    #[expect(unsafe_code, reason = "zeroes an ifreq")]
+    fn every_bpf_ioctl_reaches_the_kernel_with_its_argument() {
+        let not_bpf = File::open("/dev/null").expect("open /dev/null");
+        let ask = |request: BpfIoctl<'_>| {
+            let asked = bpf_ioctl(&not_bpf, request).expect_err("a device that is not BPF");
+            assert!(asked.raw_os_error().is_some(), "{asked}");
+        };
+        let mut word = 0;
+        ask(BpfIoctl::WantPktap(&mut word));
+        ask(BpfIoctl::SetBufferLen(&mut word));
+        ask(BpfIoctl::Immediate(&mut word));
+        ask(BpfIoctl::DataLinkType(&mut word));
+        ask(BpfIoctl::BufferLen(&mut word));
+        ask(BpfIoctl::Stats(&mut BpfStat::default()));
+        // SAFETY: `ifreq` is plain data, for which all zero bytes are a valid value.
+        let mut request: libc::ifreq = unsafe { mem::zeroed() };
+        ask(BpfIoctl::SetInterface(&mut request));
     }
 
     /// `BIOCSETIF` fails with `ENXIO` for an interface that does not exist (`bpfioctl` in

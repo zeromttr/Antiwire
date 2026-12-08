@@ -573,7 +573,9 @@ impl DivertLoss {
                 *self = Self::default();
             }
             DivertEvent::RestoreFailed(error) => {
-                warn!(%error, "port 53 bypass divert could not be put back; retrying");
+                // Whether it is tried again is the divert's to say, in `error`: on Windows a
+                // failure that cannot pass is the last attempt.
+                warn!(%error, "port 53 bypass divert could not be put back");
                 if std::mem::replace(&mut self.alerted, true) {
                     return;
                 }
@@ -586,9 +588,8 @@ impl DivertLoss {
                         format!(
                             "The rules that send DNS which bypasses the resolver back to it \
                              stopped working ({why}), and putting them back failed ({error}). \
-                             Until Antiwire restores them, which it keeps trying, applications \
-                             that send DNS straight to port 53, or over TLS on port 853, bypass \
-                             filtering."
+                             While they are missing, applications that send DNS straight to \
+                             port 53, or over TLS on port 853, bypass filtering."
                         ),
                     ));
                 }
@@ -1467,14 +1468,52 @@ mod tests {
         assert_eq!(shown.len(), 2, "{shown:?}");
         for alert in &shown {
             assert_eq!(alert.kind, AlertKind::DnsEnforcementIncomplete);
-            assert!(
-                alert.message.contains("the nftables table is gone")
-                    && alert.message.contains("nft refused the ruleset")
-                    && alert.message.contains("port 53"),
-                "{}",
-                alert.message
+            assert_eq!(
+                alert.message,
+                "The rules that send DNS which bypasses the resolver back to it stopped \
+                 working (the nftables table is gone), and putting them back failed (nft \
+                 refused the ruleset). While they are missing, applications that send DNS \
+                 straight to port 53, or over TLS on port 853, bypass filtering."
             );
         }
+    }
+
+    /// On Windows a failure that cannot pass is the last attempt, whether it comes
+    /// first or after failures that are tried again, so the alert promises no retry.
+    #[tokio::test]
+    async fn a_divert_loss_that_is_not_tried_again_promises_no_retry() {
+        let lost = || DivertEvent::Lost("the packet reader stopped: receive failed".to_owned());
+        let given_up = || {
+            DivertEvent::RestoreFailed(
+                "WinDivert could not reopen, and it is not tried again: WinDivert is turned off"
+                    .to_owned(),
+            )
+        };
+        let retried = DivertEvent::RestoreFailed(
+            "WinDivert could not reopen: the site cannot be reached".to_owned(),
+        );
+
+        let at_once = alerts_for_divert_events(vec![lost(), given_up()]).await;
+        let after_retries = alerts_for_divert_events(vec![lost(), retried, given_up()]).await;
+
+        assert_eq!(at_once.len(), 1, "{at_once:?}");
+        assert_eq!(
+            at_once[0].message,
+            "The rules that send DNS which bypasses the resolver back to it stopped working \
+             (the packet reader stopped: receive failed), and putting them back failed \
+             (WinDivert could not reopen, and it is not tried again: WinDivert is turned \
+             off). While they are missing, applications that send DNS straight to port 53, \
+             or over TLS on port 853, bypass filtering."
+        );
+        assert_eq!(after_retries.len(), 1, "{after_retries:?}");
+        assert_eq!(
+            after_retries[0].message,
+            "The rules that send DNS which bypasses the resolver back to it stopped working \
+             (the packet reader stopped: receive failed), and putting them back failed \
+             (WinDivert could not reopen: the site cannot be reached). While they are \
+             missing, applications that send DNS straight to port 53, or over TLS on port \
+             853, bypass filtering."
+        );
     }
 
     /// A tool that removes the divert's rules every few seconds, each time

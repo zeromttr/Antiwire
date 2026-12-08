@@ -118,6 +118,43 @@ fn unreadable_outbound_dns_is_dropped_rather_than_sent_unfiltered() {
     );
 }
 
+#[test]
+fn a_packet_cut_short_is_unreadable_and_bytes_after_it_change_nothing() {
+    for query in [udp_query(), ipv6_udp_query_with_destination_options()] {
+        for len in 0..query.len() {
+            assert!(PacketView::parse(&query[..len]).is_none(), "cut to {len}");
+        }
+        let ports = |packet: &[u8]| {
+            let view = PacketView::parse(packet).expect("readable packet");
+            (view.src_port, view.dst_port, view.transport_offset)
+        };
+        let mut longer = query.clone();
+        longer.extend([0xff; 16]);
+        assert_eq!(ports(&longer), ports(&query));
+        assert_eq!(ports(&query).0, 50_000);
+    }
+}
+
+/// The view is of the whole query, and the packet handed over with it ends inside the
+/// ports.
+#[test]
+fn a_rewrite_that_does_not_fit_the_packet_is_refused() {
+    let query = udp_query();
+    let view = PacketView::parse(&query).expect("readable packet");
+    let mut cut = query[..21].to_vec();
+    assert_eq!(
+        redirect_packet(
+            &mut cut,
+            &view,
+            &mut address(true, false, 1),
+            &mut NatTable::default(),
+            false,
+            Instant::now()
+        ),
+        Redirect::Unredirectable
+    );
+}
+
 fn ipv6_udp_query_with_destination_options() -> Vec<u8> {
     let mut packet = vec![0u8; 56];
     packet[0] = 0x60;
@@ -238,25 +275,36 @@ fn a_system_flow_owner_defers_to_the_socket_table() {
 }
 
 #[test]
-fn wildcard_bind_covers_the_interface_address_chosen_for_the_packet() {
-    let iface = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
-    assert!(bound_address_covers(iface, iface));
-    assert!(bound_address_covers(
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        iface
-    ));
-    assert!(bound_address_covers(
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        iface
-    ));
-    assert!(!bound_address_covers(
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
-        iface
-    ));
-    assert!(!bound_address_covers(
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(Ipv6Addr::LOCALHOST)
-    ));
+fn a_bind_covers_its_own_address_and_a_wildcard_bind_what_it_receives() {
+    let [iface, other, any4, v6, any6, mapped, mapped_any] = [
+        "192.0.2.10",
+        "192.0.2.11",
+        "0.0.0.0",
+        "2001:db8::10",
+        "::",
+        "::ffff:192.0.2.10",
+        "::ffff:0.0.0.0",
+    ]
+    .map(|address| address.parse::<IpAddr>().expect("address"));
+    // Each bind, and the packet sources it covers besides its own address. `::` is listed
+    // for a dual-stack socket, whose IPv4 packets carry the interface address.
+    let binds = [
+        (any4, vec![iface, other]),
+        (any6, vec![iface, other, any4, v6, mapped, mapped_any]),
+        (iface, vec![]),
+        (v6, vec![]),
+        (mapped, vec![]),
+        (mapped_any, vec![]),
+    ];
+    for (bound, covered) in binds {
+        for source in [iface, other, any4, v6, any6, mapped, mapped_any] {
+            assert_eq!(
+                bound_address_covers(bound, source),
+                bound == source || covered.contains(&source),
+                "a socket bound to {bound}, a packet from {source}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -548,6 +596,21 @@ fn a_reopen_that_can_pass_is_tried_until_it_opens() {
         Duration::from_millis(8),
         "it waited three times, each wait twice the last"
     );
+}
+
+/// Bypassing DNS is unfiltered while the reader is closed, so a reader that keeps failing
+/// to reopen is tried again at least once a minute, not on the hourly schedule of the
+/// FLOW listener.
+#[test]
+fn a_reopen_waits_a_second_at_first_and_a_minute_at_most() {
+    let mut retry = reopen_schedule();
+    assert_eq!(retry.next_delay(), Duration::from_secs(1));
+    assert_eq!(retry.next_delay(), Duration::from_secs(2));
+    let waits: Vec<_> = std::iter::repeat_with(|| retry.next_delay())
+        .take(64)
+        .collect();
+    assert_eq!(waits.iter().max(), Some(&Duration::from_secs(60)));
+    assert_eq!(waits.last(), Some(&Duration::from_secs(60)));
 }
 
 #[test]

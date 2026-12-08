@@ -6,7 +6,7 @@
 use super::nat::{NatKey, NatTable, OriginalKey};
 use super::{DNS_PORT, FLOW_OWNER_WAIT, LOOPBACK_BIT, OUTBOUND_BIT};
 use crate::windivert_handle::DivertAddress;
-use netmetrics_core::{LocalEndpoint, Protocol, locate_transport};
+use netmetrics_core::{LocalEndpoint, Protocol, locate_transport, wildcards_covering};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
@@ -129,16 +129,7 @@ pub(super) fn owned_by_us(view: &PacketView, our_pid: u32, received_at: Instant)
 /// an exact compare classifies the daemon's own upstream as foreign and the
 /// divert drops it.
 pub(super) fn bound_address_covers(bound: IpAddr, packet_src: IpAddr) -> bool {
-    if bound == packet_src {
-        return true;
-    }
-    match (bound, packet_src) {
-        (IpAddr::V4(bound), IpAddr::V4(_)) => bound.is_unspecified(),
-        // A dual-stack socket is listed as `[::]` while its IPv4 packets carry
-        // the interface address.
-        (IpAddr::V6(bound), IpAddr::V6(_) | IpAddr::V4(_)) => bound.is_unspecified(),
-        _ => false,
-    }
+    bound == packet_src || wildcards_covering(packet_src).contains(&bound)
 }
 
 fn is_stub(addr: IpAddr) -> bool {
@@ -156,20 +147,13 @@ pub(super) fn stub_for(addr: IpAddr) -> IpAddr {
 }
 
 pub(super) fn interface_indices(address: &DivertAddress) -> (u32, u32) {
-    let if_idx = u32::from_ne_bytes(copy4(&address.data[0..4]));
-    let sub_if_idx = u32::from_ne_bytes(copy4(&address.data[4..8]));
-    (if_idx, sub_if_idx)
+    let (words, _) = address.data.as_chunks::<4>();
+    (u32::from_ne_bytes(words[0]), u32::from_ne_bytes(words[1]))
 }
 
 fn write_interface(address: &mut DivertAddress, if_idx: u32, sub_if_idx: u32) {
     address.data[0..4].copy_from_slice(&if_idx.to_ne_bytes());
     address.data[4..8].copy_from_slice(&sub_if_idx.to_ne_bytes());
-}
-
-fn copy4(bytes: &[u8]) -> [u8; 4] {
-    let mut array = [0u8; 4];
-    array.copy_from_slice(bytes);
-    array
 }
 
 pub(super) struct PacketView {
@@ -190,14 +174,9 @@ impl PacketView {
     /// extension headers, so their ports cannot hide a query.
     pub(super) fn parse(packet: &[u8]) -> Option<Self> {
         let located = locate_transport(packet)?;
-        let tcp = match located.protocol {
-            6 => true,
-            17 => false,
-            _ => return None,
-        };
-        let ports = packet.get(located.offset..located.offset + 4)?;
+        let ports = packet.get(located.offset..)?.first_chunk::<4>()?;
         Some(Self {
-            tcp,
+            tcp: located.protocol == Protocol::Tcp,
             src: located.source,
             dst: located.destination,
             src_port: u16::from_be_bytes([ports[0], ports[1]]),
@@ -217,22 +196,26 @@ fn rewrite_source(packet: &mut [u8], source: IpAddr) -> bool {
 }
 
 fn rewrite_port(packet: &mut [u8], view: &PacketView, source: bool, port: u16) -> bool {
-    let offset = view.transport_offset + if source { 0 } else { 2 };
-    write_at(packet, offset, &port.to_be_bytes())
+    view.transport_offset
+        .checked_add(if source { 0 } else { 2 })
+        .is_some_and(|offset| write_at(packet, offset, port.to_be_bytes()))
 }
 
 fn rewrite_address(packet: &mut [u8], addr: IpAddr, source: bool) -> bool {
     match (packet.first().copied().unwrap_or(0) >> 4, addr) {
-        (4, IpAddr::V4(addr)) => write_at(packet, if source { 12 } else { 16 }, &addr.octets()),
-        (6, IpAddr::V6(addr)) => write_at(packet, if source { 8 } else { 24 }, &addr.octets()),
+        (4, IpAddr::V4(addr)) => write_at(packet, if source { 12 } else { 16 }, addr.octets()),
+        (6, IpAddr::V6(addr)) => write_at(packet, if source { 8 } else { 24 }, addr.octets()),
         _ => false,
     }
 }
 
-fn write_at(packet: &mut [u8], offset: usize, value: &[u8]) -> bool {
-    let Some(bytes) = packet.get_mut(offset..offset + value.len()) else {
+fn write_at<const N: usize>(packet: &mut [u8], offset: usize, value: [u8; N]) -> bool {
+    let Some(bytes) = packet
+        .get_mut(offset..)
+        .and_then(<[u8]>::first_chunk_mut::<N>)
+    else {
         return false;
     };
-    bytes.copy_from_slice(value);
+    *bytes = value;
     true
 }

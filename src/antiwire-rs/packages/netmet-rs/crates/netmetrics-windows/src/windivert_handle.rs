@@ -12,12 +12,11 @@
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr;
 
 use crate::divert_error::DivertError;
-use crate::windivert_opt_in::refuse_unless_enabled;
+use crate::windivert_opt_in::{loader_path, refuse_unless_enabled};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_IMAGE_HASH, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE,
     HMODULE, WIN32_ERROR,
@@ -60,34 +59,6 @@ type ChecksumsFn = unsafe extern "system" fn(*mut u8, u32, *mut DivertAddress, u
 type ShutdownFn = unsafe extern "system" fn(HANDLE, u32) -> i32;
 type CloseFn = unsafe extern "system" fn(HANDLE) -> i32;
 
-/// `path` as the NUL-terminated string `LoadLibraryW` takes, when it can only name the one
-/// file to load.
-///
-/// [`LoadLibraryW`](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryw)
-/// "searches only that path for the module" when the string is a full path. For "a relative
-/// path or a module name without a path" it "uses a standard search strategy", which looks
-/// in directories this process did not choose. It asks for backslashes: "When specifying a
-/// path, be sure to use backslashes (\), not forward slashes (/)." And the string ends at
-/// its first NUL, so one inside the path would name another file than `path` does.
-///
-/// # Errors
-///
-/// When `path` is not absolute, or holds a `/` or a NUL.
-fn library_path(path: &Path) -> Result<Vec<u16>, String> {
-    netmetrics_sys::require_absolute(path, "library path")?;
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    for (unit, name) in [(0, "a NUL"), (u16::from(b'/'), "a `/`")] {
-        if wide.contains(&unit) {
-            return Err(format!(
-                "the library path `{}` holds {name}",
-                path.display()
-            ));
-        }
-    }
-    wide.push(0);
-    Ok(wide)
-}
-
 /// A loaded DLL, freed on drop.
 struct Library(HMODULE);
 
@@ -96,10 +67,10 @@ impl Library {
     ///
     /// # Errors
     ///
-    /// A path that [`library_path`] refuses is refused the same way every time. A load
+    /// A path that [`loader_path`] refuses is refused the same way every time. A load
     /// that fails can pass.
     fn load(path: &Path) -> Result<Self, DivertError> {
-        let wide = library_path(path)?;
+        let wide = loader_path(path, "library path")?;
         // SAFETY: `wide` is a NUL-terminated path that outlives the call.
         let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.map_err(|error| {
             DivertError::passing(format!("LoadLibrary {} failed: {error}", path.display()))
@@ -280,44 +251,6 @@ impl Drop for Divert {
         // closed once, here, before `_library` frees the code behind `close`.
         unsafe {
             (self.close)(self.handle);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::library_path;
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-    use std::path::Path;
-
-    fn wide(text: &str) -> Vec<u16> {
-        text.encode_utf16().collect()
-    }
-
-    #[test]
-    fn a_full_path_with_backslashes_is_passed_on_with_its_nul() {
-        let path = r"C:\ProgramData\netmet\2.2.2\WinDivert.dll";
-        let mut terminated = wide(path);
-        terminated.push(0);
-        assert_eq!(library_path(Path::new(path)), Ok(terminated));
-    }
-
-    /// Each of these would let `LoadLibraryW` load another file than the one named.
-    #[test]
-    fn a_path_the_loader_could_take_for_another_file_is_refused() {
-        for (path, reason) in [
-            ("WinDivert.dll", "must be an absolute path"),
-            (r"netmet\WinDivert.dll", "must be an absolute path"),
-            (r"\netmet\WinDivert.dll", "must be an absolute path"),
-            (r"C:netmet\WinDivert.dll", "must be an absolute path"),
-            ("C:/netmet/WinDivert.dll", "holds a `/`"),
-            (r"C:\netmet/WinDivert.dll", "holds a `/`"),
-            ("C:\\netmet\\WinDivert.dll\0.txt", "holds a NUL"),
-        ] {
-            let path = OsString::from_wide(&wide(path));
-            let error = library_path(Path::new(&path)).expect_err("a path that is refused");
-            assert!(error.contains(reason), "{error}");
         }
     }
 }

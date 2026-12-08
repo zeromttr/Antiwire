@@ -251,7 +251,7 @@ impl Engine {
                 FWP_MATCH_EQUAL,
                 FWP_UINT8,
                 FWP_CONDITION_VALUE0_0 {
-                    uint8: spec.protocol,
+                    uint8: spec.protocol.ip_number(),
                 },
             ),
             condition(

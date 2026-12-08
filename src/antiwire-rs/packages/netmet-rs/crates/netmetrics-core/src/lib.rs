@@ -56,8 +56,7 @@ pub use dns_parse::parse_dns_result_addresses_with_ttl;
 pub use dns_stream::DnsStreamReassembler;
 #[doc(hidden)]
 pub use dns_transaction::{
-    CorrelatedDnsResponse, DnsMessageObservation, DnsPacket, DnsTransactionTracker,
-    parse_dns_packet,
+    CorrelatedDnsResponse, DNS_PORT, DnsMessageObservation, DnsPacket, DnsTransactionTracker,
 };
 pub use error::MetricsError;
 #[doc(hidden)]
@@ -66,9 +65,9 @@ pub use flow::{FlowTable, UpsertOutcome};
 pub use ip_packet::{IpTransport, locate_transport};
 #[doc(hidden)]
 pub use process::{ProcessTable, StopOutcome};
-#[doc(hidden)]
-pub use socket::unspecified_address;
 pub use socket::{EndpointOwner, LocalEndpoint, Ownership, SocketCount, SocketOwnerSnapshot};
+#[doc(hidden)]
+pub use socket::{unspecified_address, wildcards_covering};
 #[doc(hidden)]
 pub use tcp_state::TcpState;
 pub use time::unix_now_ms;

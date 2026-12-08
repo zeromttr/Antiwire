@@ -98,6 +98,18 @@ struct TxnRecord {
     expires_at: u64,
 }
 
+impl TxnRecord {
+    /// Takes the identifiers a later event of the transaction adds, and keeps the record
+    /// for the retention after that event.
+    fn extend(&mut self, observation: &DnsCallerObservation, retention_ms: u64) {
+        self.activity = self.activity.or(observation.correlation.activity_id);
+        self.blob = self.blob.or(observation.correlation.query_blob);
+        self.expires_at = self
+            .expires_at
+            .max(observation.timestamp.saturating_add(retention_ms));
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct CallerEvidence {
     pid: u32,
@@ -122,17 +134,23 @@ struct CompletionEvidence {
     emitted_process: Option<u32>,
 }
 
+impl CompletionEvidence {
+    fn new(observation: &DnsCallerObservation, caller: Option<CallerEvidence>) -> Self {
+        Self {
+            answers: observation.answers.clone(),
+            ttl_ms: observation.ttl_ms,
+            timestamp: observation.timestamp,
+            caller,
+            emitted_shared: false,
+            emitted_process: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Match {
     None,
     One(usize),
-    Ambiguous,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Resolution {
-    Shared,
-    Process(u32),
     Ambiguous,
 }
 
@@ -223,15 +241,9 @@ impl DnsCallerRecovery {
             }
             Match::One(index) => {
                 let mut out = Vec::new();
-                {
-                    let record = &mut self.records[index];
-                    merge_request_evidence(record, caller);
-                    record.activity = record.activity.or(activity);
-                    record.blob = record.blob.or(blob);
-                    record.expires_at = record
-                        .expires_at
-                        .max(observation.timestamp.saturating_add(self.retention_ms));
-                }
+                let record = &mut self.records[index];
+                merge_request_evidence(record, caller);
+                record.extend(observation, self.retention_ms);
                 self.emit_resolution(index, &mut out);
                 out
             }
@@ -275,14 +287,7 @@ impl DnsCallerRecovery {
                     qtype: observation.query_type,
                     request: None,
                     request_conflict: false,
-                    completion: Some(CompletionEvidence {
-                        answers: observation.answers.clone(),
-                        ttl_ms: observation.ttl_ms,
-                        timestamp: observation.timestamp,
-                        caller,
-                        emitted_shared: false,
-                        emitted_process: None,
-                    }),
+                    completion: Some(CompletionEvidence::new(observation, caller)),
                     first_seen: observation.timestamp,
                     expires_at: observation.timestamp.saturating_add(self.retention_ms),
                 });
@@ -312,22 +317,9 @@ impl DnsCallerRecovery {
                     self.emit_resolution(index, &mut out);
                     return out;
                 }
-                {
-                    let record = &mut self.records[index];
-                    record.activity = record.activity.or(activity);
-                    record.blob = record.blob.or(blob);
-                    record.completion = Some(CompletionEvidence {
-                        answers: observation.answers.clone(),
-                        ttl_ms: observation.ttl_ms,
-                        timestamp: observation.timestamp,
-                        caller,
-                        emitted_shared: false,
-                        emitted_process: None,
-                    });
-                    record.expires_at = record
-                        .expires_at
-                        .max(observation.timestamp.saturating_add(self.retention_ms));
-                }
+                let record = &mut self.records[index];
+                record.completion = Some(CompletionEvidence::new(observation, caller));
+                record.extend(observation, self.retention_ms);
                 let mut out = Vec::new();
                 self.emit_resolution(index, &mut out);
                 out
@@ -350,10 +342,7 @@ impl DnsCallerRecovery {
     }
 
     fn emit_resolution(&mut self, index: usize, out: &mut Vec<DnsCallerResolution>) {
-        let answer_pid = match resolution(&self.records[index]) {
-            Resolution::Ambiguous | Resolution::Shared => 0,
-            Resolution::Process(pid) => pid,
-        };
+        let answer_pid = resolved_pid(&self.records[index]);
         let record = &mut self.records[index];
         let Some(completion) = record.completion.as_mut() else {
             return;
@@ -393,41 +382,31 @@ impl DnsCallerRecovery {
         qtype: u16,
         now: u64,
     ) -> Match {
-        if let Some(activity) = activity {
-            let mut found = None;
-            let mut count = 0_usize;
-            for (index, record) in self.records.iter().enumerate() {
-                if record.activity == Some(activity) {
-                    count += 1;
-                    found = Some(index);
-                }
-            }
-            match count {
-                0 => {}
-                1 => return found.map_or(Match::None, Match::One),
-                _ => return Match::Ambiguous,
-            }
+        let by_activity = self.only(|record| activity.is_some() && record.activity == activity);
+        if by_activity != Match::None {
+            return by_activity;
         }
-        if let Some(blob) = blob {
-            let mut found = None;
-            let mut count = 0_usize;
-            for (index, record) in self.records.iter().enumerate() {
-                if record.blob == Some(blob)
-                    && record.qtype == qtype
-                    && record.name == name
-                    && now.abs_diff(record.first_seen) <= self.match_window_ms
-                {
-                    count += 1;
-                    found = Some(index);
-                }
-            }
-            match count {
-                0 => {}
-                1 => return found.map_or(Match::None, Match::One),
-                _ => return Match::Ambiguous,
-            }
+        self.only(|record| {
+            blob.is_some()
+                && record.blob == blob
+                && record.qtype == qtype
+                && record.name == name
+                && now.abs_diff(record.first_seen) <= self.match_window_ms
+        })
+    }
+
+    /// The one record `belongs` accepts.
+    fn only(&self, belongs: impl Fn(&TxnRecord) -> bool) -> Match {
+        let mut found = self
+            .records
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| belongs(record).then_some(index));
+        match (found.next(), found.next()) {
+            (None, _) => Match::None,
+            (Some(index), None) => Match::One(index),
+            (Some(_), Some(_)) => Match::Ambiguous,
         }
-        Match::None
     }
 
     fn push_record(&mut self, record: TxnRecord) {
@@ -450,48 +429,32 @@ fn merge_request_evidence(record: &mut TxnRecord, caller: CallerEvidence) {
     }
 }
 
-/// Resolves the strongest unambiguous caller from a record's evidence.
-fn resolution(record: &TxnRecord) -> Resolution {
+/// The process a record's evidence names, or zero, a shared mapping, when it names none
+/// or its callers contradict each other: the stronger of the request's caller and the
+/// completion's, which must agree when they are equally strong.
+fn resolved_pid(record: &TxnRecord) -> u32 {
     if record.request_conflict {
-        return Resolution::Ambiguous;
+        return 0;
     }
-    let mut strong: Option<u32> = None;
-    let mut weak: Option<u32> = None;
-    let mut strong_conflict = false;
-    let mut weak_conflict = false;
-    for candidate in [
-        record.request,
-        record.completion.as_ref().and_then(|entry| entry.caller),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match candidate.strength {
-            CallerStrength::Strong => match strong {
-                None => strong = Some(candidate.pid),
-                Some(pid) if pid == candidate.pid => {}
-                Some(_) => strong_conflict = true,
-            },
-            CallerStrength::Weak => match weak {
-                None => weak = Some(candidate.pid),
-                Some(pid) if pid == candidate.pid => {}
-                Some(_) => weak_conflict = true,
-            },
+    let completion = record.completion.as_ref().and_then(|entry| entry.caller);
+    match (record.request, completion) {
+        (None, None) => 0,
+        (Some(only), None) | (None, Some(only)) => only.pid,
+        (Some(request), Some(completion)) if request.strength == completion.strength => {
+            if request.pid == completion.pid {
+                request.pid
+            } else {
+                0
+            }
+        }
+        (Some(request), Some(completion)) => {
+            if request.strength == CallerStrength::Strong {
+                request.pid
+            } else {
+                completion.pid
+            }
         }
     }
-    if strong_conflict {
-        return Resolution::Ambiguous;
-    }
-    if let Some(pid) = strong {
-        return Resolution::Process(pid);
-    }
-    if weak_conflict {
-        return Resolution::Ambiguous;
-    }
-    if let Some(pid) = weak {
-        return Resolution::Process(pid);
-    }
-    Resolution::Shared
 }
 
 fn caller_evidence(caller: &DnsCallerIdentity) -> Option<CallerEvidence> {
@@ -842,10 +805,44 @@ mod tests {
                 timestamp,
             ));
         }
+        let kept: Vec<_> = recovery
+            .records
+            .iter()
+            .map(|record| record.activity)
+            .collect();
         assert_eq!(
-            recovery.records.len(),
-            2,
+            kept,
+            [activity_id(2), activity_id(3)],
             "the third transaction evicted the first"
         );
+    }
+
+    #[test]
+    fn the_stronger_caller_wins_and_equal_callers_must_agree() {
+        // A caller is weak when it only repeats the PID that logged the event.
+        const LOGGER: u32 = 1_000;
+        let weak = |pid| (pid, pid);
+        let strong = |pid| (pid, LOGGER);
+        for (asked, completed, expected) in [
+            (strong(7), strong(7), 7),
+            (strong(7), weak(8), 7),
+            (weak(7), strong(8), 8),
+            (weak(7), weak(7), 7),
+            (weak(7), weak(8), 0),
+            (strong(7), strong(8), 0),
+        ] {
+            let mut recovery = DnsCallerRecovery::default();
+            let lookup = activity_id(1);
+            assert_eq!(
+                recovery.observe(request("pair.test", lookup, None, asked.0, asked.1, 0)),
+                []
+            );
+            let answer = completion("pair.test", lookup, None, Some(completed.0), completed.1, 1);
+            assert_eq!(
+                pids(&recovery.observe(answer)),
+                [expected],
+                "asked by {asked:?}, completed by {completed:?}"
+            );
+        }
     }
 }

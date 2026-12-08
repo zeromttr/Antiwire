@@ -1,18 +1,24 @@
 #![allow(missing_docs)]
 
-use crate::{
-    DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, Protocol, canonicalize_ip, locate_transport,
-};
+use crate::expiring_map::ExpiringMap;
+use crate::{DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, Protocol, canonicalize_ip};
 use hickory_proto::op::{Header, MessageType, Query};
 use hickory_proto::rr::{DNSClass, Name, RData, Record};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::net::IpAddr;
 
-const DNS_PORT: u16 = 53;
+/// The port plain DNS uses.
+pub const DNS_PORT: u16 = 53;
 const QUERY_TIMEOUT_MS: u64 = 10_000;
+/// Longest answer section read.
+const MAX_ANSWERS: u16 = 1_024;
+/// How many times the answer section is read through, front to back, for CNAME records
+/// whose owner an earlier record led to.
+const MAX_CHASE_PASSES: usize = 128;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct TransactionKey {
     protocol: Protocol,
     id: u16,
@@ -66,24 +72,25 @@ pub struct DnsMessageObservation {
 #[derive(Clone, Copy, Debug)]
 struct PendingQuery {
     caller: DnsCallerIdentity,
-    expires_at: u64,
     generation: u64,
 }
 
+/// When a query stops waiting for its answer, then its generation: of queries that
+/// expire together, the one seen first goes first.
+type QueryDeadline = (u64, u64);
+
 #[derive(Debug)]
 pub struct DnsTransactionTracker {
-    pending: HashMap<TransactionKey, PendingQuery>,
-    expirations: VecDeque<(u64, u64, TransactionKey)>,
-    max_pending: usize,
+    /// The queries not yet answered. A full tracker forgets the one closest to expiry,
+    /// which is the one seen, or seen again, longest ago.
+    pending: ExpiringMap<TransactionKey, PendingQuery, QueryDeadline>,
     generation: u64,
 }
 
 impl DnsTransactionTracker {
     pub fn new(max_flows: usize) -> Self {
         Self {
-            pending: HashMap::new(),
-            expirations: VecDeque::new(),
-            max_pending: max_flows.clamp(1, 8_192),
+            pending: ExpiringMap::new(max_flows.clamp(1, 8_192)),
             generation: 0,
         }
     }
@@ -101,44 +108,35 @@ impl DnsTransactionTracker {
         caller: DnsCallerIdentity,
         now: u64,
     ) -> Option<DnsMessageObservation> {
-        self.expire(now);
+        self.pending.expire((now, u64::MAX));
         if packet.opcode != 0 || packet.qclass == 0 || packet.question.is_empty() {
             return None;
         }
         let key = packet.transaction_key()?;
         if !packet.is_response {
-            if packet.destination_port != DNS_PORT || packet.rcode != 0 {
+            if packet.rcode != 0 {
                 return None;
             }
             let expires_at = now.saturating_add(QUERY_TIMEOUT_MS);
             if let Some(outstanding) = self.pending.get_mut(&key) {
-                outstanding.expires_at = expires_at;
                 if outstanding.caller.requesting_pid.is_none() {
                     outstanding.caller = caller;
                 }
-                self.expirations
-                    .push_back((expires_at, outstanding.generation, key));
+                let deadline = (expires_at, outstanding.generation);
+                self.pending.set_deadline(&key, deadline);
                 return None;
-            }
-            if self.pending.len() >= self.max_pending {
-                self.evict_oldest();
             }
             self.generation = self.generation.wrapping_add(1);
             let query = PendingQuery {
                 caller,
-                expires_at,
                 generation: self.generation,
             };
-            self.pending.insert(key.clone(), query);
-            self.expirations
-                .push_back((query.expires_at, query.generation, key));
+            self.pending
+                .insert(key, query, (expires_at, query.generation));
             return Some(DnsMessageObservation {
                 query: query_event(&packet, &query, now),
                 resolution: None,
             });
-        }
-        if packet.source_port != DNS_PORT {
-            return None;
         }
         let query = self.pending.remove(&key)?;
         let event = query_event(&packet, &query, now);
@@ -153,38 +151,6 @@ impl DnsTransactionTracker {
             query: event,
             resolution,
         })
-    }
-
-    fn expire(&mut self, now: u64) {
-        while self
-            .expirations
-            .front()
-            .is_some_and(|(expires_at, _, _)| *expires_at <= now)
-        {
-            let (_, generation, key) = self.expirations.pop_front().expect("front exists");
-            // A query seen again keeps its generation and moves its deadline, so an
-            // earlier entry for it is stale.
-            if self
-                .pending
-                .get(&key)
-                .is_some_and(|entry| entry.generation == generation && entry.expires_at <= now)
-            {
-                self.pending.remove(&key);
-            }
-        }
-    }
-
-    fn evict_oldest(&mut self) {
-        while let Some((_, generation, key)) = self.expirations.pop_front() {
-            if self
-                .pending
-                .get(&key)
-                .is_some_and(|entry| entry.generation == generation)
-            {
-                self.pending.remove(&key);
-                break;
-            }
-        }
     }
 }
 
@@ -245,7 +211,7 @@ enum AnswerValue {
 }
 
 /// The endpoints a DNS message travelled between, and its transport.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct DnsEndpoints {
     pub(crate) protocol: Protocol,
     pub(crate) source_addr: IpAddr,
@@ -268,45 +234,17 @@ impl DnsEndpoints {
     }
 }
 
-/// Decodes the DNS message a UDP datagram to or from port 53 carries. `packet` starts at
-/// its IP header.
-pub fn parse_dns_packet(packet: &[u8]) -> Option<DnsPacket> {
-    let transport = locate_transport(packet)?;
-    if transport.protocol != 17 {
-        return None;
-    }
-    let udp = packet.get(transport.offset..transport.total_len)?;
-    if udp.len() < 8 {
-        return None;
-    }
-    let source_port = u16::from_be_bytes(udp[0..2].try_into().ok()?);
-    let destination_port = u16::from_be_bytes(udp[2..4].try_into().ok()?);
-    if source_port != DNS_PORT && destination_port != DNS_PORT {
-        return None;
-    }
-    parse_dns_message(
-        udp.get(8..)?,
-        DnsEndpoints {
-            protocol: Protocol::Udp,
-            source_addr: transport.source,
-            source_port,
-            destination_addr: transport.destination,
-            destination_port,
-        },
-    )
-}
-
 /// Decodes one DNS message that travelled between `endpoints`.
 pub(crate) fn parse_dns_message(payload: &[u8], endpoints: DnsEndpoints) -> Option<DnsPacket> {
     let mut decoder = BinDecoder::new(payload);
     let Header { metadata, counts } = Header::read(&mut decoder).ok()?;
-    if counts.queries != 1 || counts.answers > 1_024 {
+    if counts.queries != 1 || counts.answers > MAX_ANSWERS {
         return None;
     }
     let query = Query::read(&mut decoder).ok()?;
     let question = name_text(&query.name)?;
     let records = read_answer_records(&mut decoder, counts.answers, query.query_class)?;
-    let (answers, ttl_ms) = chased_answers(&question, records);
+    let (answers, ttl_ms) = chased_answers(&question, &records);
     Some(DnsPacket {
         protocol: endpoints.protocol,
         source_addr: endpoints.source_addr,
@@ -358,40 +296,79 @@ fn read_answer_records(
 
 /// The addresses `question` resolves to through `records`' CNAME chain, and
 /// the lowest TTL along the way.
-fn chased_answers(question: &str, records: Vec<AnswerRecord>) -> (Vec<IpAddr>, Option<u64>) {
-    let mut relevant = vec![question.to_owned()];
-    let mut ttl_ms = None::<u64>;
-    for _ in 0..128 {
-        let mut changed = false;
-        for record in &records {
-            if !relevant.contains(&record.owner) {
-                continue;
-            }
-            if let AnswerValue::Cname(target) = &record.value
-                && !relevant.contains(target)
-            {
-                relevant.push(target.clone());
-                ttl_ms = Some(ttl_ms.map_or(record.ttl_ms, |ttl| ttl.min(record.ttl_ms)));
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
+///
+/// The chain is followed as reading the answer section front to back, up to
+/// [`MAX_CHASE_PASSES`] times, would follow it: a CNAME record leads to its target when
+/// its owner is the question or a name an earlier record led to, and a record that comes
+/// before the one that led to its owner waits for the next reading. The TTL counts the
+/// first record that led to each name, and every address record of those names.
+///
+/// Each record is handled once, whatever the order and however the names repeat: the
+/// records are untrusted, and reading all of them on every pass let one message cost
+/// many million name comparisons.
+fn chased_answers(question: &str, records: &[AnswerRecord]) -> (Vec<IpAddr>, Option<u64>) {
+    // Each name's CNAME records, in answer order: position, target and TTL.
+    let mut aliases: HashMap<&str, Vec<(usize, &str, u64)>> = HashMap::new();
+    for (position, record) in records.iter().enumerate() {
+        count_step();
+        if let AnswerValue::Cname(target) = &record.value {
+            aliases
+                .entry(&record.owner)
+                .or_default()
+                .push((position, target, record.ttl_ms));
         }
     }
+    let aliases_of = |name: &str| aliases.get(name).into_iter().flatten().copied();
+    let mut reached = HashSet::from([question]);
+    let mut ttl_ms = None::<u64>;
+    let lower = |ttl_ms: &mut Option<u64>, ttl: u64| {
+        *ttl_ms = Some(ttl_ms.map_or(ttl, |lowest| lowest.min(ttl)));
+    };
+    // The CNAME records of reached names this pass has yet to come to, nearest first, and
+    // those it is already past.
+    let mut ahead: BinaryHeap<_> = aliases_of(question).map(Reverse).collect();
+    let mut behind = Vec::new();
+    for _ in 0..MAX_CHASE_PASSES {
+        while let Some(Reverse((position, target, ttl))) = ahead.pop() {
+            count_step();
+            if !reached.insert(target) {
+                continue;
+            }
+            lower(&mut ttl_ms, ttl);
+            for alias in aliases_of(target) {
+                if alias.0 > position {
+                    ahead.push(Reverse(alias));
+                } else {
+                    behind.push(Reverse(alias));
+                }
+            }
+        }
+        if behind.is_empty() {
+            break;
+        }
+        ahead.extend(behind.drain(..));
+    }
     let mut answers = Vec::new();
+    let mut seen = HashSet::new();
     for record in records {
-        if relevant.contains(&record.owner)
+        count_step();
+        if reached.contains(record.owner.as_str())
             && let AnswerValue::Address(address) = record.value
         {
             let address = canonicalize_ip(address);
-            if !answers.contains(&address) {
+            if seen.insert(address) {
                 answers.push(address);
             }
-            ttl_ms = Some(ttl_ms.map_or(record.ttl_ms, |ttl| ttl.min(record.ttl_ms)));
+            lower(&mut ttl_ms, record.ttl_ms);
         }
     }
     (answers, ttl_ms)
+}
+
+/// Counts one record handled by [`chased_answers`], in tests, which bound that work.
+fn count_step() {
+    #[cfg(test)]
+    tests::CHASE_STEPS.with(|steps| steps.set(steps.get() + 1));
 }
 
 /// `name` as lowercase dotted text without the root's trailing dot, the form
@@ -415,10 +392,11 @@ fn name_text(name: &Name) -> Option<String> {
 mod tests {
     use super::*;
     use crate::test_support::{
-        dns_message, dns_name as encode_name, ipv4_udp, mutate,
-        push_a_record as push_a_for_question,
+        QUESTION_NAME, dns_message, dns_name as encode_name, ipv4_udp, mutate,
+        push_a_record as push_a_for_question, push_record,
     };
     use proptest::prelude::*;
+    use std::cell::Cell;
     use std::net::{Ipv4Addr, SocketAddrV4};
 
     fn caller(pid: u32) -> DnsCallerIdentity {
@@ -452,6 +430,13 @@ mod tests {
                 .collect(),
             ttl_ms: 30_000,
         }
+    }
+
+    /// The message a captured datagram carries, read as a capture reads it.
+    fn parse_dns_packet(packet: &[u8]) -> Option<DnsPacket> {
+        crate::DnsStreamReassembler::default()
+            .observe(packet, 0)
+            .pop()
     }
 
     /// `payload` as a datagram from the resolver to the client.
@@ -581,6 +566,99 @@ mod tests {
         assert_eq!(answered.query.caller.requesting_pid, Some(7));
     }
 
+    #[test]
+    fn a_query_is_answered_until_the_moment_it_expires() {
+        for (answered_at, answered) in [(10_004, true), (10_005, false)] {
+            let mut tracker = DnsTransactionTracker::new(8);
+            tracker.observe(dns_packet(false, 1, 40_000, [0; 4]), caller(1), 5);
+            let response = tracker.observe(
+                dns_packet(true, 1, 40_000, [1, 1, 1, 1]),
+                DnsCallerIdentity::default(),
+                answered_at,
+            );
+            assert_eq!(response.is_some(), answered, "answered at {answered_at}");
+        }
+    }
+
+    /// The four queries are sent at one moment and in falling order of their IDs, so only
+    /// the order they were seen in can say which one goes.
+    #[test]
+    fn a_full_tracker_forgets_the_query_seen_first_and_keeps_the_rest() {
+        let mut tracker = DnsTransactionTracker::new(3);
+        for id in [4, 3, 2, 1] {
+            tracker.observe(dns_packet(false, id, 40_000 + id, [0; 4]), caller(1), 0);
+        }
+        let answered: Vec<u16> = [4, 3, 2, 1]
+            .into_iter()
+            .filter(|id| {
+                let response = dns_packet(true, *id, 40_000 + id, [1, 1, 1, 1]);
+                tracker
+                    .observe(response, DnsCallerIdentity::default(), 1)
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(answered, [3, 2, 1]);
+    }
+
+    /// Each sighting of a query used to add a deadline that stayed until it passed, so
+    /// one query repeated fast enough grew the tracker without limit.
+    #[test]
+    fn a_query_repeated_ten_thousand_times_keeps_one_deadline() {
+        let mut tracker = DnsTransactionTracker::new(8);
+        for _ in 0..10_000 {
+            tracker.observe(dns_packet(false, 5, 40_000, [0; 4]), caller(7), 0);
+        }
+        assert_eq!(
+            (tracker.pending.len(), tracker.pending.deadline_count()),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn a_full_tracker_keeps_a_query_seen_again_over_one_not_seen_since() {
+        let mut tracker = DnsTransactionTracker::new(2);
+        tracker.observe(dns_packet(false, 1, 40_001, [0; 4]), caller(1), 0);
+        tracker.observe(dns_packet(false, 2, 40_002, [0; 4]), caller(1), 1);
+        tracker.observe(dns_packet(false, 1, 40_001, [0; 4]), caller(1), 2);
+        tracker.observe(dns_packet(false, 3, 40_003, [0; 4]), caller(1), 3);
+        let answered: Vec<u16> = [1, 2, 3]
+            .into_iter()
+            .filter(|id| {
+                let response = dns_packet(true, *id, 40_000 + id, [1, 1, 1, 1]);
+                tracker
+                    .observe(response, DnsCallerIdentity::default(), 4)
+                    .is_some()
+            })
+            .collect();
+        assert_eq!(answered, [1, 3]);
+    }
+
+    #[test]
+    fn a_query_seen_again_takes_the_caller_its_first_sighting_lacked() {
+        let mut tracker = DnsTransactionTracker::new(8);
+        let sent = tracker
+            .observe(
+                dns_packet(false, 5, 40_000, [0; 4]),
+                DnsCallerIdentity::default(),
+                0,
+            )
+            .expect("the query is reported when it is sent");
+        assert_eq!(sent.query.caller.requesting_pid, None);
+        assert!(
+            tracker
+                .observe(dns_packet(false, 5, 40_000, [0; 4]), caller(7), 1)
+                .is_none()
+        );
+        let answered = tracker
+            .observe(
+                dns_packet(true, 5, 40_000, [1, 1, 1, 1]),
+                DnsCallerIdentity::default(),
+                2,
+            )
+            .expect("matched response");
+        assert_eq!(answered.query.caller.requesting_pid, Some(7));
+    }
+
     /// A response to an A query for `example.test` carrying one answer.
     fn a_response(id: u16, answer: [u8; 4], ttl_seconds: u32) -> Vec<u8> {
         let mut payload = dns_message(id, "example.test", Some(0), 1);
@@ -594,14 +672,12 @@ mod tests {
         dns_message(0, question, Some(0), answers)
     }
 
-    proptest! {
-        #[test]
-        fn arbitrary_bytes_never_panic(
-            packet in proptest::collection::vec(any::<u8>(), 0..256),
-        ) {
-            let _ = parse_dns_packet(&packet);
-        }
+    /// Appends a CNAME record from `owner`, in wire form, to `target`.
+    fn push_cname(payload: &mut Vec<u8>, owner: &[u8], target: &str, ttl_seconds: u32) {
+        push_record(payload, owner, 5, ttl_seconds, &encode_name(target));
+    }
 
+    proptest! {
         #[test]
         fn mutated_responses_never_panic(
             edits in proptest::collection::vec((any::<usize>(), any::<u8>()), 0..8),
@@ -629,25 +705,12 @@ mod tests {
     #[test]
     fn parser_keeps_only_answers_reachable_through_cname_records() {
         let mut payload = response_payload("alias.test", 3);
-
-        payload.extend_from_slice(&0xc00c_u16.to_be_bytes());
-        payload.extend_from_slice(&5_u16.to_be_bytes());
-        payload.extend_from_slice(&1_u16.to_be_bytes());
-        payload.extend_from_slice(&20_u32.to_be_bytes());
-        let target = encode_name("target.test");
-        payload.extend_from_slice(&u16::try_from(target.len()).unwrap().to_be_bytes());
-        payload.extend_from_slice(&target);
-
+        push_cname(&mut payload, &QUESTION_NAME, "target.test", 20);
         for (owner, address) in [
             ("target.test", [192, 0, 2, 1]),
             ("unrelated.test", [203, 0, 113, 9]),
         ] {
-            payload.extend(encode_name(owner));
-            payload.extend_from_slice(&1_u16.to_be_bytes());
-            payload.extend_from_slice(&1_u16.to_be_bytes());
-            payload.extend_from_slice(&30_u32.to_be_bytes());
-            payload.extend_from_slice(&4_u16.to_be_bytes());
-            payload.extend_from_slice(&address);
+            push_record(&mut payload, &encode_name(owner), 1, 30, &address);
         }
         let parsed = parse_dns_packet(&wrap_ipv4_dns(&payload)).expect("DNS packet");
         assert!(parsed.is_response);
@@ -656,15 +719,207 @@ mod tests {
     }
 
     #[test]
+    fn a_cname_chain_that_returns_to_the_question_still_resolves() {
+        let mut payload = response_payload("alias.test", 3);
+        push_cname(&mut payload, &QUESTION_NAME, "target.test", 20);
+        push_cname(&mut payload, &encode_name("target.test"), "alias.test", 10);
+        push_record(
+            &mut payload,
+            &encode_name("target.test"),
+            1,
+            30,
+            &[192, 0, 2, 1],
+        );
+
+        let parsed = parse_dns_packet(&wrap_ipv4_dns(&payload)).expect("DNS packet");
+        assert_eq!(parsed.answers, vec!["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        // The record that leads back to the question leads nowhere new, so its TTL is
+        // not counted.
+        assert_eq!(parsed.ttl_ms, 20_000);
+    }
+
+    fn cname(owner: &str, target: &str, ttl_ms: u64) -> AnswerRecord {
+        AnswerRecord {
+            owner: owner.to_owned(),
+            ttl_ms,
+            value: AnswerValue::Cname(target.to_owned()),
+        }
+    }
+
+    fn address(owner: &str, address: &str, ttl_ms: u64) -> AnswerRecord {
+        AnswerRecord {
+            owner: owner.to_owned(),
+            ttl_ms,
+            value: AnswerValue::Address(address.parse().unwrap()),
+        }
+    }
+
+    thread_local! {
+        /// Records [`chased_answers`] has handled on this thread.
+        pub(super) static CHASE_STEPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The chase as it was first written: every record read on every pass, and every name
+    /// looked for in a list. `comparisons` counts the names it compares.
+    fn chase_by_rereading(
+        question: &str,
+        records: &[AnswerRecord],
+        comparisons: &mut usize,
+    ) -> (Vec<IpAddr>, Option<u64>) {
+        let mut contains = |relevant: &[String], name: &String| {
+            let found = relevant.iter().position(|known| known == name);
+            *comparisons += found.map_or(relevant.len(), |position| position + 1);
+            found.is_some()
+        };
+        let mut relevant = vec![question.to_owned()];
+        let mut ttl_ms = None::<u64>;
+        for _ in 0..128 {
+            let mut changed = false;
+            for record in records {
+                if !contains(&relevant, &record.owner) {
+                    continue;
+                }
+                if let AnswerValue::Cname(target) = &record.value
+                    && !contains(&relevant, target)
+                {
+                    relevant.push(target.clone());
+                    ttl_ms = Some(ttl_ms.map_or(record.ttl_ms, |ttl| ttl.min(record.ttl_ms)));
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut answers = Vec::new();
+        for record in records {
+            if contains(&relevant, &record.owner)
+                && let AnswerValue::Address(address) = record.value
+            {
+                let address = canonicalize_ip(address);
+                if !answers.contains(&address) {
+                    answers.push(address);
+                }
+                ttl_ms = Some(ttl_ms.map_or(record.ttl_ms, |ttl| ttl.min(record.ttl_ms)));
+            }
+        }
+        (answers, ttl_ms)
+    }
+
+    fn any_record() -> impl Strategy<Value = AnswerRecord> {
+        let name = || (0_u8..10).prop_map(|name| format!("n{name}"));
+        prop_oneof![
+            (name(), name(), 0_u64..50)
+                .prop_map(|(owner, target, ttl)| cname(&owner, &target, ttl)),
+            (name(), 0_u8..4, any::<bool>(), 0_u64..50).prop_map(|(owner, host, mapped, ttl)| {
+                let prefix = if mapped { "::ffff:" } else { "" };
+                address(&owner, &format!("{prefix}192.0.2.{host}"), ttl)
+            }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn the_chase_answers_as_rereading_every_record_did(
+            records in proptest::collection::vec(any_record(), 0..48),
+        ) {
+            prop_assert_eq!(
+                chased_answers("n0", &records),
+                chase_by_rereading("n0", &records, &mut 0)
+            );
+        }
+    }
+
+    #[test]
+    fn a_hostile_answer_section_costs_a_few_steps_for_each_record() {
+        // The question has 400 aliases, and a chain of 624 more runs against answer order.
+        let mut records: Vec<AnswerRecord> = (0..400)
+            .map(|alias| cname("n0", &format!("alias{alias}"), 1))
+            .collect();
+        records.extend(chain(624).into_iter().rev());
+        assert_eq!(records.len(), usize::from(MAX_ANSWERS));
+
+        let mut comparisons = 0;
+        let expected = chase_by_rereading("n0", &records, &mut comparisons);
+        CHASE_STEPS.set(0);
+        assert_eq!(chased_answers("n0", &records), expected);
+
+        assert!(comparisons > 50_000_000, "{comparisons}");
+        assert!(
+            CHASE_STEPS.get() <= 3 * records.len(),
+            "{}",
+            CHASE_STEPS.get()
+        );
+    }
+
+    /// CNAME records from `n0` to `n1` and on to `n{links}`, each with a TTL one
+    /// millisecond lower than the one before it.
+    fn chain(links: u64) -> Vec<AnswerRecord> {
+        (0..links)
+            .map(|link| {
+                cname(
+                    &format!("n{link}"),
+                    &format!("n{}", link + 1),
+                    10_000 - link,
+                )
+            })
+            .collect()
+    }
+
+    const END: &str = "192.0.2.1";
+
+    #[test]
+    fn a_cname_chain_in_answer_order_is_followed_to_any_length() {
+        let mut records = chain(300);
+        records.push(address("n300", END, 60_000));
+        assert_eq!(
+            chased_answers("n0", &records),
+            (vec![END.parse().unwrap()], Some(10_000 - 299))
+        );
+    }
+
+    #[test]
+    fn a_cname_chain_against_answer_order_is_followed_for_128_links() {
+        let mut records = chain(128);
+        records.push(address("n128", END, 60_000));
+        records.reverse();
+        assert_eq!(
+            chased_answers("n0", &records),
+            (vec![END.parse().unwrap()], Some(10_000 - 127))
+        );
+
+        let mut records = chain(129);
+        records.push(address("n129", END, 60_000));
+        records.reverse();
+        // The last link is never followed, so neither it nor the address counts.
+        assert_eq!(chased_answers("n0", &records), (vec![], Some(10_000 - 127)));
+    }
+
+    #[test]
+    fn the_ttl_counts_the_first_record_to_each_name_and_every_address_record() {
+        let records = vec![
+            address("other", "203.0.113.9", 1),
+            cname("other", "elsewhere", 2),
+            cname("q", "t", 50),
+            cname("q", "t", 5),
+            address("t", END, 100),
+            address("t", "::ffff:192.0.2.1", 40),
+            address("t", "2001:db8::1", 70),
+        ];
+        assert_eq!(
+            chased_answers("q", &records),
+            (
+                vec![END.parse().unwrap(), "2001:db8::1".parse().unwrap()],
+                Some(40)
+            )
+        );
+    }
+
+    #[test]
     fn parser_rejects_a_response_whose_cname_has_trailing_rdata() {
         let mut payload = response_payload("alias.test", 2);
         // CNAME back to the question name, with one byte left over in its RDATA.
-        payload.extend_from_slice(&0xc00c_u16.to_be_bytes());
-        payload.extend_from_slice(&5_u16.to_be_bytes());
-        payload.extend_from_slice(&1_u16.to_be_bytes());
-        payload.extend_from_slice(&20_u32.to_be_bytes());
-        payload.extend_from_slice(&3_u16.to_be_bytes());
-        payload.extend_from_slice(&[0xc0, 0x0c, 0xff]);
+        push_record(&mut payload, &QUESTION_NAME, 5, 20, &[0xc0, 0x0c, 0xff]);
         push_a_for_question(&mut payload, [192, 0, 2, 1], 30);
 
         assert!(parse_dns_packet(&wrap_ipv4_dns(&payload)).is_none());

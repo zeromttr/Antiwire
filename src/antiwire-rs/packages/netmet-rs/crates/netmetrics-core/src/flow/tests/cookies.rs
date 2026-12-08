@@ -8,7 +8,7 @@ fn matching_cookie_bytes_reuse_process_identity_storage() {
         name: "udp-client".to_owned(),
         start_ts: 1,
     };
-    table.open(key(1), 42, Some(identity.clone()), Some(cookie(7)), 1);
+    table.open(key(1), 42, Some(&identity), Some(cookie(7)), 1);
     let original = table
         .entries
         .get(&key(1))
@@ -194,6 +194,20 @@ fn kernel_cookie_upgrades_provisional_linux_inode_in_place() {
     let flow = table.get(&key(1)).expect("flow");
     assert_eq!(flow.meta.cookie, Some(kernel));
     assert_eq!(flow.meta.open_ts, 10);
+}
+
+#[test]
+fn a_contradicting_byte_cookie_on_the_reversed_tuple_splits_the_flow_under_its_own_key() {
+    let mut table = FlowTable::new(4);
+    table.open(key(1), 42, None, Some(cookie(1)), 10);
+    let outcome = table.add_attributed_bytes_ref(key(1).reverse(), 43, None, 12, Some(cookie(2)));
+    assert_eq!(outcome.key, key(1));
+    assert!(outcome.inserted);
+    let old = outcome.superseded.expect("old");
+    assert_eq!((old.key, old.meta.pid), (key(1), 42));
+    assert_eq!(table.len(), 1);
+    let new = table.get(&key(1)).expect("new");
+    assert_eq!((new.meta.pid, new.meta.open_ts), (43, 12));
 }
 
 #[test]

@@ -2112,7 +2112,7 @@ mod tests {
                 .any(|event| matches!(event, FlowEvent::ProcessStopped { .. })),
             "the process still running must not be reported stopped"
         );
-        assert_eq!(processes.resolve(42, 500_000).unwrap().start_ts, 200);
+        assert_eq!(processes.resolve_ref(42, 500_000).unwrap().start_ts, 200);
     }
 
     #[test]

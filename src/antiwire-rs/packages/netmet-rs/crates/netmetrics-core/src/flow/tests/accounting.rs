@@ -50,6 +50,24 @@ fn byte_events_merge_when_tuple_orientation_is_reversed() {
 }
 
 #[test]
+fn byte_events_for_the_reversed_tuple_keep_the_flow_from_eviction() {
+    let mut table = FlowTable::new(2);
+    table.open(key(1), 1, None, None, 1);
+    table.open(key(2), 2, None, None, 2);
+    table.add_bytes(key(1).reverse(), 3);
+    let outcome = table.open(key(3), 3, None, None, 4);
+    assert_eq!(outcome.evicted.map(|row| row.key), Some(key(2)));
+}
+
+#[test]
+fn byte_events_leave_the_time_the_flow_opened_alone() {
+    let mut table = FlowTable::new(2);
+    table.open(key(1), 1, None, None, 10);
+    table.add_bytes(key(1), 5);
+    assert_eq!(table.get(&key(1)).expect("flow").meta.open_ts, 10);
+}
+
+#[test]
 fn close_all_returns_flows_in_key_order_after_closes_and_evictions() {
     let mut table = FlowTable::new(4);
     table.open(key(4), 4, None, None, 1);

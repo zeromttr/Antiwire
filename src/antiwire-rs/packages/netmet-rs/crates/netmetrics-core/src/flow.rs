@@ -116,9 +116,11 @@ impl FlowTable {
         None
     }
 
-    fn next_generation(&mut self) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        self.generation
+    /// Advances the table's `generation` counter. It takes the counter, not the table,
+    /// so a caller can hold a row while it does.
+    fn next_generation(generation: &mut u64) -> u64 {
+        *generation = generation.wrapping_add(1);
+        *generation
     }
 
     fn record_access(&mut self, key: FlowKey, generation: u64) {

@@ -151,12 +151,7 @@ impl ProcessTable {
         StopOutcome::Stopped
     }
 
-    /// Resolves an active or recently stopped PID.
-    pub fn resolve(&self, pid: u32, now: u64) -> Option<ProcessIdentity> {
-        self.resolve_ref(pid, now).cloned()
-    }
-
-    /// Resolves without cloning process path and name strings.
+    /// Resolves an active or recently stopped PID, without cloning its path and name.
     pub fn resolve_ref(&self, pid: u32, now: u64) -> Option<&ProcessIdentity> {
         self.entries
             .get(&pid)
@@ -260,7 +255,10 @@ mod tests {
             });
         }
         assert_eq!(
-            table.resolve(910_001, 10_001).expect("identity").executable,
+            table
+                .resolve_ref(910_001, 10_001)
+                .expect("identity")
+                .executable,
             r"C:\apps\quick.exe"
         );
     }
@@ -288,11 +286,11 @@ mod tests {
             },
         });
         assert_eq!(
-            table.resolve(42, 50).expect("in grace").executable,
+            table.resolve_ref(42, 50).expect("in grace").executable,
             "/bin/quick"
         );
         assert!(
-            table.resolve(42, 131).is_none(),
+            table.resolve_ref(42, 131).is_none(),
             "enrichment cannot restart the grace window"
         );
         assert_eq!(table.sweep(131), 1);
@@ -314,8 +312,8 @@ mod tests {
         let mut table = ProcessTable::new(100, 4);
         table.started(process(7, 10));
         table.stopped_with_identity(7, 20, None);
-        assert!(table.resolve(7, 120).is_some());
-        assert!(table.resolve(7, 121).is_none());
+        assert!(table.resolve_ref(7, 120).is_some());
+        assert!(table.resolve_ref(7, 121).is_none());
         assert_eq!(table.sweep(121), 1);
         assert!(table.is_empty());
     }
@@ -326,7 +324,7 @@ mod tests {
         table.started(process(7, 10));
         table.stopped_with_identity(7, 20, None);
         table.started(process(7, 30));
-        assert_eq!(table.resolve(7, 31).expect("identity").start_ts, 30);
+        assert_eq!(table.resolve_ref(7, 31).expect("identity").start_ts, 30);
     }
 
     #[test]
@@ -336,9 +334,9 @@ mod tests {
         table.started(process(2, 2));
         table.stopped_with_identity(2, 3, None);
         table.started(process(3, 4));
-        assert!(table.resolve(1, 4).is_some());
-        assert!(table.resolve(2, 4).is_none());
-        assert!(table.resolve(3, 4).is_some());
+        assert!(table.resolve_ref(1, 4).is_some());
+        assert!(table.resolve_ref(2, 4).is_none());
+        assert!(table.resolve_ref(3, 4).is_some());
     }
 
     #[test]
@@ -359,7 +357,7 @@ mod tests {
         table.started(process(7, 30));
         table.started(process(7, 10));
         table.stopped_with_identity(7, 20, None);
-        assert_eq!(table.resolve(7, 40).unwrap().start_ts, 30);
+        assert_eq!(table.resolve_ref(7, 40).unwrap().start_ts, 30);
     }
 
     #[test]
@@ -374,10 +372,10 @@ mod tests {
                 start_ts: 10,
             }),
         );
-        let identity = table.resolve(7, 50).expect("closed identity");
+        let identity = table.resolve_ref(7, 50).expect("closed identity");
         assert_eq!(identity.executable, r"C:\Apps\gone.exe");
         assert_eq!(identity.name, "gone.exe");
-        assert!(table.resolve(7, 121).is_none());
+        assert!(table.resolve_ref(7, 121).is_none());
     }
 
     #[test]
@@ -426,8 +424,8 @@ mod tests {
                 start_ts: 10,
             }),
         );
-        assert_eq!(table.resolve(7, 40).unwrap().start_ts, 30);
-        assert_eq!(table.resolve(7, 40).unwrap().name, "p7");
+        assert_eq!(table.resolve_ref(7, 40).unwrap().start_ts, 30);
+        assert_eq!(table.resolve_ref(7, 40).unwrap().name, "p7");
     }
 
     #[test]
@@ -444,7 +442,10 @@ mod tests {
             }),
         );
 
-        assert_eq!(table.resolve(7, 141).expect("active process").start_ts, 30);
+        assert_eq!(
+            table.resolve_ref(7, 141).expect("active process").start_ts,
+            30
+        );
     }
 
     #[test]
@@ -463,7 +464,10 @@ mod tests {
             "a stop before the tracked process started cannot be its stop"
         );
         assert_eq!(
-            table.resolve(7, 10_000).expect("still running").start_ts,
+            table
+                .resolve_ref(7, 10_000)
+                .expect("still running")
+                .start_ts,
             200
         );
 
@@ -472,7 +476,7 @@ mod tests {
             table.stopped_with_identity(7, 300, current),
             StopOutcome::Stopped
         );
-        assert!(table.resolve(7, 401).is_none());
+        assert!(table.resolve_ref(7, 401).is_none());
     }
 
     #[test]
@@ -503,6 +507,6 @@ mod tests {
             StopOutcome::Stopped
         );
         assert!(table.contains(8), "a stopped process is still retained");
-        assert_eq!(table.resolve(8, 350).expect("in grace").start_ts, 200);
+        assert_eq!(table.resolve_ref(8, 350).expect("in grace").start_ts, 200);
     }
 }

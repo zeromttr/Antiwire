@@ -43,7 +43,7 @@ fn the_plan_refuses_each_family_protocol_and_port_and_spares_each_exempt_program
         .collect();
     assert_eq!(blocks.len(), 8, "two families, two protocols, two ports");
     for family in [Family::V4, Family::V6] {
-        for protocol in [TCP, UDP] {
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
             for port in [53, 853] {
                 let block = FilterSpec {
                     family,

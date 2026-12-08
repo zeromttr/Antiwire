@@ -14,6 +14,9 @@ impl FlowTable {
     /// A matching cookie is compared against borrowed metadata and does not take the
     /// replacement path. A contradicting cookie splits the old identity, and the
     /// observation belongs to the replacement. Inferred opens adopt the cookie.
+    ///
+    /// A row is looked up once: under `key`, and only when it is not there under the
+    /// reverse orientation (UDP Recv, or a TCP event that missed Connect).
     pub fn add_attributed_bytes_ref(
         &mut self,
         key: FlowKey,
@@ -22,37 +25,18 @@ impl FlowTable {
         timestamp: u64,
         cookie: Option<SocketCookie>,
     ) -> UpsertOutcome {
-        let key = self.resolve_existing_key(key);
-        if self.entries.contains_key(&key) {
-            if Self::cookie_contradicts_stored(
-                self.entries.get(&key).and_then(|entry| entry.meta.cookie),
-                cookie,
-            ) {
-                return self.open(key, pid, process.cloned(), cookie, timestamp);
-            }
-            return self.add_bytes_to_existing(key, pid, process, cookie);
-        }
-        self.open(key, pid, process.cloned(), cookie, timestamp)
-    }
-
-    fn add_bytes_to_existing(
-        &mut self,
-        key: FlowKey,
-        pid: u32,
-        process: Option<&ProcessIdentity>,
-        cookie: Option<SocketCookie>,
-    ) -> UpsertOutcome {
-        let generation = self.next_generation();
-        let Some(entry) = self.entries.get_mut(&key) else {
-            return UpsertOutcome {
-                key,
-                inserted: false,
-                attribution_changed: false,
-                cookie_learned: false,
-                evicted: None,
-                superseded: None,
+        let (key, entry) = if let Some(entry) = self.entries.get_mut(&key) {
+            (key, entry)
+        } else {
+            let reversed = key.reverse();
+            let Some(entry) = self.entries.get_mut(&reversed) else {
+                return self.open(key, pid, process, cookie, timestamp);
             };
+            (reversed, entry)
         };
+        if Self::cookie_contradicts_stored(entry.meta.cookie, cookie) {
+            return self.open(key, pid, process, cookie, timestamp);
+        }
         let pid_changed = pid != 0 && entry.meta.pid == 0;
         let process_changed = Self::should_update_process(&entry.meta, pid, process);
         let cookie_learned = Self::should_upgrade_cookie(entry.meta.cookie, cookie);
@@ -68,6 +52,7 @@ impl FlowTable {
                 meta.cookie = cookie;
             }
         }
+        let generation = Self::next_generation(&mut self.generation);
         entry.generation = generation;
         self.record_access(key, generation);
         UpsertOutcome {

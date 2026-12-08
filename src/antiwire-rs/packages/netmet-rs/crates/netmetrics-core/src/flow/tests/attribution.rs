@@ -8,7 +8,7 @@ fn a_new_flow_does_not_take_a_process_created_after_it_opened() {
         name: "later".to_owned(),
         start_ts: 200,
     };
-    table.open(key(1), 42, Some(later.clone()), None, 100);
+    table.open(key(1), 42, Some(&later), None, 100);
     assert_eq!(table.get(&key(1)).expect("flow").meta.process, None);
     // Inferred opens from bytes take the same path.
     table.add_attributed_bytes(key(2), 42, Some(later.clone()), 100);
@@ -18,7 +18,7 @@ fn a_new_flow_does_not_take_a_process_created_after_it_opened() {
         start_ts: 50,
         ..later
     };
-    table.open(key(3), 42, Some(earlier.clone()), None, 100);
+    table.open(key(3), 42, Some(&earlier), None, 100);
     assert_eq!(
         table.get(&key(3)).expect("flow").meta.process,
         Some(earlier)
@@ -49,7 +49,7 @@ fn manifest_identity_enriches_a_basename_with_unknown_creation_time() {
         name: "example".into(),
         start_ts: 0,
     };
-    table.open(key(1), 42, Some(bare.clone()), None, 10);
+    table.open(key(1), 42, Some(&bare), None, 10);
     let full = ProcessIdentity {
         executable: "/bin/example".into(),
         name: "example".into(),
@@ -65,7 +65,7 @@ fn manifest_identity_enriches_a_basename_with_unknown_creation_time() {
         0,
         "late incomplete evidence must not downgrade it"
     );
-    table.open(key(2), 43, Some(bare.clone()), None, 4);
+    table.open(key(2), 43, Some(&bare), None, 4);
     assert_eq!(
         table.update_process(43, &full),
         0,
@@ -91,10 +91,10 @@ fn pid_reuse_does_not_relabel_an_existing_flow() {
         start_ts: 20,
     };
     let mut table = FlowTable::new(2);
-    table.open(key(1), 42, Some(old.clone()), None, 10);
+    table.open(key(1), 42, Some(&old), None, 10);
 
     assert_eq!(table.update_process(42, &replacement), 0);
-    table.open(key(1), 42, Some(replacement.clone()), None, 21);
+    table.open(key(1), 42, Some(&replacement), None, 21);
     table.add_attributed_bytes(key(1), 42, Some(replacement), 22);
 
     assert_eq!(table.get(&key(1)).unwrap().meta.process, Some(old));
@@ -171,7 +171,7 @@ fn repeated_borrowed_attribution_reuses_identity_storage() {
         name: "high-rate-process".to_owned(),
         start_ts: 1,
     };
-    table.open(key(1), 42, Some(identity.clone()), None, 1);
+    table.open(key(1), 42, Some(&identity), None, 1);
     let original = table
         .entries
         .get(&key(1))

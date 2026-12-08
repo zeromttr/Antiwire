@@ -13,7 +13,7 @@
 use crate::divert_error::DivertError;
 pub(super) use crate::dns_bypass::DNS_PORT;
 use crate::dns_bypass::ENCRYPTED_DNS_PORT;
-use crate::retry::RetrySchedule;
+use crate::retry::{FIRST_RETRY, RetrySchedule};
 use crate::windivert_handle::{Divert, DivertAddress};
 use nat::NatTable;
 use netmetrics_core::{DivertEvent, DivertReport, LocalEndpoint, Protocol};
@@ -38,6 +38,9 @@ pub(super) const FLOW_OWNER_WAIT: Duration = Duration::from_millis(10);
 /// A reader that ran this long before stopping is reopened on a new [`RetrySchedule`],
 /// so after the first wait again. One that stops sooner waits longer each time.
 const STABLE_RUN: Duration = Duration::from_secs(60);
+/// The longest wait before reopening. Bypassing DNS goes unfiltered while the divert is
+/// lost, so it waits no more than a minute, even when an attempt asks the package's site.
+const LONGEST_REOPEN: Duration = Duration::from_secs(60);
 
 // Queries already on loopback are left alone by `redirect_packet`, so they
 // are not captured: re-sending one makes the FLOW listener record `System` as
@@ -131,7 +134,7 @@ impl Supervisor {
 /// `report` hears when the reader stops, each time it could not reopen, and
 /// when it reopens; between a stop and a reopen, bypassing queries reach their
 /// resolvers unredirected. Reopening is tried after a second, then after twice as long
-/// each time it fails, up to an hour. A failure that cannot pass, as when `WinDivert`
+/// each time it fails, up to a minute. A failure that cannot pass, as when `WinDivert`
 /// has been turned off since, is the last attempt: the divert stays lost until it is
 /// dropped.
 ///
@@ -207,7 +210,7 @@ pub fn original_endpoint(protocol: Protocol, endpoint: LocalEndpoint) -> Option<
 /// Runs the reader, closing its handle whenever it stops and reopening it
 /// until disabled.
 fn supervise(supervisor: &Supervisor, mut divert: Arc<Divert>, report: &dyn Fn(DivertEvent)) {
-    let mut retry = RetrySchedule::default();
+    let mut retry = reopen_schedule();
     loop {
         let started = Instant::now();
         let ended =
@@ -233,7 +236,7 @@ fn supervise(supervisor: &Supervisor, mut divert: Arc<Divert>, report: &dyn Fn(D
             return;
         }
         if started.elapsed() >= STABLE_RUN {
-            retry = RetrySchedule::default();
+            retry = reopen_schedule();
         }
         report(DivertEvent::Lost(format!(
             "the packet reader stopped: {ended}"
@@ -247,6 +250,12 @@ fn supervise(supervisor: &Supervisor, mut divert: Arc<Divert>, report: &dyn Fn(D
         divert = reopened;
         report(DivertEvent::Restored);
     }
+}
+
+/// When to reopen a reader that stopped: [`FIRST_RETRY`], then twice as long after each
+/// failure, up to [`LONGEST_REOPEN`].
+const fn reopen_schedule() -> RetrySchedule {
+    RetrySchedule::new(FIRST_RETRY, LONGEST_REOPEN)
 }
 
 /// Opens the handle again with `open`, waiting before each attempt as `retry` says, and

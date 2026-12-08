@@ -11,6 +11,7 @@
 //! and the port-53 divert both open it. Turning it on names the directory the package is
 //! kept under, so both load the same files.
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{PoisonError, RwLock};
 
@@ -36,20 +37,46 @@ const ROLE: &str = "WinDivert package directory";
 /// open against replacement while loaded, but nothing checks who may write to the
 /// directory: name one that only administrators can write to.
 ///
-/// Write the path with backslashes. One written with `/` is taken here, but the DLL is
-/// then not loaded from it: the loader is given only a path it cannot take for another.
-///
 /// # Errors
 ///
-/// When `package_directory` is not an absolute path, or is one that does not start with a
-/// drive letter: see [`require_drive_letter`]. `WinDivert` is then left as it was.
+/// When `package_directory` is not a path the DLL can be loaded from ([`loader_path`]): not
+/// absolute, or holding a `/` or a NUL. Also when it does not start with a drive letter:
+/// see [`require_drive_letter`]. `WinDivert` is then left as it was.
 pub fn enable_windivert(package_directory: &Path) -> Result<(), String> {
-    netmetrics_sys::require_absolute(package_directory, ROLE)?;
+    loader_path(package_directory, ROLE)?;
     require_drive_letter(package_directory)?;
     *PACKAGE_DIRECTORY
         .write()
         .unwrap_or_else(PoisonError::into_inner) = Some(package_directory.to_path_buf());
     Ok(())
+}
+
+/// `path` as the NUL-terminated string `LoadLibraryW` takes, when it can only name the one
+/// file to load. `role` is what the error calls the path.
+///
+/// [`LoadLibraryW`](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryw)
+/// "searches only that path for the module" when the string is a full path. For "a relative
+/// path or a module name without a path" it "uses a standard search strategy", which looks
+/// in directories this process did not choose. It asks for backslashes: "When specifying a
+/// path, be sure to use backslashes (\), not forward slashes (/)." And the string ends at
+/// its first NUL, so one inside the path would name another file than `path` does.
+///
+/// The package directory is held to it when `WinDivert` is turned on, so a directory the
+/// DLL cannot be loaded from is refused before the package is downloaded into it.
+///
+/// # Errors
+///
+/// When `path` is not absolute, or holds a `/` or a NUL.
+pub(crate) fn loader_path(path: &Path, role: &str) -> Result<Vec<u16>, String> {
+    netmetrics_sys::require_absolute(path, role)?;
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    for (unit, name) in [(0, "a NUL"), (u16::from(b'/'), "a `/`")] {
+        if wide.contains(&unit) {
+            return Err(format!("the {role} `{}` holds {name}", path.display()));
+        }
+    }
+    wide.push(0);
+    Ok(wide)
 }
 
 /// Refuses an absolute `package_directory` that does not start with a drive letter
@@ -189,6 +216,68 @@ pub(crate) mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn a_full_path_with_backslashes_is_passed_on_with_its_nul() {
+        let path = r"C:\ProgramData\netmet\2.2.2\WinDivert.dll";
+        let mut terminated = wide(path);
+        terminated.push(0);
+        assert_eq!(loader_path(Path::new(path), "library path"), Ok(terminated));
+    }
+
+    /// Each of these would let `LoadLibraryW` load another file than the one named.
+    #[test]
+    fn a_path_the_loader_could_take_for_another_file_is_refused() {
+        for (path, reason) in [
+            ("WinDivert.dll", "must be an absolute path"),
+            (r"netmet\WinDivert.dll", "must be an absolute path"),
+            (r"\netmet\WinDivert.dll", "must be an absolute path"),
+            (r"C:netmet\WinDivert.dll", "must be an absolute path"),
+            ("C:/netmet/WinDivert.dll", "holds a `/`"),
+            (r"C:\netmet/WinDivert.dll", "holds a `/`"),
+            ("C:\\netmet\\WinDivert.dll\0.txt", "holds a NUL"),
+        ] {
+            let path = OsString::from_wide(&wide(path));
+            let error =
+                loader_path(Path::new(&path), "library path").expect_err("a path that is refused");
+            assert!(error.contains(reason), "{error}");
+        }
+    }
+
+    /// The DLL could not be loaded from under these, so they are refused before anything
+    /// is downloaded into them.
+    #[test]
+    fn a_package_directory_the_dll_cannot_be_loaded_from_is_refused_and_changes_nothing() {
+        let _switch = testing::alone();
+        for (path, holds) in [
+            ("C:/ProgramData/windivert", "a `/`"),
+            (r"C:\ProgramData/windivert", "a `/`"),
+            ("C:\\ProgramData\\windivert\0", "a NUL"),
+        ] {
+            let refused = enable_windivert(Path::new(path)).expect_err(path);
+            assert_eq!(
+                refused,
+                format!(
+                    "the WinDivert package directory `{}` holds {holds}",
+                    Path::new(path).display()
+                )
+            );
+            assert!(!windivert_enabled(), "{path:?} turned WinDivert on");
+        }
+
+        testing::turn_on();
+        enable_windivert(Path::new("C:/ProgramData/windivert")).expect_err("a `/`");
+        assert!(
+            windivert_enabled(),
+            "a refused directory turned WinDivert off"
+        );
+    }
 
     #[test]
     fn a_package_directory_that_is_not_absolute_is_refused_and_changes_nothing() {

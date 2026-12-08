@@ -50,7 +50,7 @@ impl FlowTable {
         &mut self,
         key: FlowKey,
         pid: u32,
-        process: Option<ProcessIdentity>,
+        process: Option<&ProcessIdentity>,
     ) -> bool {
         if pid == 0 {
             return false;
@@ -62,11 +62,11 @@ impl FlowTable {
         if entry.meta.pid != 0 {
             return false;
         }
-        let process_changed = Self::should_update_process(&entry.meta, pid, process.as_ref());
+        let process_changed = Self::should_update_process(&entry.meta, pid, process);
         let meta = Arc::make_mut(&mut entry.meta);
         meta.pid = pid;
         if process_changed {
-            meta.process = process;
+            meta.process = process.cloned();
         }
         true
     }

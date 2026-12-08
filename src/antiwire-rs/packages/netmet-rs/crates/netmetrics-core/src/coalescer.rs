@@ -1,12 +1,6 @@
+use crate::expiring_map::ExpiringMap;
 use crate::{ByteDelta, FlowKey};
-use std::collections::{BTreeSet, HashMap};
 use std::time::{Duration, Instant};
-
-#[derive(Clone, Copy, Debug)]
-struct PendingBytes {
-    delta: ByteDelta,
-    deadline: Instant,
-}
 
 /// Per-flow byte accumulator with timer and size-based flushing.
 ///
@@ -14,8 +8,9 @@ struct PendingBytes {
 /// [`ByteDelta`] path and are never used to schedule flushes.
 #[derive(Debug)]
 pub struct IngressCoalescer {
-    pending: HashMap<FlowKey, PendingBytes>,
-    deadlines: BTreeSet<(Instant, FlowKey)>,
+    /// Each flow's bytes, due when the first of them has waited one interval. Nothing is
+    /// ever evicted: a flow's bytes leave when they are due or when the flow goes.
+    pending: ExpiringMap<FlowKey, ByteDelta>,
     interval: Duration,
     byte_threshold: u64,
 }
@@ -29,8 +24,7 @@ impl IngressCoalescer {
     pub fn new(interval_ms: u64, byte_threshold: u64) -> Self {
         assert!(interval_ms > 0, "coalescing interval must be non-zero");
         Self {
-            pending: HashMap::new(),
-            deadlines: BTreeSet::new(),
+            pending: ExpiringMap::new(usize::MAX),
             interval: Duration::from_millis(interval_ms),
             byte_threshold,
         }
@@ -46,16 +40,15 @@ impl IngressCoalescer {
         if delta.is_zero() {
             return None;
         }
-        let pending = self.pending.entry(key).or_insert_with(|| {
+        let total = if let Some(pending) = self.pending.get_mut(&key) {
+            pending.saturating_add_assign(delta);
+            pending.total()
+        } else {
             let deadline = now.checked_add(self.interval).unwrap_or(now);
-            self.deadlines.insert((deadline, key));
-            PendingBytes {
-                delta: ByteDelta::default(),
-                deadline,
-            }
-        });
-        pending.delta.saturating_add_assign(delta);
-        if self.byte_threshold > 0 && pending.delta.total() >= self.byte_threshold {
+            self.pending.insert(key, delta, deadline);
+            delta.total()
+        };
+        if self.byte_threshold > 0 && total >= self.byte_threshold {
             return self.take(&key).map(|bytes| (key, bytes));
         }
         None
@@ -63,39 +56,25 @@ impl IngressCoalescer {
 
     /// Removes a flow's pending delta.
     pub fn take(&mut self, key: &FlowKey) -> Option<ByteDelta> {
-        self.pending.remove(key).map(|pending| {
-            self.deadlines.remove(&(pending.deadline, *key));
-            pending.delta
-        })
+        self.pending.remove(key)
     }
 
-    /// Flushes all deltas whose monotonic deadline has been reached.
+    /// Flushes all deltas whose monotonic deadline has been reached, in key order.
     pub fn drain_due(&mut self, now: Instant) -> Vec<(FlowKey, ByteDelta)> {
-        let mut due_keys = Vec::new();
-        while self
-            .deadlines
-            .first()
-            .is_some_and(|(deadline, _)| *deadline <= now)
-        {
-            let Some((_, key)) = self.deadlines.pop_first() else {
-                break;
-            };
-            if let Some(pending) = self.pending.remove(&key) {
-                due_keys.push((key, pending.delta));
-            }
-        }
-        due_keys.sort_unstable_by_key(|(key, _)| *key);
-        due_keys
+        Self::in_key_order(self.pending.pop_expired(now))
     }
 
     /// Flushes every pending delta in deterministic key order.
     pub fn drain_all(&mut self) -> Vec<(FlowKey, ByteDelta)> {
-        self.deadlines.clear();
-        let mut keys: Vec<_> = self.pending.keys().copied().collect();
-        keys.sort_unstable();
-        keys.into_iter()
-            .filter_map(|key| self.take(&key).map(|delta| (key, delta)))
-            .collect()
+        Self::in_key_order(self.pending.drain())
+    }
+
+    fn in_key_order(
+        deltas: impl Iterator<Item = (FlowKey, ByteDelta)>,
+    ) -> Vec<(FlowKey, ByteDelta)> {
+        let mut deltas: Vec<_> = deltas.collect();
+        deltas.sort_unstable_by_key(|(key, _)| *key);
+        deltas
     }
 }
 
@@ -183,7 +162,42 @@ mod tests {
     }
 
     #[test]
-    fn stale_deadlines_do_not_flush_reused_keys_early() {
+    fn drains_come_in_key_order_whatever_order_the_deltas_were_due_in() {
+        let mut coalescer = IngressCoalescer::new(100, 0);
+        let start = Instant::now();
+        let delta = ByteDelta {
+            sent: 1,
+            received: 0,
+        };
+        for (port, offset) in [(3, 0), (2, 10), (1, 20)] {
+            coalescer.push(key(port), delta, start + Duration::from_millis(offset));
+        }
+        assert_eq!(
+            coalescer.drain_due(start + Duration::from_millis(110)),
+            vec![(key(2), delta), (key(3), delta)]
+        );
+        coalescer.push(key(4), delta, start + Duration::from_millis(110));
+        assert_eq!(
+            coalescer.drain_all(),
+            vec![(key(1), delta), (key(4), delta)]
+        );
+        assert_eq!(coalescer.drain_all(), vec![]);
+        assert_eq!(coalescer.drain_due(start + Duration::from_secs(1)), vec![]);
+    }
+
+    #[test]
+    fn a_delta_of_no_bytes_is_not_kept() {
+        let mut coalescer = IngressCoalescer::new(100, 1);
+        assert!(
+            coalescer
+                .push(key(1), ByteDelta::default(), Instant::now())
+                .is_none()
+        );
+        assert_eq!(coalescer.drain_all(), vec![]);
+    }
+
+    #[test]
+    fn bytes_pushed_after_a_take_wait_a_whole_interval_of_their_own() {
         let mut coalescer = IngressCoalescer::new(100, 0);
         let start = Instant::now();
         coalescer.push(
@@ -214,27 +228,5 @@ mod tests {
                 .len(),
             1
         );
-        assert!(coalescer.deadlines.is_empty());
-    }
-
-    #[test]
-    fn early_flushes_do_not_accumulate_stale_deadlines() {
-        let mut coalescer = IngressCoalescer::new(100, 1);
-        let start = Instant::now();
-        for offset in 0..10_000 {
-            assert!(
-                coalescer
-                    .push(
-                        key(1),
-                        ByteDelta {
-                            sent: 1,
-                            received: 0,
-                        },
-                        start + Duration::from_millis(offset),
-                    )
-                    .is_some()
-            );
-        }
-        assert!(coalescer.deadlines.is_empty());
     }
 }

@@ -1,9 +1,7 @@
 //! DNS as a backend that reads packets sees it.
 
 use crate::{BackendEvent, EventSink};
-use netmetrics_core::{
-    DnsCallerIdentity, DnsPacket, DnsStreamReassembler, DnsTransactionTracker, parse_dns_packet,
-};
+use netmetrics_core::{DnsCallerIdentity, DnsPacket, DnsStreamReassembler, DnsTransactionTracker};
 
 /// Turns captured port-53 packets, over UDP or TCP, into DNS events.
 ///
@@ -39,10 +37,6 @@ impl DnsCapture {
         sink: &EventSink,
         mut caller: impl FnMut(&DnsPacket) -> DnsCallerIdentity,
     ) {
-        if let Some(message) = parse_dns_packet(packet) {
-            self.publish(message, now, sink, &mut caller);
-            return;
-        }
         for message in self.streams.observe(packet, now) {
             self.publish(message, now, sink, &mut caller);
         }

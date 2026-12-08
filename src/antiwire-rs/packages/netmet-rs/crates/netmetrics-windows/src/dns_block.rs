@@ -30,7 +30,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use netmetrics_core::DivertReport;
+use netmetrics_core::{DivertReport, Protocol};
 use netmetrics_sys::{DivertRules, DivertWatch};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -39,10 +39,6 @@ use crate::dns_bypass::{DNS_PORT, ENCRYPTED_DNS_PORT};
 #[cfg(test)]
 mod tests;
 mod wfp;
-
-/// IANA protocol numbers, as `FWPM_CONDITION_IP_PROTOCOL` takes them.
-const TCP: u8 = 6;
-const UDP: u8 = 17;
 
 /// The program that hosts the DNS Client service, in the system directory.
 const SERVICE_HOST: &str = "svchost.exe";
@@ -57,7 +53,7 @@ enum Family {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FilterSpec<'a> {
     family: Family,
-    protocol: u8,
+    protocol: Protocol,
     port: u16,
     /// The WFP id of the program this filter lets through. `None` is the block itself.
     permitted_app: Option<&'a [u8]>,
@@ -68,7 +64,7 @@ struct FilterSpec<'a> {
 fn filter_plan(exempt: &[Vec<u8>]) -> Vec<FilterSpec<'_>> {
     let mut plan = Vec::new();
     for family in [Family::V4, Family::V6] {
-        for protocol in [TCP, UDP] {
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
             for port in [DNS_PORT, ENCRYPTED_DNS_PORT] {
                 let spec = |permitted_app| FilterSpec {
                     family,

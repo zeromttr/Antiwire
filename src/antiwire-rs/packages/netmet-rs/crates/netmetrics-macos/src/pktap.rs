@@ -1,4 +1,4 @@
-use netmetrics_core::{ByteDelta, FlowKey, Protocol, locate_transport};
+use netmetrics_core::{ByteDelta, DNS_PORT, FlowKey, Protocol, locate_transport};
 use std::borrow::Cow;
 use std::net::IpAddr;
 
@@ -113,18 +113,15 @@ pub(crate) struct PktapPacket<'a> {
 }
 
 pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
-    if frame.len() < PKTAP_MIN_HEADER {
-        return None;
-    }
     let header_len = read_u32(frame, 0)? as usize;
     let dlt = read_u32(frame, 8)?;
     let flags = read_u32(frame, 36)?;
     let pre_len = read_u32(frame, 44)? as usize;
     let post_len = read_u32(frame, 48)? as usize;
     let pid = read_i32(frame, 52)?;
-    let command = c_string(&frame[56..76]);
+    let command = c_string(frame.get(56..76)?);
     let effective_pid = read_i32(frame, 84)?;
-    let effective_command = c_string(&frame[88..108]);
+    let effective_command = c_string(frame.get(88..108)?);
     if header_len < PKTAP_MIN_HEADER
         || header_len.checked_add(pre_len)?.checked_add(post_len)? > frame.len()
     {
@@ -136,7 +133,7 @@ pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
     // hands BPF the frame from its start and, for lo0, stashes the 4-byte protocol word
     // there and counts it in the pre-length; tcpdump's print-pktap.c passes the bytes after
     // `pth_length` straight to the link-type printer.
-    let packet = &frame[header_len..packet_end];
+    let packet = frame.get(header_len..packet_end)?;
     let inbound = match (flags & PTH_FLAG_DIR_IN != 0, flags & PTH_FLAG_DIR_OUT != 0) {
         (true, false) => true,
         (false, true) => false,
@@ -223,13 +220,11 @@ fn decode_ip_packet(packet: &[u8], dlt: u32) -> Option<DecodedIp<'_>> {
         DLT_RAW => packet,
         DLT_NULL => packet.get(4..)?,
         DLT_EN10MB => {
-            if packet.len() < 14 {
-                return None;
-            }
-            let mut ether_type = u16::from_be_bytes(packet[12..14].try_into().ok()?);
+            let ether_type_at = |offset| Some(u16::from_be_bytes(*chunk_at(packet, offset)?));
+            let mut ether_type = ether_type_at(12)?;
             let mut offset = 14;
             if matches!(ether_type, 0x8100 | 0x88a8) {
-                ether_type = u16::from_be_bytes(packet.get(16..18)?.try_into().ok()?);
+                ether_type = ether_type_at(16)?;
                 offset = 18;
             }
             if !matches!(ether_type, 0x0800 | 0x86dd) {
@@ -240,26 +235,17 @@ fn decode_ip_packet(packet: &[u8], dlt: u32) -> Option<DecodedIp<'_>> {
         _ => return None,
     };
     let transport = locate_transport(ip)?;
-    let protocol = parse_protocol(transport.protocol)?;
-    let source_port = u16::from_be_bytes(
-        ip.get(transport.offset..transport.offset + 2)?
-            .try_into()
-            .ok()?,
-    );
-    let destination_port = u16::from_be_bytes(
-        ip.get(transport.offset + 2..transport.offset + 4)?
-            .try_into()
-            .ok()?,
-    );
+    let protocol = transport.protocol;
+    let segment = ip.get(transport.offset..transport.total_len)?;
+    let &[source_high, source_low, destination_high, destination_low] = segment.first_chunk()?;
+    let source_port = u16::from_be_bytes([source_high, source_low]);
+    let destination_port = u16::from_be_bytes([destination_high, destination_low]);
     // A TCP segment too short to hold its control bits is no segment.
     let tcp_flags = match protocol {
-        Protocol::Tcp => Some(TcpFlags::new(
-            *ip.get(..transport.total_len)?
-                .get(transport.offset + TcpFlags::HEADER_OFFSET)?,
-        )),
+        Protocol::Tcp => Some(TcpFlags::new(*segment.get(TcpFlags::HEADER_OFFSET)?)),
         Protocol::Udp => None,
     };
-    let dns = (source_port == 53 || destination_port == 53).then_some(ip);
+    let dns = (source_port == DNS_PORT || destination_port == DNS_PORT).then_some(ip);
     Some(DecodedIp {
         protocol,
         source: transport.source,
@@ -272,24 +258,17 @@ fn decode_ip_packet(packet: &[u8], dlt: u32) -> Option<DecodedIp<'_>> {
     })
 }
 
-fn parse_protocol(protocol: u8) -> Option<Protocol> {
-    match protocol {
-        6 => Some(Protocol::Tcp),
-        17 => Some(Protocol::Udp),
-        _ => None,
-    }
+/// The `N` bytes of `bytes` from `offset`.
+fn chunk_at<const N: usize>(bytes: &[u8], offset: usize) -> Option<&[u8; N]> {
+    bytes.get(offset..)?.first_chunk()
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_ne_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+    chunk_at(bytes, offset).copied().map(u32::from_ne_bytes)
 }
 
 fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
-    Some(i32::from_ne_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+    chunk_at(bytes, offset).copied().map(i32::from_ne_bytes)
 }
 
 /// The text of a NUL-terminated field, borrowed unless it is not UTF-8.
@@ -530,10 +509,54 @@ mod tests {
         }
     }
 
+    /// The header's own length, the link header's and the trailer's, at offsets 0, 44 and
+    /// 48: each as large as a length can be, and one byte more than the record holds.
     #[test]
-    fn malformed_lengths_are_rejected() {
-        let mut fixture = outgoing_ipv4_fixture();
-        fixture[0..4].copy_from_slice(&u32::MAX.to_ne_bytes());
-        assert!(decode(&fixture).is_none());
+    fn lengths_that_overrun_the_record_are_rejected() {
+        let fixture = outgoing_ipv4_fixture();
+        let ip_len = u32::try_from(fixture.len() - PKTAP_MIN_HEADER).expect("length");
+        let header_len = u32::try_from(PKTAP_MIN_HEADER).expect("length");
+        for (offset, length) in [
+            (0, u32::MAX),
+            (0, header_len + ip_len + 1),
+            (44, u32::MAX),
+            (44, ip_len + 1),
+            (48, u32::MAX),
+            (48, ip_len + 1),
+        ] {
+            let mut frame = fixture.clone();
+            frame[offset..offset + 4].copy_from_slice(&length.to_ne_bytes());
+            assert_eq!(decode(&frame), None, "{length} at {offset}");
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_ip_packet_are_not_counted() {
+        let mut frame = outgoing_ipv4_fixture();
+        frame.extend([0xff; 8]);
+        assert_eq!(decode(&frame).expect("packet").delta.sent, 40);
+    }
+
+    #[test]
+    fn a_tcp_segment_cut_before_its_control_bits_is_rejected() {
+        let mut ip = ipv4_tcp(LOCAL, REMOTE, 0, 0, &[]);
+        // The ports and the sequence numbers, and no more.
+        ip.truncate(20 + 12);
+        ip[2..4].copy_from_slice(&32_u16.to_be_bytes());
+        assert_eq!(decode(&outgoing_record(DLT_RAW, &[], &ip)), None);
+    }
+
+    #[test]
+    fn a_vlan_tag_is_skipped_and_a_frame_cut_inside_one_is_rejected() {
+        let mut tagged = [0_u8; 18];
+        tagged[12..14].copy_from_slice(&0x8100_u16.to_be_bytes());
+        tagged[16..18].copy_from_slice(&0x0800_u16.to_be_bytes());
+        let frame = outgoing_fixture(DLT_EN10MB, &tagged);
+        assert_eq!(decode(&frame).expect("packet").key.remote_port, 443);
+
+        for len in [0, 13, 14, 17] {
+            let frame = outgoing_record(DLT_EN10MB, &tagged[..len], &[]);
+            assert_eq!(decode(&frame), None, "a link header of {len} bytes");
+        }
     }
 }

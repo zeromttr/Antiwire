@@ -16,17 +16,16 @@ impl FlowTable {
         &mut self,
         key: FlowKey,
         pid: u32,
-        process: Option<ProcessIdentity>,
+        process: Option<&ProcessIdentity>,
         cookie: Option<SocketCookie>,
         timestamp: u64,
     ) -> UpsertOutcome {
         let superseded = self.take_superseded(key, cookie);
         if superseded.is_none() && self.entries.contains_key(&key) {
-            let generation = self.next_generation();
+            let generation = Self::next_generation(&mut self.generation);
             if let Some(entry) = self.entries.get_mut(&key) {
                 let pid_changed = pid != 0 && entry.meta.pid == 0;
-                let process_changed =
-                    Self::should_update_process(&entry.meta, pid, process.as_ref());
+                let process_changed = Self::should_update_process(&entry.meta, pid, process);
                 let cookie_learned = Self::should_upgrade_cookie(entry.meta.cookie, cookie);
                 let open_ts = entry.meta.open_ts.min(timestamp);
                 if pid_changed || process_changed || cookie_learned || open_ts != entry.meta.open_ts
@@ -36,7 +35,7 @@ impl FlowTable {
                         meta.pid = pid;
                     }
                     if process_changed {
-                        meta.process = process;
+                        meta.process = process.cloned();
                     }
                     if cookie_learned {
                         meta.cookie = cookie;
@@ -58,9 +57,11 @@ impl FlowTable {
 
         // As in `should_update_process`: a process created after the flow
         // opened is a later holder of the PID, not the flow's owner.
-        let process = process.filter(|process| process.start_ts <= timestamp);
+        let process = process
+            .filter(|process| process.start_ts <= timestamp)
+            .cloned();
         let evicted = self.ensure_capacity();
-        let generation = self.next_generation();
+        let generation = Self::next_generation(&mut self.generation);
         self.entries.insert(
             key,
             FlowEntry {

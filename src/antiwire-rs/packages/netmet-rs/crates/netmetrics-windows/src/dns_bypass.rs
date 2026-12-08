@@ -10,8 +10,7 @@ use netmetrics_core::{DivertReport, LocalEndpoint, Protocol};
 
 use crate::dns_block::{self, ActiveBlock};
 
-/// The port plain DNS uses.
-pub(crate) const DNS_PORT: u16 = 53;
+pub(crate) use netmetrics_core::DNS_PORT;
 /// The port DNS over TLS and DNS over QUIC use.
 pub(crate) const ENCRYPTED_DNS_PORT: u16 = 853;
 

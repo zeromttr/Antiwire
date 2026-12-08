@@ -7,6 +7,7 @@ mod attribution;
 mod cookies;
 mod finishing;
 mod local_close;
+mod scan_cost;
 
 impl FlowTable {
     /// A byte observation that carries no attribution.

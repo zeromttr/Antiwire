@@ -79,7 +79,7 @@ impl std::fmt::Debug for DnsDivert {
 /// again ([`DivertEvent::Restored`]), and when putting it back failed
 /// ([`DivertEvent::RestoreFailed`]); in between, DNS that bypasses the stub is
 /// not redirected. On Windows that is the packet reader stopping and reopening:
-/// after a second, then after twice as long each time that fails, up to an hour,
+/// after a second, then after twice as long each time that fails, up to a minute,
 /// and not again after a failure that cannot pass, as when `WinDivert` has been
 /// turned off since. The divert then stays lost until it is dropped.
 /// On Linux and macOS, where any root process can remove kernel rules, the

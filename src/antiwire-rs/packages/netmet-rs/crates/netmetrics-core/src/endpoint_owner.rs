@@ -49,9 +49,17 @@ impl EndpointKey {
 
 /// Bounded `endpoint -> recent owners` memory. Each history holds
 /// `(observed_at, pid)` pairs, oldest first.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct Owners {
-    entries: ExpiringMap<EndpointKey, Vec<(Instant, u32)>, CAPACITY>,
+    entries: ExpiringMap<EndpointKey, Vec<(Instant, u32)>>,
+}
+
+impl Default for Owners {
+    fn default() -> Self {
+        Self {
+            entries: ExpiringMap::new(CAPACITY),
+        }
+    }
 }
 
 impl Owners {

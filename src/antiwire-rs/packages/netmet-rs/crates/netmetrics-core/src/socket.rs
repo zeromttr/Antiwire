@@ -47,6 +47,8 @@ impl Ownership {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SocketOwnerSnapshot {
     tcp: HashMap<FlowKey, u32>,
+    /// The process behind the `tcp` rows on each local endpoint. `None` means several.
+    tcp_local: HashMap<LocalEndpoint, Option<u32>>,
     /// `None` means multiple PIDs own this local UDP endpoint.
     udp: HashMap<LocalEndpoint, Option<u32>>,
     /// `None` means multiple PIDs own this local TCP listening endpoint.
@@ -60,7 +62,27 @@ impl SocketOwnerSnapshot {
         if pid == 0 || key.protocol != Protocol::Tcp {
             return;
         }
-        self.tcp.insert(key.canonical(), pid);
+        let key = key.canonical();
+        let local = LocalEndpoint {
+            address: key.local_addr,
+            port: key.local_port,
+        };
+        if self
+            .tcp
+            .insert(key, pid)
+            .is_some_and(|previous| previous != pid)
+        {
+            // The row changed hands, so the rows left on its endpoint are read again.
+            let on_endpoint =
+                |row: &FlowKey| row.local_addr == local.address && row.local_port == local.port;
+            let agree = self
+                .tcp
+                .iter()
+                .all(|(row, owner)| !on_endpoint(row) || *owner == pid);
+            self.tcp_local.insert(local, agree.then_some(pid));
+        } else {
+            add_owner(&mut self.tcp_local, local, pid);
+        }
     }
 
     /// Records a TCP listener owner, marking the endpoint ambiguous when PIDs disagree.
@@ -117,21 +139,11 @@ impl SocketOwnerSnapshot {
             remote_port: 0,
         };
         let owner = match protocol {
-            Protocol::Tcp => {
-                let mut owner = None;
-                for (row, &pid) in &self.tcp {
-                    if row.local_addr != endpoint.address || row.local_port != endpoint.port {
-                        continue;
-                    }
-                    if owner.is_some_and(|existing| existing != pid) {
-                        return Ownership::Ambiguous;
-                    }
-                    owner = Some(pid);
-                }
-                owner
-                    .map(Some)
-                    .or_else(|| lookup_exact_or_wildcard(&self.tcp_listeners, &key))
-            }
+            Protocol::Tcp => self
+                .tcp_local
+                .get(&endpoint)
+                .copied()
+                .or_else(|| lookup_exact_or_wildcard(&self.tcp_listeners, &key)),
             Protocol::Udp => lookup_exact_or_wildcard(&self.udp, &key),
         };
         ownership(owner)
@@ -156,7 +168,11 @@ fn insert_local_bind(
     if pid == 0 || endpoint.port == 0 {
         return;
     }
-    let endpoint = canonical_endpoint(endpoint);
+    add_owner(table, canonical_endpoint(endpoint), pid);
+}
+
+/// Adds `pid` to the owners of `endpoint`, which name a process only while they agree.
+fn add_owner(table: &mut HashMap<LocalEndpoint, Option<u32>>, endpoint: LocalEndpoint, pid: u32) {
     match table.get_mut(&endpoint) {
         Some(existing) => {
             if *existing != Some(pid) {
@@ -233,7 +249,9 @@ pub const fn unspecified_address(address: IpAddr) -> IpAddr {
 /// off by default on Linux (`IPV6_V6ONLY(2const)`), and the socket tables do not say
 /// which sockets set it. An IPv4 socket on the port is the better owner, so `::` comes
 /// after `0.0.0.0`. An IPv6 address is never received by an IPv4 socket.
-pub(crate) const fn wildcards_covering(address: IpAddr) -> &'static [IpAddr] {
+#[doc(hidden)]
+#[must_use]
+pub const fn wildcards_covering(address: IpAddr) -> &'static [IpAddr] {
     const IPV4: [IpAddr; 2] = [
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -303,6 +321,88 @@ mod tests {
             Ownership::NotFound,
             "the protocol must match"
         );
+    }
+
+    /// A connection from `10.0.0.2:50000` to `port` on a remote host.
+    fn tcp_from_50000(port: u16) -> FlowKey {
+        FlowKey {
+            protocol: Protocol::Tcp,
+            local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            local_port: 50_000,
+            remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+            remote_port: port,
+        }
+    }
+
+    fn owner_of_50000(snapshot: &SocketOwnerSnapshot) -> Ownership {
+        snapshot.local_endpoint_owner(Protocol::Tcp, endpoint(Ipv4Addr::new(10, 0, 0, 2), 50_000))
+    }
+
+    #[test]
+    fn tcp_connections_from_one_endpoint_name_their_process_only_when_it_is_the_same() {
+        let mut snapshot = SocketOwnerSnapshot::default();
+        snapshot.insert_tcp(tcp_from_50000(443), 4242);
+        snapshot.insert_tcp(tcp_from_50000(80), 4242);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Resolved(4242));
+        snapshot.insert_tcp(tcp_from_50000(22), 8484);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Ambiguous);
+    }
+
+    #[test]
+    fn a_tcp_connection_answers_for_its_endpoint_before_a_listener_does() {
+        let listener = endpoint(Ipv4Addr::new(10, 0, 0, 2), 50_000);
+        let mut snapshot = SocketOwnerSnapshot::default();
+        snapshot.insert_tcp_listener(listener, 7);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Resolved(7));
+        snapshot.insert_tcp(tcp_from_50000(443), 4242);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Resolved(4242));
+        // Two processes listening do not make the connection's owner ambiguous.
+        snapshot.insert_tcp_listener(listener, 8);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Resolved(4242));
+    }
+
+    #[test]
+    fn a_tcp_row_recorded_again_for_another_process_answers_with_the_later_one() {
+        let mut snapshot = SocketOwnerSnapshot::default();
+        snapshot.insert_tcp(tcp_from_50000(443), 4242);
+        snapshot.insert_tcp(tcp_from_50000(443), 8484);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Resolved(8484));
+        assert_eq!(snapshot.lookup_owner_pid(&tcp_from_50000(443)), Some(8484));
+        // A second connection of the first process then disagrees with it.
+        snapshot.insert_tcp(tcp_from_50000(80), 4242);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Ambiguous);
+    }
+
+    proptest::proptest! {
+        /// The index answers as reading every row did, whatever was recorded and in
+        /// whatever order: rows that share an endpoint, rows recorded again for another
+        /// process, and rows without an owner.
+        #[test]
+        fn the_tcp_endpoint_index_answers_as_a_scan_of_every_row_does(
+            rows in proptest::collection::vec((0_u16..3, 0_u16..3, 0_u32..3), 0..24),
+        ) {
+            let key = |local: u16, remote: u16| FlowKey {
+                local_port: 50_000 + local,
+                ..tcp_from_50000(443 + remote)
+            };
+            let mut snapshot = SocketOwnerSnapshot::default();
+            for (local, remote, pid) in rows {
+                snapshot.insert_tcp(key(local, remote), pid);
+            }
+            for local in 0..3 {
+                let mut owners = (0..3).filter_map(|remote| snapshot.tcp.get(&key(local, remote)));
+                let scanned = match owners.next() {
+                    None => Ownership::NotFound,
+                    Some(first) if owners.all(|owner| owner == first) => Ownership::Resolved(*first),
+                    Some(_) => Ownership::Ambiguous,
+                };
+                let asked = endpoint(Ipv4Addr::new(10, 0, 0, 2), 50_000 + local);
+                proptest::prop_assert_eq!(
+                    snapshot.local_endpoint_owner(Protocol::Tcp, asked),
+                    scanned
+                );
+            }
+        }
     }
 
     #[test]

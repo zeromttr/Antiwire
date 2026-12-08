@@ -51,6 +51,9 @@
 /// credentials off the machine. Only the form of the path is checked, so a drive letter
 /// mapped to a share is not refused: do not name one.
 ///
+/// Also when it holds a `/` or a NUL: the DLL is loaded only by a path the loader cannot
+/// take for another file, so write it with backslashes.
+///
 /// `WinDivert` is left as it was in each case.
 #[cfg(windows)]
 pub fn enable(package_directory: &std::path::Path) -> Result<(), String> {
@@ -120,6 +123,17 @@ mod tests {
         ] {
             let refused = super::enable(Path::new(path)).expect_err(path);
             assert!(refused.contains("WinDivert package directory"), "{refused}");
+            assert!(!super::is_enabled(), "{path:?} turned WinDivert on");
+        }
+    }
+
+    /// The DLL could not be loaded from under these, so they are refused before anything is
+    /// downloaded into them.
+    #[test]
+    fn a_package_directory_with_a_slash_or_a_nul_does_not_turn_windivert_on() {
+        for path in ["C:/ProgramData/windivert", "C:\\ProgramData\\windivert\0"] {
+            let refused = super::enable(Path::new(path)).expect_err(path);
+            assert!(refused.contains(" holds a "), "{refused}");
             assert!(!super::is_enabled(), "{path:?} turned WinDivert on");
         }
     }

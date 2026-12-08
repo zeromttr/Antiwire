@@ -4,12 +4,13 @@ use std::time::{Duration, Instant};
 
 /// How long after the first failure the next attempt is made.
 pub(crate) const FIRST_RETRY: Duration = Duration::from_secs(1);
-/// The longest wait between two attempts. An attempt can ask the package's site for the
+/// The longest wait of the default schedule. An attempt can ask the package's site for the
 /// archive, so one that keeps failing asks no more than hourly.
 pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(60 * 60);
 
-/// When to try again: [`FIRST_RETRY`] after the first failure, then twice as long after
-/// each further one, up to [`LONGEST_RETRY`].
+/// When to try again: a first wait after the first failure, then twice as long after each
+/// further one, up to a longest wait. The default waits [`FIRST_RETRY`], then up to
+/// [`LONGEST_RETRY`].
 #[derive(Debug)]
 pub(crate) struct RetrySchedule {
     at: Option<Instant>,
