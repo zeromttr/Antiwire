@@ -56,13 +56,16 @@ where
             return prepare_uncached_message(block, post_ai);
         }
         let post_ai = self.post_work_for_domain_key(&prepared.cache_key.domain);
-        let domain = prepared.cache_key.domain.clone();
         match self
-            .resolve_miss_entry(request, context, prepared, enqueued_at)
+            .resolve_miss_entry(request, context, &prepared, enqueued_at)
             .await
         {
             Some(entry) => {
-                self.note_client_hint(context.map(QueryClient::scanned_here), &domain, &entry);
+                self.note_client_hint(
+                    context.map(QueryClient::scanned_here),
+                    &prepared.cache_key.domain,
+                    &entry,
+                );
                 let post_ai = post_ai.filter(|_| answer_is_ai_eligible(&entry));
                 prepare_cached_message(entry, request, post_ai)
             }
@@ -75,22 +78,22 @@ where
         &self,
         request: &Message,
         context: Option<DnsQueryContext>,
-        prepared: PreparedQuery,
+        prepared: &PreparedQuery,
         enqueued_at: Instant,
     ) -> Option<CachedAnswer> {
         let remaining = remaining_deadline(enqueued_at);
-        let cache_key = prepared.cache_key.clone();
+        let cache_key = &prepared.cache_key;
         let cache_eligible = prepared.cache_eligible;
         let qtype = prepared.qtype;
         if remaining.is_zero() {
             note_query_timeout(&cache_key.domain, qtype, enqueued_at);
-            return self.stale_fallback(&cache_key, cache_eligible);
+            return self.stale_fallback(cache_key, cache_eligible);
         }
         // RFC 8767 §5: with a stale answer to fall back on, the client waits
         // no longer than the client response timer, and the refresh goes on
         // in the background.
         let stale_timer = self
-            .stale_fallback(&cache_key, cache_eligible)
+            .stale_fallback(cache_key, cache_eligible)
             .is_some()
             .then(|| {
                 self.stale_answer_timer()
@@ -102,10 +105,10 @@ where
             result = self.handle_miss(request, context, prepared, enqueued_at) => result,
             () = sleep_or_pending(stale_timer) => {
                 note_query_timeout(&cache_key.domain, qtype, enqueued_at);
-                let stale = self.stale_fallback(&cache_key, cache_eligible);
+                let stale = self.stale_fallback(cache_key, cache_eligible);
                 if let Some(reservation) = stale
                     .as_ref()
-                    .and_then(|_| self.response_cache.try_reserve_prefetch(&cache_key))
+                    .and_then(|_| self.response_cache.try_reserve_prefetch(cache_key))
                 {
                     self.spawn_prefetch(cache_key.clone(), reservation);
                 }
@@ -117,7 +120,7 @@ where
                 // when both fire in the same tick; this branch is the safety
                 // net for admission waits and coalesced in-flight joins.
                 note_query_timeout(&cache_key.domain, qtype, enqueued_at);
-                self.stale_fallback(&cache_key, cache_eligible)
+                self.stale_fallback(cache_key, cache_eligible)
             }
         }
     }
@@ -139,26 +142,23 @@ where
         &self,
         request: &Message,
         context: Option<DnsQueryContext>,
-        prepared: PreparedQuery,
+        prepared: &PreparedQuery,
         enqueued_at: Instant,
     ) -> Option<CachedAnswer> {
-        let PreparedQuery {
-            qtype,
-            cache_key,
-            cache_eligible,
-            explicit_allow: _,
-        } = prepared;
+        let cache_key = &prepared.cache_key;
+        let cache_eligible = prepared.cache_eligible;
+        let qtype = prepared.qtype;
 
         // The miss may run detached after queueing; a concurrent query can have
         // filled the cache since the sync probe, and resolve_or_fetch only
         // coalesces in-flight fetches.
         if cache_eligible {
-            if let CacheProbe::Fresh(entry) = self.probe_cache(&cache_key) {
+            if let CacheProbe::Fresh(entry) = self.probe_cache(cache_key) {
                 return Some(entry);
             }
             // The name failed while this query was queued; see `process_core`.
-            if self.response_cache.failure_held(&cache_key) {
-                return self.stale_fallback(&cache_key, cache_eligible);
+            if self.response_cache.failure_held(cache_key) {
+                return self.stale_fallback(cache_key, cache_eligible);
             }
         }
 
@@ -171,14 +171,14 @@ where
         // recovery attempt and spend only the leftover deadline; other
         // requests fail fast inside `exchange` while that attempt runs.
         if let Some(stale) =
-            self.serve_stale_while_degraded(&upstream, &cache_key, qtype, cache_eligible)
+            self.serve_stale_while_degraded(&upstream, cache_key, qtype, cache_eligible)
         {
             return Some(stale);
         }
 
         let miss = MissFetch {
             request,
-            cache_key: &cache_key,
+            cache_key,
             qtype,
             context,
             cache_eligible,
