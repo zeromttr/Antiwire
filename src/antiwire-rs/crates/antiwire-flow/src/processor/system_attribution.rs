@@ -39,7 +39,8 @@ impl FlowProcessor {
     /// OS-originated traffic into the canonical `System` identity first.
     ///
     /// A flow nothing names an owner for is never folded: a wire shape alone names no
-    /// application. A named, non-allowlisted owner is never replaced; at most an
+    /// application. It is filed under the no-owner row of the system protocol it speaks,
+    /// when it speaks one. A named, non-allowlisted owner is never replaced; at most an
     /// impersonation signal is raised. The daemon's own PID is always resolved normally.
     pub(crate) fn resolve_flow_app(&self, key: &FlowKey, meta: &FlowMeta) -> ResolvedApplication {
         self.resolve_flow_app_identity_inner(
@@ -59,8 +60,20 @@ impl FlowProcessor {
         key: &FlowKey,
         meta: &FlowMeta,
     ) -> ResolvedApplication {
+        let pid = ReportedOwner::of(&meta.owner).pid;
+        let unowned = (enabled && pid == 0)
+            .then(|| profile.unowned_protocol(key))
+            .flatten();
+        // What a flow that is not classified resolves to: the no-owner row of its
+        // protocol when nothing names its owner, and its owner otherwise.
+        let unclassified = || {
+            unowned.map_or_else(
+                || self.resolve_app(meta),
+                |service| self.app_resolver.unowned_protocol(service.label()),
+            )
+        };
         if profile.match_signature(key).is_none() {
-            return self.resolve_app(meta);
+            return unclassified();
         }
         let note = |outcome| self.system_attributor.note(outcome);
         note(AttributionOutcome::Matched);
@@ -69,12 +82,11 @@ impl FlowProcessor {
             note(AttributionOutcome::NoRule);
             return self.resolve_app(meta);
         }
-        let pid = ReportedOwner::of(&meta.owner).pid;
         if pid == 0 || pid == std::process::id() {
             // No owner, so nothing to verify; and the daemon's own sockets keep
             // daemon attribution, always.
             note(AttributionOutcome::NoRule);
-            return self.resolve_app(meta);
+            return unclassified();
         }
         // Classify before the application row is made: a verified fold must not
         // mint the service's row (or its NEW_APP alert) on the way to `System`.

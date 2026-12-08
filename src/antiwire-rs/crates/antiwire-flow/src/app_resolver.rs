@@ -113,6 +113,20 @@ impl AppIdResolver {
         self.unknown_placeholder("Unknown (No Owner)")
     }
 
+    /// The application row for flows with no observed owner that speak `protocol`, a system
+    /// protocol known by its wire shape. Like [`Self::unknown_no_owner`] it names no
+    /// application; it says what the traffic is, which the wire shape does show.
+    pub(crate) fn unowned_protocol(&self, protocol: &str) -> ResolvedApplication {
+        let app_path = antiwire_policy::unowned_protocol_path(protocol);
+        let app_name = format!("{protocol} (no owner)");
+        ResolvedApplication {
+            app_id: self.get_or_create_app_id(&app_path, &app_name),
+            app_path,
+            app_name,
+            start_ts: 0,
+        }
+    }
+
     /// Returns `(app_id, app_path, app_name)` for a PID that exited before resolution.
     pub(crate) fn unknown_exited(&self) -> (i32, String, String) {
         self.unknown_placeholder("Unknown (Exited)")
