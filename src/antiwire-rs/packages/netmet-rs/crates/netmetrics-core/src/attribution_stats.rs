@@ -66,8 +66,17 @@ pub struct AttributionStats {
     /// Of those, the flows released once their key, or their process's start, settled them
     /// (Windows only).
     pub holds_awaited_key_settled: u64,
-    /// Of those, the flows released with no key when the hold's limit ran out (Windows only).
+    /// Of those, the flows released when the hold's limit ran out: with no key, or with a key
+    /// whose process's start had not come (Windows only).
     pub holds_awaited_key_expired: u64,
+    /// Of those, the flows that stopped waiting otherwise: released when the hold was full,
+    /// when the flow ended another way or the backend stopped, or left to the process events'
+    /// progress when the source of keys stopped giving them. With the settled and the
+    /// expired, they sum to `holds_awaited_key` once nothing is held (Windows only).
+    pub holds_awaited_key_other: u64,
+    /// Of those, the flows still waiting with no key halfway through the hold's limit, for
+    /// which the source of keys was asked once more to deliver what it logged (Windows only).
+    pub holds_awaited_key_asked_again: u64,
     /// UDP flows whose opening event carried their process's start key (Windows only).
     pub udp_opened_keyed: u64,
     /// UDP flows whose opening event carried no start key. Those of them never keyed are
@@ -80,9 +89,15 @@ pub struct AttributionStats {
     /// Flushes of the TCPIP session asked for because a UDP datagram's socket had no bind
     /// recorded, at most one for each port every few seconds (Windows only).
     pub udp_bind_flushes: u64,
-    /// TCPIP's UDP closes that named no local address while TCPIP was read, each of a
-    /// socket taken to have had no bind, which ends no owner (Windows only).
+    /// TCPIP's `UdpCloseEndpointUnBound` events (1398) that named no local address while
+    /// TCPIP was read, each taken for the close of a socket that had no bind, which ends no
+    /// owner (Windows only). Counted by event.
     pub udp_closes_unbound: u64,
+    /// TCPIP's `UdpCloseEndpointBound` events (1397) that named no local address while
+    /// TCPIP was read: the close of a bound socket, which ends no owner either, so the
+    /// bind's owner stays until a newer bind on the address or 120 seconds without a lookup
+    /// (Windows only). Counted by event.
+    pub udp_bound_closes_unbound: u64,
     /// The longest a flow or DNS event was held before its owner settled or the limit ran
     /// out, in milliseconds (Windows only). A maximum, not a count.
     pub max_hold_ms: u64,
@@ -128,6 +143,10 @@ pub struct AttributionCounters {
     pub holds_awaited_key_settled: AtomicU64,
     /// See [`AttributionStats::holds_awaited_key_expired`].
     pub holds_awaited_key_expired: AtomicU64,
+    /// See [`AttributionStats::holds_awaited_key_other`].
+    pub holds_awaited_key_other: AtomicU64,
+    /// See [`AttributionStats::holds_awaited_key_asked_again`].
+    pub holds_awaited_key_asked_again: AtomicU64,
     /// See [`AttributionStats::udp_opened_keyed`].
     pub udp_opened_keyed: AtomicU64,
     /// See [`AttributionStats::udp_opened_keyless`].
@@ -138,6 +157,8 @@ pub struct AttributionCounters {
     pub udp_bind_flushes: AtomicU64,
     /// See [`AttributionStats::udp_closes_unbound`].
     pub udp_closes_unbound: AtomicU64,
+    /// See [`AttributionStats::udp_bound_closes_unbound`].
+    pub udp_bound_closes_unbound: AtomicU64,
     max_hold_ms: AtomicU64,
 }
 
@@ -178,11 +199,14 @@ impl AttributionCounters {
             holds_awaited_key: AtomicU64::new(0),
             holds_awaited_key_settled: AtomicU64::new(0),
             holds_awaited_key_expired: AtomicU64::new(0),
+            holds_awaited_key_other: AtomicU64::new(0),
+            holds_awaited_key_asked_again: AtomicU64::new(0),
             udp_opened_keyed: AtomicU64::new(0),
             udp_opened_keyless: AtomicU64::new(0),
             udp_keyed_late: AtomicU64::new(0),
             udp_bind_flushes: AtomicU64::new(0),
             udp_closes_unbound: AtomicU64::new(0),
+            udp_bound_closes_unbound: AtomicU64::new(0),
             max_hold_ms: AtomicU64::new(0),
         }
     }
@@ -240,11 +264,14 @@ impl AttributionCounters {
             holds_awaited_key: load(&self.holds_awaited_key),
             holds_awaited_key_settled: load(&self.holds_awaited_key_settled),
             holds_awaited_key_expired: load(&self.holds_awaited_key_expired),
+            holds_awaited_key_other: load(&self.holds_awaited_key_other),
+            holds_awaited_key_asked_again: load(&self.holds_awaited_key_asked_again),
             udp_opened_keyed: load(&self.udp_opened_keyed),
             udp_opened_keyless: load(&self.udp_opened_keyless),
             udp_keyed_late: load(&self.udp_keyed_late),
             udp_bind_flushes: load(&self.udp_bind_flushes),
             udp_closes_unbound: load(&self.udp_closes_unbound),
+            udp_bound_closes_unbound: load(&self.udp_bound_closes_unbound),
             max_hold_ms: load(&self.max_hold_ms),
         }
     }

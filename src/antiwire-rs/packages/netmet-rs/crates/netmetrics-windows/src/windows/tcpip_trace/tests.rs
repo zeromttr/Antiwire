@@ -215,7 +215,9 @@ fn a_udp_close_names_its_socket_by_endpoint() {
             let unbound = udp_close(bound).with("LocalAddress", Field::Bytes(unbound));
             assert_eq!(
                 decode(event_id, 0, &unbound),
-                Ok(Some(SocketEvent::UdpClosedUnbound))
+                Ok(Some(SocketEvent::UdpClosedUnbound {
+                    bound: event_id == 1397
+                }))
             );
         }
     }
@@ -761,6 +763,50 @@ fn the_collector_is_told_when_start_keys_are_given() {
     assert_eq!(told(), [false]);
 }
 
+/// A word about start keys the full queue dropped is sent again at the next poll, so the
+/// collector never keeps waiting for keys TCPIP no longer gives, or stops waiting for ones
+/// it gives.
+#[test]
+fn a_dropped_word_about_start_keys_is_sent_again() {
+    let (sink, receiver) = EventSink::channel(1);
+    let start = Instant::now();
+    let mut source =
+        TcpipSource::start(readers(PID), Duration::from_secs(60), &sink, start, || {
+            Ok(Running)
+        });
+    let filler = || BackendEvent::ProcessEventsReached {
+        timestamp: 0,
+        lost_since: None,
+    };
+    let told = || {
+        receiver
+            .try_iter()
+            .filter_map(|event| match event {
+                BackendEvent::StartKeys { expected } => Some(expected),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let poll = |source: &mut TcpipSource<Running>| {
+        source.poll_with(&sink, start, || {
+            panic!("a running session is not restarted")
+        });
+    };
+    while sink.emit(filler()) {}
+    source.readers.feed.owners.start_reading();
+    poll(&mut source);
+    assert_eq!(told(), [false; 0], "the full queue dropped it");
+    poll(&mut source);
+    assert_eq!(told(), [true]);
+
+    while sink.emit(filler()) {}
+    source.stop_until_retry(start);
+    poll(&mut source);
+    assert_eq!(told(), [false; 0], "the full queue dropped it");
+    poll(&mut source);
+    assert_eq!(told(), [false]);
+}
+
 /// On this system, TCPIP names the self-test's sockets in time, at the production flush
 /// cadence.
 #[test]
@@ -967,7 +1013,8 @@ fn a_missed_bind_asks_for_one_flush_for_its_port_until_a_bind() {
     assert_eq!(flushes(), 3, "a miss after the port's bind");
 }
 
-/// The closes of UDP sockets with no address are counted while TCPIP is read.
+/// The closes of UDP sockets with no address are counted while TCPIP is read, a bound
+/// socket's apart.
 #[test]
 fn closes_of_unbound_udp_sockets_are_counted_while_read() {
     let counters: &'static AttributionCounters = Box::leak(Box::default());
@@ -975,11 +1022,17 @@ fn closes_of_unbound_udp_sockets_are_counted_while_read() {
         counters,
         ..TcpipOwners::default()
     };
-    owners.udp_closed_unbound();
+    owners.udp_closed_unbound(false);
+    owners.udp_closed_unbound(true);
     owners.start_reading();
-    owners.udp_closed_unbound();
-    owners.udp_closed_unbound();
-    assert_eq!(counters.snapshot().udp_closes_unbound, 2);
+    owners.udp_closed_unbound(false);
+    owners.udp_closed_unbound(false);
+    owners.udp_closed_unbound(true);
+    let counted = counters.snapshot();
+    assert_eq!(
+        (counted.udp_closes_unbound, counted.udp_bound_closes_unbound),
+        (2, 1)
+    );
 }
 
 /// A side session that reports a loss each time it is asked.

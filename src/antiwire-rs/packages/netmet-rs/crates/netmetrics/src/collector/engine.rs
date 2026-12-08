@@ -1,7 +1,7 @@
 //! The collector's accounting, with no thread, clock or I/O of its own: what each native
 //! event changes in the flow and process tables, and the events that publishes.
 
-use super::hold::{HeldDns, HeldFlow, Hold, Release};
+use super::hold::{HeldDns, HeldFlow, Hold, Release, SETTLE_AFTER_START_MS};
 use super::system_resolver;
 use crate::config::CollectorConfig;
 use netmetrics_core::{
@@ -128,7 +128,7 @@ impl Engine {
                 timestamp,
             } => self.key_flow(key, pid, start_key, timestamp, drain_at, out),
             bound @ BackendEvent::UdpBound { .. } => self.key_bound(&bound, drain_at, out),
-            BackendEvent::StartKeys { expected } => self.expect_start_keys(expected),
+            BackendEvent::StartKeys { expected } => self.expect_start_keys(expected, drain_at, out),
             BackendEvent::CookieResolved {
                 key,
                 pid,
@@ -228,6 +228,13 @@ impl Engine {
         }
         if let Some((dns, flows)) = self.hold.as_mut().map(|hold| hold.take_expired(now)) {
             self.release(dns, flows, Release::Expired, Some(now), out);
+        }
+        if self
+            .hold
+            .as_mut()
+            .is_some_and(|hold| hold.ask_again_for_keys(now))
+        {
+            request_tcpip_events();
         }
     }
 
@@ -454,10 +461,11 @@ impl Engine {
         // What the PID did is settled when the table now holds the start of the process that
         // did it, by its start key, or, when the key cannot tell (`Hold::settled`), names this
         // start for that time as it names the flow (`ProcessTable::at_with_start_key`) and
-        // the process had started by then, give or take `SETTLE_SKEW_MS`. One named only
-        // because the clocks may disagree, started later, may be the PID's next process while
-        // the start of the one that did it is still to come: the hold waits on for that, the
-        // progress or a key.
+        // the process started within `SETTLE_AFTER_START_MS` before it or `SETTLE_SKEW_MS`
+        // after it. One named only because the clocks may disagree, started later, may be the
+        // PID's next process while the start of the one that did it is still to come; one
+        // started longer before may have given the PID up since. The hold waits on for the
+        // start that did it, the progress or a key.
         let processes = &self.processes;
         if let Some(hold) = self.hold.as_mut() {
             let (dns, flows) = hold.take_started(pid, |at, start_key| {
@@ -469,6 +477,7 @@ impl Engine {
                             .at_with_start_key(pid, start_key, at)
                             .is_some_and(|identity| identity.start_ts == start_ts)
                             && start_ts <= at.saturating_add(SETTLE_SKEW_MS)
+                            && at <= start_ts.saturating_add(SETTLE_AFTER_START_MS)
                     })
             });
             self.release(dns, flows, Release::Settled, Some(now), out);
@@ -526,9 +535,15 @@ impl Engine {
 
     /// Tells the hold whether start keys are given from now on
     /// ([`BackendEvent::StartKeys`]).
-    fn expect_start_keys(&mut self, expected: bool) {
+    ///
+    /// When they stop, what waited for a key alone and the progress already vouches for is
+    /// released.
+    fn expect_start_keys(&mut self, expected: bool, now: Instant, out: &mut Vec<FlowEvent>) {
         if let Some(hold) = self.hold.as_mut() {
             hold.expect_keys(expected);
+            if !expected {
+                self.release_reached(now, out);
+            }
         }
     }
 
@@ -588,9 +603,18 @@ impl Engine {
         now: Instant,
         out: &mut Vec<FlowEvent>,
     ) {
-        if let Some(hold) = self.hold.as_mut()
-            && hold.reached(timestamp, lost_since)
+        if self
+            .hold
+            .as_mut()
+            .is_some_and(|hold| hold.reached(timestamp, lost_since))
         {
+            self.release_reached(now, out);
+        }
+    }
+
+    /// Releases what the process events delivered so far settle.
+    fn release_reached(&mut self, now: Instant, out: &mut Vec<FlowEvent>) {
+        if let Some(hold) = self.hold.as_mut() {
             let processes = &self.processes;
             let (dns, flows) = hold
                 .take_reached(|pid, start_key| processes.with_start_key(pid, start_key).settled());

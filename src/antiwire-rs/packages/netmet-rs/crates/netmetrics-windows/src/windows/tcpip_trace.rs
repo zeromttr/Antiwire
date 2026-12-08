@@ -56,16 +56,20 @@ const TCP_ACCEPT: u16 = 1017;
 const TCP_CONNECT: u16 = 1033;
 /// `UdpBindEndpointComplete`.
 const UDP_BIND: u16 = 1396;
-/// `UdpCloseEndpointBound` and `UdpCloseEndpointUnBound`: a UDP socket closed, named by
-/// its local address and its endpoint, not its process.
-const UDP_CLOSES: [u16; 2] = [1397, 1398];
+/// `UdpCloseEndpointBound`: a bound UDP socket closed.
+const UDP_CLOSE_BOUND: u16 = 1397;
+/// `UdpCloseEndpointUnBound`: a UDP socket closed, taken for one that was never bound.
+const UDP_CLOSE_UNBOUND: u16 = 1398;
+/// The UDP closes, each naming its socket by its local address and its endpoint, not its
+/// process.
+const UDP_CLOSES: [u16; 2] = [UDP_CLOSE_BOUND, UDP_CLOSE_UNBOUND];
 /// The events the source reads, and the only ones its session asks for.
 const READ_EVENTS: [u16; 5] = [
     TCP_ACCEPT,
     TCP_CONNECT,
     UDP_BIND,
-    UDP_CLOSES[0],
-    UDP_CLOSES[1],
+    UDP_CLOSE_BOUND,
+    UDP_CLOSE_UNBOUND,
 ];
 /// The oldest Windows build the source starts on: Windows 11 24H2 and Windows Server 2025
 /// (D27). AT0 verified the events on 26300; on older builds from 26100 the self-test checks
@@ -131,8 +135,9 @@ enum SocketEvent {
     Owned(SocketOwner),
     /// The UDP socket bound to `local` whose kernel endpoint object is at `endpoint` closed.
     UdpClosed { local: SocketAddr, endpoint: u64 },
-    /// A UDP socket with no local address closed.
-    UdpClosedUnbound,
+    /// A UDP socket closed, its event naming no local address. `bound` when the event was
+    /// `UdpCloseEndpointBound`'s, the close of a bound socket.
+    UdpClosedUnbound { bound: bool },
 }
 
 /// The fields of an event, by name, as TDH reads them.
@@ -160,8 +165,9 @@ impl Fields for Parser<'_, '_> {
 const UNVERIFIED: &str = "a version not verified";
 
 /// What event `event_id`, of version `version`, says. `Ok(None)` for an event that says
-/// nothing this source uses: one it does not read, a failed action, or PID 0. `Err`, saying what did not read, for a version this
-/// source was not verified on, or fields that do not read as it expects.
+/// nothing this source uses: one it does not read, a failed action, or PID 0. `Err`, saying
+/// what did not read, for a version this source was not verified on, or fields that do not
+/// read as it expects.
 fn decode(event_id: u16, version: u8, fields: &impl Fields) -> Result<Option<SocketEvent>, String> {
     let verified = match event_id {
         TCP_CONNECT | TCP_ACCEPT | UDP_BIND => version == 1,
@@ -178,9 +184,11 @@ fn decode(event_id: u16, version: u8, fields: &impl Fields) -> Result<Option<Soc
         let endpoint = read(fields.u64("Endpoint"), "Endpoint")?;
         let bytes = read(fields.bytes("LocalAddress"), "LocalAddress")?;
         if !names_an_address(&bytes) {
-            // Taken for a socket closed before it was bound, which no bind named. Not
-            // measured: a bound socket closed so would leave its claim open.
-            return Ok(Some(SocketEvent::UdpClosedUnbound));
+            // Taken for a socket closed before it was bound, which no bind named, and
+            // counted by event, since `UdpCloseEndpointBound`'s would leave its claim open.
+            return Ok(Some(SocketEvent::UdpClosedUnbound {
+                bound: event_id == UDP_CLOSE_BOUND,
+            }));
         }
         let local = socket_address(&bytes).ok_or_else(|| bad_address("LocalAddress", &bytes))?;
         return Ok(Some(SocketEvent::UdpClosed { local, endpoint }));
@@ -223,9 +231,9 @@ fn read<T>(value: Option<T>, name: &str) -> Result<T, String> {
 /// Why the bytes of the address field `name` are not an address: their length, and the
 /// family their first two bytes give, never the address, which a log keeps.
 fn bad_address(name: &str, bytes: &[u8]) -> String {
-    let family = bytes.get(0..2).map_or_else(
+    let family = bytes.first_chunk().map_or_else(
         || "none".to_owned(),
-        |family| u16::from_le_bytes([family[0], family[1]]).to_string(),
+        |family| u16::from_le_bytes(*family).to_string(),
     );
     format!(
         "field {name} is not a socket address ({} bytes, family {family})",
@@ -435,10 +443,15 @@ impl TcpipOwners {
         });
     }
 
-    /// Counts, while TCPIP is read, the close of a UDP socket with no local address.
-    fn udp_closed_unbound(&self) {
+    /// Counts, while TCPIP is read, a UDP close that named no local address: apart when it
+    /// was the close of a `bound` socket.
+    fn udp_closed_unbound(&self, bound: bool) {
         if self.verified() {
-            AttributionCounters::count(&self.counters.udp_closes_unbound);
+            AttributionCounters::count(if bound {
+                &self.counters.udp_bound_closes_unbound
+            } else {
+                &self.counters.udp_closes_unbound
+            });
         }
     }
 
@@ -592,7 +605,9 @@ fn provider(sink: &EventSink, readers: &Readers) -> Provider {
                     feed.owners
                         .udp_closed(local, endpoint, record.raw_timestamp());
                 }
-                Ok(Some(SocketEvent::UdpClosedUnbound)) => feed.owners.udp_closed_unbound(),
+                Ok(Some(SocketEvent::UdpClosedUnbound { bound })) => {
+                    feed.owners.udp_closed_unbound(bound);
+                }
                 Ok(None) => {}
                 Err(what) => report_decode_error_once(&sink, &mut reported, SOURCE, || {
                     format!(
@@ -618,8 +633,8 @@ pub(super) struct TcpipSource<T = FlushedTrace> {
     /// The self-test of the session's last start, cancelled when the session stops.
     self_test: SelfTest,
     retry: RetrySchedule,
-    /// Whether the collector was last told start keys are given
-    /// ([`BackendEvent::StartKeys`]).
+    /// Whether the collector was last told, by a word it received, that start keys are
+    /// given ([`BackendEvent::StartKeys`]).
     keys_told: bool,
 }
 
@@ -685,10 +700,11 @@ impl<T: SideSession> TcpipSource<T> {
         start: impl FnOnce() -> Result<T, BackendError>,
     ) {
         self.poll_session(sink, now, start);
+        // Told only once the collector has it: a word the full queue dropped is sent again
+        // at the next poll.
         let reading = self.readers.feed.owners.verified();
-        if reading != self.keys_told {
+        if reading != self.keys_told && sink.emit(BackendEvent::StartKeys { expected: reading }) {
             self.keys_told = reading;
-            sink.emit(BackendEvent::StartKeys { expected: reading });
         }
     }
 

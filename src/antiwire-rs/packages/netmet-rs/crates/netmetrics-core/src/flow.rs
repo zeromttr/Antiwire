@@ -87,7 +87,7 @@ impl FlowTable {
     /// # Panics
     ///
     /// Panics when `max_flows` is zero.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub fn counting_into(max_flows: usize, counters: &'static AttributionCounters) -> Self {
         Self {
             counters,

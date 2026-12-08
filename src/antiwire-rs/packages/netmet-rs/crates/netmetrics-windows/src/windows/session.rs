@@ -15,10 +15,11 @@ use windows::Win32::Foundation::{
     ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, WIN32_ERROR,
 };
 use windows::Win32::System::Diagnostics::Etw::{
-    CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY,
-    EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES, QueryAllTracesW,
+    CONTROLTRACE_HANDLE, ControlTraceW, EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_TRACE_CONTROL,
+    EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_PROPERTIES, EnableTraceEx2,
+    QueryAllTracesW,
 };
-use windows::core::PCWSTR;
+use windows::core::{GUID, PCWSTR};
 
 pub(super) struct ProcessingWorker {
     receiver: Receiver<Result<(), String>>,
@@ -526,6 +527,55 @@ pub(super) fn control_session(name: &str, control: EVENT_TRACE_CONTROL) -> u32 {
         .unwrap_or(0)
 }
 
+/// Asks `provider`, enabled in the session named `name`, to log its state now, at `level`
+/// and for `keyword`: `EVENT_CONTROL_CODE_CAPTURE_STATE`, which "requests that the
+/// provider log its state information"
+/// (<https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-enabletraceex2>),
+/// such as Kernel-Process's rundown of the running processes. The session's handle, which
+/// ferrisetw keeps private, comes from a query: `Wnode.HistoricalContext` holds it "on
+/// output" (<https://learn.microsoft.com/windows/win32/etw/wnode-header>).
+///
+/// # Errors
+///
+/// Returns the Win32 status of the query or of the request when either fails.
+#[expect(
+    unsafe_code,
+    reason = "reads the query's union and calls EnableTraceEx2"
+)]
+pub(super) fn capture_state(
+    name: &str,
+    provider: &GUID,
+    level: u8,
+    keyword: u64,
+) -> Result<(), u32> {
+    let session = control_session_with(name, EVENT_TRACE_CONTROL_QUERY, |properties| {
+        // SAFETY: `HistoricalContext` is a `u64` in a union with two `u32`s, so any bits
+        // ETW left there read as a valid value.
+        unsafe { properties.Wnode.Anonymous1.HistoricalContext }
+    })?;
+    // SAFETY: `provider` is a live GUID borrowed for the call, and no enable parameters are
+    // passed, so ETW reads nothing else of this process. A handle that names no session
+    // is refused with an error status; one another session took over since the query,
+    // which only this run's stopping its own session allows, gets a rundown it ignores.
+    let status = unsafe {
+        EnableTraceEx2(
+            CONTROLTRACE_HANDLE { Value: session },
+            provider,
+            EVENT_CONTROL_CODE_CAPTURE_STATE.0,
+            level,
+            keyword,
+            0,
+            0,
+            None,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(status.0)
+    }
+}
+
 /// Sends `control` to the ETW session named `name`, and gives `read` the properties and
 /// statistics ETW wrote back.
 ///
@@ -692,6 +742,25 @@ mod tests {
             assert_eq!(stop_session(name), ERROR_INVALID_PARAMETER.0, "{name:?}");
             assert_eq!(session_losses(name), None, "{name:?}");
         }
+    }
+
+    /// Asking a session that is not running for a provider's state is refused, as stopping
+    /// one is, and so is a name with a NUL in it.
+    #[test]
+    fn capturing_the_state_of_a_session_that_is_not_running_is_refused() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_WMI_INSTANCE_NOT_FOUND};
+
+        use super::super::process_trace::{PROCESS_GUID, PROCESS_KEYWORD, PROCESS_LEVEL};
+
+        let own = SessionOwnerId::current().expect("this process");
+        let unstarted = SessionNames::new(own, u32::MAX);
+        let ask = |name| capture_state(name, &PROCESS_GUID, PROCESS_LEVEL, PROCESS_KEYWORD);
+        let refused = ask(unstarted.process()).expect_err("no session to ask");
+        assert!(
+            [ERROR_WMI_INSTANCE_NOT_FOUND.0, ERROR_ACCESS_DENIED.0].contains(&refused),
+            "{refused}"
+        );
+        assert_eq!(ask("a\0b"), Err(ERROR_INVALID_PARAMETER.0));
     }
 
     #[test]

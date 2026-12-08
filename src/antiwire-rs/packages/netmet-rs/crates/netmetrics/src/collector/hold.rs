@@ -11,10 +11,10 @@
 //! A flow whose source names the start key of the process that opened it (Windows TCPIP)
 //! is settled by that key instead, once the process table holds the start with it, and is
 //! named for that start whatever the time says. While the table knows no key of the
-//! flow's PID (a process that started before the collector), the key matches against
-//! nothing and the flow waits for the progress like one without a key. Those flows, on a
-//! quiet host where no process event comes after most of them, run their hold's full limit
-//! and end `Expired`.
+//! flow's PID (a process that started before the collector, when the rundown that names
+//! those was refused or lost), the key matches against nothing and the flow waits for the
+//! progress like one without a key. Those flows, on a quiet host where no process event
+//! comes after most of them, run their hold's full limit and end `Expired`.
 
 use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{
@@ -27,12 +27,36 @@ use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
+/// How long before a held flow's time a process may have started, by its creation time, and
+/// still settle the flow with its start, and how long before it a UDP socket may have been
+/// bound and still give the flow its process's key ([`Hold::bound_flows`]). Neither says
+/// anything of what the PID did later: the process may have stopped and another taken the
+/// PID before the flow, with its start still to come. In the elevated runs a PID went
+/// through three processes 125 ms apart, and the first one's start was given the flows of
+/// the third. That is the fastest turnover of a PID those runs showed, not a bound Windows
+/// gives; this allows less than half of it. A flow further from the start or the bind waits
+/// for the progress, its key, or the limit.
+pub(super) const SETTLE_AFTER_START_MS: u64 = 50;
+
 /// Most flows held at once. When it is full the flow held longest is released.
 const MAX_HELD_FLOWS: usize = 4_096;
 /// Most DNS events held at once. When it is full the one held longest is released. Each
 /// name asked gives about 15 events (Windows DNS-Client), and eight processes asking at once
 /// held more than 1,024 within the hold's 300 ms.
 const MAX_HELD_DNS: usize = 8_192;
+
+/// Whether a held flow waits for its start key rather than the process events' progress
+/// ([`Hold::take_reached`]), while it has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyWait {
+    /// It does not: the progress settles it.
+    No,
+    /// It does.
+    Waits,
+    /// It does, and the source of keys was asked again to deliver what it logged
+    /// ([`Hold::ask_again_for_keys`]).
+    AskedAgain,
+}
 
 /// A flow whose events are held, and what it did while held.
 #[derive(Clone, Copy, Debug)]
@@ -49,12 +73,18 @@ pub(super) struct HeldFlow {
     pub(super) bytes: ByteDelta,
     /// Whether its connection stopped being established while it was held.
     pub(super) finishing: bool,
-    /// Whether it waits for its start key rather than the process events' progress
-    /// ([`Hold::take_reached`]), while it has none.
-    pub(super) awaits_key: bool,
+    /// Whether it waits for its start key.
+    pub(super) key_wait: KeyWait,
     /// Whether it closed while held. The close waits in the flow table, so a start that
     /// arrives in the meantime still renames it.
     pub(super) closing: bool,
+}
+
+impl HeldFlow {
+    /// Whether it still waits for its start key: it was held to wait for one, and has none.
+    fn waits_for_key(&self) -> bool {
+        self.key_wait != KeyWait::No && self.start_key == 0
+    }
 }
 
 /// A DNS event held until the process that sent it can be named.
@@ -135,8 +165,22 @@ impl Hold {
     }
 
     /// Notes whether the source of start keys gives them from now on.
+    ///
+    /// When they stop being given, a flow that waits for its key with none stops waiting,
+    /// counted apart, and the process events' progress settles it as any other.
     pub(super) fn expect_keys(&mut self, expected: bool) {
         self.keys_expected = expected;
+        if expected {
+            return;
+        }
+        let other = &self.counters.holds_awaited_key_other;
+        self.flows.retain(|_, held, _| {
+            if held.waits_for_key() {
+                held.key_wait = KeyWait::No;
+                AttributionCounters::count(other);
+            }
+            true
+        });
     }
 
     /// Whether the source of start keys gives them now.
@@ -161,18 +205,16 @@ impl Hold {
 
     /// Counts how `held`, released for `why`, ended its wait for its key, if it waited.
     pub(super) fn count_awaited(&self, held: &HeldFlow, why: Release) {
-        if !held.awaits_key {
+        if held.key_wait == KeyWait::No {
             return;
         }
-        match why {
-            Release::Settled => {
-                AttributionCounters::count(&self.counters.holds_awaited_key_settled);
+        AttributionCounters::count(match why {
+            Release::Settled => &self.counters.holds_awaited_key_settled,
+            Release::Expired => &self.counters.holds_awaited_key_expired,
+            Release::FlowsFull | Release::DnsFull | Release::Ended | Release::Stopped => {
+                &self.counters.holds_awaited_key_other
             }
-            Release::Expired if held.start_key == 0 => {
-                AttributionCounters::count(&self.counters.holds_awaited_key_expired);
-            }
-            _ => {}
-        }
+        });
     }
 
     /// Counts a flow released when the limit ran out that was renamed later.
@@ -198,7 +240,8 @@ impl Hold {
     /// Nor does a stop: its time is the process's exit time, on another clock than the
     /// flows', and the session's own progress after the stop covers it. A start for the PID
     /// itself, from any source, settles it too when the table then names that start for the
-    /// time ([`Self::take_started`]). The session may lose an event: its queue has no room
+    /// time and the process was created near it ([`Self::take_started`]), unless the flow
+    /// waits for its key. The session may lose an event: its queue has no room
     /// for it, it does not decode, or it is a start that names no image. A start among
     /// those would leave the flows of its process named for the process before, so the
     /// progress does not settle what happened from the lost event's time to the hold's
@@ -251,9 +294,37 @@ impl Hold {
             bytes: ByteDelta::default(),
             finishing: false,
             closing: false,
-            awaits_key,
+            key_wait: if awaits_key {
+                KeyWait::Waits
+            } else {
+                KeyWait::No
+            },
         };
         self.flows.insert(key, held, now + self.limit)
+    }
+
+    /// Whether a flow that waits for its key, still without one, has waited half the limit
+    /// by `now` and was not asked for again yet: each is asked for once more, so a key the
+    /// source logged after the flush its hold asked for still comes in time. Marks them.
+    pub(super) fn ask_again_for_keys(&mut self, now: Instant) -> bool {
+        if !self.keys_expected {
+            return false;
+        }
+        let half = self.limit / 2;
+        let asked = &self.counters.holds_awaited_key_asked_again;
+        let mut ask = false;
+        self.flows.retain(|_, held, _| {
+            if held.waits_for_key()
+                && held.key_wait != KeyWait::AskedAgain
+                && held.since + half <= now
+            {
+                held.key_wait = KeyWait::AskedAgain;
+                AttributionCounters::count(asked);
+                ask = true;
+            }
+            true
+        });
+        ask
     }
 
     /// Holds `event`, which `pid` sent at `at`, from `now`. Returns the event released to
@@ -296,8 +367,10 @@ impl Hold {
 
     /// The held UDP flows `pid` opened without a start key on `local_addr:local_port`, or on
     /// an address that wildcard covers, no earlier than `bound_at` (Unix ms) by more than the
-    /// clocks can disagree: those a socket bound there then may have opened, the earliest
-    /// opened first.
+    /// clocks can disagree and no later than [`SETTLE_AFTER_START_MS`] after it: those a
+    /// socket bound there then may have opened, the earliest opened first. A flow opened
+    /// longer after the bind may be a later process's, with the PID and the port of the one
+    /// that bound, and is left to the progress and the time.
     pub(super) fn bound_flows(
         &self,
         local_addr: IpAddr,
@@ -316,6 +389,7 @@ impl Hold {
                     && held.pid == pid
                     && held.start_key == 0
                     && held.open_ts.saturating_add(PROCESS_CLOCK_SKEW_MS) >= bound_at
+                    && held.open_ts <= bound_at.saturating_add(SETTLE_AFTER_START_MS)
             })
             .map(|(key, held)| (*key, held))
             .collect();
@@ -348,30 +422,34 @@ impl Hold {
 
     /// Takes the flows and DNS events the process session has now delivered the process
     /// events for ([`Self::settled`]), given what `keyed` says of each one's PID and start
-    /// key. A flow that waits for its key, and has none, is not taken while keys are given:
-    /// the progress does not show its process's start key is in the table, and the start of
-    /// the PID's next process may name it by time.
+    /// key. A flow that waits for its key, and has none, is not taken: the progress does not
+    /// show its process's start key is in the table, and the start of the PID's next process
+    /// may name it by time. Such a flow waits only while keys are given
+    /// ([`Self::expect_keys`]).
     pub(super) fn take_reached(
         &mut self,
         keyed: impl Fn(u32, u64) -> Option<bool>,
     ) -> (Vec<HeldDns>, Vec<(FlowKey, HeldFlow)>) {
         let reach = self.process_events_reach;
         let lost = self.lost.clone();
-        let keys_expected = self.keys_expected;
-        self.take_where(|pid, at, start_key, awaits_key| {
-            !(awaits_key && keys_expected && start_key == 0)
+        self.take_where(|pid, at, start_key, waits_for_key| {
+            !waits_for_key
                 && keyed(pid, start_key).unwrap_or_else(|| vouched(reach, lost.as_ref(), at))
         })
     }
 
     /// Takes the flows and DNS events of `pid` that `settles` says its start settled, given
-    /// when they happened and the start key of their process (zero when unknown).
+    /// when they happened and the start key of their process (zero when unknown). A flow
+    /// that waits for its key is not taken: the start may be an earlier process's of the PID,
+    /// and its key says which.
     pub(super) fn take_started(
         &mut self,
         pid: u32,
         settles: impl Fn(u64, u64) -> bool,
     ) -> (Vec<HeldDns>, Vec<(FlowKey, HeldFlow)>) {
-        self.take_where(|held_pid, at, start_key, _| held_pid == pid && settles(at, start_key))
+        self.take_where(|held_pid, at, start_key, waits_for_key| {
+            held_pid == pid && !waits_for_key && settles(at, start_key)
+        })
     }
 
     /// Notes that the held flow at `key`, if `pid` opened it, was opened by the process with
@@ -387,7 +465,7 @@ impl Hold {
     }
 
     /// Takes the flows and DNS events `ready` picks, given the PID, the time, the start key
-    /// and whether it waits for its key, of each (a DNS event's key is always zero, and it
+    /// and whether it still waits for its key, of each (a DNS event's key is always zero, and it
     /// waits for none).
     fn take_where(
         &mut self,
@@ -396,7 +474,7 @@ impl Hold {
         let dns = self.take_dns(|held| ready(held.pid, held.at, 0, false));
         let mut flows = Vec::new();
         self.flows.retain(|key, held, _| {
-            let release = ready(held.pid, held.open_ts, held.start_key, held.awaits_key);
+            let release = ready(held.pid, held.open_ts, held.start_key, held.waits_for_key());
             if release {
                 flows.push((*key, *held));
             }

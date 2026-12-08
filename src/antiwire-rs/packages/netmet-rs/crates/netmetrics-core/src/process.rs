@@ -206,6 +206,11 @@ pub enum StopOutcome {
 /// The processes that have had each PID: the latest two, each kept for a minute after it
 /// stops, so an event that arrives late is still attributed to the process that ran when it
 /// happened rather than to the one that has the PID now.
+///
+/// A process is known by its creation time, so every source must give one process the same
+/// `start_ts` to the millisecond (`filetime_to_unix_ms` on Windows, `BootTime` on Linux): a
+/// start or stop that gave it another would be placed as an earlier process of the PID
+/// beside it, pushing out the one really before it.
 #[derive(Debug)]
 pub struct ProcessTable {
     entries: HashMap<u32, Holders>,
@@ -353,11 +358,16 @@ impl ProcessTable {
         let mut index = stopped(holders);
         // A stop that names a process created before the latest, which the table does not
         // hold (its start was lost), places it among the PID's processes, so the flows it
-        // opened can be named for it.
+        // opened can be named for it. One whose creation time a held process has, with
+        // another key, names neither: the table keeps its own.
         if index.is_none()
             && named != 0
             && named <= stop_ts
             && named < holders.generations[0].identity.start_ts
+            && holders
+                .generations
+                .iter()
+                .all(|held| held.identity.start_ts != named)
             && let Some(identity) = usable
         {
             self.started(ProcessInfo { pid, identity });
@@ -700,6 +710,25 @@ mod tests {
             StopOutcome::Stale
         );
         assert_eq!(table.with_start_key(42, 8).settled(), Some(false));
+    }
+
+    /// A stop that names a held process's creation time with another key names another
+    /// process, which the table does not place: the held one keeps its path and name.
+    #[test]
+    fn a_stop_with_a_held_creation_time_and_another_key_renames_nothing() {
+        let mut table = ProcessTable::new(10);
+        table.started(keyed(1_000, 7));
+        table.started(keyed(1_200, 9));
+        let held = table.at(42, 1_100).cloned();
+        let other = ProcessIdentity {
+            start_key: 8,
+            ..identity("/apps/other", "other", 1_000)
+        };
+        assert_eq!(
+            table.stopped_with_identity(42, 1_100, Some(other)),
+            StopOutcome::Stale
+        );
+        assert_eq!(table.at(42, 1_100).cloned(), held);
     }
 
     #[test]

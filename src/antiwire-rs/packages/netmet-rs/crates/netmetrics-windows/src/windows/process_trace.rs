@@ -3,7 +3,9 @@
 //! creation time that says which process with a reused PID ended.
 use super::flush::{FlushedTrace, PROCESS_EVENTS};
 use super::orphan_sweep::start_sweeping_orphans;
-use super::session::{Buffers, SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
+use super::session::{
+    Buffers, SIDE_TRACE_BUFFER_MB, capture_state, report_decode_error_once, start_trace,
+};
 use crate::filetime::{event_unix_ms, filetime_field, filetime_to_unix_ms};
 use crate::process_image::file_name;
 use ferrisetw::EventRecord;
@@ -11,16 +13,28 @@ use ferrisetw::parser::Parser;
 use ferrisetw::provider::{EventFilter, Provider};
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
-use netmetrics_core::{ProcessIdentity, ProcessInfo};
+use netmetrics_core::{DegradeReason, ProcessIdentity, ProcessInfo};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
+use windows::core::GUID;
 
-const PROCESS_GUID: &str = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716";
+/// Microsoft-Windows-Kernel-Process.
+pub(super) const PROCESS_GUID: GUID = GUID::from_u128(0x22fb_2cd6_0e7b_422b_a0c7_2fad_1fd0_e716);
+/// `WINEVENT_KEYWORD_PROCESS`: starts, stops and the rundown.
+pub(super) const PROCESS_KEYWORD: u64 = 0x10;
+/// Informational, the level of each event read here.
+pub(super) const PROCESS_LEVEL: u8 = 4;
 const PROCESS_START: u16 = 1;
 const PROCESS_STOP: u16 = 2;
+/// `ProcessRundown`: a process running when the provider was asked for its state, with
+/// the fields of a start (AT0's E13: every running process, protected ones included).
+const PROCESS_RUNDOWN: u16 = 15;
 
 /// Starts the process-image trace, flushed when the collector holds a flow for its
-/// process's start. When no more sessions can enable the provider, it stops the sessions
-/// dead collectors left behind and tries once more.
+/// process's start, and asks it for the processes already running, which it names as it
+/// names starts. When no more sessions can enable the provider, it stops the sessions
+/// dead collectors left behind and tries once more. A rundown that cannot be asked for is
+/// reported as the source `windows-process-rundown` unavailable: the processes that
+/// started before the session are then named only as far as later events name them.
 pub(super) fn start(name: &str, sink: &EventSink) -> Result<FlushedTrace, BackendError> {
     let trace = start_sweeping_orphans("process image ETW", || {
         start_trace(
@@ -31,6 +45,12 @@ pub(super) fn start(name: &str, sink: &EventSink) -> Result<FlushedTrace, Backen
             "netmetrics-etw-process-image",
         )
     })?;
+    if let Err(status) = capture_state(name, &PROCESS_GUID, PROCESS_LEVEL, PROCESS_KEYWORD) {
+        sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
+            source: "windows-process-rundown".to_owned(),
+            detail: format!("the rundown of running processes was refused: Win32 error {status}"),
+        }));
+    }
     Ok(FlushedTrace::new(trace, name, &PROCESS_EVENTS))
 }
 
@@ -40,9 +60,13 @@ fn provider(sink: &EventSink) -> Provider {
     let mut reported = false;
     let mut lost_since = None;
     Provider::by_guid(PROCESS_GUID)
-        .any(0x10)
-        .level(4)
-        .add_filter(EventFilter::ByEventIds(vec![PROCESS_START, PROCESS_STOP]))
+        .any(PROCESS_KEYWORD)
+        .level(PROCESS_LEVEL)
+        .add_filter(EventFilter::ByEventIds(vec![
+            PROCESS_START,
+            PROCESS_STOP,
+            PROCESS_RUNDOWN,
+        ]))
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
             let decoded = decode(record, locator).map_err(|unseen| {
                 if unseen.is_decode_error() {
@@ -52,9 +76,13 @@ fn provider(sink: &EventSink) -> Provider {
                 }
                 may_be_a_start(record.event_id())
             });
-            forward(decoded, event_unix_ms(record), &mut lost_since, |event| {
-                sink.emit(event)
-            });
+            if record.event_id() == PROCESS_RUNDOWN {
+                send_rundown(decoded, |event| sink.emit(event));
+            } else {
+                forward(decoded, event_unix_ms(record), &mut lost_since, |event| {
+                    sink.emit(event)
+                });
+            }
         })
         .build()
 }
@@ -91,6 +119,22 @@ fn forward(
     }
 }
 
+/// Sends a decoded rundown event with `emit`, and nothing after it. It says no progress:
+/// it is logged when the rundown was asked for, but carries a start from long before, so
+/// progress up to it would vouch for the flows of processes whose own rundown event is
+/// still behind it in the burst. The next start or stop, logged after the burst, says the
+/// progress for all of it. And one that could not be sent is not a lost start: it names a
+/// process that started before the session, whose start no later event brings, so the
+/// hold has nothing to wait for.
+fn send_rundown(
+    decoded: Result<Option<BackendEvent>, bool>,
+    mut emit: impl FnMut(BackendEvent) -> bool,
+) {
+    if let Ok(Some(event)) = decoded {
+        emit(event);
+    }
+}
+
 /// Why an event of the session gave nothing to send that it should have.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Unseen {
@@ -110,14 +154,15 @@ impl Unseen {
 }
 
 /// Whether an event the session could not send, with id `event_id`, may have been a start
-/// the collector then never sees: anything but a stop. A lost stop hides no start.
+/// the collector then never sees: anything but a stop, which hides no start. A rundown
+/// event is never asked about ([`send_rundown`]).
 fn may_be_a_start(event_id: u16) -> bool {
     event_id != PROCESS_STOP
 }
 
 fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<BackendEvent>, Unseen> {
     let started = match record.event_id() {
-        PROCESS_START => true,
+        PROCESS_START | PROCESS_RUNDOWN => true,
         PROCESS_STOP => false,
         _ => return Ok(None),
     };
@@ -319,11 +364,43 @@ mod tests {
     }
 
     /// A start, or an event of unknown kind, that the session could not send may have
-    /// been a start; a stop cannot have been.
+    /// been a start the hold should wait for; a stop cannot have been.
     #[test]
-    fn only_a_stop_is_known_not_to_be_a_start() {
+    fn only_a_stop_is_known_not_to_hide_a_start() {
         assert!(may_be_a_start(PROCESS_START));
+        assert!(may_be_a_start(3));
         assert!(!may_be_a_start(PROCESS_STOP));
+    }
+
+    /// Everything `send_rundown` offers the queue for one event, taken or `refused`.
+    fn rundown_sent(
+        decoded: Result<Option<BackendEvent>, bool>,
+        refused: bool,
+    ) -> Vec<BackendEvent> {
+        let mut offered = Vec::new();
+        send_rundown(decoded, |event| {
+            offered.push(event);
+            !refused
+        });
+        offered
+    }
+
+    /// A rundown event sends its start and no progress: progress up to it would vouch for
+    /// flows of processes whose rundown event is still behind it. One the queue had no
+    /// room for, or one that did not decode, is not a lost start, so nothing follows it
+    /// either.
+    #[test]
+    fn a_rundown_event_says_no_progress_and_is_never_a_lost_start() {
+        assert_eq!(
+            rundown_sent(Ok(Some(started_at(1_000))), false),
+            [started_at(1_000)]
+        );
+        assert_eq!(
+            rundown_sent(Ok(Some(started_at(1_000))), true),
+            [started_at(1_000)]
+        );
+        assert_eq!(rundown_sent(Ok(None), false), Vec::new());
+        assert_eq!(rundown_sent(Err(true), false), Vec::new());
     }
 
     /// Only an event that could not be read is a decode error.
@@ -371,6 +448,34 @@ mod tests {
         let child_pid = child.id();
         assert!(child.wait().expect("child exit").success());
         (child_pid, executable)
+    }
+
+    /// The session names the processes that were running when it started, this one among
+    /// them, with their creation time and start key, from the rundown it asks for.
+    #[test]
+    #[ignore = "requires Administrator; starts its own process-image ETW session"]
+    fn the_rundown_names_a_process_started_before_the_session() {
+        let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
+        let (sink, receiver) = EventSink::channel(65_536);
+        let trace = start(names.process(), &sink).expect("process trace");
+        let own = std::process::id();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut rundown = None;
+        while rundown.is_none() && Instant::now() < deadline {
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(BackendEvent::ProcessStarted(info)) if info.pid == own => rundown = Some(info),
+                Ok(BackendEvent::Degraded(reason)) => panic!("{reason:?}"),
+                _ => {}
+            }
+        }
+        trace.trace.stop().expect("stop own trace");
+        let identity = rundown.expect("the rundown names this process").identity;
+        let created = crate::process_image::own_creation_time()
+            .and_then(filetime_to_unix_ms)
+            .expect("this process's creation time");
+        assert_eq!(identity.start_ts, created);
+        assert_ne!(identity.start_key, 0, "Kernel-Process numbers the process");
+        assert_ne!(identity.executable, "");
     }
 
     #[test]

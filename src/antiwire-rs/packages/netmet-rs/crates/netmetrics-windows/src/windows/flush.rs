@@ -460,8 +460,10 @@ mod tests {
     fn each_kind_of_request_reaches_the_flushers_of_its_sessions() {
         let (dns, dns_count) = registered(&DNS_EVENTS);
         let (process, process_count) = registered(&PROCESS_EVENTS);
+        let (tcpip, tcpip_count) = registered(&TCPIP_EVENTS);
         let dns_shared = Arc::clone(&dns.shared);
         let process_shared = Arc::clone(&process.shared);
+        let tcpip_shared = Arc::clone(&tcpip.shared);
 
         let requests = dns_event_flush_stats().requests;
         request_dns_event_flush();
@@ -469,10 +471,14 @@ mod tests {
         assert!(dns_event_flush_stats().requests > requests);
         request_process_event_flush();
         wait_for(&process_count, 1);
+        request_tcpip_event_flush();
+        wait_for(&tcpip_count, 1);
 
         drop(dns);
         drop(process);
+        drop(tcpip);
         assert!(!is_registered(&dns_shared, &DNS_EVENTS));
         assert!(!is_registered(&process_shared, &PROCESS_EVENTS));
+        assert!(!is_registered(&tcpip_shared, &TCPIP_EVENTS));
     }
 }

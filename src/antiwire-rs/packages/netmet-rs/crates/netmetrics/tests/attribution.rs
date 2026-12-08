@@ -68,12 +68,13 @@ enum Observed {
 type Use = (Observed, u64, u64);
 
 /// The holds released while a case ran, flows and DNS events apart, by why; the flows
-/// renamed late, and the TCP flows held to wait for their start key, with those settled and
-/// those released at the limit without one; the UDP flows opened with a start key, opened
-/// without one, and keyed later, the TCPIP flushes asked for UDP binds not yet recorded,
-/// and TCPIP's closes of UDP sockets with no address. A release up to 300 ms after a case's last helper is counted under the next
-/// case.
-type Holds = (HoldCounts, [u64; 4], [u64; 5]);
+/// renamed late, and the TCP flows held to wait for their start key, with those settled,
+/// those released at the limit, those that stopped waiting otherwise, and those asked for
+/// again halfway; the UDP flows opened with a start key, opened without one, and keyed
+/// later, the TCPIP flushes asked for UDP binds not yet recorded, and TCPIP's closes of UDP
+/// sockets with no address, unbound and bound. A release up to 300 ms after a case's last
+/// helper is counted under the next case.
+type Holds = (HoldCounts, [u64; 6], [u64; 6]);
 
 /// A case's name, its truth lines, and the holds released while it ran.
 type Case = (&'static str, Vec<Truth>, Holds);
@@ -88,6 +89,8 @@ fn holds() -> Holds {
         stats.holds_awaited_key,
         stats.holds_awaited_key_settled,
         stats.holds_awaited_key_expired,
+        stats.holds_awaited_key_other,
+        stats.holds_awaited_key_asked_again,
     ];
     let udp = [
         stats.udp_opened_keyed,
@@ -95,6 +98,7 @@ fn holds() -> Holds {
         stats.udp_keyed_late,
         stats.udp_bind_flushes,
         stats.udp_closes_unbound,
+        stats.udp_bound_closes_unbound,
     ];
     (hold_counts(), tcp, udp)
 }
@@ -891,8 +895,22 @@ fn print_table(
         println!("{name:<34}{}", row.map(|n| format!("{n:>9}")).concat());
         let (
             counts,
-            [late, awaited, awaited_settled, awaited_expired],
-            [keyed, keyless, keyed_late, flushes, unbound_closes],
+            [
+                late,
+                awaited,
+                awaited_settled,
+                awaited_expired,
+                awaited_other,
+                asked_again,
+            ],
+            [
+                keyed,
+                keyless,
+                keyed_late,
+                flushes,
+                unbound_closes,
+                bound_unbound_closes,
+            ],
         ) = released;
         for (kind, released) in [("flow", counts.flows), ("DNS", counts.dns)] {
             if let Some(reasons) = by_reason(released) {
@@ -904,7 +922,7 @@ fn print_table(
         }
         if *awaited > 0 {
             println!(
-                "  TCP flows held for their key: {awaited}, settled {awaited_settled}, released without it {awaited_expired}"
+                "  TCP flows held for their key: {awaited}, settled {awaited_settled}, released at the limit {awaited_expired}, otherwise {awaited_other}; asked for again halfway {asked_again}"
             );
         }
         if keyed + keyless > 0 {
@@ -913,8 +931,10 @@ fn print_table(
                 "  UDP flows: keyed at open {keyed}, keyed late {keyed_late}, never keyed {never}; TCPIP flushes for their binds {flushes}"
             );
         }
-        if *unbound_closes > 0 {
-            println!("  TCPIP closes of UDP sockets with no address: {unbound_closes}");
+        if unbound_closes + bound_unbound_closes > 0 {
+            println!(
+                "  TCPIP closes with no address: unbound {unbound_closes}, bound {bound_unbound_closes}"
+            );
         }
         for line in explained {
             println!("{line}");
