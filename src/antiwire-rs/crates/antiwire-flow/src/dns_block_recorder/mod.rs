@@ -58,14 +58,8 @@ struct PreparedBlock {
 
 type DnsWriteBatch = Vec<PreparedBlock>;
 
-enum BatchRetry {
-    Ready,
-    Wait,
-    Stop,
-}
-
 enum ReceiveResult {
-    Item,
+    Item(PendingBlock),
     Timeout,
     Retry,
     Stop,
