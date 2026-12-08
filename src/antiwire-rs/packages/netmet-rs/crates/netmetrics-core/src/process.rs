@@ -10,8 +10,12 @@ const RETENTION_MS: u64 = 60_000;
 /// How far an event may be timed after its process stopped, or before it started: the
 /// clocks of different sources disagree by that much.
 pub const PROCESS_CLOCK_SKEW_MS: u64 = 1_000;
-/// The generations of one PID the table keeps: the latest and the one before it.
-const GENERATIONS: usize = 2;
+/// The generations of one PID the table keeps, the latest first. A source of flows may
+/// deliver them a second or more after the process events of their time: in the elevated
+/// runs Windows gave one PID to a new process every 200 ms, and three of them had started
+/// and stopped before the flows of the first arrived. This keeps the processes of well
+/// over a second at that rate.
+const GENERATIONS: usize = 8;
 
 /// Whether `process` may have run at `t`: it had started by then, by the clock of whichever
 /// source timed `t`.
@@ -785,7 +789,7 @@ mod tests {
     }
 
     /// A reused PID answers for the process that had it when the event happened, of the
-    /// latest two, whatever order the events arrive in.
+    /// ones kept, whatever order the events arrive in.
     #[test]
     fn a_reused_pid_answers_for_the_process_that_had_it_at_the_time() {
         let mut table = ProcessTable::new(4);
@@ -802,6 +806,10 @@ mod tests {
             table.at(7, 2_000).is_none(),
             "between the two, a second from both"
         );
+        assert_eq!(table.at(7, 20).expect("the first").start_ts, 10);
+        for later in 2..GENERATIONS as u64 {
+            table.started(process(7, later * 5_000));
+        }
         assert!(
             table.at(7, 20).is_none(),
             "the first is no longer held, and the second had not started"
@@ -839,9 +847,10 @@ mod tests {
         let mut table = ProcessTable::new(4);
         table.started(process(7, 1_000));
         table.stopped_with_identity(7, 1_010, None);
-        table.started(process(7, 1_110));
-        table.stopped_with_identity(7, 1_120, None);
-        table.started(process(7, 1_130));
+        for next in 0..GENERATIONS as u64 {
+            table.started(process(7, 1_110 + next * 20));
+            table.stopped_with_identity(7, 1_120 + next * 20, None);
+        }
         assert!(table.at(7, 1_015).is_none(), "nearer the dropped process");
         assert_eq!(table.at(7, 1_060).expect("nearer the next").start_ts, 1_110);
     }
@@ -870,7 +879,8 @@ mod tests {
 
     /// A start delivered after the start of a later process with the PID, which another
     /// source named first, is kept as the earlier process: the time it ran names it, not
-    /// the later one. One older than both processes kept is not kept.
+    /// the later one. One older than every process kept, when the table keeps as many as it
+    /// can, is not kept.
     #[test]
     fn an_earlier_start_delivered_late_is_kept_before_the_later_one() {
         let mut table = ProcessTable::new(4);
@@ -892,20 +902,22 @@ mod tests {
         );
         assert_eq!(table.at(7, 740), Some(&earlier), "nearer its stop");
 
-        table.started(process(7, 2_000));
+        for later in 2..GENERATIONS as u64 {
+            table.started(process(7, later * 1_000));
+        }
         table.started(ProcessInfo {
             pid: 7,
             identity: identity("/bin/oldest", "oldest", 100),
         });
-        assert_eq!(table.at(7, 100), None);
+        assert!(!table.holds_start(7, 100));
+        assert_eq!(table.at(7, 728), Some(&earlier), "still the oldest kept");
         assert_eq!(table.at(7, 1_030).expect("kept").start_ts, 1_027);
     }
 
-    /// A start delivered late between the two processes kept is placed between them: the
-    /// older is stopped by its start and leaves the table, and the time before that start is
-    /// given to neither.
+    /// A start delivered late between two processes kept is placed between them: the older
+    /// is stopped by its start, and each still answers for the time it ran.
     #[test]
-    fn an_earlier_start_between_the_two_kept_evicts_the_older() {
+    fn an_earlier_start_between_two_kept_stops_the_older() {
         let mut table = ProcessTable::new(4);
         table.started(process(7, 500));
         table.started(process(7, 1_027));
@@ -915,13 +927,13 @@ mod tests {
             identity: between.clone(),
         });
         assert_eq!(table.at(7, 728), Some(&between));
-        assert_eq!(table.at(7, 600), None, "the older one is gone");
+        assert_eq!(table.at(7, 600).expect("the older").start_ts, 500);
         assert_eq!(table.at(7, 1_030).expect("the latest").start_ts, 1_027);
         assert_eq!(
             table.stopped_with_identity(7, 1_100, None),
             StopOutcome::Stopped
         );
-        assert_eq!(table.sweep(1_100 + RETENTION_MS + 1), 2, "the two kept");
+        assert_eq!(table.sweep(1_100 + RETENTION_MS + 1), 3);
         assert!(!table.contains(7));
     }
 
@@ -980,7 +992,7 @@ mod tests {
     }
 
     #[test]
-    fn pid_reuse_keeps_two_generations_in_the_order() {
+    fn pid_reuse_keeps_a_bounded_number_of_generations_in_the_order() {
         let mut table = ProcessTable::new(2);
         for start_ts in 1..10_000 {
             table.started(process(7, start_ts));

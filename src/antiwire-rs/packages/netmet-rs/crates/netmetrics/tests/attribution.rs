@@ -7,8 +7,8 @@
 //! times it used the flow or name, the endpoints or name, and its path. The lines are joined
 //! with the collector's events and scored Correct, Partial, Unknown or Wrong. The table is
 //! printed; nothing is asserted yet. Under each case are the holds it released (Windows), and
-//! under each Wrong or Unknown line how its flow's holds were released, from the collector's
-//! hold journal.
+//! under each Wrong, Unknown or Partial line how its flow's holds were released, from the
+//! collector's hold journal.
 //!
 //! - `NETMETRICS_ATTRIBUTION_QUOTA`: the events per case, 200 by default.
 //! - `NETMETRICS_ATTRIBUTION_PEER`: the `address:port` of a TCP server on another host for
@@ -852,8 +852,8 @@ fn print_table(cases: &[Case], events: &[FlowEvent], journal: &HoldJournal) {
             counts[score as usize] += 1;
             let shown = match score {
                 Score::Wrong => 10,
-                Score::Unknown => 3,
-                _ => 0,
+                Score::Unknown | Score::Partial => 3,
+                Score::Correct => 0,
             };
             if counts[score as usize] <= shown {
                 explained.push(format!("  {score:?}: {}", index.explain(truth)));
