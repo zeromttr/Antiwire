@@ -55,6 +55,7 @@ pub struct SocketOwnerSnapshot {
 
 impl SocketOwnerSnapshot {
     /// Records an established TCP socket owner.
+    #[doc(hidden)]
     pub fn insert_tcp(&mut self, key: FlowKey, pid: u32) {
         if pid == 0 || key.protocol != Protocol::Tcp {
             return;
@@ -760,6 +761,7 @@ pub struct SocketCount {
 
 impl SocketCount {
     /// A live sample that should be shown as current.
+    #[doc(hidden)]
     #[must_use]
     pub const fn fresh(count: u32) -> Self {
         Self {
@@ -769,6 +771,7 @@ impl SocketCount {
     }
 
     /// Last-known value after a refresh failed.
+    #[doc(hidden)]
     #[must_use]
     pub const fn stale(count: u32) -> Self {
         Self {
@@ -778,6 +781,7 @@ impl SocketCount {
     }
 
     /// No sample has ever been acquired.
+    #[doc(hidden)]
     pub const UNAVAILABLE: Self = Self {
         count: None,
         stale: false,

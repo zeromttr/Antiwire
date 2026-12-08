@@ -1,7 +1,6 @@
 //! eBPF ring processing, process lifecycle updates, and procfs reconciliation.
 
 use super::StartFailure;
-use super::interface::{emit_interface_samples, enrich_if_index};
 use super::procfs::ProcfsListing;
 use crate::capability::CapabilityMatrix;
 use aya::maps::{Array, MapData, RingBuf};
@@ -163,7 +162,6 @@ pub(super) fn read(
     let mut lost = TotalDelta::default();
     let mut processes = Processes::adopting(listing.take_processes());
     let mut next_process_sweep = Instant::now();
-    let mut next_interface_poll = Instant::now();
     let mut reported_decode_error = false;
     let mut reported_send_context_loss = false;
     let mut next_diagnostic_poll = Instant::now();
@@ -171,10 +169,6 @@ pub(super) fn read(
     let mut next_reconciliation = Instant::now() + interval;
 
     'reading: while !stop.is_stop_requested() {
-        if Instant::now() >= next_interface_poll {
-            emit_interface_samples(sink, unix_now_ms());
-            next_interface_poll = Instant::now() + interval;
-        }
         let mut received = 0;
         while received < RING_DRAIN_BUDGET {
             if stop.is_stop_requested() {
@@ -229,7 +223,7 @@ pub(super) fn read(
             if let Some(owners) = &owners {
                 owners.drained();
             }
-            let mut deadline = next_interface_poll.min(next_diagnostic_poll);
+            let mut deadline = next_diagnostic_poll;
             if capabilities.needs_process_sweep() {
                 deadline = deadline.min(next_process_sweep);
             }
@@ -305,12 +299,11 @@ fn take_lost_records(bpf: &mut Ebpf, sink: &EventSink) -> Option<Array<MapData, 
 /// and exit records keep it current; a kernel that sends no exit records has every open
 /// read it again instead, so a reused PID is noticed.
 fn emit_record(
-    mut record: WireFlowRecord,
+    record: WireFlowRecord,
     capabilities: CapabilityMatrix,
     sink: &EventSink,
     processes: &mut Processes,
 ) {
-    record.if_index = enrich_if_index(record.key.remote_addr, record.if_index);
     let timestamp = unix_now_ms();
     let reread = record.kind == WireFlowKind::Open && capabilities.needs_process_sweep();
     if record.pid != 0 && (reread || !processes.knows(record.pid)) {

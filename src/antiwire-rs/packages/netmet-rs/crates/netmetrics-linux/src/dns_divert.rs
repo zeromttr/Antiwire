@@ -30,15 +30,8 @@ use std::path::{Path, PathBuf};
 
 /// Live divert. Dropping it removes its rules.
 pub struct ActiveDivert {
-    watch: DivertWatch<LinuxDivert>,
-}
-
-impl ActiveDivert {
-    /// Stops watching and removes the rules. Later calls do nothing, so rules installed
-    /// after these are not removed by their owner's late cleanup.
-    pub fn disable(&mut self) {
-        self.watch.stop();
-    }
+    /// Held for its `Drop`, which stops watching and removes the rules.
+    _watch: DivertWatch<LinuxDivert>,
 }
 
 /// Installs the port 53 rules, and keeps them in place until the divert drops.
@@ -54,7 +47,7 @@ pub fn install(report: DivertReport) -> Result<ActiveDivert, String> {
     let mut rules = LinuxDivert::find()?;
     rules.install()?;
     Ok(ActiveDivert {
-        watch: DivertWatch::start(rules, report)?,
+        _watch: DivertWatch::start(rules, report)?,
     })
 }
 

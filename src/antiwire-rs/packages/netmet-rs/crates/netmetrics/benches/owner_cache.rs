@@ -9,7 +9,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use netmetrics::owner_cache::Wait;
-use netmetrics::{LocalEndpoint, Protocol, SocketOwnerCache, SocketOwnerSnapshot};
+use netmetrics::{
+    LocalEndpoint, Protocol, SocketOwnerCache, SocketOwnerSnapshot, socket_owner_snapshot_for,
+};
 
 const LOOKUPS: u32 = 1_000_000;
 const THREADS: u32 = 8;
@@ -73,7 +75,7 @@ fn main() {
         );
     }
 
-    let live = SocketOwnerCache::new(Duration::ZERO);
+    let live = SocketOwnerCache::with_scanner(Duration::ZERO, socket_owner_snapshot_for);
     for (label, protocol) in [("udp", Protocol::Udp), ("tcp", Protocol::Tcp)] {
         const SCANS: u32 = 25;
         live.snapshot_since(protocol, Instant::now(), Wait::Never)

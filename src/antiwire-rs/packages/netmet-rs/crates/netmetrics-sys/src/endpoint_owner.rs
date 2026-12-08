@@ -3,7 +3,9 @@
 use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, publish, withdraw};
 use netmetrics_core::{FlowKey, LocalEndpoint};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use std::time::Duration;
+use std::time::Instant;
 
 /// Publishes one native reader and removes it on every exit path.
 #[derive(Debug)]
@@ -80,11 +82,8 @@ pub(crate) fn take_publishing_turn() -> std::sync::MutexGuard<'static, ()> {
 
 /// Maps a native timestamp to the monotonic lookup clock using a nearby sample.
 /// Future or invalid timestamps do not establish historical ownership.
-pub fn instant_from_sample(
-    timestamp: Duration,
-    sampled: Duration,
-    now: Instant,
-) -> Option<Instant> {
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn instant_from_sample(timestamp: Duration, sampled: Duration, now: Instant) -> Option<Instant> {
     if timestamp.is_zero() {
         return None;
     }

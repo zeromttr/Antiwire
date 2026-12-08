@@ -263,7 +263,6 @@ impl<S: FlowStore> FlowTracker<S> {
                 process: Some(process.clone()),
                 open_ts: candidate.flow.open_ts,
                 cookie: candidate.flow.cookie,
-                if_index: None,
             },
         );
         if resolved.start_ts != process.start_ts
@@ -355,7 +354,6 @@ impl<S: FlowStore> FlowTracker<S> {
             }),
             open_ts: flow.open_ts,
             cookie: flow.cookie,
-            if_index: None,
         };
         let ResolvedApplication {
             app_id,

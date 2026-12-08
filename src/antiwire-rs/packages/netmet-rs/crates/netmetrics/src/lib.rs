@@ -17,16 +17,15 @@ pub mod windivert;
 pub use active::{SocketCount, active_connection_count};
 pub use attribution::{
     dns_event_flush_stats, event_clock_lag, owner_evidence_stats, request_dns_event_flush,
-    take_owner_disagreements, tcp_pid_attribution_stats,
+    take_owner_disagreements,
 };
-pub use collector::{Collector, CollectorStats, FlowConsumer};
-pub use config::{CollectorBuilder, CollectorConfig};
+pub use collector::{Collector, FlowConsumer};
+pub use config::CollectorBuilder;
 pub use netmetrics_core::{
-    ByteDelta, ClockLag, CookieSource, DegradeReason, DnsFlushStats, FlowEvent, FlowKey, FlowMeta,
-    FlowRecord, FlowSnapshot, FlowState, InterfaceStats, LocalEndpoint, MetricsError,
-    OwnerEvidenceStats, Ownership, ProcessIdentity, ProcessInfo, Protocol, SocketCookie,
-    SocketOwnerSnapshot, TcpPidAttributionSample, canonicalize_ip, parse_dns_result_addresses,
-    parse_dns_result_text,
+    ByteDelta, ClockLag, CookieSource, DegradeReason, DnsCallerIdentity, DnsCorrelationId,
+    DnsFlushStats, DnsQueryEvent, DnsResolutionAttribution, FlowEvent, FlowKey, FlowMeta,
+    LocalEndpoint, MetricsError, OwnerDisagreement, OwnerEvidenceStats, Ownership, ProcessIdentity,
+    ProcessInfo, Protocol, SocketCookie, SocketOwnerSnapshot,
 };
 pub use owner_cache::SocketOwnerCache;
-pub use sockets::{socket_owner_snapshot, socket_owner_snapshot_for};
+pub use sockets::socket_owner_snapshot_for;

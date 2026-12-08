@@ -1,20 +1,21 @@
 use crate::{EventSink, StopFlag};
 use netmetrics_core::{
-    ByteDelta, DegradeReason, DnsQueryEvent, FlowKey, InterfaceStats, ProcessIdentity, ProcessInfo,
-    Protocol, SocketCookie, canonicalize_ip,
+    ByteDelta, DegradeReason, DnsQueryEvent, FlowKey, ProcessIdentity, ProcessInfo, Protocol,
+    SocketCookie, canonicalize_ip,
 };
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::net::IpAddr;
+
+/// Most flows the collector keeps at once. A backend sizes its own per-flow state to it.
+pub const MAX_FLOWS: usize = 65_536;
 
 /// Platform-neutral subset of collector configuration consumed by backends.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BackendConfig {
     /// Native session or pin-path name.
     pub session_name: String,
-    /// Native buffer sizing hint.
-    pub buffer_mb: u32,
-    /// Interface/fallback polling interval.
+    /// Fallback polling interval.
     pub poll_interval_ms: u64,
     /// Whether the backend should start its DNS side channel.
     pub dns_hints: bool,
@@ -36,8 +37,6 @@ pub enum BackendEvent {
         cookie: Option<SocketCookie>,
         /// Unix epoch milliseconds.
         timestamp: u64,
-        /// Host interface index, when the backend observed one.
-        if_index: Option<u32>,
     },
     /// Socket identity learned for a flow that some other source reports the lifecycle of.
     ///
@@ -74,8 +73,6 @@ pub enum BackendEvent {
     Finishing {
         /// Flow key.
         key: FlowKey,
-        /// Unix epoch milliseconds.
-        timestamp: u64,
     },
     /// Every flow sharing this local bind ended because the socket itself disappeared.
     LocalEndpointClosed {
@@ -91,8 +88,6 @@ pub enum BackendEvent {
         /// A delayed close must not drain a newer bind generation: the collector skips
         /// flows whose cookie contradicts this value.
         cookie: Option<SocketCookie>,
-        /// Unix epoch milliseconds.
-        timestamp: u64,
     },
     /// Incremental byte delta.
     Bytes {
@@ -104,29 +99,11 @@ pub enum BackendEvent {
         delta: ByteDelta,
         /// Unix epoch milliseconds.
         timestamp: u64,
-        /// Host interface index, when the backend observed one.
-        if_index: Option<u32>,
         /// Per-socket identity observed with this byte event, when available.
         ///
         /// The collector reconciles this cookie before applying the delta so a bind
         /// recycle splits the previous identity instead of charging the new bytes to it.
         cookie: Option<SocketCookie>,
-    },
-    /// Asynchronous interface lookup for a previously created flow.
-    ///
-    /// `bound` is true when `if_index` is the interface that owns the flow's local
-    /// address. A route estimate (`bound == false`) may be replaced later by a bound
-    /// answer. The collector applies the hint only when `generation` still matches
-    /// the live flow at `key`.
-    InterfaceHint {
-        /// Flow that requested the lookup.
-        key: FlowKey,
-        /// Host interface index.
-        if_index: u32,
-        /// True when the index owns the local address, false for a route estimate.
-        bound: bool,
-        /// Flow identity generation captured when the lookup was requested.
-        generation: u64,
     },
     /// Process lifecycle start.
     ProcessStarted(ProcessInfo),
@@ -154,8 +131,6 @@ pub enum BackendEvent {
         /// Unix epoch milliseconds.
         timestamp: u64,
     },
-    /// Interface cumulative counters.
-    Interface(InterfaceStats),
     /// Backend-specific degradation that does not stop the stream.
     Degraded(DegradeReason),
     /// The native source started, ending any [`DegradeReason::SnapshotOnly`] fallback reported
@@ -180,9 +155,8 @@ impl BackendEvent {
             Self::Opened { key, .. }
             | Self::CookieResolved { key, .. }
             | Self::Closed { key, .. }
-            | Self::Finishing { key, .. }
-            | Self::Bytes { key, .. }
-            | Self::InterfaceHint { key, .. } => *key = key.canonical(),
+            | Self::Finishing { key }
+            | Self::Bytes { key, .. } => *key = key.canonical(),
             Self::LocalEndpointClosed { local_addr, .. } => {
                 *local_addr = canonicalize_ip(*local_addr);
             }
@@ -190,7 +164,6 @@ impl BackendEvent {
             | Self::ProcessStopped { .. }
             | Self::DnsQuery(_)
             | Self::DnsResolved { .. }
-            | Self::Interface(_)
             | Self::Degraded(_)
             | Self::Restored { .. } => {}
         }
@@ -208,8 +181,6 @@ pub enum BackendErrorKind {
     SessionLost,
     /// Target is unsupported.
     Unsupported,
-    /// Native data could not be decoded.
-    Decode,
     /// Other I/O error.
     Io,
 }
@@ -254,9 +225,6 @@ impl BackendError {
                 detail: self.detail.clone(),
             },
             BackendErrorKind::Unsupported => DegradeReason::UnsupportedPlatform,
-            BackendErrorKind::Decode => DegradeReason::DecodeError {
-                source: self.source.clone(),
-            },
         }
     }
 }

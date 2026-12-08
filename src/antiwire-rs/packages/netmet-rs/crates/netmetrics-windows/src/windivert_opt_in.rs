@@ -40,8 +40,7 @@ pub const fn windivert_supported() -> bool {
 }
 
 /// Whether `WinDivert` is allowed for this process. See [`set_windivert_enabled`].
-#[must_use]
-pub fn windivert_enabled() -> bool {
+pub(crate) fn windivert_enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
 }
 

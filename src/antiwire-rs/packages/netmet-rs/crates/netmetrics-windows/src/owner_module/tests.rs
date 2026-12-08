@@ -11,6 +11,7 @@ use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::sync_channel;
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -285,7 +286,6 @@ fn rejected_udp_closes_are_retried_in_order_until_the_endpoint_is_bound_again() 
     let close = |port: u16| PendingUdpClose {
         key: (IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         cookie: None,
-        timestamp: u64::from(port),
     };
     let port = |event: BackendEvent| match event {
         BackendEvent::LocalEndpointClosed { local_port, .. } => local_port,
@@ -536,7 +536,6 @@ fn listener_fallback_rejects_events_before_creation_and_after_snapshot_expiry() 
     let row = tcp4_row(TCP_STATE_LISTEN, 4242, 100);
     let key = map_tcp_rows(&[tcp4_row(5, 4242, 100)])[0].key;
     let mut snapshot = TcpOwnerSnapshot {
-        valid_through: 200,
         valid_until: 250,
         ..TcpOwnerSnapshot::default()
     };
@@ -557,7 +556,6 @@ fn listener_fallback_rejects_events_before_creation_and_after_snapshot_expiry() 
 fn listener_fallback_rejects_missing_creation_time() {
     let key = map_tcp_rows(&[tcp4_row(5, 4242, 100)])[0].key;
     let mut snapshot = TcpOwnerSnapshot {
-        valid_through: 200,
         valid_until: 250,
         ..TcpOwnerSnapshot::default()
     };
@@ -571,7 +569,6 @@ fn listener_fallback_rejects_missing_creation_time() {
 #[test]
 fn listener_fallback_attributes_inbound_when_the_tuple_is_absent() {
     let mut snapshot = TcpOwnerSnapshot {
-        valid_through: 200,
         valid_until: 250,
         ..TcpOwnerSnapshot::default()
     };
@@ -629,7 +626,6 @@ fn exact_socket_owner_wins_over_a_listener_fallback() {
 #[test]
 fn ambiguous_listener_is_not_attributed() {
     let mut snapshot = TcpOwnerSnapshot {
-        valid_through: 200,
         valid_until: 250,
         ..TcpOwnerSnapshot::default()
     };
@@ -915,31 +911,10 @@ fn udp_rebind_cookie_splits_before_new_bytes_are_charged() {
         remote_port: 9999,
     };
     let mut table = netmetrics_core::FlowTable::new(4);
-    table.add_attributed_bytes_ref(
-        key,
-        old.pid,
-        None,
-        netmetrics_core::ByteDelta {
-            sent: 1,
-            received: 0,
-        },
-        1,
-        Some(old.cookie()),
-    );
-    let outcome = table.add_attributed_bytes_ref(
-        key,
-        new.pid,
-        None,
-        netmetrics_core::ByteDelta {
-            sent: 2,
-            received: 0,
-        },
-        2,
-        Some(new.cookie()),
-    );
-    assert_eq!(outcome.superseded.unwrap().bytes_sent, 1);
+    table.add_attributed_bytes_ref(key, old.pid, None, 1, Some(old.cookie()));
+    let outcome = table.add_attributed_bytes_ref(key, new.pid, None, 2, Some(new.cookie()));
+    assert_eq!(outcome.superseded.unwrap().meta.pid, 42);
     assert_eq!(table.get(&key).unwrap().meta.pid, 99);
-    assert_eq!(table.get(&key).unwrap().bytes_sent, 2);
 }
 
 #[test]
@@ -1106,13 +1081,7 @@ fn expired_closed_udp_owner_does_not_pin() {
 }
 
 fn cached_count(count: u32, sampled_at: Instant) -> CachedTcpCount {
-    CachedTcpCount {
-        sample: SocketCountSample {
-            count,
-            sampled_at_ms: 0,
-        },
-        sampled_at,
-    }
+    CachedTcpCount { count, sampled_at }
 }
 
 #[test]

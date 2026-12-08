@@ -2,8 +2,9 @@
 
 use super::network::{ConnIdCache, ProcessAnnouncements, decode_network_event, emit_decoded};
 use super::session::{
-    ProcessingWorker, RunningTrace, SessionOwners, TraceStartError, etw_trace_properties,
-    failed_start_may_own_session, report_decode_error_once, stop_stale_session,
+    KERNEL_TRACE_BUFFER_MB, ProcessingWorker, RunningTrace, SessionOwners, TraceStartError,
+    etw_trace_properties, failed_start_may_own_session, report_decode_error_once,
+    stop_stale_session,
 };
 use crate::filetime::filetime_to_unix_ms;
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
@@ -14,7 +15,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::KernelTrace;
 use ferrisetw::{EventRecord, GUID};
 use netmetrics_core::{ProcessIdentity, ProcessInfo, Protocol, unix_now_ms};
-use netmetrics_sys::{BackendConfig, BackendEvent, EventSink};
+use netmetrics_sys::{BackendEvent, EventSink};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -35,7 +36,6 @@ pub(super) struct KernelTraceState<'a> {
 /// Separated from `run` so a retry can construct a fresh set of providers: the builder
 /// consumes them, so the first attempt cannot be replayed.
 pub(super) fn start_kernel_trace(
-    config: &BackendConfig,
     logger_name: &str,
     owners: &SessionOwners,
     sink: &EventSink,
@@ -116,7 +116,7 @@ pub(super) fn start_kernel_trace(
 
     let started = KernelTrace::new()
         .named(logger_name.to_owned())
-        .set_trace_properties(etw_trace_properties(config.buffer_mb))
+        .set_trace_properties(etw_trace_properties(KERNEL_TRACE_BUFFER_MB))
         .enable(tcp_provider)
         .enable(udp_provider)
         .enable(process_provider)

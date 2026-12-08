@@ -11,9 +11,10 @@ kernel BTF. The script maps the build host architecture to libbpf's target
 macro; cross builds can set `ARCH` explicitly to a libbpf target name. Install
 the resulting object as
 `/usr/lib/netmetrics/netmetrics.bpf.o`, beside the daemon executable, or point
-`NETMETRICS_BPF_OBJECT` to it. Install `dns_filter.bpf.o` beside it, or point
-`NETMETRICS_DNS_FILTER_OBJECT` to that file. DNS packet hints are disabled explicitly if
-the verified filter cannot be loaded and attached.
+`NETMETRICS_BPF_OBJECT` to it. Install `dns_filter.bpf.o` beside it: the loader looks
+for it beside the object `NETMETRICS_BPF_OBJECT` names, and then in the same installed
+places. DNS packet hints are disabled explicitly if the verified filter cannot be loaded
+and attached.
 
 - tracepoint `inet_sock_set_state` attached to `sock/inet_sock_set_state`. It emits an
   open record (kind 1) when a socket becomes established (`ESTABLISHED` or `CLOSE_WAIT`),

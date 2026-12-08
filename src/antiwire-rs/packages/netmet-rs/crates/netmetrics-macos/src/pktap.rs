@@ -96,7 +96,7 @@ pub(crate) struct PktapPacket<'a> {
     pub acting_pid: Option<u32>,
     /// The name of `pid`'s process (`comm`), empty when the header names none. It is all
     /// the header says about the process: `macos.rs` reads the rest while it still runs.
-    /// Borrowed from the frame, as `ifname` is, so decoding a packet allocates nothing.
+    /// Borrowed from the frame, so decoding a packet allocates nothing.
     pub command: Cow<'a, str>,
     /// The kernel's ID for the socket the packet belongs to, when the header carries one.
     /// `pktap_fill_proc_info` writes it for packets a socket sends, from the socket's
@@ -108,7 +108,6 @@ pub(crate) struct PktapPacket<'a> {
     pub outbound: bool,
     /// The control bits of a TCP segment. A UDP datagram has none.
     pub tcp_flags: Option<TcpFlags>,
-    pub ifname: Cow<'a, str>,
     /// The packet from its IP header, when it is to or from port 53.
     pub dns: Option<&'a [u8]>,
 }
@@ -119,7 +118,6 @@ pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
     }
     let header_len = read_u32(frame, 0)? as usize;
     let dlt = read_u32(frame, 8)?;
-    let ifname = c_string(&frame[12..36]);
     let flags = read_u32(frame, 36)?;
     let pre_len = read_u32(frame, 44)? as usize;
     let post_len = read_u32(frame, 48)? as usize;
@@ -204,7 +202,6 @@ pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
                 received: 0,
             }
         },
-        ifname,
         dns,
     })
 }

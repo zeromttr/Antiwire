@@ -38,7 +38,6 @@ fn ownerless_close_can_recover_the_original_verified_process_instance() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush close");
@@ -98,7 +97,6 @@ fn closed_placeholder_recovers_exact_record_without_recounting_bytes() {
                 process: None,
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         ));
         if persist_before_evidence {
@@ -154,7 +152,6 @@ fn closed_placeholder_never_recovers_from_a_different_process_instance() {
                 process: None,
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         ));
         tracker.handle_event(&process_started_event(
@@ -189,7 +186,6 @@ fn closed_identity_queue_expires_candidates_and_evicts_oldest_at_capacity() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     let mut flow = tracker.active.lock().get(&key).expect("flow").clone();
@@ -224,7 +220,6 @@ fn a_process_closing_again_after_recovery_keeps_its_new_candidate() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     let mut flow = tracker.active.lock().get(&key).expect("flow").clone();
@@ -281,7 +276,6 @@ fn pid_only(pid: u32, open_ts: u64) -> FlowMeta {
         process: None,
         open_ts,
         cookie: None,
-        if_index: None,
     }
 }
 

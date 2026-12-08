@@ -236,7 +236,7 @@ fn reply_and_worker_scans_share_the_refresh_limit() {
         cache.udp_owner(50_000, Instant::now(), Wait::Never),
         Ok(Ownership::NotFound)
     );
-    let first = cache.latest(Protocol::Udp).captured_at();
+    let first = cache.latest(Protocol::Udp).captured_at;
     // A socket opened after that scan needs another. A lookup that may not
     // wait gets none; one that may waits for the next slot.
     assert_eq!(
@@ -247,13 +247,13 @@ fn reply_and_worker_scans_share_the_refresh_limit() {
         cache.udp_owner(50_002, Instant::now(), Wait::Until(in_(LONG))),
         Ok(Ownership::NotFound)
     );
-    let second = cache.latest(Protocol::Udp).captured_at();
+    let second = cache.latest(Protocol::Udp).captured_at;
     assert!(second.duration_since(first) >= REFRESH);
     assert_eq!(
         cache.udp_owner(50_003, Instant::now(), Wait::Until(in_(LONG))),
         Ok(Ownership::NotFound)
     );
-    let third = cache.latest(Protocol::Udp).captured_at();
+    let third = cache.latest(Protocol::Udp).captured_at;
     assert!(third.duration_since(second) >= REFRESH);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert_eq!(cache.scans(), 3);
@@ -522,7 +522,7 @@ fn snapshot_since_scans_when_the_newest_is_older_and_ignores_the_refresh_interva
         let snapshot = cache
             .snapshot_since(Protocol::Tcp, since, Wait::Never)
             .unwrap();
-        assert!(snapshot.captured_at() >= since);
+        assert!(snapshot.captured_at >= since);
     }
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
@@ -588,7 +588,7 @@ fn snapshot_since_waits_out_an_older_running_scan_then_scans() {
         thread::sleep(Duration::from_millis(20));
         release.wait();
         scanning.join().unwrap().unwrap();
-        assert!(later.join().unwrap().unwrap().captured_at() >= since);
+        assert!(later.join().unwrap().unwrap().captured_at >= since);
     });
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }

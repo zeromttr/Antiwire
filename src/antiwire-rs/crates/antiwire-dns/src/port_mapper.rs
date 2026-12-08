@@ -109,15 +109,14 @@ mod socket_table {
         }
     }
 
-    /// Bench support: times `samples` socket-table captures of every table
-    /// and of each protocol's alone, and prints the observed scan cost.
+    /// Bench support: times `samples` socket-table captures of each
+    /// protocol's tables, and prints the observed scan cost.
     /// Windows-only: a scan reads one protocol's tables only there.
     #[cfg(all(windows, feature = "bench-internals"))]
     pub(crate) fn run_snapshot_benchmark() {
         const SAMPLES: u32 = 25;
         type Scan = fn() -> netmetrics::SocketOwnerSnapshot;
-        let scans: [(&str, Scan); 3] = [
-            ("all", netmetrics::socket_owner_snapshot),
+        let scans: [(&str, Scan); 2] = [
             ("udp", || {
                 netmetrics::socket_owner_snapshot_for(netmetrics::Protocol::Udp)
             }),
@@ -741,13 +740,16 @@ mod refine_tests {
 mod reply_path_tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    use netmetrics::owner_cache::{Wait, DEFAULT_REFRESH};
+    use netmetrics::owner_cache::Wait;
     use netmetrics::{LocalEndpoint, Protocol, SocketOwnerCache, SocketOwnerSnapshot};
 
     use super::socket_table::{fresh_socket_owner, lookup_without_scan, WithoutScan};
     use super::Ownership;
+
+    /// The refresh interval of the caches under test, which is the shared cache's.
+    const REFRESH: Duration = Duration::from_millis(250);
 
     fn local(port: u16) -> LocalEndpoint {
         LocalEndpoint {
@@ -762,7 +764,7 @@ mod reply_path_tests {
     #[test]
     fn a_lookup_blocks_only_for_a_scan_it_will_run_or_wait_for() {
         let scans = AtomicUsize::new(0);
-        let cache = SocketOwnerCache::with_scanner(DEFAULT_REFRESH, |_| {
+        let cache = SocketOwnerCache::with_scanner(REFRESH, |_| {
             scans.fetch_add(1, Ordering::Relaxed);
             let mut owners = SocketOwnerSnapshot::default();
             owners.insert_udp(local(50_000), 7);
@@ -815,14 +817,14 @@ mod reply_path_tests {
     #[test]
     fn a_handed_off_lookup_never_waits_for_the_refresh_interval() {
         let scans = AtomicUsize::new(0);
-        let cache = SocketOwnerCache::with_scanner(DEFAULT_REFRESH, |_| {
+        let cache = SocketOwnerCache::with_scanner(REFRESH, |_| {
             scans.fetch_add(1, Ordering::Relaxed);
             SocketOwnerSnapshot::default()
         });
         // This scan takes the slot but predates the query, so it cannot say
         // whether the client's socket, bound later, is open.
         let _ = cache.owner(Protocol::Udp, local(50_001), Instant::now(), Wait::Never);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
         let received_at = Instant::now();
 
         let started = Instant::now();
@@ -831,7 +833,7 @@ mod reply_path_tests {
             Some(Ownership::NotFound)
         );
         assert!(
-            started.elapsed() < DEFAULT_REFRESH / 2,
+            started.elapsed() < REFRESH / 2,
             "the lookup scanned at once: {:?}",
             started.elapsed()
         );

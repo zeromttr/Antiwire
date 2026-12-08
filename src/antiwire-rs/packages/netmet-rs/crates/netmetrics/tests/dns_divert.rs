@@ -23,8 +23,9 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use netmetrics::dns_divert::{self, DIVERT_CHECK_INTERVAL, DivertEvent, DnsDivert};
+use netmetrics::dns_divert::{self, DivertEvent, DnsDivert};
 use netmetrics_core::test_support::{dns_message, dns_over_tcp};
+use netmetrics_sys::DIVERT_CHECK_INTERVAL;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};

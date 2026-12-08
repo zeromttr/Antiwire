@@ -99,7 +99,7 @@ pub fn linux_dns_divert_list_args() -> [&'static str; 4] {
 pub const LINUX_NFT_PATHS: [&str; 3] = ["/usr/sbin/nft", "/usr/bin/nft", "/sbin/nft"];
 
 /// The chain the iptables form of the Linux divert keeps in the `nat` and `filter` tables.
-pub const LINUX_IPTABLES_DIVERT_CHAIN: &str = "ANTIWIRE_DNS";
+const LINUX_IPTABLES_DIVERT_CHAIN: &str = "ANTIWIRE_DNS";
 
 /// The directories distributions install the iptables programs in, tried in this order.
 ///

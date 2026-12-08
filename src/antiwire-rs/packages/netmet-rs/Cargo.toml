@@ -22,8 +22,6 @@ repository = "https://github.com/zeromttr/netmet"
 netmetrics-core = { version = "0.1.0", path = "crates/netmetrics-core" }
 netmetrics-sys = { version = "0.1.0", path = "crates/netmetrics-sys" }
 hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [workspace.lints.rust]

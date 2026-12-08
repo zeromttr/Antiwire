@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 const PAYLOAD_LEN: usize = 64 * 1024;
 const WAIT: Duration = Duration::from_secs(8);
 
@@ -31,22 +33,19 @@ fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {
 }
 
 /// Starts `builder`'s collector with short intervals, so a test sees its own traffic
-/// quickly, and returns it with every event it reports but the interface samples, which no
-/// test here reads and which would bury the rest of a failure's event list.
+/// quickly, and returns it with every event it reports.
 fn start(builder: CollectorBuilder) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
     let events = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&events);
     let mut collector = builder
         .session_name(format!("netmetrics-linux-test-{}", std::process::id()))
         .coalesce_interval_ms(25)
-        .poll_interval_ms(100)
+        .poll_interval_ms(250)
         .build()
         .expect("collector");
     collector
-        .start(Box::new(move |event| {
-            if !matches!(event, FlowEvent::Interface(_)) {
-                captured.lock().expect("events").push(event);
-            }
+        .start(common::each_event(move |event: FlowEvent| {
+            captured.lock().expect("events").push(event);
         }))
         .expect("start");
     (collector, events)
@@ -86,13 +85,16 @@ fn assert_ebpf_was_used(events: &[FlowEvent]) {
 fn elevated_ebpf_observes_successful_tcp_send() {
     let accounting_object = std::env::var_os("NETMETRICS_BPF_OBJECT")
         .expect("NETMETRICS_BPF_OBJECT must name the compiled accounting object");
-    let dns_filter_object = std::env::var_os("NETMETRICS_DNS_FILTER_OBJECT")
-        .expect("NETMETRICS_DNS_FILTER_OBJECT must name the compiled DNS filter object");
-    assert!(std::path::Path::new(&accounting_object).is_file());
-    assert!(std::path::Path::new(&dns_filter_object).is_file());
+    let accounting_object = Path::new(&accounting_object);
+    assert!(accounting_object.is_file());
+    assert!(
+        accounting_object
+            .with_file_name("dns_filter.bpf.o")
+            .is_file(),
+        "the compiled DNS filter object must be beside the accounting object"
+    );
 
-    let (mut collector, events) =
-        start(Collector::builder().ignore_loopback(false).dns_hints(true));
+    let (mut collector, events) = start(Collector::builder().ignore_loopback(false));
     thread::sleep(Duration::from_millis(750));
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
@@ -150,10 +152,10 @@ fn elevated_ebpf_observes_successful_tcp_send() {
     );
 }
 
-/// Starts `builder`'s collector and waits for its eBPF source, which is ready once it
-/// publishes endpoint ownership.
+/// Starts `builder`'s collector without DNS capture, which these tests are not about, and
+/// waits for its eBPF source, which is ready once it publishes endpoint ownership.
 fn start_ebpf(builder: CollectorBuilder) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
-    let (collector, events) = start(builder);
+    let (collector, events) = start(builder.dns_hints(false));
     wait_until(WAIT, endpoint_owner::available);
     assert!(
         endpoint_owner::available(),
@@ -758,7 +760,9 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
     );
     let _remove = RemoveInstalled(&object);
 
-    let (mut collector, events) = start(Collector::builder().ignore_loopback(false));
+    // No DNS capture: the directory the object is installed in has no DNS filter object.
+    let (mut collector, events) =
+        start(Collector::builder().ignore_loopback(false).dns_hints(false));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
     let server_port = listener.local_addr().expect("server address").port();
     let client = TcpStream::connect((Ipv4Addr::LOCALHOST, server_port)).expect("connect");
@@ -816,7 +820,7 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
     wait_until(WAIT, || {
         !close_positions(&events.lock().expect("events"), listed).is_empty()
     });
-    let restarts = collector.stats().backend_restarts;
+    let restarts = collector.backend_restarts();
     collector.stop().expect("stop");
 
     let events = events.lock().expect("events");

@@ -24,7 +24,7 @@ pub fn mutate(mut bytes: Vec<u8>, edits: &[(usize, u8)], keep: usize) -> Vec<u8>
 ///
 /// Panics when a label is longer than 255 bytes.
 #[must_use]
-pub fn dns_name(name: &str) -> Vec<u8> {
+pub(crate) fn dns_name(name: &str) -> Vec<u8> {
     let mut encoded = Vec::new();
     for label in name.split('.') {
         encoded.push(u8::try_from(label.len()).expect("label fits a length byte"));

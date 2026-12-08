@@ -2,7 +2,7 @@
 
 use super::{FlowEntry, FlowTable, UpsertOutcome};
 use crate::socket::wildcards_covering;
-use crate::{FlowKey, FlowMeta, FlowRecord, FlowState, ProcessIdentity, Protocol, SocketCookie};
+use crate::{FlowKey, FlowMeta, FlowRecord, ProcessIdentity, Protocol, SocketCookie};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ impl FlowTable {
     ///
     /// When `cookie` contradicts the cookie already stored for `key`, the tuple has been
     /// recycled onto a different socket: the previous row is closed and returned as
-    /// [`UpsertOutcome::superseded`], and a zeroed row takes its place.
+    /// [`UpsertOutcome::superseded`], and a new row takes its place.
     pub fn open(
         &mut self,
         key: FlowKey,
@@ -20,7 +20,7 @@ impl FlowTable {
         cookie: Option<SocketCookie>,
         timestamp: u64,
     ) -> UpsertOutcome {
-        let superseded = self.take_superseded(key, cookie, timestamp);
+        let superseded = self.take_superseded(key, cookie);
         if superseded.is_none() && self.entries.contains_key(&key) {
             let generation = self.next_generation();
             if let Some(entry) = self.entries.get_mut(&key) {
@@ -43,9 +43,7 @@ impl FlowTable {
                     }
                     meta.open_ts = open_ts;
                 }
-                entry.last_seen_ts = entry.last_seen_ts.max(timestamp);
                 entry.generation = generation;
-                let identity_generation = entry.identity_generation;
                 self.record_access(key, generation);
                 return UpsertOutcome {
                     key,
@@ -54,7 +52,6 @@ impl FlowTable {
                     cookie_learned,
                     evicted: None,
                     superseded: None,
-                    identity_generation,
                 };
             }
         }
@@ -72,18 +69,11 @@ impl FlowTable {
                     process,
                     open_ts: timestamp,
                     cookie,
-                    if_index: None,
                 }),
-                bytes_sent: 0,
-                bytes_received: 0,
-                last_seen_ts: timestamp,
                 generation,
-                identity_generation: generation,
-                interface_bound: false,
                 finishing: false,
             },
         );
-        self.ordered_keys.insert(key);
         self.record_access(key, generation);
         UpsertOutcome {
             key,
@@ -92,7 +82,6 @@ impl FlowTable {
             cookie_learned: false,
             evicted,
             superseded,
-            identity_generation: generation,
         }
     }
 
@@ -125,17 +114,13 @@ impl FlowTable {
         &mut self,
         key: FlowKey,
         cookie: Option<SocketCookie>,
-        timestamp: u64,
     ) -> Option<FlowRecord> {
         let incoming = cookie?;
         let stored = self.entries.get(&key)?.meta.cookie?;
         if !stored.contradicts(incoming) {
             return None;
         }
-        self.entries.remove(&key).map(|mut entry| {
-            entry.last_seen_ts = entry.last_seen_ts.max(timestamp);
-            entry.record(key, FlowState::Closed)
-        })
+        self.entries.remove(&key).map(|entry| entry.record(key))
     }
 
     pub(super) fn cookie_contradicts_stored(
@@ -159,7 +144,6 @@ impl FlowTable {
         protocol: Protocol,
         local_addr: IpAddr,
         local_port: u16,
-        timestamp: u64,
         cookie: Option<SocketCookie>,
     ) -> Vec<FlowRecord> {
         let keys: Vec<FlowKey> = self
@@ -184,7 +168,7 @@ impl FlowTable {
             })
             .collect();
         keys.into_iter()
-            .filter_map(|key| self.close(&key, timestamp))
+            .filter_map(|key| self.close(&key))
             .collect()
     }
 
@@ -194,14 +178,13 @@ impl FlowTable {
     ///
     /// Returns the key the flow is tracked under the first time, and `None` for a flow that
     /// is untracked or already finishing, so a caller reports the change once.
-    pub fn finish(&mut self, key: &FlowKey, timestamp: u64) -> Option<FlowKey> {
+    pub fn finish(&mut self, key: &FlowKey) -> Option<FlowKey> {
         let key = self.resolve_existing_key(*key);
         let entry = self.entries.get_mut(&key)?;
         if entry.finishing {
             return None;
         }
         entry.finishing = true;
-        entry.last_seen_ts = entry.last_seen_ts.max(timestamp);
         Some(key)
     }
 
@@ -224,24 +207,18 @@ impl FlowTable {
     }
 
     /// Removes and returns a terminal record for a flow.
-    pub fn close(&mut self, key: &FlowKey, timestamp: u64) -> Option<FlowRecord> {
+    pub fn close(&mut self, key: &FlowKey) -> Option<FlowRecord> {
         let key = self.resolve_existing_key(*key);
-        let closed = self.entries.remove(&key).map(|mut entry| {
-            entry.last_seen_ts = entry.last_seen_ts.max(timestamp);
-            entry.record(key, FlowState::Closed)
-        });
-        if closed.is_some() {
-            self.ordered_keys.remove(&key);
-        }
-        closed
+        self.entries.remove(&key).map(|entry| entry.record(key))
     }
 
     /// Removes every active flow and returns terminal records in deterministic key order.
     #[doc(hidden)]
-    pub fn close_all(&mut self, timestamp: u64) -> Vec<FlowRecord> {
-        let keys: Vec<_> = self.ordered_keys.iter().copied().collect();
+    pub fn close_all(&mut self) -> Vec<FlowRecord> {
+        let mut keys: Vec<_> = self.entries.keys().copied().collect();
+        keys.sort_unstable();
         keys.into_iter()
-            .filter_map(|key| self.close(&key, timestamp))
+            .filter_map(|key| self.close(&key))
             .collect()
     }
 }

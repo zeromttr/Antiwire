@@ -19,7 +19,6 @@ mod etw_names;
 #[allow(missing_docs)]
 pub mod expiring_map;
 mod flow;
-mod ip_cache;
 mod ip_packet;
 mod process;
 mod socket;
@@ -30,30 +29,29 @@ pub mod test_support;
 mod time;
 mod types;
 
-pub use clock_lag::{ClockLag, ClockLagGauge};
+pub use clock_lag::ClockLag;
+#[doc(hidden)]
+pub use clock_lag::ClockLagGauge;
+#[doc(hidden)]
 pub use coalescer::IngressCoalescer;
-pub use dns::{
-    DnsHint, DnsHintAt, DnsHintMap, DnsHintProvenance, NearestHint, ResolvedDnsHint,
-    normalize_dns_name,
-};
-
-pub use dns_caller::{
-    DnsCallerObservation, DnsCallerRecovery, DnsCallerRecoveryStats, DnsCallerResolution,
-    DnsEventKind,
-};
+#[doc(hidden)]
+pub use dns::normalize_dns_name;
+pub use dns::{DnsHintAt, DnsHintMap, NearestHint};
+#[doc(hidden)]
+pub use dns_caller::{DnsCallerObservation, DnsCallerRecovery, DnsCallerResolution, DnsEventKind};
+pub use dns_divert::DivertEvent;
+#[doc(hidden)]
 pub use dns_divert::{
-    DivertEvent, DivertReport, LINUX_DNS_DIVERT_EXEMPT_MARK, LINUX_IPTABLES_DIRS,
-    LINUX_IPTABLES_DIVERT_CHAIN, LINUX_IPTABLES_DIVERT_TABLES, LINUX_NFT_PATHS,
-    LinuxIptablesFamily, MACOS_DNS_DIVERT_ANCHOR, MacosPfctlCommand, linux_dns_divert_disable_args,
-    linux_dns_divert_install_args, linux_dns_divert_list_args, linux_dns_divert_ruleset,
-    linux_iptables_divert_install_args, linux_iptables_divert_remove_args,
-    linux_iptables_divert_rules, linux_iptables_divert_save_args, linux_iptables_divert_script,
-    macos_dns_divert_rules,
+    DivertReport, LINUX_DNS_DIVERT_EXEMPT_MARK, LINUX_IPTABLES_DIRS, LINUX_IPTABLES_DIVERT_TABLES,
+    LINUX_NFT_PATHS, LinuxIptablesFamily, MACOS_DNS_DIVERT_ANCHOR, MacosPfctlCommand,
+    linux_dns_divert_disable_args, linux_dns_divert_install_args, linux_dns_divert_list_args,
+    linux_dns_divert_ruleset, linux_iptables_divert_install_args,
+    linux_iptables_divert_remove_args, linux_iptables_divert_rules,
+    linux_iptables_divert_save_args, linux_iptables_divert_script, macos_dns_divert_rules,
 };
-pub use dns_parse::{
-    canonicalize_ip, ip_aliases, parse_dns_result_addresses, parse_dns_result_addresses_with_ttl,
-    parse_dns_result_text,
-};
+pub use dns_parse::canonicalize_ip;
+#[doc(hidden)]
+pub use dns_parse::parse_dns_result_addresses_with_ttl;
 #[doc(hidden)]
 pub use dns_stream::DnsStreamReassembler;
 #[doc(hidden)]
@@ -64,20 +62,21 @@ pub use dns_transaction::{
 pub use error::MetricsError;
 pub use etw_names::{ETW_LOGGER_LIMIT, ETW_LOGGER_PREFIX, EtwLoggerNames, has_owned_prefix};
 #[doc(hidden)]
-pub use flow::FlowSnapshotSeed;
-pub use flow::{FlowTable, FlowTableStats, UpsertOutcome};
-pub use ip_cache::IpCache;
+pub use flow::{FlowTable, UpsertOutcome};
 #[doc(hidden)]
 pub use ip_packet::{IpTransport, locate_transport};
+#[doc(hidden)]
 pub use process::{ProcessTable, StopOutcome};
-pub use socket::{
-    EndpointOwner, LocalEndpoint, Ownership, SocketCount, SocketOwnerSnapshot, unspecified_address,
-};
+#[doc(hidden)]
+pub use socket::unspecified_address;
+pub use socket::{EndpointOwner, LocalEndpoint, Ownership, SocketCount, SocketOwnerSnapshot};
+#[doc(hidden)]
 pub use tcp_state::TcpState;
 pub use time::unix_now_ms;
+#[doc(hidden)]
+pub use types::FlowRecord;
 pub use types::{
     ByteDelta, CookieSource, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsFlushStats,
-    DnsQueryEvent, DnsResolutionAttribution, FlowEvent, FlowKey, FlowMeta, FlowRecord,
-    FlowSnapshot, FlowState, InterfaceStats, OwnerDisagreement, OwnerEvidenceStats,
-    ProcessIdentity, ProcessInfo, Protocol, SocketCookie, TcpPidAttributionSample,
+    DnsQueryEvent, DnsResolutionAttribution, FlowEvent, FlowKey, FlowMeta, OwnerDisagreement,
+    OwnerEvidenceStats, ProcessIdentity, ProcessInfo, Protocol, SocketCookie,
 };

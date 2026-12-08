@@ -2,9 +2,9 @@
 
 use super::dns_flush::DnsFlusher;
 use super::session::{
-    ProcessingWorker, RunningTrace, SessionOwners, TraceStartError, classify_trace_error,
-    etw_trace_properties, failed_start_may_own_session, report_decode_error_once,
-    start_clearing_stale_session, stop_stale_session,
+    ProcessingWorker, RunningTrace, SIDE_TRACE_BUFFER_MB, SessionOwners, TraceStartError,
+    classify_trace_error, etw_trace_properties, failed_start_may_own_session,
+    report_decode_error_once, start_clearing_stale_session, stop_stale_session,
 };
 use crate::filetime::filetime_to_unix_ms;
 use ferrisetw::EventRecord;
@@ -13,14 +13,13 @@ use ferrisetw::provider::{EventFilter, Provider};
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{
-    DnsCallerIdentity, DnsCallerObservation, DnsCallerRecovery, DnsCallerRecoveryStats,
-    DnsCorrelationId, DnsEventKind, DnsQueryEvent, parse_dns_result_addresses_with_ttl,
-    unix_now_ms,
+    DnsCallerIdentity, DnsCallerObservation, DnsCallerRecovery, DnsCorrelationId, DnsEventKind,
+    DnsQueryEvent, parse_dns_result_addresses_with_ttl, unix_now_ms,
 };
-use netmetrics_sys::{BackendConfig, BackendError, BackendEvent, EventSink};
+use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 
 const DNS_CLIENT_GUID: &str = "1c95126e-7eea-49a9-a3fe-a378b03ddb4d";
 
@@ -59,46 +58,6 @@ pub(super) const DNS_CLIENT_EVENT_IDS: [u16; 25] = [
     3023, // initiating resolver operation
 ];
 
-static DNS_CALLER_RECOVERED: AtomicU64 = AtomicU64::new(0);
-static DNS_CALLER_AMBIGUOUS: AtomicU64 = AtomicU64::new(0);
-static DNS_CALLER_UNMATCHED: AtomicU64 = AtomicU64::new(0);
-static DNS_CALLER_EXPIRATIONS: AtomicU64 = AtomicU64::new(0);
-static DNS_CALLER_EVICTIONS: AtomicU64 = AtomicU64::new(0);
-static DNS_CALLER_RETAINED: AtomicU64 = AtomicU64::new(0);
-
-/// Cumulative DNS answer-caller recovery counters for the current trace.
-#[must_use]
-pub fn dns_caller_recovery_stats() -> DnsCallerRecoveryStats {
-    DnsCallerRecoveryStats {
-        recovered: DNS_CALLER_RECOVERED.load(Ordering::Relaxed),
-        ambiguous: DNS_CALLER_AMBIGUOUS.load(Ordering::Relaxed),
-        unmatched_completions: DNS_CALLER_UNMATCHED.load(Ordering::Relaxed),
-        expirations: DNS_CALLER_EXPIRATIONS.load(Ordering::Relaxed),
-        capacity_evictions: DNS_CALLER_EVICTIONS.load(Ordering::Relaxed),
-        retained: DNS_CALLER_RETAINED.load(Ordering::Relaxed),
-    }
-}
-
-/// Clears the recovery counters so a new trace starts from zero.
-fn reset_dns_caller_stats() {
-    DNS_CALLER_RECOVERED.store(0, Ordering::Relaxed);
-    DNS_CALLER_AMBIGUOUS.store(0, Ordering::Relaxed);
-    DNS_CALLER_UNMATCHED.store(0, Ordering::Relaxed);
-    DNS_CALLER_EXPIRATIONS.store(0, Ordering::Relaxed);
-    DNS_CALLER_EVICTIONS.store(0, Ordering::Relaxed);
-    DNS_CALLER_RETAINED.store(0, Ordering::Relaxed);
-}
-
-fn sync_dns_caller_stats(recovery: &DnsCallerRecovery) {
-    let stats = recovery.stats();
-    DNS_CALLER_RECOVERED.store(stats.recovered, Ordering::Relaxed);
-    DNS_CALLER_AMBIGUOUS.store(stats.ambiguous, Ordering::Relaxed);
-    DNS_CALLER_UNMATCHED.store(stats.unmatched_completions, Ordering::Relaxed);
-    DNS_CALLER_EXPIRATIONS.store(stats.expirations, Ordering::Relaxed);
-    DNS_CALLER_EVICTIONS.store(stats.capacity_evictions, Ordering::Relaxed);
-    DNS_CALLER_RETAINED.store(stats.retained, Ordering::Relaxed);
-}
-
 /// A running DNS-Client trace and the thread that flushes it on request.
 pub(super) struct DnsTrace {
     // Declared first so it stops flushing before the session it names is stopped.
@@ -127,14 +86,12 @@ impl DnsTrace {
 ///
 /// Shares the kernel session's failure mode: the name outlives the process that registered it.
 pub(super) fn start_dns_trace(
-    config: &BackendConfig,
     name: &str,
     owners: &SessionOwners,
     sink: &EventSink,
 ) -> Result<DnsTrace, BackendError> {
-    let trace =
-        start_clearing_stale_session(owners, name, || build_dns_trace(config, name, owners, sink))
-            .map_err(|detail| classify_trace_error("DNS-Client ETW", &detail))?;
+    let trace = start_clearing_stale_session(owners, name, || build_dns_trace(name, owners, sink))
+        .map_err(|detail| classify_trace_error("DNS-Client ETW", &detail))?;
     Ok(DnsTrace {
         flusher: DnsFlusher::start(name),
         trace,
@@ -142,7 +99,6 @@ pub(super) fn start_dns_trace(
 }
 
 fn build_dns_trace(
-    config: &BackendConfig,
     name: &str,
     owners: &SessionOwners,
     sink: &EventSink,
@@ -150,7 +106,6 @@ fn build_dns_trace(
     let decode_errors = Arc::new(AtomicU64::new(0));
     let callback_errors = Arc::clone(&decode_errors);
     let sink = sink.clone();
-    reset_dns_caller_stats();
     let mut recovery = DnsCallerRecovery::default();
     let callback = move |record: &EventRecord, locator: &SchemaLocator| match decode_dns_events(
         record,
@@ -170,7 +125,7 @@ fn build_dns_trace(
         .build();
     let started = UserTrace::new()
         .named(name.to_owned())
-        .set_trace_properties(etw_trace_properties((config.buffer_mb / 4).max(1)))
+        .set_trace_properties(etw_trace_properties(SIDE_TRACE_BUFFER_MB))
         .enable(provider)
         .start();
     let (trace, handle) = match started {
@@ -265,11 +220,7 @@ fn decode_dns_events(
         query_blob,
     };
     let query_event = DnsQueryEvent {
-        event_id: Some(event_id),
-        event_version: Some(record.version()),
         name: query.clone(),
-        query_type,
-        status,
         caller,
         correlation,
         timestamp,
@@ -285,8 +236,6 @@ fn decode_dns_events(
         emit_dns_recovery(
             recovery,
             kind,
-            event_id,
-            record.version(),
             query,
             query_type,
             status,
@@ -321,8 +270,6 @@ fn decode_dns_events(
     emit_dns_recovery(
         recovery,
         DnsEventKind::Completion,
-        event_id,
-        record.version(),
         query,
         query_type,
         status,
@@ -349,8 +296,6 @@ fn dns_event_kind(event_id: u16) -> Option<DnsEventKind> {
 fn emit_dns_recovery(
     recovery: &mut DnsCallerRecovery,
     kind: DnsEventKind,
-    event_id: u16,
-    event_version: u8,
     name: String,
     query_type: u16,
     status: u32,
@@ -363,8 +308,6 @@ fn emit_dns_recovery(
 ) {
     let observation = DnsCallerObservation {
         kind,
-        event_id,
-        event_version,
         name,
         query_type,
         status,
@@ -383,7 +326,6 @@ fn emit_dns_recovery(
             timestamp: resolution.observed_at,
         });
     }
-    sync_dns_caller_stats(recovery);
 }
 
 pub(super) fn classify_dns_caller(
@@ -408,9 +350,4 @@ pub(super) fn classify_dns_caller(
         requesting_pid: requesting_pid.filter(|pid| *pid > 0),
         resolver_pid: None,
     }
-}
-
-#[cfg(test)]
-pub(super) fn split_dns_answers(results: &str) -> Vec<String> {
-    netmetrics_core::parse_dns_result_text(results).0
 }

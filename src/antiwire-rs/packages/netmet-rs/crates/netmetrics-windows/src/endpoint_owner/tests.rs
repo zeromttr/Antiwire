@@ -1,5 +1,5 @@
 use super::*;
-use netmetrics_core::Protocol;
+use netmetrics_core::{EndpointOwner, Protocol};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 

@@ -59,7 +59,6 @@ pub(super) fn read_process(proc_root: &Path, pid: u32) -> Option<ProcessReading>
 
 /// What an exit record says about a process `/proc` no longer describes: its name and
 /// start time, without the executable path that only `/proc/<pid>/exe` held.
-#[cfg(feature = "ebpf")]
 pub(super) fn exited_process(
     proc_root: &Path,
     name: &str,
@@ -86,7 +85,6 @@ pub(super) fn exited_process(
 /// value (`nsec_to_clock_t` in `do_task_stat`, `fs/proc/array.c`), dropping the fraction
 /// of a tick; where a tick is not a whole number of nanoseconds it rounds another way,
 /// and the answer here is `None`.
-#[cfg(feature = "ebpf")]
 pub(super) fn boottime_ticks(start_boottime_ns: u64) -> Option<u64> {
     const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
     let ticks_per_second = clock_ticks_per_second()?;

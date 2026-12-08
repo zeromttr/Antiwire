@@ -82,11 +82,7 @@ fn assert_reconciles_delivery_order(order: DeliveryOrder, caller_pid: u32) {
     );
     let now = OffsetDateTime::now_utc();
     let query = DnsQueryEvent {
-        event_id: None,
-        event_version: None,
         name: "race.test".to_owned(),
-        query_type: 1,
-        status: 0,
         caller: DnsCallerIdentity {
             logging_pid: None,
             requesting_pid: Some(caller_pid),
@@ -188,11 +184,7 @@ fn query_event(
     timestamp_ms: u64,
 ) -> DnsQueryEvent {
     DnsQueryEvent {
-        event_id: None,
-        event_version: None,
         name: domain.to_owned(),
-        query_type: 1,
-        status: 0,
         caller: DnsCallerIdentity {
             logging_pid,
             requesting_pid: Some(requesting_pid),
@@ -1268,11 +1260,7 @@ fn correlates_blocked_dns_to_etw_caller() {
 
     // ETW event: ClientPID = 5555, Dnscache PID = 1000
     correlator.record_query(&DnsQueryEvent {
-        event_id: None,
-        event_version: None,
         name: "malware.test".to_owned(),
-        query_type: 1,
-        status: 0,
         caller: DnsCallerIdentity {
             logging_pid: None,
             requesting_pid: Some(5555),
@@ -1296,11 +1284,7 @@ fn distinct_callers_for_same_domain_dedup_separately() {
         .expect("current timestamp is non-negative and fits in milliseconds");
 
     correlator.record_query(&DnsQueryEvent {
-        event_id: None,
-        event_version: None,
         name: "blocked.test".to_owned(),
-        query_type: 1,
-        status: 0,
         caller: DnsCallerIdentity {
             logging_pid: None,
             requesting_pid: Some(1111),
@@ -1311,11 +1295,7 @@ fn distinct_callers_for_same_domain_dedup_separately() {
     });
 
     correlator.record_query(&DnsQueryEvent {
-        event_id: None,
-        event_version: None,
         name: "blocked.test".to_owned(),
-        query_type: 1,
-        status: 0,
         caller: DnsCallerIdentity {
             logging_pid: None,
             requesting_pid: Some(2222),

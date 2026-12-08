@@ -2483,7 +2483,6 @@ dependencies = [
  "netmetrics-macos",
  "netmetrics-sys",
  "netmetrics-windows",
- "serde",
 ]
 
 [[package]]
@@ -2491,7 +2490,6 @@ name = "netmetrics-core"
 version = "0.1.0"
 dependencies = [
  "hickory-proto",
- "serde",
 ]
 
 [[package]]

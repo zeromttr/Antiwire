@@ -1,26 +1,23 @@
 use crate::config::{CollectorBuilder, CollectorConfig};
-mod publication;
 mod reconcile;
 mod supervisor;
 #[cfg(test)]
 use netmetrics_core::DnsResolutionAttribution;
 use netmetrics_core::unix_now_ms;
 use netmetrics_core::{
-    DegradeReason, FlowEvent, FlowKey, FlowSnapshot, FlowTable, IngressCoalescer, MetricsError,
-    ProcessTable,
+    DegradeReason, FlowEvent, FlowTable, IngressCoalescer, MetricsError, ProcessTable,
 };
 #[cfg(test)]
 use netmetrics_sys::BackendEvent;
 use netmetrics_sys::{
-    Backend, BackendConfig, BackendError, EventSink, OrderedIngress, StopFlag, WakeState,
+    Backend, BackendConfig, BackendError, EventSink, MAX_FLOWS, OrderedIngress, StopFlag, WakeState,
 };
-use publication::{SnapshotPublisher, flush_batch, flush_full_batches, publish_snapshot};
 #[cfg(test)]
 use reconcile::effective_dns_ttl;
 use reconcile::{OpenFallbacks, process_backend_event};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use supervisor::{BackendRun, spawn_backend};
@@ -30,71 +27,29 @@ const MAX_BACKEND_BACKOFF: Duration = Duration::from_secs(30);
 /// A backend that ran this long before failing is not in a crash loop, so the
 /// next restart waits only the configured base delay.
 const BACKEND_STABLE_UPTIME: Duration = Duration::from_secs(60);
+/// Name of the collector's worker thread.
+const WORKER_THREAD_NAME: &str = "netmetrics-collector";
+/// Capacity of the non-blocking native data ingress queue.
+const INGRESS_CAPACITY: usize = 8_192;
+/// Capacity of the lifecycle reserve beside it, which byte bursts cannot fill.
+const INGRESS_CONTROL_CAPACITY: usize = 1_024;
+/// Most native events processed before the collector checks its timers and drains again.
+const INGRESS_DRAIN_BATCH: usize = 1_024;
+/// Most events delivered in one consumer call.
+const BATCH_SIZE: usize = 256;
+/// Pending bytes at which one flow is flushed before the coalescing interval ends.
+const COALESCE_BYTE_THRESHOLD: u64 = 1024 * 1024;
 
 pub(crate) type BackendFactory = Arc<dyn Fn() -> Box<dyn Backend> + Send + Sync>;
 
 /// Consumer of normalized flow events.
 pub trait FlowConsumer: Send + 'static {
-    /// Handles one event. The default batch implementation calls this method.
-    fn on_event(&mut self, event: FlowEvent);
-
-    /// Handles a bounded event batch. Override to reduce downstream lock traffic.
-    fn on_batch(&mut self, events: &[FlowEvent]) {
-        for event in events {
-            self.on_event(event.clone());
-        }
-    }
-
-    /// Consumes events from a reusable collector-owned buffer.
+    /// Takes a bounded batch of events, in order.
     ///
-    /// The default preserves custom [`FlowConsumer::on_batch`] implementations. Consumers
-    /// that can take ownership may override this to avoid event clones.
-    fn on_batch_buffer(&mut self, events: &mut Vec<FlowEvent>) {
-        self.on_batch(events);
-        events.clear();
-    }
-}
-
-impl<F> FlowConsumer for F
-where
-    F: FnMut(FlowEvent) + Send + 'static,
-{
-    fn on_event(&mut self, event: FlowEvent) {
-        self(event);
-    }
-
-    fn on_batch_buffer(&mut self, events: &mut Vec<FlowEvent>) {
-        for event in events.drain(..) {
-            self(event);
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct SharedStats {
-    ingress_dropped: AtomicU64,
-    flow_evicted: AtomicU64,
-    backend_restarts: AtomicU64,
-    events_published: AtomicU64,
-}
-
-#[derive(Debug, Default)]
-struct SnapshotState {
-    generation: u64,
-    snapshot: FlowSnapshot,
-}
-
-/// Point-in-time collector operational counters.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct CollectorStats {
-    /// Native events discarded by the bounded ingress queue.
-    pub ingress_dropped: u64,
-    /// Flow rows evicted at the configured cap.
-    pub flow_evicted: u64,
-    /// Native session restarts initiated by the watchdog.
-    pub backend_restarts: u64,
-    /// Normalized events delivered to the consumer.
-    pub events_published: u64,
+    /// `events` is the collector's own buffer, which it fills again for the next batch.
+    /// Drain it to take the events without cloning them. The collector drops whatever is
+    /// left in it when this returns, so no event is handed over twice.
+    fn on_batch(&mut self, events: &mut Vec<FlowEvent>);
 }
 
 /// Owns one native backend, accounting state, watchdog, and consumer worker.
@@ -102,8 +57,8 @@ pub struct Collector {
     config: CollectorConfig,
     backend_factory: BackendFactory,
     stop: StopFlag,
-    snapshot: Arc<RwLock<SnapshotState>>,
-    stats: Arc<SharedStats>,
+    /// Native session restarts the watchdog has started.
+    backend_restarts: Arc<AtomicU64>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -113,7 +68,10 @@ impl std::fmt::Debug for Collector {
             .debug_struct("Collector")
             .field("config", &self.config)
             .field("running", &self.is_running())
-            .field("stats", &self.stats())
+            .field(
+                "backend_restarts",
+                &self.backend_restarts.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -129,8 +87,7 @@ impl Collector {
             config,
             backend_factory: backend_factory.unwrap_or_else(default_backend_factory),
             stop: StopFlag::new(),
-            snapshot: Arc::new(RwLock::new(SnapshotState::default())),
-            stats: Arc::new(SharedStats::default()),
+            backend_restarts: Arc::new(AtomicU64::new(0)),
             worker: None,
         }
     }
@@ -149,31 +106,18 @@ impl Collector {
         if let Some(worker) = self.worker.take() {
             worker.join().map_err(|_| MetricsError::ThreadPanic)?;
         }
-        let snapshot_generation = {
-            let mut state = write_lock(&self.snapshot);
-            state.generation = state.generation.wrapping_add(1);
-            state.generation
-        };
-        self.stop.reset();
+        // Each run has its own flag. A backend thread the last run left behind still holds
+        // that run's flag, which stays stopped.
+        self.stop = StopFlag::new();
         let config = self.config.clone();
         let factory = Arc::clone(&self.backend_factory);
         let stop = self.stop.clone();
-        let snapshot = Arc::clone(&self.snapshot);
-        let stats = Arc::clone(&self.stats);
-        let thread_name = format!("{}-collector", config.session_name);
+        let backend_restarts = Arc::clone(&self.backend_restarts);
         let worker = thread::Builder::new()
-            .name(thread_name)
+            .name(WORKER_THREAD_NAME.to_owned())
             .spawn(move || {
                 let _stop_guard = StopOnDrop(stop.clone());
-                collector_loop(
-                    &config,
-                    &factory,
-                    &stop,
-                    &snapshot,
-                    snapshot_generation,
-                    &stats,
-                    consumer,
-                );
+                collector_loop(&config, &factory, &stop, &backend_restarts, consumer);
             })
             .map_err(|error| MetricsError::Backend(error.to_string()))?;
         self.worker = Some(worker);
@@ -203,19 +147,10 @@ impl Collector {
                 .is_some_and(|worker| !worker.is_finished())
     }
 
-    /// Copies the latest lock-short flow snapshot.
-    pub fn snapshot_flows(&self) -> FlowSnapshot {
-        read_lock(&self.snapshot).snapshot.clone()
-    }
-
-    /// Reads operational counters without stopping collection.
-    pub fn stats(&self) -> CollectorStats {
-        CollectorStats {
-            ingress_dropped: self.stats.ingress_dropped.load(Ordering::Relaxed),
-            flow_evicted: self.stats.flow_evicted.load(Ordering::Relaxed),
-            backend_restarts: self.stats.backend_restarts.load(Ordering::Relaxed),
-            events_published: self.stats.events_published.load(Ordering::Relaxed),
-        }
+    /// Native session restarts the watchdog has started since this collector was built.
+    #[cfg(feature = "test-support")]
+    pub fn backend_restarts(&self) -> u64 {
+        self.backend_restarts.load(Ordering::Relaxed)
     }
 }
 
@@ -246,19 +181,9 @@ struct StopOnPanicConsumer {
 }
 
 impl FlowConsumer for StopOnPanicConsumer {
-    fn on_event(&mut self, event: FlowEvent) {
-        let _guard = StopOnPanic(&self.stop);
-        self.inner.on_event(event);
-    }
-
-    fn on_batch(&mut self, events: &[FlowEvent]) {
+    fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
         let _guard = StopOnPanic(&self.stop);
         self.inner.on_batch(events);
-    }
-
-    fn on_batch_buffer(&mut self, events: &mut Vec<FlowEvent>) {
-        let _guard = StopOnPanic(&self.stop);
-        self.inner.on_batch_buffer(events);
     }
 }
 
@@ -272,80 +197,62 @@ impl Drop for StopOnPanic<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_lines)]
 fn collector_loop(
     config: &CollectorConfig,
     factory: &BackendFactory,
     stop: &StopFlag,
-    snapshot: &Arc<RwLock<SnapshotState>>,
-    snapshot_generation: u64,
-    stats: &Arc<SharedStats>,
+    backend_restarts: &AtomicU64,
     consumer: Box<dyn FlowConsumer>,
 ) {
     let mut consumer = StopOnPanicConsumer {
         inner: consumer,
         stop: stop.clone(),
     };
-    let (data_capacity, control_capacity) = ingress_capacities(config.ingress_capacity);
     let (wake_sender, wake_receiver) = mpsc::sync_channel(1);
     let wake_state = WakeState::new();
     let ingress_dropped = Arc::new(AtomicU64::new(0));
     let (sink, mut ingress) = EventSink::ordered(
-        data_capacity,
-        control_capacity,
+        INGRESS_CAPACITY,
+        INGRESS_CONTROL_CAPACITY,
         wake_sender,
         wake_state.clone(),
         Arc::clone(&ingress_dropped),
     );
-    let sink = sink.with_native_capacity(config.max_flows);
     let backend_config = BackendConfig {
         session_name: config.session_name.clone(),
-        buffer_mb: config.buffer_mb,
         poll_interval_ms: config.poll_interval_ms,
         dns_hints: config.dns_hints,
     };
     let mut backend = spawn_backend(factory, &backend_config, &sink, stop.clone()).ok();
-    let interface_lookup = spawn_interface_lookup(sink.clone(), stop.clone());
     let mut restart_at = None;
     let mut consecutive_failures = 0_u32;
     let mut backend_terminal = false;
-    let mut flow_table = FlowTable::new(config.max_flows);
-    let process_capacity = config.max_flows.clamp(1024, 262_144);
-    let mut process_table = ProcessTable::new(config.process_grace_ms, process_capacity);
-    let mut coalescer =
-        IngressCoalescer::new(config.coalesce_interval_ms, config.coalesce_byte_threshold);
-    let mut batch = Vec::with_capacity(config.batch_size);
-    let mut batch_output = Vec::with_capacity(config.batch_size);
+    let mut flow_table = FlowTable::new(MAX_FLOWS);
+    let mut process_table = ProcessTable::new(config.process_grace_ms, MAX_FLOWS);
+    let mut coalescer = IngressCoalescer::new(config.coalesce_interval_ms, COALESCE_BYTE_THRESHOLD);
+    let mut batch = Vec::with_capacity(BATCH_SIZE);
+    let mut batch_output = Vec::with_capacity(BATCH_SIZE);
     let mut open_fallbacks = OpenFallbacks::default();
     let mut last_dropped = 0;
     let mut last_evicted = 0;
-    let mut last_snapshot = Instant::now();
     let mut last_batch_flush = Instant::now();
     let receive_timeout = Duration::from_millis(config.coalesce_interval_ms.clamp(1, 25));
     let maintenance_interval = Duration::from_millis(config.maintenance_interval_ms);
     let mut next_maintenance = next_deadline(Instant::now(), maintenance_interval);
-    let drain_budget = config.ingress_drain_batch_size.max(1);
-    let snapshot_publisher = SnapshotPublisher::new(
-        &config.session_name,
-        Arc::clone(snapshot),
-        snapshot_generation,
-    );
 
     while !stop.is_stop_requested() {
         let drained = drain_ingress(
             &mut ingress,
-            drain_budget,
+            INGRESS_DRAIN_BATCH,
             config,
             &mut flow_table,
             &mut process_table,
             &mut coalescer,
-            stats,
             &mut batch,
             &mut open_fallbacks,
-            interface_lookup.as_ref(),
         );
-        let ingress_backlogged = drained == drain_budget;
+        let ingress_backlogged = drained == INGRESS_DRAIN_BATCH;
 
         let timestamp = unix_now_ms();
         for (key, delta) in coalescer.drain_due(Instant::now()) {
@@ -355,34 +262,9 @@ fn collector_loop(
         let now = Instant::now();
         if now >= next_maintenance {
             process_table.sweep(timestamp);
-            publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, stats, &mut batch);
-            publish_eviction_report(&flow_table, &mut last_evicted, stats, &mut batch);
+            publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &mut batch);
+            publish_eviction_report(&flow_table, &mut last_evicted, &mut batch);
             next_maintenance = next_deadline(now, maintenance_interval);
-        }
-
-        // Keep the cumulative counter current even between reports. The
-        // degradation event itself is intentionally cadence-limited below.
-        stats
-            .ingress_dropped
-            .store(ingress_dropped.load(Ordering::Relaxed), Ordering::Relaxed);
-
-        if !ingress_backlogged
-            && last_snapshot.elapsed() >= Duration::from_millis(config.snapshot_interval_ms)
-        {
-            let accepted = snapshot_publisher.as_ref().map_or_else(
-                || {
-                    publish_snapshot(
-                        snapshot,
-                        snapshot_generation,
-                        flow_table.snapshot(timestamp),
-                    );
-                    true
-                },
-                |publisher| publisher.try_publish(&flow_table, timestamp),
-            );
-            if accepted {
-                last_snapshot = Instant::now();
-            }
         }
 
         let completed = backend
@@ -413,10 +295,8 @@ fn collector_loop(
                         &mut flow_table,
                         &mut process_table,
                         &mut coalescer,
-                        stats,
                         &mut batch,
                         &mut open_fallbacks,
-                        interface_lookup.as_ref(),
                     );
                     if drained == 0 {
                         break;
@@ -425,10 +305,10 @@ fn collector_loop(
                 for (key, delta) in coalescer.drain_all() {
                     batch.push(FlowEvent::Bytes(key, delta));
                 }
-                for record in flow_table.close_all(unix_now_ms()) {
+                for record in flow_table.close_all() {
                     batch.push(FlowEvent::Closed(record.key, record.meta));
                 }
-                process_table = ProcessTable::new(config.process_grace_ms, process_capacity);
+                process_table = ProcessTable::new(config.process_grace_ms, MAX_FLOWS);
                 if !stop.is_stop_requested() {
                     let retryable = match &result {
                         Ok(()) => true,
@@ -443,7 +323,7 @@ fn collector_loop(
                     );
                     batch.push(FlowEvent::Degraded { reason });
                     if retryable {
-                        stats.backend_restarts.fetch_add(1, Ordering::Relaxed);
+                        backend_restarts.fetch_add(1, Ordering::Relaxed);
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         restart_at = Some(next_deadline(
                             Instant::now(),
@@ -480,16 +360,10 @@ fn collector_loop(
             }
         }
         if drained > 0 {
-            flush_full_batches(
-                &mut batch,
-                &mut batch_output,
-                &mut consumer,
-                config.batch_size,
-                stats,
-            );
+            flush_full_batches(&mut batch, &mut batch_output, &mut consumer, BATCH_SIZE);
         }
         if last_batch_flush.elapsed() >= receive_timeout {
-            flush_batch(&mut batch, &mut consumer, stats);
+            flush_batch(&mut batch, &mut consumer);
             last_batch_flush = Instant::now();
         }
 
@@ -515,10 +389,8 @@ fn collector_loop(
             &mut flow_table,
             &mut process_table,
             &mut coalescer,
-            stats,
             &mut batch,
             &mut open_fallbacks,
-            interface_lookup.as_ref(),
         );
         if drained == 0 {
             break;
@@ -529,19 +401,9 @@ fn collector_loop(
     }
     let timestamp = unix_now_ms();
     process_table.sweep(timestamp);
-    publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, stats, &mut batch);
-    publish_eviction_report(&flow_table, &mut last_evicted, stats, &mut batch);
-    let timestamp = unix_now_ms();
-    if let Some(publisher) = snapshot_publisher {
-        publisher.finish(&flow_table, timestamp, snapshot);
-    } else {
-        publish_snapshot(
-            snapshot,
-            snapshot_generation,
-            flow_table.snapshot(timestamp),
-        );
-    }
-    flush_batch(&mut batch, &mut consumer, stats);
+    publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &mut batch);
+    publish_eviction_report(&flow_table, &mut last_evicted, &mut batch);
+    flush_batch(&mut batch, &mut consumer);
 }
 
 /// Delay before restarting a backend after its `failures`-th consecutive failure:
@@ -556,11 +418,6 @@ fn restart_backoff(base_ms: u64, failures: u32) -> Duration {
 
 fn next_deadline(now: Instant, interval: Duration) -> Instant {
     now.checked_add(interval).unwrap_or(now)
-}
-
-fn ingress_capacities(total: usize) -> (usize, usize) {
-    let control = (total / 8).clamp(64, 1_024).min(total.max(1));
-    (total.max(1), control)
 }
 
 /// Clears the wake flag, rechecks both ingress queues and any locally buffered
@@ -591,10 +448,8 @@ fn drain_ingress(
     flow_table: &mut FlowTable,
     process_table: &mut ProcessTable,
     coalescer: &mut IngressCoalescer,
-    stats: &SharedStats,
     batch: &mut Vec<FlowEvent>,
     open_fallbacks: &mut OpenFallbacks,
-    interface_lookup: Option<&InterfaceLookup>,
 ) -> usize {
     let mut drained = 0;
     while drained < budget {
@@ -602,16 +457,7 @@ fn drain_ingress(
             break;
         };
         if open_fallbacks.admit(&event) {
-            process_backend_event(
-                event,
-                config,
-                flow_table,
-                process_table,
-                coalescer,
-                stats,
-                batch,
-                interface_lookup,
-            );
+            process_backend_event(event, config, flow_table, process_table, coalescer, batch);
         }
         drained += 1;
     }
@@ -621,11 +467,9 @@ fn drain_ingress(
 fn publish_ingress_drop_report(
     ingress_dropped: &AtomicU64,
     last_dropped: &mut u64,
-    stats: &SharedStats,
     batch: &mut Vec<FlowEvent>,
 ) {
     let dropped = ingress_dropped.load(Ordering::Relaxed);
-    stats.ingress_dropped.store(dropped, Ordering::Relaxed);
     if dropped > *last_dropped {
         let delta = dropped - *last_dropped;
         *last_dropped = dropped;
@@ -638,11 +482,9 @@ fn publish_ingress_drop_report(
 fn publish_eviction_report(
     flow_table: &FlowTable,
     last_evicted: &mut u64,
-    stats: &SharedStats,
     batch: &mut Vec<FlowEvent>,
 ) {
-    let evicted = flow_table.stats().evicted;
-    stats.flow_evicted.store(evicted, Ordering::Relaxed);
+    let evicted = flow_table.evicted();
     if evicted > *last_evicted {
         let delta = evicted - *last_evicted;
         *last_evicted = evicted;
@@ -652,115 +494,47 @@ fn publish_eviction_report(
     }
 }
 
-fn request_interface(lookup: Option<&InterfaceLookup>, key: FlowKey, generation: u64) {
-    if let Some(lookup) = lookup {
-        lookup.request(key, generation);
+fn flush_full_batches(
+    batch: &mut Vec<FlowEvent>,
+    output: &mut Vec<FlowEvent>,
+    consumer: &mut dyn FlowConsumer,
+    batch_size: usize,
+) {
+    let complete = (batch.len() / batch_size) * batch_size;
+    if complete == 0 {
+        return;
     }
-}
-
-/// Interface lookups a test recorder has seen requested.
-type RecordedRequests = std::sync::Arc<std::sync::Mutex<Vec<(FlowKey, u64)>>>;
-
-struct InterfaceLookup {
-    #[cfg(all(windows, feature = "windows"))]
-    inner: Option<netmetrics_windows::InterfaceEstimator>,
-    recorded: Option<RecordedRequests>,
-}
-
-impl InterfaceLookup {
-    fn request(&self, key: FlowKey, generation: u64) {
-        if let Some(recorded) = &self.recorded
-            && let Ok(mut requests) = recorded.lock()
-        {
-            requests.push((key, generation));
-        }
-        #[cfg(all(windows, feature = "windows"))]
-        if let Some(inner) = &self.inner {
-            inner.request(key, generation);
+    debug_assert_eq!(output.as_slice(), []);
+    for event in batch.drain(..complete) {
+        output.push(event);
+        if output.len() == batch_size {
+            flush_batch(output, consumer);
         }
     }
+    debug_assert_eq!(output.as_slice(), []);
+}
 
-    #[cfg(test)]
-    fn recorder() -> (Self, RecordedRequests) {
-        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        (
-            Self {
-                #[cfg(all(windows, feature = "windows"))]
-                inner: None,
-                recorded: Some(std::sync::Arc::clone(&recorded)),
-            },
-            recorded,
-        )
+fn flush_batch(batch: &mut Vec<FlowEvent>, consumer: &mut dyn FlowConsumer) {
+    if batch.is_empty() {
+        return;
     }
+    consumer.on_batch(batch);
+    batch.clear();
 }
 
-fn spawn_interface_lookup(sink: EventSink, stop: StopFlag) -> Option<InterfaceLookup> {
-    #[cfg(all(windows, feature = "windows"))]
-    {
-        netmetrics_windows::InterfaceEstimator::start(sink, stop).map(|inner| InterfaceLookup {
-            inner: Some(inner),
-            recorded: None,
-        })
-    }
-    #[cfg(not(all(windows, feature = "windows")))]
-    {
-        let _ = (sink, stop);
-        None
-    }
-}
-
-fn read_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
-    lock.read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn write_lock<T>(lock: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
-    lock.write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-#[cfg(all(windows, feature = "windows"))]
+#[cfg(windows)]
 fn default_backend_factory() -> BackendFactory {
     Arc::new(|| Box::new(netmetrics_windows::WindowsBackend))
 }
 
-#[cfg(all(target_os = "linux", feature = "linux"))]
+#[cfg(target_os = "linux")]
 fn default_backend_factory() -> BackendFactory {
     Arc::new(|| Box::new(netmetrics_linux::LinuxBackend))
 }
 
-#[cfg(all(target_os = "macos", feature = "macos"))]
+#[cfg(target_os = "macos")]
 fn default_backend_factory() -> BackendFactory {
     Arc::new(|| Box::new(netmetrics_macos::MacosBackend))
-}
-
-#[cfg(not(any(
-    all(windows, feature = "windows"),
-    all(target_os = "linux", feature = "linux"),
-    all(target_os = "macos", feature = "macos")
-)))]
-fn default_backend_factory() -> BackendFactory {
-    #[derive(Debug)]
-    struct Unsupported;
-    impl Backend for Unsupported {
-        fn name(&self) -> &'static str {
-            "unsupported"
-        }
-
-        fn run(
-            &mut self,
-            _config: &BackendConfig,
-            _sink: EventSink,
-            _stop: StopFlag,
-        ) -> Result<(), BackendError> {
-            Err(BackendError::new(
-                netmetrics_sys::BackendErrorKind::Unsupported,
-                "unsupported",
-                "no native backend for this target",
-            ))
-        }
-    }
-    Arc::new(|| Box::new(Unsupported))
 }
 
 #[cfg(test)]
@@ -793,6 +567,21 @@ mod tests {
     use std::sync::mpsc::sync_channel;
     use std::sync::{Barrier, Mutex};
 
+    struct EachEvent<F>(F);
+
+    impl<F: FnMut(FlowEvent) + Send + 'static> FlowConsumer for EachEvent<F> {
+        fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
+            for event in events.drain(..) {
+                (self.0)(event);
+            }
+        }
+    }
+
+    /// A consumer that hands `handle` the events one at a time.
+    fn each_event(handle: impl FnMut(FlowEvent) + Send + 'static) -> Box<dyn FlowConsumer> {
+        Box::new(EachEvent(handle))
+    }
+
     fn test_key(loopback: bool, port: u16) -> FlowKey {
         FlowKey {
             protocol: Protocol::Tcp,
@@ -816,7 +605,6 @@ mod tests {
                 received: 0,
             },
             timestamp: 1,
-            if_index: None,
             cookie: None,
         }
     }
@@ -928,13 +716,11 @@ mod tests {
     #[test]
     fn overflow_reports_are_cadenced_and_keep_cumulative_counts() {
         let ingress_dropped = AtomicU64::new(35);
-        let stats = SharedStats::default();
         let mut last_dropped = 0;
         let mut batch = Vec::new();
 
-        publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &stats, &mut batch);
+        publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &mut batch);
         assert_eq!(last_dropped, 35);
-        assert_eq!(stats.ingress_dropped.load(Ordering::Relaxed), 35);
         assert_eq!(
             batch,
             vec![FlowEvent::Degraded {
@@ -944,11 +730,11 @@ mod tests {
 
         // Re-reporting on every collector iteration would amplify overload;
         // unchanged cumulative counts must produce no second event.
-        publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &stats, &mut batch);
+        publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &mut batch);
         assert_eq!(batch.len(), 1);
 
         ingress_dropped.store(100, Ordering::Relaxed);
-        publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &stats, &mut batch);
+        publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &mut batch);
         assert_eq!(last_dropped, 100);
         assert!(matches!(
             batch.last(),
@@ -958,28 +744,44 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn lifecycle_reserve_does_not_reduce_configured_data_capacity() {
-        assert_eq!(ingress_capacities(8_192), (8_192, 1_024));
-        assert_eq!(ingress_capacities(1), (1, 1));
+    /// A consumer that reads the batch and leaves it in the buffer.
+    struct BorrowingConsumer(Vec<FlowEvent>);
+
+    impl FlowConsumer for BorrowingConsumer {
+        fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
+            self.0.extend_from_slice(events);
+        }
     }
 
     #[test]
-    fn closure_consumers_drain_owned_events_and_preserve_publish_stats() {
-        let mut batch = vec![FlowEvent::ProcessStopped {
+    fn a_consumer_that_leaves_the_batch_in_the_buffer_gets_each_event_once() {
+        let first = FlowEvent::ProcessStopped { pid: 1, stop_ts: 1 };
+        let second = FlowEvent::ProcessStopped { pid: 2, stop_ts: 2 };
+        let third = FlowEvent::ProcessStopped { pid: 3, stop_ts: 3 };
+        let mut batch = vec![first.clone(), second.clone(), third.clone()];
+        let mut output = Vec::new();
+        let mut consumer = BorrowingConsumer(Vec::new());
+
+        // The full batch takes the first two events, and the last flush the third.
+        flush_full_batches(&mut batch, &mut output, &mut consumer, 2);
+        flush_batch(&mut batch, &mut consumer);
+
+        assert_eq!(batch, []);
+        assert_eq!(output, []);
+        assert_eq!(consumer.0, [first, second, third]);
+    }
+
+    #[test]
+    fn flush_batch_hands_over_the_whole_batch() {
+        let event = FlowEvent::ProcessStopped {
             pid: 7,
             stop_ts: 11,
-        }];
-        let stats = SharedStats::default();
-        let received = Arc::new(AtomicU64::new(0));
-        let captured = Arc::clone(&received);
-        let mut consumer = move |_event: FlowEvent| {
-            captured.fetch_add(1, Ordering::Relaxed);
         };
-        flush_batch(&mut batch, &mut consumer, &stats);
-        assert!(batch.is_empty());
-        assert_eq!(received.load(Ordering::Relaxed), 1);
-        assert_eq!(stats.events_published.load(Ordering::Relaxed), 1);
+        let mut batch = vec![event.clone()];
+        let mut consumer = RecordingConsumer(Vec::new());
+        flush_batch(&mut batch, &mut consumer);
+        assert_eq!(batch, []);
+        assert_eq!(consumer.0, [event]);
     }
 
     #[test]
@@ -994,16 +796,14 @@ mod tests {
             .collect();
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
-        let mut builder = CollectorBuilder::new()
-            .ingress_capacity(8_192)
-            .ingress_drain_batch_size(1_024)
-            .maintenance_interval_ms(25)
-            .coalesce_interval_ms(25);
+        let mut builder = CollectorBuilder::new();
+        builder.config.maintenance_interval_ms = 25;
+        builder.config.coalesce_interval_ms = 25;
         builder.backend_factory = Some(scripted_factory(script));
 
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 // Deliberately create downstream pressure. The native source
                 // must remain non-blocking and the drop accounting must stay
                 // exact while the bounded queue recovers.
@@ -1014,7 +814,6 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         collector.stop().expect("stop");
 
-        let stats = collector.stats();
         let events = events.lock().expect("events");
         let accepted = events
             .iter()
@@ -1030,12 +829,12 @@ mod tests {
             })
             .sum::<u64>();
 
-        assert!(
-            stats.ingress_dropped > 0,
-            "slow consumer must exercise overflow"
+        assert!(reported > 0, "slow consumer must exercise overflow");
+        assert_eq!(
+            accepted + reported,
+            attempted,
+            "every event is either delivered or reported as dropped"
         );
-        assert_eq!(accepted + stats.ingress_dropped, attempted);
-        assert_eq!(reported, stats.ingress_dropped);
         assert!(
             events.len() < usize::try_from(attempted).expect("test count fits usize"),
             "the bounded test must have exercised shedding"
@@ -1081,7 +880,9 @@ mod tests {
 
     fn wait_for_backend_restarts(collector: &Collector, minimum: u64) {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while collector.stats().backend_restarts < minimum && Instant::now() < deadline {
+        while collector.backend_restarts.load(Ordering::Relaxed) < minimum
+            && Instant::now() < deadline
+        {
             thread::sleep(Duration::from_millis(5));
         }
     }
@@ -1105,7 +906,6 @@ mod tests {
                 pid: 42,
                 cookie: None,
                 timestamp: base + 1,
-                if_index: None,
             },
             BackendEvent::Bytes {
                 key,
@@ -1115,7 +915,6 @@ mod tests {
                     received: 0,
                 },
                 timestamp: base + 2,
-                if_index: None,
                 cookie: None,
             },
             BackendEvent::Bytes {
@@ -1126,7 +925,6 @@ mod tests {
                     received: 7,
                 },
                 timestamp: base + 3,
-                if_index: None,
                 cookie: None,
             },
             BackendEvent::Closed {
@@ -1137,14 +935,13 @@ mod tests {
         ];
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
-        let mut builder = CollectorBuilder::new()
-            .ignore_loopback(false)
-            .coalesce_interval_ms(10_000)
-            .snapshot_interval_ms(1);
+        let mut builder = CollectorBuilder::new();
+        builder.config.ignore_loopback = false;
+        builder.config.coalesce_interval_ms = 10_000;
         builder.backend_factory = Some(scripted_factory(script));
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 captured.lock().expect("event lock").push(event);
             }))
             .expect("start");
@@ -1160,7 +957,6 @@ mod tests {
                 process: Some(process.identity),
                 open_ts: base + 1,
                 cookie: None,
-                if_index: None,
             }
         )));
         let deltas: Vec<_> = events
@@ -1194,7 +990,6 @@ mod tests {
                 pid: 42,
                 cookie: None,
                 timestamp: 1,
-                if_index: None,
             },
             BackendEvent::Bytes {
                 key: reversed,
@@ -1204,7 +999,6 @@ mod tests {
                     received: 4,
                 },
                 timestamp: 2,
-                if_index: None,
                 cookie: None,
             },
             BackendEvent::Bytes {
@@ -1215,7 +1009,6 @@ mod tests {
                     received: 6,
                 },
                 timestamp: 3,
-                if_index: None,
                 cookie: None,
             },
             BackendEvent::Closed {
@@ -1226,13 +1019,13 @@ mod tests {
         ];
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
-        let mut builder = CollectorBuilder::new()
-            .ignore_loopback(false)
-            .coalesce_interval_ms(10_000);
+        let mut builder = CollectorBuilder::new();
+        builder.config.ignore_loopback = false;
+        builder.config.coalesce_interval_ms = 10_000;
         builder.backend_factory = Some(scripted_factory(script));
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 captured.lock().expect("event lock").push(event);
             }))
             .expect("start");
@@ -1278,8 +1071,7 @@ mod tests {
         let mut flow_table = FlowTable::new(16);
         let mut process_table = ProcessTable::new(config.process_grace_ms, 1_024);
         let mut coalescer =
-            IngressCoalescer::new(config.coalesce_interval_ms, config.coalesce_byte_threshold);
-        let stats = SharedStats::default();
+            IngressCoalescer::new(config.coalesce_interval_ms, COALESCE_BYTE_THRESHOLD);
         let mut batch = Vec::new();
 
         for event in [
@@ -1288,7 +1080,6 @@ mod tests {
                 pid: 42,
                 cookie: None,
                 timestamp: 1,
-                if_index: None,
             },
             BackendEvent::Bytes {
                 key: reversed,
@@ -1298,7 +1089,6 @@ mod tests {
                     received: 4,
                 },
                 timestamp: 2,
-                if_index: None,
                 cookie: None,
             },
         ] {
@@ -1308,9 +1098,7 @@ mod tests {
                 &mut flow_table,
                 &mut process_table,
                 &mut coalescer,
-                &stats,
                 &mut batch,
-                None,
             );
         }
         assert!(
@@ -1327,7 +1115,6 @@ mod tests {
                     received: 6,
                 },
                 timestamp: 3,
-                if_index: None,
                 cookie: None,
             },
             BackendEvent::Closed {
@@ -1342,9 +1129,7 @@ mod tests {
                 &mut flow_table,
                 &mut process_table,
                 &mut coalescer,
-                &stats,
                 &mut batch,
-                None,
             );
         }
 
@@ -1386,7 +1171,6 @@ mod tests {
                 pid: 42,
                 cookie: None,
                 timestamp: base + 1,
-                if_index: None,
             },
             BackendEvent::Bytes {
                 key,
@@ -1396,7 +1180,6 @@ mod tests {
                     received: 20,
                 },
                 timestamp: base + 2,
-                if_index: None,
                 cookie: None,
             },
             BackendEvent::CookieResolved {
@@ -1413,7 +1196,6 @@ mod tests {
                     received: 7,
                 },
                 timestamp: base + 4,
-                if_index: None,
                 cookie: None,
             },
             BackendEvent::Closed {
@@ -1424,14 +1206,13 @@ mod tests {
         ];
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
-        let mut builder = CollectorBuilder::new()
-            .ignore_loopback(false)
-            .coalesce_interval_ms(10_000)
-            .snapshot_interval_ms(1);
+        let mut builder = CollectorBuilder::new();
+        builder.config.ignore_loopback = false;
+        builder.config.coalesce_interval_ms = 10_000;
         builder.backend_factory = Some(scripted_factory(script));
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 captured.lock().expect("event lock").push(event);
             }))
             .expect("start");
@@ -1481,19 +1262,18 @@ mod tests {
                     received: 0,
                 },
                 timestamp: base + 1,
-                if_index: None,
                 cookie: None,
             },
         ];
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
-        let mut builder = CollectorBuilder::new()
-            .ignore_loopback(false)
-            .coalesce_interval_ms(5);
+        let mut builder = CollectorBuilder::new();
+        builder.config.ignore_loopback = false;
+        builder.config.coalesce_interval_ms = 5;
         builder.backend_factory = Some(scripted_factory(script));
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 captured.lock().expect("event lock").push(event);
             }))
             .expect("start");
@@ -1531,19 +1311,17 @@ mod tests {
                 pid: 42,
                 cookie: None,
                 timestamp: 25,
-                if_index: None,
             },
         ];
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
-        let mut builder = CollectorBuilder::new()
-            .ignore_loopback(false)
-            .process_grace_ms(100)
-            .coalesce_interval_ms(5);
+        let mut builder = CollectorBuilder::new().process_grace_ms(100);
+        builder.config.ignore_loopback = false;
+        builder.config.coalesce_interval_ms = 5;
         builder.backend_factory = Some(scripted_factory(script));
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 captured.lock().expect("event lock").push(event);
             }))
             .expect("start");
@@ -1574,7 +1352,6 @@ mod tests {
                     received: 0,
                 },
                 timestamp: 1,
-                if_index: None,
                 cookie: None,
             },
             BackendEvent::Opened {
@@ -1582,18 +1359,17 @@ mod tests {
                 pid: 99,
                 cookie: None,
                 timestamp: 2,
-                if_index: None,
             },
         ];
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
-        let mut builder = CollectorBuilder::new()
-            .ignore_loopback(false)
-            .coalesce_interval_ms(5);
+        let mut builder = CollectorBuilder::new();
+        builder.config.ignore_loopback = false;
+        builder.config.coalesce_interval_ms = 5;
         builder.backend_factory = Some(scripted_factory(script));
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 captured.lock().expect("event lock").push(event);
             }))
             .expect("start");
@@ -1620,7 +1396,6 @@ mod tests {
                 pid: 1,
                 cookie: None,
                 timestamp: 1,
-                if_index: None,
             },
             BackendEvent::Bytes {
                 key,
@@ -1630,7 +1405,6 @@ mod tests {
                     received: 2,
                 },
                 timestamp: 2,
-                if_index: None,
                 cookie: None,
             },
         ];
@@ -1649,7 +1423,7 @@ mod tests {
         builder.backend_factory = Some(scripted_factory(script));
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 captured.lock().expect("event lock").push(event);
             }))
             .expect("start");
@@ -1664,7 +1438,6 @@ mod tests {
             pid: 7,
             delta: ByteDelta { sent, received },
             timestamp: 2,
-            if_index: None,
             cookie: None,
         }
     }
@@ -1683,7 +1456,6 @@ mod tests {
                 pid: 7,
                 cookie: None,
                 timestamp: 1,
-                if_index: None,
             },
             bytes(mapped_loopback, 1, 2),
         ];
@@ -1721,7 +1493,6 @@ mod tests {
                 pid: 7,
                 cookie: None,
                 timestamp: 1,
-                if_index: None,
             },
             bytes(mapped_tcp, 10, 0),
             bytes(tcp, 0, 20),
@@ -1732,10 +1503,11 @@ mod tests {
                 local_addr: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
                 local_port: 50_001,
                 cookie: None,
-                timestamp: 3,
             },
         ];
-        let events = collect(CollectorBuilder::new().ignore_loopback(false), script);
+        let mut builder = CollectorBuilder::new();
+        builder.config.ignore_loopback = false;
+        let events = collect(builder, script);
 
         let keys: std::collections::BTreeSet<_> = events
             .iter()
@@ -1804,21 +1576,21 @@ mod tests {
 
     #[test]
     fn watchdog_reports_and_restarts_failed_backend() {
-        let mut builder = CollectorBuilder::new()
-            .watchdog_backoff_ms(5)
-            .coalesce_interval_ms(5);
+        let mut builder = CollectorBuilder::new();
+        builder.config.watchdog_backoff_ms = 5;
+        builder.config.coalesce_interval_ms = 5;
         builder.backend_factory = Some(Arc::new(|| Box::new(FailingBackend)));
         let mut collector = builder.build().expect("collector");
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 captured.lock().expect("event lock").push(event);
             }))
             .expect("start");
         wait_for_backend_restarts(&collector, 2);
         collector.stop().expect("stop");
-        assert!(collector.stats().backend_restarts >= 2);
+        assert!(collector.backend_restarts.load(Ordering::Relaxed) >= 2);
         assert!(
             events
                 .lock()
@@ -1830,17 +1602,17 @@ mod tests {
 
     #[test]
     fn a_crash_looping_backend_is_restarted_with_growing_delays() {
-        let mut builder = CollectorBuilder::new()
-            .watchdog_backoff_ms(20)
-            .coalesce_interval_ms(5);
+        let mut builder = CollectorBuilder::new();
+        builder.config.watchdog_backoff_ms = 20;
+        builder.config.coalesce_interval_ms = 5;
         builder.backend_factory = Some(Arc::new(|| Box::new(FailingBackend)));
         let mut collector = builder.build().expect("collector");
-        collector.start(Box::new(|_event| {})).expect("start");
+        collector.start(each_event(|_event| {})).expect("start");
         std::thread::sleep(Duration::from_millis(500));
         collector.stop().expect("stop");
         // A fixed 20 ms delay allows about 25 restarts in this window; doubling
         // delays (20, 40, 80, 160, 320 ms) allow about five.
-        let restarts = collector.stats().backend_restarts;
+        let restarts = collector.backend_restarts.load(Ordering::Relaxed);
         assert!((2..=8).contains(&restarts), "{restarts} restarts in 500 ms");
     }
 
@@ -1888,9 +1660,9 @@ mod tests {
     /// collector, which outlives it, decides when its native source ends that fallback.
     #[test]
     fn restored_is_published_once_for_each_fallback_even_across_a_restart() {
-        let mut builder = CollectorBuilder::new()
-            .watchdog_backoff_ms(5)
-            .coalesce_interval_ms(5);
+        let mut builder = CollectorBuilder::new();
+        builder.config.watchdog_backoff_ms = 5;
+        builder.config.coalesce_interval_ms = 5;
         let runs = Arc::new(AtomicU64::new(0));
         let factory_runs = Arc::clone(&runs);
         builder.backend_factory = Some(Arc::new(move || {
@@ -1902,7 +1674,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 if matches!(
                     event,
                     FlowEvent::Restored { .. }
@@ -1955,7 +1727,6 @@ mod tests {
                 pid: 42,
                 cookie: None,
                 timestamp: 1,
-                if_index: None,
             }));
             assert!(sink.emit(BackendEvent::Bytes {
                 key,
@@ -1965,7 +1736,6 @@ mod tests {
                     received: 3,
                 },
                 timestamp: 2,
-                if_index: None,
                 cookie: None,
             }));
             Err(BackendError::new(
@@ -1978,15 +1748,17 @@ mod tests {
 
     #[test]
     fn failed_backend_flushes_bytes_and_closes_generation_flows() {
-        let mut builder = CollectorBuilder::new()
-            .watchdog_backoff_ms(1_000)
-            .coalesce_interval_ms(100);
+        let mut builder = CollectorBuilder::new();
+        builder.config.watchdog_backoff_ms = 1_000;
+        builder.config.coalesce_interval_ms = 100;
         builder.backend_factory = Some(Arc::new(|| Box::new(TrafficThenFailure)));
         let mut collector = builder.build().expect("collector");
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
         collector
-            .start(Box::new(move |event| captured.lock().unwrap().push(event)))
+            .start(each_event(move |event| {
+                captured.lock().unwrap().push(event);
+            }))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(1);
         while !events
@@ -2039,9 +1811,9 @@ mod tests {
     fn unsupported_backend_is_terminal_instead_of_retrying_forever() {
         let runs = Arc::new(AtomicU64::new(0));
         let factory_runs = Arc::clone(&runs);
-        let mut builder = CollectorBuilder::new()
-            .watchdog_backoff_ms(1)
-            .coalesce_interval_ms(1);
+        let mut builder = CollectorBuilder::new();
+        builder.config.watchdog_backoff_ms = 1;
+        builder.config.coalesce_interval_ms = 1;
         builder.backend_factory = Some(Arc::new(move || {
             Box::new(UnsupportedBackend {
                 runs: Arc::clone(&factory_runs),
@@ -2049,12 +1821,12 @@ mod tests {
         }));
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(|_event| {}))
+            .start(each_event(|_event| {}))
             .expect("collector start");
         thread::sleep(Duration::from_millis(30));
         collector.stop().expect("collector stop");
         assert_eq!(runs.load(Ordering::Relaxed), 1);
-        assert_eq!(collector.stats().backend_restarts, 0);
+        assert_eq!(collector.backend_restarts.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -2064,11 +1836,12 @@ mod tests {
             timestamp: 1,
             identity: None,
         }];
-        let mut builder = CollectorBuilder::new().coalesce_interval_ms(1);
+        let mut builder = CollectorBuilder::new();
+        builder.config.coalesce_interval_ms = 1;
         builder.backend_factory = Some(scripted_factory(script));
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(|_event| panic!("synthetic consumer panic")))
+            .start(each_event(|_event| panic!("synthetic consumer panic")))
             .expect("first start");
         let deadline = Instant::now() + Duration::from_secs(1);
         while collector.is_running() && Instant::now() < deadline {
@@ -2076,11 +1849,11 @@ mod tests {
         }
         assert!(!collector.is_running());
         assert!(matches!(
-            collector.start(Box::new(|_event| {})),
+            collector.start(each_event(|_event| {})),
             Err(MetricsError::ThreadPanic)
         ));
         collector
-            .start(Box::new(|_event| {}))
+            .start(each_event(|_event| {}))
             .expect("restart after reaping panic");
         collector.stop().expect("stop restarted collector");
     }
@@ -2088,22 +1861,20 @@ mod tests {
     struct PanickingBatchConsumer;
 
     impl FlowConsumer for PanickingBatchConsumer {
-        fn on_event(&mut self, _event: FlowEvent) {}
-
-        fn on_batch(&mut self, _events: &[FlowEvent]) {
+        fn on_batch(&mut self, _events: &mut Vec<FlowEvent>) {
             panic!("synthetic on_batch panic");
         }
     }
 
     #[test]
-    fn panic_guard_covers_direct_batch_dispatch() {
+    fn panic_guard_covers_batch_dispatch() {
         let stop = StopFlag::new();
         let mut consumer = StopOnPanicConsumer {
             inner: Box::new(PanickingBatchConsumer),
             stop: stop.clone(),
         };
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            consumer.on_batch(&[]);
+            consumer.on_batch(&mut Vec::new());
         }));
         assert!(unwind.is_err());
         assert!(stop.is_stop_requested());
@@ -2116,7 +1887,8 @@ mod tests {
             timestamp: 1,
             identity: None,
         }];
-        let mut builder = CollectorBuilder::new().coalesce_interval_ms(1);
+        let mut builder = CollectorBuilder::new();
+        builder.config.coalesce_interval_ms = 1;
         builder.backend_factory = Some(scripted_factory(script));
         let mut collector = builder.build().expect("collector");
         collector
@@ -2131,46 +1903,92 @@ mod tests {
             "on_batch panic must mark the collector stopped"
         );
         assert!(matches!(
-            collector.start(Box::new(|_event| {})),
+            collector.start(each_event(|_event| {})),
             Err(MetricsError::ThreadPanic)
         ));
         collector
-            .start(Box::new(|_event| {}))
+            .start(each_event(|_event| {}))
             .expect("restart after reaping panic");
         collector.stop().expect("stop restarted collector");
     }
 
+    /// A backend that outlives its run: it waits on `release` instead of watching the stop
+    /// flag, then reports whether its run is still stopped.
+    struct LingeringBackend {
+        release: Receiver<()>,
+        stop_seen: mpsc::Sender<bool>,
+    }
+
+    impl Backend for LingeringBackend {
+        fn name(&self) -> &'static str {
+            "lingering"
+        }
+
+        fn run(
+            &mut self,
+            _config: &BackendConfig,
+            sink: EventSink,
+            stop: StopFlag,
+        ) -> Result<(), BackendError> {
+            sink.emit(BackendEvent::ProcessStopped {
+                pid: 1,
+                timestamp: 1,
+                identity: None,
+            });
+            let _ = self.release.recv();
+            let _ = self.stop_seen.send(stop.is_stop_requested());
+            Ok(())
+        }
+    }
+
+    /// A consumer panic unwinds the worker without joining its backend thread. That thread
+    /// keeps the stop flag of the run that failed, so the next run must not clear it.
     #[test]
-    fn detached_snapshot_worker_cannot_overwrite_newer_run() {
-        let snapshot = Arc::new(RwLock::new(SnapshotState {
-            generation: 1,
-            snapshot: FlowSnapshot::default(),
+    fn a_restart_leaves_the_backend_of_a_failed_run_stopped() {
+        let (release, released) = mpsc::channel();
+        let (stop_seen, stop_seen_by_first_backend) = mpsc::channel();
+        let first_backend = Mutex::new(Some(LingeringBackend {
+            release: released,
+            stop_seen,
         }));
-        let table = FlowTable::new(1);
-        let publisher = SnapshotPublisher::new("stale-snapshot-test", Arc::clone(&snapshot), 1)
-            .expect("snapshot publisher");
-        let idle = Arc::clone(&publisher.idle);
-        let mut snapshot_guard = write_lock(&snapshot);
-        assert!(publisher.try_publish(&table, 1));
-
-        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _publisher = publisher;
-            panic!("synthetic collector panic");
+        let mut builder = CollectorBuilder::new();
+        builder.config.coalesce_interval_ms = 1;
+        builder.backend_factory = Some(Arc::new(move || -> Box<dyn Backend> {
+            match first_backend.lock().expect("backend lock").take() {
+                Some(backend) => Box::new(backend),
+                None => Box::new(ScriptedBackend { script: Vec::new() }),
+            }
         }));
-        assert!(unwind.is_err());
-
-        snapshot_guard.generation = 2;
-        snapshot_guard.snapshot.captured_at = 2;
-        drop(snapshot_guard);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while !idle.load(Ordering::Acquire) && Instant::now() < deadline {
+        let mut collector = builder.build().expect("collector");
+        collector
+            .start(Box::new(PanickingBatchConsumer))
+            .expect("first start");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while collector.is_running() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
         assert!(
-            idle.load(Ordering::Acquire),
-            "snapshot worker did not finish publication"
+            !collector.is_running(),
+            "on_batch panic must mark the collector stopped"
         );
-        assert_eq!(read_lock(&snapshot).snapshot.captured_at, 2);
+        assert!(matches!(
+            collector.start(each_event(|_event| {})),
+            Err(MetricsError::ThreadPanic)
+        ));
+        collector
+            .start(each_event(|_event| {}))
+            .expect("restart after reaping panic");
+
+        release
+            .send(())
+            .expect("the first run's backend is still waiting");
+        assert!(
+            stop_seen_by_first_backend
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the first run's backend reports"),
+            "a restart must not tell the failed run's backend to carry on"
+        );
+        collector.stop().expect("stop restarted collector");
     }
 
     #[test]
@@ -2183,15 +2001,14 @@ mod tests {
             ttl_ms: 10_000,
             timestamp: unix_now_ms(),
         }];
-        let mut builder = CollectorBuilder::new()
-            .dns_hints(true)
-            .coalesce_interval_ms(5);
+        let mut builder = CollectorBuilder::new();
+        builder.config.coalesce_interval_ms = 5;
         builder.backend_factory = Some(scripted_factory(script));
         let mut collector = builder.build().expect("collector");
         let events = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&events);
         collector
-            .start(Box::new(move |event| {
+            .start(each_event(move |event| {
                 captured.lock().expect("events").push(event);
             }))
             .expect("collector start");
@@ -2211,64 +2028,9 @@ mod tests {
 
     #[test]
     fn dns_ttl_policy_defaults_missing_values_and_caps_oversized_values() {
-        assert_eq!(effective_dns_ttl(0, 60_000), Some(60_000));
-        assert_eq!(effective_dns_ttl(1_000, 60_000), Some(1_000));
-        assert_eq!(
-            effective_dns_ttl(u64::MAX, 60_000),
-            Some(reconcile::MAX_DNS_TTL_MS)
-        );
-        assert_eq!(effective_dns_ttl(0, 0), None);
-    }
-
-    #[test]
-    fn snapshots_publish_cumulative_totals() {
-        let key = test_key(false, 50_001);
-        let script = vec![
-            BackendEvent::Opened {
-                key,
-                pid: 7,
-                cookie: None,
-                timestamp: unix_now_ms(),
-                if_index: None,
-            },
-            BackendEvent::Bytes {
-                key,
-                pid: 7,
-                delta: ByteDelta {
-                    sent: 11,
-                    received: 13,
-                },
-                timestamp: unix_now_ms(),
-                if_index: None,
-                cookie: None,
-            },
-        ];
-        let mut builder = CollectorBuilder::new()
-            .ignore_loopback(false)
-            .snapshot_interval_ms(1)
-            .coalesce_interval_ms(5);
-        builder.backend_factory = Some(scripted_factory(script));
-        let mut collector = builder.build().expect("collector");
-        collector
-            .start(Box::new(|_event| {}))
-            .expect("collector start");
-        // Wait for the scripted bytes rather than a fixed sleep, which a loaded CI runner can
-        // outlast before the worker has drained the script.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut snapshot = collector.snapshot_flows();
-        while snapshot
-            .flows
-            .first()
-            .is_none_or(|flow| flow.bytes_received < 13)
-            && Instant::now() < deadline
-        {
-            thread::sleep(Duration::from_millis(5));
-            snapshot = collector.snapshot_flows();
-        }
-        collector.stop().expect("collector stop");
-        assert_eq!(snapshot.flows.len(), 1);
-        assert_eq!(snapshot.flows[0].bytes_sent, 11);
-        assert_eq!(snapshot.flows[0].bytes_received, 13);
+        assert_eq!(effective_dns_ttl(0), 60_000);
+        assert_eq!(effective_dns_ttl(1_000), 1_000);
+        assert_eq!(effective_dns_ttl(u64::MAX), reconcile::MAX_DNS_TTL_MS);
     }
 
     struct PanickingBackend;
@@ -2290,34 +2052,29 @@ mod tests {
 
     #[test]
     fn watchdog_restarts_panicked_backend_threads() {
-        let mut builder = CollectorBuilder::new()
-            .watchdog_backoff_ms(5)
-            .coalesce_interval_ms(5);
+        let mut builder = CollectorBuilder::new();
+        builder.config.watchdog_backoff_ms = 5;
+        builder.config.coalesce_interval_ms = 5;
         builder.backend_factory = Some(Arc::new(|| Box::new(PanickingBackend)));
         let mut collector = builder.build().expect("collector");
         collector
-            .start(Box::new(|_event| {}))
+            .start(each_event(|_event| {}))
             .expect("collector start");
         wait_for_backend_restarts(&collector, 2);
         collector.stop().expect("collector stop");
-        assert!(collector.stats().backend_restarts >= 2);
+        assert!(collector.backend_restarts.load(Ordering::Relaxed) >= 2);
     }
 
     struct RecordingConsumer(Vec<FlowEvent>);
 
     impl FlowConsumer for RecordingConsumer {
-        fn on_event(&mut self, event: FlowEvent) {
-            self.0.push(event);
-        }
-
-        fn on_batch_buffer(&mut self, events: &mut Vec<FlowEvent>) {
+        fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
             self.0.append(events);
         }
     }
 
     #[test]
     fn flush_full_batches_preserves_order_and_the_final_partial() {
-        let stats = SharedStats::default();
         let mut batch = vec![
             FlowEvent::ProcessStopped { pid: 1, stop_ts: 1 },
             FlowEvent::ProcessStopped { pid: 2, stop_ts: 2 },
@@ -2328,7 +2085,7 @@ mod tests {
         let original_capacity = batch.capacity();
         let mut output = Vec::with_capacity(2);
         let mut consumer = RecordingConsumer(Vec::new());
-        flush_full_batches(&mut batch, &mut output, &mut consumer, 2, &stats);
+        flush_full_batches(&mut batch, &mut output, &mut consumer, 2);
         assert_eq!(
             consumer.0,
             vec![
@@ -2345,14 +2102,13 @@ mod tests {
         assert!(batch.capacity() >= original_capacity);
         let output_capacity = output.capacity();
         assert!(output_capacity >= 2);
-        assert_eq!(stats.events_published.load(Ordering::Relaxed), 4);
 
         batch.extend([
             FlowEvent::ProcessStopped { pid: 6, stop_ts: 6 },
             FlowEvent::ProcessStopped { pid: 7, stop_ts: 7 },
             FlowEvent::ProcessStopped { pid: 8, stop_ts: 8 },
         ]);
-        flush_full_batches(&mut batch, &mut output, &mut consumer, 2, &stats);
+        flush_full_batches(&mut batch, &mut output, &mut consumer, 2);
         assert_eq!(
             consumer.0[4..],
             [
@@ -2364,7 +2120,6 @@ mod tests {
         );
         assert!(batch.is_empty());
         assert_eq!(output.capacity(), output_capacity);
-        assert_eq!(stats.events_published.load(Ordering::Relaxed), 8);
     }
 
     fn apply_events(events: Vec<BackendEvent>) -> (Vec<FlowEvent>, FlowTable, ProcessTable) {
@@ -2375,7 +2130,6 @@ mod tests {
         let mut flow_table = FlowTable::new(16);
         let mut process_table = ProcessTable::new(config.process_grace_ms, 1_024);
         let mut coalescer = IngressCoalescer::new(10_000, 0);
-        let stats = SharedStats::default();
         let mut batch = Vec::new();
         for event in events {
             process_backend_event(
@@ -2384,9 +2138,7 @@ mod tests {
                 &mut flow_table,
                 &mut process_table,
                 &mut coalescer,
-                &stats,
                 &mut batch,
-                None,
             );
         }
         (batch, flow_table, process_table)
@@ -2464,7 +2216,6 @@ mod tests {
                 pid: 42,
                 cookie: None,
                 timestamp: 250,
-                if_index: None,
             },
             BackendEvent::ProcessStopped {
                 pid: 42,
@@ -2555,7 +2306,6 @@ mod tests {
             pid,
             cookie: Some(windows_cookie(cookie)),
             timestamp,
-            if_index: None,
         };
         let (batch, flows, _) = apply_events(vec![
             opened(11, 1, 100),
@@ -2574,7 +2324,6 @@ mod tests {
                     received: 0,
                 },
                 timestamp: 210,
-                if_index: None,
                 cookie: None,
             },
         ]);
@@ -2585,7 +2334,8 @@ mod tests {
         );
         let flow = flows.get(&key).expect("the second socket's flow");
         assert_eq!(flow.meta.pid, 22);
-        assert_eq!(flow.bytes_sent, 10);
+        assert_eq!(flow.meta.cookie, Some(windows_cookie(2)));
+        assert_eq!(flows.len(), 1, "the bytes opened no third flow");
     }
 
     /// A stale close names an earlier socket's owner, which the flow open now never had.
@@ -2598,7 +2348,6 @@ mod tests {
                 pid: 0,
                 cookie: None,
                 timestamp: 200,
-                if_index: None,
             },
             BackendEvent::Closed {
                 key,
@@ -2616,7 +2365,6 @@ mod tests {
                 pid: 0,
                 cookie: None,
                 timestamp: 200,
-                if_index: None,
             },
             BackendEvent::Closed {
                 key,
@@ -2645,7 +2393,6 @@ mod tests {
                 pid: 42,
                 cookie: None,
                 timestamp: 100,
-                if_index: None,
             },
         ]);
         let meta = flows.get(&key).expect("flow").meta;
@@ -2662,7 +2409,6 @@ mod tests {
         let mut flow_table = FlowTable::new(16);
         let mut process_table = ProcessTable::new(config.process_grace_ms, 1_024);
         let mut coalescer = IngressCoalescer::new(10_000, 0);
-        let stats = SharedStats::default();
         let mut batch = Vec::new();
         let key = test_key(false, 50_020);
         let first = netmetrics_core::SocketCookie {
@@ -2679,7 +2425,6 @@ mod tests {
                 pid: 42,
                 cookie: Some(first),
                 timestamp: 1,
-                if_index: None,
             },
             BackendEvent::Bytes {
                 key,
@@ -2689,7 +2434,6 @@ mod tests {
                     received: 0,
                 },
                 timestamp: 2,
-                if_index: None,
                 cookie: Some(first),
             },
             BackendEvent::Bytes {
@@ -2700,7 +2444,6 @@ mod tests {
                     received: 0,
                 },
                 timestamp: 3,
-                if_index: None,
                 cookie: Some(second),
             },
             BackendEvent::Closed {
@@ -2715,9 +2458,7 @@ mod tests {
                 &mut flow_table,
                 &mut process_table,
                 &mut coalescer,
-                &stats,
                 &mut batch,
-                None,
             );
         }
         let kinds: Vec<_> = batch
@@ -2756,7 +2497,6 @@ mod tests {
         let mut flow_table = FlowTable::new(16);
         let mut process_table = ProcessTable::new(config.process_grace_ms, 1_024);
         let mut coalescer = IngressCoalescer::new(10_000, 0);
-        let stats = SharedStats::default();
         let mut batch = Vec::new();
         for event in events {
             process_backend_event(
@@ -2765,9 +2505,7 @@ mod tests {
                 &mut flow_table,
                 &mut process_table,
                 &mut coalescer,
-                &stats,
                 &mut batch,
-                None,
             );
         }
         batch
@@ -2775,7 +2513,7 @@ mod tests {
             .filter_map(|event| match event {
                 FlowEvent::Opened(..) => Some(("open", 0)),
                 FlowEvent::Finishing(_) => Some(("finishing", 0)),
-                FlowEvent::Bytes(_, delta) => Some(("bytes", delta.total())),
+                FlowEvent::Bytes(_, delta) => Some(("bytes", delta.sent + delta.received)),
                 FlowEvent::Closed(..) => Some(("close", 0)),
                 _ => None,
             })
@@ -2788,7 +2526,6 @@ mod tests {
             pid: 42,
             cookie: None,
             timestamp,
-            if_index: None,
         }
     }
 
@@ -2801,7 +2538,6 @@ mod tests {
                 received: bytes,
             },
             timestamp,
-            if_index: None,
             cookie: None,
         }
     }
@@ -2814,9 +2550,9 @@ mod tests {
         let published = published_lifecycle(vec![
             opened(key, 1),
             received(key, 10, 2),
-            BackendEvent::Finishing { key, timestamp: 3 },
+            BackendEvent::Finishing { key },
             received(key, 7, 4),
-            BackendEvent::Finishing { key, timestamp: 5 },
+            BackendEvent::Finishing { key },
             BackendEvent::Closed {
                 key,
                 pid: 0,
@@ -2837,7 +2573,7 @@ mod tests {
     fn finishing_an_untracked_flow_publishes_nothing() {
         let key = test_key(false, 50_022);
         assert_eq!(
-            published_lifecycle(vec![BackendEvent::Finishing { key, timestamp: 1 }]),
+            published_lifecycle(vec![BackendEvent::Finishing { key }]),
             []
         );
     }
@@ -2850,188 +2586,10 @@ mod tests {
         assert_eq!(
             published_lifecycle(vec![
                 opened(key, 1),
-                BackendEvent::Finishing { key, timestamp: 2 },
+                BackendEvent::Finishing { key },
                 opened(key, 3),
             ]),
             [("open", 0), ("finishing", 0), ("close", 0), ("open", 0)]
-        );
-    }
-
-    #[test]
-    fn a_native_interface_learned_later_is_republished() {
-        let config = CollectorConfig {
-            ignore_loopback: false,
-            ..CollectorConfig::default()
-        };
-        let mut flow_table = FlowTable::new(16);
-        let mut process_table = ProcessTable::new(config.process_grace_ms, 1_024);
-        let mut coalescer = IngressCoalescer::new(10_000, 0);
-        let stats = SharedStats::default();
-        let mut batch = Vec::new();
-        let key = test_key(false, 50_022);
-        let mut apply = |event| {
-            process_backend_event(
-                event,
-                &config,
-                &mut flow_table,
-                &mut process_table,
-                &mut coalescer,
-                &stats,
-                &mut batch,
-                None,
-            );
-        };
-        apply(BackendEvent::Opened {
-            key,
-            pid: 42,
-            cookie: None,
-            timestamp: 1,
-            if_index: None,
-        });
-        apply(BackendEvent::Bytes {
-            key,
-            pid: 42,
-            delta: ByteDelta {
-                sent: 10,
-                received: 0,
-            },
-            timestamp: 2,
-            if_index: Some(7),
-            cookie: None,
-        });
-        apply(BackendEvent::Opened {
-            key,
-            pid: 42,
-            cookie: None,
-            timestamp: 3,
-            if_index: Some(7),
-        });
-        let published: Vec<_> = batch
-            .iter()
-            .filter_map(|event| match event {
-                FlowEvent::Opened(opened, meta) if *opened == key => Some(meta.if_index),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            published,
-            vec![None, Some(7)],
-            "republished once, when it changed"
-        );
-    }
-
-    #[test]
-    fn interface_hint_republishes_updated_metadata() {
-        let config = CollectorConfig {
-            ignore_loopback: false,
-            ..CollectorConfig::default()
-        };
-        let mut flow_table = FlowTable::new(16);
-        let mut process_table = ProcessTable::new(config.process_grace_ms, 1_024);
-        let mut coalescer = IngressCoalescer::new(10_000, 0);
-        let stats = SharedStats::default();
-        let mut batch = Vec::new();
-        let key = test_key(false, 50_021);
-        process_backend_event(
-            BackendEvent::Opened {
-                key,
-                pid: 42,
-                cookie: None,
-                timestamp: 1,
-                if_index: None,
-            },
-            &config,
-            &mut flow_table,
-            &mut process_table,
-            &mut coalescer,
-            &stats,
-            &mut batch,
-            None,
-        );
-        let generation = flow_table.identity_generation(key).expect("flow");
-        process_backend_event(
-            BackendEvent::InterfaceHint {
-                key,
-                if_index: 7,
-                bound: true,
-                generation,
-            },
-            &config,
-            &mut flow_table,
-            &mut process_table,
-            &mut coalescer,
-            &stats,
-            &mut batch,
-            None,
-        );
-        let opened: Vec<_> = batch
-            .iter()
-            .filter_map(|event| match event {
-                FlowEvent::Opened(_, meta) => Some(meta.if_index),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(opened, vec![None, Some(7)]);
-        assert_eq!(flow_table.get(&key).expect("flow").meta.if_index, Some(7));
-    }
-
-    #[test]
-    fn cookie_replacement_requests_a_new_interface_estimate() {
-        let config = CollectorConfig {
-            ignore_loopback: false,
-            ..CollectorConfig::default()
-        };
-        let mut flow_table = FlowTable::new(16);
-        let mut process_table = ProcessTable::new(config.process_grace_ms, 1_024);
-        let mut coalescer = IngressCoalescer::new(10_000, 0);
-        let stats = SharedStats::default();
-        let mut batch = Vec::new();
-        let key = test_key(false, 50_022);
-        let (lookup, recorded) = InterfaceLookup::recorder();
-        process_backend_event(
-            BackendEvent::Opened {
-                key,
-                pid: 42,
-                cookie: Some(netmetrics_core::SocketCookie {
-                    value: 1,
-                    source: netmetrics_core::CookieSource::WindowsCreateTimestamp,
-                }),
-                timestamp: 1,
-                if_index: None,
-            },
-            &config,
-            &mut flow_table,
-            &mut process_table,
-            &mut coalescer,
-            &stats,
-            &mut batch,
-            Some(&lookup),
-        );
-        let first_generation = flow_table.identity_generation(key).expect("flow");
-        process_backend_event(
-            BackendEvent::CookieResolved {
-                key,
-                pid: 43,
-                cookie: netmetrics_core::SocketCookie {
-                    value: 2,
-                    source: netmetrics_core::CookieSource::WindowsCreateTimestamp,
-                },
-                timestamp: 2,
-            },
-            &config,
-            &mut flow_table,
-            &mut process_table,
-            &mut coalescer,
-            &stats,
-            &mut batch,
-            Some(&lookup),
-        );
-        let second_generation = flow_table.identity_generation(key).expect("replacement");
-        assert_ne!(first_generation, second_generation);
-        let requests = recorded.lock().expect("requests");
-        assert_eq!(
-            *requests,
-            vec![(key, first_generation), (key, second_generation)]
         );
     }
 }

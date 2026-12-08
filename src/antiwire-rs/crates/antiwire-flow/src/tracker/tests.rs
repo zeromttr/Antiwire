@@ -18,8 +18,7 @@ use antiwire_secrets::UnixSecureFileKeyProvider;
 use antiwire_store::ConnectionLogQuery;
 use antiwire_store::Store;
 use netmetrics_core::{
-    CookieSource, DnsCallerIdentity, DnsCallerObservation, DnsCallerRecovery, DnsCorrelationId,
-    DnsEventKind, DnsResolutionAttribution, FlowMeta, ProcessIdentity, ProcessInfo,
+    CookieSource, DnsResolutionAttribution, FlowMeta, ProcessIdentity, ProcessInfo,
 };
 use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr};
@@ -171,7 +170,6 @@ fn closing_attributed_flow_skips_socket_table_capture() {
         process: None,
         open_ts: 1,
         cookie: None,
-        if_index: None,
     };
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
     let before = tracker.socket_snapshot_calls_for_test();
@@ -205,7 +203,6 @@ fn closing_unknown_flow_still_captures_socket_table() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
 
@@ -254,7 +251,6 @@ fn a_new_unknown_flow_is_attributed_from_the_shared_socket_table() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     assert_eq!(
@@ -333,7 +329,6 @@ fn zero_pid_open_never_downgrades_known_flow() {
             process: None,
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
 
@@ -344,7 +339,6 @@ fn zero_pid_open_never_downgrades_known_flow() {
             process: None,
             open_ts: 2,
             cookie: None,
-            if_index: None,
         },
     ));
 
@@ -369,7 +363,6 @@ fn duplicate_ownerless_open_never_displaces_a_real_owner() {
             }),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     let (app_id, app_path, app_name) = tracker.flow_identity_for_test(&key).expect("flow");
@@ -420,7 +413,6 @@ fn ownerless_timestamps_never_poison_instance_tracking() {
             }),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     let (_, path, _) = tracker.flow_identity_for_test(&key).expect("flow");
@@ -441,7 +433,6 @@ fn ownerless_timestamps_never_poison_instance_tracking() {
             }),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     let (app_id, app_path, app_name) = tracker.flow_identity_for_test(&key).expect("flow");
@@ -518,7 +509,6 @@ fn coalescing_flush_does_not_scan_or_persist_active_flows() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -554,7 +544,6 @@ fn failed_store_write_remains_queued_for_retry() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -771,7 +760,6 @@ fn ownerless_meta() -> FlowMeta {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     }
 }
 
@@ -962,7 +950,6 @@ fn verified_service_folds_on_late_socket_attribution() {
             }),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1034,7 +1021,6 @@ async fn rogue_dhcp_server_keeps_app_and_alerts() {
         }),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
 
@@ -1130,7 +1116,6 @@ fn periodic_flush_persists_active_flow_bytes() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta));
@@ -1185,7 +1170,6 @@ fn late_domain_still_backfills_an_already_persisted_active_flow() {
             process: None,
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1205,11 +1189,7 @@ fn late_domain_still_backfills_an_already_persisted_active_flow() {
     // The answer arrives the way every answer does. It is what prompts the
     // flow to be looked up again: an idle flow is not retried on a timer.
     let processor = tracker.processor.as_ref().expect("processor");
-    processor.handle_event(&FlowEvent::DnsResolved {
-        pid: 0,
-        query: "late.example".to_owned(),
-        answers: vec![key.remote_addr.to_string()],
-    });
+    insert_dns_metadata(processor, &key, 0, "late.example");
 
     tracker
         .flush_active_flows()
@@ -1275,7 +1255,6 @@ fn enriched_flow_setup_with_policy(
             }),
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1447,7 +1426,6 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
             }),
             open_ts: opened_at,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1510,7 +1488,6 @@ fn flow_opened_ago(
             }),
             open_ts: opened_at,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1624,7 +1601,6 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
             process: None,
             open_ts: opened_at,
             cookie: None,
-            if_index: None,
         },
     ));
     // The hint arrives before the log that closes the row has been written.
@@ -1709,7 +1685,6 @@ fn evidence_that_arrived_in_time_corrects_a_flow_that_closes_before_the_flush() 
             process: None,
             open_ts: opened_at,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush the closed flow");
@@ -1772,7 +1747,6 @@ fn a_late_hint_for_the_process_confirms_a_closed_row() {
             process: None,
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush closed flow");
@@ -1848,7 +1822,6 @@ async fn close_after_flushed_bytes_publishes_observed_allowed_action() {
             process: None,
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush closed flow");
@@ -1950,7 +1923,6 @@ fn repeated_identical_evidence_produces_no_extra_write() {
             }),
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1976,9 +1948,10 @@ fn repeated_identical_evidence_produces_no_extra_write() {
     assert_eq!(processor.domain_upgrade_count(), 0);
 }
 
-/// A completion that arrived before its request is upgraded once the
-/// matching request supplies the caller, and that recovered caller must be
-/// able to correct an already-persisted inferred domain.
+/// The collector publishes an answer as shared when its completion arrives
+/// before the request that names the caller, and again for the process once
+/// the request supplies it. That later answer must be able to correct an
+/// already-persisted inferred domain.
 #[test]
 fn recovered_process_caller_triggers_persisted_domain_upgrade() {
     let (_dir, store, processor, tracker, key) = enriched_flow_setup(71_016);
@@ -1989,65 +1962,7 @@ fn recovered_process_caller_triggers_persisted_domain_upgrade() {
         "recovered.example (inferred)"
     );
 
-    let now_ms =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
-    let activity = Some([9_u8; 16]);
-    let mut recovery = DnsCallerRecovery::default();
-    let shared = recovery.observe(DnsCallerObservation {
-        kind: DnsEventKind::Completion,
-        event_id: 3018,
-        event_version: 2,
-        name: "recovered.example".to_owned(),
-        query_type: 1,
-        status: 0,
-        caller: DnsCallerIdentity {
-            logging_pid: Some(1000),
-            requesting_pid: None,
-            resolver_pid: None,
-        },
-        correlation: DnsCorrelationId {
-            activity_id: activity,
-            query_blob: None,
-        },
-        answers: vec![key.remote_addr],
-        ttl_ms: Some(60_000),
-        timestamp: now_ms,
-    });
-    assert_eq!(shared.len(), 1, "the response is published as shared first");
-
-    let recovered = recovery
-        .observe(DnsCallerObservation {
-            kind: DnsEventKind::Request,
-            event_id: 3006,
-            event_version: 0,
-            name: "recovered.example".to_owned(),
-            query_type: 1,
-            status: 0,
-            caller: DnsCallerIdentity {
-                logging_pid: Some(1000),
-                requesting_pid: Some(71_016),
-                resolver_pid: None,
-            },
-            correlation: DnsCorrelationId {
-                activity_id: activity,
-                query_blob: None,
-            },
-            answers: Vec::new(),
-            ttl_ms: None,
-            timestamp: now_ms.saturating_add(1),
-        })
-        .into_iter()
-        .find(|resolution| resolution.pid == 71_016)
-        .expect("the request recovers the caller");
-
-    processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(recovered.pid),
-        query: recovered.query.clone(),
-        answers: recovered.answers.iter().map(ToString::to_string).collect(),
-        ttl_ms: recovered.ttl_ms,
-        observed_at: recovered.observed_at,
-    });
+    insert_dns_metadata(&processor, &key, 71_016, "recovered.example");
     tracker
         .flush_active_flows()
         .expect("upgrade the persisted domain");
@@ -2072,7 +1987,6 @@ fn batches_closed_flow_writes() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
@@ -2106,7 +2020,6 @@ fn active_count_tracks_open_and_closed_flows() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     assert_eq!(tracker.tracked_flow_count(), 0);
@@ -2136,7 +2049,6 @@ fn active_application_count_counts_distinct_owned_apps() {
         }),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let key = |port: u16| FlowKey {
         local_port: port,
@@ -2175,7 +2087,6 @@ fn active_applications_group_live_flows_and_keep_closed_bytes() {
         }),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let key = |port: u16| FlowKey {
         local_port: port,
@@ -2230,7 +2141,6 @@ fn a_finishing_flow_is_not_counted_and_keeps_its_bytes() {
         }),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let key = |port: u16| FlowKey {
         local_port: port,
@@ -2296,7 +2206,6 @@ fn application_flows_return_only_the_named_application() {
         }),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let key = |port: u16| FlowKey {
         local_port: port,
@@ -2374,7 +2283,6 @@ fn inferred_flow_persists_as_unknown_no_owner_not_app_id_zero() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush");
@@ -2427,7 +2335,6 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush");
@@ -2539,7 +2446,6 @@ fn late_pid_attribution_moves_already_persisted_unknown_row() {
             }),
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker
@@ -2577,7 +2483,6 @@ fn reopened_tuple_starts_a_new_connection_row() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
@@ -2633,7 +2538,6 @@ fn close_of_fully_flushed_flow_records_close_in_store() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
@@ -2685,7 +2589,6 @@ fn reresolves_unknown_app_at_flow_close() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let close_meta = FlowMeta {
         pid: 71_002,
@@ -2696,7 +2599,6 @@ fn reresolves_unknown_app_at_flow_close() {
         }),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, open_meta));
@@ -2729,7 +2631,6 @@ fn open_placeholder_flow(
             }),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
 }
@@ -2880,7 +2781,6 @@ fn identity_recovery_retries_are_bounded() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     assert!(tracker.flow_identity_for_test(&key).is_some());
@@ -2939,7 +2839,6 @@ fn placeholder_flow_upgrades_at_close_with_creation_time_evidence() {
             }),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush");
@@ -2979,7 +2878,6 @@ fn placeholder_flow_recovers_creation_time_from_earlier_lifecycle_event() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     tracker
         .processes_for_test()
@@ -3044,7 +2942,6 @@ fn earlier_lifecycle_creation_time_rejects_unverified_pid_identity() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         };
         tracker
             .processes_for_test()
@@ -3141,7 +3038,6 @@ fn close_recovery_rejects_another_process_instance() {
                 }),
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         );
         tracker.processes_for_test().process_stopped(pid);
@@ -3205,7 +3101,6 @@ fn recovery_preserves_ids_held_by_unflushed_flows_and_cache() {
                 }),
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         )
         .app_id;
@@ -3234,7 +3129,6 @@ fn merges_bytes_when_etw_tuple_orientation_differs() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
@@ -3313,7 +3207,6 @@ async fn publishes_attributed_update_after_opened_and_bytes() {
         }),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta));
@@ -3371,7 +3264,6 @@ async fn the_event_loop_names_closed_and_open_flows_from_hints_that_arrive_late(
         }),
         open_ts: opened_at,
         cookie: None,
-        if_index: None,
     };
     let closed = sample_key();
     let mut open = closed;
@@ -3484,7 +3376,6 @@ async fn process_start_is_applied_before_following_flow_resolution() {
         }),
         open_ts: 2,
         cookie: None,
-        if_index: None,
     };
     tx.send(FlowEvent::Opened(key, meta.clone()))
         .await
@@ -3650,7 +3541,6 @@ fn meta_with_cookie(pid: u32, cookie: u64) -> FlowMeta {
             value: cookie,
             source: CookieSource::LinuxSockCookie,
         }),
-        if_index: None,
     }
 }
 
@@ -3749,7 +3639,6 @@ fn open_without_a_cookie_never_splits_an_existing_flow() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     tracker.handle_event(&FlowEvent::Opened(key, no_cookie.clone()));
     tracker.handle_event(&FlowEvent::Closed(key, no_cookie));
@@ -3779,7 +3668,6 @@ fn a_late_cookie_is_adopted_without_splitting() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -3824,7 +3712,6 @@ async fn drive_open_close_flows<S: crate::store::FlowStore + 'static>(
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         };
         tx.send(FlowEvent::Opened(key, meta.clone()))
             .await
@@ -3908,7 +3795,6 @@ async fn a_panicking_tracker_is_reported_through_collector_health() {
         process: None,
         open_ts: 1,
         cookie: None,
-        if_index: None,
     };
     tx.send(FlowEvent::Opened(key, meta.clone()))
         .await
@@ -4021,7 +3907,6 @@ async fn a_wedged_tracker_is_reported_and_clears_when_progress_resumes() {
         process: None,
         open_ts: 1,
         cookie: None,
-        if_index: None,
     };
     tx.send(FlowEvent::Opened(key, meta.clone()))
         .await
@@ -4247,7 +4132,6 @@ fn a_different_nonzero_pid_does_not_overwrite_a_known_pid() {
             process: None,
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Opened(
@@ -4257,7 +4141,6 @@ fn a_different_nonzero_pid_does_not_overwrite_a_known_pid() {
             process: None,
             open_ts: 2,
             cookie: None,
-            if_index: None,
         },
     ));
 
@@ -4406,7 +4289,6 @@ fn failed_chunk_retries_do_not_repeat_successful_byte_writes() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     );
     let log = FlowTracker::<StoreFlowAdapter>::build_connection_log(
@@ -4447,7 +4329,6 @@ fn closing_after_an_active_flush_does_not_double_count() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -4524,7 +4405,6 @@ fn evict_idle_finalizes_stale_flows_and_keeps_fresh_ones() {
         process: None,
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let stale_key = sample_key();
     let fresh_key = FlowKey {
@@ -4592,7 +4472,6 @@ fn evict_idle_keeps_a_quiet_tcp_connection_that_is_still_established() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker
@@ -4625,7 +4504,6 @@ fn evict_idle_still_finalizes_a_quiet_udp_flow() {
             process: None,
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker
@@ -4670,7 +4548,6 @@ fn active_flow_cap_evicts_and_persists_the_oldest_flow() {
                 process: None,
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         ));
     }

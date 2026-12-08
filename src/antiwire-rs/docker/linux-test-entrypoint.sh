@@ -71,7 +71,6 @@ run_ebpf_live() {
     fi
     echo "== netmetrics eBPF live =="
     NETMETRICS_BPF_OBJECT="$ROOT/packages/netmet-rs/crates/netmetrics-linux/ebpf/netmetrics.bpf.o" \
-    NETMETRICS_DNS_FILTER_OBJECT="$ROOT/packages/netmet-rs/crates/netmetrics-linux/ebpf/dns_filter.bpf.o" \
         cargo test --manifest-path "$NETMET" -p netmetrics --test native_linux \
         --all-features -- --ignored --test-threads=1 --nocapture
 }

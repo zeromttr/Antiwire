@@ -6,16 +6,17 @@ edition = "2024"
 license.workspace = true
 rust-version.workspace = true
 
-[dependencies]
+# The crate is empty on every other target, so it depends on nothing there.
+[target.'cfg(target_os = "macos")'.dependencies]
 netmetrics-core.workspace = true
 netmetrics-sys.workspace = true
-
-[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 netstat2 = "0.11"
 
+# For the unit tests that make no macOS system call, which run on every host.
 [dev-dependencies]
 netmetrics-core = { workspace = true, features = ["test-support"] }
+netmetrics-sys.workspace = true
 proptest.workspace = true
 
 [lints]

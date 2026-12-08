@@ -222,7 +222,6 @@ mod tests {
         WireProcessRecord {
             kind,
             pid,
-            timestamp: 1,
             start_boottime_ns,
             name: name.to_owned(),
         }

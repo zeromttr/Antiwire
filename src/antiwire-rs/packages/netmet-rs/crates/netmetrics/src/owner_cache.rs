@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use netmetrics_core::{LocalEndpoint, Ownership, Protocol, SocketOwnerSnapshot};
 
 /// How often [`SocketOwnerCache::shared`] lets lookups start a scan.
-pub const DEFAULT_REFRESH: Duration = Duration::from_millis(250);
+const DEFAULT_REFRESH: Duration = Duration::from_millis(250);
 
 /// Reads one protocol's socket owners. [`crate::socket_owner_snapshot_for`]
 /// is the default.
@@ -79,6 +79,8 @@ impl std::error::Error for Pending {}
 #[derive(Debug)]
 pub struct CachedSnapshot {
     owners: SocketOwnerSnapshot,
+    /// When the scan started. A socket opened before then and still open when the scan
+    /// read its table is in `owners`; one opened while the scan ran may not be.
     captured_at: Instant,
 }
 
@@ -86,13 +88,6 @@ impl CachedSnapshot {
     /// The socket owners the scan found.
     pub fn owners(&self) -> &SocketOwnerSnapshot {
         &self.owners
-    }
-
-    /// When the scan started. A socket opened before then and still open when
-    /// the scan read its table is in [`Self::owners`]; one opened while the
-    /// scan ran may not be.
-    pub fn captured_at(&self) -> Instant {
-        self.captured_at
     }
 }
 
@@ -114,29 +109,29 @@ pub struct SocketOwnerCache<S = Scanner> {
 /// How [`SocketOwnerCache::new`] reads the host: its scanner, and whether that
 /// scanner returns one protocol's sockets or every socket (see the module docs).
 /// The two go together: a snapshot shared by both protocols has to hold both.
-#[cfg(all(windows, feature = "windows"))]
+#[cfg(windows)]
 const HOST: (Scanner, bool) = (crate::socket_owner_snapshot_for, true);
-#[cfg(not(all(windows, feature = "windows")))]
+#[cfg(not(windows))]
 const HOST: (Scanner, bool) = (every_socket, false);
 
 /// Reads the owners of both protocols' sockets, for the one snapshot they share.
-#[cfg(not(all(windows, feature = "windows")))]
+#[cfg(not(windows))]
 fn every_socket(_protocol: Protocol) -> SocketOwnerSnapshot {
-    crate::socket_owner_snapshot()
+    crate::sockets::socket_owner_snapshot()
 }
 
 impl SocketOwnerCache {
     /// A cache that reads the host's tables and lets [`Self::owner`] start a
     /// scan at most once per `refresh`: a scan of one protocol's tables on
     /// Windows, and of every table elsewhere (see the module docs).
-    pub const fn new(refresh: Duration) -> Self {
+    const fn new(refresh: Duration) -> Self {
         let (scan, per_protocol) = HOST;
         let mut cache = Self::with_scanner(refresh, scan);
         cache.per_protocol = per_protocol;
         cache
     }
 
-    /// The process-wide cache, refreshed at most every [`DEFAULT_REFRESH`].
+    /// The process-wide cache, refreshed at most every 250 ms.
     ///
     /// The socket tables are a property of the host, so independent parts of
     /// one process gain from sharing their scans.
@@ -164,11 +159,6 @@ where
             slots: [Slot::new(), Slot::new()],
             scans: AtomicU64::new(0),
         }
-    }
-
-    /// The shortest time between two scans [`Self::owner`] starts.
-    pub fn refresh(&self) -> Duration {
-        self.refresh
     }
 
     /// Scans run so far, by every method.

@@ -104,11 +104,6 @@ impl ProcessTable {
     /// Kernel process-end events carry an image name even when start/rundown was
     /// missed. Recording that identity here keeps delayed flow attribution from
     /// falling through to an unattributed row during the grace window.
-    pub fn stopped(&mut self, pid: u32, stop_ts: u64) {
-        self.stopped_with_identity(pid, stop_ts, None);
-    }
-
-    /// Marks a PID stopped, recording `identity` when the process was not yet tracked.
     pub fn stopped_with_identity(
         &mut self,
         pid: u32,
@@ -204,12 +199,14 @@ impl ProcessTable {
     }
 
     /// Returns the number of retained PID rows.
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Returns true when no PID rows are retained.
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
@@ -281,7 +278,7 @@ mod tests {
                 start_ts: 0,
             },
         });
-        table.stopped(42, 30);
+        table.stopped_with_identity(42, 30, None);
         table.started(ProcessInfo {
             pid: 42,
             identity: ProcessIdentity {
@@ -316,7 +313,7 @@ mod tests {
     fn resolves_during_grace_then_sweeps() {
         let mut table = ProcessTable::new(100, 4);
         table.started(process(7, 10));
-        table.stopped(7, 20);
+        table.stopped_with_identity(7, 20, None);
         assert!(table.resolve(7, 120).is_some());
         assert!(table.resolve(7, 121).is_none());
         assert_eq!(table.sweep(121), 1);
@@ -327,7 +324,7 @@ mod tests {
     fn pid_reuse_replaces_stopped_identity() {
         let mut table = ProcessTable::new(1_000, 4);
         table.started(process(7, 10));
-        table.stopped(7, 20);
+        table.stopped_with_identity(7, 20, None);
         table.started(process(7, 30));
         assert_eq!(table.resolve(7, 31).expect("identity").start_ts, 30);
     }
@@ -337,7 +334,7 @@ mod tests {
         let mut table = ProcessTable::new(1_000, 2);
         table.started(process(1, 1));
         table.started(process(2, 2));
-        table.stopped(2, 3);
+        table.stopped_with_identity(2, 3, None);
         table.started(process(3, 4));
         assert!(table.resolve(1, 4).is_some());
         assert!(table.resolve(2, 4).is_none());
@@ -349,7 +346,7 @@ mod tests {
         let mut table = ProcessTable::new(100, 2);
         for start_ts in 0..10_000 {
             table.started(process(7, start_ts));
-            table.stopped(7, start_ts + 1);
+            table.stopped_with_identity(7, start_ts + 1, None);
         }
         assert_eq!(table.len(), 1);
         assert!(table.active.is_empty());
@@ -361,7 +358,7 @@ mod tests {
         let mut table = ProcessTable::new(100, 2);
         table.started(process(7, 30));
         table.started(process(7, 10));
-        table.stopped(7, 20);
+        table.stopped_with_identity(7, 20, None);
         assert_eq!(table.resolve(7, 40).unwrap().start_ts, 30);
     }
 
@@ -386,7 +383,7 @@ mod tests {
     #[test]
     fn stop_without_identity_still_ignores_unknown_pids() {
         let mut table = ProcessTable::new(100, 4);
-        table.stopped(7, 20);
+        table.stopped_with_identity(7, 20, None);
         table.stopped_with_identity(8, 20, None);
         table.stopped_with_identity(
             9,

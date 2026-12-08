@@ -109,19 +109,27 @@ mod tests {
         }
     }
 
-    /// The lookups in `events`, as (name, status, requesting PID).
-    fn lookups(events: &[BackendEvent]) -> Vec<(&str, u32, Option<u32>)> {
-        events
+    /// Asserts that `events` report one lookup of `name` by `pid` twice: when it was sent,
+    /// and again when its response was matched to it. A query seen again is not reported
+    /// again, so a second `DnsQuery` with the first one's `query_blob` is the response.
+    fn assert_sent_and_answered(events: &[BackendEvent], name: &str, pid: u32) {
+        let lookups: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
                 BackendEvent::DnsQuery(query) => Some((
                     query.name.as_str(),
-                    query.status,
+                    query.correlation.query_blob,
                     query.caller.requesting_pid,
                 )),
                 _ => None,
             })
-            .collect()
+            .collect();
+        let [sent, answered] = lookups.as_slice() else {
+            panic!("expected a query and its matched response: {lookups:?}");
+        };
+        assert_eq!((sent.0, sent.2), (name, Some(pid)));
+        assert!(sent.1.is_some(), "the query carries no query_blob");
+        assert_eq!(answered, sent, "the response is matched to its query");
     }
 
     #[test]
@@ -140,10 +148,7 @@ mod tests {
         });
 
         let events: Vec<_> = events.try_iter().collect();
-        assert_eq!(
-            lookups(&events),
-            [("missing.test", 0, Some(42)), ("missing.test", 3, Some(42))]
-        );
+        assert_sent_and_answered(&events, "missing.test", 42);
         assert_eq!(events.len(), 2, "a failure resolves to no address");
     }
 
@@ -162,10 +167,7 @@ mod tests {
         capture.observe(&ipv4_udp(RESOLVER, CLIENT, &answer), 2, &sink, sent_by(0));
 
         let events: Vec<_> = events.try_iter().collect();
-        assert_eq!(
-            lookups(&events),
-            [("example.test", 0, Some(42)), ("example.test", 0, Some(42))]
-        );
+        assert_sent_and_answered(&events, "example.test", 42);
         assert!(matches!(
             events.last(),
             Some(BackendEvent::DnsResolved { pid: 42, query, answers, ttl_ms: 30_000, timestamp: 2 })
@@ -203,10 +205,7 @@ mod tests {
         );
 
         let events: Vec<_> = events.try_iter().collect();
-        assert_eq!(
-            lookups(&events),
-            [("stream.test", 0, Some(7)), ("stream.test", 0, Some(7))]
-        );
+        assert_sent_and_answered(&events, "stream.test", 7);
         assert!(matches!(
             events.last(),
             Some(BackendEvent::DnsResolved { pid: 7, .. })

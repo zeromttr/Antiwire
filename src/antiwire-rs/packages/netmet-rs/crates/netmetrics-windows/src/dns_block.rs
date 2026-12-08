@@ -147,14 +147,8 @@ impl DivertRules for BlockRules {
 
 /// The live block. Dropping it removes its filters.
 pub(crate) struct ActiveBlock {
-    watch: DivertWatch<BlockRules>,
-}
-
-impl ActiveBlock {
-    /// Stops watching and removes the filters. Later calls do nothing.
-    pub(crate) fn disable(&mut self) {
-        self.watch.stop();
-    }
+    /// Held for its `Drop`, which stops watching and removes the filters.
+    _watch: DivertWatch<BlockRules>,
 }
 
 /// Installs the block, and keeps it in place until it drops.
@@ -174,6 +168,6 @@ pub(crate) fn install(report: DivertReport) -> Result<ActiveBlock, String> {
     };
     rules.install()?;
     Ok(ActiveBlock {
-        watch: DivertWatch::start(rules, report)?,
+        _watch: DivertWatch::start(rules, report)?,
     })
 }

@@ -1,4 +1,6 @@
 use super::*;
+use netmetrics_core::EndpointOwner;
+use netmetrics_core::endpoint_owner::endpoint_owner_at;
 
 /// Writes `address` the way the driver does; see `address_from_words`.
 fn put_address(bytes: &mut [u8], address: std::net::IpAddr) {
@@ -123,10 +125,7 @@ fn established_by(pid: u32, local_port: u16) -> DivertAddress {
     established
 }
 
-fn recorded_owners(
-    events: &[DivertAddress],
-    local_port: u16,
-) -> (Option<u32>, endpoint_owner::EndpointOwner) {
+fn recorded_owners(events: &[DivertAddress], local_port: u16) -> (Option<u32>, EndpointOwner) {
     let cache = Mutex::new(FlowOwnerCache::default());
     let feed = EndpointOwnerFeed::new(crate::endpoint_owner::trusted_owner);
     let (tx, _rx) = std::sync::mpsc::sync_channel(4);
@@ -163,7 +162,7 @@ fn a_reinjected_packets_system_flow_keeps_the_real_owner() {
         50_010,
     );
     assert_eq!(cached, Some(77), "the flow's bytes stay with its owner");
-    assert_eq!(recorded, endpoint_owner::EndpointOwner::Resolved(77));
+    assert_eq!(recorded, EndpointOwner::Resolved(77));
 }
 
 #[test]
@@ -175,7 +174,7 @@ fn system_flows_nobody_else_holds_and_new_owners_are_still_recorded() {
     assert_eq!(cached, Some(endpoint_owner::SYSTEM_PID));
     assert_eq!(
         recorded,
-        endpoint_owner::EndpointOwner::Resolved(endpoint_owner::SYSTEM_PID)
+        EndpointOwner::Resolved(endpoint_owner::SYSTEM_PID)
     );
 
     let (cached, recorded) = recorded_owners(
@@ -183,7 +182,7 @@ fn system_flows_nobody_else_holds_and_new_owners_are_still_recorded() {
         50_012,
     );
     assert_eq!(cached, Some(88), "a reused tuple takes its new owner");
-    assert_eq!(recorded, endpoint_owner::EndpointOwner::Resolved(88));
+    assert_eq!(recorded, EndpointOwner::Resolved(88));
 }
 
 /// The regression this guards: the echo of a reinjected DNS answer was
@@ -200,7 +199,7 @@ fn a_system_flow_on_loopback_is_never_kept_as_the_flows_owner() {
     let (cached, recorded) =
         recorded_owners(&[on_loopback(endpoint_owner::SYSTEM_PID, 50_020)], 50_020);
     assert_eq!(cached, None, "an echo is no owner");
-    assert_eq!(recorded, endpoint_owner::EndpointOwner::Untrusted);
+    assert_eq!(recorded, EndpointOwner::Untrusted);
 
     // The real owner, recorded afterwards, is kept as usual.
     let (cached, _) = recorded_owners(
@@ -214,11 +213,7 @@ fn a_system_flow_on_loopback_is_never_kept_as_the_flows_owner() {
 }
 
 /// An endpoint's owner at once, after waiting, and how long the wait took.
-type OwnerLookup = (
-    endpoint_owner::EndpointOwner,
-    endpoint_owner::EndpointOwner,
-    Duration,
-);
+type OwnerLookup = (EndpointOwner, EndpointOwner, Duration);
 
 fn lookup_pair(
     from: std::net::SocketAddr,
@@ -229,14 +224,9 @@ fn lookup_pair(
         address: from.ip(),
         port: from.port(),
     };
-    let now = endpoint_owner::endpoint_owner_at(protocol, endpoint, received_at, Duration::ZERO);
+    let now = endpoint_owner_at(protocol, endpoint, received_at, Duration::ZERO);
     let started = Instant::now();
-    let waited = endpoint_owner::endpoint_owner_at(
-        protocol,
-        endpoint,
-        received_at,
-        Duration::from_millis(200),
-    );
+    let waited = endpoint_owner_at(protocol, endpoint, received_at, Duration::from_millis(200));
     (now, waited, started.elapsed())
 }
 
@@ -269,7 +259,6 @@ fn fresh_udp_lookups(loopback: std::net::IpAddr, rounds: usize) -> Vec<OwnerLook
 #[test]
 #[ignore = "downloads WinDivert from reqrypt.org and opens a kernel driver; requires elevation"]
 fn live_loopback_flows_record_their_owner_before_the_server_reads() {
-    use crate::endpoint_owner::EndpointOwner;
     use std::collections::BTreeMap;
     use std::io::{Read, Write};
     use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, UdpSocket};
@@ -384,7 +373,7 @@ fn official_package_records_this_process_on_connect() {
     let (_accepted, client_address) = server.accept().expect("accept");
     let received_at = Instant::now();
     drop(socket);
-    let historical = endpoint_owner::endpoint_owner_at(
+    let historical = endpoint_owner_at(
         Protocol::Tcp,
         LocalEndpoint {
             address: client_address.ip(),
@@ -401,5 +390,5 @@ fn official_package_records_this_process_on_connect() {
     });
     drop(listener);
     assert!(found, "WinDivert FLOW did not record pid {pid}");
-    assert_eq!(historical, endpoint_owner::EndpointOwner::Resolved(pid));
+    assert_eq!(historical, EndpointOwner::Resolved(pid));
 }

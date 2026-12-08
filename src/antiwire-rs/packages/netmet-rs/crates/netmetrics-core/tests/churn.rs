@@ -39,8 +39,8 @@ fn scan_storm_stays_at_capacity() {
         assert!(table.len() <= CAPACITY);
     }
     assert_eq!(table.len(), CAPACITY);
-    assert_eq!(table.stats().evicted, u64::from(INSERTS) - CAPACITY as u64);
-    assert_eq!(table.snapshot(u64::from(INSERTS)).flows.len(), CAPACITY);
+    assert_eq!(table.evicted(), u64::from(INSERTS) - CAPACITY as u64);
+    assert_eq!(table.close_all().len(), CAPACITY);
 }
 
 #[test]

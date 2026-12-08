@@ -454,11 +454,7 @@ mod tests {
         let now_ms = 1_000_000;
 
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "malicious.example.com".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(4242),
@@ -489,11 +485,7 @@ mod tests {
 
         // Query 1: from PID 4242 via resolver PID 1000
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "example.com".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(4242),
@@ -505,11 +497,7 @@ mod tests {
 
         // Query 2: from PID 9999 via resolver PID 2000
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "example.com".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(9999),
@@ -539,11 +527,7 @@ mod tests {
         let now_ms = 1_000_000;
 
         correlator.record_query(&DnsQueryEvent {
-            event_id: Some(3018),
-            event_version: Some(2),
             name: "example.com".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: Some(1000),
                 requesting_pid: Some(4242),
@@ -572,11 +556,7 @@ mod tests {
         let now_ms = 1_000_000;
 
         correlator.record_query(&DnsQueryEvent {
-            event_id: Some(3008),
-            event_version: Some(0),
             name: "example.com".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: Some(4242),
                 requesting_pid: Some(4242),
@@ -605,11 +585,7 @@ mod tests {
 
         // Two queries for same domain with different requesting PIDs under same resolver
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "shared.example".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(1111),
@@ -619,11 +595,7 @@ mod tests {
             timestamp: now_ms,
         });
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "shared.example".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(2222),
@@ -652,11 +624,7 @@ mod tests {
         let now_ms = 1_000_000;
 
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "old.example".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(4242),
@@ -688,11 +656,7 @@ mod tests {
     fn unrelated_resolver_does_not_replace_a_known_socket_owner() {
         let correlator = DnsQueryCorrelator::default();
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "shared.example".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(4242),
@@ -837,11 +801,7 @@ mod tests {
         timestamp: u64,
     ) -> DnsQueryEvent {
         DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: name.to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid,
                 requesting_pid,

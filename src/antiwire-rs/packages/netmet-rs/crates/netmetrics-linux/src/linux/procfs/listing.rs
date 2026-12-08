@@ -2,7 +2,6 @@
 //! the eBPF source takes over.
 
 use super::{inode_pid_map, read_proc_flows, snapshot_row_is_news};
-use crate::linux::interface::{best_interface_index, emit_interface_samples};
 use crate::linux::io_error;
 use crate::linux::process::{ProcessReading, read_process};
 use netmetrics_core::{CookieSource, FlowKey, ProcessInfo, SocketCookie, unix_now_ms};
@@ -27,8 +26,7 @@ pub(in crate::linux) struct ProcfsListing {
 
 impl ProcfsListing {
     /// One poll of the fallback: reports the connections that appeared or went and the
-    /// processes that started or stopped holding a socket since the last poll, and samples
-    /// the interfaces.
+    /// processes that started or stopped holding a socket since the last poll.
     ///
     /// # Errors
     ///
@@ -40,7 +38,6 @@ impl ProcfsListing {
             .map_err(|error| io_error("procfs sockets", &error))?;
         self.list_flows(flows, timestamp, sink);
         self.list_processes(inode_pids.values().copied().collect(), timestamp, sink);
-        emit_interface_samples(sink, timestamp);
         Ok(())
     }
 
@@ -51,7 +48,6 @@ impl ProcfsListing {
     /// # Errors
     ///
     /// Returns why `/proc/net` could not be read.
-    #[cfg(feature = "ebpf")]
     pub(in crate::linux) fn reconcile(&mut self, sink: &EventSink) -> Result<(), BackendError> {
         let timestamp = unix_now_ms();
         let inode_pids = inode_pid_map(Path::new("/proc"));
@@ -62,7 +58,6 @@ impl ProcfsListing {
     }
 
     /// Hands over the processes the fallback reported, for the eBPF source to keep current.
-    #[cfg(feature = "ebpf")]
     pub(in crate::linux) fn take_processes(&mut self) -> HashMap<u32, ProcessReading> {
         std::mem::take(&mut self.processes)
     }
@@ -85,7 +80,6 @@ impl ProcfsListing {
                         source: CookieSource::LinuxInode,
                     }),
                     timestamp,
-                    if_index: best_interface_index(key.remote_addr),
                 });
             }
         }
@@ -211,7 +205,6 @@ mod tests {
         assert_eq!(announced_and_closed(&events), (vec![1], vec![]));
     }
 
-    #[cfg(feature = "ebpf")]
     #[test]
     fn handing_over_the_processes_leaves_none_to_report_stopped() {
         let (sink, events) = sink();

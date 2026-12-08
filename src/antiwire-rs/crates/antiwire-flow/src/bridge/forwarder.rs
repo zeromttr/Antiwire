@@ -54,7 +54,7 @@ impl Queue {
     /// Queues `event`, or hands it back when the queue is full and it needs a
     /// slot of its own. Once the queue is closed, events are discarded.
     fn push(&mut self, event: FlowEvent) -> Option<FlowEvent> {
-        if self.closed || matches!(event, FlowEvent::Interface(..)) {
+        if self.closed {
             return None;
         }
         match &event {
@@ -195,7 +195,7 @@ impl CollectorForwarder {
                         worker_shared.space.notify_all();
                         batch
                     };
-                    consumer.on_batch_buffer(&mut batch);
+                    consumer.on_batch(&mut batch);
                 }
             })?;
         Ok(Self {
@@ -206,23 +206,7 @@ impl CollectorForwarder {
 }
 
 impl FlowConsumer for CollectorForwarder {
-    fn on_event(&mut self, event: FlowEvent) {
-        let mut queue = self.shared.queue.lock();
-        self.shared.admit(&mut queue, event);
-        drop(queue);
-        self.shared.ready.notify_one();
-    }
-
-    fn on_batch(&mut self, events: &[FlowEvent]) {
-        let mut queue = self.shared.queue.lock();
-        for event in events {
-            self.shared.admit(&mut queue, event.clone());
-        }
-        drop(queue);
-        self.shared.ready.notify_one();
-    }
-
-    fn on_batch_buffer(&mut self, events: &mut Vec<FlowEvent>) {
+    fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
         let mut queue = self.shared.queue.lock();
         for event in events.drain(..) {
             self.shared.admit(&mut queue, event);
@@ -263,24 +247,23 @@ mod tests {
         let mut forwarder = CollectorForwarder::with_capacity(tx, 16, None).unwrap();
         let started = Instant::now();
         for _ in 0..1000 {
-            forwarder.on_event(FlowEvent::Bytes(
+            forwarder.on_batch(&mut vec![FlowEvent::Bytes(
                 key(),
                 ByteDelta {
                     sent: 1,
                     received: 2,
                 },
-            ));
+            )]);
         }
-        forwarder.on_event(FlowEvent::Closed(
+        forwarder.on_batch(&mut vec![FlowEvent::Closed(
             key(),
             FlowMeta {
                 pid: 42,
                 process: None,
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
-        ));
+        )]);
         drop(forwarder);
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -366,7 +349,6 @@ mod tests {
                     process: None,
                     open_ts: 0,
                     cookie: None,
-                    if_index: None,
                 },
             )
         };
@@ -417,16 +399,15 @@ mod tests {
                 local_port: port,
                 ..key()
             };
-            forwarder.on_event(FlowEvent::Opened(
+            forwarder.on_batch(&mut vec![FlowEvent::Opened(
                 key,
                 FlowMeta {
                     pid: 42,
                     process: None,
                     open_ts: 0,
                     cookie: None,
-                    if_index: None,
                 },
-            ));
+            )]);
         }
         drop(forwarder);
         assert_eq!(receiver.join().unwrap(), (0..200).collect::<Vec<_>>());

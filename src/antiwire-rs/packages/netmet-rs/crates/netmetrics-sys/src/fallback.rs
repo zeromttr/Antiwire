@@ -392,7 +392,6 @@ mod tests {
                     pid: PID,
                     cookie: None,
                     timestamp: TIMESTAMP,
-                    if_index: None,
                 });
             }
         }

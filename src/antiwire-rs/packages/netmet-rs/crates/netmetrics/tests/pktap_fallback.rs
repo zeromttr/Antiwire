@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 const WAIT: Duration = Duration::from_secs(8);
 
 /// Whether `ifconfig(8)` knows `interface`.
@@ -57,15 +59,14 @@ fn a_capture_that_cannot_start_falls_back_and_still_lists_connections() {
     let mut collector = Collector::builder()
         .session_name(format!("netmetrics-fallback-test-{}", std::process::id()))
         .ignore_loopback(false)
+        .dns_hints(false)
         .coalesce_interval_ms(25)
-        .poll_interval_ms(100)
+        .poll_interval_ms(250)
         .build()
         .expect("collector");
     collector
-        .start(Box::new(move |event: FlowEvent| {
-            if !matches!(event, FlowEvent::Interface(_)) {
-                reported.lock().expect("events").push(event);
-            }
+        .start(common::each_event(move |event: FlowEvent| {
+            reported.lock().expect("events").push(event);
         }))
         .expect("start");
 
@@ -89,7 +90,7 @@ fn a_capture_that_cannot_start_falls_back_and_still_lists_connections() {
         thread::sleep(Duration::from_millis(25));
     };
     let owners_available = endpoint_owner::available();
-    let restarts = collector.stats().backend_restarts;
+    let restarts = collector.backend_restarts();
     collector.stop().expect("stop");
 
     let events = events.lock().expect("events");

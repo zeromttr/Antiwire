@@ -2,41 +2,25 @@
 
 use netmetrics_core::{Protocol, SocketOwnerSnapshot};
 
-#[cfg(all(target_os = "linux", feature = "linux"))]
+#[cfg(target_os = "linux")]
 use netmetrics_linux as platform;
-#[cfg(all(target_os = "macos", feature = "macos"))]
+#[cfg(target_os = "macos")]
 use netmetrics_macos as platform;
-#[cfg(all(windows, feature = "windows"))]
+#[cfg(windows)]
 use netmetrics_windows as platform;
 
-/// No socket table to read on a target without a backend.
-#[cfg(not(any(
-    all(windows, feature = "windows"),
-    all(target_os = "linux", feature = "linux"),
-    all(target_os = "macos", feature = "macos"),
-)))]
-mod platform {
-    use netmetrics_core::{Protocol, SocketOwnerSnapshot};
-
-    pub(super) fn socket_owner_snapshot() -> SocketOwnerSnapshot {
-        SocketOwnerSnapshot::default()
-    }
-
-    pub(super) fn socket_owner_snapshot_for(_protocol: Protocol) -> SocketOwnerSnapshot {
-        SocketOwnerSnapshot::default()
-    }
-}
-
 /// Captures TCP 5-tuple, TCP listener and UDP bind owners without using the collector
-/// event stream.
+/// event stream. Windows scans one protocol at a time, so only a test reads every table there.
+#[cfg(any(not(windows), test))]
 #[must_use]
-pub fn socket_owner_snapshot() -> SocketOwnerSnapshot {
+pub(crate) fn socket_owner_snapshot() -> SocketOwnerSnapshot {
     platform::socket_owner_snapshot()
 }
 
-/// Owners of `protocol`'s sockets. A lookup by local endpoint matches only
-/// rows of its own protocol, so it answers as it would from
-/// [`socket_owner_snapshot`] while reading only that protocol's tables.
+/// Owners of `protocol`'s sockets: TCP 5-tuples and listeners, or UDP binds, read without
+/// using the collector event stream. A lookup by local endpoint matches only rows of its
+/// own protocol, so it answers as it would from a snapshot of every table while reading
+/// only that protocol's tables.
 #[must_use]
 pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
     platform::socket_owner_snapshot_for(protocol)

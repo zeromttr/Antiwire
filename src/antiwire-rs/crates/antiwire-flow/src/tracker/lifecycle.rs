@@ -490,7 +490,6 @@ impl<S: FlowStore> FlowTracker<S> {
                 process: None,
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         );
         self.resolve_active_key(key)

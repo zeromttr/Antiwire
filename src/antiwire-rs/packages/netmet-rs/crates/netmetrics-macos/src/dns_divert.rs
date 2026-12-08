@@ -21,15 +21,9 @@ const TOKEN_FILE: &str = "pf-enable-token";
 
 /// Live pf anchor. Dropping it flushes the anchor and releases the enable token.
 pub struct ActiveDivert {
-    watch: DivertWatch<PfDivert>,
-}
-
-impl ActiveDivert {
-    /// Stops watching, flushes the anchor and releases the pf reference. Later
-    /// calls do nothing, so a divert installed after this one keeps its anchor.
-    pub fn disable(&mut self) {
-        self.watch.stop();
-    }
+    /// Held for its `Drop`, which stops watching, flushes the anchor and releases the pf
+    /// reference.
+    _watch: DivertWatch<PfDivert>,
 }
 
 /// Loads the port 53 divert into its anchor and takes a pf enable reference, and keeps both
@@ -52,7 +46,7 @@ pub fn install(report: DivertReport) -> Result<ActiveDivert, String> {
     rules.take_reference()?;
     rules.load()?;
     Ok(ActiveDivert {
-        watch: DivertWatch::start(rules, report)?,
+        _watch: DivertWatch::start(rules, report)?,
     })
 }
 
@@ -166,11 +160,17 @@ fn pfctl(command: MacosPfctlCommand<'_>, input: Option<&str>) -> Result<CommandO
     run_command(Path::new(PFCTL), &command.args(), input)
 }
 
+/// Removes a divert left by this process or a previous one: flushes the anchor and releases
+/// the reference whose token is in the data directory.
+pub fn clear() {
+    disable(None);
+}
+
 /// Flushes the anchor. `token` releases a reference taken by `pfctl -E`.
 ///
 /// A missing token is read from the data directory, so a process that did not
 /// run this destructor can still release the reference.
-pub fn disable(token: Option<String>) {
+fn disable(token: Option<String>) {
     // pfctl fails to flush an anchor pf has already deleted, which is what a second
     // removal finds.
     let _ = pfctl(MacosPfctlCommand::FlushAnchor, None);

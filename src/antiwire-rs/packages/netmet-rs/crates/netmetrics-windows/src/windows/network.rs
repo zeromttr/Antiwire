@@ -8,14 +8,13 @@ use ferrisetw::parser::Parser;
 use ferrisetw::schema_locator::SchemaLocator;
 use netmetrics_core::{
     ByteDelta, ClockLag, ClockLagGauge, FlowKey, OwnerDisagreement, OwnerEvidenceStats,
-    ProcessIdentity, ProcessInfo, Protocol, TcpPidAttributionSample, expiring_map::ExpiringMap,
-    unix_now_ms,
+    ProcessIdentity, ProcessInfo, Protocol, expiring_map::ExpiringMap, unix_now_ms,
 };
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,8 +102,6 @@ pub(super) fn classify_network_opcode(protocol: Protocol, opcode: u8) -> Option<
     }
 }
 
-static ADDRESS_STRING_FALLBACKS: AtomicU64 = AtomicU64::new(0);
-
 /// The kernel's own PID, which an event carries when it was logged for work
 /// the kernel did and not for the process that owns the socket.
 const SYSTEM_PID: u32 = 4;
@@ -188,143 +185,6 @@ pub fn owner_evidence_stats() -> OwnerEvidenceStats {
     }
 }
 
-// https://learn.microsoft.com/en-us/windows/win32/etw/tcpip
-pub(super) const TCP_EVENT_IDS: [u8; 16] = [
-    10, 11, 12, 13, 14, 15, 16, 18, 26, 27, 28, 29, 30, 31, 32, 34,
-];
-static TCP_OWNER_COOKIE_HITS: AtomicU64 = AtomicU64::new(0);
-
-/// Owner cookies attached to open/byte events whose payload already supplied a PID.
-#[must_use]
-pub fn tcp_owner_cookie_hit_count() -> u64 {
-    TCP_OWNER_COOKIE_HITS.load(Ordering::Relaxed)
-}
-
-const TCP_EVENT_VERSIONS: usize = 256;
-const TCP_PID_COUNTERS: usize = TCP_EVENT_IDS.len() * TCP_EVENT_VERSIONS;
-
-#[derive(Debug)]
-struct TcpPidCounter {
-    observed: AtomicU64,
-    missing: AtomicU64,
-    recovered: AtomicU64,
-}
-
-impl TcpPidCounter {
-    const fn new() -> Self {
-        Self {
-            observed: AtomicU64::new(0),
-            missing: AtomicU64::new(0),
-            recovered: AtomicU64::new(0),
-        }
-    }
-}
-
-pub(super) struct TcpPidMetrics {
-    counters: Box<[TcpPidCounter]>,
-}
-
-impl TcpPidMetrics {
-    pub(super) fn new() -> Self {
-        Self {
-            counters: (0..TCP_PID_COUNTERS)
-                .map(|_| TcpPidCounter::new())
-                .collect(),
-        }
-    }
-
-    fn counter(&self, event_id: u8, event_version: u8) -> Option<&TcpPidCounter> {
-        let event_slot = TCP_EVENT_IDS
-            .iter()
-            .position(|candidate| *candidate == event_id)?;
-        Some(&self.counters[event_slot * TCP_EVENT_VERSIONS + usize::from(event_version)])
-    }
-
-    pub(super) fn observe(&self, event_id: u8, event_version: u8, payload_pid: u32) {
-        let Some(counter) = self.counter(event_id, event_version) else {
-            return;
-        };
-        counter.observed.fetch_add(1, Ordering::Relaxed);
-        if payload_pid == 0 {
-            counter.missing.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn recover(&self, event_id: u8, event_version: u8) {
-        if let Some(counter) = self.counter(event_id, event_version) {
-            counter.recovered.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn snapshot(&self) -> Vec<TcpPidAttributionSample> {
-        let mut samples = Vec::new();
-        for (event_slot, event_id) in TCP_EVENT_IDS.into_iter().enumerate() {
-            for version in 0_u8..=u8::MAX {
-                let counter =
-                    &self.counters[event_slot * TCP_EVENT_VERSIONS + usize::from(version)];
-                let observed = counter.observed.load(Ordering::Relaxed);
-                if observed == 0 {
-                    continue;
-                }
-                samples.push(TcpPidAttributionSample {
-                    event_id,
-                    event_version: version,
-                    observed,
-                    missing: counter.missing.load(Ordering::Relaxed),
-                    recovered: counter.recovered.load(Ordering::Relaxed),
-                });
-            }
-        }
-        samples
-    }
-}
-
-pub(super) static TCP_PID_METRICS: LazyLock<TcpPidMetrics> = LazyLock::new(TcpPidMetrics::new);
-static UDP_PID_METRICS: LazyLock<TcpPidMetrics> = LazyLock::new(TcpPidMetrics::new);
-
-/// UDP payload attribution sample, partitioned by opcode and version.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct UdpPidAttributionSample {
-    /// Kernel UDP opcode.
-    pub event_id: u8,
-    /// Event schema version.
-    pub event_version: u8,
-    /// Parsed events observed.
-    pub observed: u64,
-    /// Events without a payload PID.
-    pub missing: u64,
-    /// Missing payload PIDs recovered from connection id or owner snapshots.
-    pub recovered: u64,
-}
-
-/// Returns cumulative UDP payload attribution counters.
-#[must_use]
-pub fn udp_pid_attribution_stats() -> Vec<UdpPidAttributionSample> {
-    UDP_PID_METRICS
-        .snapshot()
-        .into_iter()
-        .map(|sample| UdpPidAttributionSample {
-            event_id: sample.event_id,
-            event_version: sample.event_version,
-            observed: sample.observed,
-            missing: sample.missing,
-            recovered: sample.recovered,
-        })
-        .collect()
-}
-
-/// Returns TCP payload-PID attribution counters partitioned by event ID and version.
-#[must_use]
-pub fn tcp_pid_attribution_stats() -> Vec<TcpPidAttributionSample> {
-    TCP_PID_METRICS.snapshot()
-}
-
-/// Number of times ETW address fields were parsed from a display string.
-#[must_use]
-pub fn address_string_fallback_count() -> u64 {
-    ADDRESS_STRING_FALLBACKS.load(Ordering::Relaxed)
-}
-
 /// How long a connection-id mapping stays usable after its last observation.
 ///
 /// Every event of a connection refreshes its mapping, so the window only has to
@@ -359,8 +219,6 @@ pub(super) struct ConnIdCache {
 pub(super) struct NetworkAttribution {
     pub(super) pid: u32,
     pub(super) cookie: Option<netmetrics_core::SocketCookie>,
-    /// True when the payload PID was missing and another source supplied one.
-    pub(super) recovered: bool,
 }
 
 impl ConnIdCache {
@@ -387,17 +245,12 @@ impl ConnIdCache {
         // local endpoint is enough.
         let same_flow = cached.is_some_and(|entry| same_connid_flow(&entry.key, key));
         let mut pid = payload_pid;
-        let mut recovered = false;
         if pid == 0 {
             match owner {
-                Some((owner_pid, _)) if owner_pid > 0 => {
-                    pid = owner_pid;
-                    recovered = true;
-                }
+                Some((owner_pid, _)) if owner_pid > 0 => pid = owner_pid,
                 _ => {
                     if let Some(entry) = cached.filter(|_| same_flow) {
                         pid = entry.pid;
-                        recovered = true;
                     }
                 }
             }
@@ -418,11 +271,7 @@ impl ConnIdCache {
         if pid == 0 {
             count_owner_evidence(OwnerEvidence::Unowned);
         }
-        NetworkAttribution {
-            pid,
-            cookie,
-            recovered,
-        }
+        NetworkAttribution { pid, cookie }
     }
 
     fn insert(
@@ -565,7 +414,6 @@ pub(super) fn decode_network_event(
     let schema = locator.event_schema(record).map_err(|_| ())?;
     let parser = Parser::create(record, &schema);
     let payload_pid = network_payload_pid(&parser);
-    payload_pid_metrics(protocol).observe(record.opcode(), record.version(), payload_pid);
     let reverse = tuple_is_reversed(class);
     let (protocol, ipv6) = match class {
         NetworkClass::Open { protocol, ipv6, .. }
@@ -610,16 +458,6 @@ pub(super) fn decode_network_event(
     );
     let attribution = connids.observe(parse_connid(&parser), &key, payload_pid, owner, now);
     let pid = attribution.pid;
-    if attribution.recovered {
-        payload_pid_metrics(protocol).recover(record.opcode(), record.version());
-    }
-    if protocol == Protocol::Tcp
-        && payload_pid > 0
-        && snapshot.is_some()
-        && !matches!(class, NetworkClass::Close { .. })
-    {
-        TCP_OWNER_COOKIE_HITS.fetch_add(1, Ordering::Relaxed);
-    }
 
     let event = match class {
         NetworkClass::Open { .. } => BackendEvent::Opened {
@@ -627,7 +465,6 @@ pub(super) fn decode_network_event(
             pid,
             cookie: attribution.cookie,
             timestamp,
-            if_index: None,
         },
         NetworkClass::Close { .. } => BackendEvent::Closed {
             key,
@@ -656,19 +493,11 @@ pub(super) fn decode_network_event(
                 pid,
                 delta,
                 timestamp,
-                if_index: None,
                 cookie: attribution.cookie,
             }
         }
     };
     Ok(Some(DecodedNetwork { event, process }))
-}
-
-fn payload_pid_metrics(protocol: Protocol) -> &'static TcpPidMetrics {
-    match protocol {
-        Protocol::Tcp => &TCP_PID_METRICS,
-        Protocol::Udp => &UDP_PID_METRICS,
-    }
 }
 
 pub(super) fn orient_network_key(key: FlowKey, reverse: bool) -> FlowKey {
@@ -767,24 +596,18 @@ fn parse_address(parser: &Parser<'_, '_>, name: &str, ipv6: bool) -> Result<IpAd
             .try_parse::<String>(name)
             .ok()
             .and_then(|value| value.trim_matches(['[', ']']).parse::<Ipv6Addr>().ok())
-            .map(|address| {
-                ADDRESS_STRING_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                IpAddr::V6(address)
-            })
+            .map(IpAddr::V6)
             .ok_or(());
     }
     if let Ok(raw) = parser.try_parse::<u32>(name) {
         return Ok(IpAddr::V4(Ipv4Addr::from(raw.to_ne_bytes())));
     }
-    if let Some(address) = parser
+    parser
         .try_parse::<String>(name)
         .ok()
         .and_then(|value| value.parse::<Ipv4Addr>().ok())
-    {
-        ADDRESS_STRING_FALLBACKS.fetch_add(1, Ordering::Relaxed);
-        return Ok(IpAddr::V4(address));
-    }
-    Err(())
+        .map(IpAddr::V4)
+        .ok_or(())
 }
 
 fn parse_port(parser: &Parser<'_, '_>, name: &str) -> Result<u16, ()> {

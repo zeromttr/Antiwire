@@ -43,10 +43,6 @@ pub enum DnsEventKind {
 pub struct DnsCallerObservation {
     /// Request or completion.
     pub kind: DnsEventKind,
-    /// Native source event identifier.
-    pub event_id: u16,
-    /// Native source schema version.
-    pub event_version: u8,
     /// Query name, normalized by the recovery cache.
     pub name: String,
     /// DNS query record type.
@@ -78,25 +74,6 @@ pub struct DnsCallerResolution {
     pub ttl_ms: u64,
     /// Original answer timestamp, Unix epoch milliseconds.
     pub observed_at: u64,
-    /// True when this corrects an earlier shared emission.
-    pub upgrade: bool,
-}
-
-/// Cumulative recovery diagnostics.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DnsCallerRecoveryStats {
-    /// Completions attributed to a request-derived caller.
-    pub recovered: u64,
-    /// Transactions abandoned because callers contradicted each other.
-    pub ambiguous: u64,
-    /// Completions published without a process caller.
-    pub unmatched_completions: u64,
-    /// Retained transactions dropped after their window.
-    pub expirations: u64,
-    /// Retained transactions dropped to make room.
-    pub capacity_evictions: u64,
-    /// Transactions currently retained.
-    pub retained: u64,
 }
 
 /// Bounded request/completion transaction cache.
@@ -106,7 +83,6 @@ pub struct DnsCallerRecovery {
     capacity: usize,
     retention_ms: u64,
     match_window_ms: u64,
-    stats: DnsCallerRecoveryStats,
 }
 
 #[derive(Debug)]
@@ -168,20 +144,17 @@ impl Default for DnsCallerRecovery {
 
 impl DnsCallerRecovery {
     /// Creates a cache holding at most `capacity` transactions.
-    #[must_use]
-    pub fn new(capacity: usize) -> Self {
+    fn new(capacity: usize) -> Self {
         Self::with_timings(capacity, RETENTION_MS, MATCH_WINDOW_MS)
     }
 
     /// Creates a cache with explicit retention and identifier-match windows.
-    #[must_use]
-    pub fn with_timings(capacity: usize, retention_ms: u64, match_window_ms: u64) -> Self {
+    fn with_timings(capacity: usize, retention_ms: u64, match_window_ms: u64) -> Self {
         Self {
             records: VecDeque::new(),
             capacity: capacity.clamp(1, MAX_CAPACITY),
             retention_ms,
             match_window_ms,
-            stats: DnsCallerRecoveryStats::default(),
         }
     }
 
@@ -206,29 +179,8 @@ impl DnsCallerRecovery {
     }
 
     /// Drops transactions whose retention window has passed.
-    pub fn sweep(&mut self, now: u64) -> usize {
-        let before = self.records.len();
+    fn sweep(&mut self, now: u64) {
         self.records.retain(|record| record.expires_at > now);
-        let removed = before - self.records.len();
-        self.stats.expirations = self
-            .stats
-            .expirations
-            .saturating_add(u64::try_from(removed).unwrap_or(u64::MAX));
-        removed
-    }
-
-    /// Returns cumulative counters.
-    #[must_use]
-    pub fn stats(&self) -> DnsCallerRecoveryStats {
-        DnsCallerRecoveryStats {
-            retained: u64::try_from(self.records.len()).unwrap_or(u64::MAX),
-            ..self.stats
-        }
-    }
-
-    /// Drops every retained transaction without touching the counters.
-    pub fn clear(&mut self) {
-        self.records.clear();
     }
 
     fn observe_request(
@@ -254,10 +206,7 @@ impl DnsCallerRecovery {
             observation.query_type,
             observation.timestamp,
         ) {
-            Match::Ambiguous => {
-                self.stats.ambiguous = self.stats.ambiguous.saturating_add(1);
-                Vec::new()
-            }
+            Match::Ambiguous => Vec::new(),
             Match::None => {
                 self.push_record(TxnRecord {
                     activity,
@@ -307,7 +256,7 @@ impl DnsCallerRecovery {
         let activity = observation.correlation.activity_id;
         let blob = observation.correlation.query_blob;
         if activity.is_none() && blob.is_none() {
-            return self.emit_uncorrelated(observation, name, caller);
+            return Self::emit_uncorrelated(observation, name, caller);
         }
 
         match self.find_match(
@@ -317,10 +266,7 @@ impl DnsCallerRecovery {
             observation.query_type,
             observation.timestamp,
         ) {
-            Match::Ambiguous => {
-                self.stats.ambiguous = self.stats.ambiguous.saturating_add(1);
-                self.emit_uncorrelated(observation, name, caller)
-            }
+            Match::Ambiguous => Self::emit_uncorrelated(observation, name, caller),
             Match::None => {
                 self.push_record(TxnRecord {
                     activity,
@@ -390,89 +336,47 @@ impl DnsCallerRecovery {
     }
 
     fn emit_uncorrelated(
-        &mut self,
         observation: &DnsCallerObservation,
         name: &str,
         caller: Option<CallerEvidence>,
     ) -> Vec<DnsCallerResolution> {
-        let pid = caller.map_or(0, |evidence| evidence.pid);
-        if pid == 0 {
-            self.stats.unmatched_completions = self.stats.unmatched_completions.saturating_add(1);
-        }
         vec![DnsCallerResolution {
-            pid,
+            pid: caller.map_or(0, |evidence| evidence.pid),
             query: name.to_owned(),
             answers: observation.answers.clone(),
             ttl_ms: observation.ttl_ms.unwrap_or(0),
             observed_at: observation.timestamp,
-            upgrade: false,
         }]
     }
 
     fn emit_resolution(&mut self, index: usize, out: &mut Vec<DnsCallerResolution>) {
-        let (answer_pid, ambiguous) = match resolution(&self.records[index]) {
-            Resolution::Ambiguous => (0, true),
-            Resolution::Shared => (0, false),
-            Resolution::Process(pid) => (pid, false),
+        let answer_pid = match resolution(&self.records[index]) {
+            Resolution::Ambiguous | Resolution::Shared => 0,
+            Resolution::Process(pid) => pid,
         };
-        if ambiguous {
-            self.stats.ambiguous = self.stats.ambiguous.saturating_add(1);
-        }
-
-        let (query, answers, ttl_ms, observed_at, upgrade, recovered) = {
-            let record = &mut self.records[index];
-            let Some(completion) = record.completion.as_mut() else {
-                return;
-            };
-            if answer_pid == 0 {
-                // Ambiguous and unmatched answers are published as shared. A
-                // stronger process emission already made is never downgraded.
-                if completion.emitted_shared || completion.emitted_process.is_some() {
-                    return;
-                }
-                completion.emitted_shared = true;
-                (
-                    record.name.clone(),
-                    completion.answers.clone(),
-                    completion.ttl_ms.unwrap_or(0),
-                    completion.timestamp,
-                    false,
-                    false,
-                )
-            } else {
-                if completion.emitted_process == Some(answer_pid) {
-                    return;
-                }
-                let upgrade = completion.emitted_process.is_some() || completion.emitted_shared;
-                // "Recovered" means the completion itself did not already name
-                // this caller; the request supplied it.
-                let recovered = completion
-                    .caller
-                    .is_none_or(|evidence| evidence.pid != answer_pid);
-                completion.emitted_process = Some(answer_pid);
-                (
-                    record.name.clone(),
-                    completion.answers.clone(),
-                    completion.ttl_ms.unwrap_or(0),
-                    completion.timestamp,
-                    upgrade,
-                    recovered,
-                )
-            }
+        let record = &mut self.records[index];
+        let Some(completion) = record.completion.as_mut() else {
+            return;
         };
-
         if answer_pid == 0 {
-            self.stats.unmatched_completions = self.stats.unmatched_completions.saturating_add(1);
-        } else if recovered {
-            self.stats.recovered = self.stats.recovered.saturating_add(1);
+            // Ambiguous and unmatched answers are published as shared. A
+            // stronger process emission already made is never downgraded.
+            if completion.emitted_shared || completion.emitted_process.is_some() {
+                return;
+            }
+            completion.emitted_shared = true;
+        } else {
+            if completion.emitted_process == Some(answer_pid) {
+                return;
+            }
+            completion.emitted_process = Some(answer_pid);
         }
         out.push(DnsCallerResolution {
             pid: answer_pid,
-            query,
-            answers,
-            ttl_ms,
-            observed_at,
-            upgrade,
+            query: record.name.clone(),
+            answers: completion.answers.clone(),
+            ttl_ms: completion.ttl_ms.unwrap_or(0),
+            observed_at: completion.timestamp,
         });
     }
 
@@ -529,7 +433,6 @@ impl DnsCallerRecovery {
     fn push_record(&mut self, record: TxnRecord) {
         while self.records.len() >= self.capacity {
             self.records.pop_front();
-            self.stats.capacity_evictions = self.stats.capacity_evictions.saturating_add(1);
         }
         self.records.push_back(record);
     }
@@ -623,8 +526,6 @@ mod tests {
     ) -> DnsCallerObservation {
         DnsCallerObservation {
             kind: DnsEventKind::Request,
-            event_id: 3006,
-            event_version: 0,
             name: name.to_owned(),
             query_type: 1,
             status: 0,
@@ -653,8 +554,6 @@ mod tests {
     ) -> DnsCallerObservation {
         DnsCallerObservation {
             kind: DnsEventKind::Completion,
-            event_id: 3018,
-            event_version: 2,
             name: name.to_owned(),
             query_type: 1,
             status: 0,
@@ -704,10 +603,8 @@ mod tests {
             20,
         ));
         assert_eq!(pids(&out), vec![4242]);
-        assert!(!out[0].upgrade);
         assert_eq!(out[0].answers, vec![ip(1)]);
         assert_eq!(out[0].ttl_ms, 30_000);
-        assert_eq!(recovery.stats().recovered, 1);
     }
 
     #[test]
@@ -731,7 +628,6 @@ mod tests {
             20,
         ));
         assert_eq!(pids(&second), vec![4242]);
-        assert!(second[0].upgrade);
     }
 
     #[test]
@@ -746,19 +642,14 @@ mod tests {
             100,
         ));
         assert_eq!(pids(&first), vec![0]);
-        assert!(!first[0].upgrade);
 
         let second = recovery.observe(request("late.test", activity_id(2), None, 4242, 1000, 150));
         assert_eq!(pids(&second), vec![4242]);
-        assert!(second[0].upgrade);
         assert_eq!(
             second[0].observed_at, 100,
             "the upgrade keeps the original answer timestamp"
         );
         assert_eq!(second[0].ttl_ms, 30_000);
-        let stats = recovery.stats();
-        assert_eq!(stats.recovered, 1);
-        assert_eq!(stats.unmatched_completions, 1);
     }
 
     #[test]
@@ -784,7 +675,6 @@ mod tests {
         ));
         assert_eq!(pids(&first), vec![1111]);
         assert_eq!(pids(&second), vec![2222]);
-        assert_eq!(recovery.stats().ambiguous, 0);
     }
 
     #[test]
@@ -815,7 +705,6 @@ mod tests {
             20,
         ));
         assert_eq!(pids(&out), vec![0], "ambiguous answers stay shared");
-        assert!(recovery.stats().ambiguous >= 1);
     }
 
     #[test]
@@ -841,15 +730,17 @@ mod tests {
         recovery.observe(request("expired.test", None, Some(99), 4242, 1000, 0));
         let out = recovery.observe(completion("expired.test", None, Some(99), None, 1000, 500));
         assert_eq!(pids(&out), vec![0], "expired evidence must not recover");
-        assert!(recovery.stats().expirations >= 1);
+        assert_eq!(
+            recovery.records.len(),
+            1,
+            "the expired request is dropped, leaving the completion"
+        );
     }
 
     #[test]
     fn header_fallback_caller_yields_to_an_explicit_request_caller() {
         let mut recovery = DnsCallerRecovery::default();
-        let mut weak = completion("fallback.test", activity_id(40), None, Some(1000), 1000, 10);
-        weak.event_id = 3008;
-        weak.event_version = 0;
+        let weak = completion("fallback.test", activity_id(40), None, Some(1000), 1000, 10);
         let first = recovery.observe(weak);
         assert_eq!(pids(&first), vec![1000]);
 
@@ -862,8 +753,6 @@ mod tests {
             20,
         ));
         assert_eq!(pids(&second), vec![4242]);
-        assert!(second[0].upgrade);
-        assert_eq!(recovery.stats().recovered, 1);
     }
 
     #[test]
@@ -884,12 +773,12 @@ mod tests {
                 ))
                 .is_empty()
         );
-        assert_eq!(recovery.stats().retained, 1);
+        assert_eq!(recovery.records.len(), 1);
 
         let mut zero = completion("zero.test", activity_id(31), None, None, 1000, 10);
         zero.ttl_ms = Some(0);
         assert!(recovery.observe(zero).is_empty());
-        assert_eq!(recovery.stats().retained, 1);
+        assert_eq!(recovery.records.len(), 1);
 
         let mut recovery = DnsCallerRecovery::default();
         recovery.observe(request("dup.test", activity_id(32), None, 4242, 1000, 10));
@@ -914,7 +803,6 @@ mod tests {
             duplicate.is_empty(),
             "a duplicate completion must not re-emit"
         );
-        assert_eq!(recovery.stats().recovered, 1);
     }
 
     #[test]
@@ -938,8 +826,6 @@ mod tests {
             20,
         ));
         assert_eq!(pids(&out), vec![0]);
-        assert!(recovery.stats().ambiguous >= 1);
-        assert_eq!(recovery.stats().recovered, 0);
     }
 
     #[test]
@@ -956,8 +842,10 @@ mod tests {
                 timestamp,
             ));
         }
-        let stats = recovery.stats();
-        assert_eq!(stats.retained, 2);
-        assert!(stats.capacity_evictions >= 1);
+        assert_eq!(
+            recovery.records.len(),
+            2,
+            "the third transaction evicted the first"
+        );
     }
 }

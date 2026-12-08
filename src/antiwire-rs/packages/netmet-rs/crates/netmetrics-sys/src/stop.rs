@@ -50,11 +50,6 @@ impl StopFlag {
         self.inner.cv.notify_all();
     }
 
-    /// Clears a previous stop so a collector can be restarted.
-    pub fn reset(&self) {
-        self.inner.stopped.store(false, Ordering::Release);
-    }
-
     /// Waits until `deadline` or until stop is requested.
     pub fn wait_deadline(&self, deadline: Instant) {
         let mut guard = self

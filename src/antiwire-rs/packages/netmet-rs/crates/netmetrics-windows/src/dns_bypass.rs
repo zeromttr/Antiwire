@@ -17,26 +17,19 @@ pub(crate) const ENCRYPTED_DNS_PORT: u16 = 853;
 
 /// The live divert. Dropping it removes it.
 pub struct DnsDivert {
-    form: Form,
+    /// Held for its `Drop`, which removes the divert.
+    _form: Form,
 }
 
+/// Each form is held for its `Drop`.
 enum Form {
     /// Bypassing DNS is sent to the stub by `WinDivert`.
     #[cfg(target_arch = "x86_64")]
-    Redirect(crate::dns_divert::ActiveDivert),
+    Redirect {
+        _divert: crate::dns_divert::ActiveDivert,
+    },
     /// Bypassing DNS is refused by the Windows Filtering Platform.
-    Block(ActiveBlock),
-}
-
-impl DnsDivert {
-    /// Removes the divert. Later calls do nothing.
-    pub fn disable(&mut self) {
-        match &mut self.form {
-            #[cfg(target_arch = "x86_64")]
-            Form::Redirect(redirect) => redirect.disable(),
-            Form::Block(block) => block.disable(),
-        }
-    }
+    Block { _block: ActiveBlock },
 }
 
 /// Installs the divert: the `WinDivert` redirect when `WinDivert` is turned on, and the
@@ -49,12 +42,16 @@ impl DnsDivert {
 /// block.
 pub fn install(report: DivertReport) -> Result<DnsDivert, String> {
     #[cfg(target_arch = "x86_64")]
-    if crate::windivert_enabled() {
-        let form = Form::Redirect(crate::dns_divert::install(report)?);
-        return Ok(DnsDivert { form });
+    if crate::windivert_opt_in::windivert_enabled() {
+        let form = Form::Redirect {
+            _divert: crate::dns_divert::install(report)?,
+        };
+        return Ok(DnsDivert { _form: form });
     }
-    let form = Form::Block(dns_block::install(report)?);
-    Ok(DnsDivert { form })
+    let form = Form::Block {
+        _block: dns_block::install(report)?,
+    };
+    Ok(DnsDivert { _form: form })
 }
 
 /// Original local endpoint of a query the `WinDivert` redirect sent to the stub. `None`

@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 /// Where a flow's cookie comes from when the kernel supplies it.
 #[cfg(target_os = "linux")]
 const KERNEL_COOKIE: CookieSource = CookieSource::LinuxSockCookie;
@@ -27,7 +29,7 @@ const DATAGRAM_TARGET: &str = "NETMETRICS_TEST_DATAGRAM_TARGET";
 const WAIT: Duration = Duration::from_secs(8);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A running collector and every event it has reported, interface counters aside.
+/// A running collector and every event it has reported.
 struct Session {
     collector: Collector,
     events: Arc<Mutex<Vec<FlowEvent>>>,
@@ -44,14 +46,12 @@ impl Session {
             .ignore_loopback(false)
             .dns_hints(dns_hints)
             .coalesce_interval_ms(25)
-            .poll_interval_ms(100)
+            .poll_interval_ms(250)
             .build()
             .expect("collector");
         collector
-            .start(Box::new(move |event: FlowEvent| {
-                if !matches!(event, FlowEvent::Interface(_)) {
-                    reported.lock().expect("events").push(event);
-                }
+            .start(common::each_event(move |event: FlowEvent| {
+                reported.lock().expect("events").push(event);
             }))
             .expect("start");
         let session = Self { collector, events };
@@ -493,29 +493,38 @@ fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
     session.assert_available("process-exit");
 }
 
-/// Waits for the lookup of `name` to be reported as refused, asked for by this process.
-fn refused_lookup_was_reported(session: &Session, name: &str) -> bool {
+/// Waits for the refusal of this process's lookup of `name` to be matched to its query,
+/// and checks that it resolved the name to nothing.
+///
+/// The lookup is reported when it is sent and again when it is answered, both times with
+/// one `query_blob`. A query seen again is not reported again, so the second event is the
+/// refusal, and it names the process that asked.
+fn refused_lookup_was_matched(session: &Session, name: &str) -> bool {
     let pid = Some(std::process::id());
-    session
-        .wait_for(|events| {
-            events
-                .iter()
-                .any(|event| {
-                    matches!(
-                        event,
-                        FlowEvent::DnsQuery(query)
-                            if query.name == name
-                                && query.status == 3
-                                && query.caller.requesting_pid == pid
-                    )
-                })
-                .then_some(())
-        })
-        .is_some()
+    let matched = session.wait_for(|events| {
+        let mut lookups = events.iter().filter_map(|event| match event {
+            FlowEvent::DnsQuery(query) if query.name == name => Some(query),
+            _ => None,
+        });
+        let sent = lookups.next()?.correlation.query_blob?;
+        lookups
+            .any(|answered| {
+                answered.correlation.query_blob == Some(sent)
+                    && answered.caller.requesting_pid == pid
+            })
+            .then_some(())
+    });
+    let resolved = session.events.lock().expect("events").iter().any(|event| {
+        matches!(
+            event,
+            FlowEvent::DnsResolvedWithMetadata { query, .. } if query == name
+        )
+    });
+    matched.is_some() && !resolved
 }
 
-/// A lookup the resolver refuses is reported with its response code and the process that
-/// asked, over UDP and over TCP.
+/// A lookup the resolver refuses is reported when it is sent and again when it is refused,
+/// with the process that asked, and resolves to nothing, over UDP and over TCP.
 #[test]
 #[ignore = "requires root with working eBPF on Linux or NETMETRICS_PKTAP_INTERFACE on macOS; binds 127.0.0.1:53"]
 fn elevated_a_refused_lookup_is_reported_with_who_asked() {
@@ -540,8 +549,8 @@ fn elevated_a_refused_lookup_is_reported_with_who_asked() {
         .expect("send refusal");
     client.recv_from(&mut [0; 512]).expect("the refusal");
     assert!(
-        refused_lookup_was_reported(&session, over_udp),
-        "the refused UDP lookup was not reported for this process: {:#?}",
+        refused_lookup_was_matched(&session, over_udp),
+        "the refused UDP lookup was not matched to this process's query, or resolved: {:#?}",
         session.account()
     );
 
@@ -565,8 +574,8 @@ fn elevated_a_refused_lookup_is_reported_with_who_asked() {
         .read_exact(&mut vec![0; refusal.len()])
         .expect("the refusal");
     assert!(
-        refused_lookup_was_reported(&session, over_tcp),
-        "the refused TCP lookup was not reported for this process: {:#?}",
+        refused_lookup_was_matched(&session, over_tcp),
+        "the refused TCP lookup was not matched to this process's query, or resolved: {:#?}",
         session.account()
     );
 }

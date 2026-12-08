@@ -1,53 +1,29 @@
 //! Capacity-bounded flow storage shared by every platform backend.
 
-use crate::{FlowKey, FlowMeta, FlowRecord, FlowState};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use crate::{FlowKey, FlowMeta, FlowRecord};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 mod accounting;
 mod attribution;
 mod lifecycle;
-mod snapshot;
 #[cfg(test)]
 mod tests;
-
-#[doc(hidden)]
-pub use snapshot::FlowSnapshotSeed;
 
 #[derive(Clone, Debug)]
 struct FlowEntry {
     meta: Arc<FlowMeta>,
-    bytes_sent: u64,
-    bytes_received: u64,
-    last_seen_ts: u64,
     generation: u64,
-    identity_generation: u64,
-    /// True once `if_index` came from the interface that owns the local address,
-    /// or from an index the backend observed on the event. A route estimate stays false.
-    interface_bound: bool,
     /// True once the backend reported the connection no longer established
     /// ([`FlowTable::finish`]).
     finishing: bool,
 }
 
 impl FlowEntry {
-    /// The state of a flow still in the table.
-    fn live_state(&self) -> FlowState {
-        if self.finishing {
-            FlowState::Finishing
-        } else {
-            FlowState::Open
-        }
-    }
-
-    fn record(&self, key: FlowKey, state: FlowState) -> FlowRecord {
+    fn record(&self, key: FlowKey) -> FlowRecord {
         FlowRecord {
             key,
             meta: (*self.meta).clone(),
-            bytes_sent: self.bytes_sent,
-            bytes_received: self.bytes_received,
-            last_seen_ts: self.last_seen_ts,
-            state,
         }
     }
 }
@@ -69,31 +45,17 @@ pub struct UpsertOutcome {
     ///
     /// Distinct from [`UpsertOutcome::evicted`], which signals capacity pressure.
     pub superseded: Option<FlowRecord>,
-    /// Stable identity generation for this socket instance.
-    ///
-    /// Unchanged by byte updates. A delayed interface estimate must match this
-    /// value or it is ignored.
-    pub identity_generation: u64,
-}
-
-/// Flow table operational counters.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FlowTableStats {
-    /// Entries evicted because the table was full.
-    pub evicted: u64,
-    /// Byte events that implicitly opened a previously unseen flow.
-    pub inferred_opens: u64,
 }
 
 /// Single-owner, capacity-bounded flow accounting table.
 #[derive(Debug)]
 pub struct FlowTable {
     entries: HashMap<FlowKey, FlowEntry>,
-    ordered_keys: BTreeSet<FlowKey>,
     lru: VecDeque<(FlowKey, u64)>,
     generation: u64,
     max_flows: usize,
-    stats: FlowTableStats,
+    /// Entries evicted because the table was full.
+    evicted: u64,
 }
 
 impl FlowTable {
@@ -106,11 +68,10 @@ impl FlowTable {
         assert!(max_flows > 0, "flow capacity must be non-zero");
         Self {
             entries: HashMap::with_capacity(max_flows.min(4096)),
-            ordered_keys: BTreeSet::new(),
             lru: VecDeque::with_capacity(max_flows.min(4096)),
             generation: 0,
             max_flows,
-            stats: FlowTableStats::default(),
+            evicted: 0,
         }
     }
 
@@ -124,9 +85,14 @@ impl FlowTable {
         self.entries.is_empty()
     }
 
-    /// Returns operational counters.
-    pub fn stats(&self) -> FlowTableStats {
-        self.stats
+    /// Returns how many entries were evicted because the table was full.
+    pub fn evicted(&self) -> u64 {
+        self.evicted
+    }
+
+    /// Looks up a flow record.
+    pub fn get(&self, key: &FlowKey) -> Option<FlowRecord> {
+        self.entries.get(key).map(|entry| entry.record(*key))
     }
 
     fn ensure_capacity(&mut self) -> Option<FlowRecord> {
@@ -144,9 +110,8 @@ impl FlowTable {
             let Some(entry) = self.entries.remove(&key) else {
                 continue;
             };
-            self.ordered_keys.remove(&key);
-            self.stats.evicted = self.stats.evicted.saturating_add(1);
-            return Some(entry.record(key, FlowState::Closed));
+            self.evicted = self.evicted.saturating_add(1);
+            return Some(entry.record(key));
         }
         None
     }

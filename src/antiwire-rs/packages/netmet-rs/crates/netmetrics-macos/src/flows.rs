@@ -114,7 +114,6 @@ pub(crate) struct SeenPacket {
     pub(crate) pid: u32,
     /// The identity of the packet's socket, when the packet names it.
     pub(crate) cookie: Option<SocketCookie>,
-    pub(crate) if_index: Option<u32>,
     /// The bytes the packet carried.
     pub(crate) delta: ByteDelta,
     /// Whether this host sent the packet.
@@ -215,7 +214,6 @@ impl KnownFlows {
                 pid: flow.pid,
                 cookie: flow.cookie,
                 timestamp,
-                if_index: packet.if_index,
             });
         }
         if flow.phase == Phase::Open
@@ -223,7 +221,7 @@ impl KnownFlows {
             && packet.tcp_flags.is_some_and(TcpFlags::fin)
         {
             flow.phase = Phase::Finishing;
-            sink.emit(BackendEvent::Finishing { key, timestamp });
+            sink.emit(BackendEvent::Finishing { key });
         }
         report
     }
@@ -327,7 +325,6 @@ impl KnownFlows {
                 pid: *pid,
                 cookie,
                 timestamp,
-                if_index: None,
             });
         }
         self.close_where(timestamp, sink, |key, flow| {
@@ -414,7 +411,6 @@ mod tests {
             key,
             pid: PID,
             cookie,
-            if_index: None,
             delta: ByteDelta {
                 sent: 100,
                 received: 0,
@@ -445,7 +441,7 @@ mod tests {
         events
             .iter()
             .filter_map(|event| match event {
-                BackendEvent::Finishing { key, .. } => Some(*key),
+                BackendEvent::Finishing { key } => Some(*key),
                 _ => None,
             })
             .collect()

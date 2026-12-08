@@ -1,11 +1,11 @@
-use super::dns_trace::{DNS_CLIENT_EVENT_IDS, classify_dns_caller, split_dns_answers};
-use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback, interface_stats};
+use super::dns_trace::{DNS_CLIENT_EVENT_IDS, classify_dns_caller};
+use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 #[cfg(target_arch = "x86_64")]
 use super::network::prefer_flow_owner;
 use super::network::{
     CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, DecodedNetwork, NetworkAttribution,
-    NetworkClass, PROCESS_REANNOUNCE, ProcessAnnouncements, TCP_EVENT_IDS, TcpPidMetrics,
-    classify_network_opcode, emit_decoded, orient_network_key, tuple_is_reversed,
+    NetworkClass, PROCESS_REANNOUNCE, ProcessAnnouncements, classify_network_opcode, emit_decoded,
+    orient_network_key, tuple_is_reversed,
 };
 use super::session::{
     LossWatch, ProcessingWorker, SessionLosses, SessionOwner, SessionOwners, classify_trace_error,
@@ -16,9 +16,7 @@ use super::*;
 use crate::owner_module::OwnedSocket;
 use ferrisetw::native::EvntraceNativeError;
 use ferrisetw::trace::TraceError;
-use netmetrics_core::{
-    DnsCallerIdentity, FlowKey, ProcessIdentity, ProcessInfo, TcpPidAttributionSample,
-};
+use netmetrics_core::{DnsCallerIdentity, FlowKey, ProcessIdentity, ProcessInfo};
 use netmetrics_sys::BackendErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::AtomicU64;
@@ -285,7 +283,10 @@ fn a_snapshot_cookie_never_attaches_to_a_different_owner() {
 
 #[test]
 fn classifies_every_documented_network_opcode() {
-    for opcode in TCP_EVENT_IDS {
+    // https://learn.microsoft.com/en-us/windows/win32/etw/tcpip
+    for opcode in [
+        10_u8, 11, 12, 13, 14, 15, 16, 18, 26, 27, 28, 29, 30, 31, 32, 34,
+    ] {
         assert!(
             classify_network_opcode(Protocol::Tcp, opcode).is_some(),
             "{opcode}"
@@ -334,7 +335,6 @@ fn connid_supplies_a_missing_payload_pid_from_the_same_connection() {
         NetworkAttribution {
             pid: 42,
             cookie: Some(cookie),
-            recovered: false,
         }
     );
     // A later byte event lost its payload PID and missed the owner table;
@@ -344,7 +344,6 @@ fn connid_supplies_a_missing_payload_pid_from_the_same_connection() {
         NetworkAttribution {
             pid: 42,
             cookie: Some(cookie),
-            recovered: true,
         }
     );
 }
@@ -368,7 +367,6 @@ fn per_event_owner_wins_over_the_cached_connection_owner() {
         NetworkAttribution {
             pid: 99,
             cookie: Some(replacement),
-            recovered: true,
         }
     );
     assert_eq!(cache.observe(Some(7), &key, 0, None, now).pid, 99);
@@ -387,7 +385,6 @@ fn payload_pid_keeps_the_connections_remembered_cookie() {
         NetworkAttribution {
             pid: 42,
             cookie: Some(cookie),
-            recovered: false,
         }
     );
 }
@@ -405,7 +402,6 @@ fn payload_pid_change_drops_the_previous_sockets_cookie() {
         NetworkAttribution {
             pid: 99,
             cookie: None,
-            recovered: false,
         }
     );
     assert_eq!(
@@ -413,7 +409,6 @@ fn payload_pid_change_drops_the_previous_sockets_cookie() {
         NetworkAttribution {
             pid: 99,
             cookie: None,
-            recovered: true,
         }
     );
 }
@@ -469,7 +464,6 @@ fn connid_mappings_expire() {
         NetworkAttribution {
             pid: 0,
             cookie: None,
-            recovered: false,
         }
     );
 }
@@ -517,7 +511,6 @@ fn connid_refresh_cannot_hide_an_expired_owner_behind_a_later_deadline() {
         NetworkAttribution {
             pid: 0,
             cookie: None,
-            recovered: false
         }
     );
     assert_eq!(cache.entries.len(), 1, "only the later connection survives");
@@ -535,7 +528,6 @@ fn recycled_connid_does_not_keep_the_previous_flows_pid() {
         NetworkAttribution {
             pid: 0,
             cookie: None,
-            recovered: false,
         }
     );
     assert_eq!(cache.observe(Some(7), &first, 0, None, now).pid, 42);
@@ -566,7 +558,6 @@ fn absent_connid_leaves_attribution_to_owner_evidence() {
         NetworkAttribution {
             pid: 0,
             cookie: None,
-            recovered: false,
         }
     );
     assert_eq!(
@@ -574,7 +565,6 @@ fn absent_connid_leaves_attribution_to_owner_evidence() {
         NetworkAttribution {
             pid: 42,
             cookie: None,
-            recovered: true,
         }
     );
 }
@@ -595,9 +585,6 @@ fn reconnect_and_copy_are_attribution_observations() {
                 reverse
             })
         );
-        let metrics = TcpPidMetrics::new();
-        metrics.observe(opcode, 2, 42);
-        assert_eq!(metrics.snapshot()[0].event_id, opcode);
     }
 }
 
@@ -712,65 +699,6 @@ fn tcp_recv_keeps_saddr_as_local_so_upstream_dns_is_not_inverted() {
             "recv-first outbound DNS with no established row stays unknown"
         );
     }
-}
-
-#[test]
-fn udp_metrics_partition_missing_and_recovered_payloads() {
-    let metrics = TcpPidMetrics::new();
-    for opcode in [10, 11, 26, 27] {
-        metrics.observe(opcode, 2, 42);
-        metrics.observe(opcode, 2, 0);
-        metrics.observe(opcode, 2, 0);
-        metrics.recover(opcode, 2);
-    }
-    for sample in metrics.snapshot() {
-        assert_eq!(
-            (sample.observed, sample.missing, sample.recovered),
-            (3, 2, 1)
-        );
-    }
-}
-
-#[test]
-fn tcp_pid_metrics_are_partitioned_by_event_id_and_version() {
-    let metrics = TcpPidMetrics::new();
-    metrics.observe(12, 2, 4242);
-    metrics.observe(12, 2, 0);
-    metrics.observe(12, 2, 0);
-    metrics.recover(12, 2);
-    metrics.observe(28, 1, 0);
-
-    assert_eq!(
-        metrics.snapshot(),
-        vec![
-            TcpPidAttributionSample {
-                event_id: 12,
-                event_version: 2,
-                observed: 3,
-                missing: 2,
-                recovered: 1,
-            },
-            TcpPidAttributionSample {
-                event_id: 28,
-                event_version: 1,
-                observed: 1,
-                missing: 1,
-                recovered: 0,
-            },
-        ]
-    );
-}
-
-#[test]
-fn dns_answer_parser_ignores_non_addresses() {
-    assert_eq!(
-        split_dns_answers("203.0.113.1;not-an-ip,2001:db8::1"),
-        vec!["203.0.113.1", "2001:db8::1"]
-    );
-    assert_eq!(
-        split_dns_answers("::ffff:203.0.113.5 TTL: 12"),
-        vec!["203.0.113.5"]
-    );
 }
 
 #[test]
@@ -939,7 +867,6 @@ fn session_lock_failure_uses_ip_helper_instead_of_exiting() {
     let stop = StopFlag::new();
     let config = BackendConfig {
         session_name,
-        buffer_mb: 8,
         poll_interval_ms: 250,
         dns_hints: false,
     };
@@ -998,13 +925,6 @@ fn etw_total_buffer_hint_is_bounded() {
     assert_eq!(properties.buffer_size, 64);
     assert_eq!(properties.min_buffer, 512);
     assert_eq!(etw_trace_properties(u32::MAX).max_buffer, 1024);
-}
-
-#[test]
-fn ip_helper_interface_query_is_well_formed() {
-    let samples = interface_stats(7).expect("GetIfTable2 should be available");
-    assert!(!samples.is_empty());
-    assert!(samples.iter().all(|sample| sample.timestamp == 7));
 }
 
 /// A flow whose kernel event names another process than the one recorded at

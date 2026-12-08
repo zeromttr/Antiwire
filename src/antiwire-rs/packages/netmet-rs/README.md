@@ -16,25 +16,25 @@ Each flow is a local-host 5-tuple (`tcp`/`udp`, local address/port, remote addre
 | Byte deltas | Incremental sent/received counts for that flow |
 | Process | PID, executable path, name, and OS start time |
 | Socket cookie | Platform token that splits a recycled 5-tuple from a continuing socket |
-| Interface index | Host NIC the flow was observed on, when the backend can name one |
 | DNS hints | Best-effort `query → answers` with TTL, keyed by PID when possible |
-| Interface counters | Cumulative NIC rx/tx bytes, errors, and drops |
 
-Addresses are reported in one form on every platform (`FlowKey::canonical`). Linux holds the addresses of an IPv6 socket that carries IPv4 as IPv4-mapped IPv6 (`::ffff:a.b.c.d`); such a flow is reported under its IPv4 addresses, so loopback filtering applies to it and one peer has one address. Loopback filtering (`ignore_loopback`, on by default) leaves out every flow that stays on the host (`FlowKey::stays_on_host`): one with a loopback address at either end, and one from an address to itself, whose two sockets are both on this host and share one key. A socket bound to `::` that exchanges IPv4 datagrams is reported as bound to `0.0.0.0`. Socket-table and endpoint-owner lookups accept either form. A socket bound to `::` owns an IPv4 endpoint on its port when no IPv4 socket does, on every platform, because it receives IPv4 unless it set `IPV6_V6ONLY` and the socket tables do not say which sockets did.
+Addresses are reported in one form on every platform (`FlowKey::canonical`). Linux holds the addresses of an IPv6 socket that carries IPv4 as IPv4-mapped IPv6 (`::ffff:a.b.c.d`); such a flow is reported under its IPv4 addresses, so loopback filtering applies to it and one peer has one address. Loopback filtering leaves out every flow that stays on the host (`FlowKey::stays_on_host`): one with a loopback address at either end, and one from an address to itself, whose two sockets are both on this host and share one key. A socket bound to `::` that exchanges IPv4 datagrams is reported as bound to `0.0.0.0`. Socket-table and endpoint-owner lookups accept either form. A socket bound to `::` owns an IPv4 endpoint on its port when no IPv4 socket does, on every platform, because it receives IPv4 unless it set `IPV6_V6ONLY` and the socket tables do not say which sockets did.
 
-`Bytes` events are incremental. Cumulative session totals live on `FlowRecord` / `Collector::snapshot_flows()`. DNS-to-flow attribution is best effort and left to the consumer: with `dns_hints` on, the collector publishes each answer as a `DnsResolvedWithMetadata` event, naming the process that asked when it is known, and keeps none itself. Feed the events to a `DnsHintMap` to name flows.
+`Bytes` events are incremental, and the collector keeps no totals: a consumer that wants a flow's total adds up its `Bytes` events. DNS-to-flow attribution is best effort and left to the consumer: with `dns_hints` on, which is the default, the collector publishes each answer as a `DnsResolvedWithMetadata` event, naming the process that asked when it is known, and keeps none itself. Feed the events to a `DnsHintMap` to name flows.
 
 A `DnsHintMap` retains up to ten distinct domains per PID/IP pair, with an
 independent TTL for each name. Repeating a name refreshes it; an eleventh name
 evicts the least recently recorded candidate. The configured capacity still
-limits PID/IP pairs. Single-domain lookup returns `None` for ambiguous evidence,
-including still-valid names discarded by the ten-name cap. At the core API,
-`DnsHintMap::resolve_candidates` exposes the retained names and
-`DnsHintMap::is_ambiguous` reports whether selecting one would be uncertain.
+limits PID/IP pairs. `DnsHintMap::name_at` answers for one process and a window
+of time: `Live` for the one name valid in it, `Ambiguous` for several, including
+still-valid names discarded by the ten-name cap, `Retained` for a single name
+kept past its expiry, and `None` otherwise. It reads only that process's hints.
+`DnsHintMap::nearest_at` picks, among ambiguous names, the one asked for just
+before the window, when it leads the others by enough.
 
 Point-in-time helpers that do not use the event stream:
 
-- `socket_owner_snapshot()` — TCP 5-tuple and UDP bind owners from the OS table
+- `socket_owner_snapshot_for(protocol)` — the owners of one protocol's sockets from the OS table: TCP 5-tuples and listeners, or UDP binds
 - `active_connection_count()` — established TCP connections on the host (`ESTABLISHED` or `CLOSE-WAIT`), by one rule on every platform; never listeners, handshakes or UDP sockets
 
 ## Architecture
@@ -51,14 +51,14 @@ Crates in this workspace:
 
 | Crate | Role |
 | --- | --- |
-| `netmetrics` | Public API: `Collector`, config, snapshots, socket table |
+| `netmetrics` | Public API: `Collector`, config, socket table |
 | `netmetrics-core` | Platform-independent types, flow table, DNS cache, coalescer |
-| `netmetrics-sys` | Backend trait, `BackendEvent`, ring-buffer wire decoder |
+| `netmetrics-sys` | Internal, not published, no compatibility promise: backend trait, `BackendEvent`, ring-buffer wire decoder |
 | `netmetrics-windows` | Kernel ETW + IP Helper |
 | `netmetrics-linux` | eBPF (Aya) + `/proc` fallback + port-53 DNS sniffer |
 | `netmetrics-macos` | PKTAP via BPF, or netstat2 snapshot when PKTAP is unset |
 
-Default Cargo features enable all three OS backends; only the current target is linked. For cross-compilation, disable defaults and enable exactly one of `windows`, `linux`, or `macos`.
+`netmetrics` links the backend of the target it is built for: Windows, Linux or macOS. There is no Cargo feature to choose one, and it does not build for another target.
 
 This workspace is **edition 2024** / MSRV **1.90**. It is nested under `antiwire-rs` but is not an outer-workspace member. Run `cargo fmt` from this directory, not from `src/antiwire-rs` — formatting the nested crates from the outer edition-2021 workspace will fail their `fmt --check`.
 
@@ -66,15 +66,15 @@ This workspace is **edition 2024** / MSRV **1.90**. It is nested under `antiwire
 
 | Platform | Privileged source | Automatic fallback |
 | --- | --- | --- |
-| Windows | Kernel TCP/IP + Process ETW; optional DNS-Client ETW; UDP owner-module cookies | IP Helper TCP snapshots (open/close, no per-flow bytes) |
-| Linux | CO-RE eBPF ring buffer (TCP/UDP bytes, cookies, close); port-53 capture (UDP and TCP) with socket-table PID | `/proc/net` socket/process/interface snapshots |
+| Windows | Kernel TCP/IP + Process ETW; DNS-Client ETW unless `dns_hints` is turned off; UDP owner-module cookies | IP Helper TCP snapshots (open/close, no per-flow bytes) |
+| Linux | CO-RE eBPF ring buffer (TCP/UDP bytes, cookies, close); port-53 capture (UDP and TCP) with socket-table PID | `/proc/net` socket/process snapshots |
 | macOS | PKTAP through a non-blocking BPF device (`NETMETRICS_PKTAP_INTERFACE`) | netstat2 TCP snapshot loop |
 
 Degraded modes stay visible through `FlowEvent::Degraded`. They never silently claim byte-accounting parity. Where the privileged source fails at start (Windows, Linux, macOS) or while running (macOS), the backend reports why once, runs its fallback, and tries the privileged source again every 60 seconds; when it is back, `FlowEvent::Restored` names the fallback that ended.
 
 ### Windows
 
-Kernel ETW supplies TCP/UDP bytes, opens, closes, and process start/stop (including `CreateTime`). Process-end events keep image identity even when start/rundown was missed, so a PID that only appears as it exits can still be attributed during the process grace window. DNS-Client ETW, when `dns_hints` is on, decodes the request/completion pair (3006/3008/3018/3020) plus the outcome, error, NETBIOS, and resolver-operation events that also carry `ClientPID` and `QueryBlob` (1013-1018, 1022, 1024-1028, 3009-3014, 3016-3023); a completion that carries no `ClientPID` borrows the caller from its matching 3006 request by `ActivityId` or query identifier, so answers are attributed to the querying PID and read real TTLs. Failed and denied lookups therefore still name the requesting process instead of falling back to the system resolver. The owner-module TCP/UDP tables supply socket cookies (`liCreateTimestamp`) and close UDP flows when a bind vanishes. TCP listener rows are retained separately: an inbound connection whose transient 5-tuple is already gone falls back to the PID that owns the local listening port, and that owner never contributes a cookie. UDP byte observations carry the bind cookie from an `ArcSwap` snapshot. When a payload PID is missing, the connection id (`connid`) learned from an earlier event of the same connection is tried first, then the live owner snapshot; if the process has already exited, a recently closed owner retained for 10 seconds can still pin the PID, as long as the event timestamp falls inside that socket's observed lifetime. The connection mapping also carries the owner cookie, so a missed lookup on an otherwise known connection cannot drop its socket identity. Interface index is a first-write routing estimate from `GetBestRoute2` (local and remote addresses), not evidence of the interface that carried a packet.
+Kernel ETW supplies TCP/UDP bytes, opens, closes, and process start/stop (including `CreateTime`). Process-end events keep image identity even when start/rundown was missed, so a PID that only appears as it exits can still be attributed during the process grace window. DNS-Client ETW, unless `dns_hints` is turned off, decodes the request/completion pair (3006/3008/3018/3020) plus the outcome, error, NETBIOS, and resolver-operation events that also carry `ClientPID` and `QueryBlob` (1013-1018, 1022, 1024-1028, 3009-3014, 3016-3023); a completion that carries no `ClientPID` borrows the caller from its matching 3006 request by `ActivityId` or query identifier, so answers are attributed to the querying PID and read real TTLs. Failed and denied lookups therefore still name the requesting process instead of falling back to the system resolver. The owner-module TCP/UDP tables supply socket cookies (`liCreateTimestamp`) and close UDP flows when a bind vanishes. TCP listener rows are retained separately: an inbound connection whose transient 5-tuple is already gone falls back to the PID that owns the local listening port, and that owner never contributes a cookie. UDP byte observations carry the bind cookie from an `ArcSwap` snapshot. When a payload PID is missing, the connection id (`connid`) learned from an earlier event of the same connection is tried first, then the live owner snapshot; if the process has already exited, a recently closed owner retained for 10 seconds can still pin the PID, as long as the event timestamp falls inside that socket's observed lifetime. The connection mapping also carries the owner cookie, so a missed lookup on an otherwise known connection cannot drop its socket identity.
 
 Needs Administrator (or Performance Log Users for ETW). ETW session names are prefixed `netmetrics` so stale-session recovery cannot stop a foreign trace. A named mutex distinguishes an orphaned session from a live collector.
 
@@ -101,11 +101,11 @@ not observed by the source cannot establish an owner. Snapshot-only modes return
 
 ### Linux
 
-The Aya loader attaches `inet_sock_set_state`, TCP/UDP send/recv probes, `skb_consume_udp`, `tcp_connect`, `inet_csk_accept` and `udp_destroy_sock`. Records are versioned (`NMT1` v1–v3); v3 adds a socket cookie and interface index. The kernel assigns a socket's cookie only when asked, so BTF tracing programs ask: when a TCP socket first changes state and at a UDP socket's first send (Linux 5.12; the UDP ones need an architecture with BPF trampolines). A connection is attributed when it is made, to the process that connected or accepted it, not at its first byte.
+The Aya loader attaches `inet_sock_set_state`, TCP/UDP send/recv probes, `skb_consume_udp`, `tcp_connect`, `inet_csk_accept` and `udp_destroy_sock`. Records carry the `NMT1` magic and a version. The loader accepts version 3 only, the one the object writes: a record of another version is dropped, and the first one is reported as a `DecodeError` degradation. A flow record ends with the socket cookie and four bytes that hold the socket's bound interface index, which the loader ignores. The kernel assigns a socket's cookie only when asked, so BTF tracing programs ask: when a TCP socket first changes state and at a UDP socket's first send (Linux 5.12; the UDP ones need an architecture with BPF trampolines). A connection is attributed when it is made, to the process that connected or accepted it, not at its first byte.
 
-Process starts are read from `/proc` the first time a PID uses the network. After that the `sched_process_exec` and `sched_process_exit` tracepoints keep the process current: an exec replaces its identity and an exit stops it at once. An exit record carries the name and start time, so a process that used the network and exited before `/proc` was read is still reported, by name and without its executable path. Without the exit tracepoint, exits are found by checking `/proc` every second. An unconnected UDP socket names its remote end per datagram: a send by the address in its `msghdr`, and a receive by the sender in the datagram's own IP and UDP headers, read where `skb_consume_udp` sees them. UDP destroy becomes `LocalEndpointClosed` so every flow on that bind drains. When the socket is not bound to a device, userspace does a route lookup equivalent to Windows `GetBestInterfaceEx`.
+Process starts are read from `/proc` the first time a PID uses the network. After that the `sched_process_exec` and `sched_process_exit` tracepoints keep the process current: an exec replaces its identity and an exit stops it at once. An exit record carries the name and start time, so a process that used the network and exited before `/proc` was read is still reported, by name and without its executable path. Without the exit tracepoint, exits are found by checking `/proc` every second. An unconnected UDP socket names its remote end per datagram: a send by the address in its `msghdr`, and a receive by the sender in the datagram's own IP and UDP headers, read where `skb_consume_udp` sees them. UDP destroy becomes `LocalEndpointClosed` so every flow on that bind drains.
 
-DNS: an AF_PACKET sniffer reads port 53, over UDP and TCP and in both directions, and maps the socket that sent a query to a PID via `/proc` (needs `CAP_NET_RAW`). It sees a query leave for any resolver, not only for a stub on loopback. Only a packet this host sent names its sender. Every lookup is published as a `DnsQuery` event when it is sent and again when it is answered, with the DNS response code as its status, so failed lookups are reported too. Hints with PID 0 are system-wide fallbacks. DNS the host encrypts (DoT, DoH, DoQ) cannot be read from packets.
+DNS: an AF_PACKET sniffer reads port 53, over UDP and TCP and in both directions, and maps the socket that sent a query to a PID via `/proc` (needs `CAP_NET_RAW`). It sees a query leave for any resolver, not only for a stub on loopback. Only a packet this host sent names its sender. Every lookup is published as a `DnsQuery` event when it is sent and again when it is answered, whatever the response code, so failed lookups are reported too. An answer whose asker is unknown is published as `Shared`, for the consumer to use as a system-wide fallback. DNS the host encrypts (DoT, DoH, DoQ) cannot be read from packets.
 
 Build `crates/netmetrics-linux/ebpf/netmetrics.bpf.c` with `ebpf/build.sh` on a Linux host (Clang, bpftool, kernel BTF). Install `netmetrics.bpf.o` at `/usr/lib/netmetrics/`, beside the daemon, or set `NETMETRICS_BPF_OBJECT`. Loading needs `CAP_BPF` (and kernel-dependent companions) or `CAP_SYS_ADMIN`.
 
@@ -113,11 +113,9 @@ When eBPF cannot start, the backend reports why and `SnapshotOnly` once, and pol
 
 ### macOS
 
-If `NETMETRICS_PKTAP_INTERFACE` names a safe PKTAP interface (`pktap`, `pktap0`, …), the backend creates it if missing and sets it to tap Ethernet, FireWire, "other" (tunnels) and loopback interfaces: macOS's default set plus lo0, so local DNS traffic shows its owner. It reads the interface through BPF with `BIOCSWANTPKTAP` set, attributes packets with PKTAP PIDs, reads DNS from port 53 over UDP and TCP, and maps `pth_ifname` through `if_nametoindex`. TCP close uses the live socket table (Listen and TIME_WAIT ignored) after a 2s grace; UDP uses bind disappearance, with a 5-minute idle last resort. A flow's cookie is its socket's flow ID from the PKTAP header (`pth_flowid`), a random number the kernel allocates per socket. Packets the host receives through the kernel's own stack do not carry it, so a flow first seen inbound has no cookie until it sends.
+If `NETMETRICS_PKTAP_INTERFACE` names a safe PKTAP interface (`pktap`, `pktap0`, …), the backend creates it if missing and sets it to tap Ethernet, FireWire, "other" (tunnels) and loopback interfaces: macOS's default set plus lo0, so local DNS traffic shows its owner. It reads the interface through BPF with `BIOCSWANTPKTAP` set, attributes packets with PKTAP PIDs, and reads DNS from port 53 over UDP and TCP. TCP close uses the live socket table (Listen and TIME_WAIT ignored) after a 2s grace; UDP uses bind disappearance, with a 5-minute idle last resort. A flow's cookie is its socket's flow ID from the PKTAP header (`pth_flowid`), a random number the kernel allocates per socket. Packets the host receives through the kernel's own stack do not carry it, so a flow first seen inbound has no cookie until it sends.
 
 Every packet names its process, so a process is known from its first packet. The executable path (`proc_pidpath`) and the start time are read once; a kqueue with `EVFILT_PROC` then reports the process's exec and its exit as they happen. A process that has already exited when its packet is read is still reported, by the name the packet carried and without a path.
-
-Interface counters come from the kernel's generic interface MIB, `net.link.generic.ifdata.<ifindex>.general` (`struct ifmibdata` in `<net/if_mib.h>`), read once per interface at each poll. The usual sources do not work for a program Apple did not sign: `getifaddrs` gives 32-bit counters that wrap every 4 GiB, and the routing sysctl `NET_RT_IFLIST2`, which has 64-bit fields, has its byte counters rounded to 1 KiB and truncated to 32 bits by the kernel (from macOS 13). The MIB entry carries the 64-bit counters whole. Transmit drops are the packets the interface's send queue dropped. Apple documents this MIB only in that header.
 
 DNS lookups are published as on Linux: a `DnsQuery` event when a query is sent and again when it is answered. mDNSResponder sends each lookup on a socket delegated to the application that asked, and PKTAP names both, so the event carries the application as the requester and mDNSResponder as the resolver.
 
@@ -126,35 +124,39 @@ Without the env var, the backend emits `SnapshotOnly` and walks the TCP socket t
 ## Public API
 
 ```rust,no_run
-use netmetrics::{Collector, FlowEvent};
+use netmetrics::{Collector, FlowConsumer, FlowEvent};
+
+struct Printer;
+
+impl FlowConsumer for Printer {
+    fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
+        println!("received {} events", events.len());
+        for event in events.drain(..) {
+            println!("{event:?}");
+        }
+    }
+}
 
 let mut collector = Collector::builder()
-    .session_name("netmetrics")
-    .buffer_mb(32)
-    .max_flows(65_536)
-    .dns_hints(true)
+    .session_name(format!("netmetrics-example-{}", std::process::id()))
     .build()?;
-
-collector.start(Box::new(|event: FlowEvent| {
-    println!("{event:?}");
-}))?;
-
-let _snapshot = collector.snapshot_flows();
-let _stats = collector.stats();
-// collector.stop()?;
+collector.start(Box::new(Printer))?;
+std::thread::sleep(std::time::Duration::from_secs(10));
+collector.stop()?;
 # Ok::<(), netmetrics::MetricsError>(())
 ```
 
-Implement `FlowConsumer::on_batch` to write a whole batch with one downstream lock or transaction. Closures work; `antiwire-flow` wraps the collector in a Tokio channel.
+`FlowConsumer::on_batch` is handed each batch in the collector's own buffer: drain it to take the events without cloning them. The collector drops whatever is left in it afterwards. A whole batch can be written with one downstream lock or transaction; `antiwire-flow` wraps the collector in a Tokio channel.
+
+The builder captures DNS by default. `dns_hints(false)` turns that off, for a consumer that wants byte counts only: no DNS-Client ETW session on Windows, no DNS capture socket on Linux, so the collector needs no `CAP_NET_RAW`, and no DNS decoding on macOS. `process_grace_ms(ms)` sets how long an exited process stays known, so its late events are still attributed.
 
 Other entry points:
 
-- `Collector::snapshot_flows()` — immutable copy of the flow table
-- `socket_owner_snapshot()` / `active_connection_count()` — OS tables, no collector required
-- `windivert::set_enabled(bool)` / `windivert::is_enabled()` — the opt-in for WinDivert on Windows, off by default; see [Windows](#windows). It changes nothing on other platforms, nor on a Windows architecture WinDivert has no driver for: `windivert::is_supported()` says whether this build can use it
-- `dns_divert::start(report)` — sends DNS that bypasses a local stub on port 53 back to it, and blocks port 853, until dropped. Windows does that only with WinDivert turned on, because redirecting a connection there needs a kernel driver. Without WinDivert, on any architecture, it refuses the traffic with filters in the Windows Filtering Platform: outbound TCP and UDP to ports 53 and 853 is blocked, loopback excepted, for every program but this process and `svchost.exe`, which hosts the system resolver. A program that names its own resolver then fails to resolve. The filters live in a dynamic session, so Windows deletes them when the divert is dropped or the process ends, and they are checked every `DIVERT_CHECK_INTERVAL` like the rules below. Each platform lets the stub's own upstream lookups through in its own way: Linux exempts only a socket marked with `dns_divert::exempt_socket` (root is diverted like any other user), macOS exempts every process of root, and Windows exempts the process that holds the divert. `report` receives a `DivertEvent` when the divert is lost, when it is restored, and when restoring it failed. Any root process can remove the kernel rules on Linux (an nftables table, or without `nft` a chain in the iptables `nat` and `filter` tables of each address family) and macOS (a pf anchor and a `pfctl -E` reference), so there the divert lists them every `DIVERT_CHECK_INTERVAL` (5 s), compares the listing with the one taken when it installed them, and installs them again on any difference: deleted, emptied, made dormant, pf disabled, or the `com.apple/*` anchors gone from the main ruleset. A loss lasts at most that interval plus one check and one repair. Each check is one `nft list table` on Linux (four `iptables-save` listings in the iptables form) and six `pfctl` listings on macOS.
+- `socket_owner_snapshot_for(protocol)` / `active_connection_count()` — OS tables, no collector required
+- `windivert::set_enabled(bool)` — the opt-in for WinDivert on Windows, off by default; see [Windows](#windows). It changes nothing on other platforms, nor on a Windows architecture WinDivert has no driver for: `windivert::is_supported()` says whether this build can use it
+- `dns_divert::start(report)` — sends DNS that bypasses a local stub on port 53 back to it, and blocks port 853, until dropped. Windows does that only with WinDivert turned on, because redirecting a connection there needs a kernel driver. Without WinDivert, on any architecture, it refuses the traffic with filters in the Windows Filtering Platform: outbound TCP and UDP to ports 53 and 853 is blocked, loopback excepted, for every program but this process and `svchost.exe`, which hosts the system resolver. A program that names its own resolver then fails to resolve. The filters live in a dynamic session, so Windows deletes them when the divert is dropped or the process ends, and they are checked every 5 seconds like the rules below. Each platform lets the stub's own upstream lookups through in its own way: Linux exempts only a socket marked with `dns_divert::exempt_socket` (root is diverted like any other user), macOS exempts every process of root, and Windows exempts the process that holds the divert. `report` receives a `DivertEvent` when the divert is lost, when it is restored, and when restoring it failed. Any root process can remove the kernel rules on Linux (an nftables table, or without `nft` a chain in the iptables `nat` and `filter` tables of each address family) and macOS (a pf anchor and a `pfctl -E` reference), so there the divert lists them every 5 seconds, compares the listing with the one taken when it installed them, and installs them again on any difference: deleted, emptied, made dormant, pf disabled, or the `com.apple/*` anchors gone from the main ruleset. A loss lasts at most that interval plus one check and one repair. Each check is one `nft list table` on Linux (four `iptables-save` listings in the iptables form) and six `pfctl` listings on macOS.
 
-`FlowEvent` variants: `Opened`, `Finishing`, `Closed`, `Bytes`, `ProcessStarted`, `ProcessStopped`, `DnsResolved`, `DnsResolvedWithMetadata`, `DnsQuery`, `Interface`, `Degraded`, `Restored`.
+`FlowEvent` variants: `Opened`, `Finishing`, `Closed`, `Bytes`, `ProcessStarted`, `ProcessStopped`, `DnsResolvedWithMetadata`, `DnsQuery`, `Degraded`, `Restored`.
 
 ## Accounting limits
 
@@ -164,15 +166,14 @@ Other entry points:
 - macOS reads packets through a BPF device, whose buffer the kernel cuts an oversized packet to fit. The backend asks for a 4 MiB buffer (and takes no less than 128 KiB), so every IP packet is captured whole, including the 16 KiB segments of loopback. The kernel keeps two such buffers and drops packets that arrive while both are full, which a burst faster than the reader can still cause; those packets are reported as `DegradeReason::BufferOverflow`, and their bytes are not counted. To keep reading, the capture thread leaves the listing of sockets, which it needs to close flows, to a thread of its own.
 - Socket cookies only contradict when both sides share a `CookieSource`. An absent cookie never splits a flow.
 - A socket-table row opens a flow only for an established connection, `ESTABLISHED` or `CLOSE-WAIT` (`TcpState::is_established`), and `active_connection_count()` counts by the same rule. That holds on every platform: the first Windows TCP poll and the IP Helper fallback, the Linux eBPF start, procfs fallback and reconciliation, and the macOS socket-table fallback. So a connection that is still being set up, or that finished before the collector started, is not opened, and a fallback closes a connection when this end sends its FIN rather than when its time-wait row expires. A connection whose application shut down only its sending side is not established either: Windows lists it exactly like one the application has closed, so no platform could count it and stay in step with the others.
-- Live capture follows the same rule and still keeps every byte. Linux eBPF and macOS PKTAP open a TCP flow when its connection becomes established, and report `FlowEvent::Finishing` when it stops being so, which is when this end sends its FIN. A finishing flow is no longer an active connection (`FlowState::Finishing` in a snapshot), but it stays open for the bytes that still follow, as after `shutdown(SHUT_WR)`, and `FlowEvent::Closed` ends it when its socket closes. Windows reports no `Finishing`: its ETW source ends a flow with the disconnect event.
+- Live capture follows the same rule and still keeps every byte. Linux eBPF and macOS PKTAP open a TCP flow when its connection becomes established, and report `FlowEvent::Finishing` when it stops being so, which is when this end sends its FIN. A finishing flow is no longer an active connection, but it stays open for the bytes that still follow, as after `shutdown(SHUT_WR)`, and `FlowEvent::Closed` ends it when its socket closes. Windows reports no `Finishing`: its ETW source ends a flow with the disconnect event.
 - On macOS the packets of a TCP handshake are held until the connection is established and counted on its flow then. A connection attempt that is refused or never answered is not a flow and its packets are not counted, as on Linux and Windows, whose byte counts never include a handshake.
 - Two cases still leave a flow open while `active_connection_count()` does not count its connection. A connection that was already half-closed when the collector started is opened, without `Finishing`, by the first bytes it carries. And macOS learns that an application shut down its sending side from the FIN it sends, which follows the data still queued.
 - On Windows, TCP polls after the first only attach a socket cookie and do not open a new flow. Time-wait and the other closing states stay in the owner map. On Linux, a `/proc/net/tcp` row a process holds names its owner in socket-table lookups whatever its state, a connection still being set up included; a time-wait row, or a handshake a listener has not completed, names none.
-- A flow's interface is the one that owns its local address. `GetBestRoute2` is used only when that address is unspecified or missing from the unicast table. Loopback never inherits the default-route interface.
 - UDP has no kernel disconnect event in the TCP/IP provider this collector enables (send and receive only). Close waits until the next UDP-table poll, at least 250 ms, sees the bind disappear. A UDP `FLOW_DELETED` from WinDivert is not a socket close. On the IP Helper fallback, a UDP exchange that starts and ends between polls is not recorded.
 - DNS answers served by the local stub are recorded against the querying process, including answers taken from the stub cache. DNS-Client ETW still covers lookups that never reach the stub. The daemon's own upstream queries are not used as the client's name. On Windows, a lookup an application sends to a resolver itself, without the system DNS client, is not seen; Linux and macOS read the packets, so they report it and name its sender. On Linux, a query to `systemd-resolved` attributes to the app; the upstream query to a public resolver attributes to resolved.
 - Procfs / IP Helper / macOS snapshot fallbacks can miss short-lived flows and do not invent per-flow byte totals.
-- Capacity uses deterministic LRU eviction and reports counts via `DegradeReason::CapacityExceeded` and `CollectorStats`.
+- Capacity uses deterministic LRU eviction and reports counts via `DegradeReason::CapacityExceeded`.
 - The ingress queue is bounded. Byte bursts cannot displace a small lifecycle reserve; overflow is counted, not blocked in native callbacks.
 
 ## Example and tests
@@ -195,7 +196,7 @@ Linux cross-check from Windows:
 cargo clippy -p netmetrics-linux --target x86_64-unknown-linux-gnu --all-targets --all-features -- -D warnings -A clippy::collapsible_if
 ```
 
-Elevated Windows tests are `#[ignore]`d (kernel ETW). See `crates/netmetrics/tests/native_windows.rs` and `collector_probe.rs`. Linux live/eBPF coverage is the `antiwire-rs` Docker image (`docker/linux-test.Dockerfile`).
+Elevated Windows tests are `#[ignore]`d (kernel ETW). See `crates/netmetrics/tests/native_windows.rs`. The integration tests that start a collector need the `test-support` feature, which `--all-features` turns on: it holds the settings and the restart counter only these tests use. Linux live/eBPF coverage is the `antiwire-rs` Docker image (`docker/linux-test.Dockerfile`).
 
 ## License
 

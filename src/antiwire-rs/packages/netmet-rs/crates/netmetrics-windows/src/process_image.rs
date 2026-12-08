@@ -1,52 +1,18 @@
 //! Best-effort process-start image resolution with PID reuse validation.
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::filetime::filetime_to_unix_ms;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE,
-};
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
     QueryFullProcessImageNameW,
 };
 use windows::core::{Error, PWSTR};
 
-static ATTEMPTED: AtomicU64 = AtomicU64::new(0);
-static RESOLVED: AtomicU64 = AtomicU64::new(0);
-static DENIED: AtomicU64 = AtomicU64::new(0);
-
-/// Cumulative best-effort image queries for process start and rundown events.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ProcessImageResolutionStats {
-    /// Non-system start/DCStart events for which a query was attempted.
-    pub attempted: u64,
-    /// Queries that returned a full image path after creation-time validation.
-    pub resolved: u64,
-    /// Access-denied API results encountered during resolution.
-    pub denied: u64,
-}
-
-/// Reads process image query counters without resetting them.
-#[must_use]
-pub fn process_image_resolution_stats() -> ProcessImageResolutionStats {
-    ProcessImageResolutionStats {
-        attempted: ATTEMPTED.load(Ordering::Relaxed),
-        resolved: RESOLVED.load(Ordering::Relaxed),
-        denied: DENIED.load(Ordering::Relaxed),
-    }
-}
-
 struct ProcessHandle(HANDLE);
 impl Drop for ProcessHandle {
     fn drop(&mut self) {
         // SAFETY: this guard uniquely owns a successfully opened process handle.
         let _ = unsafe { CloseHandle(self.0) };
-    }
-}
-
-fn record_error(error: &Error) {
-    if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
-        DENIED.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -62,14 +28,7 @@ pub(crate) struct LiveProcessImage {
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn resolve_live_process_image(pid: u32) -> Option<LiveProcessImage> {
     let (handle, created) = open_process_image(pid)?;
-    let path = match query_full_image_path(&handle) {
-        Ok(path) => path,
-        Err(error) => {
-            record_error(&error);
-            return None;
-        }
-    };
-    RESOLVED.fetch_add(1, Ordering::Relaxed);
+    let path = query_full_image_path(&handle).ok()?;
     Some(LiveProcessImage {
         path,
         start_unix_ms: filetime_to_unix_ms(created).unwrap_or(0),
@@ -80,15 +39,9 @@ fn open_process_image(pid: u32) -> Option<(ProcessHandle, u64)> {
     if matches!(pid, 0 | 4) {
         return None;
     }
-    ATTEMPTED.fetch_add(1, Ordering::Relaxed);
     // SAFETY: query-only access; the returned handle is immediately guarded.
-    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(handle) => ProcessHandle(handle),
-        Err(error) => {
-            record_error(&error);
-            return None;
-        }
-    };
+    let handle =
+        ProcessHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
@@ -103,9 +56,6 @@ fn open_process_image(pid: u32) -> Option<(ProcessHandle, u64)> {
             &raw mut user,
         )
     };
-    if let Err(error) = &times {
-        record_error(error);
-    }
     let created = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
     times.is_ok().then_some((handle, created))
 }
@@ -116,19 +66,11 @@ pub(crate) fn resolve_process_image(pid: u32, created: Option<u64>) -> Option<Li
     if !creation_matches(created, Some(actual)) {
         return None;
     }
-    match query_full_image_path(&handle) {
-        Ok(path) => {
-            RESOLVED.fetch_add(1, Ordering::Relaxed);
-            Some(LiveProcessImage {
-                path,
-                start_unix_ms: filetime_to_unix_ms(actual).unwrap_or(0),
-            })
-        }
-        Err(error) => {
-            record_error(&error);
-            None
-        }
-    }
+    let path = query_full_image_path(&handle).ok()?;
+    Some(LiveProcessImage {
+        path,
+        start_unix_ms: filetime_to_unix_ms(actual).unwrap_or(0),
+    })
 }
 
 fn creation_matches(expected: Option<u64>, actual: Option<u64>) -> bool {

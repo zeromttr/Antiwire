@@ -11,6 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
 const PAYLOAD_LEN: usize = 64 * 1024;
 
 #[link(name = "shell32")]
@@ -35,11 +37,11 @@ fn start_collector(label: &str, dns_hints: bool) -> (Collector, Arc<Mutex<Vec<Fl
         .ignore_loopback(false)
         .dns_hints(dns_hints)
         .coalesce_interval_ms(25)
-        .poll_interval_ms(100)
+        .poll_interval_ms(250)
         .build()
         .expect("collector");
     collector
-        .start(Box::new(move |event| {
+        .start(common::each_event(move |event| {
             captured.lock().expect("events").push(event);
         }))
         .expect("start");
@@ -231,14 +233,12 @@ fn elevated_dns_etw_emits_resolved_answers() {
             matches!(
                 event,
                 FlowEvent::DnsQuery(query)
-                    if query.event_id == Some(3008)
-                        && query.event_version == Some(0)
-                        && query.name == queries[0]
+                    if query.name == queries[0]
                         && query.caller.logging_pid == Some(caller_pid)
                         && query.caller.requesting_pid == Some(caller_pid)
                         && query.caller.resolver_pid.is_none()
             )
         }),
-        "event 3008 v0 did not retain the known caller/header identity: {events:#?}"
+        "no DNS query event kept this process as both its logging and requesting process: {events:#?}"
     );
 }

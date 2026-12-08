@@ -577,7 +577,7 @@ pub(super) static OWNER_PID_BUFFERS: Mutex<(AlignedBuffer, AlignedBuffer)> =
 /// `GetExtendedTcpTable` does not support BASIC table classes for IPv6, so `OWNER_PID` is
 /// used for both families. Failure is distinct from a valid zero count. The two table
 /// buffers are retained across calls and grow only when a fetch reports a larger size.
-pub fn count_owner_pid_tables() -> Result<u32, String> {
+pub(super) fn count_owner_pid_tables() -> Result<u32, String> {
     with_rows(
         &OWNER_PID_BUFFERS,
         |rows4: &[MIB_TCPROW_OWNER_PID], rows6: &[MIB_TCP6ROW_OWNER_PID]| {

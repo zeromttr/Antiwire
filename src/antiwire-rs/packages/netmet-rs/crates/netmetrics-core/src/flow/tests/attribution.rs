@@ -11,16 +11,7 @@ fn a_new_flow_does_not_take_a_process_created_after_it_opened() {
     table.open(key(1), 42, Some(later.clone()), None, 100);
     assert_eq!(table.get(&key(1)).expect("flow").meta.process, None);
     // Inferred opens from bytes take the same path.
-    table.add_attributed_bytes(
-        key(2),
-        42,
-        Some(later.clone()),
-        ByteDelta {
-            sent: 1,
-            received: 0,
-        },
-        100,
-    );
+    table.add_attributed_bytes(key(2), 42, Some(later.clone()), 100);
     assert_eq!(table.get(&key(2)).expect("flow").meta.process, None);
 
     let earlier = ProcessIdentity {
@@ -104,16 +95,7 @@ fn pid_reuse_does_not_relabel_an_existing_flow() {
 
     assert_eq!(table.update_process(42, &replacement), 0);
     table.open(key(1), 42, Some(replacement.clone()), None, 21);
-    table.add_attributed_bytes(
-        key(1),
-        42,
-        Some(replacement),
-        ByteDelta {
-            sent: 1,
-            received: 0,
-        },
-        22,
-    );
+    table.add_attributed_bytes(key(1), 42, Some(replacement), 22);
 
     assert_eq!(table.get(&key(1)).unwrap().meta.process, Some(old));
 }
@@ -159,16 +141,7 @@ fn process_enrichment_requires_compatible_lifetime_evidence() {
 #[test]
 fn attributed_bytes_create_flow_with_pid() {
     let mut table = FlowTable::new(2);
-    let outcome = table.add_attributed_bytes(
-        key(1),
-        42,
-        None,
-        ByteDelta {
-            sent: 128,
-            received: 0,
-        },
-        10,
-    );
+    let outcome = table.add_attributed_bytes(key(1), 42, None, 10);
 
     assert!(outcome.inserted);
     assert_eq!(outcome.key, key(1));
@@ -178,32 +151,16 @@ fn attributed_bytes_create_flow_with_pid() {
 #[test]
 fn attributed_bytes_upgrade_inferred_flow() {
     let mut table = FlowTable::new(2);
-    table.add_bytes(
-        key(1),
-        ByteDelta {
-            sent: 1,
-            received: 0,
-        },
-        10,
-    );
-    let outcome = table.add_attributed_bytes(
-        key(1).reverse(),
-        42,
-        None,
-        ByteDelta {
-            sent: 0,
-            received: 2,
-        },
-        11,
-    );
+    table.add_bytes(key(1), 10);
+    let outcome = table.add_attributed_bytes(key(1).reverse(), 42, None, 11);
 
     assert!(!outcome.inserted);
     assert!(outcome.attribution_changed);
     assert_eq!(outcome.key, key(1));
     let flow = table.get(&key(1)).expect("flow");
     assert_eq!(flow.meta.pid, 42);
-    assert_eq!(flow.bytes_sent, 1);
-    assert_eq!(flow.bytes_received, 2);
+    assert_eq!(flow.meta.open_ts, 10);
+    assert_eq!(table.len(), 1);
 }
 
 #[test]
@@ -222,17 +179,7 @@ fn repeated_borrowed_attribution_reuses_identity_storage() {
         .map(|process| process.executable.as_ptr())
         .expect("stored identity");
     for timestamp in 2..10_000 {
-        table.add_attributed_bytes_ref(
-            key(1),
-            42,
-            Some(&identity),
-            ByteDelta {
-                sent: 1,
-                received: 0,
-            },
-            timestamp,
-            None,
-        );
+        table.add_attributed_bytes_ref(key(1), 42, Some(&identity), timestamp, None);
     }
     let current = table
         .entries

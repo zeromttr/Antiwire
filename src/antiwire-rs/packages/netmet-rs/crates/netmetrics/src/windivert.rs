@@ -29,9 +29,9 @@
 /// Turning it off closes the handles but does not unload the driver: `WinDivert` leaves
 /// a running driver loaded until the next reboot, or until `sc stop WinDivert`.
 pub fn set_enabled(enabled: bool) {
-    #[cfg(all(windows, feature = "windows"))]
+    #[cfg(windows)]
     netmetrics_windows::set_windivert_enabled(enabled);
-    #[cfg(not(all(windows, feature = "windows")))]
+    #[cfg(not(windows))]
     let _ = enabled;
 }
 
@@ -40,25 +40,11 @@ pub fn set_enabled(enabled: bool) {
 /// offer the user the choice: [`set_enabled`] changes nothing there.
 #[must_use]
 pub const fn is_supported() -> bool {
-    #[cfg(all(windows, feature = "windows"))]
+    #[cfg(windows)]
     {
         netmetrics_windows::windivert_supported()
     }
-    #[cfg(not(all(windows, feature = "windows")))]
-    {
-        false
-    }
-}
-
-/// Whether `WinDivert` is turned on for this process. Always `false` where the Windows
-/// backend is not built.
-#[must_use]
-pub fn is_enabled() -> bool {
-    #[cfg(all(windows, feature = "windows"))]
-    {
-        netmetrics_windows::windivert_enabled()
-    }
-    #[cfg(not(all(windows, feature = "windows")))]
+    #[cfg(not(windows))]
     {
         false
     }

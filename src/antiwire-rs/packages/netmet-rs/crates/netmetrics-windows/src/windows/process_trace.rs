@@ -3,9 +3,9 @@
 //! creation time that says which process with a reused PID ended.
 use super::kernel_trace::process_create_time;
 use super::session::{
-    ProcessingWorker, RunningTrace, SessionOwners, TraceStartError, classify_trace_error,
-    etw_trace_properties, failed_start_may_own_session, report_decode_error_once,
-    start_clearing_stale_session, stop_stale_session,
+    ProcessingWorker, RunningTrace, SIDE_TRACE_BUFFER_MB, SessionOwners, TraceStartError,
+    classify_trace_error, etw_trace_properties, failed_start_may_own_session,
+    report_decode_error_once, start_clearing_stale_session, stop_stale_session,
 };
 use crate::filetime::filetime_to_unix_ms;
 use ferrisetw::EventRecord;
@@ -14,7 +14,7 @@ use ferrisetw::provider::{EventFilter, Provider};
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{ProcessIdentity, ProcessInfo, unix_now_ms};
-use netmetrics_sys::{BackendConfig, BackendError, BackendEvent, EventSink};
+use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
@@ -23,17 +23,15 @@ const PROCESS_START: u16 = 1;
 const PROCESS_STOP: u16 = 2;
 
 pub(super) fn start(
-    config: &BackendConfig,
     name: &str,
     owners: &SessionOwners,
     sink: &EventSink,
 ) -> Result<RunningTrace<UserTrace>, BackendError> {
-    start_clearing_stale_session(owners, name, || build(config, name, owners, sink))
+    start_clearing_stale_session(owners, name, || build(name, owners, sink))
         .map_err(|detail| classify_trace_error("process image ETW", &detail))
 }
 
 fn build(
-    config: &BackendConfig,
     name: &str,
     owners: &SessionOwners,
     sink: &EventSink,
@@ -56,7 +54,7 @@ fn build(
         .build();
     let (trace, handle) = UserTrace::new()
         .named(name.to_owned())
-        .set_trace_properties(etw_trace_properties((config.buffer_mb / 4).max(1)))
+        .set_trace_properties(etw_trace_properties(SIDE_TRACE_BUFFER_MB))
         .enable(provider)
         .start()
         .map_err(|error| {
@@ -171,13 +169,7 @@ mod tests {
         let owners = SessionOwners::acquire(&names).expect("own test session");
         let (sender, receiver) = mpsc::sync_channel(1024);
         let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
-        let config = BackendConfig {
-            session_name: names.kernel().to_owned(),
-            buffer_mb: 4,
-            poll_interval_ms: 250,
-            dns_hints: false,
-        };
-        let trace = start(&config, names.process(), &owners, &sink).expect("process trace");
+        let trace = start(names.process(), &owners, &sink).expect("process trace");
         assert!(
             crate::windows::session::session_losses(names.process()).is_some(),
             "a running session's statistics can be queried by its name"
@@ -233,13 +225,7 @@ mod tests {
         let owners = SessionOwners::acquire(&names).expect("own test session");
         let (sender, receiver) = mpsc::sync_channel(1024);
         let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
-        let config = BackendConfig {
-            session_name: names.kernel().to_owned(),
-            buffer_mb: 4,
-            poll_interval_ms: 250,
-            dns_hints: false,
-        };
-        let trace = start(&config, names.process(), &owners, &sink).expect("process trace");
+        let trace = start(names.process(), &owners, &sink).expect("process trace");
         let executable = std::env::current_exe().expect("test executable");
         let mut child = Command::new(&executable)
             .arg("--help")

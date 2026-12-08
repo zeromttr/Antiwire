@@ -65,7 +65,6 @@ impl NetmetBridge {
 
         let (tx, rx) = mpsc::channel(capacity);
         let mut collector = Collector::builder()
-            .dns_hints(true)
             .process_grace_ms(PROCESS_STOP_RETENTION_MS)
             .build()
             .map_err(FlowError::Metrics)?;
@@ -132,13 +131,6 @@ impl BridgeConsumer {
     fn forward(&mut self, event: FlowEvent) {
         if let FlowEvent::Bytes(key, delta) = event {
             self.forward_bytes(key, delta);
-            return;
-        }
-
-        // `FlowEvent::Interface` has no consumer anywhere in the workspace, so forwarding
-        // it only spent channel capacity and shed counts. Drop it at the source until a
-        // consumer exists.
-        if matches!(event, FlowEvent::Interface(..)) {
             return;
         }
 
@@ -245,24 +237,13 @@ impl BridgeConsumer {
 }
 
 impl FlowConsumer for BridgeConsumer {
-    fn on_event(&mut self, event: FlowEvent) {
-        self.forward(event);
-    }
-
-    fn on_batch(&mut self, events: &[FlowEvent]) {
-        for event in events {
-            self.forward(event.clone());
+    fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
+        for event in events.drain(..) {
+            self.forward(event);
         }
         // A batch is the collector's unit of delivery, and its final flush is a batch too.
         // Pushing the merged bytes here guarantees the last window reaches the channel even
         // when it was full at shutdown, instead of being dropped with the consumer.
-        self.flush_pending_bytes_blocking();
-    }
-
-    fn on_batch_buffer(&mut self, events: &mut Vec<FlowEvent>) {
-        for event in events.drain(..) {
-            self.forward(event);
-        }
         self.flush_pending_bytes_blocking();
     }
 }
@@ -270,50 +251,8 @@ impl FlowConsumer for BridgeConsumer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netmetrics_core::{ByteDelta, FlowKey, FlowMeta, InterfaceStats, Protocol};
+    use netmetrics_core::{ByteDelta, DnsResolutionAttribution, FlowKey, FlowMeta, Protocol};
     use std::net::{IpAddr, Ipv4Addr};
-
-    /// `Interface` has no consumer, so it must be dropped at the source rather
-    /// than occupying channel capacity ahead of real flow events.
-    #[test]
-    fn interface_events_are_dropped_before_they_consume_capacity() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let mut consumer = BridgeConsumer::new(tx);
-        let key = byte_key(50_030);
-
-        consumer.on_event(FlowEvent::Interface(InterfaceStats {
-            index: 7,
-            name: "eth0".to_owned(),
-            rx_bytes: 1,
-            tx_bytes: 2,
-            rx_errors: 0,
-            tx_errors: 0,
-            rx_drops: 0,
-            tx_drops: 0,
-            timestamp: 1,
-        }));
-        consumer.on_event(FlowEvent::Opened(
-            key,
-            FlowMeta {
-                pid: 7,
-                process: None,
-                open_ts: 1,
-                cookie: None,
-                if_index: None,
-            },
-        ));
-
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        runtime.block_on(async {
-            assert!(
-                matches!(rx.recv().await, Some(FlowEvent::Opened(..))),
-                "the dropped interface event must not occupy the channel"
-            );
-        });
-    }
 
     #[test]
     fn coalesces_byte_deltas_when_channel_is_full() {
@@ -334,8 +273,8 @@ mod tests {
             },
         );
 
-        consumer.on_event(bytes.clone());
-        consumer.on_event(bytes);
+        consumer.forward(bytes.clone());
+        consumer.forward(bytes);
 
         assert_eq!(
             consumer.pending_bytes.get(&key),
@@ -368,21 +307,25 @@ mod tests {
         };
         consumer.pending_bytes.insert(key, delta);
         consumer.pending_bytes.insert(other, delta);
-        consumer.on_event(FlowEvent::DnsResolved {
-            pid: 42,
+        consumer.forward(FlowEvent::DnsResolvedWithMetadata {
+            attribution: DnsResolutionAttribution::Process(42),
             query: "example.test".to_owned(),
             answers: vec!["1.1.1.1".to_owned()],
+            ttl_ms: 60_000,
+            observed_at: 1,
         });
         assert_eq!(consumer.pending_bytes.len(), 2);
-        assert!(matches!(rx.try_recv(), Ok(FlowEvent::DnsResolved { .. })));
-        consumer.on_event(FlowEvent::Opened(
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(FlowEvent::DnsResolvedWithMetadata { .. })
+        ));
+        consumer.forward(FlowEvent::Opened(
             key,
             FlowMeta {
                 pid: 42,
                 process: None,
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         ));
         assert_eq!(consumer.pending_bytes.len(), 1);
@@ -401,7 +344,7 @@ mod tests {
         // The first delta reaches the channel; the rest would fill the map, and the
         // one past the cap is shed instead of growing it.
         for port in 50_000..50_004 {
-            consumer.on_event(FlowEvent::Bytes(
+            consumer.forward(FlowEvent::Bytes(
                 byte_key(port),
                 ByteDelta {
                     sent: 1,
@@ -425,7 +368,7 @@ mod tests {
 
         // 50_001 fills the channel and 50_002 the map, so 50_003 is shed.
         for port in [50_001, 50_002] {
-            consumer.on_event(FlowEvent::Bytes(
+            consumer.forward(FlowEvent::Bytes(
                 byte_key(port),
                 ByteDelta {
                     sent: 1,
@@ -435,7 +378,7 @@ mod tests {
         }
         assert!(health.byte_accounting_available());
 
-        consumer.on_event(FlowEvent::Bytes(
+        consumer.forward(FlowEvent::Bytes(
             byte_key(50_003),
             ByteDelta {
                 sent: 1,
@@ -457,7 +400,7 @@ mod tests {
         // 50_001 goes to the channel; 50_002 fills the map; 50_003 is a different
         // key and is shed; the second 50_002 still merges into the retained key.
         for port in [50_001, 50_002, 50_003, 50_002] {
-            consumer.on_event(FlowEvent::Bytes(
+            consumer.forward(FlowEvent::Bytes(
                 byte_key(port),
                 ByteDelta {
                     sent: 1,
@@ -488,7 +431,7 @@ mod tests {
             remote_addr: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
             remote_port: 443,
         };
-        consumer.on_event(FlowEvent::Bytes(
+        consumer.forward(FlowEvent::Bytes(
             key,
             ByteDelta {
                 sent: 1,
@@ -496,14 +439,13 @@ mod tests {
             },
         ));
         let sender = std::thread::spawn(move || {
-            consumer.on_event(FlowEvent::Opened(
+            consumer.forward(FlowEvent::Opened(
                 key,
                 FlowMeta {
                     pid: 4242,
                     process: None,
                     open_ts: 1,
                     cookie: None,
-                    if_index: None,
                 },
             ));
         });
@@ -531,14 +473,14 @@ mod tests {
             remote_port: 443,
         };
 
-        consumer.on_event(FlowEvent::Bytes(
+        consumer.forward(FlowEvent::Bytes(
             key,
             ByteDelta {
                 sent: 10,
                 received: 0,
             },
         ));
-        consumer.on_event(FlowEvent::Bytes(
+        consumer.forward(FlowEvent::Bytes(
             key,
             ByteDelta {
                 sent: 5,
@@ -554,14 +496,13 @@ mod tests {
         );
 
         let sender = std::thread::spawn(move || {
-            consumer.on_event(FlowEvent::Opened(
+            consumer.forward(FlowEvent::Opened(
                 key,
                 FlowMeta {
                     pid: 4242,
                     process: None,
                     open_ts: 1,
                     cookie: None,
-                    if_index: None,
                 },
             ));
         });
@@ -603,7 +544,6 @@ mod tests {
             process: None,
             open_ts: 1,
             cookie: None,
-            if_index: None,
         };
         let mut events = vec![
             FlowEvent::Opened(key, meta.clone()),
@@ -616,7 +556,7 @@ mod tests {
             ),
             FlowEvent::Closed(key, meta),
         ];
-        consumer.on_batch_buffer(&mut events);
+        consumer.on_batch(&mut events);
         assert_eq!(events, []);
 
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -651,14 +591,14 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let mut consumer = BridgeConsumer::new(tx);
         let key = byte_key(50_010);
-        consumer.on_event(FlowEvent::Bytes(
+        consumer.forward(FlowEvent::Bytes(
             key,
             ByteDelta {
                 sent: 1,
                 received: 0,
             },
         ));
-        consumer.on_event(FlowEvent::Bytes(
+        consumer.forward(FlowEvent::Bytes(
             key,
             ByteDelta {
                 sent: 2,
@@ -690,7 +630,7 @@ mod tests {
         });
 
         let mut empty = Vec::new();
-        consumer.on_batch_buffer(&mut empty);
+        consumer.on_batch(&mut empty);
         drop(consumer);
 
         assert_eq!(reader.join().expect("reader thread"), 3);

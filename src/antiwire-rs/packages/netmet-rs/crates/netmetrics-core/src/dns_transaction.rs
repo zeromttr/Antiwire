@@ -55,9 +55,9 @@ pub struct CorrelatedDnsResponse {
 /// What one captured DNS message showed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DnsMessageObservation {
-    /// The lookup as a process-level event: the query when it is sent, with status zero,
-    /// and again when it is answered, with the response code as its status. Both carry
-    /// the sender of the query and share one `query_blob`.
+    /// The lookup as a process-level event: the query when it is sent, and again when it
+    /// is answered, with whatever response code. Both carry the sender of the query and
+    /// share one `query_blob`.
     pub query: DnsQueryEvent,
     /// The addresses a successful response resolved the name to.
     pub resolution: Option<CorrelatedDnsResponse>,
@@ -133,7 +133,7 @@ impl DnsTransactionTracker {
             self.expirations
                 .push_back((query.expires_at, query.generation, key));
             return Some(DnsMessageObservation {
-                query: query_event(&packet, &query, 0, now),
+                query: query_event(&packet, &query, now),
                 resolution: None,
             });
         }
@@ -141,7 +141,7 @@ impl DnsTransactionTracker {
             return None;
         }
         let query = self.pending.remove(&key)?;
-        let event = query_event(&packet, &query, u32::from(packet.rcode), now);
+        let event = query_event(&packet, &query, now);
         let resolution =
             (packet.rcode == 0 && !packet.answers.is_empty()).then(|| CorrelatedDnsResponse {
                 pid: query.caller.requesting_pid.unwrap_or(0),
@@ -189,13 +189,9 @@ impl DnsTransactionTracker {
 }
 
 /// The process-level event for `packet`, a query or the response to `query`.
-fn query_event(packet: &DnsPacket, query: &PendingQuery, status: u32, now: u64) -> DnsQueryEvent {
+fn query_event(packet: &DnsPacket, query: &PendingQuery, now: u64) -> DnsQueryEvent {
     DnsQueryEvent {
-        event_id: None,
-        event_version: None,
         name: packet.question.clone(),
-        query_type: packet.qtype,
-        status,
         caller: query.caller,
         correlation: DnsCorrelationId {
             activity_id: None,
@@ -250,18 +246,18 @@ enum AnswerValue {
 
 /// The endpoints a DNS message travelled between, and its transport.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct DnsEndpoints {
-    pub protocol: Protocol,
-    pub source_addr: IpAddr,
-    pub source_port: u16,
-    pub destination_addr: IpAddr,
-    pub destination_port: u16,
+pub(crate) struct DnsEndpoints {
+    pub(crate) protocol: Protocol,
+    pub(crate) source_addr: IpAddr,
+    pub(crate) source_port: u16,
+    pub(crate) destination_addr: IpAddr,
+    pub(crate) destination_port: u16,
 }
 
 impl DnsEndpoints {
     /// The same connection, seen from the other end.
     #[must_use]
-    pub fn reversed(self) -> Self {
+    pub(crate) fn reversed(self) -> Self {
         Self {
             protocol: self.protocol,
             source_addr: self.destination_addr,
@@ -301,7 +297,7 @@ pub fn parse_dns_packet(packet: &[u8]) -> Option<DnsPacket> {
 }
 
 /// Decodes one DNS message that travelled between `endpoints`.
-pub fn parse_dns_message(payload: &[u8], endpoints: DnsEndpoints) -> Option<DnsPacket> {
+pub(crate) fn parse_dns_message(payload: &[u8], endpoints: DnsEndpoints) -> Option<DnsPacket> {
     let mut decoder = BinDecoder::new(payload);
     let Header { metadata, counts } = Header::read(&mut decoder).ok()?;
     if counts.queries != 1 || counts.answers > 1_024 {
@@ -474,7 +470,6 @@ mod tests {
             .observe(dns_packet(false, 7, 50_000, [0; 4]), caller(42), 0)
             .expect("the query is reported when it is sent");
         assert_eq!(sent.query.name, "example.test");
-        assert_eq!(sent.query.status, 0);
         assert_eq!(sent.query.caller.requesting_pid, Some(42));
         assert!(sent.resolution.is_none());
         let none = DnsCallerIdentity::default();
@@ -524,17 +519,25 @@ mod tests {
         assert!(tracker.pending.is_empty());
     }
 
+    /// A query seen again is not reported again, so a second event with the query's
+    /// `query_blob` can only be its response.
     #[test]
-    fn a_failed_lookup_is_reported_with_its_response_code_and_caller() {
+    fn a_failed_lookup_is_matched_to_its_query_and_resolves_nothing() {
         let mut tracker = DnsTransactionTracker::new(8);
-        tracker.observe(dns_packet(false, 1, 40_000, [0; 4]), caller(9), 0);
+        let sent = tracker
+            .observe(dns_packet(false, 1, 40_000, [0; 4]), caller(9), 0)
+            .expect("the query is reported when it is sent");
         let mut response = dns_packet(true, 1, 40_000, [0; 4]);
         response.rcode = 3;
         response.answers.clear();
         let failed = tracker
             .observe(response, DnsCallerIdentity::default(), 1)
             .expect("a failed lookup is still a lookup");
-        assert_eq!(failed.query.status, 3);
+        assert!(sent.query.correlation.query_blob.is_some());
+        assert_eq!(
+            failed.query.correlation, sent.query.correlation,
+            "the refusal is matched to the query it answers"
+        );
         assert_eq!(failed.query.caller.requesting_pid, Some(9));
         assert!(failed.resolution.is_none());
     }

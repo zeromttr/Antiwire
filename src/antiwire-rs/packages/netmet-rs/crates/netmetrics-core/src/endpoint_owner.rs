@@ -8,9 +8,8 @@ use std::net::IpAddr;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-pub use crate::EndpointOwner;
 use crate::socket::wildcards_covering;
-use crate::{LocalEndpoint, Protocol, canonicalize_ip};
+use crate::{EndpointOwner, LocalEndpoint, Protocol, canonicalize_ip};
 
 #[cfg(test)]
 mod tests;
@@ -295,7 +294,7 @@ impl EndpointOwnerFeed {
 
     /// Like [`Self::owner_at`], but answers only once a running listener has
     /// caught up: an owner recorded before then may already have been replaced.
-    pub fn current_owner_at(
+    fn current_owner_at(
         &self,
         protocol: Protocol,
         endpoint: LocalEndpoint,

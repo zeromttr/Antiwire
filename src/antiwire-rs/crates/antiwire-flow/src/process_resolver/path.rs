@@ -92,8 +92,8 @@ pub fn executable_name(path: &str) -> String {
 /// Returns true when `path` is an absolute executable location acceptable from
 /// untrusted metadata (`FlowMeta`), rather than a path-shaped display string.
 ///
-/// Producers today are kernel ETW and `sysinfo`, but `FlowMeta` is
-/// `Deserialize`-able and part of the collector contract. Anything that later
+/// Producers today are kernel ETW and `sysinfo`, but `FlowMeta` is a plain
+/// struct with public fields, which any code can build. Anything that later
 /// feeds metadata from an IPC or plugin boundary must not be able to claim a
 /// relative name, a synthetic identity, or a string carrying control
 /// characters. Paths that fail this check are ignored in favour of live

@@ -10,8 +10,8 @@
 #include <bpf/bpf_tracing.h>
 
 #define NETMETRICS_MAGIC 0x31544d4e
-// Version 2 appends the socket cookie. Loaders accept both, so an object built
-// before this change still decodes.
+// The loader accepts this version only (netmetrics_sys, wire.rs): a change to a
+// record's layout changes the version and the decoder together.
 #define NETMETRICS_VERSION 3
 #define FLOW_OPEN 1
 #define FLOW_CLOSE 2

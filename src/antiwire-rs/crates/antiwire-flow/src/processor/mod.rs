@@ -228,9 +228,6 @@ impl FlowProcessor {
 
     pub(crate) fn handle_event(&self, event: &FlowEvent) {
         match event {
-            FlowEvent::DnsResolved { answers, query, .. } => {
-                self.record_dns_resolution(query, answers);
-            }
             FlowEvent::DnsResolvedWithMetadata {
                 attribution,
                 answers,

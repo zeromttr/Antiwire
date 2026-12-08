@@ -123,7 +123,6 @@ fn metadata(pid: u32, path: &str, name: &str, start_ts: u64) -> FlowMeta {
         }),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     }
 }
 

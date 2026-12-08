@@ -1,6 +1,5 @@
 use crate::bpf_records::{BUFFER_LENGTHS, MIN_BUFFER_LEN};
 use crate::flows::{KnownFlows, SeenPacket, SocketCoverage, SocketTable};
-use crate::interface_counters::interface_stats;
 use crate::pktap;
 use crate::process_watch::KernelProcesses;
 use crate::processes::Processes;
@@ -16,8 +15,8 @@ use netmetrics_core::{
 use netmetrics_sys::endpoint_owner::EndpointOwnerSource;
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, BackgroundRead,
-    DnsCapture, EventSink, FlowSources, InterfaceIndexes, NATIVE_RETRY_INTERVAL, StopFlag,
-    TotalDelta, run_with_fallback,
+    DnsCapture, EventSink, FlowSources, MAX_FLOWS, NATIVE_RETRY_INTERVAL, StopFlag, TotalDelta,
+    run_with_fallback,
 };
 use std::env;
 use std::ffi::CString;
@@ -97,7 +96,7 @@ impl Backend for MacosBackend {
         sink: EventSink,
         stop: StopFlag,
     ) -> Result<(), BackendError> {
-        let max_flows = sink.native_capacity();
+        let max_flows = MAX_FLOWS;
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(250));
         let Some(interface) = env::var_os("NETMETRICS_PKTAP_INTERFACE") else {
             sink.emit(BackendEvent::Degraded(DegradeReason::SnapshotOnly {
@@ -210,11 +209,9 @@ impl FlowSources for PktapSources {
         let mut buffer = vec![0_u8; device.buffer_len];
         // PKTAP captures DNS itself; it is decoded only when asked for.
         let mut dns_capture = self.dns_hints.then(|| DnsCapture::new(self.max_flows));
-        let mut next_interface_poll = Instant::now();
         let mut next_socket_poll = Instant::now();
         let mut reported_socket_error = false;
         let mut drops = TotalDelta::default();
-        let mut interfaces = InterfaceIndexes::default();
         // Listing every socket of every process takes long enough for the kernel's capture
         // buffers to fill, and what arrives then is dropped. So it runs on a thread of its
         // own, and this one only applies each listing when it is ready.
@@ -229,12 +226,6 @@ impl FlowSources for PktapSources {
             )
         })?;
         while !stop.is_stop_requested() {
-            if Instant::now() >= next_interface_poll {
-                emit_interface_stats(sink, unix_now_ms());
-                // An interface created again since may have another index.
-                interfaces.forget();
-                next_interface_poll = Instant::now() + self.poll_interval;
-            }
             if Instant::now() >= next_socket_poll {
                 if socket_listing.has_stopped() {
                     return Err(BackendError::new(
@@ -276,7 +267,7 @@ impl FlowSources for PktapSources {
                     owners.drained();
                     netmetrics_sys::wait_readable(
                         [fd, self.processes.source().readiness_fd()],
-                        next_interface_poll.min(next_socket_poll),
+                        next_socket_poll,
                         MAX_READ_WAIT,
                     );
                     continue;
@@ -291,7 +282,7 @@ impl FlowSources for PktapSources {
                 owners.drained();
                 netmetrics_sys::wait_readable(
                     [fd, self.processes.source().readiness_fd()],
-                    next_interface_poll.min(next_socket_poll),
+                    next_socket_poll,
                     MAX_READ_WAIT,
                 );
                 continue;
@@ -302,7 +293,6 @@ impl FlowSources for PktapSources {
                 sink,
                 flows,
                 &mut self.processes,
-                &mut interfaces,
                 dns_capture.as_mut(),
             );
         }
@@ -337,7 +327,6 @@ impl SocketTablePoll {
             Ok(table) => {
                 self.reported_error = false;
                 flows.apply_snapshot(&table, timestamp, sink);
-                emit_interface_stats(sink, timestamp);
             }
             Err(error) => {
                 if !self.reported_error {
@@ -598,22 +587,6 @@ fn report_capture_drops(fd: c_int, drops: &mut TotalDelta<u32>, sink: &EventSink
     }
 }
 
-fn emit_interface_stats(sink: &EventSink, timestamp: u64) {
-    match interface_stats(timestamp) {
-        Ok(samples) => {
-            for sample in samples {
-                sink.emit(BackendEvent::Interface(sample));
-            }
-        }
-        Err(error) => {
-            sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-                source: "macos-interface-mib".to_owned(),
-                detail: error.to_string(),
-            }));
-        }
-    }
-}
-
 /// Longest wait for packets before the loop checks its stop flag again.
 const MAX_READ_WAIT: Duration = Duration::from_millis(250);
 
@@ -623,7 +596,6 @@ fn parse_bpf_buffer(
     sink: &EventSink,
     flows: &mut KnownFlows,
     processes: &mut Processes<KernelProcesses>,
-    interfaces: &mut InterfaceIndexes,
     mut dns_capture: Option<&mut DnsCapture>,
 ) {
     for record in crate::bpf_records::records(buffer) {
@@ -643,13 +615,11 @@ fn parse_bpf_buffer(
                 value: u64::from(flow_id),
                 source: CookieSource::MacosFlowId,
             });
-            let if_index = interface_index(interfaces, &packet.ifname);
             let delta = flows.saw_packet(
                 &SeenPacket {
                     key: packet.key,
                     pid: packet.pid,
                     cookie,
-                    if_index,
                     delta: packet.delta,
                     outbound: packet.outbound,
                     tcp_flags: packet.tcp_flags,
@@ -665,7 +635,6 @@ fn parse_bpf_buffer(
                     pid: packet.pid,
                     delta,
                     timestamp,
-                    if_index,
                     // A different flow ID on the same addresses is a new socket that
                     // reused them, and the collector starts a new flow for it.
                     cookie,
@@ -687,13 +656,6 @@ fn parse_bpf_buffer(
             }
         }
     }
-}
-
-fn interface_index(interfaces: &mut InterfaceIndexes, name: &str) -> Option<u32> {
-    if !crate::is_safe_interface_name(name) {
-        return None;
-    }
-    interfaces.index(name)
 }
 
 /// The state netstat2 reports for a TCP socket.

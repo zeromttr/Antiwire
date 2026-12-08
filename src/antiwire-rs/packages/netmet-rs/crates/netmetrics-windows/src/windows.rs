@@ -4,7 +4,7 @@ use crate::owner_module::{self, CookiePoller, TcpOwnerSnapshot, UdpOwnerSnapshot
 use crate::session_names::SessionNames;
 use arc_swap::ArcSwap;
 use dns_trace::start_dns_trace;
-use fallback::{IP_HELPER_SOURCE, IpHelperFallback, interface_stats};
+use fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 use ferrisetw::trace::KernelTrace;
 use flow_listener::FlowListening;
 use kernel_trace::{KernelTraceState, start_kernel_trace};
@@ -13,10 +13,10 @@ use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, FallbackExit,
     NATIVE_RETRY_INTERVAL, SnapshotFallback, StopFlag,
 };
-use network::{ETW_CLOCK_LAG, TCP_PID_METRICS};
+use network::ETW_CLOCK_LAG;
 use session::{RunningTrace, SessionOwners, classify_trace_error, start_clearing_stale_session};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod dns_flush;
@@ -31,14 +31,7 @@ mod session;
 mod tests;
 
 pub use dns_flush::{dns_event_flush_stats, request_dns_event_flush};
-pub use dns_trace::dns_caller_recovery_stats;
-pub use network::{
-    UdpPidAttributionSample, address_string_fallback_count, etw_clock_lag, owner_evidence_stats,
-    take_owner_disagreements, tcp_owner_cookie_hit_count, tcp_pid_attribution_stats,
-    udp_pid_attribution_stats,
-};
-/// Count plus sample time from a successful TCP owner-table poll.
-pub use owner_module::SocketCountSample;
+pub use network::{etw_clock_lag, owner_evidence_stats, take_owner_disagreements};
 
 /// How often each running ETW session is asked what it has lost.
 const LOSS_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -89,7 +82,7 @@ impl Backend for WindowsBackend {
             flow_owners,
             image_stops,
         } = loop {
-            if let Some(etw) = self.start_etw(config, &names, &sink, !fallback.is_active()) {
+            if let Some(etw) = self.start_etw(&names, &sink, !fallback.is_active()) {
                 fallback.native_started(&sink);
                 break etw;
             }
@@ -103,16 +96,16 @@ impl Backend for WindowsBackend {
 
         let mut flow_listening = FlowListening::new(flow_owners);
 
-        let mut process_trace =
-            match process_trace::start(config, names.process(), &session_owners, &sink) {
-                Ok(trace) => Some(trace),
-                Err(error) => {
-                    sink.emit(BackendEvent::Degraded(
-                        error.degrade_reason("windows-process-image"),
-                    ));
-                    None
-                }
-            };
+        let mut process_trace = match process_trace::start(names.process(), &session_owners, &sink)
+        {
+            Ok(trace) => Some(trace),
+            Err(error) => {
+                sink.emit(BackendEvent::Degraded(
+                    error.degrade_reason("windows-process-image"),
+                ));
+                None
+            }
+        };
         image_stops.store(process_trace.is_some(), Ordering::Release);
         let mut next_process_retry = process_trace
             .is_none()
@@ -120,7 +113,6 @@ impl Backend for WindowsBackend {
 
         let mut dns_trace = if config.dns_hints {
             match start_dns_trace(
-                config,
                 names.dns().expect("DNS logger name"),
                 &session_owners,
                 &sink,
@@ -145,8 +137,6 @@ impl Backend for WindowsBackend {
         );
         let mut next_cookie_poll = Instant::now();
         let mut reported_cookie_error = false;
-        let mut next_interface_poll = Instant::now();
-        let mut reported_interface_error = false;
         let mut next_dns_retry = (config.dns_hints && dns_trace.is_none())
             .then(|| Instant::now() + Duration::from_secs(1));
         let mut next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
@@ -167,7 +157,7 @@ impl Backend for WindowsBackend {
             if process_trace.is_none()
                 && next_process_retry.is_some_and(|deadline| Instant::now() >= deadline)
             {
-                match process_trace::start(config, names.process(), &session_owners, &sink) {
+                match process_trace::start(names.process(), &session_owners, &sink) {
                     Ok(trace) => {
                         process_trace = Some(trace);
                         image_stops.store(true, Ordering::Release);
@@ -210,7 +200,6 @@ impl Backend for WindowsBackend {
                 && Instant::now() >= deadline
             {
                 match start_dns_trace(
-                    config,
                     names.dns().expect("DNS logger name"),
                     &session_owners,
                     &sink,
@@ -242,25 +231,6 @@ impl Backend for WindowsBackend {
                 }
                 next_cookie_poll = Instant::now() + poll_interval;
             }
-            if Instant::now() >= next_interface_poll {
-                match interface_stats(unix_now_ms()) {
-                    Ok(samples) => {
-                        reported_interface_error = false;
-                        for sample in samples {
-                            sink.emit(BackendEvent::Interface(sample));
-                        }
-                    }
-                    Err(detail) if !reported_interface_error => {
-                        reported_interface_error = true;
-                        sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-                            source: "windows-ip-helper-interface".to_owned(),
-                            detail,
-                        }));
-                    }
-                    Err(_) => {}
-                }
-                next_interface_poll = Instant::now() + poll_interval;
-            }
             if Instant::now() >= next_loss_poll {
                 kernel_trace.report_losses(&sink);
                 if let Some(trace) = process_trace.as_mut() {
@@ -271,9 +241,7 @@ impl Backend for WindowsBackend {
                 }
                 next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
             }
-            let deadline = next_cookie_poll
-                .min(next_interface_poll)
-                .min(next_loss_poll);
+            let deadline = next_cookie_poll.min(next_loss_poll);
             stop.wait_deadline(deadline);
         }
 
@@ -303,13 +271,7 @@ impl WindowsBackend {
     /// Acquires the session names and starts kernel ETW, clearing a stale session once.
     ///
     /// Returns `None` when ETW is unavailable; the failure is reported only when `report`.
-    fn start_etw(
-        &self,
-        config: &BackendConfig,
-        names: &SessionNames,
-        sink: &EventSink,
-        report: bool,
-    ) -> Option<EtwStart> {
+    fn start_etw(&self, names: &SessionNames, sink: &EventSink, report: bool) -> Option<EtwStart> {
         let degraded = |reason: DegradeReason| {
             if report {
                 sink.emit(BackendEvent::Degraded(reason));
@@ -325,8 +287,6 @@ impl WindowsBackend {
                 return None;
             }
         };
-        // Allocate diagnostic counters before callbacks begin; callback updates are atomic only.
-        LazyLock::force(&TCP_PID_METRICS);
         let tcp_owners = Arc::new(ArcSwap::from_pointee(TcpOwnerSnapshot::default()));
         let udp_owners = Arc::new(ArcSwap::from_pointee(UdpOwnerSnapshot::default()));
         let flow_owners = Arc::new(Mutex::new(crate::flow_owner::FlowOwnerCache::default()));
@@ -341,7 +301,7 @@ impl WindowsBackend {
         };
         let kernel_trace =
             match start_clearing_stale_session(&session_owners, names.kernel(), || {
-                start_kernel_trace(config, names.kernel(), &session_owners, sink, &state)
+                start_kernel_trace(names.kernel(), &session_owners, sink, &state)
             }) {
                 Ok(trace) => trace,
                 Err(detail) => {

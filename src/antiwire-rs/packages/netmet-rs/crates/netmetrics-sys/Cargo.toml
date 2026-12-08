@@ -2,6 +2,7 @@
 name = "netmetrics-sys"
 description = "Private backend contract and native record decoders for netmetrics"
 version.workspace = true
+publish = false
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true

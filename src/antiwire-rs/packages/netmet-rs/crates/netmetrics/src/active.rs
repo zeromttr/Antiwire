@@ -31,41 +31,30 @@ pub fn active_connection_count() -> SocketCount {
     platform_active_socket_count()
 }
 
-#[cfg(all(windows, feature = "windows"))]
+#[cfg(windows)]
 fn platform_active_socket_count() -> SocketCount {
     netmetrics_windows::active_socket_count()
 }
 
-#[cfg(all(target_os = "linux", feature = "linux"))]
+#[cfg(target_os = "linux")]
 fn platform_active_socket_count() -> SocketCount {
     LAST_KNOWN.observe(netmetrics_linux::active_socket_count().ok())
 }
 
-#[cfg(all(target_os = "macos", feature = "macos"))]
+#[cfg(target_os = "macos")]
 fn platform_active_socket_count() -> SocketCount {
     LAST_KNOWN.observe(netmetrics_macos::active_socket_count().ok())
 }
 
-#[cfg(any(
-    all(target_os = "linux", feature = "linux"),
-    all(target_os = "macos", feature = "macos"),
-))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 static LAST_KNOWN: LastKnown = LastKnown::new();
 
 /// The last count a platform table walk returned, so a failed walk can be
 /// reported as stale or unavailable instead of as a valid zero.
-#[cfg(any(
-    test,
-    all(target_os = "linux", feature = "linux"),
-    all(target_os = "macos", feature = "macos"),
-))]
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 struct LastKnown(std::sync::atomic::AtomicU64);
 
-#[cfg(any(
-    test,
-    all(target_os = "linux", feature = "linux"),
-    all(target_os = "macos", feature = "macos"),
-))]
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 impl LastKnown {
     const NONE: u64 = u64::MAX;
 
@@ -84,15 +73,6 @@ impl LastKnown {
                 .map_or(SocketCount::UNAVAILABLE, SocketCount::stale),
         }
     }
-}
-
-#[cfg(not(any(
-    all(windows, feature = "windows"),
-    all(target_os = "linux", feature = "linux"),
-    all(target_os = "macos", feature = "macos"),
-)))]
-fn platform_active_socket_count() -> SocketCount {
-    SocketCount::UNAVAILABLE
 }
 
 #[cfg(test)]

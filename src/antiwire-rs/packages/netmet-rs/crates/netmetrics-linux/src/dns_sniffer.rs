@@ -34,7 +34,7 @@ pub(super) fn spawn(
     let filter_object = filter_object.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "NETMETRICS_DNS_FILTER_OBJECT does not name a compiled eBPF socket filter",
+            "dns_filter.bpf.o is neither beside the accounting object nor installed",
         )
     })?;
     let socket = open_packet_socket()?;
@@ -197,7 +197,6 @@ fn open_packet_socket() -> io::Result<OwnedFd> {
     }
 }
 
-#[cfg(feature = "ebpf")]
 fn load_dns_filter(path: &Path, socket: &OwnedFd) -> io::Result<aya::Ebpf> {
     use aya::programs::SocketFilter;
     let mut bpf = aya::Ebpf::load_file(path).map_err(io::Error::other)?;
@@ -209,14 +208,6 @@ fn load_dns_filter(path: &Path, socket: &OwnedFd) -> io::Result<aya::Ebpf> {
     program.load().map_err(io::Error::other)?;
     program.attach(socket).map_err(io::Error::other)?;
     Ok(bpf)
-}
-
-#[cfg(not(feature = "ebpf"))]
-fn load_dns_filter(_path: &Path, _socket: &OwnedFd) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "crate built without the ebpf feature required for DNS kernel filtering",
-    ))
 }
 
 #[cfg(test)]

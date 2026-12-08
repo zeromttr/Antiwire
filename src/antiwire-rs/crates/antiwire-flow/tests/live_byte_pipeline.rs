@@ -14,10 +14,6 @@ use std::time::Duration;
 
 #[test]
 #[ignore = "requires Windows sudo; starts a real kernel ETW session"]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one end-to-end scenario, read top to bottom"
-)]
 fn live_traffic_reaches_the_store_with_byte_deltas() {
     let writes: Arc<Mutex<Vec<NewConnectionLog>>> = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&writes);
@@ -87,10 +83,8 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
                 }
                 netmetrics_core::FlowEvent::ProcessStarted(..) => "process_started",
                 netmetrics_core::FlowEvent::ProcessStopped { .. } => "process_stopped",
-                netmetrics_core::FlowEvent::DnsResolved { .. }
-                | netmetrics_core::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
+                netmetrics_core::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
                 netmetrics_core::FlowEvent::DnsQuery(..) => "dns_query",
-                netmetrics_core::FlowEvent::Interface(..) => "interface",
                 netmetrics_core::FlowEvent::Degraded { .. } => "degraded",
                 netmetrics_core::FlowEvent::Restored { .. } => "restored",
                 netmetrics_core::FlowEvent::Finishing(_) => "finishing",

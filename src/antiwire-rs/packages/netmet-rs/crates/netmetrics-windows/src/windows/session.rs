@@ -278,6 +278,11 @@ pub(super) fn failed_start_may_own_session(error: &TraceError) -> bool {
     )
 }
 
+/// Buffer memory the kernel network session asks for, in megabytes.
+pub(super) const KERNEL_TRACE_BUFFER_MB: u32 = 32;
+/// Buffer memory the process and DNS sessions ask for: they carry far fewer events.
+pub(super) const SIDE_TRACE_BUFFER_MB: u32 = KERNEL_TRACE_BUFFER_MB / 4;
+
 pub(super) fn etw_trace_properties(total_buffer_mb: u32) -> TraceProperties {
     const BUFFER_KB: u32 = 64;
     let min_buffer = total_buffer_mb

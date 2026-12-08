@@ -12,14 +12,11 @@
 //! Timestamp resolution is coarse, so two sockets created on one tuple within a single tick
 //! are indistinguishable. That produces a *missed* split rather than a false one.
 
-use netmetrics_core::{
-    CookieSource, FlowKey, SocketCookie, SocketCount, unix_now_ms, unspecified_address,
-};
+use netmetrics_core::{CookieSource, FlowKey, SocketCookie, SocketCount, unspecified_address};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 mod poller;
@@ -28,30 +25,16 @@ mod tables;
 mod tests;
 
 pub(crate) use poller::CookiePoller;
+use tables::count_owner_pid_tables;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use tables::owns_local_endpoint;
 pub(crate) use tables::snapshot;
-pub use tables::{count_owner_pid_tables, socket_owner_snapshot, socket_owner_snapshot_for};
+pub use tables::{socket_owner_snapshot, socket_owner_snapshot_for};
 
 /// How long a disappeared owner may still pin a delayed ETW event after process/socket exit.
 const CLOSED_OWNER_GRACE: Duration = Duration::from_secs(10);
 /// Memory bound on recently closed TCP or UDP owners.
 const MAX_CLOSED_OWNERS: usize = 8_192;
-
-static TCP_ACCEPTED_BEYOND_VALID_THROUGH: AtomicU64 = AtomicU64::new(0);
-static TCP_LISTENER_FALLBACKS: AtomicU64 = AtomicU64::new(0);
-
-/// Live TCP owner matches accepted within one poll interval after observation.
-#[must_use]
-pub fn tcp_owner_relaxed_match_count() -> u64 {
-    TCP_ACCEPTED_BEYOND_VALID_THROUGH.load(Ordering::Relaxed)
-}
-
-/// Inbound connections attributed from their local listening endpoint.
-#[must_use]
-pub fn tcp_listener_fallback_count() -> u64 {
-    TCP_LISTENER_FALLBACKS.load(Ordering::Relaxed)
-}
 
 /// An established TCP socket paired with the token that identifies it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,7 +75,6 @@ pub(crate) struct TcpOwnerSnapshot {
     /// Listener owners keyed by local bind, used for inbound connections whose
     /// established 5-tuple is no longer in the platform table.
     listeners: HashMap<(IpAddr, u16), Option<TcpSeen>>,
-    valid_through: i64,
     valid_until: i64,
 }
 
@@ -111,9 +93,6 @@ impl TcpOwnerSnapshot {
             && owner.created <= event_time
             && event_time <= self.valid_until
         {
-            if event_time > self.valid_through {
-                TCP_ACCEPTED_BEYOND_VALID_THROUGH.fetch_add(1, Ordering::Relaxed);
-            }
             return Some(OwnedSocket {
                 key: *key,
                 pid: owner.pid,
@@ -145,7 +124,6 @@ impl TcpOwnerSnapshot {
         if owner.created <= 0 || event_time < owner.created || event_time > self.valid_until {
             return None;
         }
-        TCP_LISTENER_FALLBACKS.fetch_add(1, Ordering::Relaxed);
         Some(OwnedSocket {
             key: *key,
             pid: owner.pid,
@@ -169,7 +147,6 @@ impl TcpOwnerSnapshot {
         self.sockets.clear();
         self.closed.clear();
         self.listeners.clear();
-        self.valid_through = 0;
         self.valid_until = 0;
     }
 
@@ -217,7 +194,6 @@ impl TcpOwnerSnapshot {
         self.sockets.clear();
         self.sockets
             .extend(live.iter().map(|(key, owner)| (*key, *owner)));
-        self.valid_through = valid_through;
         // FILETIME uses 100 ns ticks. A close/reuse within this interval is corrected
         // by the next poll's changed cookie and the consumer's cookie split.
         let ticks = i64::try_from(poll_interval.as_nanos() / 100).unwrap_or(i64::MAX);
@@ -263,7 +239,6 @@ enum UdpBind {
 pub(crate) struct UdpOwnerSnapshot {
     binds: HashMap<(IpAddr, u16), UdpBind>,
     closed: HashMap<(IpAddr, u16), ClosedUdpBind>,
-    valid_through: i64,
     valid_until: i64,
 }
 
@@ -274,67 +249,8 @@ struct ClosedUdpBind {
     keep_until: Instant,
 }
 
-/// UDP owner join outcomes, including rejected evidence.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct UdpOwnerLookupStats {
-    /// Successful live or retained-owner joins.
-    pub matched: u64,
-    /// Live joins beyond the last observation, within one poll interval.
-    pub relaxed: u64,
-    /// Rejections caused by a shared local bind.
-    pub ambiguous: u64,
-    /// A candidate existed but its lifetime or retention did not match.
-    pub temporal_miss: u64,
-    /// No exact or wildcard candidate existed.
-    pub absent: u64,
-}
-static UDP_LOOKUP_COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-
-/// Returns cumulative UDP owner lookup diagnostics.
-#[must_use]
-pub fn udp_owner_lookup_stats() -> UdpOwnerLookupStats {
-    let counts = UDP_LOOKUP_COUNTS
-        .each_ref()
-        .map(|counter| counter.load(Ordering::Relaxed));
-    UdpOwnerLookupStats {
-        matched: counts[0],
-        relaxed: counts[1],
-        ambiguous: counts[2],
-        temporal_miss: counts[3],
-        absent: counts[4],
-    }
-}
-
 impl UdpOwnerSnapshot {
     pub fn lookup(&self, addr: IpAddr, port: u16, event_time: i64) -> Option<OwnedUdpEndpoint> {
-        let result = self.lookup_inner(addr, port, event_time);
-        let exact = (addr, port);
-        let wildcard = (unspecified_address(addr), port);
-        let count = if let Some(owner) = result {
-            if event_time > self.valid_through
-                && self.binds.get(&owner.key()) == Some(&UdpBind::Unique(owner))
-            {
-                UDP_LOOKUP_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-            }
-            0
-        } else if matches!(self.binds.get(&exact), Some(UdpBind::Ambiguous))
-            || matches!(self.binds.get(&wildcard), Some(UdpBind::Ambiguous))
-        {
-            2
-        } else if self.binds.contains_key(&exact)
-            || self.binds.contains_key(&wildcard)
-            || self.closed.contains_key(&exact)
-            || self.closed.contains_key(&wildcard)
-        {
-            3
-        } else {
-            4
-        };
-        UDP_LOOKUP_COUNTS[count].fetch_add(1, Ordering::Relaxed);
-        result
-    }
-
-    fn lookup_inner(&self, addr: IpAddr, port: u16, event_time: i64) -> Option<OwnedUdpEndpoint> {
         match self.binds.get(&(addr, port)) {
             Some(UdpBind::Unique(endpoint))
                 if endpoint.created > 0
@@ -382,7 +298,6 @@ impl UdpOwnerSnapshot {
     fn clear(&mut self) {
         self.binds.clear();
         self.closed.clear();
-        self.valid_through = 0;
         self.valid_until = 0;
     }
 
@@ -431,28 +346,20 @@ impl UdpOwnerSnapshot {
         self.binds.clear();
         self.binds
             .extend(live.iter().map(|(key, bind)| (*key, *bind)));
-        self.valid_through = valid_through;
         let ticks = i64::try_from(poll_interval.as_nanos() / 100).unwrap_or(i64::MAX);
         self.valid_until = valid_through.saturating_add(ticks);
     }
 }
 
-/// Count plus sample time from a successful TCP owner-table poll.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SocketCountSample {
-    /// Established TCP connections: owned rows with both ports whose state is established
-    /// (`TcpState::is_established`).
-    pub count: u32,
-    /// Unix epoch milliseconds when the table was read.
-    pub sampled_at_ms: u64,
-}
-
 /// How long a published TCP count may be reused before RPC walks `OWNER_PID`.
 const TCP_COUNT_TTL: Duration = Duration::from_secs(5);
 
+/// The count from the last successful read of the TCP owner table.
 #[derive(Clone, Copy, Debug)]
 struct CachedTcpCount {
-    sample: SocketCountSample,
+    /// Established TCP connections: owned rows with both ports whose state is established
+    /// (`TcpState::is_established`).
+    count: u32,
     sampled_at: Instant,
 }
 
@@ -466,11 +373,11 @@ fn cached_tcp_count() -> Option<CachedTcpCount> {
         .copied()
 }
 
-fn store_tcp_socket_count(sample: SocketCountSample) {
+fn store_tcp_socket_count(count: u32) {
     *LAST_TCP_COUNT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(CachedTcpCount {
-        sample,
+        count,
         sampled_at: Instant::now(),
     });
 }
@@ -486,10 +393,7 @@ pub fn active_tcp_socket_count() -> SocketCount {
         count_owner_pid_tables,
     );
     if let Some(count) = refresh {
-        store_tcp_socket_count(SocketCountSample {
-            count,
-            sampled_at_ms: unix_now_ms(),
-        });
+        store_tcp_socket_count(count);
     }
     count
 }
@@ -503,11 +407,11 @@ fn resolve_tcp_socket_count(
 ) -> (SocketCount, Option<u32>) {
     if let Some(cached) = cached {
         if now.saturating_duration_since(cached.sampled_at) < ttl {
-            return (SocketCount::fresh(cached.sample.count), None);
+            return (SocketCount::fresh(cached.count), None);
         }
         return match fresh_read() {
             Ok(count) => (SocketCount::fresh(count), Some(count)),
-            Err(_) => (SocketCount::stale(cached.sample.count), None),
+            Err(_) => (SocketCount::stale(cached.count), None),
         };
     }
     match fresh_read() {

@@ -97,16 +97,6 @@ impl IngressCoalescer {
             .filter_map(|key| self.take(&key).map(|delta| (key, delta)))
             .collect()
     }
-
-    /// Returns the number of flows with pending bytes.
-    pub fn len(&self) -> usize {
-        self.pending.len()
-    }
-
-    /// Returns true when no deltas are pending.
-    pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
 }
 
 #[cfg(test)]
@@ -189,7 +179,7 @@ mod tests {
             )
             .expect("threshold flush");
         assert_eq!(flushed.1.total(), 10);
-        assert!(coalescer.is_empty());
+        assert!(coalescer.pending.is_empty());
     }
 
     #[test]

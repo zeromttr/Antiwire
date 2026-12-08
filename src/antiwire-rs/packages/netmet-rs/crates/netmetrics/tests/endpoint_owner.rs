@@ -8,6 +8,9 @@ use netmetrics_core::FlowKey;
 use netmetrics_sys::endpoint_owner::EndpointOwnerSource;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+mod common;
+
 #[test]
 fn native_history_survives_socket_closure_and_port_reuse_through_the_public_api() {
     assert!(!endpoint_owner::available());
@@ -66,10 +69,8 @@ fn elevated_native_source_retains_a_closed_udp_sender() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let reported = Arc::clone(&events);
     collector
-        .start(Box::new(move |event: FlowEvent| {
-            if !matches!(event, FlowEvent::Interface(_)) {
-                reported.lock().unwrap().push(event);
-            }
+        .start(common::each_event(move |event: FlowEvent| {
+            reported.lock().unwrap().push(event);
         }))
         .unwrap();
     let degraded = || {

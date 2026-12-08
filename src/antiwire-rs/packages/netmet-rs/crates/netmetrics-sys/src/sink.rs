@@ -32,7 +32,7 @@ impl WakeState {
     /// Marks notified. Returns true when this caller performed the unnotified→notified transition.
     ///
     /// Call after the event is enqueued.
-    pub fn notify(&self) -> bool {
+    pub(crate) fn notify(&self) -> bool {
         fence(Ordering::SeqCst);
         !self.notified.swap(true, Ordering::AcqRel)
     }
@@ -56,10 +56,7 @@ pub struct EventSink {
     channels: SinkChannels,
     dropped: Arc<AtomicU64>,
     enabled: Option<Arc<AtomicBool>>,
-    native_capacity: usize,
 }
-
-const DEFAULT_NATIVE_CAPACITY: usize = 65_536;
 
 /// Revokes every clone of a backend-run event producer.
 #[doc(hidden)]
@@ -199,7 +196,6 @@ impl EventSink {
             channels: SinkChannels::Shared(sender),
             dropped,
             enabled: None,
-            native_capacity: DEFAULT_NATIVE_CAPACITY,
         }
     }
 
@@ -228,7 +224,6 @@ impl EventSink {
                 },
                 dropped,
                 enabled: None,
-                native_capacity: DEFAULT_NATIVE_CAPACITY,
             },
             OrderedIngress { queue },
         )
@@ -243,25 +238,9 @@ impl EventSink {
                 channels: self.channels.clone(),
                 dropped: Arc::clone(&self.dropped),
                 enabled: Some(Arc::clone(&enabled)),
-                native_capacity: self.native_capacity,
             },
             EventGate(enabled),
         )
-    }
-
-    /// Associates the collector's native staging bound with this sink.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_native_capacity(mut self, capacity: usize) -> Self {
-        assert!(capacity > 0);
-        self.native_capacity = capacity;
-        self
-    }
-
-    /// Returns the native staging bound associated with this sink.
-    #[doc(hidden)]
-    pub fn native_capacity(&self) -> usize {
-        self.native_capacity
     }
 
     /// Attempts to enqueue without ever blocking a native callback.
@@ -304,12 +283,6 @@ impl EventSink {
             }
         }
     }
-
-    /// Returns the shared cumulative drop counter.
-    #[cfg(test)]
-    pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
-    }
 }
 
 fn is_control_event(event: &BackendEvent) -> bool {
@@ -322,7 +295,6 @@ fn is_control_event(event: &BackendEvent) -> bool {
             | BackendEvent::LocalEndpointClosed { .. }
             | BackendEvent::ProcessStarted(_)
             | BackendEvent::ProcessStopped { .. }
-            | BackendEvent::InterfaceHint { .. }
             | BackendEvent::Degraded(_)
             | BackendEvent::Restored { .. }
     )
@@ -358,7 +330,6 @@ mod tests {
                 received: 0,
             },
             timestamp,
-            if_index: None,
             cookie: None,
         }
     }
@@ -395,7 +366,7 @@ mod tests {
         let event = BackendEvent::Degraded(DegradeReason::UnsupportedPlatform);
         assert!(sink.emit(event.clone()));
         assert!(!sink.emit(event));
-        assert_eq!(sink.dropped(), 1);
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
 
         // Keep the public type imported here to ensure backend and facade
         // degradation variants remain intentionally distinct.
@@ -425,7 +396,6 @@ mod tests {
                 received: 0,
             },
             timestamp: 1,
-            if_index: None,
             cookie: None,
         }));
         assert!(sink.emit(BackendEvent::LocalEndpointClosed {
@@ -433,7 +403,6 @@ mod tests {
             local_addr: mapped(plain.local_addr),
             local_port: 53,
             cookie: None,
-            timestamp: 2,
         }));
         assert_eq!(receiver.try_recv(), Ok(sample_bytes(1)));
         assert!(matches!(
@@ -449,7 +418,7 @@ mod tests {
         assert!(!sink.emit(sample_bytes(2)), "the data class is full");
         assert!(sink.emit(sample_closed(3)), "lifecycle keeps its own room");
         assert!(!sink.emit(sample_closed(4)), "the lifecycle class is full");
-        assert_eq!(sink.dropped(), 2);
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 2);
 
         assert!(matches!(
             ingress.try_recv(),
@@ -523,7 +492,11 @@ mod tests {
             }
             producers.retain(|producer| !producer.is_finished());
         }
-        assert_eq!(sink.dropped(), 0, "no event may be lost to contention");
+        assert_eq!(
+            sink.dropped.load(Ordering::Relaxed),
+            0,
+            "no event may be lost to contention"
+        );
         assert_eq!(received, PRODUCERS * PER_PRODUCER);
     }
 
@@ -615,10 +588,9 @@ mod tests {
     fn revocation_rejects_every_clone_from_an_old_backend_run() {
         let (sender, receiver) = sync_channel(2);
         let dropped = Arc::new(AtomicU64::new(0));
-        let base = EventSink::new(sender, Arc::clone(&dropped)).with_native_capacity(7);
+        let base = EventSink::new(sender, Arc::clone(&dropped));
         let (scoped, gate) = base.revocable();
         let late = scoped.clone();
-        assert_eq!(scoped.native_capacity(), 7);
         assert!(scoped.emit(sample_bytes(1)));
         gate.revoke();
         assert!(!late.emit(sample_bytes(2)));

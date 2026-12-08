@@ -1,9 +1,7 @@
 //! Reusable owner-table polling buffers, snapshot publication, and lifecycle events.
 
 use super::tables::{AlignedBuffer, fetch_rows, ingest_tcp, ingest_tcp_listeners, ingest_udp};
-use super::{
-    SocketCountSample, TcpOwnerSnapshot, TcpSeen, UdpBind, UdpOwnerSnapshot, store_tcp_socket_count,
-};
+use super::{TcpOwnerSnapshot, TcpSeen, UdpBind, UdpOwnerSnapshot, store_tcp_socket_count};
 use crate::filetime::filetime_now;
 use arc_swap::ArcSwap;
 use netmetrics_core::{FlowKey, Protocol, SocketCookie};
@@ -31,7 +29,6 @@ pub(crate) fn tcp_table_event(
             pid,
             cookie: Some(cookie),
             timestamp,
-            if_index: None,
         }
     } else {
         BackendEvent::CookieResolved {
@@ -99,7 +96,6 @@ const PENDING_UDP_CLOSE_CAPACITY: usize = 4_096;
 pub(super) struct PendingUdpClose {
     pub(super) key: (IpAddr, u16),
     pub(super) cookie: Option<SocketCookie>,
-    pub(super) timestamp: u64,
 }
 
 impl PendingUdpClose {
@@ -109,7 +105,6 @@ impl PendingUdpClose {
             local_addr: self.key.0,
             local_port: self.key.1,
             cookie: self.cookie,
-            timestamp: self.timestamp,
         }
     }
 }
@@ -179,7 +174,7 @@ impl CookiePoller {
     /// disappeared, and does not roll back a successful TCP poll.
     pub fn poll(&mut self, sink: &EventSink, timestamp: u64) -> Result<(), String> {
         let tcp = self.poll_tcp(sink, timestamp);
-        let udp = self.poll_udp(sink, timestamp);
+        let udp = self.poll_udp(sink);
         match (tcp, udp) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -231,10 +226,7 @@ impl CookiePoller {
             .filter(|seen| seen.established)
             .count();
         let count = u32::try_from(established).unwrap_or(u32::MAX);
-        store_tcp_socket_count(SocketCountSample {
-            count,
-            sampled_at_ms: timestamp,
-        });
+        store_tcp_socket_count(count);
         self.publish_tcp_snapshot(valid_through);
         std::mem::swap(&mut self.seen_tcp, &mut self.working_tcp);
         self.working_tcp.clear();
@@ -269,7 +261,7 @@ impl CookiePoller {
         TcpOwnerSnapshot::default()
     }
 
-    fn poll_udp(&mut self, sink: &EventSink, timestamp: u64) -> Result<(), String> {
+    fn poll_udp(&mut self, sink: &EventSink) -> Result<(), String> {
         let valid_through = filetime_now();
         let rows4 = fetch_rows::<MIB_UDPROW_OWNER_MODULE>(&mut self.udp4)?;
         let rows6 = fetch_rows::<MIB_UDP6ROW_OWNER_MODULE>(&mut self.udp6)?;
@@ -284,11 +276,8 @@ impl CookiePoller {
                 UdpBind::Unique(endpoint) => Some(endpoint.cookie()),
                 UdpBind::Ambiguous => None,
             };
-            self.pending_udp_closes.push(PendingUdpClose {
-                key: *key,
-                cookie,
-                timestamp,
-            });
+            self.pending_udp_closes
+                .push(PendingUdpClose { key: *key, cookie });
         }
         self.emit_udp_closes(sink);
         self.publish_udp_snapshot(valid_through);

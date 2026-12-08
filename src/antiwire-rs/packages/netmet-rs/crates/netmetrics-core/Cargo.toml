@@ -12,7 +12,6 @@ test-support = []
 
 [dependencies]
 hickory-proto.workspace = true
-serde.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
