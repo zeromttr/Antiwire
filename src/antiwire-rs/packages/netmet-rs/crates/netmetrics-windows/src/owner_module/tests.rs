@@ -955,11 +955,11 @@ fn conflicting_udp_binds_are_ambiguous_instead_of_last_write() {
     );
     let mut snapshot = UdpOwnerSnapshot::default();
     snapshot.repoll(&map, 200, Duration::ZERO);
-    assert!(
-        snapshot
-            .lookup(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 53, 150)
-            .is_none()
-    );
+    let shared = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    assert!(snapshot.lookup(shared, 53, 150).is_none());
+    // It names no owner because the port is shared, which a port nothing is bound to is not.
+    assert!(snapshot.is_shared(shared, 53, 150));
+    assert!(!snapshot.is_shared(shared, 54, 150));
 }
 
 #[test]
@@ -982,6 +982,11 @@ fn ambiguous_exact_bind_does_not_fall_back_to_a_wildcard_owner() {
     assert!(
         snapshot.lookup(specific, 53, 150).is_none(),
         "an ambiguous exact bind must not inherit a wildcard owner"
+    );
+    assert!(snapshot.is_shared(specific, 53, 150));
+    assert!(
+        !snapshot.is_shared(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)), 53, 150),
+        "another address has the wildcard's one owner"
     );
     assert_eq!(
         snapshot

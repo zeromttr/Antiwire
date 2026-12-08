@@ -327,13 +327,22 @@ impl UdpOwnerSnapshot {
         port: u16,
         event_time: i64,
     ) -> Option<OwnedUdpEndpoint> {
-        self.lookup_bind(addr, port, event_time)
-            .or_else(|| {
-                wildcards_covering(addr)
-                    .iter()
-                    .find_map(|&wildcard| self.lookup_bind(wildcard, port, event_time))
-            })
-            .and_then(UdpBind::gone)
+        self.bind(addr, port, event_time).and_then(UdpBind::gone)
+    }
+
+    /// Whether several sockets were bound to `port` at `addr`, or at a wildcard that
+    /// covers it, so that [`Self::lookup`] names no one owner.
+    pub(crate) fn is_shared(&self, addr: IpAddr, port: u16, event_time: i64) -> bool {
+        self.bind(addr, port, event_time) == Some(UdpBind::Ambiguous)
+    }
+
+    /// The bind at `addr`, or else at the first wildcard that covers it and has one.
+    fn bind(&self, addr: IpAddr, port: u16, event_time: i64) -> Option<UdpBind> {
+        self.lookup_bind(addr, port, event_time).or_else(|| {
+            wildcards_covering(addr)
+                .iter()
+                .find_map(|&wildcard| self.lookup_bind(wildcard, port, event_time))
+        })
     }
 
     /// The bind at exactly `addr`, live or recently closed. An ambiguous live bind ends

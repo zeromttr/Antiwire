@@ -303,6 +303,23 @@ impl OwnerSources {
             .flatten()
     }
 
+    /// Counts why no source named an owner for the UDP datagram of `key`'s flow in an event
+    /// at `timestamp` (its `FILETIME`): several sockets shared its local port, or the
+    /// socket table listed none on it. TCP is not counted.
+    fn count_unowned(&self, key: &FlowKey, timestamp: i64) {
+        let Some(owners) = self.udp.as_deref() else {
+            return;
+        };
+        let shared = owners
+            .load()
+            .is_shared(key.local_addr, key.local_port, timestamp);
+        AttributionCounters::count(if shared {
+            &ATTRIBUTION.udp_unowned_shared_port
+        } else {
+            &ATTRIBUTION.udp_unowned_unlisted
+        });
+    }
+
     /// The owner of the socket of `key`'s flow for an event at `timestamp` (its `FILETIME`)
     /// that names `payload_pid` (zero for none), with the socket's cookie: the socket
     /// table's for TCP; for UDP as [`udp_owner`] decides, from `bound`, the process TCPIP saw
@@ -388,6 +405,9 @@ pub(super) fn decode_network_event(
     let owner = preferred.owner;
     let attribution = connids.observe(parse_connid(&parser), &key, payload_pid, owner, now);
     let pid = attribution.pid;
+    if pid == 0 {
+        owners.count_unowned(&key, raw_timestamp);
+    }
     let unknown = fallback_cause(pid, owners.tcpip.verified());
 
     let event = match class {
