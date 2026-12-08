@@ -23,13 +23,13 @@ use crate::messages::{
     build_servfail_response,
 };
 use crate::port_mapper::QueryClient;
-use crate::response_cache::{CacheKey, CacheProbe, CachedAnswer};
+use crate::response_cache::{CacheKey, CacheProbe, CachedAnswer, ServedAnswer};
 
 pub(super) enum CoreSyncOutcome {
     Response(Message, Option<PostResponseWork>),
     /// A cache hit carries only optional background work. With AI disabled,
     /// this stays a compact `None` and does not copy the inline domain key.
-    Cached(CachedAnswer, Option<PostResponseWork>),
+    Cached(ServedAnswer, Option<PostResponseWork>),
     Miss(PreparedQuery),
     /// Owed no reply: a UDP miss past the fail-fast reply budget.
     Dropped,
@@ -182,13 +182,12 @@ where
             CacheProbe::Miss => return self.miss_outcome(request, prepared, None, client),
         };
         let domain = &prepared.cache_key.domain;
-        self.note_client_hint(client, domain, &answer);
         let post_ai = if ai_decided {
             None
         } else {
             self.post_work_for_answer(domain, &answer)
         };
-        CoreSyncOutcome::Cached(answer, post_ai)
+        CoreSyncOutcome::Cached(self.serve(client, domain, answer), post_ai)
     }
 
     /// What becomes of a query the cache has no fresh answer for. `stale` is
@@ -261,9 +260,8 @@ where
         let key = &prepared.cache_key;
         match stale {
             Some(stale) => {
-                self.note_client_hint(client, &key.domain, &stale);
                 let post_ai = self.post_work_for_answer(&key.domain, &stale);
-                CoreSyncOutcome::Cached(stale, post_ai)
+                CoreSyncOutcome::Cached(self.serve(client, &key.domain, stale), post_ai)
             }
             None => CoreSyncOutcome::Response(
                 build_cached_failure_response(
@@ -285,6 +283,19 @@ where
         self.upstream.read().fails_fast()
             && !(prepared.cache_eligible
                 && (stale_available || self.response_cache.fetch_in_flight(&prepared.cache_key)))
+    }
+
+    /// Takes the one reading of the clock that serving `answer` uses, and
+    /// attributes the answer to `client` as that serve sends it.
+    pub(super) fn serve(
+        &self,
+        client: Option<QueryClient<'_>>,
+        domain: &str,
+        answer: CachedAnswer,
+    ) -> ServedAnswer {
+        let served = answer.serve_at(Instant::now());
+        self.note_client_hint(client, domain, &served);
+        served
     }
 
     /// Probes the cache, reserving a fresh answer's near-expiry prefetch,

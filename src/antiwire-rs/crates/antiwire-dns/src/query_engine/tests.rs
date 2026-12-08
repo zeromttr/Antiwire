@@ -58,6 +58,7 @@ use super::ai::*;
 use super::local::*;
 use super::prefetch::*;
 use super::request::*;
+use super::response::prepare_cached_message;
 use super::*;
 use crate::block::DnsQueryContext;
 use crate::domain_key;
@@ -494,7 +495,7 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
     engine.note_client_hint(
         Some(QueryClient::scanned_here(hint_context())),
         "hint.example",
-        &answer,
+        &answer.serve_at(Instant::now()),
     );
     let after = unix_ms();
 
@@ -504,6 +505,57 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
         (before..=after).contains(&answered_at),
         "the hint is stamped when the answer was served: {before} <= {answered_at} <= {after}"
     );
+}
+
+/// A serve reads the clock once, so what it sends, what it hints and whether
+/// it marks the answer stale agree on either side of every boundary: the end
+/// of the first second, where TTLs start counting down, and the end of the
+/// TTL, where the answer turns stale.
+#[test]
+fn a_served_answer_is_one_snapshot_on_either_side_of_each_boundary() {
+    use antiwire_tuning::DNS_STALE_ANSWER_TTL_SECONDS;
+
+    let address = std::net::Ipv4Addr::new(192, 0, 2, 1);
+    let entry = ResponseCache::entry_from_message(&hint_answer(address, 60), false).expect("entry");
+    assert_eq!(
+        entry.fresh_until,
+        entry.cached_at + Duration::from_secs(60),
+        "the entry is fresh for its TTL"
+    );
+    let request = a_query(7, "hint.example.");
+    let last_fresh = Duration::from_secs(60) - Duration::from_nanos(1);
+    for (moment, age, ttl, stale) in [
+        ("as it is cached", Duration::ZERO, 60, false),
+        (
+            "ending its first second",
+            Duration::from_millis(999),
+            60,
+            false,
+        ),
+        ("one second old", Duration::from_secs(1), 59, false),
+        ("in its last fresh instant", last_fresh, 1, false),
+        (
+            "as its TTL ends",
+            Duration::from_secs(60),
+            DNS_STALE_ANSWER_TTL_SECONDS,
+            true,
+        ),
+    ] {
+        let served = entry.clone().serve_at(entry.cached_at + age);
+        let hint = served.hint().expect("an address to hint");
+        let prepared = prepare_cached_message(served, &request, None);
+
+        let sent = prepared.answers();
+        assert_eq!(sent.len(), 1, "{moment}: the record is sent");
+        assert_eq!(sent[0].ttl, ttl, "{moment}: the TTL sent");
+        assert_eq!(
+            hint.ttl_ms,
+            u64::from(ttl) * 1_000,
+            "{moment}: the hint lasts as long as the record sent"
+        );
+        assert_eq!(*hint.addresses, [std::net::IpAddr::V4(address)], "{moment}");
+        assert_eq!(prepared.stale(), stale, "{moment}: the stale mark");
+    }
 }
 
 #[test]
@@ -520,7 +572,7 @@ fn cached_provider_block_does_not_create_a_hint() {
     engine.note_client_hint(
         Some(QueryClient::scanned_here(hint_context())),
         "hint.example",
-        &answer,
+        &answer.serve_at(Instant::now()),
     );
 
     assert!(hints.0.lock().is_empty());

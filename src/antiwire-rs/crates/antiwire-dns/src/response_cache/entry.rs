@@ -41,7 +41,7 @@ pub(crate) struct CachedAnswer {
     /// bucket. Shared across clones of this entry and bounded by cache eviction.
     pub(super) aged: Arc<Mutex<Option<AgedBucket>>>,
     /// The address hint for serves in the first second, which send the stored
-    /// sections unaged (see `ResponseCache::answer_hint`). Shared across clones.
+    /// sections unaged (see `ServedAnswer::hint`). Shared across clones.
     pub(super) unaged_hint: Arc<OnceLock<Option<AnswerHint>>>,
 }
 

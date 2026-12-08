@@ -1,13 +1,12 @@
 //! The parsed response a reply is encoded from.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use hickory_proto::op::{Edns, Message, Metadata};
 use hickory_proto::rr::Record;
 
 use crate::ai::PostResponseWork;
-use crate::response_cache::{AgedSections, CachedAnswer, ResponseCache};
+use crate::response_cache::{AgedSections, ServedAnswer};
 
 /// Parsed response a reply is encoded from.
 ///
@@ -91,13 +90,18 @@ impl PreparedResponse {
 
 /// Serves a cached answer by sharing its parse tree with the encoder.
 ///
-/// Only the header is copied (it is `Copy`); records are cloned solely when
-/// [`ResponseCache::age_sections`] must count their TTLs down.
+/// Only the header is copied (it is `Copy`); the records are the stored ones,
+/// or the copy `served` took to count their TTLs down.
 pub(super) fn prepare_cached_message(
-    cached: CachedAnswer,
+    served: ServedAnswer,
     request: &Message,
     post_ai: Option<PostResponseWork>,
 ) -> PreparedResponse {
+    let ServedAnswer {
+        cached,
+        stale,
+        sections,
+    } = served;
     let mut metadata = cached.parsed_message.metadata;
     metadata.id = request.metadata.id;
     metadata.recursion_desired = request.metadata.recursion_desired;
@@ -107,8 +111,7 @@ pub(super) fn prepare_cached_message(
             .edns
             .as_ref()
             .is_some_and(|edns| edns.flags().dnssec_ok);
-    let stale = Instant::now() >= cached.fresh_until;
-    let body = match ResponseCache::age_sections(&cached) {
+    let body = match sections {
         Some(sections) => ResponseBody::Aged {
             shared: cached.parsed_message,
             sections,

@@ -1,6 +1,7 @@
 //! Ageing of cached record TTLs and RFC 2308 negative-TTL derivation.
 
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::{RData, Record};
@@ -30,35 +31,56 @@ pub(crate) struct AgedSections {
     pub(crate) authorities: Vec<Record>,
     pub(crate) additionals: Vec<Record>,
     /// The address hint read from these sections, once something asks for it
-    /// (see [`super::ResponseCache::answer_hint`]).
+    /// (see [`ServedAnswer::hint`]).
     pub(super) hint: OnceLock<Option<AnswerHint>>,
 }
 
-impl super::ResponseCache {
-    /// Counts the record TTLs of `cached`'s message down by the time it has
-    /// spent in the cache.
-    ///
-    /// Returns `None` within the first second, when the stored records can be
-    /// served exactly as they are; only then is nothing copied. The caller
-    /// overlays the client-specific transaction ID and RD bit itself and
-    /// echoes the request's own question section, so neither the header nor
-    /// the question section is ever cloned.
+/// A cached answer as one serve sends it.
+///
+/// The clock is read once for a serve, so the records sent, the addresses and
+/// TTL hinted to the flow tracker, and the stale mark all describe the same
+/// instant.
+pub(crate) struct ServedAnswer {
+    pub(crate) cached: CachedAnswer,
+    /// Served past its TTL, which the reply marks EDE 3.
+    pub(crate) stale: bool,
+    /// The record sections with their TTLs counted down. `None` within the
+    /// first second, when the stored records are sent exactly as they are.
+    pub(crate) sections: Option<Arc<AgedSections>>,
+}
+
+impl CachedAnswer {
+    /// This answer as a serve at `now` sends it.
     #[must_use]
-    pub(crate) fn age_sections(cached: &CachedAnswer) -> Option<Arc<AgedSections>> {
-        let elapsed = u32::try_from(cached.cached_at.elapsed().as_secs()).unwrap_or(u32::MAX);
-        if elapsed == 0 {
-            return None;
+    pub(crate) fn serve_at(self, now: Instant) -> ServedAnswer {
+        let stale = now >= self.fresh_until;
+        let elapsed = u32::try_from(now.saturating_duration_since(self.cached_at).as_secs())
+            .unwrap_or(u32::MAX);
+        let sections = (elapsed > 0).then(|| self.aged_sections(elapsed, stale));
+        ServedAnswer {
+            cached: self,
+            stale,
+            sections,
         }
-        let serving_stale = std::time::Instant::now() >= cached.fresh_until;
+    }
+
+    /// The record sections with their TTLs counted down by `elapsed` seconds
+    /// in the cache, kept for the other serves in the same second.
+    ///
+    /// Only the three record sections are copied. The caller overlays the
+    /// client-specific transaction ID and RD bit itself and echoes the
+    /// request's own question section, so neither the header nor the question
+    /// section is ever cloned.
+    fn aged_sections(&self, elapsed: u32, serving_stale: bool) -> Arc<AgedSections> {
         {
-            let guard = cached.aged.lock();
+            let guard = self.aged.lock();
             if let Some(bucket) = guard.as_ref() {
                 if bucket.elapsed_secs == elapsed && bucket.serving_stale == serving_stale {
-                    return Some(Arc::clone(&bucket.sections));
+                    return Arc::clone(&bucket.sections);
                 }
             }
         }
-        let message = &*cached.parsed_message;
+        let message = &*self.parsed_message;
         let negative =
             message.metadata.response_code == ResponseCode::NXDomain || message.answers.is_empty();
         let mut sections = AgedSections {
@@ -84,15 +106,17 @@ impl super::ResponseCache {
         age_records(&mut sections.authorities, elapsed, authorities);
         age_records(&mut sections.additionals, elapsed, additionals);
         let sections = Arc::new(sections);
-        *cached.aged.lock() = Some(AgedBucket {
+        *self.aged.lock() = Some(AgedBucket {
             elapsed_secs: elapsed,
             serving_stale,
             sections: Arc::clone(&sections),
         });
-        Some(sections)
+        sections
     }
+}
 
-    /// The addresses `cached` gives for the name asked about, as a serve now
+impl ServedAnswer {
+    /// The addresses the answer gives for the name asked about, as this serve
     /// sends them: read from the TTL-aged sections, which can have dropped an
     /// expired additional record, and good for their aged TTL.
     ///
@@ -100,22 +124,25 @@ impl super::ResponseCache {
     /// answer does, so the hint is kept with the sections it was read from and
     /// worked out once per entry and elapsed second, not on every hit.
     #[must_use]
-    pub(crate) fn answer_hint(cached: &CachedAnswer) -> Option<AnswerHint> {
-        let message = &*cached.parsed_message;
-        match Self::age_sections(cached) {
+    pub(crate) fn hint(&self) -> Option<AnswerHint> {
+        let message = &*self.cached.parsed_message;
+        match &self.sections {
             Some(sections) => sections
                 .hint
                 .get_or_init(|| {
                     answered_addresses(message, &sections.answers, &sections.additionals)
                 })
                 .clone(),
-            None => cached
+            None => self
+                .cached
                 .unaged_hint
                 .get_or_init(|| answered_addresses(message, &message.answers, &message.additionals))
                 .clone(),
         }
     }
+}
 
+impl super::ResponseCache {
     /// Cache lifetime for `message`, in seconds.
     ///
     /// A positive answer is held for its shortest answer TTL. An answerless one —

@@ -61,13 +61,14 @@ where
             .await
         {
             Some(entry) => {
-                self.note_client_hint(
+                let post_ai = post_ai.filter(|_| answer_is_ai_eligible(&entry));
+                // The serve reads the clock here, after the upstream wait.
+                let served = self.serve(
                     context.map(QueryClient::scanned_here),
                     &prepared.cache_key.domain,
-                    &entry,
+                    entry,
                 );
-                let post_ai = post_ai.filter(|_| answer_is_ai_eligible(&entry));
-                prepare_cached_message(entry, request, post_ai)
+                prepare_cached_message(served, request, post_ai)
             }
             // Locally generated SERVFAIL is excluded from AI learning.
             None => prepare_uncached_message(build_servfail_response(request), None),
