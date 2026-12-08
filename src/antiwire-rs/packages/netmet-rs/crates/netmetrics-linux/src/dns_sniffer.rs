@@ -20,15 +20,30 @@ const MISS_REFRESH: Duration = Duration::from_millis(10);
 /// packet cut short by a smaller buffer is not parsed at all.
 const PACKET_BUFFER_LEN: usize = 65_536;
 
+/// The running capture. Dropping it, on return or while unwinding, sets its stop flag and
+/// waits for its thread, so the capture never outlives the backend run that started it.
+pub(super) struct DnsSniffer {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for DnsSniffer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// Captures port 53, over UDP and TCP and in both directions, on a packet socket and
 /// emits what [`DnsCapture`] makes of it. The socket filter drops everything else in the
 /// kernel.
 pub(super) fn spawn(
     sink: EventSink,
-    stop: Arc<AtomicBool>,
     max_flows: usize,
     filter_object: Option<&Path>,
-) -> io::Result<JoinHandle<()>> {
+) -> io::Result<DnsSniffer> {
     let filter_object = filter_object.ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -37,12 +52,20 @@ pub(super) fn spawn(
     })?;
     let socket = open_packet_socket()?;
     let filter = load_dns_filter(filter_object, &socket)?;
-    thread::Builder::new()
-        .name("netmetrics-linux-dns".to_owned())
-        .spawn(move || {
-            let _filter = filter;
-            run(&socket, &sink, &stop, max_flows);
-        })
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread = {
+        let stop = Arc::clone(&stop);
+        thread::Builder::new()
+            .name("netmetrics-linux-dns".to_owned())
+            .spawn(move || {
+                let _filter = filter;
+                run(&socket, &sink, &stop, max_flows);
+            })?
+    };
+    Ok(DnsSniffer {
+        stop,
+        thread: Some(thread),
+    })
 }
 
 /// Reads the nonblocking `socket` until `stop` is set. A wait that ends without a packet

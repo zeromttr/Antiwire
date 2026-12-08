@@ -647,7 +647,12 @@ fn udp_owner_can_resolve_on_a_later_retry() {
     tracker.expire_unknown_grace_for_test(&key);
     let mut active = tracker.active.lock();
     let flow = active.get_mut(&key).unwrap();
-    tracker.maybe_attempt_socket_attribution(flow, &key, &SocketOwnerSnapshot::default(), false);
+    tracker.maybe_attempt_socket_attribution(
+        flow,
+        &key,
+        Some(&SocketOwnerSnapshot::default()),
+        false,
+    );
     assert_eq!(flow.socket_lookup_attempts, 1);
     let mut snapshot = SocketOwnerSnapshot::default();
     snapshot.insert_udp(
@@ -658,10 +663,10 @@ fn udp_owner_can_resolve_on_a_later_retry() {
         4242,
     );
     // Another flow's snapshot must not bypass this flow's backoff.
-    tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, false);
+    tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), false);
     assert_eq!(flow.pid, 0);
     flow.next_socket_lookup = Some(Instant::now());
-    tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, false);
+    tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), false);
     assert_eq!(flow.pid, 4242);
     assert_eq!(
         flow.socket_lookup_attempts, 0,
@@ -721,7 +726,7 @@ fn newly_discovered_socket_pid_forces_identity_refresh_past_backoff() {
     {
         let mut active = tracker.active.lock();
         let flow = active.get_mut(&key).expect("flow");
-        tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, false);
+        tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), false);
         assert_eq!(flow.pid, pid);
     }
 
@@ -979,7 +984,7 @@ fn verified_service_folds_on_late_socket_attribution() {
         // Make the bounded retry due after the new same-generation
         // identity evidence arrives.
         flow.next_identity_retry = None;
-        tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, true);
+        tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), true);
         assert_eq!(flow.pid, pid);
     }
     tracker.processes_for_test().process_stopped(pid);
@@ -1076,7 +1081,12 @@ fn tcp_listener_snapshot_resolves_an_inbound_flow_on_a_retry() {
     let mut active = tracker.active.lock();
     let flow = active.get_mut(&key).unwrap();
     // The transient established tuple is already gone from the table.
-    tracker.maybe_attempt_socket_attribution(flow, &key, &SocketOwnerSnapshot::default(), false);
+    tracker.maybe_attempt_socket_attribution(
+        flow,
+        &key,
+        Some(&SocketOwnerSnapshot::default()),
+        false,
+    );
     assert_eq!(flow.pid, 0);
 
     // The durable listener still names the process that accepts on this port.
@@ -1089,7 +1099,7 @@ fn tcp_listener_snapshot_resolves_an_inbound_flow_on_a_retry() {
         4242,
     );
     flow.next_socket_lookup = Some(Instant::now());
-    tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, false);
+    tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), false);
     assert_eq!(flow.pid, 4242);
     assert!(!needs_socket_attribution(flow));
     assert!(!should_retry_socket_lookup(flow));
@@ -2393,7 +2403,7 @@ fn outbound_resolver_flow_does_not_take_a_loopback_dns_listener() {
     );
     let mut active = tracker.active.lock();
     let flow = active.get_mut(&key).unwrap();
-    tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, true);
+    tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), true);
     assert_eq!(
         flow.pid, 0,
         "a loopback DNS listener must not claim outbound resolver traffic"
@@ -3489,21 +3499,6 @@ fn a_restored_source_leaves_a_missing_privilege_reported() {
 
     assert!(!health.byte_accounting_available());
     assert!(health.detail().contains("Administrator"));
-}
-
-/// Byte counts the bridge dropped stay missing from the totals, whatever the source does.
-#[test]
-fn a_restored_source_leaves_dropped_byte_counts_reported() {
-    let health = Arc::new(CollectorHealth::default());
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
-        .with_collector_health(Arc::clone(&health));
-
-    health.mark_bytes_dropped("some sent and received bytes were not counted");
-    tracker.handle_event(&snapshot_only());
-    tracker.handle_event(&restored());
-
-    assert!(!health.byte_accounting_available());
-    assert!(health.detail().contains("not counted"));
 }
 
 #[test]

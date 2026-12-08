@@ -435,3 +435,10 @@ pub fn socket_owner_snapshot() -> netmetrics_core::SocketOwnerSnapshot {
 pub fn socket_owner_snapshot_for(protocol: Protocol) -> netmetrics_core::SocketOwnerSnapshot {
     owner_module::socket_owner_snapshot_for(protocol)
 }
+
+/// The owners in every protocol's owner-module tables, or only in `only`'s, and the
+/// protocols whose tables could not be read.
+#[must_use]
+pub fn socket_owner_scan(only: Option<Protocol>) -> netmetrics_sys::SocketScan {
+    owner_module::socket_owner_scan(only)
+}

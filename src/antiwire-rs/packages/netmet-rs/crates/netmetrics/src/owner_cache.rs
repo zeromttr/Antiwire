@@ -18,6 +18,12 @@
 //! which process holds each socket, a walk of every process's descriptors that
 //! is the same whichever protocol is wanted. So there the host cache reads
 //! every table in one scan, and both protocols share its snapshot.
+//!
+//! A scan can fail to read one protocol's tables and still read the other's.
+//! The failed protocol keeps its last good snapshot, at the time that snapshot's
+//! scan started, and the lookups the failed scan was to answer get
+//! [`Pending::ScanFailed`]: the one that ran it, and those that waited for it
+//! and needed a scan no older than it.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,13 +31,26 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use netmetrics_core::{LocalEndpoint, Ownership, Protocol, SocketOwnerSnapshot};
+use netmetrics_sys::{SocketScan, requested_protocols};
 
 /// How often [`SocketOwnerCache::shared`] lets lookups start a scan.
 const DEFAULT_REFRESH: Duration = Duration::from_millis(250);
 
-/// Reads one protocol's socket owners. [`crate::socket_owner_snapshot_for`]
-/// is the default.
+/// Reads one protocol's socket owners, for [`SocketOwnerCache::with_scanner`].
 pub type Scanner = fn(Protocol) -> SocketOwnerSnapshot;
+
+/// Reads the owners of one protocol's sockets, or of every socket for `None`, and
+/// names the protocols it could not read.
+type TableReader = dyn Fn(Option<Protocol>) -> SocketScan + Sync;
+
+/// How a cache reads the socket tables.
+enum Reader<S> {
+    /// A [`SocketOwnerCache::with_scanner`] scanner, which cannot fail.
+    Scanner(S),
+    /// The host's tables, read for the protocol a lookup needs, or for every protocol
+    /// into a shared slot, reporting each protocol it could not read.
+    Fallible(&'static TableReader),
+}
 
 /// Whether a lookup that needs a scan may block for one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -56,6 +75,8 @@ pub enum Pending {
     Busy,
     /// It needed a scan it could not get before its [`Wait::Until`] deadline.
     DeadlinePassed,
+    /// The scan that was to answer it could not read the protocol's socket tables.
+    ScanFailed,
 }
 
 impl Wait {
@@ -69,6 +90,7 @@ impl fmt::Display for Pending {
         f.write_str(match self {
             Self::Busy => "a socket-table scan is needed but cannot start without waiting",
             Self::DeadlinePassed => "a socket-table scan could not be had before the deadline",
+            Self::ScanFailed => "a socket-table scan could not read the protocol's tables",
         })
     }
 }
@@ -97,7 +119,7 @@ impl CachedSnapshot {
 /// newest snapshot answers takes one uncontended read lock and does not scan.
 pub struct SocketOwnerCache<S = Scanner> {
     refresh: Duration,
-    scan: S,
+    reader: Reader<S>,
     /// One slot per protocol, or slot 0 for both when a scan reads every table.
     /// A shared slot is only right for a scanner that ignores the protocol it
     /// is given: a snapshot of one protocol answers "not found" for the other.
@@ -106,29 +128,19 @@ pub struct SocketOwnerCache<S = Scanner> {
     scans: AtomicU64,
 }
 
-/// How [`SocketOwnerCache::new`] reads the host: its scanner, and whether that
-/// scanner returns one protocol's sockets or every socket (see the module docs).
-/// The two go together: a snapshot shared by both protocols has to hold both.
-#[cfg(windows)]
-const HOST: (Scanner, bool) = (crate::socket_owner_snapshot_for, true);
-#[cfg(not(windows))]
-const HOST: (Scanner, bool) = (every_socket, false);
-
-/// Reads the owners of both protocols' sockets, for the one snapshot they share.
-#[cfg(not(windows))]
-fn every_socket(_protocol: Protocol) -> SocketOwnerSnapshot {
-    crate::sockets::socket_owner_snapshot()
-}
-
 impl SocketOwnerCache {
     /// A cache that reads the host's tables and lets [`Self::owner`] start a
     /// scan at most once per `refresh`: a scan of one protocol's tables on
-    /// Windows, and of every table elsewhere (see the module docs).
+    /// Windows, and of every table elsewhere (see the module docs), with the
+    /// platform's scan, which reports a protocol it could not read.
     const fn new(refresh: Duration) -> Self {
-        let (scan, per_protocol) = HOST;
-        let mut cache = Self::with_scanner(refresh, scan);
-        cache.per_protocol = per_protocol;
-        cache
+        Self {
+            refresh,
+            reader: Reader::Fallible(&crate::platform::socket_owner_scan),
+            per_protocol: cfg!(windows),
+            slots: [Slot::new(), Slot::new()],
+            scans: AtomicU64::new(0),
+        }
     }
 
     /// The process-wide cache, refreshed at most every 250 ms.
@@ -154,7 +166,7 @@ where
     pub const fn with_scanner(refresh: Duration, scan: S) -> Self {
         Self {
             refresh,
-            scan,
+            reader: Reader::Scanner(scan),
             per_protocol: true,
             slots: [Slot::new(), Slot::new()],
             scans: AtomicU64::new(0),
@@ -177,7 +189,8 @@ where
     ///
     /// # Errors
     ///
-    /// [`Pending`] when a scan was needed and `wait` did not allow one.
+    /// [`Pending`] when a scan was needed and `wait` did not allow one, or
+    /// [`Pending::ScanFailed`] when the scan that was to answer it failed.
     pub fn owner(
         &self,
         protocol: Protocol,
@@ -192,8 +205,11 @@ where
             protocol,
             wait,
             true,
+            observed_at,
             |slot| {
-                slot.read(|snapshot| self.trusted_owner(snapshot, protocol, endpoint, observed_at))
+                slot.read(protocol, |snapshot| {
+                    self.trusted_owner(snapshot, protocol, endpoint, observed_at)
+                })
             },
             |snapshot| snapshot.owners.local_endpoint_owner(protocol, endpoint),
         )
@@ -226,7 +242,7 @@ where
         let lookup = |snapshot: &CachedSnapshot| {
             self.trusted_owner(snapshot, protocol, endpoint, observed_at)
         };
-        if let Some(owner) = slot.read(lookup) {
+        if let Some(owner) = slot.read(protocol, lookup) {
             return Some(Ok(owner));
         }
         let state = slot.lock_state();
@@ -262,7 +278,8 @@ where
     /// # Errors
     ///
     /// [`Pending`] when a scan was needed and `wait` did not allow waiting
-    /// for the running one, or starting one past its deadline.
+    /// for the running one, or starting one past its deadline, or
+    /// [`Pending::ScanFailed`] when the scan that was to answer it failed.
     pub fn snapshot_since(
         &self,
         protocol: Protocol,
@@ -274,7 +291,8 @@ where
             protocol,
             wait,
             false,
-            |slot| slot.latest_if(|snapshot| snapshot.captured_at >= since),
+            since,
+            |slot| slot.latest_if(protocol, |snapshot| snapshot.captured_at >= since),
             |snapshot| snapshot,
         )
     }
@@ -283,12 +301,15 @@ where
     /// newest snapshot of `protocol`'s slot when it can, else from a scan this lookup
     /// runs, passed to `scanned`, when the slot is idle and, if `rate_limited`, the
     /// refresh interval allows one. Otherwise `wait` decides whether to wait for the
-    /// running scan or the next interval.
+    /// running scan or the next interval. A scan that finishes while it waits, and that
+    /// failed to read `protocol`, fails it when that scan started at or after `need`
+    /// (see [`Failure::answers`]).
     fn answer_or_scan<T>(
         &self,
         protocol: Protocol,
         wait: Wait,
         rate_limited: bool,
+        need: Instant,
         answer: impl Fn(&Slot) -> Option<T>,
         scanned: impl FnOnce(Arc<CachedSnapshot>) -> T,
     ) -> Result<T, Pending> {
@@ -301,9 +322,16 @@ where
         loop {
             // A scan may have finished since the last look.
             if seen != Some(state.completed) {
+                let last_look = seen;
                 seen = Some(state.completed);
                 if let Some(answer) = answer(slot) {
                     return Ok(answer);
+                }
+                let failed = state.failed[index(protocol)];
+                if let (Some(failure), Some(looked)) = (failed, last_look)
+                    && failure.answers(looked, state.completed, need)
+                {
+                    return Err(Pending::ScanFailed);
                 }
             }
             let now = Instant::now();
@@ -313,7 +341,7 @@ where
                 if wait.passed(now) {
                     return Err(Pending::DeadlinePassed);
                 }
-                return Ok(scanned(self.scan_now(slot, state, protocol, now)));
+                return self.scan_now(slot, state, protocol, now).map(scanned);
             }
             let Wait::Until(deadline) = wait else {
                 return Err(Pending::Busy);
@@ -344,29 +372,48 @@ where
     }
 
     /// Scans `protocol` into `slot`, which `state` shows idle, and returns the
-    /// new snapshot. The state lock is released for the scan itself.
+    /// new snapshot, or [`Pending::ScanFailed`] when `protocol`'s tables could not
+    /// be read. The state lock is released for the scan itself.
     fn scan_now(
         &self,
         slot: &Slot,
         mut state: MutexGuard<'_, ScanState>,
         protocol: Protocol,
         now: Instant,
-    ) -> Arc<CachedSnapshot> {
+    ) -> Result<Arc<CachedSnapshot>, Pending> {
         state.running_since = Some(now);
         state.last_started = Some(now);
         drop(state);
         // Marks the scan finished and wakes waiters even if `scan` panics.
         let finished = Finished(slot);
         self.scans.fetch_add(1, Ordering::Relaxed);
+        let read = self.per_protocol.then_some(protocol);
+        let scan = match &self.reader {
+            Reader::Fallible(read_tables) => read_tables(read),
+            Reader::Scanner(scan) => SocketScan {
+                owners: scan(protocol),
+                failed: Vec::new(),
+            },
+        };
         let snapshot = Arc::new(CachedSnapshot {
-            owners: (self.scan)(protocol),
+            owners: scan.owners,
             captured_at: now,
         });
-        let replaced = slot.replace(Arc::clone(&snapshot));
-        drop(finished);
+        let replaced = finished.with_outcome(read, &scan.failed, &snapshot);
         // The old tables can be large; free them after waking the waiters.
         drop(replaced);
-        snapshot
+        if scan.failed.contains(&protocol) {
+            return Err(Pending::ScanFailed);
+        }
+        Ok(snapshot)
+    }
+}
+
+/// Where a slot keeps `protocol`'s snapshot and failure.
+const fn index(protocol: Protocol) -> usize {
+    match protocol {
+        Protocol::Tcp => 0,
+        Protocol::Udp => 1,
     }
 }
 
@@ -380,12 +427,14 @@ impl<S> fmt::Debug for SocketOwnerCache<S> {
     }
 }
 
-/// Newest snapshot of one protocol, and the scan that refreshes it.
+/// Newest good snapshot of each protocol the slot serves, and the scan that
+/// refreshes them. A slot that serves one protocol leaves the other's empty.
 ///
 /// Lock order: `state`, then `latest`. Nothing takes `state` while holding
 /// `latest`, and a scan holds neither.
 struct Slot {
-    latest: RwLock<Option<Arc<CachedSnapshot>>>,
+    /// By [`index`].
+    latest: RwLock<[Option<Arc<CachedSnapshot>>; 2]>,
     state: Mutex<ScanState>,
     finished: Condvar,
 }
@@ -398,38 +447,65 @@ struct ScanState {
     last_started: Option<Instant>,
     /// Scans finished, including ones that panicked.
     completed: u64,
+    /// By [`index`]: the newest finished scan that could not read the
+    /// protocol, unless a later scan read it.
+    failed: [Option<Failure>; 2],
+}
+
+/// A finished scan that could not read a protocol's tables.
+#[derive(Clone, Copy)]
+struct Failure {
+    /// When it started.
+    started: Instant,
+    /// [`ScanState::completed`] once it had finished.
+    completion: u64,
+}
+
+impl Failure {
+    /// Whether this failure answers a lookup that needs a scan started at or after
+    /// `need`, and last looked when `looked` scans had finished, `completed` having
+    /// finished now: the failed scan finished since that look, so the lookup waited
+    /// for it, and started late enough to answer it.
+    fn answers(self, looked: u64, completed: u64, need: Instant) -> bool {
+        let after_look = self.completion.wrapping_sub(looked);
+        after_look != 0 && after_look <= completed.wrapping_sub(looked) && self.started >= need
+    }
 }
 
 impl Slot {
     const fn new() -> Self {
         Self {
-            latest: RwLock::new(None),
+            latest: RwLock::new([None, None]),
             state: Mutex::new(ScanState {
                 running_since: None,
                 last_started: None,
                 completed: 0,
+                failed: [None, None],
             }),
             finished: Condvar::new(),
         }
     }
 
-    /// Applies `lookup` to the newest snapshot under the read lock.
-    fn read<T>(&self, lookup: impl FnOnce(&CachedSnapshot) -> Option<T>) -> Option<T> {
+    /// Applies `lookup` to `protocol`'s newest snapshot under the read lock.
+    fn read<T>(
+        &self,
+        protocol: Protocol,
+        lookup: impl FnOnce(&CachedSnapshot) -> Option<T>,
+    ) -> Option<T> {
         let latest = self.latest.read().unwrap_or_else(PoisonError::into_inner);
-        latest.as_deref().and_then(lookup)
+        latest[index(protocol)].as_deref().and_then(lookup)
     }
 
     fn latest_if(
         &self,
+        protocol: Protocol,
         wanted: impl FnOnce(&CachedSnapshot) -> bool,
     ) -> Option<Arc<CachedSnapshot>> {
         let latest = self.latest.read().unwrap_or_else(PoisonError::into_inner);
-        latest.as_ref().filter(|snapshot| wanted(snapshot)).cloned()
-    }
-
-    fn replace(&self, snapshot: Arc<CachedSnapshot>) -> Option<Arc<CachedSnapshot>> {
-        let mut latest = self.latest.write().unwrap_or_else(PoisonError::into_inner);
-        latest.replace(snapshot)
+        latest[index(protocol)]
+            .as_ref()
+            .filter(|snapshot| wanted(snapshot))
+            .cloned()
     }
 
     fn lock_state(&self) -> MutexGuard<'_, ScanState> {
@@ -448,17 +524,59 @@ impl Slot {
     }
 }
 
-/// Ends a scan when dropped, including by a panic.
+/// Ends a scan with what it found ([`Self::with_outcome`]), or, when dropped, as by a
+/// panic, with nothing found and no failure recorded.
 struct Finished<'a>(&'a Slot);
+
+impl Finished<'_> {
+    /// Ends the scan of `read`'s protocols, or of both for `None`: `snapshot` becomes
+    /// the newest of each one not `failed`, and each failed one keeps its snapshot and
+    /// records the failure. That, the scan's end and its completion number are
+    /// published under one hold of the state lock, so a waiter sees each failure with
+    /// the completion that brought it. Returns the snapshots it replaced.
+    fn with_outcome(
+        self,
+        read: Option<Protocol>,
+        failed: &[Protocol],
+        snapshot: &Arc<CachedSnapshot>,
+    ) -> [Option<Arc<CachedSnapshot>>; 2] {
+        let slot = self.0;
+        // This ends the scan here instead of in `drop`.
+        std::mem::forget(self);
+        let mut state = slot.lock_state();
+        let completion = state.completed.wrapping_add(1);
+        let mut latest = slot.latest.write().unwrap_or_else(PoisonError::into_inner);
+        let mut replaced = [None, None];
+        for protocol in requested_protocols(read) {
+            let index = index(protocol);
+            if failed.contains(&protocol) {
+                state.failed[index] = Some(Failure {
+                    started: snapshot.captured_at,
+                    completion,
+                });
+            } else {
+                state.failed[index] = None;
+                replaced[index] = latest[index].replace(Arc::clone(snapshot));
+            }
+        }
+        drop(latest);
+        end_scan(slot, state);
+        replaced
+    }
+}
 
 impl Drop for Finished<'_> {
     fn drop(&mut self) {
-        let mut state = self.0.lock_state();
-        state.running_since = None;
-        state.completed = state.completed.wrapping_add(1);
-        drop(state);
-        self.0.finished.notify_all();
+        end_scan(self.0, self.0.lock_state());
     }
+}
+
+/// Marks `slot`'s scan finished in `state`, releases it, and wakes the waiters.
+fn end_scan(slot: &Slot, mut state: MutexGuard<'_, ScanState>) {
+    state.running_since = None;
+    state.completed = state.completed.wrapping_add(1);
+    drop(state);
+    slot.finished.notify_all();
 }
 
 #[cfg(test)]

@@ -11,8 +11,6 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 mod ebpf;
@@ -20,7 +18,9 @@ mod process;
 mod procfs;
 
 use procfs::ProcfsListing;
-pub use procfs::{active_socket_count, socket_owner_snapshot, socket_owner_snapshot_for};
+pub use procfs::{
+    active_socket_count, socket_owner_scan, socket_owner_snapshot, socket_owner_snapshot_for,
+};
 
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_BPF: u32 = 39;
@@ -48,15 +48,14 @@ impl Backend for LinuxBackend {
     ) -> Result<(), BackendError> {
         // The sniffer reads its own socket with its own filter and names a query's sender
         // from /proc, so it runs once for the whole run, whichever flow source is up.
-        let dns_stop = Arc::new(AtomicBool::new(false));
-        let dns_thread = if config.dns_hints {
+        // Dropping it, on return or unwind, stops it and waits for it.
+        let _dns_sniffer = if config.dns_hints {
             match dns_sniffer::spawn(
                 sink.clone(),
-                Arc::clone(&dns_stop),
                 MAX_FLOWS,
                 find_dns_filter_object(configured_object().as_deref()).as_deref(),
             ) {
-                Ok(handle) => Some(handle),
+                Ok(sniffer) => Some(sniffer),
                 Err(error) => {
                     sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
                         source: "linux-dns-hints".to_owned(),
@@ -73,19 +72,14 @@ impl Backend for LinuxBackend {
             poll_interval,
             retry: LoadRetry::default(),
         };
-        let result = run_with_fallback(
+        run_with_fallback(
             &mut sources,
             &mut ProcfsListing::default(),
             &sink,
             &stop,
             poll_interval,
             NATIVE_RETRY_INTERVAL,
-        );
-        dns_stop.store(true, Ordering::Release);
-        if let Some(handle) = dns_thread {
-            let _ = handle.join();
-        }
-        result
+        )
     }
 }
 

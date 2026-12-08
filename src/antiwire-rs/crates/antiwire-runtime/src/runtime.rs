@@ -118,8 +118,7 @@ impl AntiwireRuntime {
         let lookups = LookupClients::online().context("lookup clients")?;
         let context =
             assemble_daemon_context(data_paths, store, settings, enforce, updates, lookups);
-        let bridge =
-            NetmetBridge::new().with_collector_health(Arc::clone(&context.collector_health));
+        let bridge = NetmetBridge::new();
 
         Ok(Self {
             context,

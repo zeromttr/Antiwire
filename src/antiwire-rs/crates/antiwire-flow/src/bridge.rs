@@ -1,8 +1,6 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 
-use antiwire_events::CollectorHealth;
-use antiwire_tuning::{FLOW_ACTIVE_FLOWS_HARD_CAP, PROCESS_STOP_RETENTION_MS};
+use antiwire_tuning::PROCESS_STOP_RETENTION_MS;
 use netmetrics::{Collector, FlowConsumer};
 use netmetrics_core::{ByteDelta, FlowEvent, FlowKey};
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -15,8 +13,6 @@ use forwarder::CollectorForwarder;
 /// Spawns a [`Collector`] worker thread and forwards events into a Tokio channel.
 pub struct NetmetBridge {
     collector: Option<Collector>,
-    /// Told when byte deltas are shed, so undercounted totals are explained.
-    collector_health: Option<Arc<CollectorHealth>>,
 }
 
 impl Default for NetmetBridge {
@@ -28,17 +24,7 @@ impl Default for NetmetBridge {
 impl NetmetBridge {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            collector: None,
-            collector_health: None,
-        }
-    }
-
-    /// Reports shed byte deltas to `collector_health`.
-    #[must_use]
-    pub fn with_collector_health(mut self, collector_health: Arc<CollectorHealth>) -> Self {
-        self.collector_health = Some(collector_health);
-        self
+        Self { collector: None }
     }
 
     /// Starts collection and returns the Tokio receiver side of the bridge.
@@ -68,8 +54,7 @@ impl NetmetBridge {
             .process_grace_ms(PROCESS_STOP_RETENTION_MS)
             .build()
             .map_err(FlowError::Metrics)?;
-        let forwarder = CollectorForwarder::new(tx, self.collector_health.clone())
-            .map_err(FlowError::WorkerSpawn)?;
+        let forwarder = CollectorForwarder::new(tx).map_err(FlowError::WorkerSpawn)?;
         collector
             .start(Box::new(forwarder))
             .map_err(FlowError::Metrics)?;
@@ -98,18 +83,10 @@ impl NetmetBridge {
 
 struct BridgeConsumer {
     tx: mpsc::Sender<FlowEvent>,
-    /// Byte deltas held back while the channel is full. Merged per flow key so totals survive
-    /// backpressure, up to `pending_cap` distinct keys.
+    /// Byte deltas held back while the channel is full, merged per flow key so totals
+    /// survive backpressure. A batch carries at most 256 events and ends with a blocking
+    /// flush of this map, so it never holds more keys than one batch carries.
     pending_bytes: HashMap<FlowKey, ByteDelta>,
-    /// Ceiling on distinct flow keys retained while the channel is full.
-    ///
-    /// A stalled receiver plus a process opening fresh UDP tuples must not grow this
-    /// without bound; byte events for keys beyond the cap are shed, and the first shed
-    /// is reported to `collector_health` because the totals are now low.
-    pending_cap: usize,
-    /// Byte events shed because `pending_bytes` was already at its cap.
-    shed_byte_events: u64,
-    collector_health: Option<Arc<CollectorHealth>>,
 }
 
 impl BridgeConsumer {
@@ -117,15 +94,7 @@ impl BridgeConsumer {
         Self {
             tx,
             pending_bytes: HashMap::new(),
-            pending_cap: FLOW_ACTIVE_FLOWS_HARD_CAP,
-            shed_byte_events: 0,
-            collector_health: None,
         }
-    }
-
-    fn reporting_to(mut self, collector_health: Option<Arc<CollectorHealth>>) -> Self {
-        self.collector_health = collector_health;
-        self
     }
 
     fn forward(&mut self, event: FlowEvent) {
@@ -164,25 +133,6 @@ impl BridgeConsumer {
         if let Some(pending) = self.pending_bytes.get_mut(&key) {
             pending.saturating_add_assign(delta);
         } else {
-            if self.pending_bytes.len() >= self.pending_cap {
-                self.shed_byte_events = self.shed_byte_events.saturating_add(1);
-                if self.shed_byte_events == 1 {
-                    if let Some(health) = &self.collector_health {
-                        health.mark_bytes_dropped(
-                            "Traffic arrived faster than Antiwire could record it, so some sent \
-                             and received bytes were not counted. Traffic totals are lower than \
-                             the real volume.",
-                        );
-                    }
-                }
-                if self.shed_byte_events.is_power_of_two() {
-                    tracing::warn!(
-                        shed = self.shed_byte_events,
-                        "flow bridge pending byte map is at capacity; shedding byte deltas"
-                    );
-                }
-                return;
-            }
             self.pending_bytes.insert(key, delta);
         }
         self.try_flush_bytes(key);
@@ -333,91 +283,6 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(FlowEvent::Bytes(found, _)) if found == key));
         assert!(matches!(rx.try_recv(), Ok(FlowEvent::Opened(found, _)) if found == key));
         assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn bounds_pending_byte_map_when_channel_is_full() {
-        let (tx, _rx) = mpsc::channel(1);
-        let mut consumer = BridgeConsumer::new(tx);
-        consumer.pending_cap = 2;
-
-        // The first delta reaches the channel; the rest would fill the map, and the
-        // one past the cap is shed instead of growing it.
-        for port in 50_000..50_004 {
-            consumer.forward(FlowEvent::Bytes(
-                byte_key(port),
-                ByteDelta {
-                    sent: 1,
-                    received: 0,
-                },
-            ));
-        }
-
-        assert_eq!(consumer.pending_bytes.len(), 2);
-        assert_eq!(consumer.shed_byte_events, 1);
-    }
-
-    /// Shedding used to leave only a throttled warning, so low totals had no
-    /// explanation the user could see.
-    #[test]
-    fn shed_byte_deltas_are_reported_to_collector_health() {
-        let (tx, _rx) = mpsc::channel(1);
-        let health = Arc::new(CollectorHealth::default());
-        let mut consumer = BridgeConsumer::new(tx).reporting_to(Some(Arc::clone(&health)));
-        consumer.pending_cap = 1;
-
-        // 50_001 fills the channel and 50_002 the map, so 50_003 is shed.
-        for port in [50_001, 50_002] {
-            consumer.forward(FlowEvent::Bytes(
-                byte_key(port),
-                ByteDelta {
-                    sent: 1,
-                    received: 0,
-                },
-            ));
-        }
-        assert!(health.byte_accounting_available());
-
-        consumer.forward(FlowEvent::Bytes(
-            byte_key(50_003),
-            ByteDelta {
-                sent: 1,
-                received: 0,
-            },
-        ));
-        assert_eq!(consumer.shed_byte_events, 1);
-        assert!(!health.byte_accounting_available());
-        assert!(health.detail().contains("not counted"));
-    }
-
-    #[test]
-    fn pending_byte_map_merges_known_flows_at_capacity() {
-        let (tx, _rx) = mpsc::channel(1);
-        let mut consumer = BridgeConsumer::new(tx);
-        consumer.pending_cap = 1;
-        let key = byte_key(50_002);
-
-        // 50_001 goes to the channel; 50_002 fills the map; 50_003 is a different
-        // key and is shed; the second 50_002 still merges into the retained key.
-        for port in [50_001, 50_002, 50_003, 50_002] {
-            consumer.forward(FlowEvent::Bytes(
-                byte_key(port),
-                ByteDelta {
-                    sent: 1,
-                    received: 0,
-                },
-            ));
-        }
-
-        assert_eq!(consumer.pending_bytes.len(), 1);
-        assert_eq!(consumer.shed_byte_events, 1);
-        assert_eq!(
-            consumer.pending_bytes.get(&key),
-            Some(&ByteDelta {
-                sent: 2,
-                received: 0
-            })
-        );
     }
 
     #[test]

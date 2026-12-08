@@ -1,0 +1,384 @@
+//! The collector's accounting, with no thread, clock or I/O of its own: what each native
+//! event changes in the flow and process tables, and the events that publishes.
+
+use crate::config::CollectorConfig;
+use netmetrics_core::{
+    DegradeReason, DnsResolutionAttribution, FlowEvent, FlowKey, FlowRecord, FlowTable,
+    IngressCoalescer, ProcessIdentity, ProcessInfo, ProcessTable, SocketCookie, StopOutcome,
+    UpsertOutcome,
+};
+use netmetrics_sys::{BackendEvent, MAX_FLOWS};
+use std::collections::HashSet;
+use std::time::Instant;
+
+/// Longest lifetime a published DNS answer is given.
+const MAX_DNS_TTL_MS: u64 = 60 * 60 * 1_000;
+/// Lifetime given to a DNS answer the backend reported without one.
+const DEFAULT_DNS_TTL_MS: u64 = 60_000;
+/// Pending bytes at which one flow is flushed before the coalescing interval ends.
+const COALESCE_BYTE_THRESHOLD: u64 = 1024 * 1024;
+
+/// The flow and process tables, the bytes not yet published, and what has been reported.
+///
+/// Every method appends what it publishes to `out`, in order; the worker decides when the
+/// consumer gets it.
+pub(super) struct Engine {
+    ignore_loopback: bool,
+    dns_hints: bool,
+    process_grace_ms: u64,
+    flows: FlowTable,
+    processes: ProcessTable,
+    coalescer: IngressCoalescer,
+    /// Snapshot-only fallbacks published that no [`FlowEvent::Restored`] has ended yet, by
+    /// source.
+    ///
+    /// A backend reports [`BackendEvent::Restored`] every time its native source starts,
+    /// since a run the collector restarted cannot know what an earlier run reported. The
+    /// engine outlives backend runs, so it decides: a `Restored` is published only when it
+    /// ends a fallback consumers were told about. One entry per fallback source name, and
+    /// backends fix those names in their code.
+    open_fallbacks: HashSet<String>,
+    /// Ingress drops last reported as [`DegradeReason::BufferOverflow`].
+    reported_dropped: u64,
+    /// Evictions last reported as [`DegradeReason::CapacityExceeded`].
+    reported_evicted: u64,
+}
+
+impl Engine {
+    pub(super) fn new(config: &CollectorConfig) -> Self {
+        Self {
+            ignore_loopback: config.ignore_loopback,
+            dns_hints: config.dns_hints,
+            process_grace_ms: config.process_grace_ms,
+            flows: FlowTable::new(MAX_FLOWS),
+            processes: ProcessTable::new(config.process_grace_ms, MAX_FLOWS),
+            coalescer: IngressCoalescer::new(config.coalesce_interval_ms, COALESCE_BYTE_THRESHOLD),
+            open_fallbacks: HashSet::new(),
+            reported_dropped: 0,
+            reported_evicted: 0,
+        }
+    }
+
+    /// Applies one native event. `drain_at` is when the drain that took it began: a flow's
+    /// first pending bytes are timed from it. `wall_now` is read only for a process start.
+    pub(super) fn apply(
+        &mut self,
+        event: BackendEvent,
+        drain_at: Instant,
+        wall_now: &mut impl FnMut() -> u64,
+        out: &mut Vec<FlowEvent>,
+    ) {
+        if self.ignore_loopback && flow_key(&event).is_some_and(|key| key.stays_on_host()) {
+            return;
+        }
+        match event {
+            BackendEvent::Opened {
+                key,
+                pid,
+                cookie,
+                timestamp,
+            } => self.open(key, pid, cookie, timestamp, out),
+            BackendEvent::CookieResolved {
+                key,
+                pid,
+                cookie,
+                timestamp,
+            } => {
+                // Enrichment only: an untracked key is ignored rather than opened, so a source
+                // that enumerates every socket on the machine cannot invent flows the
+                // lifecycle source never reported.
+                if let Some(outcome) = self.flows.learn_cookie(key, pid, cookie, timestamp) {
+                    self.publish_upsert(outcome, out);
+                }
+            }
+            BackendEvent::Closed {
+                key,
+                timestamp,
+                pid,
+            } => self.close(key, pid, timestamp, out),
+            BackendEvent::Finishing { key } => {
+                if let Some(key) = self.flows.finish(&key) {
+                    out.push(FlowEvent::Finishing(key));
+                }
+            }
+            BackendEvent::LocalEndpointClosed {
+                protocol,
+                local_addr,
+                local_port,
+                cookie,
+            } => {
+                for record in self
+                    .flows
+                    .close_local_endpoint(protocol, local_addr, local_port, cookie)
+                {
+                    self.close_displaced(Some(record), out);
+                }
+            }
+            BackendEvent::Bytes {
+                key,
+                pid,
+                delta,
+                timestamp,
+                cookie,
+            } => {
+                if !delta.is_zero() {
+                    let key = self.attribute_bytes(key, pid, timestamp, cookie, out);
+                    if let Some((key, delta)) = self.coalescer.push(key, delta, drain_at) {
+                        out.push(FlowEvent::Bytes(key, delta));
+                    }
+                }
+            }
+            BackendEvent::ProcessStarted(process) => self.start_process(process, wall_now(), out),
+            BackendEvent::ProcessStopped {
+                pid,
+                timestamp,
+                identity,
+            } => self.stop_process(pid, timestamp, identity, out),
+            BackendEvent::DnsResolved {
+                pid,
+                query,
+                answers,
+                ttl_ms,
+                timestamp,
+            } => {
+                if self.dns_hints {
+                    out.push(FlowEvent::DnsResolvedWithMetadata {
+                        attribution: if pid > 0 {
+                            DnsResolutionAttribution::Process(pid)
+                        } else {
+                            DnsResolutionAttribution::Shared
+                        },
+                        query: netmetrics_core::normalize_dns_name(&query),
+                        answers: answers.iter().map(ToString::to_string).collect(),
+                        ttl_ms: effective_dns_ttl(ttl_ms),
+                        observed_at: timestamp,
+                    });
+                }
+            }
+            BackendEvent::DnsQuery(query) => out.push(FlowEvent::DnsQuery(query)),
+            BackendEvent::Degraded(reason) => {
+                if let DegradeReason::SnapshotOnly { source } = &reason {
+                    self.open_fallbacks.insert(source.clone());
+                }
+                out.push(FlowEvent::Degraded { reason });
+            }
+            BackendEvent::Restored { source } => {
+                if self.open_fallbacks.remove(&source) {
+                    out.push(FlowEvent::Restored { source });
+                }
+            }
+        }
+    }
+
+    /// Publishes the pending bytes whose coalescing interval has passed by `now`.
+    pub(super) fn on_timer(&mut self, now: Instant, out: &mut Vec<FlowEvent>) {
+        for (key, delta) in self.coalescer.drain_due(now) {
+            out.push(FlowEvent::Bytes(key, delta));
+        }
+    }
+
+    /// Sweeps stopped processes, then reports the native events dropped and the flows
+    /// evicted since the last report. `ingress_dropped`, the cumulative drop count, is read
+    /// after the sweep, so a drop during the sweep is in this report.
+    pub(super) fn on_maintenance(
+        &mut self,
+        wall_ms: u64,
+        ingress_dropped: impl FnOnce() -> u64,
+        out: &mut Vec<FlowEvent>,
+    ) {
+        self.processes.sweep(wall_ms);
+        if let Some(dropped) = growth(ingress_dropped(), &mut self.reported_dropped) {
+            out.push(FlowEvent::Degraded {
+                reason: DegradeReason::BufferOverflow { dropped },
+            });
+        }
+        if let Some(evicted) = growth(self.flows.evicted(), &mut self.reported_evicted) {
+            out.push(FlowEvent::Degraded {
+                reason: DegradeReason::CapacityExceeded { evicted },
+            });
+        }
+    }
+
+    /// Publishes every pending byte count.
+    pub(super) fn flush_pending(&mut self, out: &mut Vec<FlowEvent>) {
+        for (key, delta) in self.coalescer.drain_all() {
+            out.push(FlowEvent::Bytes(key, delta));
+        }
+    }
+
+    /// Ends a backend generation: publishes its pending bytes, closes every flow it opened,
+    /// and forgets its processes. Fallbacks it reported stay open for the next generation.
+    /// Returns the length of `out` after the bytes and before the closes.
+    pub(super) fn end_generation(&mut self, out: &mut Vec<FlowEvent>) -> usize {
+        self.flush_pending(out);
+        let flushed = out.len();
+        for record in self.flows.close_all() {
+            out.push(FlowEvent::Closed(record.key, record.meta));
+        }
+        self.processes = ProcessTable::new(self.process_grace_ms, MAX_FLOWS);
+        flushed
+    }
+
+    fn open(
+        &mut self,
+        key: FlowKey,
+        pid: u32,
+        cookie: Option<SocketCookie>,
+        timestamp: u64,
+        out: &mut Vec<FlowEvent>,
+    ) {
+        // A connection that is established on the addresses of a finishing flow is a new
+        // one: the finishing flow's close was not seen.
+        if self.flows.is_finishing(&key) {
+            let finished = self.flows.close(&key);
+            self.close_displaced(finished, out);
+        }
+        let process = self.processes.resolve_ref(pid, timestamp);
+        let outcome = self.flows.open(key, pid, process, cookie, timestamp);
+        self.publish_upsert(outcome, out);
+    }
+
+    fn close(&mut self, key: FlowKey, pid: u32, timestamp: u64, out: &mut Vec<FlowEvent>) {
+        // A close from before the flow opened is an earlier socket's on the same addresses,
+        // delivered after a new socket took them. That socket's flow closed when the new one
+        // replaced it, and the owner this close names is not the new flow's.
+        if self.flows.opened_after(&key, timestamp) {
+            return;
+        }
+        if pid > 0 {
+            let process = self.processes.resolve_ref(pid, timestamp);
+            self.flows.adopt_pid_if_present(key, pid, process);
+        }
+        let closed = self.flows.close(&key);
+        self.close_displaced(closed, out);
+    }
+
+    /// Finds or opens the flow that bytes belong to, and returns its key.
+    fn attribute_bytes(
+        &mut self,
+        key: FlowKey,
+        pid: u32,
+        timestamp: u64,
+        cookie: Option<SocketCookie>,
+        out: &mut Vec<FlowEvent>,
+    ) -> FlowKey {
+        let process = self.processes.resolve_ref(pid, timestamp);
+        let outcome = self
+            .flows
+            .add_attributed_bytes_ref(key, pid, process, timestamp, cookie);
+        let resolved = outcome.key;
+        self.publish_upsert(outcome, out);
+        resolved
+    }
+
+    fn start_process(&mut self, process: ProcessInfo, now: u64, out: &mut Vec<FlowEvent>) {
+        let (pid, start_ts) = (process.pid, process.identity.start_ts);
+        self.processes.started(process);
+        let Some(identity) = self.processes.resolve_ref(pid, now) else {
+            return;
+        };
+        // An ignored event for an older or unverified generation must not be republished
+        // using the current occupant of this PID.
+        if identity.start_ts != start_ts {
+            return;
+        }
+        let identity = identity.clone();
+        self.flows.update_process(pid, &identity);
+        out.push(FlowEvent::ProcessStarted(ProcessInfo { pid, identity }));
+    }
+
+    fn stop_process(
+        &mut self,
+        pid: u32,
+        timestamp: u64,
+        identity: Option<ProcessIdentity>,
+        out: &mut Vec<FlowEvent>,
+    ) {
+        let first_heard = !self.processes.contains(pid);
+        // A stale stop belongs to an earlier process with this PID. The tracked one is still
+        // running, so consumers must not hear of it.
+        if self
+            .processes
+            .stopped_with_identity(pid, timestamp, identity)
+            == StopOutcome::Stale
+        {
+            return;
+        }
+        // A stop that names a process the table had not heard of is recorded as that process.
+        // Consumers had not heard of it either, and a stop says only a PID and a time, so they
+        // are told who started before they are told it stopped.
+        if first_heard && let Some(identity) = self.processes.resolve_ref(pid, timestamp) {
+            self.flows.update_process(pid, identity);
+            out.push(FlowEvent::ProcessStarted(ProcessInfo {
+                pid,
+                identity: identity.clone(),
+            }));
+        }
+        out.push(FlowEvent::ProcessStopped {
+            pid,
+            stop_ts: timestamp,
+        });
+    }
+
+    /// Closes the rows an upsert displaced, then republishes the flow when its identity
+    /// changed.
+    fn publish_upsert(&mut self, outcome: UpsertOutcome, out: &mut Vec<FlowEvent>) {
+        self.close_displaced(outcome.evicted, out);
+        // A superseded row must close before the replacement opens, so consumers see a clean
+        // boundary between the two sockets rather than an overlap.
+        self.close_displaced(outcome.superseded, out);
+        if !(outcome.inserted || outcome.attribution_changed || outcome.cookie_learned) {
+            return;
+        }
+        if let Some(record) = self.flows.get(&outcome.key) {
+            out.push(FlowEvent::Opened(outcome.key, record.meta));
+        }
+    }
+
+    /// Closes a row the flow table dropped, publishing its pending bytes first.
+    ///
+    /// Used for every close, a capacity eviction and a cookie supersession included; in each
+    /// case the row's final bytes are lost unless they go first.
+    fn close_displaced(&mut self, displaced: Option<FlowRecord>, out: &mut Vec<FlowEvent>) {
+        if let Some(record) = displaced {
+            if let Some(delta) = self.coalescer.take(&record.key) {
+                out.push(FlowEvent::Bytes(record.key, delta));
+            }
+            out.push(FlowEvent::Closed(record.key, record.meta));
+        }
+    }
+}
+
+/// The flow an event is about, for the five events keyed by one.
+fn flow_key(event: &BackendEvent) -> Option<&FlowKey> {
+    match event {
+        BackendEvent::Opened { key, .. }
+        | BackendEvent::CookieResolved { key, .. }
+        | BackendEvent::Closed { key, .. }
+        | BackendEvent::Finishing { key }
+        | BackendEvent::Bytes { key, .. } => Some(key),
+        BackendEvent::LocalEndpointClosed { .. }
+        | BackendEvent::ProcessStarted(_)
+        | BackendEvent::ProcessStopped { .. }
+        | BackendEvent::DnsQuery(_)
+        | BackendEvent::DnsResolved { .. }
+        | BackendEvent::Degraded(_)
+        | BackendEvent::Restored { .. } => None,
+    }
+}
+
+/// How far a cumulative counter grew past what was last reported, recording `total` as
+/// reported when it did.
+fn growth(total: u64, reported: &mut u64) -> Option<u64> {
+    let delta = total.checked_sub(*reported).filter(|delta| *delta > 0)?;
+    *reported = total;
+    Some(delta)
+}
+
+fn effective_dns_ttl(observed: u64) -> u64 {
+    if observed == 0 {
+        DEFAULT_DNS_TTL_MS
+    } else {
+        observed.min(MAX_DNS_TTL_MS)
+    }
+}

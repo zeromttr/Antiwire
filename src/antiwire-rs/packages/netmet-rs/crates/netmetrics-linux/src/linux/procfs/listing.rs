@@ -33,7 +33,7 @@ impl ProcfsListing {
     /// Returns why `/proc/net` could not be read.
     pub(in crate::linux) fn poll(&mut self, sink: &EventSink) -> Result<(), BackendError> {
         let timestamp = unix_now_ms();
-        let inode_pids = inode_pid_map(Path::new("/proc"));
+        let inode_pids = inode_pid_map(Path::new("/proc")).unwrap_or_default();
         let flows = read_proc_flows(Path::new("/proc/net"), &inode_pids)
             .map_err(|error| io_error("procfs sockets", &error))?;
         self.list_flows(flows, timestamp, sink);
@@ -50,7 +50,7 @@ impl ProcfsListing {
     /// Returns why `/proc/net` could not be read.
     pub(in crate::linux) fn reconcile(&mut self, sink: &EventSink) -> Result<(), BackendError> {
         let timestamp = unix_now_ms();
-        let inode_pids = inode_pid_map(Path::new("/proc"));
+        let inode_pids = inode_pid_map(Path::new("/proc")).unwrap_or_default();
         let flows = read_proc_flows(Path::new("/proc/net"), &inode_pids)
             .map_err(|error| io_error("procfs eBPF reconciliation", &error))?;
         self.list_flows(flows, timestamp, sink);

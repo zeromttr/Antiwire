@@ -29,7 +29,7 @@ use tables::count_owner_pid_tables;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use tables::owns_local_endpoint;
 pub(crate) use tables::snapshot;
-pub(crate) use tables::{socket_owner_snapshot, socket_owner_snapshot_for};
+pub(crate) use tables::{socket_owner_scan, socket_owner_snapshot, socket_owner_snapshot_for};
 
 /// How long a disappeared owner may still pin a delayed ETW event after process/socket exit.
 const CLOSED_OWNER_GRACE: Duration = Duration::from_secs(10);

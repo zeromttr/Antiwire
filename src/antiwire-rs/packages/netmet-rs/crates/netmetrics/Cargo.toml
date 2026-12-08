@@ -35,10 +35,6 @@ socket2 = "0.6"
 [lints]
 workspace = true
 
-[[bench]]
-name = "owner_cache"
-harness = false
-
 [[test]]
 name = "endpoint_owner"
 required-features = ["test-support"]

@@ -16,6 +16,7 @@ mod fallback;
 #[cfg(unix)]
 mod poll;
 mod sink;
+mod socket_scan;
 mod stop;
 mod total;
 mod wire;
@@ -34,6 +35,7 @@ pub use fallback::{
 #[cfg(unix)]
 pub use poll::wait_readable;
 pub use sink::{EventGate, EventSink, OrderedIngress};
+pub use socket_scan::{SocketScan, requested_protocols};
 pub use stop::StopFlag;
 pub use total::{RunningTotal, TotalDelta};
 pub use wire::{

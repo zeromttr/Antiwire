@@ -596,7 +596,7 @@ impl<S: FlowStore> FlowTracker<S> {
             if key.protocol == Protocol::Tcp
                 && self
                     .socket_table(&tables, Protocol::Tcp)
-                    .contains_established_tcp(&key)
+                    .is_some_and(|table| table.contains_established_tcp(&key))
             {
                 continue;
             }

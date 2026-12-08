@@ -15,7 +15,7 @@ use netmetrics_sys::endpoint_owner::{ClockSample, EndpointOwnerSource};
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, BackgroundRead,
     DnsCapture, EventSink, FlowSources, MAX_FLOWS, NATIVE_RETRY_INTERVAL, SnapshotFallback,
-    StopFlag, TotalDelta, run_command, run_with_fallback,
+    SocketScan, StopFlag, TotalDelta, run_command, run_with_fallback,
 };
 use std::convert::Infallible;
 use std::env;
@@ -660,7 +660,7 @@ pub fn active_socket_count() -> Result<u32, String> {
 /// TCP 5-tuple, TCP listener and UDP bind owners from the host socket table.
 #[must_use]
 pub fn socket_owner_snapshot() -> SocketOwnerSnapshot {
-    socket_owners(None)
+    socket_owner_scan(None).owners
 }
 
 /// Owners of `protocol`'s sockets only.
@@ -669,14 +669,20 @@ pub fn socket_owner_snapshot() -> SocketOwnerSnapshot {
 /// same answer from this as from [`socket_owner_snapshot`].
 #[must_use]
 pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
-    socket_owners(Some(protocol))
+    socket_owner_scan(Some(protocol)).owners
 }
 
-/// The owners the socket table lists, or none when it cannot be read.
-fn socket_owners(protocol: Option<Protocol>) -> SocketOwnerSnapshot {
-    socket_table(protocol)
-        .map(|table| table.owners)
-        .unwrap_or_default()
+/// The owners of every socket, or only of `only`'s, that the socket table lists. One walk
+/// of every process's descriptors reads both protocols, so a walk that fails reads neither.
+#[must_use]
+pub fn socket_owner_scan(only: Option<Protocol>) -> SocketScan {
+    match socket_table(only) {
+        Ok(table) => SocketScan {
+            owners: table.owners,
+            failed: Vec::new(),
+        },
+        Err(_) => SocketScan::failed(only),
+    }
 }
 
 #[cfg(test)]

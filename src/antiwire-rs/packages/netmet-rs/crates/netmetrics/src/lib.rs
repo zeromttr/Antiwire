@@ -2,7 +2,7 @@
 //!
 //! Native callbacks enqueue into a bounded channel and never call user code.
 //! A single collector worker owns accounting state, coalesces byte deltas, and
-//! publishes fixed-size batches.
+//! publishes batches of at most 256 events.
 #![forbid(unsafe_code)]
 
 mod active;

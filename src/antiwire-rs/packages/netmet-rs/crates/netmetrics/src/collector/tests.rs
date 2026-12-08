@@ -1,0 +1,1539 @@
+use super::engine::Engine;
+use super::supervisor::{Next, Observation, Schedule};
+use super::worker::{Chunker, Worker};
+use super::*;
+use netmetrics_core::{
+    ByteDelta, DegradeReason, DnsResolutionAttribution, FlowKey, FlowMeta, ProcessIdentity,
+    ProcessInfo, Protocol, unix_now_ms,
+};
+use netmetrics_sys::{
+    BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, MAX_FLOWS,
+};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver};
+
+/// Restart deadlines, as absolute times: the first run starts at once; each failure waits
+/// the base doubled for every consecutive failure before it, up to 30 s or a larger base,
+/// and a run that stayed up for a minute ends the streak.
+#[test]
+fn restarts_wait_a_doubling_capped_backoff_that_a_stable_run_resets() {
+    use Observation::{Completed, SpawnFailed, Spawned};
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let up = Duration::from_millis;
+    let mut schedule = Schedule::new(500);
+    assert_eq!(schedule.due(at(0)), Next::StartNow);
+    for (observation, now, next) in [
+        (Spawned, 0, Next::Idle),
+        (Completed { uptime: up(10) }, 10, Next::WaitUntil(at(510))),
+        (Spawned, 510, Next::Idle),
+        (
+            Completed { uptime: up(10) },
+            520,
+            Next::WaitUntil(at(1_520)),
+        ),
+        (SpawnFailed, 1_520, Next::WaitUntil(at(3_520))),
+        (SpawnFailed, 3_520, Next::WaitUntil(at(7_520))),
+        (SpawnFailed, 7_520, Next::WaitUntil(at(15_520))),
+        (SpawnFailed, 15_520, Next::WaitUntil(at(31_520))),
+        (SpawnFailed, 31_520, Next::WaitUntil(at(61_520))),
+        (Spawned, 61_520, Next::Idle),
+        (
+            Completed { uptime: up(60_000) },
+            121_520,
+            Next::WaitUntil(at(122_020)),
+        ),
+    ] {
+        assert_eq!(schedule.observe(observation, at(now)), next, "at {now} ms");
+    }
+    assert_eq!(schedule.due(at(122_019)), Next::WaitUntil(at(122_020)));
+    assert_eq!(schedule.due(at(122_020)), Next::StartNow);
+    // However many failures, the doubling cannot overflow past the cap.
+    for _ in 0..40 {
+        schedule.observe(SpawnFailed, at(0));
+    }
+    assert_eq!(
+        schedule.observe(SpawnFailed, at(0)),
+        Next::WaitUntil(at(30_000))
+    );
+    // A base above the cap is honoured rather than shortened.
+    let mut slow = Schedule::new(45_000);
+    for _ in 0..4 {
+        slow.observe(SpawnFailed, at(0));
+    }
+    assert_eq!(
+        slow.observe(SpawnFailed, at(0)),
+        Next::WaitUntil(at(45_000))
+    );
+}
+
+struct EachEvent<F>(F);
+
+impl<F: FnMut(FlowEvent) + Send + 'static> FlowConsumer for EachEvent<F> {
+    fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
+        for event in events.drain(..) {
+            (self.0)(event);
+        }
+    }
+}
+
+/// A consumer that hands `handle` the events one at a time.
+fn each_event(handle: impl FnMut(FlowEvent) + Send + 'static) -> Box<dyn FlowConsumer> {
+    Box::new(EachEvent(handle))
+}
+
+fn test_key(loopback: bool, port: u16) -> FlowKey {
+    FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: IpAddr::V4(if loopback {
+            Ipv4Addr::LOCALHOST
+        } else {
+            Ipv4Addr::new(192, 0, 2, 10)
+        }),
+        local_port: port,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+        remote_port: 443,
+    }
+}
+
+/// A consumer that records the size of each call and leaves the events in its buffer.
+#[derive(Default)]
+struct BorrowingConsumer {
+    calls: Vec<usize>,
+    events: Vec<FlowEvent>,
+}
+
+impl FlowConsumer for BorrowingConsumer {
+    fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
+        self.calls.push(events.len());
+        self.events.extend_from_slice(events);
+    }
+}
+
+/// Every consumer call carries at most 256 events, in order, each once: a drain's
+/// complete chunks, a timed partial, more than 256 falling due on a quiet turn, and a
+/// 65,536-flow generation end in the final flush, though the consumer leaves each chunk
+/// in its buffer.
+#[test]
+fn every_callback_carries_at_most_256_events_in_order_each_once() {
+    let numbered = |pids: std::ops::Range<u32>| -> Vec<_> {
+        pids.map(|pid| FlowEvent::ProcessStopped { pid, stop_ts: 1 })
+            .collect()
+    };
+    let mut chunker = Chunker { chunk: Vec::new() };
+    let mut consumer = BorrowingConsumer::default();
+
+    // After a drain, only complete chunks go.
+    let mut staged = numbered(0..600);
+    chunker.send_complete(&mut staged, &mut consumer);
+    assert_eq!(consumer.calls, [256, 256]);
+    assert_eq!(staged, numbered(512..600));
+    // The timed flush sends the partial, and on a quiet turn more than one chunk.
+    chunker.send_all(&mut staged, &mut consumer);
+    staged.extend(numbered(600..1_600));
+    chunker.send_all(&mut staged, &mut consumer);
+    // A generation ends with every flow's pending bytes and close staged at once.
+    let mut engine = Engine::new(&CollectorConfig::default());
+    let start = Instant::now();
+    for index in 0..MAX_FLOWS {
+        for event in [
+            opened(numbered_flow(index), 1),
+            traffic(numbered_flow(index), 42, 1, 0, 1),
+        ] {
+            engine.apply(event, start, &mut || 1, &mut Vec::new());
+        }
+    }
+    engine.end_generation(&mut staged);
+    let ended = staged.clone();
+    assert_eq!(ended.len(), 2 * MAX_FLOWS);
+    chunker.send_all(&mut staged, &mut consumer);
+
+    assert_eq!(staged, []);
+    let mut calls = vec![256, 256, 88, 256, 256, 256, 232];
+    calls.resize(calls.len() + 2 * MAX_FLOWS / 256, 256);
+    assert_eq!(consumer.calls, calls);
+    let mut expected = numbered(0..1_600);
+    expected.extend(ended);
+    assert!(consumer.events == expected, "each event once, in order");
+}
+
+#[test]
+fn burst_overload_drops_are_bounded_and_exactly_reported() {
+    let attempted = 20_000_u64;
+    let script = (0..attempted)
+        .map(|_| BackendEvent::ProcessStopped {
+            pid: 42,
+            timestamp: unix_now_ms(),
+            identity: None,
+        })
+        .collect();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let mut builder = CollectorBuilder::new();
+    builder.config.maintenance_interval_ms = 25;
+    builder.config.coalesce_interval_ms = 25;
+
+    let mut collector = builder.build().expect("collector");
+    collector
+        .start_with(
+            each_event(move |event| {
+                // Deliberately create downstream pressure. The native source
+                // must remain non-blocking and the drop accounting must stay
+                // exact while the bounded queue recovers.
+                thread::sleep(Duration::from_micros(50));
+                captured.lock().expect("event lock").push(event);
+            }),
+            scripted(script),
+        )
+        .expect("start");
+    thread::sleep(Duration::from_millis(100));
+    collector.stop().expect("stop");
+
+    let events = events.lock().expect("events");
+    let accepted = events
+        .iter()
+        .filter(|event| matches!(event, FlowEvent::ProcessStopped { .. }))
+        .count() as u64;
+    let reported = events
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::Degraded {
+                reason: DegradeReason::BufferOverflow { dropped },
+            } => Some(*dropped),
+            _ => None,
+        })
+        .sum::<u64>();
+
+    assert!(reported > 0, "slow consumer must exercise overflow");
+    assert_eq!(
+        accepted + reported,
+        attempted,
+        "every event is either delivered or reported as dropped"
+    );
+    assert!(
+        events.len() < usize::try_from(attempted).expect("test count fits usize"),
+        "the bounded test must have exercised shedding"
+    );
+}
+
+/// The worker parks with `park_timeout`, which may return with nothing queued. Waking it
+/// over and over while its backend emits neither invents an event nor loses one.
+#[test]
+fn wakes_with_nothing_queued_change_nothing_the_worker_publishes() {
+    let script: Vec<_> = (1..=500)
+        .map(|pid| BackendEvent::ProcessStopped {
+            pid,
+            timestamp: 1,
+            identity: None,
+        })
+        .collect();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let mut collector = CollectorBuilder::new().build().expect("collector");
+    collector
+        .start_with(
+            each_event(move |event| {
+                captured.lock().expect("event lock").push(event);
+            }),
+            scripted(script),
+        )
+        .expect("start");
+    let worker = collector.worker.as_ref().expect("running").thread().clone();
+    let deadline = Instant::now() + Duration::from_millis(100);
+    while Instant::now() < deadline {
+        worker.unpark();
+    }
+    collector.stop().expect("stop");
+
+    let stopped: Vec<_> = events
+        .lock()
+        .expect("events")
+        .iter()
+        .map(|event| match event {
+            FlowEvent::ProcessStopped { pid, .. } => *pid,
+            other => panic!("nothing else was emitted: {other:?}"),
+        })
+        .collect();
+    assert_eq!(stopped, (1..=500).collect::<Vec<_>>());
+}
+
+struct ScriptedBackend {
+    script: Vec<BackendEvent>,
+}
+
+impl Backend for ScriptedBackend {
+    fn name(&self) -> &'static str {
+        "scripted"
+    }
+
+    fn run(
+        &mut self,
+        _config: &BackendConfig,
+        sink: EventSink,
+        stop: StopFlag,
+    ) -> Result<(), BackendError> {
+        for event in self.script.drain(..) {
+            sink.emit(event);
+        }
+        while !stop.is_stop_requested() {
+            stop.wait_timeout(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+}
+
+/// A backend maker whose first run emits `script`, and whose later runs emit nothing.
+fn scripted(script: Vec<BackendEvent>) -> impl FnMut() -> ScriptedBackend + Send + 'static {
+    let mut script = Some(script);
+    move || ScriptedBackend {
+        script: script.take().unwrap_or_default(),
+    }
+}
+
+/// Nothing is published about a flow that stays on the host, from its open to its
+/// close, unless the collector is told to keep such flows.
+#[test]
+fn loopback_events_are_filtered() {
+    let key = test_key(true, 1);
+    let script = || {
+        vec![
+            BackendEvent::Opened {
+                key,
+                pid: 1,
+                cookie: None,
+                timestamp: 1,
+            },
+            BackendEvent::CookieResolved {
+                key,
+                pid: 1,
+                cookie: windows_cookie(7),
+                timestamp: 2,
+            },
+            BackendEvent::Bytes {
+                key,
+                pid: 1,
+                delta: ByteDelta {
+                    sent: 1,
+                    received: 2,
+                },
+                timestamp: 3,
+                cookie: None,
+            },
+            BackendEvent::Finishing { key },
+            BackendEvent::Closed {
+                key,
+                pid: 1,
+                timestamp: 4,
+            },
+        ]
+    };
+    let events = collect(CollectorBuilder::new(), script());
+    assert!(events.is_empty(), "{events:?}");
+
+    let mut keeping = CollectorBuilder::new();
+    keeping.config.ignore_loopback = false;
+    let events = collect(keeping, script());
+    assert!(
+        events.contains(&FlowEvent::Finishing(key))
+            && events
+                .iter()
+                .any(|event| matches!(event, FlowEvent::Closed(closed, _) if *closed == key)),
+        "a kept loopback flow is reported finishing and closed: {events:?}"
+    );
+}
+
+fn mapped(address: Ipv4Addr) -> IpAddr {
+    IpAddr::V6(address.to_ipv6_mapped())
+}
+
+/// Runs `script` through a collector and returns what it published.
+fn collect(builder: CollectorBuilder, script: Vec<BackendEvent>) -> Vec<FlowEvent> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let mut collector = builder.build().expect("collector");
+    collector
+        .start_with(
+            each_event(move |event| {
+                captured.lock().expect("event lock").push(event);
+            }),
+            scripted(script),
+        )
+        .expect("start");
+    thread::sleep(Duration::from_millis(50));
+    collector.stop().expect("stop");
+    events.lock().expect("events").clone()
+}
+
+fn bytes(key: FlowKey, sent: u64, received: u64) -> BackendEvent {
+    BackendEvent::Bytes {
+        key,
+        pid: 7,
+        delta: ByteDelta { sent, received },
+        timestamp: 2,
+        cookie: None,
+    }
+}
+
+/// Linux reports loopback traffic on a dual-stack socket as `::ffff:127.0.0.1`.
+#[test]
+fn mapped_loopback_events_are_filtered() {
+    let mapped_loopback = FlowKey {
+        local_addr: mapped(Ipv4Addr::LOCALHOST),
+        remote_addr: mapped(Ipv4Addr::LOCALHOST),
+        ..test_key(true, 1)
+    };
+    let script = vec![
+        BackendEvent::Opened {
+            key: mapped_loopback,
+            pid: 7,
+            cookie: None,
+            timestamp: 1,
+        },
+        bytes(mapped_loopback, 1, 2),
+    ];
+    let events = collect(CollectorBuilder::new(), script);
+    assert!(events.is_empty(), "{events:?}");
+}
+
+/// One dual-stack socket's records reach the collector in more than one form: TCP
+/// lifecycle and byte records IPv4-mapped while procfs or another probe may already
+/// say IPv4, and a UDP socket bound to `::` reports `::` on receive and `0.0.0.0` on
+/// send. Each socket is one IPv4 flow, and its bind closing drains it.
+#[test]
+fn a_dual_stack_sockets_records_reach_one_ipv4_flow() {
+    let tcp = test_key(false, 50_000);
+    let mapped_tcp = FlowKey {
+        local_addr: mapped(Ipv4Addr::new(192, 0, 2, 10)),
+        remote_addr: mapped(Ipv4Addr::new(198, 51, 100, 20)),
+        ..tcp
+    };
+    let udp = FlowKey {
+        protocol: Protocol::Udp,
+        local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        local_port: 50_001,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)),
+        remote_port: 53,
+    };
+    let received_udp = FlowKey {
+        local_addr: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        remote_addr: mapped(Ipv4Addr::new(198, 51, 100, 53)),
+        ..udp
+    };
+    let script = vec![
+        BackendEvent::Opened {
+            key: mapped_tcp,
+            pid: 7,
+            cookie: None,
+            timestamp: 1,
+        },
+        bytes(mapped_tcp, 10, 0),
+        bytes(tcp, 0, 20),
+        bytes(received_udp, 0, 30),
+        bytes(udp, 40, 0),
+        BackendEvent::LocalEndpointClosed {
+            protocol: Protocol::Udp,
+            local_addr: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            local_port: 50_001,
+            cookie: None,
+        },
+    ];
+    let mut builder = CollectorBuilder::new();
+    builder.config.ignore_loopback = false;
+    let events = collect(builder, script);
+
+    let keys: std::collections::BTreeSet<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::Opened(key, _) | FlowEvent::Bytes(key, _) | FlowEvent::Closed(key, _) => {
+                Some(*key)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys, [tcp, udp].into(), "{events:?}");
+    let total = |wanted: FlowKey| {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                FlowEvent::Bytes(key, delta) if *key == wanted => Some(*delta),
+                _ => None,
+            })
+            .fold(ByteDelta::default(), |mut total, delta| {
+                total.saturating_add_assign(delta);
+                total
+            })
+    };
+    assert_eq!(
+        total(tcp),
+        ByteDelta {
+            sent: 10,
+            received: 20
+        }
+    );
+    assert_eq!(
+        total(udp),
+        ByteDelta {
+            sent: 40,
+            received: 30
+        }
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, FlowEvent::Closed(key, _) if *key == udp)),
+        "the `::` bind closing ends its IPv4 flow: {events:?}"
+    );
+}
+
+/// Its first run starts the native source, falls back, and fails there; the run the
+/// collector restarts starts the native source again.
+struct FailsInFallbackThenRecovers {
+    first_run: bool,
+}
+
+impl Backend for FailsInFallbackThenRecovers {
+    fn name(&self) -> &'static str {
+        "fails-in-fallback"
+    }
+
+    fn run(
+        &mut self,
+        _config: &BackendConfig,
+        sink: EventSink,
+        stop: StopFlag,
+    ) -> Result<(), BackendError> {
+        let restored = || BackendEvent::Restored {
+            source: "test-snapshot".to_owned(),
+        };
+        if self.first_run {
+            assert!(sink.emit(restored()));
+            assert!(
+                sink.emit(BackendEvent::Degraded(DegradeReason::SnapshotOnly {
+                    source: "test-snapshot".to_owned(),
+                }))
+            );
+            return Err(BackendError::new(
+                BackendErrorKind::Io,
+                "test-snapshot",
+                "the snapshot failed",
+            ));
+        }
+        assert!(sink.emit(restored()));
+        assert!(sink.emit(restored()));
+        stop.wait_timeout(Duration::from_secs(5));
+        Ok(())
+    }
+}
+
+/// A backend restarted after failing in its fallback cannot know it was in one, so the
+/// collector, which outlives it, decides when its native source ends that fallback.
+#[test]
+fn restored_is_published_once_for_each_fallback_even_across_a_restart() {
+    let mut builder = CollectorBuilder::new();
+    builder.config.watchdog_backoff_ms = 5;
+    builder.config.coalesce_interval_ms = 5;
+    let mut collector = builder.build().expect("collector");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let mut first_run = true;
+    collector
+        .start_with(
+            each_event(move |event| {
+                if matches!(
+                    event,
+                    FlowEvent::Restored { .. }
+                        | FlowEvent::Degraded {
+                            reason: DegradeReason::SnapshotOnly { .. }
+                        }
+                ) {
+                    captured.lock().expect("event lock").push(event);
+                }
+            }),
+            move || FailsInFallbackThenRecovers {
+                first_run: std::mem::take(&mut first_run),
+            },
+        )
+        .expect("start");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while events.lock().expect("events").len() < 2 && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Long enough for the second run's repeated start to be published, were it to be.
+    thread::sleep(Duration::from_millis(50));
+    collector.stop().expect("stop");
+    assert_eq!(
+        *events.lock().expect("events"),
+        vec![
+            FlowEvent::Degraded {
+                reason: DegradeReason::SnapshotOnly {
+                    source: "test-snapshot".to_owned()
+                }
+            },
+            FlowEvent::Restored {
+                source: "test-snapshot".to_owned()
+            },
+        ]
+    );
+}
+
+struct PanickingBatchConsumer;
+
+impl FlowConsumer for PanickingBatchConsumer {
+    fn on_batch(&mut self, _events: &mut Vec<FlowEvent>) {
+        panic!("synthetic on_batch panic");
+    }
+}
+
+#[test]
+fn panicked_on_batch_worker_is_reaped_and_can_be_restarted() {
+    let script = vec![BackendEvent::ProcessStopped {
+        pid: 1,
+        timestamp: 1,
+        identity: None,
+    }];
+    let mut builder = CollectorBuilder::new();
+    builder.config.coalesce_interval_ms = 1;
+    let mut collector = builder.build().expect("collector");
+    collector
+        .start_with(Box::new(PanickingBatchConsumer), scripted(script))
+        .expect("first start");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while collector.is_running() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !collector.is_running(),
+        "on_batch panic must mark the collector stopped"
+    );
+    assert!(matches!(
+        collector.start_with(each_event(|_event| {}), scripted(Vec::new())),
+        Err(MetricsError::ThreadPanic)
+    ));
+    collector
+        .start_with(each_event(|_event| {}), scripted(Vec::new()))
+        .expect("restart after reaping panic");
+    collector.stop().expect("stop restarted collector");
+}
+
+/// Panics on its first batch, once it holds the stop flag of the run it serves, and
+/// reports when it is dropped whether that run was stopped by then.
+struct PanicsThenReportsStop {
+    run: Arc<std::sync::OnceLock<StopFlag>>,
+    stopped: mpsc::Sender<bool>,
+}
+
+impl FlowConsumer for PanicsThenReportsStop {
+    fn on_batch(&mut self, _events: &mut Vec<FlowEvent>) {
+        self.run.wait();
+        panic!("synthetic on_batch panic");
+    }
+}
+
+impl Drop for PanicsThenReportsStop {
+    fn drop(&mut self) {
+        let stopped = self.run.get().is_some_and(StopFlag::is_stop_requested);
+        let _ = self.stopped.send(stopped);
+    }
+}
+
+/// A panic in the worker stops its run before the worker's state is dropped: the
+/// backend and the consumer are dropped after the flag a caller of `is_running` reads.
+#[test]
+fn a_panicking_worker_is_stopped_before_its_state_is_dropped() {
+    let script = vec![BackendEvent::ProcessStopped {
+        pid: 1,
+        timestamp: 1,
+        identity: None,
+    }];
+    let mut builder = CollectorBuilder::new();
+    builder.config.coalesce_interval_ms = 1;
+    let mut collector = builder.build().expect("collector");
+    let run = Arc::new(std::sync::OnceLock::new());
+    let (stopped, stopped_on_drop) = mpsc::channel();
+    collector
+        .start_with(
+            Box::new(PanicsThenReportsStop {
+                run: Arc::clone(&run),
+                stopped,
+            }),
+            scripted(script),
+        )
+        .expect("start");
+    run.set(collector.stop.clone())
+        .expect("the flag is set once");
+    assert_eq!(
+        stopped_on_drop.recv_timeout(Duration::from_secs(5)),
+        Ok(true),
+        "the consumer was dropped before its run was stopped"
+    );
+}
+
+/// A backend that outlives its run: it waits on `release` instead of watching the stop
+/// flag, then reports whether its run is still stopped.
+struct LingeringBackend {
+    release: Receiver<()>,
+    stop_seen: mpsc::Sender<bool>,
+}
+
+impl Backend for LingeringBackend {
+    fn name(&self) -> &'static str {
+        "lingering"
+    }
+
+    fn run(
+        &mut self,
+        _config: &BackendConfig,
+        sink: EventSink,
+        stop: StopFlag,
+    ) -> Result<(), BackendError> {
+        sink.emit(BackendEvent::ProcessStopped {
+            pid: 1,
+            timestamp: 1,
+            identity: None,
+        });
+        let _ = self.release.recv();
+        let _ = self.stop_seen.send(stop.is_stop_requested());
+        Ok(())
+    }
+}
+
+/// A consumer panic unwinds the worker without joining its backend thread. That thread
+/// keeps the stop flag of the run that failed, so the next run must not clear it.
+#[test]
+fn a_restart_leaves_the_backend_of_a_failed_run_stopped() {
+    let (release, released) = mpsc::channel();
+    let (stop_seen, stop_seen_by_first_backend) = mpsc::channel();
+    let mut lingering = Some(LingeringBackend {
+        release: released,
+        stop_seen,
+    });
+    let mut builder = CollectorBuilder::new();
+    builder.config.coalesce_interval_ms = 1;
+    let mut collector = builder.build().expect("collector");
+    collector
+        .start_with(Box::new(PanickingBatchConsumer), move || {
+            lingering.take().expect("the failed run starts one backend")
+        })
+        .expect("first start");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while collector.is_running() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !collector.is_running(),
+        "on_batch panic must mark the collector stopped"
+    );
+    assert!(matches!(
+        collector.start_with(each_event(|_event| {}), scripted(Vec::new())),
+        Err(MetricsError::ThreadPanic)
+    ));
+    collector
+        .start_with(each_event(|_event| {}), scripted(Vec::new()))
+        .expect("restart after reaping panic");
+
+    release
+        .send(())
+        .expect("the first run's backend is still waiting");
+    assert!(
+        stop_seen_by_first_backend
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first run's backend reports"),
+        "a restart must not tell the failed run's backend to carry on"
+    );
+    collector.stop().expect("stop restarted collector");
+}
+
+/// Its first run returns an error, its second panics, and its third runs until stopped.
+struct FailsThenPanicsThenRuns {
+    run: u32,
+    third_started: mpsc::Sender<()>,
+}
+
+impl Backend for FailsThenPanicsThenRuns {
+    fn name(&self) -> &'static str {
+        "failing"
+    }
+
+    fn run(
+        &mut self,
+        _config: &BackendConfig,
+        _sink: EventSink,
+        stop: StopFlag,
+    ) -> Result<(), BackendError> {
+        match self.run {
+            1 => Err(BackendError::new(
+                BackendErrorKind::Io,
+                "test",
+                "synthetic failure",
+            )),
+            2 => panic!("synthetic backend panic"),
+            _ => {
+                let _ = self.third_started.send(());
+                stop.wait_timeout(Duration::from_secs(5));
+                Ok(())
+            }
+        }
+    }
+}
+
+/// A backend run that ends, by returning an error or by a panic that ends its thread with
+/// no status, is reported and restarted.
+#[test]
+fn a_failed_or_panicked_backend_run_is_reported_and_restarted() {
+    let mut builder = CollectorBuilder::new();
+    builder.config.watchdog_backoff_ms = 5;
+    builder.config.coalesce_interval_ms = 5;
+    let mut collector = builder.build().expect("collector");
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let (third_started, third_running) = mpsc::channel();
+    let mut run = 0;
+    collector
+        .start_with(
+            each_event(move |event| captured.lock().expect("event lock").push(event)),
+            move || {
+                run += 1;
+                FailsThenPanicsThenRuns {
+                    run,
+                    third_started: third_started.clone(),
+                }
+            },
+        )
+        .expect("start");
+    third_running
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the third run starts");
+    collector.stop().expect("stop");
+
+    assert_eq!(collector.backend_restarts.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        *events.lock().expect("events"),
+        [
+            "synthetic failure",
+            "backend thread exited without reporting status"
+        ]
+        .map(|detail| FlowEvent::Degraded {
+            reason: DegradeReason::SessionLost {
+                backend: "failing".to_owned(),
+                detail: detail.to_owned(),
+            },
+        })
+    );
+}
+
+/// A scripted backend that says when it is dropped, which is after its run has reported
+/// how it ended.
+struct SaysWhenDropped(ScriptedBackend, mpsc::Sender<()>);
+
+impl Backend for SaysWhenDropped {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn run(
+        &mut self,
+        config: &BackendConfig,
+        sink: EventSink,
+        stop: StopFlag,
+    ) -> Result<(), BackendError> {
+        self.0.run(config, sink, stop)
+    }
+}
+
+impl Drop for SaysWhenDropped {
+    fn drop(&mut self) {
+        let _ = self.1.send(());
+    }
+}
+
+/// A worker driven by hand on this thread, with a consumer that records what it publishes.
+fn hand_driven<B: Backend>(
+    stop: StopFlag,
+    make_backend: impl FnMut() -> B,
+) -> (Worker<impl FnMut() -> B>, Arc<Mutex<Vec<FlowEvent>>>) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&events);
+    let worker = Worker::new(
+        CollectorConfig::default(),
+        stop,
+        Arc::default(),
+        each_event(move |event| captured.lock().expect("events").push(event)),
+        make_backend,
+    );
+    (worker, events)
+}
+
+/// What a worker publishes when it is stopped with a flow open and bytes pending: idle,
+/// when it next sees the stop at the top of its loop, or busy, when it next supervises
+/// a backend that has already ended on the stop. The worker is driven step by step, so
+/// nothing depends on timing.
+fn stop_trace(busy: bool) -> Vec<FlowEvent> {
+    let key = test_key(false, 52_000);
+    let (dropped, backend_dropped) = mpsc::channel();
+    let mut backend = Some(SaysWhenDropped(
+        ScriptedBackend {
+            script: vec![opened(key, 1), traffic(key, 42, 10, 20, 2)],
+        },
+        dropped,
+    ));
+    let stop = StopFlag::new();
+    let (mut worker, events) = hand_driven(stop.clone(), move || {
+        backend.take().expect("one backend run")
+    });
+    worker.supervise();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut applied = 0;
+    while applied < 2 {
+        assert!(Instant::now() < deadline, "the backend's events arrive");
+        applied += worker.drain(usize::MAX);
+        thread::yield_now();
+    }
+    stop.stop();
+    if busy {
+        backend_dropped
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the backend ends on the stop and reports it");
+        worker.supervise();
+    }
+    worker.shut_down();
+    events.lock().expect("events").clone()
+}
+
+/// A requested stop publishes the pending bytes and leaves the flow open, with no close
+/// and no report of a lost session, whether or not the worker saw the backend end first.
+#[test]
+fn an_idle_stop_and_a_busy_stop_publish_the_same_events() {
+    let key = test_key(false, 52_000);
+    let expected = [
+        FlowEvent::Opened(key, meta(42, 1)),
+        FlowEvent::Bytes(key, delta(10, 20)),
+    ];
+    assert_eq!(stop_trace(false), expected);
+    assert_eq!(stop_trace(true), expected);
+}
+
+/// A stop that comes while a backend is being built leaves it unstarted, and reports
+/// nothing: what it would emit never arrives.
+#[test]
+fn a_stop_while_a_backend_is_built_never_runs_it() {
+    let stop = StopFlag::new();
+    let stopper = stop.clone();
+    let (mut worker, events) = hand_driven(stop, move || {
+        stopper.stop();
+        ScriptedBackend {
+            script: vec![opened(test_key(false, 52_001), 1)],
+        }
+    });
+    worker.supervise();
+    worker.shut_down();
+    assert_eq!(*events.lock().expect("events"), []);
+}
+
+fn identity(start_ts: u64) -> ProcessIdentity {
+    ProcessIdentity {
+        executable: format!("C:/process-{start_ts}.exe"),
+        name: "test".into(),
+        start_ts,
+    }
+}
+
+fn windows_cookie(value: u64) -> netmetrics_core::SocketCookie {
+    netmetrics_core::SocketCookie {
+        value,
+        source: netmetrics_core::CookieSource::WindowsCreateTimestamp,
+    }
+}
+
+fn opened(key: netmetrics_core::FlowKey, timestamp: u64) -> BackendEvent {
+    BackendEvent::Opened {
+        key,
+        pid: 42,
+        cookie: None,
+        timestamp,
+    }
+}
+
+/// One step of an engine script. Times are milliseconds into the script: the monotonic
+/// time of a drain or a timer, and the wall clock.
+enum Step {
+    /// A native event, taken by a drain at this time.
+    Event(u64, BackendEvent),
+    /// The byte-coalescing timer fires.
+    Timer(u64),
+    /// Maintenance runs at this time, with this many native events dropped so far.
+    Maintenance(u64, u64),
+    /// The backend generation ended.
+    BackendEnded,
+    /// The collector stops.
+    Stop,
+}
+
+use Step::{BackendEnded, Event, Maintenance, Stop, Timer};
+
+/// Runs `steps` through an engine with the default configuration and returns what it
+/// published, in order.
+fn trace(steps: Vec<Step>) -> Vec<FlowEvent> {
+    let mut engine = Engine::new(&CollectorConfig::default());
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut out = Vec::new();
+    for step in steps {
+        match step {
+            Event(ms, event) => engine.apply(event, at(ms), &mut || ms, &mut out),
+            Timer(ms) => engine.on_timer(at(ms), &mut out),
+            Maintenance(ms, dropped) => engine.on_maintenance(ms, || dropped, &mut out),
+            BackendEnded => {
+                engine.end_generation(&mut out);
+            }
+            Stop => engine.flush_pending(&mut out),
+        }
+    }
+    out
+}
+
+/// One of more distinct flows than one port number can tell apart.
+fn numbered_flow(index: usize) -> FlowKey {
+    FlowKey {
+        local_port: u16::try_from(index % 50_000 + 1).expect("port"),
+        remote_port: 443 + u16::try_from(index / 50_000).expect("port"),
+        ..test_key(false, 0)
+    }
+}
+
+fn meta(pid: u32, open_ts: u64) -> FlowMeta {
+    FlowMeta {
+        pid,
+        process: None,
+        open_ts,
+        cookie: None,
+    }
+}
+
+fn named(pid: u32, process: ProcessIdentity, open_ts: u64) -> FlowMeta {
+    FlowMeta {
+        process: Some(process),
+        ..meta(pid, open_ts)
+    }
+}
+
+fn traffic(key: FlowKey, pid: u32, sent: u64, received: u64, timestamp: u64) -> BackendEvent {
+    BackendEvent::Bytes {
+        key,
+        pid,
+        delta: ByteDelta { sent, received },
+        timestamp,
+        cookie: None,
+    }
+}
+
+fn closed(key: FlowKey, pid: u32, timestamp: u64) -> BackendEvent {
+    BackendEvent::Closed {
+        key,
+        pid,
+        timestamp,
+    }
+}
+
+fn started(pid: u32, identity: ProcessIdentity) -> BackendEvent {
+    BackendEvent::ProcessStarted(ProcessInfo { pid, identity })
+}
+
+fn stopped(pid: u32, timestamp: u64, identity: Option<ProcessIdentity>) -> BackendEvent {
+    BackendEvent::ProcessStopped {
+        pid,
+        timestamp,
+        identity,
+    }
+}
+
+fn delta(sent: u64, received: u64) -> ByteDelta {
+    ByteDelta { sent, received }
+}
+
+#[test]
+fn a_flow_is_attributed_and_its_bytes_coalesce_until_it_closes() {
+    let key = test_key(false, 50_000);
+    let flow = named(42, identity(1_000), 1_001);
+    assert_eq!(
+        trace(vec![
+            Event(1_000, started(42, identity(1_000))),
+            Event(1_001, opened(key, 1_001)),
+            Event(1_002, traffic(key, 42, 10, 0, 1_002)),
+            Event(1_003, traffic(key, 42, 5, 7, 1_003)),
+            Event(1_004, closed(key, 0, 1_004)),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(1_000),
+            }),
+            FlowEvent::Opened(key, flow.clone()),
+            FlowEvent::Bytes(key, delta(15, 7)),
+            FlowEvent::Closed(key, flow),
+        ]
+    );
+}
+
+/// Bytes are due one interval after the drain that took them, whatever their event
+/// timestamps say, and reversed records reach the flow they belong to.
+#[test]
+fn reversed_bytes_wait_for_their_interval_and_flush_before_the_close() {
+    let key = test_key(false, 50_004);
+    let reversed = key.reverse();
+    assert_eq!(
+        trace(vec![
+            Event(0, opened(key, 1)),
+            Event(0, traffic(reversed, 42, 3, 4, 2)),
+            Timer(249),
+            Event(300, traffic(reversed, 42, 5, 6, 3)),
+            Event(300, closed(reversed, 0, 4)),
+        ]),
+        [
+            FlowEvent::Opened(key, meta(42, 1)),
+            FlowEvent::Bytes(key, delta(8, 10)),
+            FlowEvent::Closed(key, meta(42, 1)),
+        ]
+    );
+}
+
+/// The Windows sequence: ETW opens the flow with no identity, the owner-module poller
+/// supplies the cookie one interval later, and traffic spans both.
+#[test]
+fn cookie_enrichment_republishes_the_flow_and_keeps_its_bytes() {
+    let key = test_key(false, 50_010);
+    let enriched = FlowMeta {
+        cookie: Some(windows_cookie(777)),
+        ..meta(42, 1)
+    };
+    assert_eq!(
+        trace(vec![
+            Event(0, opened(key, 1)),
+            Event(0, traffic(key, 42, 10, 20, 2)),
+            Event(
+                0,
+                BackendEvent::CookieResolved {
+                    key,
+                    pid: 42,
+                    cookie: windows_cookie(777),
+                    timestamp: 3,
+                }
+            ),
+            Event(0, traffic(key, 42, 5, 7, 4)),
+            Event(0, closed(key, 0, 5)),
+        ]),
+        [
+            FlowEvent::Opened(key, meta(42, 1)),
+            FlowEvent::Opened(key, enriched.clone()),
+            FlowEvent::Bytes(key, delta(15, 27)),
+            FlowEvent::Closed(key, enriched),
+        ]
+    );
+}
+
+#[test]
+fn bytes_from_a_known_process_open_an_attributed_flow() {
+    let key = FlowKey {
+        protocol: Protocol::Udp,
+        ..test_key(false, 50_002)
+    };
+    assert_eq!(
+        trace(vec![
+            Event(1_000, started(42, identity(1_000))),
+            Event(1_001, traffic(key, 42, 128, 0, 1_001)),
+            Stop,
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(1_000),
+            }),
+            FlowEvent::Opened(key, named(42, identity(1_000), 1_001)),
+            FlowEvent::Bytes(key, delta(128, 0)),
+        ]
+    );
+}
+
+#[test]
+fn a_late_open_republishes_the_owner_of_an_inferred_flow() {
+    let key = test_key(false, 50_003);
+    assert_eq!(
+        trace(vec![
+            Event(0, traffic(key, 0, 1, 0, 1)),
+            Event(
+                0,
+                BackendEvent::Opened {
+                    key,
+                    pid: 99,
+                    cookie: None,
+                    timestamp: 2,
+                }
+            ),
+            Stop,
+        ]),
+        [
+            FlowEvent::Opened(key, meta(0, 1)),
+            FlowEvent::Opened(key, meta(99, 1)),
+            FlowEvent::Bytes(key, delta(1, 0)),
+        ]
+    );
+}
+
+#[test]
+fn an_ended_generation_flushes_its_bytes_before_closing_its_flows() {
+    let key = test_key(false, 51_000);
+    assert_eq!(
+        trace(vec![
+            Event(0, opened(key, 1)),
+            Event(0, traffic(key, 42, 7, 3, 2)),
+            BackendEnded,
+        ]),
+        [
+            FlowEvent::Opened(key, meta(42, 1)),
+            FlowEvent::Bytes(key, delta(7, 3)),
+            FlowEvent::Closed(key, meta(42, 1)),
+        ]
+    );
+}
+
+#[test]
+fn dns_answers_are_normalized_with_a_bounded_ttl() {
+    let remote = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
+    let resolved = |pid, ttl_ms, timestamp| BackendEvent::DnsResolved {
+        pid,
+        query: "Example.TEST.".to_owned(),
+        answers: vec![remote],
+        ttl_ms,
+        timestamp,
+    };
+    let published = |attribution, ttl_ms, observed_at| FlowEvent::DnsResolvedWithMetadata {
+        attribution,
+        query: "example.test".to_owned(),
+        answers: vec![remote.to_string()],
+        ttl_ms,
+        observed_at,
+    };
+    assert_eq!(
+        trace(vec![
+            Event(0, resolved(42, 10_000, 1)),
+            // A missing lifetime gets the default, and an oversized one the cap.
+            Event(0, resolved(0, 0, 2)),
+            Event(0, resolved(42, u64::MAX, 3)),
+        ]),
+        [
+            published(DnsResolutionAttribution::Process(42), 10_000, 1),
+            published(DnsResolutionAttribution::Shared, 60_000, 2),
+            published(DnsResolutionAttribution::Process(42), 60 * 60 * 1_000, 3),
+        ]
+    );
+}
+
+/// A stale stop belongs to an earlier process with the PID, so the one running is not
+/// reported stopped and keeps naming its flows. A stop of the process running, or of one
+/// never heard of, is published.
+#[test]
+fn only_stops_of_the_process_running_or_of_an_unknown_one_are_published() {
+    let key = test_key(false, 50_031);
+    assert_eq!(
+        trace(vec![
+            Event(250, started(42, identity(200))),
+            Event(250, stopped(42, 250, Some(identity(100)))),
+            Event(250, stopped(43, 250, None)),
+            Event(300, opened(key, 300)),
+            Event(300, stopped(42, 300, Some(identity(200)))),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(200),
+            }),
+            FlowEvent::ProcessStopped {
+                pid: 43,
+                stop_ts: 250,
+            },
+            FlowEvent::Opened(key, named(42, identity(200), 300)),
+            FlowEvent::ProcessStopped {
+                pid: 42,
+                stop_ts: 300,
+            },
+        ]
+    );
+}
+
+/// The regression this guards: a stop that named a process the collector had not heard
+/// of was recorded in its own table, and consumers were told only that a PID had
+/// stopped. They could not name the process's connections, though the collector could.
+#[test]
+fn a_stop_that_first_names_a_process_publishes_its_start_before_the_stop() {
+    let key = test_key(false, 50_031);
+    // Ends before `key` in key order, the order a generation's end closes flows in.
+    let later = test_key(false, 50_030);
+    let stop = |pid| FlowEvent::ProcessStopped { pid, stop_ts: 300 };
+    let start = |pid| {
+        FlowEvent::ProcessStarted(ProcessInfo {
+            pid,
+            identity: identity(200),
+        })
+    };
+    assert_eq!(
+        trace(vec![
+            Event(300, opened(key, 250)),
+            Event(300, stopped(42, 300, Some(identity(200)))),
+            // Consumers already heard of this one: its stop repeats nothing.
+            Event(300, started(43, identity(200))),
+            Event(300, stopped(43, 300, Some(identity(200)))),
+            // A stop that names nobody has no start to publish.
+            Event(300, stopped(44, 300, None)),
+            // A flow the stopped process opened later is named by it while it is retained.
+            Event(325, opened(later, 325)),
+            BackendEnded,
+        ]),
+        [
+            FlowEvent::Opened(key, meta(42, 250)),
+            start(42),
+            stop(42),
+            start(43),
+            stop(43),
+            stop(44),
+            FlowEvent::Opened(later, named(42, identity(200), 325)),
+            FlowEvent::Closed(later, named(42, identity(200), 325)),
+            FlowEvent::Closed(key, named(42, identity(200), 250)),
+        ]
+    );
+}
+
+/// The regression this guards: a close was applied to whatever flow had its addresses.
+/// One delivered late, after a new socket had taken them, closed the new socket's flow,
+/// and the next bytes opened a third flow with no owner. Nor may a stale close name the
+/// owner of a flow it does not belong to; a close at or after the open may.
+#[test]
+fn a_close_from_before_the_flow_opened_neither_closes_it_nor_names_its_owner() {
+    let replaced = test_key(false, 50_032);
+    let unnamed = test_key(false, 50_033);
+    let named_by_close = test_key(false, 50_034);
+    let open = |key, pid, cookie: Option<u64>, timestamp| BackendEvent::Opened {
+        key,
+        pid,
+        cookie: cookie.map(windows_cookie),
+        timestamp,
+    };
+    let with_cookie = |pid, cookie, open_ts| FlowMeta {
+        cookie: Some(windows_cookie(cookie)),
+        ..meta(pid, open_ts)
+    };
+    assert_eq!(
+        trace(vec![
+            Event(0, open(replaced, 11, Some(1), 100)),
+            Event(0, open(replaced, 22, Some(2), 200)),
+            // The first socket's close, delivered after the second took its addresses.
+            Event(0, closed(replaced, 11, 150)),
+            Event(0, traffic(replaced, 0, 10, 0, 210)),
+            Event(0, open(unnamed, 0, None, 200)),
+            Event(0, closed(unnamed, 11, 150)),
+            Event(0, open(named_by_close, 0, None, 200)),
+            Event(0, closed(named_by_close, 11, 200)),
+            BackendEnded,
+        ]),
+        [
+            FlowEvent::Opened(replaced, with_cookie(11, 1, 100)),
+            FlowEvent::Closed(replaced, with_cookie(11, 1, 100)),
+            FlowEvent::Opened(replaced, with_cookie(22, 2, 200)),
+            FlowEvent::Opened(unnamed, meta(0, 200)),
+            FlowEvent::Opened(named_by_close, meta(0, 200)),
+            FlowEvent::Closed(named_by_close, meta(11, 200)),
+            FlowEvent::Bytes(replaced, delta(10, 0)),
+            FlowEvent::Closed(replaced, with_cookie(22, 2, 200)),
+            FlowEvent::Closed(unnamed, meta(0, 200)),
+        ]
+    );
+}
+
+#[test]
+fn a_delayed_open_does_not_take_the_identity_of_a_later_process() {
+    let key = test_key(false, 50_030);
+    assert_eq!(
+        trace(vec![
+            Event(200, started(42, identity(200))),
+            Event(200, opened(key, 100)),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(200),
+            }),
+            FlowEvent::Opened(key, meta(42, 100)),
+        ]
+    );
+}
+
+#[test]
+fn a_new_cookie_on_bytes_closes_the_flow_and_charges_the_new_one() {
+    let key = test_key(false, 50_020);
+    let with_cookie = |pid, cookie, open_ts| FlowMeta {
+        cookie: Some(windows_cookie(cookie)),
+        ..meta(pid, open_ts)
+    };
+    let bytes = |pid, sent, timestamp, cookie| BackendEvent::Bytes {
+        key,
+        pid,
+        delta: delta(sent, 0),
+        timestamp,
+        cookie: Some(windows_cookie(cookie)),
+    };
+    assert_eq!(
+        trace(vec![
+            Event(
+                0,
+                BackendEvent::Opened {
+                    key,
+                    pid: 42,
+                    cookie: Some(windows_cookie(1)),
+                    timestamp: 1,
+                }
+            ),
+            Event(0, bytes(42, 10, 2, 1)),
+            Event(0, bytes(43, 5, 3, 2)),
+            Event(0, closed(key, 0, 4)),
+        ]),
+        [
+            FlowEvent::Opened(key, with_cookie(42, 1, 1)),
+            FlowEvent::Bytes(key, delta(10, 0)),
+            FlowEvent::Closed(key, with_cookie(42, 1, 1)),
+            FlowEvent::Opened(key, with_cookie(43, 2, 3)),
+            FlowEvent::Bytes(key, delta(5, 0)),
+            FlowEvent::Closed(key, with_cookie(43, 2, 3)),
+        ]
+    );
+}
+
+/// A connection that stops being established is reported finishing once, and what it
+/// still receives lands on the same flow until its close. Finishing an untracked flow
+/// publishes nothing. An open on the addresses of a finishing flow is a new connection,
+/// so the old flow ends first.
+#[test]
+fn a_finishing_flow_keeps_its_bytes_until_it_closes_or_is_replaced() {
+    let closing = test_key(false, 50_021);
+    let untracked = test_key(false, 50_022);
+    let replaced = test_key(false, 50_023);
+    assert_eq!(
+        trace(vec![
+            Event(0, opened(closing, 1)),
+            Event(0, traffic(closing, 42, 0, 10, 2)),
+            Event(0, BackendEvent::Finishing { key: closing }),
+            Event(0, traffic(closing, 42, 0, 7, 4)),
+            Event(0, BackendEvent::Finishing { key: closing }),
+            Event(0, closed(closing, 0, 6)),
+            Event(0, BackendEvent::Finishing { key: untracked }),
+            Event(0, opened(replaced, 1)),
+            Event(0, BackendEvent::Finishing { key: replaced }),
+            Event(0, opened(replaced, 3)),
+        ]),
+        [
+            FlowEvent::Opened(closing, meta(42, 1)),
+            FlowEvent::Finishing(closing),
+            FlowEvent::Bytes(closing, delta(0, 17)),
+            FlowEvent::Closed(closing, meta(42, 1)),
+            FlowEvent::Opened(replaced, meta(42, 1)),
+            FlowEvent::Finishing(replaced),
+            FlowEvent::Closed(replaced, meta(42, 1)),
+            FlowEvent::Opened(replaced, meta(42, 3)),
+        ]
+    );
+}
+
+fn quick(executable: &str, start_ts: u64) -> ProcessIdentity {
+    ProcessIdentity {
+        executable: executable.into(),
+        name: "quick".into(),
+        start_ts,
+    }
+}
+
+/// A start for an older or unverified generation of a PID is not republished as the
+/// process the table holds, and does not replace it.
+#[test]
+fn a_stale_process_start_is_not_republished_as_the_current_generation() {
+    let key = test_key(false, 50_040);
+    assert_eq!(
+        trace(vec![
+            Event(21, started(42, quick("/bin/current", 20))),
+            Event(22, started(42, quick("/bin/old", 10))),
+            Event(22, started(42, quick("quick", 0))),
+            Event(22, opened(key, 22)),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: quick("/bin/current", 20),
+            }),
+            FlowEvent::Opened(key, named(42, quick("/bin/current", 20), 22)),
+        ]
+    );
+}
+
+/// A later start of the same generation keeps the path already known, and is published
+/// only while the process is retained after its exit.
+#[test]
+fn a_repeated_process_start_keeps_its_path_within_retention() {
+    let retained_until = 30 + CollectorConfig::default().process_grace_ms;
+    assert_eq!(
+        trace(vec![
+            Event(21, started(42, quick("/bin/current", 20))),
+            Event(30, stopped(42, 30, None)),
+            Event(50, started(42, quick("quick", 20))),
+            Event(retained_until + 1, started(42, quick("/bin/current", 20))),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: quick("/bin/current", 20),
+            }),
+            FlowEvent::ProcessStopped {
+                pid: 42,
+                stop_ts: 30,
+            },
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: quick("/bin/current", 20),
+            }),
+        ]
+    );
+}
+
+/// Each maintenance reports the native events dropped and the flows evicted since the
+/// last report, once: re-reporting unchanged counts on every turn would amplify overload.
+#[test]
+fn maintenance_reports_each_loss_once() {
+    let overflow = |dropped| FlowEvent::Degraded {
+        reason: DegradeReason::BufferOverflow { dropped },
+    };
+    let eviction = |evicted| FlowEvent::Degraded {
+        reason: DegradeReason::CapacityExceeded { evicted },
+    };
+    let mut steps: Vec<_> = (0..MAX_FLOWS + 2)
+        .map(|index| Event(0, opened(numbered_flow(index), 1)))
+        .collect();
+    steps.extend([
+        Maintenance(1, 35),
+        Maintenance(2, 35),
+        Event(3, opened(numbered_flow(MAX_FLOWS + 2), 1)),
+        Maintenance(3, 100),
+    ]);
+
+    let opens = |range: std::ops::Range<usize>| {
+        range.map(|index| FlowEvent::Opened(numbered_flow(index), meta(42, 1)))
+    };
+    let evicting = |index: usize| {
+        [
+            FlowEvent::Closed(numbered_flow(index - MAX_FLOWS), meta(42, 1)),
+            FlowEvent::Opened(numbered_flow(index), meta(42, 1)),
+        ]
+    };
+    let mut expected: Vec<_> = opens(0..MAX_FLOWS).collect();
+    expected.extend(evicting(MAX_FLOWS));
+    expected.extend(evicting(MAX_FLOWS + 1));
+    expected.extend([overflow(35), eviction(2)]);
+    expected.extend(evicting(MAX_FLOWS + 2));
+    expected.extend([overflow(65), eviction(1)]);
+    assert!(trace(steps) == expected, "the trace differs");
+}

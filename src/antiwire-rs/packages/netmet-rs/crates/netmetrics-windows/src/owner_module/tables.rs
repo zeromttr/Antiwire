@@ -5,6 +5,7 @@ use super::{
     insert_udp_bind,
 };
 use netmetrics_core::{FlowKey, LocalEndpoint, Protocol, SocketOwnerSnapshot, TcpState};
+use netmetrics_sys::{SocketScan, requested_protocols};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, PoisonError};
@@ -482,15 +483,14 @@ static TCP_TABLE_BUFFERS: Mutex<(AlignedBuffer, AlignedBuffer)> =
 static UDP_TABLE_BUFFERS: Mutex<(AlignedBuffer, AlignedBuffer)> =
     Mutex::new((AlignedBuffer::new(), AlignedBuffer::new()));
 
-fn insert_tcp_owners(owners: &mut SocketOwnerSnapshot) {
-    // A failed read leaves TCP out of the snapshot.
-    let _ = with_rows(
+fn insert_tcp_owners(owners: &mut SocketOwnerSnapshot) -> Result<(), String> {
+    with_rows(
         &TCP_TABLE_BUFFERS,
         |rows4: &[MIB_TCPROW_OWNER_MODULE], rows6: &[MIB_TCP6ROW_OWNER_MODULE]| {
             insert_tcp_rows(owners, rows4);
             insert_tcp_rows(owners, rows6);
         },
-    );
+    )
 }
 
 /// Adds each connection among `rows` by its tuple, and each listener by its local bind.
@@ -504,9 +504,8 @@ fn insert_tcp_rows<R: TcpRow + CreatedRow>(owners: &mut SocketOwnerSnapshot, row
     }
 }
 
-fn insert_udp_owners(owners: &mut SocketOwnerSnapshot) {
-    // A failed read leaves UDP out of the snapshot.
-    let _ = with_rows(
+fn insert_udp_owners(owners: &mut SocketOwnerSnapshot) -> Result<(), String> {
+    with_rows(
         &UDP_TABLE_BUFFERS,
         |rows4: &[MIB_UDPROW_OWNER_MODULE], rows6: &[MIB_UDP6ROW_OWNER_MODULE]| {
             let endpoints = rows4
@@ -523,7 +522,7 @@ fn insert_udp_owners(owners: &mut SocketOwnerSnapshot) {
                 );
             }
         },
-    );
+    )
 }
 
 /// Owners of `protocol`'s sockets only.
@@ -533,20 +532,29 @@ fn insert_udp_owners(owners: &mut SocketOwnerSnapshot) {
 /// reading half the tables or fewer: a UDP scan skips the TCP tables, which
 /// cost twice as much as the UDP ones.
 pub(crate) fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
-    let mut owners = SocketOwnerSnapshot::default();
-    match protocol {
-        Protocol::Tcp => insert_tcp_owners(&mut owners),
-        Protocol::Udp => insert_udp_owners(&mut owners),
-    }
-    owners
+    socket_owner_scan(Some(protocol)).owners
 }
 
 /// TCP 5-tuple, TCP listener, and UDP bind owners from the IP Helper owner-module tables.
 pub(crate) fn socket_owner_snapshot() -> SocketOwnerSnapshot {
-    let mut owners = SocketOwnerSnapshot::default();
-    insert_tcp_owners(&mut owners);
-    insert_udp_owners(&mut owners);
-    owners
+    socket_owner_scan(None).owners
+}
+
+/// The owners in every protocol's tables, or only in `only`'s, and the protocols whose
+/// tables could not be read. Each protocol reads both its families, and a failure of
+/// either fails the protocol and leaves its sockets out.
+pub(crate) fn socket_owner_scan(only: Option<Protocol>) -> SocketScan {
+    let mut scan = SocketScan::default();
+    for protocol in requested_protocols(only) {
+        let read = match protocol {
+            Protocol::Tcp => insert_tcp_owners(&mut scan.owners),
+            Protocol::Udp => insert_udp_owners(&mut scan.owners),
+        };
+        if read.is_err() {
+            scan.failed.push(protocol);
+        }
+    }
+    scan
 }
 
 pub(super) fn ingest_tcp<R: TcpRow + CreatedRow>(rows: &[R], map: &mut HashMap<FlowKey, TcpSeen>) {

@@ -30,7 +30,8 @@ mod macos;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    MacosBackend, active_socket_count, socket_owner_snapshot, socket_owner_snapshot_for,
+    MacosBackend, active_socket_count, socket_owner_scan, socket_owner_snapshot,
+    socket_owner_snapshot_for,
 };
 
 /// Returns true when `name` is safe to pass as an `ifconfig` operand.

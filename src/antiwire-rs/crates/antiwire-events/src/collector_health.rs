@@ -32,9 +32,6 @@ pub struct CollectorHealth {
     /// Why the collector is polling socket snapshots instead of its native source, if it is.
     /// Cleared when the native source is back.
     fallback: Mutex<Option<String>>,
-    /// Why byte counts were dropped between the collector and the tracker, if any were.
-    /// Never cleared: those bytes are missing from the totals for good.
-    dropped_bytes: Mutex<Option<String>>,
     /// Why local persistence is failing, if it is. Cleared on recovery.
     store: Mutex<Option<String>>,
     /// Why recorded events are being shed, if they are. Kept apart from `store` so the
@@ -97,21 +94,9 @@ impl CollectorHealth {
 
     /// Clears a snapshot fallback after the collector's native source is back.
     ///
-    /// Leaves a missing privilege and dropped byte counts in place: neither is undone by the
-    /// source coming back.
+    /// Leaves a missing privilege in place: the source coming back does not grant it.
     pub fn clear_snapshot_fallback(&self) {
         *self.fallback.lock() = None;
-    }
-
-    /// Records that byte counts were dropped on their way from the collector, so traffic
-    /// totals are lower than the real volume.
-    ///
-    /// Never cleared: the dropped counts are not recovered.
-    pub fn mark_bytes_dropped(&self, detail: impl Into<String>) {
-        let mut current = self.dropped_bytes.lock();
-        if current.is_none() {
-            *current = Some(detail.into());
-        }
     }
 
     /// Records that observed traffic cannot be written to the local database.
@@ -175,13 +160,12 @@ impl CollectorHealth {
     /// while they last. The collector's faults are next, a missing privilege first: the user
     /// can act on it, and it is the cause of the fallback that usually follows it. All of
     /// those outrank a store or shed fault, which usually clear themselves.
-    fn by_priority(&self) -> [&Mutex<Option<String>>; 7] {
+    fn by_priority(&self) -> [&Mutex<Option<String>>; 6] {
         [
             &self.tracker,
             &self.stalled,
             &self.elevation,
             &self.fallback,
-            &self.dropped_bytes,
             &self.store,
             &self.shed,
         ]
@@ -228,21 +212,14 @@ mod tests {
         assert_eq!(health.detail(), "snapshot only again");
     }
 
-    /// The source coming back neither grants the privilege nor recovers dropped counts.
+    /// The source coming back does not grant the privilege.
     #[test]
-    fn clearing_the_fallback_leaves_a_missing_privilege_and_dropped_bytes_alone() {
+    fn clearing_the_fallback_leaves_a_missing_privilege_alone() {
         let health = CollectorHealth::default();
         health.mark_collector_needs_elevation("needs Administrator");
         health.mark_snapshot_fallback("snapshot only");
         health.clear_snapshot_fallback();
         assert_eq!(health.detail(), "needs Administrator");
-
-        let health = CollectorHealth::default();
-        health.mark_bytes_dropped("some bytes were not counted");
-        health.mark_snapshot_fallback("snapshot only");
-        health.clear_snapshot_fallback();
-        assert!(!health.byte_accounting_available());
-        assert_eq!(health.detail(), "some bytes were not counted");
     }
 
     /// A store outage is transient, so its report has to be retractable — otherwise a

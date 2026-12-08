@@ -23,10 +23,11 @@ pub use netmetrics_core::SocketCount;
 /// - macOS lists sockets by the descriptors processes hold, so it does not count. A socket
 ///   that several descriptors refer to counts once.
 ///
-/// Prefers a fresh count published by the collector's last successful TCP
-/// owner-table poll. Stale or missing samples walk the platform table.
-/// Acquisition failure keeps last-known and marks it stale when one exists,
-/// and is unavailable rather than a valid zero when nothing has been sampled.
+/// Only Windows reuses a count: a fresh one, from the collector's last successful TCP
+/// owner-table poll or an earlier call, is returned as it is, and a stale or missing one
+/// walks the table. Linux and macOS walk the table in every call. On every platform a
+/// failed walk reports the last count known as stale, or unavailable rather than a valid
+/// zero when nothing has been counted yet.
 #[must_use]
 pub fn active_connection_count() -> SocketCount {
     platform_active_socket_count()

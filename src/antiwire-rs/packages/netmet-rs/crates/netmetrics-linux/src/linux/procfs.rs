@@ -2,6 +2,7 @@
 
 use crate::tcp_state;
 use netmetrics_core::{FlowKey, LocalEndpoint, Protocol, SocketOwnerSnapshot, TcpState};
+use netmetrics_sys::{SocketScan, requested_protocols};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -43,7 +44,7 @@ fn count_established_tcp_connections(net_root: &Path) -> io::Result<u32> {
 
 /// Point-in-time TCP 5-tuple, TCP listener and UDP bind owners from `/proc/net`.
 pub fn socket_owner_snapshot() -> SocketOwnerSnapshot {
-    socket_owners(None)
+    socket_owner_scan(None).owners
 }
 
 /// Owners of `protocol`'s sockets only, read from that protocol's `/proc/net` tables.
@@ -51,15 +52,21 @@ pub fn socket_owner_snapshot() -> SocketOwnerSnapshot {
 /// A lookup by local endpoint only ever matches rows of its own protocol, so it gets the
 /// same answer from this as from [`socket_owner_snapshot`].
 pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
-    socket_owners(Some(protocol))
+    socket_owner_scan(Some(protocol)).owners
 }
 
-fn socket_owners(protocol: Option<Protocol>) -> SocketOwnerSnapshot {
-    let inode_pids = inode_pid_map(Path::new("/proc"));
-    read_socket_owners(Path::new("/proc/net"), &inode_pids, protocol).unwrap_or_default()
+/// Owners of every socket, or only of `only`'s, and the protocols whose tables could not
+/// be read. A walk of `/proc` that fails reads no protocol.
+pub fn socket_owner_scan(only: Option<Protocol>) -> SocketScan {
+    match inode_pid_map(Path::new("/proc")) {
+        Ok(inode_pids) => read_socket_owners(Path::new("/proc/net"), &inode_pids, only),
+        Err(_) => SocketScan::failed(only),
+    }
 }
 
-/// Owners of the sockets under `net_root`, or only of `protocol`'s.
+/// Owners of the sockets under `net_root`, or only of `only`'s, each protocol read on its
+/// own: one with no readable table, or whose tables fail to read
+/// ([`for_each_socket_row`]), is failed, and the other's owners are kept.
 ///
 /// A TCP connection names its owner whatever its state: a connection's first packets
 /// leave in `SYN_SENT`, before it is a flow. A row with inode zero names no
@@ -68,27 +75,35 @@ fn socket_owners(protocol: Option<Protocol>) -> SocketOwnerSnapshot {
 fn read_socket_owners(
     net_root: &Path,
     inode_pids: &HashMap<u64, u32>,
-    protocol: Option<Protocol>,
-) -> io::Result<SocketOwnerSnapshot> {
-    let mut snapshot = SocketOwnerSnapshot::default();
-    for_each_socket_row(net_root, protocol, |row| {
-        let pid = inode_pids.get(&row.inode).copied().unwrap_or(0);
-        match row.protocol {
-            Protocol::Tcp => {
-                if let Some(key) = row.connected_key() {
-                    snapshot.insert_tcp(key, pid);
-                } else if let Some(endpoint) = row.listening_endpoint() {
-                    snapshot.insert_tcp_listener(endpoint, pid);
+    only: Option<Protocol>,
+) -> SocketScan {
+    let mut scan = SocketScan::default();
+    for protocol in requested_protocols(only) {
+        let owners = &mut scan.owners;
+        let read = for_each_socket_row(net_root, Some(protocol), |row| {
+            let pid = inode_pids.get(&row.inode).copied().unwrap_or(0);
+            match row.protocol {
+                Protocol::Tcp => {
+                    if let Some(key) = row.connected_key() {
+                        owners.insert_tcp(key, pid);
+                    } else if let Some(endpoint) = row.listening_endpoint() {
+                        owners.insert_tcp_listener(endpoint, pid);
+                    }
+                }
+                Protocol::Udp => {
+                    if let Some(endpoint) = row.bound_endpoint() {
+                        owners.insert_udp(endpoint, pid);
+                    }
                 }
             }
-            Protocol::Udp => {
-                if let Some(endpoint) = row.bound_endpoint() {
-                    snapshot.insert_udp(endpoint, pid);
-                }
-            }
+        });
+        // A missing family is skipped while the other's table is read; with neither, the
+        // protocol has no table to read. A failed read visited none of its rows.
+        if !matches!(read, Ok(tables) if tables > 0) {
+            scan.failed.push(protocol);
         }
-    })?;
-    Ok(snapshot)
+    }
+    scan
 }
 
 /// Reads every flow the tables list ([`SocketRow::flow_key`]) as `(pid, inode)`.
@@ -119,33 +134,38 @@ pub(super) fn read_proc_flows(
 }
 
 /// Parses every row of `tcp`, `tcp6`, `udp`, and `udp6` under `net_root`, or only `only`'s
-/// two tables. A missing file is skipped, since a kernel without IPv6 has no `tcp6`.
+/// two tables, and returns how many tables it read. A missing file is skipped, since a
+/// kernel without IPv6 has no `tcp6`. Both of a protocol's tables are read before either
+/// is visited, so a protocol whose read fails has none of its rows visited.
 fn for_each_socket_row(
     net_root: &Path,
     only: Option<Protocol>,
     mut visit: impl FnMut(SocketRow),
-) -> io::Result<()> {
-    for (name, protocol, ipv6) in [
-        ("tcp", Protocol::Tcp, false),
-        ("tcp6", Protocol::Tcp, true),
-        ("udp", Protocol::Udp, false),
-        ("udp6", Protocol::Udp, true),
-    ] {
-        if only.is_some_and(|only| only != protocol) {
-            continue;
-        }
-        let contents = match fs::read_to_string(net_root.join(name)) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error),
+) -> io::Result<usize> {
+    let mut tables = 0;
+    for protocol in requested_protocols(only) {
+        let names = match protocol {
+            Protocol::Tcp => [("tcp", false), ("tcp6", true)],
+            Protocol::Udp => [("udp", false), ("udp6", true)],
         };
-        for line in contents.lines().skip(1) {
-            if let Some(row) = SocketRow::parse(line, protocol, ipv6) {
-                visit(row);
+        let mut read = Vec::with_capacity(names.len());
+        for (name, ipv6) in names {
+            match fs::read_to_string(net_root.join(name)) {
+                Ok(contents) => read.push((contents, ipv6)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        tables += read.len();
+        for (contents, ipv6) in read {
+            for line in contents.lines().skip(1) {
+                if let Some(row) = SocketRow::parse(line, protocol, ipv6) {
+                    visit(row);
+                }
             }
         }
     }
-    Ok(())
+    Ok(tables)
 }
 
 /// One line of a `/proc/net` socket table.
@@ -251,11 +271,15 @@ fn parse_endpoint(value: &str, ipv6: bool) -> Option<(IpAddr, u16)> {
     }
 }
 
-pub(super) fn inode_pid_map(proc_root: &Path) -> HashMap<u64, u32> {
+/// The process holding each socket inode, from the descriptors under `proc_root`.
+///
+/// # Errors
+///
+/// Returns why `proc_root` could not be listed. A process whose descriptors cannot be read,
+/// such as one that exited during the walk, is skipped.
+pub(super) fn inode_pid_map(proc_root: &Path) -> io::Result<HashMap<u64, u32>> {
     let mut result = HashMap::new();
-    let Ok(entries) = fs::read_dir(proc_root) else {
-        return result;
-    };
+    let entries = fs::read_dir(proc_root)?;
     for entry in entries.flatten() {
         let Some(pid) = entry
             .file_name()
@@ -284,7 +308,7 @@ pub(super) fn inode_pid_map(proc_root: &Path) -> HashMap<u64, u32> {
             record_inode_owner(&mut result, inode, pid);
         }
     }
-    result
+    Ok(result)
 }
 
 /// Whether a procfs flow row should be reported as an open.

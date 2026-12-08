@@ -3,14 +3,6 @@
 use crate::platform;
 use netmetrics_core::{Protocol, SocketOwnerSnapshot};
 
-/// Captures TCP 5-tuple, TCP listener and UDP bind owners without using the collector
-/// event stream. Windows scans one protocol at a time, so only a test reads every table there.
-#[cfg(any(not(windows), test))]
-#[must_use]
-pub(crate) fn socket_owner_snapshot() -> SocketOwnerSnapshot {
-    platform::socket_owner_snapshot()
-}
-
 /// Owners of `protocol`'s sockets: TCP 5-tuples and listeners, or UDP binds, read without
 /// using the collector event stream. A lookup by local endpoint matches only rows of its
 /// own protocol, so it answers as it would from a snapshot of every table while reading
@@ -22,7 +14,8 @@ pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::{socket_owner_snapshot, socket_owner_snapshot_for};
+    use super::socket_owner_snapshot_for;
+    use crate::platform::socket_owner_snapshot;
     use netmetrics_core::{FlowKey, LocalEndpoint, Ownership, Protocol};
     use std::net::{IpAddr, Ipv4Addr};
 

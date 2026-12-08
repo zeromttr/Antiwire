@@ -165,7 +165,7 @@ fn socket_tables() -> std::path::PathBuf {
 fn a_listener_owns_inbound_connections_that_left_the_table() {
     let root = socket_tables();
     let inode_pids = HashMap::from([(100, 41), (200, 42), (300, 43)]);
-    let snapshot = read_socket_owners(&root, &inode_pids, None).expect("socket owners");
+    let snapshot = read_socket_owners(&root, &inode_pids, None).owners;
     fs::remove_dir_all(&root).expect("remove table directory");
 
     let inbound = FlowKey {
@@ -194,8 +194,8 @@ fn a_listener_owns_inbound_connections_that_left_the_table() {
 fn a_protocol_snapshot_reads_only_that_protocols_tables() {
     let root = socket_tables();
     let inode_pids = HashMap::from([(100, 41), (200, 42), (300, 43)]);
-    let tcp = read_socket_owners(&root, &inode_pids, Some(Protocol::Tcp)).expect("tcp owners");
-    let udp = read_socket_owners(&root, &inode_pids, Some(Protocol::Udp)).expect("udp owners");
+    let tcp = read_socket_owners(&root, &inode_pids, Some(Protocol::Tcp)).owners;
+    let udp = read_socket_owners(&root, &inode_pids, Some(Protocol::Udp)).owners;
     fs::remove_dir_all(&root).expect("remove table directory");
 
     let resolver = LocalEndpoint {
@@ -223,6 +223,37 @@ fn a_protocol_snapshot_reads_only_that_protocols_tables() {
         udp.local_endpoint_owner(Protocol::Tcp, listener),
         netmetrics_core::Ownership::NotFound,
         "a UDP scan reads no TCP table"
+    );
+}
+
+/// A protocol none of whose tables can be read fails, and only that protocol: the fixture
+/// has no `tcp6` or `udp6`, which is no failure while the other family's table is read.
+#[test]
+fn a_protocol_without_a_readable_table_fails_alone() {
+    let resolver = LocalEndpoint {
+        address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        port: 53,
+    };
+    let inode_pids = HashMap::from([(100, 41), (200, 42), (300, 43)]);
+    let root = socket_tables();
+    let both = read_socket_owners(&root, &inode_pids, None);
+    fs::remove_file(root.join("tcp")).expect("remove tcp table");
+    let missing = read_socket_owners(&root, &inode_pids, None);
+    fs::create_dir(root.join("tcp")).expect("put a directory where the tcp table was");
+    let unreadable = read_socket_owners(&root, &inode_pids, None);
+    fs::remove_dir_all(&root).expect("remove table directory");
+
+    assert_eq!(both.failed, []);
+    for scan in [missing, unreadable] {
+        assert_eq!(scan.failed, [Protocol::Tcp]);
+        assert_eq!(
+            scan.owners.local_endpoint_owner(Protocol::Udp, resolver),
+            netmetrics_core::Ownership::Resolved(43)
+        );
+    }
+    assert!(
+        inode_pid_map(&root).is_err(),
+        "a /proc that cannot be listed is a failed walk"
     );
 }
 
@@ -275,7 +306,7 @@ fn dual_stack_rows_own_their_ipv4_endpoints() {
         (500, 45),
         (600, 46),
     ]);
-    let snapshot = read_socket_owners(&root, &inode_pids, None).expect("socket owners");
+    let snapshot = read_socket_owners(&root, &inode_pids, None).owners;
     fs::remove_dir_all(&root).expect("remove table directory");
 
     let connection = FlowKey {
@@ -382,7 +413,7 @@ fn only_established_connections_become_flows() {
         (600, 52),
     ]);
     let flows = read_proc_flows(&root, &inode_pids).expect("flows");
-    let owners = read_socket_owners(&root, &inode_pids, None).expect("socket owners");
+    let owners = read_socket_owners(&root, &inode_pids, None).owners;
     fs::remove_dir_all(&root).expect("remove table directory");
 
     let client = |port| FlowKey {

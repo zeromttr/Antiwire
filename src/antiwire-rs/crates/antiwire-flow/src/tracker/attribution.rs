@@ -14,7 +14,7 @@ use crate::store::FlowStore;
 use crate::system_services;
 use antiwire_store::ConnectionLogAttribution;
 use antiwire_tuning::UNKNOWN_SOCKET_ATTRIBUTION_DELAY;
-use netmetrics::owner_cache::{CachedSnapshot, Wait};
+use netmetrics::owner_cache::{CachedSnapshot, Pending, Wait};
 use netmetrics::SocketOwnerCache;
 use netmetrics_core::{
     CookieSource, FlowKey, FlowMeta, ProcessIdentity, Protocol, SocketCookie, SocketOwnerSnapshot,
@@ -404,7 +404,7 @@ impl<S: FlowStore> FlowTracker<S> {
         &self,
         flow: &mut ActiveFlow,
         key: &FlowKey,
-        snapshot: &SocketOwnerSnapshot,
+        snapshot: Option<&SocketOwnerSnapshot>,
         force: bool,
     ) {
         if !needs_socket_attribution(flow) {
@@ -415,9 +415,10 @@ impl<S: FlowStore> FlowTracker<S> {
         }
 
         self.maybe_attempt_port_cache_attribution(flow, key);
-        if !needs_socket_attribution(flow) {
+        // An unavailable table is no attempt: the flow is looked up again next pass.
+        let Some(snapshot) = snapshot.filter(|_| needs_socket_attribution(flow)) else {
             return;
-        }
+        };
 
         if !force {
             if !should_retry_socket_lookup(flow) {
@@ -484,7 +485,8 @@ impl<S: FlowStore> FlowTracker<S> {
         }
     }
 
-    /// `protocol`'s socket owners from `tables`, read on first use.
+    /// `protocol`'s socket owners from `tables`, read on first use, or `None` when
+    /// the host's tables for it could not be read.
     ///
     /// Callers gate this behind [`needs_socket_attribution`]: a read can scan the
     /// host's entire socket table (or every `/proc` FD on Linux), so it must never
@@ -500,7 +502,7 @@ impl<S: FlowStore> FlowTracker<S> {
         &self,
         tables: &'t SocketTables,
         protocol: Protocol,
-    ) -> &'t SocketOwnerSnapshot {
+    ) -> Option<&'t SocketOwnerSnapshot> {
         tables.get(protocol, || {
             #[cfg(test)]
             self.socket_snapshot_calls.fetch_add(1, Ordering::Relaxed);
@@ -648,6 +650,8 @@ enum Table {
     Cached(Arc<CachedSnapshot>),
     /// Scanned directly because the cache could not answer in time.
     Scanned(SocketOwnerSnapshot),
+    /// The cache's scan could not read the protocol's tables.
+    Unavailable,
 }
 
 impl SocketTables {
@@ -670,8 +674,10 @@ impl SocketTables {
         ))
     }
 
-    /// `protocol`'s owners, read on first use, when `on_read` is called.
-    fn get(&self, protocol: Protocol, on_read: impl FnOnce()) -> &SocketOwnerSnapshot {
+    /// `protocol`'s owners, read on first use, when `on_read` is called, or `None`
+    /// when the host's tables for it could not be read. A table the cache could not
+    /// scan in time is scanned directly.
+    fn get(&self, protocol: Protocol, on_read: impl FnOnce()) -> Option<&SocketOwnerSnapshot> {
         let cell = match protocol {
             Protocol::Tcp => &self.tcp,
             Protocol::Udp => &self.udp,
@@ -683,12 +689,14 @@ impl SocketTables {
                 .map_or(Wait::Never, Wait::Until);
             match SocketOwnerCache::shared().snapshot_since(protocol, self.since, wait) {
                 Ok(snapshot) => Table::Cached(snapshot),
+                Err(Pending::ScanFailed) => Table::Unavailable,
                 Err(_) => Table::Scanned(netmetrics::socket_owner_snapshot_for(protocol)),
             }
         });
         match table {
-            Table::Cached(snapshot) => snapshot.owners(),
-            Table::Scanned(owners) => owners,
+            Table::Cached(snapshot) => Some(snapshot.owners()),
+            Table::Scanned(owners) => Some(owners),
+            Table::Unavailable => None,
         }
     }
 }

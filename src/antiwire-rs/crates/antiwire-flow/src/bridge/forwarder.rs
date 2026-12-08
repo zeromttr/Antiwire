@@ -6,15 +6,12 @@
 //! and anything else that finds the queue full makes the collector wait for
 //! room, as it did before the queue existed. Lifecycle events are never
 //! discarded, because a lost open or close leaves the tracker with a flow it
-//! cannot account for. Downstream, [`BridgeConsumer`] can still shed byte
-//! deltas when the tracker's channel stays full past its key cap; it reports
-//! that to collector health.
+//! cannot account for.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use antiwire_events::CollectorHealth;
 use netmetrics::FlowConsumer;
 use netmetrics_core::{ByteDelta, FlowEvent, FlowKey};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -156,21 +153,14 @@ pub(super) struct CollectorForwarder {
 }
 
 impl CollectorForwarder {
-    pub(super) fn new(
-        tx: mpsc::Sender<FlowEvent>,
-        collector_health: Option<Arc<CollectorHealth>>,
-    ) -> std::io::Result<Self> {
+    pub(super) fn new(tx: mpsc::Sender<FlowEvent>) -> std::io::Result<Self> {
         let capacity = antiwire_tuning::FLOW_ACTIVE_FLOWS_HARD_CAP
             .saturating_mul(2)
             .max(1024);
-        Self::with_capacity(tx, capacity, collector_health)
+        Self::with_capacity(tx, capacity)
     }
 
-    fn with_capacity(
-        tx: mpsc::Sender<FlowEvent>,
-        capacity: usize,
-        collector_health: Option<Arc<CollectorHealth>>,
-    ) -> std::io::Result<Self> {
+    fn with_capacity(tx: mpsc::Sender<FlowEvent>, capacity: usize) -> std::io::Result<Self> {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::new(capacity)),
             ready: Condvar::new(),
@@ -181,7 +171,7 @@ impl CollectorForwarder {
             .name("antiwire-flow-forward".into())
             .spawn(move || {
                 let _close = CloseOnExit(Arc::clone(&worker_shared));
-                let mut consumer = BridgeConsumer::new(tx).reporting_to(collector_health);
+                let mut consumer = BridgeConsumer::new(tx);
                 loop {
                     let mut batch = {
                         let mut queue = worker_shared.queue.lock();
@@ -244,7 +234,7 @@ mod tests {
     #[test]
     fn collector_stays_nonblocking_and_final_bytes_precede_close() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut forwarder = CollectorForwarder::with_capacity(tx, 16, None).unwrap();
+        let mut forwarder = CollectorForwarder::with_capacity(tx, 16).unwrap();
         let started = Instant::now();
         for _ in 0..1000 {
             forwarder.on_batch(&mut vec![FlowEvent::Bytes(
@@ -384,7 +374,7 @@ mod tests {
     #[test]
     fn a_burst_larger_than_the_queue_loses_no_lifecycle_event() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut forwarder = CollectorForwarder::with_capacity(tx, 4, None).unwrap();
+        let mut forwarder = CollectorForwarder::with_capacity(tx, 4).unwrap();
         let receiver = std::thread::spawn(move || {
             let mut ports = Vec::new();
             while let Some(event) = rx.blocking_recv() {

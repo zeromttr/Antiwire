@@ -1,4 +1,4 @@
-use crate::collector::{BackendFactory, Collector};
+use crate::collector::Collector;
 use netmetrics_core::MetricsError;
 
 /// What one collector is built with.
@@ -59,7 +59,6 @@ impl CollectorConfig {
 #[must_use = "a collector builder has no effect until build() is called"]
 pub struct CollectorBuilder {
     pub(crate) config: CollectorConfig,
-    pub(crate) backend_factory: Option<BackendFactory>,
 }
 
 impl std::fmt::Debug for CollectorBuilder {
@@ -76,7 +75,6 @@ impl CollectorBuilder {
     pub(crate) fn new() -> Self {
         Self {
             config: CollectorConfig::default(),
-            backend_factory: None,
         }
     }
 
@@ -121,7 +119,7 @@ impl CollectorBuilder {
     /// Returns [`MetricsError::InvalidConfig`] when an interval is zero.
     pub fn build(self) -> Result<Collector, MetricsError> {
         self.config.validate()?;
-        Ok(Collector::new(self.config, self.backend_factory))
+        Ok(Collector::new(self.config))
     }
 }
 
