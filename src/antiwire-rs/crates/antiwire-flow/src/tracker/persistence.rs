@@ -2,8 +2,8 @@
 
 use super::attribution::is_unowned;
 use super::lifecycle::event_or_receipt_ms;
+use super::ActiveFlow;
 use super::FlowTracker;
-use super::{ActiveFlow, AttributionVersion};
 use crate::store::FlowStore;
 use crate::timestamps::unix_ms;
 use crate::Result;
@@ -32,7 +32,6 @@ impl<S: FlowStore> FlowTracker<S> {
     /// Returns the store failure when the connection-log or re-attribution write is
     /// rejected. The affected records stay queued for the next attempt.
     pub fn flush(&self) -> Result<bool> {
-        let _persist = self.persistence_gate.lock();
         let attributions = self.flush_attributions();
         let logs = self.flush_pending_logs();
         match (attributions, logs) {
@@ -243,10 +242,9 @@ impl<S: FlowStore> FlowTracker<S> {
 
     #[expect(
         clippy::too_many_lines,
-        reason = "attribution, enrichment, and validated byte checkpoints share one persistence pass"
+        reason = "attribution, enrichment, and byte checkpoints share one persistence pass"
     )]
     fn persist_active_flows(&self, defer_unknown: bool) -> Result<bool> {
-        let _persist = self.persistence_gate.lock();
         let attributions: Vec<(FlowKey, ConnectionLogAttribution)> = self
             .active
             .lock()
@@ -358,7 +356,6 @@ impl<S: FlowStore> FlowTracker<S> {
                 flow.bytes_received,
                 log.app_id,
                 accepted_domain,
-                AttributionVersion::capture(&flow),
                 looked_up,
             ));
             // Enrichment uses lifetime totals to distinguish transferred traffic
@@ -370,53 +367,34 @@ impl<S: FlowStore> FlowTracker<S> {
 
         let mut planned = batch.into_iter().zip(flushed);
         loop {
-            let chunk: Vec<_> = planned.by_ref().take(128).collect();
-            if chunk.is_empty() {
+            let (logs, checkpoints): (Vec<_>, Vec<_>) = planned.by_ref().take(128).unzip();
+            if logs.is_empty() {
                 break;
             }
-            // Resolve and enrich off the lifecycle gate, then validate the session
-            // before writing. Only this bounded transaction excludes open/close.
-            let gate = self.flush_gate.lock();
-            let mut logs = Vec::with_capacity(chunk.len());
-            let mut checkpoints = Vec::with_capacity(chunk.len());
+            self.store.insert_batch(&logs)?;
+            touched_store = true;
             {
-                let active = self.active.lock();
-                for (log, checkpoint) in chunk {
-                    if active
-                        .get(&checkpoint.0)
-                        .is_some_and(|flow| checkpoint.5.matches(flow))
-                    {
-                        logs.push(log);
-                        checkpoints.push(checkpoint);
-                    }
-                }
-            }
-            if !logs.is_empty() {
-                self.store.insert_batch(&logs)?;
-                touched_store = true;
                 let mut active = self.active.lock();
-                for (key, sent, received, app_id, domain, version, looked_up) in checkpoints {
-                    if let Some(flow) = active
-                        .get_mut(&key)
-                        .filter(|flow| flow.conn_id == version.conn_id)
-                    {
-                        if let Some(naming) = looked_up {
-                            flow.name_lookup.made(version.pid, version.app_id, naming);
-                        }
-                        flow.persisted_sent = sent;
-                        flow.persisted_received = received;
-                        // Only the write that creates a row gives it an
-                        // owner. A later one leaves the owner alone, so a
-                        // correction the store has not taken is still owed.
-                        if !flow.db_row_created {
-                            flow.db_row_created = true;
-                            flow.persisted_app_id = app_id;
-                        }
-                        flow.persisted_domain = domain;
+                for (key, sent, received, app_id, domain, looked_up) in checkpoints {
+                    let Some(flow) = active.get_mut(&key) else {
+                        continue;
+                    };
+                    if let Some(naming) = looked_up {
+                        let (pid, owner) = (flow.pid, flow.app_id);
+                        flow.name_lookup.made(pid, owner, naming);
                     }
+                    flow.persisted_sent = sent;
+                    flow.persisted_received = received;
+                    // Only the write that creates a row gives it an owner. A
+                    // later one leaves the owner alone, so a correction the
+                    // store has not taken is still owed.
+                    if !flow.db_row_created {
+                        flow.db_row_created = true;
+                        flow.persisted_app_id = app_id;
+                    }
+                    flow.persisted_domain = domain;
                 }
             }
-            drop(gate);
             std::thread::yield_now();
         }
 
@@ -558,8 +536,6 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 
     pub(super) fn evict_idle(&self) {
-        // Removal snapshots the final persisted baseline under the lifecycle gate;
-        // the liveness check and finalization run outside it.
         let cutoff = OffsetDateTime::now_utc() - self.idle_timeout;
         let stale_keys: Vec<FlowKey> = self
             .active
@@ -580,15 +556,9 @@ impl<S: FlowStore> FlowTracker<S> {
             {
                 continue;
             }
-            let removed = {
-                let _flush = self.flush_gate.lock();
-                let mut active = self.active.lock();
-                if active.get(&key).is_some_and(|flow| flow.last_seen < cutoff) {
-                    active.remove(&key)
-                } else {
-                    None
-                }
-            };
+            // The guard is dropped here: in edition 2021 an if-let temporary
+            // would hold it through finalization in the body.
+            let removed = self.active.lock().remove(&key);
             if let Some(flow) = removed {
                 self.finalize_and_queue_log(key, flow);
             }

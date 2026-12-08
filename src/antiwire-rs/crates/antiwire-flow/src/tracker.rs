@@ -220,41 +220,10 @@ impl NameLookup {
     }
 }
 
-struct AttributionVersion {
-    conn_id: u64,
-    pid: u32,
-    start_ts: Option<u64>,
-    cookie: Option<SocketCookie>,
-    app_id: i32,
-    app_path: String,
-    app_name: String,
-}
-
-impl AttributionVersion {
-    fn capture(flow: &ActiveFlow) -> Self {
-        Self {
-            conn_id: flow.conn_id,
-            pid: flow.pid,
-            start_ts: flow.process_start_ts,
-            cookie: flow.cookie,
-            app_id: flow.app_id,
-            app_path: flow.app_path.clone(),
-            app_name: flow.app_name.clone(),
-        }
-    }
-
-    fn matches(&self, flow: &ActiveFlow) -> bool {
-        self.conn_id == flow.conn_id
-            && self.pid == flow.pid
-            && self.start_ts == flow.process_start_ts
-            && self.cookie == flow.cookie
-            && self.app_id == flow.app_id
-            && self.app_path == flow.app_path
-            && self.app_name == flow.app_name
-    }
-}
-
 /// Aggregates [`FlowEvent`]s and writes connection logs in batches.
+///
+/// [`Self::run`] does one unit of work at a time, so the tracker's state has
+/// one writer. The mutexes are there for the readers on other threads.
 pub struct FlowTracker<S: FlowStore> {
     store: S,
     processor: Option<Arc<FlowProcessor>>,
@@ -270,10 +239,6 @@ pub struct FlowTracker<S: FlowStore> {
     attribution_report: Mutex<AttributionReport>,
     /// Capability status shared with the IPC layer, when the daemon wired one in.
     collector_health: Option<Arc<CollectorHealth>>,
-    /// Excludes lifecycle changes only while a bounded active-flow write commits.
-    flush_gate: Mutex<()>,
-    /// Serializes persistence passes without blocking lifecycle callbacks.
-    persistence_gate: Mutex<()>,
     /// Consecutive failures of the queued-write flush (closed logs and
     /// re-attributions), for degradation reporting.
     queue_flush_failures: AtomicU32,
@@ -351,8 +316,6 @@ impl<S: FlowStore> FlowTracker<S> {
             reported_degradations: Mutex::new(HashSet::new()),
             attribution_report: Mutex::default(),
             collector_health: None,
-            flush_gate: Mutex::new(()),
-            persistence_gate: Mutex::new(()),
             queue_flush_failures: AtomicU32::new(0),
             active_flush_failures: AtomicU32::new(0),
             shed_records: AtomicU64::new(0),
