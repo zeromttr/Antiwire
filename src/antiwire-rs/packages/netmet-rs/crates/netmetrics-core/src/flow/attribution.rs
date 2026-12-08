@@ -253,6 +253,14 @@ fn named_start(owner: &Owner) -> u64 {
     }
 }
 
+/// The start key of the process `owner` names, zero when it names none or not its key.
+fn named_start_key(owner: &Owner) -> u64 {
+    match owner {
+        Owner::Process(info) => info.identity.start_key,
+        Owner::Partial { .. } | Owner::Kernel | Owner::Unknown(_) => 0,
+    }
+}
+
 /// Whether two known start times are of different processes.
 fn other_process(held: u64, named: u64) -> bool {
     held != 0 && named != 0 && held != named
@@ -345,11 +353,14 @@ impl FlowTable {
     /// ([`ProcessTable::at_with_start_key`]), whatever it was named before: keys exist only
     /// on Windows, where no exec replaces a program. So it is named for the process with its
     /// key, unless the table shows that process stopped before the flow opened (the key is
-    /// then an earlier socket's), when it gets its PID alone. The one exception is a key the
-    /// table cannot match ([`StartKeyMatch::Keyless`] or [`StartKeyMatch::Unknown`]) when
-    /// the table knows no process of `pid` at the flow's time at all and does not hold the
-    /// one the flow is named for (it was dropped): the flow keeps what it knows. A rename to
-    /// another creation time is counted as corrected in `counters`.
+    /// then an earlier socket's), when it gets its PID alone. Two exceptions keep what the
+    /// flow knows. A flow already named for the process with its key keeps that name once
+    /// the table no longer holds the key: the process was dropped, as one is a minute after
+    /// it stops, and a later process of the PID says nothing of it. And a key the table
+    /// cannot match ([`StartKeyMatch::Keyless`] or [`StartKeyMatch::Unknown`]) changes
+    /// nothing when the table knows no process of `pid` at the flow's time at all and does
+    /// not hold the one the flow is named for. A rename to another creation time is counted
+    /// as corrected in `counters`.
     fn name_for_key(
         entry: &mut FlowEntry,
         pid: u32,
@@ -363,6 +374,10 @@ impl FlowTable {
             return Self::take_owner(&mut entry.meta.owner, named, counters);
         }
         let held = named_start(&entry.meta.owner);
+        let key_held = matches!(matched, StartKeyMatch::Held(_));
+        if !key_held && named_start_key(&entry.meta.owner) == entry.start_key {
+            return false;
+        }
         let unmatched = matches!(matched, StartKeyMatch::Keyless | StartKeyMatch::Unknown);
         if unmatched
             && process.is_none()
