@@ -1,6 +1,6 @@
 //! Local-socket-to-owner map fed by observed flow events and socket snapshots.
 //!
-//! This is deliberately separate from netmetrics' `WinDivert` endpoint-owner
+//! This is deliberately separate from netmetrics' endpoint-owner
 //! record, which flow consults after this map. That record holds only
 //! kernel-reported owners and answers who established an endpoint before a
 //! given moment, newest owner winning, and DNS trusts its answers outright.

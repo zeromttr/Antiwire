@@ -1,9 +1,9 @@
 //! Windows kernel ETW backend.
 //!
 //! `WinDivert` (sending DNS that bypasses the resolver back to it) is off until the application turns it on with [`enable_windivert`]: until then
-//! nothing downloads, installs, or loads it. The collector then runs on ETW and the
-//! socket tables alone, and bypassing DNS is refused with the Windows Filtering Platform,
-//! which needs no driver. Turning it on names the directory its package is kept under;
+//! nothing downloads, installs, or loads it, and bypassing DNS is refused with the Windows
+//! Filtering Platform, which needs no driver. The collector never uses it: it runs on ETW
+//! and the socket tables. Turning it on names the directory its package is kept under;
 //! this crate chooses none.
 //!
 //! `WinDivert` is compiled only for `x86_64`. The official 2.2.2 package ships no ARM64
@@ -13,6 +13,7 @@
 #![cfg(windows)]
 
 mod device_path;
+#[cfg(target_arch = "x86_64")]
 mod divert_error;
 mod dns_block;
 mod dns_bypass;

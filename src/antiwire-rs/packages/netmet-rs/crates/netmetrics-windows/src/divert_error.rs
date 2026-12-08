@@ -12,7 +12,6 @@ pub(crate) struct DivertError {
 impl DivertError {
     /// A failure the same call could get past later with nothing changed on this side: the
     /// package could not be downloaded, or the driver could not be opened yet.
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn passing(detail: impl Into<String>) -> Self {
         Self {
             detail: detail.into(),
@@ -22,7 +21,6 @@ impl DivertError {
 
     /// The refusal made while `WinDivert` is turned off: nothing was downloaded or loaded.
     /// It lasts until the application turns `WinDivert` on.
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn turned_off() -> Self {
         Self {
             detail: "WinDivert is turned off, so its driver is neither downloaded nor loaded"

@@ -16,15 +16,16 @@ impl Drop for ProcessHandle {
 }
 
 #[expect(unsafe_code, reason = "calls OpenProcess")]
-fn open_process_image(pid: u32) -> Option<(ProcessHandle, u64)> {
+/// The creation time of the running process `pid`, as the raw `FILETIME`. `None` when the
+/// process cannot be opened or read, which does not show that it has exited.
+pub(crate) fn process_creation_time(pid: u32) -> Option<u64> {
     if matches!(pid, 0 | 4) {
         return None;
     }
     // SAFETY: query-only access; the returned handle is immediately guarded.
     let handle =
         ProcessHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
-    let created = creation_time(handle.0)?;
-    Some((handle, created))
+    creation_time(handle.0)
 }
 
 /// The creation time of the process `process` refers to, as the raw `FILETIME`: 100 ns
@@ -51,12 +52,6 @@ fn creation_time(process: HANDLE) -> Option<u64> {
     }
     .ok()?;
     Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
-}
-
-/// The creation time of the running process `pid`, as the raw `FILETIME`. `None` when the
-/// process cannot be opened or read, which does not show that it has exited.
-pub(crate) fn process_creation_time(pid: u32) -> Option<u64> {
-    open_process_image(pid).map(|(_, created)| created)
 }
 
 /// This process's creation time, as the raw `FILETIME`, read once.

@@ -438,7 +438,7 @@ impl<S: FlowStore> FlowTracker<S> {
         }
 
         if let Some(pid) = snapshot.lookup_owner_pid(key) {
-            // A payload or WinDivert pid already on the flow stays. The socket
+            // A pid already on the flow stays. The socket
             // table is only allowed to fill a missing owner, and a matching
             // hit must not wipe the creation time used to detect pid reuse.
             if flow.pid != 0 && flow.pid != pid {

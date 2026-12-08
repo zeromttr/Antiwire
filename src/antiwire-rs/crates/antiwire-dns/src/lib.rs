@@ -72,19 +72,17 @@ pub fn clear_port53_divert(data_dir: &std::path::Path) {
 /// Allows or forbids `WinDivert` for this process, as `settings` say. It is forbidden
 /// until this allows it, and Windows is the only place it does anything.
 ///
-/// Both users of the driver follow it: the flow collector's connect-time owners, at once,
-/// and the port 53 divert, when the resolver next starts: with the driver it sends DNS
-/// that bypasses the resolver back to it, and without it Windows can only refuse that DNS,
-/// which it does when the settings ask. So call this before either starts, and before
-/// [`apply_dns_settings_change`] when the setting changes.
+/// The port 53 divert follows it when the resolver next starts: with the driver it sends
+/// DNS that bypasses the resolver back to it, and without it Windows can only refuse that
+/// DNS, which it does when the settings ask. So call this before the resolver starts, and
+/// before [`apply_dns_settings_change`] when the setting changes.
 ///
 /// # Errors
 ///
 /// When the settings allow `WinDivert` and it could not be turned on, because the
 /// directory its package is kept in cannot be named: `LOCALAPPDATA` is not set, is not an
-/// absolute path, or names no drive letter. The driver is then not used. The collector
-/// goes without connect-time owners, and the resolver does not send DNS that bypasses it
-/// back: it refuses that DNS if the settings ask for that as well, and otherwise leaves it
+/// absolute path, or names no drive letter. The driver is then not used, and the resolver
+/// does not send DNS that bypasses it back: it refuses that DNS if the settings ask for that as well, and otherwise leaves it
 /// alone and raises the alert for filtering that is incomplete.
 #[cfg(windows)]
 pub fn apply_windivert_setting(

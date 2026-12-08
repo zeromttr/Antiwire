@@ -282,7 +282,7 @@ fn a_system_payload_pid_yields_to_a_user_owner() {
     );
 }
 
-/// A System owner from the snapshot or FLOW never replaces a user owner the connection
+/// A System owner from the snapshot or TCPIP never replaces a user owner the connection
 /// already has, whatever the payload (#27).
 #[test]
 fn a_system_owner_never_replaces_a_cached_user_owner() {

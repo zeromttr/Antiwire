@@ -13,7 +13,7 @@
 use crate::divert_error::DivertError;
 pub(super) use crate::dns_bypass::DNS_PORT;
 use crate::dns_bypass::ENCRYPTED_DNS_PORT;
-use crate::retry::{FIRST_RETRY, RetrySchedule};
+use crate::retry::RetrySchedule;
 use crate::windivert_handle::{Divert, DivertAddress};
 use nat::NatTable;
 use netmetrics_core::{DivertEvent, DivertReport, LocalEndpoint, Protocol};
@@ -35,6 +35,8 @@ pub(super) const LOOPBACK_BIT: u32 = 1 << 18;
 /// A reader that ran this long before stopping is reopened on a new [`RetrySchedule`],
 /// so after the first wait again. One that stops sooner waits longer each time.
 const STABLE_RUN: Duration = Duration::from_secs(60);
+/// How long after the reader first stops it is reopened.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
 /// The longest wait before reopening. Bypassing DNS goes unfiltered while the divert is
 /// lost, so it waits no more than a minute, even when an attempt asks the package's site.
 const LONGEST_REOPEN: Duration = Duration::from_secs(60);
