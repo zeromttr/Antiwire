@@ -59,6 +59,10 @@ mod flow_tracker {
     pub const FLOW_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
     /// Least time between two info lines on how flows were attributed.
     pub const FLOW_ATTRIBUTION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
+    /// How late the collector's source may deliver its events before the dashboard says so.
+    /// Flows that arrive after their process stopped are named for it only while the
+    /// collector still remembers the process, and their rows show times that have passed.
+    pub const FLOW_EVENT_LAG_REPORT: Duration = Duration::from_secs(10);
     pub const FLOW_WRITE_BATCH_SIZE: i32 = 250;
     pub const FLOW_WRITE_COALESCE_WINDOW: Duration = Duration::from_millis(100);
     /// Consecutive store-flush failures tolerated before the collector is reported
