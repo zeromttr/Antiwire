@@ -1,11 +1,12 @@
 //! Collector lifecycle, retries, and polling for the Windows ETW backend.
 
 use crate::owner_module::{self, CookiePoller, TcpOwnerSnapshot, UdpOwnerSnapshot};
+use crate::retry::RetrySchedule;
 use crate::session_names::{SessionNames, SessionOwnerId};
 use arc_swap::ArcSwap;
-use dns_trace::start_dns_trace;
+use dns_trace::{DnsTrace, start_dns_trace};
 use fallback::{IP_HELPER_SOURCE, IpHelperFallback};
-use ferrisetw::trace::KernelTrace;
+use ferrisetw::trace::{KernelTrace, UserTrace};
 use flow_listener::FlowListening;
 use kernel_trace::{KernelTraceState, start_kernel_trace};
 use netmetrics_core::{DegradeReason, Protocol, SocketCount, unix_now_ms};
@@ -15,7 +16,7 @@ use netmetrics_sys::{
 };
 use network::ETW_CLOCK_LAG;
 use orphan_sweep::{start_sweeping_orphans, sweep_orphaned_sessions};
-use session::{RunningTrace, classify_trace_error};
+use session::RunningTrace;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -83,31 +84,25 @@ impl Backend for WindowsBackend {
 
         let mut flow_listening = FlowListening::new(flow_owners);
 
-        let mut process_trace = match process_trace::start(names.process(), &sink) {
-            Ok(trace) => Some(trace),
-            Err(error) => {
-                sink.emit(BackendEvent::Degraded(
-                    error.degrade_reason("windows-process-image"),
-                ));
-                None
-            }
-        };
-        image_stops.store(process_trace.is_some(), Ordering::Release);
-        let mut next_process_retry = process_trace
-            .is_none()
-            .then(|| Instant::now() + Duration::from_secs(1));
+        let start_process = || process_trace::start(names.process(), &sink);
+        let mut process_trace = SideTrace::start(
+            &PROCESS_IMAGE,
+            &sink,
+            Instant::now(),
+            image_stops,
+            start_process,
+        );
 
-        let mut dns_trace = if config.dns_hints {
-            match start_dns_trace(names.dns(), &sink) {
-                Ok(trace) => Some(trace),
-                Err(error) => {
-                    sink.emit(BackendEvent::Degraded(error.degrade_reason(self.name())));
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let start_dns = || start_dns_trace(names.dns(), &sink);
+        let mut dns_trace = config.dns_hints.then(|| {
+            SideTrace::start(
+                &DNS_CLIENT,
+                &sink,
+                Instant::now(),
+                Arc::default(),
+                start_dns,
+            )
+        });
 
         // The poller takes over the connections the fallback announced, and closes the ones
         // that ended while neither it nor ETW was watching.
@@ -119,37 +114,10 @@ impl Backend for WindowsBackend {
         );
         let mut next_cookie_poll = Instant::now();
         let mut reported_cookie_error = false;
-        let mut next_dns_retry = (config.dns_hints && dns_trace.is_none())
-            .then(|| Instant::now() + Duration::from_secs(1));
         let mut next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
         while !stop.is_stop_requested() {
             flow_listening.poll(&sink);
-            if let Some(trace) = process_trace.as_ref()
-                && let Some(result) = trace.processing_result()
-            {
-                let detail = format!("process image ETW processing ended: {result:?}");
-                image_stops.store(false, Ordering::Release);
-                let _ = process_trace.take().expect("process trace").stop();
-                sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-                    source: "windows-process-image".to_owned(),
-                    detail,
-                }));
-                next_process_retry = Some(Instant::now() + Duration::from_secs(1));
-            }
-            if process_trace.is_none()
-                && next_process_retry.is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                match process_trace::start(names.process(), &sink) {
-                    Ok(trace) => {
-                        process_trace = Some(trace);
-                        image_stops.store(true, Ordering::Release);
-                        next_process_retry = None;
-                    }
-                    Err(_) => {
-                        next_process_retry = Some(Instant::now() + Duration::from_secs(5));
-                    }
-                }
-            }
+            process_trace.poll(&sink, Instant::now(), start_process);
             if let Some(result) = kernel_trace.processing_result() {
                 let detail = match result {
                     Ok(()) => "kernel ETW processing exited unexpectedly".to_owned(),
@@ -162,35 +130,8 @@ impl Backend for WindowsBackend {
                     detail,
                 ));
             }
-            if let Some(trace) = dns_trace.as_ref()
-                && let Some(result) = trace.processing_result()
-            {
-                let detail = match result {
-                    Ok(()) => "DNS ETW processing exited unexpectedly".to_owned(),
-                    Err(detail) => format!("DNS ETW processing failed: {detail}"),
-                };
-                let trace = dns_trace.take().expect("DNS trace");
-                let _ = trace.stop();
-                sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-                    source: "windows-dns-client".to_owned(),
-                    detail,
-                }));
-                next_dns_retry = Some(Instant::now() + Duration::from_secs(1));
-            }
-            if dns_trace.is_none()
-                && let Some(deadline) = next_dns_retry
-                && Instant::now() >= deadline
-            {
-                match start_dns_trace(names.dns(), &sink) {
-                    Ok(trace) => {
-                        dns_trace = Some(trace);
-                        next_dns_retry = None;
-                    }
-                    Err(error) => {
-                        sink.emit(BackendEvent::Degraded(error.degrade_reason(self.name())));
-                        next_dns_retry = Some(Instant::now() + Duration::from_secs(5));
-                    }
-                }
+            if let Some(trace) = dns_trace.as_mut() {
+                trace.poll(&sink, Instant::now(), start_dns);
             }
             let now = Instant::now();
             // ETW carries no socket handle, so identity is joined on from the owner-module
@@ -211,9 +152,7 @@ impl Backend for WindowsBackend {
             }
             if Instant::now() >= next_loss_poll {
                 kernel_trace.report_losses(&sink);
-                if let Some(trace) = process_trace.as_mut() {
-                    trace.report_losses(&sink);
-                }
+                process_trace.report_losses(&sink);
                 if let Some(trace) = dns_trace.as_mut() {
                     trace.report_losses(&sink);
                 }
@@ -223,15 +162,158 @@ impl Backend for WindowsBackend {
             stop.wait_deadline(deadline);
         }
 
-        if let Some(trace) = dns_trace {
-            let _ = trace.stop();
-        }
-        if let Some(trace) = process_trace {
-            let _ = trace.stop();
-        }
+        drop(dns_trace);
+        drop(process_trace);
         kernel_trace
             .stop()
-            .map_err(|error| classify_trace_error("kernel ETW", &error))
+            .map_err(|error| error.into_backend_error("kernel ETW"))
+    }
+}
+
+/// How a trace that runs beside the kernel one is reported.
+struct SideTraceKind {
+    /// What the trace is called in the detail of a report.
+    label: &'static str,
+    /// The source an early end is reported under.
+    source: &'static str,
+    /// The backend a failed start is reported under (see [`BackendError::degrade_reason`]).
+    backend: &'static str,
+    /// Whether every failed restart is reported, or only the first failure.
+    report_failed_restarts: bool,
+}
+
+const PROCESS_IMAGE: SideTraceKind = SideTraceKind {
+    label: "process image ETW",
+    source: "windows-process-image",
+    backend: "windows-process-image",
+    report_failed_restarts: false,
+};
+
+const DNS_CLIENT: SideTraceKind = SideTraceKind {
+    label: "DNS-Client ETW",
+    source: "windows-dns-client",
+    backend: "windows-etw",
+    report_failed_restarts: true,
+};
+
+/// When a side trace that failed or ended is started again: a second after, then twice as
+/// long after each failed start, up to five seconds.
+fn side_trace_retry() -> RetrySchedule {
+    RetrySchedule::new(Duration::from_secs(1), Duration::from_secs(5))
+}
+
+/// What the collector does with a trace it runs beside the kernel one.
+trait SideSession {
+    fn processing_result(&self) -> Option<Result<(), String>>;
+    fn report_losses(&mut self, sink: &EventSink);
+}
+
+impl SideSession for RunningTrace<UserTrace> {
+    fn processing_result(&self) -> Option<Result<(), String>> {
+        Self::processing_result(self)
+    }
+
+    fn report_losses(&mut self, sink: &EventSink) {
+        Self::report_losses(self, sink);
+    }
+}
+
+impl SideSession for DnsTrace {
+    fn processing_result(&self) -> Option<Result<(), String>> {
+        Self::processing_result(self)
+    }
+
+    fn report_losses(&mut self, sink: &EventSink) {
+        Self::report_losses(self, sink);
+    }
+}
+
+/// A trace the collector runs beside the kernel one. The kernel trace goes on counting bytes
+/// while it is down, and it is started again on a retry schedule when it fails or ends.
+/// Dropping the slot stops the trace.
+struct SideTrace<T> {
+    kind: &'static SideTraceKind,
+    trace: Option<T>,
+    retry: RetrySchedule,
+    /// Set while the trace runs, and cleared before a trace that ended is stopped.
+    running: Arc<AtomicBool>,
+}
+
+impl<T: SideSession> SideTrace<T> {
+    /// Starts the trace with `start` at `now`, and reports a failure. `running` is set
+    /// while the trace runs.
+    fn start(
+        kind: &'static SideTraceKind,
+        sink: &EventSink,
+        now: Instant,
+        running: Arc<AtomicBool>,
+        start: impl FnOnce() -> Result<T, BackendError>,
+    ) -> Self {
+        let mut slot = Self {
+            kind,
+            trace: None,
+            retry: side_trace_retry(),
+            running,
+        };
+        slot.attempt(sink, now, start, true);
+        slot
+    }
+
+    /// Stops a trace whose processing ended and reports it, and starts the trace again with
+    /// `start` when a retry is due at `now`.
+    fn poll(
+        &mut self,
+        sink: &EventSink,
+        now: Instant,
+        start: impl FnOnce() -> Result<T, BackendError>,
+    ) {
+        if let Some(result) = self.trace.as_ref().and_then(T::processing_result) {
+            let label = self.kind.label;
+            let detail = match result {
+                Ok(()) => format!("{label} processing exited unexpectedly"),
+                Err(detail) => format!("{label} processing failed: {detail}"),
+            };
+            self.running.store(false, Ordering::Release);
+            self.trace = None;
+            sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
+                source: self.kind.source.to_owned(),
+                detail,
+            }));
+            self.retry.failed(now);
+        }
+        if self.trace.is_none() && self.retry.due(now) {
+            self.attempt(sink, now, start, self.kind.report_failed_restarts);
+        }
+    }
+
+    fn attempt(
+        &mut self,
+        sink: &EventSink,
+        now: Instant,
+        start: impl FnOnce() -> Result<T, BackendError>,
+        report: bool,
+    ) {
+        match start() {
+            Ok(trace) => {
+                self.trace = Some(trace);
+                self.running.store(true, Ordering::Release);
+                self.retry = side_trace_retry();
+            }
+            Err(error) => {
+                if report {
+                    sink.emit(BackendEvent::Degraded(
+                        error.degrade_reason(self.kind.backend),
+                    ));
+                }
+                self.retry.failed(now);
+            }
+        }
+    }
+
+    fn report_losses(&mut self, sink: &EventSink) {
+        if let Some(trace) = self.trace.as_mut() {
+            trace.report_losses(sink);
+        }
     }
 }
 
@@ -305,15 +387,14 @@ impl WindowsBackend {
             flow_owners: &flow_owners,
             image_stops: &image_stops,
         };
-        let kernel_trace =
-            match start_sweeping_orphans(|| start_kernel_trace(names.kernel(), sink, &state)) {
-                Ok(trace) => trace,
-                Err(detail) => {
-                    let error = classify_trace_error("kernel ETW", &detail);
-                    degraded(error.degrade_reason(self.name()));
-                    return None;
-                }
-            };
+        let start = || start_kernel_trace(names.kernel(), sink, &state);
+        let kernel_trace = match start_sweeping_orphans("kernel ETW", start) {
+            Ok(trace) => trace,
+            Err(error) => {
+                degraded(error.degrade_reason(self.name()));
+                return None;
+            }
+        };
         // Before the process and DNS sessions start, so the slots orphans hold are free for
         // them.
         sweep_orphaned_sessions();

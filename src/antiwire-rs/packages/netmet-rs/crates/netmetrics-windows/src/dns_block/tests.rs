@@ -63,15 +63,11 @@ fn the_plan_refuses_each_family_protocol_and_port_and_spares_each_exempt_program
         }
     }
     assert_eq!(plan.len(), 24, "nothing else");
-}
 
-/// With nobody exempt the stub could not reach its own upstream, so the plan is never
-/// built that way; this only shows the blocks do not depend on the permits.
-#[test]
-fn the_plan_without_exempt_programs_is_the_blocks_alone() {
-    let plan = filter_plan(&[]);
-    assert_eq!(plan.len(), 8);
-    assert!(plan.iter().all(|filter| filter.permitted_app.is_none()));
+    // With nobody exempt the stub could not reach its own upstream, so the plan is never
+    // built that way; this only shows the blocks do not depend on the permits.
+    let blocks: Vec<FilterSpec<'_>> = blocks.into_iter().copied().collect();
+    assert_eq!(filter_plan(&[]), blocks);
 }
 
 #[test]
@@ -85,12 +81,9 @@ fn windows_names_this_program_and_the_service_host() {
         .expect("system directory")
         .join(SERVICE_HOST);
     assert!(service_host.is_file(), "{}", service_host.display());
-}
 
-#[test]
-fn a_program_that_does_not_exist_has_no_id() {
     let missing = std::env::temp_dir().join("netmetrics-no-such-program.exe");
-    let error = wfp::app_id(&missing).expect_err("a missing file");
+    let error = wfp::app_id(&missing).expect_err("a program that does not exist has no id");
     assert!(error.contains("FwpmGetAppIdFromFileName0"), "{error}");
 }
 

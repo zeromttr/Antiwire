@@ -129,20 +129,10 @@ mod tests {
     use super::*;
     use netmetrics_core::Protocol;
     use std::net::Ipv4Addr;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::mpsc::{Receiver, sync_channel};
+    use std::sync::mpsc::Receiver;
 
     const PID: u32 = 7;
     const TIMESTAMP: u64 = 1_000_000;
-
-    fn sink() -> (EventSink, Receiver<BackendEvent>) {
-        let (sender, receiver) = sync_channel(64);
-        (
-            EventSink::new(sender, Arc::new(AtomicU64::new(0))),
-            receiver,
-        )
-    }
 
     /// A connection from one fixed local address, told apart by `local_port`.
     fn key(local_port: u16) -> FlowKey {
@@ -183,7 +173,7 @@ mod tests {
     /// there is not announced again, and one that went while the sources switched is closed.
     #[test]
     fn a_listing_announces_each_connection_once_and_closes_it_when_it_goes() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(64);
         let mut listing = ProcfsListing::default();
         listing.list_flows(listed(&[1, 2]), TIMESTAMP, &sink);
         assert_eq!(announced_and_closed(&events), (vec![1, 2], vec![]));
@@ -196,7 +186,7 @@ mod tests {
     /// lets the collector tell it from the one before.
     #[test]
     fn a_tuple_on_a_new_socket_is_announced_again() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(64);
         let mut listing = ProcfsListing::default();
         listing.list_flows(listed(&[1]), TIMESTAMP, &sink);
         let _ = events.try_iter().count();
@@ -207,7 +197,7 @@ mod tests {
 
     #[test]
     fn handing_over_the_processes_leaves_none_to_report_stopped() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(64);
         let mut listing = ProcfsListing::default();
         listing.processes.insert(
             PID,

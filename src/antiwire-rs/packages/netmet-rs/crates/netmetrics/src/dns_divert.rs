@@ -25,6 +25,7 @@
 //! Every platform refuses a path that is not absolute, so that a mistake shows wherever it
 //! is made.
 
+use crate::platform;
 use std::path::Path;
 
 pub use netmetrics_core::DivertEvent;
@@ -43,7 +44,7 @@ const STATE_DIRECTORY: &str = "divert state directory";
 pub fn original_endpoint(protocol: Protocol, endpoint: LocalEndpoint) -> Option<LocalEndpoint> {
     #[cfg(windows)]
     {
-        netmetrics_windows::dns_divert_original_endpoint(protocol, endpoint)
+        platform::dns_divert_original_endpoint(protocol, endpoint)
     }
     #[cfg(not(windows))]
     {
@@ -55,12 +56,7 @@ pub fn original_endpoint(protocol: Protocol, endpoint: LocalEndpoint) -> Option<
 /// Live port-53 divert. Dropping it disables the divert: the platform divert
 /// it holds, kept only for its `Drop`, releases its filter once.
 pub struct DnsDivert {
-    #[cfg(windows)]
-    _inner: netmetrics_windows::DnsDivert,
-    #[cfg(target_os = "linux")]
-    _inner: netmetrics_linux::DnsDivert,
-    #[cfg(target_os = "macos")]
-    _inner: netmetrics_macos::DnsDivert,
+    _inner: platform::DnsDivert,
 }
 
 impl std::fmt::Debug for DnsDivert {
@@ -107,12 +103,10 @@ pub fn start(
 ) -> Result<DnsDivert, String> {
     clear_leftover(state_directory)?;
     let report: netmetrics_core::DivertReport = Box::new(report);
-    #[cfg(windows)]
-    let inner = netmetrics_windows::install_dns_divert(report)?;
-    #[cfg(target_os = "linux")]
-    let inner = netmetrics_linux::install_dns_divert(report)?;
+    #[cfg(not(target_os = "macos"))]
+    let inner = platform::install_dns_divert(report)?;
     #[cfg(target_os = "macos")]
-    let inner = netmetrics_macos::install_dns_divert(state_directory, report)?;
+    let inner = platform::install_dns_divert(state_directory, report)?;
     Ok(DnsDivert { _inner: inner })
 }
 
@@ -128,7 +122,7 @@ pub fn start(
 /// `CAP_NET_ADMIN` as well, so a process this fails for has no divert to be exempt from.
 #[cfg(target_os = "linux")]
 pub fn exempt_socket(socket: &impl std::os::fd::AsFd) -> std::io::Result<()> {
-    netmetrics_linux::exempt_socket_from_dns_divert(socket)
+    platform::exempt_socket_from_dns_divert(socket)
 }
 
 /// Removes a divert left behind after a crash or an already-finished session.
@@ -143,9 +137,9 @@ pub fn exempt_socket(socket: &impl std::os::fd::AsFd) -> std::io::Result<()> {
 pub fn clear_leftover(state_directory: &Path) -> Result<(), String> {
     let checked = netmetrics_sys::require_absolute(state_directory, STATE_DIRECTORY);
     #[cfg(target_os = "linux")]
-    netmetrics_linux::clear_dns_divert();
+    platform::clear_dns_divert();
     #[cfg(target_os = "macos")]
-    netmetrics_macos::clear_dns_divert(checked.is_ok().then_some(state_directory));
+    platform::clear_dns_divert(checked.is_ok().then_some(state_directory));
     checked
 }
 

@@ -8,8 +8,8 @@ use super::network::{
 #[cfg(target_arch = "x86_64")]
 use super::network::{OwnerDisagreements, prefer_flow_owner, prefer_flow_owner_for};
 use super::session::{
-    LossWatch, ProcessingWorker, SessionLosses, classify_trace_error, etw_trace_properties,
-    failed_start_may_own_session, session_losses,
+    EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
+    SessionLosses, etw_trace_properties, failed_start_may_own_session, session_losses,
 };
 use super::*;
 use crate::owner_module::OwnedSocket;
@@ -18,14 +18,12 @@ use ferrisetw::trace::TraceError;
 use netmetrics_core::{DnsCallerIdentity, FlowKey, ProcessIdentity, ProcessInfo};
 use netmetrics_sys::BackendErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::AtomicU64;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::Receiver;
 use std::thread;
 
 #[test]
 fn a_flow_owner_identity_is_announced_once_until_it_changes_or_goes_stale() {
-    let (sender, receiver) = mpsc::sync_channel(16);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+    let (sink, receiver) = EventSink::channel(16);
     let mut announced = ProcessAnnouncements::default();
     let process = |start_ts| ProcessInfo {
         pid: 42,
@@ -74,8 +72,7 @@ fn a_flow_owner_identity_is_announced_once_until_it_changes_or_goes_stale() {
 
 #[test]
 fn a_rejected_announcement_is_retried_on_the_next_packet() {
-    let (sender, receiver) = mpsc::sync_channel(0);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+    let (sink, receiver) = EventSink::channel(0);
     let mut announced = ProcessAnnouncements::default();
     let process = ProcessInfo {
         pid: 42,
@@ -110,8 +107,7 @@ fn ip_helper_fallback_yields_to_etw_retries_without_reannouncing_sockets() {
     let _accepted = listener.accept().expect("accept");
     let ours = client.local_addr().expect("client addr");
 
-    let (sender, receiver) = mpsc::sync_channel(65_536);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+    let (sink, receiver) = EventSink::channel(65_536);
     let interval = Duration::from_millis(250);
     let stop = StopFlag::new();
     let mut fallback = SnapshotFallback::new(IP_HELPER_SOURCE);
@@ -700,67 +696,91 @@ fn tcp_recv_keeps_saddr_as_local_so_upstream_dns_is_not_inverted() {
     }
 }
 
+/// The header PID is always the logging process. The requester is the event's explicit
+/// `ClientPID`, which the completion, outcome and error events carry (so a blocked
+/// NXDOMAIN, NODATA or timeout still names it when the request and completion were
+/// missed); without one, only 3008 v0 is known to be logged by the caller itself.
 #[test]
-fn dns_3008_v0_uses_header_pid_as_requester() {
-    assert_eq!(
-        classify_dns_caller(3008, 0, 4242, None),
-        DnsCallerIdentity {
-            logging_pid: Some(4242),
-            requesting_pid: Some(4242),
-            resolver_pid: None,
-        }
-    );
-}
-
-#[test]
-fn dns_event_with_client_pid_keeps_header_as_logging_process_only() {
-    assert_eq!(
-        classify_dns_caller(3018, 2, 1000, Some(4242)),
-        DnsCallerIdentity {
-            logging_pid: Some(1000),
-            requesting_pid: Some(4242),
-            resolver_pid: None,
-        }
-    );
-}
-
-#[test]
-fn dns_event_without_supported_pid_semantics_remains_unattributed() {
-    assert_eq!(
-        classify_dns_caller(3018, 0, 1000, None),
-        DnsCallerIdentity {
-            logging_pid: Some(1000),
-            requesting_pid: None,
-            resolver_pid: None,
-        }
-    );
-}
-
-/// Outcome and error events carry the same explicit `ClientPID` as the
-/// completion schemas, so a blocked NXDOMAIN/NODATA/timeout still names the
-/// requesting process even when the request/completion pair was missed.
-#[test]
-fn dns_outcome_events_supply_explicit_caller_evidence() {
-    for event_id in [1013, 1015, 1016, 1017, 1018, 1027, 3012, 3023] {
+fn the_requester_is_the_client_pid_or_the_header_only_for_3008_v0() {
+    let with_client_pid = [1013, 1015, 1016, 1017, 1018, 1027, 3012, 3023]
+        .map(|event_id| (event_id, 0))
+        .into_iter()
+        .chain([(3018, 2)])
+        .map(|(event_id, version)| (event_id, version, 1000, Some(4242), Some(4242)));
+    let header_only = [
+        (3008, 0, 4242, None, Some(4242)),
+        (3018, 0, 1000, None, None),
+    ];
+    for (event_id, version, header_pid, client_pid, requesting_pid) in
+        header_only.into_iter().chain(with_client_pid)
+    {
         assert!(
             DNS_CLIENT_EVENT_IDS.contains(&event_id),
-            "event {event_id} must be decoded for caller evidence"
+            "{event_id} is decoded"
         );
         assert_eq!(
-            classify_dns_caller(event_id, 0, 1000, Some(4242)),
+            classify_dns_caller(event_id, version, header_pid, client_pid),
             DnsCallerIdentity {
-                logging_pid: Some(1000),
-                requesting_pid: Some(4242),
+                logging_pid: Some(header_pid),
+                requesting_pid,
                 resolver_pid: None,
-            }
+            },
+            "event {event_id} v{version}"
         );
     }
 }
 
 #[test]
-fn access_errors_are_normalized() {
-    let error = classify_trace_error("ETW", "Access is denied");
-    assert_eq!(error.kind, BackendErrorKind::PermissionDenied);
+fn a_refused_caller_is_told_apart_by_the_error_code_not_its_text() {
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_NO_SYSTEM_RESOURCES, ERROR_PRIVILEGE_NOT_HELD, WIN32_ERROR,
+    };
+    let io = |raw: i32| {
+        EtwError::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(
+            std::io::Error::from_raw_os_error(raw),
+        )))
+    };
+    let hresult = |code: WIN32_ERROR| io(code.to_hresult().0);
+    let win32 = |code: WIN32_ERROR| io(i32::try_from(code.0).expect("a Win32 code"));
+    let cases = [
+        (
+            hresult(ERROR_ACCESS_DENIED),
+            BackendErrorKind::PermissionDenied,
+        ),
+        (
+            win32(ERROR_ACCESS_DENIED),
+            BackendErrorKind::PermissionDenied,
+        ),
+        (
+            hresult(ERROR_PRIVILEGE_NOT_HELD),
+            BackendErrorKind::PermissionDenied,
+        ),
+        (
+            win32(ERROR_PRIVILEGE_NOT_HELD),
+            BackendErrorKind::PermissionDenied,
+        ),
+        (
+            hresult(ERROR_NO_SYSTEM_RESOURCES),
+            BackendErrorKind::SessionLost,
+        ),
+        (
+            EtwError::Native(TraceError::InvalidTraceName),
+            BackendErrorKind::SessionLost,
+        ),
+        (
+            EtwError::Worker("Access is denied".to_owned()),
+            BackendErrorKind::SessionLost,
+        ),
+    ];
+    for (error, kind) in cases {
+        let detail = error.detail();
+        let reported = error.into_backend_error("kernel ETW");
+        assert_eq!(
+            reported,
+            BackendError::new(kind, "kernel ETW", detail),
+            "{reported:?}"
+        );
+    }
 }
 
 #[test]
@@ -799,8 +819,7 @@ fn processing_worker_exposes_success_and_failure() {
 
 #[test]
 fn a_failed_etw_start_uses_ip_helper_instead_of_exiting() {
-    let (sender, receiver) = std::sync::mpsc::sync_channel(65_536);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+    let (sink, receiver) = EventSink::channel(65_536);
     let stop = StopFlag::new();
     let worker_stop = stop.clone();
     let worker = thread::spawn(move || {
@@ -857,12 +876,25 @@ fn a_session_loses_each_event_and_at_least_one_per_buffer() {
     assert_eq!(watch.since_last(lost(9, 3)), 0, "nothing new was lost");
 }
 
+/// The buffer count covers the memory asked for, rounded up, never below two buffers
+/// nor above 1,024, and the maximum is twice the minimum under the same ceiling.
 #[test]
-fn etw_total_buffer_hint_is_bounded() {
-    let properties = etw_trace_properties(32);
-    assert_eq!(properties.buffer_size, 64);
-    assert_eq!(properties.min_buffer, 512);
-    assert_eq!(etw_trace_properties(u32::MAX).max_buffer, 1024);
+fn etw_buffer_counts_cover_the_memory_asked_for_within_their_bounds() {
+    for (megabytes, min_buffer, max_buffer) in [
+        (0, 2, 4),
+        (1, 16, 32),
+        (SIDE_TRACE_BUFFER_MB, 128, 256),
+        (KERNEL_TRACE_BUFFER_MB, 512, 1024),
+        (64, 1024, 1024),
+        (u32::MAX, 1024, 1024),
+    ] {
+        let properties = etw_trace_properties(megabytes);
+        assert_eq!(
+            (properties.min_buffer, properties.max_buffer),
+            (min_buffer, max_buffer),
+            "{megabytes} MB"
+        );
+    }
 }
 
 /// A flow whose kernel event names another process than the one recorded at
@@ -981,4 +1013,98 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
         now,
     );
     assert_eq!(prefer_flow_owner(0, &same_host, None, &cache, now).0, None);
+}
+
+/// A side session whose processing has ended when `ended` holds a result.
+struct FakeSession {
+    ended: Option<Result<(), String>>,
+}
+
+impl SideSession for FakeSession {
+    fn processing_result(&self) -> Option<Result<(), String>> {
+        self.ended.clone()
+    }
+
+    fn report_losses(&mut self, _sink: &EventSink) {}
+}
+
+fn degraded(receiver: &Receiver<BackendEvent>) -> Vec<DegradeReason> {
+    receiver
+        .try_iter()
+        .filter_map(|event| match event {
+            BackendEvent::Degraded(reason) => Some(reason),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
+    let refused = || {
+        Err::<FakeSession, _>(BackendError::new(
+            BackendErrorKind::SessionLost,
+            "test ETW",
+            "no slot",
+        ))
+    };
+    let lost = |backend: &str| DegradeReason::SessionLost {
+        backend: backend.to_owned(),
+        detail: "no slot".to_owned(),
+    };
+    let second = Duration::from_secs(1);
+    for (kind, reports_restarts) in [(&PROCESS_IMAGE, false), (&DNS_CLIENT, true)] {
+        let (sink, receiver) = EventSink::channel(64);
+        let start = Instant::now();
+        let running = Arc::new(AtomicBool::new(false));
+        let mut slot = SideTrace::start(kind, &sink, start, Arc::clone(&running), refused);
+        let is_running = |slot: &SideTrace<FakeSession>| {
+            assert_eq!(slot.trace.is_some(), running.load(Ordering::Acquire));
+            slot.trace.is_some()
+        };
+        assert!(!is_running(&slot));
+        assert_eq!(degraded(&receiver), [lost(kind.backend)], "{}", kind.label);
+
+        // Retries come after 1 s, then 2 s, then 4 s, then every 5 s.
+        let mut at = start;
+        for wait in [1, 2, 4, 5, 5] {
+            slot.poll(
+                &sink,
+                at + (second * wait).saturating_sub(Duration::from_millis(1)),
+                || panic!("{}: a retry came early", kind.label),
+            );
+            at += second * wait;
+            slot.poll(&sink, at, refused);
+            let expected = if reports_restarts {
+                vec![lost(kind.backend)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(degraded(&receiver), expected, "{}", kind.label);
+        }
+
+        slot.poll(&sink, at + second * 5, || Ok(FakeSession { ended: None }));
+        assert!(is_running(&slot));
+        slot.poll(&sink, at + second * 60, || {
+            panic!("a running trace is not restarted")
+        });
+        assert_eq!(degraded(&receiver), []);
+
+        // A trace that ends is reported under its source and tried again a second later,
+        // whatever the waits before it started had grown to.
+        slot.trace = Some(FakeSession {
+            ended: Some(Err("buffers lost".to_owned())),
+        });
+        let ended = at + second * 100;
+        slot.poll(&sink, ended, || panic!("no retry before the first wait"));
+        assert!(!is_running(&slot));
+        assert_eq!(
+            degraded(&receiver),
+            [DegradeReason::SourceUnavailable {
+                source: kind.source.to_owned(),
+                detail: format!("{} processing failed: buffers lost", kind.label),
+            }]
+        );
+        slot.poll(&sink, ended + second, || Ok(FakeSession { ended: None }));
+        assert!(is_running(&slot));
+    }
 }

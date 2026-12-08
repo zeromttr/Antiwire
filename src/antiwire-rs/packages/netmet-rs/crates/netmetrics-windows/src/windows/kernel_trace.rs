@@ -2,11 +2,11 @@
 
 use super::network::{ConnIdCache, ProcessAnnouncements, decode_network_event, emit_decoded};
 use super::session::{
-    KERNEL_TRACE_BUFFER_MB, ProcessingWorker, RunningTrace, TraceStartError, etw_trace_properties,
-    failed_start_may_own_session, report_decode_error_once, stop_session,
+    EtwError, KERNEL_TRACE_BUFFER_MB, RunningTrace, report_decode_error_once, start_trace,
 };
-use crate::filetime::filetime_to_unix_ms;
+use crate::filetime::{filetime_field, filetime_to_unix_ms};
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
+use crate::process_image::{file_name, resolve_process_image};
 use arc_swap::ArcSwap;
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::{Provider, kernel_providers};
@@ -38,7 +38,7 @@ pub(super) fn start_kernel_trace(
     logger_name: &str,
     sink: &EventSink,
     state: &KernelTraceState<'_>,
-) -> Result<RunningTrace<KernelTrace>, TraceStartError> {
+) -> Result<RunningTrace<KernelTrace>, EtwError> {
     let KernelTraceState {
         tcp_owners,
         udp_owners,
@@ -112,29 +112,16 @@ pub(super) fn start_kernel_trace(
         .add_callback(process_callback)
         .build();
 
-    let started = KernelTrace::new()
-        .named(logger_name.to_owned())
-        .set_trace_properties(etw_trace_properties(KERNEL_TRACE_BUFFER_MB))
+    let builder = KernelTrace::new()
         .enable(tcp_provider)
         .enable(udp_provider)
-        .enable(process_provider)
-        .start();
-    let (trace, handle) = match started {
-        Ok(started) => started,
-        Err(error) => {
-            if failed_start_may_own_session(&error) {
-                let _ = stop_session(logger_name);
-            }
-            return Err(TraceStartError::Native(error));
-        }
-    };
-    match ProcessingWorker::spawn::<KernelTrace>(handle, "netmetrics-etw-kernel") {
-        Ok(worker) => Ok(RunningTrace::new(trace, worker, logger_name)),
-        Err(detail) => {
-            let _ = trace.stop();
-            Err(TraceStartError::Worker(detail))
-        }
-    }
+        .enable(process_provider);
+    start_trace(
+        builder,
+        logger_name,
+        KERNEL_TRACE_BUFFER_MB,
+        "netmetrics-etw-kernel",
+    )
 }
 
 /// Decodes kernel process events. While `image_stops` is set it drops their
@@ -183,15 +170,8 @@ fn decode_process_event(
             identity: identity.is_usable().then_some(identity),
         }));
     }
-    if let Some(image) =
-        crate::process_image::resolve_process_image(pid, process_create_time(&parser))
-    {
-        image
-            .path
-            .rsplit(['\\', '/'])
-            .next()
-            .unwrap_or_default()
-            .clone_into(&mut identity.name);
+    if let Some(image) = resolve_process_image(pid, filetime_field(&parser, "CreateTime")) {
+        file_name(&image.path).clone_into(&mut identity.name);
         identity.executable = image.path;
         identity.start_ts = image.start_unix_ms;
     }
@@ -206,12 +186,8 @@ fn parse_process_identity(parser: &Parser<'_, '_>) -> ProcessIdentity {
         .try_parse::<String>("ImageFileName")
         .or_else(|_| parser.try_parse::<String>("ImageName"))
         .unwrap_or_default();
-    let name = executable
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or_default()
-        .to_owned();
-    let start_ts = process_create_time(parser)
+    let name = file_name(&executable).to_owned();
+    let start_ts = filetime_field(parser, "CreateTime")
         .and_then(filetime_to_unix_ms)
         .unwrap_or(0);
     ProcessIdentity {
@@ -219,12 +195,4 @@ fn parse_process_identity(parser: &Parser<'_, '_>) -> ProcessIdentity {
         name,
         start_ts,
     }
-}
-
-pub(super) fn process_create_time(parser: &Parser<'_, '_>) -> Option<u64> {
-    parser
-        .try_parse::<i64>("CreateTime")
-        .ok()
-        .and_then(|value| u64::try_from(value).ok())
-        .or_else(|| parser.try_parse::<u64>("CreateTime").ok())
 }

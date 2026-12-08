@@ -37,9 +37,12 @@ impl OpenFallbacks {
     }
 }
 
+/// Applies one native event. `now` is when the drain that took it began: the coalescer
+/// times a flow's first pending bytes from it.
 #[allow(clippy::too_many_lines)]
 pub(super) fn process_backend_event(
     event: BackendEvent,
+    now: Instant,
     config: &CollectorConfig,
     flow_table: &mut FlowTable,
     process_table: &mut ProcessTable,
@@ -81,6 +84,9 @@ pub(super) fn process_backend_event(
             timestamp,
             pid,
         } => {
+            if config.ignore_loopback && key.stays_on_host() {
+                return;
+            }
             // A close from before the flow opened is an earlier socket's on the
             // same addresses, delivered after a new socket took them. That
             // socket's flow closed when the new one replaced it, and the owner
@@ -94,6 +100,9 @@ pub(super) fn process_backend_event(
             }
         }
         BackendEvent::Finishing { key } => {
+            if config.ignore_loopback && key.stays_on_host() {
+                return;
+            }
             if let Some(key) = flow_table.finish(&key) {
                 batch.push(FlowEvent::Finishing(key));
             }
@@ -123,7 +132,7 @@ pub(super) fn process_backend_event(
             let outcome = flow_table.add_attributed_bytes_ref(key, pid, process, timestamp, cookie);
             let resolved = outcome.key;
             publish_upsert(flow_table, outcome, coalescer, batch);
-            if let Some((key, delta)) = coalescer.push(resolved, delta, Instant::now()) {
+            if let Some((key, delta)) = coalescer.push(resolved, delta, now) {
                 batch.push(FlowEvent::Bytes(key, delta));
             }
         }

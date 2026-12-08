@@ -33,9 +33,34 @@ pub use fallback::{
 };
 #[cfg(unix)]
 pub use poll::wait_readable;
-pub use sink::{EventGate, EventSink, OrderedIngress, WakeState};
+pub use sink::{EventGate, EventSink, OrderedIngress};
 pub use stop::StopFlag;
 pub use total::{RunningTotal, TotalDelta};
 pub use wire::{
     WireFlowKind, WireFlowRecord, WireProcessKind, WireProcessRecord, WireRecord, WireRecordError,
 };
+
+use std::borrow::Cow;
+
+/// The text of a NUL-terminated field: the bytes before the first NUL, or all of them when
+/// there is none, borrowed unless they are not UTF-8.
+pub fn c_str_lossy(bytes: &[u8]) -> Cow<'_, str> {
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::c_str_lossy;
+
+    #[test]
+    fn a_c_string_ends_at_its_first_nul_or_the_field() {
+        assert_eq!(c_str_lossy(b"curl\0\0junk"), "curl");
+        assert_eq!(c_str_lossy(b"sixteen-bytes-ok"), "sixteen-bytes-ok");
+        assert_eq!(c_str_lossy(b"\0name"), "");
+        assert_eq!(c_str_lossy(b"bad\xffname\0"), "bad\u{fffd}name");
+    }
+}

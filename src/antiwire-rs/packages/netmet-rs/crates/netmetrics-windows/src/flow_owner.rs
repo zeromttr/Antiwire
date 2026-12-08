@@ -22,13 +22,13 @@ const CAPACITY: usize = 8_192;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FlowOwner {
     /// Process that created the flow.
-    pub pid: u32,
+    pub(crate) pid: u32,
     /// Executable path captured while the process was alive.
-    pub executable: String,
+    pub(crate) executable: String,
     /// File name from `executable`.
-    pub name: String,
+    pub(crate) name: String,
     /// Process creation time, Unix epoch milliseconds. Zero when unknown.
-    pub start_ts: u64,
+    pub(crate) start_ts: u64,
 }
 
 impl FlowOwner {
@@ -66,12 +66,12 @@ impl Default for FlowOwnerCache {
 /// An owner found for a flow, and how the record relates to it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FoundOwner {
-    pub owner: FlowOwner,
+    pub(crate) owner: FlowOwner,
     /// The record is under the flow's addresses swapped. Between two local
     /// endpoints that is the other end's owner.
-    pub reversed: bool,
+    pub(crate) reversed: bool,
     /// How long ago the owner was recorded.
-    pub age: Duration,
+    pub(crate) age: Duration,
 }
 
 impl FlowOwnerCache {

@@ -21,7 +21,9 @@ use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_IMAGE_HASH, ERROR_INVALID_PARAMETER, FreeLibrary, HANDLE,
     HMODULE, WIN32_ERROR,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::core::{PCSTR, PCWSTR};
 
 const SHUTDOWN_RECV: u32 = 0x1;
@@ -63,17 +65,34 @@ type CloseFn = unsafe extern "system" fn(HANDLE) -> i32;
 struct Library(HMODULE);
 
 impl Library {
-    /// Loads the DLL at `path`.
+    /// Loads the DLL at `path`, looking for its imports in System32 only.
+    ///
+    /// The DLL sits in a directory the interactive user can write to. With
+    /// `LOAD_LIBRARY_SEARCH_SYSTEM32`, "%windows%\system32 is searched for the DLL and its
+    /// dependencies. Directories in the standard search path are not searched", so a
+    /// DLL planted beside it or on `PATH` is never one of its imports. `WinDivert.dll`
+    /// imports only system DLLs.
     ///
     /// # Errors
     ///
     /// A path that [`loader_path`] refuses is refused the same way every time. A load
     /// that fails can pass.
+    #[expect(unsafe_code, reason = "calls LoadLibraryExW")]
     fn load(path: &Path) -> Result<Self, DivertError> {
         let wide = loader_path(path, "library path")?;
-        // SAFETY: `wide` is a NUL-terminated path that outlives the call.
-        let module = unsafe { LoadLibraryW(PCWSTR(wide.as_ptr())) }.map_err(|error| {
-            DivertError::passing(format!("LoadLibrary {} failed: {error}", path.display()))
+        // SAFETY: `wide` is a NUL-terminated full path that outlives the call, and
+        // `hFile` is null, as it must be:
+        // https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw
+        // A null module is returned as an error, checked below.
+        let module = unsafe {
+            LoadLibraryExW(
+                PCWSTR(wide.as_ptr()),
+                HANDLE::default(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .map_err(|error| {
+            DivertError::passing(format!("LoadLibraryExW {} failed: {error}", path.display()))
         })?;
         Ok(Self(module))
     }
@@ -141,15 +160,11 @@ impl Divert {
     /// Filtering Engine that is not running, which it is not yet early in boot.
     pub(crate) fn open(filter: &str, layer: u32, flags: u64) -> Result<Self, DivertError> {
         let package_directory = refuse_unless_enabled()?;
-        let directory = crate::windivert_package::ensure_official_package(&package_directory)?;
+        let package = crate::windivert_package::ensure_official_package(&package_directory)?;
         // The download can take minutes, and `WinDivert` may have been turned off
         // meanwhile. Nothing is loaded then.
         refuse_unless_enabled()?;
-        // A file replaced or removed since it was verified is verified again, and fetched
-        // again, by the next call.
-        let files = crate::windivert_package::lock_verified_files(&directory)
-            .map_err(DivertError::passing)?;
-        let library = Library::load(&directory.join("WinDivert.dll"))?;
+        let library = Library::load(&package.directory.join("WinDivert.dll"))?;
         // SAFETY: each type matches the prototype in `windivert.h` 2.2, and every pointer
         // is stored beside `library`, which outlives all calls through them.
         let (open, recv, send, checksums, shutdown, close) = unsafe {
@@ -191,7 +206,7 @@ impl Divert {
             shutdown,
             close,
             _library: library,
-            _files: files,
+            _files: package.files,
         })
     }
 
@@ -252,5 +267,25 @@ impl Drop for Divert {
         unsafe {
             (self.close)(self.handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The official DLL loads from its full path, imports and all. Loading it needs no
+    /// privilege; opening a handle, which loads the driver, does.
+    #[test]
+    #[ignore = "downloads the official WinDivert package over the network"]
+    fn the_official_dll_loads_from_its_full_path() {
+        let directory =
+            std::env::temp_dir().join(format!("netmetrics-windivert-load-{}", std::process::id()));
+        let package =
+            crate::windivert_package::ensure_official_package(&directory).expect("package");
+        let library = Library::load(&package.directory.join("WinDivert.dll")).expect("load");
+        drop(library);
+        drop(package);
+        let _ = fs::remove_dir_all(&directory);
     }
 }

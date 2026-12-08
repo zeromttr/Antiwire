@@ -57,7 +57,7 @@
 /// `WinDivert` is left as it was in each case.
 #[cfg(windows)]
 pub fn enable(package_directory: &std::path::Path) -> Result<(), String> {
-    netmetrics_windows::enable_windivert(package_directory)
+    crate::platform::enable_windivert(package_directory)
 }
 
 /// Turns `WinDivert` off for this process again.
@@ -70,7 +70,7 @@ pub fn enable(package_directory: &std::path::Path) -> Result<(), String> {
 /// a running driver loaded until the next reboot, or until `sc stop WinDivert`.
 #[cfg(windows)]
 pub fn disable() {
-    netmetrics_windows::disable_windivert();
+    crate::platform::disable_windivert();
 }
 
 /// Whether `WinDivert` is turned on for this process: whether [`enable`] has succeeded, and
@@ -86,7 +86,7 @@ pub fn disable() {
 #[cfg(windows)]
 #[must_use]
 pub fn is_enabled() -> bool {
-    netmetrics_windows::windivert_enabled()
+    crate::platform::windivert_enabled()
 }
 
 /// Whether this build can use `WinDivert`: only the Windows backend on `x86_64` can, as
@@ -97,7 +97,7 @@ pub fn is_enabled() -> bool {
 pub const fn is_supported() -> bool {
     #[cfg(windows)]
     {
-        netmetrics_windows::windivert_supported()
+        crate::platform::windivert_supported()
     }
     #[cfg(not(windows))]
     {

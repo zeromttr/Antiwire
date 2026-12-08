@@ -10,14 +10,14 @@ use netmetrics_core::{
 #[cfg(test)]
 use netmetrics_sys::BackendEvent;
 use netmetrics_sys::{
-    Backend, BackendConfig, BackendError, EventSink, MAX_FLOWS, OrderedIngress, StopFlag, WakeState,
+    Backend, BackendConfig, BackendError, EventSink, MAX_FLOWS, OrderedIngress, StopFlag,
 };
 #[cfg(test)]
 use reconcile::effective_dns_ttl;
 use reconcile::{OpenFallbacks, process_backend_event};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
+use std::sync::mpsc::TryRecvError;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use supervisor::{BackendRun, spawn_backend};
@@ -116,8 +116,9 @@ impl Collector {
         let worker = thread::Builder::new()
             .name(WORKER_THREAD_NAME.to_owned())
             .spawn(move || {
+                // Stops the run even when building the worker panics.
                 let _stop_guard = StopOnDrop(stop.clone());
-                collector_loop(&config, &factory, &stop, &backend_restarts, consumer);
+                Worker::new(config, factory, stop, backend_restarts, consumer).run();
             })
             .map_err(|error| MetricsError::Backend(error.to_string()))?;
         self.worker = Some(worker);
@@ -170,102 +171,174 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Marks collection as failed as soon as a consumer panic begins unwinding.
-///
-/// The collector thread can still have auxiliary resources to tear down at this point. Keeping
-/// this signal separate from `JoinHandle::is_finished` lets callers observe the failure promptly;
-/// `Collector::start` still joins and reaps the old worker before allowing a restart.
-struct StopOnPanicConsumer {
-    inner: Box<dyn FlowConsumer>,
-    stop: StopFlag,
-}
-
-impl FlowConsumer for StopOnPanicConsumer {
-    fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
-        let _guard = StopOnPanic(&self.stop);
-        self.inner.on_batch(events);
-    }
-}
-
-struct StopOnPanic<'a>(&'a StopFlag);
-
-impl Drop for StopOnPanic<'_> {
-    fn drop(&mut self) {
-        if thread::panicking() {
-            self.0.stop();
-        }
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn collector_loop(
-    config: &CollectorConfig,
-    factory: &BackendFactory,
-    stop: &StopFlag,
-    backend_restarts: &AtomicU64,
+/// The collector's worker: the native ingress, the accounting built from it, the backend
+/// run that feeds it, and the consumer it publishes to.
+struct Worker {
+    /// Declared first, so it is dropped first: a worker that unwinds, from a consumer panic
+    /// or its own, stops its run before its backend, tables and consumer are dropped, and a
+    /// caller of `Collector::is_running` sees the failure without waiting for them.
+    stop: StopOnDrop,
+    config: CollectorConfig,
+    factory: BackendFactory,
+    backend_restarts: Arc<AtomicU64>,
     consumer: Box<dyn FlowConsumer>,
-) {
-    let mut consumer = StopOnPanicConsumer {
-        inner: consumer,
-        stop: stop.clone(),
-    };
-    let (wake_sender, wake_receiver) = mpsc::sync_channel(1);
-    let wake_state = WakeState::new();
-    let ingress_dropped = Arc::new(AtomicU64::new(0));
-    let (sink, mut ingress) = EventSink::ordered(
-        INGRESS_CAPACITY,
-        INGRESS_CONTROL_CAPACITY,
-        wake_sender,
-        wake_state.clone(),
-        Arc::clone(&ingress_dropped),
-    );
-    let backend_config = BackendConfig {
-        poll_interval_ms: config.poll_interval_ms,
-        dns_hints: config.dns_hints,
-    };
-    let mut backend = spawn_backend(factory, &backend_config, &sink, stop.clone()).ok();
-    let mut restart_at = None;
-    let mut consecutive_failures = 0_u32;
-    let mut flow_table = FlowTable::new(MAX_FLOWS);
-    let mut process_table = ProcessTable::new(config.process_grace_ms, MAX_FLOWS);
-    let mut coalescer = IngressCoalescer::new(config.coalesce_interval_ms, COALESCE_BYTE_THRESHOLD);
-    let mut batch = Vec::with_capacity(BATCH_SIZE);
-    let mut batch_output = Vec::with_capacity(BATCH_SIZE);
-    let mut open_fallbacks = OpenFallbacks::default();
-    let mut last_dropped = 0;
-    let mut last_evicted = 0;
-    let mut last_batch_flush = Instant::now();
-    let receive_timeout = Duration::from_millis(config.coalesce_interval_ms.clamp(1, 25));
-    let maintenance_interval = Duration::from_millis(config.maintenance_interval_ms);
-    let mut next_maintenance = next_deadline(Instant::now(), maintenance_interval);
+    sink: EventSink,
+    ingress: OrderedIngress,
+    ingress_dropped: Arc<AtomicU64>,
+    backend_config: BackendConfig,
+    backend: Option<BackendRun>,
+    restart_at: Option<Instant>,
+    consecutive_failures: u32,
+    flow_table: FlowTable,
+    process_table: ProcessTable,
+    coalescer: IngressCoalescer,
+    batch: Vec<FlowEvent>,
+    batch_output: Vec<FlowEvent>,
+    open_fallbacks: OpenFallbacks,
+    last_dropped: u64,
+    last_evicted: u64,
+}
 
-    while !stop.is_stop_requested() {
-        let drained = drain_ingress(
-            &mut ingress,
-            INGRESS_DRAIN_BATCH,
-            config,
-            &mut flow_table,
-            &mut process_table,
-            &mut coalescer,
-            &mut batch,
-            &mut open_fallbacks,
+impl Worker {
+    /// Builds the worker on the thread that runs it: that thread drains the ingress, so
+    /// every event emitted into it wakes that thread.
+    fn new(
+        config: CollectorConfig,
+        factory: BackendFactory,
+        stop: StopFlag,
+        backend_restarts: Arc<AtomicU64>,
+        consumer: Box<dyn FlowConsumer>,
+    ) -> Self {
+        let ingress_dropped = Arc::new(AtomicU64::new(0));
+        let (sink, ingress) = EventSink::ordered(
+            INGRESS_CAPACITY,
+            INGRESS_CONTROL_CAPACITY,
+            Arc::clone(&ingress_dropped),
         );
-        let ingress_backlogged = drained == INGRESS_DRAIN_BATCH;
-
-        let timestamp = unix_now_ms();
-        for (key, delta) in coalescer.drain_due(Instant::now()) {
-            batch.push(FlowEvent::Bytes(key, delta));
+        let backend_config = BackendConfig {
+            poll_interval_ms: config.poll_interval_ms,
+            dns_hints: config.dns_hints,
+        };
+        let backend = spawn_backend(&factory, &backend_config, &sink, stop.clone()).ok();
+        Self {
+            stop: StopOnDrop(stop),
+            process_table: ProcessTable::new(config.process_grace_ms, MAX_FLOWS),
+            coalescer: IngressCoalescer::new(config.coalesce_interval_ms, COALESCE_BYTE_THRESHOLD),
+            config,
+            factory,
+            backend_restarts,
+            consumer,
+            sink,
+            ingress,
+            ingress_dropped,
+            backend_config,
+            backend,
+            restart_at: None,
+            consecutive_failures: 0,
+            flow_table: FlowTable::new(MAX_FLOWS),
+            batch: Vec::with_capacity(BATCH_SIZE),
+            batch_output: Vec::with_capacity(BATCH_SIZE),
+            open_fallbacks: OpenFallbacks::default(),
+            last_dropped: 0,
+            last_evicted: 0,
         }
+    }
 
+    fn stop_requested(&self) -> bool {
+        self.stop.0.is_stop_requested()
+    }
+
+    fn run(mut self) {
+        let receive_timeout = Duration::from_millis(self.config.coalesce_interval_ms.clamp(1, 25));
+        let maintenance_interval = Duration::from_millis(self.config.maintenance_interval_ms);
+        let mut next_maintenance = next_deadline(Instant::now(), maintenance_interval);
+        let mut last_batch_flush = Instant::now();
+
+        while !self.stop_requested() {
+            let drained = self.drain(INGRESS_DRAIN_BATCH);
+            let ingress_backlogged = drained == INGRESS_DRAIN_BATCH;
+
+            let timestamp = unix_now_ms();
+            for (key, delta) in self.coalescer.drain_due(Instant::now()) {
+                self.batch.push(FlowEvent::Bytes(key, delta));
+            }
+
+            let now = Instant::now();
+            if now >= next_maintenance {
+                self.maintain(timestamp);
+                next_maintenance = next_deadline(now, maintenance_interval);
+            }
+
+            self.supervise();
+            if drained > 0 {
+                flush_full_batches(
+                    &mut self.batch,
+                    &mut self.batch_output,
+                    &mut *self.consumer,
+                    BATCH_SIZE,
+                );
+            }
+            if last_batch_flush.elapsed() >= receive_timeout {
+                flush_batch(&mut self.batch, &mut *self.consumer);
+                last_batch_flush = Instant::now();
+            }
+
+            if !ingress_backlogged {
+                self.ingress.wait(receive_timeout);
+            }
+        }
+        self.shut_down();
+    }
+
+    /// Processes up to `budget` queued native events, and returns how many it took.
+    fn drain(&mut self, budget: usize) -> usize {
         let now = Instant::now();
-        if now >= next_maintenance {
-            process_table.sweep(timestamp);
-            publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &mut batch);
-            publish_eviction_report(&flow_table, &mut last_evicted, &mut batch);
-            next_maintenance = next_deadline(now, maintenance_interval);
+        let mut drained = 0;
+        while drained < budget {
+            let Some(event) = self.ingress.try_recv() else {
+                break;
+            };
+            if self.open_fallbacks.admit(&event) {
+                process_backend_event(
+                    event,
+                    now,
+                    &self.config,
+                    &mut self.flow_table,
+                    &mut self.process_table,
+                    &mut self.coalescer,
+                    &mut self.batch,
+                );
+            }
+            drained += 1;
         }
+        drained
+    }
 
-        let completed = backend
+    /// Processes every queued native event, then queues every byte count still pending.
+    fn drain_everything(&mut self) {
+        self.drain(usize::MAX);
+        for (key, delta) in self.coalescer.drain_all() {
+            self.batch.push(FlowEvent::Bytes(key, delta));
+        }
+    }
+
+    /// Sweeps stopped processes and reports what was lost since the last report.
+    fn maintain(&mut self, timestamp: u64) {
+        self.process_table.sweep(timestamp);
+        report_losses(
+            &self.ingress_dropped,
+            &self.flow_table,
+            &mut self.last_dropped,
+            &mut self.last_evicted,
+            &mut self.batch,
+        );
+    }
+
+    /// Ends the backend run that has finished, or starts one when none runs and its
+    /// restart is due.
+    fn supervise(&mut self) {
+        let completed = self
+            .backend
             .as_ref()
             .and_then(|run| match run.status.try_recv() {
                 Ok(result) => Some(result),
@@ -277,120 +350,82 @@ fn collector_loop(
                 Err(TryRecvError::Empty) => None,
             });
         if let Some(result) = completed {
-            if let Some(run) = backend.as_ref() {
-                let name = run.name;
-                let run = backend.take().expect("backend was present");
-                if run.started.elapsed() >= BACKEND_STABLE_UPTIME {
-                    consecutive_failures = 0;
-                }
-                run.gate.revoke();
-                let _ = run.handle.join();
-                loop {
-                    let drained = drain_ingress(
-                        &mut ingress,
-                        usize::MAX,
-                        config,
-                        &mut flow_table,
-                        &mut process_table,
-                        &mut coalescer,
-                        &mut batch,
-                        &mut open_fallbacks,
-                    );
-                    if drained == 0 {
-                        break;
-                    }
-                }
-                for (key, delta) in coalescer.drain_all() {
-                    batch.push(FlowEvent::Bytes(key, delta));
-                }
-                for record in flow_table.close_all() {
-                    batch.push(FlowEvent::Closed(record.key, record.meta));
-                }
-                process_table = ProcessTable::new(config.process_grace_ms, MAX_FLOWS);
-                if !stop.is_stop_requested() {
-                    let reason = result.as_ref().map_or_else(
-                        |error| error.degrade_reason(name),
-                        |()| DegradeReason::SessionLost {
-                            backend: name.to_owned(),
-                            detail: "backend exited unexpectedly".to_owned(),
-                        },
-                    );
-                    batch.push(FlowEvent::Degraded { reason });
-                    backend_restarts.fetch_add(1, Ordering::Relaxed);
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    restart_at = Some(next_deadline(
-                        Instant::now(),
-                        restart_backoff(config.watchdog_backoff_ms, consecutive_failures),
-                    ));
-                }
-            }
-        } else if backend.is_none() && restart_at.is_none_or(|deadline| Instant::now() >= deadline)
+            let run = self.backend.take().expect("a backend run reported its end");
+            self.end_generation(run, result);
+        } else if self.backend.is_none()
+            && self
+                .restart_at
+                .is_none_or(|deadline| Instant::now() >= deadline)
         {
-            match spawn_backend(factory, &backend_config, &sink, stop.clone()) {
+            match spawn_backend(
+                &self.factory,
+                &self.backend_config,
+                &self.sink,
+                self.stop.0.clone(),
+            ) {
                 Ok(run) => {
-                    backend = Some(run);
-                    restart_at = None;
+                    self.backend = Some(run);
+                    self.restart_at = None;
                 }
                 Err(error) => {
-                    batch.push(FlowEvent::Degraded {
+                    self.batch.push(FlowEvent::Degraded {
                         reason: DegradeReason::SessionLost {
                             backend: "backend-thread".to_owned(),
                             detail: error.to_string(),
                         },
                     });
-                    consecutive_failures = consecutive_failures.saturating_add(1);
-                    restart_at = Some(next_deadline(
-                        Instant::now(),
-                        restart_backoff(config.watchdog_backoff_ms, consecutive_failures),
-                    ));
+                    self.schedule_restart();
                 }
             }
         }
-        if drained > 0 {
-            flush_full_batches(&mut batch, &mut batch_output, &mut consumer, BATCH_SIZE);
-        }
-        if last_batch_flush.elapsed() >= receive_timeout {
-            flush_batch(&mut batch, &mut consumer);
-            last_batch_flush = Instant::now();
-        }
-
-        if ingress_backlogged {
-            continue;
-        }
-        if !recheck_or_park(&mut ingress, &wake_state, &wake_receiver, receive_timeout) {
-            break;
-        }
     }
 
-    stop.stop();
-    if let Some(run) = backend {
-        let BackendRun { handle, gate, .. } = run;
-        let _ = handle.join();
-        gate.revoke();
-    }
-    loop {
-        let drained = drain_ingress(
-            &mut ingress,
-            usize::MAX,
-            config,
-            &mut flow_table,
-            &mut process_table,
-            &mut coalescer,
-            &mut batch,
-            &mut open_fallbacks,
-        );
-        if drained == 0 {
-            break;
+    /// Closes every flow a finished backend run opened and, unless the worker is stopping,
+    /// reports the failure and schedules a restart.
+    fn end_generation(&mut self, run: BackendRun, result: Result<(), BackendError>) {
+        if run.started.elapsed() >= BACKEND_STABLE_UPTIME {
+            self.consecutive_failures = 0;
+        }
+        run.gate.revoke();
+        let _ = run.handle.join();
+        self.drain_everything();
+        for record in self.flow_table.close_all() {
+            self.batch.push(FlowEvent::Closed(record.key, record.meta));
+        }
+        self.process_table = ProcessTable::new(self.config.process_grace_ms, MAX_FLOWS);
+        if !self.stop_requested() {
+            let reason = match result {
+                Err(error) => error.degrade_reason(run.name),
+                Ok(()) => DegradeReason::SessionLost {
+                    backend: run.name.to_owned(),
+                    detail: "backend exited unexpectedly".to_owned(),
+                },
+            };
+            self.batch.push(FlowEvent::Degraded { reason });
+            self.backend_restarts.fetch_add(1, Ordering::Relaxed);
+            self.schedule_restart();
         }
     }
-    for (key, delta) in coalescer.drain_all() {
-        batch.push(FlowEvent::Bytes(key, delta));
+
+    fn schedule_restart(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.restart_at = Some(next_deadline(
+            Instant::now(),
+            restart_backoff(self.config.watchdog_backoff_ms, self.consecutive_failures),
+        ));
     }
-    let timestamp = unix_now_ms();
-    process_table.sweep(timestamp);
-    publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &mut batch);
-    publish_eviction_report(&flow_table, &mut last_evicted, &mut batch);
-    flush_batch(&mut batch, &mut consumer);
+
+    /// Stops and joins the backend, then publishes everything still held.
+    fn shut_down(mut self) {
+        self.stop.0.stop();
+        if let Some(run) = self.backend.take() {
+            let _ = run.handle.join();
+            run.gate.revoke();
+        }
+        self.drain_everything();
+        self.maintain(unix_now_ms());
+        flush_batch(&mut self.batch, &mut *self.consumer);
+    }
 }
 
 /// Delay before restarting a backend after its `failures`-th consecutive failure:
@@ -407,78 +442,42 @@ fn next_deadline(now: Instant, interval: Duration) -> Instant {
     now.checked_add(interval).unwrap_or(now)
 }
 
-/// Clears the wake flag, rechecks both ingress queues and any locally buffered
-/// event, then parks on the wake channel only when nothing is pending.
-///
-/// Returns `false` when the wake channel disconnects.
-fn recheck_or_park(
-    ingress: &mut OrderedIngress,
-    wake_state: &WakeState,
-    wake_receiver: &Receiver<()>,
-    timeout: Duration,
-) -> bool {
-    wake_state.clear();
-    if ingress.has_pending() {
-        return true;
-    }
-    match wake_receiver.recv_timeout(timeout) {
-        Ok(()) | Err(RecvTimeoutError::Timeout) => true,
-        Err(RecvTimeoutError::Disconnected) => false,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn drain_ingress(
-    ingress: &mut OrderedIngress,
-    budget: usize,
-    config: &CollectorConfig,
-    flow_table: &mut FlowTable,
-    process_table: &mut ProcessTable,
-    coalescer: &mut IngressCoalescer,
-    batch: &mut Vec<FlowEvent>,
-    open_fallbacks: &mut OpenFallbacks,
-) -> usize {
-    let mut drained = 0;
-    while drained < budget {
-        let Some(event) = ingress.try_recv() else {
-            break;
-        };
-        if open_fallbacks.admit(&event) {
-            process_backend_event(event, config, flow_table, process_table, coalescer, batch);
-        }
-        drained += 1;
-    }
-    drained
-}
-
-fn publish_ingress_drop_report(
-    ingress_dropped: &AtomicU64,
-    last_dropped: &mut u64,
+/// Queues a `Degraded` event for the growth of a cumulative counter since its last report.
+fn report_growth(
+    total: u64,
+    reported: &mut u64,
+    reason: impl FnOnce(u64) -> DegradeReason,
     batch: &mut Vec<FlowEvent>,
 ) {
-    let dropped = ingress_dropped.load(Ordering::Relaxed);
-    if dropped > *last_dropped {
-        let delta = dropped - *last_dropped;
-        *last_dropped = dropped;
+    if total > *reported {
+        let delta = total - *reported;
+        *reported = total;
         batch.push(FlowEvent::Degraded {
-            reason: DegradeReason::BufferOverflow { dropped: delta },
+            reason: reason(delta),
         });
     }
 }
 
-fn publish_eviction_report(
+/// Reports the native events dropped and the flows evicted since the last report.
+fn report_losses(
+    ingress_dropped: &AtomicU64,
     flow_table: &FlowTable,
+    last_dropped: &mut u64,
     last_evicted: &mut u64,
     batch: &mut Vec<FlowEvent>,
 ) {
-    let evicted = flow_table.evicted();
-    if evicted > *last_evicted {
-        let delta = evicted - *last_evicted;
-        *last_evicted = evicted;
-        batch.push(FlowEvent::Degraded {
-            reason: DegradeReason::CapacityExceeded { evicted: delta },
-        });
-    }
+    report_growth(
+        ingress_dropped.load(Ordering::Relaxed),
+        last_dropped,
+        |dropped| DegradeReason::BufferOverflow { dropped },
+        batch,
+    );
+    report_growth(
+        flow_table.evicted(),
+        last_evicted,
+        |evicted| DegradeReason::CapacityExceeded { evicted },
+        batch,
+    );
 }
 
 fn flush_full_batches(
@@ -509,19 +508,8 @@ fn flush_batch(batch: &mut Vec<FlowEvent>, consumer: &mut dyn FlowConsumer) {
     batch.clear();
 }
 
-#[cfg(windows)]
 fn default_backend_factory() -> BackendFactory {
-    Arc::new(|| Box::new(netmetrics_windows::WindowsBackend))
-}
-
-#[cfg(target_os = "linux")]
-fn default_backend_factory() -> BackendFactory {
-    Arc::new(|| Box::new(netmetrics_linux::LinuxBackend))
-}
-
-#[cfg(target_os = "macos")]
-fn default_backend_factory() -> BackendFactory {
-    Arc::new(|| Box::new(netmetrics_macos::MacosBackend))
+    Arc::new(|| Box::new(crate::platform::NativeBackend))
 }
 
 #[cfg(test)]
@@ -551,8 +539,8 @@ mod tests {
     use netmetrics_core::{ByteDelta, FlowKey, ProcessIdentity, ProcessInfo, Protocol};
     use netmetrics_sys::BackendErrorKind;
     use std::net::{IpAddr, Ipv4Addr};
-    use std::sync::mpsc::sync_channel;
-    use std::sync::{Barrier, Mutex};
+    use std::sync::Mutex;
+    use std::sync::mpsc::{self, Receiver};
 
     struct EachEvent<F>(F);
 
@@ -583,131 +571,14 @@ mod tests {
         }
     }
 
-    fn handshake_bytes() -> BackendEvent {
-        BackendEvent::Bytes {
-            key: test_key(false, 50_000),
-            pid: 1,
-            delta: ByteDelta {
-                sent: 1,
-                received: 0,
-            },
-            timestamp: 1,
-            cookie: None,
-        }
-    }
-
-    fn handshake_closed() -> BackendEvent {
-        BackendEvent::Closed {
-            pid: 0,
-            key: test_key(false, 50_000),
-            timestamp: 2,
-        }
-    }
-
-    fn handshake_fixture() -> (EventSink, OrderedIngress, WakeState, Receiver<()>) {
-        let (wake_sender, wake_receiver) = sync_channel(1);
-        let wake_state = WakeState::new();
-        let (sink, ingress) = EventSink::ordered(
-            16,
-            16,
-            wake_sender,
-            wake_state.clone(),
-            Arc::new(AtomicU64::new(0)),
-        );
-        (sink, ingress, wake_state, wake_receiver)
-    }
-
-    fn racing_enqueue(sink: EventSink, event: BackendEvent) -> std::thread::JoinHandle<()> {
-        let start = Arc::new(Barrier::new(2));
-        let ready = Arc::clone(&start);
-        let producer = thread::spawn(move || {
-            ready.wait();
-            assert!(sink.emit(event));
-        });
-        start.wait();
-        producer
-    }
-
-    #[test]
-    fn handshake_sees_a_racing_data_enqueue_without_joining_first() {
-        let (sink, mut ingress, wake_state, wake_receiver) = handshake_fixture();
-        let producer = racing_enqueue(sink, handshake_bytes());
-        assert!(recheck_or_park(
-            &mut ingress,
-            &wake_state,
-            &wake_receiver,
-            Duration::from_millis(200),
-        ));
-        assert!(
-            ingress.has_pending(),
-            "data enqueue must be visible after clear/recheck/park"
-        );
-        producer.join().expect("producer");
-    }
-
-    #[test]
-    fn handshake_sees_a_racing_control_enqueue_without_joining_first() {
-        let (sink, mut ingress, wake_state, wake_receiver) = handshake_fixture();
-        let producer = racing_enqueue(sink, handshake_closed());
-        assert!(recheck_or_park(
-            &mut ingress,
-            &wake_state,
-            &wake_receiver,
-            Duration::from_millis(200),
-        ));
-        assert!(
-            ingress.has_pending(),
-            "control enqueue must be visible after clear/recheck/park"
-        );
-        producer.join().expect("producer");
-    }
-
-    #[test]
-    fn handshake_does_not_sleep_on_a_locally_buffered_event() {
-        let (sink, mut ingress, wake_state, wake_receiver) = handshake_fixture();
-        assert!(sink.emit(handshake_bytes()));
-        assert!(ingress.has_pending(), "event should park in next_data");
-        let started = Instant::now();
-        assert!(recheck_or_park(
-            &mut ingress,
-            &wake_state,
-            &wake_receiver,
-            Duration::from_secs(5),
-        ));
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "a locally buffered event must skip the wake wait"
-        );
-        assert!(ingress.has_pending());
-    }
-
-    #[test]
-    fn handshake_does_not_sleep_on_a_locally_buffered_control_event() {
-        let (sink, mut ingress, wake_state, wake_receiver) = handshake_fixture();
-        assert!(sink.emit(handshake_closed()));
-        assert!(ingress.has_pending(), "event should park in next_control");
-        let started = Instant::now();
-        assert!(recheck_or_park(
-            &mut ingress,
-            &wake_state,
-            &wake_receiver,
-            Duration::from_secs(5),
-        ));
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "a locally buffered control event must skip the wake wait"
-        );
-        assert!(ingress.has_pending());
-    }
-
     #[test]
     fn overflow_reports_are_cadenced_and_keep_cumulative_counts() {
-        let ingress_dropped = AtomicU64::new(35);
-        let mut last_dropped = 0;
+        let overflow = |dropped| DegradeReason::BufferOverflow { dropped };
+        let mut reported = 0;
         let mut batch = Vec::new();
 
-        publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &mut batch);
-        assert_eq!(last_dropped, 35);
+        report_growth(35, &mut reported, overflow, &mut batch);
+        assert_eq!(reported, 35);
         assert_eq!(
             batch,
             vec![FlowEvent::Degraded {
@@ -717,18 +588,49 @@ mod tests {
 
         // Re-reporting on every collector iteration would amplify overload;
         // unchanged cumulative counts must produce no second event.
-        publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &mut batch);
+        report_growth(35, &mut reported, overflow, &mut batch);
         assert_eq!(batch.len(), 1);
 
-        ingress_dropped.store(100, Ordering::Relaxed);
-        publish_ingress_drop_report(&ingress_dropped, &mut last_dropped, &mut batch);
-        assert_eq!(last_dropped, 100);
+        report_growth(100, &mut reported, overflow, &mut batch);
+        assert_eq!(reported, 100);
         assert!(matches!(
             batch.last(),
             Some(FlowEvent::Degraded {
                 reason: DegradeReason::BufferOverflow { dropped: 65 }
             })
         ));
+    }
+
+    #[test]
+    fn eviction_reports_carry_the_flows_evicted_since_the_last_report() {
+        let mut flow_table = FlowTable::new(1);
+        let ingress_dropped = AtomicU64::new(0);
+        let (mut dropped, mut evicted) = (0, 0);
+        let mut batch = Vec::new();
+        for port in 1..=3 {
+            flow_table.open(test_key(false, port), 1, None, None, 10);
+        }
+
+        for open in [None, None, Some(4)] {
+            if let Some(port) = open {
+                flow_table.open(test_key(false, port), 1, None, None, 10);
+            }
+            report_losses(
+                &ingress_dropped,
+                &flow_table,
+                &mut dropped,
+                &mut evicted,
+                &mut batch,
+            );
+        }
+
+        assert_eq!(evicted, 3);
+        assert_eq!(
+            batch,
+            [2, 1].map(|evicted| FlowEvent::Degraded {
+                reason: DegradeReason::CapacityExceeded { evicted }
+            })
+        );
     }
 
     /// A consumer that reads the batch and leaves it in the buffer.
@@ -826,6 +728,46 @@ mod tests {
             events.len() < usize::try_from(attempted).expect("test count fits usize"),
             "the bounded test must have exercised shedding"
         );
+    }
+
+    /// The worker parks with `park_timeout`, which may return with nothing queued. Waking it
+    /// over and over while its backend emits neither invents an event nor loses one.
+    #[test]
+    fn wakes_with_nothing_queued_change_nothing_the_worker_publishes() {
+        let script: Vec<_> = (1..=500)
+            .map(|pid| BackendEvent::ProcessStopped {
+                pid,
+                timestamp: 1,
+                identity: None,
+            })
+            .collect();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&events);
+        let mut builder = CollectorBuilder::new();
+        builder.backend_factory = Some(scripted_factory(script));
+        let mut collector = builder.build().expect("collector");
+        collector
+            .start(each_event(move |event| {
+                captured.lock().expect("event lock").push(event);
+            }))
+            .expect("start");
+        let worker = collector.worker.as_ref().expect("running").thread().clone();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while Instant::now() < deadline {
+            worker.unpark();
+        }
+        collector.stop().expect("stop");
+
+        let stopped: Vec<_> = events
+            .lock()
+            .expect("events")
+            .iter()
+            .map(|event| match event {
+                FlowEvent::ProcessStopped { pid, .. } => *pid,
+                other => panic!("nothing else was emitted: {other:?}"),
+            })
+            .collect();
+        assert_eq!(stopped, (1..=500).collect::<Vec<_>>());
     }
 
     struct ScriptedBackend {
@@ -1081,6 +1023,7 @@ mod tests {
         ] {
             process_backend_event(
                 event,
+                Instant::now(),
                 &config,
                 &mut flow_table,
                 &mut process_table,
@@ -1112,6 +1055,7 @@ mod tests {
         ] {
             process_backend_event(
                 event,
+                Instant::now(),
                 &config,
                 &mut flow_table,
                 &mut process_table,
@@ -1374,29 +1318,56 @@ mod tests {
         assert_eq!(opened_pids, vec![0, 99]);
     }
 
+    /// Nothing is published about a flow that stays on the host, from its open to its
+    /// close, unless the collector is told to keep such flows.
     #[test]
     fn loopback_events_are_filtered() {
         let key = test_key(true, 1);
-        let script = vec![
-            BackendEvent::Opened {
-                key,
-                pid: 1,
-                cookie: None,
-                timestamp: 1,
-            },
-            BackendEvent::Bytes {
-                key,
-                pid: 1,
-                delta: ByteDelta {
-                    sent: 1,
-                    received: 2,
+        let script = || {
+            vec![
+                BackendEvent::Opened {
+                    key,
+                    pid: 1,
+                    cookie: None,
+                    timestamp: 1,
                 },
-                timestamp: 2,
-                cookie: None,
-            },
-        ];
-        let events = collect(CollectorBuilder::new(), script);
+                BackendEvent::CookieResolved {
+                    key,
+                    pid: 1,
+                    cookie: windows_cookie(7),
+                    timestamp: 2,
+                },
+                BackendEvent::Bytes {
+                    key,
+                    pid: 1,
+                    delta: ByteDelta {
+                        sent: 1,
+                        received: 2,
+                    },
+                    timestamp: 3,
+                    cookie: None,
+                },
+                BackendEvent::Finishing { key },
+                BackendEvent::Closed {
+                    key,
+                    pid: 1,
+                    timestamp: 4,
+                },
+            ]
+        };
+        let events = collect(CollectorBuilder::new(), script());
         assert!(events.is_empty(), "{events:?}");
+
+        let mut keeping = CollectorBuilder::new();
+        keeping.config.ignore_loopback = false;
+        let events = collect(keeping, script());
+        assert!(
+            events.contains(&FlowEvent::Finishing(key))
+                && events
+                    .iter()
+                    .any(|event| matches!(event, FlowEvent::Closed(closed, _) if *closed == key)),
+            "a kept loopback flow is reported finishing and closed: {events:?}"
+        );
     }
 
     fn mapped(address: Ipv4Addr) -> IpAddr {
@@ -1770,55 +1741,12 @@ mod tests {
         assert!(bytes < closed);
     }
 
-    #[test]
-    fn finished_panicked_worker_is_reaped_and_can_be_restarted() {
-        let script = vec![BackendEvent::ProcessStopped {
-            pid: 1,
-            timestamp: 1,
-            identity: None,
-        }];
-        let mut builder = CollectorBuilder::new();
-        builder.config.coalesce_interval_ms = 1;
-        builder.backend_factory = Some(scripted_factory(script));
-        let mut collector = builder.build().expect("collector");
-        collector
-            .start(each_event(|_event| panic!("synthetic consumer panic")))
-            .expect("first start");
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while collector.is_running() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
-        }
-        assert!(!collector.is_running());
-        assert!(matches!(
-            collector.start(each_event(|_event| {})),
-            Err(MetricsError::ThreadPanic)
-        ));
-        collector
-            .start(each_event(|_event| {}))
-            .expect("restart after reaping panic");
-        collector.stop().expect("stop restarted collector");
-    }
-
     struct PanickingBatchConsumer;
 
     impl FlowConsumer for PanickingBatchConsumer {
         fn on_batch(&mut self, _events: &mut Vec<FlowEvent>) {
             panic!("synthetic on_batch panic");
         }
-    }
-
-    #[test]
-    fn panic_guard_covers_batch_dispatch() {
-        let stop = StopFlag::new();
-        let mut consumer = StopOnPanicConsumer {
-            inner: Box::new(PanickingBatchConsumer),
-            stop: stop.clone(),
-        };
-        let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            consumer.on_batch(&mut Vec::new());
-        }));
-        assert!(unwind.is_err());
-        assert!(stop.is_stop_requested());
     }
 
     #[test]
@@ -1851,6 +1779,57 @@ mod tests {
             .start(each_event(|_event| {}))
             .expect("restart after reaping panic");
         collector.stop().expect("stop restarted collector");
+    }
+
+    /// Panics on its first batch, once it holds the stop flag of the run it serves, and
+    /// reports when it is dropped whether that run was stopped by then.
+    struct PanicsThenReportsStop {
+        run: Arc<std::sync::OnceLock<StopFlag>>,
+        stopped: mpsc::Sender<bool>,
+    }
+
+    impl FlowConsumer for PanicsThenReportsStop {
+        fn on_batch(&mut self, _events: &mut Vec<FlowEvent>) {
+            self.run.wait();
+            panic!("synthetic on_batch panic");
+        }
+    }
+
+    impl Drop for PanicsThenReportsStop {
+        fn drop(&mut self) {
+            let stopped = self.run.get().is_some_and(StopFlag::is_stop_requested);
+            let _ = self.stopped.send(stopped);
+        }
+    }
+
+    /// A panic in the worker stops its run before the worker's state is dropped: the
+    /// backend and the consumer are dropped after the flag a caller of `is_running` reads.
+    #[test]
+    fn a_panicking_worker_is_stopped_before_its_state_is_dropped() {
+        let script = vec![BackendEvent::ProcessStopped {
+            pid: 1,
+            timestamp: 1,
+            identity: None,
+        }];
+        let mut builder = CollectorBuilder::new();
+        builder.config.coalesce_interval_ms = 1;
+        builder.backend_factory = Some(scripted_factory(script));
+        let mut collector = builder.build().expect("collector");
+        let run = Arc::new(std::sync::OnceLock::new());
+        let (stopped, stopped_on_drop) = mpsc::channel();
+        collector
+            .start(Box::new(PanicsThenReportsStop {
+                run: Arc::clone(&run),
+                stopped,
+            }))
+            .expect("start");
+        run.set(collector.stop.clone())
+            .expect("the flag is set once");
+        assert_eq!(
+            stopped_on_drop.recv_timeout(Duration::from_secs(5)),
+            Ok(true),
+            "the consumer was dropped before its run was stopped"
+        );
     }
 
     /// A backend that outlives its run: it waits on `release` instead of watching the stop
@@ -2075,6 +2054,7 @@ mod tests {
         for event in events {
             process_backend_event(
                 event,
+                Instant::now(),
                 &config,
                 &mut flow_table,
                 &mut process_table,
@@ -2395,6 +2375,7 @@ mod tests {
         ] {
             process_backend_event(
                 event,
+                Instant::now(),
                 &config,
                 &mut flow_table,
                 &mut process_table,
@@ -2442,6 +2423,7 @@ mod tests {
         for event in events {
             process_backend_event(
                 event,
+                Instant::now(),
                 &config,
                 &mut flow_table,
                 &mut process_table,

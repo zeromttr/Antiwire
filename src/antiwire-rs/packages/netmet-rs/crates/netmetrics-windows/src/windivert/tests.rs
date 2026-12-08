@@ -97,11 +97,7 @@ fn flow_address_words_are_least_significant_first() {
 #[test]
 fn tcp_flow_deleted_is_a_close_and_udp_flow_deleted_is_not() {
     let cache = FlowOwnerCache::default();
-    let (tx, rx) = std::sync::mpsc::sync_channel(4);
-    let sink = netmetrics_sys::EventSink::new(
-        tx,
-        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    );
+    let (sink, rx) = netmetrics_sys::EventSink::channel(4);
     let mut tcp = address(PROTOCOL_TCP, 50_000, 443, [198, 51, 100, 8]);
     tcp.layer_event = EVENT_FLOW_DELETED << 8;
     let mut udp = address(PROTOCOL_UDP, 50_001, 53, [198, 51, 100, 8]);
@@ -128,11 +124,7 @@ fn established_by(pid: u32, local_port: u16) -> DivertAddress {
 fn recorded_owners(events: &[DivertAddress], local_port: u16) -> (Option<u32>, EndpointOwner) {
     let cache = Mutex::new(FlowOwnerCache::default());
     let feed = EndpointOwnerFeed::new(crate::endpoint_owner::trusted_owner);
-    let (tx, _rx) = std::sync::mpsc::sync_channel(4);
-    let sink = netmetrics_sys::EventSink::new(
-        tx,
-        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
-    );
+    let (sink, _rx) = netmetrics_sys::EventSink::channel(4);
     let base = Instant::now();
     let mut at = base;
     for event in events {
@@ -279,8 +271,7 @@ fn live_loopback_flows_record_their_owner_before_the_server_reads() {
 
     let _windivert = crate::windivert_opt_in::testing::allowed();
     let cache = Arc::new(Mutex::new(FlowOwnerCache::default()));
-    let (tx, _rx) = std::sync::mpsc::sync_channel(1_024);
-    let sink = EventSink::new(tx, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let (sink, _rx) = EventSink::channel(1_024);
     let listener = start(cache, sink).expect("start flow listener");
     let pid = std::process::id();
     let rounds = 200;
@@ -361,8 +352,7 @@ fn live_loopback_flows_record_their_owner_before_the_server_reads() {
 fn official_package_records_this_process_on_connect() {
     let _windivert = crate::windivert_opt_in::testing::allowed();
     let cache = Arc::new(Mutex::new(FlowOwnerCache::default()));
-    let (tx, _rx) = std::sync::mpsc::sync_channel(8);
-    let sink = EventSink::new(tx, Arc::new(std::sync::atomic::AtomicU64::new(0)));
+    let (sink, _rx) = EventSink::channel(8);
     let listener = start(Arc::clone(&cache), sink).expect("start flow listener");
     // A local connection proves the driver path without depending on an
     // external resolver's reachability or silently ignoring connect failures.

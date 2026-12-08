@@ -9,7 +9,7 @@ use netmetrics_core::{ClockLag, DnsFlushStats, OwnerDisagreement, OwnerEvidenceS
 pub fn take_owner_disagreements() -> Vec<OwnerDisagreement> {
     #[cfg(windows)]
     {
-        netmetrics_windows::take_owner_disagreements()
+        crate::platform::take_owner_disagreements()
     }
     #[cfg(not(windows))]
     {
@@ -25,7 +25,7 @@ pub fn take_owner_disagreements() -> Vec<OwnerDisagreement> {
 pub fn owner_evidence_stats() -> OwnerEvidenceStats {
     #[cfg(windows)]
     {
-        netmetrics_windows::owner_evidence_stats()
+        crate::platform::owner_evidence_stats()
     }
     #[cfg(not(windows))]
     {
@@ -42,7 +42,7 @@ pub fn owner_evidence_stats() -> OwnerEvidenceStats {
 /// elsewhere, and while no trace is running, this does nothing.
 pub fn request_dns_event_flush() {
     #[cfg(windows)]
-    netmetrics_windows::request_dns_event_flush();
+    crate::platform::request_dns_event_flush();
 }
 
 /// Requests made with [`request_dns_event_flush`] and how the flushes went.
@@ -50,7 +50,7 @@ pub fn request_dns_event_flush() {
 pub fn dns_event_flush_stats() -> DnsFlushStats {
     #[cfg(windows)]
     {
-        netmetrics_windows::dns_event_flush_stats()
+        crate::platform::dns_event_flush_stats()
     }
     #[cfg(not(windows))]
     {
@@ -64,7 +64,7 @@ pub fn dns_event_flush_stats() -> DnsFlushStats {
 pub fn event_clock_lag() -> ClockLag {
     #[cfg(windows)]
     {
-        netmetrics_windows::etw_clock_lag()
+        crate::platform::etw_clock_lag()
     }
     #[cfg(not(windows))]
     {

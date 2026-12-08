@@ -2,10 +2,7 @@
 
 use super::dns_flush::DnsFlusher;
 use super::orphan_sweep::start_sweeping_orphans;
-use super::session::{
-    ProcessingWorker, RunningTrace, SIDE_TRACE_BUFFER_MB, TraceStartError, classify_trace_error,
-    etw_trace_properties, failed_start_may_own_session, report_decode_error_once, stop_session,
-};
+use super::session::{RunningTrace, SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
 use crate::filetime::filetime_to_unix_ms;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
@@ -58,11 +55,18 @@ pub(super) const DNS_CLIENT_EVENT_IDS: [u16; 25] = [
     3023, // initiating resolver operation
 ];
 
-/// A running DNS-Client trace and the thread that flushes it on request.
+/// A running DNS-Client trace and the thread that flushes it on request. Dropping it stops
+/// both.
 pub(super) struct DnsTrace {
-    // Declared first so it stops flushing before the session it names is stopped.
     flusher: Option<DnsFlusher>,
     trace: RunningTrace<UserTrace>,
+}
+
+impl Drop for DnsTrace {
+    fn drop(&mut self) {
+        // Stop flushing before the session the flusher names is stopped.
+        drop(self.flusher.take());
+    }
 }
 
 impl DnsTrace {
@@ -74,73 +78,44 @@ impl DnsTrace {
     pub(super) fn report_losses(&mut self, sink: &EventSink) {
         self.trace.report_losses(sink);
     }
-
-    pub(super) fn stop(self) -> Result<(), String> {
-        let Self { flusher, trace } = self;
-        drop(flusher);
-        trace.stop()
-    }
 }
 
 /// Starts the DNS-Client trace. When no more sessions can enable the provider, it stops the
 /// sessions dead collectors left behind and tries once more.
 pub(super) fn start_dns_trace(name: &str, sink: &EventSink) -> Result<DnsTrace, BackendError> {
-    let trace = start_sweeping_orphans(|| build_dns_trace(name, sink))
-        .map_err(|detail| classify_trace_error("DNS-Client ETW", &detail))?;
+    let trace = start_sweeping_orphans("DNS-Client ETW", || {
+        start_trace(
+            UserTrace::new().enable(dns_provider(sink)),
+            name,
+            SIDE_TRACE_BUFFER_MB,
+            "netmetrics-etw-dns",
+        )
+    })?;
     Ok(DnsTrace {
         flusher: DnsFlusher::start(name),
         trace,
     })
 }
 
-fn build_dns_trace(
-    name: &str,
-    sink: &EventSink,
-) -> Result<RunningTrace<UserTrace>, TraceStartError> {
+/// The DNS-Client provider, with a callback that decodes its events into `sink`.
+fn dns_provider(sink: &EventSink) -> Provider {
     let decode_errors = Arc::new(AtomicU64::new(0));
     let callback_errors = Arc::clone(&decode_errors);
     let sink = sink.clone();
     let mut recovery = DnsCallerRecovery::default();
-    let callback = move |record: &EventRecord, locator: &SchemaLocator| match decode_dns_events(
-        record,
-        locator,
-        &mut recovery,
-    ) {
-        Ok(events) => {
-            for event in events {
-                sink.emit(event);
-            }
+    let callback = move |record: &EventRecord, locator: &SchemaLocator| {
+        if decode_dns_events(record, locator, &mut recovery, &sink).is_err() {
+            report_decode_error_once(&sink, &callback_errors, "windows-dns-client");
         }
-        Err(()) => report_decode_error_once(&sink, &callback_errors, "windows-dns-client"),
     };
-    let provider = Provider::by_guid(DNS_CLIENT_GUID)
+    Provider::by_guid(DNS_CLIENT_GUID)
         .add_filter(EventFilter::ByEventIds(DNS_CLIENT_EVENT_IDS.to_vec()))
         .add_callback(callback)
-        .build();
-    let started = UserTrace::new()
-        .named(name.to_owned())
-        .set_trace_properties(etw_trace_properties(SIDE_TRACE_BUFFER_MB))
-        .enable(provider)
-        .start();
-    let (trace, handle) = match started {
-        Ok(started) => started,
-        Err(error) => {
-            if failed_start_may_own_session(&error) {
-                let _ = stop_session(name);
-            }
-            return Err(TraceStartError::Native(error));
-        }
-    };
-    match ProcessingWorker::spawn::<UserTrace>(handle, "netmetrics-etw-dns") {
-        Ok(worker) => Ok(RunningTrace::new(trace, worker, name)),
-        Err(detail) => {
-            let _ = trace.stop();
-            Err(TraceStartError::Worker(detail))
-        }
-    }
+        .build()
 }
 
-/// Decodes one DNS-Client event and offers it to the caller-recovery cache.
+/// Decodes one DNS-Client event, emits it as caller evidence, and offers request and completion
+/// events to the caller-recovery cache, emitting every resolution it recovers.
 ///
 /// Schema roles (see [`DnsCallerRecovery`] for the matching rules):
 /// * 3006 is the query request; 3008/3018/3020 are completions that carry
@@ -152,38 +127,26 @@ fn build_dns_trace(
 ///   answers. They are emitted as caller evidence only, so a blocked query can
 ///   still be attributed from the event that reported its failure.
 /// * Every event may carry `ActivityId` and `QueryBlob`.
-#[allow(clippy::too_many_lines)]
 fn decode_dns_events(
     record: &EventRecord,
     locator: &SchemaLocator,
     recovery: &mut DnsCallerRecovery,
-) -> Result<Vec<BackendEvent>, ()> {
+    sink: &EventSink,
+) -> Result<(), ()> {
     let event_id = record.event_id();
     if !DNS_CLIENT_EVENT_IDS.contains(&event_id) {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let schema = locator.event_schema(record).map_err(|_| ())?;
     let parser = Parser::create(record, &schema);
-    let query = parser
+    let name = parser
         .try_parse::<String>("QueryName")
         .or_else(|_| parser.try_parse::<String>("Name"))
         .map_err(|_| ())?;
 
-    if query.trim().is_empty() {
-        return Ok(Vec::new());
+    if name.trim().is_empty() {
+        return Ok(());
     }
-
-    let query_type = parser
-        .try_parse::<u32>("QueryType")
-        .ok()
-        .and_then(|t| u16::try_from(t).ok())
-        .unwrap_or(1);
-
-    let status = parser
-        .try_parse::<u32>("QueryStatus")
-        .or_else(|_| parser.try_parse::<u32>("Status"))
-        .or_else(|_| parser.try_parse::<u32>("ResponseStatus"))
-        .unwrap_or(0);
 
     let client_pid = parser
         .try_parse::<u32>("ClientPID")
@@ -213,93 +176,39 @@ fn decode_dns_events(
         activity_id,
         query_blob,
     };
-    let query_event = DnsQueryEvent {
-        name: query.clone(),
-        caller,
-        correlation,
-        timestamp,
-    };
-
-    let mut events = vec![BackendEvent::DnsQuery(query_event)];
-
-    // Only the completion schemas carry answers.
-    if !matches!(event_id, 3008 | 3018 | 3020) {
-        let Some(kind) = dns_event_kind(event_id) else {
-            return Ok(events);
-        };
-        emit_dns_recovery(
-            recovery,
-            kind,
-            query,
-            query_type,
-            status,
+    let Some(kind) = dns_event_kind(event_id) else {
+        sink.emit(BackendEvent::DnsQuery(DnsQueryEvent {
+            name,
             caller,
             correlation,
-            Vec::new(),
-            None,
             timestamp,
-            &mut events,
-        );
-        return Ok(events);
-    }
-
-    let results = parser
-        .try_parse::<String>("QueryResults")
-        .or_else(|_| parser.try_parse::<String>("Address"))
-        .unwrap_or_default();
-    let (answers, parsed_ttl_ms) = parse_dns_result_addresses_with_ttl(&results);
-    if answers.is_empty() {
-        return Ok(events);
-    }
-    let observed_ttl_ms = parser
-        .try_parse::<u32>("QueryTtl")
-        .or_else(|_| parser.try_parse::<u32>("TTL"))
-        .ok()
-        .map(|seconds| u64::from(seconds).saturating_mul(1_000))
-        .or(parsed_ttl_ms);
-    if observed_ttl_ms == Some(0) {
-        return Ok(events);
-    }
-
-    emit_dns_recovery(
-        recovery,
-        DnsEventKind::Completion,
-        query,
-        query_type,
-        status,
+        }));
+        return Ok(());
+    };
+    sink.emit(BackendEvent::DnsQuery(DnsQueryEvent {
+        name: name.clone(),
         caller,
         correlation,
-        answers,
-        observed_ttl_ms,
         timestamp,
-        &mut events,
-    );
-    Ok(events)
-}
+    }));
 
-/// Returns the recovery role for a DNS-Client event identifier.
-fn dns_event_kind(event_id: u16) -> Option<DnsEventKind> {
-    match event_id {
-        3006 => Some(DnsEventKind::Request),
-        3008 | 3018 | 3020 => Some(DnsEventKind::Completion),
-        _ => None,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_dns_recovery(
-    recovery: &mut DnsCallerRecovery,
-    kind: DnsEventKind,
-    name: String,
-    query_type: u16,
-    status: u32,
-    caller: DnsCallerIdentity,
-    correlation: DnsCorrelationId,
-    answers: Vec<IpAddr>,
-    ttl_ms: Option<u64>,
-    timestamp: u64,
-    events: &mut Vec<BackendEvent>,
-) {
+    let (answers, ttl_ms) = match kind {
+        DnsEventKind::Request => (Vec::new(), None),
+        DnsEventKind::Completion => match completion_answers(&parser) {
+            Some(answers) => answers,
+            None => return Ok(()),
+        },
+    };
+    let query_type = parser
+        .try_parse::<u32>("QueryType")
+        .ok()
+        .and_then(|t| u16::try_from(t).ok())
+        .unwrap_or(1);
+    let status = parser
+        .try_parse::<u32>("QueryStatus")
+        .or_else(|_| parser.try_parse::<u32>("Status"))
+        .or_else(|_| parser.try_parse::<u32>("ResponseStatus"))
+        .unwrap_or(0);
     let observation = DnsCallerObservation {
         kind,
         name,
@@ -312,13 +221,43 @@ fn emit_dns_recovery(
         timestamp,
     };
     for resolution in recovery.observe(observation) {
-        events.push(BackendEvent::DnsResolved {
+        sink.emit(BackendEvent::DnsResolved {
             pid: resolution.pid,
             query: resolution.query,
             answers: resolution.answers,
             ttl_ms: resolution.ttl_ms,
             timestamp: resolution.observed_at,
         });
+    }
+    Ok(())
+}
+
+/// Reads a completion's answers and their TTL. `None` when it has no answers or a zero TTL,
+/// which leave nothing to recover. Only the completion schemas carry answers.
+fn completion_answers(parser: &Parser) -> Option<(Vec<IpAddr>, Option<u64>)> {
+    let results = parser
+        .try_parse::<String>("QueryResults")
+        .or_else(|_| parser.try_parse::<String>("Address"))
+        .unwrap_or_default();
+    let (answers, parsed_ttl_ms) = parse_dns_result_addresses_with_ttl(&results);
+    if answers.is_empty() {
+        return None;
+    }
+    let ttl_ms = parser
+        .try_parse::<u32>("QueryTtl")
+        .or_else(|_| parser.try_parse::<u32>("TTL"))
+        .ok()
+        .map(|seconds| u64::from(seconds).saturating_mul(1_000))
+        .or(parsed_ttl_ms);
+    (ttl_ms != Some(0)).then_some((answers, ttl_ms))
+}
+
+/// Returns the recovery role for a DNS-Client event identifier.
+fn dns_event_kind(event_id: u16) -> Option<DnsEventKind> {
+    match event_id {
+        3006 => Some(DnsEventKind::Request),
+        3008 | 3018 | 3020 => Some(DnsEventKind::Completion),
+        _ => None,
     }
 }
 

@@ -371,22 +371,10 @@ mod tests {
     use super::*;
     use netmetrics_core::CookieSource;
     use std::net::Ipv4Addr;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::mpsc::{Receiver, sync_channel};
 
     /// The process every fixture flow belongs to.
     const PID: u32 = 7;
     const START: u64 = 1_000_000;
-
-    /// A sink whose events the test reads back.
-    fn sink() -> (EventSink, Receiver<BackendEvent>) {
-        let (sender, receiver) = sync_channel(1_024);
-        (
-            EventSink::new(sender, Arc::new(AtomicU64::new(0))),
-            receiver,
-        )
-    }
 
     /// A flow from one fixed local address, told apart by `local_port`.
     fn key(protocol: Protocol, local_port: u16) -> FlowKey {
@@ -451,7 +439,7 @@ mod tests {
     /// announced with what they carried once the third one shows it established.
     #[test]
     fn a_connection_is_announced_when_its_handshake_completes() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         let syn = flows.saw_packet(&segment(tcp, SYN, Some(flow_id(tcp))), START, &sink);
@@ -482,7 +470,7 @@ mod tests {
     /// The handshake of a connection this host accepts ends with a segment it receives.
     #[test]
     fn an_accepted_connection_is_announced_when_the_third_segment_arrives() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 443);
         let mut flows = KnownFlows::new(8);
         flows.saw_packet(&inbound(segment(tcp, SYN, None)), START, &sink);
@@ -500,7 +488,7 @@ mod tests {
     /// Neither is a flow: nothing is announced, nothing closed, and no bytes reported.
     #[test]
     fn a_connection_that_is_never_established_is_never_a_flow() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let refused = key(Protocol::Tcp, 50_000);
         let unanswered = key(Protocol::Tcp, 50_001);
         let mut flows = KnownFlows::new(8);
@@ -527,7 +515,7 @@ mod tests {
     /// bytes that follow until its socket goes.
     #[test]
     fn a_fin_this_host_sends_reports_the_flow_finishing_once() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         flows.saw_packet(&data(tcp, Some(flow_id(tcp))), START, &sink);
@@ -559,7 +547,7 @@ mod tests {
     /// The peer's FIN leaves this host able to send, so its flow is not finishing.
     #[test]
     fn a_fin_the_peer_sends_does_not_finish_the_flow() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         flows.saw_packet(&data(tcp, None), START, &sink);
@@ -570,7 +558,7 @@ mod tests {
     /// A connection first seen as this host closes it is announced and finishing at once.
     #[test]
     fn a_flow_first_seen_at_its_fin_is_announced_and_finishing() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         flows.saw_packet(&segment(tcp, FIN | ACK, None), START, &sink);
@@ -584,7 +572,7 @@ mod tests {
     /// SYN that acknowledges may be a repeat of this connection's own, and closes nothing.
     #[test]
     fn a_new_connection_on_a_known_flows_addresses_closes_the_old_flow() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         flows.saw_packet(&data(tcp, Some(flow_id(tcp))), START, &sink);
@@ -607,7 +595,7 @@ mod tests {
     /// connection.
     #[test]
     fn the_snapshot_announces_a_connection_capture_had_not_announced() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let pending = key(Protocol::Tcp, 50_000);
         let ending = key(Protocol::Tcp, 50_001);
         let mut flows = KnownFlows::new(8);
@@ -725,7 +713,7 @@ mod tests {
 
     #[test]
     fn the_snapshot_takes_over_captured_flows_without_announcing_them_again() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let udp = key(Protocol::Udp, 50_001);
         let mut flows = KnownFlows::new(8);
@@ -742,7 +730,7 @@ mod tests {
 
     #[test]
     fn the_snapshot_closes_captured_flows_whose_socket_is_gone() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let udp = key(Protocol::Udp, 50_001);
         let mut flows = KnownFlows::new(8);
@@ -760,7 +748,7 @@ mod tests {
     /// socket is bound, and capture, once back, gives it the full idle time again.
     #[test]
     fn a_bound_udp_flow_outlasts_a_fallback_longer_than_its_idle_time() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let udp = key(Protocol::Udp, 50_001);
         let mut flows = KnownFlows::new(8);
         flows.saw_packet(&data(udp, Some(flow_id(udp))), START, &sink);
@@ -779,7 +767,7 @@ mod tests {
 
     #[test]
     fn capture_takes_over_snapshot_flows_without_announcing_them_again() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);
@@ -803,7 +791,7 @@ mod tests {
     /// as it does its own.
     #[test]
     fn capture_closes_a_snapshot_flow_whose_socket_is_gone() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);
@@ -828,7 +816,7 @@ mod tests {
     /// from the new one.
     #[test]
     fn the_snapshot_announces_a_connection_another_process_now_owns() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);
@@ -852,7 +840,7 @@ mod tests {
     /// whose packets came after the reading may belong to a socket the reading missed.
     #[test]
     fn a_listing_does_not_close_a_flow_seen_after_it_was_read() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let before = key(Protocol::Tcp, 50_000);
         let after = key(Protocol::Tcp, 50_001);
         let mut flows = KnownFlows::new(8);
@@ -867,7 +855,7 @@ mod tests {
 
     #[test]
     fn a_full_table_closes_the_flow_seen_least_recently() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let older = key(Protocol::Tcp, 50_000);
         let newer = key(Protocol::Tcp, 50_001);
         let arriving = key(Protocol::Tcp, 50_002);
@@ -884,7 +872,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_table_still_ends_idle_udp_flows() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let udp = key(Protocol::Udp, 50_001);
         let mut flows = KnownFlows::new(8);
@@ -898,7 +886,7 @@ mod tests {
 
     #[test]
     fn stopping_closes_every_flow() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);

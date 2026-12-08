@@ -1,13 +1,7 @@
 //! Point-in-time socket owner lookup from the host OS.
 
+use crate::platform;
 use netmetrics_core::{Protocol, SocketOwnerSnapshot};
-
-#[cfg(target_os = "linux")]
-use netmetrics_linux as platform;
-#[cfg(target_os = "macos")]
-use netmetrics_macos as platform;
-#[cfg(windows)]
-use netmetrics_windows as platform;
 
 /// Captures TCP 5-tuple, TCP listener and UDP bind owners without using the collector
 /// event stream. Windows scans one protocol at a time, so only a test reads every table there.

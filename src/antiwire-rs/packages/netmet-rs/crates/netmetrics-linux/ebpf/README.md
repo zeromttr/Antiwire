@@ -79,20 +79,17 @@ and attached.
   gives the process (`bpf_get_ns_current_pid_tgid()`, Linux 5.7), which is the number the
   loader's `/proc` lists it under, and PID 0 for a process outside the namespace. Left at
   zero, records carry the kernel's own PID, which is the same number in the initial
-  namespace. An object without the globals still loads and reports the kernel's PID
+  namespace. Outside the initial namespace the loader refuses an object without them
 - ring buffer map `EVENTS`
 - array map `LOST_RECORDS`, the count of records `EVENTS` had no room for. The kernel
   keeps no such count, so every program adds to this one when its reserve or output
   fails, and userspace reports what the count gains as
-  `DegradeReason::BufferOverflow`. An object without the map still works; its losses
-  cannot be reported, and the loader says so once
+  `DegradeReason::BufferOverflow`. The loader refuses an object without the map
 - bounded send-context maps and `SEND_DIAGNOSTICS`, which reports map pressure
   and unmatched return probes to userspace
 - LRU map `SEND_OWNERS`, the last owner record of each socket. It throttles owner
   records and supplies the owner where the running task is not one, and an entry is
-  removed when its socket closes. Its presence tells the loader the object emits owner
-  records; an object without it still accounts bytes, but endpoint ownership history
-  stays unavailable until the object is rebuilt
+  removed when its socket closes
 
 Probe capabilities are attached independently. Entry/return pairs are transactional,
 and the loader tries both IPv4 and IPv6 UDP symbols. A missing TCP state tracepoint

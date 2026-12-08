@@ -51,13 +51,13 @@ pub fn enable_windivert(package_directory: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `path` as the NUL-terminated string `LoadLibraryW` takes, when it can only name the one
+/// `path` as the NUL-terminated string `LoadLibraryExW` takes, when it can only name the one
 /// file to load. `role` is what the error calls the path.
 ///
-/// [`LoadLibraryW`](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryw)
-/// "searches only that path for the module" when the string is a full path. For "a relative
-/// path or a module name without a path" it "uses a standard search strategy", which looks
-/// in directories this process did not choose. It asks for backslashes: "When specifying a
+/// [`LoadLibraryExW`](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw)
+/// "searches only that path for the module" when the string "specifies a fully qualified
+/// path". For "a module name without a path" or "a module name with a relative path" it
+/// "searches for the specified module", in directories this process did not choose. It asks for backslashes: "When specifying a
 /// path, be sure to use backslashes (\), not forward slashes (/)." And the string ends at
 /// its first NUL, so one inside the path would name another file than `path` does.
 ///
@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(loader_path(Path::new(path), "library path"), Ok(terminated));
     }
 
-    /// Each of these would let `LoadLibraryW` load another file than the one named.
+    /// Each of these would let `LoadLibraryExW` load another file than the one named.
     #[test]
     fn a_path_the_loader_could_take_for_another_file_is_refused() {
         for (path, reason) in [

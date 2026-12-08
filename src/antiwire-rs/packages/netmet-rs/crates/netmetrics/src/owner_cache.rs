@@ -188,46 +188,15 @@ where
         if endpoint.port == 0 {
             return Ok(Ownership::NotFound);
         }
-        let slot = self.slot(protocol);
-        let lookup = |snapshot: &CachedSnapshot| {
-            self.trusted_owner(snapshot, protocol, endpoint, observed_at)
-        };
-        if let Some(owner) = slot.read(lookup) {
-            return Ok(owner);
-        }
-        let mut state = slot.lock_state();
-        let mut seen = None;
-        loop {
-            // A scan may have finished since the last look.
-            if seen != Some(state.completed) {
-                seen = Some(state.completed);
-                if let Some(owner) = slot.read(lookup) {
-                    return Ok(owner);
-                }
-            }
-            let now = Instant::now();
-            let next_slot = state
-                .last_started
-                .and_then(|at| at.checked_add(self.refresh))
-                .filter(|next| *next > now);
-            let idle = state.running_since.is_none();
-            if idle && next_slot.is_none() {
-                if wait.passed(now) {
-                    return Err(Pending::DeadlinePassed);
-                }
-                let snapshot = self.scan_now(slot, state, protocol, now);
-                return Ok(snapshot.owners.local_endpoint_owner(protocol, endpoint));
-            }
-            let Wait::Until(deadline) = wait else {
-                return Err(Pending::Busy);
-            };
-            // Wait for the running scan, or until the refresh interval allows one.
-            let wake = next_slot.filter(|_| idle);
-            if wake.unwrap_or(now) >= deadline {
-                return Err(Pending::DeadlinePassed);
-            }
-            state = slot.wait(state, wake.unwrap_or(deadline) - now);
-        }
+        self.answer_or_scan(
+            protocol,
+            wait,
+            true,
+            |slot| {
+                slot.read(|snapshot| self.trusted_owner(snapshot, protocol, endpoint, observed_at))
+            },
+            |snapshot| snapshot.owners.local_endpoint_owner(protocol, endpoint),
+        )
     }
 
     /// What [`Self::owner`] under [`Wait::Never`] would return without
@@ -261,12 +230,8 @@ where
             return Some(Ok(owner));
         }
         let state = slot.lock_state();
-        let now = Instant::now();
-        let due = state
-            .last_started
-            .and_then(|at| at.checked_add(self.refresh))
-            .is_none_or(|next| next <= now);
-        let scan_would_start = state.running_since.is_none() && due;
+        let scan_would_start =
+            state.running_since.is_none() && self.next_slot(&state, Instant::now()).is_none();
         drop(state);
         (!scan_would_start).then_some(Err(Pending::Busy))
     }
@@ -304,36 +269,71 @@ where
         since: Instant,
         wait: Wait,
     ) -> Result<Arc<CachedSnapshot>, Pending> {
-        let slot = self.slot(protocol);
         let since = since.min(Instant::now());
-        let fresh = |snapshot: &CachedSnapshot| snapshot.captured_at >= since;
-        if let Some(snapshot) = slot.latest_if(fresh) {
-            return Ok(snapshot);
+        self.answer_or_scan(
+            protocol,
+            wait,
+            false,
+            |slot| slot.latest_if(|snapshot| snapshot.captured_at >= since),
+            |snapshot| snapshot,
+        )
+    }
+
+    /// The lookup [`Self::owner`] and [`Self::snapshot_since`] share: `answer` from the
+    /// newest snapshot of `protocol`'s slot when it can, else from a scan this lookup
+    /// runs, passed to `scanned`, when the slot is idle and, if `rate_limited`, the
+    /// refresh interval allows one. Otherwise `wait` decides whether to wait for the
+    /// running scan or the next interval.
+    fn answer_or_scan<T>(
+        &self,
+        protocol: Protocol,
+        wait: Wait,
+        rate_limited: bool,
+        answer: impl Fn(&Slot) -> Option<T>,
+        scanned: impl FnOnce(Arc<CachedSnapshot>) -> T,
+    ) -> Result<T, Pending> {
+        let slot = self.slot(protocol);
+        if let Some(answer) = answer(slot) {
+            return Ok(answer);
         }
         let mut state = slot.lock_state();
         let mut seen = None;
         loop {
+            // A scan may have finished since the last look.
             if seen != Some(state.completed) {
                 seen = Some(state.completed);
-                if let Some(snapshot) = slot.latest_if(fresh) {
-                    return Ok(snapshot);
+                if let Some(answer) = answer(slot) {
+                    return Ok(answer);
                 }
             }
             let now = Instant::now();
-            if state.running_since.is_none() {
+            let next_slot = self.next_slot(&state, now).filter(|_| rate_limited);
+            let idle = state.running_since.is_none();
+            if idle && next_slot.is_none() {
                 if wait.passed(now) {
                     return Err(Pending::DeadlinePassed);
                 }
-                return Ok(self.scan_now(slot, state, protocol, now));
+                return Ok(scanned(self.scan_now(slot, state, protocol, now)));
             }
             let Wait::Until(deadline) = wait else {
                 return Err(Pending::Busy);
             };
-            if now >= deadline {
+            // Wait for the running scan, or until the refresh interval allows one.
+            let wake = next_slot.filter(|_| idle);
+            if wake.unwrap_or(now) >= deadline {
                 return Err(Pending::DeadlinePassed);
             }
-            state = slot.wait(state, deadline - now);
+            state = slot.wait(state, wake.unwrap_or(deadline) - now);
         }
+    }
+
+    /// When the refresh interval next lets a lookup start a scan, or `None` when it
+    /// lets one start now.
+    fn next_slot(&self, state: &ScanState, now: Instant) -> Option<Instant> {
+        state
+            .last_started
+            .and_then(|at| at.checked_add(self.refresh))
+            .filter(|next| *next > now)
     }
 
     fn slot(&self, protocol: Protocol) -> &Slot {

@@ -1,4 +1,5 @@
 use netmetrics_core::{ByteDelta, DNS_PORT, FlowKey, Protocol, locate_transport};
+use netmetrics_sys::c_str_lossy;
 use std::borrow::Cow;
 use std::net::IpAddr;
 
@@ -119,9 +120,9 @@ pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
     let pre_len = read_u32(frame, 44)? as usize;
     let post_len = read_u32(frame, 48)? as usize;
     let pid = read_i32(frame, 52)?;
-    let command = c_string(frame.get(56..76)?);
+    let command = c_str_lossy(frame.get(56..76)?);
     let effective_pid = read_i32(frame, 84)?;
-    let effective_command = c_string(frame.get(88..108)?);
+    let effective_command = c_str_lossy(frame.get(88..108)?);
     if header_len < PKTAP_MIN_HEADER
         || header_len.checked_add(pre_len)?.checked_add(post_len)? > frame.len()
     {
@@ -269,15 +270,6 @@ fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
 
 fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
     chunk_at(bytes, offset).copied().map(i32::from_ne_bytes)
-}
-
-/// The text of a NUL-terminated field, borrowed unless it is not UTF-8.
-fn c_string(bytes: &[u8]) -> Cow<'_, str> {
-    let end = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end])
 }
 
 #[cfg(test)]

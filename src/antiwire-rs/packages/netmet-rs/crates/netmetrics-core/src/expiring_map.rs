@@ -56,17 +56,21 @@ impl<K: Clone + Eq + Hash + Ord, V, D: Copy + Ord> ExpiringMap<K, V, D> {
     }
 
     /// Stores `value` under `key` until `expires_at`, replacing any earlier value.
-    pub fn insert(&mut self, key: K, value: V, expires_at: D) {
+    /// Returns the entry a full map evicted to make room, if it evicted one.
+    pub fn insert(&mut self, key: K, value: V, expires_at: D) -> Option<(K, V)> {
         if let Some((stored, _)) = self.entries.get_mut(&key) {
             *stored = value;
             self.set_deadline(&key, expires_at);
-            return;
+            return None;
         }
-        if self.entries.len() >= self.capacity {
-            self.pop_soonest();
-        }
+        let evicted = if self.entries.len() >= self.capacity {
+            self.pop_soonest()
+        } else {
+            None
+        };
         self.deadlines.insert((expires_at, key.clone()));
         self.entries.insert(key, (value, expires_at));
+        evicted
     }
 
     /// Removes `key` and its deadline.
@@ -163,14 +167,17 @@ mod tests {
     #[test]
     fn a_full_map_evicts_the_entry_closest_to_expiry() {
         let now = Instant::now();
-        let mut map = ExpiringMap::<u32, ()>::new(2);
-        map.insert(1, (), now + Duration::from_secs(9));
-        map.insert(2, (), now + Duration::from_secs(1));
-        map.insert(3, (), now + Duration::from_secs(5));
+        let mut map = ExpiringMap::<u32, char>::new(2);
+        assert_eq!(map.insert(1, 'a', now + Duration::from_secs(9)), None);
+        assert_eq!(map.insert(2, 'b', now + Duration::from_secs(1)), None);
+        assert_eq!(
+            map.insert(3, 'c', now + Duration::from_secs(5)),
+            Some((2, 'b'))
+        );
         assert!(map.contains_key(&1) && map.contains_key(&3));
         assert!(!map.contains_key(&2));
         // Replacing an existing key never evicts.
-        map.insert(1, (), now + Duration::from_secs(2));
+        assert_eq!(map.insert(1, 'd', now + Duration::from_secs(2)), None);
         assert_eq!(map.len(), 2);
     }
 

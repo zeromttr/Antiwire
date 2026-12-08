@@ -1,7 +1,7 @@
 //! ETW session control and listing, and processing worker lifetime.
 
 use ferrisetw::native::{EvntraceNativeError, TraceHandle};
-use ferrisetw::trace::{TraceError, TraceProperties, TraceTrait};
+use ferrisetw::trace::{RealTimeTraceTrait, TraceBuilder, TraceError, TraceProperties, TraceTrait};
 use netmetrics_core::DegradeReason;
 use netmetrics_sys::{BackendError, BackendErrorKind, BackendEvent, EventSink, TotalDelta};
 use std::mem::offset_of;
@@ -10,7 +10,8 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_SYSTEM_RESOURCES, ERROR_SUCCESS,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_SYSTEM_RESOURCES,
+    ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, WIN32_ERROR,
 };
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, ControlTraceW, EVENT_TRACE_CONTROL, EVENT_TRACE_CONTROL_QUERY,
@@ -147,14 +148,19 @@ impl<T: TraceTrait> RunningTrace<T> {
         self.worker.as_ref().and_then(ProcessingWorker::poll)
     }
 
-    pub(super) fn stop(mut self) -> Result<(), String> {
+    pub(super) fn stop(mut self) -> Result<(), EtwError> {
         let stop_result = self
             .trace
             .take()
             .expect("running trace")
             .stop()
-            .map_err(|error| format!("{error:?}"));
-        let join_result = self.worker.take().expect("processing worker").join();
+            .map_err(EtwError::Native);
+        let join_result = self
+            .worker
+            .take()
+            .expect("processing worker")
+            .join()
+            .map_err(EtwError::Worker);
         stop_result.and(join_result)
     }
 }
@@ -171,17 +177,56 @@ impl<T: TraceTrait> Drop for RunningTrace<T> {
     }
 }
 
-pub(super) enum TraceStartError {
+/// Why a session did not start or stop: ETW refused, or its processing thread failed.
+#[derive(Debug)]
+pub(super) enum EtwError {
     Native(TraceError),
     Worker(String),
 }
 
-impl TraceStartError {
+impl EtwError {
     pub(super) fn detail(&self) -> String {
         match self {
             Self::Native(error) => format!("{error:?}"),
             Self::Worker(detail) => detail.clone(),
         }
+    }
+
+    /// `PermissionDenied` when ETW refused the caller, read from the error code, and
+    /// `SessionLost` for anything else.
+    ///
+    /// `StartTraceW`, `EnableTraceEx2` and `OpenTraceW` each return `ERROR_ACCESS_DENIED` to a
+    /// caller that is not an administrator, a member of the Performance Log Users group, or
+    /// a service running as `LocalSystem`, `LocalService` or `NetworkService`
+    /// (<https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-starttracew>,
+    /// <https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-enabletraceex2>,
+    /// <https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-opentracew>).
+    /// `ERROR_PRIVILEGE_NOT_HELD`, "a required privilege is not held by the client"
+    /// (<https://learn.microsoft.com/windows/win32/debug/system-error-codes--1300-1699->),
+    /// is a refusal too. `ferrisetw` 1.2.0 reports the first two calls' failures as an I/O
+    /// error holding the `HRESULT` and `OpenTraceW`'s as one holding the Win32 code
+    /// (`start_trace`, `enable_provider` and `open_trace` in its `src/native/evntrace.rs`),
+    /// so both forms are read. The text of the error is not.
+    pub(super) fn kind(&self) -> BackendErrorKind {
+        let Self::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(error))) = self
+        else {
+            return BackendErrorKind::SessionLost;
+        };
+        let refused = |code: WIN32_ERROR| {
+            error
+                .raw_os_error()
+                .is_some_and(|raw| raw == code.to_hresult().0 || u32::try_from(raw) == Ok(code.0))
+        };
+        if refused(ERROR_ACCESS_DENIED) || refused(ERROR_PRIVILEGE_NOT_HELD) {
+            BackendErrorKind::PermissionDenied
+        } else {
+            BackendErrorKind::SessionLost
+        }
+    }
+
+    /// This failure as the collector reports it, under `source`.
+    pub(super) fn into_backend_error(self, source: &str) -> BackendError {
+        BackendError::new(self.kind(), source, self.detail())
     }
 
     /// Whether ETW refused the start for want of a session slot. `StartTraceW` returns
@@ -200,6 +245,36 @@ impl TraceStartError {
             Self::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(error)))
                 if error.raw_os_error() == Some(ERROR_NO_SYSTEM_RESOURCES.to_hresult().0)
         )
+    }
+}
+
+/// Starts the session `builder` describes, named `name` and given `buffer_mb` of buffers,
+/// and a thread named `thread` that processes its events.
+///
+/// A start that fails once ETW knew the name stops the session by that name (see
+/// [`failed_start_may_own_session`]), and a thread that does not start stops the session.
+pub(super) fn start_trace<T: RealTimeTraceTrait>(
+    builder: TraceBuilder<T>,
+    name: &str,
+    buffer_mb: u32,
+    thread: &str,
+) -> Result<RunningTrace<T>, EtwError> {
+    let (trace, handle) = builder
+        .named(name.to_owned())
+        .set_trace_properties(etw_trace_properties(buffer_mb))
+        .start()
+        .map_err(|error| {
+            if failed_start_may_own_session(&error) {
+                let _ = stop_session(name);
+            }
+            EtwError::Native(error)
+        })?;
+    match ProcessingWorker::spawn::<T>(handle, thread) {
+        Ok(worker) => Ok(RunningTrace::new(trace, worker, name)),
+        Err(detail) => {
+            let _ = trace.stop();
+            Err(EtwError::Worker(detail))
+        }
     }
 }
 
@@ -450,19 +525,6 @@ fn control_session_with<T>(
         return Err(status.0);
     }
     Ok(read(&query.properties))
-}
-
-pub(super) fn classify_trace_error(source: &str, detail: &str) -> BackendError {
-    let lowercase = detail.to_ascii_lowercase();
-    let kind = if lowercase.contains("access")
-        || lowercase.contains("denied")
-        || lowercase.contains("privilege")
-    {
-        BackendErrorKind::PermissionDenied
-    } else {
-        BackendErrorKind::SessionLost
-    };
-    BackendError::new(kind, source, detail)
 }
 
 #[cfg(test)]

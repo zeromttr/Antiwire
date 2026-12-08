@@ -19,36 +19,10 @@ use std::time::{Duration, Instant};
 
 mod common;
 
+use common::{start, wait_until};
+
 const PAYLOAD_LEN: usize = 64 * 1024;
 const WAIT: Duration = Duration::from_secs(8);
-
-fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if predicate() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-}
-
-/// Starts `builder`'s collector with short intervals, so a test sees its own traffic
-/// quickly, and returns it with every event it reports.
-fn start(builder: CollectorBuilder) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&events);
-    let mut collector = builder
-        .coalesce_interval_ms(25)
-        .poll_interval_ms(250)
-        .build()
-        .expect("collector");
-    collector
-        .start(common::each_event(move |event: FlowEvent| {
-            captured.lock().expect("events").push(event);
-        }))
-        .expect("start");
-    (collector, events)
-}
 
 /// Fails when the collector fell back to procfs or lost a required eBPF source, which
 /// would make a test's conclusions about the eBPF path meaningless.

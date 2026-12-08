@@ -19,7 +19,7 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use crate::divert_error::DivertError;
 use crate::endpoint_owner::{self, EndpointOwnerFeed};
 use crate::flow_owner::{FlowOwner, FlowOwnerCache};
-use crate::process_image::resolve_live_process_image;
+use crate::process_image::{file_name, resolve_process_image};
 use crate::windivert_handle::{Divert, DivertAddress};
 use netmetrics_core::canonicalize_ip;
 
@@ -175,16 +175,11 @@ fn established_owner(address: &DivertAddress) -> Option<(FlowKey, u32)> {
 
 /// Owner of a flow `pid` just established, with its image while it is alive.
 fn flow_owner(pid: u32) -> FlowOwner {
-    let image = resolve_live_process_image(pid);
+    let image = resolve_process_image(pid, None);
     let (executable, name, start_ts) = image.map_or_else(
         || (String::new(), String::new(), 0),
         |image| {
-            let name = image
-                .path
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or_default()
-                .to_owned();
+            let name = file_name(&image.path).to_owned();
             (image.path, name, image.start_unix_ms)
         },
     );
@@ -279,7 +274,9 @@ fn instant_of_ticks(timestamp: i64, counter: i64, ticks_per_second: i64, now: In
 }
 
 fn process_id(address: &DivertAddress) -> u32 {
-    u32::from_ne_bytes(copy_array(&address.data[16..20]))
+    address.data[16..]
+        .first_chunk()
+        .map_or(0, |pid| u32::from_ne_bytes(*pid))
 }
 
 /// Builds a flow key from a FLOW-layer address. IPv4 values arrive as mapped IPv6.
@@ -289,10 +286,10 @@ fn flow_key_from_address(address: &DivertAddress) -> Option<FlowKey> {
         PROTOCOL_UDP => Protocol::Udp,
         _ => return None,
     };
-    let local_addr = address_from_words(&read_words(&address.data[20..36]))?;
-    let remote_addr = address_from_words(&read_words(&address.data[36..52]))?;
-    let local_port = u16::from_ne_bytes(copy_array(&address.data[52..54]));
-    let remote_port = u16::from_ne_bytes(copy_array(&address.data[54..56]));
+    let local_addr = address_from_words(&read_words(address.data[20..].first_chunk()?))?;
+    let remote_addr = address_from_words(&read_words(address.data[36..].first_chunk()?))?;
+    let local_port = u16::from_ne_bytes(*address.data[52..].first_chunk()?);
+    let remote_port = u16::from_ne_bytes(*address.data[54..].first_chunk()?);
     if local_port == 0 || remote_port == 0 {
         return None;
     }
@@ -305,19 +302,9 @@ fn flow_key_from_address(address: &DivertAddress) -> Option<FlowKey> {
     })
 }
 
-fn read_words(bytes: &[u8]) -> [u32; 4] {
-    let mut words = [0u32; 4];
-    for (index, word) in words.iter_mut().enumerate() {
-        let start = index * 4;
-        *word = u32::from_ne_bytes(copy_array(&bytes[start..start + 4]));
-    }
-    words
-}
-
-fn copy_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    let mut array = [0u8; N];
-    array.copy_from_slice(bytes);
-    array
+fn read_words(bytes: &[u8; 16]) -> [u32; 4] {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    std::array::from_fn(|index| u32::from_ne_bytes(chunks[index]))
 }
 
 /// `WinDivert` stores a FLOW address as one host-order 128-bit value split

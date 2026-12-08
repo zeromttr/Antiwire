@@ -832,8 +832,7 @@ mod tests {
     /// from a read that ends at the end of a record.
     #[test]
     fn a_read_that_holds_a_malformed_record_says_so() {
-        let (sender, _events) = std::sync::mpsc::sync_channel(8);
-        let sink = EventSink::new(sender, std::sync::Arc::default());
+        let (sink, _events) = EventSink::channel(8);
         let owners = EndpointOwnerSource::default();
         let mut flows = KnownFlows::new(8);
         let mut processes = Processes::new(KernelProcesses::new().0, 8);

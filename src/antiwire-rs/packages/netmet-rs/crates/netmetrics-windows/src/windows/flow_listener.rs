@@ -180,8 +180,7 @@ mod tests {
     use super::*;
     use crate::disable_windivert;
     use crate::windivert_opt_in::testing;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::mpsc::{Receiver, sync_channel};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     /// How many starts [`failing_start`] has run.
@@ -195,11 +194,6 @@ mod tests {
         drop((cache, sink));
         STARTS.fetch_add(1, Ordering::SeqCst);
         Err(DivertError::lasting("no driver in this test"))
-    }
-
-    fn sink() -> (EventSink, Receiver<BackendEvent>) {
-        let (tx, rx) = sync_channel(16);
-        (EventSink::new(tx, Arc::new(AtomicU64::new(0))), rx)
     }
 
     /// Polls until `wanted` starts have run and the failure of the last one was reported.
@@ -221,7 +215,7 @@ mod tests {
         let _switch = testing::alone();
         STARTS.store(0, Ordering::SeqCst);
         let owners = Arc::new(Mutex::new(FlowOwnerCache::default()));
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut listening = FlowListening::starting_with(Arc::clone(&owners), failing_start);
 
         // Off, which is how it starts: no thread, no start, nothing reported.
@@ -286,7 +280,7 @@ mod tests {
         let _switch = testing::alone();
         STARTS.store(0, Ordering::SeqCst);
         let owners = Arc::new(Mutex::new(FlowOwnerCache::default()));
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut listening = FlowListening::starting_with(owners, refused_once);
 
         testing::turn_on();
@@ -313,7 +307,7 @@ mod tests {
 
         let _switch = testing::alone();
         let owners = Arc::new(Mutex::new(FlowOwnerCache::default()));
-        let (sink, _events) = sink();
+        let (sink, _events) = EventSink::channel(16);
         let mut listening = FlowListening::starting_with(Arc::clone(&owners), failing_start);
         testing::turn_on();
         listening.poll(&sink);

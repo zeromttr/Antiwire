@@ -81,20 +81,9 @@ mod tests {
         dns_message, dns_over_tcp, ipv4_tcp, ipv4_udp, push_a_record,
     };
     use std::net::{Ipv4Addr, SocketAddrV4};
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::mpsc::{Receiver, sync_channel};
 
     const CLIENT: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 50_000);
     const RESOLVER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::new(8, 8, 8, 8), 53);
-
-    fn sink() -> (EventSink, Receiver<BackendEvent>) {
-        let (sender, receiver) = sync_channel(16);
-        (
-            EventSink::new(sender, Arc::new(AtomicU64::new(0))),
-            receiver,
-        )
-    }
 
     fn sent_by(pid: u32) -> impl FnMut(&DnsPacket) -> DnsCallerIdentity {
         move |_| DnsCallerIdentity {
@@ -128,7 +117,7 @@ mod tests {
 
     #[test]
     fn a_failed_lookup_is_reported_when_sent_and_when_refused() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut capture = DnsCapture::new(8);
         let query = ipv4_udp(CLIENT, RESOLVER, &dns_message(7, "missing.test", None, 0));
         let refusal = ipv4_udp(
@@ -148,7 +137,7 @@ mod tests {
 
     #[test]
     fn an_answered_lookup_also_publishes_its_addresses() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut capture = DnsCapture::new(8);
         let mut answer = dns_message(7, "example.test", Some(0), 1);
         push_a_record(&mut answer, [192, 0, 2, 1], 30);
@@ -171,7 +160,7 @@ mod tests {
 
     #[test]
     fn a_lookup_over_tcp_is_reported_like_one_over_udp() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut capture = DnsCapture::new(8);
         let query = dns_over_tcp(&dns_message(9, "stream.test", None, 0));
         let mut answer = dns_message(9, "stream.test", Some(0), 1);

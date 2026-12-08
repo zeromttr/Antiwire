@@ -268,18 +268,6 @@ fn udp_endpoint(row: &impl CreatedRow) -> Option<OwnedUdpEndpoint> {
     })
 }
 
-/// Maps owner-module rows onto keyed sockets.
-///
-/// Listeners, unowned rows, and rows missing an endpoint are skipped: they are not flows and
-/// would only add noise to the cookie stream.
-pub(super) fn map_tcp_rows<R: TcpRow + CreatedRow>(rows: &[R]) -> Vec<OwnedSocket> {
-    rows.iter().filter_map(tcp_socket).collect()
-}
-
-pub(super) fn map_tcp_listeners<R: TcpRow + CreatedRow>(rows: &[R]) -> Vec<ListenerOwner> {
-    rows.iter().filter_map(tcp_listener).collect()
-}
-
 /// Byte buffer whose allocation satisfies the 8-byte alignment the row structs require.
 ///
 /// A plain `Vec<u8>` has an alignment of 1. Reinterpreting one as a slice of rows would be
@@ -287,8 +275,9 @@ pub(super) fn map_tcp_listeners<R: TcpRow + CreatedRow>(rows: &[R]) -> Vec<Liste
 /// Storage is zeroed only when growing so successful polls reuse the previous allocation.
 #[derive(Debug)]
 pub(super) struct AlignedBuffer {
-    words: Vec<u64>,
-    len: usize,
+    pub(super) words: Vec<u64>,
+    /// The bytes of `words` the last read filled.
+    pub(super) len: usize,
 }
 
 impl AlignedBuffer {
@@ -311,14 +300,58 @@ impl AlignedBuffer {
         self.words.len() * size_of::<u64>()
     }
 
-    pub(super) fn as_mut_ptr(&mut self) -> *mut u8 {
+    fn as_mut_ptr(&mut self) -> *mut u8 {
         self.words.as_mut_ptr().cast()
     }
 
-    #[expect(unsafe_code, reason = "views the buffer's words as bytes")]
-    pub(super) fn as_bytes(&self) -> &[u8] {
-        // SAFETY: `words` holds at least `len` bytes and `u8` has no alignment requirement.
-        unsafe { std::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.len) }
+    /// The rows of the table the last read left in this buffer, which `OwnerRow` ties to
+    /// `R`: as many as the table's `dwNumEntries` says, and no more than the bytes read
+    /// hold. A table too short for its header has none.
+    #[expect(unsafe_code, reason = "reads a table's bytes as rows")]
+    pub(super) fn rows<R: OwnerRow>(&self) -> &[R] {
+        const {
+            // `words` is aligned for a `u64`, and the rows start `TABLE_HEADER` bytes into
+            // it, after the `u32` that counts them.
+            assert!(align_of::<R>() <= align_of::<u64>());
+            assert!(R::TABLE_HEADER.is_multiple_of(align_of::<R>()));
+            assert!(R::TABLE_HEADER >= size_of::<u32>());
+            assert!(size_of::<R>() > 0);
+        }
+        let filled = self.len.min(self.capacity_bytes());
+        let Some(rows_len) = filled.checked_sub(R::TABLE_HEADER) else {
+            return &[];
+        };
+        // The header starts with `dwNumEntries`, in the first bytes of the first word.
+        let Some(count) = self
+            .words
+            .first()
+            .map(|word| word.to_ne_bytes())
+            .and_then(|bytes| bytes.first_chunk::<4>().copied())
+            .map(u32::from_ne_bytes)
+        else {
+            return &[];
+        };
+        let count = usize::try_from(count)
+            .unwrap_or(usize::MAX)
+            .min(rows_len / size_of::<R>());
+        if count == 0 {
+            return &[];
+        }
+        // SAFETY: `filled` bytes lie within `words`, which are initialized, and `count`
+        // rows of `R` after `TABLE_HEADER` lie within them. The start is aligned for `R` by the
+        // assertions above. IP Helper lays the rows out contiguously after the header, and
+        // `OwnerRow` ties `R` to this table's rows. The slice borrows `self`, so the buffer
+        // is not written while it lives.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.words
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(R::TABLE_HEADER)
+                    .cast::<R>(),
+                count,
+            )
+        }
     }
 }
 
@@ -359,7 +392,8 @@ pub(super) fn fetch_into_with(
     buffer: &mut AlignedBuffer,
     mut query: impl FnMut(Option<*mut core::ffi::c_void>, &mut u32) -> u32,
 ) -> Result<(), String> {
-    let mut size = u32::try_from(buffer.len).unwrap_or(0);
+    // The whole buffer is offered, so a table that fits it is read in one call.
+    let mut size = u32::try_from(buffer.capacity_bytes()).unwrap_or(MAX_TCP_TABLE_BYTES);
     for _ in 0..4 {
         tcp_table_size_ok(size)?;
         if (size as usize) > buffer.capacity_bytes() {
@@ -389,20 +423,9 @@ pub(super) fn fetch_into_with(
 }
 
 /// Reads the table whose rows are `R` into `buffer` and returns those rows.
-#[expect(unsafe_code, reason = "calls table_rows")]
 pub(super) fn fetch_rows<R: OwnerRow>(buffer: &mut AlignedBuffer) -> Result<&[R], String> {
-    const {
-        // `AlignedBuffer` is aligned for a `u64`, and the rows start `TABLE_HEADER` bytes
-        // into it, after the `u32` that counts them.
-        assert!(align_of::<R>() <= align_of::<u64>());
-        assert!(R::TABLE_HEADER.is_multiple_of(align_of::<R>()));
-        assert!(R::TABLE_HEADER >= size_of::<u32>());
-        assert!(size_of::<R>() > 0);
-    }
     fetch_into(R::FAMILY.into(), R::CLASS, buffer)?;
-    // SAFETY: `buffer` now holds the table `OwnerRow` ties to `R`, and the assertions above
-    // make its rows aligned for `R`.
-    Ok(unsafe { table_rows(buffer.as_bytes(), R::TABLE_HEADER) })
+    Ok(buffer.rows())
 }
 
 /// Reads both families of one table class into `buffers` and passes their rows to `read`.
@@ -425,57 +448,17 @@ pub(super) fn tcp_table_size_ok(size: u32) -> Result<(), String> {
     }
 }
 
-/// Reinterprets a fetched buffer as `count` trailing rows of type `R`.
-///
-/// Returns an empty slice when the buffer is too short for the count the kernel reported,
-/// so a malformed table degrades to "no cookies" instead of reading out of bounds.
-///
-/// # Safety
-///
-/// `buffer` must be aligned for `R`. Callers pass [`AlignedBuffer::as_bytes`], which is.
-#[expect(unsafe_code, reason = "reads a table's bytes as rows")]
-pub(super) unsafe fn table_rows<R>(buffer: &[u8], header_len: usize) -> &[R] {
-    if buffer.len() < header_len {
-        return &[];
-    }
-    // The header is `dwNumEntries` followed by the row array.
-    let Ok(count_bytes) = <[u8; 4]>::try_from(&buffer[..4]) else {
-        return &[];
-    };
-    let count = u32::from_ne_bytes(count_bytes) as usize;
-    let available = (buffer.len() - header_len) / size_of::<R>();
-    let count = count.min(available);
-    if count == 0 {
-        return &[];
-    }
-    // SAFETY: the pointer is within `buffer`, `count` is clamped to the bytes actually
-    // present, and IP Helper lays the rows out contiguously after the header.
-    unsafe { std::slice::from_raw_parts(buffer.as_ptr().add(header_len).cast::<R>(), count) }
-}
-
-/// Reads both TCP owner-module tables into `v4` and `v6`, split into sockets and listeners.
-fn read_tcp_owner_tables(
-    v4: &mut AlignedBuffer,
-    v6: &mut AlignedBuffer,
-) -> Result<(Vec<OwnedSocket>, Vec<ListenerOwner>), String> {
-    let rows4 = fetch_rows::<MIB_TCPROW_OWNER_MODULE>(v4)?;
-    let rows6 = fetch_rows::<MIB_TCP6ROW_OWNER_MODULE>(v6)?;
-    let mut sockets = map_tcp_rows(rows4);
-    sockets.extend(map_tcp_rows(rows6));
-    let mut listeners = map_tcp_listeners(rows4);
-    listeners.extend(map_tcp_listeners(rows6));
-    Ok((sockets, listeners))
-}
-
 /// Reads every established TCP connection with its creation timestamp: the rows the IP
 /// Helper fallback lists as flows.
 pub(crate) fn snapshot() -> Result<Vec<OwnedSocket>, String> {
-    let (mut v4, mut v6) = (AlignedBuffer::new(), AlignedBuffer::new());
-    let rows4 = fetch_rows::<MIB_TCPROW_OWNER_MODULE>(&mut v4)?;
-    let rows6 = fetch_rows::<MIB_TCP6ROW_OWNER_MODULE>(&mut v6)?;
-    Ok(established_sockets(rows4)
-        .chain(established_sockets(rows6))
-        .collect())
+    with_rows(
+        &TCP_TABLE_BUFFERS,
+        |rows4: &[MIB_TCPROW_OWNER_MODULE], rows6: &[MIB_TCP6ROW_OWNER_MODULE]| {
+            established_sockets(rows4)
+                .chain(established_sockets(rows6))
+                .collect()
+        },
+    )
 }
 
 /// The owned connections among `rows` whose state is established.
@@ -487,6 +470,11 @@ pub(super) fn established_sockets<R: TcpRow + CreatedRow>(
         .filter_map(tcp_socket)
 }
 
+/// TCP owner-module table buffers kept between the IP Helper fallback's polls and
+/// [`socket_owner_snapshot_for`] calls, so a table that fits is read in one call.
+static TCP_TABLE_BUFFERS: Mutex<(AlignedBuffer, AlignedBuffer)> =
+    Mutex::new((AlignedBuffer::new(), AlignedBuffer::new()));
+
 /// UDP table buffers kept between [`socket_owner_snapshot_for`] and
 /// [`owns_local_endpoint`] calls. A buffer already large enough reads its table
 /// in one call; a fresh one first needs a sizing call, which made up a third of
@@ -495,12 +483,22 @@ static UDP_TABLE_BUFFERS: Mutex<(AlignedBuffer, AlignedBuffer)> =
     Mutex::new((AlignedBuffer::new(), AlignedBuffer::new()));
 
 fn insert_tcp_owners(owners: &mut SocketOwnerSnapshot) {
-    let (mut v4, mut v6) = (AlignedBuffer::new(), AlignedBuffer::new());
-    if let Ok((sockets, listeners)) = read_tcp_owner_tables(&mut v4, &mut v6) {
-        for socket in sockets {
+    // A failed read leaves TCP out of the snapshot.
+    let _ = with_rows(
+        &TCP_TABLE_BUFFERS,
+        |rows4: &[MIB_TCPROW_OWNER_MODULE], rows6: &[MIB_TCP6ROW_OWNER_MODULE]| {
+            insert_tcp_rows(owners, rows4);
+            insert_tcp_rows(owners, rows6);
+        },
+    );
+}
+
+/// Adds each connection among `rows` by its tuple, and each listener by its local bind.
+fn insert_tcp_rows<R: TcpRow + CreatedRow>(owners: &mut SocketOwnerSnapshot, rows: &[R]) {
+    for row in rows {
+        if let Some(socket) = tcp_socket(row) {
             owners.insert_tcp(socket.key, socket.pid);
-        }
-        for ((address, port), owner) in listeners {
+        } else if let Some(((address, port), owner)) = tcp_listener(row) {
             owners.insert_tcp_listener(LocalEndpoint { address, port }, owner.pid);
         }
     }
@@ -534,7 +532,7 @@ fn insert_udp_owners(owners: &mut SocketOwnerSnapshot) {
 /// it gets the same answer from this as from [`socket_owner_snapshot`] while
 /// reading half the tables or fewer: a UDP scan skips the TCP tables, which
 /// cost twice as much as the UDP ones.
-pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
+pub(crate) fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
     let mut owners = SocketOwnerSnapshot::default();
     match protocol {
         Protocol::Tcp => insert_tcp_owners(&mut owners),
@@ -544,7 +542,7 @@ pub fn socket_owner_snapshot_for(protocol: Protocol) -> SocketOwnerSnapshot {
 }
 
 /// TCP 5-tuple, TCP listener, and UDP bind owners from the IP Helper owner-module tables.
-pub fn socket_owner_snapshot() -> SocketOwnerSnapshot {
+pub(crate) fn socket_owner_snapshot() -> SocketOwnerSnapshot {
     let mut owners = SocketOwnerSnapshot::default();
     insert_tcp_owners(&mut owners);
     insert_udp_owners(&mut owners);

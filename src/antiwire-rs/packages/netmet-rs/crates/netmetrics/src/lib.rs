@@ -15,6 +15,16 @@ pub mod owner_cache;
 mod sockets;
 pub mod windivert;
 
+/// The backend crate for the OS this is built for, with its backend as `NativeBackend`.
+mod platform {
+    #[cfg(target_os = "linux")]
+    pub(crate) use netmetrics_linux::{LinuxBackend as NativeBackend, *};
+    #[cfg(target_os = "macos")]
+    pub(crate) use netmetrics_macos::{MacosBackend as NativeBackend, *};
+    #[cfg(windows)]
+    pub(crate) use netmetrics_windows::{WindowsBackend as NativeBackend, *};
+}
+
 pub use active::{SocketCount, active_connection_count};
 pub use attribution::{
     dns_event_flush_stats, event_clock_lag, owner_evidence_stats, request_dns_event_flush,

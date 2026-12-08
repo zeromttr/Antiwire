@@ -1,13 +1,10 @@
 //! Executable paths recorded by the OS at process creation, before a live
 //! image query can lose a race with process exit, and process stops with the
 //! creation time that says which process with a reused PID ended.
-use super::kernel_trace::process_create_time;
 use super::orphan_sweep::start_sweeping_orphans;
-use super::session::{
-    ProcessingWorker, RunningTrace, SIDE_TRACE_BUFFER_MB, TraceStartError, classify_trace_error,
-    etw_trace_properties, failed_start_may_own_session, report_decode_error_once, stop_session,
-};
-use crate::filetime::filetime_to_unix_ms;
+use super::session::{RunningTrace, SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
+use crate::filetime::{filetime_field, filetime_to_unix_ms};
+use crate::process_image::file_name;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
 use ferrisetw::provider::{EventFilter, Provider};
@@ -25,11 +22,18 @@ const PROCESS_STOP: u16 = 2;
 /// Starts the process-image trace. When no more sessions can enable the provider, it stops
 /// the sessions dead collectors left behind and tries once more.
 pub(super) fn start(name: &str, sink: &EventSink) -> Result<RunningTrace<UserTrace>, BackendError> {
-    start_sweeping_orphans(|| build(name, sink))
-        .map_err(|detail| classify_trace_error("process image ETW", &detail))
+    start_sweeping_orphans("process image ETW", || {
+        start_trace(
+            UserTrace::new().enable(provider(sink)),
+            name,
+            SIDE_TRACE_BUFFER_MB,
+            "netmetrics-etw-process-image",
+        )
+    })
 }
 
-fn build(name: &str, sink: &EventSink) -> Result<RunningTrace<UserTrace>, TraceStartError> {
+/// The process provider, with a callback that decodes its events into `sink`.
+fn provider(sink: &EventSink) -> Provider {
     let sink = sink.clone();
     let errors = Arc::new(AtomicU64::new(0));
     let callback =
@@ -40,30 +44,12 @@ fn build(name: &str, sink: &EventSink) -> Result<RunningTrace<UserTrace>, TraceS
             Ok(None) => {}
             Err(()) => report_decode_error_once(&sink, &errors, "windows-process-image"),
         };
-    let provider = Provider::by_guid(PROCESS_GUID)
+    Provider::by_guid(PROCESS_GUID)
         .any(0x10)
         .level(4)
         .add_filter(EventFilter::ByEventIds(vec![PROCESS_START, PROCESS_STOP]))
         .add_callback(callback)
-        .build();
-    let (trace, handle) = UserTrace::new()
-        .named(name.to_owned())
-        .set_trace_properties(etw_trace_properties(SIDE_TRACE_BUFFER_MB))
-        .enable(provider)
-        .start()
-        .map_err(|error| {
-            if failed_start_may_own_session(&error) {
-                let _ = stop_session(name);
-            }
-            TraceStartError::Native(error)
-        })?;
-    match ProcessingWorker::spawn::<UserTrace>(handle, "netmetrics-etw-process-image") {
-        Ok(worker) => Ok(RunningTrace::new(trace, worker, name)),
-        Err(detail) => {
-            let _ = trace.stop();
-            Err(TraceStartError::Worker(detail))
-        }
-    }
+        .build()
 }
 
 fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<BackendEvent>, ()> {
@@ -80,7 +66,7 @@ fn decode_start(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<
     // Manifest payload spelling is case-sensitive. The header PID is the
     // creator, not the child; it must never be used as an ownership fallback.
     let pid = parser.try_parse::<u32>("ProcessID").map_err(|_| ())?;
-    let start_ts = process_create_time(&parser)
+    let start_ts = filetime_field(&parser, "CreateTime")
         .and_then(filetime_to_unix_ms)
         .filter(|time| *time > 0)
         .ok_or(())?;
@@ -88,11 +74,7 @@ fn decode_start(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<
     if pid <= 4 || executable.is_empty() {
         return Ok(None);
     }
-    let name = executable
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or_default()
-        .to_owned();
+    let name = file_name(&executable).to_owned();
     Ok(Some(BackendEvent::ProcessStarted(ProcessInfo {
         pid,
         identity: ProcessIdentity {
@@ -113,7 +95,7 @@ fn decode_stop(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<B
     if pid <= 4 {
         return Ok(None);
     }
-    let start_ts = process_create_time(&parser)
+    let start_ts = filetime_field(&parser, "CreateTime")
         .and_then(filetime_to_unix_ms)
         .unwrap_or(0);
     let stop_ts = filetime_field(&parser, "ExitTime")
@@ -121,11 +103,7 @@ fn decode_stop(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<B
         .filter(|time| *time > 0)
         .unwrap_or_else(unix_now_ms);
     let executable = parser.try_parse::<String>("ImageName").unwrap_or_default();
-    let name = executable
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or_default()
-        .to_owned();
+    let name = file_name(&executable).to_owned();
     let identity = ProcessIdentity {
         executable,
         name,
@@ -139,28 +117,18 @@ fn decode_stop(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<B
     }))
 }
 
-fn filetime_field(parser: &Parser<'_, '_>, field: &str) -> Option<u64> {
-    parser
-        .try_parse::<i64>(field)
-        .ok()
-        .and_then(|value| u64::try_from(value).ok())
-        .or_else(|| parser.try_parse::<u64>(field).ok())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session_names::{SessionNames, SessionOwnerId};
     use std::process::{Command, Stdio};
-    use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     #[test]
     #[ignore = "requires Administrator; starts its own process-image ETW session"]
     fn exited_process_start_retains_full_image_path() {
         let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
-        let (sender, receiver) = mpsc::sync_channel(1024);
-        let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+        let (sink, receiver) = EventSink::channel(1024);
         let trace = start(names.process(), &sink).expect("process trace");
         assert!(
             crate::windows::session::session_losses(names.process()).is_some(),
@@ -213,8 +181,7 @@ mod tests {
         use netmetrics_core::{ProcessTable, StopOutcome};
 
         let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
-        let (sender, receiver) = mpsc::sync_channel(1024);
-        let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+        let (sink, receiver) = EventSink::channel(1024);
         let trace = start(names.process(), &sink).expect("process trace");
         let executable = std::env::current_exe().expect("test executable");
         let mut child = Command::new(&executable)

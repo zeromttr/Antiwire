@@ -39,25 +39,13 @@ impl Session {
     /// Starts the collector and waits for its native source, which is ready once it
     /// publishes endpoint ownership.
     fn start(dns_hints: bool) -> Self {
-        let events = Arc::new(Mutex::new(Vec::new()));
-        let reported = Arc::clone(&events);
-        let mut collector = Collector::builder()
-            .ignore_loopback(false)
-            .dns_hints(dns_hints)
-            .coalesce_interval_ms(25)
-            .poll_interval_ms(250)
-            .build()
-            .expect("collector");
-        collector
-            .start(common::each_event(move |event: FlowEvent| {
-                reported.lock().expect("events").push(event);
-            }))
-            .expect("start");
+        let (collector, events) = common::start(
+            Collector::builder()
+                .ignore_loopback(false)
+                .dns_hints(dns_hints),
+        );
         let session = Self { collector, events };
-        let deadline = Instant::now() + IO_TIMEOUT;
-        while !endpoint_owner::available() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(10));
-        }
+        common::wait_until(IO_TIMEOUT, endpoint_owner::available);
         assert!(
             endpoint_owner::available(),
             "the native source did not start: {:#?}",

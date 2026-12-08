@@ -278,9 +278,7 @@ impl<S: ProcessSource> Processes<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::mpsc::{Receiver, sync_channel};
+    use std::sync::mpsc::Receiver;
 
     /// A process table the test edits, with or without exit notifications.
     #[derive(Default)]
@@ -336,14 +334,6 @@ mod tests {
         }
     }
 
-    fn sink() -> (EventSink, Receiver<BackendEvent>) {
-        let (sender, receiver) = sync_channel(32);
-        (
-            EventSink::new(sender, Arc::new(AtomicU64::new(0))),
-            receiver,
-        )
-    }
-
     /// Each event as `(started, pid, name, executable, start time)`.
     fn summary(events: &Receiver<BackendEvent>) -> Vec<(bool, u32, String, String, u64)> {
         events
@@ -384,7 +374,7 @@ mod tests {
 
     #[test]
     fn a_process_is_described_once_and_stopped_when_the_kernel_says_it_exited() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(32);
         let mut source = FakeSource::default();
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(source, 8);
@@ -407,7 +397,7 @@ mod tests {
     /// The packet is all that is left of a process that has already exited.
     #[test]
     fn a_process_already_gone_is_reported_by_the_name_its_packet_carried() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(32);
         let mut processes = Processes::new(FakeSource::default(), 8);
         processes.saw(7, "curl", 1_000, &sink);
         assert_eq!(
@@ -449,7 +439,7 @@ mod tests {
 
     #[test]
     fn a_process_that_exits_before_it_can_be_watched_is_started_and_stopped() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(32);
         let mut source = FakeSource::default();
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(Vanishing(source), 8);
@@ -466,7 +456,7 @@ mod tests {
 
     #[test]
     fn exec_replaces_the_identity_without_stopping_the_process() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(32);
         let mut source = FakeSource::default();
         source.run(7, 500, "/bin/sh");
         let mut processes = Processes::new(source, 8);
@@ -494,7 +484,7 @@ mod tests {
 
     #[test]
     fn a_reused_pid_stops_the_earlier_process_and_ignores_its_late_exit() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(32);
         let mut source = FakeSource::default();
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(source, 8);
@@ -521,7 +511,7 @@ mod tests {
 
     #[test]
     fn the_oldest_process_makes_room_for_a_new_one() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(32);
         let mut source = FakeSource::default();
         source.run(1, 100, "/bin/a");
         source.run(2, 200, "/bin/b");
@@ -541,7 +531,7 @@ mod tests {
 
     #[test]
     fn watched_processes_are_not_swept() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(32);
         let mut source = FakeSource::default();
         source.run(7, 500, "/usr/bin/curl");
         let mut processes = Processes::new(source, 8);
@@ -555,7 +545,7 @@ mod tests {
 
     #[test]
     fn a_source_without_exit_reports_is_swept() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(32);
         let mut source = FakeSource {
             polls_only: true,
             ..FakeSource::default()

@@ -38,8 +38,8 @@ pub(super) struct Probes {
     programs: Ebpf,
     ring: RingBuf<MapData>,
     diagnostics: Array<MapData, u64>,
-    /// The programs' count of records the ring had no room for, when the object keeps one.
-    lost_records: Option<Array<MapData, u64>>,
+    /// The programs' count of records the ring had no room for.
+    lost_records: Array<MapData, u64>,
     capabilities: CapabilityMatrix,
 }
 
@@ -50,10 +50,9 @@ pub(super) fn start(object: &Path, sink: &EventSink) -> Result<Probes, StartFail
     let namespace = foreign_pid_namespace();
     let mut loader = EbpfLoader::new();
     if let Some(PidNamespace { device, inode }) = &namespace {
-        // An object built before it had these keeps the kernel's own PIDs, as it always did.
         loader
-            .set_global("LOADER_PIDNS_DEV", device, false)
-            .set_global("LOADER_PIDNS_INO", inode, false);
+            .set_global("LOADER_PIDNS_DEV", device, true)
+            .set_global("LOADER_PIDNS_INO", inode, true);
     }
     let mut programs = loader.load_file(object).map_err(|error| StartFailure {
         passes: passes(&error),
@@ -77,9 +76,10 @@ pub(super) fn start(object: &Path, sink: &EventSink) -> Result<Probes, StartFail
             "no viable eBPF byte-accounting capability group".to_owned(),
         )));
     }
-    let owners_supported = owner_records_supported(&programs, capabilities, sink);
-    let (ring, diagnostics) = take_maps(&mut programs).map_err(repeats)?;
-    let lost_records = take_lost_records(&mut programs, sink);
+    let owners_supported = owner_records_supported(capabilities, sink);
+    let ring = take_ring(&mut programs).map_err(repeats)?;
+    let diagnostics = take_counters(&mut programs, "SEND_DIAGNOSTICS").map_err(repeats)?;
+    let lost_records = take_counters(&mut programs, "LOST_RECORDS").map_err(repeats)?;
     Ok(Probes {
         owners: owners_supported.then(EndpointOwnerSource::default),
         programs,
@@ -214,9 +214,7 @@ pub(super) fn read(
             if !reported_send_context_loss {
                 reported_send_context_loss = report_send_context_loss(&diagnostics, sink);
             }
-            if let Some(lost_records) = &lost_records {
-                report_lost_records(lost_records, &mut lost, sink);
-            }
+            report_lost_records(&lost_records, &mut lost, sink);
             next_diagnostic_poll = Instant::now() + Duration::from_secs(1);
         }
         if received == 0 {
@@ -277,22 +275,6 @@ fn report_lost_records(
     }
 }
 
-/// The `LOST_RECORDS` count from the loaded object. An object built before the count has
-/// none: its losses cannot be reported, which is said once.
-fn take_lost_records(bpf: &mut Ebpf, sink: &EventSink) -> Option<Array<MapData, u64>> {
-    let lost_records = bpf
-        .take_map("LOST_RECORDS")
-        .and_then(|map| Array::<_, u64>::try_from(map).ok());
-    if lost_records.is_none() {
-        sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-            source: "linux-ebpf-lost-records".to_owned(),
-            detail: "BPF object predates the lost-record count; rebuild netmetrics.bpf.o"
-                .to_owned(),
-        }));
-    }
-    lost_records
-}
-
 /// Emits a flow record's collector event, reporting its process first.
 ///
 /// A process is read from `/proc` the first time it is seen. After that the kernel's exec
@@ -314,23 +296,18 @@ fn emit_record(
     }
 }
 
-/// Whether the loaded object and probes can prove endpoint ownership.
+/// Whether the attached probes can prove endpoint ownership.
 ///
-/// Owner records come from the connect, accept and send entry probes, and
-/// objects built before them have no `SEND_OWNERS` map. Without them, byte records alone would let
-/// a lookup return the previous owner of a reused port, so publish nothing
-/// and leave lookups `Unavailable`.
-fn owner_records_supported(bpf: &Ebpf, capabilities: CapabilityMatrix, sink: &EventSink) -> bool {
-    let detail = if bpf.map("SEND_OWNERS").is_none() {
-        "BPF object predates send-entry owner records; rebuild netmetrics.bpf.o"
-    } else if !(capabilities.tcp_send && capabilities.udp_send) {
-        "TCP and UDP send probes are both required"
-    } else {
+/// Owner records come from the connect, accept and send entry probes. Without the send
+/// probes, byte records alone would let a lookup return the previous owner of a reused
+/// port, so publish nothing and leave lookups `Unavailable`.
+fn owner_records_supported(capabilities: CapabilityMatrix, sink: &EventSink) -> bool {
+    if capabilities.tcp_send && capabilities.udp_send {
         return true;
-    };
+    }
     sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
         source: "linux-ebpf-endpoint-owner".to_owned(),
-        detail: detail.to_owned(),
+        detail: "TCP and UDP send probes are both required".to_owned(),
     }));
     false
 }
@@ -356,32 +333,27 @@ fn record_owner(owners: &EndpointOwnerSource, record: &WireFlowRecord) {
     }
 }
 
-/// The `EVENTS` ring and the `SEND_DIAGNOSTICS` counters from the loaded object.
-fn take_maps(bpf: &mut Ebpf) -> Result<(RingBuf<MapData>, Array<MapData, u64>), BackendError> {
+/// The `EVENTS` ring from the loaded object.
+fn take_ring(bpf: &mut Ebpf) -> Result<RingBuf<MapData>, BackendError> {
     let map = bpf.take_map("EVENTS").ok_or_else(|| {
-        BackendError::new(
-            BackendErrorKind::Unavailable,
-            "aya-loader",
-            "BPF object does not contain an EVENTS ring buffer",
-        )
+        loader_error("BPF object does not contain an EVENTS ring buffer".to_owned())
     })?;
-    let ring = RingBuf::try_from(map).map_err(|error| {
+    RingBuf::try_from(map).map_err(|error| {
         BackendError::new(
             BackendErrorKind::Unavailable,
             "aya-ringbuf",
             error.to_string(),
         )
-    })?;
-    let diagnostics_map = bpf.take_map("SEND_DIAGNOSTICS").ok_or_else(|| {
-        BackendError::new(
-            BackendErrorKind::Unavailable,
-            "aya-loader",
-            "BPF object does not contain SEND_DIAGNOSTICS",
-        )
-    })?;
-    let diagnostics = Array::<_, u64>::try_from(diagnostics_map)
-        .map_err(|error| loader_error(error.to_string()))?;
-    Ok((ring, diagnostics))
+    })
+}
+
+/// The array of counters `name` from the loaded object: `SEND_DIAGNOSTICS` or
+/// `LOST_RECORDS`.
+fn take_counters(bpf: &mut Ebpf, name: &str) -> Result<Array<MapData, u64>, BackendError> {
+    let map = bpf
+        .take_map(name)
+        .ok_or_else(|| loader_error(format!("BPF object does not contain {name}")))?;
+    Array::try_from(map).map_err(|error| loader_error(error.to_string()))
 }
 
 fn report_reconciliation(sink: &EventSink, result: Result<(), BackendError>) {

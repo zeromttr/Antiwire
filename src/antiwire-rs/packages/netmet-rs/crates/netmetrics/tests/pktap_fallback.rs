@@ -11,9 +11,7 @@
 use netmetrics::{Collector, CookieSource, DegradeReason, FlowEvent, Protocol, endpoint_owner};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod common;
 
@@ -54,40 +52,25 @@ fn a_capture_that_cannot_start_falls_back_and_still_lists_connections() {
     );
     let _cleanup = DestroyIfCreated(&interface);
 
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let reported = Arc::clone(&events);
-    let mut collector = Collector::builder()
-        .ignore_loopback(false)
-        .dns_hints(false)
-        .coalesce_interval_ms(25)
-        .poll_interval_ms(250)
-        .build()
-        .expect("collector");
-    collector
-        .start(common::each_event(move |event: FlowEvent| {
-            reported.lock().expect("events").push(event);
-        }))
-        .expect("start");
+    let (mut collector, events) =
+        common::start(Collector::builder().ignore_loopback(false).dns_hints(false));
 
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).expect("listen");
     let client = TcpStream::connect(listener.local_addr().expect("server")).expect("connect");
     let (_accepted, _) = listener.accept().expect("accept");
     let client_port = client.local_addr().expect("client address").port();
     let pid = std::process::id();
-    let deadline = Instant::now() + WAIT;
-    let listed = loop {
-        let listed = events.lock().expect("events").iter().any(|event| {
+    let listed = || {
+        events.lock().expect("events").iter().any(|event| {
             matches!(event, FlowEvent::Opened(key, meta)
                 if key.protocol == Protocol::Tcp
                     && key.local_port == client_port
                     && meta.pid == pid
                     && meta.cookie.is_some_and(|cookie| cookie.source == CookieSource::Synthetic))
-        });
-        if listed || Instant::now() >= deadline {
-            break listed;
-        }
-        thread::sleep(Duration::from_millis(25));
+        })
     };
+    common::wait_until(WAIT, listed);
+    let listed = listed();
     let owners_available = endpoint_owner::available();
     let restarts = collector.backend_restarts();
     collector.stop().expect("stop");

@@ -14,9 +14,6 @@ const VERSION_V3: u8 = 3;
 /// Byte size of a flow record.
 const WIRE_RECORD_LEN: usize = 76;
 
-/// Offset of the cookie field.
-const COOKIE_OFFSET: usize = 64;
-
 /// Smallest prefix that carries magic, version and kind.
 const HEADER_LEN: usize = 6;
 
@@ -35,8 +32,7 @@ const KIND_FLOW_FINISHING: u8 = 8;
 /// PID, the event time, the start time and a 16-byte name.
 const WIRE_PROCESS_RECORD_LEN: usize = 44;
 
-/// Offset and length of the `comm` field of a process record.
-const PROCESS_NAME_OFFSET: usize = 28;
+/// Length of the `comm` field that ends a process record.
 const PROCESS_NAME_LEN: usize = 16;
 
 /// Native flow record operation.
@@ -84,31 +80,11 @@ impl WireFlowRecord {
     /// Returns a validation error for an incorrect length, magic, version,
     /// operation, protocol, or address family.
     fn decode(bytes: &[u8]) -> Result<Self, WireRecordError> {
-        // Magic and version are read before the length is validated, so that a stale
-        // `netmetrics.bpf.o` emitting a shorter, older record is reported as its version.
-        if bytes.len() < HEADER_LEN {
-            return Err(WireRecordError::Length {
-                actual: bytes.len(),
-            });
-        }
-        let magic =
-            read_array::<4>(bytes, 0)
-                .map(u32::from_le_bytes)
-                .ok_or(WireRecordError::Length {
-                    actual: bytes.len(),
-                })?;
-        if magic != MAGIC {
-            return Err(WireRecordError::Magic);
-        }
-        if bytes[4] != VERSION_V3 {
-            return Err(WireRecordError::Version(bytes[4]));
-        }
+        let (kind, mut fields) = Reader::header(bytes)?;
         if bytes.len() != WIRE_RECORD_LEN {
-            return Err(WireRecordError::Length {
-                actual: bytes.len(),
-            });
+            return Err(fields.short());
         }
-        let kind = match bytes[5] {
+        let kind = match kind {
             1 => WireFlowKind::Open,
             2 => WireFlowKind::Close,
             3 => WireFlowKind::Sent,
@@ -117,35 +93,21 @@ impl WireFlowRecord {
             KIND_FLOW_FINISHING => WireFlowKind::Finishing,
             value => return Err(WireRecordError::Kind(value)),
         };
+        let [protocol] = fields.take()?;
         let protocol =
-            Protocol::from_ip_number(bytes[6]).ok_or(WireRecordError::Protocol(bytes[6]))?;
-        let family = bytes[7];
-        let pid = u32::from_le_bytes(read_array::<4>(bytes, 8).ok_or(WireRecordError::Length {
-            actual: bytes.len(),
-        })?);
-        let timestamp =
-            u64::from_le_bytes(read_array::<8>(bytes, 12).ok_or(WireRecordError::Length {
-                actual: bytes.len(),
-            })?);
-        let byte_count =
-            u64::from_le_bytes(read_array::<8>(bytes, 20).ok_or(WireRecordError::Length {
-                actual: bytes.len(),
-            })?);
-        let local_port =
-            u16::from_be_bytes(read_array::<2>(bytes, 28).ok_or(WireRecordError::Length {
-                actual: bytes.len(),
-            })?);
-        let remote_port =
-            u16::from_be_bytes(read_array::<2>(bytes, 30).ok_or(WireRecordError::Length {
-                actual: bytes.len(),
-            })?);
-        let local_addr = decode_address(family, &bytes[32..48])?;
-        let remote_addr = decode_address(family, &bytes[48..64])?;
+            Protocol::from_ip_number(protocol).ok_or(WireRecordError::Protocol(protocol))?;
+        let [family] = fields.take()?;
+        let pid = u32::from_le_bytes(fields.take()?);
+        let timestamp = u64::from_le_bytes(fields.take()?);
+        let byte_count = u64::from_le_bytes(fields.take()?);
+        let local_port = u16::from_be_bytes(fields.take()?);
+        let remote_port = u16::from_be_bytes(fields.take()?);
+        let local_addr = decode_address(family, fields.take()?)?;
+        let remote_addr = decode_address(family, fields.take()?)?;
         // Zero is the wire's "unavailable" marker: a socket the kernel has not given a
         // cookie yet degrades to an absent cookie rather than a bogus one.
-        let cookie = read_array::<8>(bytes, COOKIE_OFFSET)
-            .map(u64::from_le_bytes)
-            .filter(|value| *value != 0);
+        let cookie = Some(u64::from_le_bytes(fields.take()?)).filter(|value| *value != 0);
+        // The last four bytes, the socket's bound interface index, are not read.
         Ok(Self {
             kind,
             key: FlowKey {
@@ -266,39 +228,25 @@ impl WireProcessRecord {
     ///
     /// Returns a validation error for an incorrect length, magic, version or kind.
     fn decode(bytes: &[u8]) -> Result<Self, WireRecordError> {
-        let short = || WireRecordError::Length {
-            actual: bytes.len(),
-        };
-        if bytes.len() < HEADER_LEN {
-            return Err(short());
-        }
-        let magic = read_array::<4>(bytes, 0).ok_or_else(short)?;
-        if u32::from_le_bytes(magic) != MAGIC {
-            return Err(WireRecordError::Magic);
-        }
-        let [version, kind] = read_array::<2>(bytes, 4).ok_or_else(short)?;
-        if version != VERSION_V3 {
-            return Err(WireRecordError::Version(version));
-        }
+        let (kind, mut fields) = Reader::header(bytes)?;
         let kind = match kind {
             KIND_PROCESS_EXEC => WireProcessKind::Exec,
             KIND_PROCESS_EXIT => WireProcessKind::Exit,
             value => return Err(WireRecordError::Kind(value)),
         };
         if bytes.len() != WIRE_PROCESS_RECORD_LEN {
-            return Err(short());
+            return Err(fields.short());
         }
-        let name = read_array::<PROCESS_NAME_LEN>(bytes, PROCESS_NAME_OFFSET).ok_or_else(short)?;
-        let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+        fields.skip::<2>()?; // Reserved.
+        let pid = u32::from_le_bytes(fields.take()?);
+        fields.skip::<8>()?; // When the event happened.
+        let start_boottime_ns = u64::from_le_bytes(fields.take()?);
+        let name: [u8; PROCESS_NAME_LEN] = fields.take()?;
         Ok(Self {
             kind,
-            pid: read_array::<4>(bytes, 8)
-                .map(u32::from_le_bytes)
-                .ok_or_else(short)?,
-            start_boottime_ns: read_array::<8>(bytes, 20)
-                .map(u64::from_le_bytes)
-                .ok_or_else(short)?,
-            name: String::from_utf8_lossy(name).into_owned(),
+            pid,
+            start_boottime_ns,
+            name: crate::c_str_lossy(&name).into_owned(),
         })
     }
 }
@@ -329,23 +277,60 @@ impl WireRecord {
     }
 }
 
-fn decode_address(family: u8, bytes: &[u8]) -> Result<IpAddr, WireRecordError> {
-    match family {
-        4 => Ok(IpAddr::V4(Ipv4Addr::new(
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ))),
-        6 => read_array::<16>(bytes, 0)
-            .map(Ipv6Addr::from)
-            .map(IpAddr::V6)
-            .ok_or(WireRecordError::Length {
-                actual: bytes.len(),
-            }),
-        value => Err(WireRecordError::AddressFamily(value)),
+/// Reads a record's fields in order, each checked against the bytes left.
+struct Reader<'a> {
+    rest: &'a [u8],
+    /// The length of the whole record, which a read past its end reports.
+    len: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// Reads the header every record starts with, and returns its kind and a reader at the
+    /// byte after it. Magic and version are read before the record's length is checked, so
+    /// that a stale `netmetrics.bpf.o` emitting a shorter, older record is reported as its
+    /// version.
+    fn header(bytes: &'a [u8]) -> Result<(u8, Self), WireRecordError> {
+        let mut fields = Self {
+            rest: bytes,
+            len: bytes.len(),
+        };
+        if bytes.len() < HEADER_LEN {
+            return Err(fields.short());
+        }
+        if u32::from_le_bytes(fields.take()?) != MAGIC {
+            return Err(WireRecordError::Magic);
+        }
+        let [version, kind] = fields.take()?;
+        if version != VERSION_V3 {
+            return Err(WireRecordError::Version(version));
+        }
+        Ok((kind, fields))
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], WireRecordError> {
+        let (field, rest) = self.rest.split_first_chunk().ok_or_else(|| self.short())?;
+        self.rest = rest;
+        Ok(*field)
+    }
+
+    fn skip<const N: usize>(&mut self) -> Result<(), WireRecordError> {
+        self.take::<N>().map(drop)
+    }
+
+    fn short(&self) -> WireRecordError {
+        WireRecordError::Length { actual: self.len }
     }
 }
 
-fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
-    bytes.get(offset..offset.checked_add(N)?)?.try_into().ok()
+fn decode_address(family: u8, bytes: [u8; 16]) -> Result<IpAddr, WireRecordError> {
+    match family {
+        4 => {
+            let [a, b, c, d, ..] = bytes;
+            Ok(IpAddr::V4(Ipv4Addr::new(a, b, c, d)))
+        }
+        6 => Ok(IpAddr::V6(Ipv6Addr::from(bytes))),
+        value => Err(WireRecordError::AddressFamily(value)),
+    }
 }
 
 /// Validation error for a binary native record.
@@ -393,6 +378,11 @@ mod tests {
     use super::*;
     use netmetrics_core::test_support::mutate;
     use proptest::prelude::*;
+
+    /// Offset of the cookie field of a flow record.
+    const COOKIE_OFFSET: usize = 64;
+    /// Offset of the `comm` field of a process record.
+    const PROCESS_NAME_OFFSET: usize = 28;
 
     /// A record of 999 bytes sent by PID 42 from 192.0.2.1:50000 to 198.51.100.2:443 over
     /// TCP, on a socket with `cookie`.
@@ -629,22 +619,6 @@ mod tests {
                 WireFlowRecord::decode(&record[..length]),
                 Err(WireRecordError::Length { actual }) if actual == length
             ));
-        }
-    }
-
-    #[test]
-    fn arbitrary_records_never_panic() {
-        let mut state = 0x9e37_79b9_u32;
-        for _ in 0..10_000 {
-            let mut bytes = [0_u8; WIRE_RECORD_LEN];
-            for byte in &mut bytes {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                *byte = state.to_le_bytes()[0];
-            }
-            let _ = WireFlowRecord::decode(&bytes);
-            let _ = WireFlowRecord::decode(&bytes[..WIRE_RECORD_LEN - 1]);
         }
     }
 

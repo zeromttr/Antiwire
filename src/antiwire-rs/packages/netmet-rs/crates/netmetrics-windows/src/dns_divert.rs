@@ -20,7 +20,7 @@ use netmetrics_core::{DivertEvent, DivertReport, LocalEndpoint, Protocol};
 use packet::{PacketView, Redirect, owned_by_us, redirect_packet};
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -50,14 +50,14 @@ const LONGEST_REOPEN: Duration = Duration::from_secs(60);
 const FILTER: &str = "(outbound and !loopback and (udp.DstPort == 53 or tcp.DstPort == 53 or udp.DstPort == 853 or tcp.DstPort == 853)) or (outbound and loopback and (udp.SrcPort == 53 or tcp.SrcPort == 53))";
 
 /// Stops capturing port 53 when disabled or dropped.
-pub struct ActiveDivert {
+pub(crate) struct ActiveDivert {
     supervisor: Arc<Supervisor>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ActiveDivert {
     /// Closes the `WinDivert` handle and stops redirecting port 53.
-    pub fn disable(&mut self) {
+    fn disable(&mut self) {
         let Some(thread) = self.thread.take() else {
             return;
         };
@@ -71,7 +71,7 @@ impl ActiveDivert {
         self.supervisor.changed.notify_all();
         let _ = thread.join();
         // Release reservations even if the disabled handle is retained.
-        *active_nat().lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *active_nat() = None;
     }
 }
 
@@ -142,7 +142,7 @@ impl Supervisor {
 ///
 /// Returns an error when `WinDivert` is turned off ([`crate::enable_windivert`]),
 /// the official package cannot be loaded, or `WinDivertOpen` fails.
-pub fn install(report: DivertReport) -> Result<ActiveDivert, String> {
+pub(crate) fn install(report: DivertReport) -> Result<ActiveDivert, String> {
     install_with(|| Divert::open(FILTER, LAYER_NETWORK, 0), report)
 }
 
@@ -157,8 +157,7 @@ fn install_with(
     /// stub receives.
     static INSTALLING: Mutex<()> = Mutex::new(());
     let _installing = INSTALLING.lock().unwrap_or_else(PoisonError::into_inner);
-    let active = || active_nat().lock().unwrap_or_else(PoisonError::into_inner);
-    if active().is_some() {
+    if active_nat().is_some() {
         return Err("DNS divert is already installed".to_owned());
     }
     let supervisor = Arc::new(Supervisor::default());
@@ -167,14 +166,14 @@ fn install_with(
         .publish(divert)
         .ok_or_else(|| "DNS divert was disabled while starting".to_owned())?;
     // The reader stops at the first packet it finds no table for.
-    *active() = Some(NatTable::default());
+    *active_nat() = Some(NatTable::default());
     let thread = {
         let supervisor = Arc::clone(&supervisor);
         std::thread::Builder::new()
             .name("windivert-dns".to_owned())
             .spawn(move || supervise(&supervisor, divert, &*report))
             .map_err(|error| {
-                *active() = None;
+                *active_nat() = None;
                 error.to_string()
             })?
     };
@@ -184,9 +183,11 @@ fn install_with(
     })
 }
 
-fn active_nat() -> &'static Mutex<Option<NatTable>> {
-    static ACTIVE: OnceLock<Mutex<Option<NatTable>>> = OnceLock::new();
-    ACTIVE.get_or_init(|| Mutex::new(None))
+/// The running redirect's mappings, while it runs.
+static ACTIVE: Mutex<Option<NatTable>> = Mutex::new(None);
+
+fn active_nat() -> MutexGuard<'static, Option<NatTable>> {
+    ACTIVE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Original local endpoint of a query redirected to the DNS stub.
@@ -196,13 +197,14 @@ fn active_nat() -> &'static Mutex<Option<NatTable>> {
 /// cannot accidentally inherit another socket's origin. Look up ownership of
 /// the returned endpoint while the client is still waiting for its response.
 #[must_use]
-pub fn original_endpoint(protocol: Protocol, endpoint: LocalEndpoint) -> Option<LocalEndpoint> {
+pub(crate) fn original_endpoint(
+    protocol: Protocol,
+    endpoint: LocalEndpoint,
+) -> Option<LocalEndpoint> {
     if !endpoint.address.is_loopback() {
         return None;
     }
     active_nat()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
         .as_mut()?
         .original_endpoint(protocol, endpoint, Instant::now())
 }
@@ -216,11 +218,7 @@ fn supervise(supervisor: &Supervisor, mut divert: Arc<Divert>, report: &dyn Fn(D
         let ended =
             panic::catch_unwind(AssertUnwindSafe(|| divert_loop(&divert))).unwrap_or_else(|_| {
                 // A panic can stop mid-update, so the mappings start afresh.
-                if let Some(nat) = active_nat()
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .as_mut()
-                {
+                if let Some(nat) = active_nat().as_mut() {
                     *nat = NatTable::default();
                 }
                 "the receive loop panicked".to_owned()
@@ -378,7 +376,7 @@ fn handle_packet(
 }
 
 fn with_nat(redirect: impl FnOnce(&mut NatTable) -> Redirect) -> Verdict {
-    let mut active = active_nat().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut active = active_nat();
     let Some(nat) = active.as_mut() else {
         return Verdict::Disabled;
     };

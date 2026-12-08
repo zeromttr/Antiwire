@@ -8,9 +8,10 @@
 //! (see [`crate::session_names`]), so any collector can tell such an orphan from a session
 //! in use, and stop it.
 
-use super::session::{TraceStartError, list_sessions, stop_session};
+use super::session::{EtwError, list_sessions, stop_session};
 use crate::process_image::process_creation_time;
 use crate::session_names::SessionOwnerId;
+use netmetrics_sys::BackendError;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::ProcessStatus::K32EnumProcesses;
 
@@ -23,31 +24,39 @@ const MAX_PROCESS_CAPACITY: usize = 1 << 20;
 /// sessions dead collectors left behind and, if that stopped any, starts once more.
 ///
 /// Any other failure is returned as it is, without a sweep: a caller that may not start a
-/// session, or runs where none can start, stops nobody's sessions.
+/// session, or runs where none can start, stops nobody's sessions. A failure is reported
+/// under `source`, with the kind of the last attempt's error.
 pub(super) fn start_sweeping_orphans<T>(
-    start: impl FnMut() -> Result<T, TraceStartError>,
-) -> Result<T, String> {
-    start_sweeping_with(start, sweep_orphaned_sessions)
+    source: &str,
+    start: impl FnMut() -> Result<T, EtwError>,
+) -> Result<T, BackendError> {
+    start_sweeping_with(source, start, sweep_orphaned_sessions)
 }
 
 /// [`start_sweeping_orphans`] with the sweep passed in. `sweep` returns how many sessions
 /// it stopped.
 fn start_sweeping_with<T>(
-    mut start: impl FnMut() -> Result<T, TraceStartError>,
+    source: &str,
+    mut start: impl FnMut() -> Result<T, EtwError>,
     sweep: impl FnOnce() -> usize,
-) -> Result<T, String> {
+) -> Result<T, BackendError> {
     let first = match start() {
         Ok(trace) => return Ok(trace),
-        Err(error) if error.is_out_of_session_slots() => error.detail(),
-        Err(error) => return Err(error.detail()),
+        Err(error) if error.is_out_of_session_slots() => error,
+        Err(error) => return Err(error.into_backend_error(source)),
     };
     if sweep() == 0 {
-        return Err(first);
+        return Err(first.into_backend_error(source));
     }
     start().map_err(|retry| {
-        format!(
-            "{first}; retry after stopping orphaned sessions: {}",
-            retry.detail()
+        BackendError::new(
+            retry.kind(),
+            source,
+            format!(
+                "{}; retry after stopping orphaned sessions: {}",
+                first.detail(),
+                retry.detail()
+            ),
         )
     })
 }
@@ -204,21 +213,22 @@ mod tests {
     use ferrisetw::native::EvntraceNativeError;
     use ferrisetw::trace::TraceError;
     use netmetrics_core::DegradeReason;
-    use netmetrics_sys::{Backend, BackendConfig, BackendError, BackendEvent, EventSink, StopFlag};
+    use netmetrics_sys::{
+        Backend, BackendConfig, BackendErrorKind, BackendEvent, EventSink, StopFlag,
+    };
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader, Lines, Write};
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-    use std::sync::atomic::AtomicU64;
-    use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_SYSTEM_RESOURCES};
 
-    fn native_error(code: windows::Win32::Foundation::WIN32_ERROR) -> TraceStartError {
+    fn native_error(code: windows::Win32::Foundation::WIN32_ERROR) -> EtwError {
         // What ferrisetw 1.2.0 builds for a failed `StartTraceW` or `EnableTraceEx2`.
-        TraceStartError::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(
+        EtwError::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(
             std::io::Error::from_raw_os_error(code.to_hresult().0),
         )))
     }
@@ -229,32 +239,33 @@ mod tests {
         assert!(!native_error(ERROR_ACCESS_DENIED).is_out_of_session_slots());
         // The Win32 code itself is not what ferrisetw reports.
         assert!(
-            !TraceStartError::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(
+            !EtwError::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(
                 std::io::Error::from_raw_os_error(1450),
             )))
             .is_out_of_session_slots()
         );
         assert!(
-            !TraceStartError::Native(TraceError::EtwNativeError(
+            !EtwError::Native(TraceError::EtwNativeError(
                 EvntraceNativeError::AlreadyExist
             ))
             .is_out_of_session_slots()
         );
-        assert!(!TraceStartError::Native(TraceError::InvalidTraceName).is_out_of_session_slots());
-        assert!(!TraceStartError::Worker("no thread".to_owned()).is_out_of_session_slots());
+        assert!(!EtwError::Native(TraceError::InvalidTraceName).is_out_of_session_slots());
+        assert!(!EtwError::Worker("no thread".to_owned()).is_out_of_session_slots());
     }
 
     /// Runs [`start_sweeping_with`] over `starts`, one result for each attempt, with a sweep
     /// that stops `swept` sessions. Returns the result, the attempts made and the sweeps
     /// run.
     fn start_with(
-        starts: Vec<Result<u8, TraceStartError>>,
+        starts: Vec<Result<u8, EtwError>>,
         swept: usize,
-    ) -> (Result<u8, String>, usize, usize) {
+    ) -> (Result<u8, BackendError>, usize, usize) {
         let attempts = Cell::new(0_usize);
         let sweeps = Cell::new(0_usize);
         let mut starts = starts.into_iter();
         let result = start_sweeping_with(
+            "test ETW",
             || {
                 attempts.set(attempts.get() + 1);
                 starts.next().expect("no further start was expected")
@@ -273,18 +284,26 @@ mod tests {
 
         let (result, attempts, sweeps) =
             start_with(vec![Err(native_error(ERROR_ACCESS_DENIED))], 3);
-        assert!(result.is_err());
+        assert_eq!(
+            result.map_err(|error| error.kind),
+            Err(BackendErrorKind::PermissionDenied)
+        );
         assert_eq!(
             (attempts, sweeps),
             (1, 0),
             "an unelevated collector never sweeps"
         );
 
-        let (result, attempts, sweeps) = start_with(
-            vec![Err(TraceStartError::Worker("no thread".to_owned()))],
-            3,
+        let (result, attempts, sweeps) =
+            start_with(vec![Err(EtwError::Worker("no thread".to_owned()))], 3);
+        assert_eq!(
+            result,
+            Err(BackendError::new(
+                BackendErrorKind::SessionLost,
+                "test ETW",
+                "no thread"
+            ))
         );
-        assert_eq!(result, Err("no thread".to_owned()));
         assert_eq!((attempts, sweeps), (1, 0));
     }
 
@@ -299,15 +318,28 @@ mod tests {
         assert_eq!(start_with(vec![out_of_slots(), Ok(9)], 2), (Ok(9), 2, 1));
 
         let (result, attempts, sweeps) = start_with(vec![out_of_slots(), out_of_slots()], 1);
-        let detail = result.expect_err("both attempts failed");
+        let error = result.expect_err("both attempts failed");
+        assert_eq!(error.kind, BackendErrorKind::SessionLost);
         assert!(
-            detail.contains("retry after stopping orphaned sessions"),
-            "{detail}"
+            error
+                .detail
+                .contains("retry after stopping orphaned sessions"),
+            "{error:?}"
         );
         assert_eq!(
             (attempts, sweeps),
             (2, 1),
             "one retry, never a second sweep"
+        );
+
+        // The retry's error says what kind of failure it was.
+        let (result, ..) = start_with(
+            vec![out_of_slots(), Err(native_error(ERROR_ACCESS_DENIED))],
+            1,
+        );
+        assert_eq!(
+            result.map_err(|error| error.kind),
+            Err(BackendErrorKind::PermissionDenied)
         );
     }
 
@@ -599,8 +631,7 @@ mod tests {
             let own = SessionOwnerId::current().expect("this process");
             let own = (own.pid, own.created);
             let before = sessions_of(own);
-            let (sender, receiver) = mpsc::sync_channel(65_536);
-            let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+            let (sink, receiver) = EventSink::channel(65_536);
             let stop = StopFlag::new();
             let seen = Arc::new(Mutex::new(Seen::default()));
             let config = BackendConfig {
@@ -963,8 +994,7 @@ mod tests {
         };
         let genuine = SessionNames::for_run(own);
         let orphaned = SessionNames::new(earlier_process_with_this_pid, 0);
-        let (sender, _receiver) = mpsc::sync_channel(1024);
-        let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+        let (sink, _receiver) = EventSink::channel(1024);
         let mine = process_trace::start(genuine.process(), &sink).expect("this process's session");
         let orphan = process_trace::start(orphaned.process(), &sink).expect("the orphan's session");
         let running = list_sessions().expect("an elevated caller can list sessions");

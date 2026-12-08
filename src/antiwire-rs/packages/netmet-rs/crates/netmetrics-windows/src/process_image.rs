@@ -21,20 +21,9 @@ impl Drop for ProcessHandle {
 /// Image path and creation time for a process that is still running.
 pub(crate) struct LiveProcessImage {
     /// Full executable path.
-    pub path: String,
+    pub(crate) path: String,
     /// Process creation time, Unix epoch milliseconds.
-    pub start_unix_ms: u64,
-}
-
-/// Resolves the image path and creation time while `pid` is still alive.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn resolve_live_process_image(pid: u32) -> Option<LiveProcessImage> {
-    let (handle, created) = open_process_image(pid)?;
-    let path = query_full_image_path(&handle).ok()?;
-    Some(LiveProcessImage {
-        path,
-        start_unix_ms: filetime_to_unix_ms(created).unwrap_or(0),
-    })
+    pub(crate) start_unix_ms: u64,
 }
 
 #[expect(unsafe_code, reason = "calls OpenProcess")]
@@ -101,6 +90,14 @@ pub(crate) fn own_creation_time() -> Option<u64> {
     Some(*CREATED.get_or_init(|| created))
 }
 
+/// The file name at the end of an image path: what follows its last `\` or `/`.
+pub(crate) fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or_default()
+}
+
+/// Resolves the image path and creation time while `pid` is still alive, and only when
+/// its creation time is `created`, when that is given.
+///
 /// `created` is the raw event FILETIME, before conversion to milliseconds.
 pub(crate) fn resolve_process_image(pid: u32, created: Option<u64>) -> Option<LiveProcessImage> {
     let (handle, actual) = open_process_image(pid)?;

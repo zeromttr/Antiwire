@@ -9,27 +9,20 @@ use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 mod common;
+
+use common::wait_until;
 
 const PAYLOAD_LEN: usize = 64 * 1024;
 
 fn start_collector(dns_hints: bool) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&events);
-    let mut collector = Collector::builder()
-        .ignore_loopback(false)
-        .dns_hints(dns_hints)
-        .coalesce_interval_ms(25)
-        .poll_interval_ms(250)
-        .build()
-        .expect("collector");
-    collector
-        .start(common::each_event(move |event| {
-            captured.lock().expect("events").push(event);
-        }))
-        .expect("start");
+    let (collector, events) = common::start(
+        Collector::builder()
+            .ignore_loopback(false)
+            .dns_hints(dns_hints),
+    );
     // Collector startup is asynchronous; allow both ETW sessions to begin
     // processing before producing the events under test.
     thread::sleep(Duration::from_millis(750));
@@ -95,16 +88,6 @@ fn assert_every_session_ran(events: &[FlowEvent]) {
         !events.iter().any(failed),
         "a session failed to start, or ended early: {events:#?}"
     );
-}
-
-fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if predicate() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
 }
 
 /// Sends [`PAYLOAD_LEN`] bytes over a new loopback TCP connection and returns the flow as

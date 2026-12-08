@@ -30,23 +30,27 @@ static REQUESTS: AtomicU64 = AtomicU64::new(0);
 static FLUSHES: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 
-/// The running DNS trace's flusher, if a trace is running.
-static ACTIVE: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
+/// The flusher of every running DNS trace: one for each collector in this process.
+static ACTIVE: Mutex<Vec<Arc<Shared>>> = Mutex::new(Vec::new());
 
-fn active() -> MutexGuard<'static, Option<Arc<Shared>>> {
+fn active() -> MutexGuard<'static, Vec<Arc<Shared>>> {
     ACTIVE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Asks for the DNS-Client events logged so far to be delivered now instead
-/// of on the session's flush timer. Returns at once; the flush runs on another
-/// thread shortly after. Does nothing when no DNS trace is running.
+/// of on the session's flush timer, by every running DNS trace. Returns at
+/// once; the flushes run on other threads shortly after. Does nothing when no
+/// DNS trace is running.
 pub fn request_dns_event_flush() {
     // Clone out of the registry so a request never holds it while signalling.
-    let Some(shared) = active().clone() else {
+    let flushers = active().clone();
+    if flushers.is_empty() {
         return;
-    };
+    }
     REQUESTS.fetch_add(1, Ordering::Relaxed);
-    shared.request();
+    for shared in flushers {
+        shared.request();
+    }
 }
 
 /// Cumulative flush requests and their outcomes since the process started.
@@ -126,8 +130,8 @@ pub(super) struct DnsFlusher {
 }
 
 impl DnsFlusher {
-    /// Starts flushing the session named `session` on request and makes it
-    /// the one [`request_dns_event_flush`] reaches.
+    /// Starts flushing the session named `session` on request, and adds it to
+    /// the flushers [`request_dns_event_flush`] reaches.
     ///
     /// `None` when the thread cannot be started. Events then arrive on the
     /// session's timer, as they did before, so the trace is still worth running.
@@ -136,7 +140,7 @@ impl DnsFlusher {
         let flusher = Self::spawn(FLUSH_DELAY, move || {
             control_session(&session, EVENT_TRACE_CONTROL_FLUSH) == 0
         })?;
-        *active() = Some(Arc::clone(&flusher.shared));
+        active().push(Arc::clone(&flusher.shared));
         Some(flusher)
     }
 
@@ -156,16 +160,7 @@ impl DnsFlusher {
 
 impl Drop for DnsFlusher {
     fn drop(&mut self) {
-        {
-            // A newer trace's flusher may already have replaced this one.
-            let mut active = active();
-            if active
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, &self.shared))
-            {
-                *active = None;
-            }
-        }
+        active().retain(|shared| !Arc::ptr_eq(shared, &self.shared));
         self.shared.lock().stopped = true;
         self.shared.wake.notify_one();
         if let Some(thread) = self.thread.take() {
@@ -251,13 +246,47 @@ mod tests {
     }
 
     /// ETW accepts the flush request as formed: the only thing wrong with it
-    /// is that no session has this name.
+    /// is that no session has this name, or that the caller may not control
+    /// sessions. The `ControlTraceW` page documents both and does not say which
+    /// is checked first
+    /// (<https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-controltracew>).
+    /// Success, and the errors that mean the query was built wrongly
+    /// (`ERROR_INVALID_PARAMETER`, `ERROR_BAD_LENGTH`), fail this test.
     #[test]
-    fn flushing_a_session_that_does_not_exist_reports_it_missing() {
-        const ERROR_WMI_INSTANCE_NOT_FOUND: u32 = 4201;
+    fn flushing_a_session_that_does_not_exist_is_refused_for_one_of_two_documented_reasons() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_WMI_INSTANCE_NOT_FOUND};
+
+        let status = control_session("netmetrics-test-no-such-session", EVENT_TRACE_CONTROL_FLUSH);
+        assert!(
+            [ERROR_WMI_INSTANCE_NOT_FOUND.0, ERROR_ACCESS_DENIED.0].contains(&status),
+            "flushing a session that does not exist returned {status}"
+        );
+    }
+
+    /// Only this test registers flushers: the others drive one directly.
+    #[test]
+    fn a_request_reaches_every_running_flusher_and_none_once_they_stop() {
+        let (first, first_count) = counting_flusher();
+        let (second, second_count) = counting_flusher();
+        active().extend([Arc::clone(&first.shared), Arc::clone(&second.shared)]);
+        let requests = dns_event_flush_stats().requests;
+        request_dns_event_flush();
+        wait_for(&first_count, 1);
+        wait_for(&second_count, 1);
+        assert_eq!(dns_event_flush_stats().requests, requests + 1);
+
+        drop(first);
+        assert_eq!(active().len(), 1, "the other flusher stays registered");
+        request_dns_event_flush();
+        wait_for(&second_count, 2);
+
+        drop(second);
+        assert!(active().is_empty());
+        request_dns_event_flush();
         assert_eq!(
-            control_session("netmetrics-test-no-such-session", EVENT_TRACE_CONTROL_FLUSH),
-            ERROR_WMI_INSTANCE_NOT_FOUND
+            dns_event_flush_stats().requests,
+            requests + 2,
+            "a request with no trace running is not counted"
         );
     }
 }

@@ -162,20 +162,10 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-    use std::sync::mpsc::{Receiver, sync_channel};
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     /// Ten seconds after boot, in the nanoseconds an exit record carries.
     const STARTED_AT_NS: u64 = 10_000_000_000;
-
-    fn sink() -> (EventSink, Receiver<BackendEvent>) {
-        let (sender, receiver) = sync_channel(16);
-        (
-            EventSink::new(sender, Arc::new(AtomicU64::new(0))),
-            receiver,
-        )
-    }
 
     /// A `/proc` stand-in for a host booted at second 1,000 of the epoch.
     fn proc_root() -> PathBuf {
@@ -243,7 +233,7 @@ mod tests {
     fn a_process_that_exits_is_stopped_by_its_exit_record() {
         let root = proc_root();
         add_process(&root, 7, "curl");
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut processes = Processes::default();
         processes.refresh_from(&root, 7, 5, &sink);
         assert!(processes.knows(7));
@@ -272,7 +262,7 @@ mod tests {
     fn an_exit_stops_its_process_after_the_wall_clock_was_set() {
         let root = proc_root();
         add_process(&root, 7, "curl");
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut processes = Processes::default();
         processes.refresh_from(&root, 7, 5, &sink);
         set_boot_time(&root, 5_000);
@@ -301,7 +291,7 @@ mod tests {
     fn a_process_read_again_after_the_wall_clock_was_set_is_not_reported_as_new() {
         let root = proc_root();
         add_process(&root, 7, "curl");
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut processes = Processes::default();
         processes.refresh_from(&root, 7, 5, &sink);
         set_boot_time(&root, 5_000);
@@ -319,7 +309,7 @@ mod tests {
     #[test]
     fn a_process_gone_before_proc_was_read_is_named_by_its_exit_record() {
         let root = proc_root();
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut processes = Processes::default();
         processes.refresh_from(&root, 7, 5, &sink);
         assert!(events.try_iter().next().is_none(), "nothing names it yet");
@@ -347,7 +337,7 @@ mod tests {
     #[test]
     fn an_exit_of_a_process_never_seen_on_the_network_is_not_reported() {
         let root = proc_root();
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut processes = Processes::default();
         processes.observe_from(
             &root,
@@ -371,7 +361,7 @@ mod tests {
     fn an_exit_of_an_earlier_holder_of_the_pid_leaves_the_known_process_running() {
         let root = proc_root();
         add_process(&root, 7, "later");
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut processes = Processes::default();
         processes.refresh_from(&root, 7, 5, &sink);
         processes.observe_from(
@@ -393,7 +383,7 @@ mod tests {
         let root = proc_root();
         add_process(&root, 7, "curl");
         let reported = read_process(&root, 7).expect("read process");
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut processes = Processes::adopting(HashMap::from([(7, reported)]));
         assert!(processes.knows(7));
         processes.refresh_from(&root, 7, 5, &sink);
@@ -422,7 +412,7 @@ mod tests {
     fn exec_replaces_the_identity_of_a_known_process_without_stopping_it() {
         let root = proc_root();
         add_process(&root, 7, "sh");
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(16);
         let mut processes = Processes::default();
         processes.refresh_from(&root, 7, 5, &sink);
         add_process(&root, 7, "curl");

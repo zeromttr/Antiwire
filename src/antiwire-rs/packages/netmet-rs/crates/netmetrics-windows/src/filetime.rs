@@ -1,5 +1,6 @@
 //! Windows `FILETIME` values: 100 ns ticks since 1601-01-01 UTC.
 
+use ferrisetw::parser::Parser;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The Unix epoch as a `FILETIME` tick count.
@@ -10,6 +11,16 @@ pub(crate) fn filetime_to_unix_ms(filetime: u64) -> Option<u64> {
     filetime
         .checked_sub(FILETIME_UNIX_EPOCH)
         .map(|interval| interval / 10_000)
+}
+
+/// The `FILETIME` an ETW event carries in `field`, whichever integer type its schema gives
+/// it.
+pub(crate) fn filetime_field(parser: &Parser<'_, '_>, field: &str) -> Option<u64> {
+    parser
+        .try_parse::<i64>(field)
+        .ok()
+        .and_then(|value| u64::try_from(value).ok())
+        .or_else(|| parser.try_parse::<u64>(field).ok())
 }
 
 /// The current time as a `FILETIME`, saturating at `i64::MAX`.

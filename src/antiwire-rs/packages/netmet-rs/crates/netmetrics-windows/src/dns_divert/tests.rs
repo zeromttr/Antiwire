@@ -1,4 +1,4 @@
-use super::nat::{NAT_RETENTION, NatTable, OriginalKey, PortReservation};
+use super::nat::{NAT_CAPACITY, NAT_RETENTION, NatTable, OriginalKey, PortReservation};
 use super::packet::{
     PacketView, Redirect, bound_address_covers, interface_indices, owned_by_us, redirect_packet,
     stub_for,
@@ -10,13 +10,21 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::mpsc;
 use std::thread;
 
+/// Held by every test that reserves alias ports or installs the divert. `NatTable` starts
+/// at the same port each time, so two tables reserving at once take each other's ports.
 static DIVERT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    DIVERT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 struct TestNat;
 
 impl Drop for TestNat {
     fn drop(&mut self) {
-        *active_nat().lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *active_nat() = None;
     }
 }
 
@@ -68,6 +76,7 @@ fn address(outbound: bool, loopback: bool, if_idx: u32) -> DivertAddress {
 
 #[test]
 fn bypassed_query_is_aimed_at_the_stub_and_the_reply_restores_the_server() {
+    let _serial = serial();
     let mut nat = NatTable::default();
     let now = Instant::now();
     let mut query = udp_query();
@@ -139,6 +148,7 @@ fn a_packet_cut_short_is_unreadable_and_bytes_after_it_change_nothing() {
 /// ports.
 #[test]
 fn a_rewrite_that_does_not_fit_the_packet_is_refused() {
+    let _serial = serial();
     let query = udp_query();
     let view = PacketView::parse(&query).expect("readable packet");
     let mut cut = query[..21].to_vec();
@@ -325,6 +335,7 @@ fn traffic_already_at_the_stub_is_left_alone() {
 
 #[test]
 fn one_client_port_can_query_two_resolvers_without_reply_source_collision() {
+    let _serial = serial();
     let mut nat = NatTable::default();
     let now = Instant::now();
     let mut first = udp_query();
@@ -372,6 +383,7 @@ fn one_client_port_can_query_two_resolvers_without_reply_source_collision() {
 
 #[test]
 fn redirect_origins_are_scoped_and_release_reserved_ports_on_expiry() {
+    let _serial = serial();
     let now = Instant::now();
     for (protocol, tcp) in [(Protocol::Udp, false), (Protocol::Tcp, true)] {
         for client in [
@@ -465,6 +477,7 @@ fn redirect_origins_are_scoped_and_release_reserved_ports_on_expiry() {
 
 #[test]
 fn redirect_alias_does_not_claim_an_existing_wildcard_client_port() {
+    let _serial = serial();
     let client = UdpSocket::bind("0.0.0.0:0").expect("bind direct stub client");
     let client_port = client.local_addr().expect("client port").port();
     let mut nat = NatTable::with_next_port(client_port);
@@ -491,9 +504,7 @@ fn redirect_alias_does_not_claim_an_existing_wildcard_client_port() {
 /// the DNS listener asks for the origin of every query it receives meanwhile.
 #[test]
 fn a_query_origin_is_answered_while_the_divert_is_still_opening() {
-    let _guard = DIVERT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _serial = serial();
     let (opening, is_opening) = mpsc::channel();
     let (finish, finished) = mpsc::channel::<()>();
     let install = thread::spawn(move || {
@@ -619,9 +630,7 @@ fn redirected_udp_query_retains_the_real_socket_owner() {
     use netmetrics_core::{LocalEndpoint, Protocol};
     use std::net::UdpSocket;
 
-    let _guard = DIVERT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _serial = serial();
 
     // UDP connect chooses a route without sending traffic. Bind explicitly to
     // that adapter: a wildcard bind would hide the address lost by redirection.
@@ -663,7 +672,7 @@ fn redirected_udp_query_retains_the_real_socket_owner() {
             ) == netmetrics_core::Ownership::NotFound
         })
         .expect("an unused redirected source port");
-    *active_nat().lock().expect("active NAT") = Some(NatTable::with_next_port(alias_port));
+    *active_nat() = Some(NatTable::with_next_port(alias_port));
     let _cleanup = TestNat;
     let mut query = udp_query();
     query[12..16].copy_from_slice(&adapter.octets());
@@ -709,9 +718,7 @@ fn live_bypassed_udp_query_reaches_stub_and_reply_keeps_original_resolver() {
     use std::net::UdpSocket;
     use std::process::Command;
 
-    let _guard = DIVERT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _serial = serial();
 
     let _windivert = crate::windivert_opt_in::testing::allowed();
     let stub = UdpSocket::bind("127.0.0.1:53").expect("bind test DNS stub");
@@ -770,11 +777,11 @@ fn live_bypassed_udp_query_reaches_stub_and_reply_keeps_original_resolver() {
             .success()
     );
     divert.disable();
-    assert!(active_nat().lock().expect("active NAT").is_none());
+    assert!(active_nat().is_none());
     let replacement =
         install(Box::new(|_| {})).expect("reinstall while disabled handle is retained");
     drop(divert);
-    assert!(active_nat().lock().expect("active NAT").is_some());
+    assert!(active_nat().is_some());
     drop(replacement);
 }
 
@@ -785,9 +792,7 @@ fn live_bypassed_tcp_query_reaches_stub_and_reply_keeps_original_resolver() {
     use std::net::TcpListener;
     use std::process::Command;
 
-    let _guard = DIVERT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _serial = serial();
 
     let _windivert = crate::windivert_opt_in::testing::allowed();
     let stub = TcpListener::bind("127.0.0.1:53").expect("bind test DNS stub");
@@ -851,4 +856,90 @@ fn live_bypassed_tcp_query_reaches_stub_and_reply_keeps_original_resolver() {
             .status
             .success()
     );
+}
+
+/// The redirect of a UDP query from `port` on a documentation address.
+fn query_from(port: u16) -> OriginalKey {
+    OriginalKey {
+        tcp: false,
+        client: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        port,
+        server: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+    }
+}
+
+/// Where a redirect from `port` is still known, by the alias it was given.
+fn known(nat: &mut NatTable, alias: u16, now: Instant) -> bool {
+    let mapped = LocalEndpoint {
+        address: stub_for(query_from(0).client),
+        port: alias,
+    };
+    nat.original_endpoint(Protocol::Udp, mapped, now).is_some()
+}
+
+#[test]
+fn a_redirect_lives_until_its_retention_ends_and_each_use_extends_it() {
+    let _serial = serial();
+    let t0 = Instant::now();
+    // Just short of the retention: an alias still known then has not expired.
+    let short = NAT_RETENTION.saturating_sub(Duration::from_nanos(1));
+    let mut nat = NatTable::default();
+    let alias = nat
+        .map_query(query_from(50_000), 12, 0, t0)
+        .expect("an alias");
+    assert!(known(&mut nat, alias, t0 + short));
+    assert!(
+        !known(&mut nat, alias, t0 + NAT_RETENTION),
+        "gone at its deadline"
+    );
+
+    // The query from the same port is a new redirect now.
+    let renewed = t0 + NAT_RETENTION;
+    let alias = nat
+        .map_query(query_from(50_000), 12, 0, renewed)
+        .expect("an alias");
+    // A reply and a repeated query each push the deadline out.
+    let replied = renewed + NAT_RETENTION / 2;
+    let key = super::nat::NatKey {
+        tcp: false,
+        port: alias,
+    };
+    assert!(nat.get(key, replied).is_some());
+    assert!(known(&mut nat, alias, replied + short));
+    let asked = replied + short;
+    assert_eq!(nat.map_query(query_from(50_000), 12, 0, asked), Some(alias));
+    assert!(known(&mut nat, alias, asked + short));
+    assert!(!known(&mut nat, alias, asked + NAT_RETENTION));
+}
+
+#[test]
+fn a_full_table_forgets_the_redirect_closest_to_its_deadline() {
+    let _serial = serial();
+    let t0 = Instant::now();
+    let at = |index: usize| t0 + Duration::from_nanos(u64::try_from(index).expect("index"));
+    let mut nat = NatTable::default();
+    let aliases: Vec<u16> = (0..NAT_CAPACITY)
+        .map(|index| {
+            let port = 1 + u16::try_from(index).expect("port");
+            nat.map_query(query_from(port), 12, 0, at(index))
+                .expect("an alias")
+        })
+        .collect();
+    let now = at(NAT_CAPACITY);
+    let newest = nat
+        .map_query(query_from(60_000), 12, 0, now)
+        .expect("an alias past the bound");
+    assert!(
+        !known(&mut nat, aliases[0], now),
+        "the first redirect is forgotten"
+    );
+    for alias in &aliases[1..] {
+        assert!(known(&mut nat, *alias, now), "alias {alias}");
+    }
+    assert!(known(&mut nat, newest, now));
+    // The forgotten query is no longer mapped: asking again makes a new redirect, which
+    // takes the place of the next closest to its deadline.
+    let again = nat.map_query(query_from(1), 12, 0, now).expect("an alias");
+    assert!(known(&mut nat, again, now));
+    assert!(!known(&mut nat, aliases[1], now));
 }
