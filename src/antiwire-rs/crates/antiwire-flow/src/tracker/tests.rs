@@ -183,7 +183,7 @@ fn duplicate_ownerless_open_never_displaces_a_real_owner() {
     assert_eq!(app_name, vpn_name);
 
     // A stale duplicate open without owner evidence (e.g. re-emitted after
-    // a backend restart) resolves to System but must not rewind the owner.
+    // a backend restart) names no application and must not rewind the owner.
     tracker.handle_event(&FlowEvent::Opened(key, ownerless_meta()));
     let (still_id, still_path, still_name) = tracker.flow_identity_for_test(&key).expect("flow");
     assert_eq!(
@@ -209,11 +209,11 @@ fn duplicate_ownerless_open_never_displaces_a_real_owner() {
 }
 
 #[test]
-fn an_ownerless_fold_does_not_block_a_later_owner() {
+fn an_ownerless_open_does_not_block_a_later_owner() {
     let (_dir, store) = system_test_store();
     let tracker = system_tracker(&store);
     let key = dhcp_key();
-    // An ownerless open of a system service's flow is folded into System.
+    // An ownerless open names no application, whatever its wire shape.
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
@@ -223,7 +223,7 @@ fn an_ownerless_fold_does_not_block_a_later_owner() {
         },
     ));
     let (_, path, _) = tracker.flow_identity_for_test(&key).expect("flow");
-    assert_eq!(path, "System");
+    assert_ne!(path, "System");
 
     // A later real owner must still adopt: the ownerless open proved
     // nothing and blocks nothing.
@@ -446,16 +446,10 @@ fn system_tracker(store: &Arc<Store>) -> FlowTracker<StoreFlowAdapter> {
     FlowTracker::with_processor(StoreFlowAdapter::new(Arc::clone(store)), Some(processor))
 }
 
-fn system_app_id(store: &Arc<Store>) -> i32 {
-    store
-        .find_application_by_name("system")
-        .expect("application lookup")
-        .expect("system row exists")
-        .id
-}
-
+/// A flow first heard of by its bytes is opened with no owner and counted. Its wire
+/// shape alone does not make it the system's.
 #[test]
-fn an_ownerless_dhcp_flow_folds_to_system() {
+fn an_ownerless_dhcp_flow_stays_unknown() {
     let (_dir, store) = system_test_store();
     let tracker = system_tracker(&store);
     let key = dhcp_key();
@@ -468,13 +462,11 @@ fn an_ownerless_dhcp_flow_folds_to_system() {
         },
     ));
 
-    let (app_id, app_path, app_name) = tracker.flow_identity_for_test(&key).expect("flow");
-    assert!(app_id > 0);
-    assert_eq!(app_path, "System");
-    assert_eq!(app_name, "system");
+    let (_, app_path, _) = tracker.flow_identity_for_test(&key).expect("flow");
+    assert_ne!(app_path, "System");
     tracker.flush_active_flows().expect("flush active");
 
-    // The reply arrives on the same key, then the flow closes: one System row.
+    // The reply arrives on the same key, then the flow closes: one row.
     tracker.handle_event(&FlowEvent::Bytes(
         key,
         ByteDelta {
@@ -492,36 +484,11 @@ fn an_ownerless_dhcp_flow_folds_to_system() {
     assert_eq!(page.logs[0].bytes_sent, 317);
     assert_eq!(page.logs[0].bytes_received, 300);
     assert!(page.logs[0].closed_at.is_some());
-    assert_eq!(page.logs[0].app_id, system_app_id(&store));
-}
-
-#[test]
-fn ownerless_dns_request_folds_to_system() {
-    let (_dir, store) = system_test_store();
-    let tracker = system_tracker(&store);
-    let key = FlowKey {
-        protocol: Protocol::Udp,
-        local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 50)),
-        local_port: 51_234,
-        remote_addr: IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
-        remote_port: 53,
-    };
-
-    tracker.handle_event(&FlowEvent::Bytes(
-        key,
-        ByteDelta {
-            sent: 80,
-            received: 240,
-        },
-    ));
-    tracker.handle_event(&FlowEvent::Closed(key, ownerless_meta()));
-    tracker.flush().expect("flush");
-
-    let page = store
-        .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
-        .expect("query logs");
-    assert_eq!(page.logs.len(), 1);
-    assert_eq!(page.logs[0].app_id, system_app_id(&store));
+    assert!(store
+        .find_application_by_name("system")
+        .expect("application lookup")
+        .is_none());
+    assert_eq!(tracker.inferred_opens(), 1, "the reply found the flow open");
 }
 
 #[tokio::test]
@@ -1934,7 +1901,6 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
         FlowTracker::with_processor(StoreFlowAdapter::new(Arc::clone(&store)), Some(processor));
 
     // Port 443: no system signature matches, so this stays the unknown path.
-    // (An ownerless port-53 flow now folds to System; see the system tests below.)
     let key = FlowKey {
         protocol: Protocol::Tcp,
         local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),

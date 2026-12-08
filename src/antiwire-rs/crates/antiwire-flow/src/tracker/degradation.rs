@@ -51,6 +51,7 @@ impl<S: FlowStore> FlowTracker<S> {
             .map(|processor| processor.system_attribution_stats());
         tracing::debug!(
             ?closed_owners,
+            inferred_opens = self.inferred_opens(),
             ?attribution,
             ?system_folds,
             "flow identity telemetry"

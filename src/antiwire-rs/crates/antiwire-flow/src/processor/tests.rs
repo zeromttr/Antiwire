@@ -1085,8 +1085,8 @@ macro_rules! recv_until_type {
 }
 
 #[test]
-fn system_fold_ownerless_dhcp_skips_resolution() {
-    let (_dir, store, _, _, processor) = system_test_fixture();
+fn an_ownerless_dhcp_flow_is_not_folded_to_system() {
+    let (_dir, _, _, _, processor) = system_test_fixture();
     let before = processor.system_attribution_stats();
 
     let (app_id, app_path, app_name) = processor.resolve_flow_app_inner(
@@ -1096,19 +1096,11 @@ fn system_fold_ownerless_dhcp_skips_resolution() {
         &ownerless_meta(),
     );
 
-    assert!(app_id > 0);
-    assert_eq!(app_path, "System");
-    assert_eq!(app_name, "system");
-    let app = store
-        .find_application_by_name("system")
-        .expect("application lookup")
-        .expect("system row exists");
-    assert_eq!(app.id, app_id);
-    assert_eq!(app.app_path, "System");
+    assert_eq!((app_id, app_path.as_str(), app_name.as_str()), (0, "", ""));
 
     let after = processor.system_attribution_stats();
     assert!(after.matched > before.matched);
-    assert!(after.folded_ownerless > before.folded_ownerless);
+    assert!(after.no_rule > before.no_rule);
 }
 
 #[tokio::test]

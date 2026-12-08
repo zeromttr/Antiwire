@@ -216,43 +216,34 @@ impl<S: FlowStore> FlowTracker<S> {
                     && !app_path.is_empty()
                     && !app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
                 {
-                    // An ownerless System inference is late evidence for an unknown
-                    // flow, never a downgrade: a stale duplicate open (e.g. after a
-                    // backend restart re-emits opens without PIDs) must not rewind
-                    // a resolved owner back to System.
-                    let displaces_named = !system_services::has_owner_evidence(meta)
-                        && system_services::is_system_identity(&app_path, &app_name)
-                        && !is_unknown_attribution(flow);
-                    if !displaces_named {
-                        // Adopt only same-instance evidence: when both sides carry
-                        // a creation timestamp they must agree, or a recycled
-                        // PID's new occupant would rename the previous instance's
-                        // flow. Missing timestamps learn rather than block.
-                        let incoming_ts = incoming_start_ts;
-                        let placeholder_upgrade =
-                            process_resolver::is_recoverable_placeholder(&flow.app_path)
-                                && (!process_resolver::is_synthetic_path(&app_path)
-                                    || system_services::is_system_identity(&app_path, &app_name));
-                        let same_instance = if placeholder_upgrade {
-                            start_ts > 0
-                                && flow.process_start_ts.is_some_and(|known| {
-                                    process_resolver::start_ts_compatible(start_ts, Some(known))
-                                })
-                        } else {
-                            match (flow.process_start_ts, incoming_ts) {
-                                (Some(known), Some(incoming)) => {
-                                    process_resolver::start_ts_compatible(known, Some(incoming))
-                                }
-                                _ => true,
+                    // Adopt only same-instance evidence: when both sides carry
+                    // a creation timestamp they must agree, or a recycled
+                    // PID's new occupant would rename the previous instance's
+                    // flow. Missing timestamps learn rather than block.
+                    let incoming_ts = incoming_start_ts;
+                    let placeholder_upgrade =
+                        process_resolver::is_recoverable_placeholder(&flow.app_path)
+                            && (!process_resolver::is_synthetic_path(&app_path)
+                                || system_services::is_system_identity(&app_path, &app_name));
+                    let same_instance = if placeholder_upgrade {
+                        start_ts > 0
+                            && flow.process_start_ts.is_some_and(|known| {
+                                process_resolver::start_ts_compatible(start_ts, Some(known))
+                            })
+                    } else {
+                        match (flow.process_start_ts, incoming_ts) {
+                            (Some(known), Some(incoming)) => {
+                                process_resolver::start_ts_compatible(known, Some(incoming))
                             }
-                        };
-                        if same_instance {
-                            flow.app_id = app_id;
-                            flow.app_path = app_path;
-                            flow.app_name = app_name;
-                            if flow.process_start_ts.is_none() {
-                                flow.process_start_ts = incoming_ts;
-                            }
+                            _ => true,
+                        }
+                    };
+                    if same_instance {
+                        flow.app_id = app_id;
+                        flow.app_path = app_path;
+                        flow.app_name = app_name;
+                        if flow.process_start_ts.is_none() {
+                            flow.process_start_ts = incoming_ts;
                         }
                     }
                 }
@@ -423,6 +414,7 @@ impl<S: FlowStore> FlowTracker<S> {
             }
             key
         };
+        self.inferred_opens.fetch_add(1, Ordering::Relaxed);
         // An inferred open has no cookie: absent is the only honest value here, and it also
         // guarantees this path can never look like a socket change.
         self.on_opened(

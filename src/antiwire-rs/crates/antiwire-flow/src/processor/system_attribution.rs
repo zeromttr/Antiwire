@@ -10,8 +10,7 @@ use super::{FlowProcessor, ReportedOwner};
 use crate::app_resolver::ResolvedApplication;
 use crate::sanitize;
 use crate::system_services::{
-    self, AttributionOutcome, FoldEvidence, Impersonation, OwnerEvidence, SystemAttributionStats,
-    SystemService,
+    self, AttributionOutcome, Impersonation, OwnerEvidence, SystemAttributionStats, SystemService,
 };
 
 /// Maximum executable-path characters kept in an impersonation alert. The
@@ -39,9 +38,9 @@ impl FlowProcessor {
     /// Resolves an application and its process creation time, folding recognized
     /// OS-originated traffic into the canonical `System` identity first.
     ///
-    /// Ownerless system-service signatures are matched by flow key alone. A named,
-    /// non-allowlisted owner is never replaced; at most an impersonation signal is
-    /// raised. The daemon's own PID is always resolved normally.
+    /// A flow nothing names an owner for is never folded: a wire shape alone names no
+    /// application. A named, non-allowlisted owner is never replaced; at most an
+    /// impersonation signal is raised. The daemon's own PID is always resolved normally.
     pub(crate) fn resolve_flow_app(&self, key: &FlowKey, meta: &FlowMeta) -> ResolvedApplication {
         self.resolve_flow_app_identity_inner(
             SYSTEM_ATTRIBUTION_ENABLED,
@@ -70,23 +69,10 @@ impl FlowProcessor {
             note(AttributionOutcome::NoRule);
             return self.resolve_app(meta);
         }
-        if !system_services::has_owner_evidence(meta) {
-            // Ownerless fast path: no resolution work at all. A socket cookie
-            // without a PID is preserved on the flow for session splitting but
-            // cannot attribute: the collector only attaches cookies alongside a
-            // resolved owner.
-            return if let system_services::SystemVerdict::FoldSystem { .. } =
-                profile.classify(key, OwnerEvidence::None)
-            {
-                note(AttributionOutcome::FoldedOwnerless);
-                self.app_resolver.resolved_system_identity(0)
-            } else {
-                note(AttributionOutcome::NoRule);
-                self.resolve_app(meta)
-            };
-        }
-        if ReportedOwner::of(&meta.owner).pid == std::process::id() {
-            // The daemon's own sockets keep daemon attribution, always.
+        let pid = ReportedOwner::of(&meta.owner).pid;
+        if pid == 0 || pid == std::process::id() {
+            // No owner, so nothing to verify; and the daemon's own sockets keep
+            // daemon attribution, always.
             note(AttributionOutcome::NoRule);
             return self.resolve_app(meta);
         }
@@ -97,13 +83,7 @@ impl FlowProcessor {
             key,
             OwnerEvidence::from_identity(&identity.path, &identity.name),
         );
-        if matches!(
-            verdict,
-            system_services::SystemVerdict::FoldSystem {
-                evidence: FoldEvidence::VerifiedService,
-                ..
-            }
-        ) {
+        if matches!(verdict, system_services::SystemVerdict::FoldSystem { .. }) {
             note(AttributionOutcome::FoldedVerified);
             return self
                 .app_resolver

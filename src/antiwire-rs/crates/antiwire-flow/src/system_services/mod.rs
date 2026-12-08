@@ -1,41 +1,32 @@
 //! Attribution of OS-originated ("system") network requests.
 //!
 //! Some traffic belongs to the operating system rather than any one program: DHCP renewals,
-//! NTP sync, multicast discovery, and the system resolver. When the collector reports these
-//! flows without an owner (PID 0), the normal identity machinery — socket-table snapshots,
-//! `OpenProcess` queries, SCM service enumeration — has nothing to join, so the rows
-//! historically landed in the unknown application.
+//! NTP sync, multicast discovery, and the system resolver. The services that send it are
+//! processes with names of their own, which would spread the system's traffic over many
+//! applications.
 //!
-//! This module folds those flows into the canonical `System` application identity instead,
-//! with three hard rules that keep the bucket honest:
+//! This module folds a flow into the canonical `System` application identity when its wire
+//! shape is one of the curated signatures below and its owner is verified as the OS
+//! component that serves that role. Two rules keep the bucket honest:
 //!
 //! 1. A resolvable, non-allowlisted owner is never replaced. The flow keeps its real
 //!    application; at most an impersonation signal is raised.
-//! 2. Ownerless folding applies only to the curated signatures below. Anything
-//!    else keeps the existing unknown path.
-//! 3. Takeover-capable server roles (DHCP and DNS servers) never fold when ownerless:
-//!    an unattributed server stays visible as `unknown` instead of hiding in `System`.
-//!    Every other server role folds ownerless, because answering time, `NetBIOS` names,
-//!    or link-local discovery without an observed owner is the OS stack's normal shape.
+//! 2. A flow nothing names an owner for is never folded. A wire shape alone names no
+//!    application, so the flow stays unknown.
 //!
 //! Wire signatures are shared across operating systems; only the owner allowlist differs per
 //! OS, because services live in different places but speak the same protocols.
 //!
-//! Two deliberate asymmetries, both fraud-motivated:
-//!
-//! * NTP folds ownerless in both directions (the client and server share UDP 123 and
-//!   cannot be told apart), while DHCP/DNS server roles stay unknown when ownerless.
-//!   Answering time is low-risk; answering DHCP/DNS is network takeover.
-//! * Unicast replies to multicast discovery (a peer answering mDNS/LLMNR/SSDP directly) do not
-//!   match: the remote scope must be multicast or loopback. Tunneling data through a discovery
-//!   port to a unicast peer stays attributable.
+//! Unicast replies to multicast discovery (a peer answering mDNS/LLMNR/SSDP directly) do not
+//! match a client signature: the remote scope must be multicast or loopback. Tunneling data
+//! through a discovery port to a unicast peer stays attributable.
 
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use moka::sync::Cache;
-use netmetrics_core::{FlowKey, FlowMeta, Protocol};
+use netmetrics_core::{FlowKey, Protocol};
 use parking_lot::Mutex;
 
 use antiwire_tuning::{IMPERSONATION_ALERT_CACHE_CAP, IMPERSONATION_ALERT_TTL_SECS};
@@ -43,14 +34,8 @@ use antiwire_tuning::{IMPERSONATION_ALERT_CACHE_CAP, IMPERSONATION_ALERT_TTL_SEC
 #[cfg(any(test, target_os = "windows"))]
 use crate::process_resolver::is_system_host_binary;
 use crate::process_resolver::ResolvedIdentity;
-use crate::processor::ReportedOwner;
 
 mod tables;
-
-/// Whether the flow metadata names any owner at all. Ownerless opens name none.
-pub(crate) fn has_owner_evidence(meta: &FlowMeta) -> bool {
-    ReportedOwner::of(&meta.owner).pid != 0
-}
 
 /// Canonical `System` application identity. The path is synthetic (see
 /// `process_resolver`), so it neither raises new-application alerts nor joins
@@ -172,25 +157,14 @@ pub(crate) enum Impersonation {
     Watch,
 }
 
-/// How a fold to `System` was evidenced.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FoldEvidence {
-    /// The owner resolved to an allowlisted OS component.
-    VerifiedService,
-    /// No owner was ever observed; the wire signature alone identified the flow.
-    OwnerlessSignature,
-}
-
 /// Classifier outcome for one flow.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SystemVerdict {
     /// No signature matched, or the evidence does not support folding.
     NoMatch,
-    /// Attribute the flow to the canonical `System` application.
-    FoldSystem {
-        service: SystemService,
-        evidence: FoldEvidence,
-    },
+    /// Attribute the flow to the canonical `System` application: its owner is an
+    /// allowlisted OS component.
+    FoldSystem { service: SystemService },
     /// Keep the resolved owner, but record the impersonation signal.
     KeepOwner {
         service: SystemService,
@@ -204,8 +178,6 @@ pub(crate) enum SystemVerdict {
 /// resolves normally), so no variant is needed for it here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OwnerEvidence<'a> {
-    /// No owner observed at all (PID 0, no process metadata).
-    None,
     /// A PID was observed but resolution produced no real executable
     /// (empty path or a synthetic placeholder).
     Unresolved,
@@ -256,13 +228,6 @@ pub(crate) struct Signature {
     /// `0` matches any port.
     remote_port: u16,
     remote_scope: AddrScope,
-    /// Ownerless flows with this shape fold to `System`.
-    fold_ownerless: bool,
-    /// Remote-address constraint for the ownerless fold. Server entries keep a
-    /// wide match (so a known rogue answering unicast still signals) but fold
-    /// ownerless only inside this scope, so ownerless tunneled traffic stays
-    /// visible.
-    ownerless_scope: AddrScope,
     /// A local port equal to this means the host acts as the server for the service.
     server_role_port: Option<u16>,
     /// Signal for a non-allowlisted owner holding the server role.
@@ -432,28 +397,17 @@ impl SystemProfile {
     }
 
     /// Pure classification. The caller is responsible for acting on the verdict
-    /// (folding, alerting, counting) and for skipping resolution work on the
-    /// ownerless path.
+    /// (folding, alerting, counting), and for a flow with no owner, which is never
+    /// classified.
     pub(crate) fn classify(&self, key: &FlowKey, owner: OwnerEvidence<'_>) -> SystemVerdict {
         let Some(sig) = self.match_signature(key) else {
             return SystemVerdict::NoMatch;
         };
         match owner {
-            OwnerEvidence::None => {
-                if sig.fold_ownerless && sig.ownerless_scope.allows(key.remote_addr) {
-                    SystemVerdict::FoldSystem {
-                        service: sig.service,
-                        evidence: FoldEvidence::OwnerlessSignature,
-                    }
-                } else {
-                    SystemVerdict::NoMatch
-                }
-            }
             OwnerEvidence::Unresolved => SystemVerdict::NoMatch,
             OwnerEvidence::Known { path, name } if self.allows(sig.service, path, name) => {
                 SystemVerdict::FoldSystem {
                     service: sig.service,
-                    evidence: FoldEvidence::VerifiedService,
                 }
             }
             // Only a non-allowlisted owner holding the server role signals.
@@ -574,8 +528,6 @@ pub(crate) fn macos() -> &'static SystemProfile {
 pub struct SystemAttributionStats {
     /// Signature matches of any kind.
     pub matched: u64,
-    /// Ownerless flows folded to `System`.
-    pub folded_ownerless: u64,
     /// Verified service owners folded to `System`.
     pub folded_verified: u64,
     /// Impersonation alerts published (privileged/server roles).
@@ -583,7 +535,7 @@ pub struct SystemAttributionStats {
     /// Watch-tier responder matches counted without alerting.
     pub impersonation_watch: u64,
     /// Signature matched but no rule applied (daemon flows, already-`System`
-    /// identities, responder-ownerless on privileged ports, unresolved owners,
+    /// identities, flows with no owner, unresolved owners,
     /// disabled mode).
     pub no_rule: u64,
 }
@@ -593,7 +545,6 @@ pub struct SystemAttributionStats {
 pub(crate) enum AttributionOutcome {
     /// A system-service signature matched the flow.
     Matched,
-    FoldedOwnerless,
     FoldedVerified,
     ImpersonationAlert,
     ImpersonationWatch,
@@ -605,7 +556,6 @@ pub(crate) enum AttributionOutcome {
 #[derive(Default)]
 struct AttributionCounters {
     matched: AtomicU64,
-    folded_ownerless: AtomicU64,
     folded_verified: AtomicU64,
     impersonation_alert: AtomicU64,
     impersonation_watch: AtomicU64,
@@ -616,7 +566,6 @@ impl AttributionCounters {
     fn counter(&self, outcome: AttributionOutcome) -> &AtomicU64 {
         match outcome {
             AttributionOutcome::Matched => &self.matched,
-            AttributionOutcome::FoldedOwnerless => &self.folded_ownerless,
             AttributionOutcome::FoldedVerified => &self.folded_verified,
             AttributionOutcome::ImpersonationAlert => &self.impersonation_alert,
             AttributionOutcome::ImpersonationWatch => &self.impersonation_watch,
@@ -627,7 +576,6 @@ impl AttributionCounters {
     fn snapshot(&self) -> SystemAttributionStats {
         SystemAttributionStats {
             matched: self.matched.load(Ordering::Relaxed),
-            folded_ownerless: self.folded_ownerless.load(Ordering::Relaxed),
             folded_verified: self.folded_verified.load(Ordering::Relaxed),
             impersonation_alert: self.impersonation_alert.load(Ordering::Relaxed),
             impersonation_watch: self.impersonation_watch.load(Ordering::Relaxed),
@@ -731,27 +679,11 @@ mod tests {
         udp_key("192.168.68.50", 68, "192.168.68.1", 67)
     }
 
-    fn ownerless(profile: &SystemProfile, key: &FlowKey) -> SystemVerdict {
-        profile.classify(key, OwnerEvidence::None)
-    }
-
-    fn fold_ownerless(profile: &SystemProfile, key: &FlowKey, service: SystemService) {
-        assert_eq!(
-            ownerless(profile, key),
-            SystemVerdict::FoldSystem {
-                service,
-                evidence: FoldEvidence::OwnerlessSignature,
-            },
-            "ownerless {key:?} must fold to {service:?}"
-        );
-    }
-
-    fn stays_unknown(profile: &SystemProfile, key: &FlowKey) {
-        assert_eq!(
-            ownerless(profile, key),
-            SystemVerdict::NoMatch,
-            "ownerless {key:?} must not fold"
-        );
+    /// The service whose wire shape `key` has, if any.
+    fn matched(profile: &SystemProfile, key: &FlowKey) -> Option<SystemService> {
+        profile
+            .match_signature(key)
+            .map(|signature| signature.service)
     }
 
     #[test]
@@ -795,11 +727,8 @@ mod tests {
         let dhcp = dhcp_client_key();
         // Wire signatures still match without an allowlist...
         assert_eq!(
-            fallback().classify(&dhcp, OwnerEvidence::None),
-            SystemVerdict::FoldSystem {
-                service: SystemService::DhcpV4Client,
-                evidence: FoldEvidence::OwnerlessSignature,
-            }
+            matched(fallback(), &dhcp),
+            Some(SystemService::DhcpV4Client)
         );
         // ...but no owner verifies, so nothing folds on a verified basis.
         assert_eq!(
@@ -818,7 +747,7 @@ mod tests {
     fn ordinary_traffic_matches_nothing_on_any_profile() {
         let key = tcp_key("192.168.68.50", 50_000, "93.184.216.34", 443);
         for profile in [windows(), linux(), macos()] {
-            assert_eq!(ownerless(profile, &key), SystemVerdict::NoMatch);
+            assert_eq!(matched(profile, &key), None);
             assert_eq!(
                 profile.classify(
                     &key,
@@ -833,7 +762,7 @@ mod tests {
     }
 
     #[test]
-    fn dhcp_client_shapes_fold_ownerless_on_every_profile() {
+    fn dhcp_client_shapes_match_on_every_profile() {
         let renew = dhcp_client_key();
         let discover = udp_key("0.0.0.0", 68, "255.255.255.255", 67);
         let v6 = FlowKey {
@@ -844,14 +773,17 @@ mod tests {
             remote_port: 547,
         };
         for profile in [windows(), linux(), macos()] {
-            fold_ownerless(profile, &renew, SystemService::DhcpV4Client);
-            fold_ownerless(profile, &discover, SystemService::DhcpV4Client);
-            fold_ownerless(profile, &v6, SystemService::DhcpV6Client);
+            assert_eq!(matched(profile, &renew), Some(SystemService::DhcpV4Client));
+            assert_eq!(
+                matched(profile, &discover),
+                Some(SystemService::DhcpV4Client)
+            );
+            assert_eq!(matched(profile, &v6), Some(SystemService::DhcpV6Client));
         }
     }
 
     #[test]
-    fn dhcp_server_role_never_folds_ownerless() {
+    fn dhcp_server_shapes_match_the_server_role() {
         let server = udp_key("192.168.68.1", 67, "192.168.68.50", 68);
         let server_v6 = FlowKey {
             protocol: Protocol::Udp,
@@ -861,8 +793,11 @@ mod tests {
             remote_port: 546,
         };
         for profile in [windows(), linux(), macos()] {
-            stays_unknown(profile, &server);
-            stays_unknown(profile, &server_v6);
+            assert_eq!(matched(profile, &server), Some(SystemService::DhcpV4Server));
+            assert_eq!(
+                matched(profile, &server_v6),
+                Some(SystemService::DhcpV6Server)
+            );
         }
     }
 
@@ -870,7 +805,7 @@ mod tests {
     fn dhcp_over_tcp_is_not_dhcp() {
         let key = tcp_key("192.168.68.50", 68, "192.168.68.1", 67);
         for profile in [windows(), linux(), macos()] {
-            stays_unknown(profile, &key);
+            assert_eq!(matched(profile, &key), None);
         }
     }
 
@@ -879,8 +814,8 @@ mod tests {
         // Local 67 matches the server entry first, never the client entry.
         let key = udp_key("192.168.68.1", 67, "192.168.68.50", 67);
         assert_eq!(
-            ownerless(windows(), &key),
-            SystemVerdict::NoMatch,
+            matched(windows(), &key),
+            Some(SystemService::DhcpV4Server),
             "local 67 must resolve to the server role"
         );
     }
@@ -892,7 +827,6 @@ mod tests {
         let classify = |name| linux().classify(&ntp, OwnerEvidence::Known { path, name });
         let verified = SystemVerdict::FoldSystem {
             service: SystemService::Ntp,
-            evidence: FoldEvidence::VerifiedService,
         };
         // Linux `comm` keeps 15 bytes.
         assert_eq!(classify("systemd-timesyn"), verified);
@@ -912,35 +846,34 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::DhcpV4Client,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
     }
 
     #[test]
-    fn ntp_folds_ownerless_in_both_directions() {
+    fn ntp_matches_in_both_directions() {
         let client = udp_key("192.168.68.50", 51_234, "9.9.9.9", 123);
         let windows_client = udp_key("192.168.68.50", 123, "9.9.9.9", 123);
         for profile in [windows(), linux(), macos()] {
-            fold_ownerless(profile, &client, SystemService::Ntp);
-            fold_ownerless(profile, &windows_client, SystemService::Ntp);
+            assert_eq!(matched(profile, &client), Some(SystemService::Ntp));
+            assert_eq!(matched(profile, &windows_client), Some(SystemService::Ntp));
         }
     }
 
     #[test]
-    fn dns_folds_ownerless_requests_but_not_responder_binds() {
+    fn dns_requests_and_responder_binds_match() {
         let query = udp_key("192.168.68.50", 51_234, "9.9.9.9", 53);
         let query_tcp = tcp_key("192.168.68.50", 51_235, "9.9.9.9", 53);
         let responder = udp_key("192.168.68.50", 53, "192.168.68.60", 51_234);
         for profile in [windows(), linux(), macos()] {
-            fold_ownerless(profile, &query, SystemService::SystemDns);
-            fold_ownerless(profile, &query_tcp, SystemService::SystemDns);
-            stays_unknown(profile, &responder);
+            assert_eq!(matched(profile, &query), Some(SystemService::SystemDns));
+            assert_eq!(matched(profile, &query_tcp), Some(SystemService::SystemDns));
+            assert_eq!(matched(profile, &responder), Some(SystemService::SystemDns));
         }
     }
 
     #[test]
-    fn discovery_folds_multicast_and_loopback_but_not_unicast() {
+    fn discovery_matches_multicast_and_loopback_but_not_unicast() {
         let mdns = udp_key("192.168.68.50", 51_234, "224.0.0.251", 5353);
         let mdns_loopback = udp_key("127.0.0.1", 51_234, "127.0.0.1", 5353);
         let mdns_unicast = udp_key("192.168.68.50", 51_234, "203.0.113.7", 5353);
@@ -955,21 +888,21 @@ mod tests {
             remote_port: 3702,
         };
         for profile in [windows(), linux(), macos()] {
-            fold_ownerless(profile, &mdns, SystemService::Mdns);
-            fold_ownerless(profile, &mdns_loopback, SystemService::Mdns);
-            stays_unknown(profile, &mdns_unicast);
-            fold_ownerless(profile, &llmnr, SystemService::Llmnr);
-            fold_ownerless(profile, &ssdp, SystemService::Ssdp);
-            fold_ownerless(profile, &wsd, SystemService::WsDiscovery);
-            fold_ownerless(profile, &wsd_v6, SystemService::WsDiscovery);
+            assert_eq!(matched(profile, &mdns), Some(SystemService::Mdns));
+            assert_eq!(matched(profile, &mdns_loopback), Some(SystemService::Mdns));
+            assert_eq!(matched(profile, &mdns_unicast), None);
+            assert_eq!(matched(profile, &llmnr), Some(SystemService::Llmnr));
+            assert_eq!(matched(profile, &ssdp), Some(SystemService::Ssdp));
+            assert_eq!(matched(profile, &wsd), Some(SystemService::WsDiscovery));
+            assert_eq!(matched(profile, &wsd_v6), Some(SystemService::WsDiscovery));
         }
     }
 
     #[test]
-    fn netbios_ns_folds_ownerless() {
+    fn netbios_ns_matches() {
         let query = udp_key("192.168.68.50", 137, "192.168.68.255", 137);
         for profile in [windows(), linux(), macos()] {
-            fold_ownerless(profile, &query, SystemService::NetBiosNs);
+            assert_eq!(matched(profile, &query), Some(SystemService::NetBiosNs));
         }
     }
 
@@ -986,7 +919,6 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::DhcpV4Client,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
 
@@ -1001,7 +933,6 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::DhcpV4Client,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
 
@@ -1053,7 +984,6 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::SystemDns,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
     }
@@ -1069,7 +999,6 @@ mod tests {
             linux().classify(&dhcp, resolved),
             SystemVerdict::FoldSystem {
                 service: SystemService::DhcpV4Client,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
         // Same binary name outside the system location proves nothing.
@@ -1095,7 +1024,6 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::Mdns,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
         assert_eq!(
@@ -1108,7 +1036,6 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::Mdns,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
         assert_eq!(
@@ -1121,7 +1048,6 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::DhcpV4Client,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
         // Cross-OS allowlists do not leak: avahi is not a macOS component.
@@ -1138,26 +1064,24 @@ mod tests {
     }
 
     #[test]
-    fn ownerless_discovery_responder_folds_only_to_multicast() {
-        // Our announcement sent to the group: folds.
+    fn a_discovery_responder_matches_any_peer() {
+        // Our announcement sent to the group.
         let announce = udp_key("192.168.68.50", 5353, "224.0.0.251", 5353);
-        // Our socket answering a unicast peer: stays visible, but a known
-        // rogue there still signals (see the tiers test).
+        // Our socket answering a unicast peer: a known rogue there still
+        // signals (see the tiers test).
         let answer = udp_key("192.168.68.50", 5353, "203.0.113.7", 43_210);
         let ssdp_answer = udp_key("192.168.68.50", 1900, "203.0.113.7", 43_211);
         for profile in [windows(), linux(), macos()] {
-            fold_ownerless(profile, &announce, SystemService::Mdns);
-            stays_unknown(profile, &answer);
-            stays_unknown(profile, &ssdp_answer);
+            assert_eq!(matched(profile, &announce), Some(SystemService::Mdns));
+            assert_eq!(matched(profile, &answer), Some(SystemService::Mdns));
+            assert_eq!(matched(profile, &ssdp_answer), Some(SystemService::Ssdp));
         }
     }
 
     #[test]
-    fn ownerless_dns_responder_stays_unknown_but_verified_folds() {
-        // A :53 -> :53 flow matches the server entry first: ownerless it must
-        // stay visible (takeover shape); verified it folds.
+    fn a_verified_dns_responder_folds() {
+        // A :53 -> :53 flow matches the server entry first: verified, it folds.
         let both = udp_key("192.168.68.50", 53, "192.168.68.60", 53);
-        stays_unknown(windows(), &both);
         assert_eq!(
             windows().classify(
                 &both,
@@ -1168,7 +1092,6 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::SystemDns,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
     }
@@ -1281,7 +1204,6 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::SystemDns,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
         // Forward slashes never occur in canonical Windows paths, so they do
@@ -1355,7 +1277,6 @@ mod tests {
             remote_addr: "fe80::2".parse().unwrap(),
             remote_port: 546,
         };
-        stays_unknown(windows(), &server_v6);
         assert_eq!(
             windows().classify(
                 &server_v6,
@@ -1366,7 +1287,6 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::DhcpV6Server,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
     }
@@ -1468,8 +1388,8 @@ mod tests {
         let local_zero = udp_key("192.168.68.50", 0, "9.9.9.9", 123);
         let remote_zero = udp_key("192.168.68.50", 51_234, "9.9.9.9", 0);
         for profile in [windows(), linux(), macos()] {
-            stays_unknown(profile, &local_zero);
-            stays_unknown(profile, &remote_zero);
+            assert_eq!(matched(profile, &local_zero), None);
+            assert_eq!(matched(profile, &remote_zero), None);
         }
     }
 
@@ -1496,7 +1416,6 @@ mod tests {
         for outcome in [
             AttributionOutcome::Matched,
             AttributionOutcome::Matched,
-            AttributionOutcome::FoldedOwnerless,
             AttributionOutcome::FoldedVerified,
             AttributionOutcome::ImpersonationAlert,
             AttributionOutcome::ImpersonationWatch,
@@ -1508,7 +1427,6 @@ mod tests {
             attributor.stats(),
             SystemAttributionStats {
                 matched: 2,
-                folded_ownerless: 1,
                 folded_verified: 1,
                 impersonation_alert: 1,
                 impersonation_watch: 1,
@@ -1530,7 +1448,6 @@ mod tests {
             ),
             SystemVerdict::FoldSystem {
                 service: SystemService::DhcpV4Client,
-                evidence: FoldEvidence::VerifiedService,
             }
         );
         assert!(windows().allows(

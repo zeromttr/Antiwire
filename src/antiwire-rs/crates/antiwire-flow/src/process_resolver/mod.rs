@@ -9,7 +9,7 @@ mod hosted;
 mod windows;
 
 use antiwire_tuning::PROCESS_TABLE_CAP;
-use netmetrics_core::{Owner, ProcessInfo, ProcessTable};
+use netmetrics_core::{Owner, ProcessInfo, ProcessTable, PROCESS_CLOCK_SKEW_MS};
 use parking_lot::Mutex;
 
 use crate::sanitize;
@@ -36,21 +36,19 @@ pub(crate) fn is_windows_system(pid: u32) -> bool {
     cfg!(windows) && pid == netmetrics_core::WINDOWS_SYSTEM_PID
 }
 
-/// Creation timestamps compared across sources are allowed one second of skew.
-const START_TS_TOLERANCE_MS: u64 = 1_000;
-
 /// Display name of every unknown identity: no owner, exited, or access denied.
 pub(crate) use antiwire_policy::UNKNOWN_APP_NAME;
 
 /// Returns true when a stored creation timestamp can describe the process the
-/// caller is asking about.
+/// caller is asking about. Creation timestamps compared across sources are allowed
+/// the skew netmet allows, [`PROCESS_CLOCK_SKEW_MS`].
 ///
 /// Zero on either side means unknown and is never treated as a mismatch, so a
 /// backend that cannot report a creation time is no worse off than before.
 pub(crate) fn start_ts_compatible(stored: u64, expected: Option<u64>) -> bool {
     match expected {
         Some(expected) => {
-            stored == 0 || expected == 0 || stored.abs_diff(expected) < START_TS_TOLERANCE_MS
+            stored == 0 || expected == 0 || stored.abs_diff(expected) < PROCESS_CLOCK_SKEW_MS
         }
         None => true,
     }
@@ -61,7 +59,7 @@ pub(crate) fn start_ts_compatible(stored: u64, expected: Option<u64>) -> bool {
 /// process is a later holder of a reused PID, not the one that was running at
 /// `at`. Zero on either side means unknown and never counts as later.
 pub(crate) fn started_after(start_ts: u64, at: u64) -> bool {
-    start_ts != 0 && at != 0 && start_ts > at.saturating_add(START_TS_TOLERANCE_MS)
+    start_ts != 0 && at != 0 && start_ts > at.saturating_add(PROCESS_CLOCK_SKEW_MS)
 }
 
 /// The identities of the processes netmet reports.

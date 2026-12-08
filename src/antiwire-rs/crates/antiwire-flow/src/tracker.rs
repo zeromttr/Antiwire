@@ -289,6 +289,9 @@ pub struct FlowTracker<S: FlowStore> {
     watchdog: WatchdogTiming,
     /// Closed connections by the kind of owner they ended with.
     closed_owners: [AtomicU64; 6],
+    /// Flows opened on their first bytes, because no open was heard for them. Such a
+    /// flow has no owner until netmet names one.
+    inferred_opens: AtomicU64,
     batch_size: usize,
     pending_cap: usize,
     attribution_cap: usize,
@@ -359,6 +362,7 @@ impl<S: FlowStore> FlowTracker<S> {
             progress: AtomicU64::new(0),
             watchdog: WatchdogTiming::default(),
             closed_owners: Default::default(),
+            inferred_opens: AtomicU64::new(0),
             batch_size: FLOW_WRITE_BATCH_SIZE as usize,
             pending_cap: FLOW_PENDING_WRITE_HARD_CAP,
             attribution_cap: usize::try_from(FLOW_PENDING_ATTRIBUTION_HARD_CAP)
@@ -384,6 +388,12 @@ impl<S: FlowStore> FlowTracker<S> {
         self.closed_owners
             .each_ref()
             .map(|count| count.load(Ordering::Relaxed))
+    }
+
+    /// Flows opened on their first bytes, with no open heard for them.
+    #[must_use]
+    pub(crate) fn inferred_opens(&self) -> u64 {
+        self.inferred_opens.load(Ordering::Relaxed)
     }
 
     /// Returns the number of flows currently tracked for connection logging.
