@@ -1172,13 +1172,8 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
     for (kind, reports_restarts) in [(&PROCESS_IMAGE, false), (&DNS_CLIENT, true)] {
         let (sink, receiver) = EventSink::channel(64);
         let start = Instant::now();
-        let running = Arc::new(AtomicBool::new(false));
-        let mut slot = SideTrace::start(kind, &sink, start, Arc::clone(&running), refused);
-        let is_running = |slot: &SideTrace<FakeSession>| {
-            assert_eq!(slot.trace.is_some(), running.load(Ordering::Acquire));
-            slot.trace.is_some()
-        };
-        assert!(!is_running(&slot));
+        let mut slot = SideTrace::start(kind, &sink, start, refused);
+        assert!(!slot.is_running());
         assert_eq!(degraded(&receiver), [lost(kind.backend)], "{}", kind.label);
 
         // Retries come after 1 s, then 2 s, then 4 s, then every 5 s.
@@ -1200,7 +1195,7 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
         }
 
         slot.poll(&sink, at + second * 5, || Ok(FakeSession { ended: None }));
-        assert!(is_running(&slot));
+        assert!(slot.is_running());
         slot.poll(&sink, at + second * 60, || {
             panic!("a running trace is not restarted")
         });
@@ -1213,7 +1208,7 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
         });
         let ended = at + second * 100;
         slot.poll(&sink, ended, || panic!("no retry before the first wait"));
-        assert!(!is_running(&slot));
+        assert!(!slot.is_running());
         assert_eq!(
             degraded(&receiver),
             [DegradeReason::SourceUnavailable {
@@ -1222,7 +1217,7 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
             }]
         );
         slot.poll(&sink, ended + second, || Ok(FakeSession { ended: None }));
-        assert!(is_running(&slot));
+        assert!(slot.is_running());
     }
 }
 

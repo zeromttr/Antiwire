@@ -9,7 +9,7 @@ use fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 use ferrisetw::trace::KernelTrace;
 use flow_listener::FlowListening;
 use flush::FlushedTrace;
-use kernel_trace::{KernelTraceState, start_kernel_trace};
+use kernel_trace::{KernelTraceOwners, start_kernel_trace};
 use netmetrics_core::{DegradeReason, Protocol, SocketCount, unix_now_ms};
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, FallbackExit,
@@ -18,7 +18,6 @@ use netmetrics_sys::{
 use network::ETW_CLOCK_LAG;
 use orphan_sweep::{start_sweeping_orphans, sweep_orphaned_sessions};
 use session::RunningTrace;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tcpip_trace::{OwnerFeed, TcpipOwners, TcpipSource};
@@ -93,7 +92,6 @@ impl Backend for WindowsBackend {
             tcp_owners,
             udp_owners,
             flow_owners,
-            image_stops,
             tcpip_owners,
         } = etw;
 
@@ -101,26 +99,15 @@ impl Backend for WindowsBackend {
         let mut flow_listening = FlowListening::new(flow_owners);
 
         let start_process = || process_trace::start(names.process(), &sink);
-        let mut process_trace = SideTrace::start(
-            &PROCESS_IMAGE,
-            &sink,
-            Instant::now(),
-            image_stops,
-            start_process,
-        );
+        let mut process_trace =
+            SideTrace::start(&PROCESS_IMAGE, &sink, Instant::now(), start_process);
         let mut tcpip =
             TcpipSource::for_this_system(names.tcpip(), &sink, Instant::now(), tcpip_feed);
 
         let start_dns = || start_dns_trace(names.dns(), &sink);
-        let mut dns_trace = config.dns_hints.then(|| {
-            SideTrace::start(
-                &DNS_CLIENT,
-                &sink,
-                Instant::now(),
-                Arc::default(),
-                start_dns,
-            )
-        });
+        let mut dns_trace = config
+            .dns_hints
+            .then(|| SideTrace::start(&DNS_CLIENT, &sink, Instant::now(), start_dns));
 
         // The poller takes over the connections the fallback announced, and closes the ones
         // that ended while neither it nor ETW was watching.
@@ -251,25 +238,20 @@ struct SideTrace<T> {
     kind: &'static SideTraceKind,
     trace: Option<T>,
     retry: RetrySchedule,
-    /// Set while the trace runs, and cleared before a trace that ended is stopped.
-    running: Arc<AtomicBool>,
 }
 
 impl<T: SideSession> SideTrace<T> {
-    /// Starts the trace with `start` at `now`, and reports a failure. `running` is set
-    /// while the trace runs.
+    /// Starts the trace with `start` at `now`, and reports a failure.
     fn start(
         kind: &'static SideTraceKind,
         sink: &EventSink,
         now: Instant,
-        running: Arc<AtomicBool>,
         start: impl FnOnce() -> Result<T, BackendError>,
     ) -> Self {
         let mut slot = Self {
             kind,
             trace: None,
             retry: side_trace_retry(),
-            running,
         };
         slot.attempt(sink, now, start, true);
         slot
@@ -289,7 +271,6 @@ impl<T: SideSession> SideTrace<T> {
                 Ok(()) => format!("{label} processing exited unexpectedly"),
                 Err(detail) => format!("{label} processing failed: {detail}"),
             };
-            self.running.store(false, Ordering::Release);
             self.trace = None;
             sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
                 source: self.kind.source.to_owned(),
@@ -312,7 +293,6 @@ impl<T: SideSession> SideTrace<T> {
         match start() {
             Ok(trace) => {
                 self.trace = Some(trace);
-                self.running.store(true, Ordering::Release);
                 self.retry = side_trace_retry();
             }
             Err(error) => {
@@ -324,6 +304,11 @@ impl<T: SideSession> SideTrace<T> {
                 self.retry.failed(now);
             }
         }
+    }
+
+    /// Whether the trace runs: it started, and its end has not been seen.
+    fn is_running(&self) -> bool {
+        self.trace.is_some()
     }
 
     /// Reports what the running trace lost, and returns whether it lost any.
@@ -373,7 +358,6 @@ struct EtwStart {
     tcp_owners: Arc<ArcSwap<TcpOwnerSnapshot>>,
     udp_owners: Arc<ArcSwap<UdpOwnerSnapshot>>,
     flow_owners: Arc<Mutex<crate::flow_owner::FlowOwnerCache>>,
-    image_stops: Arc<AtomicBool>,
     /// What the TCPIP source tells the kernel session (see [`OwnerFeed`]).
     tcpip_owners: Arc<TcpipOwners>,
 }
@@ -397,18 +381,16 @@ impl WindowsBackend {
         let tcp_owners = Arc::new(ArcSwap::from_pointee(TcpOwnerSnapshot::default()));
         let udp_owners = Arc::new(ArcSwap::from_pointee(UdpOwnerSnapshot::default()));
         let flow_owners = Arc::new(Mutex::new(crate::flow_owner::FlowOwnerCache::default()));
-        let image_stops = Arc::new(AtomicBool::new(false));
         let tcpip_owners = Arc::new(TcpipOwners::default());
         // A new session converts its timestamps from a new reference.
         ETW_CLOCK_LAG.reset(unix_now_ms());
-        let state = KernelTraceState {
-            tcp_owners: &tcp_owners,
-            udp_owners: &udp_owners,
-            flow_owners: &flow_owners,
-            image_stops: &image_stops,
-            tcpip_owners: &tcpip_owners,
+        let owners = KernelTraceOwners {
+            tcp: &tcp_owners,
+            udp: &udp_owners,
+            flows: &flow_owners,
+            tcpip: &tcpip_owners,
         };
-        let start = || start_kernel_trace(names.kernel(), sink, &state);
+        let start = || start_kernel_trace(names.kernel(), sink, &owners);
         let kernel_trace = match start_sweeping_orphans("kernel ETW", start) {
             Ok(trace) => trace,
             Err(error) => {
@@ -424,7 +406,6 @@ impl WindowsBackend {
             tcp_owners,
             udp_owners,
             flow_owners,
-            image_stops,
             tcpip_owners,
         })
     }
