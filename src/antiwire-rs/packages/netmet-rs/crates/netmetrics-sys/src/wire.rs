@@ -1,5 +1,5 @@
 use crate::BackendEvent;
-use netmetrics_core::{ByteDelta, CookieSource, FlowKey, Protocol, SocketCookie};
+use netmetrics_core::{ByteDelta, CookieSource, FlowKey, Protocol, SocketCookie, UnknownCause};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -7,14 +7,18 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 const MAGIC: u32 = u32::from_le_bytes(*b"NMT1");
 
 /// The one version the decoder accepts, which is the one the eBPF program writes. Its flow
-/// record, unchanged since version 3, ends with a `u64` socket cookie, where zero means
-/// "unavailable", and four bytes the decoder ignores: the eBPF program writes the socket's
-/// bound interface index there. Version 4 added the program's file and the path exec was
-/// given to the process record.
-const VERSION: u8 = 4;
+/// record ends with a `u64` socket cookie, where zero means "unavailable", a flags byte and
+/// three reserved bytes. Version 4 added the program's file and the path exec was given to
+/// the process record; version 5 put the flags where the socket's bound interface index was,
+/// which nothing read.
+const VERSION: u8 = 5;
 
 /// Byte size of a flow record.
 const WIRE_RECORD_LEN: usize = 76;
+
+/// Flag of a flow record whose running process is outside the loader's PID namespace, which
+/// therefore names it with PID zero.
+const FLAG_OUTSIDE_NAMESPACE: u8 = 1;
 
 /// Smallest prefix that carries magic, version and kind.
 const HEADER_LEN: usize = 6;
@@ -76,6 +80,8 @@ pub struct WireFlowRecord {
     /// only when something first asks for the cookie, which the object's cookie programs
     /// do where the kernel lets them.
     cookie: Option<u64>,
+    /// Why `pid` is zero, when the record says.
+    unknown: Option<UnknownCause>,
 }
 
 impl WireFlowRecord {
@@ -119,7 +125,10 @@ impl WireFlowRecord {
         // Zero is the wire's "unavailable" marker: a socket the kernel has not given a
         // cookie yet degrades to an absent cookie rather than a bogus one.
         let cookie = Some(u64::from_le_bytes(fields.take()?)).filter(|value| *value != 0);
-        // The last four bytes, the socket's bound interface index, are not read.
+        // Flags this decoder does not know, and the three reserved bytes, are not read.
+        let [flags] = fields.take()?;
+        let unknown = (pid == 0 && flags & FLAG_OUTSIDE_NAMESPACE != 0)
+            .then_some(UnknownCause::OutsideNamespace);
         Ok(Self {
             kind,
             key: FlowKey {
@@ -133,6 +142,7 @@ impl WireFlowRecord {
             timestamp,
             byte_count,
             cookie,
+            unknown,
         })
     }
 
@@ -167,6 +177,7 @@ impl WireFlowRecord {
             WireFlowKind::Open => Some(BackendEvent::Opened {
                 key: self.key,
                 pid: self.pid,
+                unknown: self.unknown,
                 cookie,
                 timestamp,
             }),
@@ -191,6 +202,7 @@ impl WireFlowRecord {
                 Some(BackendEvent::Bytes {
                     key: self.key,
                     pid: self.pid,
+                    unknown: self.unknown,
                     delta,
                     timestamp,
                     cookie,
@@ -202,15 +214,16 @@ impl WireFlowRecord {
             // the kernel assigned one, and never opens one: a connect that fails has an
             // owner and no flow. An accepted connection opens with no owner, so without
             // this, a kernel that assigns no cookie would leave it unnamed until a read.
-            // One that names neither an owner nor a cookie says nothing.
-            WireFlowKind::Owner => {
-                (self.pid != 0 || cookie.is_some()).then_some(BackendEvent::CookieResolved {
+            // One that names neither an owner, nor why it has none, nor a cookie says
+            // nothing.
+            WireFlowKind::Owner => (self.pid != 0 || self.unknown.is_some() || cookie.is_some())
+                .then_some(BackendEvent::CookieResolved {
                     key: self.key,
                     pid: self.pid,
+                    unknown: self.unknown,
                     cookie,
                     timestamp,
-                })
-            }
+                }),
         }
     }
 }
@@ -436,6 +449,8 @@ mod tests {
 
     /// Offset of the cookie field of a flow record.
     const COOKIE_OFFSET: usize = 64;
+    /// Offset of the flags byte of a flow record, after the cookie.
+    const FLAGS_OFFSET: usize = 72;
     /// Offset of the `comm` field of a process record.
     const PROCESS_NAME_OFFSET: usize = 28;
 
@@ -634,6 +649,7 @@ mod tests {
             Some(BackendEvent::CookieResolved {
                 key: record.key,
                 pid: 42,
+                unknown: None,
                 cookie: Some(SocketCookie {
                     value: 7,
                     source: CookieSource::LinuxSockCookie,
@@ -655,6 +671,7 @@ mod tests {
             Some(BackendEvent::CookieResolved {
                 key: record.key,
                 pid: 42,
+                unknown: None,
                 cookie: None,
                 timestamp: 9,
             })
@@ -688,11 +705,11 @@ mod tests {
         );
     }
 
-    /// What an object built before version 4 writes: before version 3, the same fields in
-    /// a shorter flow record; at version 3, a flow record of today's length.
+    /// What an object built before version 5 writes: before version 3, the same fields in
+    /// a shorter flow record; at versions 3 and 4, a flow record of today's length.
     #[test]
     fn records_of_an_older_version_are_rejected_at_their_own_length() {
-        for (version, length) in [(1, 64), (2, 72), (3, WIRE_RECORD_LEN)] {
+        for (version, length) in [(1, 64), (2, 72), (3, WIRE_RECORD_LEN), (4, WIRE_RECORD_LEN)] {
             let mut bytes = flow_fixture(7);
             bytes[4] = version;
             assert_eq!(
@@ -706,14 +723,61 @@ mod tests {
         }
     }
 
-    /// The eBPF program still writes the bound interface index after the cookie.
+    /// Flags the decoder does not know, and the reserved bytes after the flags, are not read.
     #[test]
-    fn flow_records_ignore_the_bytes_after_the_cookie() {
+    fn flow_records_ignore_unknown_flags_and_the_reserved_bytes() {
         let mut bytes = flow_fixture(7);
-        bytes[COOKIE_OFFSET + 8..].copy_from_slice(&3_u32.to_le_bytes());
+        bytes[FLAGS_OFFSET..].copy_from_slice(&[0xfe, 1, 2, 3]);
         let record = WireFlowRecord::decode(&bytes).expect("flow fixture");
         assert_eq!(record.cookie, Some(7));
         assert_eq!(Ok(record), WireFlowRecord::decode(&flow_fixture(7)));
+        // Without a PID, only the outside-namespace bit gives a reason, whatever else is set.
+        bytes[8..12].copy_from_slice(&0_u32.to_le_bytes());
+        for (flags, unknown) in [(0xfe, None), (0xff, Some(UnknownCause::OutsideNamespace))] {
+            bytes[FLAGS_OFFSET] = flags;
+            let record = WireFlowRecord::decode(&bytes).expect("flow fixture");
+            assert_eq!(record.unknown, unknown, "{flags:#x}");
+        }
+    }
+
+    /// A record whose process is outside the loader's PID namespace names no PID, and says
+    /// why: a byte record and an owner record both carry the reason, and an owner record
+    /// that gives only the reason still says something.
+    #[test]
+    fn a_record_made_outside_the_loaders_namespace_says_so() {
+        let outside = Some(UnknownCause::OutsideNamespace);
+        let mut bytes = flow_fixture(0);
+        bytes[8..12].copy_from_slice(&0_u32.to_le_bytes());
+        bytes[FLAGS_OFFSET] = FLAG_OUTSIDE_NAMESPACE;
+        let record = WireFlowRecord::decode(&bytes).expect("byte record");
+        assert!(matches!(
+            record.backend_event(9),
+            Some(BackendEvent::Bytes { pid: 0, unknown, .. }) if unknown == outside
+        ));
+        bytes[KIND_OFFSET] = 5;
+        let record = WireFlowRecord::decode(&bytes).expect("owner record");
+        assert_eq!(
+            record.backend_event(9),
+            Some(BackendEvent::CookieResolved {
+                key: record.key,
+                pid: 0,
+                unknown: outside,
+                cookie: None,
+                timestamp: 9,
+            })
+        );
+        // A record that names a PID needs no reason.
+        let mut named = flow_fixture(0);
+        named[FLAGS_OFFSET] = FLAG_OUTSIDE_NAMESPACE;
+        let record = WireFlowRecord::decode(&named).expect("byte record");
+        assert!(matches!(
+            record.backend_event(9),
+            Some(BackendEvent::Bytes {
+                pid: 42,
+                unknown: None,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -728,10 +792,10 @@ mod tests {
     #[test]
     fn unknown_versions_are_rejected() {
         let mut bytes = flow_fixture(7);
-        bytes[4] = 5;
+        bytes[4] = 6;
         assert_eq!(
             WireFlowRecord::decode(&bytes),
-            Err(WireRecordError::Version(5))
+            Err(WireRecordError::Version(6))
         );
     }
 
@@ -756,6 +820,7 @@ mod tests {
             timestamp: 123,
             byte_count: 999,
             cookie,
+            unknown: None,
         }
     }
 
@@ -770,6 +835,7 @@ mod tests {
             Some(BackendEvent::Opened {
                 key: sample_record(WireFlowKind::Open, Some(7)).key,
                 pid: 42,
+                unknown: None,
                 cookie: Some(cookie),
                 timestamp: 50,
             })

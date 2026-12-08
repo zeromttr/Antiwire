@@ -1,36 +1,12 @@
 //! Native attribution diagnostics.
 
-use netmetrics_core::{ClockLag, DnsFlushStats, OwnerDisagreement, OwnerEvidenceStats};
+use netmetrics_core::{ATTRIBUTION, AttributionStats, ClockLag, DnsFlushStats};
 
-/// Takes the flows counted in [`OwnerEvidenceStats::disagree`] since the last
-/// call, each with both PIDs and what is needed to tell why they differ. A
-/// bounded number are kept between calls.
+/// How flows and DNS questions were attributed since the process started, and what the
+/// sources did along the way, counted across every collector in the process.
 #[must_use]
-pub fn take_owner_disagreements() -> Vec<OwnerDisagreement> {
-    #[cfg(windows)]
-    {
-        crate::platform::take_owner_disagreements()
-    }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
-}
-
-/// Where the owner of each kernel network event came from, and how often an
-/// event's own PID and the owner recorded when its flow was established
-/// disagreed. Only the Windows backend has both sources; elsewhere every
-/// count is zero.
-#[must_use]
-pub fn owner_evidence_stats() -> OwnerEvidenceStats {
-    #[cfg(windows)]
-    {
-        crate::platform::owner_evidence_stats()
-    }
-    #[cfg(not(windows))]
-    {
-        OwnerEvidenceStats::default()
-    }
+pub fn attribution_stats() -> AttributionStats {
+    ATTRIBUTION.snapshot()
 }
 
 /// Asks the DNS event source to deliver the events it has logged so far now,

@@ -75,6 +75,7 @@ impl ProcfsListing {
                 sink.emit(BackendEvent::Opened {
                     key: *key,
                     pid: *pid,
+                    unknown: None,
                     cookie: Some(SocketCookie {
                         value: *inode,
                         source: CookieSource::LinuxInode,
@@ -208,6 +209,7 @@ mod tests {
                     executable: "/usr/bin/curl".to_owned(),
                     name: "curl".to_owned(),
                     start_ts: TIMESTAMP,
+                    replaced: false,
                 },
                 start_ticks: Some(1),
             },

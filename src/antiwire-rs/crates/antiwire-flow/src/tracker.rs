@@ -37,6 +37,7 @@ use closed_identity::ClosedIdentityQueue;
 
 mod attribution;
 mod degradation;
+use degradation::AttributionReport;
 mod lifecycle;
 mod persistence;
 #[cfg(test)]
@@ -310,6 +311,8 @@ pub struct FlowTracker<S: FlowStore> {
     pending: Mutex<Vec<NewConnectionLog>>,
     /// Degradation reasons already reported, so a backend restart loop cannot spam the log.
     reported_degradations: Mutex<HashSet<String>>,
+    /// When attribution was last reported at info level, and what it showed.
+    attribution_report: Mutex<AttributionReport>,
     /// Capability status shared with the IPC layer, when the daemon wired one in.
     collector_health: Option<Arc<CollectorHealth>>,
     /// Excludes lifecycle changes only while a bounded active-flow write commits.
@@ -401,6 +404,7 @@ impl<S: FlowStore> FlowTracker<S> {
             pending_attributions: Mutex::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
             reported_degradations: Mutex::new(HashSet::new()),
+            attribution_report: Mutex::default(),
             collector_health: None,
             flush_gate: Mutex::new(()),
             persistence_gate: Mutex::new(()),

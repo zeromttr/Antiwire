@@ -1,14 +1,15 @@
 //! Flow opens, closes, and replacement when a socket cookie proves tuple reuse.
 
+use super::attribution::Named;
 use super::{FlowEntry, FlowTable, UpsertOutcome};
-use crate::process::started_by;
 use crate::socket::wildcards_covering;
-use crate::{FlowKey, FlowMeta, FlowRecord, ProcessIdentity, Protocol, SocketCookie};
+use crate::{FlowKey, FlowMeta, FlowRecord, ProcessIdentity, Protocol, SocketCookie, UnknownCause};
 use std::collections::hash_map::Entry;
 use std::net::IpAddr;
 
 impl FlowTable {
-    /// Inserts or refreshes an open flow.
+    /// Inserts or refreshes an open flow. `unknown` says why the owner is not known when
+    /// `pid` is zero.
     ///
     /// When `cookie` contradicts the cookie already stored for `key`, the tuple has been
     /// recycled onto a different socket: the previous row is closed and returned as
@@ -18,10 +19,12 @@ impl FlowTable {
         key: FlowKey,
         pid: u32,
         process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
+        unknown: UnknownCause,
         cookie: Option<SocketCookie>,
         timestamp: u64,
     ) -> UpsertOutcome {
-        self.upsert(key, pid, process_at, cookie, timestamp, true)
+        let named = |open_ts| Named::of(pid, process_at(open_ts), open_ts, unknown);
+        self.upsert(key, named, cookie, timestamp, true)
     }
 
     /// Records a byte observation and applies any PID/process attribution it carries,
@@ -38,22 +41,23 @@ impl FlowTable {
         key: FlowKey,
         pid: u32,
         process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
+        unknown: UnknownCause,
         timestamp: u64,
         cookie: Option<SocketCookie>,
     ) -> UpsertOutcome {
-        self.upsert(key, pid, process_at, cookie, timestamp, false)
+        let named = |open_ts| Named::of(pid, process_at(open_ts), open_ts, unknown);
+        self.upsert(key, named, cookie, timestamp, false)
     }
 
     /// Refreshes the row at `key`, or unless `refresh_open` at its reverse when only that is
-    /// tracked: owner, process and cookie when they improve, and an earlier open time when
+    /// tracked: owner and cookie when they improve, and an earlier open time when
     /// `refresh_open`. A row `cookie` contradicts (a missing cookie never does) is superseded:
     /// a new row opens at `timestamp` in its place, as it does for an untracked `key`. The
-    /// process is the one `process_at` gives for when the row it lands on opened.
+    /// owner is the one `named` gives for when the row it lands on opened.
     fn upsert<'a>(
         &mut self,
         key: FlowKey,
-        pid: u32,
-        process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
+        named: impl FnOnce(u64) -> Named<'a>,
         cookie: Option<SocketCookie>,
         timestamp: u64,
         refresh_open: bool,
@@ -74,13 +78,9 @@ impl FlowTable {
                 if refresh_open {
                     entry.meta.open_ts = entry.meta.open_ts.min(timestamp);
                 }
-                let process = process_at(entry.meta.open_ts);
-                let pid_changed = Self::take_owner(&mut entry.meta, pid);
-                let process_changed = Self::should_update_process(&entry.meta, pid, process);
+                let named = named(entry.meta.open_ts);
+                let owner_changed = Self::take_owner(&mut entry.meta.owner, named);
                 let cookie_learned = Self::should_upgrade_cookie(entry.meta.cookie, cookie);
-                if process_changed {
-                    entry.meta.process = process.cloned();
-                }
                 if cookie_learned {
                     entry.meta.cookie = cookie;
                 }
@@ -90,7 +90,7 @@ impl FlowTable {
                 return UpsertOutcome {
                     key,
                     inserted: false,
-                    attribution_changed: pid_changed || process_changed,
+                    attribution_changed: owner_changed,
                     cookie_learned,
                     evicted: None,
                     superseded: None,
@@ -112,7 +112,7 @@ impl FlowTable {
                             .is_some_and(|(stored, incoming)| stored.contradicts(incoming))
                     });
                 if routes {
-                    return self.upsert(reversed, pid, process_at, cookie, timestamp, false);
+                    return self.upsert(reversed, named, cookie, timestamp, false);
                 }
                 None
             }
@@ -124,12 +124,7 @@ impl FlowTable {
             key,
             FlowEntry {
                 meta: FlowMeta {
-                    pid,
-                    // As in `should_update_process`: a process created over a second after
-                    // the flow opened is a later holder of the PID, not the flow's owner.
-                    process: process_at(timestamp)
-                        .filter(|process| started_by(process, timestamp))
-                        .cloned(),
+                    owner: named(timestamp).owner(),
                     open_ts: timestamp,
                     cookie,
                 },
@@ -162,6 +157,7 @@ impl FlowTable {
         key: FlowKey,
         pid: u32,
         process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
+        unknown: UnknownCause,
         cookie: Option<SocketCookie>,
         timestamp: u64,
     ) -> Option<UpsertOutcome> {
@@ -175,7 +171,7 @@ impl FlowTable {
         }
         // `pid` matters most when the cookie contradicts: the replacement row would otherwise
         // start unattributed even though the caller knows who owns the new socket.
-        Some(self.open(resolved, pid, process_at, cookie, timestamp))
+        Some(self.open(resolved, pid, process_at, unknown, cookie, timestamp))
     }
 
     /// Closes every flow whose local bind matches `protocol`, `local_addr`, and `local_port`.

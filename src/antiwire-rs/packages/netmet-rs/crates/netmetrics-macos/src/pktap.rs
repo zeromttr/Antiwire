@@ -25,6 +25,9 @@ const DLT_EN10MB: u32 = 1;
 const DLT_RAW: u32 = 12;
 const PTH_FLAG_DIR_IN: u32 = 1;
 const PTH_FLAG_DIR_OUT: u32 = 2;
+/// `PTH_FLAG_PROC_DELEGATED`: the socket acts for another process, which `pth_epid` and
+/// `pth_ecomm` name.
+const PTH_FLAG_PROC_DELEGATED: u32 = 4;
 /// `PTH_FLAG_V2_HDR`: the header is a `struct pktap_v2_hdr`, whose fields are not at the
 /// offsets read here.
 const PTH_FLAG_V2_HDR: u32 = 0x0008_0000;
@@ -177,15 +180,14 @@ pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
         )
     };
     // `pktap_fill_proc_info` in XNU's `bsd/net/pktap.c` writes -1 for a PID it does not
-    // know, and fills `pth_epid` only for a delegated socket (`PTH_FLAG_PROC_DELEGATED`).
+    // know, and `pth_epid` names whom a socket acts for only beside
+    // `PTH_FLAG_PROC_DELEGATED`. A socket delegated to its own process acts for no other.
     let socket_pid = u32::try_from(pid).ok().filter(|pid| *pid != 0);
-    let delegate_pid = u32::try_from(effective_pid).ok().filter(|pid| *pid != 0);
+    let delegate_pid = u32::try_from(effective_pid).ok().filter(|delegate| {
+        flags & PTH_FLAG_PROC_DELEGATED != 0 && *delegate != 0 && socket_pid != Some(*delegate)
+    });
     let (pid, name, acting_pid) = match (delegate_pid, socket_pid) {
-        (Some(delegate), socket) => (
-            delegate,
-            effective_command,
-            socket.filter(|socket| *socket != delegate),
-        ),
+        (Some(delegate), socket) => (delegate, effective_command, socket),
         (None, Some(socket)) => (socket, command, None),
         (None, None) => (0, Cow::Borrowed(""), None),
     };
@@ -504,16 +506,46 @@ mod tests {
         assert!(packet.outbound);
     }
 
+    /// `frame`, delegated by the kernel to PID 77, `Safari`.
+    fn delegated_to_safari(mut frame: Vec<u8>) -> Vec<u8> {
+        frame[36..40].copy_from_slice(&(PTH_FLAG_DIR_OUT | PTH_FLAG_PROC_DELEGATED).to_ne_bytes());
+        frame[84..88].copy_from_slice(&77_i32.to_ne_bytes());
+        frame[88..94].copy_from_slice(b"Safari");
+        frame
+    }
+
     /// mDNSResponder's socket, delegated to the application whose lookup it carries.
     #[test]
     fn a_delegated_socket_names_the_process_it_acts_for_and_itself() {
-        let mut frame = outgoing_ipv4_fixture();
-        frame[84..88].copy_from_slice(&77_i32.to_ne_bytes());
-        frame[88..94].copy_from_slice(b"Safari");
+        let frame = delegated_to_safari(outgoing_ipv4_fixture());
         let packet = decode(&frame).expect("packet");
         assert_eq!(packet.pid, 77);
         assert_eq!(packet.acting_pid, Some(42));
         assert_eq!(packet.command, "Safari");
+    }
+
+    /// `pth_epid` and `pth_ecomm` say whom the socket acts for only when the kernel marks
+    /// it delegated. Without the flag they are not read.
+    #[test]
+    fn an_effective_pid_without_the_delegated_flag_is_not_read() {
+        let mut frame = delegated_to_safari(outgoing_ipv4_fixture());
+        frame[36..40].copy_from_slice(&PTH_FLAG_DIR_OUT.to_ne_bytes());
+        let packet = decode(&frame).expect("packet");
+        assert_eq!(packet.pid, 42);
+        assert_eq!(packet.acting_pid, None);
+        assert_eq!(packet.command, "curl");
+    }
+
+    /// A socket delegated to its own process acts for no one else: the packet is its own,
+    /// under the name its process carries.
+    #[test]
+    fn a_socket_delegated_to_its_own_process_is_not_delegated() {
+        let mut frame = delegated_to_safari(outgoing_ipv4_fixture());
+        frame[84..88].copy_from_slice(&42_i32.to_ne_bytes());
+        let packet = decode(&frame).expect("packet");
+        assert_eq!(packet.pid, 42);
+        assert_eq!(packet.acting_pid, None);
+        assert_eq!(packet.command, "curl");
     }
 
     /// A name that fills its field is read to the field's end, and the fields after it
@@ -526,7 +558,7 @@ mod tests {
         frame[73..76].copy_from_slice(&[6, 0xab, 0xcd]);
         assert_eq!(decode(&frame).expect("packet").command, "seventeen-letters");
 
-        frame[84..88].copy_from_slice(&77_i32.to_ne_bytes());
+        let mut frame = delegated_to_safari(frame);
         frame[88..105].copy_from_slice(b"seventeen-letters");
         frame[105..108].copy_from_slice(&[1, 2, 3]);
         assert_eq!(decode(&frame).expect("packet").command, "seventeen-letters");

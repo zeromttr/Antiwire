@@ -31,8 +31,8 @@ impl crate::store::Store {
     ///
     /// Set `authoritative_path` to false when `app_path` is a placeholder the
     /// resolver fell back to rather than a real filesystem location. Such a
-    /// sighting carries no location and can only join an existing identity by
-    /// name; it never creates a second row for a known name.
+    /// sighting carries no location, so it joins only the placeholder row of its
+    /// name, which it creates the first time, and never a row with a real path.
     // One linear transaction: splitting the branch arms into helpers would
     // thread six parameters through each and hide the lookup order that is the
     // point of two-tier identity.
@@ -53,20 +53,21 @@ impl crate::store::Store {
 
         self.db.transaction_with(|tx| {
             if !authoritative_path {
-                // A synthetic path identifies nothing; fall back to the name so
-                // failed lookups reuse the application's real row instead of
-                // forking a nameless placeholder per failure.
+                // A synthetic path identifies nothing, so failed lookups share
+                // the name's placeholder row instead of forking one per
+                // failure. They never join a row with a real path: the name
+                // cannot tell which program of that name ran (#29).
+                let identity_key = stable_identity(&app_name, app_path, false);
                 let existing = tx
                     .query_row(
                         "SELECT id FROM applications
-                         WHERE LOWER(app_name) = LOWER(?1)
+                         WHERE identity_key = ?1
                          ORDER BY id ASC LIMIT 1",
-                        rusqlite::params![app_name],
+                        rusqlite::params![identity_key],
                         |row| row.get::<_, i32>(0),
                     )
                     .optional()?;
                 let Some(app_id) = existing else {
-                    let identity_key = stable_identity(&app_name, app_path, false);
                     tx.execute(
                         "INSERT INTO applications
                              (app_path, app_name, signature_fingerprint, identity_key, first_seen)
@@ -190,13 +191,15 @@ impl crate::store::Store {
             record_path_history(tx, app_id, app_path, seen_at)?;
 
             // The name running from somewhere else is what makes this new row a
-            // move worth raising rather than an ordinary first sighting.
+            // move worth raising rather than an ordinary first sighting. The
+            // name's placeholder row is somewhere unknown, not somewhere else.
+            let placeholder = stable_identity(&app_name, app_path, false);
             let previous_path = tx
                 .query_row(
                     "SELECT app_path FROM applications
-                     WHERE LOWER(app_name) = LOWER(?1) AND id != ?2
+                     WHERE LOWER(app_name) = LOWER(?1) AND id != ?2 AND identity_key != ?3
                      ORDER BY id ASC LIMIT 1",
-                    rusqlite::params![app_name, app_id],
+                    rusqlite::params![app_name, app_id, placeholder],
                     |row| row.get::<_, String>(0),
                 )
                 .optional()?;

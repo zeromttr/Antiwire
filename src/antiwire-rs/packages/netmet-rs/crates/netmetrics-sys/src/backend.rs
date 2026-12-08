@@ -1,7 +1,7 @@
 use crate::{EventSink, StopFlag};
 use netmetrics_core::{
-    ByteDelta, DegradeReason, DnsQueryEvent, FlowKey, ProcessIdentity, ProcessInfo, Protocol,
-    SocketCookie, canonicalize_ip,
+    ByteDelta, DegradeReason, DnsQueryObservation, FlowKey, ProcessIdentity, ProcessInfo, Protocol,
+    SocketCookie, UnknownCause, canonicalize_ip,
 };
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -31,6 +31,8 @@ pub enum BackendEvent {
         key: FlowKey,
         /// Owning PID, or zero when unknown.
         pid: u32,
+        /// Why `pid` is zero, when the source tells; the collector decides otherwise.
+        unknown: Option<UnknownCause>,
         /// Per-socket identity, or `None` when this backend cannot resolve one.
         cookie: Option<SocketCookie>,
         /// Unix epoch milliseconds.
@@ -49,6 +51,8 @@ pub enum BackendEvent {
         key: FlowKey,
         /// Owning PID reported alongside the identity, or zero when unknown.
         pid: u32,
+        /// Why `pid` is zero, when the source tells; the collector decides otherwise.
+        unknown: Option<UnknownCause>,
         /// Resolved per-socket identity, or `None` when the source has none.
         cookie: Option<SocketCookie>,
         /// Unix epoch milliseconds.
@@ -96,6 +100,8 @@ pub enum BackendEvent {
         key: FlowKey,
         /// Owning PID observed with this byte event, or zero when unavailable.
         pid: u32,
+        /// Why `pid` is zero, when the source tells; the collector decides otherwise.
+        unknown: Option<UnknownCause>,
         /// Incremental accounting.
         delta: ByteDelta,
         /// Unix epoch milliseconds.
@@ -118,7 +124,7 @@ pub enum BackendEvent {
         identity: Option<ProcessIdentity>,
     },
     /// Process-level DNS query attempt (from ETW or platform probe).
-    DnsQuery(DnsQueryEvent),
+    DnsQuery(DnsQueryObservation),
     /// Best-effort DNS result.
     DnsResolved {
         /// Querying process.

@@ -6,7 +6,7 @@ use antiwire_events::{Alert, AlertKind, Severity};
 use antiwire_tuning::SYSTEM_ATTRIBUTION_ENABLED;
 use netmetrics_core::{FlowKey, FlowMeta};
 
-use super::FlowProcessor;
+use super::{FlowProcessor, ReportedOwner};
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
 use crate::sanitize;
@@ -64,16 +64,17 @@ impl FlowProcessor {
         meta: &FlowMeta,
     ) -> ResolvedApplication {
         if profile.match_signature(key).is_none() {
-            return self.resolve_app(meta.pid, meta);
+            return self.resolve_app(meta);
         }
         let note = |outcome| self.system_attributor.note(outcome);
         note(AttributionOutcome::Matched);
         if !enabled {
             // Audit mode: count the match, change nothing.
             note(AttributionOutcome::NoRule);
-            return self.resolve_app(meta.pid, meta);
+            return self.resolve_app(meta);
         }
-        if meta.pid == 0 && !system_services::has_owner_evidence(meta) {
+        let owner = ReportedOwner::of(&meta.owner);
+        if !system_services::has_owner_evidence(meta) {
             // Ownerless fast path: no resolution work at all. A socket cookie
             // without a PID is preserved on the flow for session splitting but
             // cannot attribute: the collector only attaches cookies alongside a
@@ -85,28 +86,24 @@ impl FlowProcessor {
                 self.app_resolver.resolved_system_identity(0)
             } else {
                 note(AttributionOutcome::NoRule);
-                self.resolve_app(meta.pid, meta)
+                self.resolve_app(meta)
             };
         }
-        if meta.pid == std::process::id() {
+        if owner.pid == std::process::id() {
             // The daemon's own sockets keep daemon attribution, always.
             note(AttributionOutcome::NoRule);
-            return self.resolve_app(meta.pid, meta);
+            return self.resolve_app(meta);
         }
         // Peek without store side effects: a verified fold must not mint the
         // service's application row (or its NEW_APP alert) on the way to
         // `System`. Only the non-folding path below records a sighting.
-        let process = meta.process.as_ref();
         let process_resolver::ResolvedIdentity {
             path: peek_path,
             name: peek_name,
             start_ts: peek_start_ts,
-        } = self.app_resolver.peek_identity(
-            meta.pid,
-            process.map(|process| process.executable.as_str()),
-            process.map(|process| process.name.as_str()),
-            process.map(|process| process.start_ts),
-        );
+        } = self
+            .app_resolver
+            .peek_identity(owner.pid, owner.path, owner.name, owner.start_ts);
         if matches!(
             profile.classify(key, OwnerEvidence::from_identity(&peek_path, &peek_name)),
             system_services::SystemVerdict::FoldSystem {
@@ -117,7 +114,7 @@ impl FlowProcessor {
             note(AttributionOutcome::FoldedVerified);
             return self.app_resolver.resolved_system_identity(peek_start_ts);
         }
-        let resolved = self.resolve_app(meta.pid, meta);
+        let resolved = self.resolve_app(meta);
         if system_services::is_system_identity(&resolved.app_path, &resolved.app_name) {
             // Already the System identity (e.g. PID 4): nothing to fold and no
             // rule to apply. Counted as matched above, nothing further.

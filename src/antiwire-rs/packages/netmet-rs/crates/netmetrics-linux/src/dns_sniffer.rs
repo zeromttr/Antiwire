@@ -2,8 +2,8 @@ use netmetrics_core::endpoint_owner::endpoint_owner_at;
 use netmetrics_core::unix_now_ms;
 use netmetrics_core::unspecified_address;
 use netmetrics_core::{
-    DegradeReason, DnsCallerIdentity, DnsPacket, EndpointOwner, FlowKey, LocalEndpoint, Protocol,
-    SocketOwnerSnapshot,
+    ATTRIBUTION, AttributionCounters, DegradeReason, DnsCallerIdentity, DnsPacket, EndpointOwner,
+    FlowKey, LocalEndpoint, Protocol, SocketOwnerSnapshot,
 };
 use netmetrics_sys::endpoint_owner::ClockSample;
 use netmetrics_sys::{BackendEvent, DnsCapture, EventSink};
@@ -430,6 +430,7 @@ impl DnsOwners {
     }
 
     fn refresh(&mut self) {
+        AttributionCounters::count(&ATTRIBUTION.procfs_fd_scans);
         self.snapshot = super::socket_owner_scan(None).owners;
         self.refreshed = Some(Instant::now());
     }

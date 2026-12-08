@@ -65,7 +65,7 @@ fn a_capture_that_cannot_start_falls_back_and_still_lists_connections() {
             matches!(event, FlowEvent::Opened(key, meta)
                 if key.protocol == Protocol::Tcp
                     && key.local_port == client_port
-                    && meta.pid == pid
+                    && meta.owner.pid() == Some(pid)
                     && meta.cookie.is_some_and(|cookie| cookie.source == CookieSource::Synthetic))
         })
     };

@@ -75,6 +75,7 @@ fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<Backen
                 executable,
                 name,
                 start_ts,
+                replaced: false,
             },
         })));
     }
@@ -94,6 +95,7 @@ fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<Backen
         executable,
         name,
         start_ts: created.unwrap_or(0),
+        replaced: false,
     };
     let usable = !identity.executable.is_empty() || identity.start_ts != 0;
     Ok(Some(BackendEvent::ProcessStopped {

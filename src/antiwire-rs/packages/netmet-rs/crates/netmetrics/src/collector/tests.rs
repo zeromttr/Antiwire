@@ -3,8 +3,9 @@ use super::supervisor::{Next, Observation, Schedule};
 use super::worker::{Chunker, Worker};
 use super::*;
 use netmetrics_core::{
-    ByteDelta, DegradeReason, DnsResolutionAttribution, FlowKey, FlowMeta, ProcessIdentity,
-    ProcessInfo, Protocol, unix_now_ms,
+    ByteDelta, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent,
+    DnsQueryObservation, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol,
+    UnknownCause, unix_now_ms,
 };
 use netmetrics_sys::{
     BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, MAX_FLOWS,
@@ -301,18 +302,21 @@ fn loopback_events_are_filtered() {
             BackendEvent::Opened {
                 key,
                 pid: 1,
+                unknown: None,
                 cookie: None,
                 timestamp: 1,
             },
             BackendEvent::CookieResolved {
                 key,
                 pid: 1,
+                unknown: None,
                 cookie: Some(windows_cookie(7)),
                 timestamp: 2,
             },
             BackendEvent::Bytes {
                 key,
                 pid: 1,
+                unknown: None,
                 delta: ByteDelta {
                     sent: 1,
                     received: 2,
@@ -369,6 +373,7 @@ fn bytes(key: FlowKey, sent: u64, received: u64) -> BackendEvent {
     BackendEvent::Bytes {
         key,
         pid: 7,
+        unknown: None,
         delta: ByteDelta { sent, received },
         timestamp: 2,
         cookie: None,
@@ -387,6 +392,7 @@ fn mapped_loopback_events_are_filtered() {
         BackendEvent::Opened {
             key: mapped_loopback,
             pid: 7,
+            unknown: None,
             cookie: None,
             timestamp: 1,
         },
@@ -424,6 +430,7 @@ fn a_dual_stack_sockets_records_reach_one_ipv4_flow() {
         BackendEvent::Opened {
             key: mapped_tcp,
             pid: 7,
+            unknown: None,
             cookie: None,
             timestamp: 1,
         },
@@ -935,6 +942,7 @@ fn identity(start_ts: u64) -> ProcessIdentity {
         executable: format!("C:/process-{start_ts}.exe"),
         name: "test".into(),
         start_ts,
+        replaced: false,
     }
 }
 
@@ -949,6 +957,7 @@ fn opened(key: netmetrics_core::FlowKey, timestamp: u64) -> BackendEvent {
     BackendEvent::Opened {
         key,
         pid: 42,
+        unknown: None,
         cookie: None,
         timestamp,
     }
@@ -959,6 +968,7 @@ fn opened_by_socket(key: FlowKey, cookie: u64, timestamp: u64) -> BackendEvent {
     BackendEvent::Opened {
         key,
         pid: 42,
+        unknown: None,
         cookie: Some(windows_cookie(cookie)),
         timestamp,
     }
@@ -1016,18 +1026,28 @@ fn numbered_flow(index: usize) -> FlowKey {
     }
 }
 
+/// A flow opened at `open_ts` by `pid`, of whose process nothing else is known, or with
+/// no owner for a PID of zero.
 fn meta(pid: u32, open_ts: u64) -> FlowMeta {
+    let owner = if pid == 0 {
+        Owner::Unknown(UnknownCause::NoSource)
+    } else {
+        Owner::Partial {
+            pid,
+            name: None,
+            start_ts: 0,
+        }
+    };
     FlowMeta {
-        pid,
-        process: None,
+        owner,
         open_ts,
         cookie: None,
     }
 }
 
-fn named(pid: u32, process: ProcessIdentity, open_ts: u64) -> FlowMeta {
+fn named(pid: u32, identity: ProcessIdentity, open_ts: u64) -> FlowMeta {
     FlowMeta {
-        process: Some(process),
+        owner: Owner::Process(ProcessInfo { pid, identity }),
         ..meta(pid, open_ts)
     }
 }
@@ -1036,6 +1056,7 @@ fn traffic(key: FlowKey, pid: u32, sent: u64, received: u64, timestamp: u64) -> 
     BackendEvent::Bytes {
         key,
         pid,
+        unknown: None,
         delta: ByteDelta { sent, received },
         timestamp,
         cookie: None,
@@ -1070,6 +1091,7 @@ fn delta(sent: u64, received: u64) -> ByteDelta {
 fn a_flow_is_attributed_and_its_bytes_coalesce_until_it_closes() {
     let key = test_key(false, 50_000);
     let flow = named(42, identity(1_000), 1_001);
+    let closed_named = netmetrics_core::ATTRIBUTION.snapshot().flows_process;
     assert_eq!(
         trace(vec![
             Event(1_000, started(42, identity(1_000))),
@@ -1088,6 +1110,7 @@ fn a_flow_is_attributed_and_its_bytes_coalesce_until_it_closes() {
             FlowEvent::Closed(key, flow),
         ]
     );
+    assert!(netmetrics_core::ATTRIBUTION.snapshot().flows_process > closed_named);
 }
 
 /// Bytes are due one interval after the drain that took them, whatever their event
@@ -1130,6 +1153,7 @@ fn cookie_enrichment_republishes_the_flow_and_keeps_its_bytes() {
                 BackendEvent::CookieResolved {
                     key,
                     pid: 42,
+                    unknown: None,
                     cookie: Some(windows_cookie(777)),
                     timestamp: 3,
                 }
@@ -1147,7 +1171,7 @@ fn cookie_enrichment_republishes_the_flow_and_keeps_its_bytes() {
 }
 
 /// A cookie that gives a flow its owner names the owner's process too: from no owner, and on
-/// Windows from the System process, PID 4 (#27).
+/// Windows from the kernel, the System process, PID 4 (#27).
 #[test]
 fn a_cookie_that_gives_a_flow_its_owner_names_the_owners_process() {
     let owners = [(0, 42), (4, if cfg!(windows) { 42 } else { 4 })];
@@ -1165,6 +1189,7 @@ fn a_cookie_that_gives_a_flow_its_owner_names_the_owners_process() {
                 BackendEvent::Opened {
                     key,
                     pid: first,
+                    unknown: None,
                     cookie: None,
                     timestamp: 1_100,
                 },
@@ -1174,6 +1199,7 @@ fn a_cookie_that_gives_a_flow_its_owner_names_the_owners_process() {
                 BackendEvent::CookieResolved {
                     key,
                     pid: 42,
+                    unknown: None,
                     cookie,
                     timestamp: 1_200,
                 },
@@ -1185,14 +1211,12 @@ fn a_cookie_that_gives_a_flow_its_owner_names_the_owners_process() {
             _ => None,
         });
         let latest = latest.expect("the flow was published");
-        assert_eq!(latest.pid, expected, "first owned by {first}");
-        if expected == 42 {
-            assert_eq!(
-                latest.process,
-                Some(identity(1_000)),
-                "first owned by {first}"
-            );
-        }
+        let expected = if expected == 42 {
+            named(42, identity(1_000), 1_100).owner
+        } else {
+            meta(expected, 1_100).owner
+        };
+        assert_eq!(latest.owner, expected, "first owned by {first}");
     }
 }
 
@@ -1228,6 +1252,7 @@ fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
                 BackendEvent::Opened {
                     key,
                     pid: client,
+                    unknown: None,
                     cookie: Some(linux_cookie(1)),
                     timestamp: 1_336,
                 },
@@ -1237,6 +1262,7 @@ fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
                 BackendEvent::CookieResolved {
                     key: key.reverse(),
                     pid: server,
+                    unknown: None,
                     cookie: Some(linux_cookie(2)),
                     timestamp: 1_337,
                 },
@@ -1246,6 +1272,7 @@ fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
                 BackendEvent::Bytes {
                     key: key.reverse(),
                     pid: server,
+                    unknown: None,
                     delta: delta(0, 64),
                     timestamp: 1_337,
                     cookie: Some(linux_cookie(2)),
@@ -1259,17 +1286,15 @@ fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
         if let FlowEvent::Opened(at, meta) | FlowEvent::Closed(at, meta) = event
             && *at == key
         {
-            assert_eq!(meta.pid, client, "{events:#?}");
+            assert_eq!(meta.owner.pid(), Some(client), "{events:#?}");
         }
     }
     assert!(
         events.contains(&FlowEvent::Closed(
             key,
             FlowMeta {
-                pid: client,
-                process: Some(identity(950)),
-                open_ts: 1_336,
                 cookie: Some(linux_cookie(1)),
+                ..named(client, identity(950), 1_336)
             }
         )),
         "{events:#?}"
@@ -1310,6 +1335,7 @@ fn a_late_open_republishes_the_owner_of_an_inferred_flow() {
                 BackendEvent::Opened {
                     key,
                     pid: 99,
+                    unknown: None,
                     cookie: None,
                     timestamp: 2,
                 }
@@ -1366,11 +1392,106 @@ fn dns_answers_are_normalized_with_a_bounded_ttl() {
             Event(0, resolved(42, u64::MAX, 3)),
         ]),
         [
-            published(DnsResolutionAttribution::Process(42), 10_000, 1),
-            published(DnsResolutionAttribution::Shared, 60_000, 2),
-            published(DnsResolutionAttribution::Process(42), 60 * 60 * 1_000, 3),
+            published(meta(42, 0).owner, 10_000, 1),
+            published(meta(0, 0).owner, 60_000, 2),
+            published(meta(42, 0).owner, 60 * 60 * 1_000, 3),
         ]
     );
+}
+
+/// A DNS question and its answer name who asked: the process that had the PID then, or no
+/// one. On Linux, one a system resolver installed with the system sent is the resolver's for
+/// others, and the query names the resolver's PID as the resolver; one a program of the same
+/// name elsewhere sent is that program's.
+#[test]
+fn dns_events_name_who_asked_and_a_system_resolver_as_asking_for_others() {
+    let program = |pid, executable: &str| ProcessInfo {
+        pid,
+        identity: ProcessIdentity {
+            executable: executable.to_owned(),
+            name: String::new(),
+            start_ts: 1,
+            replaced: false,
+        },
+    };
+    let curl = program(42, "/usr/bin/curl");
+    let resolved = program(53, "/usr/lib/systemd/systemd-resolved");
+    let impostor = program(54, "/tmp/dnsmasq");
+    let question = |pid: Option<u32>| {
+        BackendEvent::DnsQuery(DnsQueryObservation {
+            name: "example.test".to_owned(),
+            caller: DnsCallerIdentity {
+                requesting_pid: pid,
+                ..DnsCallerIdentity::default()
+            },
+            correlation: DnsCorrelationId::default(),
+            timestamp: 10,
+        })
+    };
+    let answer = |pid| BackendEvent::DnsResolved {
+        pid,
+        query: "example.test".to_owned(),
+        answers: Vec::new(),
+        ttl_ms: 1,
+        timestamp: 10,
+    };
+    let mut steps = vec![];
+    for process in [&curl, &resolved, &impostor] {
+        steps.push(Event(0, BackendEvent::ProcessStarted(process.clone())));
+    }
+    for pid in [Some(42), None, Some(53), Some(54)] {
+        steps.push(Event(0, question(pid)));
+        steps.push(Event(0, answer(pid.unwrap_or(0))));
+    }
+    let via_resolver_before = netmetrics_core::ATTRIBUTION
+        .snapshot()
+        .dns_via_system_resolver;
+    let asked: Vec<_> = trace(steps)
+        .into_iter()
+        .filter_map(|event| match event {
+            FlowEvent::DnsQuery(DnsQueryEvent {
+                caller, requester, ..
+            }) => Some((Some(caller), requester)),
+            FlowEvent::DnsResolvedWithMetadata { attribution, .. } => Some((None, attribution)),
+            _ => None,
+        })
+        .collect();
+    let asking = |pid| DnsCallerIdentity {
+        requesting_pid: pid,
+        ..DnsCallerIdentity::default()
+    };
+    let via_resolver = if cfg!(target_os = "linux") {
+        let caller = DnsCallerIdentity {
+            resolver_pid: Some(53),
+            ..DnsCallerIdentity::default()
+        };
+        (caller, Owner::Unknown(UnknownCause::ViaSystemResolver))
+    } else {
+        (asking(Some(53)), Owner::Process(resolved))
+    };
+    let nobody = Owner::Unknown(UnknownCause::NoSource);
+    assert_eq!(
+        asked,
+        [
+            (Some(asking(Some(42))), Owner::Process(curl.clone())),
+            (None, Owner::Process(curl)),
+            (Some(asking(None)), nobody.clone()),
+            (None, nobody),
+            (Some(via_resolver.0), via_resolver.1.clone()),
+            (None, via_resolver.1),
+            (Some(asking(Some(54))), Owner::Process(impostor.clone())),
+            (None, Owner::Process(impostor)),
+        ]
+    );
+    let via_resolver_after = netmetrics_core::ATTRIBUTION
+        .snapshot()
+        .dns_via_system_resolver;
+    if cfg!(target_os = "linux") {
+        assert!(
+            via_resolver_after >= via_resolver_before + 2,
+            "the question and its answer"
+        );
+    }
 }
 
 /// A stale stop belongs to an earlier process with the PID, so the one running is not
@@ -1436,6 +1557,7 @@ fn a_stop_that_first_names_a_process_publishes_its_start_before_the_stop() {
         [
             FlowEvent::Opened(key, meta(42, 250)),
             start(42),
+            FlowEvent::Opened(key, named(42, identity(200), 250)),
             stop(42),
             start(43),
             stop(43),
@@ -1459,6 +1581,7 @@ fn a_close_from_before_the_flow_opened_neither_closes_it_nor_names_its_owner() {
     let open = |key, pid, cookie: Option<u64>, timestamp| BackendEvent::Opened {
         key,
         pid,
+        unknown: None,
         cookie: cookie.map(windows_cookie),
         timestamp,
     };
@@ -1522,6 +1645,7 @@ fn a_new_cookie_on_bytes_closes_the_flow_and_charges_the_new_one() {
     let bytes = |pid, sent, timestamp, cookie| BackendEvent::Bytes {
         key,
         pid,
+        unknown: None,
         delta: delta(sent, 0),
         timestamp,
         cookie: Some(windows_cookie(cookie)),
@@ -1533,6 +1657,7 @@ fn a_new_cookie_on_bytes_closes_the_flow_and_charges_the_new_one() {
                 BackendEvent::Opened {
                     key,
                     pid: 42,
+                    unknown: None,
                     cookie: Some(windows_cookie(1)),
                     timestamp: 1,
                 }
@@ -1592,6 +1717,7 @@ fn quick(executable: &str, start_ts: u64) -> ProcessIdentity {
         executable: executable.into(),
         name: "quick".into(),
         start_ts,
+        replaced: false,
     }
 }
 
@@ -1683,6 +1809,7 @@ fn a_late_start_does_not_name_a_flow_opened_after_its_process_stopped() {
                 pid: 42,
                 identity: next.clone(),
             }),
+            FlowEvent::Opened(key, named(42, next.clone(), 2_000)),
             FlowEvent::Closed(key, named(42, next, 2_000)),
         ]
     );
@@ -1741,6 +1868,7 @@ fn the_far_end_of_a_connection_is_named_for_when_it_opened() {
     let open = |key, pid, timestamp| BackendEvent::Opened {
         key,
         pid,
+        unknown: None,
         cookie: None,
         timestamp,
     };
@@ -1784,6 +1912,7 @@ fn a_flow_timed_just_before_its_process_started_is_named_for_it() {
                 pid: 42,
                 identity: process.clone(),
             }),
+            FlowEvent::Opened(before, named(42, process.clone(), 1_000)),
             FlowEvent::Opened(after, named(42, process.clone(), 1_100)),
             FlowEvent::Closed(before, named(42, process, 1_000)),
         ]
@@ -1926,7 +2055,7 @@ fn a_flow_is_named_for_its_own_generation_of_a_reused_pid() {
             };
             let cookie = meta.cookie.expect("a cookie").value;
             let (index, held) = owners[&cookie];
-            let Some(process) = meta.process else {
+            let Owner::Process(ProcessInfo { identity: process, .. }) = meta.owner else {
                 prop_assert!(!held, "{key:?} was not named");
                 continue;
             };
@@ -1937,4 +2066,219 @@ fn a_flow_is_named_for_its_own_generation_of_a_reused_pid() {
             prop_assert_eq!(&process.executable, first, "{:?} was renamed", key);
         }
     });
+}
+
+/// A process start that names a flow already open republishes the flow, so consumers learn
+/// its owner's process without waiting for the close.
+#[test]
+fn a_process_start_that_names_an_open_flow_republishes_it() {
+    let key = test_key(false, 50_050);
+    let process = quick("/bin/process", 900);
+    assert_eq!(
+        trace(vec![
+            Event(1_000, opened(key, 1_000)),
+            Event(1_001, started(42, process.clone())),
+        ]),
+        [
+            FlowEvent::Opened(key, meta(42, 1_000)),
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: process.clone(),
+            }),
+            FlowEvent::Opened(key, named(42, process, 1_000)),
+        ]
+    );
+}
+
+/// A flow named for its PID's earlier process, because the start of the process that ran
+/// when it opened arrived late, is renamed for that process and republished.
+#[test]
+fn a_late_start_renames_a_flow_named_for_the_pids_earlier_process() {
+    let key = test_key(false, 50_051);
+    let (earlier, current) = (quick("/bin/earlier", 100), quick("/bin/current", 850));
+    assert_eq!(
+        trace(vec![
+            Event(100, started(42, earlier.clone())),
+            Event(900, opened(key, 900)),
+            Event(901, started(42, current.clone())),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: earlier.clone(),
+            }),
+            FlowEvent::Opened(key, named(42, earlier, 900)),
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: current.clone(),
+            }),
+            FlowEvent::Opened(key, named(42, current, 900)),
+        ]
+    );
+}
+
+/// A late stop of the PID's earlier process can show that a flow it was named for opened
+/// after it stopped: the flow is renamed for the next process and republished, and the
+/// stop itself is not published, since the process consumers know of still runs.
+#[test]
+fn a_stale_stop_renames_a_flow_for_the_process_that_ran_when_it_opened() {
+    let key = test_key(false, 50_052);
+    let (earlier, current) = (quick("/bin/earlier", 100), quick("/bin/current", 1_000));
+    assert_eq!(
+        trace(vec![
+            Event(100, started(42, earlier.clone())),
+            Event(1_000, started(42, current.clone())),
+            Event(1_001, opened(key, 950)),
+            Event(1_002, stopped(42, 800, Some(earlier.clone()))),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: earlier.clone(),
+            }),
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: current.clone(),
+            }),
+            FlowEvent::Opened(key, named(42, earlier, 950)),
+            FlowEvent::Opened(key, named(42, current, 950)),
+        ]
+    );
+}
+
+/// While a snapshot-only fallback reports flows, a flow it names no owner for is unknown
+/// because of the fallback; once the native source is back, because no source named one.
+#[test]
+fn a_flow_the_fallback_names_no_owner_for_is_unknown_because_of_it() {
+    let (during, after) = (test_key(false, 50_053), test_key(false, 50_054));
+    let source = "test-snapshot".to_owned();
+    let ownerless = |key, timestamp| BackendEvent::Opened {
+        key,
+        pid: 0,
+        unknown: None,
+        cookie: None,
+        timestamp,
+    };
+    let unknown = |cause, open_ts| FlowMeta {
+        owner: Owner::Unknown(cause),
+        ..meta(0, open_ts)
+    };
+    assert_eq!(
+        trace(vec![
+            Event(
+                1,
+                BackendEvent::Degraded(DegradeReason::SnapshotOnly {
+                    source: source.clone()
+                })
+            ),
+            Event(2, ownerless(during, 2)),
+            Event(
+                3,
+                BackendEvent::Restored {
+                    source: source.clone()
+                }
+            ),
+            Event(4, ownerless(after, 4)),
+        ]),
+        [
+            FlowEvent::Degraded {
+                reason: DegradeReason::SnapshotOnly {
+                    source: source.clone()
+                }
+            },
+            FlowEvent::Opened(during, unknown(UnknownCause::FallbackMode, 2)),
+            FlowEvent::Restored { source },
+            FlowEvent::Opened(after, unknown(UnknownCause::NoSource, 4)),
+        ]
+    );
+}
+
+/// A flow whose source says why it names no owner is unknown for that reason, which a later
+/// event's silence does not take back.
+#[test]
+fn a_flow_its_source_says_why_it_names_no_owner_for_is_unknown_for_that_reason() {
+    let key = test_key(false, 50_055);
+    let outside = Some(UnknownCause::OutsideNamespace);
+    let unknown = |cause, open_ts| FlowMeta {
+        owner: Owner::Unknown(cause),
+        ..meta(0, open_ts)
+    };
+    assert_eq!(
+        trace(vec![
+            Event(
+                1,
+                BackendEvent::Opened {
+                    key,
+                    pid: 0,
+                    unknown: None,
+                    cookie: None,
+                    timestamp: 1,
+                }
+            ),
+            Event(
+                2,
+                BackendEvent::CookieResolved {
+                    key,
+                    pid: 0,
+                    unknown: outside,
+                    cookie: None,
+                    timestamp: 2,
+                }
+            ),
+            Event(
+                3,
+                BackendEvent::CookieResolved {
+                    key,
+                    pid: 0,
+                    unknown: None,
+                    cookie: None,
+                    timestamp: 3,
+                }
+            ),
+        ]),
+        [
+            FlowEvent::Opened(key, unknown(UnknownCause::NoSource, 1)),
+            FlowEvent::Opened(key, unknown(UnknownCause::OutsideNamespace, 1)),
+        ]
+    );
+}
+
+/// On Windows a flow first owned by the kernel, PID 4, takes the first user process that
+/// follows, known only by its PID, and that process's start then names it by its path and
+/// republishes it (#27). Elsewhere PID 4 is a process like any other, and keeps the flow.
+#[test]
+fn a_flow_the_kernel_opened_is_named_for_the_user_process_that_follows() {
+    let key = test_key(false, 50_055);
+    let user = quick("/bin/user", 900);
+    let events = trace(vec![
+        Event(
+            1_000,
+            BackendEvent::Opened {
+                key,
+                pid: 4,
+                unknown: None,
+                cookie: None,
+                timestamp: 1_000,
+            },
+        ),
+        Event(1_001, traffic(key, 42, 1, 0, 1_001)),
+        Event(1_002, started(42, user.clone())),
+    ]);
+    let owners: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            FlowEvent::Opened(_, meta) => Some(meta.owner.clone()),
+            _ => None,
+        })
+        .collect();
+    let expected = if cfg!(windows) {
+        vec![
+            Owner::Kernel,
+            meta(42, 1_000).owner,
+            named(42, user, 1_000).owner,
+        ]
+    } else {
+        vec![meta(4, 1_000).owner]
+    };
+    assert_eq!(owners, expected, "{events:#?}");
 }

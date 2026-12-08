@@ -68,9 +68,9 @@ fn read_boot_time(proc_root: &Path) -> Option<u64> {
 
 pub(super) fn read_process(proc_root: &Path, pid: u32, boot: &BootTime) -> Option<ProcessReading> {
     let root = proc_root.join(pid.to_string());
-    let executable = executable_path(&root)
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let (executable, replaced) = executable_path(&root).map_or_else(Default::default, |found| {
+        (found.path.to_string_lossy().into_owned(), found.replaced)
+    });
     let name = fs::read_to_string(root.join("comm"))
         .ok()
         .map(|name| name.trim().to_owned())
@@ -94,6 +94,7 @@ pub(super) fn read_process(proc_root: &Path, pid: u32, boot: &BootTime) -> Optio
             start_ts: start_ticks
                 .and_then(|ticks| boot.epoch_ms(ticks))
                 .unwrap_or(0),
+            replaced,
         },
         start_ticks,
     })
@@ -104,22 +105,32 @@ pub(super) fn read_process(proc_root: &Path, pid: u32, boot: &BootTime) -> Optio
 /// process is gone or its link cannot be read: a kernel thread has none, and another
 /// user's process needs `CAP_SYS_PTRACE`.
 pub fn process_executable(pid: u32) -> Option<PathBuf> {
-    executable_path(&Path::new("/proc").join(pid.to_string()))
+    executable_path(&Path::new("/proc").join(pid.to_string())).map(|found| found.path)
+}
+
+/// The program a process runs, as its `exe` link names it.
+struct Executable {
+    path: PathBuf,
+    /// The program's file was unlinked while the process ran it (D12).
+    replaced: bool,
 }
 
 /// The executable path the `exe` link of `process` (a `/proc/<pid>` directory) names,
 /// without the " (deleted)" the kernel appends once the file was unlinked (`d_path` in
 /// `fs/d_path.c`; `proc_pid_exe(5)`). The process still runs that program, so it keeps its
-/// path. Only the program itself, found at that path in the process's root, keeps the
-/// suffix as part of its name: any other file there, or a symlink to the program, could
-/// have been put there to make an unlinked program look like a live one. The suffix is checked on the kernel's bytes,
-/// which need not be UTF-8.
-fn executable_path(process: &Path) -> Option<PathBuf> {
+/// path, marked replaced. Only the program itself, found at that path in the process's
+/// root, keeps the suffix as part of its name: any other file there, or a symlink to the
+/// program, could have been put there to make an unlinked program look like a live one.
+/// The suffix is checked on the kernel's bytes, which need not be UTF-8.
+fn executable_path(process: &Path) -> Option<Executable> {
     const DELETED: &[u8] = b" (deleted)";
     let link = process.join("exe");
     let executable = fs::read_link(&link).ok()?;
     let Some(path) = executable.as_os_str().as_bytes().strip_suffix(DELETED) else {
-        return Some(executable);
+        return Some(Executable {
+            path: executable,
+            replaced: false,
+        });
     };
     let in_root = process
         .join("root")
@@ -131,9 +142,15 @@ fn executable_path(process: &Path) -> Option<PathBuf> {
         _ => false,
     };
     Some(if is_the_program {
-        executable
+        Executable {
+            path: executable,
+            replaced: false,
+        }
     } else {
-        PathBuf::from(OsStr::from_bytes(path))
+        Executable {
+            path: PathBuf::from(OsStr::from_bytes(path)),
+            replaced: true,
+        }
     })
 }
 
@@ -154,6 +171,7 @@ pub(super) fn recorded_process(
         start_ts: boottime_ticks(start_boottime_ns)
             .and_then(|ticks| boot.epoch_ms(ticks))
             .unwrap_or(0),
+        replaced: false,
     })
 }
 

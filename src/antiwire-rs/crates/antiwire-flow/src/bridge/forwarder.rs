@@ -218,6 +218,7 @@ impl Drop for CollectorForwarder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::owner;
     use netmetrics_core::{FlowMeta, Protocol};
     use std::time::{Duration, Instant};
 
@@ -248,8 +249,7 @@ mod tests {
         forwarder.on_batch(&mut vec![FlowEvent::Closed(
             key(),
             FlowMeta {
-                pid: 42,
-                process: None,
+                owner: owner(42, None),
                 open_ts: 0,
                 cookie: None,
             },
@@ -335,8 +335,7 @@ mod tests {
                     ..key()
                 },
                 FlowMeta {
-                    pid: 42,
-                    process: None,
+                    owner: owner(42, None),
                     open_ts: 0,
                     cookie: None,
                 },
@@ -392,8 +391,7 @@ mod tests {
             forwarder.on_batch(&mut vec![FlowEvent::Opened(
                 key,
                 FlowMeta {
-                    pid: 42,
-                    process: None,
+                    owner: owner(42, None),
                     open_ts: 0,
                     cookie: None,
                 },

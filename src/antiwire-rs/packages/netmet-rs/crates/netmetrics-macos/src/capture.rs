@@ -7,7 +7,10 @@
 use crate::flows::{KnownFlows, SeenPacket};
 use crate::pktap;
 use crate::processes::{ProcessSource, Processes};
-use netmetrics_core::{ByteDelta, CookieSource, DnsCallerIdentity, FlowKey, SocketCookie};
+use netmetrics_core::{
+    ATTRIBUTION, AttributionCounters, ByteDelta, CookieSource, DnsCallerIdentity, FlowKey,
+    SocketCookie,
+};
 use netmetrics_sys::endpoint_owner::EndpointOwnerSource;
 use netmetrics_sys::{BackendEvent, DnsCapture, EventSink};
 use std::time::{Duration, Instant};
@@ -40,6 +43,9 @@ pub(crate) fn parse_bpf_buffer<S: ProcessSource>(
         if let Some(packet) = pktap::decode(record.packet) {
             if let Some(event_at) = record.timestamp.and_then(&clock.event_time) {
                 owners.record(packet.key, packet.pid, None, event_at);
+            } else {
+                // An owner whose time cannot be placed on the lookup clock is dropped.
+                AttributionCounters::count(&ATTRIBUTION.clock_drops);
             }
             let seen = SeenPacket {
                 key: packet.key,
@@ -147,6 +153,7 @@ impl ByteRun {
             sink.emit(BackendEvent::Bytes {
                 key: run.key,
                 pid: run.pid,
+                unknown: None,
                 delta: run.delta,
                 timestamp,
                 // A different flow ID on the same addresses is a new socket that reused

@@ -208,6 +208,9 @@ pub struct ProcessIdentity {
     pub name: String,
     /// Process creation timestamp, in Unix epoch milliseconds.
     pub start_ts: u64,
+    /// The program's file was unlinked while the process ran it: `executable` is the path
+    /// it ran from, which may since name another file or none. Only Linux tells.
+    pub replaced: bool,
 }
 
 impl ProcessIdentity {
@@ -215,6 +218,23 @@ impl ProcessIdentity {
     #[must_use]
     pub fn is_usable(&self) -> bool {
         !self.executable.is_empty() || !self.name.is_empty()
+    }
+
+    /// Whether `executable` is a path, not a bare file name: Windows' rundown and process
+    /// stops give only the name of the image.
+    #[must_use]
+    pub fn has_path(&self) -> bool {
+        self.executable.contains(['\\', '/'])
+    }
+
+    /// The process's short name, or else the bare name its executable gives, when either
+    /// is known.
+    #[must_use]
+    pub fn short_name(&self) -> Option<&str> {
+        Some(self.name.as_str())
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.executable.rsplit(['\\', '/']).next())
+            .filter(|name| !name.is_empty())
     }
 }
 
@@ -227,13 +247,67 @@ pub struct ProcessInfo {
     pub identity: ProcessIdentity,
 }
 
+/// Who owns a flow, as far as the sources tell.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Owner {
+    /// A process, named by the path of its program.
+    Process(ProcessInfo),
+    /// A process known by its PID, and by a bare name or its start time when those are
+    /// known, but not by a path: its start was not heard of yet, or named no path.
+    Partial {
+        /// Operating-system process identifier.
+        pid: u32,
+        /// The process's short name, when one is known.
+        name: Option<String>,
+        /// Process creation timestamp, in Unix epoch milliseconds, or zero when unknown.
+        start_ts: u64,
+    },
+    /// The operating system's kernel, which on Windows sends and receives for other
+    /// processes as the System process.
+    Kernel,
+    /// No owner is known.
+    Unknown(UnknownCause),
+}
+
+impl Owner {
+    /// The owning process's PID, when a process owns the flow.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Process(process) => Some(process.pid),
+            Self::Partial { pid, .. } => Some(*pid),
+            Self::Kernel | Self::Unknown(_) => None,
+        }
+    }
+}
+
+/// Why a flow's owner is not known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum UnknownCause {
+    /// No source named the flow's owner.
+    NoSource,
+    /// The native source is unavailable, and the socket-table fallback that reported the
+    /// flow ([`DegradeReason::SnapshotOnly`]) did not name its owner.
+    FallbackMode,
+    /// A DNS query a system resolver (`systemd-resolved`, `dnsmasq`, `unbound`, `named`,
+    /// `nscd`) sent for whichever process asked it. Only Linux tells, and only of DNS
+    /// events: a flow of the resolver's own stays the resolver's.
+    ViaSystemResolver,
+    /// The process that used the socket is outside the collector's PID namespace, which
+    /// cannot name it: a process on the host or in another container, seen by a collector
+    /// in a container. Only Linux tells.
+    OutsideNamespace,
+}
+
 /// Attribution attached to flow lifecycle events.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlowMeta {
-    /// Owning PID, or zero when the backend could not attribute it.
-    pub pid: u32,
-    /// Resolved process identity, retained briefly after process exit.
-    pub process: Option<ProcessIdentity>,
+    /// The flow's owner, which a later event may name better: a flow keeps the first
+    /// process it is given, and is renamed only for that process's path or for the
+    /// process that had its PID when it opened.
+    pub owner: Owner,
     /// Flow-open timestamp, in Unix epoch milliseconds.
     pub open_ts: u64,
     /// Per-socket identity, when the platform exposed one for this observation.
@@ -349,6 +423,19 @@ pub struct DnsCorrelationId {
     pub query_blob: Option<u64>,
 }
 
+/// A DNS query as a backend observed it, before the collector names who asked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DnsQueryObservation {
+    /// Query name.
+    pub name: String,
+    /// Requesting and resolver caller identity.
+    pub caller: DnsCallerIdentity,
+    /// Correlation identifiers (`ActivityId`, `QueryBlob`).
+    pub correlation: DnsCorrelationId,
+    /// Original event timestamp (Unix epoch milliseconds).
+    pub timestamp: u64,
+}
+
 /// DNS query event carrying the query name and caller attribution.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DnsQueryEvent {
@@ -360,58 +447,10 @@ pub struct DnsQueryEvent {
     pub correlation: DnsCorrelationId,
     /// Original event timestamp (Unix epoch milliseconds).
     pub timestamp: u64,
-}
-
-/// Where the owner of each kernel network event came from, and how the
-/// sources compared.
-///
-/// An event can carry a PID of its own, and the flow it belongs to can have an
-/// owner recorded when it was established. Where both are present the event's
-/// PID is the one used, so the two disagreeing is a flow that one of the
-/// sources would attribute to another process.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct OwnerEvidenceStats {
-    /// Events whose own PID is the owner recorded at establishment.
-    pub agree: u64,
-    /// Events whose own PID is not the owner recorded at establishment.
-    pub disagree: u64,
-    /// Of those, events whose own PID is the kernel's.
-    pub disagree_event_system: u64,
-    /// Events with a PID of their own and no recorded owner.
-    pub event_only: u64,
-    /// Events with no PID of their own, given the recorded owner.
-    pub recorded_only: u64,
-    /// Events with neither, left to the socket tables and to what the
-    /// connection's earlier events said.
-    pub neither: u64,
-    /// Events that ended with no owner at all.
-    pub unowned: u64,
-}
-
-/// A flow whose kernel events carried a PID other than the owner recorded
-/// when it was established: one case of [`OwnerEvidenceStats::disagree`], with
-/// what is needed to tell why.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OwnerDisagreement {
-    /// The flow, as the disagreeing event described it.
-    pub key: FlowKey,
-    /// The PID the event carried, which is the one used.
-    pub event_pid: u32,
-    /// The owner recorded at establishment.
-    pub recorded_pid: u32,
-    /// The recorded owner's executable, empty when it could not be read.
-    pub recorded_executable: String,
-    /// The recorded owner was found under the flow's addresses swapped, so
-    /// it is the process at the other end of a connection between two local
-    /// endpoints and not another claim to this end.
-    pub reversed: bool,
-    /// How long before the first disagreeing event the owner was recorded,
-    /// in milliseconds.
-    pub record_age_ms: u64,
-    /// Kernel event type of the first disagreeing event.
-    pub opcode: u8,
-    /// Disagreeing events seen for this flow and pair of PIDs.
-    pub events: u64,
+    /// Who asked: the process `caller.requesting_pid` names, as the collector knows it, or
+    /// why no process is named. A query a system resolver sent for others is
+    /// `Unknown(ViaSystemResolver)`, and its PID is then `caller.resolver_pid`.
+    pub requester: Owner,
 }
 
 /// Requests to deliver DNS events ahead of the event source's own timer, and
@@ -424,15 +463,6 @@ pub struct DnsFlushStats {
     pub flushes: u64,
     /// Flushes the event source refused.
     pub failures: u64,
-}
-
-/// Attribution scope attached to a DNS resolution hint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DnsResolutionAttribution {
-    /// The native source identified the querying process.
-    Process(u32),
-    /// The resolution is only safe as a system-wide hint.
-    Shared,
 }
 
 /// Unified event stream emitted on every supported operating system.
@@ -466,8 +496,9 @@ pub enum FlowEvent {
     },
     /// DNS side-channel information with native TTL and attribution provenance.
     DnsResolvedWithMetadata {
-        /// Scope of the native attribution evidence.
-        attribution: DnsResolutionAttribution,
+        /// Who asked, as for [`DnsQueryEvent::requester`]. An answer no process is named
+        /// for is only safe as a system-wide hint.
+        attribution: Owner,
         /// Normalized queried domain.
         query: String,
         /// Textual IP answers.

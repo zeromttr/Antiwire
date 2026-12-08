@@ -34,7 +34,7 @@ mod session;
 mod tests;
 
 pub use dns_flush::{dns_event_flush_stats, request_dns_event_flush};
-pub use network::{etw_clock_lag, owner_evidence_stats, take_owner_disagreements};
+pub use network::etw_clock_lag;
 
 /// How often each running ETW session is asked what it has lost.
 const LOSS_POLL_INTERVAL: Duration = Duration::from_secs(1);

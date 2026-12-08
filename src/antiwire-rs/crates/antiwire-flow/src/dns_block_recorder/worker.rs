@@ -12,7 +12,8 @@ use time::OffsetDateTime;
 use tracing::warn;
 
 use super::attribution::{
-    attributed_owner_pid, attributed_requesting_pid, correlate_block, started_after,
+    attributed_owner_pid, attributed_requesting_pid, correlate_block, sent_its_own_query,
+    started_after,
 };
 use super::{
     dns_dedup_window, is_daemon_executable, BatchRetry, DnsBlockKey, DnsBlockWorker, DnsWriteBatch,
@@ -21,6 +22,7 @@ use super::{
     WRITE_RETRY_BACKOFF,
 };
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
+use crate::system_services::ResolverHost;
 use crate::timestamps::unix_secs;
 
 impl DnsBlockWorker {
@@ -146,12 +148,24 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        let correlation = correlate_block(&self.correlator, &item);
-        if attributed_requesting_pid(correlation).is_some() {
+        let direct = self.sent_by_its_owner(&item);
+        let correlation = correlate_block(&self.correlator, &item, direct);
+        if direct || attributed_requesting_pid(correlation).is_some() {
             self.persist_item_with_correlation(&item, correlation, recent, dedup_window, batch);
         } else {
             self.enqueue_pending(item, pending, recent, dedup_window, batch);
         }
+    }
+
+    /// Whether `item`'s socket owner sent the query itself, not for another
+    /// process, so no late caller evidence could name anyone else.
+    fn sent_by_its_owner(&self, item: &PendingBlock) -> bool {
+        let Some(pid) = item.ownership.resolved_pid() else {
+            return false;
+        };
+        let owner = self.app_resolver.peek_identity(pid, None, None, None);
+        !started_after(owner.start_ts, item.timestamp)
+            && sent_its_own_query(ResolverHost::CURRENT, &owner)
     }
 
     fn retry_batch(
@@ -559,7 +573,9 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        let correlation = correlate_block(&self.correlator, item);
+        // Only a block that could not be written at once waits to be
+        // persisted here, so its sender was no direct one.
+        let correlation = correlate_block(&self.correlator, item, false);
         self.persist_item_with_correlation(item, correlation, recent, dedup_window, batch);
     }
 

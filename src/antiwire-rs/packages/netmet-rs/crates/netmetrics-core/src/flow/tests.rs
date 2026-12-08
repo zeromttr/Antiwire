@@ -1,5 +1,7 @@
 use super::*;
-use crate::{CookieSource, ProcessIdentity, Protocol, SocketCookie};
+use crate::{
+    CookieSource, Owner, ProcessIdentity, ProcessInfo, Protocol, SocketCookie, UnknownCause,
+};
 use std::net::{IpAddr, Ipv4Addr};
 
 mod accounting;
@@ -11,7 +13,7 @@ mod local_close;
 impl FlowTable {
     /// A byte observation that carries no attribution.
     fn add_bytes(&mut self, key: FlowKey, timestamp: u64) -> UpsertOutcome {
-        self.add_attributed_bytes_ref(key, 0, |_| None, timestamp, None)
+        self.add_attributed_bytes_ref(key, 0, |_| None, UnknownCause::NoSource, timestamp, None)
     }
 }
 

@@ -84,7 +84,9 @@ and attached.
   loader's `/proc/self/ns/pid`. The loader sets them only when it runs outside the initial
   PID namespace, as in a container or WSL. Every record then carries the PID that namespace
   gives the process (`bpf_get_ns_current_pid_tgid()`, Linux 5.7), which is the number the
-  loader's `/proc` lists it under, and PID 0 for a process outside the namespace. Left at
+  loader's `/proc` lists it under, and PID 0 for a process outside the namespace, which a
+  flow record marks with `FLAG_OUTSIDE_NAMESPACE` in its flags byte; a kernel thread's
+  PID 0 never carries the flag. Left at
   zero, records carry the kernel's own PID, which is the same number in the initial
   namespace. Outside the initial namespace the loader refuses an object without them
 - ring buffer map `EVENTS`
@@ -112,7 +114,8 @@ completely only when no byte capability or an essential object/ring resource is 
 
 Every ring record starts with the `NMT1` magic, a version and a kind, and is decoded by
 `netmetrics_sys::WireRecord`: a flow record (`WireFlowRecord`, 76 bytes) or a process
-record (`WireProcessRecord`, 324 bytes), both at version 4. Keeping the kernel program as a separately
+record (`WireProcessRecord`, 324 bytes), both at version 5. A flow record ends with the
+socket cookie, a flags byte and three reserved bytes. Keeping the kernel program as a separately
 built CO-RE artifact avoids binding the userspace crate to one kernel's
 `vmlinux.h`. If loading or privilege checks fail, the backend emits explicit
 `SourceUnavailable` and `SnapshotOnly` degradation events before using procfs.

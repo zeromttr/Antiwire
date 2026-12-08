@@ -167,7 +167,7 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
     assert_native_etw(&events);
     assert!(
         events.iter().any(
-            |event| matches!(event, FlowEvent::Opened(key, meta) if *key == expected && meta.pid == std::process::id())
+            |event| matches!(event, FlowEvent::Opened(key, meta) if *key == expected && meta.owner.pid() == Some(std::process::id()))
         ),
         "missing attributed TCP open for {expected:?}: {events:#?}"
     );
@@ -191,7 +191,7 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
         })
         .expect("child start identity");
     assert!(
-        identity.executable.contains(['\\', '/']),
+        identity.has_path(),
         "expected full image path: {identity:?}"
     );
     assert!(std::path::Path::new(&identity.executable).exists());

@@ -76,10 +76,10 @@ fn a_start_in_nanoseconds_is_whole_ticks_since_boot() {
 
 /// `proc_pid_exe(5)`: the link of a process whose executable was unlinked reads as the
 /// path with " (deleted)" appended. It is still the program the process runs, so the
-/// suffix is dropped (L2), once. A live program whose own name ends that way keeps it, and
-/// only the program itself counts as live: another file put at that path, a decoy, does
-/// not, nor does a symlink there to the program. The path is checked as the kernel's
-/// bytes, which need not be UTF-8.
+/// suffix is dropped (L2), once, and the program marked replaced (D12). A live program
+/// whose own name ends that way keeps it, and only the program itself counts as live:
+/// another file put at that path, a decoy, does not, nor does a symlink there to the
+/// program. The path is checked as the kernel's bytes, which need not be UTF-8.
 #[test]
 fn a_deleted_executable_keeps_its_path() {
     use std::os::unix::ffi::OsStrExt;
@@ -131,18 +131,25 @@ fn a_deleted_executable_keeps_its_path() {
             .expect("the process")
     };
     let deleted = executable(7);
-    let [named, decoyed, twice, not_utf8, linked] =
-        [8, 9, 10, 11, 12].map(|pid| executable(pid).executable);
+    let [named, decoyed, twice, not_utf8, linked] = [8, 9, 10, 11, 12].map(|pid| {
+        let identity = executable(pid);
+        (identity.executable, identity.replaced)
+    });
     fs::remove_dir_all(&root).expect("remove fixture root");
 
-    assert_eq!(deleted.executable, "/opt/app/h11");
+    assert_eq!(
+        (deleted.executable.as_str(), deleted.replaced),
+        ("/opt/app/h11", true)
+    );
     assert_eq!(
         deleted.name, "h11",
         "named from the path without the suffix"
     );
-    assert_eq!(named, odd.to_string_lossy());
-    assert_eq!(decoyed, programs.join("evil").to_string_lossy());
-    assert_eq!(twice, "/opt/app/x (deleted)");
-    assert_eq!(not_utf8, unreadable.to_string_lossy());
-    assert_eq!(linked, programs.join("sneak").to_string_lossy());
+    assert_eq!(named, (odd.to_string_lossy().into_owned(), false));
+    let evil = programs.join("evil").to_string_lossy().into_owned();
+    assert_eq!(decoyed, (evil, true));
+    assert_eq!(twice, ("/opt/app/x (deleted)".to_owned(), true));
+    assert_eq!(not_utf8, (unreadable.to_string_lossy().into_owned(), false));
+    let sneak = programs.join("sneak").to_string_lossy().into_owned();
+    assert_eq!(linked, (sneak, true));
 }

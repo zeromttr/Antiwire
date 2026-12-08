@@ -9,7 +9,7 @@ use super::{
 };
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
-use crate::processor::FlowProcessor;
+use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
 use crate::system_services;
 use antiwire_store::ConnectionLogAttribution;
@@ -17,7 +17,8 @@ use antiwire_tuning::UNKNOWN_SOCKET_ATTRIBUTION_DELAY;
 use netmetrics::owner_cache::{CachedSnapshot, Pending, Wait};
 use netmetrics::SocketOwnerCache;
 use netmetrics_core::{
-    CookieSource, FlowKey, FlowMeta, ProcessIdentity, Protocol, SocketCookie, SocketOwnerSnapshot,
+    CookieSource, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol, SocketCookie,
+    SocketOwnerSnapshot, UnknownCause,
 };
 use std::cell::OnceCell;
 use std::sync::atomic::Ordering;
@@ -175,7 +176,7 @@ impl<S: FlowStore> FlowTracker<S> {
         let Some(processor) = &self.processor else {
             return;
         };
-        let has_path = info.identity.executable.contains(['\\', '/']);
+        let has_path = info.identity.has_path();
         let candidates = self.closed_identities.lock().take_for(
             info.pid,
             info.identity.start_ts,
@@ -188,7 +189,7 @@ impl<S: FlowStore> FlowTracker<S> {
                     .restore(candidate, Instant::now());
                 continue;
             }
-            self.recover_closed(processor, candidate, info.pid, &info.identity);
+            self.recover_closed(processor, candidate, Owner::from(info.clone()));
         }
     }
 
@@ -225,47 +226,47 @@ impl<S: FlowStore> FlowTracker<S> {
                     .restore(candidate, Instant::now());
                 continue;
             }
-            let process = ProcessIdentity {
-                // The placeholder stands for a path nobody reported. It is not
-                // an executable, so the resolver is not handed it as one.
-                executable: if has_path {
-                    identity.path
-                } else {
-                    String::new()
-                },
-                name: identity.name,
-                start_ts: identity.start_ts,
+            // The placeholder stands for a path nobody reported. It is not an
+            // executable, so the resolver is not handed it as one.
+            let owner = if has_path {
+                Owner::Process(ProcessInfo {
+                    pid,
+                    identity: ProcessIdentity {
+                        executable: identity.path,
+                        name: identity.name,
+                        start_ts: identity.start_ts,
+                        replaced: false,
+                    },
+                })
+            } else {
+                Owner::Partial {
+                    pid,
+                    name: (!identity.name.is_empty()).then_some(identity.name),
+                    start_ts: identity.start_ts,
+                }
             };
-            self.recover_closed(processor, candidate, pid, &process);
+            self.recover_closed(processor, candidate, owner);
         }
     }
 
-    /// Re-attributes the closed connection `candidate` to `process`, which
-    /// had `pid` when it was open, or keeps it for later if that fails.
+    /// Re-attributes the closed connection `candidate` to `owner`, the process
+    /// that had its PID when it was open, or keeps it for later if that fails.
     ///
     /// A connection with no name takes a name without a path. It is then kept
     /// as any connection closed under such a name is, for the path the same
     /// process may still report.
-    fn recover_closed(
-        &self,
-        processor: &FlowProcessor,
-        mut candidate: Candidate,
-        pid: u32,
-        process: &ProcessIdentity,
-    ) {
+    fn recover_closed(&self, processor: &FlowProcessor, mut candidate: Candidate, owner: Owner) {
         let named = process_resolver::is_recoverable_placeholder(&candidate.flow.app_path);
         self.identity_recovery_attempts
             .fetch_add(1, Ordering::Relaxed);
-        let resolved = processor.resolve_flow_app(
-            &candidate.key,
-            &FlowMeta {
-                pid,
-                process: Some(process.clone()),
-                open_ts: candidate.flow.open_ts,
-                cookie: candidate.flow.cookie,
-            },
-        );
-        if resolved.start_ts != process.start_ts
+        let meta = FlowMeta {
+            owner,
+            open_ts: candidate.flow.open_ts,
+            cookie: candidate.flow.cookie,
+        };
+        let start_ts = ReportedOwner::of(&meta.owner).start_ts.unwrap_or(0);
+        let resolved = processor.resolve_flow_app(&candidate.key, &meta);
+        if resolved.start_ts != start_ts
             || resolved.app_id <= 0
             || (!identity_upgrade_acceptable(named, &resolved.app_path, &resolved.app_name)
                 && !system_services::is_system_identity(&resolved.app_path, &resolved.app_name))
@@ -308,7 +309,7 @@ impl<S: FlowStore> FlowTracker<S> {
         self.record_closed_bytes(&flow);
         self.record_identity_recovery(flow.opened_at);
         if process_resolver::is_recoverable_placeholder(&flow.app_path) {
-            flow.process_start_ts = Some(process.start_ts);
+            flow.process_start_ts = Some(start_ts);
             candidate.flow = flow;
             self.closed_identities
                 .lock()
@@ -345,13 +346,17 @@ impl<S: FlowStore> FlowTracker<S> {
         // An empty path with a creation timestamp lets the resolver validate
         // any cached or tracked identity for this PID without short-circuiting
         // to a path that was never observed for this flow.
+        let owner = if flow.pid == 0 {
+            Owner::Unknown(UnknownCause::NoSource)
+        } else {
+            Owner::Partial {
+                pid: flow.pid,
+                name: None,
+                start_ts: flow.process_start_ts.unwrap_or(0),
+            }
+        };
         let meta = FlowMeta {
-            pid: flow.pid,
-            process: flow.process_start_ts.map(|start_ts| ProcessIdentity {
-                executable: String::new(),
-                name: String::new(),
-                start_ts,
-            }),
+            owner,
             open_ts: flow.open_ts,
             cookie: flow.cookie,
         };
@@ -609,14 +614,6 @@ fn evidence_adds_nothing(candidate: &Candidate, has_path: bool) -> bool {
     !has_path && process_resolver::is_recoverable_placeholder(&candidate.flow.app_path)
 }
 
-/// Returns the observed process creation timestamp, when the backend supplied one.
-fn observed_process_start_ts(meta: &FlowMeta) -> Option<u64> {
-    meta.process
-        .as_ref()
-        .map(|process| process.start_ts)
-        .filter(|start_ts| *start_ts > 0)
-}
-
 /// Whether a flow owned by `current` takes `incoming` as its owner although it has one: on
 /// Windows, a flow first owned by the System process, which sends for others, takes the
 /// first user owner netmet names, with that owner's identity. Mirrors netmet's `FlowTable`.
@@ -634,16 +631,14 @@ pub(super) fn same_owner(known: u32, incoming: u32) -> bool {
     known == 0 || incoming == 0 || known == incoming
 }
 
-/// Creation timestamp attributable to a process instance: ownerless metadata
-/// carries none. A PID-less event must neither prove continuity (adopting a
-/// foreign identity) nor poison it (blocking a later real owner with a bogus
-/// timestamp that matches nothing observable).
+/// Creation timestamp of the process netmet names for the flow, when it gave one.
+/// Ownerless metadata carries none, so a PID-less event can neither prove
+/// continuity (adopting a foreign identity) nor poison it (blocking a later
+/// real owner with a bogus timestamp that matches nothing observable).
 pub(super) fn attributable_process_start_ts(meta: &FlowMeta) -> Option<u64> {
-    if system_services::has_owner_evidence(meta) {
-        observed_process_start_ts(meta)
-    } else {
-        None
-    }
+    ReportedOwner::of(&meta.owner)
+        .start_ts
+        .filter(|start_ts| *start_ts > 0)
 }
 
 /// How long a pass waits for a socket-table scan another caller is running

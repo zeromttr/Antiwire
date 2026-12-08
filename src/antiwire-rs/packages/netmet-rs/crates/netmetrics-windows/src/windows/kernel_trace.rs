@@ -160,6 +160,7 @@ fn decode_process_event(
         name: file_name(&executable).to_owned(),
         executable,
         start_ts: created.and_then(filetime_to_unix_ms).unwrap_or(0),
+        replaced: false,
     };
     if stopped {
         return Ok(Some(BackendEvent::ProcessStopped {

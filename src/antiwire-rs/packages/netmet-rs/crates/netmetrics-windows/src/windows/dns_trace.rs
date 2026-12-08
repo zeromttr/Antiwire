@@ -11,7 +11,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{
     DnsCallerIdentity, DnsCallerObservation, DnsCallerRecovery, DnsCorrelationId, DnsEventKind,
-    DnsQueryEvent, parse_dns_result_addresses_with_ttl,
+    DnsQueryObservation, parse_dns_result_addresses_with_ttl,
 };
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::net::IpAddr;
@@ -151,7 +151,7 @@ fn decode_dns_events(
         query_blob,
     };
     let Some(kind) = dns_event_kind(event_id) else {
-        sink.emit(BackendEvent::DnsQuery(DnsQueryEvent {
+        sink.emit(BackendEvent::DnsQuery(DnsQueryObservation {
             name,
             caller,
             correlation,
@@ -159,7 +159,7 @@ fn decode_dns_events(
         }));
         return Ok(());
     };
-    sink.emit(BackendEvent::DnsQuery(DnsQueryEvent {
+    sink.emit(BackendEvent::DnsQuery(DnsQueryObservation {
         name: name.clone(),
         caller,
         correlation,

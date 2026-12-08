@@ -1,6 +1,7 @@
 use crate::config::{CollectorBuilder, CollectorConfig};
 mod engine;
 mod supervisor;
+pub(crate) mod system_resolver;
 mod worker;
 use netmetrics_core::{FlowEvent, MetricsError};
 use netmetrics_sys::{Backend, StopFlag};

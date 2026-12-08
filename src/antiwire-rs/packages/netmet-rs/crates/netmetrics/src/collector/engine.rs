@@ -1,11 +1,12 @@
 //! The collector's accounting, with no thread, clock or I/O of its own: what each native
 //! event changes in the flow and process tables, and the events that publishes.
 
+use super::system_resolver;
 use crate::config::CollectorConfig;
 use netmetrics_core::{
-    DegradeReason, DnsResolutionAttribution, FlowEvent, FlowKey, FlowRecord, FlowTable,
-    IngressCoalescer, ProcessIdentity, ProcessInfo, ProcessTable, SocketCookie, StopOutcome,
-    UpsertOutcome,
+    ATTRIBUTION, AttributionCounters, DegradeReason, DnsQueryEvent, DnsQueryObservation, FlowEvent,
+    FlowKey, FlowRecord, FlowTable, IngressCoalescer, Owner, ProcessIdentity, ProcessInfo,
+    ProcessTable, SocketCookie, StopOutcome, UnknownCause, UpsertOutcome,
 };
 use netmetrics_sys::{BackendEvent, MAX_FLOWS};
 use std::collections::HashSet;
@@ -72,15 +73,17 @@ impl Engine {
             BackendEvent::Opened {
                 key,
                 pid,
+                unknown,
                 cookie,
                 timestamp,
-            } => self.open(key, pid, cookie, timestamp, out),
+            } => self.open(key, pid, unknown, cookie, timestamp, out),
             BackendEvent::CookieResolved {
                 key,
                 pid,
+                unknown,
                 cookie,
                 timestamp,
-            } => self.learn_cookie(key, pid, cookie, timestamp, out),
+            } => self.learn_cookie(key, pid, unknown, cookie, timestamp, out),
             BackendEvent::Closed {
                 key,
                 timestamp,
@@ -107,12 +110,13 @@ impl Engine {
             BackendEvent::Bytes {
                 key,
                 pid,
+                unknown,
                 delta,
                 timestamp,
                 cookie,
             } => {
                 if !delta.is_zero() {
-                    let key = self.attribute_bytes(key, pid, timestamp, cookie, out);
+                    let key = self.attribute_bytes(key, pid, unknown, timestamp, cookie, out);
                     if let Some((key, delta)) = self.coalescer.push(key, delta, drain_at) {
                         out.push(FlowEvent::Bytes(key, delta));
                     }
@@ -133,11 +137,7 @@ impl Engine {
             } => {
                 if self.dns_hints {
                     out.push(FlowEvent::DnsResolvedWithMetadata {
-                        attribution: if pid > 0 {
-                            DnsResolutionAttribution::Process(pid)
-                        } else {
-                            DnsResolutionAttribution::Shared
-                        },
+                        attribution: self.dns_requester(pid, timestamp),
                         query: netmetrics_core::normalize_dns_name(&query),
                         answers: answers.iter().map(ToString::to_string).collect(),
                         ttl_ms: effective_dns_ttl(ttl_ms),
@@ -145,7 +145,7 @@ impl Engine {
                     });
                 }
             }
-            BackendEvent::DnsQuery(query) => out.push(FlowEvent::DnsQuery(query)),
+            BackendEvent::DnsQuery(query) => out.push(FlowEvent::DnsQuery(self.dns_query(query))),
             BackendEvent::Degraded(reason) => {
                 if let DegradeReason::SnapshotOnly { source } = &reason {
                     self.open_fallbacks.insert(source.clone());
@@ -203,7 +203,7 @@ impl Engine {
         self.flush_pending(out);
         let flushed = out.len();
         for record in self.flows.close_all() {
-            out.push(FlowEvent::Closed(record.key, record.meta));
+            publish_close(record, out);
         }
         self.processes = ProcessTable::new(MAX_FLOWS);
         flushed
@@ -213,6 +213,7 @@ impl Engine {
         &mut self,
         key: FlowKey,
         pid: u32,
+        unknown: Option<UnknownCause>,
         cookie: Option<SocketCookie>,
         timestamp: u64,
         out: &mut Vec<FlowEvent>,
@@ -223,8 +224,11 @@ impl Engine {
             let finished = self.flows.close(&key);
             self.close_displaced(finished, out);
         }
+        let unknown = self.unknown_cause(unknown);
         let process_at = |open_ts| self.processes.at(pid, open_ts);
-        let outcome = self.flows.open(key, pid, process_at, cookie, timestamp);
+        let outcome = self
+            .flows
+            .open(key, pid, process_at, unknown, cookie, timestamp);
         self.publish_upsert(outcome, out);
     }
 
@@ -249,27 +253,82 @@ impl Engine {
         &mut self,
         key: FlowKey,
         pid: u32,
+        unknown: Option<UnknownCause>,
         timestamp: u64,
         cookie: Option<SocketCookie>,
         out: &mut Vec<FlowEvent>,
     ) -> FlowKey {
+        let unknown = self.unknown_cause(unknown);
         let process_at = |open_ts| self.processes.at(pid, open_ts);
         let outcome = self
             .flows
-            .add_attributed_bytes_ref(key, pid, process_at, timestamp, cookie);
+            .add_attributed_bytes_ref(key, pid, process_at, unknown, timestamp, cookie);
         let resolved = outcome.key;
         self.publish_upsert(outcome, out);
         resolved
+    }
+
+    /// Why a flow whose events name no PID has no owner: the reason the source `reported`,
+    /// and otherwise, while a snapshot-only fallback reports flows, that it names none.
+    fn unknown_cause(&self, reported: Option<UnknownCause>) -> UnknownCause {
+        reported.unwrap_or(if self.open_fallbacks.is_empty() {
+            UnknownCause::NoSource
+        } else {
+            UnknownCause::FallbackMode
+        })
+    }
+
+    /// Who asked the DNS question `pid` sent at `timestamp`: the process that had the PID
+    /// then, or no one for PID 0 or a system resolver asking for others.
+    fn dns_requester(&self, pid: u32, timestamp: u64) -> Owner {
+        let asker = system_resolver::asker(self.processes.owner_at(pid, timestamp));
+        if asker == Owner::Unknown(UnknownCause::ViaSystemResolver) {
+            AttributionCounters::count(&ATTRIBUTION.dns_via_system_resolver);
+        }
+        asker
+    }
+
+    /// The query `observed`, with who asked it. A query a system resolver sent for others
+    /// names the resolver as such, not as the process that asked.
+    fn dns_query(&self, observed: DnsQueryObservation) -> DnsQueryEvent {
+        let DnsQueryObservation {
+            name,
+            mut caller,
+            correlation,
+            timestamp,
+        } = observed;
+        let requester = self.dns_requester(caller.requesting_pid.unwrap_or(0), timestamp);
+        if requester == Owner::Unknown(UnknownCause::ViaSystemResolver) {
+            let resolver = caller.requesting_pid.take();
+            caller.resolver_pid = caller.resolver_pid.or(resolver);
+        }
+        DnsQueryEvent {
+            name,
+            caller,
+            correlation,
+            timestamp,
+            requester,
+        }
     }
 
     fn start_process(&mut self, process: ProcessInfo, out: &mut Vec<FlowEvent>) {
         let pid = process.pid;
         // A start for an earlier, older or unverified generation is not republished.
         let latest = self.processes.started(process).cloned();
-        self.flows
-            .update_process(pid, |open_ts| self.processes.at(pid, open_ts));
         if let Some(identity) = latest {
             out.push(FlowEvent::ProcessStarted(ProcessInfo { pid, identity }));
+        }
+        self.rename_flows(pid, out);
+    }
+
+    /// Names `pid`'s flows again, each for the process the table now says had the PID when
+    /// it opened, and republishes those it names better.
+    fn rename_flows(&mut self, pid: u32, out: &mut Vec<FlowEvent>) {
+        let renamed = self
+            .flows
+            .update_process(pid, |open_ts| self.processes.at(pid, open_ts));
+        for record in renamed {
+            out.push(FlowEvent::Opened(record.key, record.meta));
         }
     }
 
@@ -282,29 +341,31 @@ impl Engine {
     ) {
         let first_heard = !self.processes.contains(pid);
         // A stale stop belongs to an earlier process with this PID. The tracked one is still
-        // running, so consumers must not hear of it.
-        if self
+        // running, so consumers must not hear of it. It can still show that a flow opened
+        // after the earlier process stopped, and so is the tracked one's.
+        let stale = self
             .processes
             .stopped_with_identity(pid, timestamp, identity)
-            == StopOutcome::Stale
-        {
-            return;
-        }
+            == StopOutcome::Stale;
         // A stop that names a process the table had not heard of is recorded as that process.
         // Consumers had not heard of it either, and a stop says only a PID and a time, so they
         // are told who started before they are told it stopped.
-        if first_heard && let Some(identity) = self.processes.at(pid, timestamp) {
-            self.flows
-                .update_process(pid, |open_ts| self.processes.at(pid, open_ts));
+        if !stale
+            && first_heard
+            && let Some(identity) = self.processes.at(pid, timestamp)
+        {
             out.push(FlowEvent::ProcessStarted(ProcessInfo {
                 pid,
                 identity: identity.clone(),
             }));
         }
-        out.push(FlowEvent::ProcessStopped {
-            pid,
-            stop_ts: timestamp,
-        });
+        self.rename_flows(pid, out);
+        if !stale {
+            out.push(FlowEvent::ProcessStopped {
+                pid,
+                stop_ts: timestamp,
+            });
+        }
     }
 
     /// Gives a tracked flow the cookie a side channel learned, and its owner's process.
@@ -315,14 +376,16 @@ impl Engine {
         &mut self,
         key: FlowKey,
         pid: u32,
+        unknown: Option<UnknownCause>,
         cookie: Option<SocketCookie>,
         timestamp: u64,
         out: &mut Vec<FlowEvent>,
     ) {
+        let unknown = self.unknown_cause(unknown);
         let process_at = |open_ts| self.processes.at(pid, open_ts);
         if let Some(outcome) = self
             .flows
-            .learn_cookie(key, pid, process_at, cookie, timestamp)
+            .learn_cookie(key, pid, process_at, unknown, cookie, timestamp)
         {
             self.publish_upsert(outcome, out);
         }
@@ -352,9 +415,15 @@ impl Engine {
             if let Some(delta) = self.coalescer.take(&record.key) {
                 out.push(FlowEvent::Bytes(record.key, delta));
             }
-            out.push(FlowEvent::Closed(record.key, record.meta));
+            publish_close(record, out);
         }
     }
+}
+
+/// Publishes the close of the flow `record`, counting the owner it closed with.
+fn publish_close(record: FlowRecord, out: &mut Vec<FlowEvent>) {
+    ATTRIBUTION.flow_closed(&record.meta.owner);
+    out.push(FlowEvent::Closed(record.key, record.meta));
 }
 
 /// The flow an event is about, for the five events keyed by one.

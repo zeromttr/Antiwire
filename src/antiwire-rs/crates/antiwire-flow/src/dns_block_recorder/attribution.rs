@@ -6,6 +6,8 @@ use time::OffsetDateTime;
 
 use super::PendingBlock;
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult, DnsQueryCorrelator};
+use crate::process_resolver::{is_synthetic_path, ResolvedIdentity};
+use crate::system_services::{is_dns_resolver, ResolverHost};
 
 pub(super) fn attributed_requesting_pid(correlation: DnsCorrelationResult) -> Option<u32> {
     if correlation.ambiguous {
@@ -17,6 +19,14 @@ pub(super) fn attributed_requesting_pid(correlation: DnsCorrelationResult) -> Op
         }
         DnsAttributionStatus::Unattributed | DnsAttributionStatus::Ambiguous => None,
     }
+}
+
+/// Whether a blocked query from a socket `owner` held is its own, so it is
+/// written at once, rather than one a resolver sent for others, which waits
+/// for the caller's evidence (#32). An owner whose path names no executable
+/// tells nothing, so its block waits.
+pub(super) fn sent_its_own_query(host: ResolverHost, owner: &ResolvedIdentity) -> bool {
+    !is_synthetic_path(&owner.path) && !is_dns_resolver(host, owner)
 }
 
 /// Whether a process created at `start_ts` (Unix milliseconds, zero when
@@ -39,15 +49,19 @@ pub(super) fn attributed_owner_pid(correlation: DnsCorrelationResult, ownership:
         .unwrap_or(0)
 }
 
+/// Correlates `block` with the recorded queries. `direct` says its socket
+/// owner sent it for itself (see [`sent_its_own_query`]): the owner is then
+/// the caller, and another process that asked the same name never is.
 pub(super) fn correlate_block(
     correlator: &DnsQueryCorrelator,
     block: &PendingBlock,
+    direct: bool,
 ) -> DnsCorrelationResult {
     match block.ownership {
         Ownership::NotFound => correlator.correlate(&block.domain, 0, Some(block.timestamp)),
         Ownership::Resolved(pid) => {
             let scoped = correlator.correlate(&block.domain, pid, Some(block.timestamp));
-            if attributed_requesting_pid(scoped).is_some() {
+            if direct || attributed_requesting_pid(scoped).is_some() {
                 scoped
             } else {
                 // The resolved owner is frequently the system resolver, whose

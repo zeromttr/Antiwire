@@ -229,7 +229,7 @@ impl ProcessIdentities {
     /// when trustworthy and falling back to lifecycle evidence or a cached live
     /// lookup when needed.
     ///
-    /// `meta_start_ts` is `FlowMeta.process.start_ts` when the event carried one.
+    /// `meta_start_ts` is the start time of the process the event named, when it gave one.
     /// It is validated against any cached or tracked identity so a recycled PID
     /// cannot inherit the previous process's identity after a lost lifecycle
     /// event.
@@ -582,8 +582,8 @@ fn fallback_from_basename(
 ///
 /// The file is real but its DOS spelling is unknown right now; reporting the
 /// verbatim NT string would fork a second application identity the moment the
-/// DOS spelling arrives. The placeholder joins the application's existing row
-/// by name instead, and the conversion is retried while the process is alive.
+/// DOS spelling arrives. The placeholder is filed under its name's placeholder
+/// row instead, and the conversion is retried while the process is alive.
 fn fallback_from_unmapped_nt(
     meta_path: Option<&str>,
     meta_name: Option<&str>,

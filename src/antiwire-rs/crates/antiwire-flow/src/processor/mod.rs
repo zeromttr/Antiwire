@@ -15,7 +15,7 @@ use antiwire_tuning::SEEN_DOMAINS_CAP;
 use arc_swap::ArcSwap;
 use lru::LruCache;
 use netmetrics_core::{
-    ByteDelta, DnsResolutionAttribution, FlowEvent, FlowKey, FlowMeta, Protocol,
+    ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, ProcessInfo, Protocol, WINDOWS_SYSTEM_PID,
 };
 use parking_lot::{Mutex, RwLock};
 use time::OffsetDateTime;
@@ -235,10 +235,7 @@ impl FlowProcessor {
                 ttl_ms,
                 observed_at,
             } => {
-                let pid = match attribution {
-                    DnsResolutionAttribution::Process(pid) => *pid,
-                    DnsResolutionAttribution::Shared => 0,
-                };
+                let pid = ReportedOwner::of(attribution).pid;
                 self.record_hint(HintSource::Etw, pid, query, answers, *ttl_ms, *observed_at);
             }
             FlowEvent::DnsQuery(query) => {
@@ -276,15 +273,14 @@ impl FlowProcessor {
         }
     }
 
-    pub(crate) fn resolve_app(&self, pid: u32, meta: &FlowMeta) -> ResolvedApplication {
-        let process = meta.process.as_ref();
-        let meta_path = process.map(|process| process.executable.as_str());
-        let meta_name = process.map(|process| process.name.as_str());
-        let meta_start_ts = process.map(|process| process.start_ts);
-        let identity =
-            self.app_resolver
-                .processes()
-                .resolve(pid, meta_path, meta_name, meta_start_ts);
+    pub(crate) fn resolve_app(&self, meta: &FlowMeta) -> ResolvedApplication {
+        let owner = ReportedOwner::of(&meta.owner);
+        let identity = self.app_resolver.processes().resolve(
+            owner.pid,
+            owner.path,
+            owner.name,
+            owner.start_ts,
+        );
         // A process created after the flow opened took over the PID once the
         // flow's own process had exited, so it is not the flow's owner, and
         // the owner that had the PID then is gone (#25).
@@ -477,6 +473,50 @@ impl FlowProcessor {
             )
             .at(unix_secs(log.last_seen)),
         );
+    }
+}
+
+/// What netmet says of a flow's owner, in the terms the process resolver takes: a PID,
+/// zero for none, and the executable, name and creation time it gives. Until the tracker
+/// takes [`Owner`] itself, the kernel is the System process's PID on Windows and no owner
+/// elsewhere, and a process known only by a bare name gives that name as its executable
+/// on Windows, where it is the image's file name.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReportedOwner<'a> {
+    pub(crate) pid: u32,
+    pub(crate) path: Option<&'a str>,
+    pub(crate) name: Option<&'a str>,
+    pub(crate) start_ts: Option<u64>,
+}
+
+impl<'a> ReportedOwner<'a> {
+    pub(crate) fn of(owner: &'a Owner) -> Self {
+        let pid_only = |pid| Self {
+            pid,
+            path: None,
+            name: None,
+            start_ts: None,
+        };
+        match owner {
+            Owner::Process(ProcessInfo { pid, identity }) => Self {
+                pid: *pid,
+                path: Some(&identity.executable),
+                name: Some(&identity.name),
+                start_ts: Some(identity.start_ts),
+            },
+            Owner::Partial {
+                pid,
+                name,
+                start_ts,
+            } => Self {
+                path: name.as_deref().filter(|_| cfg!(windows)),
+                name: name.as_deref(),
+                start_ts: Some(*start_ts),
+                ..pid_only(*pid)
+            },
+            Owner::Kernel => pid_only(if cfg!(windows) { WINDOWS_SYSTEM_PID } else { 0 }),
+            _ => pid_only(0),
+        }
     }
 }
 

@@ -4,7 +4,7 @@ use super::StartFailure;
 use super::procfs::ProcfsListing;
 use aya::maps::{Array, Map, MapData, RingBuf};
 use aya::{Ebpf, EbpfLoader};
-use netmetrics_core::{DegradeReason, unix_now_ms};
+use netmetrics_core::{ATTRIBUTION, AttributionCounters, DegradeReason, unix_now_ms};
 use netmetrics_sys::endpoint_owner::{ClockSample, EndpointOwnerSource};
 use netmetrics_sys::{
     BackendError, BackendErrorKind, BackendEvent, EventSink, StopFlag, TotalDelta, WireFlowKind,
@@ -216,10 +216,13 @@ pub(super) fn read(
                 }
             };
             let clock = clock.covering(record.timestamp);
+            report_process(&record, capabilities, clock.unix_ms, sink, &mut processes);
             if let Some(owners) = &owners {
                 record_owner(owners, &record, clock);
             }
-            emit_record(record, capabilities, clock.unix_ms, sink, &mut processes);
+            if let Some(event) = record.backend_event(clock.unix_ms) {
+                sink.emit(event);
+            }
         }
         if capabilities.needs_process_sweep() && Instant::now() >= next_process_sweep {
             processes.sweep(sink);
@@ -299,13 +302,15 @@ fn report_lost_records(
     dropped > 0
 }
 
-/// Emits a flow record's collector event, reporting its process first.
+/// Reports a flow record's process, before the record's owner reaches the history or its
+/// event the collector. The DNS sniffer emits a query as soon as the history names who sent
+/// it, and the collector names the asker by the process it knows then.
 ///
 /// A process is read from `/proc` the first time it is seen. After that the kernel's exec
 /// and exit records keep it current; a kernel that sends no exit records has every open
 /// read it again instead, so a reused PID is noticed.
-fn emit_record(
-    record: WireFlowRecord,
+fn report_process(
+    record: &WireFlowRecord,
     capabilities: CapabilityMatrix,
     timestamp: u64,
     sink: &EventSink,
@@ -314,9 +319,6 @@ fn emit_record(
     let reread = record.kind == WireFlowKind::Open && capabilities.needs_process_sweep();
     if record.pid != 0 && (reread || !processes.knows(record.pid)) {
         processes.refresh(record.pid, timestamp, sink);
-    }
-    if let Some(event) = record.backend_event(timestamp) {
-        sink.emit(event);
     }
 }
 
@@ -330,29 +332,21 @@ fn emit_record(
 /// the owning task; state tracepoints can run in softirq context, whose
 /// current PID is not the socket owner, so they are not used.
 fn record_owner(owners: &EndpointOwnerSource, record: &WireFlowRecord, clock: &BatchClock) {
-    let event_at = || {
-        clock
-            .monotonic?
-            .event_time(Duration::from_nanos(record.timestamp))
+    let feed = match record.kind {
+        WireFlowKind::Owner => EndpointOwnerSource::record,
+        WireFlowKind::Sent | WireFlowKind::Received => EndpointOwnerSource::observe,
+        WireFlowKind::Close => EndpointOwnerSource::closed,
+        WireFlowKind::Open | WireFlowKind::Finishing => return,
     };
-    match record.kind {
-        WireFlowKind::Owner => {
-            if let Some(event_at) = event_at() {
-                owners.record(record.key, record.pid, record.cookie(), event_at);
-            }
-        }
-        WireFlowKind::Sent | WireFlowKind::Received => {
-            if let Some(event_at) = event_at() {
-                owners.observe(record.key, record.pid, record.cookie(), event_at);
-            }
-        }
-        WireFlowKind::Close => {
-            if let Some(event_at) = event_at() {
-                owners.closed(record.key, record.pid, record.cookie(), event_at);
-            }
-        }
-        WireFlowKind::Open | WireFlowKind::Finishing => {}
-    }
+    let event_at = clock
+        .monotonic
+        .and_then(|monotonic| monotonic.event_time(Duration::from_nanos(record.timestamp)));
+    // A record whose time cannot be placed on the lookup clock is dropped, and counted.
+    let Some(event_at) = event_at else {
+        AttributionCounters::count(&ATTRIBUTION.clock_drops);
+        return;
+    };
+    feed(owners, record.key, record.pid, record.cookie(), event_at);
 }
 
 /// The clocks the reader times records by, read once for a batch of ring records and

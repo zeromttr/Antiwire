@@ -224,7 +224,7 @@ impl DnsQueryCorrelator {
         // a request/response pair reported through different caller roles cannot
         // look like two callers. Events without an id stay independent.
         let earliest = target_ms.saturating_sub(self.window_ms);
-        let latest = target_ms.saturating_add(self.window_ms.max(CLOCK_SKEW_TOLERANCE_MS));
+        let latest = target_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS);
         let start = lock.partition_point(|entry| entry.timestamp_ms < earliest);
         let end = lock.partition_point(|entry| entry.timestamp_ms <= latest);
         let mut merged: Vec<MergedQuery> = Vec::new();
@@ -354,13 +354,18 @@ fn resolve_caller_only(merged: &[MergedQuery]) -> DnsCorrelationResult {
     }
 }
 
-/// Whether a recorded query matches the target domain inside the correlation window.
+/// Whether a recorded query matches the target domain inside the correlation
+/// window: up to `window_ms` before the target, and after it only within the
+/// clock-skew tolerance, since a query cannot cause a block sent before it.
 fn entry_matches(entry: &QueryEntry, normalized: &str, target_ms: u64, window_ms: u64) -> bool {
     if entry.normalized_name != normalized {
         return false;
     }
-    let diff = entry.timestamp_ms.abs_diff(target_ms);
-    diff <= window_ms || (entry.timestamp_ms > target_ms && diff <= CLOCK_SKEW_TOLERANCE_MS)
+    if entry.timestamp_ms <= target_ms {
+        target_ms - entry.timestamp_ms <= window_ms
+    } else {
+        entry.timestamp_ms - target_ms <= CLOCK_SKEW_TOLERANCE_MS
+    }
 }
 
 /// Accumulator for one candidate bucket.
@@ -462,6 +467,7 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(4242, None),
         });
 
         // Query arrives from socket owned by Dnscache (pid 1000)
@@ -493,6 +499,7 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(4242, None),
         });
 
         // Query 2: from PID 9999 via resolver PID 2000
@@ -505,6 +512,7 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(9999, None),
         });
 
         // Correlate with socket owner 1000
@@ -535,6 +543,7 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(4242, None),
         });
 
         let result = correlator.correlate(
@@ -564,6 +573,7 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(4242, None),
         });
 
         let result = correlator.correlate(
@@ -593,6 +603,7 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(1111, None),
         });
         correlator.record_query(&DnsQueryEvent {
             name: "shared.example".to_owned(),
@@ -603,6 +614,7 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(2222, None),
         });
 
         let result = correlator.correlate(
@@ -632,6 +644,7 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(4242, None),
         });
 
         // Block event happens 10 seconds later
@@ -664,6 +677,7 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: 1_000_000,
+            requester: crate::test_support::owner(4242, None),
         });
 
         let result = correlator.correlate(
@@ -809,6 +823,7 @@ mod tests {
             },
             correlation,
             timestamp,
+            requester: crate::test_support::owner(requesting_pid.unwrap_or(0), None),
         }
     }
 
@@ -899,7 +914,7 @@ mod tests {
         let target_ms = 1_000_000;
         let window = DEFAULT_CORRELATION_WINDOW_MS;
         for (pid, timestamp) in [
-            (3333, target_ms + window.max(CLOCK_SKEW_TOLERANCE_MS) + 1),
+            (3333, target_ms + CLOCK_SKEW_TOLERANCE_MS + 1),
             (1111, target_ms - window),
             (2222, target_ms - window - 1),
         ] {
@@ -931,6 +946,35 @@ mod tests {
 
         assert_eq!(result.requesting_pid, Some(1111));
         assert!(!result.ambiguous);
+    }
+
+    /// A query cannot cause a block sent before it. One stamped after the
+    /// block counts only within the clock-skew tolerance, not the whole
+    /// window, so a process that asks for a blocked name later is never
+    /// given the earlier block.
+    #[test]
+    fn a_query_after_the_block_counts_only_within_the_clock_skew() {
+        let target_ms = 1_000_000;
+        let block_time =
+            OffsetDateTime::from_unix_timestamp_nanos(i128::from(target_ms) * 1_000_000).unwrap();
+        let caller_at = |timestamp| {
+            let correlator = DnsQueryCorrelator::default();
+            correlator.record_query(&query_event(
+                "later.example",
+                None,
+                Some(4444),
+                None,
+                DnsCorrelationId::default(),
+                timestamp,
+            ));
+            correlator
+                .correlate("later.example", 0, Some(block_time))
+                .requesting_pid
+        };
+
+        assert_eq!(caller_at(target_ms + CLOCK_SKEW_TOLERANCE_MS), Some(4444));
+        assert_eq!(caller_at(target_ms + CLOCK_SKEW_TOLERANCE_MS + 1), None);
+        assert_eq!(caller_at(target_ms + DEFAULT_CORRELATION_WINDOW_MS), None);
     }
 
     /// A resolver match that names no caller used to end the search, so a

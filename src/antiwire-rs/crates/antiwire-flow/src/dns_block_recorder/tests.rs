@@ -91,6 +91,7 @@ fn assert_reconciles_delivery_order(order: DeliveryOrder, caller_pid: u32) {
         correlation: DnsCorrelationId::default(),
         timestamp: u64::try_from(now.unix_timestamp_nanos() / 1_000_000)
             .expect("current timestamp is non-negative and fits in milliseconds"),
+        requester: crate::test_support::owner(caller_pid, None),
     };
     app_resolver.processes().process_started(
         caller_pid,
@@ -192,6 +193,7 @@ fn query_event(
         },
         correlation: DnsCorrelationId::default(),
         timestamp: timestamp_ms,
+        requester: crate::test_support::owner(requesting_pid, None),
     }
 }
 
@@ -311,6 +313,149 @@ fn socket_owner_attributes_a_block_without_any_caller_evidence() {
     );
 
     assert_eq!(wait_for_persisted_app(&store).0, "direct.exe");
+}
+
+/// A recorder that waits a minute for late caller evidence, so whether a
+/// block waited shows in its pending count.
+fn waiting_recorder(
+    store: &Arc<Store>,
+    correlator: &Arc<DnsQueryCorrelator>,
+) -> (Arc<DnsBlockRecorder>, Arc<AppIdResolver>) {
+    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
+    let app_resolver = Arc::new(AppIdResolver::new(
+        Arc::clone(store),
+        alerts.clone(),
+        SiemExporter::new(SiemConfig::default()),
+    ));
+    let recorder = DnsBlockRecorder::with_correlator_and_delay(
+        Arc::clone(&app_resolver),
+        Arc::clone(store),
+        alerts,
+        SiemExporter::new(SiemConfig::default()),
+        Arc::clone(correlator),
+        Duration::from_secs(60),
+    );
+    (recorder, app_resolver)
+}
+
+/// A query a process sent itself, with no caller evidence, is written at
+/// once: no late evidence would name anyone else (#32). The test's own
+/// process is the sender, so the live lookup names it as it would any other.
+#[test]
+fn a_direct_block_by_a_process_that_is_no_resolver_is_written_at_once() {
+    let dir = tempdir().expect("tempdir");
+    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
+    let store =
+        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let correlator = Arc::new(DnsQueryCorrelator::default());
+    let (recorder, _app_resolver) = waiting_recorder(&store, &correlator);
+    let sender = Ownership::Resolved(std::process::id());
+
+    recorder.record_blocked_query("github.com", sender, &[], OffsetDateTime::now_utc());
+
+    let (_, path) = wait_for_persisted_app(&store);
+    let running = std::env::current_exe().expect("test executable");
+    let running = running
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("name");
+    assert!(path.ends_with(running), "{path}");
+    assert_eq!(recorder.pending_reconciliation_count(), 0);
+}
+
+/// Another process that asked the same name through the resolver does not
+/// take a block its own sender sent directly (#32).
+#[test]
+fn a_direct_block_is_not_given_to_another_caller_of_the_name() {
+    let dir = tempdir().expect("tempdir");
+    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
+    let store =
+        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let correlator = Arc::new(DnsQueryCorrelator::default());
+    let (recorder, app_resolver) = waiting_recorder(&store, &correlator);
+    let other = 71_722;
+    app_resolver
+        .processes()
+        .process_started(other, r"C:\apps\other.exe", "other.exe", 0);
+    correlator.record_query(&query_event("github.com", Some(9000), other, now_ms() - 40));
+    let sender = Ownership::Resolved(std::process::id());
+
+    recorder.record_blocked_query("github.com", sender, &[], OffsetDateTime::now_utc());
+
+    let (name, _) = wait_for_persisted_app(&store);
+    assert_ne!(name, "other.exe");
+}
+
+/// A block whose sender cannot be named, such as one that already exited,
+/// may have come from a resolver, so it waits for its caller's evidence.
+#[test]
+fn a_block_from_a_sender_that_cannot_be_named_waits() {
+    let dir = tempdir().expect("tempdir");
+    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
+    let store =
+        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let correlator = Arc::new(DnsQueryCorrelator::default());
+    let (recorder, _app_resolver) = waiting_recorder(&store, &correlator);
+    let exited = Ownership::Resolved(71_721);
+
+    recorder.record_blocked_query("github.com", exited, &[], OffsetDateTime::now_utc());
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while recorder.pending_reconciliation_count() == 0 {
+        assert!(Instant::now() < deadline, "the block never waited");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let logs = store.query_connection_logs(&ConnectionLogQuery::default());
+    assert_eq!(logs.expect("query logs").total_count, 0);
+}
+
+/// Who sent a query, as each host can tell it when the block arrives: a
+/// resolver's block waits for its callers, any other process's is its own.
+#[test]
+fn only_a_known_resolver_is_held_for_its_callers() {
+    use super::attribution::sent_its_own_query;
+    use crate::process_resolver::ResolvedIdentity;
+    use crate::system_services::ResolverHost;
+
+    let own = |host: ResolverHost, path: &str, name: &str| {
+        let owner = ResolvedIdentity {
+            path: path.to_owned(),
+            name: name.to_owned(),
+            start_ts: 0,
+        };
+        sent_its_own_query(host, &owner)
+    };
+
+    let windows = ResolverHost::Windows;
+    assert!(own(windows, r"C:\apps\direct.exe", "direct.exe"));
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let dns_client = format!(r"{root}\System32\svchost.exe::Dnscache,NlaSvc");
+    assert!(!own(windows, &dns_client, "Dnscache,NlaSvc (svchost.exe)"));
+    let unlabelled = format!(r"{root}\System32\svchost.exe");
+    assert!(!own(windows, &unlabelled, "svchost.exe"));
+    let impostor = r"C:\Users\me\svchost.exe::Dnscache";
+    assert!(own(windows, impostor, "Dnscache (svchost.exe)"));
+
+    let macos = ResolverHost::Macos;
+    assert!(own(macos, "/Applications/direct", "direct"));
+    assert!(!own(macos, "/usr/sbin/mDNSResponder", "mDNSResponder"));
+    assert!(own(macos, "/tmp/mDNSResponder", "mDNSResponder"));
+
+    #[cfg(target_os = "linux")]
+    {
+        let linux = ResolverHost::Linux;
+        assert!(own(linux, "/usr/bin/curl", "curl"));
+        assert!(!own(
+            linux,
+            "/usr/lib/systemd/systemd-resolved",
+            "systemd-resolve"
+        ));
+        assert!(own(linux, "/tmp/systemd-resolved", "systemd-resolve"));
+    }
+
+    for host in [windows, macos] {
+        assert!(!own(host, "Path unavailable", "direct.exe"));
+    }
 }
 
 /// With neither caller nor socket-owner evidence the record must stay
@@ -1268,6 +1413,7 @@ fn correlates_blocked_dns_to_etw_caller() {
         },
         correlation: DnsCorrelationId::default(),
         timestamp: now_ms,
+        requester: crate::test_support::owner(5555, None),
     });
 
     let correlation = correlator.correlate("malware.test", 1000, Some(now));
@@ -1292,6 +1438,7 @@ fn distinct_callers_for_same_domain_dedup_separately() {
         },
         correlation: DnsCorrelationId::default(),
         timestamp: now_ms,
+        requester: crate::test_support::owner(1111, None),
     });
 
     correlator.record_query(&DnsQueryEvent {
@@ -1303,6 +1450,7 @@ fn distinct_callers_for_same_domain_dedup_separately() {
         },
         correlation: DnsCorrelationId::default(),
         timestamp: now_ms + 2500,
+        requester: crate::test_support::owner(2222, None),
     });
 
     let corr1 = correlator.correlate("blocked.test", 1000, Some(now));

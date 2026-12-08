@@ -10,9 +10,26 @@ use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_secrets::UnixSecureFileKeyProvider;
 use antiwire_store::Store;
+use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo, UnknownCause};
 use parking_lot::RwLock;
 
 use crate::{AppIdResolver, FlowProcessor};
+
+/// The owner netmet names for a flow its events give `pid` and `process`: none for PID
+/// zero, the kernel for the System process on Windows, and otherwise the process, by its
+/// path when it has one.
+pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
+    match process {
+        _ if pid == 0 => Owner::Unknown(UnknownCause::NoSource),
+        _ if crate::process_resolver::is_windows_system(pid) => Owner::Kernel,
+        Some(identity) => Owner::from(ProcessInfo { pid, identity }),
+        None => Owner::Partial {
+            pid,
+            name: None,
+            start_ts: 0,
+        },
+    }
+}
 
 pub struct Fixture {
     pub dir: tempfile::TempDir,

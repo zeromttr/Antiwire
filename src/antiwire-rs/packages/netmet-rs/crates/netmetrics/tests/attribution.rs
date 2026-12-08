@@ -16,8 +16,8 @@
 
 use netmetrics::DegradeReason::{BufferOverflow, SnapshotOnly};
 use netmetrics::{
-    Collector, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, DnsResolutionAttribution,
-    FlowEvent, FlowKey, FlowMeta, ProcessIdentity, Protocol,
+    Collector, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowEvent, FlowKey, FlowMeta,
+    Owner, ProcessInfo, Protocol, UnknownCause,
 };
 use netmetrics_core::{normalize_dns_name, unix_now_ms};
 use socket2::{Domain, Socket, Type};
@@ -184,26 +184,27 @@ fn volume_of(dir: &Path) -> Option<String> {
 
 /// Scores one event's owner: the PID, then the start time, then the path, or for a bare name
 /// (Windows' rundown and process stops, Linux's exit records) the file name it is cut from.
-fn meta_score(truth: &Truth, meta: &FlowMeta, volume: Option<&str>) -> Score {
-    if meta.pid == 0 {
-        return Score::Unknown;
-    }
-    if meta.pid != truth.pid {
-        return Score::Wrong;
-    }
-    let Some(process) = &meta.process else {
-        return Score::Partial;
-    };
+/// A helper is a user process, so the kernel owning its flow or question is wrong (#27).
+fn owner_score(truth: &Truth, owner: &Owner, volume: Option<&str>) -> Score {
     let start = truth.started.saturating_sub(START_BEFORE_MS)..=truth.started + START_AFTER_MS;
-    match (process.executable.contains(['\\', '/']), process.start_ts) {
-        (_, at) if at != 0 && !start.contains(&at) => return Score::Wrong,
-        (true, _) if !same_path(&process.executable, &truth.path, volume) => return Score::Wrong,
-        (true, 0) => return Score::Partial,
-        (true, _) => return Score::Correct,
-        (false, _) => {}
-    }
-    let known = [&process.executable, &process.name];
-    let Some(bare) = known.into_iter().find(|name| !name.is_empty()) else {
+    let started = |at: u64| at == 0 || start.contains(&at);
+    let bare = match owner {
+        Owner::Kernel => return Score::Wrong,
+        owner if owner.pid().is_none() => return Score::Unknown,
+        owner if owner.pid() != Some(truth.pid) => return Score::Wrong,
+        Owner::Process(ProcessInfo { identity, .. }) => {
+            return match identity.start_ts {
+                at if !started(at) => Score::Wrong,
+                _ if !same_path(&identity.executable, &truth.path, volume) => Score::Wrong,
+                0 => Score::Partial,
+                _ => Score::Correct,
+            };
+        }
+        Owner::Partial { start_ts, .. } if !started(*start_ts) => return Score::Wrong,
+        Owner::Partial { name, .. } => name.as_deref(),
+        _ => None,
+    };
+    let Some(bare) = bare else {
         return Score::Partial;
     };
     let file = truth.path.rsplit(['\\', '/']).next().unwrap_or_default();
@@ -214,14 +215,13 @@ fn meta_score(truth: &Truth, meta: &FlowMeta, volume: Option<&str>) -> Score {
     if named { Score::Partial } else { Score::Wrong }
 }
 
-/// Scores a DNS question by the PID each event for its name blames: Correct for this
-/// helper, Unknown for none or another helper that asked the same name, Wrong for a process
-/// that never asked; the worst, or Unknown. DNS events carry a PID but no identity yet.
-fn dns_score(truth: &Truth, blamed: &[Option<u32>], askers: &[u32]) -> Score {
-    let score = |pid: &Option<u32>| match *pid {
-        Some(pid) if pid == truth.pid => Score::Correct,
-        Some(pid) if pid != 0 && !askers.contains(&pid) => Score::Wrong,
-        _ => Score::Unknown,
+/// Scores a DNS question by the owner each event for its name blames: Unknown for another
+/// helper that asked the same name, and otherwise as [`owner_score`] scores a flow's owner;
+/// the worst, or Unknown.
+fn dns_score(truth: &Truth, blamed: &[&Owner], askers: &[u32], volume: Option<&str>) -> Score {
+    let score = |owner: &&Owner| match owner.pid() {
+        Some(pid) if pid != truth.pid && askers.contains(&pid) => Score::Unknown,
+        _ => owner_score(truth, owner, volume),
     };
     blamed.iter().map(score).max().unwrap_or(Score::Unknown)
 }
@@ -237,7 +237,7 @@ struct Index<'a> {
     owners: HashMap<Join, Vec<(bool, &'a FlowMeta)>>,
     /// Each helper's use of the endpoints: its PID, and when the use began and ended.
     uses: HashMap<Join, Vec<(u32, u64, u64)>>,
-    blamed: HashMap<String, Vec<Option<u32>>>,
+    blamed: HashMap<String, Vec<&'a Owner>>,
     askers: HashMap<String, Vec<u32>>,
     volume: Option<String>,
 }
@@ -246,7 +246,7 @@ impl<'a> Index<'a> {
     fn new<'t>(events: &'a [FlowEvent], truths: impl IntoIterator<Item = &'t Truth>) -> Self {
         let mut index = Self::default();
         for event in events {
-            let (name, pid) = match event {
+            let (name, owner) = match event {
                 FlowEvent::Opened(key, meta) | FlowEvent::Closed(key, meta) => {
                     let closed = matches!(event, FlowEvent::Closed(..));
                     index
@@ -256,17 +256,14 @@ impl<'a> Index<'a> {
                         .push((closed, meta));
                     continue;
                 }
-                FlowEvent::DnsQuery(query) => (&query.name, query.caller.requesting_pid),
+                FlowEvent::DnsQuery(query) => (&query.name, &query.requester),
                 FlowEvent::DnsResolvedWithMetadata {
-                    query,
-                    attribution: DnsResolutionAttribution::Process(pid),
-                    ..
-                } => (query, Some(*pid)),
-                FlowEvent::DnsResolvedWithMetadata { query, .. } => (query, None),
+                    query, attribution, ..
+                } => (query, attribution),
                 _ => continue,
             };
             let blamed = index.blamed.entry(normalize_dns_name(name));
-            blamed.or_default().push(pid);
+            blamed.or_default().push(owner);
         }
         for truth in truths {
             match &truth.observed {
@@ -290,17 +287,19 @@ impl<'a> Index<'a> {
             Observed::Flow(key) => join(*key),
             Observed::Dns(name) => {
                 let askers = slice(self.askers.get(name));
-                return dns_score(truth, slice(self.blamed.get(name)), askers);
+                let blamed = slice(self.blamed.get(name));
+                return dns_score(truth, blamed, askers, self.volume.as_deref());
             }
         };
         let owners = slice(self.owners.get(&key)).iter();
         let owners = owners.filter(|(_, meta)| self.counts(key, truth, meta));
-        let score = |(_, meta): &(bool, &FlowMeta)| meta_score(truth, meta, self.volume.as_deref());
+        let score =
+            |(_, meta): &(bool, &FlowMeta)| owner_score(truth, &meta.owner, self.volume.as_deref());
         owners.map(score).max().unwrap_or(Score::Unknown)
     }
 
     /// One line for a line that scored badly: the truth, then each owner reported for its
-    /// flow, `*` marking those that count for it, or each PID blamed for its name.
+    /// flow, `*` marking those that count for it, or each owner blamed for its name.
     fn explain(&self, truth: &Truth) -> String {
         let key = match &truth.observed {
             Observed::Flow(key) => join(*key),
@@ -313,16 +312,22 @@ impl<'a> Index<'a> {
                 ""
             };
             let event = if closed { "closed" } else { "opened" };
-            let (pid, open) = (meta.pid, meta.open_ts);
-            let process = meta.process.as_ref().map_or("none".into(), |p| {
-                let name = if p.executable.is_empty() {
-                    &p.name
-                } else {
-                    &p.executable
-                };
-                format!("{name} started {}", p.start_ts)
-            });
-            format!("{mark}{event} pid {pid} {process} open {open}")
+            let owner = match &meta.owner {
+                Owner::Process(ProcessInfo { pid, identity }) => format!(
+                    "pid {pid} {} started {}",
+                    identity.executable, identity.start_ts
+                ),
+                Owner::Partial {
+                    pid,
+                    name,
+                    start_ts,
+                } => format!(
+                    "pid {pid} {} started {start_ts}",
+                    name.as_deref().unwrap_or("none")
+                ),
+                other => format!("{other:?}"),
+            };
+            format!("{mark}{event} {owner} open {}", meta.open_ts)
         };
         let owners: Vec<_> = slice(self.owners.get(&key)).iter().map(owner).collect();
         format!("{truth} <- {}", owners.join("; "))
@@ -333,10 +338,11 @@ impl<'a> Index<'a> {
     /// can be given one port at once.
     fn counts(&self, key: Join, truth: &Truth, meta: &FlowMeta) -> bool {
         let uses = slice(self.uses.get(&key));
-        if meta.pid != truth.pid
-            && uses
-                .iter()
-                .any(|&(pid, first, last)| pid == meta.pid && claims(uses, pid, first, last, meta))
+        let owner = meta.owner.pid();
+        if owner != Some(truth.pid)
+            && uses.iter().any(|&(pid, first, last)| {
+                owner == Some(pid) && claims(uses, pid, first, last, meta)
+            })
         {
             return false;
         }
@@ -348,7 +354,7 @@ impl<'a> Index<'a> {
 /// [`OPEN_BEFORE_MS`]). Of the time between two uses, the earlier owns the midpoint, and
 /// only the helper's own other uses bound its own owners.
 fn claims(uses: &[(u32, u64, u64)], pid: u32, first: u64, last: u64, meta: &FlowMeta) -> bool {
-    let own = meta.pid == pid;
+    let own = meta.owner.pid() == Some(pid);
     let mut low = first.saturating_sub(OPEN_BEFORE_MS);
     let mut high = last.saturating_add(OPEN_AFTER_MS);
     for &(_, other_first, other_last) in uses.iter().filter(|&&(other, ..)| !own || other == pid) {
@@ -817,16 +823,20 @@ fn recorded_flow() -> (FlowKey, Truth, String) {
     (key, truth, line)
 }
 
-/// An owner that opened the flow at 1 000 150.
+/// An owner that opened the flow at 1 000 150: `pid` by `executable` when it is a path, and
+/// otherwise by the bare name it or `name` gives, as the collector names it.
 fn owner(pid: u32, executable: &str, name: &str, start_ts: u64) -> FlowMeta {
-    let process = Some(ProcessIdentity {
-        executable: executable.to_owned(),
-        name: name.to_owned(),
-        start_ts,
+    let owner = Owner::from(ProcessInfo {
+        pid,
+        identity: netmetrics::ProcessIdentity {
+            executable: executable.to_owned(),
+            name: name.to_owned(),
+            start_ts,
+            replaced: false,
+        },
     });
     FlowMeta {
-        pid,
-        process,
+        owner,
         open_ts: 1_000_150,
         cookie: None,
     }
@@ -853,13 +863,16 @@ fn scorer_scores_flow_owners() {
     let path = truth.path.as_str();
     let file = path.rsplit(['\\', '/']).next().unwrap();
     let right = owner(40, path, "", 999_900);
+    let [unknown, kernel] =
+        [Owner::Unknown(UnknownCause::NoSource), Owner::Kernel].map(|owner| FlowMeta {
+            owner,
+            ..right.clone()
+        });
     assert_eq!(score(&[]), Score::Unknown);
-    assert_eq!(score(&[owner(0, "", "", 0)]), Score::Unknown);
+    assert_eq!(score(&[unknown]), Score::Unknown);
     assert_eq!(score(&[at(&right, 0)]), Score::Unknown);
     assert_eq!(score(std::slice::from_ref(&right)), Score::Correct);
-    let mut nameless = right.clone();
-    nameless.process = None;
-    assert_eq!(score(&[nameless]), Score::Partial);
+    assert_eq!(score(&[owner(40, "", "", 0)]), Score::Partial);
     assert_eq!(score(&[owner(40, path, "", 0)]), Score::Partial);
     assert_eq!(score(&[owner(40, file, "", 999_900)]), Score::Partial);
     assert_eq!(score(&[owner(40, "", file, 0)]), Score::Partial);
@@ -870,6 +883,7 @@ fn scorer_scores_flow_owners() {
         owner(40, path, "", 1),
         owner(40, "/t/h7", "", 999_900),
         owner(41, "", "", 0),
+        kernel,
     ] {
         let pair = [right.clone(), wrong];
         assert_eq!(score(&pair), Score::Wrong, "{pair:?}");
@@ -892,7 +906,7 @@ fn scorer_scores_flow_owners() {
         ("attribution-h", Score::Wrong),
     ] {
         let meta = owner(40, bare, "", 0);
-        assert_eq!(meta_score(&long, &meta, None), expected, "{bare}");
+        assert_eq!(owner_score(&long, &meta.owner, None), expected, "{bare}");
     }
     // Another helper used the same endpoints from 1 000 500. An owner no helper is, opened
     // at 1 000 400, is past the midpoint, so it is that use's, though within a second of
@@ -951,9 +965,9 @@ fn scorer_scores_dns_questions_through_the_index() {
     let name = "h6-n-0-0.gt.invalid";
     let truths = [40, 41].map(|pid| Truth::parse(&format!("{pid} 1 2 3 dns {name} - /t/h6")));
     assert_eq!(Truth::parse(&truths[0].to_string()), truths[0]);
-    let question = |pid| {
+    let question = |requester: Owner| {
         let caller = DnsCallerIdentity {
-            requesting_pid: pid,
+            requesting_pid: requester.pid(),
             ..Default::default()
         };
         let name = format!("{name}.").to_uppercase();
@@ -962,11 +976,13 @@ fn scorer_scores_dns_questions_through_the_index() {
             caller,
             correlation: DnsCorrelationId::default(),
             timestamp: 0,
+            requester,
         })
     };
-    let ask = |pid| question(Some(pid));
+    let ask = |pid| question(owner(pid, "/t/h6", "h6", 1).owner);
+    let unknown = Owner::Unknown;
     let shared = FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Shared,
+        attribution: unknown(UnknownCause::NoSource),
         query: name.to_owned(),
         answers: Vec::new(),
         ttl_ms: 0,
@@ -974,8 +990,28 @@ fn scorer_scores_dns_questions_through_the_index() {
     };
     let score = |events: &[FlowEvent]| Index::new(events, &truths).score(&truths[0]);
     assert_eq!(score(&[]), Score::Unknown);
-    assert_eq!(score(&[question(None), ask(0), shared]), Score::Unknown);
+    let via_resolver = question(unknown(UnknownCause::ViaSystemResolver));
+    let nobody = question(unknown(UnknownCause::NoSource));
+    assert_eq!(score(&[nobody, via_resolver, shared]), Score::Unknown);
+    assert_eq!(score(&[question(Owner::Kernel)]), Score::Wrong);
     assert_eq!(score(&[ask(41)]), Score::Unknown);
     assert_eq!(score(&[ask(41), ask(40)]), Score::Correct);
     assert_eq!(score(&[ask(40), ask(99)]), Score::Wrong);
+    // The asker's identity counts as a flow owner's does.
+    let partial = Owner::Partial {
+        pid: 40,
+        name: None,
+        start_ts: 0,
+    };
+    assert_eq!(score(&[question(partial)]), Score::Partial);
+    let other_program = question(owner(40, "/t/other", "other", 1).owner);
+    assert_eq!(score(&[other_program]), Score::Wrong);
+    let other_generation = question(owner(40, "/t/h6", "h6", 1_000_000).owner);
+    assert_eq!(score(&[other_generation]), Score::Wrong);
+    let another_asker = Owner::Partial {
+        pid: 41,
+        name: Some("other".to_owned()),
+        start_ts: 0,
+    };
+    assert_eq!(score(&[question(another_asker)]), Score::Unknown);
 }

@@ -379,6 +379,7 @@ mod tests {
                 sink.emit(BackendEvent::Opened {
                     key: key(port),
                     pid: PID,
+                    unknown: None,
                     cookie: None,
                     timestamp: TIMESTAMP,
                 });

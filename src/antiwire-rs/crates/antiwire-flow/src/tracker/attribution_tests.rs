@@ -1,5 +1,6 @@
 use super::attribution::closed_owner_kind;
 use super::*;
+use crate::test_support::owner;
 use crate::test_support::{allocations, fixture, processor};
 use antiwire_events::TrafficStreamingHub;
 
@@ -115,12 +116,15 @@ fn delayed_native_results_cannot_overwrite_changed_flow_evidence() {
 
 fn metadata(pid: u32, path: &str, name: &str, start_ts: u64) -> FlowMeta {
     FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            executable: path.to_owned(),
-            name: name.to_owned(),
-            start_ts,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                executable: path.to_owned(),
+                name: name.to_owned(),
+                start_ts,
+                replaced: false,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
     }
@@ -280,6 +284,7 @@ fn forced_lifecycle_refresh_survives_an_in_flight_failed_lookup_at_the_retry_cap
             executable: r"C:\Validation\captured.exe".to_owned(),
             name: "captured.exe".to_owned(),
             start_ts: old_start,
+            replaced: false,
         },
     });
     // The production dispatcher registers lifecycle evidence before the tracker.

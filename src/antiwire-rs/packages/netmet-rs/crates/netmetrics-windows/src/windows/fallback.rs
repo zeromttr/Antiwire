@@ -42,6 +42,7 @@ impl IpHelperFallback {
                 sink.emit(BackendEvent::Opened {
                     key: socket.key,
                     pid: socket.pid,
+                    unknown: None,
                     cookie: Some(socket.cookie()),
                     timestamp,
                 });

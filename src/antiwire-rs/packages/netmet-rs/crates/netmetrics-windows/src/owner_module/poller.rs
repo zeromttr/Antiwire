@@ -27,6 +27,7 @@ pub(crate) fn tcp_table_event(
         BackendEvent::Opened {
             key,
             pid,
+            unknown: None,
             cookie: Some(cookie),
             timestamp,
         }
@@ -34,6 +35,7 @@ pub(crate) fn tcp_table_event(
         BackendEvent::CookieResolved {
             key,
             pid,
+            unknown: None,
             cookie: Some(cookie),
             timestamp,
         }

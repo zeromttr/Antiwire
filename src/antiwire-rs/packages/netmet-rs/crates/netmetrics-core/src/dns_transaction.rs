@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 
 use crate::expiring_map::ExpiringMap;
-use crate::{DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, Protocol, canonicalize_ip};
+use crate::{DnsCallerIdentity, DnsCorrelationId, DnsQueryObservation, Protocol, canonicalize_ip};
 use hickory_proto::op::{Header, MessageType, Query};
 use hickory_proto::rr::{DNSClass, Name, RData, Record};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
@@ -64,7 +64,7 @@ pub struct DnsMessageObservation {
     /// The lookup as a process-level event: the query when it is sent, and again when it
     /// is answered, with whatever response code. Both carry the sender of the query and
     /// share one `query_blob`.
-    pub query: DnsQueryEvent,
+    pub query: DnsQueryObservation,
     /// The addresses a successful response resolved the name to.
     pub resolution: Option<CorrelatedDnsResponse>,
 }
@@ -155,8 +155,8 @@ impl DnsTransactionTracker {
 }
 
 /// The process-level event for `packet`, a query or the response to `query`.
-fn query_event(packet: &DnsPacket, query: &PendingQuery, now: u64) -> DnsQueryEvent {
-    DnsQueryEvent {
+fn query_event(packet: &DnsPacket, query: &PendingQuery, now: u64) -> DnsQueryObservation {
+    DnsQueryObservation {
         name: packet.question.clone(),
         caller: query.caller,
         correlation: DnsCorrelationId {

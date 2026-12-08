@@ -2,7 +2,42 @@
 
 use super::FlowTracker;
 use crate::store::FlowStore;
-use netmetrics_core::DegradeReason;
+use antiwire_tuning::FLOW_ATTRIBUTION_REPORT_INTERVAL;
+use netmetrics_core::{AttributionStats, DegradeReason};
+use std::time::Instant;
+
+/// When attribution was last reported at info level, and the counts it showed.
+///
+/// Maintenance runs every few seconds; the report comes at most once per
+/// [`FLOW_ATTRIBUTION_REPORT_INTERVAL`], and only when flows went unowned, the owner
+/// sources disagreed or owner records were dropped since the last one.
+#[derive(Default)]
+pub(super) struct AttributionReport {
+    reported_at: Option<Instant>,
+    counts: [u64; 5],
+}
+
+impl AttributionReport {
+    /// Whether `stats` is to be reported at `now`, remembering it when it is.
+    pub(super) fn due(&mut self, stats: &AttributionStats, now: Instant) -> bool {
+        let counts = [
+            stats.flows_unknown_no_source,
+            stats.flows_unknown_fallback_mode,
+            stats.flows_unknown_outside_namespace,
+            stats.user_pid_disagreements,
+            stats.clock_drops,
+        ];
+        let rested = self
+            .reported_at
+            .is_none_or(|at| now.duration_since(at) >= FLOW_ATTRIBUTION_REPORT_INTERVAL);
+        if !rested || counts == self.counts {
+            return false;
+        }
+        self.reported_at = Some(now);
+        self.counts = counts;
+        true
+    }
+}
 
 impl<S: FlowStore> FlowTracker<S> {
     /// Logs identity telemetry at debug level, so the rate of unresolved
@@ -14,7 +49,7 @@ impl<S: FlowStore> FlowTracker<S> {
             .as_ref()
             .map(|processor| processor.processes().resolution_stats());
         let closed_owners = self.closed_owner_stats();
-        let owner_evidence = netmetrics::owner_evidence_stats();
+        let attribution = netmetrics::attribution_stats();
         let system_folds = self
             .processor
             .as_ref()
@@ -23,38 +58,16 @@ impl<S: FlowStore> FlowTracker<S> {
             ?recovery,
             ?resolution,
             ?closed_owners,
-            ?owner_evidence,
+            ?attribution,
             ?system_folds,
             "flow identity telemetry"
         );
-        // Each flow whose two owner sources disagreed, with both processes,
-        // so the cause can be read off: the other end of a local connection,
-        // a record left by an earlier connection, or a different owner.
-        let now_ms = netmetrics_core::unix_now_ms();
-        for disagreement in netmetrics::take_owner_disagreements() {
-            let event_process = self
-                .processor
-                .as_ref()
-                .and_then(|processor| {
-                    processor
-                        .processes()
-                        .identity_at(disagreement.event_pid, now_ms)
-                })
-                .map(|identity| identity.path)
-                .unwrap_or_default();
-            tracing::debug!(
-                key = ?disagreement.key,
-                loopback = disagreement.key.is_loopback(),
-                event_pid = disagreement.event_pid,
-                event_process,
-                recorded_pid = disagreement.recorded_pid,
-                recorded_process = disagreement.recorded_executable,
-                reversed = disagreement.reversed,
-                record_age_ms = disagreement.record_age_ms,
-                opcode = disagreement.opcode,
-                events = disagreement.events,
-                "flow owner sources disagree"
-            );
+        if self
+            .attribution_report
+            .lock()
+            .due(&attribution, Instant::now())
+        {
+            tracing::info!(?attribution, "flow attribution");
         }
         // Creation-time checks allow one second of skew between event times and
         // process start times; this shows how much of it clock drift uses up.
@@ -177,5 +190,48 @@ pub(super) fn degradation_key(reason: &DegradeReason) -> String {
         }
         DegradeReason::SnapshotOnly { source } => format!("snapshot_only:{source}"),
         DegradeReason::DecodeError { source } => format!("decode_error:{source}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AttributionReport;
+    use antiwire_tuning::FLOW_ATTRIBUTION_REPORT_INTERVAL;
+    use netmetrics_core::AttributionStats;
+    use std::time::Instant;
+
+    #[test]
+    fn attribution_is_reported_once_a_minute_and_only_when_its_failures_changed() {
+        let start = Instant::now();
+        let mut report = AttributionReport::default();
+        let mut stats = AttributionStats::default();
+        stats.flows_process = 10;
+        assert!(!report.due(&stats, start), "nothing went wrong yet");
+
+        stats.flows_unknown_no_source = 1;
+        assert!(report.due(&stats, start));
+        stats.clock_drops = 1;
+        let soon = start + FLOW_ATTRIBUTION_REPORT_INTERVAL / 2;
+        assert!(!report.due(&stats, soon), "a minute has not passed");
+
+        let later = start + FLOW_ATTRIBUTION_REPORT_INTERVAL;
+        assert!(report.due(&stats, later));
+        stats.flows_process = 20;
+        stats.procfs_fd_scans = 5;
+        let after = later + FLOW_ATTRIBUTION_REPORT_INTERVAL;
+        assert!(
+            !report.due(&stats, after),
+            "only successes and scans changed"
+        );
+
+        for failure in [
+            |stats: &mut AttributionStats| stats.flows_unknown_fallback_mode += 1,
+            |stats: &mut AttributionStats| stats.flows_unknown_outside_namespace += 1,
+            |stats: &mut AttributionStats| stats.user_pid_disagreements += 1,
+        ] {
+            failure(&mut stats);
+            let at = report.reported_at.unwrap() + FLOW_ATTRIBUTION_REPORT_INTERVAL;
+            assert!(report.due(&stats, at));
+        }
     }
 }

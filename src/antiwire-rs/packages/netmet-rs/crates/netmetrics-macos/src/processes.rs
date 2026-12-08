@@ -9,10 +9,11 @@ use netmetrics_core::{ProcessIdentity, ProcessInfo};
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashMap;
 
-/// How long a PID found already gone is left alone. More of its packets are usually still
-/// in the capture buffer, and each would otherwise cost a lookup and repeat the report.
+/// How long a process found already gone is left alone. More of its packets are usually
+/// still in the capture buffer, and each would otherwise cost a lookup and repeat the
+/// report.
 const GONE_RETRY_MS: u64 = 1_000;
-/// PIDs remembered as gone at once.
+/// Processes remembered as gone at once.
 const MAX_GONE: usize = 1_024;
 
 /// What the kernel reported about a watched process.
@@ -76,8 +77,9 @@ pub(crate) struct Processes<S> {
     source: S,
     /// Each process, ordered by when it started, so the one that started first makes room.
     known: ExpiringMap<u32, Known, u64>,
-    /// PIDs found already gone, and when to look again.
-    gone: HashMap<u32, u64>,
+    /// Processes found already gone: by PID, the name their packets carried and when to
+    /// look again. A packet under another name is from a later process with the PID.
+    gone: HashMap<u32, (String, u64)>,
     capacity: usize,
 }
 
@@ -110,7 +112,7 @@ impl<S: ProcessSource> Processes<S> {
             || self
                 .gone
                 .get(&pid)
-                .is_some_and(|retry_at| timestamp < *retry_at)
+                .is_some_and(|(name, retry_at)| name == command && timestamp < *retry_at)
     }
 
     /// Reports the process a packet named, the first time it is seen and when its name
@@ -128,6 +130,7 @@ impl<S: ProcessSource> Processes<S> {
             executable: description.executable,
             name: command.to_owned(),
             start_ts: description.start_ts,
+            replaced: false,
         };
         let watched = match self.known.remove(&pid) {
             // exec keeps the PID and the start time: the same process under a new program
@@ -187,6 +190,7 @@ impl<S: ProcessSource> Processes<S> {
                 executable: String::new(),
                 name: command.to_owned(),
                 start_ts: 0,
+                replaced: false,
             };
             sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
                 pid,
@@ -202,8 +206,10 @@ impl<S: ProcessSource> Processes<S> {
         if self.gone.len() >= MAX_GONE {
             self.gone.clear();
         }
-        self.gone
-            .insert(pid, timestamp.saturating_add(GONE_RETRY_MS));
+        self.gone.insert(
+            pid,
+            (command.to_owned(), timestamp.saturating_add(GONE_RETRY_MS)),
+        );
     }
 
     /// Reports the oldest process as stopped when there is no room for another.
@@ -422,6 +428,23 @@ mod tests {
         assert_eq!(
             summary(&events),
             [row(true, 7, "dig", "/usr/bin/dig", 2_000)]
+        );
+    }
+
+    /// The pause after a gone process covers its own late packets, not a later process
+    /// that reuses its PID under another name.
+    #[test]
+    fn a_reused_pid_under_another_name_is_not_taken_for_the_gone_process() {
+        let (sink, events) = EventSink::channel(32);
+        let mut processes = Processes::new(FakeSource::default(), 8);
+        processes.saw(7, "curl", 1_000, &sink);
+        let _ = summary(&events);
+
+        processes.source.run(7, 1_100, "/usr/bin/dig");
+        processes.saw(7, "dig", 1_001, &sink);
+        assert_eq!(
+            summary(&events),
+            [row(true, 7, "dig", "/usr/bin/dig", 1_100)]
         );
     }
 

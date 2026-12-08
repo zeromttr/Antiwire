@@ -164,9 +164,7 @@ impl ProcessTable {
                 .filter(|_| start != 0);
             if let Some(index) = known {
                 let held = &mut generations[index].identity;
-                if !held.executable.contains(['\\', '/'])
-                    || identity.executable.contains(['\\', '/'])
-                {
+                if !held.has_path() || identity.has_path() {
                     *held = identity;
                 }
                 // A creation time learned late for the latest still ends the one before.
@@ -326,6 +324,7 @@ mod tests {
                 executable: format!("/proc/{pid}/exe"),
                 name: format!("p{pid}"),
                 start_ts,
+                replaced: false,
             },
         }
     }
@@ -335,6 +334,7 @@ mod tests {
             executable: executable.to_owned(),
             name: name.to_owned(),
             start_ts,
+            replaced: false,
         }
     }
 

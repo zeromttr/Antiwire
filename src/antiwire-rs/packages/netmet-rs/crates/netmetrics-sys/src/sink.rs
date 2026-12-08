@@ -293,6 +293,7 @@ mod tests {
         BackendEvent::Bytes {
             key: sample_key(),
             pid: 1,
+            unknown: None,
             delta: ByteDelta {
                 sent: 1,
                 received: 0,
@@ -345,6 +346,7 @@ mod tests {
                 ..plain
             },
             pid: 1,
+            unknown: None,
             delta: ByteDelta {
                 sent: 1,
                 received: 0,

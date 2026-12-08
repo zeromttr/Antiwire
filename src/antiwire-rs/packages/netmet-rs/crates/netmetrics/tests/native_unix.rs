@@ -143,7 +143,7 @@ fn elevated_a_connection_is_owned_and_identified_before_it_carries_data() {
                     if key.protocol == Protocol::Tcp
                         && key.local_port == local
                         && key.remote_port == remote
-                        && meta.pid == pid
+                        && meta.owner.pid() == Some(pid)
                         && cookie.is_none_or(|source| {
                             meta.cookie.is_some_and(|cookie| cookie.source == source)
                         }) =>

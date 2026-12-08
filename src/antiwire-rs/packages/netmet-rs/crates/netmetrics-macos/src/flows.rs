@@ -230,6 +230,7 @@ impl KnownFlows {
             sink.emit(BackendEvent::Opened {
                 key,
                 pid: flow.pid,
+                unknown: None,
                 cookie: flow.cookie,
                 timestamp,
             });
@@ -322,6 +323,7 @@ impl KnownFlows {
             sink.emit(BackendEvent::Opened {
                 key: *key,
                 pid: *pid,
+                unknown: None,
                 cookie,
                 timestamp,
             });

@@ -1,12 +1,12 @@
 use super::dns_trace::{DNS_CLIENT_EVENT_IDS, classify_dns_caller};
 use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback};
+#[cfg(target_arch = "x86_64")]
+use super::network::prefer_flow_owner;
 use super::network::{
     CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, DecodedNetwork, NetworkAttribution,
     NetworkClass, PROCESS_REANNOUNCE, ProcessAnnouncements, classify_network_opcode, emit_decoded,
-    tuple_is_reversed,
+    tuple_is_reversed, users_disagree,
 };
-#[cfg(target_arch = "x86_64")]
-use super::network::{OwnerDisagreements, prefer_flow_owner, prefer_flow_owner_for};
 use super::session::{
     EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
     SessionLosses, etw_trace_properties, failed_start_may_own_session, session_losses,
@@ -31,6 +31,7 @@ fn a_flow_owner_identity_is_announced_once_until_it_changes_or_goes_stale() {
             executable: r"C:\app.exe".to_owned(),
             name: "app.exe".to_owned(),
             start_ts,
+            replaced: false,
         },
     };
     let packet = |start_ts| DecodedNetwork {
@@ -80,6 +81,7 @@ fn a_rejected_announcement_is_retried_on_the_next_packet() {
             executable: r"C:\app.exe".to_owned(),
             name: "app.exe".to_owned(),
             start_ts: 10,
+            replaced: false,
         },
     };
     emit_decoded(
@@ -994,51 +996,20 @@ fn etw_buffer_counts_cover_the_memory_asked_for_within_their_bounds() {
     }
 }
 
-/// A flow whose kernel event names another process than the one recorded at
-/// establishment is kept with both, once however many events repeat it, so
-/// the cause can be told from the log.
+/// An event's own PID and the owner recorded for its flow disagree only when both are user
+/// processes, and different ones: the System process sends for others (#27).
 #[test]
-#[cfg(target_arch = "x86_64")]
-fn a_flow_whose_owner_sources_disagree_is_noted_once_with_both_processes() {
-    let key = FlowKey {
-        protocol: Protocol::Tcp,
-        local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)),
-        local_port: 51_777,
-        remote_addr: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)),
-        remote_port: 443,
-    };
-    let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
-    let recorded = Instant::now();
-    cache.lock().expect("cache").insert(
-        key.reverse(),
-        crate::flow_owner::FlowOwner {
-            pid: 4_242,
-            executable: r"C:\apps\other-end.exe".to_owned(),
-            name: "other-end.exe".to_owned(),
-            start_ts: 9,
-        },
-        recorded,
-    );
-    let later = recorded + Duration::from_millis(1_500);
-    // A list of this test's own: the process's one is taken by whoever asks first.
-    let disagreements = OwnerDisagreements::new();
-    let prefer =
-        |event_pid| prefer_flow_owner_for(0, event_pid, &key, None, &cache, &disagreements, later);
-    for _ in 0..3 {
-        let (owner, _) = prefer(7_777);
-        assert_eq!(owner, None, "the event's own PID still stands");
+fn only_two_different_user_processes_disagree_on_a_flows_owner() {
+    assert!(users_disagree(7_777, 4_242));
+    for (event, recorded) in [
+        (4_242, 4_242),
+        (0, 4_242),
+        (4, 4_242),
+        (7_777, 4),
+        (7_777, 0),
+    ] {
+        assert!(!users_disagree(event, recorded), "{event} {recorded}");
     }
-    // An event that agrees with the record is not a disagreement.
-    let _ = prefer(4_242);
-
-    let noted = disagreements.take();
-    assert_eq!(noted.len(), 1, "{noted:?}");
-    let noted = &noted[0];
-    assert_eq!((noted.event_pid, noted.recorded_pid), (7_777, 4_242));
-    assert_eq!(noted.recorded_executable, r"C:\apps\other-end.exe");
-    assert!(noted.reversed, "the record is the other end's");
-    assert_eq!(noted.record_age_ms, 1_500);
-    assert_eq!(noted.events, 3);
 }
 
 /// The regression this guards: the owner lookup falls back to the flow's
@@ -1078,14 +1049,6 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
     let table = Some((21_612, None));
     let (owner, _) = prefer_flow_owner(0, &server_side, table, &cache, now);
     assert_eq!(owner, table, "the socket table still answers for this end");
-
-    let disagreements = OwnerDisagreements::new();
-    let _ = prefer_flow_owner_for(0, 21_612, &server_side, None, &cache, &disagreements, now);
-    assert_eq!(
-        disagreements.take(),
-        [],
-        "two ends with two owners do not disagree"
-    );
 
     // The client's own events still find the client's record.
     let (owner, process) = prefer_flow_owner(0, &server_side.reverse(), None, &cache, now);

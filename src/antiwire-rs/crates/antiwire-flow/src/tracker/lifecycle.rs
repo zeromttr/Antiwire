@@ -11,14 +11,14 @@ use super::FlowTracker;
 use super::{ActiveFlow, AttributionLookup, NameLookup, CLOSED_APP_BYTES_CAP, RECEIVE_BATCH_LIMIT};
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
-use crate::processor::FlowProcessor;
+use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
 use crate::system_services;
 use crate::Result;
 use antiwire_events::CollectorHealth;
 use antiwire_tuning::{FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_INTERVAL, FLOW_MAINTENANCE_INTERVAL};
 use futures_util::FutureExt;
-use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, SocketCookie};
+use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, SocketCookie, UnknownCause};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -173,6 +173,7 @@ impl<S: FlowStore> FlowTracker<S> {
     )]
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
         let observed = Instant::now();
+        let owner_pid = ReportedOwner::of(&meta.owner).pid;
         // Native resolution runs before taking the lifecycle gate. Creation and
         // supersession then exclude only active-flow transaction checkpoints, so
         // a replacement cannot inherit persisted bytes from its previous session.
@@ -204,9 +205,9 @@ impl<S: FlowStore> FlowTracker<S> {
                 // A known non-zero PID is sticky: a later open carrying a different PID is a
                 // different socket reusing the tuple, not a correction. Mirrors `FlowTable`,
                 // with its exception for the System process (see `replaces_system`).
-                let from_system = replaces_system(flow.pid, meta.pid);
-                if meta.pid > 0 && (flow.pid == 0 || from_system) {
-                    flow.pid = meta.pid;
+                let from_system = replaces_system(flow.pid, owner_pid);
+                if owner_pid > 0 && (flow.pid == 0 || from_system) {
+                    flow.pid = owner_pid;
                     flow.process_start_ts = incoming_start_ts;
                     adopted_pid = true;
                 }
@@ -221,7 +222,7 @@ impl<S: FlowStore> FlowTracker<S> {
                 flow.last_seen = now;
                 // Another process's open names another socket on the tuple: its
                 // identity is not this flow's.
-                if same_owner(flow.pid, meta.pid)
+                if same_owner(flow.pid, owner_pid)
                     && !app_path.is_empty()
                     && !app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
                 {
@@ -269,7 +270,9 @@ impl<S: FlowStore> FlowTracker<S> {
                 touch_unknown_state(flow);
                 drop(active);
                 if adopted_pid {
-                    self.port_pid_cache.lock().remember(&resolved_key, meta.pid);
+                    self.port_pid_cache
+                        .lock()
+                        .remember(&resolved_key, owner_pid);
                 }
                 drop(lifecycle);
                 for (key, flow) in retired {
@@ -300,11 +303,11 @@ impl<S: FlowStore> FlowTracker<S> {
 
         let mut flow = ActiveFlow {
             conn_id: self.next_conn_id.fetch_add(1, Ordering::Relaxed),
-            open_pid: meta.pid,
+            open_pid: owner_pid,
             app_id,
             app_path,
             app_name,
-            pid: meta.pid,
+            pid: owner_pid,
             protocol: protocol_label(resolved_key.protocol).to_owned(),
             src_ip: resolved_key.local_addr.to_string(),
             src_port: i32::from(resolved_key.local_port),
@@ -337,8 +340,10 @@ impl<S: FlowStore> FlowTracker<S> {
         let needs_initial_socket_lookup = needs_socket_attribution(&flow);
         self.active.lock().insert(resolved_key, flow);
 
-        if meta.pid > 0 {
-            self.port_pid_cache.lock().remember(&resolved_key, meta.pid);
+        if owner_pid > 0 {
+            self.port_pid_cache
+                .lock()
+                .remember(&resolved_key, owner_pid);
         }
         drop(lifecycle);
         for (key, flow) in retired {
@@ -487,8 +492,7 @@ impl<S: FlowStore> FlowTracker<S> {
         self.on_opened(
             resolved,
             &FlowMeta {
-                pid: 0,
-                process: None,
+                owner: Owner::Unknown(UnknownCause::NoSource),
                 open_ts: 0,
                 cookie: None,
             },
@@ -575,22 +579,22 @@ impl<S: FlowStore> FlowTracker<S> {
         key: &FlowKey,
         meta: &FlowMeta,
     ) -> (ResolvedApplication, Option<u64>) {
+        let owner_pid = ReportedOwner::of(&meta.owner).pid;
         let ResolvedApplication {
             app_id,
             app_path,
             app_name,
             start_ts,
-        } = self
-            .processor
-            .as_ref()
-            .map(|processor| processor.resolve_flow_app(key, meta))
-            .unwrap_or(ResolvedApplication {
-                app_id: i32::try_from(meta.pid).unwrap_or(0),
+        } = self.processor.as_ref().map_or(
+            ResolvedApplication {
+                app_id: i32::try_from(owner_pid).unwrap_or(0),
                 app_path: String::new(),
                 app_name: String::new(),
                 start_ts: 0,
-            });
-        let resolved_start_ts = (meta.pid > 0 && start_ts > 0).then_some(start_ts);
+            },
+            |processor| processor.resolve_flow_app(key, meta),
+        );
+        let resolved_start_ts = (owner_pid > 0 && start_ts > 0).then_some(start_ts);
         let incoming_start_ts = attributable_process_start_ts(meta).or(resolved_start_ts);
         let (app_id, app_path, app_name) = self.normalize_unattributed(app_id, app_path, app_name);
         let application = ResolvedApplication {
@@ -615,9 +619,10 @@ impl<S: FlowStore> FlowTracker<S> {
         meta: &FlowMeta,
     ) -> ActiveFlow {
         flow.attribution_lookup = AttributionLookup::Idle;
-        if replaces_system(flow.pid, meta.pid) {
+        let owner_pid = ReportedOwner::of(&meta.owner).pid;
+        if replaces_system(flow.pid, owner_pid) {
             let (application, start_ts) = self.incoming_application(key, meta);
-            flow.pid = meta.pid;
+            flow.pid = owner_pid;
             flow.process_start_ts = start_ts;
             flow.app_id = application.app_id;
             flow.app_path = application.app_path;
@@ -634,10 +639,10 @@ impl<S: FlowStore> FlowTracker<S> {
             return flow;
         }
 
-        if !same_owner(flow.pid, meta.pid) {
+        if !same_owner(flow.pid, owner_pid) {
             return flow;
         }
-        if flow.pid != 0 && meta.pid == 0 {
+        if flow.pid != 0 && owner_pid == 0 {
             self.try_refresh_attribution(&mut flow, key, true);
             return flow;
         }
@@ -685,14 +690,14 @@ impl<S: FlowStore> FlowTracker<S> {
         } else if app_path.is_empty()
             || app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
         {
-            if flow.pid != 0 || meta.pid == 0 || !is_unknown_attribution(&flow) {
+            if flow.pid != 0 || owner_pid == 0 || !is_unknown_attribution(&flow) {
                 return flow;
             }
             // The close is the first to say which process had the connection,
             // and that process cannot be named now. Who it was is kept all the
             // same: its lifecycle events can name it after the close, and the
             // row is found again by this PID.
-            flow.pid = meta.pid;
+            flow.pid = owner_pid;
             flow.process_start_ts = attributable_process_start_ts(meta);
             if app_id > 0 {
                 // It had an owner, so the row says why that owner is unknown.
@@ -703,8 +708,8 @@ impl<S: FlowStore> FlowTracker<S> {
             return flow;
         }
 
-        let pid = if flow.pid == 0 && meta.pid > 0 {
-            meta.pid
+        let pid = if flow.pid == 0 && owner_pid > 0 {
+            owner_pid
         } else {
             flow.pid
         };

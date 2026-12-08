@@ -7,6 +7,7 @@ use super::FlowProcessor;
 use crate::domain_stats::{executable_key, HintOwner, HintProcess, HintSource};
 use crate::process_resolver::started_after;
 use crate::sanitize;
+use crate::system_services::path_hosts_dns_client;
 
 impl FlowProcessor {
     /// Records a stub answer against the querying process.
@@ -169,14 +170,4 @@ pub(super) struct HintImage {
     pub(super) executable: u64,
     /// When the process started, in Unix epoch milliseconds.
     started_ms: u64,
-}
-
-/// Whether a resolved identity path names a service host running `Dnscache`.
-/// Service hosts are labelled `svchost.exe::<service>[,<service>...]`.
-fn path_hosts_dns_client(path: &str) -> bool {
-    path.rsplit_once("::").is_some_and(|(_, services)| {
-        services
-            .split(',')
-            .any(|service| service.trim().eq_ignore_ascii_case("Dnscache"))
-    })
 }

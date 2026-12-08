@@ -164,7 +164,8 @@ impl Processes {
         let reading = read_process(proc_root, pid, &boot)?;
         // Only when the process read is the one that exec'd, and `exe` still links to the
         // file the exec named: the process can have run another program since, and a later
-        // holder of the PID a hard link of the same file, by another path.
+        // holder of the PID a hard link of the same file, by another path. Never the path of
+        // a replaced program, which names another file or none.
         let runs = |file| {
             fs::metadata(proc_root.join(pid.to_string()).join("exe"))
                 .is_ok_and(|metadata| is_file(&metadata, file))
@@ -172,6 +173,7 @@ impl Processes {
         if let Some(program) = program
             && same_start(exec_start.flatten(), reading.start_ticks) == Some(true)
             && !reading.identity.executable.is_empty()
+            && !reading.identity.replaced
             && runs(program.file)
         {
             self.paths.insert(
@@ -573,6 +575,31 @@ mod tests {
 
             assert_eq!(started_paths(&events), [(7, first)], "exec at {exec_at}");
         }
+    }
+
+    /// The path of a program unlinked while its process ran it now names another file or
+    /// none (D12), so it is never remembered for the program's file.
+    #[test]
+    fn a_replaced_programs_path_is_not_remembered() {
+        let root = proc_root();
+        let (first, _, _) = two_programs(&root);
+        // The kernel's link to an unlinked program, which another file now replaces.
+        let running = format!("{first} (deleted)");
+        fs::write(&running, "running").expect("write running program");
+        let file = executable_file(Path::new(&running));
+        add_process(&root, 7, "prog");
+        link_exe(&root, 7, &running);
+        let (sink, events) = EventSink::channel(16);
+        let mut processes = processes(MAX_FLOWS);
+
+        processes.observe_from(&root, &exec_record(7, "prog", file, &first), 1, &sink);
+        processes.refresh_from(&root, 7, 2, &sink);
+        processes.observe_from(&root, &exec_record(8, "prog", file, &first), 3, &sink);
+        // PID 8 has no /proc entry.
+        processes.refresh_from(&root, 8, 4, &sink);
+        fs::remove_dir_all(&root).expect("remove proc root");
+
+        assert_eq!(started_paths(&events), [(7, first)]);
     }
 
     /// A path under `/proc/self/` or `/proc/thread-self/` names the file of whichever

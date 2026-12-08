@@ -3,6 +3,7 @@
 //! The core contains no OS APIs, async runtime, or packet-capture dependency.
 #![forbid(unsafe_code)]
 
+mod attribution_stats;
 mod clock_lag;
 mod coalescer;
 mod dns;
@@ -29,6 +30,9 @@ pub mod test_support;
 mod time;
 mod types;
 
+pub use attribution_stats::AttributionStats;
+#[doc(hidden)]
+pub use attribution_stats::{ATTRIBUTION, AttributionCounters};
 pub use clock_lag::ClockLag;
 #[doc(hidden)]
 pub use clock_lag::ClockLagGauge;
@@ -71,10 +75,10 @@ pub use socket::{unspecified_address, wildcards_covering};
 #[doc(hidden)]
 pub use tcp_state::TcpState;
 pub use time::unix_now_ms;
-#[doc(hidden)]
-pub use types::FlowRecord;
 pub use types::{
     ByteDelta, CookieSource, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsFlushStats,
-    DnsQueryEvent, DnsResolutionAttribution, FlowEvent, FlowKey, FlowMeta, OwnerDisagreement,
-    OwnerEvidenceStats, ProcessIdentity, ProcessInfo, Protocol, SocketCookie,
+    DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol,
+    SocketCookie, UnknownCause,
 };
+#[doc(hidden)]
+pub use types::{DnsQueryObservation, FlowRecord};

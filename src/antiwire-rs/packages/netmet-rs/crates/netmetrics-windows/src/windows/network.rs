@@ -7,15 +7,14 @@ use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
 use ferrisetw::schema_locator::SchemaLocator;
 use netmetrics_core::{
-    ByteDelta, ClockLag, ClockLagGauge, FlowKey, OwnerDisagreement, OwnerEvidenceStats,
-    ProcessIdentity, ProcessInfo, Protocol, WINDOWS_SYSTEM_PID as SYSTEM_PID,
-    expiring_map::ExpiringMap, unix_now_ms,
+    ATTRIBUTION, AttributionCounters, ByteDelta, ClockLag, ClockLagGauge, FlowKey, ProcessIdentity,
+    ProcessInfo, Protocol, WINDOWS_SYSTEM_PID as SYSTEM_PID, expiring_map::ExpiringMap,
+    unix_now_ms,
 };
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -55,104 +54,6 @@ pub(super) fn classify_network_opcode(protocol: Protocol, opcode: u8) -> Option<
         (Protocol::Tcp, 12 | 15 | 16 | 18) => Some(NetworkClass::Open { protocol, ipv6 }),
         (Protocol::Tcp, 13) => Some(NetworkClass::Close { protocol, ipv6 }),
         _ => None,
-    }
-}
-
-/// Which of an event's two owner sources were present, and whether they agreed.
-#[derive(Clone, Copy)]
-enum OwnerEvidence {
-    Agree,
-    Disagree,
-    DisagreeEventSystem,
-    EventOnly,
-    RecordedOnly,
-    Neither,
-    Unowned,
-}
-
-static OWNER_EVIDENCE: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-
-fn count_owner_evidence(evidence: OwnerEvidence) {
-    OWNER_EVIDENCE[evidence as usize].fetch_add(1, Ordering::Relaxed);
-}
-
-/// Flows whose owner sources disagreed, kept until they are taken. Past
-/// this, further flows are counted in [`OwnerEvidenceStats`] only.
-const DISAGREEMENT_CAP: usize = 128;
-
-/// The flows whose owner sources disagreed since they were last taken. The process has
-/// one, [`DISAGREEMENTS`]; a test that reads what it noted has its own.
-pub(super) struct OwnerDisagreements(Mutex<Vec<OwnerDisagreement>>);
-
-static DISAGREEMENTS: OwnerDisagreements = OwnerDisagreements::new();
-
-/// Takes the flows whose kernel events carried a PID other than the owner
-/// recorded at establishment, seen since the last call.
-#[must_use]
-pub fn take_owner_disagreements() -> Vec<OwnerDisagreement> {
-    DISAGREEMENTS.take()
-}
-
-impl OwnerDisagreements {
-    pub(super) const fn new() -> Self {
-        Self(Mutex::new(Vec::new()))
-    }
-
-    pub(super) fn take(&self) -> Vec<OwnerDisagreement> {
-        std::mem::take(
-            &mut *self
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
-    fn note(
-        &self,
-        key: &FlowKey,
-        event_pid: u32,
-        found: &crate::flow_owner::FoundOwner,
-        opcode: u8,
-    ) {
-        let mut seen = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let same = |noted: &&mut OwnerDisagreement| {
-            noted.key == *key
-                && noted.event_pid == event_pid
-                && noted.recorded_pid == found.owner.pid
-        };
-        if let Some(noted) = seen.iter_mut().find(same) {
-            noted.events += 1;
-        } else if seen.len() < DISAGREEMENT_CAP {
-            seen.push(OwnerDisagreement {
-                key: *key,
-                event_pid,
-                recorded_pid: found.owner.pid,
-                recorded_executable: found.owner.executable.clone(),
-                reversed: found.reversed,
-                record_age_ms: u64::try_from(found.age.as_millis()).unwrap_or(u64::MAX),
-                opcode,
-                events: 1,
-            });
-        }
-    }
-}
-
-/// Where the owner of each kernel network event came from since the process
-/// started, and how the sources compared.
-#[must_use]
-pub fn owner_evidence_stats() -> OwnerEvidenceStats {
-    let load = |evidence: OwnerEvidence| OWNER_EVIDENCE[evidence as usize].load(Ordering::Relaxed);
-    OwnerEvidenceStats {
-        agree: load(OwnerEvidence::Agree),
-        disagree: load(OwnerEvidence::Disagree),
-        disagree_event_system: load(OwnerEvidence::DisagreeEventSystem),
-        event_only: load(OwnerEvidence::EventOnly),
-        recorded_only: load(OwnerEvidence::RecordedOnly),
-        neither: load(OwnerEvidence::Neither),
-        unowned: load(OwnerEvidence::Unowned),
     }
 }
 
@@ -267,9 +168,6 @@ impl ConnIdCache {
             };
             self.entries.insert(connid, entry, expires_at);
         }
-        if pid == 0 {
-            count_owner_evidence(OwnerEvidence::Unowned);
-        }
         NetworkAttribution { pid, cookie }
     }
 }
@@ -292,37 +190,13 @@ pub(super) struct DecodedNetwork {
     pub(super) process: Option<ProcessInfo>,
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+/// The owner of the flow `key` for an event that carried `payload_pid`, given `snapshot`,
+/// the socket table's owner, and what the flow listener recorded in `flow_owners`.
 pub(super) fn prefer_flow_owner(
     payload_pid: u32,
     key: &FlowKey,
     snapshot: Option<(u32, Option<netmetrics_core::SocketCookie>)>,
     flow_owners: &Mutex<crate::flow_owner::FlowOwnerCache>,
-    now: Instant,
-) -> (
-    Option<(u32, Option<netmetrics_core::SocketCookie>)>,
-    Option<ProcessInfo>,
-) {
-    prefer_flow_owner_for(
-        0,
-        payload_pid,
-        key,
-        snapshot,
-        flow_owners,
-        &OwnerDisagreements::new(),
-        now,
-    )
-}
-
-/// [`prefer_flow_owner`] for an event of kernel type `opcode`, which is noted in
-/// `disagreements` when the event's PID and the recorded owner disagree.
-pub(super) fn prefer_flow_owner_for(
-    opcode: u8,
-    payload_pid: u32,
-    key: &FlowKey,
-    snapshot: Option<(u32, Option<netmetrics_core::SocketCookie>)>,
-    flow_owners: &Mutex<crate::flow_owner::FlowOwnerCache>,
-    disagreements: &OwnerDisagreements,
     now: Instant,
 ) -> (
     Option<(u32, Option<netmetrics_core::SocketCookie>)>,
@@ -337,20 +211,11 @@ pub(super) fn prefer_flow_owner_for(
         // other end. It is no evidence of who owns this end, and no rival to the event's
         // own PID.
         .filter(|found| !(found.reversed && key.stays_on_host()));
-    match (payload_pid, found.as_ref()) {
-        (0, Some(_)) => count_owner_evidence(OwnerEvidence::RecordedOnly),
-        (0, None) => count_owner_evidence(OwnerEvidence::Neither),
-        (_, None) => count_owner_evidence(OwnerEvidence::EventOnly),
-        (event, Some(found)) if event == found.owner.pid => {
-            count_owner_evidence(OwnerEvidence::Agree);
-        }
-        (event, Some(found)) => {
-            count_owner_evidence(OwnerEvidence::Disagree);
-            if event == SYSTEM_PID {
-                count_owner_evidence(OwnerEvidence::DisagreeEventSystem);
-            }
-            disagreements.note(key, event, found, opcode);
-        }
+    if found
+        .as_ref()
+        .is_some_and(|found| users_disagree(payload_pid, found.owner.pid))
+    {
+        AttributionCounters::count(&ATTRIBUTION.user_pid_disagreements);
     }
     let flow = found.map(|found| found.owner);
     // The System process sends for others, so a user owner FLOW recorded wins over it (#27).
@@ -388,6 +253,14 @@ pub(super) fn prefer_flow_owner_for(
         ),
         _ => (snapshot, None),
     }
+}
+
+/// Whether an event's own PID and the owner the flow listener recorded for its flow are two
+/// different user processes. The System process sends for others, so it differing is no
+/// disagreement (#27).
+pub(super) fn users_disagree(event_pid: u32, recorded_pid: u32) -> bool {
+    let user = |pid| pid != 0 && pid != SYSTEM_PID;
+    user(event_pid) && user(recorded_pid) && event_pid != recorded_pid
 }
 
 pub(super) fn decode_network_event(
@@ -440,15 +313,7 @@ pub(super) fn decode_network_event(
             .map(|owner| (owner.pid, Some(owner.cookie()))),
     };
     let now = Instant::now();
-    let (owner, process) = prefer_flow_owner_for(
-        record.opcode(),
-        payload_pid,
-        &key,
-        snapshot,
-        flow_owners,
-        &DISAGREEMENTS,
-        now,
-    );
+    let (owner, process) = prefer_flow_owner(payload_pid, &key, snapshot, flow_owners, now);
     let attribution = connids.observe(parse_connid(&parser), &key, payload_pid, owner, now);
     let pid = attribution.pid;
 
@@ -456,6 +321,7 @@ pub(super) fn decode_network_event(
         NetworkClass::Open { .. } => BackendEvent::Opened {
             key,
             pid,
+            unknown: None,
             cookie: attribution.cookie,
             timestamp,
         },
@@ -484,6 +350,7 @@ pub(super) fn decode_network_event(
             BackendEvent::Bytes {
                 key,
                 pid,
+                unknown: None,
                 delta,
                 timestamp,
                 cookie: attribution.cookie,

@@ -1,6 +1,7 @@
 use super::*;
 use crate::domain_stats::executable_key;
 use crate::system_services;
+use crate::test_support::owner;
 use antiwire_events::NotificationHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_secrets::UnixSecureFileKeyProvider;
@@ -46,7 +47,7 @@ fn sample_key() -> FlowKey {
 /// every answer also feeds, can name a connection that opens now.
 fn expired_shared_answer(query: &str, answers: Vec<String>) -> FlowEvent {
     FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Shared,
+        attribution: crate::test_support::owner(0, None),
         query: query.to_owned(),
         answers,
         ttl_ms: 1_000,
@@ -237,7 +238,7 @@ fn dns_resolution_updates_cache_for_enrichment() {
         u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
             .unwrap_or(0);
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "example.com".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -292,7 +293,7 @@ fn shared_dns_hint_is_labeled_as_inferred() {
             .unwrap_or(0);
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Shared,
+        attribution: crate::test_support::owner(0, None),
         query: "shared.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -308,8 +309,8 @@ fn shared_dns_hint_is_labeled_as_inferred() {
 #[test]
 fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
     for attribution in [
-        DnsResolutionAttribution::Process(1234),
-        DnsResolutionAttribution::Shared,
+        crate::test_support::owner(1234, None),
+        crate::test_support::owner(0, None),
     ] {
         let dir = tempdir().expect("tempdir");
         let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
@@ -330,7 +331,7 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
                 .unwrap_or(0);
         for query in ["first.example", "second.example"] {
             processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-                attribution,
+                attribution: attribution.clone(),
                 query: query.to_owned(),
                 answers: vec![key.remote_addr.to_string()],
                 ttl_ms: 60_000,
@@ -364,7 +365,7 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
             .unwrap_or(0)
             .saturating_sub(100);
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "discarded.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -372,7 +373,7 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
     });
     for index in 0..10 {
         processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-            attribution: DnsResolutionAttribution::Process(1234),
+            attribution: crate::test_support::owner(1234, None),
             query: format!("short-{index}.example"),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 1,
@@ -383,7 +384,7 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
     processor.flush_dns_cache();
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "retained.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -412,7 +413,7 @@ fn process_hint_wins_over_persistent_inference() {
             .unwrap_or(0);
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "live.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -447,7 +448,7 @@ fn shared_hint_wins_over_persistent_inference() {
             .unwrap_or(0);
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Shared,
+        attribution: crate::test_support::owner(0, None),
         query: "shared.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -608,7 +609,7 @@ fn dns_hint_uses_native_ttl_and_observation_time() {
     let key = sample_key();
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "short.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 50,
@@ -947,7 +948,7 @@ fn dns_metadata_hints_are_sanitized_before_they_are_cached() {
             .unwrap_or(0);
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "hint\nforged.example".to_owned(),
         answers: vec![ip.to_string()],
         ttl_ms: 60_000,
@@ -1010,8 +1011,7 @@ fn dhcp_server_key() -> FlowKey {
 
 fn ownerless_meta() -> FlowMeta {
     FlowMeta {
-        pid: 0,
-        process: None,
+        owner: owner(0, None),
         open_ts: 0,
         cookie: None,
     }
@@ -1019,12 +1019,15 @@ fn ownerless_meta() -> FlowMeta {
 
 fn app_meta(pid: u32, executable: &str, name: &str) -> FlowMeta {
     FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            executable: executable.to_owned(),
-            name: name.to_owned(),
-            start_ts: 0,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                executable: executable.to_owned(),
+                name: name.to_owned(),
+                start_ts: 0,
+                replaced: false,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
     }
@@ -1032,16 +1035,19 @@ fn app_meta(pid: u32, executable: &str, name: &str) -> FlowMeta {
 
 fn verified_dhcp_meta(pid: u32, start_ts: u64) -> FlowMeta {
     FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            // The SCM-derived `::Dhcp` identity is deliberately supplied
-            // by the seeded cache below. An explicit decorated metadata
-            // path would be normalized as a plain svchost identity before
-            // the system allowlist sees it.
-            executable: String::new(),
-            name: String::new(),
-            start_ts,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                // The SCM-derived `::Dhcp` identity is deliberately supplied
+                // by the seeded cache below. An explicit decorated metadata
+                // path would be normalized as a plain svchost identity before
+                // the system allowlist sees it.
+                executable: String::new(),
+                name: String::new(),
+                start_ts,
+                replaced: false,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
     }
@@ -1342,8 +1348,7 @@ fn system_disabled_mode_counts_without_folding() {
 fn system_never_folds_daemon_pid() {
     let (_dir, _, _, _, processor) = system_test_fixture();
     let meta = FlowMeta {
-        pid: std::process::id(),
-        process: None,
+        owner: owner(std::process::id(), None),
         open_ts: 0,
         cookie: None,
     };
@@ -1361,8 +1366,7 @@ fn system_pid_four_returns_system_without_further_rule() {
     let before = processor.system_attribution_stats();
 
     let meta = FlowMeta {
-        pid: 4,
-        process: None,
+        owner: owner(4, None),
         open_ts: 0,
         cookie: None,
     };
@@ -1375,18 +1379,6 @@ fn system_pid_four_returns_system_without_further_rule() {
     let after = processor.system_attribution_stats();
     assert!(after.matched > before.matched);
     assert!(after.no_rule > before.no_rule);
-}
-
-#[test]
-fn system_pid_zero_with_process_evidence_resolves_by_path() {
-    let (_dir, _, _, _, processor) = system_test_fixture();
-    let (app_path, app_name) = user_app();
-    let meta = app_meta(0, app_path, app_name);
-    let (app_id, resolved_path, resolved_name) =
-        processor.resolve_flow_app_inner(true, system_services::windows(), &dhcp_key(), &meta);
-    assert!(app_id > 0);
-    assert_eq!(resolved_path, app_path);
-    assert_eq!(resolved_name, app_name);
 }
 
 /// How [`FlakyDomainStore`] answers the writes it can break.
@@ -1720,13 +1712,12 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = std::process::id();
     let meta = FlowMeta {
-        pid,
-        process: None,
+        owner: owner(pid, None),
         open_ts: 0,
         cookie: None,
     };
 
-    let connection = processor.resolve_app(pid, &meta);
+    let connection = processor.resolve_app(&meta);
     let now_ms = netmetrics_core::unix_now_ms();
     let image = processor.hint_image(pid, now_ms);
 
@@ -1753,7 +1744,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
     let now_ms = netmetrics_core::unix_now_ms();
     // Asked two minutes ago, with an answer good for one second.
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "cached.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 1_000,
@@ -1804,7 +1795,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
     let now_ms = netmetrics_core::unix_now_ms();
     let hint = |pid: u32, query: &str, observed_at| {
         processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-            attribution: DnsResolutionAttribution::Process(pid),
+            attribution: crate::test_support::owner(pid, None),
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 300_000,
@@ -1872,9 +1863,9 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
             observed_at,
         });
     };
-    let own = DnsResolutionAttribution::Process(1234);
-    hint(own, "first.example", now_ms - 120_000);
-    hint(own, "second.example", now_ms - 110_000);
+    let own = crate::test_support::owner(1234, None);
+    hint(own.clone(), "first.example", now_ms - 120_000);
+    hint(own.clone(), "second.example", now_ms - 110_000);
     // The name, and whether evidence arriving now could still change it.
     let name = |pid: u32, opened_at| {
         let mut log = closed_log(&key, 1234, "app.exe", "");
@@ -1907,7 +1898,7 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
     );
 
     // A name asked for just before the opening is a guess, final the same way.
-    hint(own, "just-asked.example", now_ms - 60_100);
+    hint(own.clone(), "just-asked.example", now_ms - 60_100);
     assert_eq!(
         name(1234, now_ms - 60_000),
         ("just-asked.example (inferred)".to_owned(), false)
@@ -1916,12 +1907,12 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
     // Competing hints no process is known for are not the last word: the
     // connection's own process may yet be heard from.
     hint(
-        DnsResolutionAttribution::Shared,
+        crate::test_support::owner(0, None),
         "shared.example",
         now_ms - 120_000,
     );
     hint(
-        DnsResolutionAttribution::Shared,
+        crate::test_support::owner(0, None),
         "shared-too.example",
         now_ms - 110_000,
     );
@@ -1929,7 +1920,7 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
 
     // A confirmed name is final, once every hint from its opening is in.
     hint(
-        DnsResolutionAttribution::Process(4321),
+        crate::test_support::owner(4321, None),
         "own.example",
         now_ms - 60_100,
     );
@@ -2212,6 +2203,7 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
             executable: BROWSER.to_owned(),
             name: "browser.exe".to_owned(),
             start_ts: started_at,
+            replaced: false,
         },
     }));
     assert_eq!(
@@ -2248,7 +2240,7 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
     let now_ms = netmetrics_core::unix_now_ms();
     let hint = |query: &str, observed_at| {
         processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-            attribution: DnsResolutionAttribution::Process(1234),
+            attribution: crate::test_support::owner(1234, None),
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 5_000,
@@ -2380,32 +2372,31 @@ async fn a_process_created_after_the_flow_opened_is_not_its_owner() {
     // before it started belonged to whichever process held the PID then.
     let pid = std::process::id();
     let meta = |open_ts| FlowMeta {
-        pid,
-        process: None,
+        owner: owner(pid, None),
         open_ts,
         cookie: None,
     };
     let now_ms = u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
         .expect("after the epoch");
 
-    let current = processor.resolve_app(pid, &meta(now_ms));
+    let current = processor.resolve_app(&meta(now_ms));
     assert!(current.app_id > 0, "the live holder owns a flow opened now");
     assert!(current.start_ts > 0 && current.start_ts <= now_ms);
-    let unknown_open = processor.resolve_app(pid, &meta(0));
+    let unknown_open = processor.resolve_app(&meta(0));
     assert_eq!(
         unknown_open.app_id, current.app_id,
         "no open time, no check"
     );
 
     // The process that held the PID when the flow opened has exited (#25).
-    let earlier = processor.resolve_app(pid, &meta(current.start_ts - 60_000));
+    let earlier = processor.resolve_app(&meta(current.start_ts - 60_000));
     assert_eq!(
         (earlier.app_id, earlier.app_path, earlier.app_name),
         processor.app_resolver.unknown_exited()
     );
     // Within the one second of clock skew creation-time checks allow, the
     // live holder is still accepted.
-    let skewed = processor.resolve_app(pid, &meta(current.start_ts - 500));
+    let skewed = processor.resolve_app(&meta(current.start_ts - 500));
     assert_eq!(skewed.app_id, current.app_id);
 }
 
@@ -2431,6 +2422,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
                 executable: executable.to_owned(),
                 name: name.to_owned(),
                 start_ts: started_at,
+                replaced: false,
             },
         }));
         processor.handle_event(&FlowEvent::ProcessStopped {

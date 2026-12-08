@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::owner;
 
 const LATE_PATH: &str = if cfg!(windows) {
     r"C:\apps\late-image.exe"
@@ -34,8 +35,7 @@ fn ownerless_close_can_recover_the_original_verified_process_instance() {
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            pid: 0,
-            process: None,
+            owner: owner(0, None),
             open_ts: 0,
             cookie: None,
         },
@@ -93,8 +93,7 @@ fn closed_placeholder_recovers_exact_record_without_recounting_bytes() {
         tracker.handle_event(&FlowEvent::Closed(
             key,
             FlowMeta {
-                pid,
-                process: None,
+                owner: owner(pid, None),
                 open_ts: 0,
                 cookie: None,
             },
@@ -148,8 +147,7 @@ fn closed_placeholder_never_recovers_from_a_different_process_instance() {
         tracker.handle_event(&FlowEvent::Closed(
             key,
             FlowMeta {
-                pid,
-                process: None,
+                owner: owner(pid, None),
                 open_ts: 0,
                 cookie: None,
             },
@@ -182,8 +180,7 @@ fn closed_identity_queue_expires_candidates_and_evicts_oldest_at_capacity() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 914_001,
-            process: None,
+            owner: owner(914_001, None),
             open_ts: 0,
             cookie: None,
         },
@@ -216,8 +213,7 @@ fn a_process_closing_again_after_recovery_keeps_its_new_candidate() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 915_001,
-            process: None,
+            owner: owner(915_001, None),
             open_ts: 0,
             cookie: None,
         },
@@ -272,8 +268,7 @@ fn tracker_with_store() -> TrackerWithStore {
 /// Metadata naming `pid`, and nothing of its process, for a flow opened at `open_ts`.
 fn pid_only(pid: u32, open_ts: u64) -> FlowMeta {
     FlowMeta {
-        pid,
-        process: None,
+        owner: owner(pid, None),
         open_ts,
         cookie: None,
     }
@@ -627,11 +622,15 @@ fn a_later_process_does_not_date_a_connection_opened_before_it_started() {
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            process: Some(ProcessIdentity {
-                executable: LATE_PATH.to_owned(),
-                name: "late-image.exe".to_owned(),
-                start_ts: opened_at - 1_000,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: LATE_PATH.to_owned(),
+                    name: "late-image.exe".to_owned(),
+                    start_ts: opened_at - 1_000,
+                    replaced: false,
+                }),
+            ),
             ..pid_only(pid, opened_at)
         },
     ));
@@ -666,11 +665,15 @@ fn asking_about_an_earlier_process_keeps_what_is_known_of_the_current_one() {
     tracker.handle_event(&FlowEvent::Opened(
         delayed,
         FlowMeta {
-            process: Some(ProcessIdentity {
-                executable: String::new(),
-                name: String::new(),
-                start_ts: opened_at - 60_000,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: String::new(),
+                    name: String::new(),
+                    start_ts: opened_at - 60_000,
+                    replaced: false,
+                }),
+            ),
             ..pid_only(pid, opened_at - 50_000)
         },
     ));

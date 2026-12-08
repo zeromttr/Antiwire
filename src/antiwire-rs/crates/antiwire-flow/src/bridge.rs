@@ -197,7 +197,8 @@ impl FlowConsumer for BridgeConsumer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netmetrics_core::{ByteDelta, DnsResolutionAttribution, FlowKey, FlowMeta, Protocol};
+    use crate::test_support::owner;
+    use netmetrics_core::{ByteDelta, FlowKey, FlowMeta, Protocol};
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
@@ -254,7 +255,7 @@ mod tests {
         consumer.pending_bytes.insert(key, delta);
         consumer.pending_bytes.insert(other, delta);
         consumer.forward(FlowEvent::DnsResolvedWithMetadata {
-            attribution: DnsResolutionAttribution::Process(42),
+            attribution: crate::test_support::owner(42, None),
             query: "example.test".to_owned(),
             answers: vec!["1.1.1.1".to_owned()],
             ttl_ms: 60_000,
@@ -268,8 +269,7 @@ mod tests {
         consumer.forward(FlowEvent::Opened(
             key,
             FlowMeta {
-                pid: 42,
-                process: None,
+                owner: owner(42, None),
                 open_ts: 0,
                 cookie: None,
             },
@@ -303,8 +303,7 @@ mod tests {
             consumer.forward(FlowEvent::Opened(
                 key,
                 FlowMeta {
-                    pid: 4242,
-                    process: None,
+                    owner: owner(4242, None),
                     open_ts: 1,
                     cookie: None,
                 },
@@ -360,8 +359,7 @@ mod tests {
             consumer.forward(FlowEvent::Opened(
                 key,
                 FlowMeta {
-                    pid: 4242,
-                    process: None,
+                    owner: owner(4242, None),
                     open_ts: 1,
                     cookie: None,
                 },
@@ -401,8 +399,7 @@ mod tests {
             remote_port: 443,
         };
         let meta = FlowMeta {
-            pid: 7,
-            process: None,
+            owner: owner(7, None),
             open_ts: 1,
             cookie: None,
         };

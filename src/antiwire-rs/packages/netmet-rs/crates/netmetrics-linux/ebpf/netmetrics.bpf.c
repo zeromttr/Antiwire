@@ -12,7 +12,7 @@
 #define NETMETRICS_MAGIC 0x31544d4e
 // The loader accepts this version only (netmetrics_sys, wire.rs): a change to a
 // record's layout changes the version and the decoder together.
-#define NETMETRICS_VERSION 4
+#define NETMETRICS_VERSION 5
 #define FLOW_OPEN 1
 #define FLOW_CLOSE 2
 #define FLOW_SENT 3
@@ -32,6 +32,9 @@
 #define TCP_CLOSE_WAIT_VALUE 8
 // include/linux/sched.h: the task is a kernel thread.
 #define PF_KTHREAD_VALUE 0x00200000
+// wire_flow_record.flags: the running process is outside the loader's PID namespace, so
+// the record names it with PID zero.
+#define FLAG_OUTSIDE_NAMESPACE 1
 // How long a socket's unchanged owner goes unrepeated. Well inside the
 // userspace history retention, so a live owner never ages out.
 #define OWNER_REFRESH_NS (10ULL * 1000 * 1000 * 1000)
@@ -51,8 +54,9 @@ struct wire_flow_record {
     __u8 remote_addr[16];
     // Socket cookie, or zero when the kernel has not assigned one (see socket_cookie).
     __u64 cookie;
-    // skc_bound_dev_if, or zero when the socket is unbound.
-    __u32 ifindex;
+    // FLAG_OUTSIDE_NAMESPACE, or zero.
+    __u8 flags;
+    __u8 reserved[3];
 } __attribute__((packed));
 
 // A process changing its program or ending, in the same ring as the flow records and
@@ -88,13 +92,16 @@ volatile const __u64 LOADER_PIDNS_DEV = 0;
 volatile const __u64 LOADER_PIDNS_INO = 0;
 
 // The running process's PID as the loader sees it in /proc, or zero for a process outside
-// the loader's PID namespace, which /proc there does not list at all.
-static __always_inline __u32 current_pid(void)
+// the loader's PID namespace, which /proc there does not list at all; `flags` then takes
+// FLAG_OUTSIDE_NAMESPACE.
+static __always_inline __u32 current_pid(__u8 *flags)
 {
     if (LOADER_PIDNS_INO) {
         struct bpf_pidns_info ns = {};
-        if (bpf_get_ns_current_pid_tgid(LOADER_PIDNS_DEV, LOADER_PIDNS_INO, &ns, sizeof(ns)))
+        if (bpf_get_ns_current_pid_tgid(LOADER_PIDNS_DEV, LOADER_PIDNS_INO, &ns, sizeof(ns))) {
+            *flags |= FLAG_OUTSIDE_NAMESPACE;
             return 0;
+        }
         return ns.tgid;
     }
     return bpf_get_current_pid_tgid() >> 32;
@@ -102,13 +109,14 @@ static __always_inline __u32 current_pid(void)
 
 // The running task as the owner of a socket it uses: its PID, or zero for a kernel thread.
 // A kernel thread uses sockets for the kernel (NFS, SMB, iSCSI, NVMe/TCP, a workqueue
-// reading for kTLS or sockmap), and is never a process that owns one.
-static __always_inline __u32 task_owner_pid(void)
+// reading for kTLS or sockmap), and is never a process that owns one. It is checked first:
+// whatever namespace it is in, it is no process outside the loader's.
+static __always_inline __u32 task_owner_pid(__u8 *flags)
 {
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     if (BPF_CORE_READ(task, flags) & PF_KTHREAD_VALUE)
         return 0;
-    return current_pid();
+    return current_pid(flags);
 }
 
 // The other end of a datagram, as a sockaddr or the datagram's own headers name it: the IP
@@ -199,6 +207,8 @@ struct {
 // records without an owner, and lets its repeated owner records through the throttle.
 struct owner_seen {
     __u32 pid;
+    // The record's flags: why `pid` is zero.
+    __u8 flags;
     __be16 local_port;
     __u8 local_addr[16];
     __u64 emitted_at;
@@ -385,12 +395,11 @@ static __always_inline int fill_from_sock(
 ) {
     __u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
     record->protocol = protocol;
-    record->pid = task_owner_pid();
+    record->pid = task_owner_pid(&record->flags);
     record->timestamp = bpf_ktime_get_ns();
     // Never reused for the lifetime of the boot, so a changed cookie on an unchanged
     // tuple is proof of a new socket.
     record->cookie = socket_cookie(sk);
-    record->ifindex = BPF_CORE_READ(sk, __sk_common.skc_bound_dev_if);
     record->local_port = socket_local_port(sk);
     record->remote_port = BPF_CORE_READ(sk, __sk_common.skc_dport);
 
@@ -430,19 +439,23 @@ static __always_inline int same_local_address(
 }
 
 // Whether connect, accept or a send recorded an owner for `sk` in SEND_OWNERS, and if so
-// sets `pid` to it: the process last seen using `sk` from one of its own system calls. That
-// owner is 0 for a socket only the kernel uses (NFS, SMB, iSCSI, NVMe/TCP), which is still
-// an owner recorded: the task running when such a socket is processed is not its owner.
+// sets `pid` and `flags` to it: the process last seen using `sk` from one of its own system
+// calls. That owner is 0 for a socket only the kernel uses (NFS, SMB, iSCSI, NVMe/TCP),
+// which is still an owner recorded: the task running when such a socket is processed is not
+// its owner. It is 0 with FLAG_OUTSIDE_NAMESPACE for a process outside the loader's PID
+// namespace.
 static __always_inline int recorded_owner(
     struct sock *sk,
     const struct wire_flow_record *record,
-    __u32 *pid
+    __u32 *pid,
+    __u8 *flags
 ) {
     __u64 socket = (__u64)sk;
     struct owner_seen *seen = bpf_map_lookup_elem(&SEND_OWNERS, &socket);
     if (!seen || !same_local_address(seen, record))
         return 0;
     *pid = seen->pid;
+    *flags = seen->flags;
     return 1;
 }
 
@@ -501,8 +514,11 @@ static __always_inline int emit_socket(
     }
     if (owner != OWNER_TASK) {
         __u32 recorded = 0;
-        if (recorded_owner(sk, record, &recorded) || owner == OWNER_RECORDED)
+        __u8 recorded_flags = 0;
+        if (recorded_owner(sk, record, &recorded, &recorded_flags) || owner == OWNER_RECORDED) {
             record->pid = recorded;
+            record->flags = recorded_flags;
+        }
     }
     if (peer)
         overlay_peer(record, peer);
@@ -528,11 +544,13 @@ static __always_inline void emit_owner(struct sock *sk, __u8 protocol)
     __u64 socket = (__u64)sk;
     struct owner_seen *seen = bpf_map_lookup_elem(&SEND_OWNERS, &socket);
     if (seen && same_local_address(seen, &record)) {
-        if (seen->pid == record.pid && started_at - seen->emitted_at < OWNER_REFRESH_NS)
+        if (seen->pid == record.pid && seen->flags == record.flags
+            && started_at - seen->emitted_at < OWNER_REFRESH_NS)
             return;
         // A kernel thread sending on a process's socket (kTLS, sockmap) is no new owner,
-        // and would leave the socket's later records with none.
-        if (record.pid == 0 && seen->pid != 0)
+        // and would leave the socket's later records with none, or without the reason a
+        // process outside the loader's PID namespace has none.
+        if (record.pid == 0 && (seen->pid != 0 || (seen->flags && !record.flags)))
             return;
     }
     // The owner is not remembered either, so the next call on the socket emits it again.
@@ -542,6 +560,7 @@ static __always_inline void emit_owner(struct sock *sk, __u8 protocol)
     }
     struct owner_seen next = {
         .pid = record.pid,
+        .flags = record.flags,
         .local_port = record.local_port,
         .emitted_at = started_at,
     };
@@ -896,7 +915,10 @@ static __always_inline int emit_process(
     struct wire_process_record *record = reserve_record(sizeof(*record), kind);
     if (!record)
         return 0;
-    record->pid = current_pid();
+    // A process outside the loader's PID namespace is reported with PID zero, which names
+    // no process the loader tracks. Only flow records carry why.
+    __u8 outside = 0;
+    record->pid = current_pid(&outside);
     record->timestamp = bpf_ktime_get_ns();
     // /proc/<pid> describes the thread group leader, whichever thread is running.
     record->start_boottime = BPF_CORE_READ(task, group_leader, start_boottime);

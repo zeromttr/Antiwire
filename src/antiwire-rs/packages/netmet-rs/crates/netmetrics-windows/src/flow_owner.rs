@@ -3,7 +3,9 @@
 //! Kernel ETW often omits the payload PID. A connect-time owner, keyed by the
 //! 5-tuple, fills that gap before the socket disappears from the owner tables.
 
-use std::time::{Duration, Instant};
+#[cfg(target_arch = "x86_64")]
+use std::time::Duration;
+use std::time::Instant;
 
 use netmetrics_core::{FlowKey, ProcessIdentity, ProcessInfo, expiring_map::ExpiringMap};
 
@@ -43,6 +45,7 @@ impl FlowOwner {
                 executable: self.executable.clone(),
                 name: self.name.clone(),
                 start_ts: self.start_ts,
+                replaced: false,
             },
         })
     }
@@ -51,8 +54,7 @@ impl FlowOwner {
 /// Bounded `5-tuple -> owner` memory shared by the flow listener and ETW decode.
 #[derive(Debug)]
 pub(crate) struct FlowOwnerCache {
-    /// Each owner with the time it was recorded.
-    entries: ExpiringMap<FlowKey, (FlowOwner, Instant)>,
+    entries: ExpiringMap<FlowKey, FlowOwner>,
 }
 
 impl Default for FlowOwnerCache {
@@ -70,8 +72,6 @@ pub(crate) struct FoundOwner {
     /// The record is under the flow's addresses swapped. Between two local
     /// endpoints that is the other end's owner.
     pub(crate) reversed: bool,
-    /// How long ago the owner was recorded.
-    pub(crate) age: Duration,
 }
 
 impl FlowOwnerCache {
@@ -83,7 +83,7 @@ impl FlowOwnerCache {
         }
         self.entries.expire(now);
         let expires_at = now.checked_add(RETENTION).unwrap_or(now);
-        self.entries.insert(key, (owner, now), expires_at);
+        self.entries.insert(key, owner, expires_at);
     }
 
     /// Keeps a deleted flow's owner for [`DELETE_GRACE`] and no longer.
@@ -106,14 +106,10 @@ impl FlowOwnerCache {
         self.find(key, now).map(|found| found.owner)
     }
 
-    /// [`Self::lookup`], with which way round the record matched and its age.
+    /// [`Self::lookup`], with which way round the record matched.
     pub(crate) fn find(&mut self, key: &FlowKey, now: Instant) -> Option<FoundOwner> {
         self.entries.expire(now);
-        let found = |(owner, recorded): (FlowOwner, Instant), reversed| FoundOwner {
-            owner,
-            reversed,
-            age: now.saturating_duration_since(recorded),
-        };
+        let found = |owner, reversed| FoundOwner { owner, reversed };
         self.lookup_live(key)
             .map(|record| found(record, false))
             .or_else(|| {
@@ -125,10 +121,10 @@ impl FlowOwnerCache {
     #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) fn contains_pid(&mut self, pid: u32, now: Instant) -> bool {
         self.entries.expire(now);
-        self.entries.values().any(|(owner, _)| owner.pid == pid)
+        self.entries.values().any(|owner| owner.pid == pid)
     }
 
-    fn lookup_live(&self, key: &FlowKey) -> Option<(FlowOwner, Instant)> {
+    fn lookup_live(&self, key: &FlowKey) -> Option<FlowOwner> {
         self.entries.get(key).cloned()
     }
 

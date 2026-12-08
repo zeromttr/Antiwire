@@ -42,17 +42,14 @@ use antiwire_tuning::{IMPERSONATION_ALERT_CACHE_CAP, IMPERSONATION_ALERT_TTL_SEC
 
 #[cfg(any(test, target_os = "windows"))]
 use crate::process_resolver::is_system_host_binary;
+use crate::process_resolver::ResolvedIdentity;
+use crate::processor::ReportedOwner;
 
 mod tables;
 
-/// Whether the flow metadata names any owner at all: a nonzero PID or any
-/// process evidence. Ownerless opens carry neither.
+/// Whether the flow metadata names any owner at all. Ownerless opens name none.
 pub(crate) fn has_owner_evidence(meta: &FlowMeta) -> bool {
-    meta.pid != 0
-        || meta
-            .process
-            .as_ref()
-            .is_some_and(|process| !process.executable.is_empty() || !process.name.is_empty())
+    ReportedOwner::of(&meta.owner).pid != 0
 }
 
 /// Canonical `System` application identity. The path is synthetic (see
@@ -64,6 +61,67 @@ pub(crate) const SYSTEM_APP_NAME: &str = "system";
 /// Returns true for the canonical `System` identity the classifier folds to.
 pub(crate) fn is_system_identity(app_path: &str, app_name: &str) -> bool {
     app_path.eq_ignore_ascii_case(SYSTEM_APP_PATH) && app_name.eq_ignore_ascii_case(SYSTEM_APP_NAME)
+}
+
+/// A host, as far as telling its DNS resolver from other processes goes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ResolverHost {
+    #[cfg(any(test, windows))]
+    Windows,
+    #[cfg(any(test, target_os = "macos"))]
+    Macos,
+    #[cfg(target_os = "linux")]
+    Linux,
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    Other,
+}
+
+impl ResolverHost {
+    #[cfg(windows)]
+    pub(crate) const CURRENT: Self = Self::Windows;
+    #[cfg(target_os = "macos")]
+    pub(crate) const CURRENT: Self = Self::Macos;
+    #[cfg(target_os = "linux")]
+    pub(crate) const CURRENT: Self = Self::Linux;
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    pub(crate) const CURRENT: Self = Self::Other;
+}
+
+/// Whether `owner` is, or may be, `host`'s DNS resolver, which
+/// sends queries for the processes that ask it: the DNS Client (`Dnscache`) in
+/// its service host on Windows, `mDNSResponder` on macOS, and on Linux a
+/// system resolver as netmet knows one (`systemd-resolved`, `dnsmasq` and the
+/// like, in a system directory).
+pub(crate) fn is_dns_resolver(host: ResolverHost, owner: &ResolvedIdentity) -> bool {
+    let path = owner.path.as_str();
+    match host {
+        #[cfg(any(test, windows))]
+        // A service host whose services are not known yet (the SCM lookup
+        // failed) may be the DNS Client's, so it counts as one.
+        ResolverHost::Windows => match path.rsplit_once("::") {
+            Some((exe, _)) => {
+                path_hosts_dns_client(path) && is_system_host_binary(exe, "svchost.exe")
+            }
+            None => is_system_host_binary(path, "svchost.exe"),
+        },
+        #[cfg(any(test, target_os = "macos"))]
+        ResolverHost::Macos => macos().allows(SystemService::SystemDns, path, &owner.name),
+        #[cfg(target_os = "linux")]
+        ResolverHost::Linux => netmetrics::is_system_resolver(path),
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        ResolverHost::Other => false,
+    }
+}
+
+/// Whether a resolved identity path names a service host running `Dnscache`,
+/// the Windows DNS Client, which resolves names for other processes. Service
+/// hosts are labelled `svchost.exe::<service>[,<service>...]`.
+pub(crate) fn path_hosts_dns_client(path: &str) -> bool {
+    path.rsplit_once("::").is_some_and(|(_, services)| {
+        services
+            .split(',')
+            .any(|service| service.trim().eq_ignore_ascii_case("Dnscache"))
+    })
 }
 
 /// Well-known service roles recognized by the classifier.

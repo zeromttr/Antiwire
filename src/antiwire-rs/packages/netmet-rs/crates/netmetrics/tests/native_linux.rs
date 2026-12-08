@@ -263,7 +263,7 @@ fn elevated_a_dual_stack_connection_is_one_ipv4_flow_per_end() {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, FlowEvent::Opened(key, meta) if *key == end && meta.pid == pid)),
+                .any(|event| matches!(event, FlowEvent::Opened(key, meta) if *key == end && meta.owner.pid() == Some(pid))),
             "{end:?} was not attributed to this process: {events:#?}"
         );
     }
@@ -606,7 +606,7 @@ fn opened_by(events: &[FlowEvent], wanted: FlowKey) -> Vec<u32> {
     events
         .iter()
         .filter_map(|event| match event {
-            FlowEvent::Opened(key, meta) if *key == wanted => Some(meta.pid),
+            FlowEvent::Opened(key, meta) if *key == wanted => meta.owner.pid(),
             _ => None,
         })
         .collect()
@@ -808,7 +808,7 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
     let pid = std::process::id();
     let listed_by_procfs = |events: &[FlowEvent]| {
         events.iter().any(|event| {
-            matches!(event, FlowEvent::Opened(key, meta) if *key == listed && meta.pid == pid)
+            matches!(event, FlowEvent::Opened(key, meta) if *key == listed && meta.owner.pid() == Some(pid))
         })
     };
     wait_until(WAIT, || listed_by_procfs(&events.lock().expect("events")));

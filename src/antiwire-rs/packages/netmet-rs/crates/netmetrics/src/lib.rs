@@ -27,16 +27,17 @@ mod platform {
 
 pub use active::{SocketCount, active_connection_count};
 pub use attribution::{
-    dns_event_flush_stats, event_clock_lag, owner_evidence_stats, request_dns_event_flush,
-    take_owner_disagreements,
+    attribution_stats, dns_event_flush_stats, event_clock_lag, request_dns_event_flush,
 };
+#[cfg(target_os = "linux")]
+pub use collector::system_resolver::is_system_resolver;
 pub use collector::{Collector, FlowConsumer};
 pub use config::CollectorBuilder;
 pub use netmetrics_core::{
-    ByteDelta, ClockLag, CookieSource, DegradeReason, DnsCallerIdentity, DnsCorrelationId,
-    DnsFlushStats, DnsQueryEvent, DnsResolutionAttribution, FlowEvent, FlowKey, FlowMeta,
-    LocalEndpoint, MetricsError, OwnerDisagreement, OwnerEvidenceStats, Ownership, ProcessIdentity,
-    ProcessInfo, Protocol, SocketCookie, SocketOwnerSnapshot,
+    AttributionStats, ByteDelta, ClockLag, CookieSource, DegradeReason, DnsCallerIdentity,
+    DnsCorrelationId, DnsFlushStats, DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, LocalEndpoint,
+    MetricsError, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, SocketCookie,
+    SocketOwnerSnapshot, UnknownCause,
 };
 #[cfg(target_os = "linux")]
 pub use netmetrics_linux::process_executable;

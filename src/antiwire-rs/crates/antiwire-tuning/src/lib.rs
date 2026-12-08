@@ -62,6 +62,8 @@ mod flow_tracker {
     /// rate for latency; 100 ms matches the write coalescing window below.
     pub const FLOW_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
     pub const FLOW_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
+    /// Least time between two info lines on how flows were attributed.
+    pub const FLOW_ATTRIBUTION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
     pub const FLOW_WRITE_BATCH_SIZE: i32 = 250;
     pub const FLOW_WRITE_COALESCE_WINDOW: Duration = Duration::from_millis(100);
     /// Consecutive store-flush failures tolerated before the collector is reported
