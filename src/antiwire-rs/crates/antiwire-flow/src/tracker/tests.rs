@@ -3617,6 +3617,62 @@ fn failed_chunk_retries_do_not_repeat_successful_byte_writes() {
     );
 }
 
+/// A rejected chunk of active flows used to end the pass, so the flows in
+/// the chunks behind it were not written until the store took that one.
+#[test]
+fn a_rejected_active_chunk_does_not_hold_back_the_chunks_behind_it() {
+    let writes = Arc::new(StdMutex::new(Vec::new()));
+    let saved = Arc::clone(&writes);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::clone(&calls);
+    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
+        assert!(logs.len() <= 128);
+        if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(store_error("first chunk rejected"));
+        }
+        saved.lock().unwrap().extend_from_slice(logs);
+        Ok(())
+    });
+    let meta = FlowMeta {
+        owner: owner(100, None),
+        open_ts: 0,
+        cookie: None,
+    };
+    for local_port in 50_000..50_300 {
+        let key = FlowKey {
+            local_port,
+            ..sample_key()
+        };
+        tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
+        let bytes = ByteDelta {
+            sent: 10,
+            received: 20,
+        };
+        tracker.handle_event(&FlowEvent::Bytes(key, bytes));
+    }
+
+    assert!(
+        tracker.flush_active_flows().is_err(),
+        "the rejected chunk must still be reported"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 3, "every chunk is offered");
+    assert_eq!(writes.lock().unwrap().len(), 172);
+
+    // Only the rejected chunk's flows are still owed, and each is written once.
+    tracker.flush_active_flows().unwrap();
+    let writes = writes.lock().unwrap();
+    assert_eq!(writes.len(), 300);
+    assert_eq!(
+        writes
+            .iter()
+            .map(|log| log.conn_id)
+            .collect::<HashSet<_>>()
+            .len(),
+        300
+    );
+    assert!(writes.iter().all(|log| log.bytes_sent == 10));
+}
+
 #[test]
 fn closing_after_an_active_flush_does_not_double_count() {
     let writes = Arc::new(StdMutex::new(Vec::new()));

@@ -365,15 +365,30 @@ impl<S: FlowStore> FlowTracker<S> {
             batch.push(log);
         }
 
+        // A chunk is one transaction, and a chunk the store keeps rejecting is
+        // met first on every pass. The pass goes on to the chunks behind it, so
+        // they are not starved, until the failures since the last accepted
+        // chunk read as an outage (see [`isolation_spent`]).
+        let mut write_error: Option<crate::FlowError> = None;
+        let mut failing: Option<(Instant, usize)> = None;
         let mut planned = batch.into_iter().zip(flushed);
         loop {
+            if failing.is_some_and(|(since, failures)| isolation_spent(since, failures)) {
+                break;
+            }
             let (logs, checkpoints): (Vec<_>, Vec<_>) = planned.by_ref().take(128).unzip();
             if logs.is_empty() {
                 break;
             }
-            self.store.insert_batch(&logs)?;
-            touched_store = true;
-            {
+            if let Err(error) = self.store.insert_batch(&logs) {
+                // The checkpoints stay where they were, so these flows are
+                // still dirty and their deltas are written by a later pass.
+                write_error.get_or_insert(error);
+                let (_, failures) = failing.get_or_insert_with(|| (Instant::now(), 0));
+                *failures += 1;
+            } else {
+                failing = None;
+                touched_store = true;
                 let mut active = self.active.lock();
                 for (key, sent, received, app_id, domain, looked_up) in checkpoints {
                     let Some(flow) = active.get_mut(&key) else {
@@ -398,7 +413,7 @@ impl<S: FlowStore> FlowTracker<S> {
             std::thread::yield_now();
         }
 
-        match reattribute_error {
+        match write_error.or(reattribute_error) {
             Some(error) => Err(error),
             None => Ok(touched_store),
         }
