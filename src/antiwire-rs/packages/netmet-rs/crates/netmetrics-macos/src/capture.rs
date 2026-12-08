@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 /// The clocks, read once for a read from the device.
 pub(crate) struct ReadClock<E> {
-    /// When the read was made, in Unix milliseconds: the time of every event it reports.
+    /// When the read was made, in Unix milliseconds: the time of every event it reports
+    /// but a DNS lookup, which has the time its packet was captured when the record says.
     pub(crate) unix_ms: u64,
     /// Puts a capture time, a time since the Unix epoch, on the clock endpoint owners are
     /// recorded by.
@@ -85,7 +86,14 @@ pub(crate) fn parse_bpf_buffer<S: ProcessSource>(
                 } else {
                     DnsCallerIdentity::default()
                 };
-                capture.observe(dns, timestamp, sink, |_| caller);
+                // A lookup is dated when it was captured: a read that lags would date it
+                // after the block of the name it caused. It cannot have been captured after
+                // the read found it, whatever the clock did in between.
+                let captured_at = record
+                    .timestamp
+                    .and_then(|at| u64::try_from(at.as_millis()).ok())
+                    .map_or(timestamp, |at| at.min(timestamp));
+                capture.observe(dns, captured_at, sink, |_| caller);
             }
         }
     }
@@ -170,7 +178,7 @@ mod tests {
     use crate::bpf_records::record;
     use crate::pktap::frames::{PID, received, sent, with_flow_id};
     use crate::processes::fake::FakeSource;
-    use netmetrics_core::test_support::{ipv4_tcp, ipv4_udp};
+    use netmetrics_core::test_support::{dns_message, ipv4_tcp, ipv4_udp};
     use netmetrics_core::{ByteDelta, FlowKey, Protocol};
     use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -486,6 +494,73 @@ mod tests {
                 (tcp(REMOTE), PID, sent, Some(9)),
                 (tcp(REMOTE), PID, sent, Some(12)),
             ]
+        );
+    }
+
+    /// The time a read of one DNS query, sent in a record stamped `seconds` and `micros`,
+    /// dates the query.
+    fn dns_query_time(seconds: i32, micros: i32) -> u64 {
+        let resolver = SocketAddrV4::new(*REMOTE.ip(), 53);
+        let frame = sent(&ipv4_udp(
+            LOCAL,
+            resolver,
+            &dns_message(7, "example.test", None, 0),
+        ));
+        let len = u32::try_from(frame.len()).expect("a short frame");
+        let mut buffer = record(len, len, 18, &frame);
+        buffer[..4].copy_from_slice(&seconds.to_ne_bytes());
+        buffer[4..8].copy_from_slice(&micros.to_ne_bytes());
+        let (sink, events) = EventSink::channel(64);
+        let mut source = FakeSource::default();
+        source.run(PID, 500, "/usr/bin/curl");
+        let mut dns = DnsCapture::new(8);
+
+        parse_bpf_buffer(
+            &buffer,
+            &ReadClock {
+                unix_ms: READ_AT,
+                event_time: |_| None,
+            },
+            &EndpointOwnerSource::default(),
+            &sink,
+            &mut KnownFlows::new(8),
+            &mut Processes::new(source, 8),
+            Some(&mut dns),
+        );
+
+        let queries: Vec<_> = events
+            .try_iter()
+            .filter_map(|event| match event {
+                BackendEvent::DnsQuery(query) => Some((query.name, query.timestamp)),
+                _ => None,
+            })
+            .collect();
+        let [(name, timestamp)] = queries.as_slice() else {
+            panic!("one query: {queries:?}");
+        };
+        assert_eq!(name, "example.test");
+        *timestamp
+    }
+
+    /// A DNS query is dated when it was captured, not when a lagging read found it, so it
+    /// still comes before a block of the name it caused. A capture time after the read, as
+    /// a clock set back between the two gives, and a record with no capture time, date it
+    /// when it was read.
+    #[test]
+    fn a_dns_query_has_the_time_it_was_captured_and_never_a_later_one() {
+        let seconds = |at: u64| i32::try_from(at / 1_000).expect("seconds fit");
+        let micros = |at: u64| i32::try_from(at % 1_000 * 1_000).expect("micros fit");
+        let captured_at = READ_AT - 800;
+        assert_eq!(
+            dns_query_time(seconds(captured_at), micros(captured_at)),
+            captured_at
+        );
+        let later = READ_AT + 5_000;
+        assert_eq!(dns_query_time(seconds(later), micros(later)), READ_AT);
+        assert_eq!(
+            dns_query_time(seconds(captured_at), 1_000_000),
+            READ_AT,
+            "no capture time"
         );
     }
 

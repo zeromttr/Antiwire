@@ -8,6 +8,11 @@ use super::{
     AddrScope, Impersonation, OwnerKind, ServiceOwner, Signature, SystemProfile, SystemService,
 };
 
+/// The service host running the Windows DNS Client, which resolves names for
+/// other processes.
+#[cfg(any(test, target_os = "windows"))]
+pub(super) const DNS_CLIENT: OwnerKind = OwnerKind::SvchostService("Dnscache");
+
 const UDP: Option<Protocol> = Some(Protocol::Udp);
 const EITHER: Option<Protocol> = None;
 
@@ -256,7 +261,7 @@ static WINDOWS_ALLOWLIST: &[ServiceOwner] = &[
     },
     ServiceOwner {
         service: SystemService::SystemDns,
-        kind: OwnerKind::SvchostService("Dnscache"),
+        kind: DNS_CLIENT,
     },
     ServiceOwner {
         service: SystemService::SystemDns,
@@ -268,7 +273,7 @@ static WINDOWS_ALLOWLIST: &[ServiceOwner] = &[
     },
     ServiceOwner {
         service: SystemService::Mdns,
-        kind: OwnerKind::SvchostService("Dnscache"),
+        kind: DNS_CLIENT,
     },
     ServiceOwner {
         service: SystemService::Mdns,
@@ -276,7 +281,7 @@ static WINDOWS_ALLOWLIST: &[ServiceOwner] = &[
     },
     ServiceOwner {
         service: SystemService::Llmnr,
-        kind: OwnerKind::SvchostService("Dnscache"),
+        kind: DNS_CLIENT,
     },
     ServiceOwner {
         service: SystemService::Ssdp,

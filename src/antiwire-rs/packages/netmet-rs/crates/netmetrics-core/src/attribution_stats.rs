@@ -2,6 +2,7 @@
 
 use crate::{Owner, UnknownCause};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// How flows and DNS questions were attributed since the process started, and what the
 /// sources did along the way. Every count only grows; take two readings and subtract to
@@ -38,6 +39,20 @@ pub struct AttributionStats {
     pub clock_drops: u64,
     /// Scans of every process's open files for the owner of a DNS socket (Linux only).
     pub procfs_fd_scans: u64,
+    /// New flows and DNS events held for their owner that were released once it settled
+    /// (Windows only).
+    pub holds_settled: u64,
+    /// Held flows and DNS events released when the hold's limit ran out (Windows only).
+    pub holds_expired: u64,
+    /// Held flows and DNS events released early because the hold was full, the flow ended
+    /// otherwise, or the backend stopped (Windows only).
+    pub holds_forced: u64,
+    /// Flows released when the hold's limit ran out and renamed later, when their
+    /// process's start arrived (Windows only).
+    pub holds_corrected_late: u64,
+    /// The longest a flow or DNS event was held before its owner settled or the limit ran
+    /// out, in milliseconds (Windows only). A maximum, not a count.
+    pub max_hold_ms: u64,
 }
 
 /// The counters behind [`AttributionStats`], which the collector and the backends add to.
@@ -60,11 +75,28 @@ pub struct AttributionCounters {
     pub clock_drops: AtomicU64,
     /// See [`AttributionStats::procfs_fd_scans`].
     pub procfs_fd_scans: AtomicU64,
+    /// See [`AttributionStats::holds_settled`].
+    pub holds_settled: AtomicU64,
+    /// See [`AttributionStats::holds_expired`].
+    pub holds_expired: AtomicU64,
+    /// See [`AttributionStats::holds_forced`].
+    pub holds_forced: AtomicU64,
+    /// See [`AttributionStats::holds_corrected_late`].
+    pub holds_corrected_late: AtomicU64,
+    max_hold_ms: AtomicU64,
 }
 
 /// The process's attribution counters.
 #[doc(hidden)]
 pub static ATTRIBUTION: AttributionCounters = AttributionCounters::new();
+
+/// Counters at zero. The collector counts into [`ATTRIBUTION`]; a test counts into its own,
+/// so that tests running beside it do not add to what it reads.
+impl Default for AttributionCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl AttributionCounters {
     const fn new() -> Self {
@@ -81,12 +113,23 @@ impl AttributionCounters {
             user_pid_disagreements: AtomicU64::new(0),
             clock_drops: AtomicU64::new(0),
             procfs_fd_scans: AtomicU64::new(0),
+            holds_settled: AtomicU64::new(0),
+            holds_expired: AtomicU64::new(0),
+            holds_forced: AtomicU64::new(0),
+            holds_corrected_late: AtomicU64::new(0),
+            max_hold_ms: AtomicU64::new(0),
         }
     }
 
     /// Adds one to `counter`.
     pub fn count(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records that something was held `held` before its owner settled or the limit ran out.
+    pub fn held_for(&self, held: Duration) {
+        let ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX);
+        self.max_hold_ms.fetch_max(ms, Ordering::Relaxed);
     }
 
     /// Counts a flow that closed owned by `owner`.
@@ -121,6 +164,11 @@ impl AttributionCounters {
             user_pid_disagreements: load(&self.user_pid_disagreements),
             clock_drops: load(&self.clock_drops),
             procfs_fd_scans: load(&self.procfs_fd_scans),
+            holds_settled: load(&self.holds_settled),
+            holds_expired: load(&self.holds_expired),
+            holds_forced: load(&self.holds_forced),
+            holds_corrected_late: load(&self.holds_corrected_late),
+            max_hold_ms: load(&self.max_hold_ms),
         }
     }
 }
@@ -129,9 +177,10 @@ impl AttributionCounters {
 mod tests {
     use super::{AttributionCounters, AttributionStats};
     use crate::{Owner, ProcessIdentity, ProcessInfo, UnknownCause};
+    use std::time::Duration;
 
     /// Each flow is counted once, under its owner, and a system resolver's asker, which
-    /// names no flow, counts as no source.
+    /// names no flow, counts as no source. The longest hold is kept, not summed.
     #[test]
     fn a_closed_flow_is_counted_under_its_owner() {
         let counters = AttributionCounters::new();
@@ -162,6 +211,8 @@ mod tests {
             counters.flow_closed(&owner);
         }
         AttributionCounters::count(&counters.clock_drops);
+        counters.held_for(Duration::from_millis(120));
+        counters.held_for(Duration::from_millis(80));
         let expected = AttributionStats {
             flows_process: 2,
             flows_partial: 1,
@@ -170,6 +221,7 @@ mod tests {
             flows_unknown_fallback_mode: 1,
             flows_unknown_outside_namespace: 1,
             clock_drops: 1,
+            max_hold_ms: 120,
             ..AttributionStats::default()
         };
         assert_eq!(counters.snapshot(), expected);

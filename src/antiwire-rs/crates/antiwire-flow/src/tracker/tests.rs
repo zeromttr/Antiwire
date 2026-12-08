@@ -93,6 +93,7 @@ fn defers_unknown_persist_until_socket_lookup_window() {
         open_ts: 0,
         finishing: false,
         opened_at: OffsetDateTime::now_utc(),
+        heard_at: OffsetDateTime::now_utc(),
         last_seen: OffsetDateTime::now_utc(),
     };
     assert!(should_defer_unknown_persist(&flow));
@@ -297,6 +298,7 @@ fn idle_eviction_reuses_one_socket_capture_for_unknown_flows() {
         open_ts: 0,
         finishing: false,
         opened_at: stale,
+        heard_at: stale,
         last_seen: stale,
     };
     let mut second_key = sample_key();
@@ -474,6 +476,7 @@ fn system_identity_without_store_id_skips_socket_lookup() {
         open_ts: 0,
         finishing: false,
         opened_at: OffsetDateTime::now_utc(),
+        heard_at: OffsetDateTime::now_utc(),
         last_seen: OffsetDateTime::now_utc(),
     };
     assert!(!needs_socket_attribution(&folded));
@@ -1219,13 +1222,23 @@ fn enriched_flow_setup(
 ) {
     enriched_flow_setup_with_policy(
         pid,
+        a_minute_ago(),
         RuleEngine::new(),
         TrafficStreamingHub::with_capacity(4),
     )
 }
 
+/// A minute ago, in Unix epoch milliseconds: a flow opened and heard of then has every DNS
+/// answer from before it in, so the names the tests give it are final as they come.
+fn a_minute_ago() -> u64 {
+    netmetrics_core::unix_now_ms() - 60_000
+}
+
+/// [`enriched_flow_setup`], for a flow whose open event says it opened at `open_ts`, under
+/// the rules of `engine`.
 fn enriched_flow_setup_with_policy(
     pid: u32,
+    open_ts: u64,
     engine: RuleEngine,
     traffic_hub: TrafficStreamingHub,
 ) -> (
@@ -1261,7 +1274,7 @@ fn enriched_flow_setup_with_policy(
                     replaced: false,
                 }),
             ),
-            open_ts: 1,
+            open_ts,
             cookie: None,
         },
     ));
@@ -1272,15 +1285,25 @@ fn enriched_flow_setup_with_policy(
             received: 128,
         },
     ));
+    tracker.heard_of_for_test(&key, a_minute_ago());
     tracker.expire_unknown_grace_for_test(&key);
     tracker.flush_active_flows().expect("persist initial bytes");
     (dir, store, processor, tracker, key)
 }
 
 fn insert_dns_metadata(processor: &FlowProcessor, key: &FlowKey, pid: u32, domain: &str) {
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let now = crate::timestamps::unix_ms(OffsetDateTime::now_utc());
+    insert_dns_metadata_at(processor, key, pid, domain, now);
+}
+
+/// [`insert_dns_metadata`], for an answer stamped `observed_at`.
+fn insert_dns_metadata_at(
+    processor: &FlowProcessor,
+    key: &FlowKey,
+    pid: u32,
+    domain: &str,
+    observed_at: u64,
+) {
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
         attribution: if pid == 0 {
             crate::test_support::owner(0, None)
@@ -1323,6 +1346,27 @@ fn persisted_inferred_domain_upgrades_without_new_bytes() {
         "process-scoped evidence must drop the (inferred) suffix"
     );
     assert_eq!(processor.domain_upgrade_count(), 1);
+}
+
+/// The system clock was stepped an hour ahead of the clock that stamps the flow's open
+/// event and its process's DNS answers, as Windows stamps both by the same ETW session
+/// clock. The row is dated when the tracker heard of the flow (see
+/// `a_connection_is_stored_as_opened_when_it_was_seen_when_its_open_time_is_not_believed`),
+/// but the answer the process was given just before the open still names it.
+#[test]
+fn a_flow_is_named_by_answers_on_its_own_clock_when_the_system_clock_stepped() {
+    let open_ts = netmetrics_core::unix_now_ms() - 60 * 60_000;
+    let pid = 71_050;
+    let (_dir, store, processor, tracker, key) = enriched_flow_setup_with_policy(
+        pid,
+        open_ts,
+        RuleEngine::new(),
+        TrafficStreamingHub::with_capacity(4),
+    );
+    insert_dns_metadata_at(&processor, &key, pid, "stepped.example", open_ts - 1_000);
+    tracker.flush_active_flows().expect("flush");
+
+    assert_eq!(single_persisted_domain(&store), "stepped.example");
 }
 
 /// The regression this guards: every active flow without a confirmed name
@@ -1446,6 +1490,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
             received: 128,
         },
     ));
+    tracker.heard_of_for_test(&key, opened_at);
     tracker.expire_unknown_grace_for_test(&key);
     let before = lookups();
     tracker.flush_active_flows().expect("persist the flow");
@@ -1476,14 +1521,14 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
     assert_eq!(lookups(), settled, "a settled name is not looked up again");
 }
 
-/// A second flow of `pid` to an address of its own, opened `ago_ms` ago, with
-/// its first row written. `hint` records a name `pid` was given for the
-/// address at a time in Unix epoch milliseconds.
+/// A second flow of `pid` to an address of its own, opened at `opened_at` by its open
+/// event's clock and heard of at `heard_ms` by the system's, with its first row written.
 fn flow_opened_ago(
     tracker: &FlowTracker<StoreFlowAdapter>,
     first: FlowKey,
     pid: u32,
     opened_at: u64,
+    heard_ms: u64,
 ) -> FlowKey {
     let mut key = first;
     key.remote_addr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 90));
@@ -1511,6 +1556,7 @@ fn flow_opened_ago(
             received: 128,
         },
     ));
+    tracker.heard_of_for_test(&key, heard_ms);
     tracker.expire_unknown_grace_for_test(&key);
     tracker.flush_active_flows().expect("first write");
     key
@@ -1557,7 +1603,7 @@ fn a_hint_from_before_the_opening_that_arrives_late_corrects_a_confirmed_name() 
         "earlier.example",
         opened_at - 60_000,
     );
-    let key = flow_opened_ago(&tracker, first, pid, opened_at);
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, opened_at);
     assert_eq!(
         domain_of(&store, &key),
         "earlier.example",
@@ -1591,6 +1637,58 @@ fn a_hint_from_before_the_opening_that_arrives_late_corrects_a_confirmed_name() 
     );
 }
 
+/// The same with the open event's clock an hour behind the system's: whether a hint from
+/// before the opening may still arrive is judged from when the tracker heard of the flow,
+/// on the clock the hints' arrivals are timed by.
+#[test]
+fn a_late_hint_corrects_a_confirmed_name_when_the_event_clock_is_behind() {
+    let pid = 71_093;
+    let (_dir, store, processor, tracker, first) = enriched_flow_setup(pid);
+    let heard_ms = netmetrics_core::unix_now_ms() - 300;
+    let opened_at = heard_ms - 60 * 60_000;
+    let mut address = first;
+    address.remote_addr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 90));
+    hint_at(
+        &processor,
+        &address,
+        pid,
+        "earlier.example",
+        opened_at - 60_000,
+    );
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, heard_ms);
+    assert_eq!(domain_of(&store, &key), "earlier.example");
+
+    hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
+    tracker.flush_active_flows().expect("flush");
+    assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
+}
+
+/// With the open event's clock an hour ahead of the system's, a confirmed name is final
+/// once the hints from before the opening have had their time to arrive after the
+/// tracker heard of the flow, not an hour later.
+#[test]
+fn a_confirmed_name_is_final_soon_after_it_was_heard_of_when_the_event_clock_is_ahead() {
+    let pid = 71_094;
+    let (_dir, store, processor, tracker, first) = enriched_flow_setup(pid);
+    let heard_ms = netmetrics_core::unix_now_ms() - 10_000;
+    let opened_at = heard_ms + 60 * 60_000;
+    let mut address = first;
+    address.remote_addr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 90));
+    hint_at(
+        &processor,
+        &address,
+        pid,
+        "earlier.example",
+        opened_at - 60_000,
+    );
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, heard_ms);
+    assert_eq!(domain_of(&store, &key), "earlier.example");
+
+    hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
+    tracker.flush_active_flows().expect("flush");
+    assert_eq!(domain_of(&store, &key), "earlier.example");
+}
+
 /// The same for a flow that closed before the hint arrived: no log follows
 /// the one that closes a row, so the correction is written to the row itself.
 #[test]
@@ -1607,7 +1705,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
         "earlier.example",
         opened_at - 60_000,
     );
-    let key = flow_opened_ago(&tracker, first, pid, opened_at);
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, opened_at);
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
@@ -1660,7 +1758,7 @@ fn settled_flow_and_a_hint_from_before_it_opened(
         "opened-with.example",
         opened_at - 60_000,
     );
-    let key = flow_opened_ago(&tracker, first, pid, opened_at);
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, opened_at);
     assert_eq!(domain_of(&store, &key), "opened-with.example");
     hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
     (dir, store, processor, tracker, key, opened_at)
@@ -1720,7 +1818,7 @@ fn a_confirmed_name_is_final_once_every_hint_from_the_opening_is_in() {
         "opened-with.example",
         opened_at - 1_000,
     );
-    let key = flow_opened_ago(&tracker, first, pid, opened_at);
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, opened_at);
     assert_eq!(domain_of(&store, &key), "opened-with.example");
 
     let lookups = processor.domain_lookup_stats().process_hint;
@@ -1789,6 +1887,7 @@ fn domain_upgrade_blocking_engine() -> RuleEngine {
 fn domain_upgrade_without_new_bytes_preserves_observed_allowed_action() {
     let (_dir, store, processor, tracker, key) = enriched_flow_setup_with_policy(
         71_017,
+        a_minute_ago(),
         domain_upgrade_blocking_engine(),
         TrafficStreamingHub::with_capacity(4),
     );
@@ -1821,6 +1920,7 @@ async fn close_after_flushed_bytes_publishes_observed_allowed_action() {
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let (_dir, _store, processor, tracker, key) = enriched_flow_setup_with_policy(
         71_018,
+        a_minute_ago(),
         domain_upgrade_blocking_engine(),
         traffic_hub.clone(),
     );
@@ -4386,6 +4486,7 @@ fn a_rejected_reattribution_does_not_block_byte_persistence() {
             open_ts: 0,
             finishing: false,
             opened_at: OffsetDateTime::now_utc(),
+            heard_at: OffsetDateTime::now_utc(),
             last_seen: OffsetDateTime::now_utc(),
         },
     );
@@ -4740,6 +4841,7 @@ fn attribution_backlog_is_capped() {
 /// answer: complete five seconds later, and final then or not.
 const NAMED_OPENING: Opening = Opening {
     at_ms: 1_000,
+    heard_at: 1_000,
     process_started_ms: 0,
 };
 

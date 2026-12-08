@@ -729,9 +729,7 @@ mod tests {
     fn a_past_moment_is_answered_by_a_running_process_that_had_started_by_then() {
         let processes = ProcessIdentities::new();
         let pid = std::process::id();
-        let now_ms =
-            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
-                .expect("after the epoch");
+        let now_ms = crate::timestamps::unix_ms(time::OffsetDateTime::now_utc());
         let identity = processes.identity_at(pid, now_ms).expect("this process");
         assert!(has_path_separators(&identity.path));
         assert!(identity.start_ts > 0 && identity.start_ts <= now_ms);

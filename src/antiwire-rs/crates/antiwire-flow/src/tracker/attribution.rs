@@ -393,6 +393,8 @@ impl<S: FlowStore> FlowTracker<S> {
         touch_unknown_state(flow);
     }
 
+    /// Counts a flow whose process was named after it opened, and how long after its open
+    /// event that was. That includes how late the open event reached the tracker.
     fn record_identity_recovery(&self, opened_at: OffsetDateTime) {
         self.identity_recoveries.fetch_add(1, Ordering::Relaxed);
         let latency_ms = u64::try_from(

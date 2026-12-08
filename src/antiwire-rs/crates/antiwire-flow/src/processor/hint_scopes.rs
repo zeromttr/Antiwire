@@ -46,8 +46,12 @@ const NEAREST: NearestHint = NearestHint {
 /// When a connection opened, as far as naming it needs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Opening {
-    /// When it opened, in Unix epoch milliseconds.
+    /// When it opened, in Unix epoch milliseconds, on the clock its hints are stamped by.
     pub(crate) at_ms: u64,
+    /// When the tracker heard of it, in Unix epoch milliseconds on the system clock, which
+    /// also times the hints' arrivals: those from before it opened have all arrived within
+    /// `HINTS_ARRIVE_WITHIN_MS` of then.
+    pub(crate) heard_at: u64,
     /// When its process started, in Unix epoch milliseconds, or zero when
     /// unknown. Hints from before then belong to an earlier process that had
     /// the same PID.
@@ -60,6 +64,7 @@ impl Opening {
     pub(crate) fn at(at_ms: u64) -> Self {
         Self {
             at_ms,
+            heard_at: at_ms,
             process_started_ms: 0,
         }
     }
@@ -298,8 +303,8 @@ mod tests {
         let mut hints = HintScopes::new();
         hints.insert(11, 0, "earlier-process.example", &[IP], 1_000, 100);
         let opening = Opening {
-            at_ms: 10_000,
             process_started_ms: 9_000,
+            ..Opening::at(10_000)
         };
         assert_eq!(hints.name(11, 0, IP, opening), HintedName::Unknown);
         assert_eq!(

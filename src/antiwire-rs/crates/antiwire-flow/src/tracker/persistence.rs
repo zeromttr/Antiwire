@@ -2,9 +2,11 @@
 
 use super::attribution::SocketTables;
 use super::attribution::{needs_socket_attribution, should_retry_socket_lookup};
+use super::lifecycle::event_or_receipt_ms;
 use super::FlowTracker;
 use super::{ActiveFlow, AttributionVersion};
 use crate::store::FlowStore;
+use crate::timestamps::unix_ms;
 use crate::Result;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
 use antiwire_tuning::{
@@ -718,17 +720,14 @@ pub(super) fn protocol_label(protocol: Protocol) -> &'static str {
     }
 }
 
-/// When `flow` opened and its process started, for judging the DNS hints that
-/// name it. The open event's own time is used when it carried one; the
-/// tracker first saw the flow a little later than that.
+/// When `flow` opened, on the clock its DNS hints are stamped by
+/// ([`event_or_receipt_ms`]), when the tracker heard of it, and when its process started,
+/// for judging the hints that name it.
 fn opening(flow: &ActiveFlow) -> crate::processor::Opening {
-    let at_ms = if flow.open_ts > 0 {
-        flow.open_ts
-    } else {
-        u64::try_from(flow.opened_at.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
-    };
+    let heard_ms = unix_ms(flow.heard_at);
     crate::processor::Opening {
-        at_ms,
+        at_ms: event_or_receipt_ms(flow.open_ts, heard_ms),
+        heard_at: heard_ms,
         process_started_ms: flow.process_start_ts.unwrap_or(0),
     }
 }

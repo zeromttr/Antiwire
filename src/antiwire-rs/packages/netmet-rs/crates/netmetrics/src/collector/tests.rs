@@ -999,7 +999,56 @@ fn trace(steps: Vec<Step>) -> Vec<FlowEvent> {
 
 /// [`trace`], with `config`.
 fn trace_with(config: &CollectorConfig, steps: Vec<Step>) -> Vec<FlowEvent> {
-    let mut engine = Engine::new(config);
+    run_steps(Engine::new(config), steps)
+}
+
+/// [`trace`], with new flows held for at most [`HOLD`], as the Windows backend asks.
+fn trace_held(steps: Vec<Step>) -> Vec<FlowEvent> {
+    trace_held_counted(steps).0
+}
+
+/// [`trace_held`], with how the holds ended, counted apart from the tests running beside it.
+fn trace_held_counted(steps: Vec<Step>) -> (Vec<FlowEvent>, netmetrics_core::AttributionStats) {
+    let counters: &'static netmetrics_core::AttributionCounters = Box::leak(Box::default());
+    let mut engine = Engine::new(&CollectorConfig::default());
+    engine.set_hold_counting_into(HOLD, counters);
+    (run_steps(engine, steps), counters.snapshot())
+}
+
+/// The process session has delivered what it logged up to `timestamp`.
+fn reached(timestamp: u64) -> BackendEvent {
+    BackendEvent::ProcessEventsReached {
+        timestamp,
+        lost_since: None,
+    }
+}
+
+/// The process session has delivered what it logged up to `timestamp`, but lost an event
+/// at `lost_since`.
+fn reached_losing(timestamp: u64, lost_since: u64) -> BackendEvent {
+    BackendEvent::ProcessEventsReached {
+        timestamp,
+        lost_since: Some(lost_since),
+    }
+}
+
+/// A DNS question `pid` asked at `timestamp`.
+fn question(pid: u32, timestamp: u64) -> BackendEvent {
+    BackendEvent::DnsQuery(DnsQueryObservation {
+        name: "example.test".to_owned(),
+        caller: DnsCallerIdentity {
+            requesting_pid: Some(pid),
+            ..DnsCallerIdentity::default()
+        },
+        correlation: DnsCorrelationId::default(),
+        timestamp,
+    })
+}
+
+/// The hold [`trace_held`] gives.
+const HOLD: Duration = Duration::from_millis(300);
+
+fn run_steps(mut engine: Engine, steps: Vec<Step>) -> Vec<FlowEvent> {
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
     let mut out = Vec::new();
@@ -2281,4 +2330,453 @@ fn a_flow_the_kernel_opened_is_named_for_the_user_process_that_follows() {
         vec![meta(4, 1_000).owner]
     };
     assert_eq!(owners, expected, "{events:#?}");
+}
+
+/// The case the elevated A/B found: the flow opens just after its process started, while the
+/// table still holds the process that had the PID before, and closes before the start
+/// arrives. Held, it is published once, under the process that opened it.
+#[test]
+fn a_flow_that_opens_before_its_process_start_arrives_is_held_until_it_does() {
+    let key = test_key(false, 51_000);
+    let opener = named(42, identity(1_490), 1_500);
+    let (events, counted) = trace_held_counted(vec![
+        Event(0, started(42, identity(1_000))),
+        Event(1, opened(key, 1_500)),
+        Event(2, traffic(key, 42, 10, 0, 1_501)),
+        Event(3, closed(key, 0, 1_502)),
+        Timer(100),
+        Event(150, started(42, identity(1_490))),
+    ]);
+    assert_eq!(
+        events,
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(1_000),
+            }),
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(1_490),
+            }),
+            FlowEvent::Opened(key, opener.clone()),
+            FlowEvent::Bytes(key, delta(10, 0)),
+            FlowEvent::Closed(key, opener),
+        ]
+    );
+    assert_eq!((counted.holds_settled, counted.holds_expired), (1, 0));
+    assert_eq!(counted.max_hold_ms, 149);
+}
+
+/// The process session saying it has delivered what it logged up to after the open shows
+/// the table's answer stands.
+#[test]
+fn the_process_session_reaching_past_the_open_settles_a_held_flow() {
+    let key = test_key(false, 51_001);
+    assert_eq!(
+        trace_held(vec![
+            Event(0, started(42, identity(1_000))),
+            Event(1, opened(key, 1_500)),
+            Event(2, reached(1_499)),
+            Event(3, reached(1_600)),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(1_000),
+            }),
+            FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),
+        ]
+    );
+}
+
+/// The process session lost an event at 1,500 ms: its queue had no room, or it did not
+/// decode. It may have been the start of the process that opens a flow at 1,510 ms, so no
+/// progress settles that flow, not the one that reports the loss nor those after it: it
+/// waits out the hold and counts as expired. A flow from before the loss, and one from
+/// after the hold's limit past it, are settled by the progress as before.
+#[test]
+fn the_process_session_progress_does_not_settle_what_followed_an_event_it_lost() {
+    let before = test_key(false, 51_020);
+    let after = test_key(false, 51_021);
+    let later = test_key(false, 51_022);
+    let (events, counted) = trace_held_counted(vec![
+        Event(0, started(42, identity(1_000))),
+        Event(1, opened(before, 1_490)),
+        Event(1, opened(after, 1_510)),
+        Event(2, reached_losing(1_530, 1_500)),
+        Event(3, reached(1_560)),
+        Event(4, opened(later, 1_850)),
+        Event(5, reached(1_900)),
+        Timer(302),
+    ]);
+    assert_eq!(
+        events[1..],
+        [
+            FlowEvent::Opened(before, named(42, identity(1_000), 1_490)),
+            FlowEvent::Opened(later, named(42, identity(1_000), 1_850)),
+            FlowEvent::Opened(after, named(42, identity(1_000), 1_510)),
+        ]
+    );
+    assert_eq!((counted.holds_settled, counted.holds_expired), (2, 1));
+}
+
+/// A second loss within the times the first one covers extends them, so a flow at
+/// 1,600 ms, covered by the first loss alone, is still not settled by the progress that
+/// reports the second: it expires. A loss after those times replaces them, so a flow at
+/// 2,200 ms that arrives once the progress has passed it, between the two, is published
+/// at once, not held.
+#[test]
+fn a_second_loss_within_the_first_extends_it_and_one_after_replaces_it() {
+    let early = test_key(false, 51_023);
+    let between = test_key(false, 51_024);
+    let (events, counted) = trace_held_counted(vec![
+        Event(0, started(42, identity(1_000))),
+        Event(1, opened(early, 1_600)),
+        Event(2, reached_losing(1_530, 1_500)),
+        Event(3, reached_losing(1_720, 1_700)),
+        Timer(302),
+        Event(400, reached_losing(2_510, 2_500)),
+        Event(401, opened(between, 2_200)),
+        Timer(702),
+    ]);
+    assert_eq!(
+        events[1..],
+        [
+            FlowEvent::Opened(early, named(42, identity(1_000), 1_600)),
+            FlowEvent::Opened(between, named(42, identity(1_000), 2_200)),
+        ]
+    );
+    assert_eq!((counted.holds_settled, counted.holds_expired), (0, 1));
+}
+
+/// The start of another process stamped after the open says nothing about the process
+/// session: on Windows it can come from the kernel session, with the flows. The flow
+/// stays held, and its own process's start names it.
+#[test]
+fn a_later_start_of_another_process_does_not_settle_a_held_flow() {
+    let key = test_key(false, 51_008);
+    let events = trace_held(vec![
+        Event(0, started(42, identity(1_000))),
+        Event(1, opened(key, 1_500)),
+        Event(2, closed(key, 0, 1_502)),
+        Event(3, started(77, identity(1_505))),
+        Event(150, started(42, identity(1_499))),
+    ]);
+    let opener = named(42, identity(1_499), 1_500);
+    assert_eq!(
+        events[2..],
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(1_499),
+            }),
+            FlowEvent::Opened(key, opener.clone()),
+            FlowEvent::Closed(key, opener),
+        ],
+        "{events:#?}"
+    );
+}
+
+/// A stop that does not say which process stopped may end the process that opened the
+/// flow before its start arrives, while the table still names the one before. It settles
+/// nothing.
+#[test]
+fn a_stop_that_names_no_process_does_not_settle_a_held_flow() {
+    let key = test_key(false, 51_009);
+    assert_eq!(
+        trace_held(vec![
+            Event(0, started(42, identity(1_000))),
+            Event(1, opened(key, 1_500)),
+            Event(2, stopped(42, 1_600, None)),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(1_000),
+            }),
+            FlowEvent::ProcessStopped {
+                pid: 42,
+                stop_ts: 1_600,
+            },
+        ]
+    );
+}
+
+/// A stop settles nothing: its time is the process's exit time, on another clock than the
+/// flow's. The process session's progress past the open, which it sends after the stop,
+/// settles the flow, still named for the process that stopped.
+#[test]
+fn a_stop_after_the_open_leaves_a_held_flow_to_the_process_session_progress() {
+    let key = test_key(false, 51_002);
+    assert_eq!(
+        trace_held(vec![
+            Event(0, started(42, identity(1_000))),
+            Event(1, opened(key, 1_500)),
+            Event(2, stopped(42, 1_600, Some(identity(1_000)))),
+            Event(3, reached(1_600)),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(1_000),
+            }),
+            FlowEvent::ProcessStopped {
+                pid: 42,
+                stop_ts: 1_600,
+            },
+            FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),
+        ]
+    );
+}
+
+/// A stop before the open is the end of the PID's earlier process, and settles nothing.
+/// The hold then runs out and the flow goes out under the earlier process, the only one the
+/// table knows. The start that comes later still renames the open flow, which closes under
+/// its process.
+#[test]
+fn a_flow_released_when_the_hold_runs_out_is_renamed_by_a_later_start() {
+    let key = test_key(false, 51_003);
+    let opener = named(42, identity(1_490), 1_500);
+    let events = trace_held(vec![
+        Event(0, started(42, identity(1_000))),
+        Event(1, opened(key, 1_500)),
+        Event(2, stopped(42, 1_400, Some(identity(1_000)))),
+        Timer(300),
+    ]);
+    assert_eq!(
+        events,
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(1_000),
+            }),
+            FlowEvent::ProcessStopped {
+                pid: 42,
+                stop_ts: 1_400,
+            },
+        ],
+        "held until the limit"
+    );
+    let (events, counted) = trace_held_counted(vec![
+        Event(0, started(42, identity(1_000))),
+        Event(1, opened(key, 1_500)),
+        Event(2, stopped(42, 1_400, Some(identity(1_000)))),
+        Timer(301),
+        Event(400, started(42, identity(1_490))),
+        Event(500, closed(key, 0, 1_900)),
+    ]);
+    assert_eq!(
+        events[2..],
+        [
+            FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: identity(1_490),
+            }),
+            FlowEvent::Opened(key, opener.clone()),
+            FlowEvent::Closed(key, opener),
+        ]
+    );
+    assert_eq!(
+        (counted.holds_settled, counted.holds_expired),
+        (0, 1),
+        "{counted:?}"
+    );
+    assert_eq!(counted.holds_corrected_late, 1);
+    assert_eq!(counted.max_hold_ms, 300);
+}
+
+/// No owner to wait for: a flow of the kernel, or of no PID, is published at once.
+#[test]
+fn a_flow_with_no_process_to_wait_for_is_not_held() {
+    let key = test_key(false, 51_004);
+    let unowned = BackendEvent::Opened {
+        key,
+        pid: 0,
+        unknown: None,
+        cookie: None,
+        timestamp: 1_500,
+    };
+    assert_eq!(
+        trace_held(vec![Event(0, unowned)]),
+        [FlowEvent::Opened(key, meta(0, 1_500))]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_kernel_flow_is_not_held() {
+    let key = test_key(false, 51_005);
+    let kernel = BackendEvent::Opened {
+        key,
+        pid: 4,
+        unknown: None,
+        cookie: None,
+        timestamp: 1_500,
+    };
+    assert_eq!(
+        trace_held(vec![Event(0, kernel)]),
+        [FlowEvent::Opened(
+            key,
+            FlowMeta {
+                owner: Owner::Kernel,
+                ..meta(4, 1_500)
+            }
+        )]
+    );
+}
+
+/// The hold is bounded: the flow held longest is released to make room, under the name
+/// the table gives it then.
+#[test]
+fn a_full_hold_releases_the_flow_held_longest() {
+    let opens = (0..=4_096).map(|index| Event(1, opened(numbered_flow(index), 1_500)));
+    let (events, counted) = trace_held_counted(opens.collect());
+    assert_eq!(
+        events,
+        [FlowEvent::Opened(numbered_flow(0), meta(42, 1_500))]
+    );
+    assert_eq!(counted.holds_forced, 1);
+}
+
+/// A flow the full hold releases goes after the held DNS answers of its process that may
+/// name it.
+#[test]
+fn a_full_hold_releases_a_flow_after_the_dns_events_that_may_name_it() {
+    let mut steps = vec![Event(0, question(42, 1_499)), Event(0, question(42, 1_501))];
+    steps.extend((0..=4_096).map(|index| Event(1, opened(numbered_flow(index), 1_500))));
+    let events = trace_held(steps);
+    assert!(
+        matches!(&events[..], [FlowEvent::DnsQuery(query), FlowEvent::Opened(key, _)]
+            if query.timestamp == 1_499 && *key == numbered_flow(0)),
+        "{events:#?}"
+    );
+}
+
+/// A held flow closed under its reverse key closes as itself, once released.
+#[test]
+fn a_held_flow_closed_by_its_reverse_key_closes_when_released() {
+    let key = test_key(false, 51_010);
+    let events = trace_held(vec![
+        Event(0, started(42, identity(1_000))),
+        Event(1, opened(key, 1_500)),
+        Event(2, closed(key.reverse(), 0, 1_502)),
+        Event(150, started(42, identity(1_499))),
+    ]);
+    let opener = named(42, identity(1_499), 1_500);
+    assert_eq!(
+        events[2..],
+        [
+            FlowEvent::Opened(key, opener.clone()),
+            FlowEvent::Closed(key, opener),
+        ],
+        "{events:#?}"
+    );
+}
+
+/// A new connection on the addresses of a held flow that closed ends the held one first,
+/// with everything it did, before the new one is held in turn.
+#[test]
+fn a_new_open_on_a_held_closed_flow_releases_it_first() {
+    let key = test_key(false, 51_011);
+    assert_eq!(
+        trace_held(vec![
+            Event(1, opened(key, 1_500)),
+            Event(2, traffic(key, 42, 10, 0, 1_501)),
+            Timer(100),
+            Event(101, closed(key, 0, 1_502)),
+            Event(102, opened(key, 1_600)),
+        ]),
+        [
+            FlowEvent::Opened(key, meta(42, 1_500)),
+            FlowEvent::Bytes(key, delta(10, 0)),
+            FlowEvent::Closed(key, meta(42, 1_500)),
+        ]
+    );
+}
+
+/// A new socket on the addresses of a held flow supersedes it: the held one is published
+/// and closed before the new one is held in turn.
+#[test]
+fn a_held_flow_superseded_by_a_new_socket_is_released_and_closed() {
+    let key = test_key(false, 51_012);
+    let first = FlowMeta {
+        cookie: Some(windows_cookie(1)),
+        ..meta(42, 1_500)
+    };
+    assert_eq!(
+        trace_held(vec![
+            Event(1, opened_by_socket(key, 1, 1_500)),
+            Event(2, opened_by_socket(key, 2, 1_600)),
+        ]),
+        [
+            FlowEvent::Opened(key, first.clone()),
+            FlowEvent::Closed(key, first),
+        ]
+    );
+}
+
+/// A held flow that starts finishing says so after its release.
+#[test]
+fn a_held_flow_that_finishes_says_so_when_released() {
+    let key = test_key(false, 51_013);
+    let events = trace_held(vec![
+        Event(0, started(42, identity(1_000))),
+        Event(1, opened(key, 1_500)),
+        Event(2, BackendEvent::Finishing { key }),
+        Event(150, started(42, identity(1_499))),
+    ]);
+    assert_eq!(
+        events[2..],
+        [
+            FlowEvent::Opened(key, named(42, identity(1_499), 1_500)),
+            FlowEvent::Finishing(key),
+        ],
+        "{events:#?}"
+    );
+}
+
+/// A DNS question from a process that cannot be named yet waits with its flows, and goes
+/// first when they are released, since its answer names them.
+#[test]
+fn a_dns_question_is_held_with_the_flows_of_its_process() {
+    let key = test_key(false, 51_006);
+    let events = trace_held(vec![
+        Event(0, started(42, identity(1_000))),
+        Event(1, question(42, 1_499)),
+        Event(2, opened(key, 1_500)),
+        Event(150, started(42, identity(1_490))),
+    ]);
+    let opener = ProcessInfo {
+        pid: 42,
+        identity: identity(1_490),
+    };
+    assert!(
+        matches!(&events[2], FlowEvent::DnsQuery(query) if query.requester == Owner::Process(opener.clone())),
+        "{events:?}"
+    );
+    assert_eq!(
+        events[3..],
+        [FlowEvent::Opened(key, named(42, identity(1_490), 1_500))]
+    );
+}
+
+/// A stop of the collector publishes what is held, as the table names it then.
+#[test]
+fn stopping_releases_what_is_held() {
+    let key = test_key(false, 51_007);
+    assert_eq!(
+        trace_held(vec![Event(1, opened(key, 1_500)), Stop]),
+        [FlowEvent::Opened(key, meta(42, 1_500))]
+    );
+}
+
+/// Only the Windows backend, whose process events arrive apart from its flows, asks for a
+/// hold. The others publish a new flow at once, as the tests above without one show.
+#[test]
+fn only_the_windows_backend_holds_new_flows() {
+    assert_eq!(
+        crate::platform::NativeBackend.owner_hold().is_some(),
+        cfg!(windows)
+    );
 }

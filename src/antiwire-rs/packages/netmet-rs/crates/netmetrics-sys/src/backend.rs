@@ -6,6 +6,7 @@ use netmetrics_core::{
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::net::IpAddr;
+use std::time::Duration;
 
 /// Most flows the collector keeps at once. A backend sizes its own per-flow state to it.
 pub const MAX_FLOWS: usize = 65_536;
@@ -123,6 +124,20 @@ pub enum BackendEvent {
         /// Identity from the stop event when start/rundown was missed.
         identity: Option<ProcessIdentity>,
     },
+    /// The source of a backend's process events has delivered what it logged up to
+    /// `timestamp`, as far as it can tell: it sends this after each of its own events.
+    /// Only a backend whose process events come apart from its flows sends it (the Windows
+    /// process-image session), and only that source: a process event that comes with the
+    /// flows says nothing about how far the other source has come.
+    ProcessEventsReached {
+        /// Unix epoch milliseconds, on the clock the backend's flow events are stamped by.
+        timestamp: u64,
+        /// The time of the earliest event the source lost since it last sent this that
+        /// may have been a process start, because the queue had no room for it, it could
+        /// not be decoded, or it named no image. The collector never sees that start, so
+        /// this does not vouch for that time.
+        lost_since: Option<u64>,
+    },
     /// Process-level DNS query attempt (from ETW or platform probe).
     DnsQuery(DnsQueryObservation),
     /// Best-effort DNS result.
@@ -169,6 +184,7 @@ impl BackendEvent {
             }
             Self::ProcessStarted(_)
             | Self::ProcessStopped { .. }
+            | Self::ProcessEventsReached { .. }
             | Self::DnsQuery(_)
             | Self::DnsResolved { .. }
             | Self::Degraded(_)
@@ -245,6 +261,13 @@ impl Error for BackendError {}
 pub trait Backend: Send + 'static {
     /// Stable backend name used in diagnostics.
     fn name(&self) -> &'static str;
+
+    /// How long the collector holds a new flow, and a DNS event whose sender it cannot
+    /// name yet, for the backend's process events to catch up: for a backend whose process
+    /// events can arrive after the flows they own. `None`, the default, publishes at once.
+    fn owner_hold(&self) -> Option<Duration> {
+        None
+    }
 
     /// Runs the backend until `stop` is requested or a terminal native error occurs.
     ///

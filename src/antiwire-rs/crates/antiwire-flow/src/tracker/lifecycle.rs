@@ -14,9 +14,13 @@ use crate::process_resolver;
 use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
 use crate::system_services;
+use crate::timestamps::{from_unix_ms, unix_ms};
 use crate::Result;
 use antiwire_events::CollectorHealth;
-use antiwire_tuning::{FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_INTERVAL, FLOW_MAINTENANCE_INTERVAL};
+use antiwire_tuning::{
+    FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_INTERVAL, FLOW_MAINTENANCE_INTERVAL,
+    FLOW_OPEN_TIME_MAX_AGE,
+};
 use futures_util::FutureExt;
 use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, SocketCookie, UnknownCause};
 use std::panic::AssertUnwindSafe;
@@ -333,7 +337,8 @@ impl<S: FlowStore> FlowTracker<S> {
             process_start_ts: incoming_start_ts,
             open_ts: meta.open_ts,
             finishing: false,
-            opened_at: now,
+            opened_at: opened_at(meta.open_ts, now),
+            heard_at: now,
             last_seen: now,
         };
         touch_unknown_state(&mut flow);
@@ -839,4 +844,42 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
     fn progress_count(&self) -> u64 {
         self.progress.load(Ordering::Relaxed)
     }
+}
+
+/// When a flow opened, in Unix epoch milliseconds: the time its open event carries
+/// (`open_ts`), else `received_ms`, when the tracker heard of it.
+///
+/// A flow's opening time has two uses, and only this choice is common to them:
+/// - Its DNS hints are judged at this time as it is ([`super::persistence`]'s `opening`).
+///   The hints of the Windows DNS-Client session are stamped by the same ETW clock as the
+///   open event, so however far that clock is from the system's, the two agree. Hints
+///   from Antiwire's own DNS stub are stamped by the system clock, so under such a skew
+///   they are judged on a clock other than the flow's.
+/// - Its row is dated by [`opened_at`], which keeps this within the system clock's reach,
+///   since the row's time is shown and searched as a time of day.
+///
+/// What sounds like a third use is not one: whether every hint from before the opening
+/// has arrived is judged from when the tracker heard of the flow (`heard_at`), not from
+/// this, because arrivals are timed by the system clock.
+///
+/// The flow keeps `open_ts` raw too, for its identity checks, which compare it with
+/// process start times on the event clock.
+pub(super) fn event_or_receipt_ms(open_ts: u64, received_ms: u64) -> u64 {
+    if open_ts == 0 {
+        received_ms
+    } else {
+        open_ts
+    }
+}
+
+/// When a flow's row says it opened ([`event_or_receipt_ms`]). Set once, when the flow is
+/// created: it is part of the key its row is found by. Never later than `now`, since an
+/// event stamped by a clock ahead of this one would otherwise date the flow after it was
+/// seen, nor more than `FLOW_OPEN_TIME_MAX_AGE` before it, since an event that old is not
+/// believed. So when the open event carries no time, `opened_at` is when the tracker heard
+/// of the flow.
+fn opened_at(open_ts: u64, now: OffsetDateTime) -> OffsetDateTime {
+    from_unix_ms(event_or_receipt_ms(open_ts, unix_ms(now)))
+        .filter(|opened| *opened >= now - FLOW_OPEN_TIME_MAX_AGE)
+        .map_or(now, |opened| opened.min(now))
 }

@@ -1,8 +1,8 @@
 //! DNS-Client tracing, caller recovery, and DNS answer decoding.
 
-use super::dns_flush::DnsFlusher;
+use super::flush::{DNS_EVENTS, FlushedTrace};
 use super::orphan_sweep::start_sweeping_orphans;
-use super::session::{RunningTrace, SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
+use super::session::{SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
 use crate::filetime::event_unix_ms;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
@@ -53,17 +53,9 @@ pub(super) const DNS_CLIENT_EVENT_IDS: [u16; 25] = [
     3023, // initiating resolver operation
 ];
 
-/// A running DNS-Client trace and the thread that flushes it on request. Dropping it stops
-/// both.
-pub(super) struct DnsTrace {
-    // Declared before `trace` so it stops flushing before the session it names is stopped.
-    _flusher: Option<DnsFlusher>,
-    pub(super) trace: RunningTrace<UserTrace>,
-}
-
 /// Starts the DNS-Client trace. When no more sessions can enable the provider, it stops the
 /// sessions dead collectors left behind and tries once more.
-pub(super) fn start_dns_trace(name: &str, sink: &EventSink) -> Result<DnsTrace, BackendError> {
+pub(super) fn start_dns_trace(name: &str, sink: &EventSink) -> Result<FlushedTrace, BackendError> {
     let trace = start_sweeping_orphans("DNS-Client ETW", || {
         start_trace(
             UserTrace::new().enable(dns_provider(sink)),
@@ -72,10 +64,7 @@ pub(super) fn start_dns_trace(name: &str, sink: &EventSink) -> Result<DnsTrace, 
             "netmetrics-etw-dns",
         )
     })?;
-    Ok(DnsTrace {
-        _flusher: DnsFlusher::start(name),
-        trace,
-    })
+    Ok(FlushedTrace::new(trace, name, &DNS_EVENTS))
 }
 
 /// The DNS-Client provider, with a callback that decodes its events into `sink`.

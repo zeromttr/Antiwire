@@ -87,23 +87,28 @@ impl ResolverHost {
     pub(crate) const CURRENT: Self = Self::Other;
 }
 
-/// Whether `owner` is, or may be, `host`'s DNS resolver, which
-/// sends queries for the processes that ask it: the DNS Client (`Dnscache`) in
-/// its service host on Windows, `mDNSResponder` on macOS, and on Linux a
-/// system resolver as netmet knows one (`systemd-resolved`, `dnsmasq` and the
-/// like, in a system directory).
+/// Whether `owner` is, or may be, `host`'s DNS resolver, which sends queries
+/// for the processes that ask it: on Windows and macOS a `SystemDns` owner of
+/// the host's allowlist (the DNS Client, `dns.exe` and Internet Connection
+/// Sharing on Windows, `mDNSResponder` on macOS), and on Linux a system
+/// resolver as netmet knows one (`netmetrics::is_system_resolver`).
+///
+/// The set is closed, and the resolvers a user runs are not in it: a
+/// forwarder such as `dnsmasq` or Pi-hole outside a system directory, Acrylic,
+/// or `tailscaled` counts as any other process. A block it sends for a caller
+/// is then filed under the forwarder, not the caller. Telling those apart by
+/// the port-53 listener they hold would need the socket table, which the block
+/// recorder does not read.
 pub(crate) fn is_dns_resolver(host: ResolverHost, owner: &ResolvedIdentity) -> bool {
     let path = owner.path.as_str();
     match host {
         #[cfg(any(test, windows))]
         // A service host whose services are not known yet (the SCM lookup
         // failed) may be the DNS Client's, so it counts as one.
-        ResolverHost::Windows => match path.rsplit_once("::") {
-            Some((exe, _)) => {
-                path_hosts_dns_client(path) && is_system_host_binary(exe, "svchost.exe")
-            }
-            None => is_system_host_binary(path, "svchost.exe"),
-        },
+        ResolverHost::Windows => {
+            windows().allows(SystemService::SystemDns, path, &owner.name)
+                || is_system_host_binary(path, "svchost.exe")
+        }
         #[cfg(any(test, target_os = "macos"))]
         ResolverHost::Macos => macos().allows(SystemService::SystemDns, path, &owner.name),
         #[cfg(target_os = "linux")]
@@ -113,15 +118,12 @@ pub(crate) fn is_dns_resolver(host: ResolverHost, owner: &ResolvedIdentity) -> b
     }
 }
 
-/// Whether a resolved identity path names a service host running `Dnscache`,
-/// the Windows DNS Client, which resolves names for other processes. Service
-/// hosts are labelled `svchost.exe::<service>[,<service>...]`.
-pub(crate) fn path_hosts_dns_client(path: &str) -> bool {
-    path.rsplit_once("::").is_some_and(|(_, services)| {
-        services
-            .split(',')
-            .any(|service| service.trim().eq_ignore_ascii_case("Dnscache"))
-    })
+/// Whether `owner` is the service host running the Windows DNS Client
+/// (`Dnscache`), which resolves names for other processes, as the allowlist
+/// names it ([`tables::DNS_CLIENT`]).
+#[cfg(any(test, windows))]
+pub(crate) fn hosts_dns_client(owner: &ResolvedIdentity) -> bool {
+    tables::DNS_CLIENT.matches(windows(), &owner.path, &owner.name)
 }
 
 /// Well-known service roles recognized by the classifier.
@@ -763,6 +765,29 @@ mod tests {
         assert!(std::ptr::eq(current(), linux()));
         #[cfg(target_os = "macos")]
         assert!(std::ptr::eq(current(), macos()));
+    }
+
+    /// Only a real service host labelled with the DNS Client hosts it.
+    #[test]
+    fn the_dns_client_host_is_the_allowlisted_one() {
+        let hosts = |path: &str, name: &str| {
+            let owner = ResolvedIdentity {
+                path: path.to_owned(),
+                name: name.to_owned(),
+                start_ts: 0,
+            };
+            hosts_dns_client(&owner)
+        };
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let shared = format!(r"{root}\System32\svchost.exe::Dnscache,NlaSvc");
+        assert!(hosts(&shared, "Dnscache,NlaSvc (svchost.exe)"));
+        assert!(!hosts(&shared, "svchost.exe"), "a name that does not match");
+        let impostor = r"C:\Users\me\svchost.exe::Dnscache";
+        assert!(!hosts(impostor, "Dnscache (svchost.exe)"));
+        let bits = format!(r"{root}\System32\svchost.exe::BITS");
+        assert!(!hosts(&bits, "BITS (svchost.exe)"));
+        let unlabelled = format!(r"{root}\System32\svchost.exe");
+        assert!(!hosts(&unlabelled, "svchost.exe"));
     }
 
     #[test]

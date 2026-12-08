@@ -167,6 +167,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
                 return;
             }
             let name = backend.name();
+            self.engine.set_hold(backend.owner_hold());
             match BackendRun::spawn(
                 backend,
                 name,

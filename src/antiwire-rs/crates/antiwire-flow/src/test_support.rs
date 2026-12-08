@@ -31,6 +31,33 @@ pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
     }
 }
 
+/// A PID no process can have on any OS: a multiple of four, as Windows PIDs are, above
+/// Windows' handle-table range, Linux's 4 194 304 and macOS's 99 999. A live lookup of it
+/// always fails, so what a test seeded for it is all that names it.
+pub const NO_SUCH_PID: u32 = u32::MAX - 3;
+
+/// Seeds `resolver` with a process on [`NO_SUCH_PID`] that ran this host's system DNS
+/// resolver and has exited, so the PID names that resolver by its path. Returns the
+/// resolver's name.
+pub fn seed_exited_system_resolver(resolver: &AppIdResolver) -> &'static str {
+    #[cfg(windows)]
+    let (path, name) = (
+        format!(
+            r"{}\System32\dns.exe",
+            std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned())
+        ),
+        "dns.exe",
+    );
+    #[cfg(target_os = "linux")]
+    let (path, name) = ("/usr/sbin/dnsmasq".to_owned(), "dnsmasq");
+    #[cfg(target_os = "macos")]
+    let (path, name) = ("/usr/sbin/mDNSResponder".to_owned(), "mDNSResponder");
+    let processes = resolver.processes();
+    processes.process_started(NO_SUCH_PID, &path, name, 1);
+    processes.process_stopped(NO_SUCH_PID);
+    name
+}
+
 pub struct Fixture {
     pub dir: tempfile::TempDir,
     pub store: Arc<Store>,

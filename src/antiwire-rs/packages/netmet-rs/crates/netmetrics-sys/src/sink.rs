@@ -113,6 +113,7 @@ impl OrderedQueue {
                 | BackendEvent::LocalEndpointClosed { .. }
                 | BackendEvent::ProcessStarted(_)
                 | BackendEvent::ProcessStopped { .. }
+                | BackendEvent::ProcessEventsReached { .. }
                 | BackendEvent::Degraded(_)
                 | BackendEvent::Restored { .. }
         );

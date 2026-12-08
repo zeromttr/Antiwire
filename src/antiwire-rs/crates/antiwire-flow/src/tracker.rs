@@ -171,6 +171,8 @@ struct ActiveFlow {
     /// application's connections, and still takes bytes until it closes.
     finishing: bool,
     opened_at: OffsetDateTime,
+    /// When the tracker heard of the flow, on the system clock.
+    heard_at: OffsetDateTime,
     last_seen: OffsetDateTime,
 }
 

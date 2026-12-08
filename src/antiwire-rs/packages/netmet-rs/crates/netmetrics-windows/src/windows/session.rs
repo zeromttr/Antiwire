@@ -1,7 +1,9 @@
 //! ETW session control and listing, and processing worker lifetime.
 
 use ferrisetw::native::{EvntraceNativeError, TraceHandle};
-use ferrisetw::trace::{RealTimeTraceTrait, TraceBuilder, TraceError, TraceProperties, TraceTrait};
+use ferrisetw::trace::{
+    LoggingMode, RealTimeTraceTrait, TraceBuilder, TraceError, TraceProperties, TraceTrait,
+};
 use netmetrics_core::DegradeReason;
 use netmetrics_sys::{BackendError, BackendErrorKind, BackendEvent, EventSink, TotalDelta};
 use std::mem::offset_of;
@@ -289,6 +291,25 @@ pub(super) const KERNEL_TRACE_BUFFER_MB: u32 = 32;
 /// Buffer memory the process and DNS sessions ask for: they carry far fewer events.
 pub(super) const SIDE_TRACE_BUFFER_MB: u32 = KERNEL_TRACE_BUFFER_MB / 4;
 
+/// Properties of every session this backend starts: real time, with one buffer for the
+/// events of every CPU.
+///
+/// The process-image session needs the common buffer. With a buffer for each CPU, a
+/// session delivers each buffer as it fills or is flushed, so the start of a process
+/// logged on one CPU can come after a later event logged on another, and the
+/// `ProcessEventsReached` the collector's hold waits for would claim a start it has not
+/// delivered yet. Microsoft says the mode "can eliminate" events appearing out of order
+/// across processors: in one buffer they go out in the order their space was taken. The
+/// timestamps are not re-sorted, so two events logged at once on two CPUs can swap by
+/// less than a microsecond, which cannot matter here: a start is logged by the creating
+/// thread before the child runs, and no child is created, initialised and opens a socket
+/// within a millisecond of it, so no flow of the child can fall in between.
+/// `EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING` asks for that buffer in a real-time session
+/// on Windows 7 and later, older than any Windows this crate supports; see
+/// <https://learn.microsoft.com/windows/win32/etw/logging-mode-constants>. It is also
+/// ferrisetw's default, which every session here has had from the start; it is spelled
+/// out so the hold does not rest on a default. The same page advises against it above
+/// about 1,000 events a second, which the kernel network session can pass on a busy host.
 pub(super) fn etw_trace_properties(total_buffer_mb: u32) -> TraceProperties {
     const BUFFER_KB: u32 = 64;
     let min_buffer = total_buffer_mb
@@ -300,7 +321,8 @@ pub(super) fn etw_trace_properties(total_buffer_mb: u32) -> TraceProperties {
         min_buffer,
         max_buffer: min_buffer.saturating_mul(2).min(1024),
         flush_timer: Duration::from_secs(1),
-        ..TraceProperties::default()
+        log_file_mode: LoggingMode::EVENT_TRACE_REAL_TIME_MODE
+            | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
     }
 }
 

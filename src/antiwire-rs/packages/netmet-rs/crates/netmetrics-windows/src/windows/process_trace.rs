@@ -1,8 +1,9 @@
 //! Executable paths recorded by the OS at process creation, before a live
 //! image query can lose a race with process exit, and process stops with the
 //! creation time that says which process with a reused PID ended.
+use super::flush::{FlushedTrace, PROCESS_EVENTS};
 use super::orphan_sweep::start_sweeping_orphans;
-use super::session::{RunningTrace, SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
+use super::session::{SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
 use crate::filetime::{event_unix_ms, filetime_field, filetime_to_unix_ms};
 use crate::process_image::file_name;
 use ferrisetw::EventRecord;
@@ -17,67 +18,124 @@ const PROCESS_GUID: &str = "22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716";
 const PROCESS_START: u16 = 1;
 const PROCESS_STOP: u16 = 2;
 
-/// Starts the process-image trace. When no more sessions can enable the provider, it stops
-/// the sessions dead collectors left behind and tries once more.
-pub(super) fn start(name: &str, sink: &EventSink) -> Result<RunningTrace<UserTrace>, BackendError> {
-    start_sweeping_orphans("process image ETW", || {
+/// Starts the process-image trace, flushed when the collector holds a flow for its
+/// process's start. When no more sessions can enable the provider, it stops the sessions
+/// dead collectors left behind and tries once more.
+pub(super) fn start(name: &str, sink: &EventSink) -> Result<FlushedTrace, BackendError> {
+    let trace = start_sweeping_orphans("process image ETW", || {
         start_trace(
             UserTrace::new().enable(provider(sink)),
             name,
             SIDE_TRACE_BUFFER_MB,
             "netmetrics-etw-process-image",
         )
-    })
+    })?;
+    Ok(FlushedTrace::new(trace, name, &PROCESS_EVENTS))
 }
 
 /// The process provider, with a callback that decodes its events into `sink`.
 fn provider(sink: &EventSink) -> Provider {
     let sink = sink.clone();
     let mut reported = false;
+    let mut lost_since = None;
     Provider::by_guid(PROCESS_GUID)
         .any(0x10)
         .level(4)
         .add_filter(EventFilter::ByEventIds(vec![PROCESS_START, PROCESS_STOP]))
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
-            match decode(record, locator) {
-                Ok(Some(event)) => {
-                    sink.emit(event);
+            let decoded = decode(record, locator).map_err(|unseen| {
+                if unseen.is_decode_error() {
+                    report_decode_error_once(&sink, &mut reported, "windows-process-image");
                 }
-                Ok(None) => {}
-                Err(()) => report_decode_error_once(&sink, &mut reported, "windows-process-image"),
-            }
+                may_be_a_start(record.event_id())
+            });
+            forward(decoded, event_unix_ms(record), &mut lost_since, |event| {
+                sink.emit(event)
+            });
         })
         .build()
 }
 
-fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<BackendEvent>, ()> {
+/// Sends a decoded event with `emit`, then says the session has delivered what it logged
+/// up to `at`: the event's time on the session's clock, which stamps the flows too, not
+/// the creation or exit time the event carries. A start `emit` had no room for, or an
+/// event it could not send that may have been a start (`decoded` is then `Err(true)`), is
+/// lost: `lost_since` keeps the time of the earliest one until a word of progress that
+/// says so is sent, so the collector's hold does not take the progress for a start it
+/// never sees. A lost stop hides no start, and counts for nothing.
+fn forward(
+    decoded: Result<Option<BackendEvent>, bool>,
+    at: u64,
+    lost_since: &mut Option<u64>,
+    mut emit: impl FnMut(BackendEvent) -> bool,
+) {
+    let lost_a_start = match decoded {
+        Ok(Some(event)) => {
+            let start = matches!(event, BackendEvent::ProcessStarted(_));
+            !emit(event) && start
+        }
+        Ok(None) => false,
+        Err(may_start) => may_start,
+    };
+    if lost_a_start {
+        *lost_since = Some(lost_since.map_or(at, |since| since.min(at)));
+    }
+    if emit(BackendEvent::ProcessEventsReached {
+        timestamp: at,
+        lost_since: *lost_since,
+    }) {
+        *lost_since = None;
+    }
+}
+
+/// Why an event of the session gave nothing to send that it should have.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Unseen {
+    /// Its schema or payload could not be read.
+    Undecodable,
+    /// A start of a process that names no image, which the process table cannot hold.
+    NoImage,
+}
+
+impl Unseen {
+    /// Whether this is reported as a decode error. A start that names no image decoded
+    /// as written: reporting it would raise a fault, and, as a decode error is reported
+    /// once, hide a real one after it.
+    fn is_decode_error(self) -> bool {
+        self == Self::Undecodable
+    }
+}
+
+/// Whether an event the session could not send, with id `event_id`, may have been a start
+/// the collector then never sees: anything but a stop. A lost stop hides no start.
+fn may_be_a_start(event_id: u16) -> bool {
+    event_id != PROCESS_STOP
+}
+
+fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<BackendEvent>, Unseen> {
     let started = match record.event_id() {
         PROCESS_START => true,
         PROCESS_STOP => false,
         _ => return Ok(None),
     };
-    let schema = locator.event_schema(record).map_err(|_| ())?;
+    let schema = locator
+        .event_schema(record)
+        .map_err(|_| Unseen::Undecodable)?;
     let parser = Parser::create(record, &schema);
     // Manifest payload spelling is case-sensitive. A start's header PID is the
     // creator, not the child; it must never be used as an ownership fallback.
-    let pid = parser.try_parse::<u32>("ProcessID").map_err(|_| ())?;
+    let pid = parser
+        .try_parse::<u32>("ProcessID")
+        .map_err(|_| Unseen::Undecodable)?;
     let created = filetime_field(&parser, "CreateTime").and_then(filetime_to_unix_ms);
     if started {
-        let start_ts = created.filter(|time| *time > 0).ok_or(())?;
-        let executable = parser.try_parse::<String>("ImageName").map_err(|_| ())?;
-        if pid <= 4 || executable.is_empty() {
-            return Ok(None);
-        }
-        let name = file_name(&executable).to_owned();
-        return Ok(Some(BackendEvent::ProcessStarted(ProcessInfo {
-            pid,
-            identity: ProcessIdentity {
-                executable,
-                name,
-                start_ts,
-                replaced: false,
-            },
-        })));
+        let start_ts = created
+            .filter(|time| *time > 0)
+            .ok_or(Unseen::Undecodable)?;
+        let executable = parser
+            .try_parse::<String>("ImageName")
+            .map_err(|_| Unseen::Undecodable)?;
+        return started_process(pid, start_ts, executable);
     }
     // A stop carries the stopped process's creation time and its exit time,
     // both in the clock process creation times use, so the process table can
@@ -105,12 +163,165 @@ fn decode(record: &EventRecord, locator: &SchemaLocator) -> Result<Option<Backen
     }))
 }
 
+/// The start of process `pid`, created at `start_ts` from `executable`. The System and Idle
+/// processes (PID 4 or less) are left out. A process that names no image is a start the
+/// collector cannot hold, and so a start it does not see ([`Unseen::NoImage`]).
+fn started_process(
+    pid: u32,
+    start_ts: u64,
+    executable: String,
+) -> Result<Option<BackendEvent>, Unseen> {
+    if pid <= 4 {
+        return Ok(None);
+    }
+    if executable.is_empty() {
+        return Err(Unseen::NoImage);
+    }
+    let name = file_name(&executable).to_owned();
+    Ok(Some(BackendEvent::ProcessStarted(ProcessInfo {
+        pid,
+        identity: ProcessIdentity {
+            executable,
+            name,
+            start_ts,
+            replaced: false,
+        },
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session_names::{SessionNames, SessionOwnerId};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
+
+    fn started_at(start_ts: u64) -> BackendEvent {
+        BackendEvent::ProcessStarted(ProcessInfo {
+            pid: 42,
+            identity: ProcessIdentity {
+                executable: r"C:\app.exe".to_owned(),
+                name: "app.exe".to_owned(),
+                start_ts,
+                replaced: false,
+            },
+        })
+    }
+
+    /// Sends what `forward` sends for each event, refusing the ones `refused` picks.
+    fn forwarded(
+        events: Vec<(Result<Option<BackendEvent>, bool>, u64)>,
+        refused: impl Fn(&BackendEvent) -> bool,
+    ) -> Vec<BackendEvent> {
+        let mut sent = Vec::new();
+        let mut lost_since = None;
+        for (decoded, at) in events {
+            forward(decoded, at, &mut lost_since, |event| {
+                let taken = !refused(&event);
+                if taken {
+                    sent.push(event);
+                }
+                taken
+            });
+        }
+        sent
+    }
+
+    fn reached(timestamp: u64, lost_since: Option<u64>) -> BackendEvent {
+        BackendEvent::ProcessEventsReached {
+            timestamp,
+            lost_since,
+        }
+    }
+
+    /// Every event the session delivers, even one that decodes to nothing, is followed by
+    /// how far the session has come, which the collector's hold waits for.
+    #[test]
+    fn every_delivered_event_is_followed_by_the_session_progress() {
+        assert_eq!(
+            forwarded(
+                vec![(Ok(Some(started_at(1_000))), 1_500), (Ok(None), 1_600)],
+                |_| false
+            ),
+            [
+                started_at(1_000),
+                reached(1_500, None),
+                reached(1_600, None),
+            ]
+        );
+    }
+
+    /// A start the queue had no room for, or an event that did not decode and may have been
+    /// one, is lost, and the progress after it says from when, until a word of progress
+    /// saying so is sent. The progress after that says nothing was lost.
+    #[test]
+    fn the_session_progress_says_when_it_lost_a_start_until_that_is_sent() {
+        assert_eq!(
+            forwarded(
+                vec![
+                    (Ok(Some(started_at(1_000))), 1_500),
+                    (Err(true), 1_520),
+                    (Ok(None), 1_530),
+                    (Ok(None), 1_560),
+                ],
+                |event| matches!(event, BackendEvent::ProcessStarted(_))
+                    || *event == reached(1_500, Some(1_500))
+            ),
+            [
+                reached(1_520, Some(1_500)),
+                reached(1_530, None),
+                reached(1_560, None),
+            ]
+        );
+    }
+
+    /// A stop the queue had no room for, or one that did not decode, hides no start, and
+    /// the progress after it says nothing was lost.
+    #[test]
+    fn a_lost_stop_is_not_a_lost_start() {
+        let stop = BackendEvent::ProcessStopped {
+            pid: 42,
+            timestamp: 1_400,
+            identity: None,
+        };
+        assert_eq!(
+            forwarded(
+                vec![(Ok(Some(stop)), 1_500), (Err(false), 1_520)],
+                |event| matches!(event, BackendEvent::ProcessStopped { .. })
+            ),
+            [reached(1_500, None), reached(1_520, None)]
+        );
+    }
+
+    /// A start, or an event of unknown kind, that the session could not send may have
+    /// been a start; a stop cannot have been.
+    #[test]
+    fn only_a_stop_is_known_not_to_be_a_start() {
+        assert!(may_be_a_start(PROCESS_START));
+        assert!(!may_be_a_start(PROCESS_STOP));
+    }
+
+    /// Only an event that could not be read is a decode error.
+    #[test]
+    fn only_an_undecodable_event_is_a_decode_error() {
+        assert!(Unseen::Undecodable.is_decode_error());
+        assert!(!Unseen::NoImage.is_decode_error());
+    }
+
+    /// A start of a process that names no image is one the collector cannot hold, and
+    /// counts as unseen; the System and Idle processes are left out without that.
+    #[test]
+    fn a_start_with_no_image_is_unseen() {
+        assert_eq!(
+            started_process(42, 1_000, String::new()),
+            Err(Unseen::NoImage)
+        );
+        assert_eq!(started_process(4, 1_000, String::new()), Ok(None));
+        assert_eq!(
+            started_process(42, 1_000, r"C:\app.exe".to_owned()),
+            Ok(Some(started_at(1_000)))
+        );
+    }
 
     /// Runs this test executable to its exit, and returns its PID and path.
     fn run_child_to_exit() -> (u32, std::path::PathBuf) {
@@ -149,10 +360,22 @@ mod tests {
                 break;
             }
         }
-        trace.stop().expect("stop own trace");
+        let progress = receiver.recv_timeout(Duration::from_secs(1));
+        trace.trace.stop().expect("stop own trace");
         let identity =
             captured.expect("OS start event must identify the exited child, not its parent");
         assert!(identity.start_ts > 0);
+        // The session's word of its progress follows the start, stamped when the start was
+        // logged, just after the creation time it carries. A second covers the two clocks.
+        assert!(
+            matches!(
+                progress,
+                Ok(BackendEvent::ProcessEventsReached { timestamp, lost_since: None })
+                    if timestamp + 1_000 >= identity.start_ts
+            ),
+            "{progress:?} after a start created at {}",
+            identity.start_ts
+        );
         assert!(identity.executable.starts_with(r"\Device\"));
         assert!(
             identity.executable.ends_with(
@@ -193,7 +416,7 @@ mod tests {
                 _ => {}
             }
         }
-        trace.stop().expect("stop own trace");
+        trace.trace.stop().expect("stop own trace");
         let started = started.expect("start event for the child");
         let (stop_ts, identity) = stopped.expect("stop event for the child");
         let identity = identity.expect("the stop names the stopped process");

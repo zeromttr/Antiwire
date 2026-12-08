@@ -14,7 +14,7 @@ use super::session::{
 use super::*;
 use crate::owner_module::OwnedSocket;
 use ferrisetw::native::EvntraceNativeError;
-use ferrisetw::trace::TraceError;
+use ferrisetw::trace::{LoggingMode, TraceError};
 use netmetrics_core::{DnsCallerIdentity, FlowKey, ProcessIdentity, ProcessInfo};
 use netmetrics_sys::BackendErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
@@ -991,6 +991,21 @@ fn etw_buffer_counts_cover_the_memory_asked_for_within_their_bounds() {
         assert_eq!(
             (properties.min_buffer, properties.max_buffer),
             (min_buffer, max_buffer),
+            "{megabytes} MB"
+        );
+    }
+}
+
+/// Every session is real time and logs the events of every CPU to one buffer, so the
+/// process session delivers them in the order they were logged, as the collector's hold
+/// relies on.
+#[test]
+fn etw_sessions_are_real_time_with_one_buffer_for_every_cpu() {
+    for megabytes in [SIDE_TRACE_BUFFER_MB, KERNEL_TRACE_BUFFER_MB] {
+        assert_eq!(
+            etw_trace_properties(megabytes).log_file_mode,
+            LoggingMode::EVENT_TRACE_REAL_TIME_MODE
+                | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
             "{megabytes} MB"
         );
     }

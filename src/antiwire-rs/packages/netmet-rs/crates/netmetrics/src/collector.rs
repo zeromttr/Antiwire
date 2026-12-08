@@ -1,5 +1,6 @@
 use crate::config::{CollectorBuilder, CollectorConfig};
 mod engine;
+mod hold;
 mod supervisor;
 pub(crate) mod system_resolver;
 mod worker;

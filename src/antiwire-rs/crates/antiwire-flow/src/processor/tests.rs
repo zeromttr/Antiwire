@@ -2,6 +2,7 @@ use super::*;
 use crate::domain_stats::executable_key;
 use crate::system_services;
 use crate::test_support::owner;
+use crate::timestamps::unix_ms;
 use antiwire_events::NotificationHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_secrets::UnixSecureFileKeyProvider;
@@ -13,7 +14,7 @@ use tempfile::tempdir;
 /// The opening of the connection `log` describes, by a process whose start
 /// time is unknown.
 fn opening_of(log: &NewConnectionLog) -> Opening {
-    Opening::at(u64::try_from(log.timestamp.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
+    Opening::at(unix_ms(log.timestamp))
 }
 
 /// What a lookup made as the connection `log` describes closed says of a
@@ -234,9 +235,7 @@ fn dns_resolution_updates_cache_for_enrichment() {
     let processor = test_processor(store, traffic_hub);
     let key = sample_key();
 
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let observed_at = unix_ms(OffsetDateTime::now_utc());
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
         attribution: crate::test_support::owner(1234, None),
         query: "example.com".to_owned(),
@@ -288,9 +287,7 @@ fn shared_dns_hint_is_labeled_as_inferred() {
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let observed_at = unix_ms(OffsetDateTime::now_utc());
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
         attribution: crate::test_support::owner(0, None),
@@ -326,9 +323,7 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
             })
             .expect("upsert");
         let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
-        let observed_at =
-            u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-                .unwrap_or(0);
+        let observed_at = unix_ms(OffsetDateTime::now_utc());
         for query in ["first.example", "second.example"] {
             processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
                 attribution: attribution.clone(),
@@ -360,10 +355,7 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0)
-            .saturating_sub(100);
+    let observed_at = unix_ms(OffsetDateTime::now_utc()).saturating_sub(100);
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
         attribution: crate::test_support::owner(1234, None),
         query: "discarded.example".to_owned(),
@@ -408,9 +400,7 @@ fn process_hint_wins_over_persistent_inference() {
         })
         .expect("upsert");
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let observed_at = unix_ms(OffsetDateTime::now_utc());
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
         attribution: crate::test_support::owner(1234, None),
@@ -443,9 +433,7 @@ fn shared_hint_wins_over_persistent_inference() {
         })
         .expect("upsert");
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let observed_at = unix_ms(OffsetDateTime::now_utc());
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
         attribution: crate::test_support::owner(0, None),
@@ -943,9 +931,7 @@ fn dns_metadata_hints_are_sanitized_before_they_are_cached() {
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let ip = sample_key().remote_addr;
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let observed_at = unix_ms(OffsetDateTime::now_utc());
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
         attribution: crate::test_support::owner(1234, None),
@@ -2376,8 +2362,7 @@ async fn a_process_created_after_the_flow_opened_is_not_its_owner() {
         open_ts,
         cookie: None,
     };
-    let now_ms = u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
-        .expect("after the epoch");
+    let now_ms = unix_ms(OffsetDateTime::now_utc());
 
     let current = processor.resolve_app(&meta(now_ms));
     assert!(current.app_id > 0, "the live holder owns a flow opened now");

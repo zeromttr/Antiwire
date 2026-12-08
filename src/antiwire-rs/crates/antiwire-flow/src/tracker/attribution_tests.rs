@@ -420,7 +420,7 @@ fn a_closed_connection_is_counted_by_the_kind_of_owner_it_ended_with() {
     let system_path = crate::system_services::SYSTEM_APP_PATH;
     let system_name = crate::system_services::SYSTEM_APP_NAME;
     for (path, name, kind) in [
-        (r"C:\Program Files\Apppp.exe", "app.exe", 0),
+        (r"C:\Program Files\App\app.exe", "app.exe", 0),
         (system_path, system_name, 1),
         ("Path unavailable", "app.exe", 2),
         ("", "", 3),

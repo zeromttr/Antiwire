@@ -4,10 +4,11 @@ use crate::owner_module::{self, CookiePoller, TcpOwnerSnapshot, UdpOwnerSnapshot
 use crate::retry::RetrySchedule;
 use crate::session_names::{SessionNames, SessionOwnerId};
 use arc_swap::ArcSwap;
-use dns_trace::{DnsTrace, start_dns_trace};
+use dns_trace::start_dns_trace;
 use fallback::{IP_HELPER_SOURCE, IpHelperFallback};
-use ferrisetw::trace::{KernelTrace, UserTrace};
+use ferrisetw::trace::KernelTrace;
 use flow_listener::FlowListening;
+use flush::FlushedTrace;
 use kernel_trace::{KernelTraceState, start_kernel_trace};
 use netmetrics_core::{DegradeReason, Protocol, SocketCount, unix_now_ms};
 use netmetrics_sys::{
@@ -21,10 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-mod dns_flush;
 mod dns_trace;
 mod fallback;
 mod flow_listener;
+mod flush;
 mod kernel_trace;
 mod network;
 mod orphan_sweep;
@@ -33,11 +34,15 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-pub use dns_flush::{dns_event_flush_stats, request_dns_event_flush};
+pub use flush::{dns_event_flush_stats, request_dns_event_flush, request_process_event_flush};
 pub use network::etw_clock_lag;
 
 /// How often each running ETW session is asked what it has lost.
 const LOSS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a new flow is held for its process's start. The kernel and process sessions
+/// are delivered apart, each on its own timer, so a flow can arrive before the start of
+/// the process that opened it; the process session is flushed on request meanwhile.
+const OWNER_HOLD: Duration = Duration::from_millis(300);
 
 /// Kernel TCP/IP, process, and optional DNS-Client ETW collector.
 #[derive(Debug, Default)]
@@ -46,6 +51,10 @@ pub struct WindowsBackend;
 impl Backend for WindowsBackend {
     fn name(&self) -> &'static str {
         "windows-etw"
+    }
+
+    fn owner_hold(&self) -> Option<Duration> {
+        Some(OWNER_HOLD)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -208,17 +217,7 @@ trait SideSession {
     fn report_losses(&mut self, sink: &EventSink);
 }
 
-impl SideSession for RunningTrace<UserTrace> {
-    fn processing_result(&self) -> Option<Result<(), String>> {
-        Self::processing_result(self)
-    }
-
-    fn report_losses(&mut self, sink: &EventSink) {
-        Self::report_losses(self, sink);
-    }
-}
-
-impl SideSession for DnsTrace {
+impl SideSession for FlushedTrace {
     fn processing_result(&self) -> Option<Result<(), String>> {
         self.trace.processing_result()
     }

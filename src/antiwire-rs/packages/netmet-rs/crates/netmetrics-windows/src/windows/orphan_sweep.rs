@@ -1013,10 +1013,11 @@ mod tests {
             running.iter().any(|name| name == genuine.process()),
             "the sweep stopped this process's own session"
         );
-        mine.stop()
+        mine.trace
+            .stop()
             .expect("this process's session is still its own to stop");
         // The sweep stopped this one's session already, so its own stop has nothing left
         // to stop.
-        let _ = orphan.stop();
+        let _ = orphan.trace.stop();
     }
 }

@@ -55,6 +55,15 @@ impl<S: FlowStore> FlowTracker<S> {
         }
     }
 
+    /// Says the tracker heard of the flow at `key` at `heard_ms`, in Unix epoch
+    /// milliseconds, as if it had then.
+    #[cfg(test)]
+    pub(crate) fn heard_of_for_test(&self, key: &FlowKey, heard_ms: u64) {
+        if let Some(flow) = self.active.lock().get_mut(key) {
+            flow.heard_at = crate::timestamps::from_unix_ms(heard_ms).expect("a time");
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn socket_snapshot_calls_for_test(&self) -> u64 {
         self.socket_snapshot_calls.load(Ordering::Relaxed)

@@ -61,7 +61,7 @@ const HINT_IMAGE_CACHE_CAP: usize = 4_096;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Naming {
     /// When every hint recorded before the connection opened will have
-    /// arrived, in Unix epoch milliseconds.
+    /// arrived, in Unix epoch milliseconds on the system clock.
     pub(crate) complete_at_ms: u64,
     /// Whether the answer is final once it is complete.
     pub(crate) lasting: bool,
