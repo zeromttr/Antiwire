@@ -87,7 +87,10 @@ fn edns_with(dnssec_ok: bool, max_payload: u16) -> Edns {
 
 /// Measures the production cache-hit path the listeners take after parsing,
 /// including response encoding, for one-answer and many-answer entries, and
-/// then with a hint sink installed, as the daemon always has one.
+/// then with a hint sink installed, as the daemon always has one. Entries are
+/// ten seconds old, so every hit counts its TTLs down; the `first_second` rows
+/// time an entry served before its first second is up, which sends the stored
+/// records as they are.
 fn measure_production_cache_hit() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -107,6 +110,7 @@ fn measure_production_cache_hit() {
                 answers,
                 None,
                 "127.0.0.1:53000".parse().expect("client address"),
+                AGED,
             );
         }
         // Three CNAME hops to four addresses, as a CDN answers: the hint has
@@ -130,17 +134,43 @@ fn measure_production_cache_hit() {
         }
         cname_answers.extend((0..4).map(|index| a_record(owner, index)));
         let sink = || Some(Arc::new(attribution::NoopSink) as Arc<dyn crate::DnsHintSink>);
-        for (label, answers, hint_sink) in [
-            ("cname_hops=3 addresses=4", cname_answers.clone(), None),
-            ("hint_sink answers=1", vec![a_record(HIT_NAME, 0)], sink()),
-            ("hint_sink cname_hops=3 addresses=4", cname_answers, sink()),
+        let one_answer = || vec![a_record(HIT_NAME, 0)];
+        for (label, answers, hint_sink, age) in [
+            (
+                "cname_hops=3 addresses=4",
+                cname_answers.clone(),
+                None,
+                AGED,
+            ),
+            ("hint_sink answers=1", one_answer(), sink(), AGED),
+            (
+                "hint_sink cname_hops=3 addresses=4",
+                cname_answers.clone(),
+                sink(),
+                AGED,
+            ),
+            (
+                "hint_sink first_second answers=1",
+                one_answer(),
+                sink(),
+                Duration::ZERO,
+            ),
+            (
+                "hint_sink first_second cname_hops=3 addresses=4",
+                cname_answers,
+                sink(),
+                Duration::ZERO,
+            ),
         ] {
-            time_cache_hits(label, answers, hint_sink, client);
+            time_cache_hits(label, answers, hint_sink, client, age);
         }
     });
 }
 
 const HIT_NAME: &str = "cache.perf.example.";
+
+/// How old the entry of an aged row is when it is seeded.
+const AGED: Duration = Duration::from_secs(10);
 
 fn a_record(name: &str, index: u8) -> Record {
     Record::from_rdata(
@@ -150,13 +180,15 @@ fn a_record(name: &str, index: u8) -> Record {
     )
 }
 
-/// Times cache hits for an entry holding `answers`, ten seconds old so every
-/// hit counts its TTLs down, asked from `client` with `hint_sink` installed.
+/// Times cache hits for an entry holding `answers`, seeded `age` old, asked
+/// from `client` with `hint_sink` installed. With no age the entry is seeded
+/// again before every batch, so each batch is served in its first second.
 fn time_cache_hits(
     label: &str,
     answers: Vec<Record>,
     hint_sink: Option<Arc<dyn crate::DnsHintSink>>,
     client: std::net::SocketAddr,
+    age: Duration,
 ) {
     const BATCH_SIZE: u32 = 20_000;
     let stub = Arc::new(
@@ -189,16 +221,16 @@ fn time_cache_hits(
     response.edns.clone_from(&query.edns);
     let answer_count = answers.len();
     response.answers = answers;
-    let mut cached = ResponseCache::entry_from_message(&response, false).expect("cache entry");
-    cached.cached_at = Instant::now()
-        .checked_sub(Duration::from_secs(10))
-        .expect("cache age");
-    let cached_at = cached.cached_at;
-    stub.response_cache().insert(
-        CacheKey::from_query("cache.perf.example", RecordType::A, 1)
-            .with_flags(QueryFlags::from_request(&query)),
-        cached,
-    );
+    let key = CacheKey::from_query("cache.perf.example", RecordType::A, 1)
+        .with_flags(QueryFlags::from_request(&query));
+    let seed = || -> Instant {
+        let mut cached = ResponseCache::entry_from_message(&response, false).expect("cache entry");
+        cached.cached_at = Instant::now().checked_sub(age).expect("cache age");
+        let cached_at = cached.cached_at;
+        stub.response_cache().insert(key.clone(), cached);
+        cached_at
+    };
+    let mut cached_at = seed();
     let hit = || -> Reply {
         let context = DnsQueryContext {
             client_addr: client.ip(),
@@ -216,6 +248,9 @@ fn time_cache_hits(
     }
     let mut samples = Vec::with_capacity(9);
     for _ in 0..9 {
+        if age.is_zero() {
+            cached_at = seed();
+        }
         let oldest_ttl =
             300u32.saturating_sub(u32::try_from(cached_at.elapsed().as_secs()).unwrap_or(u32::MAX));
         let start = Instant::now();
