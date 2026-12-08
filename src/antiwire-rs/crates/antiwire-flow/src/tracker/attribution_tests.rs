@@ -88,11 +88,6 @@ fn a_closed_connection_is_counted_by_the_kind_of_owner_it_ended_with() {
             crate::process_resolver::UNKNOWN_APP_NAME,
             4,
         ),
-        (
-            "Unknown (Access Denied)",
-            crate::process_resolver::UNKNOWN_APP_NAME,
-            5,
-        ),
     ] {
         assert_eq!(closed_owner_kind(path, name), kind, "{path:?}");
     }

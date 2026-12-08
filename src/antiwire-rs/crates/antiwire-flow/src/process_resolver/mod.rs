@@ -9,7 +9,7 @@ mod hosted;
 mod windows;
 
 use antiwire_tuning::PROCESS_TABLE_CAP;
-use netmetrics_core::{Owner, ProcessInfo, ProcessTable, PROCESS_CLOCK_SKEW_MS};
+use netmetrics_core::{Owner, ProcessInfo, ProcessTable};
 use parking_lot::Mutex;
 
 use crate::sanitize;
@@ -38,14 +38,6 @@ pub(crate) fn is_windows_system(pid: u32) -> bool {
 
 /// Display name of every unknown identity: no owner, exited, or access denied.
 pub(crate) use antiwire_policy::UNKNOWN_APP_NAME;
-
-/// Returns true when a process created at `start_ts` started after `at`, both
-/// Unix milliseconds, allowing the skew netmet allows between creation times. Such a
-/// process is a later holder of a reused PID, not the one that was running at
-/// `at`. Zero on either side means unknown and never counts as later.
-pub(crate) fn started_after(start_ts: u64, at: u64) -> bool {
-    start_ts != 0 && at != 0 && start_ts > at.saturating_add(PROCESS_CLOCK_SKEW_MS)
-}
 
 /// The identities of the processes netmet reports.
 ///
@@ -184,18 +176,6 @@ impl ProcessIdentities {
         #[cfg(any(windows, test))]
         let identity = self.told_apart(pid, identity);
         Some(identity)
-    }
-
-    /// Whether the process that had `pid` at `at_ms` has it now.
-    pub(crate) fn is_current(&self, pid: u32, at_ms: u64) -> bool {
-        let table = self.table.lock();
-        match (
-            table.at(pid, at_ms),
-            table.at(pid, netmetrics_core::unix_now_ms()),
-        ) {
-            (Some(then), Some(now)) => std::ptr::eq(then, now),
-            _ => false,
-        }
     }
 
     /// `identity`, the identity of process `pid`, with what a host process hosts told
@@ -428,14 +408,6 @@ mod tests {
         identities.process_started(&process(917_009, CURL_PATH, "curl", 10_000));
         identities.process_stopped(917_009, 20_000 + 61_000);
         assert_eq!(identities.identity_at(917_008, 15_000), None);
-    }
-
-    #[test]
-    fn started_after_allows_the_creation_time_skew() {
-        assert!(!started_after(10_500, 10_000));
-        assert!(started_after(11_001, 10_000));
-        assert!(!started_after(0, 10_000));
-        assert!(!started_after(11_001, 0));
     }
 
     #[test]

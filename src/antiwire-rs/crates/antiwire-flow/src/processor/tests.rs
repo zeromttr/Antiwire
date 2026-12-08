@@ -1726,10 +1726,10 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
 }
 
 /// An answer an earlier holder of a PID was given can be the first to arrive
-/// for the PID. The image remembered for the PID is still that of the process
-/// that has it now, whose hints are the ones to come.
+/// for the PID. The hints that follow are still those of the process that has
+/// it now.
 #[test]
-fn a_late_answer_to_an_earlier_holder_of_the_pid_is_not_remembered_as_its_image() {
+fn a_late_answer_to_an_earlier_holder_of_the_pid_does_not_name_its_successor() {
     let dir = tempdir().expect("tempdir");
     let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
     let store =
@@ -2419,7 +2419,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         });
     };
     // An editor had the PID, then a browser, whose own answer is recorded
-    // first and has its image remembered.
+    // first.
     ran(EDITOR, "editor.exe", now_ms - 20_000, now_ms - 15_000);
     ran(BROWSER, "browser.exe", now_ms - 10_000, now_ms - 5_000);
     let elsewhere = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
@@ -2451,7 +2451,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
     assert_eq!(
         processor.hint_image(pid, now_ms - 9_000).executable,
         executable_key(BROWSER),
-        "and the browser is still the process remembered"
+        "and the browser's answers are still its own"
     );
 
     // Another browser process connects to the address the editor asked for.

@@ -288,7 +288,7 @@ pub struct FlowTracker<S: FlowStore> {
     progress: AtomicU64,
     watchdog: WatchdogTiming,
     /// Closed connections by the kind of owner they ended with.
-    closed_owners: [AtomicU64; 6],
+    closed_owners: [AtomicU64; 5],
     /// Flows opened on their first bytes, because no open was heard for them. Such a
     /// flow has no owner until netmet names one.
     inferred_opens: AtomicU64,
@@ -382,9 +382,9 @@ impl<S: FlowStore> FlowTracker<S> {
 
     /// Closed connections by the kind of owner they ended with: an
     /// application with a real executable path, `System`, a process known by
-    /// name only, no owner, a process that had exited, and any other unknown.
+    /// name only, no owner, and a process that had exited.
     #[must_use]
-    pub(crate) fn closed_owner_stats(&self) -> [u64; 6] {
+    pub(crate) fn closed_owner_stats(&self) -> [u64; 5] {
         self.closed_owners
             .each_ref()
             .map(|count| count.load(Ordering::Relaxed))

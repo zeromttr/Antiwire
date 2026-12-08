@@ -38,8 +38,8 @@ impl<S: FlowStore> FlowTracker<S> {
 
 /// The kind of owner a closed connection ended with, as an index into the
 /// tracker's closed-owner counts: an application with a real executable path,
-/// `System`, a process known by name only, no owner, a process that had
-/// exited, and any other unknown.
+/// `System`, a process known by name only, no owner, and a process that had
+/// exited.
 pub(super) fn closed_owner_kind(app_path: &str, app_name: &str) -> usize {
     if system_services::is_system_identity(app_path, app_name) {
         1
@@ -47,8 +47,6 @@ pub(super) fn closed_owner_kind(app_path: &str, app_name: &str) -> usize {
         3
     } else if app_path.eq_ignore_ascii_case("Unknown (Exited)") {
         4
-    } else if process_resolver::is_unknown_placeholder(app_path) {
-        5
     } else if process_resolver::is_synthetic_path(app_path) {
         2
     } else {

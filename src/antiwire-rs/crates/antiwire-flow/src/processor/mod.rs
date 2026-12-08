@@ -41,10 +41,6 @@ use hint_scopes::HintScopes;
 pub(crate) use hint_scopes::Opening;
 pub(crate) use newly_named::NewlyNamed;
 
-/// PIDs whose image is remembered for classifying their DNS hints; past
-/// this, the one used least recently is forgotten.
-const HINT_IMAGE_CACHE_CAP: usize = 4_096;
-
 /// How far the answer of one name lookup can be relied on.
 ///
 /// A connection is named from the hints its process held when it opened. A
@@ -138,8 +134,6 @@ pub struct FlowProcessor {
     domain_upgrades: AtomicU64,
     /// Which lookup step named each connection, and where hints came from.
     domain_stats: DomainLookupStats,
-    /// What a hinting PID's image says about it, until the process stops.
-    hint_images: Mutex<LruCache<u32, dns_hints::HintImage>>,
     /// Closed connections whose name could still change.
     closed_names: Mutex<ClosedNames>,
     /// Addresses DNS evidence has arrived for since the tracker last asked.
@@ -200,7 +194,6 @@ impl FlowProcessor {
             seen_domains: Mutex::new(bounded(SEEN_DOMAINS_CAP)),
             domain_upgrades: AtomicU64::new(0),
             domain_stats: DomainLookupStats::default(),
-            hint_images: Mutex::new(bounded(HINT_IMAGE_CACHE_CAP)),
             closed_names: Mutex::new(ClosedNames::default()),
             newly_named: Mutex::new(NewlyNamed::default()),
             ready_domain_upgrades: Mutex::new(Vec::new()),
@@ -245,7 +238,6 @@ impl FlowProcessor {
                 self.app_resolver.processes().process_started(process);
                 // A reused PID must not inherit its predecessor's names as
                 // confirmed. Hints recorded since the start are this process's.
-                self.hint_images.lock().pop(&process.pid);
                 if process.identity.start_ts > 0 {
                     self.dns_hints
                         .write()
@@ -256,7 +248,6 @@ impl FlowProcessor {
                 self.app_resolver
                     .processes()
                     .process_stopped(*pid, *stop_ts);
-                self.hint_images.lock().pop(pid);
             }
             _ => {}
         }
