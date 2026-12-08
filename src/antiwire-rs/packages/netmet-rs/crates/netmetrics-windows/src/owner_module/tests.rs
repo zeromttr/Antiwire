@@ -80,15 +80,19 @@ fn owns_local_endpoint_finds_this_process_tcp_and_udp_sockets() {
     let _accepted = listener.accept().expect("accept");
     let udp = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind udp");
     let pid = std::process::id();
-    let tcp_port = client.local_addr().expect("tcp addr").port();
-    let udp_port = udp.local_addr().expect("udp addr").port();
+    let tcp = client.local_addr().expect("tcp addr");
+    let udp = udp.local_addr().expect("udp addr");
 
-    let at = |port: u16| move |_: IpAddr, local_port: u16| local_port == port;
-    assert_eq!(owns_local_endpoint(true, pid, at(tcp_port)), Ok(true));
-    assert_eq!(owns_local_endpoint(false, pid, at(udp_port)), Ok(true));
-    // The same ports under another owner, or the wrong protocol, are foreign.
-    assert_eq!(owns_local_endpoint(true, pid + 1, at(tcp_port)), Ok(false));
-    assert_eq!(owns_local_endpoint(false, pid, at(tcp_port)), Ok(false));
+    // The address as well as the port: this process's UDP sockets, this test's and those of
+    // tests running beside it, are bound to a wildcard and may share the TCP port's number.
+    let at = |endpoint: std::net::SocketAddr| {
+        move |addr: IpAddr, port: u16| addr == endpoint.ip() && port == endpoint.port()
+    };
+    assert_eq!(owns_local_endpoint(true, pid, at(tcp)), Ok(true));
+    assert_eq!(owns_local_endpoint(false, pid, at(udp)), Ok(true));
+    // The same endpoints under another owner, or the wrong protocol, are foreign.
+    assert_eq!(owns_local_endpoint(true, pid + 1, at(tcp)), Ok(false));
+    assert_eq!(owns_local_endpoint(false, pid, at(tcp)), Ok(false));
 }
 
 fn tcp4_row(state: u32, pid: u32, created: i64) -> MIB_TCPROW_OWNER_MODULE {
