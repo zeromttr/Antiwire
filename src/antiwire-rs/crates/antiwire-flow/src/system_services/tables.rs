@@ -18,8 +18,8 @@ const EITHER: Option<Protocol> = None;
 
 /// Wire signatures shared by all three profiles. Matching is first-hit: every
 /// server-role entry precedes its client entry, so server-shaped flows never
-/// reach the client shape. Client entries therefore leave the server-role
-/// fields empty; only server entries signal.
+/// reach the client shape. Client entries therefore leave the impersonation
+/// signal empty; only server entries signal.
 static SIGNATURES: &[Signature] = &[
     // DHCPv4 server role (e.g. ICS): always an alert.
     Signature {
@@ -28,7 +28,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 67,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        server_role_port: Some(67),
         impersonation: Some(Impersonation::Alert),
     },
     // DHCPv4 client: fixed source port, broadcast discovery or unicast renewal.
@@ -38,7 +37,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 68,
         remote_port: 67,
         remote_scope: AddrScope::Any,
-        server_role_port: None,
         impersonation: None,
     },
     Signature {
@@ -47,7 +45,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 547,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        server_role_port: Some(547),
         impersonation: Some(Impersonation::Alert),
     },
     Signature {
@@ -56,7 +53,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 546,
         remote_port: 547,
         remote_scope: AddrScope::Any,
-        server_role_port: None,
         impersonation: None,
     },
     // NTP server role. Counted, not alerted: source port 123 is also the
@@ -68,7 +64,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 123,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        server_role_port: Some(123),
         impersonation: Some(Impersonation::Watch),
     },
     Signature {
@@ -77,7 +72,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 123,
         remote_scope: AddrScope::Any,
-        server_role_port: None,
         impersonation: None,
     },
     // System DNS server role.
@@ -87,7 +81,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 53,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        server_role_port: Some(53),
         impersonation: Some(Impersonation::Alert),
     },
     Signature {
@@ -96,7 +89,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 53,
         remote_scope: AddrScope::Any,
-        server_role_port: None,
         impersonation: None,
     },
     // Link-local discovery, server role first: a responder answering from the
@@ -109,7 +101,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 5353,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        server_role_port: Some(5353),
         impersonation: Some(Impersonation::Watch),
     },
     Signature {
@@ -118,7 +109,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 5353,
         remote_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: None,
         impersonation: None,
     },
     Signature {
@@ -127,7 +117,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 5355,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        server_role_port: Some(5355),
         impersonation: Some(Impersonation::Watch),
     },
     Signature {
@@ -136,7 +125,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 5355,
         remote_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: None,
         impersonation: None,
     },
     Signature {
@@ -145,7 +133,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 1900,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        server_role_port: Some(1900),
         impersonation: Some(Impersonation::Watch),
     },
     Signature {
@@ -154,7 +141,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 1900,
         remote_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: None,
         impersonation: None,
     },
     Signature {
@@ -163,7 +149,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 3702,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        server_role_port: Some(3702),
         impersonation: Some(Impersonation::Watch),
     },
     Signature {
@@ -172,7 +157,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 3702,
         remote_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: None,
         impersonation: None,
     },
     // NetBIOS-NS: the Windows stack is kernel-resident; a user-mode responder
@@ -183,7 +167,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 137,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        server_role_port: Some(137),
         impersonation: Some(Impersonation::Alert),
     },
     Signature {
@@ -192,7 +175,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 137,
         remote_scope: AddrScope::Any,
-        server_role_port: None,
         impersonation: None,
     },
 ];
