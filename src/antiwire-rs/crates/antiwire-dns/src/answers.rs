@@ -54,10 +54,15 @@ fn owned_addresses(
     if !records().any(|record| ip_from_rdata(&record.data).is_some()) {
         return Vec::new();
     }
+    // The record's type is checked before its owner name: most records that
+    // are not addresses are not the name's own either, and comparing or
+    // building a name costs far more than looking at the type.
+    let addresses =
+        || records().filter_map(|record| ip_from_rdata(&record.data).map(|ip| (record, ip)));
     if !records().any(|record| matches!(record.data, RData::CNAME(_))) {
-        return records()
-            .filter(|record| same_name(&record.name, &query.name))
-            .filter_map(|record| ip_from_rdata(&record.data).map(|ip| (ip, record.ttl)))
+        return addresses()
+            .filter(|(record, _)| same_name(&record.name, &query.name))
+            .map(|(record, ip)| (ip, record.ttl))
             .collect();
     }
 
@@ -83,9 +88,9 @@ fn owned_addresses(
         current = target.clone();
     }
 
-    records()
-        .filter(|record| owners.contains(&name_identity(&record.name)))
-        .filter_map(|record| ip_from_rdata(&record.data).map(|ip| (ip, record.ttl)))
+    addresses()
+        .filter(|(record, _)| owners.contains(&name_identity(&record.name)))
+        .map(|(record, ip)| (ip, record.ttl))
         .collect()
 }
 
