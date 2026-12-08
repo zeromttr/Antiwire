@@ -8,9 +8,7 @@
 //!   DNS names, and SIEM/notification fan-out.
 //! - [`DnsQueryCorrelator`] and [`DnsBlockRecorder`] match blocked DNS queries
 //!   back to the requesting process using ETW DNS-Client evidence.
-//! - [`AppIdResolver`] maps PIDs to executable identities, including processes
-//!   that pre-date the collector once [`FlowTracker::bootstrap_running_processes`]
-//!   has run.
+//! - [`AppIdResolver`] maps the owners netmet names to application rows.
 
 mod active_connections;
 mod app_resolver;
@@ -19,7 +17,6 @@ mod correlator;
 mod dns_block_recorder;
 mod domain_stats;
 mod error;
-mod port_pid_cache;
 mod process_resolver;
 mod processor;
 mod sanitize;
@@ -40,7 +37,6 @@ pub use bridge::NetmetBridge;
 pub use correlator::DnsQueryCorrelator;
 pub use dns_block_recorder::DnsBlockRecorder;
 pub use error::{FlowError, Result};
-pub use process_resolver::BootstrapStats;
 pub use processor::FlowProcessor;
 pub use store::{DomainStore, FlowStore, StoreFlowAdapter};
 pub use system_services::SystemAttributionStats;

@@ -4,11 +4,6 @@ use antiwire_policy::BASENAME_FALLBACK_PATH;
 
 use crate::sanitize;
 
-/// Returns true when `path` looks like a bare executable name without directory separators.
-pub fn is_basename_only(path: &str) -> bool {
-    !path.is_empty() && !path.contains('\\') && !path.contains('/')
-}
-
 /// Returns true when `path` contains directory separators (DOS or NT).
 pub fn has_path_separators(path: &str) -> bool {
     path.contains('\\') || path.contains('/')
@@ -230,12 +225,6 @@ mod tests {
         assert!(!is_recoverable_placeholder("Unknown (No Owner)"));
         assert!(!is_recoverable_placeholder("Unknown (Access Denied)"));
         assert!(!is_recoverable_placeholder(r"C:\apps\real.exe"));
-    }
-
-    #[test]
-    fn basename_only_detects_short_names() {
-        assert!(is_basename_only("svchost.exe"));
-        assert!(!is_basename_only(r"C:\Windows\System32\svchost.exe"));
     }
 
     #[test]

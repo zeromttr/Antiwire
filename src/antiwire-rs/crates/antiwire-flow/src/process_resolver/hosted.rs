@@ -9,6 +9,10 @@
 mod rundll32;
 mod svchost;
 
+use std::time::Duration;
+
+use antiwire_tuning::{HOST_LABEL_CACHE_CAP, HOST_LABEL_CACHE_TTL_MS};
+use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 
 use super::path::{
@@ -71,7 +75,11 @@ impl Host {
         Self {
             file,
             label,
-            cache: super::cache::identity_cache(),
+            cache: Cache::builder()
+                .max_capacity(HOST_LABEL_CACHE_CAP)
+                .time_to_live(Duration::from_millis(HOST_LABEL_CACHE_TTL_MS))
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
             #[cfg(test)]
             queries: AtomicU64::new(0),
         }
@@ -87,9 +95,7 @@ impl Host {
 
     fn disambiguate(&self, pid: u32, identity: ResolvedIdentity) -> ResolvedIdentity {
         // Only a real image path can be checked against the Windows directory. A
-        // placeholder keeps its identity: looking the PID up again here would skip
-        // the creation-time check the resolver already applied, and could label a
-        // recycled PID's new occupant.
+        // placeholder keeps its identity.
         if !has_path_separators(&identity.path) || is_synthetic_path(&identity.path) {
             return identity;
         }

@@ -256,23 +256,6 @@ impl AntiwireRuntime {
         let scheduler = RetentionScheduler::start(Arc::clone(&self.context.store));
         *self.retention_scheduler.lock() = Some(scheduler);
 
-        let tracker = Arc::clone(&self.context.flow_tracker);
-        let process_rundown = run_blocking("bootstrap running processes", move || {
-            tracker.bootstrap_running_processes()
-        })
-        .await?;
-        info!(
-            enumerated = process_rundown.enumerated,
-            seeded = process_rundown.seeded,
-            "seeded process identities from startup rundown"
-        );
-        if process_rundown.enumerated > 0 && process_rundown.seeded == 0 {
-            warn!(
-                "startup process rundown seeded nothing; early flows will resolve \
-                 without lifecycle evidence until their processes re-resolve"
-            );
-        }
-
         let rx = self
             .bridge
             .lock()

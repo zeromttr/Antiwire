@@ -1,7 +1,6 @@
 //! Batched connection-log persistence: pending queues, flush passes, and attribution writes.
 
-use super::attribution::SocketTables;
-use super::attribution::{needs_socket_attribution, should_retry_socket_lookup};
+use super::attribution::is_unowned;
 use super::lifecycle::event_or_receipt_ms;
 use super::FlowTracker;
 use super::{ActiveFlow, AttributionVersion};
@@ -11,11 +10,13 @@ use crate::Result;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
 use antiwire_tuning::{
     FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, FLOW_ISOLATION_BUDGET, FLOW_ISOLATION_MAX_REJECTIONS,
-    UNKNOWN_SOCKET_ATTRIBUTION_DELAY,
+    UNOWNED_FLOW_WRITE_DELAY,
 };
+use netmetrics::owner_cache::{Pending, Wait};
+use netmetrics::SocketOwnerCache;
 use netmetrics_core::{FlowKey, Protocol};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
 impl<S: FlowStore> FlowTracker<S> {
@@ -229,8 +230,8 @@ impl<S: FlowStore> FlowTracker<S> {
 
     /// Persists every active flow's byte deltas once more at shutdown.
     ///
-    /// Unlike the periodic flush, an unattributed flow still inside its socket-lookup
-    /// window is written as it stands: there is no later tick to wait for, so deferring
+    /// Unlike the periodic flush, an unowned flow whose row is still being put off
+    /// is written as it stands: there is no later tick to wait for, so deferring
     /// it would lose its bytes.
     ///
     /// # Errors
@@ -246,19 +247,6 @@ impl<S: FlowStore> FlowTracker<S> {
     )]
     fn persist_active_flows(&self, defer_unknown: bool) -> Result<bool> {
         let _persist = self.persistence_gate.lock();
-        let keys: Vec<_> = self.active.lock().keys().copied().collect();
-        for key in &keys {
-            self.refresh_active_attribution(key, false, None);
-        }
-
-        let needs_snapshot = self.active.lock().values().any(should_retry_socket_lookup);
-        if needs_snapshot {
-            let tables = SocketTables::since(Instant::now());
-            for key in &keys {
-                self.refresh_active_attribution(key, false, Some(&tables));
-            }
-        }
-
         let attributions: Vec<(FlowKey, ConnectionLogAttribution)> = self
             .active
             .lock()
@@ -582,7 +570,7 @@ impl<S: FlowStore> FlowTracker<S> {
 
     pub(super) fn evict_idle(&self) {
         // Removal snapshots the final persisted baseline under the lifecycle gate;
-        // native liveness checks and finalization run outside it.
+        // the liveness check and finalization run outside it.
         let cutoff = OffsetDateTime::now_utc() - self.idle_timeout;
         let stale_keys: Vec<FlowKey> = self
             .active
@@ -591,35 +579,29 @@ impl<S: FlowStore> FlowTracker<S> {
             .filter_map(|(key, flow)| (flow.last_seen < cutoff).then_some(*key))
             .collect();
 
-        // Read on first use: TCP for the liveness check, either protocol for a
-        // flow that still needs an owner when it is finalized.
-        let tables = SocketTables::since(Instant::now());
+        // The TCP connections still established, read when the first idle one is
+        // met: such a connection is quiet, not gone.
+        let mut established = None;
         for key in stale_keys {
             if key.protocol == Protocol::Tcp
-                && self
-                    .socket_table(&tables, Protocol::Tcp)
+                && established
+                    .get_or_insert_with(|| established_tcp(Instant::now()))
+                    .as_ref()
                     .is_some_and(|table| table.contains_established_tcp(&key))
             {
                 continue;
             }
-            // In edition 2021 an if-let temporary would retain this guard
-            // throughout native close-time resolution in the body.
             let removed = {
                 let _flush = self.flush_gate.lock();
                 let mut active = self.active.lock();
-                let removed = if active.get(&key).is_some_and(|flow| flow.last_seen < cutoff) {
+                if active.get(&key).is_some_and(|flow| flow.last_seen < cutoff) {
                     active.remove(&key)
                 } else {
                     None
-                };
-                drop(active);
-                if removed.is_some() {
-                    self.port_pid_cache.lock().forget(&key);
                 }
-                removed
             };
             if let Some(flow) = removed {
-                self.finalize_and_queue_log(key, flow, Some(&tables));
+                self.finalize_and_queue_log(key, flow);
             }
         }
     }
@@ -706,11 +688,28 @@ fn flow_may_need_active_persist(flow: &ActiveFlow, delta_sent: u64, delta_receiv
         || flow.name_lookup.due(flow.pid, flow.app_id)
 }
 
+/// Whether the row of `flow` is put off: nothing names its owner yet, and the tracker
+/// heard of it less than [`UNOWNED_FLOW_WRITE_DELAY`] ago, so netmet may still name it.
 pub(super) fn should_defer_unknown_persist(flow: &ActiveFlow) -> bool {
-    needs_socket_attribution(flow)
-        && flow
-            .unknown_since
-            .is_some_and(|since| since.elapsed() < UNKNOWN_SOCKET_ATTRIBUTION_DELAY)
+    is_unowned(flow) && OffsetDateTime::now_utc() - flow.heard_at < UNOWNED_FLOW_WRITE_DELAY
+}
+
+/// How long the idle sweep waits for a socket-table scan another caller is running
+/// before it scans on its own. A scan takes well under a millisecond.
+const SOCKET_TABLE_WAIT: Duration = Duration::from_secs(1);
+
+/// The host's TCP sockets from a scan started at or after `since`, or `None` when the
+/// table could not be read. A table the shared cache could not scan in time is
+/// scanned directly.
+fn established_tcp(since: Instant) -> Option<netmetrics_core::SocketOwnerSnapshot> {
+    let wait = since
+        .checked_add(SOCKET_TABLE_WAIT)
+        .map_or(Wait::Never, Wait::Until);
+    match SocketOwnerCache::shared().snapshot_since(Protocol::Tcp, since, wait) {
+        Ok(snapshot) => Some(snapshot.owners().clone()),
+        Err(Pending::ScanFailed) => None,
+        Err(_) => Some(netmetrics::socket_owner_snapshot_for(Protocol::Tcp)),
+    }
 }
 
 pub(super) fn protocol_label(protocol: Protocol) -> &'static str {

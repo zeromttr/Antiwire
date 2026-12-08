@@ -1,7 +1,7 @@
 use super::attribution::attributed_requesting_pid;
 use super::*;
 use crate::correlator::DnsAttributionStatus;
-use crate::test_support::{seed_exited_system_resolver, NO_SUCH_PID};
+use crate::test_support::{seed_own_process, seed_system_resolver, NO_SUCH_PID};
 use crate::timestamps::unix_ms;
 use antiwire_events::{AlertKind, NotificationHub};
 
@@ -58,7 +58,7 @@ fn assert_reconciles_delivery_order(order: DeliveryOrder, caller_pid: u32) {
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
-    seed_exited_system_resolver(&app_resolver);
+    seed_system_resolver(&app_resolver);
     let now = OffsetDateTime::now_utc();
     let query = DnsQueryEvent {
         name: "race.test".to_owned(),
@@ -71,7 +71,7 @@ fn assert_reconciles_delivery_order(order: DeliveryOrder, caller_pid: u32) {
         timestamp: unix_ms(now),
         requester: crate::test_support::owner(caller_pid, None),
     };
-    app_resolver.processes().process_started(
+    app_resolver.processes().started(
         caller_pid,
         &format!(r"C:\apps\caller-{caller_pid}.exe"),
         &format!("caller-{caller_pid}.exe"),
@@ -200,11 +200,11 @@ fn resolver_owned_block_falls_back_to_the_recorded_caller() {
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
-    seed_exited_system_resolver(&app_resolver);
+    seed_system_resolver(&app_resolver);
     let caller = 71_701;
     app_resolver
         .processes()
-        .process_started(caller, r"C:\apps\caller.exe", "caller.exe", 0);
+        .started(caller, r"C:\apps\caller.exe", "caller.exe", 0);
 
     let now = OffsetDateTime::now_utc();
     correlator.record_query(&query_event("github.com", None, caller, now_ms()));
@@ -223,15 +223,15 @@ fn scoped_ambiguity_falls_back_to_the_nearest_caller() {
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
-    seed_exited_system_resolver(&app_resolver);
+    seed_system_resolver(&app_resolver);
     let nearest = 71_702;
     let older = 71_703;
     app_resolver
         .processes()
-        .process_started(nearest, r"C:\apps\nearest.exe", "nearest.exe", 0);
+        .started(nearest, r"C:\apps\nearest.exe", "nearest.exe", 0);
     app_resolver
         .processes()
-        .process_started(older, r"C:\apps\older.exe", "older.exe", 0);
+        .started(older, r"C:\apps\older.exe", "older.exe", 0);
 
     let now = OffsetDateTime::now_utc();
     let target = now_ms();
@@ -263,15 +263,15 @@ fn near_simultaneous_callers_fall_back_to_the_socket_owner() {
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
-    let resolver = seed_exited_system_resolver(&app_resolver);
+    let resolver = seed_system_resolver(&app_resolver);
     let first = 71_704;
     let second = 71_705;
     app_resolver
         .processes()
-        .process_started(first, r"C:\apps\first.exe", "first.exe", 0);
+        .started(first, r"C:\apps\first.exe", "first.exe", 0);
     app_resolver
         .processes()
-        .process_started(second, r"C:\apps\second.exe", "second.exe", 0);
+        .started(second, r"C:\apps\second.exe", "second.exe", 0);
 
     let now = OffsetDateTime::now_utc();
     let target = now_ms();
@@ -295,7 +295,7 @@ fn socket_owner_attributes_a_block_without_any_caller_evidence() {
     let direct = 71_707;
     app_resolver
         .processes()
-        .process_started(direct, r"C:\apps\direct.exe", "direct.exe", 0);
+        .started(direct, r"C:\apps\direct.exe", "direct.exe", 0);
 
     recorder.record_blocked_query(
         "github.com",
@@ -309,7 +309,7 @@ fn socket_owner_attributes_a_block_without_any_caller_evidence() {
 
 /// A query a process sent itself, with no caller evidence, is written at
 /// once: no late evidence would name anyone else (#32). The test's own
-/// process is the sender, so the live lookup names it as it would any other.
+/// process is the sender.
 #[test]
 fn a_direct_block_by_a_process_that_is_no_resolver_is_written_at_once() {
     let dir = tempdir().expect("tempdir");
@@ -317,7 +317,8 @@ fn a_direct_block_by_a_process_that_is_no_resolver_is_written_at_once() {
     let store =
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let correlator = Arc::new(DnsQueryCorrelator::default());
-    let (recorder, _app_resolver) = block_recorder_fixture(&store, &correlator, WAIT);
+    let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, WAIT);
+    seed_own_process(&app_resolver);
     let sender = Ownership::Resolved(std::process::id());
 
     recorder.record_blocked_query("github.com", sender, &[], OffsetDateTime::now_utc());
@@ -351,8 +352,9 @@ fn a_direct_block_is_not_given_to_another_caller_of_the_name() {
     let other = 71_722;
     app_resolver
         .processes()
-        .process_started(other, r"C:\apps\other.exe", "other.exe", 0);
+        .started(other, r"C:\apps\other.exe", "other.exe", 0);
     correlator.record_query(&query_event("github.com", None, other, now_ms() - 40));
+    seed_own_process(&app_resolver);
     let sender = Ownership::Resolved(std::process::id());
 
     recorder.record_blocked_query("github.com", sender, &[], OffsetDateTime::now_utc());
@@ -397,13 +399,13 @@ fn a_block_whose_owner_started_after_the_query_waits() {
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, WAIT);
     let sent_at = OffsetDateTime::now_utc();
     let processes = app_resolver.processes();
-    processes.process_started(
+    processes.started(
         NO_SUCH_PID,
         r"C:\apps\later.exe",
         "later.exe",
         unix_ms(sent_at) + 5_000,
     );
-    processes.process_stopped(NO_SUCH_PID);
+    processes.process_stopped(NO_SUCH_PID, netmetrics_core::unix_now_ms());
 
     recorder.record_blocked_query("github.com", Ownership::Resolved(NO_SUCH_PID), &[], sent_at);
 
@@ -574,10 +576,10 @@ fn shutdown_sheds_many_unresolved_records_without_delaying_known_record() {
     let known_path = r"C:\apps\dns-shutdown-budget-known.exe";
     let known_name = "dns-shutdown-budget-known.exe";
     let processes = worker.app_resolver.processes();
-    processes.process_started(bad_pid, bad_path, bad_name, 6_000);
-    processes.process_started(known_pid, known_path, known_name, 6_001);
-    processes.process_stopped(bad_pid);
-    processes.process_stopped(known_pid);
+    processes.started(bad_pid, bad_path, bad_name, 6_000);
+    processes.started(known_pid, known_path, known_name, 6_001);
+    processes.process_stopped(bad_pid, netmetrics_core::unix_now_ms());
+    processes.process_stopped(known_pid, netmetrics_core::unix_now_ms());
     assert!(
         worker
             .app_resolver
@@ -962,13 +964,13 @@ fn failed_application_write_retries_before_dedup_and_fans_out_once_after_recover
 
     let pid = 5_200_001;
     let processes = worker.app_resolver.processes();
-    processes.process_started(
+    processes.started(
         pid,
         &format!(r"C:\apps\dns-retry-{pid}.exe"),
         &format!("dns-retry-{pid}.exe"),
         1_000,
     );
-    processes.process_stopped(pid);
+    processes.process_stopped(pid, netmetrics_core::unix_now_ms());
 
     let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));
@@ -1045,8 +1047,10 @@ fn failed_application_write_keeps_captured_identity_after_pid_reuse() {
     let app_resolver = Arc::clone(&worker.app_resolver);
     app_resolver
         .processes()
-        .process_started(pid, &old_path, &old_name, 2_000);
-    app_resolver.processes().process_stopped(pid);
+        .started(pid, &old_path, &old_name, 2_000);
+    app_resolver
+        .processes()
+        .process_stopped(pid, netmetrics_core::unix_now_ms());
 
     let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
     let stop = Arc::new(AtomicBool::new(false));
@@ -1069,7 +1073,7 @@ fn failed_application_write_keeps_captured_identity_after_pid_reuse() {
     // this PID is reused, and must never resolve the new occupant.
     app_resolver
         .processes()
-        .process_started(pid, &new_path, &new_name, 3_000);
+        .started(pid, &new_path, &new_name, 3_000);
     fault
         .execute_batch("DROP TRIGGER fail_dns_application_insert_reuse")
         .expect("remove application write fault");
@@ -1120,8 +1124,8 @@ fn mixed_shutdown_identities(worker: &DnsBlockWorker) -> (Vec<(u32, String, Stri
         let pid = 5_300_001 + index;
         let path = format!(r"C:\apps\dns-mixed-known-{index}.exe");
         let name = format!("dns-mixed-known-{index}.exe");
-        processes.process_started(pid, &path, &name, 4_000 + u64::from(index));
-        processes.process_stopped(pid);
+        processes.started(pid, &path, &name, 4_000 + u64::from(index));
+        processes.process_stopped(pid, netmetrics_core::unix_now_ms());
         let app_id = worker.app_resolver.get_or_create_app_id(&path, &name);
         assert!(app_id > 0, "known application must be cached");
         known.push((pid, path, name));
@@ -1130,8 +1134,8 @@ fn mixed_shutdown_identities(worker: &DnsBlockWorker) -> (Vec<(u32, String, Stri
     let unresolved_pid = 5_300_011;
     let unresolved_path = r"C:\apps\dns-mixed-unresolved.exe".to_owned();
     let unresolved_name = "dns-mixed-unresolved.exe".to_owned();
-    processes.process_started(unresolved_pid, &unresolved_path, &unresolved_name, 5_000);
-    processes.process_stopped(unresolved_pid);
+    processes.started(unresolved_pid, &unresolved_path, &unresolved_name, 5_000);
+    processes.process_stopped(unresolved_pid, netmetrics_core::unix_now_ms());
     (known, unresolved_pid)
 }
 
@@ -1636,13 +1640,13 @@ async fn shutdown_flushes_queued_blocks_and_is_idempotent() {
 #[tokio::test]
 async fn daemon_blocks_persist_without_notifying_by_default() {
     let dir = tempdir().expect("tempdir");
-    let (store, alerts, recorder, _resolver, correlator) = recorder_fixture(dir.path());
+    let (store, alerts, recorder, resolver, correlator) = recorder_fixture(dir.path());
     let mut notifications = alerts.subscribe();
 
-    // Use the real test process so the resolver can verify the current
-    // PID/path pair after the active-identity freshness check. The worker
-    // compares the canonical executable path, so the test name is not
-    // part of daemon suppression.
+    // The worker compares the canonical executable path with its own, so the
+    // sender is the real test process, and the test name is not part of
+    // daemon suppression.
+    seed_own_process(&resolver);
     let pid = std::process::id();
 
     let now = OffsetDateTime::now_utc();
@@ -1683,7 +1687,7 @@ async fn a_spoofed_daemon_name_does_not_suppress_the_audit_trail() {
     };
     app_resolver
         .processes()
-        .process_started(pid, spoof, "antiwire-daemon.exe", 0);
+        .started(pid, spoof, "antiwire-daemon.exe", 0);
 
     let now = OffsetDateTime::now_utc();
     record_caller(&correlator, "spoofed-blocked.example", pid, now);
@@ -1721,7 +1725,7 @@ async fn blocked_dns_names_and_labels_are_sanitized() {
     let pid = 52_112;
     app_resolver
         .processes()
-        .process_started(pid, r"C:\apps\evil.exe", "evil.exe", 0);
+        .started(pid, r"C:\apps\evil.exe", "evil.exe", 0);
 
     // The recorder correlates the name it sanitized.
     let now = OffsetDateTime::now_utc();
@@ -1762,19 +1766,19 @@ fn a_resolver_started_after_the_query_is_not_named() {
     let event_ms = unix_ms(timestamp);
     let (caller, early_resolver, late_resolver) = (5_007_101, 5_007_102, 5_007_103);
     let processes = worker.app_resolver.processes();
-    processes.process_started(
+    processes.started(
         caller,
         r"C:\apps\caller.exe",
         "caller.exe",
         event_ms - 60_000,
     );
-    processes.process_started(
+    processes.started(
         early_resolver,
         r"C:\apps\early-resolver.exe",
         "early-resolver.exe",
         event_ms - 60_000,
     );
-    processes.process_started(
+    processes.started(
         late_resolver,
         r"C:\apps\late-resolver.exe",
         "late-resolver.exe",

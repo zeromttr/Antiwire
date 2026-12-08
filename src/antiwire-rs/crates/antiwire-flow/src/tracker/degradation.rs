@@ -41,13 +41,8 @@ impl AttributionReport {
 
 impl<S: FlowStore> FlowTracker<S> {
     /// Logs identity telemetry at debug level, so the rate of unresolved
-    /// processes can be measured before another recovery source is added.
+    /// processes can be measured.
     pub(super) fn log_identity_telemetry(&self) {
-        let recovery = self.identity_recovery_stats();
-        let resolution = self
-            .processor
-            .as_ref()
-            .map(|processor| processor.processes().resolution_stats());
         let closed_owners = self.closed_owner_stats();
         let attribution = netmetrics::attribution_stats();
         let system_folds = self
@@ -55,8 +50,6 @@ impl<S: FlowStore> FlowTracker<S> {
             .as_ref()
             .map(|processor| processor.system_attribution_stats());
         tracing::debug!(
-            ?recovery,
-            ?resolution,
             ?closed_owners,
             ?attribution,
             ?system_folds,

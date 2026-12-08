@@ -34,16 +34,15 @@ impl Backoff {
 
 // ---- ProcessResolver ----
 mod process_resolver {
-    pub const PROCESS_STOP_RETENTION_MS: u64 = 60 * 60_000;
-    pub const PROCESS_SWEEP_EVERY_N_STOPS: i32 = 512;
-    pub const PROCESS_SWEEP_WHEN_COUNT_EXCEEDS: i32 = 50_000;
-    /// Successful PID lookups are retained this long (live and ETW-fed).
-    pub const PROCESS_CACHE_TTL_MS: u64 = 60 * 60_000;
-    /// Entries retained for successful PID lookups. Kept well above the active
-    /// flow hard cap (`FLOW_ACTIVE_FLOWS_HARD_CAP`) so a busy host does not
-    /// evict live flows' identities and fall back to repeated `OpenProcess` /
-    /// `QueryFullProcessImageNameW` calls.
-    pub const PROCESS_CACHE_CAP: u64 = 65_536;
+    /// PIDs whose processes are remembered, for naming evidence that carries only a
+    /// PID as of the moment it was seen.
+    pub const PROCESS_TABLE_CAP: usize = 65_536;
+    /// How long a service or DLL host's label is kept before it is asked for again.
+    pub const HOST_LABEL_CACHE_TTL_MS: u64 = 60 * 60_000;
+    /// Host processes whose label is kept. Kept well above the active flow hard
+    /// cap (`FLOW_ACTIVE_FLOWS_HARD_CAP`) so a busy host does not evict live
+    /// flows' labels and ask the service database again for each.
+    pub const HOST_LABEL_CACHE_CAP: u64 = 65_536;
 }
 
 // ---- FlowTracker ----
@@ -51,9 +50,6 @@ mod flow_tracker {
     use super::Duration;
 
     pub const FLOW_EVENT_QUEUE_CAPACITY: usize = 8192;
-    /// Recent closed records eligible for verified, same-instance path repair.
-    pub const FLOW_CLOSED_IDENTITY_CAPACITY: usize = 4096;
-    pub const FLOW_CLOSED_IDENTITY_RETENTION: Duration = Duration::from_secs(60);
     pub const FLOW_IDLE_TIMEOUT_MS: i64 = 30 * 60_000;
     pub const FLOW_ACTIVE_FLOWS_HARD_CAP: usize = 32_768;
     /// Cadence for persisting active-flow byte deltas to SQLite. This bounds how
@@ -92,8 +88,9 @@ mod flow_tracker {
     /// fault, a stepped clock or a stale event, and the flow is dated by when the tracker
     /// heard of it instead, as it is dated by that when the event carries no time.
     pub const FLOW_OPEN_TIME_MAX_AGE: Duration = Duration::from_secs(10 * 60);
-    /// Grace period before persisting unknown flows; socket tables are queried after this.
-    pub const UNKNOWN_SOCKET_ATTRIBUTION_DELAY: Duration = Duration::from_secs(5);
+    /// How long the row of a flow nothing names an owner for is put off, so that an
+    /// owner the collector names in that time is the one the row is created with.
+    pub const UNOWNED_FLOW_WRITE_DELAY: Duration = Duration::from_secs(5);
 }
 
 // ---- Log retention: shared by the IPC service and LogRetentionScheduler.

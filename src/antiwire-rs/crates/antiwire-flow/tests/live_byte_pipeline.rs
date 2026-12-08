@@ -8,7 +8,7 @@
 use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};
 use antiwire_flow::{AppIdResolver, FlowProcessor, FlowTracker, NetmetBridge};
 use antiwire_store::NewConnectionLog;
-use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, UNKNOWN_SOCKET_ATTRIBUTION_DELAY};
+use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, UNOWNED_FLOW_WRITE_DELAY};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -99,7 +99,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     drain_bridge(&mut bridge, &runtime, handle);
     // Include the collector's final window, including recently opened unknown
     // flows whose normal attribution grace would otherwise defer the last write.
-    std::thread::sleep(UNKNOWN_SOCKET_ATTRIBUTION_DELAY + Duration::from_millis(10));
+    std::thread::sleep(UNOWNED_FLOW_WRITE_DELAY + Duration::from_millis(10));
 
     // Force the periodic active-flow persist rather than waiting on its timer.
     tracker.flush_active_flows().expect("flush active flows");

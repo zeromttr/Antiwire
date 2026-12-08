@@ -23,7 +23,6 @@ use time::OffsetDateTime;
 use crate::app_resolver::{AppIdResolver, ResolvedApplication};
 use crate::correlator::DnsQueryCorrelator;
 use crate::domain_stats::{DomainLookupSnapshot, DomainLookupStats, HintSource};
-use crate::process_resolver::ProcessIdentities;
 use crate::sanitize;
 use crate::store::DomainStore;
 use crate::system_services::SystemAttributor;
@@ -215,11 +214,6 @@ impl FlowProcessor {
         self.domain_upgrades.load(Ordering::Relaxed)
     }
 
-    /// The process evidence flows are attributed from.
-    pub(crate) fn processes(&self) -> &ProcessIdentities {
-        self.app_resolver.processes()
-    }
-
     /// Counters for how connection domains were named.
     #[must_use]
     pub(crate) fn domain_lookup_stats(&self) -> DomainLookupSnapshot {
@@ -248,12 +242,7 @@ impl FlowProcessor {
                 }
             }
             FlowEvent::ProcessStarted(process) => {
-                self.app_resolver.processes().process_started(
-                    process.pid,
-                    &process.identity.executable,
-                    &process.identity.name,
-                    process.identity.start_ts,
-                );
+                self.app_resolver.processes().process_started(process);
                 // A reused PID must not inherit its predecessor's names as
                 // confirmed. Hints recorded since the start are this process's.
                 self.hint_images.lock().pop(&process.pid);
@@ -266,33 +255,17 @@ impl FlowProcessor {
             FlowEvent::ProcessStopped { pid, stop_ts } => {
                 self.app_resolver
                     .processes()
-                    .process_stopped_at(*pid, *stop_ts);
+                    .process_stopped(*pid, *stop_ts);
                 self.hint_images.lock().pop(pid);
             }
             _ => {}
         }
     }
 
+    /// The application of the owner netmet names for a flow. netmet names the process
+    /// that had the PID when the flow opened, never one that took the PID over since.
     pub(crate) fn resolve_app(&self, meta: &FlowMeta) -> ResolvedApplication {
-        let owner = ReportedOwner::of(&meta.owner);
-        let identity = self.app_resolver.processes().resolve(
-            owner.pid,
-            owner.path,
-            owner.name,
-            owner.start_ts,
-        );
-        // A process created after the flow opened took over the PID once the
-        // flow's own process had exited, so it is not the flow's owner, and
-        // the owner that had the PID then is gone (#25).
-        if crate::process_resolver::started_after(identity.start_ts, meta.open_ts) {
-            let (app_id, app_path, app_name) = self.app_resolver.unknown_exited();
-            return ResolvedApplication {
-                app_id,
-                app_path,
-                app_name,
-                start_ts: 0,
-            };
-        }
+        let identity = self.app_resolver.processes().identity_of(&meta.owner);
         self.app_resolver.application_for(identity)
     }
 
@@ -476,47 +449,23 @@ impl FlowProcessor {
     }
 }
 
-/// What netmet says of a flow's owner, in the terms the process resolver takes: a PID,
-/// zero for none, and the executable, name and creation time it gives. Until the tracker
-/// takes [`Owner`] itself, the kernel is the System process's PID on Windows and no owner
-/// elsewhere, and a process known only by a bare name gives that name as its executable
-/// on Windows, where it is the image's file name.
+/// Which process netmet says owns a flow: its PID, zero for none, and the creation time
+/// it gives. The kernel is the System process's PID on Windows and no owner elsewhere.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ReportedOwner<'a> {
+pub(crate) struct ReportedOwner {
     pub(crate) pid: u32,
-    pub(crate) path: Option<&'a str>,
-    pub(crate) name: Option<&'a str>,
     pub(crate) start_ts: Option<u64>,
 }
 
-impl<'a> ReportedOwner<'a> {
-    pub(crate) fn of(owner: &'a Owner) -> Self {
-        let pid_only = |pid| Self {
-            pid,
-            path: None,
-            name: None,
-            start_ts: None,
+impl ReportedOwner {
+    pub(crate) fn of(owner: &Owner) -> Self {
+        let (pid, start_ts) = match owner {
+            Owner::Process(ProcessInfo { pid, identity }) => (*pid, Some(identity.start_ts)),
+            Owner::Partial { pid, start_ts, .. } => (*pid, Some(*start_ts)),
+            Owner::Kernel if cfg!(windows) => (WINDOWS_SYSTEM_PID, None),
+            _ => (0, None),
         };
-        match owner {
-            Owner::Process(ProcessInfo { pid, identity }) => Self {
-                pid: *pid,
-                path: Some(&identity.executable),
-                name: Some(&identity.name),
-                start_ts: Some(identity.start_ts),
-            },
-            Owner::Partial {
-                pid,
-                name,
-                start_ts,
-            } => Self {
-                path: name.as_deref().filter(|_| cfg!(windows)),
-                name: name.as_deref(),
-                start_ts: Some(*start_ts),
-                ..pid_only(*pid)
-            },
-            Owner::Kernel => pid_only(if cfg!(windows) { WINDOWS_SYSTEM_PID } else { 0 }),
-            _ => pid_only(0),
-        }
+        Self { pid, start_ts }
     }
 }
 

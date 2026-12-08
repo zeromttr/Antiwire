@@ -1025,10 +1025,7 @@ fn verified_dhcp_meta(pid: u32, start_ts: u64) -> FlowMeta {
         owner: owner(
             pid,
             Some(ProcessIdentity {
-                // The SCM-derived `::Dhcp` identity is deliberately supplied
-                // by the seeded cache below. An explicit decorated metadata
-                // path would be normalized as a plain svchost identity before
-                // the system allowlist sees it.
+                // The `::Dhcp` identity is the label a test gives the PID.
                 executable: String::new(),
                 name: String::new(),
                 start_ts,
@@ -1120,13 +1117,10 @@ async fn system_fold_verified_dhcp_service() {
     let mut events = publisher.subscribe();
     let before = processor.system_attribution_stats();
 
-    // Production obtains this identity through SCM disambiguation of the live
-    // svchost instance (covered by the ignored live test). The cache seed
-    // carries the SCM-derived path/name, while the flow carries its known
-    // creation timestamp so the resolver can validate that generation
-    // without querying the fake PID.
+    // Production obtains this identity by asking the live svchost instance
+    // what it hosts (covered by the ignored live test).
     let pid = 459_105;
-    processor.processes().seed_cache(
+    processor.app_resolver.processes().label(
         pid,
         r"C:\Windows\System32\svchost.exe::Dhcp",
         "Dhcp (svchost.exe)",
@@ -1313,7 +1307,7 @@ fn system_disabled_mode_counts_without_folding() {
     assert_eq!((app_id, app_path.as_str(), app_name.as_str()), (0, "", ""));
 
     let pid = 459_106;
-    processor.processes().seed_cache(
+    processor.app_resolver.processes().label(
         pid,
         r"C:\Windows\System32\svchost.exe::Dhcp",
         "Dhcp (svchost.exe)",
@@ -1698,15 +1692,27 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
     let store =
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
-    let pid = std::process::id();
+    let pid = 919_101;
+    let now_ms = netmetrics_core::unix_now_ms();
+    let (executable, name) = user_app();
+    let identity = ProcessIdentity {
+        executable: executable.to_owned(),
+        name: name.to_owned(),
+        start_ts: now_ms - 10_000,
+        replaced: false,
+        start_key: 0,
+    };
+    processor.handle_event(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
+        pid,
+        identity: identity.clone(),
+    }));
     let meta = FlowMeta {
-        owner: owner(pid, None),
+        owner: owner(pid, Some(identity)),
         open_ts: 0,
         cookie: None,
     };
 
     let connection = processor.resolve_app(&meta);
-    let now_ms = netmetrics_core::unix_now_ms();
     let image = processor.hint_image(pid, now_ms);
 
     assert_ne!(image.executable, 0, "a running process has an image");
@@ -2195,12 +2201,6 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
             start_key: 0,
         },
     }));
-    assert_eq!(
-        processor.hint_image(pid, started_at + 500).executable,
-        0,
-        "gone, and not yet known to have been running then"
-    );
-
     processor.handle_event(&FlowEvent::ProcessStopped {
         pid,
         stop_ts: started_at + 1_000,
@@ -2208,11 +2208,6 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
     assert_eq!(
         processor.hint_image(pid, started_at + 500).executable,
         executable_key(BROWSER)
-    );
-    assert_eq!(
-        processor.processes().resolution_stats().attempts,
-        0,
-        "identifying a hint's process is not a connection attribution"
     );
 }
 
@@ -2350,44 +2345,6 @@ fn a_short_domain_upgrade_answer_retries_the_rest() {
     assert_eq!(upgrade_attempts_left(&processor), [2]);
 }
 
-#[tokio::test]
-async fn a_process_created_after_the_flow_opened_is_not_its_owner() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
-    let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
-    // This test process is the PID's live holder. A flow that opened long
-    // before it started belonged to whichever process held the PID then.
-    let pid = std::process::id();
-    let meta = |open_ts| FlowMeta {
-        owner: owner(pid, None),
-        open_ts,
-        cookie: None,
-    };
-    let now_ms = unix_ms(OffsetDateTime::now_utc());
-
-    let current = processor.resolve_app(&meta(now_ms));
-    assert!(current.app_id > 0, "the live holder owns a flow opened now");
-    assert!(current.start_ts > 0 && current.start_ts <= now_ms);
-    let unknown_open = processor.resolve_app(&meta(0));
-    assert_eq!(
-        unknown_open.app_id, current.app_id,
-        "no open time, no check"
-    );
-
-    // The process that held the PID when the flow opened has exited (#25).
-    let earlier = processor.resolve_app(&meta(current.start_ts - 60_000));
-    assert_eq!(
-        (earlier.app_id, earlier.app_path, earlier.app_name),
-        processor.app_resolver.unknown_exited()
-    );
-    // Within the one second of clock skew creation-time checks allow, the
-    // live holder is still accepted.
-    let skewed = processor.resolve_app(&meta(current.start_ts - 500));
-    assert_eq!(skewed.app_id, current.app_id);
-}
-
 /// The regression this guards: a PID's image was remembered without the time
 /// it held from. Once a new process had been given an answer, a delayed
 /// answer to the process that had the PID before it was credited to the new
@@ -2446,8 +2403,8 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
     );
     assert_eq!(
         processor.hint_image(pid, now_ms - 18_000).executable,
-        0,
-        "the browser had not started when that answer was given"
+        executable_key(EDITOR),
+        "the editor had the PID when that answer was given"
     );
     assert_eq!(
         processor.hint_image(pid, now_ms - 9_000).executable,
