@@ -7,8 +7,9 @@
 //! when the platform offered no owner at all.
 //!
 //! One lookup reaches the resolver as several queries, so history gets one row
-//! for an application's blocks of a name inside [`DNS_BLOCK_COLLAPSE_MS`], not
-//! one per query.
+//! for a process's blocks of a name inside [`DNS_BLOCK_COLLAPSE_MS`], not one
+//! per query. A block with no owner always gets its row: nothing tells one
+//! application's second query from another application's lookup.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -107,24 +108,6 @@ struct PendingBlock {
 struct DnsBlockKey {
     pid: u32,
     domain: String,
-}
-
-/// What a history row shows of a blocked query: the application and the name.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RecordedBlockKey {
-    app_path: String,
-    app_name: String,
-    domain: String,
-}
-
-impl RecordedBlockKey {
-    fn of(block: &PreparedBlock) -> Self {
-        Self {
-            app_path: block.app_path.clone(),
-            app_name: block.app_name.clone(),
-            domain: block.domain.clone(),
-        }
-    }
 }
 
 /// Records blocked DNS queries into `connection_logs`, with SIEM and notification fan-out.
@@ -466,19 +449,25 @@ fn is_daemon_executable(daemon_path: Option<&Path>, app_path: &str) -> bool {
     }
 }
 
+/// What the worker remembers of a caller's blocks of a name.
+#[derive(Clone, Copy, Default)]
+struct RecentBlock {
+    /// The block time of the row last written.
+    recorded: Option<OffsetDateTime>,
+    /// When a block last notified the user.
+    notified: Option<Instant>,
+}
+
 struct RecentLru {
-    /// When each caller's block of a name last notified the user.
-    map: lru::LruCache<DnsBlockKey, Instant>,
-    /// The block time of the row last written for each application and name.
-    recorded: lru::LruCache<RecordedBlockKey, OffsetDateTime>,
+    map: lru::LruCache<DnsBlockKey, RecentBlock>,
 }
 
 impl RecentLru {
     fn new(capacity: usize) -> Self {
-        let capacity = std::num::NonZeroUsize::new(capacity.max(1)).expect("positive capacity");
         Self {
-            map: lru::LruCache::new(capacity),
-            recorded: lru::LruCache::new(capacity),
+            map: lru::LruCache::new(
+                std::num::NonZeroUsize::new(capacity.max(1)).expect("positive capacity"),
+            ),
         }
     }
 
@@ -486,34 +475,43 @@ impl RecentLru {
     /// one was written for `key` less than [`DNS_BLOCK_COLLAPSE_MS`] before or
     /// after it. A block that does not is remembered as that row.
     ///
+    /// A block with no owner never does. Its row names no application, so two
+    /// of them may be two applications' lookups, and both are kept.
+    ///
     /// The blocks' own times are compared, not when the worker reached them:
     /// of two queries sent together, one can wait out the reconciliation delay.
     /// A repeat does not move the remembered time, so an application that asks
     /// without pause still gets a row for every window.
-    fn repeats_recorded(&mut self, key: RecordedBlockKey, at: OffsetDateTime) -> bool {
-        let window = Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
-        if let Some(&recorded) = self.recorded.peek(&key) {
-            if (at - recorded).unsigned_abs() < window {
-                return true;
-            }
+    fn repeats_recorded(&mut self, key: &DnsBlockKey, at: OffsetDateTime) -> bool {
+        if key.pid == 0 {
+            return false;
         }
-        self.recorded.put(key, at);
+        let window = Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
+        let recent = self.map.peek(key).copied().unwrap_or_default();
+        if recent
+            .recorded
+            .is_some_and(|recorded| (at - recorded).unsigned_abs() < window)
+        {
+            return true;
+        }
+        let recorded = Some(at);
+        self.map
+            .put(key.clone(), RecentBlock { recorded, ..recent });
         false
     }
 
     fn should_admit(&mut self, key: DnsBlockKey, now: Instant, window: Duration) -> bool {
         // A suppressed duplicate must not refresh the admission window or recency.
-        if let Some(&seen) = self.map.peek(&key) {
-            if now.saturating_duration_since(seen) < window {
-                return false;
-            }
+        let recent = self.map.peek(&key).copied().unwrap_or_default();
+        if recent
+            .notified
+            .is_some_and(|seen| now.saturating_duration_since(seen) < window)
+        {
+            return false;
         }
-        self.insert(key, now);
+        let notified = Some(now);
+        self.map.put(key, RecentBlock { notified, ..recent });
         true
-    }
-
-    fn insert(&mut self, key: DnsBlockKey, now: Instant) {
-        self.map.put(key, now);
     }
 }
 

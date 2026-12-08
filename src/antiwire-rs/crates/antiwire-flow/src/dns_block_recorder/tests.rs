@@ -1163,19 +1163,23 @@ fn saturated_queue_drains_and_sustained_load_preserves_every_admitted_event() {
     };
     let (tx, rx) = mpsc::sync_channel(WRITE_QUEUE_CAPACITY);
     let now = OffsetDateTime::now_utc();
-    // A name of its own for each event: repeats of one name are one lookup, and one row.
-    let item = |index: usize| pending_test_block(&format!("flood-{index}.example"), now);
-    for index in 0..WRITE_QUEUE_CAPACITY {
-        tx.try_send(item(index)).unwrap();
+    let item = PendingBlock {
+        domain: "flood.example".to_owned(),
+        ownership: Ownership::NotFound,
+        blocklist_names: vec![],
+        timestamp: now,
+    };
+    for _ in 0..WRITE_QUEUE_CAPACITY {
+        tx.try_send(item.clone()).unwrap();
     }
     assert!(matches!(
-        tx.try_send(item(WRITE_QUEUE_CAPACITY)),
+        tx.try_send(item.clone()),
         Err(TrySendError::Full(_))
     ));
     let thread = std::thread::spawn(move || worker.run(&rx, &AtomicBool::new(false)));
     // Keep feeding while the initially saturated queue drains.
-    for index in WRITE_QUEUE_CAPACITY..WRITE_QUEUE_CAPACITY * 2 {
-        tx.send(item(index)).unwrap();
+    for _ in 0..WRITE_QUEUE_CAPACITY {
+        tx.send(item.clone()).unwrap();
     }
     drop(tx);
     thread.join().unwrap();
@@ -1357,10 +1361,9 @@ fn distinct_callers_for_same_domain_dedup_separately() {
     );
 }
 
-fn recorded_key(app_path: &str, domain: &str) -> RecordedBlockKey {
-    RecordedBlockKey {
-        app_path: app_path.to_owned(),
-        app_name: "app.exe".to_owned(),
+fn recorded_key(pid: u32, domain: &str) -> DnsBlockKey {
+    DnsBlockKey {
+        pid,
         domain: domain.to_owned(),
     }
 }
@@ -1369,21 +1372,34 @@ fn recorded_key(app_path: &str, domain: &str) -> RecordedBlockKey {
 fn a_block_near_a_recorded_one_repeats_it_whichever_came_first() {
     let mut recent = RecentLru::new(10);
     let recorded = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
-    let key = || recorded_key(r"C:\apps\app.exe", "blocked.test");
+    let key = recorded_key(41, "blocked.test");
 
-    assert!(!recent.repeats_recorded(key(), recorded));
-    assert!(recent.repeats_recorded(key(), recorded + Duration::from_millis(3)));
+    assert!(!recent.repeats_recorded(&key, recorded));
+    assert!(recent.repeats_recorded(&key, recorded + Duration::from_millis(3)));
     assert!(
-        recent.repeats_recorded(key(), recorded - Duration::from_secs(2)),
+        recent.repeats_recorded(&key, recorded - Duration::from_secs(2)),
         "a query sent earlier that the worker reached later is the same lookup"
     );
     assert!(
-        !recent.repeats_recorded(recorded_key(r"C:\apps\other.exe", "blocked.test"), recorded),
-        "another application's lookup has its own row"
+        !recent.repeats_recorded(&recorded_key(42, "blocked.test"), recorded),
+        "another process's lookup has its own row"
     );
     assert!(
-        !recent.repeats_recorded(recorded_key(r"C:\apps\app.exe", "other.test"), recorded),
+        !recent.repeats_recorded(&recorded_key(41, "other.test"), recorded),
         "another name has its own row"
+    );
+}
+
+#[test]
+fn a_block_with_no_owner_never_repeats_a_recorded_one() {
+    let mut recent = RecentLru::new(10);
+    let recorded = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+    let key = recorded_key(0, "blocked.test");
+
+    assert!(!recent.repeats_recorded(&key, recorded));
+    assert!(
+        !recent.repeats_recorded(&key, recorded),
+        "it may be another application's lookup"
     );
 }
 
@@ -1392,15 +1408,15 @@ fn a_repeat_does_not_put_off_the_next_row() {
     let mut recent = RecentLru::new(10);
     let recorded = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
     let window = Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
-    let key = || recorded_key(r"C:\apps\app.exe", "blocked.test");
+    let key = recorded_key(41, "blocked.test");
 
-    assert!(!recent.repeats_recorded(key(), recorded));
-    assert!(recent.repeats_recorded(key(), recorded + window - Duration::from_millis(1)));
+    assert!(!recent.repeats_recorded(&key, recorded));
+    assert!(recent.repeats_recorded(&key, recorded + window - Duration::from_millis(1)));
     assert!(
-        !recent.repeats_recorded(key(), recorded + window),
+        !recent.repeats_recorded(&key, recorded + window),
         "the window runs from the recorded row, not from the last repeat"
     );
-    assert!(recent.repeats_recorded(key(), recorded + window + Duration::from_millis(1)));
+    assert!(recent.repeats_recorded(&key, recorded + window + Duration::from_millis(1)));
 }
 
 /// The regression this guards: one lookup arrives as a query per record type,
@@ -1427,6 +1443,8 @@ fn the_queries_of_one_lookup_are_recorded_once() {
         socket_owned_test_block("repeat.example", second_pid, asked),
         socket_owned_test_block("other.example", first_pid, asked),
         socket_owned_test_block("repeat.example", first_pid, next_lookup),
+        pending_test_block("repeat.example", asked),
+        pending_test_block("repeat.example", asked),
     ] {
         tx.send(block).expect("queue block");
     }
@@ -1456,14 +1474,19 @@ fn the_queries_of_one_lookup_are_recorded_once() {
     let row = |app: &str, domain: &str, after_ms: u64| {
         (app.to_owned(), domain.to_owned(), i128::from(after_ms))
     };
+    let unknown = crate::process_resolver::UNKNOWN_APP_NAME;
+    let mut expected = [
+        row("first.exe", "other.example", 0),
+        row("first.exe", "repeat.example", 0),
+        row("first.exe", "repeat.example", DNS_BLOCK_COLLAPSE_MS),
+        row("second.exe", "repeat.example", 0),
+        row(unknown, "repeat.example", 0),
+        row(unknown, "repeat.example", 0),
+    ];
+    expected.sort();
     assert_eq!(
-        rows,
-        [
-            row("first.exe", "other.example", 0),
-            row("first.exe", "repeat.example", 0),
-            row("first.exe", "repeat.example", DNS_BLOCK_COLLAPSE_MS),
-            row("second.exe", "repeat.example", 0),
-        ]
+        rows, expected,
+        "a block with no owner may be another application's, so each keeps its row"
     );
     let blocked = store
         .query_activity_buckets(
@@ -1475,13 +1498,13 @@ fn the_queries_of_one_lookup_are_recorded_once() {
         .map(|bucket| bucket.blocked_count)
         .sum::<u64>();
     assert_eq!(
-        blocked, 4,
+        blocked, 6,
         "the activity totals count lookups, as history does"
     );
     flush_test_siem(&siem, &siem_path);
     assert_eq!(
         siem_app_paths(&siem_path).len(),
-        4 + 2,
+        6 + 2,
         "one SIEM event per row, and one for the first sighting of each of the two names"
     );
 }

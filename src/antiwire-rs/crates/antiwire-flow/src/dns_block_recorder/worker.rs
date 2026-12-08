@@ -16,9 +16,9 @@ use super::attribution::{
 };
 use super::{
     dns_dedup_window, is_daemon_executable, BatchRetry, DnsBlockKey, DnsBlockWorker, DnsWriteBatch,
-    PendingBlock, PreparedBlock, ReceiveResult, RecentLru, RecordedBlockKey, RetryState,
-    ShutdownState, SHUTDOWN_WRITE_RETRY_ATTEMPTS, WORKER_STOP_POLL, WRITE_BATCH_SIZE,
-    WRITE_QUEUE_CAPACITY, WRITE_RETRY_BACKOFF,
+    PendingBlock, PreparedBlock, ReceiveResult, RecentLru, RetryState, ShutdownState,
+    SHUTDOWN_WRITE_RETRY_ATTEMPTS, WORKER_STOP_POLL, WRITE_BATCH_SIZE, WRITE_QUEUE_CAPACITY,
+    WRITE_RETRY_BACKOFF,
 };
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
 use crate::timestamps::unix_secs;
@@ -26,10 +26,7 @@ use crate::timestamps::unix_secs;
 impl DnsBlockWorker {
     pub(super) fn run(self, rx: &mpsc::Receiver<PendingBlock>, stop: &AtomicBool) {
         let dedup_window = dns_dedup_window();
-        let capacity = usize::try_from(RECENT_DNS_BLOCKS_CAP)
-            .unwrap_or(100_000)
-            .max(1);
-        let mut recent = RecentLru::new(capacity);
+        let mut recent = RecentLru::new(RECENT_DNS_BLOCKS_CAP);
         let mut pending: VecDeque<(Instant, PendingBlock)> =
             VecDeque::with_capacity(WRITE_QUEUE_CAPACITY);
 
@@ -571,16 +568,16 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        let mut prepared = self.prepare_dns_block(item, correlation);
-        // The other queries of a lookup that has its row add nothing to history,
-        // SIEM or the activity totals: see `DNS_BLOCK_COLLAPSE_MS`.
-        if recent.repeats_recorded(RecordedBlockKey::of(&prepared), item.timestamp) {
-            return;
-        }
         let key = DnsBlockKey {
             pid: attributed_owner_pid(correlation, item.ownership),
             domain: item.domain.clone(),
         };
+        // The other queries of a lookup that has its row add nothing to history,
+        // SIEM or the activity totals: see `DNS_BLOCK_COLLAPSE_MS`.
+        if recent.repeats_recorded(&key, item.timestamp) {
+            return;
+        }
+        let mut prepared = self.prepare_dns_block(item, correlation);
         // A later lookup inside the dedup window keeps its row, SIEM event and
         // sighting: that window only throttles the user notification.
         let notify_admitted = recent.should_admit(key, Instant::now(), dedup_window);
