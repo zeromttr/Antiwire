@@ -26,7 +26,8 @@ pub(super) struct KernelTraceOwners<'a> {
     pub(super) tcpip: &'a Arc<TcpipOwners>,
 }
 
-/// Builds the kernel providers and starts the trace.
+/// Builds the kernel providers and starts the trace, which drops the events of flows that
+/// stay on this host when `ignore_loopback`.
 ///
 /// Separated from `run` so a retry can construct a fresh set of providers: the builder
 /// consumes them, so the first attempt cannot be replayed.
@@ -34,25 +35,18 @@ pub(super) fn start_kernel_trace(
     logger_name: &str,
     sink: &EventSink,
     owners: &KernelTraceOwners<'_>,
+    ignore_loopback: bool,
 ) -> Result<RunningTrace<KernelTrace>, EtwError> {
-    let KernelTraceOwners {
-        tcp: tcp_owners,
-        udp: udp_owners,
-        flows: flow_owners,
-        tcpip: tcpip_owners,
-    } = *owners;
     start_trace(
         KernelTrace::new()
             .enable(
                 Provider::kernel(&kernel_providers::TCP_IP_PROVIDER)
                     .add_callback(network_callback(
                         Protocol::Tcp,
-                        Some(Arc::clone(tcp_owners)),
-                        None,
-                        flow_owners,
-                        tcpip_owners,
+                        owners,
                         sink,
                         "windows-kernel-tcpip",
+                        ignore_loopback,
                     ))
                     .build(),
             )
@@ -63,12 +57,10 @@ pub(super) fn start_kernel_trace(
                 ))
                 .add_callback(network_callback(
                     Protocol::Udp,
-                    None,
-                    Some(Arc::clone(udp_owners)),
-                    flow_owners,
-                    tcpip_owners,
+                    owners,
                     sink,
                     "windows-kernel-udpip",
+                    ignore_loopback,
                 ))
                 .build(),
             ),
@@ -80,21 +72,19 @@ pub(super) fn start_kernel_trace(
 }
 
 /// Decodes `protocol`'s kernel network events into `sink`, owners taken from the table of
-/// that protocol.
+/// that protocol, leaving out the flows that stay on this host when `ignore_loopback`.
 fn network_callback(
     protocol: Protocol,
-    tcp_owners: Option<Arc<ArcSwap<TcpOwnerSnapshot>>>,
-    udp_owners: Option<Arc<ArcSwap<UdpOwnerSnapshot>>>,
-    flow_owners: &Arc<Mutex<crate::flow_owner::FlowOwnerCache>>,
-    tcpip_owners: &Arc<TcpipOwners>,
+    owners: &KernelTraceOwners<'_>,
     sink: &EventSink,
     source: &'static str,
+    ignore_loopback: bool,
 ) -> impl FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static {
     let owners = OwnerSources {
-        tcp: tcp_owners,
-        udp: udp_owners,
-        flows: Arc::clone(flow_owners),
-        tcpip: Arc::clone(tcpip_owners),
+        tcp: (protocol == Protocol::Tcp).then(|| Arc::clone(owners.tcp)),
+        udp: (protocol == Protocol::Udp).then(|| Arc::clone(owners.udp)),
+        flows: Arc::clone(owners.flows),
+        tcpip: Arc::clone(owners.tcpip),
     };
     let sink = sink.clone();
     let mut connids = ConnIdCache::default();
@@ -105,6 +95,7 @@ fn network_callback(
         protocol,
         &owners,
         &mut connids,
+        ignore_loopback,
     ) {
         Ok(Some(event)) => {
             sink.emit(event);

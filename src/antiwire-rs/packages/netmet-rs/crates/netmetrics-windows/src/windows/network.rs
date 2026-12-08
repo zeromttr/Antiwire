@@ -333,12 +333,19 @@ impl OwnerSources {
     }
 }
 
+/// Decodes a kernel network event, or gives none for one this backend does not read. When
+/// `ignore_loopback`, an event of a flow that stays on this host gives none either, once
+/// its addresses and time are read: the kernel logs every send and receive, the collector
+/// would drop the event after it had crossed the queue
+/// ([`netmetrics_sys::BackendConfig::ignore_loopback`]), and a host's own traffic can be most
+/// of what the session carries.
 pub(super) fn decode_network_event(
     record: &EventRecord,
     locator: &SchemaLocator,
     protocol: Protocol,
     owners: &OwnerSources,
     connids: &mut ConnIdCache,
+    ignore_loopback: bool,
 ) -> Result<Option<BackendEvent>, ()> {
     let flow_owners = &*owners.flows;
     let Some(class) = classify_network_opcode(protocol, record.opcode()) else {
@@ -366,6 +373,9 @@ pub(super) fn decode_network_event(
     };
     let key = if reverse { key.reverse() } else { key };
     let (raw_timestamp, timestamp) = network_event_time(record);
+    if ignore_loopback && key.canonical().stays_on_host() {
+        return Ok(None);
+    }
     // When network payload PID parsing fails, do NOT fall back to record.process_id() (the ETW
     // event header PID). Microsoft explicitly warns that network events may be logged by other
     // threads (e.g. DPC/interrupt or worker threads). Resolve the owner from the event's

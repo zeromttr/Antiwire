@@ -67,6 +67,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
             backend_config: BackendConfig {
                 poll_interval_ms: config.poll_interval_ms,
                 dns_hints: config.dns_hints,
+                ignore_loopback: config.ignore_loopback,
             },
             config,
             make_backend,

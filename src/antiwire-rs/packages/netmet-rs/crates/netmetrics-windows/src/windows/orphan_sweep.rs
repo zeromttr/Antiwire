@@ -637,6 +637,7 @@ mod tests {
             let config = BackendConfig {
                 poll_interval_ms: 250,
                 dns_hints: true,
+                ignore_loopback: false,
             };
             let run = {
                 let stop = stop.clone();

@@ -80,7 +80,7 @@ impl Backend for WindowsBackend {
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(250));
         let Some((etw, ip_helper)) =
             start_or_poll_ip_helper(&sink, &stop, poll_interval, |report| {
-                self.start_etw(&names, &sink, report)
+                self.start_etw(&names, &sink, config.ignore_loopback, report)
             })?
         else {
             return Ok(());
@@ -368,7 +368,15 @@ impl WindowsBackend {
     /// them, nothing is swept.
     ///
     /// Returns `None` when ETW is unavailable; the failure is reported only when `report`.
-    fn start_etw(&self, names: &SessionNames, sink: &EventSink, report: bool) -> Option<EtwStart> {
+    /// The kernel session drops the events of flows that stay on this host when
+    /// `ignore_loopback`.
+    fn start_etw(
+        &self,
+        names: &SessionNames,
+        sink: &EventSink,
+        ignore_loopback: bool,
+        report: bool,
+    ) -> Option<EtwStart> {
         let degraded = |reason: DegradeReason| {
             if report {
                 sink.emit(BackendEvent::Degraded(reason));
@@ -386,7 +394,7 @@ impl WindowsBackend {
             flows: &flow_owners,
             tcpip: &tcpip_owners,
         };
-        let start = || start_kernel_trace(names.kernel(), sink, &owners);
+        let start = || start_kernel_trace(names.kernel(), sink, &owners, ignore_loopback);
         let kernel_trace = match start_sweeping_orphans("kernel ETW", start) {
             Ok(trace) => trace,
             Err(error) => {
