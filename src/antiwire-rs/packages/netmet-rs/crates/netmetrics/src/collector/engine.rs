@@ -221,12 +221,13 @@ impl Engine {
     }
 
     /// Publishes the pending bytes whose coalescing interval has passed by `now`, and
-    /// releases what has been held as long as the hold allows.
-    pub(super) fn on_timer(&mut self, now: Instant, out: &mut Vec<FlowEvent>) {
+    /// releases what has been held as long as the hold allows by `applied`, when the worker
+    /// last had applied every native event queued by then.
+    pub(super) fn on_timer(&mut self, now: Instant, applied: Instant, out: &mut Vec<FlowEvent>) {
         for (key, delta) in self.coalescer.drain_due(now) {
             self.publish_bytes(key, delta, out);
         }
-        if let Some((dns, flows)) = self.hold.as_mut().map(|hold| hold.take_expired(now)) {
+        if let Some((dns, flows)) = self.hold.as_mut().map(|hold| hold.take_expired(applied)) {
             self.release(dns, flows, Release::Expired, Some(now), out);
         }
         if self

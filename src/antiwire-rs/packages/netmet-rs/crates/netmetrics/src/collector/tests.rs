@@ -982,6 +982,9 @@ enum Step {
     Event(u64, BackendEvent),
     /// The byte-coalescing timer fires.
     Timer(u64),
+    /// The timer fires at the first time, the worker having last applied every native event
+    /// queued by then at the second: it is behind.
+    Behind(u64, u64),
     /// Maintenance runs at this time, with this many native events dropped so far.
     Maintenance(u64, u64),
     /// The backend generation ended.
@@ -990,7 +993,7 @@ enum Step {
     Stop,
 }
 
-use Step::{BackendEnded, Event, Maintenance, Stop, Timer};
+use Step::{BackendEnded, Behind, Event, Maintenance, Stop, Timer};
 
 /// Runs `steps` through an engine with the default configuration and returns what it
 /// published, in order.
@@ -1076,7 +1079,8 @@ fn run_steps(mut engine: Engine, steps: Vec<Step>) -> Vec<FlowEvent> {
     for step in steps {
         match step {
             Event(ms, event) => engine.apply(event, at(ms), &mut out),
-            Timer(ms) => engine.on_timer(at(ms), &mut out),
+            Timer(ms) => engine.on_timer(at(ms), at(ms), &mut out),
+            Behind(ms, applied) => engine.on_timer(at(ms), at(applied), &mut out),
             Maintenance(ms, dropped) => engine.on_maintenance(ms, || dropped, &mut out),
             BackendEnded => {
                 engine.end_generation(&mut out);
@@ -1844,6 +1848,36 @@ fn a_start_moments_after_a_held_flow_opened_settles_it() {
         "{events:#?}"
     );
     assert_eq!((counted.holds_settled, counted.holds_expired), (1, 0));
+}
+
+/// The regression this guards: holds expired by the clock, so a worker that stalled came
+/// back to release what it held as expired, before it applied the events queued behind
+/// the stall that would settle them. A hold's limit runs only as far as the worker has
+/// applied what was queued.
+#[test]
+fn a_hold_does_not_expire_while_what_settles_it_may_still_be_queued() {
+    let key = test_key(false, 51_053);
+    let opener = quick("/bin/opener", 1_490);
+    let (events, counted) = trace_held_counted(vec![
+        Event(0, opened(key, 1_500)),
+        Behind(2_000, 299),
+        Event(2_001, started(42, opener.clone())),
+    ]);
+    assert_eq!(
+        opened_in(&events),
+        [FlowEvent::Opened(key, named(42, opener, 1_500))],
+        "{events:#?}"
+    );
+    assert_eq!((counted.holds_settled, counted.holds_expired), (1, 0));
+
+    let (events, counted) =
+        trace_held_counted(vec![Event(0, opened(key, 1_500)), Behind(2_000, 300)]);
+    assert_eq!(
+        opened_in(&events),
+        [FlowEvent::Opened(key, meta(42, 1_500))],
+        "applied past its limit, it expires"
+    );
+    assert_eq!((counted.holds_settled, counted.holds_expired), (0, 1));
 }
 
 /// A held flow is not settled by the start of a process created long before it opened: that
