@@ -66,10 +66,13 @@ pub fn linux_dns_divert_ruleset() -> &'static str {
      }\n"
 }
 
+/// The `inet` table [`linux_dns_divert_ruleset`] loads.
+const LINUX_DNS_DIVERT_TABLE: &str = "antiwire_dns";
+
 /// `nft` arguments that remove the Linux divert.
 #[must_use]
 pub fn linux_dns_divert_disable_args() -> [&'static str; 4] {
-    ["delete", "table", "inet", "antiwire_dns"]
+    ["delete", "table", "inet", LINUX_DNS_DIVERT_TABLE]
 }
 
 /// `nft` arguments that load [`linux_dns_divert_ruleset`] from standard input.
@@ -88,7 +91,24 @@ pub fn linux_dns_divert_install_args() -> [&'static str; 2] {
 /// table, so it parses nothing in it.
 #[must_use]
 pub fn linux_dns_divert_list_args() -> [&'static str; 4] {
-    ["list", "table", "inet", "antiwire_dns"]
+    ["list", "table", "inet", LINUX_DNS_DIVERT_TABLE]
+}
+
+/// `nft` arguments that list the tables of the `inet` family, the divert's among them.
+/// Unlike [`linux_dns_divert_list_args`], they succeed when the divert's table is missing.
+#[must_use]
+pub fn linux_dns_divert_tables_args() -> [&'static str; 3] {
+    ["list", "tables", "inet"]
+}
+
+/// Whether a listing of [`linux_dns_divert_tables_args`] names the divert's table, on a
+/// `table inet antiwire_dns` line.
+#[must_use]
+pub fn linux_dns_divert_table_listed(listing: &str) -> bool {
+    listing.lines().any(|line| {
+        line.split_ascii_whitespace()
+            .eq(["table", "inet", LINUX_DNS_DIVERT_TABLE])
+    })
 }
 
 /// Where distributions install `nft`, tried in this order.
@@ -255,6 +275,18 @@ pub fn linux_iptables_divert_rules(listing: &str) -> String {
             rules.push('\n');
             rules
         })
+}
+
+/// Whether an `iptables-save` listing holds any of the divert: its chain, a rule of it, or a
+/// jump to it.
+#[must_use]
+pub fn linux_iptables_divert_listed(listing: &str) -> bool {
+    listing.lines().any(|line| {
+        line.split_ascii_whitespace().any(|word| {
+            word == LINUX_IPTABLES_DIVERT_CHAIN
+                || word.strip_prefix(':') == Some(LINUX_IPTABLES_DIVERT_CHAIN)
+        })
+    })
 }
 
 /// pf anchor rules that hand the stub the DNS this host would send to another resolver.
@@ -494,6 +526,33 @@ mod tests {
              -A ANTIWIRE_DNS ! -d 127.0.0.1/32 -p udp -m udp --dport 53 -j REDIRECT --to-ports 53\n"
         );
         assert_eq!(linux_iptables_divert_rules("*nat\nCOMMIT\n"), "");
+    }
+
+    /// What is left of a removal shows in the listing, an empty chain included, and a chain
+    /// of another name does not.
+    #[test]
+    fn linux_iptables_listing_shows_any_of_the_divert_left() {
+        let empty_chain = "*nat\n:OUTPUT ACCEPT [12:845]\n:ANTIWIRE_DNS - [0:0]\nCOMMIT\n";
+        let jump_only = "*nat\n:OUTPUT ACCEPT [0:0]\n-A OUTPUT -j ANTIWIRE_DNS\nCOMMIT\n";
+        let other = "*nat\n:ANTIWIRE_DNS2 - [0:0]\n-A OUTPUT -j ANTIWIRE_DNS2\nCOMMIT\n";
+        assert!(linux_iptables_divert_listed(empty_chain));
+        assert!(linux_iptables_divert_listed(jump_only));
+        assert!(!linux_iptables_divert_listed(other));
+        assert!(!linux_iptables_divert_listed("*nat\nCOMMIT\n"));
+    }
+
+    /// `nft list tables inet` prints one `table <family> <name>` line for each table.
+    #[test]
+    fn linux_table_listing_shows_the_divert_table_only() {
+        assert_eq!(linux_dns_divert_tables_args(), ["list", "tables", "inet"]);
+        assert!(linux_dns_divert_table_listed(
+            "table inet filter\ntable inet antiwire_dns\n"
+        ));
+        assert!(!linux_dns_divert_table_listed("table inet filter\n"));
+        assert!(!linux_dns_divert_table_listed(
+            "table inet antiwire_dns_old\n"
+        ));
+        assert!(!linux_dns_divert_table_listed(""));
     }
 
     #[test]

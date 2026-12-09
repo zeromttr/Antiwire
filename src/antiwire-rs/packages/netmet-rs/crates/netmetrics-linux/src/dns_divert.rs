@@ -14,19 +14,34 @@
 //! A host without `nft` gets the same rules through iptables,
 //! `netmetrics_core::linux_iptables_divert_script`: a chain of their own in the `nat` and
 //! `filter` tables of each address family, watched and put back the same way. Which of the
-//! two forms a host uses is decided by whether `nft` is installed, when the divert is
-//! installed and when a leftover one is cleared alike, so the form that was installed is the
-//! one that is removed.
+//! two forms a host uses is decided by whether `nft` is installed when the divert is
+//! installed. A leftover one is cleared in both forms, since `nft` may have been installed
+//! or removed since.
+//!
+//! A removal command can fail for another reason than that what it removes is gone: one
+//! killed at its time limit while it waits for the xtables lock leaves the redirect in place,
+//! and DNS still goes to a stub that is no longer there. So a removal lists what is left
+//! after it, and removes it again while the listing shows any, for at most
+//! [`REMOVAL_TIME`].
 
 use netmetrics_core::{
     DivertReport, LINUX_IPTABLES_DIRS, LINUX_IPTABLES_DIVERT_TABLES, LINUX_NFT_PATHS,
     LinuxIptablesFamily, linux_dns_divert_disable_args, linux_dns_divert_install_args,
-    linux_dns_divert_list_args, linux_dns_divert_ruleset, linux_iptables_divert_install_args,
+    linux_dns_divert_list_args, linux_dns_divert_ruleset, linux_dns_divert_table_listed,
+    linux_dns_divert_tables_args, linux_iptables_divert_install_args, linux_iptables_divert_listed,
     linux_iptables_divert_remove_args, linux_iptables_divert_rules,
     linux_iptables_divert_save_args, linux_iptables_divert_script,
 };
 use netmetrics_sys::{DivertRules, DivertWatch, run_command};
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Longest a removal starts commands for. One started just before may run for its own
+/// time limit.
+const REMOVAL_TIME: Duration = Duration::from_secs(15);
+/// How long a removal waits before it removes again what a listing shows is left.
+const REMOVAL_RETRY_WAIT: Duration = Duration::from_secs(1);
 
 /// Live divert. Dropping it removes its rules.
 pub struct ActiveDivert {
@@ -71,10 +86,45 @@ pub fn exempt_socket(socket: &impl std::os::fd::AsFd) -> std::io::Result<()> {
     socket2::SockRef::from(socket).set_mark(netmetrics_core::LINUX_DNS_DIVERT_EXEMPT_MARK)
 }
 
-/// Removes rules left by this process or a previous one.
+/// Removes rules left by this process or a previous one, in either form.
 pub fn disable() {
     // Dropping the rules removes them, whether or not this process installed them.
-    drop(LinuxDivert::find());
+    drop(nft().map(NftDivert::new));
+    drop(IptablesDivert::find());
+}
+
+/// Runs `remove` unless `left` shows none of the divert in place, and again while it shows
+/// some left, for at most [`REMOVAL_TIME`].
+fn remove_in_time(remove: impl FnMut(Instant), left: impl FnMut() -> Option<bool>) {
+    remove_until_gone(
+        Instant::now() + REMOVAL_TIME,
+        REMOVAL_RETRY_WAIT,
+        remove,
+        left,
+    );
+}
+
+/// Runs `remove`, which starts no command past `deadline`, unless `left` shows none of the
+/// divert in place, and again `retry_wait` later while `left` shows some left and there is
+/// time. `left` is `None` when the rules could not be listed: what is there is then
+/// unknown, so a removal is made, but only a listing that shows some left makes another,
+/// and a host whose rules cannot be listed is not kept waiting.
+fn remove_until_gone(
+    deadline: Instant,
+    retry_wait: Duration,
+    mut remove: impl FnMut(Instant),
+    mut left: impl FnMut() -> Option<bool>,
+) {
+    if left() == Some(false) {
+        return;
+    }
+    loop {
+        remove(deadline);
+        if Instant::now() + retry_wait >= deadline || left() != Some(true) {
+            return;
+        }
+        thread::sleep(retry_wait);
+    }
 }
 
 /// The divert in the form this host can hold.
@@ -87,12 +137,7 @@ impl LinuxDivert {
     /// The nftables form where `nft` is installed, and otherwise the iptables one.
     fn find() -> Result<Self, String> {
         let no_nft = match nft() {
-            Ok(nft) => {
-                return Ok(Self::Nft(NftDivert {
-                    nft,
-                    installed: String::new(),
-                }));
-            }
+            Ok(nft) => return Ok(Self::Nft(NftDivert::new(nft))),
             Err(no_nft) => no_nft,
         };
         IptablesDivert::find()
@@ -123,6 +168,16 @@ struct NftDivert {
     installed: String,
 }
 
+impl NftDivert {
+    /// The table `nft` installs, not installed yet.
+    fn new(nft: &'static Path) -> Self {
+        Self {
+            nft,
+            installed: String::new(),
+        }
+    }
+}
+
 impl DivertRules for NftDivert {
     fn check(&mut self) -> Result<(), String> {
         if list_table(self.nft)? == self.installed {
@@ -145,7 +200,8 @@ impl DivertRules for NftDivert {
 
 impl Drop for NftDivert {
     fn drop(&mut self) {
-        delete_table(self.nft);
+        let nft = self.nft;
+        remove_in_time(|_| delete_table(nft), || table_listed(nft));
     }
 }
 
@@ -157,6 +213,13 @@ fn list_table(nft: &Path) -> Result<String, String> {
 fn delete_table(nft: &Path) {
     // nft fails when there is no table to delete, which is what a second removal finds.
     let _ = run_command(nft, &linux_dns_divert_disable_args(), None);
+}
+
+/// Whether `nft` lists the divert's table, or `None` when it lists nothing.
+fn table_listed(nft: &Path) -> Option<bool> {
+    run_command(nft, &linux_dns_divert_tables_args(), None)
+        .ok()
+        .map(|listing| linux_dns_divert_table_listed(&listing.stdout))
 }
 
 /// The installed `nft`, found in the system directories distributions put it in.
@@ -208,10 +271,29 @@ impl IptablesDivert {
         Ok(rules)
     }
 
-    fn remove(&self) {
+    /// Removes the divert's chains from both families, starting no command past `deadline`.
+    fn remove(&self, deadline: Instant) {
         for family in &self.families {
-            family.remove();
+            family.remove(deadline);
         }
+    }
+
+    /// Whether a listing shows any of the divert in a table of either family, or `None` when
+    /// none does and some table could not be listed.
+    fn left(&self) -> Option<bool> {
+        let mut shown = Some(false);
+        for family in &self.families {
+            for table in LINUX_IPTABLES_DIVERT_TABLES {
+                match run_command(&family.save, &linux_iptables_divert_save_args(table), None) {
+                    Ok(listing) if linux_iptables_divert_listed(&listing.stdout) => {
+                        return Some(true);
+                    }
+                    Ok(_) => {}
+                    Err(_) => shown = None,
+                }
+            }
+        }
+        shown
     }
 }
 
@@ -227,7 +309,7 @@ impl DivertRules for IptablesDivert {
     /// Removes what is left of the chains and loads them again. A family that loads when the
     /// other does not is removed again, so the divert is in place for both or for neither.
     fn install(&mut self) -> Result<(), String> {
-        self.remove();
+        self.remove(Instant::now() + REMOVAL_TIME);
         for family in &self.families {
             let script = linux_iptables_divert_script(family.family);
             if let Err(error) = run_command(
@@ -235,7 +317,7 @@ impl DivertRules for IptablesDivert {
                 &linux_iptables_divert_install_args(),
                 Some(&script),
             ) {
-                self.remove();
+                self.remove(Instant::now() + REMOVAL_TIME);
                 return Err(error);
             }
         }
@@ -246,7 +328,7 @@ impl DivertRules for IptablesDivert {
 
 impl Drop for IptablesDivert {
     fn drop(&mut self) {
-        self.remove();
+        remove_in_time(|deadline| self.remove(deadline), || self.left());
     }
 }
 
@@ -260,11 +342,15 @@ impl IptablesFamily {
         })
     }
 
-    /// Removes the divert's chain from each table. Every call fails when what it removes is
-    /// already gone, which is what a second removal finds.
-    fn remove(&self) {
+    /// Removes the divert's chain from each table, starting no command past `deadline`.
+    /// Every call fails when what it removes is already gone, which is what a second removal
+    /// finds.
+    fn remove(&self, deadline: Instant) {
         for table in LINUX_IPTABLES_DIVERT_TABLES {
             for args in linux_iptables_divert_remove_args(table) {
+                if Instant::now() >= deadline {
+                    return;
+                }
                 let _ = run_command(&self.rule, &args, None);
             }
         }
@@ -283,6 +369,58 @@ fn iptables_program(name: &str) -> Result<PathBuf, String> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// Removes with `listings` as what each listing shows, returning how many removals ran
+    /// and how many listings were taken.
+    fn removals_and_listings(listings: &[Option<bool>]) -> (usize, usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let (removals, listed) = (Cell::new(0), Cell::new(0));
+        remove_until_gone(
+            deadline,
+            Duration::ZERO,
+            |given| {
+                assert_eq!(given, deadline);
+                removals.set(removals.get() + 1);
+            },
+            || {
+                listed.set(listed.get() + 1);
+                listings[listed.get() - 1]
+            },
+        );
+        (removals.get(), listed.get())
+    }
+
+    /// A removal is made unless a listing shows none of the divert, and made again only
+    /// while one shows some left. A listing that fails says nothing, so a removal is made
+    /// then, but not made again.
+    #[test]
+    fn a_removal_is_made_again_while_a_listing_shows_some_left() {
+        assert_eq!(removals_and_listings(&[Some(false)]), (0, 1));
+        assert_eq!(removals_and_listings(&[Some(true), Some(false)]), (1, 2));
+        assert_eq!(
+            removals_and_listings(&[Some(true), Some(true), Some(false)]),
+            (2, 3)
+        );
+        assert_eq!(removals_and_listings(&[None, None]), (1, 2));
+        assert_eq!(removals_and_listings(&[Some(true), None]), (1, 2));
+    }
+
+    /// Rules that never go, as when another program jumps to the chain, are removed until the
+    /// time is up and no longer.
+    #[test]
+    fn a_removal_that_leaves_rules_behind_stops_at_its_deadline() {
+        let started = Instant::now();
+        let removals = Cell::new(0);
+        remove_until_gone(
+            started + Duration::from_millis(100),
+            Duration::from_millis(10),
+            |_| removals.set(removals.get() + 1),
+            || Some(true),
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(removals.get() > 1, "{}", removals.get());
+    }
 
     fn saved(family: &IptablesFamily, table: &str) -> String {
         run_command(&family.save, &linux_iptables_divert_save_args(table), None)
@@ -298,6 +436,7 @@ mod tests {
         let mut divert = IptablesDivert::find().expect("the iptables programs");
         divert.install().expect("install");
         divert.check().expect("installed rules are in place");
+        assert_eq!(divert.left(), Some(true));
         // Two tables in each of two families: a jump and three rules in each.
         assert_eq!(divert.installed.lines().count(), 16, "{}", divert.installed);
         for family in &divert.families {
@@ -323,6 +462,7 @@ mod tests {
 
         let families = IptablesDivert::find().expect("the iptables programs");
         drop(divert);
+        assert_eq!(families.left(), Some(false));
         assert_eq!(
             families.rules().expect("list"),
             "",
@@ -336,5 +476,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// An iptables divert a previous process left is cleared, also on a host that has had
+    /// `nft` installed since and would install the nftables form now.
+    #[test]
+    #[ignore = "requires root; installs and removes iptables chains named ANTIWIRE_DNS"]
+    fn live_a_leftover_iptables_divert_is_cleared() {
+        let mut divert = IptablesDivert::find().expect("the iptables programs");
+        divert.install().expect("install");
+        std::mem::forget(divert);
+
+        disable();
+        let families = IptablesDivert::find().expect("the iptables programs");
+        assert_eq!(families.left(), Some(false));
+        assert_eq!(
+            families.rules().expect("list"),
+            "",
+            "rules were left behind"
+        );
     }
 }

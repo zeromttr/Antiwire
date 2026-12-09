@@ -46,9 +46,10 @@ pub use dns_divert::{
     LINUX_IPTABLES_DIVERT_CHAIN, LINUX_IPTABLES_DIVERT_TABLES, LINUX_NFT_PATHS,
     LinuxIptablesFamily, MACOS_DNS_DIVERT_ANCHOR, MacosPfctlCommand, linux_dns_divert_disable_args,
     linux_dns_divert_install_args, linux_dns_divert_list_args, linux_dns_divert_ruleset,
-    linux_iptables_divert_install_args, linux_iptables_divert_remove_args,
-    linux_iptables_divert_rules, linux_iptables_divert_save_args, linux_iptables_divert_script,
-    macos_dns_divert_rules,
+    linux_dns_divert_table_listed, linux_dns_divert_tables_args,
+    linux_iptables_divert_install_args, linux_iptables_divert_listed,
+    linux_iptables_divert_remove_args, linux_iptables_divert_rules,
+    linux_iptables_divert_save_args, linux_iptables_divert_script, macos_dns_divert_rules,
 };
 pub use dns_parse::{
     canonicalize_ip, ip_aliases, parse_dns_result_addresses, parse_dns_result_addresses_with_ttl,
