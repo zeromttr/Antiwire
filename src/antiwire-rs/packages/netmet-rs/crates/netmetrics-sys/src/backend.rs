@@ -1,23 +1,27 @@
 use crate::{EventSink, StopFlag};
 use netmetrics_core::{
-    ByteDelta, DegradeReason, DnsQueryEvent, FlowKey, InterfaceStats, ProcessIdentity, ProcessInfo,
-    Protocol, SocketCookie, canonicalize_ip,
+    ByteDelta, DegradeReason, DnsQueryObservation, FlowKey, ProcessIdentity, ProcessInfo, Protocol,
+    SocketCookie, UnknownCause, canonicalize_ip,
 };
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::net::IpAddr;
+use std::time::Duration;
+
+/// Most flows the collector keeps at once. A backend sizes its own per-flow state to it.
+pub const MAX_FLOWS: usize = 65_536;
 
 /// Platform-neutral subset of collector configuration consumed by backends.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BackendConfig {
-    /// Native session or pin-path name.
-    pub session_name: String,
-    /// Native buffer sizing hint.
-    pub buffer_mb: u32,
-    /// Interface/fallback polling interval.
+    /// Fallback polling interval.
     pub poll_interval_ms: u64,
     /// Whether the backend should start its DNS side channel.
     pub dns_hints: bool,
+    /// Whether the collector ignores flows that stay on this host
+    /// ([`FlowKey::stays_on_host`]). It drops their events itself; a backend that sees
+    /// every packet may drop them sooner, before it decodes and queues them.
+    pub ignore_loopback: bool,
 }
 
 /// Internal, minimally processed event produced by a native backend.
@@ -32,25 +36,73 @@ pub enum BackendEvent {
         key: FlowKey,
         /// Owning PID, or zero when unknown.
         pid: u32,
+        /// Why `pid` is zero, when the source tells; the collector decides otherwise.
+        unknown: Option<UnknownCause>,
         /// Per-socket identity, or `None` when this backend cannot resolve one.
         cookie: Option<SocketCookie>,
+        /// The start key ([`ProcessIdentity::start_key`]) of the process `pid` names, or
+        /// zero when the source does not give one.
+        start_key: u64,
         /// Unix epoch milliseconds.
         timestamp: u64,
-        /// Host interface index, when the backend observed one.
-        if_index: Option<u32>,
     },
-    /// Socket identity learned for a flow that some other source reports the lifecycle of.
+    /// The start key ([`ProcessIdentity::start_key`]) of the process that opened a flow,
+    /// learned apart from the flow's own events (Windows TCPIP), which may come first.
+    /// Enrichment only: it never creates a flow.
+    OwnerKeyed {
+        /// Flow key.
+        key: FlowKey,
+        /// The PID of the process that opened it.
+        pid: u32,
+        /// That process's start key.
+        start_key: u64,
+        /// When the source logged the flow's open, in Unix epoch milliseconds.
+        timestamp: u64,
+    },
+    /// The process that bound a UDP socket to a local endpoint, with its start key, learned
+    /// apart from the socket's own events (Windows TCPIP), which usually come first. A
+    /// flow's first datagrams then carry no key: this gives it to the held UDP flows that
+    /// process opened on the endpoint since the bind, as [`Self::OwnerKeyed`] does for one
+    /// flow. Enrichment only: it never creates a flow.
+    UdpBound {
+        /// Local address; unspecified covers every address that wildcard receives for.
+        local_addr: IpAddr,
+        /// Local port.
+        local_port: u16,
+        /// The PID of the process that bound it.
+        pid: u32,
+        /// That process's start key.
+        start_key: u64,
+        /// When the source logged the bind, in Unix epoch milliseconds.
+        timestamp: u64,
+    },
+    /// Whether the source that gives flows their start keys ([`Self::OwnerKeyed`], and the
+    /// keys on [`Self::Opened`] and [`Self::Bytes`]) gives them from now on: Windows TCPIP,
+    /// while its self-test has passed. While it does, a new TCP flow without a key, of a PID
+    /// the process table holds processes with keys of, waits for its key, or for the hold's
+    /// limit, rather than for the process events' progress. None is expected until one says
+    /// so.
+    StartKeys {
+        /// Whether keys are given.
+        expected: bool,
+    },
+    /// Owner, and socket identity when it is known, learned for a flow that some other
+    /// source reports the lifecycle of.
     ///
     /// Enrichment only: it never creates a flow. Backends where identity arrives from a
     /// side channel (the Windows owner-module poller) use this so that polling the whole
     /// system socket table does not start tracking flows the lifecycle source never saw.
+    /// Linux sends it when a process connects, accepts or sends, without a cookie where
+    /// the kernel assigns none (before 5.12).
     CookieResolved {
         /// Flow key.
         key: FlowKey,
         /// Owning PID reported alongside the identity, or zero when unknown.
         pid: u32,
-        /// Resolved per-socket identity.
-        cookie: SocketCookie,
+        /// Why `pid` is zero, when the source tells; the collector decides otherwise.
+        unknown: Option<UnknownCause>,
+        /// Resolved per-socket identity, or `None` when the source has none.
+        cookie: Option<SocketCookie>,
         /// Unix epoch milliseconds.
         timestamp: u64,
     },
@@ -74,8 +126,6 @@ pub enum BackendEvent {
     Finishing {
         /// Flow key.
         key: FlowKey,
-        /// Unix epoch milliseconds.
-        timestamp: u64,
     },
     /// Every flow sharing this local bind ended because the socket itself disappeared.
     LocalEndpointClosed {
@@ -91,8 +141,6 @@ pub enum BackendEvent {
         /// A delayed close must not drain a newer bind generation: the collector skips
         /// flows whose cookie contradicts this value.
         cookie: Option<SocketCookie>,
-        /// Unix epoch milliseconds.
-        timestamp: u64,
     },
     /// Incremental byte delta.
     Bytes {
@@ -100,33 +148,21 @@ pub enum BackendEvent {
         key: FlowKey,
         /// Owning PID observed with this byte event, or zero when unavailable.
         pid: u32,
+        /// Why `pid` is zero, when the source tells; the collector decides otherwise.
+        unknown: Option<UnknownCause>,
         /// Incremental accounting.
         delta: ByteDelta,
         /// Unix epoch milliseconds.
         timestamp: u64,
-        /// Host interface index, when the backend observed one.
-        if_index: Option<u32>,
         /// Per-socket identity observed with this byte event, when available.
         ///
         /// The collector reconciles this cookie before applying the delta so a bind
         /// recycle splits the previous identity instead of charging the new bytes to it.
         cookie: Option<SocketCookie>,
-    },
-    /// Asynchronous interface lookup for a previously created flow.
-    ///
-    /// `bound` is true when `if_index` is the interface that owns the flow's local
-    /// address. A route estimate (`bound == false`) may be replaced later by a bound
-    /// answer. The collector applies the hint only when `generation` still matches
-    /// the live flow at `key`.
-    InterfaceHint {
-        /// Flow that requested the lookup.
-        key: FlowKey,
-        /// Host interface index.
-        if_index: u32,
-        /// True when the index owns the local address, false for a route estimate.
-        bound: bool,
-        /// Flow identity generation captured when the lookup was requested.
-        generation: u64,
+        /// The start key ([`ProcessIdentity::start_key`]) of the process `pid` names, as of
+        /// this event, or zero when the source does not give one (Windows TCPIP's UDP binds
+        /// do). A flow these bytes open is named for it, as by [`Self::Opened`]'s.
+        start_key: u64,
     },
     /// Process lifecycle start.
     ProcessStarted(ProcessInfo),
@@ -139,8 +175,22 @@ pub enum BackendEvent {
         /// Identity from the stop event when start/rundown was missed.
         identity: Option<ProcessIdentity>,
     },
+    /// The source of a backend's process events has delivered what it logged up to
+    /// `timestamp`, as far as it can tell: it sends this after each of its own events.
+    /// Only a backend whose process events come apart from its flows sends it (the Windows
+    /// process-image session), and only that source: a process event that comes with the
+    /// flows says nothing about how far the other source has come.
+    ProcessEventsReached {
+        /// Unix epoch milliseconds, on the clock the backend's flow events are stamped by.
+        timestamp: u64,
+        /// The time of the earliest event the source lost since it last sent this that
+        /// may have been a process start, because the queue had no room for it, it could
+        /// not be decoded, or it named no image. The collector never sees that start, so
+        /// this does not vouch for that time.
+        lost_since: Option<u64>,
+    },
     /// Process-level DNS query attempt (from ETW or platform probe).
-    DnsQuery(DnsQueryEvent),
+    DnsQuery(DnsQueryObservation),
     /// Best-effort DNS result.
     DnsResolved {
         /// Querying process.
@@ -154,8 +204,6 @@ pub enum BackendEvent {
         /// Unix epoch milliseconds.
         timestamp: u64,
     },
-    /// Interface cumulative counters.
-    Interface(InterfaceStats),
     /// Backend-specific degradation that does not stop the stream.
     Degraded(DegradeReason),
     /// The native source started, ending any [`DegradeReason::SnapshotOnly`] fallback reported
@@ -178,19 +226,20 @@ impl BackendEvent {
     pub(crate) fn canonicalize(&mut self) {
         match self {
             Self::Opened { key, .. }
+            | Self::OwnerKeyed { key, .. }
             | Self::CookieResolved { key, .. }
             | Self::Closed { key, .. }
-            | Self::Finishing { key, .. }
-            | Self::Bytes { key, .. }
-            | Self::InterfaceHint { key, .. } => *key = key.canonical(),
-            Self::LocalEndpointClosed { local_addr, .. } => {
+            | Self::Finishing { key }
+            | Self::Bytes { key, .. } => *key = key.canonical(),
+            Self::LocalEndpointClosed { local_addr, .. } | Self::UdpBound { local_addr, .. } => {
                 *local_addr = canonicalize_ip(*local_addr);
             }
             Self::ProcessStarted(_)
+            | Self::StartKeys { .. }
             | Self::ProcessStopped { .. }
+            | Self::ProcessEventsReached { .. }
             | Self::DnsQuery(_)
             | Self::DnsResolved { .. }
-            | Self::Interface(_)
             | Self::Degraded(_)
             | Self::Restored { .. } => {}
         }
@@ -206,10 +255,6 @@ pub enum BackendErrorKind {
     Unavailable,
     /// An established session was lost.
     SessionLost,
-    /// Target is unsupported.
-    Unsupported,
-    /// Native data could not be decoded.
-    Decode,
     /// Other I/O error.
     Io,
 }
@@ -253,10 +298,6 @@ impl BackendError {
                 backend: backend.to_owned(),
                 detail: self.detail.clone(),
             },
-            BackendErrorKind::Unsupported => DegradeReason::UnsupportedPlatform,
-            BackendErrorKind::Decode => DegradeReason::DecodeError {
-                source: self.source.clone(),
-            },
         }
     }
 }
@@ -273,6 +314,13 @@ impl Error for BackendError {}
 pub trait Backend: Send + 'static {
     /// Stable backend name used in diagnostics.
     fn name(&self) -> &'static str;
+
+    /// How long the collector holds a new flow, and a DNS event whose sender it cannot
+    /// name yet, for the backend's process events to catch up: for a backend whose process
+    /// events can arrive after the flows they own. `None`, the default, publishes at once.
+    fn owner_hold(&self) -> Option<Duration> {
+        None
+    }
 
     /// Runs the backend until `stop` is requested or a terminal native error occurs.
     ///

@@ -53,30 +53,26 @@ where
         // The client has the address from this moment and can connect at
         // once. Finding its owner, below, can take longer than that.
         let answered_at_ms = unix_now_ms();
-        let promised = if recorded_owners_available() {
-            None
-        } else {
-            match reply_path_query_owner(client, Purpose::ServedAnswer) {
-                ReplyPathOwner::Known(owner) => {
-                    let pid = owner.resolved_pid().unwrap_or(0);
-                    sink.record_hint(pid, domain, &addresses, ttl_ms, answered_at_ms);
-                    return;
-                }
-                ReplyPathOwner::Promised(owner) => Some(owner),
-                ReplyPathOwner::Busy => None,
-            }
-        };
-        // The recorded owner can lag the query, a socket-table scan the reply
-        // path may not run now would stall it, and a scan handed off the
-        // receive loop is still running, so each is finished on the
-        // attribution worker rather than holding up the answer.
+        let found = (!recorded_owners_available())
+            .then(|| reply_path_query_owner(client, Purpose::ServedAnswer));
+        // The rest is finished on the attribution worker rather than holding
+        // up the answer. The recorded owner can lag the query, a socket-table
+        // scan the reply path may not run now would stall it, a scan handed
+        // off the receive loop is still running, and a hint recorded under an
+        // owner has that process looked up by the sink.
         let deferred_sink = Arc::clone(&sink);
         let deferred_domain = domain.to_owned();
         let deferred_answers = Arc::clone(&addresses);
         let submitted = self.owner_worker.submit(Box::new(move || {
-            let owner = promised
-                .and_then(|owner| owner.wait(&context))
-                .unwrap_or_else(|| deferred_query_owner(&context, Purpose::ServedAnswer));
+            let owner = match found {
+                Some(ReplyPathOwner::Known(owner)) => owner,
+                Some(ReplyPathOwner::Promised(promised)) => promised
+                    .wait(&context)
+                    .unwrap_or_else(|| deferred_query_owner(&context, Purpose::ServedAnswer)),
+                Some(ReplyPathOwner::Busy) | None => {
+                    deferred_query_owner(&context, Purpose::ServedAnswer)
+                }
+            };
             deferred_sink.record_hint(
                 owner.resolved_pid().unwrap_or(0),
                 &deferred_domain,
@@ -88,12 +84,9 @@ where
         if submitted.is_ok() {
             return;
         }
-        // The worker's queue is full: name what the newest snapshot can.
-        let pid = match reply_path_query_owner(client, Purpose::ServedAnswer) {
-            ReplyPathOwner::Known(owner) => owner.resolved_pid().unwrap_or(0),
-            ReplyPathOwner::Promised(_) | ReplyPathOwner::Busy => 0,
-        };
-        sink.record_hint(pid, domain, &addresses, ttl_ms, answered_at_ms);
+        // The worker's queue is full. The hint is kept without an owner,
+        // which the sink records without looking a process up.
+        sink.record_hint(0, domain, &addresses, ttl_ms, answered_at_ms);
     }
 }
 

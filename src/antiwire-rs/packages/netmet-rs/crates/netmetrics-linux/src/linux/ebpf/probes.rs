@@ -1,22 +1,51 @@
 //! eBPF capability groups and transactional attachment of kernel probes.
 
-use crate::capability::CapabilityMatrix;
-use aya::programs::kprobe::KProbeLinkId;
-use aya::programs::{BtfTracePoint, FEntry, KProbe, TracePoint};
+use aya::programs::{BtfTracePoint, FEntry, KProbe, Program, ProgramError, TracePoint};
 use aya::{Btf, Ebpf};
 use netmetrics_core::DegradeReason;
 use netmetrics_sys::{BackendError, BackendErrorKind, BackendEvent, EventSink};
+use std::fmt::Display;
 
-struct AttachReport {
-    attached: usize,
-    failures: Vec<String>,
+/// Which capability groups attached.
+// Each field is an independent probe result, not a state machine in disguise.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct CapabilityMatrix {
+    lifecycle: bool,
+    pub(super) tcp_send: bool,
+    tcp_receive: bool,
+    pub(super) udp_send: bool,
+    udp_receive: bool,
+    /// Whether the kernel reports each process exit as it happens.
+    process_exit: bool,
 }
+
+impl CapabilityMatrix {
+    pub(super) fn has_byte_accounting(self) -> bool {
+        self.tcp_send || self.tcp_receive || self.udp_send || self.udp_receive
+    }
+
+    pub(super) fn needs_reconciliation(self) -> bool {
+        !self.lifecycle
+    }
+
+    /// Whether exits have to be found by looking for the processes that are gone.
+    pub(super) fn needs_process_sweep(self) -> bool {
+        !self.process_exit
+    }
+}
+
+/// The kernel functions a capability group could not attach to, each with why. A group that
+/// attached to none is an error instead.
+type Unattached = Vec<String>;
 
 /// Attaches every probe group, reporting each one's outcome to `sink`.
 pub(super) fn attach_probes(bpf: &mut Ebpf, sink: &EventSink) -> CapabilityMatrix {
+    // Read once for every program that needs it.
+    let btf = Btf::from_sys_fs().map_err(|error| format!("kernel BTF: {error}"));
     // Before the lifecycle tracepoint: probes on one tracepoint run in the order they were
     // attached, and the open record reads the cookie this one makes the kernel assign.
-    attach_cookie_assignment(bpf, sink);
+    attach_cookie_assignment(bpf, sink, btf.as_ref());
     let lifecycle = report_capability(
         sink,
         "tcp-lifecycle",
@@ -66,7 +95,7 @@ pub(super) fn attach_probes(bpf: &mut Ebpf, sink: &EventSink) -> CapabilityMatri
         "udp-receive-peek",
         attach_single_kprobe(bpf, "trace_skb_consume_udp", &["skb_consume_udp"]),
     );
-    let _udp_lifecycle = report_capability(
+    report_capability(
         sink,
         "udp-lifecycle",
         attach_single_kprobe(
@@ -87,11 +116,7 @@ pub(super) fn attach_probes(bpf: &mut Ebpf, sink: &EventSink) -> CapabilityMatri
         "tcp-accept-owner",
         attach_single_kprobe(bpf, "trace_inet_csk_accept", &["inet_csk_accept"]),
     );
-    report_capability(
-        sink,
-        "process-exec",
-        attach_tracepoint(bpf, "trace_process_exec", "sched", "sched_process_exec"),
-    );
+    report_capability(sink, "process-exec", attach_exec(bpf, btf.as_ref()));
     let process_exit = report_capability(
         sink,
         "process-exit",
@@ -110,106 +135,144 @@ pub(super) fn attach_probes(bpf: &mut Ebpf, sink: &EventSink) -> CapabilityMatri
 /// Attaches the programs that make the kernel assign socket cookies. Each needs kernel
 /// BTF and a kernel that lets a tracing program ask for a cookie; without one, sockets
 /// are reported with whatever cookie something else gave them, often none.
-fn attach_cookie_assignment(bpf: &mut Ebpf, sink: &EventSink) {
-    let btf = match Btf::from_sys_fs() {
+fn attach_cookie_assignment(bpf: &mut Ebpf, sink: &EventSink, btf: Result<&Btf, &String>) {
+    let btf = match btf {
         Ok(btf) => btf,
         Err(error) => {
-            report_capability(
-                sink,
-                "socket-cookie",
-                Err(loader_error(format!("kernel BTF: {error}"))),
-            );
+            report_capability(sink, "socket-cookie", Err(loader_error(error.clone())));
             return;
         }
     };
     report_capability(
         sink,
         "tcp-cookie",
-        attach_btf_tracepoint(bpf, "assign_tcp_cookie", "inet_sock_set_state", &btf),
+        program::<BtfTracePoint>(bpf, "assign_tcp_cookie").and_then(|program| {
+            program
+                .load("inet_sock_set_state", btf)
+                .and_then(|()| program.attach())
+                .map(|_| Unattached::new())
+                .map_err(|error| loader_error(error.to_string()))
+        }),
     );
+    // Each `(program, kernel function)` pair attaches at the function's entry. A program is
+    // bound to its function when it is loaded, so each function has a program of its own.
+    let udp_entries = [
+        ("assign_udp_cookie", "udp_sendmsg"),
+        ("assign_udp6_cookie", "udpv6_sendmsg"),
+    ];
     report_capability(
         sink,
         "udp-cookie",
-        attach_function_entries(
-            bpf,
-            &[
-                ("assign_udp_cookie", "udp_sendmsg"),
-                ("assign_udp6_cookie", "udpv6_sendmsg"),
-            ],
-            &btf,
-        ),
+        attach_each(udp_entries.iter().map(|(program_name, function)| {
+            let attached = program::<FEntry>(bpf, program_name).and_then(|program| {
+                program
+                    .load(function, btf)
+                    .and_then(|()| program.attach().map(drop))
+                    .map_err(|error| loader_error(error.to_string()))
+            });
+            (*function, attached)
+        })),
     );
 }
 
-fn report_capability(
-    sink: &EventSink,
-    capability: &str,
-    result: Result<AttachReport, BackendError>,
-) -> bool {
-    match result {
-        Ok(report) if report.attached > 0 => {
-            if !report.failures.is_empty() {
-                sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-                    source: format!("linux-ebpf-{capability}"),
-                    detail: format!(
-                        "partial capability; unavailable symbols: {}",
-                        report.failures.join("; ")
-                    ),
-                }));
-            }
-            true
-        }
-        Ok(_) => {
-            sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-                source: format!("linux-ebpf-{capability}"),
-                detail: "no supported kernel symbol attached".to_owned(),
-            }));
-            false
-        }
-        Err(error) => {
-            sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-                source: format!("linux-ebpf-{capability}"),
-                detail: error.to_string(),
-            }));
-            false
-        }
+/// Attaches the exec record's program: the BTF one, whose records carry the path exec was
+/// given, or where that cannot load, the plain tracepoint, whose records do not.
+fn attach_exec(bpf: &mut Ebpf, btf: Result<&Btf, &String>) -> Result<Unattached, BackendError> {
+    let with_path = btf.map_err(Clone::clone).and_then(|btf| {
+        let program: &mut BtfTracePoint =
+            program(bpf, "trace_process_exec_btf").map_err(|error| error.to_string())?;
+        program
+            .load("sched_process_exec", btf)
+            .and_then(|()| program.attach())
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+    match with_path {
+        Ok(()) => Ok(Unattached::new()),
+        Err(error) => attach_tracepoint(bpf, "trace_process_exec", "sched", "sched_process_exec")
+            .map(|_| {
+                vec![format!(
+                    "tp_btf/sched_process_exec, so no exec path: {error}"
+                )]
+            }),
     }
 }
 
-fn load_kprobe(bpf: &mut Ebpf, program_name: &str) -> Result<(), BackendError> {
-    let program: &mut KProbe = bpf
-        .program_mut(program_name)
-        .ok_or_else(|| missing_program(program_name))?
+/// Reports a capability group that attached to only some of its kernel functions, or to
+/// none, to `sink`. Returns whether it attached at all.
+fn report_capability(
+    sink: &EventSink,
+    capability: &str,
+    result: Result<Unattached, BackendError>,
+) -> bool {
+    let (attached, detail) = match result {
+        Ok(unattached) if unattached.is_empty() => return true,
+        Ok(unattached) => (
+            true,
+            format!(
+                "partial capability; unavailable symbols: {}",
+                unattached.join("; ")
+            ),
+        ),
+        Err(error) => (false, error.to_string()),
+    };
+    sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
+        source: format!("linux-ebpf-{capability}"),
+        detail,
+    }));
+    attached
+}
+
+/// The kernel functions that failed among `attempts`, each a function and what attaching
+/// to it gave, or an error when none attached.
+fn attach_each<'f, E: Display>(
+    attempts: impl IntoIterator<Item = (&'f str, Result<(), E>)>,
+) -> Result<Unattached, BackendError> {
+    let mut attached = false;
+    let mut unattached = Vec::new();
+    for (function, result) in attempts {
+        match result {
+            Ok(()) => attached = true,
+            Err(error) => unattached.push(format!("{function}: {error}")),
+        }
+    }
+    if attached {
+        Ok(unattached)
+    } else {
+        Err(loader_error(unattached.join("; ")))
+    }
+}
+
+/// The program called `name` in `bpf`, as the kind of program `P` it must be.
+fn program<'a, P>(bpf: &'a mut Ebpf, name: &str) -> Result<&'a mut P, BackendError>
+where
+    &'a mut P: TryFrom<&'a mut Program, Error = ProgramError>,
+{
+    bpf.program_mut(name)
+        .ok_or_else(|| loader_error(format!("BPF object does not contain program {name}")))?
         .try_into()
-        .map_err(|error: aya::programs::ProgramError| loader_error(error.to_string()))?;
+        .map_err(|error: ProgramError| loader_error(error.to_string()))
+}
+
+fn load_kprobe<'a>(bpf: &'a mut Ebpf, program_name: &str) -> Result<&'a mut KProbe, BackendError> {
+    let program: &mut KProbe = program(bpf, program_name)?;
     program
         .load()
-        .map_err(|error| loader_error(error.to_string()))
+        .map_err(|error| loader_error(error.to_string()))?;
+    Ok(program)
 }
 
 fn attach_single_kprobe(
     bpf: &mut Ebpf,
     program_name: &str,
     functions: &[&str],
-) -> Result<AttachReport, BackendError> {
-    load_kprobe(bpf, program_name)?;
-    let mut attached = 0;
-    let mut errors = Vec::new();
-    for function in functions {
-        let program = kprobe(bpf, program_name)?;
-        match program.attach(function, 0) {
-            Ok(_) => attached += 1,
-            Err(error) => errors.push(format!("{function}: {error}")),
-        }
-    }
-    if attached == 0 {
-        Err(loader_error(errors.join("; ")))
-    } else {
-        Ok(AttachReport {
-            attached,
-            failures: errors,
-        })
-    }
+) -> Result<Unattached, BackendError> {
+    let program = load_kprobe(bpf, program_name)?;
+    attach_each(
+        functions
+            .iter()
+            .map(|function| (*function, program.attach(function, 0).map(drop))),
+    )
 }
 
 fn attach_kprobe_pair(
@@ -217,25 +280,15 @@ fn attach_kprobe_pair(
     entry_name: &str,
     return_name: &str,
     functions: &[&str],
-) -> Result<AttachReport, BackendError> {
+) -> Result<Unattached, BackendError> {
     load_kprobe(bpf, entry_name)?;
     load_kprobe(bpf, return_name)?;
-    let mut attached = 0;
-    let mut errors = Vec::new();
-    for function in functions {
-        match attach_pair_symbol(bpf, entry_name, return_name, function) {
-            Ok(()) => attached += 1,
-            Err(error) => errors.push(format!("{function}: {error}")),
-        }
-    }
-    if attached == 0 {
-        Err(loader_error(errors.join("; ")))
-    } else {
-        Ok(AttachReport {
-            attached,
-            failures: errors,
-        })
-    }
+    attach_each(functions.iter().map(|function| {
+        (
+            *function,
+            attach_pair_symbol(bpf, entry_name, return_name, function),
+        )
+    }))
 }
 
 fn attach_pair_symbol(
@@ -244,28 +297,17 @@ fn attach_pair_symbol(
     return_name: &str,
     function: &str,
 ) -> Result<(), BackendError> {
-    let entry_link = kprobe(bpf, entry_name)?
+    let entry_link = program::<KProbe>(bpf, entry_name)?
         .attach(function, 0)
         .map_err(|error| loader_error(error.to_string()))?;
-    match kprobe(bpf, return_name)?.attach(function, 0) {
+    match program::<KProbe>(bpf, return_name)?.attach(function, 0) {
         Ok(_) => Ok(()),
         Err(error) => {
-            detach_quietly(bpf, entry_name, entry_link);
+            if let Ok(program) = program::<KProbe>(bpf, entry_name) {
+                let _ = program.detach(entry_link);
+            }
             Err(loader_error(error.to_string()))
         }
-    }
-}
-
-fn kprobe<'a>(bpf: &'a mut Ebpf, program_name: &str) -> Result<&'a mut KProbe, BackendError> {
-    bpf.program_mut(program_name)
-        .ok_or_else(|| missing_program(program_name))?
-        .try_into()
-        .map_err(|error: aya::programs::ProgramError| loader_error(error.to_string()))
-}
-
-fn detach_quietly(bpf: &mut Ebpf, program_name: &str, link: KProbeLinkId) {
-    if let Ok(program) = kprobe(bpf, program_name) {
-        let _ = program.detach(link);
     }
 }
 
@@ -274,91 +316,60 @@ fn attach_tracepoint(
     program_name: &str,
     category: &str,
     event: &str,
-) -> Result<AttachReport, BackendError> {
-    let program: &mut TracePoint = bpf
-        .program_mut(program_name)
-        .ok_or_else(|| missing_program(program_name))?
-        .try_into()
-        .map_err(|error: aya::programs::ProgramError| loader_error(error.to_string()))?;
+) -> Result<Unattached, BackendError> {
+    let program: &mut TracePoint = program(bpf, program_name)?;
     program
         .load()
-        .and_then(|()| {
-            program.attach(category, event).map(|_| AttachReport {
-                attached: 1,
-                failures: Vec::new(),
-            })
-        })
+        .and_then(|()| program.attach(category, event))
+        .map(|_| Unattached::new())
         .map_err(|error| loader_error(error.to_string()))
-}
-
-fn attach_btf_tracepoint(
-    bpf: &mut Ebpf,
-    program_name: &str,
-    tracepoint: &str,
-    btf: &Btf,
-) -> Result<AttachReport, BackendError> {
-    let program: &mut BtfTracePoint = bpf
-        .program_mut(program_name)
-        .ok_or_else(|| missing_program(program_name))?
-        .try_into()
-        .map_err(|error: aya::programs::ProgramError| loader_error(error.to_string()))?;
-    program
-        .load(tracepoint, btf)
-        .and_then(|()| {
-            program.attach().map(|_| AttachReport {
-                attached: 1,
-                failures: Vec::new(),
-            })
-        })
-        .map_err(|error| loader_error(error.to_string()))
-}
-
-/// Attaches each `(program, kernel function)` pair at the function's entry. A program is
-/// bound to its function when it is loaded, so each function has a program of its own.
-fn attach_function_entries(
-    bpf: &mut Ebpf,
-    entries: &[(&str, &str)],
-    btf: &Btf,
-) -> Result<AttachReport, BackendError> {
-    let mut attached = 0;
-    let mut errors = Vec::new();
-    for (program_name, function) in entries {
-        match attach_function_entry(bpf, program_name, function, btf) {
-            Ok(()) => attached += 1,
-            Err(error) => errors.push(format!("{function}: {error}")),
-        }
-    }
-    if attached == 0 {
-        Err(loader_error(errors.join("; ")))
-    } else {
-        Ok(AttachReport {
-            attached,
-            failures: errors,
-        })
-    }
-}
-
-fn attach_function_entry(
-    bpf: &mut Ebpf,
-    program_name: &str,
-    function: &str,
-    btf: &Btf,
-) -> Result<(), BackendError> {
-    let program: &mut FEntry = bpf
-        .program_mut(program_name)
-        .ok_or_else(|| missing_program(program_name))?
-        .try_into()
-        .map_err(|error: aya::programs::ProgramError| loader_error(error.to_string()))?;
-    program
-        .load(function, btf)
-        .and_then(|()| program.attach().map(drop))
-        .map_err(|error| loader_error(error.to_string()))
-}
-
-fn missing_program(name: &str) -> BackendError {
-    loader_error(format!("BPF object does not contain program {name}"))
 }
 
 pub(super) fn loader_error(detail: String) -> BackendError {
     BackendError::new(BackendErrorKind::Unavailable, "aya-loader", detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_missing_byte_group_keeps_other_groups_viable() {
+        let matrix = CapabilityMatrix {
+            tcp_send: true,
+            tcp_receive: true,
+            udp_send: false,
+            udp_receive: true,
+            lifecycle: true,
+            process_exit: true,
+        };
+        assert!(matrix.has_byte_accounting());
+        assert!(!matrix.needs_reconciliation());
+    }
+
+    #[test]
+    fn missing_lifecycle_requires_reconciliation() {
+        let matrix = CapabilityMatrix {
+            tcp_send: true,
+            lifecycle: false,
+            ..CapabilityMatrix::default()
+        };
+        assert!(matrix.has_byte_accounting());
+        assert!(matrix.needs_reconciliation());
+    }
+
+    #[test]
+    fn a_kernel_that_reports_no_exits_needs_a_process_sweep() {
+        assert!(CapabilityMatrix::default().needs_process_sweep());
+        let matrix = CapabilityMatrix {
+            process_exit: true,
+            ..CapabilityMatrix::default()
+        };
+        assert!(!matrix.needs_process_sweep());
+    }
+
+    #[test]
+    fn no_byte_group_is_not_a_viable_ebpf_backend() {
+        assert!(!CapabilityMatrix::default().has_byte_accounting());
+    }
 }

@@ -2,27 +2,29 @@
 name = "netmetrics-windows"
 description = "Windows ETW backend for netmetrics"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
-[dependencies]
+# The crate is empty on every other target, so it depends on nothing there.
+[target.'cfg(windows)'.dependencies]
 netmetrics-core.workspace = true
 netmetrics-sys.workspace = true
-
-[target.'cfg(windows)'.dependencies]
 arc-swap = "1.7"
 ferrisetw = "1.2"
 windows = { version = "0.57", features = [
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
-    "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_Etw",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
     "Win32_System_Rpc",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -42,7 +44,7 @@ ureq = { version = "3.4", default-features = false, features = [
 ] }
 zip = { version = "9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 netmetrics-core = { workspace = true, features = ["test-support"] }
 
 [lints]

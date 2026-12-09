@@ -2,7 +2,8 @@
 //!
 //! Native callbacks enqueue into a bounded channel and never call user code.
 //! A single collector worker owns accounting state, coalesces byte deltas, and
-//! publishes fixed-size batches.
+//! publishes batches of at most 256 events.
+#![forbid(unsafe_code)]
 
 mod active;
 mod attribution;
@@ -14,19 +15,36 @@ pub mod owner_cache;
 mod sockets;
 pub mod windivert;
 
+/// The backend crate for the OS this is built for, with its backend as `NativeBackend`.
+mod platform {
+    #[cfg(target_os = "linux")]
+    pub(crate) use netmetrics_linux::{LinuxBackend as NativeBackend, *};
+    #[cfg(target_os = "macos")]
+    pub(crate) use netmetrics_macos::{MacosBackend as NativeBackend, *};
+    #[cfg(windows)]
+    pub(crate) use netmetrics_windows::{WindowsBackend as NativeBackend, *};
+}
+
 pub use active::{SocketCount, active_connection_count};
 pub use attribution::{
-    dns_event_flush_stats, event_clock_lag, owner_evidence_stats, request_dns_event_flush,
-    take_owner_disagreements, tcp_pid_attribution_stats,
+    attribution_stats, dns_event_flush_stats, event_clock_lag, request_dns_event_flush,
 };
-pub use collector::{Collector, CollectorStats, FlowConsumer};
-pub use config::{CollectorBuilder, CollectorConfig};
+#[cfg(feature = "test-support")]
+pub use collector::journal::{
+    HoldCounts, HoldJournal, HoldRelease, Release as HoldReason, hold_counts, start_hold_journal,
+    take_hold_journal,
+};
+#[cfg(target_os = "linux")]
+pub use collector::system_resolver::is_system_resolver;
+pub use collector::{Collector, FlowConsumer};
+pub use config::CollectorBuilder;
 pub use netmetrics_core::{
-    ByteDelta, ClockLag, CookieSource, DegradeReason, DnsFlushStats, FlowEvent, FlowKey, FlowMeta,
-    FlowRecord, FlowSnapshot, FlowState, InterfaceStats, LocalEndpoint, MetricsError,
-    OwnerEvidenceStats, Ownership, ProcessIdentity, ProcessInfo, Protocol, SocketCookie,
-    SocketOwnerSnapshot, TcpPidAttributionSample, canonicalize_ip, parse_dns_result_addresses,
-    parse_dns_result_text,
+    AttributionStats, ByteDelta, ClockLag, CookieSource, DegradeReason, DnsCallerIdentity,
+    DnsCorrelationId, DnsFlushStats, DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, LocalEndpoint,
+    MetricsError, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, SocketCookie,
+    SocketOwnerSnapshot, UnknownCause,
 };
+#[cfg(target_os = "linux")]
+pub use netmetrics_linux::process_executable;
 pub use owner_cache::SocketOwnerCache;
-pub use sockets::{socket_owner_snapshot, socket_owner_snapshot_for};
+pub use sockets::socket_owner_snapshot_for;

@@ -80,34 +80,13 @@ impl AppIdResolver {
         self
     }
 
-    /// The process evidence this resolver draws on, which lifecycle events feed.
+    /// The process identities this resolver draws on, which lifecycle events feed.
+    ///
+    /// Naming an owner through them touches no applications table: a caller that
+    /// may fold a flow into `System` does so before [`Self::application_for`] mints
+    /// the owner's row and its new-application alert.
     pub(crate) fn processes(&self) -> &ProcessIdentities {
         &self.processes
-    }
-
-    /// Returns `(app_id, app_path, app_name)`. `app_id` is zero when resolution fails.
-    pub(crate) fn resolve_pid(
-        &self,
-        pid: u32,
-        meta_path: Option<&str>,
-        meta_name: Option<&str>,
-        meta_start_ts: Option<u64>,
-    ) -> (i32, String, String) {
-        self.resolve_pid_identity(pid, meta_path, meta_name, meta_start_ts)
-            .into_parts()
-    }
-
-    pub(crate) fn resolve_pid_identity(
-        &self,
-        pid: u32,
-        meta_path: Option<&str>,
-        meta_name: Option<&str>,
-        meta_start_ts: Option<u64>,
-    ) -> ResolvedApplication {
-        let identity = self
-            .processes
-            .resolve(pid, meta_path, meta_name, meta_start_ts);
-        self.application_for(identity)
     }
 
     /// The application row for an already resolved identity, created on first
@@ -125,22 +104,6 @@ impl AppIdResolver {
         }
     }
 
-    /// Resolves the executable identity without touching the applications table.
-    ///
-    /// Used to test allowlist membership before deciding whether a flow folds
-    /// into `System`: a verified fold must not mint the service's application
-    /// row (or its new-application alert) on the way there.
-    pub(crate) fn peek_identity(
-        &self,
-        pid: u32,
-        meta_path: Option<&str>,
-        meta_name: Option<&str>,
-        meta_start_ts: Option<u64>,
-    ) -> ResolvedIdentity {
-        self.processes
-            .resolve(pid, meta_path, meta_name, meta_start_ts)
-    }
-
     /// Returns `(app_id, app_path, app_name)` for a flow with no observed owner.
     ///
     /// This is distinct from [`Self::unknown_exited`]: no PID was ever known, so
@@ -148,6 +111,20 @@ impl AppIdResolver {
     /// makes the residual unknowns diagnosable.
     pub(crate) fn unknown_no_owner(&self) -> (i32, String, String) {
         self.unknown_placeholder("Unknown (No Owner)")
+    }
+
+    /// The application row for flows with no observed owner that speak `protocol`, a system
+    /// protocol known by its wire shape. Like [`Self::unknown_no_owner`] it names no
+    /// application; it says what the traffic is, which the wire shape does show.
+    pub(crate) fn unowned_protocol(&self, protocol: &str) -> ResolvedApplication {
+        let app_path = antiwire_policy::unowned_protocol_path(protocol);
+        let app_name = format!("{protocol} (no owner)");
+        ResolvedApplication {
+            app_id: self.get_or_create_app_id(&app_path, &app_name),
+            app_path,
+            app_name,
+            start_ts: 0,
+        }
     }
 
     /// Returns `(app_id, app_path, app_name)` for a PID that exited before resolution.
@@ -345,8 +322,8 @@ impl AppIdResolver {
 ///
 /// Unknown placeholders are path-keyed so each failure reason (`No Owner`,
 /// `Exited`, `Access Denied`) keeps its own application row. The basename
-/// fallback (`Path unavailable`) stays name-keyed so it keeps joining
-/// the real application's row instead of forking one per failure.
+/// fallback (`Path unavailable`) stays name-keyed: a name's failures share one
+/// placeholder row of their own, never the row of a real path of that name.
 fn path_is_authoritative(app_path: &str) -> bool {
     !process_resolver::is_synthetic_path(app_path)
         || process_resolver::is_unknown_placeholder(app_path)
@@ -356,8 +333,7 @@ fn path_is_authoritative(app_path: &str) -> bool {
 ///
 /// A real path and an unknown placeholder (`Unknown (Exited)`) are the whole
 /// identity, so the display name is not part of the key. Remaining synthetics
-/// (`Path unavailable`) stay name-keyed so they keep joining the real
-/// application's row.
+/// (`Path unavailable`) stay name-keyed: each name has one placeholder row.
 fn cache_key_for(app_path: &str, app_name: &str, authoritative_path: bool) -> (String, String) {
     if authoritative_path {
         (app_path.to_owned(), String::new())
@@ -748,15 +724,28 @@ mod tests {
         assert_eq!(store.list_applications().expect("apps").len(), 1);
     }
 
-    #[test]
-    fn failed_path_resolution_does_not_look_like_a_relocation() {
+    /// A failed resolution is filed under its name's placeholder, not the real
+    /// program of that name (#29), and raises no alert.
+    #[tokio::test]
+    async fn failed_path_resolution_does_not_look_like_a_relocation() {
         let dir = tempdir().expect("tempdir");
-        let (store, _, resolver) = fixture(dir.path());
+        let (store, publisher, resolver) = fixture(dir.path());
+        let mut events = publisher.subscribe();
 
         let real = resolver.get_or_create_app_id(r"C:\apps\guarded.exe", "guarded.exe");
+        assert_eq!(
+            events.recv().await.expect("new app").kind,
+            AlertKind::NewApplication
+        );
         let fallback = resolver.get_or_create_app_id(BASENAME_FALLBACK_PATH, "guarded.exe");
 
-        assert_eq!(fallback, real);
+        assert_ne!(fallback, real);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), events.recv())
+                .await
+                .is_err(),
+            "a failed resolution is no new application and no move"
+        );
         assert_eq!(
             store
                 .find_application_by_name("guarded.exe")
@@ -764,6 +753,31 @@ mod tests {
                 .expect("application exists")
                 .app_path,
             r"C:\apps\guarded.exe"
+        );
+    }
+
+    /// A placeholder seen first is no earlier location: the first real path is
+    /// a new application, and the next real path a move from the first.
+    #[tokio::test]
+    async fn a_placeholder_seen_first_is_no_earlier_location() {
+        let dir = tempdir().expect("tempdir");
+        let (_store, publisher, resolver) = fixture(dir.path());
+        let mut events = publisher.subscribe();
+        let wait = std::time::Duration::from_millis(50);
+
+        resolver.get_or_create_app_id(BASENAME_FALLBACK_PATH, "guarded.exe");
+        let none = tokio::time::timeout(wait, events.recv()).await;
+        assert!(none.is_err(), "a placeholder raises nothing");
+        resolver.get_or_create_app_id(r"C:\apps\guarded.exe", "guarded.exe");
+        let first = events.recv().await.expect("new app");
+        assert_eq!(first.kind, AlertKind::NewApplication);
+        resolver.get_or_create_app_id(r"C:\other\guarded.exe", "guarded.exe");
+        let moved = events.recv().await.expect("path change");
+        assert_eq!(moved.kind.as_str(), "APP_PATH_CHANGED");
+        assert!(
+            moved.message.contains(r"C:\apps\guarded.exe"),
+            "{}",
+            moved.message
         );
     }
 
@@ -881,18 +895,5 @@ mod tests {
         let event = events.recv().await.expect("new app event");
         assert!(!event.message.contains('\n'));
         assert!(!event.message.contains('\u{0}'));
-    }
-
-    #[test]
-    fn prefers_flow_meta_process_path() {
-        let expected_path = if cfg!(windows) {
-            r"C:\Windows\System32\curl.exe"
-        } else {
-            "/usr/bin/curl"
-        };
-        let identity =
-            ProcessIdentities::new().resolve(0, Some(expected_path), Some("curl.exe"), None);
-        assert_eq!(identity.path, expected_path);
-        assert_eq!(identity.name, "curl.exe");
     }
 }

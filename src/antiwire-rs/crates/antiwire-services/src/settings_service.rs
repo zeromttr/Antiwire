@@ -182,9 +182,11 @@ async fn apply(
 
     // Before the resolver restarts: it installs the port 53 divert only once this allows
     // the driver, and the flow collector follows it on its own.
-    if previous.windivert_enabled != updated.windivert_enabled {
-        antiwire_dns::apply_windivert_setting(&updated);
-    }
+    not_applied.extend(windivert_not_applied(
+        &previous,
+        &updated,
+        antiwire_dns::apply_windivert_setting,
+    ));
 
     let doh_changed = doh_blocking_changed(&previous, &updated);
     if doh_changed && doh_block_wanted(&updated) {
@@ -220,6 +222,21 @@ async fn apply(
     }
     drop(gate);
     not_applied
+}
+
+/// Allows or forbids `WinDivert` with `apply` when the change is to that setting, and
+/// returns what to tell the user when it could not be put into effect.
+fn windivert_not_applied(
+    previous: &DaemonSetting,
+    updated: &DaemonSetting,
+    apply: impl FnOnce(&DaemonSetting) -> Result<(), String>,
+) -> Option<String> {
+    if previous.windivert_enabled == updated.windivert_enabled {
+        return None;
+    }
+    let error = apply(updated).err()?;
+    tracing::warn!(%error, "WinDivert was not turned on");
+    Some(format!("WinDivert: {error}"))
 }
 
 /// Installs the saved rules again, or takes them all out, as the saved settings now say.
@@ -288,6 +305,27 @@ mod tests {
             &settings(false, "cloudflare"),
             &settings(false, "google")
         ));
+    }
+
+    /// `SettingsUpdate::not_applied` is how Settings learns that a saved change did not
+    /// take: `WinDivert` that could not be turned on is one, and names its reason.
+    #[test]
+    fn windivert_that_could_not_be_turned_on_is_reported_as_not_applied() {
+        let off = DaemonSetting::default();
+        let on = DaemonSetting {
+            windivert_enabled: true,
+            ..DaemonSetting::default()
+        };
+        let refused = |_: &DaemonSetting| Err("LOCALAPPDATA is not set".to_owned());
+
+        assert_eq!(
+            windivert_not_applied(&off, &on, refused),
+            Some("WinDivert: LOCALAPPDATA is not set".to_owned())
+        );
+        assert_eq!(windivert_not_applied(&off, &on, |_| Ok(())), None);
+        // A change to another setting leaves the driver's switch alone.
+        let untouched = |_: &DaemonSetting| panic!("the setting did not change");
+        assert_eq!(windivert_not_applied(&on, &on.clone(), untouched), None);
     }
 
     #[test]

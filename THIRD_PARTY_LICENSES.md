@@ -31,7 +31,7 @@ These are not compiled into Antiwire. They are downloaded at runtime or installe
 
 | Component | Used for | How it is obtained | License |
 | --- | --- | --- | --- |
-| [WinDivert](https://reqrypt.org/windivert.html) 2.2.2 | Windows flow ownership and DNS diversion, when the user turns it on | Official signed package downloaded from reqrypt.org and loaded dynamically, only once the user turns WinDivert on; not statically linked | LGPL-3.0 |
+| [WinDivert](https://reqrypt.org/windivert.html) 2.2.2 | Windows DNS diversion, when the user turns it on | Official signed package downloaded from reqrypt.org and loaded dynamically, only once the user turns WinDivert on; not statically linked | LGPL-3.0 |
 | [Npcap](https://npcap.com/) | Windows packet capture | Installed by the user | [Npcap License](https://github.com/nmap/npcap/blob/master/LICENSE) |
 | [libpcap](https://www.tcpdump.org/) | Linux and macOS packet capture | System library | BSD-3-Clause |
 | WebView2 Loader | Windows desktop UI | Microsoft redistributable shipped by the installer | [Microsoft WebView2 terms](https://developer.microsoft.com/microsoft-edge/webview2/) |
@@ -138,7 +138,6 @@ workspaces.
 | [lru](https://github.com/jeromefroe/lru-rs) | 0.18.2 | MIT |
 | [maxminddb](https://github.com/oschwald/maxminddb-rust) | 0.30.3 | ISC |
 | [moka](https://github.com/moka-rs/moka) | 0.12 | (MIT OR Apache-2.0) AND Apache-2.0 |
-| [netstat2](https://github.com/ohadravid/netstat2-rs) | 0.11.2 | MIT OR Apache-2.0 |
 | [nftables](https://github.com/nftables-rs/nftables-rs) | 0.6.3 | MIT OR Apache-2.0 |
 | [parking_lot](https://github.com/Amanieu/parking_lot) | 0.12.5 | MIT OR Apache-2.0 |
 | [pfctl](https://github.com/mullvad/pfctl-rs) | 0.6.1 | MIT OR Apache-2.0 |

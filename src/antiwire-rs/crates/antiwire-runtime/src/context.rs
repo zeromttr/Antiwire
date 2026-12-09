@@ -32,6 +32,8 @@ pub struct DaemonContext {
     pub enforce: EnforcementClient,
     pub services: DomainServices,
     pub flow_tracker: Arc<FlowTracker<antiwire_flow::StoreFlowAdapter>>,
+    /// The tracker's processor, held to stop its DNS answer writer at shutdown.
+    pub flow_processor: Arc<FlowProcessor>,
     /// Collector capability status, written by the flow tracker and read by gRPC stats.
     pub collector_health: Arc<CollectorHealth>,
     pub capture: Arc<CaptureSession>,
@@ -118,7 +120,7 @@ pub(crate) fn assemble_daemon_context(
     let collector_health = Arc::new(CollectorHealth::default());
     dns_block_recorder.set_collector_health(Arc::clone(&collector_health));
     let flow_tracker = Arc::new(
-        FlowTracker::with_processor(flow_store, Some(flow_processor))
+        FlowTracker::with_processor(flow_store, Some(Arc::clone(&flow_processor)))
             .with_collector_health(Arc::clone(&collector_health)),
     );
     let shutdown = CancellationToken::new();
@@ -147,6 +149,7 @@ pub(crate) fn assemble_daemon_context(
         enforce,
         services,
         flow_tracker,
+        flow_processor,
         collector_health,
         capture: Arc::new(CaptureSession::new()),
         siem,

@@ -4,9 +4,9 @@
 //! checksum with `WinDivertHelperCalcChecksums` before reinjecting.
 
 use super::nat::{NatKey, NatTable, OriginalKey};
-use super::{DNS_PORT, FLOW_OWNER_WAIT, LOOPBACK_BIT, OUTBOUND_BIT};
+use super::{DNS_PORT, LOOPBACK_BIT, OUTBOUND_BIT};
 use crate::windivert_handle::DivertAddress;
-use netmetrics_core::{LocalEndpoint, Protocol, locate_transport};
+use netmetrics_core::{Protocol, locate_transport, wildcards_covering};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
@@ -34,7 +34,7 @@ pub(super) fn redirect_packet(
 ) -> Redirect {
     let outbound = address.layer_event & OUTBOUND_BIT != 0;
     let loopback = address.layer_event & LOOPBACK_BIT != 0;
-    if outbound && !loopback && view.dst_port == DNS_PORT && !is_stub(view.dst) {
+    if outbound && !loopback && view.dst_port == DNS_PORT && view.dst != stub_for(view.dst) {
         if ours {
             return Redirect::Unchanged;
         }
@@ -55,8 +55,8 @@ pub(super) fn redirect_packet(
         ) else {
             return Redirect::Unredirectable;
         };
-        if !rewrite_dest(packet, stub_for(view.dst))
-            || !rewrite_source(packet, stub_for(view.src))
+        if !rewrite_address(packet, stub_for(view.dst), false)
+            || !rewrite_address(packet, stub_for(view.src), true)
             || !rewrite_port(packet, view, true, mapped_port)
         {
             return Redirect::Unredirectable;
@@ -64,7 +64,7 @@ pub(super) fn redirect_packet(
         address.layer_event |= LOOPBACK_BIT;
         return Redirect::Rewritten;
     }
-    if outbound && loopback && view.src_port == DNS_PORT && is_stub(view.src) {
+    if outbound && loopback && view.src_port == DNS_PORT && view.src == stub_for(view.src) {
         let Some(entry) = nat.get(
             NatKey {
                 tcp: view.tcp,
@@ -75,49 +75,24 @@ pub(super) fn redirect_packet(
             return Redirect::Unchanged;
         };
         if !view.rewritable
-            || !rewrite_source(packet, entry.original.server)
-            || !rewrite_dest(packet, entry.original.client)
+            || !rewrite_address(packet, entry.original.server, true)
+            || !rewrite_address(packet, entry.original.client, false)
             || !rewrite_port(packet, view, false, entry.original.port)
         {
             return Redirect::Unredirectable;
         }
-        write_interface(address, entry.if_idx, entry.sub_if_idx);
-        address.layer_event &= !LOOPBACK_BIT;
-        address.layer_event &= !OUTBOUND_BIT;
+        address.data[0..4].copy_from_slice(&entry.if_idx.to_ne_bytes());
+        address.data[4..8].copy_from_slice(&entry.sub_if_idx.to_ne_bytes());
+        address.layer_event &= !(LOOPBACK_BIT | OUTBOUND_BIT);
         return Redirect::Rewritten;
     }
     Redirect::Unchanged
 }
 
-/// `Some(true)` when this process owns the sending socket. `None` when neither
-/// source can say, so a failed lookup does not drop the daemon's own upstream.
-///
-/// The FLOW listener answers from memory. The socket table is read only when
-/// it cannot: a full read of both tables per packet, which a process sending
-/// its own DNS would otherwise cause for every packet. A `System` owner is not
-/// taken as an answer: a packet this divert reinjected comes back as a
-/// `System` flow, which the listener filters out, so if one gets through
-/// anyway the socket table decides rather than this dropping our own upstream.
-pub(super) fn owned_by_us(view: &PacketView, our_pid: u32, received_at: Instant) -> Option<bool> {
-    let protocol = if view.tcp {
-        Protocol::Tcp
-    } else {
-        Protocol::Udp
-    };
-    let endpoint = LocalEndpoint {
-        address: view.src,
-        port: view.src_port,
-    };
-    if let Some(pid) = crate::endpoint_owner::current_endpoint_owner_at(
-        protocol,
-        endpoint,
-        received_at,
-        FLOW_OWNER_WAIT,
-    )
-    .filter(|&pid| pid != crate::endpoint_owner::SYSTEM_PID)
-    {
-        return Some(pid == our_pid);
-    }
+/// `Some(true)` when this process owns the sending socket, by the socket table: a
+/// read of the protocol's table for each packet. `None` when the table cannot be
+/// read, so a failed lookup does not drop the daemon's own upstream.
+pub(super) fn owned_by_us(view: &PacketView, our_pid: u32) -> Option<bool> {
     crate::owner_module::owns_local_endpoint(view.tcp, our_pid, |local_addr, local_port| {
         local_port == view.src_port && bound_address_covers(local_addr, view.src)
     })
@@ -129,23 +104,7 @@ pub(super) fn owned_by_us(view: &PacketView, our_pid: u32, received_at: Instant)
 /// an exact compare classifies the daemon's own upstream as foreign and the
 /// divert drops it.
 pub(super) fn bound_address_covers(bound: IpAddr, packet_src: IpAddr) -> bool {
-    if bound == packet_src {
-        return true;
-    }
-    match (bound, packet_src) {
-        (IpAddr::V4(bound), IpAddr::V4(_)) => bound.is_unspecified(),
-        // A dual-stack socket is listed as `[::]` while its IPv4 packets carry
-        // the interface address.
-        (IpAddr::V6(bound), IpAddr::V6(_) | IpAddr::V4(_)) => bound.is_unspecified(),
-        _ => false,
-    }
-}
-
-fn is_stub(addr: IpAddr) -> bool {
-    match addr {
-        IpAddr::V4(addr) => addr == Ipv4Addr::LOCALHOST,
-        IpAddr::V6(addr) => addr == Ipv6Addr::LOCALHOST,
-    }
+    bound == packet_src || wildcards_covering(packet_src).contains(&bound)
 }
 
 pub(super) fn stub_for(addr: IpAddr) -> IpAddr {
@@ -156,20 +115,8 @@ pub(super) fn stub_for(addr: IpAddr) -> IpAddr {
 }
 
 pub(super) fn interface_indices(address: &DivertAddress) -> (u32, u32) {
-    let if_idx = u32::from_ne_bytes(copy4(&address.data[0..4]));
-    let sub_if_idx = u32::from_ne_bytes(copy4(&address.data[4..8]));
-    (if_idx, sub_if_idx)
-}
-
-fn write_interface(address: &mut DivertAddress, if_idx: u32, sub_if_idx: u32) {
-    address.data[0..4].copy_from_slice(&if_idx.to_ne_bytes());
-    address.data[4..8].copy_from_slice(&sub_if_idx.to_ne_bytes());
-}
-
-fn copy4(bytes: &[u8]) -> [u8; 4] {
-    let mut array = [0u8; 4];
-    array.copy_from_slice(bytes);
-    array
+    let (words, _) = address.data.as_chunks::<4>();
+    (u32::from_ne_bytes(words[0]), u32::from_ne_bytes(words[1]))
 }
 
 pub(super) struct PacketView {
@@ -190,14 +137,9 @@ impl PacketView {
     /// extension headers, so their ports cannot hide a query.
     pub(super) fn parse(packet: &[u8]) -> Option<Self> {
         let located = locate_transport(packet)?;
-        let tcp = match located.protocol {
-            6 => true,
-            17 => false,
-            _ => return None,
-        };
-        let ports = packet.get(located.offset..located.offset + 4)?;
+        let ports = packet.get(located.offset..)?.first_chunk::<4>()?;
         Some(Self {
-            tcp,
+            tcp: located.protocol == Protocol::Tcp,
             src: located.source,
             dst: located.destination,
             src_port: u16::from_be_bytes([ports[0], ports[1]]),
@@ -208,31 +150,27 @@ impl PacketView {
     }
 }
 
-fn rewrite_dest(packet: &mut [u8], dest: IpAddr) -> bool {
-    rewrite_address(packet, dest, false)
-}
-
-fn rewrite_source(packet: &mut [u8], source: IpAddr) -> bool {
-    rewrite_address(packet, source, true)
-}
-
 fn rewrite_port(packet: &mut [u8], view: &PacketView, source: bool, port: u16) -> bool {
-    let offset = view.transport_offset + if source { 0 } else { 2 };
-    write_at(packet, offset, &port.to_be_bytes())
+    view.transport_offset
+        .checked_add(if source { 0 } else { 2 })
+        .is_some_and(|offset| write_at(packet, offset, port.to_be_bytes()))
 }
 
 fn rewrite_address(packet: &mut [u8], addr: IpAddr, source: bool) -> bool {
     match (packet.first().copied().unwrap_or(0) >> 4, addr) {
-        (4, IpAddr::V4(addr)) => write_at(packet, if source { 12 } else { 16 }, &addr.octets()),
-        (6, IpAddr::V6(addr)) => write_at(packet, if source { 8 } else { 24 }, &addr.octets()),
+        (4, IpAddr::V4(addr)) => write_at(packet, if source { 12 } else { 16 }, addr.octets()),
+        (6, IpAddr::V6(addr)) => write_at(packet, if source { 8 } else { 24 }, addr.octets()),
         _ => false,
     }
 }
 
-fn write_at(packet: &mut [u8], offset: usize, value: &[u8]) -> bool {
-    let Some(bytes) = packet.get_mut(offset..offset + value.len()) else {
+fn write_at<const N: usize>(packet: &mut [u8], offset: usize, value: [u8; N]) -> bool {
+    let Some(bytes) = packet
+        .get_mut(offset..)
+        .and_then(<[u8]>::first_chunk_mut::<N>)
+    else {
         return false;
     };
-    bytes.copy_from_slice(value);
+    *bytes = value;
     true
 }

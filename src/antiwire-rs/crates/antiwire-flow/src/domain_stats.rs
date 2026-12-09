@@ -21,6 +21,7 @@ use netmetrics_core::canonicalize_ip;
 use parking_lot::Mutex;
 
 use crate::process_resolver;
+use antiwire_tuning::DNS_HINT_DELAY_BELIEVED_MS;
 
 /// Addresses whose latest process-scoped hint is remembered for the inferred
 /// breakdown; past this, the address hinted least recently is forgotten.
@@ -212,6 +213,10 @@ pub(crate) struct DomainLookupSnapshot {
     /// Hints that took longer than each of [`HINT_DELAY_STEPS_MS`] to arrive.
     /// Rows: stub hints, ETW hints.
     pub hints_late: [[u64; 4]; 2],
+    /// Hints whose stamp the system clock could not time: they arrived before it, or longer
+    /// after it than `DNS_HINT_DELAY_BELIEVED_MS`. They are in neither of the above. Stub
+    /// hints, ETW hints.
+    pub hints_unclocked: [u64; 2],
     /// Closed connection rows by domain when queued: none, inferred, confirmed.
     pub closed_rows: [u64; 3],
     /// Connections by the process hint that best explained their address when
@@ -248,6 +253,7 @@ pub(crate) struct DomainLookupStats {
     corrected: [[AtomicU64; 3]; 2],
     hint_delay_max_ms: [AtomicU64; 2],
     hints_late: [[AtomicU64; 4]; 2],
+    hints_unclocked: [AtomicU64; 2],
     closed_rows: [AtomicU64; 3],
     first_inferred: [[AtomicU64; 2]; 4],
     first_inferred_never_hinted: AtomicU64,
@@ -418,9 +424,16 @@ impl DomainLookupStats {
         self.corrected[usize::from(closed)][index].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts a hint from `source` that arrived `delay_ms` after the time it
-    /// is stamped with.
-    pub(crate) fn record_hint_delay(&self, source: HintSource, delay_ms: u64) {
+    /// Counts a hint from `source` stamped `observed_at` that arrived at `now_ms`, both in
+    /// Unix epoch milliseconds. The stamp may be on another clock than `now_ms`: an ETW
+    /// hint's is the session's. A gap the two clocks cannot vouch for is counted apart, as
+    /// unclocked, so that a stepped clock does not show up as delay.
+    pub(crate) fn record_hint_delay(&self, source: HintSource, observed_at: u64, now_ms: u64) {
+        let delay_ms = now_ms.checked_sub(observed_at);
+        let Some(delay_ms) = delay_ms.filter(|delay| *delay <= DNS_HINT_DELAY_BELIEVED_MS) else {
+            self.hints_unclocked[source as usize].fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         self.hint_delay_max_ms[source as usize].fetch_max(delay_ms, Ordering::Relaxed);
         for (late, step) in self.hints_late[source as usize]
             .iter()
@@ -512,6 +525,7 @@ impl DomainLookupStats {
                 .hints_late
                 .each_ref()
                 .map(|row| row.each_ref().map(load)),
+            hints_unclocked: self.hints_unclocked.each_ref().map(load),
             closed_rows: self.closed_rows.each_ref().map(load),
             first_inferred: self
                 .first_inferred
@@ -685,13 +699,15 @@ mod tests {
         assert_eq!(pids, [2, 4, 5, 3]);
     }
 
+    const NOW: u64 = 10_000_000;
+
     #[test]
     fn a_late_hint_is_counted_at_every_delay_it_exceeds() {
         let stats = DomainLookupStats::default();
-        stats.record_hint_delay(HintSource::Etw, 40);
-        stats.record_hint_delay(HintSource::Etw, 1_000);
-        stats.record_hint_delay(HintSource::Etw, 2_500);
-        stats.record_hint_delay(HintSource::Stub, 6_000);
+        stats.record_hint_delay(HintSource::Etw, NOW - 40, NOW);
+        stats.record_hint_delay(HintSource::Etw, NOW - 1_000, NOW);
+        stats.record_hint_delay(HintSource::Etw, NOW - 2_500, NOW);
+        stats.record_hint_delay(HintSource::Stub, NOW - 6_000, NOW);
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.hint_delay_max_ms, [6_000, 2_500]);
         assert_eq!(
@@ -699,6 +715,28 @@ mod tests {
             [[1, 1, 1, 1], [1, 1, 0, 0]],
             "a hint exactly at a step is not later than it"
         );
+        assert_eq!(snapshot.hints_unclocked, [0, 0]);
+    }
+
+    /// A hint stamped by a clock an hour behind or ahead of the system's is counted as
+    /// unclocked, and its gap is neither the longest delay nor late at any step. One at
+    /// the bound is still timed.
+    #[test]
+    fn a_hint_whose_stamp_the_system_clock_cannot_time_is_counted_apart() {
+        let stats = DomainLookupStats::default();
+        let hour = 3_600_000;
+        stats.record_hint_delay(HintSource::Etw, NOW - hour, NOW);
+        stats.record_hint_delay(HintSource::Etw, NOW + hour, NOW);
+        stats.record_hint_delay(HintSource::Stub, NOW + 1, NOW);
+        stats.record_hint_delay(HintSource::Etw, NOW - 800, NOW);
+        stats.record_hint_delay(HintSource::Stub, NOW - DNS_HINT_DELAY_BELIEVED_MS, NOW);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.hints_unclocked, [1, 2]);
+        assert_eq!(
+            snapshot.hint_delay_max_ms,
+            [DNS_HINT_DELAY_BELIEVED_MS, 800]
+        );
+        assert_eq!(snapshot.hints_late, [[1, 1, 1, 1], [0, 0, 0, 0]]);
     }
 
     #[test]

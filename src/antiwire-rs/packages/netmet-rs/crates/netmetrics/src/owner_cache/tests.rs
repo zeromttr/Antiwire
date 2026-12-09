@@ -44,7 +44,12 @@ where
     /// Stores `owners` as if a scan had started at `captured_at`, without
     /// using up a scan slot.
     fn seed(&self, protocol: Protocol, owners: SocketOwnerSnapshot, captured_at: Instant) {
-        self.slot(protocol).replace(Arc::new(CachedSnapshot {
+        let mut latest = self
+            .slot(protocol)
+            .latest
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        latest[index(protocol)] = Some(Arc::new(CachedSnapshot {
             owners,
             captured_at,
         }));
@@ -57,13 +62,20 @@ where
 
     fn latest(&self, protocol: Protocol) -> Arc<CachedSnapshot> {
         self.slot(protocol)
-            .latest_if(|_| true)
+            .latest_if(protocol, |_| true)
             .expect("a snapshot was stored")
     }
 
     fn udp_owner(&self, port: u16, observed_at: Instant, wait: Wait) -> Result<Ownership, Pending> {
         self.owner(Protocol::Udp, local(port), observed_at, wait)
     }
+}
+
+/// A cache that reads with `tables`, which can fail for a protocol, as the host's does.
+fn reading(tables: impl Fn(Option<Protocol>) -> SocketScan + Sync + 'static) -> SocketOwnerCache {
+    let mut cache = SocketOwnerCache::with_scanner(REFRESH, no_scan as Scanner);
+    cache.reader = Reader::Fallible(Box::leak(Box::new(tables)));
+    cache
 }
 
 /// A scanner that counts its calls and returns `owners`.
@@ -236,7 +248,7 @@ fn reply_and_worker_scans_share_the_refresh_limit() {
         cache.udp_owner(50_000, Instant::now(), Wait::Never),
         Ok(Ownership::NotFound)
     );
-    let first = cache.latest(Protocol::Udp).captured_at();
+    let first = cache.latest(Protocol::Udp).captured_at;
     // A socket opened after that scan needs another. A lookup that may not
     // wait gets none; one that may waits for the next slot.
     assert_eq!(
@@ -247,13 +259,13 @@ fn reply_and_worker_scans_share_the_refresh_limit() {
         cache.udp_owner(50_002, Instant::now(), Wait::Until(in_(LONG))),
         Ok(Ownership::NotFound)
     );
-    let second = cache.latest(Protocol::Udp).captured_at();
+    let second = cache.latest(Protocol::Udp).captured_at;
     assert!(second.duration_since(first) >= REFRESH);
     assert_eq!(
         cache.udp_owner(50_003, Instant::now(), Wait::Until(in_(LONG))),
         Ok(Ownership::NotFound)
     );
-    let third = cache.latest(Protocol::Udp).captured_at();
+    let third = cache.latest(Protocol::Udp).captured_at;
     assert!(third.duration_since(second) >= REFRESH);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     assert_eq!(cache.scans(), 3);
@@ -399,6 +411,194 @@ fn a_panicking_scan_uses_its_slot_and_wakes_waiters() {
 }
 
 #[test]
+fn a_failed_scan_fails_its_lookup_and_keeps_the_last_good_snapshot() {
+    let cache = reading(SocketScan::failed);
+    let good = ago(LONG);
+    cache.seed(Protocol::Udp, udp(&[(50_000, 1)]), good);
+    let arrived = Instant::now();
+    assert_eq!(
+        cache.udp_owner(50_001, arrived, Wait::Never),
+        Err(Pending::ScanFailed)
+    );
+    assert_eq!(
+        cache.latest(Protocol::Udp).captured_at,
+        good,
+        "the last good snapshot is kept at its own time"
+    );
+    assert_eq!(
+        cache.udp_owner(50_000, good, Wait::Never),
+        Ok(Ownership::Resolved(1))
+    );
+    assert_eq!(
+        cache.udp_owner(50_001, arrived, Wait::Never),
+        Err(Pending::Busy),
+        "a failed scan counts against the refresh interval"
+    );
+}
+
+/// Starts a scan of `cache` that waits on `gate` (entered, then release), and a
+/// lookup that waits for it, as [`SocketOwnerCache::owner`] does when
+/// `rate_limited` and [`SocketOwnerCache::snapshot_since`] does otherwise,
+/// needing a scan no older than `need` (given an instant the scan had started
+/// by). The lookup tells the test, under the slot's lock, once it has seen the
+/// running scan, so the scan cannot finish before the lookup waits for it.
+/// Returns how the scan's own lookup ended, which may be a panic, and how the
+/// waiting lookup ended.
+fn wait_behind_a_gated_scan(
+    cache: &SocketOwnerCache,
+    gate: &(Arc<Barrier>, Arc<Barrier>),
+    rate_limited: bool,
+    need: impl FnOnce(Instant) -> Instant,
+) -> (thread::Result<Result<(), Pending>>, Result<(), Pending>) {
+    let joined = Barrier::new(2);
+    let looks = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        let scanning = scope.spawn(|| {
+            cache
+                .snapshot_since(Protocol::Udp, Instant::now(), Wait::Never)
+                .map(|_| ())
+        });
+        gate.0.wait();
+        let need = need(Instant::now());
+        let (joined, looks) = (&joined, &looks);
+        let waiting = scope.spawn(move || {
+            cache
+                .answer_or_scan(
+                    Protocol::Udp,
+                    Wait::Until(in_(LONG)),
+                    rate_limited,
+                    need,
+                    |slot| {
+                        // The second look is the first under the lock, before any wait.
+                        if looks.fetch_add(1, Ordering::Relaxed) == 1 {
+                            joined.wait();
+                        }
+                        slot.latest_if(Protocol::Udp, |snapshot| snapshot.captured_at >= need)
+                    },
+                    |snapshot| snapshot,
+                )
+                .map(|_| ())
+        });
+        joined.wait();
+        gate.1.wait();
+        (scanning.join(), waiting.join().unwrap())
+    })
+}
+
+/// [`wait_behind_a_gated_scan`] for a scan that fails. Only that first scan
+/// fails; any later one finds port 50,000.
+fn wait_for_a_failing_scan(
+    rate_limited: bool,
+    need: impl FnOnce(Instant) -> Instant,
+) -> Result<(), Pending> {
+    let gate = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let scan_gate = gate.clone();
+    let scans = AtomicUsize::new(0);
+    let cache = reading(move |only| {
+        if scans.fetch_add(1, Ordering::Relaxed) > 0 {
+            return SocketScan {
+                owners: udp(&[(50_000, 1)]),
+                failed: Vec::new(),
+            };
+        }
+        scan_gate.0.wait();
+        scan_gate.1.wait();
+        SocketScan::failed(only)
+    });
+    let (scanning, waiting) = wait_behind_a_gated_scan(&cache, &gate, rate_limited, need);
+    assert_eq!(scanning.unwrap(), Err(Pending::ScanFailed));
+    waiting
+}
+
+/// A failure that had finished before a lookup first looked is not what the
+/// lookup waited for, though a scan that ends later, here by panicking, wakes
+/// it: it scans again.
+#[test]
+fn a_failure_that_finished_before_a_lookup_looked_is_not_its_answer() {
+    let gate = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+    let scan_gate = gate.clone();
+    let scans = AtomicUsize::new(0);
+    let cache = reading(move |only| match scans.fetch_add(1, Ordering::Relaxed) {
+        0 => SocketScan::failed(only),
+        1 => {
+            scan_gate.0.wait();
+            scan_gate.1.wait();
+            panic!("scan failed");
+        }
+        _ => SocketScan {
+            owners: udp(&[(50_000, 1)]),
+            failed: Vec::new(),
+        },
+    });
+    let before = Instant::now();
+    assert_eq!(
+        cache
+            .snapshot_since(Protocol::Udp, before, Wait::Never)
+            .map(|_| ()),
+        Err(Pending::ScanFailed)
+    );
+    let (scanning, waiting) = wait_behind_a_gated_scan(&cache, &gate, false, |_| before);
+    assert!(scanning.is_err(), "the second scan panics");
+    assert_eq!(waiting, Ok(()));
+}
+
+#[test]
+fn a_lookup_that_waited_for_a_failed_scan_it_needed_gets_the_failure() {
+    for rate_limited in [true, false] {
+        assert_eq!(
+            wait_for_a_failing_scan(rate_limited, |started_by| {
+                started_by.checked_sub(LONG).expect("representable")
+            }),
+            Err(Pending::ScanFailed),
+            "rate limited: {rate_limited}"
+        );
+    }
+}
+
+#[test]
+fn a_lookup_that_waited_for_a_failed_scan_too_old_for_it_scans_again() {
+    for rate_limited in [true, false] {
+        assert_eq!(
+            wait_for_a_failing_scan(rate_limited, |started_by| {
+                started_by + Duration::from_millis(1)
+            }),
+            Ok(()),
+            "rate limited: {rate_limited}"
+        );
+    }
+}
+
+#[test]
+fn a_protocol_that_fails_leaves_the_other_its_snapshot_where_they_share_one() {
+    let mut cache = reading(|only| {
+        assert_eq!(only, None, "a shared slot reads every table");
+        SocketScan {
+            owners: udp(&[(50_000, 1)]),
+            failed: vec![Protocol::Tcp],
+        }
+    });
+    cache.per_protocol = false;
+    let arrived = ago(Duration::from_millis(1));
+    assert_eq!(
+        cache.owner(Protocol::Udp, local(50_000), arrived, Wait::Never),
+        Ok(Ownership::Resolved(1))
+    );
+    assert_eq!(
+        cache
+            .snapshot_since(Protocol::Tcp, arrived, Wait::Never)
+            .map(|_| ()),
+        Err(Pending::ScanFailed)
+    );
+    assert!(
+        cache
+            .slot(Protocol::Tcp)
+            .latest_if(Protocol::Tcp, |_| true)
+            .is_none()
+    );
+    assert_eq!(cache.latest(Protocol::Udp).owners, udp(&[(50_000, 1)]));
+}
+
+#[test]
 fn live_udp_and_tcp_clients_resolve_to_this_process() {
     let udp_socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind UDP");
     let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
@@ -522,7 +722,7 @@ fn snapshot_since_scans_when_the_newest_is_older_and_ignores_the_refresh_interva
         let snapshot = cache
             .snapshot_since(Protocol::Tcp, since, Wait::Never)
             .unwrap();
-        assert!(snapshot.captured_at() >= since);
+        assert!(snapshot.captured_at >= since);
     }
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
@@ -588,7 +788,7 @@ fn snapshot_since_waits_out_an_older_running_scan_then_scans() {
         thread::sleep(Duration::from_millis(20));
         release.wait();
         scanning.join().unwrap().unwrap();
-        assert!(later.join().unwrap().unwrap().captured_at() >= since);
+        assert!(later.join().unwrap().unwrap().captured_at >= since);
     });
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 }

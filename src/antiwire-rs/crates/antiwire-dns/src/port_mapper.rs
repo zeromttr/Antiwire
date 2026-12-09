@@ -29,6 +29,7 @@ mod socket_table {
     /// `wait_for_scan` waits behind a running scan or for the next slot, until
     /// the query's deadline; only callers off the reply path may wait. Without
     /// it, `None` means the lookup needs a scan the reply path may not run now.
+    /// See [`reported`] for the rest.
     pub(crate) fn lookup_socket_owner(
         protocol: Protocol,
         endpoint: LocalEndpoint,
@@ -42,10 +43,20 @@ mod socket_table {
         } else {
             Wait::Never
         };
-        match SocketOwnerCache::shared().owner(protocol, endpoint, received_at, wait) {
+        reported(SocketOwnerCache::shared().owner(protocol, endpoint, received_at, wait))
+    }
+
+    /// The owner a lookup that ended with `result` reports. Past the query's
+    /// deadline the client has given up and its port may belong to another
+    /// process, so a passed deadline reports [`Ownership::NotFound`]. `None`
+    /// when the socket tables cannot say: the scan could not run without
+    /// waiting, or could not read them. The owner is then looked up another
+    /// way, with [`super::deferred_query_owner`].
+    pub(crate) fn reported(result: Result<Ownership, Pending>) -> Option<Ownership> {
+        match result {
             Ok(owner) => Some(owner),
-            Err(Pending::Busy) => None,
-            Err(_) => Some(Ownership::NotFound),
+            Err(Pending::DeadlinePassed) => Some(Ownership::NotFound),
+            Err(_) => None,
         }
     }
 
@@ -58,7 +69,7 @@ mod socket_table {
     /// only for a scan already running, and then scans. A lookup is handed off
     /// when a scan is due, so one started since began after the query arrived
     /// and its snapshot answers; only when that scan left none would the
-    /// interval apply. `None` once the query's deadline has passed.
+    /// interval apply. What it reports is as for [`reported`].
     pub(crate) fn fresh_socket_owner<S>(
         cache: &SocketOwnerCache<S>,
         protocol: Protocol,
@@ -68,14 +79,14 @@ mod socket_table {
     where
         S: Fn(Protocol) -> netmetrics::SocketOwnerSnapshot,
     {
-        cache
-            .snapshot_since(
-                protocol,
-                received_at,
-                Wait::Until(super::query_deadline(received_at)),
-            )
-            .ok()
-            .map(|snapshot| snapshot.owners().local_endpoint_owner(protocol, endpoint))
+        let snapshot = cache.snapshot_since(
+            protocol,
+            received_at,
+            Wait::Until(super::query_deadline(received_at)),
+        );
+        reported(
+            snapshot.map(|snapshot| snapshot.owners().local_endpoint_owner(protocol, endpoint)),
+        )
     }
 
     /// What [`lookup_socket_owner`] would do, found without blocking.
@@ -109,15 +120,14 @@ mod socket_table {
         }
     }
 
-    /// Bench support: times `samples` socket-table captures of every table
-    /// and of each protocol's alone, and prints the observed scan cost.
+    /// Bench support: times `samples` socket-table captures of each
+    /// protocol's tables, and prints the observed scan cost.
     /// Windows-only: a scan reads one protocol's tables only there.
     #[cfg(all(windows, feature = "bench-internals"))]
     pub(crate) fn run_snapshot_benchmark() {
         const SAMPLES: u32 = 25;
         type Scan = fn() -> netmetrics::SocketOwnerSnapshot;
-        let scans: [(&str, Scan); 3] = [
-            ("all", netmetrics::socket_owner_snapshot),
+        let scans: [(&str, Scan); 2] = [
             ("udp", || {
                 netmetrics::socket_owner_snapshot_for(netmetrics::Protocol::Udp)
             }),
@@ -212,8 +222,8 @@ pub(crate) struct PromisedOwner(std::sync::mpsc::Receiver<Ownership>);
 impl PromisedOwner {
     /// Waits for the lookup, until `context`'s query deadline at the latest.
     /// `None` when it was not run, as when the receive loop already held as
-    /// many replies as it may: look the owner up with
-    /// [`deferred_query_owner`] instead.
+    /// many replies as it may, or when its scan could not read the socket
+    /// tables: look the owner up with [`deferred_query_owner`] instead.
     pub(crate) fn wait(self, context: &DnsQueryContext) -> Option<Ownership> {
         let deadline = query_deadline(context.received_at);
         self.0
@@ -260,7 +270,8 @@ impl HandedOffLookups {
     }
 
     /// Runs the lookups, scanning the socket tables when they must, and keeps
-    /// each promise. Blocks for the scan; run it where that may.
+    /// each promise (see [`HandedOff::keep`]). Blocks for the scan; run it
+    /// where that may.
     pub(crate) fn run(self) {
         for lookup in self.0.into_inner() {
             let owner = socket_table::fresh_socket_owner(
@@ -268,10 +279,21 @@ impl HandedOffLookups {
                 lookup.protocol,
                 lookup.endpoint,
                 lookup.received_at,
-            )
-            .unwrap_or(Ownership::NotFound);
+            );
+            lookup.keep(owner);
+        }
+    }
+}
+
+impl HandedOff {
+    /// Sends `owner` to the waiter. Without one, as when the scan could not
+    /// read the socket tables, the promise is dropped unkept, so the waiter's
+    /// [`PromisedOwner::wait`] returns `None` at once and it looks the owner
+    /// up another way.
+    fn keep(self, owner: Option<Ownership>) {
+        if let Some(owner) = owner {
             // The caller may have stopped waiting; the owner is then not needed.
-            let _ = lookup.promise.send(owner);
+            let _ = self.promise.send(owner);
         }
     }
 }
@@ -615,6 +637,27 @@ mod refine_tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(100));
     }
 
+    /// A handed-off lookup whose scan could not read the socket tables has no
+    /// owner to send: the waiter is not told "not found", and looks the owner
+    /// up itself at once.
+    #[test]
+    fn a_hand_off_without_an_owner_lets_the_waiter_look_it_up_itself() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("client socket");
+        let context = context_for(&socket, std::time::Instant::now());
+        let (protocol, endpoint) = client_endpoint(&context);
+        let lookups = HandedOffLookups::default();
+        let promise = lookups.hand_off(protocol, endpoint, context.received_at);
+        let lookup = lookups
+            .0
+            .into_inner()
+            .pop()
+            .expect("the lookup was handed off");
+        lookup.keep(None);
+        let started = std::time::Instant::now();
+        assert_eq!(promise.wait(&context), None);
+        assert!(started.elapsed() < std::time::Duration::from_millis(100));
+    }
+
     /// The regression this guards: the attribution worker runs its lookups
     /// one after another, and each gave the event source a fresh
     /// [`RECORDED_OWNER_TIMEOUT`] to catch up. With the source stalled, every
@@ -741,13 +784,16 @@ mod refine_tests {
 mod reply_path_tests {
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    use netmetrics::owner_cache::{Wait, DEFAULT_REFRESH};
+    use netmetrics::owner_cache::{Pending, Wait};
     use netmetrics::{LocalEndpoint, Protocol, SocketOwnerCache, SocketOwnerSnapshot};
 
-    use super::socket_table::{fresh_socket_owner, lookup_without_scan, WithoutScan};
+    use super::socket_table::{fresh_socket_owner, lookup_without_scan, reported, WithoutScan};
     use super::Ownership;
+
+    /// The refresh interval of the caches under test, which is the shared cache's.
+    const REFRESH: Duration = Duration::from_millis(250);
 
     fn local(port: u16) -> LocalEndpoint {
         LocalEndpoint {
@@ -762,7 +808,7 @@ mod reply_path_tests {
     #[test]
     fn a_lookup_blocks_only_for_a_scan_it_will_run_or_wait_for() {
         let scans = AtomicUsize::new(0);
-        let cache = SocketOwnerCache::with_scanner(DEFAULT_REFRESH, |_| {
+        let cache = SocketOwnerCache::with_scanner(REFRESH, |_| {
             scans.fetch_add(1, Ordering::Relaxed);
             let mut owners = SocketOwnerSnapshot::default();
             owners.insert_udp(local(50_000), 7);
@@ -812,17 +858,34 @@ mod reply_path_tests {
     /// handed off when a scan is due, so a scan started since usually answers
     /// it; when the one that took the slot left nothing newer than its query,
     /// as a scan that panicked does, the reply waited out the interval.
+    /// A scan that could not read the socket tables says nothing about the
+    /// client, so its lookup has no owner and is answered another way; a
+    /// passed deadline still finds none.
+    #[test]
+    fn a_failed_scan_reports_no_owner_and_a_passed_deadline_none_found() {
+        assert_eq!(reported(Err(Pending::ScanFailed)), None);
+        assert_eq!(reported(Err(Pending::Busy)), None);
+        assert_eq!(
+            reported(Err(Pending::DeadlinePassed)),
+            Some(Ownership::NotFound)
+        );
+        assert_eq!(
+            reported(Ok(Ownership::Resolved(7))),
+            Some(Ownership::Resolved(7))
+        );
+    }
+
     #[test]
     fn a_handed_off_lookup_never_waits_for_the_refresh_interval() {
         let scans = AtomicUsize::new(0);
-        let cache = SocketOwnerCache::with_scanner(DEFAULT_REFRESH, |_| {
+        let cache = SocketOwnerCache::with_scanner(REFRESH, |_| {
             scans.fetch_add(1, Ordering::Relaxed);
             SocketOwnerSnapshot::default()
         });
         // This scan takes the slot but predates the query, so it cannot say
         // whether the client's socket, bound later, is open.
         let _ = cache.owner(Protocol::Udp, local(50_001), Instant::now(), Wait::Never);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
         let received_at = Instant::now();
 
         let started = Instant::now();
@@ -831,7 +894,7 @@ mod reply_path_tests {
             Some(Ownership::NotFound)
         );
         assert!(
-            started.elapsed() < DEFAULT_REFRESH / 2,
+            started.elapsed() < REFRESH / 2,
             "the lookup scanned at once: {:?}",
             started.elapsed()
         );

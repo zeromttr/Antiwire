@@ -7,14 +7,16 @@
 ///
 /// Each event marks a change. While the divert is lost, DNS that bypasses the stub reaches the
 /// resolver it was sent to, and port 853 is open. On Linux and macOS a loss is reported once,
-/// and the first failure to restore it once; Windows reports every attempt that fails.
+/// and the first failure to restore it once; Windows reports every attempt that fails, and
+/// makes no more after a failure that cannot pass, such as `WinDivert` having been turned off.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DivertEvent {
     /// The divert stopped working, for the reason given, and is being put back.
     Lost(String),
     /// The divert works again after a loss.
     Restored,
-    /// Putting the divert back failed, for the reason given. It is tried again.
+    /// Putting the divert back failed, for the reason given. It is tried again, except on
+    /// Windows after a failure that cannot pass, which the reason then says.
     RestoreFailed(String),
 }
 
@@ -99,7 +101,7 @@ pub fn linux_dns_divert_list_args() -> [&'static str; 4] {
 pub const LINUX_NFT_PATHS: [&str; 3] = ["/usr/sbin/nft", "/usr/bin/nft", "/sbin/nft"];
 
 /// The chain the iptables form of the Linux divert keeps in the `nat` and `filter` tables.
-pub const LINUX_IPTABLES_DIVERT_CHAIN: &str = "ANTIWIRE_DNS";
+const LINUX_IPTABLES_DIVERT_CHAIN: &str = "ANTIWIRE_DNS";
 
 /// The directories distributions install the iptables programs in, tried in this order.
 ///
@@ -148,14 +150,6 @@ impl LinuxIptablesFamily {
             Self::V6 => "ip6tables-save",
         }
     }
-
-    /// The address the stub listens on in this family, as a network.
-    fn stub_network(self) -> &'static str {
-        match self {
-            Self::V4 => "127.0.0.1/32",
-            Self::V6 => "::1/128",
-        }
-    }
 }
 
 /// The tables the iptables form of the divert has a chain in.
@@ -182,7 +176,11 @@ pub const LINUX_IPTABLES_DIVERT_TABLES: [&str; 2] = ["nat", "filter"];
 #[must_use]
 pub fn linux_iptables_divert_script(family: LinuxIptablesFamily) -> String {
     let chain = LINUX_IPTABLES_DIVERT_CHAIN;
-    let stub = family.stub_network();
+    // The address the stub listens on in this family, as a network.
+    let stub = match family {
+        LinuxIptablesFamily::V4 => "127.0.0.1/32",
+        LinuxIptablesFamily::V6 => "::1/128",
+    };
     let exempt = LINUX_DNS_DIVERT_EXEMPT_MARK;
     format!(
         "*nat\n\

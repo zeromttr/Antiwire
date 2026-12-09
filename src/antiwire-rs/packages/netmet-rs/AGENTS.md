@@ -21,18 +21,17 @@ cargo run -p netmetrics --example basic
 ```
 
 `missing_docs` warns, `unsafe_op_in_unsafe_fn` is denied, and every `unsafe` block needs a
-`// SAFETY:` comment. Public items that Antiwire does not call are kept on purpose:
-`docs/api-compatibility.md` records each decision, and a removal goes there first.
+`// SAFETY:` comment. The public API is cut to what Antiwire calls; `README.md` documents it.
 
 ## Crates
 
 | Crate | What it holds |
 |---|---|
-| `netmetrics` | The public API. `collector/` is the worker that owns the flow and process tables (`supervisor.rs`, `reconcile.rs`, `publication.rs`); `config.rs` its builder options; `sockets.rs` and `active.rs` are the point-in-time socket-table helpers; `owner_cache/` and `endpoint_owner.rs` answer "which process owned this endpoint"; `dns_divert.rs` is the port-53 divert; `attribution.rs` reports attribution diagnostics. |
-| `netmetrics-core` | Everything platform-independent. `flow/` is the flow table (`accounting.rs`, `attribution.rs`, `lifecycle.rs`, `snapshot.rs`), `coalescer.rs` merges byte deltas, `dns.rs` is `DnsHintMap`, `dns_parse.rs`, `dns_caller.rs` and `dns_transaction.rs` decode DNS and match answers to askers, `endpoint_owner/` is the bounded ownership history, `dns_divert.rs` the divert rules every backend shares, `types.rs` the event types, and `expiring_map.rs`, `ip_cache.rs`, `clock_lag.rs` small shared structures. |
-| `netmetrics-sys` | The private contract backends implement: `backend.rs` (the trait and `BackendEvent`), `wire.rs` (the 64-byte `NMT1` ring record decoder), `sink.rs`, `stop.rs`, `poll.rs`, `ifindex.rs`, `unavailable.rs`. |
-| `netmetrics-windows` | `windows/` is the ETW backend: `kernel_trace.rs` (TCP/IP), `process_trace.rs`, `dns_trace.rs` (DNS-Client), `session.rs`, and `fallback.rs` (IP Helper snapshots). `owner_module/` reads socket owners from the IP Helper tables. `windivert.rs`, `windivert_handle.rs` and `windivert_package.rs` load WinDivert; `dns_divert/` and `endpoint_owner/` use it. `interface/` maps flows to adapters, `process_image.rs` resolves executables, `session_names.rs` names the ETW sessions. |
-| `netmetrics-linux` | `linux/ebpf` is the Aya loader, `linux/procfs` the fallback, `linux/process` and `linux/interface` the lookups, `dns_sniffer.rs` the AF_PACKET UDP/53 capture, `dns_divert.rs` the divert, `capability.rs` the privilege checks. The kernel programs are in `ebpf/`. |
+| `netmetrics` | The public API. `collector/` owns the flow and process tables: `engine.rs` applies native events, with no thread or clock of its own, `worker.rs` is the thread that drains them and runs the timers, `supervisor.rs` restarts the backend, `hold.rs` holds new Windows flows until their owner settles, and `journal.rs` records the releases for the attribution harness; `config.rs` its builder options; `sockets.rs` and `active.rs` are the point-in-time socket-table helpers; `owner_cache/` and `endpoint_owner.rs` answer "which process owned this endpoint"; `dns_divert.rs` is the port-53 divert; `attribution.rs` reports attribution diagnostics. |
+| `netmetrics-core` | Everything platform-independent. `flow/` is the flow table (`attribution.rs`, `lifecycle.rs`), `process.rs` the process table, `coalescer.rs` merges byte deltas, `dns.rs` is `DnsHintMap`, `dns_parse.rs`, `dns_caller.rs` and `dns_transaction.rs` decode DNS and match answers to askers, `endpoint_owner/` is the bounded ownership history, `dns_divert.rs` the divert rules every backend shares, `types.rs` the event types, and `expiring_map.rs` and `clock_lag.rs` small shared structures. |
+| `netmetrics-sys` | The private contract backends implement: `backend.rs` (the trait and `BackendEvent`), `wire.rs` (the 64-byte `NMT1` ring record decoder), `sink.rs`, `stop.rs`, `poll.rs`. |
+| `netmetrics-windows` | `windows/` is the ETW backend: `kernel_trace.rs` (TCP/IP), `process_trace.rs`, `dns_trace.rs` (DNS-Client), `session.rs`, and `fallback.rs` (IP Helper snapshots). `owner_module/` reads socket owners from the IP Helper tables. `windivert_package.rs` and `windivert_handle.rs` load WinDivert, which only `dns_divert/` uses. `process_image.rs` resolves executables, `device_path.rs` gives their images as Win32 paths, `session_names.rs` names the ETW sessions. |
+| `netmetrics-linux` | `linux/ebpf` is the Aya loader, `linux/procfs` the fallback, `linux/process` the process lookups, `dns_sniffer.rs` the AF_PACKET UDP/53 capture, `dns_divert.rs` the divert. The kernel programs are in `ebpf/`. |
 | `netmetrics-macos` | `pktap.rs` and `bpf_records.rs` read PKTAP through a BPF device; `macos.rs` is the backend and its netstat2 fallback; `dns_divert.rs` the divert. |
 
 ## Invariants
@@ -44,8 +43,6 @@ cargo run -p netmetrics --example basic
 - **Everything is bounded.** Tables evict by deterministic LRU and report the count.
 - **Shared logic lives in `netmetrics-core`.** Flow accounting, DNS decoding, ownership history
   and divert rules are written once there; a backend supplies only native observations.
-- **`FlowEvent` is a stored format.** Version-one JSON must keep deserializing
-  (`tests/contract_json.rs`, `tests/public_api_compat.rs`).
 
 ## Unsafe code
 
@@ -117,8 +114,9 @@ archive. Antiwire stays MIT because the LGPL-3.0 library is not linked staticall
 it, and writes only its DLL and signed driver into `%LOCALAPPDATA%\antiwire\windivert\2.2.2-A`;
 the archive stays in memory.
 
-WinDivert is built only for `x86_64`: it has no ARM64 driver. Elsewhere, `windivert_unavailable.rs`
-and `dns_divert_unavailable.rs` refuse at once, and nothing is downloaded.
+WinDivert is built only for `x86_64`: it has no ARM64 driver. Elsewhere its modules are left
+out and `windivert_supported` returns false, DNS that bypasses the resolver is refused through
+the Windows Filtering Platform (`dns_block`) rather than redirected, and nothing is downloaded.
 
 It is the only library loaded at run time, and the only place a hash decides what code runs.
 `windivert_package.rs` pins the SHA-256 of the archive, the DLL and the driver, and
@@ -166,16 +164,14 @@ elevated.
 
 | Test | Needs |
 |---|---|
-| `netmetrics/tests/collector_probe.rs` | Kernel ETW session; reports the live event mix |
+| `netmetrics/tests/attribution.rs` | An elevated Windows shell or root on Linux; scores how often flows and DNS questions are named for the process that made them |
 | `netmetrics/tests/native_windows.rs` | Kernel ETW, plus DNS access for one case |
 | `netmetrics/tests/native_linux.rs` | Linux BTF plus `CAP_BPF`/`CAP_PERFMON` (or `CAP_SYS_ADMIN`) and `CAP_NET_RAW` |
 | `netmetrics/tests/endpoint_owner.rs` | root with working eBPF on Linux, or `NETMETRICS_PKTAP_INTERFACE` on macOS |
 | `netmetrics-windows` `owner_module` live test | Enumerates the live TCP table |
 | `netmetrics-windows` `process_trace` tests | Administrator; each starts its own process-image ETW session |
 | `netmetrics-windows` `dns_divert` live tests | Administrator; open the WinDivert driver and bind the local DNS port |
-| `netmetrics-windows` `official_package_records_this_process_on_connect` | Administrator; downloads the WinDivert package and opens the driver. It skips itself only when the download cannot be verified; a failed `WinDivertOpen` is a real failure |
-| `netmetrics-windows` `live_loopback_flows_record_their_owner_before_the_server_reads` | Administrator and the same package; prints how many loopback UDP and TCP flows FLOW recorded before the server read from them |
 
-`collector_probe.rs` and the `live_loopback_flows_…` test are diagnostics, not assertions. Read
-the numbers they print, not the pass or fail. Containers cannot load the WinDivert driver, so
-its tests need a native Windows run.
+`attribution.rs` is a diagnostic, not an assertion. Read the numbers it prints, not the pass
+or fail. Containers cannot load the WinDivert driver, so the `dns_divert` live tests need a
+native Windows run.

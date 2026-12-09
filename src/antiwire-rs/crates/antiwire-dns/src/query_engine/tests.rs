@@ -452,6 +452,22 @@ impl crate::DnsHintSink for RecordingHints {
     fn record_resolution(&self, _query: &str, _answers: &[std::net::IpAddr]) {}
 }
 
+/// Waits until the attribution worker has recorded the hints queued so far.
+fn settle_hints(engine: &QueryEngine<AllowAll>) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut job: crate::owner_worker::OwnerJob = Box::new(move || {
+        let _ = done_tx.send(());
+    });
+    // A full queue hands the job back; the worker is draining it.
+    while let Err(refused) = engine.owner_worker.submit(job) {
+        job = refused;
+        std::thread::yield_now();
+    }
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the attribution worker ran");
+}
+
 fn hint_context() -> DnsQueryContext {
     DnsQueryContext {
         client_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -497,6 +513,7 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
         &answer,
     );
     let after = unix_ms();
+    settle_hints(&engine);
 
     assert_eq!(&*hints.0.lock(), &[(0, "hint.example".to_owned(), 1_000)]);
     let answered_at = hints.1.lock()[0];
@@ -504,6 +521,47 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
         (before..=after).contains(&answered_at),
         "the hint is stamped when the answer was served: {before} <= {answered_at} <= {after}"
     );
+}
+
+/// The sink looks up the process a hint names, which can take a native call
+/// or more. That must not run on the thread serving the answer.
+#[test]
+fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
+    let engine = spy_engine();
+    let hints = Arc::new(RecordingHints::default());
+    engine.set_hint_sink(hints.clone());
+    let message = hint_answer(std::net::Ipv4Addr::new(192, 0, 2, 1), 60);
+    let answer = ResponseCache::entry_from_message(&message, false).expect("entry");
+    let serve = || {
+        engine.note_client_hint(
+            Some(QueryClient::scanned_here(hint_context())),
+            "hint.example",
+            &answer,
+        );
+    };
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let held = engine.owner_worker.submit(Box::new(move || {
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    }));
+    assert!(held.is_ok(), "the attribution worker takes the job");
+
+    serve();
+    assert!(
+        hints.0.lock().is_empty(),
+        "the hint waits for the attribution worker"
+    );
+
+    while engine.owner_worker.submit(Box::new(|| {})).is_ok() {}
+    serve();
+    assert_eq!(
+        &*hints.0.lock(),
+        &[(0, "hint.example".to_owned(), 60_000)],
+        "a full queue records the hint at once, without an owner"
+    );
+
+    release_tx.send(()).expect("the worker is waiting");
+    settle_hints(&engine);
+    assert_eq!(hints.0.lock().len(), 2, "the queued hint is recorded too");
 }
 
 #[test]
@@ -543,6 +601,7 @@ async fn async_miss_credits_the_client_when_another_request_filled_the_cache() {
     let _ = engine
         .handle_parsed_miss(&request, Some(hint_context()), prepared, Instant::now())
         .await;
+    settle_hints(&engine);
 
     assert_eq!(hints.0.lock().len(), 1);
 }

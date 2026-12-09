@@ -1,35 +1,24 @@
 use crate::BackendEvent;
-use netmetrics_core::{ByteDelta, CookieSource, FlowKey, Protocol, SocketCookie};
+use netmetrics_core::{ByteDelta, CookieSource, FlowKey, Protocol, SocketCookie, UnknownCause};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 const MAGIC: u32 = u32::from_le_bytes(*b"NMT1");
 
-/// Original layout, without a socket cookie.
-const VERSION_V1: u8 = 1;
-/// Adds a trailing `u64` socket cookie, where zero means "unavailable".
-const VERSION_V2: u8 = 2;
-/// Adds a trailing `u32` interface index after the cookie, where zero means "unavailable".
-const VERSION_V3: u8 = 3;
+/// The one version the decoder accepts, which is the one the eBPF program writes. Its flow
+/// record ends with a `u64` socket cookie, where zero means "unavailable", a flags byte and
+/// three reserved bytes. Version 4 added the program's file and the path exec was given to
+/// the process record; version 5 put the flags where the socket's bound interface index was,
+/// which nothing read.
+const VERSION: u8 = 5;
 
-/// Byte size of a version 1 record.
-pub const WIRE_RECORD_LEN_V1: usize = 64;
+/// Byte size of a flow record.
+const WIRE_RECORD_LEN: usize = 76;
 
-/// Byte size of a version 2 record.
-pub const WIRE_RECORD_LEN_V2: usize = 72;
-
-/// Byte size of a version 3 record.
-pub const WIRE_RECORD_LEN_V3: usize = 76;
-
-/// Largest record the loader accepts, and the size to provision ring buffers for.
-pub const WIRE_RECORD_LEN: usize = WIRE_RECORD_LEN_V3;
-
-/// Offset of the version 2 cookie field.
-const COOKIE_OFFSET: usize = 64;
-
-/// Offset of the version 3 interface-index field.
-const IFINDEX_OFFSET: usize = 72;
+/// Flag of a flow record whose running process is outside the loader's PID namespace, which
+/// therefore names it with PID zero.
+const FLAG_OUTSIDE_NAMESPACE: u8 = 1;
 
 /// Smallest prefix that carries magic, version and kind.
 const HEADER_LEN: usize = 6;
@@ -46,12 +35,15 @@ const KIND_PROCESS_EXIT: u8 = 7;
 const KIND_FLOW_FINISHING: u8 = 8;
 
 /// Byte size of a process record: the six-byte header and two reserved bytes, then the
-/// PID, the event time, the start time and a 16-byte name.
-pub const WIRE_PROCESS_RECORD_LEN: usize = 44;
+/// PID, the event time, the start time, a 16-byte name, the program's mount namespace,
+/// device and inode, and the 256-byte path exec was given.
+const WIRE_PROCESS_RECORD_LEN: usize = 324;
 
-/// Offset and length of the `comm` field of a process record.
-const PROCESS_NAME_OFFSET: usize = 28;
+/// Length of the `comm` field of a process record.
 const PROCESS_NAME_LEN: usize = 16;
+
+/// Length of the `interp` field that ends a process record.
+const PROCESS_INTERP_LEN: usize = 256;
 
 /// Native flow record operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -83,52 +75,34 @@ pub struct WireFlowRecord {
     /// Native source timestamp (Linux uses `CLOCK_MONOTONIC` nanoseconds).
     pub timestamp: u64,
     /// Byte count for send/receive records.
-    pub byte_count: u64,
-    /// The kernel's socket cookie, absent on version 1 records or while the kernel has not
-    /// assigned one: it does so only when something first asks for the cookie, which the
-    /// object's cookie programs do where the kernel lets them.
-    pub cookie: Option<u64>,
-    /// Bound interface index from `skc_bound_dev_if`, absent when the socket is unbound.
-    pub if_index: Option<u32>,
+    byte_count: u64,
+    /// The kernel's socket cookie, absent while the kernel has not assigned one: it does so
+    /// only when something first asks for the cookie, which the object's cookie programs
+    /// do where the kernel lets them.
+    cookie: Option<u64>,
+    /// Why `pid` is zero, when the record says.
+    unknown: Option<UnknownCause>,
 }
 
 impl WireFlowRecord {
+    /// The kernel's socket cookie, absent while the kernel has not assigned one.
+    #[must_use]
+    pub const fn cookie(&self) -> Option<u64> {
+        self.cookie
+    }
+
     /// Parses a fixed-width, versioned record without unaligned reads.
     ///
     /// # Errors
     ///
     /// Returns a validation error for an incorrect length, magic, version,
     /// operation, protocol, or address family.
-    pub fn decode(bytes: &[u8]) -> Result<Self, WireRecordError> {
-        // Magic and version are read before the length is validated, so that a stale
-        // `netmetrics.bpf.o` emitting the shorter version 1 record still decodes instead of
-        // failing the whole ring buffer closed.
-        if bytes.len() < HEADER_LEN {
-            return Err(WireRecordError::Length {
-                actual: bytes.len(),
-            });
+    fn decode(bytes: &[u8]) -> Result<Self, WireRecordError> {
+        let (kind, mut fields) = Reader::header(bytes)?;
+        if bytes.len() != WIRE_RECORD_LEN {
+            return Err(fields.short());
         }
-        let magic =
-            read_array::<4>(bytes, 0)
-                .map(u32::from_le_bytes)
-                .ok_or(WireRecordError::Length {
-                    actual: bytes.len(),
-                })?;
-        if magic != MAGIC {
-            return Err(WireRecordError::Magic);
-        }
-        let expected_len = match bytes[4] {
-            VERSION_V1 => WIRE_RECORD_LEN_V1,
-            VERSION_V2 => WIRE_RECORD_LEN_V2,
-            VERSION_V3 => WIRE_RECORD_LEN_V3,
-            version => return Err(WireRecordError::Version(version)),
-        };
-        if bytes.len() != expected_len {
-            return Err(WireRecordError::Length {
-                actual: bytes.len(),
-            });
-        }
-        let kind = match bytes[5] {
+        let kind = match kind {
             1 => WireFlowKind::Open,
             2 => WireFlowKind::Close,
             3 => WireFlowKind::Sent,
@@ -137,41 +111,24 @@ impl WireFlowRecord {
             KIND_FLOW_FINISHING => WireFlowKind::Finishing,
             value => return Err(WireRecordError::Kind(value)),
         };
-        let protocol = match bytes[6] {
-            6 => Protocol::Tcp,
-            17 => Protocol::Udp,
-            value => return Err(WireRecordError::Protocol(value)),
-        };
-        let family = bytes[7];
-        let pid = u32::from_le_bytes(read_array::<4>(bytes, 8).ok_or(WireRecordError::Length {
-            actual: bytes.len(),
-        })?);
-        let timestamp =
-            u64::from_le_bytes(read_array::<8>(bytes, 12).ok_or(WireRecordError::Length {
-                actual: bytes.len(),
-            })?);
-        let byte_count =
-            u64::from_le_bytes(read_array::<8>(bytes, 20).ok_or(WireRecordError::Length {
-                actual: bytes.len(),
-            })?);
-        let local_port =
-            u16::from_be_bytes(read_array::<2>(bytes, 28).ok_or(WireRecordError::Length {
-                actual: bytes.len(),
-            })?);
-        let remote_port =
-            u16::from_be_bytes(read_array::<2>(bytes, 30).ok_or(WireRecordError::Length {
-                actual: bytes.len(),
-            })?);
-        let local_addr = decode_address(family, &bytes[32..48])?;
-        let remote_addr = decode_address(family, &bytes[48..64])?;
+        let [protocol] = fields.take()?;
+        let protocol =
+            Protocol::from_ip_number(protocol).ok_or(WireRecordError::Protocol(protocol))?;
+        let [family] = fields.take()?;
+        let pid = u32::from_le_bytes(fields.take()?);
+        let timestamp = u64::from_le_bytes(fields.take()?);
+        let byte_count = u64::from_le_bytes(fields.take()?);
+        let local_port = u16::from_be_bytes(fields.take()?);
+        let remote_port = u16::from_be_bytes(fields.take()?);
+        let local_addr = decode_address(family, fields.take()?)?;
+        let remote_addr = decode_address(family, fields.take()?)?;
         // Zero is the wire's "unavailable" marker: a socket the kernel has not given a
         // cookie yet degrades to an absent cookie rather than a bogus one.
-        let cookie = read_array::<8>(bytes, COOKIE_OFFSET)
-            .map(u64::from_le_bytes)
-            .filter(|value| *value != 0);
-        let if_index = read_array::<4>(bytes, IFINDEX_OFFSET)
-            .map(u32::from_le_bytes)
-            .filter(|value| *value != 0);
+        let cookie = Some(u64::from_le_bytes(fields.take()?)).filter(|value| *value != 0);
+        // Flags this decoder does not know, and the three reserved bytes, are not read.
+        let [flags] = fields.take()?;
+        let unknown = (pid == 0 && flags & FLAG_OUTSIDE_NAMESPACE != 0)
+            .then_some(UnknownCause::OutsideNamespace);
         Ok(Self {
             kind,
             key: FlowKey {
@@ -185,12 +142,12 @@ impl WireFlowRecord {
             timestamp,
             byte_count,
             cookie,
-            if_index,
+            unknown,
         })
     }
 
     /// Converts a byte operation into the public incremental representation.
-    pub fn byte_delta(self) -> Option<ByteDelta> {
+    fn byte_delta(self) -> Option<ByteDelta> {
         match self.kind {
             WireFlowKind::Sent => Some(ByteDelta {
                 sent: self.byte_count,
@@ -220,9 +177,10 @@ impl WireFlowRecord {
             WireFlowKind::Open => Some(BackendEvent::Opened {
                 key: self.key,
                 pid: self.pid,
+                unknown: self.unknown,
                 cookie,
                 timestamp,
-                if_index: self.if_index,
+                start_key: 0,
             }),
             WireFlowKind::Close => {
                 if self.key.protocol == Protocol::Udp && self.key.local_port != 0 {
@@ -231,7 +189,6 @@ impl WireFlowRecord {
                         local_addr: self.key.local_addr,
                         local_port: self.key.local_port,
                         cookie,
-                        timestamp,
                     })
                 } else {
                     Some(BackendEvent::Closed {
@@ -246,34 +203,30 @@ impl WireFlowRecord {
                 Some(BackendEvent::Bytes {
                     key: self.key,
                     pid: self.pid,
+                    unknown: self.unknown,
                     delta,
                     timestamp,
-                    if_index: self.if_index,
                     cookie,
+                    start_key: 0,
                 })
             }
-            WireFlowKind::Finishing => Some(BackendEvent::Finishing {
-                key: self.key,
-                timestamp,
-            }),
-            // The owner is known before any byte record names it, at connect or accept. With
-            // the socket's cookie it enriches the flow the lifecycle records report, and
-            // never opens one: a connect that fails has an owner and no flow.
-            WireFlowKind::Owner => cookie.map(|cookie| BackendEvent::CookieResolved {
-                key: self.key,
-                pid: self.pid,
-                cookie,
-                timestamp,
-            }),
+            WireFlowKind::Finishing => Some(BackendEvent::Finishing { key: self.key }),
+            // The owner is known before any byte record names it, at connect or accept. It
+            // enriches the flow the lifecycle records report, with the socket's cookie when
+            // the kernel assigned one, and never opens one: a connect that fails has an
+            // owner and no flow. An accepted connection opens with no owner, so without
+            // this, a kernel that assigns no cookie would leave it unnamed until a read.
+            // One that names neither an owner, nor why it has none, nor a cookie says
+            // nothing.
+            WireFlowKind::Owner => (self.pid != 0 || self.unknown.is_some() || cookie.is_some())
+                .then_some(BackendEvent::CookieResolved {
+                    key: self.key,
+                    pid: self.pid,
+                    unknown: self.unknown,
+                    cookie,
+                    timestamp,
+                }),
         }
-    }
-
-    /// Turns a decoded ring record into collector ingress events.
-    ///
-    /// Ordinary TCP/UDP records produce one observation. Kept as a thin wrapper around
-    /// [`Self::backend_event`] for callers that iterate.
-    pub fn backend_events(self, timestamp: u64) -> Vec<BackendEvent> {
-        self.backend_event(timestamp).into_iter().collect()
     }
 }
 
@@ -293,13 +246,32 @@ pub struct WireProcessRecord {
     pub kind: WireProcessKind,
     /// The process, as `/proc` numbers it.
     pub pid: u32,
-    /// Native source timestamp (`CLOCK_MONOTONIC` nanoseconds).
-    pub timestamp: u64,
     /// When the process started, in nanoseconds since boot: the value
     /// `/proc/<pid>/stat` reports as `starttime`, before its conversion to clock ticks.
     pub start_boottime_ns: u64,
     /// The kernel's name for the process, as `/proc/<pid>/comm` shows it.
     pub name: String,
+    /// The file of the program an exec record started; `None` in an exit record, or when
+    /// the kernel named none.
+    pub executable: Option<ExecutableFile>,
+    /// The path exec was given for that program, as the process passed it (the
+    /// interpreter's, for a script), possibly relative. Empty when the kernel did not give
+    /// it, when it is not UTF-8, or when it is 255 bytes or longer: the kernel copies no
+    /// more, so such a path may have been cut short.
+    pub interp: String,
+}
+
+/// A program's file as the kernel identifies it, the same whatever path names it.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct ExecutableFile {
+    /// Inode number of the mount namespace the process ran it in, as
+    /// `/proc/<pid>/ns/mnt` shows it.
+    pub mnt_ns: u64,
+    /// The file system's device in the kernel's own encoding (`s_dev`), which is not the
+    /// `st_dev` that `stat(2)` reports.
+    pub dev: u64,
+    /// The file's inode number.
+    pub ino: u64,
 }
 
 impl WireProcessRecord {
@@ -308,45 +280,45 @@ impl WireProcessRecord {
     /// # Errors
     ///
     /// Returns a validation error for an incorrect length, magic, version or kind.
-    pub fn decode(bytes: &[u8]) -> Result<Self, WireRecordError> {
-        let short = || WireRecordError::Length {
-            actual: bytes.len(),
-        };
-        if bytes.len() < HEADER_LEN {
-            return Err(short());
-        }
-        let magic = read_array::<4>(bytes, 0).ok_or_else(short)?;
-        if u32::from_le_bytes(magic) != MAGIC {
-            return Err(WireRecordError::Magic);
-        }
-        let [version, kind] = read_array::<2>(bytes, 4).ok_or_else(short)?;
-        if version != VERSION_V3 {
-            return Err(WireRecordError::Version(version));
-        }
+    fn decode(bytes: &[u8]) -> Result<Self, WireRecordError> {
+        let (kind, mut fields) = Reader::header(bytes)?;
         let kind = match kind {
             KIND_PROCESS_EXEC => WireProcessKind::Exec,
             KIND_PROCESS_EXIT => WireProcessKind::Exit,
             value => return Err(WireRecordError::Kind(value)),
         };
         if bytes.len() != WIRE_PROCESS_RECORD_LEN {
-            return Err(short());
+            return Err(fields.short());
         }
-        let name = read_array::<PROCESS_NAME_LEN>(bytes, PROCESS_NAME_OFFSET).ok_or_else(short)?;
-        let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+        fields.skip::<2>()?; // Reserved.
+        let pid = u32::from_le_bytes(fields.take()?);
+        fields.skip::<8>()?; // When the event happened.
+        let start_boottime_ns = u64::from_le_bytes(fields.take()?);
+        let name: [u8; PROCESS_NAME_LEN] = fields.take()?;
+        let mnt_ns = u64::from_le_bytes(fields.take()?);
+        let dev = u64::from_le_bytes(fields.take()?);
+        let ino = u64::from_le_bytes(fields.take()?);
+        let interp: [u8; PROCESS_INTERP_LEN] = fields.take()?;
         Ok(Self {
             kind,
-            pid: read_array::<4>(bytes, 8)
-                .map(u32::from_le_bytes)
-                .ok_or_else(short)?,
-            timestamp: read_array::<8>(bytes, 12)
-                .map(u64::from_le_bytes)
-                .ok_or_else(short)?,
-            start_boottime_ns: read_array::<8>(bytes, 20)
-                .map(u64::from_le_bytes)
-                .ok_or_else(short)?,
-            name: String::from_utf8_lossy(name).into_owned(),
+            pid,
+            start_boottime_ns,
+            name: crate::c_str_lossy(&name).into_owned(),
+            executable: (ino != 0).then_some(ExecutableFile { mnt_ns, dev, ino }),
+            interp: whole_path(&interp),
         })
     }
+}
+
+/// The path in an exec record's `interp` field, when the field holds all of it as UTF-8.
+fn whole_path(field: &[u8; PROCESS_INTERP_LEN]) -> String {
+    field
+        .iter()
+        .position(|byte| *byte == 0)
+        .filter(|end| *end < PROCESS_INTERP_LEN - 1)
+        .and_then(|end| std::str::from_utf8(&field[..end]).ok())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Any record the eBPF ring carries.
@@ -375,23 +347,60 @@ impl WireRecord {
     }
 }
 
-fn decode_address(family: u8, bytes: &[u8]) -> Result<IpAddr, WireRecordError> {
-    match family {
-        4 => Ok(IpAddr::V4(Ipv4Addr::new(
-            bytes[0], bytes[1], bytes[2], bytes[3],
-        ))),
-        6 => read_array::<16>(bytes, 0)
-            .map(Ipv6Addr::from)
-            .map(IpAddr::V6)
-            .ok_or(WireRecordError::Length {
-                actual: bytes.len(),
-            }),
-        value => Err(WireRecordError::AddressFamily(value)),
+/// Reads a record's fields in order, each checked against the bytes left.
+struct Reader<'a> {
+    rest: &'a [u8],
+    /// The length of the whole record, which a read past its end reports.
+    len: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// Reads the header every record starts with, and returns its kind and a reader at the
+    /// byte after it. Magic and version are read before the record's length is checked, so
+    /// that a stale `netmetrics.bpf.o` emitting a shorter, older record is reported as its
+    /// version.
+    fn header(bytes: &'a [u8]) -> Result<(u8, Self), WireRecordError> {
+        let mut fields = Self {
+            rest: bytes,
+            len: bytes.len(),
+        };
+        if bytes.len() < HEADER_LEN {
+            return Err(fields.short());
+        }
+        if u32::from_le_bytes(fields.take()?) != MAGIC {
+            return Err(WireRecordError::Magic);
+        }
+        let [version, kind] = fields.take()?;
+        if version != VERSION {
+            return Err(WireRecordError::Version(version));
+        }
+        Ok((kind, fields))
+    }
+
+    fn take<const N: usize>(&mut self) -> Result<[u8; N], WireRecordError> {
+        let (field, rest) = self.rest.split_first_chunk().ok_or_else(|| self.short())?;
+        self.rest = rest;
+        Ok(*field)
+    }
+
+    fn skip<const N: usize>(&mut self) -> Result<(), WireRecordError> {
+        self.take::<N>().map(drop)
+    }
+
+    fn short(&self) -> WireRecordError {
+        WireRecordError::Length { actual: self.len }
     }
 }
 
-fn read_array<const N: usize>(bytes: &[u8], offset: usize) -> Option<[u8; N]> {
-    bytes.get(offset..offset.checked_add(N)?)?.try_into().ok()
+fn decode_address(family: u8, bytes: [u8; 16]) -> Result<IpAddr, WireRecordError> {
+    match family {
+        4 => {
+            let [a, b, c, d, ..] = bytes;
+            Ok(IpAddr::V4(Ipv4Addr::new(a, b, c, d)))
+        }
+        6 => Ok(IpAddr::V6(Ipv6Addr::from(bytes))),
+        value => Err(WireRecordError::AddressFamily(value)),
+    }
 }
 
 /// Validation error for a binary native record.
@@ -419,7 +428,7 @@ impl Display for WireRecordError {
         match self {
             Self::Length { actual } => write!(
                 formatter,
-                "record length is {actual}, expected {WIRE_RECORD_LEN_V1}, {WIRE_RECORD_LEN_V2}, or {WIRE_RECORD_LEN_V3}"
+                "record length is {actual}, expected {WIRE_RECORD_LEN} for a flow or {WIRE_PROCESS_RECORD_LEN} for a process"
             ),
             Self::Magic => formatter.write_str("invalid record magic"),
             Self::Version(version) => write!(formatter, "unsupported record version {version}"),
@@ -440,9 +449,19 @@ mod tests {
     use netmetrics_core::test_support::mutate;
     use proptest::prelude::*;
 
-    fn write_common(bytes: &mut [u8], version: u8) {
+    /// Offset of the cookie field of a flow record.
+    const COOKIE_OFFSET: usize = 64;
+    /// Offset of the flags byte of a flow record, after the cookie.
+    const FLAGS_OFFSET: usize = 72;
+    /// Offset of the `comm` field of a process record.
+    const PROCESS_NAME_OFFSET: usize = 28;
+
+    /// A record of 999 bytes sent by PID 42 from 192.0.2.1:50000 to 198.51.100.2:443 over
+    /// TCP, on a socket with `cookie`.
+    fn flow_fixture(cookie: u64) -> [u8; WIRE_RECORD_LEN] {
+        let mut bytes = [0_u8; WIRE_RECORD_LEN];
         bytes[0..4].copy_from_slice(b"NMT1");
-        bytes[4] = version;
+        bytes[4] = VERSION;
         bytes[5] = 3;
         bytes[6] = 6;
         bytes[7] = 4;
@@ -453,26 +472,7 @@ mod tests {
         bytes[30..32].copy_from_slice(&443_u16.to_be_bytes());
         bytes[32..36].copy_from_slice(&[192, 0, 2, 1]);
         bytes[48..52].copy_from_slice(&[198, 51, 100, 2]);
-    }
-
-    fn fixture() -> [u8; WIRE_RECORD_LEN_V1] {
-        let mut bytes = [0_u8; WIRE_RECORD_LEN_V1];
-        write_common(&mut bytes, VERSION_V1);
-        bytes
-    }
-
-    fn fixture_v3(cookie: u64, if_index: u32) -> [u8; WIRE_RECORD_LEN_V3] {
-        let mut bytes = [0_u8; WIRE_RECORD_LEN_V3];
-        write_common(&mut bytes, VERSION_V3);
         bytes[COOKIE_OFFSET..COOKIE_OFFSET + 8].copy_from_slice(&cookie.to_le_bytes());
-        bytes[IFINDEX_OFFSET..].copy_from_slice(&if_index.to_le_bytes());
-        bytes
-    }
-
-    fn fixture_v2(cookie: u64) -> [u8; WIRE_RECORD_LEN_V2] {
-        let mut bytes = [0_u8; WIRE_RECORD_LEN_V2];
-        write_common(&mut bytes, VERSION_V2);
-        bytes[COOKIE_OFFSET..].copy_from_slice(&cookie.to_le_bytes());
         bytes
     }
 
@@ -480,7 +480,7 @@ mod tests {
     fn process_fixture() -> [u8; WIRE_PROCESS_RECORD_LEN] {
         let mut bytes = [0_u8; WIRE_PROCESS_RECORD_LEN];
         bytes[0..4].copy_from_slice(b"NMT1");
-        bytes[4] = VERSION_V3;
+        bytes[4] = VERSION;
         bytes[KIND_OFFSET] = KIND_PROCESS_EXIT;
         bytes[8..12].copy_from_slice(&4242_u32.to_le_bytes());
         bytes[12..20].copy_from_slice(&123_u64.to_le_bytes());
@@ -501,21 +501,20 @@ mod tests {
         #[test]
         fn mutated_records_never_panic(
             edits in proptest::collection::vec((any::<usize>(), any::<u8>()), 0..8),
-            keep in 0_usize..=WIRE_RECORD_LEN_V3,
+            keep in 0_usize..=WIRE_RECORD_LEN,
         ) {
-            let _ = WireFlowRecord::decode(&mutate(fixture_v3(7, 2).to_vec(), &edits, keep));
+            let _ = WireFlowRecord::decode(&mutate(flow_fixture(7).to_vec(), &edits, keep));
             let _ = WireRecord::decode(&mutate(process_fixture().to_vec(), &edits, keep));
         }
 
         #[test]
-        fn version_three_fields_round_trip(
+        fn flow_fields_round_trip(
             pid in any::<u32>(),
             byte_count in any::<u64>(),
             local_port in any::<u16>(),
             cookie in 1_u64..,
-            if_index in 1_u32..,
         ) {
-            let mut bytes = fixture_v3(cookie, if_index);
+            let mut bytes = flow_fixture(cookie);
             bytes[8..12].copy_from_slice(&pid.to_le_bytes());
             bytes[20..28].copy_from_slice(&byte_count.to_le_bytes());
             bytes[28..30].copy_from_slice(&local_port.to_be_bytes());
@@ -524,7 +523,6 @@ mod tests {
             prop_assert_eq!(record.byte_count, byte_count);
             prop_assert_eq!(record.key.local_port, local_port);
             prop_assert_eq!(record.cookie, Some(cookie));
-            prop_assert_eq!(record.if_index, Some(if_index));
         }
     }
 
@@ -536,9 +534,10 @@ mod tests {
             WireRecord::Process(WireProcessRecord {
                 kind: WireProcessKind::Exit,
                 pid: 4242,
-                timestamp: 123,
                 start_boottime_ns: 9_000_000_000,
                 name: "curl".to_owned(),
+                executable: None,
+                interp: String::new(),
             })
         );
         let mut exec = process_fixture();
@@ -552,10 +551,56 @@ mod tests {
         ));
     }
 
+    /// Version 4's exec record: the program's file, and the path exec was given.
+    #[test]
+    fn an_exec_record_names_the_programs_file_and_path() {
+        let mut bytes = process_fixture();
+        bytes[KIND_OFFSET] = KIND_PROCESS_EXEC;
+        bytes[44..52].copy_from_slice(&4_026_531_841_u64.to_le_bytes());
+        bytes[52..60].copy_from_slice(&((8_u64 << 20) | 1).to_le_bytes());
+        bytes[60..68].copy_from_slice(&1_234_567_u64.to_le_bytes());
+        bytes[68..83].copy_from_slice(b"/usr/bin/curl\0x");
+        let WireRecord::Process(record) = WireRecord::decode(&bytes).expect("exec record") else {
+            panic!("an exec kind decodes as a process record");
+        };
+        assert_eq!(record.kind, WireProcessKind::Exec);
+        assert_eq!(
+            record.executable,
+            Some(ExecutableFile {
+                mnt_ns: 4_026_531_841,
+                dev: (8 << 20) | 1,
+                ino: 1_234_567,
+            })
+        );
+        assert_eq!(record.interp, "/usr/bin/curl");
+    }
+
+    /// The kernel cuts the path exec was given to 255 bytes, so one that long may be part
+    /// of a path, which names another file or none; and a path that is not UTF-8 cannot
+    /// be told from its lossy decoding. Neither is decoded.
+    #[test]
+    fn an_exec_path_that_may_be_cut_or_is_not_utf8_is_left_empty() {
+        let interp = |path: &[u8]| {
+            let mut bytes = process_fixture();
+            bytes[KIND_OFFSET] = KIND_PROCESS_EXEC;
+            bytes[68..].fill(0);
+            bytes[68..68 + path.len()].copy_from_slice(path);
+            let WireRecord::Process(record) = WireRecord::decode(&bytes).expect("exec record")
+            else {
+                panic!("an exec kind decodes as a process record");
+            };
+            record.interp
+        };
+        assert_eq!(interp(&[b'a'; 254]).len(), 254);
+        assert_eq!(interp(&[b'a'; 255]), "");
+        assert_eq!(interp(&[b'a'; 256]), "");
+        assert_eq!(interp(b"/usr/bin/caf\xe9"), "");
+    }
+
     #[test]
     fn a_process_name_filling_its_field_needs_no_terminator() {
         let mut bytes = process_fixture();
-        bytes[PROCESS_NAME_OFFSET..].copy_from_slice(b"0123456789abcdef");
+        bytes[PROCESS_NAME_OFFSET..PROCESS_NAME_OFFSET + 16].copy_from_slice(b"0123456789abcdef");
         let WireRecord::Process(record) = WireRecord::decode(&bytes).expect("process record")
         else {
             panic!("a process kind decodes as a process record");
@@ -567,20 +612,17 @@ mod tests {
     fn a_process_record_of_the_wrong_length_or_version_is_rejected() {
         assert_eq!(
             WireRecord::decode(&process_fixture()[..WIRE_PROCESS_RECORD_LEN - 1]),
-            Err(WireRecordError::Length { actual: 43 })
+            Err(WireRecordError::Length { actual: 323 })
         );
         let mut older = process_fixture();
-        older[4] = VERSION_V2;
-        assert_eq!(
-            WireRecord::decode(&older),
-            Err(WireRecordError::Version(VERSION_V2))
-        );
+        older[4] = 2;
+        assert_eq!(WireRecord::decode(&older), Err(WireRecordError::Version(2)));
         // The flow decoder does not know the kind and says so.
         assert_eq!(
-            WireFlowRecord::decode(&fixture_v3(1, 1)).map(|record| record.kind),
+            WireFlowRecord::decode(&flow_fixture(1)).map(|record| record.kind),
             Ok(WireFlowKind::Sent)
         );
-        let mut flow_sized = fixture_v3(1, 1);
+        let mut flow_sized = flow_fixture(1);
         flow_sized[KIND_OFFSET] = KIND_PROCESS_EXIT;
         assert_eq!(
             WireFlowRecord::decode(&flow_sized),
@@ -591,15 +633,15 @@ mod tests {
     #[test]
     fn a_flow_record_decodes_as_a_flow() {
         assert_eq!(
-            WireRecord::decode(&fixture_v3(7, 3)),
-            WireFlowRecord::decode(&fixture_v3(7, 3)).map(WireRecord::Flow)
+            WireRecord::decode(&flow_fixture(7)),
+            WireFlowRecord::decode(&flow_fixture(7)).map(WireRecord::Flow)
         );
     }
 
     /// An owner is known at connect or accept, before the flow carries a byte.
     #[test]
     fn an_owner_record_with_a_cookie_names_the_owner_of_a_tracked_flow() {
-        let mut bytes = fixture_v3(7, 0);
+        let mut bytes = flow_fixture(7);
         bytes[KIND_OFFSET] = 5;
         let record = WireFlowRecord::decode(&bytes).expect("owner record");
         assert_eq!(record.kind, WireFlowKind::Owner);
@@ -609,27 +651,49 @@ mod tests {
             Some(BackendEvent::CookieResolved {
                 key: record.key,
                 pid: 42,
-                cookie: SocketCookie {
+                unknown: None,
+                cookie: Some(SocketCookie {
                     value: 7,
                     source: CookieSource::LinuxSockCookie,
-                },
+                }),
                 timestamp: 9,
             })
         );
+    }
 
-        let mut without_cookie = fixture_v3(0, 0);
+    /// A kernel that assigns no cookie (before 5.12) still names the owner at connect,
+    /// accept or send: an accepted connection's open carries none (L7).
+    #[test]
+    fn an_owner_record_without_a_cookie_still_names_the_owner() {
+        let mut without_cookie = flow_fixture(0);
         without_cookie[KIND_OFFSET] = 5;
         let record = WireFlowRecord::decode(&without_cookie).expect("owner record");
         assert_eq!(
             record.backend_event(9),
-            None,
-            "without the socket's identity an owner record cannot enrich a flow"
+            Some(BackendEvent::CookieResolved {
+                key: record.key,
+                pid: 42,
+                unknown: None,
+                cookie: None,
+                timestamp: 9,
+            })
         );
+    }
+
+    /// An owner record that names neither an owner nor a cookie says nothing, so it
+    /// becomes no event.
+    #[test]
+    fn an_owner_record_naming_nothing_is_no_event() {
+        let mut bytes = flow_fixture(0);
+        bytes[KIND_OFFSET] = 5;
+        bytes[8..12].copy_from_slice(&0_u32.to_le_bytes());
+        let record = WireFlowRecord::decode(&bytes).expect("owner record");
+        assert_eq!(record.backend_event(9), None);
     }
 
     #[test]
     fn decodes_golden_ipv4_record() {
-        let record = WireFlowRecord::decode(&fixture()).expect("valid fixture");
+        let record = WireFlowRecord::decode(&flow_fixture(0)).expect("valid fixture");
         assert_eq!(record.kind, WireFlowKind::Sent);
         assert_eq!(record.pid, 42);
         assert_eq!(record.key.local_port, 50_000);
@@ -643,30 +707,84 @@ mod tests {
         );
     }
 
+    /// What an object built before version 5 writes: before version 3, the same fields in
+    /// a shorter flow record; at versions 3 and 4, a flow record of today's length.
     #[test]
-    fn version_one_records_still_decode_without_a_cookie() {
-        let record = WireFlowRecord::decode(&fixture()).expect("v1 fixture");
-        assert_eq!(record.cookie, None);
+    fn records_of_an_older_version_are_rejected_at_their_own_length() {
+        for (version, length) in [(1, 64), (2, 72), (3, WIRE_RECORD_LEN), (4, WIRE_RECORD_LEN)] {
+            let mut bytes = flow_fixture(7);
+            bytes[4] = version;
+            assert_eq!(
+                WireFlowRecord::decode(&bytes[..length]),
+                Err(WireRecordError::Version(version))
+            );
+            assert_eq!(
+                WireRecord::decode(&bytes[..length]),
+                Err(WireRecordError::Version(version))
+            );
+        }
     }
 
+    /// Flags the decoder does not know, and the reserved bytes after the flags, are not read.
     #[test]
-    fn version_two_records_carry_a_cookie() {
-        let record = WireFlowRecord::decode(&fixture_v2(0xdead_beef)).expect("v2 fixture");
-        assert_eq!(record.cookie, Some(0xdead_beef));
-        assert_eq!(record.pid, 42, "shared fields keep their v1 offsets");
-        assert_eq!(record.key.local_port, 50_000);
-    }
-
-    #[test]
-    fn version_three_records_carry_an_interface_index() {
-        let record = WireFlowRecord::decode(&fixture_v3(7, 3)).expect("v3 fixture");
+    fn flow_records_ignore_unknown_flags_and_the_reserved_bytes() {
+        let mut bytes = flow_fixture(7);
+        bytes[FLAGS_OFFSET..].copy_from_slice(&[0xfe, 1, 2, 3]);
+        let record = WireFlowRecord::decode(&bytes).expect("flow fixture");
         assert_eq!(record.cookie, Some(7));
-        assert_eq!(record.if_index, Some(3));
+        assert_eq!(Ok(record), WireFlowRecord::decode(&flow_fixture(7)));
+        // Without a PID, only the outside-namespace bit gives a reason, whatever else is set.
+        bytes[8..12].copy_from_slice(&0_u32.to_le_bytes());
+        for (flags, unknown) in [(0xfe, None), (0xff, Some(UnknownCause::OutsideNamespace))] {
+            bytes[FLAGS_OFFSET] = flags;
+            let record = WireFlowRecord::decode(&bytes).expect("flow fixture");
+            assert_eq!(record.unknown, unknown, "{flags:#x}");
+        }
+    }
+
+    /// A record whose process is outside the loader's PID namespace names no PID, and says
+    /// why: a byte record and an owner record both carry the reason, and an owner record
+    /// that gives only the reason still says something.
+    #[test]
+    fn a_record_made_outside_the_loaders_namespace_says_so() {
+        let outside = Some(UnknownCause::OutsideNamespace);
+        let mut bytes = flow_fixture(0);
+        bytes[8..12].copy_from_slice(&0_u32.to_le_bytes());
+        bytes[FLAGS_OFFSET] = FLAG_OUTSIDE_NAMESPACE;
+        let record = WireFlowRecord::decode(&bytes).expect("byte record");
+        assert!(matches!(
+            record.backend_event(9),
+            Some(BackendEvent::Bytes { pid: 0, unknown, .. }) if unknown == outside
+        ));
+        bytes[KIND_OFFSET] = 5;
+        let record = WireFlowRecord::decode(&bytes).expect("owner record");
+        assert_eq!(
+            record.backend_event(9),
+            Some(BackendEvent::CookieResolved {
+                key: record.key,
+                pid: 0,
+                unknown: outside,
+                cookie: None,
+                timestamp: 9,
+            })
+        );
+        // A record that names a PID needs no reason.
+        let mut named = flow_fixture(0);
+        named[FLAGS_OFFSET] = FLAG_OUTSIDE_NAMESPACE;
+        let record = WireFlowRecord::decode(&named).expect("byte record");
+        assert!(matches!(
+            record.backend_event(9),
+            Some(BackendEvent::Bytes {
+                pid: 42,
+                unknown: None,
+                ..
+            })
+        ));
     }
 
     #[test]
     fn a_zero_cookie_means_unavailable() {
-        let record = WireFlowRecord::decode(&fixture_v2(0)).expect("v2 fixture");
+        let record = WireFlowRecord::decode(&flow_fixture(0)).expect("flow fixture");
         assert_eq!(
             record.cookie, None,
             "a socket without a cookie must degrade, not report cookie zero"
@@ -674,68 +792,37 @@ mod tests {
     }
 
     #[test]
-    fn a_version_two_length_record_claiming_version_one_is_rejected() {
-        let mut bytes = fixture_v2(7);
-        bytes[4] = VERSION_V1;
-        assert!(matches!(
-            WireFlowRecord::decode(&bytes),
-            Err(WireRecordError::Length { actual: 72 })
-        ));
-    }
-
-    #[test]
     fn unknown_versions_are_rejected() {
-        let mut bytes = fixture_v2(7);
-        bytes[4] = 4;
+        let mut bytes = flow_fixture(7);
+        bytes[4] = 6;
         assert_eq!(
             WireFlowRecord::decode(&bytes),
-            Err(WireRecordError::Version(4))
+            Err(WireRecordError::Version(6))
         );
     }
 
     #[test]
     fn every_truncated_length_is_rejected_without_panic() {
-        let v1 = fixture();
-        for length in 0..WIRE_RECORD_LEN_V1 {
+        let record = flow_fixture(7);
+        for length in 0..WIRE_RECORD_LEN {
             assert!(matches!(
-                WireFlowRecord::decode(&v1[..length]),
+                WireFlowRecord::decode(&record[..length]),
                 Err(WireRecordError::Length { actual }) if actual == length
             ));
-        }
-        let v2 = fixture_v2(7);
-        for length in 0..WIRE_RECORD_LEN_V2 {
-            assert!(matches!(
-                WireFlowRecord::decode(&v2[..length]),
-                Err(WireRecordError::Length { actual }) if actual == length
-            ));
-        }
-    }
-
-    #[test]
-    fn arbitrary_records_never_panic() {
-        let mut state = 0x9e37_79b9_u32;
-        for _ in 0..10_000 {
-            let mut bytes = [0_u8; WIRE_RECORD_LEN_V3];
-            for byte in &mut bytes {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                *byte = state.to_le_bytes()[0];
-            }
-            let _ = WireFlowRecord::decode(&bytes);
-            let _ = WireFlowRecord::decode(&bytes[..WIRE_RECORD_LEN_V1]);
         }
     }
 
     fn sample_record(kind: WireFlowKind, cookie: Option<u64>) -> WireFlowRecord {
         WireFlowRecord {
             kind,
-            key: WireFlowRecord::decode(&fixture()).expect("fixture").key,
+            key: WireFlowRecord::decode(&flow_fixture(0))
+                .expect("fixture")
+                .key,
             pid: 42,
             timestamp: 123,
             byte_count: 999,
             cookie,
-            if_index: None,
+            unknown: None,
         }
     }
 
@@ -746,30 +833,28 @@ mod tests {
             source: CookieSource::LinuxSockCookie,
         };
         assert_eq!(
-            sample_record(WireFlowKind::Open, Some(7)).backend_events(50),
-            vec![BackendEvent::Opened {
+            sample_record(WireFlowKind::Open, Some(7)).backend_event(50),
+            Some(BackendEvent::Opened {
                 key: sample_record(WireFlowKind::Open, Some(7)).key,
                 pid: 42,
+                unknown: None,
                 cookie: Some(cookie),
                 timestamp: 50,
-                if_index: None,
-            }]
+                start_key: 0,
+            })
         );
     }
 
     #[test]
     fn a_finishing_record_reports_the_flow_finishing() {
-        let mut bytes = fixture();
+        let mut bytes = flow_fixture(0);
         bytes[5] = KIND_FLOW_FINISHING;
         let record = WireFlowRecord::decode(&bytes).expect("finishing record");
         assert_eq!(record.kind, WireFlowKind::Finishing);
         assert_eq!(record.byte_delta(), None);
         assert_eq!(
-            record.backend_events(50),
-            vec![BackendEvent::Finishing {
-                key: record.key,
-                timestamp: 50,
-            }]
+            record.backend_event(50),
+            Some(BackendEvent::Finishing { key: record.key })
         );
     }
 
@@ -778,38 +863,36 @@ mod tests {
         let mut record = sample_record(WireFlowKind::Close, None);
         record.key.protocol = Protocol::Udp;
         assert_eq!(
-            record.backend_events(50),
-            vec![BackendEvent::LocalEndpointClosed {
+            record.backend_event(50),
+            Some(BackendEvent::LocalEndpointClosed {
                 protocol: Protocol::Udp,
                 local_addr: record.key.local_addr,
                 local_port: record.key.local_port,
                 cookie: None,
-                timestamp: 50,
-            }]
+            })
         );
     }
 
     #[test]
     fn byte_records_carry_cookies_on_the_observation() {
         let record = sample_record(WireFlowKind::Sent, Some(9));
-        let events = record.backend_events(50);
-        assert_eq!(events.len(), 1);
         assert!(matches!(
-            events[0],
-            BackendEvent::Bytes {
+            record.backend_event(50),
+            Some(BackendEvent::Bytes {
                 cookie: Some(SocketCookie {
                     value: 9,
                     source: CookieSource::LinuxSockCookie
                 }),
                 ..
-            }
+            })
         ));
     }
 
     #[test]
     fn byte_records_without_cookies_do_not_emit_identity() {
-        let events = sample_record(WireFlowKind::Received, None).backend_events(50);
-        assert_eq!(events.len(), 1);
-        assert!(matches!(events[0], BackendEvent::Bytes { .. }));
+        assert!(matches!(
+            sample_record(WireFlowKind::Received, None).backend_event(50),
+            Some(BackendEvent::Bytes { cookie: None, .. })
+        ));
     }
 }

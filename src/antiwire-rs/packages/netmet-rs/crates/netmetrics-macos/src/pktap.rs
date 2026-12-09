@@ -1,4 +1,5 @@
-use netmetrics_core::{ByteDelta, FlowKey, Protocol, locate_transport};
+use netmetrics_core::{ByteDelta, DNS_PORT, FlowKey, Protocol, locate_transport};
+use netmetrics_sys::c_str_lossy;
 use std::borrow::Cow;
 use std::net::IpAddr;
 
@@ -6,11 +7,30 @@ const PKTAP_MIN_HEADER: usize = 108;
 /// Offset of `pth_flowid` in `struct pktap_header` (XNU's `bsd/net/pktap.h`), the first
 /// field after those every header has.
 const PTH_FLOWID_OFFSET: usize = 108;
+/// Offset of `pth_type_next`, what follows the header.
+const PTH_TYPE_NEXT_OFFSET: usize = 4;
+/// `PTH_TYPE_PACKET`: a captured packet follows. `pktap_bpf_tap` in XNU's
+/// `bsd/net/pktap.c` writes it in every header it hands BPF.
+const PTH_TYPE_PACKET: u32 = 1;
+/// Offset of `pth_comm`, the name of the process behind the packet.
+const PTH_COMM_OFFSET: usize = 56;
+/// Offset of `pth_ecomm`, the name of the process a delegated socket acts for.
+const PTH_ECOMM_OFFSET: usize = 88;
+/// The length of `pth_comm` and `pth_ecomm`: `MAXCOMLEN + 1`, with `MAXCOMLEN` 16 in
+/// `bsd/sys/param.h`. The bytes after each are other fields (`pth_ipproto`,
+/// `pth_trace_tag`, and padding), not more of the name.
+const COMMAND_LEN: usize = 17;
 const DLT_NULL: u32 = 0;
 const DLT_EN10MB: u32 = 1;
 const DLT_RAW: u32 = 12;
 const PTH_FLAG_DIR_IN: u32 = 1;
 const PTH_FLAG_DIR_OUT: u32 = 2;
+/// `PTH_FLAG_PROC_DELEGATED`: the socket acts for another process, which `pth_epid` and
+/// `pth_ecomm` name.
+const PTH_FLAG_PROC_DELEGATED: u32 = 4;
+/// `PTH_FLAG_V2_HDR`: the header is a `struct pktap_v2_hdr`, whose fields are not at the
+/// offsets read here.
+const PTH_FLAG_V2_HDR: u32 = 0x0008_0000;
 
 /// `PKTP_CMD_FILTER_SET` in XNU's `bsd/net/pktap.h`.
 #[cfg(target_os = "macos")]
@@ -87,47 +107,46 @@ impl TcpFlags {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct PktapPacket<'a> {
-    pub key: FlowKey,
+    pub(crate) key: FlowKey,
     /// The process the packet is attributed to: the one its socket acts for when the
     /// socket is delegated, otherwise the socket's own.
-    pub pid: u32,
+    pub(crate) pid: u32,
     /// The process whose socket carried the packet, when it did so on behalf of `pid`.
     /// mDNSResponder sends every lookup this way, for the application that asked.
-    pub acting_pid: Option<u32>,
+    pub(crate) acting_pid: Option<u32>,
     /// The name of `pid`'s process (`comm`), empty when the header names none. It is all
     /// the header says about the process: `macos.rs` reads the rest while it still runs.
-    /// Borrowed from the frame, as `ifname` is, so decoding a packet allocates nothing.
-    pub command: Cow<'a, str>,
+    /// Borrowed from the frame, so decoding a packet allocates nothing.
+    pub(crate) command: Cow<'a, str>,
     /// The kernel's ID for the socket the packet belongs to, when the header carries one.
     /// `pktap_fill_proc_info` writes it for packets a socket sends, from the socket's
     /// `inp_flowhash`: a random number allocated per socket, unique among open sockets
     /// (`inp_calc_flowhash` in `bsd/netinet/in_pcb.c`).
-    pub flow_id: Option<u32>,
-    pub delta: ByteDelta,
+    pub(crate) flow_id: Option<u32>,
+    pub(crate) delta: ByteDelta,
     /// Whether this host sent the packet.
-    pub outbound: bool,
+    pub(crate) outbound: bool,
     /// The control bits of a TCP segment. A UDP datagram has none.
-    pub tcp_flags: Option<TcpFlags>,
-    pub ifname: Cow<'a, str>,
+    pub(crate) tcp_flags: Option<TcpFlags>,
     /// The packet from its IP header, when it is to or from port 53.
-    pub dns: Option<&'a [u8]>,
+    pub(crate) dns: Option<&'a [u8]>,
 }
 
 pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
-    if frame.len() < PKTAP_MIN_HEADER {
-        return None;
-    }
     let header_len = read_u32(frame, 0)? as usize;
     let dlt = read_u32(frame, 8)?;
-    let ifname = c_string(&frame[12..36]);
     let flags = read_u32(frame, 36)?;
     let pre_len = read_u32(frame, 44)? as usize;
     let post_len = read_u32(frame, 48)? as usize;
     let pid = read_i32(frame, 52)?;
-    let command = c_string(&frame[56..76]);
+    let command = c_str_lossy(chunk_at::<COMMAND_LEN>(frame, PTH_COMM_OFFSET)?);
     let effective_pid = read_i32(frame, 84)?;
-    let effective_command = c_string(&frame[88..108]);
+    let effective_command = c_str_lossy(chunk_at::<COMMAND_LEN>(frame, PTH_ECOMM_OFFSET)?);
+    // Anything but a version-one header before a packet is not what the offsets read
+    // here describe.
     if header_len < PKTAP_MIN_HEADER
+        || read_u32(frame, PTH_TYPE_NEXT_OFFSET)? != PTH_TYPE_PACKET
+        || flags & PTH_FLAG_V2_HDR != 0
         || header_len.checked_add(pre_len)?.checked_add(post_len)? > frame.len()
     {
         return None;
@@ -138,7 +157,7 @@ pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
     // hands BPF the frame from its start and, for lo0, stashes the 4-byte protocol word
     // there and counts it in the pre-length; tcpdump's print-pktap.c passes the bytes after
     // `pth_length` straight to the link-type printer.
-    let packet = &frame[header_len..packet_end];
+    let packet = frame.get(header_len..packet_end)?;
     let inbound = match (flags & PTH_FLAG_DIR_IN != 0, flags & PTH_FLAG_DIR_OUT != 0) {
         (true, false) => true,
         (false, true) => false,
@@ -161,15 +180,14 @@ pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
         )
     };
     // `pktap_fill_proc_info` in XNU's `bsd/net/pktap.c` writes -1 for a PID it does not
-    // know, and fills `pth_epid` only for a delegated socket (`PTH_FLAG_PROC_DELEGATED`).
+    // know, and `pth_epid` names whom a socket acts for only beside
+    // `PTH_FLAG_PROC_DELEGATED`. A socket delegated to its own process acts for no other.
     let socket_pid = u32::try_from(pid).ok().filter(|pid| *pid != 0);
-    let delegate_pid = u32::try_from(effective_pid).ok().filter(|pid| *pid != 0);
+    let delegate_pid = u32::try_from(effective_pid).ok().filter(|delegate| {
+        flags & PTH_FLAG_PROC_DELEGATED != 0 && *delegate != 0 && socket_pid != Some(*delegate)
+    });
     let (pid, name, acting_pid) = match (delegate_pid, socket_pid) {
-        (Some(delegate), socket) => (
-            delegate,
-            effective_command,
-            socket.filter(|socket| *socket != delegate),
-        ),
+        (Some(delegate), socket) => (delegate, effective_command, socket),
         (None, Some(socket)) => (socket, command, None),
         (None, None) => (0, Cow::Borrowed(""), None),
     };
@@ -204,7 +222,6 @@ pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
                 received: 0,
             }
         },
-        ifname,
         dns,
     })
 }
@@ -226,13 +243,11 @@ fn decode_ip_packet(packet: &[u8], dlt: u32) -> Option<DecodedIp<'_>> {
         DLT_RAW => packet,
         DLT_NULL => packet.get(4..)?,
         DLT_EN10MB => {
-            if packet.len() < 14 {
-                return None;
-            }
-            let mut ether_type = u16::from_be_bytes(packet[12..14].try_into().ok()?);
+            let ether_type_at = |offset| Some(u16::from_be_bytes(*chunk_at(packet, offset)?));
+            let mut ether_type = ether_type_at(12)?;
             let mut offset = 14;
             if matches!(ether_type, 0x8100 | 0x88a8) {
-                ether_type = u16::from_be_bytes(packet.get(16..18)?.try_into().ok()?);
+                ether_type = ether_type_at(16)?;
                 offset = 18;
             }
             if !matches!(ether_type, 0x0800 | 0x86dd) {
@@ -243,26 +258,17 @@ fn decode_ip_packet(packet: &[u8], dlt: u32) -> Option<DecodedIp<'_>> {
         _ => return None,
     };
     let transport = locate_transport(ip)?;
-    let protocol = parse_protocol(transport.protocol)?;
-    let source_port = u16::from_be_bytes(
-        ip.get(transport.offset..transport.offset + 2)?
-            .try_into()
-            .ok()?,
-    );
-    let destination_port = u16::from_be_bytes(
-        ip.get(transport.offset + 2..transport.offset + 4)?
-            .try_into()
-            .ok()?,
-    );
+    let protocol = transport.protocol;
+    let segment = ip.get(transport.offset..transport.total_len)?;
+    let &[source_high, source_low, destination_high, destination_low] = segment.first_chunk()?;
+    let source_port = u16::from_be_bytes([source_high, source_low]);
+    let destination_port = u16::from_be_bytes([destination_high, destination_low]);
     // A TCP segment too short to hold its control bits is no segment.
     let tcp_flags = match protocol {
-        Protocol::Tcp => Some(TcpFlags::new(
-            *ip.get(..transport.total_len)?
-                .get(transport.offset + TcpFlags::HEADER_OFFSET)?,
-        )),
+        Protocol::Tcp => Some(TcpFlags::new(*segment.get(TcpFlags::HEADER_OFFSET)?)),
         Protocol::Udp => None,
     };
-    let dns = (source_port == 53 || destination_port == 53).then_some(ip);
+    let dns = (source_port == DNS_PORT || destination_port == DNS_PORT).then_some(ip);
     Some(DecodedIp {
         protocol,
         source: transport.source,
@@ -275,37 +281,82 @@ fn decode_ip_packet(packet: &[u8], dlt: u32) -> Option<DecodedIp<'_>> {
     })
 }
 
-fn parse_protocol(protocol: u8) -> Option<Protocol> {
-    match protocol {
-        6 => Some(Protocol::Tcp),
-        17 => Some(Protocol::Udp),
-        _ => None,
-    }
+/// The `N` bytes of `bytes` from `offset`.
+fn chunk_at<const N: usize>(bytes: &[u8], offset: usize) -> Option<&[u8; N]> {
+    bytes.get(offset..)?.first_chunk()
 }
 
 fn read_u32(bytes: &[u8], offset: usize) -> Option<u32> {
-    Some(u32::from_ne_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+    chunk_at(bytes, offset).copied().map(u32::from_ne_bytes)
 }
 
 fn read_i32(bytes: &[u8], offset: usize) -> Option<i32> {
-    Some(i32::from_ne_bytes(
-        bytes.get(offset..offset + 4)?.try_into().ok()?,
-    ))
+    chunk_at(bytes, offset).copied().map(i32::from_ne_bytes)
 }
 
-/// The text of a NUL-terminated field, borrowed unless it is not UTF-8.
-fn c_string(bytes: &[u8]) -> Cow<'_, str> {
-    let end = bytes
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(bytes.len());
-    String::from_utf8_lossy(&bytes[..end])
+/// PKTAP records as the kernel writes them, for the tests of this module and of the ones
+/// that read what it decodes.
+#[cfg(test)]
+pub(crate) mod frames {
+    use super::{
+        DLT_RAW, PKTAP_MIN_HEADER, PTH_FLAG_DIR_IN, PTH_FLAG_DIR_OUT, PTH_FLOWID_OFFSET,
+        PTH_TYPE_PACKET,
+    };
+
+    /// The process every record names.
+    pub(crate) const PID: u32 = 42;
+
+    /// A PKTAP record for `ip`, an IP packet sent by PID 42, `curl`, after the link header
+    /// `link_header` that `dlt` names, with the shortest header there is.
+    pub(crate) fn outgoing_record(dlt: u32, link_header: &[u8], ip: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0_u8; PKTAP_MIN_HEADER];
+        frame[0..4].copy_from_slice(
+            &u32::try_from(PKTAP_MIN_HEADER)
+                .expect("header length fits u32")
+                .to_ne_bytes(),
+        );
+        frame[4..8].copy_from_slice(&PTH_TYPE_PACKET.to_ne_bytes());
+        frame[8..12].copy_from_slice(&dlt.to_ne_bytes());
+        frame[36..40].copy_from_slice(&PTH_FLAG_DIR_OUT.to_ne_bytes());
+        frame[44..48].copy_from_slice(
+            &u32::try_from(link_header.len())
+                .expect("link header length fits u32")
+                .to_ne_bytes(),
+        );
+        frame[52..56].copy_from_slice(&i32::try_from(PID).expect("pid").to_ne_bytes());
+        frame[56..60].copy_from_slice(b"curl");
+        frame[84..88].copy_from_slice(&(-1_i32).to_ne_bytes());
+        frame.extend_from_slice(link_header);
+        frame.extend_from_slice(ip);
+        frame
+    }
+
+    /// A record of `ip`, an IP packet PID 42 sent, with no link header.
+    pub(crate) fn sent(ip: &[u8]) -> Vec<u8> {
+        outgoing_record(DLT_RAW, &[], ip)
+    }
+
+    /// A record of `ip`, an IP packet this host received for PID 42.
+    pub(crate) fn received(ip: &[u8]) -> Vec<u8> {
+        let mut frame = sent(ip);
+        frame[36..40].copy_from_slice(&PTH_FLAG_DIR_IN.to_ne_bytes());
+        frame
+    }
+
+    /// `frame` with the full header macOS writes, whose `pth_flowid` is `flow_id`.
+    pub(crate) fn with_flow_id(mut frame: Vec<u8>, flow_id: u32) -> Vec<u8> {
+        let full_header = 156_usize;
+        let mut rest = vec![0_u8; full_header - PKTAP_MIN_HEADER];
+        rest[PTH_FLOWID_OFFSET - PKTAP_MIN_HEADER..][..4].copy_from_slice(&flow_id.to_ne_bytes());
+        frame.splice(PKTAP_MIN_HEADER..PKTAP_MIN_HEADER, rest);
+        frame[0..4].copy_from_slice(&u32::try_from(full_header).expect("length").to_ne_bytes());
+        frame
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::frames::{outgoing_record, with_flow_id};
     use super::*;
     use netmetrics_core::test_support::{ipv4_tcp, ipv4_udp, mutate};
     use proptest::prelude::*;
@@ -346,29 +397,6 @@ mod tests {
     /// after the header, with `pth_frame_pre_length` counting the link header.
     fn outgoing_fixture(dlt: u32, link_header: &[u8]) -> Vec<u8> {
         outgoing_record(dlt, link_header, &ipv4_tcp(LOCAL, REMOTE, 0, 0, &[]))
-    }
-
-    /// A PKTAP record for `ip`, an IP packet sent by PID 42, `curl`.
-    fn outgoing_record(dlt: u32, link_header: &[u8], ip: &[u8]) -> Vec<u8> {
-        let mut frame = vec![0_u8; PKTAP_MIN_HEADER];
-        frame[0..4].copy_from_slice(
-            &u32::try_from(PKTAP_MIN_HEADER)
-                .expect("header length fits u32")
-                .to_ne_bytes(),
-        );
-        frame[8..12].copy_from_slice(&dlt.to_ne_bytes());
-        frame[36..40].copy_from_slice(&PTH_FLAG_DIR_OUT.to_ne_bytes());
-        frame[44..48].copy_from_slice(
-            &u32::try_from(link_header.len())
-                .expect("link header length fits u32")
-                .to_ne_bytes(),
-        );
-        frame[52..56].copy_from_slice(&42_i32.to_ne_bytes());
-        frame[56..60].copy_from_slice(b"curl");
-        frame[84..88].copy_from_slice(&(-1_i32).to_ne_bytes());
-        frame.extend_from_slice(link_header);
-        frame.extend_from_slice(ip);
-        frame
     }
 
     fn outgoing_ipv4_fixture() -> Vec<u8> {
@@ -452,12 +480,7 @@ mod tests {
     #[test]
     fn a_full_header_carries_the_flow_id_of_the_socket() {
         let ip = ipv4_tcp(LOCAL, REMOTE, 0, 0, &[]);
-        let mut frame = outgoing_record(DLT_RAW, &[], &ip);
-        let full_header = 156_usize;
-        let mut rest = vec![0_u8; full_header - PKTAP_MIN_HEADER];
-        rest[0..4].copy_from_slice(&0xfeed_beef_u32.to_ne_bytes());
-        frame.splice(PKTAP_MIN_HEADER..PKTAP_MIN_HEADER, rest);
-        frame[0..4].copy_from_slice(&u32::try_from(full_header).expect("length").to_ne_bytes());
+        let mut frame = with_flow_id(outgoing_record(DLT_RAW, &[], &ip), 0xfeed_beef);
         let packet = decode(&frame).expect("packet");
         assert_eq!(packet.flow_id, Some(0xfeed_beef));
         assert_eq!(
@@ -483,16 +506,75 @@ mod tests {
         assert!(packet.outbound);
     }
 
+    /// `frame`, delegated by the kernel to PID 77, `Safari`.
+    fn delegated_to_safari(mut frame: Vec<u8>) -> Vec<u8> {
+        frame[36..40].copy_from_slice(&(PTH_FLAG_DIR_OUT | PTH_FLAG_PROC_DELEGATED).to_ne_bytes());
+        frame[84..88].copy_from_slice(&77_i32.to_ne_bytes());
+        frame[88..94].copy_from_slice(b"Safari");
+        frame
+    }
+
     /// mDNSResponder's socket, delegated to the application whose lookup it carries.
     #[test]
     fn a_delegated_socket_names_the_process_it_acts_for_and_itself() {
-        let mut frame = outgoing_ipv4_fixture();
-        frame[84..88].copy_from_slice(&77_i32.to_ne_bytes());
-        frame[88..94].copy_from_slice(b"Safari");
+        let frame = delegated_to_safari(outgoing_ipv4_fixture());
         let packet = decode(&frame).expect("packet");
         assert_eq!(packet.pid, 77);
         assert_eq!(packet.acting_pid, Some(42));
         assert_eq!(packet.command, "Safari");
+    }
+
+    /// `pth_epid` and `pth_ecomm` say whom the socket acts for only when the kernel marks
+    /// it delegated. Without the flag they are not read.
+    #[test]
+    fn an_effective_pid_without_the_delegated_flag_is_not_read() {
+        let mut frame = delegated_to_safari(outgoing_ipv4_fixture());
+        frame[36..40].copy_from_slice(&PTH_FLAG_DIR_OUT.to_ne_bytes());
+        let packet = decode(&frame).expect("packet");
+        assert_eq!(packet.pid, 42);
+        assert_eq!(packet.acting_pid, None);
+        assert_eq!(packet.command, "curl");
+    }
+
+    /// A socket delegated to its own process acts for no one else: the packet is its own,
+    /// under the name its process carries.
+    #[test]
+    fn a_socket_delegated_to_its_own_process_is_not_delegated() {
+        let mut frame = delegated_to_safari(outgoing_ipv4_fixture());
+        frame[84..88].copy_from_slice(&42_i32.to_ne_bytes());
+        let packet = decode(&frame).expect("packet");
+        assert_eq!(packet.pid, 42);
+        assert_eq!(packet.acting_pid, None);
+        assert_eq!(packet.command, "curl");
+    }
+
+    /// A name that fills its field is read to the field's end, and the fields after it
+    /// (`pth_ipproto`, `pth_trace_tag`, and the padding after `pth_ecomm`) are not read as
+    /// more of it.
+    #[test]
+    fn a_name_that_fills_its_field_ends_with_the_field() {
+        let mut frame = outgoing_ipv4_fixture();
+        frame[56..73].copy_from_slice(b"seventeen-letters");
+        frame[73..76].copy_from_slice(&[6, 0xab, 0xcd]);
+        assert_eq!(decode(&frame).expect("packet").command, "seventeen-letters");
+
+        let mut frame = delegated_to_safari(frame);
+        frame[88..105].copy_from_slice(b"seventeen-letters");
+        frame[105..108].copy_from_slice(&[1, 2, 3]);
+        assert_eq!(decode(&frame).expect("packet").command, "seventeen-letters");
+    }
+
+    /// Only a version-one header before a captured packet is read: a header saying
+    /// something else follows, or that it is a version-two header, is refused.
+    #[test]
+    fn a_header_that_is_not_a_version_one_packet_header_is_refused() {
+        let mut frame = outgoing_ipv4_fixture();
+        frame[4..8].copy_from_slice(&0_u32.to_ne_bytes());
+        assert_eq!(decode(&frame), None, "PTH_TYPE_NONE");
+
+        let mut frame = outgoing_ipv4_fixture();
+        frame[36..40].copy_from_slice(&(PTH_FLAG_DIR_OUT | PTH_FLAG_V2_HDR).to_ne_bytes());
+        assert_eq!(decode(&frame), None, "PTH_FLAG_V2_HDR");
     }
 
     #[test]
@@ -533,10 +615,54 @@ mod tests {
         }
     }
 
+    /// The header's own length, the link header's and the trailer's, at offsets 0, 44 and
+    /// 48: each as large as a length can be, and one byte more than the record holds.
     #[test]
-    fn malformed_lengths_are_rejected() {
-        let mut fixture = outgoing_ipv4_fixture();
-        fixture[0..4].copy_from_slice(&u32::MAX.to_ne_bytes());
-        assert!(decode(&fixture).is_none());
+    fn lengths_that_overrun_the_record_are_rejected() {
+        let fixture = outgoing_ipv4_fixture();
+        let ip_len = u32::try_from(fixture.len() - PKTAP_MIN_HEADER).expect("length");
+        let header_len = u32::try_from(PKTAP_MIN_HEADER).expect("length");
+        for (offset, length) in [
+            (0, u32::MAX),
+            (0, header_len + ip_len + 1),
+            (44, u32::MAX),
+            (44, ip_len + 1),
+            (48, u32::MAX),
+            (48, ip_len + 1),
+        ] {
+            let mut frame = fixture.clone();
+            frame[offset..offset + 4].copy_from_slice(&length.to_ne_bytes());
+            assert_eq!(decode(&frame), None, "{length} at {offset}");
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_ip_packet_are_not_counted() {
+        let mut frame = outgoing_ipv4_fixture();
+        frame.extend([0xff; 8]);
+        assert_eq!(decode(&frame).expect("packet").delta.sent, 40);
+    }
+
+    #[test]
+    fn a_tcp_segment_cut_before_its_control_bits_is_rejected() {
+        let mut ip = ipv4_tcp(LOCAL, REMOTE, 0, 0, &[]);
+        // The ports and the sequence numbers, and no more.
+        ip.truncate(20 + 12);
+        ip[2..4].copy_from_slice(&32_u16.to_be_bytes());
+        assert_eq!(decode(&outgoing_record(DLT_RAW, &[], &ip)), None);
+    }
+
+    #[test]
+    fn a_vlan_tag_is_skipped_and_a_frame_cut_inside_one_is_rejected() {
+        let mut tagged = [0_u8; 18];
+        tagged[12..14].copy_from_slice(&0x8100_u16.to_be_bytes());
+        tagged[16..18].copy_from_slice(&0x0800_u16.to_be_bytes());
+        let frame = outgoing_fixture(DLT_EN10MB, &tagged);
+        assert_eq!(decode(&frame).expect("packet").key.remote_port, 443);
+
+        for len in [0, 13, 14, 17] {
+            let frame = outgoing_record(DLT_EN10MB, &tagged[..len], &[]);
+            assert_eq!(decode(&frame), None, "a link header of {len} bytes");
+        }
     }
 }
