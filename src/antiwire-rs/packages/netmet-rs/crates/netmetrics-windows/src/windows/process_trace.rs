@@ -17,6 +17,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{DegradeReason, ProcessIdentity, ProcessInfo};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
+use std::time::{Duration, Instant};
 use windows::core::GUID;
 
 /// Microsoft-Windows-Kernel-Process.
@@ -49,13 +50,66 @@ pub(super) fn start(name: &str, sink: &EventSink) -> Result<FlushedTrace, Backen
             "netmetrics-etw-process-image",
         )
     })?;
+    request_rundown(name, sink);
+    Ok(FlushedTrace::new(trace, name, &PROCESS_EVENTS))
+}
+
+/// Asks the process session named `name` for its rundown of the running processes, and
+/// reports a refusal as the source `windows-process-rundown` unavailable.
+pub(super) fn request_rundown(name: &str, sink: &EventSink) {
     if let Err(status) = capture_state(name, &PROCESS_GUID, PROCESS_LEVEL, PROCESS_KEYWORD) {
         sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
             source: "windows-process-rundown".to_owned(),
             detail: format!("the rundown of running processes was refused: Win32 error {status}"),
         }));
     }
-    Ok(FlushedTrace::new(trace, name, &PROCESS_EVENTS))
+}
+
+/// The shortest time between two rundowns asked for after a loss. A rundown names every
+/// running process, a few hundred events, so one asked for while the collector is behind can
+/// lose events of its own; that asks for another, this long after.
+const RESYNC_INTERVAL: Duration = Duration::from_secs(5);
+
+/// When the process session is asked for its rundown again: after the collector's queue had
+/// no room for a lifecycle event, or the session lost events of its own, as either may have
+/// been a start or a stop. The rundown names each running process as a start does, so a
+/// process whose start was lost is learned while it runs, and its flows renamed for it.
+pub(super) struct Resync {
+    /// The sink's lifecycle drops ([`EventSink::lifecycle_dropped`]) when last noted.
+    lost: u64,
+    /// Whether a loss was noted since the last rundown asked for.
+    wanted: bool,
+    asked_at: Option<Instant>,
+}
+
+impl Resync {
+    /// Starts counting from the sink's lifecycle drops `lost` so far.
+    pub(super) fn new(lost: u64) -> Self {
+        Self {
+            lost,
+            wanted: false,
+            asked_at: None,
+        }
+    }
+
+    /// Notes the sink's lifecycle drops `lost` so far, and whether the session reported
+    /// events it lost since the last note, and returns whether to ask for a rundown at `now`:
+    /// a loss was noted since the last one, and that was [`RESYNC_INTERVAL`] ago or more.
+    pub(super) fn due(&mut self, lost: u64, session_lost: bool, now: Instant) -> bool {
+        if lost != self.lost || session_lost {
+            self.lost = lost;
+            self.wanted = true;
+        }
+        let waited = self
+            .asked_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= RESYNC_INTERVAL);
+        if !self.wanted || !waited {
+            return false;
+        }
+        self.wanted = false;
+        self.asked_at = Some(now);
+        true
+    }
 }
 
 /// The process provider, with a callback that decodes its events into `sink`, spelling
@@ -314,6 +368,26 @@ mod tests {
             timestamp,
             lost_since,
         }
+    }
+
+    /// A rundown is asked for after a lifecycle event found no room, or the session lost
+    /// events, and not again until the interval has passed; a loss meanwhile is kept for
+    /// then.
+    #[test]
+    fn a_rundown_is_asked_for_after_a_loss_at_most_once_an_interval() {
+        let start = Instant::now();
+        let mut resync = Resync::new(7);
+        assert!(!resync.due(7, false, start), "nothing was lost");
+        assert!(resync.due(8, false, start), "the queue had no room");
+        assert!(!resync.due(8, false, start), "the loss was answered");
+        let soon = start + RESYNC_INTERVAL / 2;
+        assert!(!resync.due(8, true, soon), "too soon after the last");
+        assert!(
+            resync.due(8, false, start + RESYNC_INTERVAL),
+            "the loss was kept"
+        );
+        let later = start + RESYNC_INTERVAL * 3;
+        assert!(resync.due(8, true, later), "the session lost events");
     }
 
     /// Every event the session delivers, even one that decodes to nothing, is followed by
