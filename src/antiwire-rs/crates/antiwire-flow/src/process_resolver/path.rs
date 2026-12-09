@@ -179,6 +179,12 @@ pub fn is_unknown_placeholder(path: &str) -> bool {
     antiwire_policy::is_unknown_placeholder(path)
 }
 
+/// Returns true when `path` stands in for a flow with no owner, whether or not it names
+/// the protocol the flow speaks.
+pub fn is_no_owner_placeholder(path: &str) -> bool {
+    antiwire_policy::is_no_owner_placeholder(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

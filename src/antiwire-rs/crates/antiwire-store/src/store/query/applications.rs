@@ -1,6 +1,6 @@
 //! Application identity queries: version-family-keyed rows plus per-path history.
 
-use antiwire_policy::stable_identity;
+use antiwire_policy::{stable_identity, unowned_protocol_path};
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
 use time::OffsetDateTime;
@@ -217,16 +217,21 @@ impl crate::store::Store {
     /// During collection even an unreferenced row can have in-memory owners.
     /// Keep the reference check and deletion in a single atomic statement.
     pub(in crate::store) fn prune_startup_placeholders(&mut self) -> Result<()> {
+        // The stand-ins that name a protocol are matched by their shape, with the
+        // protocol's place taken by the `LIKE` wildcard.
         self.db.execute(
             "DELETE FROM applications
-             WHERE app_path COLLATE NOCASE IN (
-                 'Path unavailable', 'System / Elevated Process', 'Unknown (No Owner)',
-                 'Unknown (Exited)', 'Unknown (Access Denied)'
+             WHERE (
+                 app_path COLLATE NOCASE IN (
+                     'Path unavailable', 'System / Elevated Process', 'Unknown (No Owner)',
+                     'Unknown (Exited)', 'Unknown (Access Denied)'
+                 )
+                 OR app_path LIKE ?1
              )
              AND NOT EXISTS (
                  SELECT 1 FROM connection_logs WHERE app_id = applications.id
              )",
-            [],
+            [unowned_protocol_path("%")],
         )?;
         Ok(())
     }

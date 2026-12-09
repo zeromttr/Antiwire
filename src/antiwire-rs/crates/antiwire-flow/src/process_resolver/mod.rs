@@ -18,7 +18,9 @@ use path::{executable_name, is_trusted_process_path, normalize_process_name, pla
 #[cfg(any(windows, test))]
 pub(crate) use path::is_system_host_binary;
 pub(crate) use path::name_without_stray_suffix;
-pub use path::{is_recoverable_placeholder, is_synthetic_path, is_unknown_placeholder};
+pub use path::{
+    is_no_owner_placeholder, is_recoverable_placeholder, is_synthetic_path, is_unknown_placeholder,
+};
 
 /// A process's executable identity.
 ///
