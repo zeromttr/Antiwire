@@ -153,6 +153,7 @@ not push nightly tags by hand, and do not bump the version on `main` to a nightl
 
 - `scripts/release-channel.mjs` holds the channel rules and `nightly-version`. It has to agree
   with `antiwire-update/src/channel.rs`.
-- The `channel-beta` and `channel-nightly` releases are update feeds that CI rewrites. Never
-  delete or edit them.
+- The `feed-beta` and `feed-nightly` releases are update feeds that CI rewrites. Never delete
+  or edit them, and never create one while immutable releases is on (see the top of
+  `release.yml`).
 - The design is in `tasks/update-plan.md`, section 6.
