@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[cfg(test)]
+pub(super) mod fake_proc;
+#[cfg(test)]
 mod tests;
 
 /// What `/proc` says about a process, with the value that tells it from every other
@@ -26,6 +28,25 @@ pub(super) struct ProcessReading {
     /// reads a different `start_ts`, so whether two readings are of one process is
     /// decided on this value.
     pub(super) start_ticks: Option<u64>,
+}
+
+impl ProcessReading {
+    /// Whether this reading is of the process `known` was read from, by their starts in clock
+    /// ticks since boot, keeping `known`'s start time when it is. Read again, one process's
+    /// `identity.start_ts` can differ (see `start_ticks`), and that is no new process.
+    pub(super) fn keep_known_start(&mut self, known: &Self) -> bool {
+        let same = same_start(known.start_ticks, self.start_ticks) == Some(true);
+        if same {
+            self.identity.start_ts = known.identity.start_ts;
+        }
+        same
+    }
+}
+
+/// Whether two start times, in clock ticks since boot, belong to one process. `None`
+/// when either is unknown: nothing then says whether a PID was reused in between.
+pub(super) fn same_start(known: Option<u64>, seen: Option<u64>) -> Option<bool> {
+    Some(known? == seen?)
 }
 
 /// When the host booted, `btime` in `proc_stat(5)`, read at most once for a set of
@@ -84,9 +105,7 @@ pub(super) fn read_process(proc_root: &Path, pid: u32, boot: &BootTime) -> Optio
     // observation time: stamping "now" as the process start would both poison
     // PID-reuse validation downstream and let a later re-read displace the
     // real value in the process table.
-    let start_ticks = fs::read_to_string(root.join("stat"))
-        .ok()
-        .and_then(|stat| parse_proc_start_ticks(&stat));
+    let start_ticks = read_start_ticks(&root);
     Some(ProcessReading {
         identity: ProcessIdentity {
             executable,
@@ -99,6 +118,12 @@ pub(super) fn read_process(proc_root: &Path, pid: u32, boot: &BootTime) -> Optio
         },
         start_ticks,
     })
+}
+
+/// When the process at `process`, a `/proc/<pid>` directory, started, in clock ticks since
+/// boot: `None` when it is gone or its `stat` cannot be read.
+pub(super) fn read_start_ticks(process: &Path) -> Option<u64> {
+    parse_proc_start_ticks(&fs::read_to_string(process.join("stat")).ok()?)
 }
 
 /// The path of the program process `pid` runs, as its `/proc/<pid>/exe` link names it,

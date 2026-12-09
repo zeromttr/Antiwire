@@ -218,30 +218,31 @@ impl KnownFlows {
         let mut report = packet.delta;
         if let Phase::Handshake { mut held } = flow.phase {
             held.saturating_add_assign(packet.delta);
-            if packet
-                .tcp_flags
-                .is_some_and(|flags| !flags.past_handshake())
+            let established = packet.tcp_flags.is_none_or(TcpFlags::past_handshake);
+            // An announcement the queue has no room for is made with the next packet, and
+            // what the packets carried is held until then.
+            if !established
+                || !sink.emit(BackendEvent::Opened {
+                    key,
+                    pid: flow.pid,
+                    unknown: None,
+                    cookie: flow.cookie,
+                    timestamp,
+                    start_key: 0,
+                })
             {
                 flow.phase = Phase::Handshake { held };
                 return ByteDelta::default();
             }
             flow.phase = Phase::Open;
             report = held;
-            sink.emit(BackendEvent::Opened {
-                key,
-                pid: flow.pid,
-                unknown: None,
-                cookie: flow.cookie,
-                timestamp,
-                start_key: 0,
-            });
         }
         if flow.phase == Phase::Open
             && packet.outbound
             && packet.tcp_flags.is_some_and(TcpFlags::fin)
+            && sink.emit(BackendEvent::Finishing { key })
         {
             flow.phase = Phase::Finishing;
-            sink.emit(BackendEvent::Finishing { key });
         }
         report
     }
@@ -301,7 +302,8 @@ impl KnownFlows {
     /// flow the table no longer lists is closed. UDP flows come only from
     /// capture, and without packets nothing shows one has gone idle, so each stays open while
     /// its socket is bound. A flow the table still shows counts as seen now, so capture, once
-    /// back, measures its idleness from then.
+    /// back, measures its idleness from then. An announcement or close the queue has no room
+    /// for is made at the next poll.
     pub(crate) fn apply_snapshot(&mut self, table: &SocketTable, timestamp: u64, sink: &EventSink) {
         for (key, pid) in &table.connections {
             if self
@@ -312,16 +314,7 @@ impl KnownFlows {
                 continue;
             }
             let cookie = Some(SocketCookie::synthetic(*key, *pid, timestamp));
-            self.flows.insert(
-                *key,
-                KnownFlow {
-                    pid: *pid,
-                    cookie,
-                    phase: Phase::Open,
-                },
-                timestamp,
-            );
-            sink.emit(BackendEvent::Opened {
+            let announced = sink.emit(BackendEvent::Opened {
                 key: *key,
                 pid: *pid,
                 unknown: None,
@@ -329,6 +322,17 @@ impl KnownFlows {
                 timestamp,
                 start_key: 0,
             });
+            if announced {
+                self.flows.insert(
+                    *key,
+                    KnownFlow {
+                        pid: *pid,
+                        cookie,
+                        phase: Phase::Open,
+                    },
+                    timestamp,
+                );
+            }
         }
         self.close_where(timestamp, sink, |key, _, last_seen| {
             let listed = match key.protocol {
@@ -348,7 +352,8 @@ impl KnownFlows {
     }
 
     /// Removes each flow `gone` picks, and reports it closed if it was announced. `gone`
-    /// sees when each flow was last seen, and may change that for the flows it keeps.
+    /// sees when each flow was last seen, and may change that for the flows it keeps. A flow
+    /// whose close the queue has no room for is kept, for the next pass to close.
     fn close_where(
         &mut self,
         timestamp: u64,
@@ -356,15 +361,15 @@ impl KnownFlows {
         mut gone: impl FnMut(&FlowKey, &KnownFlow, &mut u64) -> bool,
     ) {
         self.flows.retain(|key, flow, last_seen| {
-            let closed = gone(key, flow, last_seen);
-            if closed && flow.announced() {
-                sink.emit(BackendEvent::Closed {
+            if !gone(key, flow, last_seen) {
+                return true;
+            }
+            flow.announced()
+                && !sink.emit(BackendEvent::Closed {
                     key: *key,
                     pid: 0,
                     timestamp,
-                });
-            }
-            !closed
+                })
         });
     }
 }
@@ -606,6 +611,59 @@ mod tests {
         let mut announced = opened(&events.try_iter().collect::<Vec<_>>());
         announced.sort();
         assert_eq!(announced, [pending, ending]);
+    }
+
+    /// Fills `sink`'s one slot, so the next event finds no room.
+    fn fill(sink: &EventSink) {
+        assert!(sink.emit(BackendEvent::Degraded(
+            netmetrics_core::DegradeReason::BufferOverflow { dropped: 1 }
+        )));
+    }
+
+    /// A connection whose announcement the queue had no room for is announced with its
+    /// next packet, with the bytes the first carried.
+    #[test]
+    fn an_announcement_the_queue_refused_is_made_with_the_next_packet() {
+        let (sink, events) = EventSink::channel(1);
+        let tcp = key(Protocol::Tcp, 50_000);
+        let mut flows = KnownFlows::new(8);
+        fill(&sink);
+        let first = flows.saw_packet(&data(tcp, Some(flow_id(tcp))), START, &sink);
+        let _ = events.try_iter().count();
+        let second = flows.saw_packet(&data(tcp, None), START + 1, &sink);
+        assert_eq!(first, ByteDelta::default());
+        assert_eq!(
+            second,
+            ByteDelta {
+                sent: 200,
+                received: 0
+            }
+        );
+        assert_eq!(opened(&events.try_iter().collect::<Vec<_>>()), [tcp]);
+    }
+
+    /// While capture is down, an announcement or close the queue had no room for is made
+    /// at the next poll, and none is made twice.
+    #[test]
+    fn the_snapshot_makes_what_the_queue_refused_at_the_next_poll() {
+        let (sink, events) = EventSink::channel(1);
+        let tcp = key(Protocol::Tcp, 50_000);
+        let mut flows = KnownFlows::new(8);
+        fill(&sink);
+        flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);
+        let _ = events.try_iter().count();
+        flows.apply_snapshot(&table(&[tcp], &[]), START + 1, &sink);
+        assert_eq!(opened(&events.try_iter().collect::<Vec<_>>()), [tcp]);
+        flows.apply_snapshot(&table(&[tcp], &[]), START + 2, &sink);
+        assert!(events.try_iter().next().is_none(), "announced once");
+
+        fill(&sink);
+        flows.apply_snapshot(&table(&[], &[]), START + 3, &sink);
+        let _ = events.try_iter().count();
+        flows.apply_snapshot(&table(&[], &[]), START + 4, &sink);
+        assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [tcp]);
+        flows.apply_snapshot(&table(&[], &[]), START + 5, &sink);
+        assert!(events.try_iter().next().is_none(), "closed once");
     }
 
     /// The flow ID capture reports for `key`'s socket.
