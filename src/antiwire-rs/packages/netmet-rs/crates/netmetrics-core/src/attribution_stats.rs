@@ -34,6 +34,15 @@ pub struct AttributionStats {
     /// Kernel events whose own user PID differed from the user owner TCPIP recorded for
     /// their flow (Windows only).
     pub user_pid_disagreements: u64,
+    /// UDP datagrams no source named an owner for whose local port several sockets were
+    /// bound to, so the socket table names no one of them (Windows only). Datagrams a
+    /// multicast group delivers to every listener are of this kind.
+    pub udp_unowned_shared_port: u64,
+    /// UDP datagrams no source named an owner for whose local port the socket table listed
+    /// no socket on when they were sent or received: the socket was closed before the
+    /// table was read, or the system sends without one, as its DHCP client does (Windows
+    /// only).
+    pub udp_unowned_unlisted: u64,
     /// Owner records dropped because their time could not be placed on the lookup clock
     /// (Linux and macOS; on Windows, TCPIP's UDP binds and closes, and the kernel events
     /// whose owners are looked up among them).
@@ -98,6 +107,10 @@ pub struct AttributionStats {
     /// bind's owner stays until a newer bind on the address or 120 seconds without a lookup
     /// (Windows only). Counted by event.
     pub udp_bound_closes_unbound: u64,
+    /// Lifecycle events a backend emitted that the collector's queue had no room for: a
+    /// flow's opening or close, a process's start or stop, or a report. Byte counts are not
+    /// among them; every event lost is in [`crate::DegradeReason::BufferOverflow`].
+    pub lifecycle_events_lost: u64,
     /// The longest a flow or DNS event was held before its owner settled or the limit ran
     /// out, in milliseconds (Windows only). A maximum, not a count.
     pub max_hold_ms: u64,
@@ -119,6 +132,10 @@ pub struct AttributionCounters {
     pub(crate) generation_corrected: AtomicU64,
     /// See [`AttributionStats::user_pid_disagreements`].
     pub user_pid_disagreements: AtomicU64,
+    /// See [`AttributionStats::udp_unowned_shared_port`].
+    pub udp_unowned_shared_port: AtomicU64,
+    /// See [`AttributionStats::udp_unowned_unlisted`].
+    pub udp_unowned_unlisted: AtomicU64,
     /// See [`AttributionStats::clock_drops`].
     pub clock_drops: AtomicU64,
     /// See [`AttributionStats::procfs_fd_scans`].
@@ -159,6 +176,8 @@ pub struct AttributionCounters {
     pub udp_closes_unbound: AtomicU64,
     /// See [`AttributionStats::udp_bound_closes_unbound`].
     pub udp_bound_closes_unbound: AtomicU64,
+    /// See [`AttributionStats::lifecycle_events_lost`].
+    pub lifecycle_events_lost: AtomicU64,
     max_hold_ms: AtomicU64,
 }
 
@@ -187,6 +206,8 @@ impl AttributionCounters {
             partial_filled: AtomicU64::new(0),
             generation_corrected: AtomicU64::new(0),
             user_pid_disagreements: AtomicU64::new(0),
+            udp_unowned_shared_port: AtomicU64::new(0),
+            udp_unowned_unlisted: AtomicU64::new(0),
             clock_drops: AtomicU64::new(0),
             procfs_fd_scans: AtomicU64::new(0),
             holds_settled: AtomicU64::new(0),
@@ -207,6 +228,7 @@ impl AttributionCounters {
             udp_bind_flushes: AtomicU64::new(0),
             udp_closes_unbound: AtomicU64::new(0),
             udp_bound_closes_unbound: AtomicU64::new(0),
+            lifecycle_events_lost: AtomicU64::new(0),
             max_hold_ms: AtomicU64::new(0),
         }
     }
@@ -252,6 +274,8 @@ impl AttributionCounters {
             partial_filled: load(&self.partial_filled),
             generation_corrected: load(&self.generation_corrected),
             user_pid_disagreements: load(&self.user_pid_disagreements),
+            udp_unowned_shared_port: load(&self.udp_unowned_shared_port),
+            udp_unowned_unlisted: load(&self.udp_unowned_unlisted),
             clock_drops: load(&self.clock_drops),
             procfs_fd_scans: load(&self.procfs_fd_scans),
             holds_settled: load(&self.holds_settled),
@@ -272,6 +296,7 @@ impl AttributionCounters {
             udp_bind_flushes: load(&self.udp_bind_flushes),
             udp_closes_unbound: load(&self.udp_closes_unbound),
             udp_bound_closes_unbound: load(&self.udp_bound_closes_unbound),
+            lifecycle_events_lost: load(&self.lifecycle_events_lost),
             max_hold_ms: load(&self.max_hold_ms),
         }
     }

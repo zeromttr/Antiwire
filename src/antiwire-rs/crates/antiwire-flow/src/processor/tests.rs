@@ -1098,11 +1098,60 @@ fn an_ownerless_dhcp_flow_is_not_folded_to_system() {
         &ownerless_meta(),
     );
 
-    assert_eq!((app_id, app_path.as_str(), app_name.as_str()), (0, "", ""));
+    // It is not `System`, and no application: it is the no-owner row of its protocol.
+    assert!(app_id > 0);
+    assert_eq!(
+        (app_path.as_str(), app_name.as_str()),
+        (
+            "Unknown (No Owner): DHCPv4 client",
+            "DHCPv4 client (no owner)"
+        )
+    );
+    assert!(crate::process_resolver::is_unknown_placeholder(&app_path));
+    assert!(crate::process_resolver::is_synthetic_path(&app_path));
 
     let after = processor.system_attribution_stats();
     assert!(after.matched > before.matched);
     assert!(after.no_rule > before.no_rule);
+}
+
+/// A datagram a LAN peer sent to the mDNS group is delivered to every listener on the
+/// port, so nothing owns it: it is filed under mDNS, as is the NTP query nothing names a
+/// sender for. An ownerless DNS query, or any other ownerless flow, stays unknown, and
+/// with attribution off nothing is filed by protocol.
+#[test]
+fn an_ownerless_flow_is_filed_under_the_system_protocol_it_speaks() {
+    let (_dir, _, _, _, processor) = system_test_fixture();
+    let udp = |local: &str, local_port, remote: &str, remote_port| FlowKey {
+        protocol: Protocol::Udp,
+        local_addr: local.parse().expect("local address"),
+        local_port,
+        remote_addr: remote.parse().expect("remote address"),
+        remote_port,
+    };
+    let filed = |enabled, key: &FlowKey| {
+        processor
+            .resolve_flow_app_inner(enabled, system_services::windows(), key, &ownerless_meta())
+            .1
+    };
+    let received_mdns = udp("224.0.0.251", 5353, "192.168.68.75", 5353);
+    assert_eq!(filed(true, &received_mdns), "Unknown (No Owner): mDNS");
+    assert_eq!(
+        filed(true, &udp("ff02::fb", 5353, "fe80::1", 5353)),
+        "Unknown (No Owner): mDNS"
+    );
+    assert_eq!(
+        filed(true, &udp("192.168.68.72", 53_493, "162.159.200.1", 123)),
+        "Unknown (No Owner): NTP"
+    );
+    for unknown in [
+        udp("192.168.68.72", 50_000, "192.168.68.1", 53),
+        udp("192.168.68.72", 50_000, "192.168.68.75", 5353),
+        udp("192.168.68.72", 50_000, "203.0.113.9", 4_000),
+    ] {
+        assert_eq!(filed(true, &unknown), "", "{unknown:?}");
+    }
+    assert_eq!(filed(false, &received_mdns), "");
 }
 
 #[tokio::test]

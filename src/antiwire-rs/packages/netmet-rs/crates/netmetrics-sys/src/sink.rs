@@ -1,17 +1,54 @@
-use crate::BackendEvent;
+use crate::{BackendEvent, StopFlag};
 use crossbeam_queue::ArrayQueue;
+use netmetrics_core::{ATTRIBUTION, AttributionCounters};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
+/// How long [`EventSink::emit_until_admitted`] waits between tries. The collector drains
+/// its queue at least this often while it keeps up.
+const RETRY_WAIT: Duration = Duration::from_millis(10);
+
 /// Non-blocking ingress handle used inside native callbacks.
 #[derive(Clone, Debug)]
 pub struct EventSink {
     channels: SinkChannels,
     dropped: Arc<AtomicU64>,
+    /// Lifecycle events the queue had no room for, of those `dropped` counts.
+    lifecycle_dropped: Arc<AtomicU64>,
     enabled: Option<Arc<AtomicBool>>,
+}
+
+/// Why an event was not queued.
+enum Refused {
+    /// Its class of the queue was full, so it may fit later.
+    Full(BackendEvent),
+    /// Nothing receives any more.
+    Disconnected(BackendEvent),
+    /// Its backend run was revoked.
+    Revoked,
+}
+
+/// Whether `event` is lifecycle, which has room of its own in the queue: anything but byte
+/// counts, DNS and socket bookkeeping. An owner's key is not lifecycle, but a new TCP flow
+/// without one may be held until it comes, and a data burst must not cost it.
+fn is_lifecycle(event: &BackendEvent) -> bool {
+    matches!(
+        event,
+        BackendEvent::Opened { .. }
+            | BackendEvent::OwnerKeyed { .. }
+            | BackendEvent::CookieResolved { .. }
+            | BackendEvent::Closed { .. }
+            | BackendEvent::Finishing { .. }
+            | BackendEvent::LocalEndpointClosed { .. }
+            | BackendEvent::ProcessStarted(_)
+            | BackendEvent::ProcessStopped { .. }
+            | BackendEvent::ProcessEventsReached { .. }
+            | BackendEvent::Degraded(_)
+            | BackendEvent::Restored { .. }
+    )
 }
 
 /// Revokes every clone of a backend-run event producer.
@@ -104,22 +141,7 @@ impl OrderedQueue {
     }
 
     fn push(&self, event: BackendEvent) -> Result<(), BackendEvent> {
-        // An owner's key is not lifecycle, but a new TCP flow without one may be held until
-        // it comes, and a data burst must not cost it.
-        let control = matches!(
-            event,
-            BackendEvent::Opened { .. }
-                | BackendEvent::OwnerKeyed { .. }
-                | BackendEvent::CookieResolved { .. }
-                | BackendEvent::Closed { .. }
-                | BackendEvent::Finishing { .. }
-                | BackendEvent::LocalEndpointClosed { .. }
-                | BackendEvent::ProcessStarted(_)
-                | BackendEvent::ProcessStopped { .. }
-                | BackendEvent::ProcessEventsReached { .. }
-                | BackendEvent::Degraded(_)
-                | BackendEvent::Restored { .. }
-        );
+        let control = is_lifecycle(&event);
         let class = self.class(control);
         if !class.try_reserve() {
             return Err(event);
@@ -189,6 +211,7 @@ impl EventSink {
         let sink = Self {
             channels: SinkChannels::Shared(sender),
             dropped: Arc::default(),
+            lifecycle_dropped: Arc::default(),
             enabled: None,
         };
         (sink, receiver)
@@ -216,6 +239,7 @@ impl EventSink {
                     consumer: thread::current(),
                 },
                 dropped,
+                lifecycle_dropped: Arc::default(),
                 enabled: None,
             },
             OrderedIngress { queue },
@@ -230,6 +254,7 @@ impl EventSink {
             Self {
                 channels: self.channels.clone(),
                 dropped: Arc::clone(&self.dropped),
+                lifecycle_dropped: Arc::clone(&self.lifecycle_dropped),
                 enabled: Some(Arc::clone(&enabled)),
             },
             EventGate(enabled),
@@ -244,32 +269,77 @@ impl EventSink {
     /// native source used.
     ///
     /// Returns `false` when the queue is full or disconnected.
-    pub fn emit(&self, mut event: BackendEvent) -> bool {
+    pub fn emit(&self, event: BackendEvent) -> bool {
+        match self.offer(event) {
+            Ok(()) => true,
+            Err(refused) => {
+                self.count(&refused);
+                false
+            }
+        }
+    }
+
+    /// [`Self::emit`], trying again every few milliseconds while the queue has no room for
+    /// `event`, until it is admitted, its backend run is revoked, or `stop` is requested.
+    /// Returns whether it was admitted.
+    ///
+    /// For a report whose loss would leave the consumer believing the wrong thing, such as
+    /// the start or the end of a fallback. Never from a native callback, which must not wait.
+    pub fn emit_until_admitted(&self, mut event: BackendEvent, stop: &StopFlag) -> bool {
+        loop {
+            match self.offer(event) {
+                Ok(()) => return true,
+                Err(Refused::Full(refused)) if !stop.is_stop_requested() => {
+                    stop.wait_timeout(RETRY_WAIT);
+                    event = refused;
+                }
+                Err(refused) => {
+                    self.count(&refused);
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Lifecycle events emitted through this sink, or any sink of the same queue, that the
+    /// queue had no room for. A backend that sees this grow knows that a start, a stop, an
+    /// opening or a close may be missing, and can read its source again.
+    pub fn lifecycle_dropped(&self) -> u64 {
+        self.lifecycle_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Queues `event`, or says why not.
+    fn offer(&self, mut event: BackendEvent) -> Result<(), Refused> {
         if self
             .enabled
             .as_ref()
             .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
         {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
+            return Err(Refused::Revoked);
         }
         event.canonicalize();
-        let result = match &self.channels {
-            SinkChannels::Shared(sender) => sender.try_send(event),
+        match &self.channels {
+            SinkChannels::Shared(sender) => sender.try_send(event).map_err(|error| match error {
+                TrySendError::Full(event) => Refused::Full(event),
+                TrySendError::Disconnected(event) => Refused::Disconnected(event),
+            }),
             SinkChannels::Ordered { queue, consumer } => {
-                let result = queue.push(event).map_err(TrySendError::Full);
-                if result.is_ok() {
-                    consumer.unpark();
-                }
-                result
+                queue.push(event).map_err(Refused::Full)?;
+                consumer.unpark();
+                Ok(())
             }
-        };
-        match result {
-            Ok(()) => true,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
+        }
+    }
+
+    /// Counts an event that was not queued: lifecycle the queue had no room for apart too,
+    /// but nothing a revoked run sent, which was meant to go.
+    fn count(&self, refused: &Refused) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        if let Refused::Full(event) | Refused::Disconnected(event) = refused
+            && is_lifecycle(event)
+        {
+            self.lifecycle_dropped.fetch_add(1, Ordering::Relaxed);
+            AttributionCounters::count(&ATTRIBUTION.lifecycle_events_lost);
         }
     }
 }
@@ -528,6 +598,81 @@ mod tests {
         ingress.wait(Duration::from_secs(5));
         assert!(waited.elapsed() < Duration::from_secs(1));
         assert!(ingress.try_recv().is_some());
+    }
+
+    /// A lifecycle event the queue had no room for is counted apart, for every sink of the
+    /// queue; a byte count is not, nor is what a revoked run sent.
+    #[test]
+    fn lifecycle_events_without_room_are_counted_apart() {
+        let (sink, _ingress) = ordered(1, 1);
+        let (scoped, gate) = sink.revocable();
+        assert!(sink.emit(sample_bytes(1)));
+        assert!(sink.emit(sample_closed(2)));
+        assert!(!sink.emit(sample_bytes(3)));
+        assert!(!scoped.emit(sample_closed(4)));
+        gate.revoke();
+        assert!(!scoped.emit(sample_closed(5)));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 3);
+        assert_eq!(sink.lifecycle_dropped(), 1);
+        assert_eq!(scoped.lifecycle_dropped(), 1, "clones share the count");
+    }
+
+    /// An event that waits for room is admitted once the consumer takes what filled its
+    /// class, and counts as nothing lost.
+    #[test]
+    fn an_event_that_waits_for_room_is_admitted_once_there_is_some() {
+        let (sink, ingress) = ordered(1, 1);
+        assert!(sink.emit(sample_closed(1)));
+        let consumer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let first = ingress.try_recv();
+            (first, ingress)
+        });
+        assert!(sink.emit_until_admitted(sample_closed(2), &StopFlag::new()));
+        let (first, ingress) = consumer.join().expect("consumer");
+        assert!(matches!(
+            first,
+            Some(BackendEvent::Closed { timestamp: 1, .. })
+        ));
+        assert!(matches!(
+            ingress.try_recv(),
+            Some(BackendEvent::Closed { timestamp: 2, .. })
+        ));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(sink.lifecycle_dropped(), 0);
+    }
+
+    /// Waiting for room ends, with the event counted lost once, when stop is requested, and
+    /// at once when the run is revoked.
+    #[test]
+    fn waiting_for_room_ends_on_stop_and_at_once_when_revoked() {
+        let (sink, _ingress) = ordered(1, 1);
+        assert!(sink.emit(sample_closed(1)));
+        let stop = StopFlag::new();
+        let (report, outcome) = sync_channel(1);
+        let emitter = {
+            let (sink, stop) = (sink.clone(), stop.clone());
+            thread::spawn(move || {
+                let admitted = sink.emit_until_admitted(sample_closed(2), &stop);
+                report.send(admitted).expect("the test waits");
+            })
+        };
+        thread::sleep(Duration::from_millis(50));
+        stop.stop();
+        let admitted = outcome
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop must end the wait");
+        assert!(!admitted);
+        emitter.join().expect("emitter");
+        assert_eq!(sink.lifecycle_dropped(), 1);
+
+        let (scoped, gate) = sink.revocable();
+        gate.revoke();
+        let waited = Instant::now();
+        assert!(!scoped.emit_until_admitted(sample_closed(3), &StopFlag::new()));
+        assert!(waited.elapsed() < Duration::from_secs(1));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.lifecycle_dropped(), 1);
     }
 
     #[test]

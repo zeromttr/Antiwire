@@ -12,7 +12,9 @@
 //! 1. A resolvable, non-allowlisted owner is never replaced. The flow keeps its real
 //!    application; at most an impersonation signal is raised.
 //! 2. A flow nothing names an owner for is never folded. A wire shape alone names no
-//!    application, so the flow stays unknown.
+//!    application, so the flow stays unknown. It is filed under a no-owner row of its
+//!    protocol ([`SystemProfile::unowned_protocol`]), which says what the traffic is and
+//!    still names no application.
 //!
 //! Wire signatures are shared across operating systems; only the owner allowlist differs per
 //! OS, because services live in different places but speak the same protocols.
@@ -301,6 +303,28 @@ impl SystemProfile {
     /// ordered so server-role entries precede overlapping client entries.
     pub(crate) fn match_signature(&self, key: &FlowKey) -> Option<Signature> {
         self.signatures.iter().copied().find(|sig| sig.matches(key))
+    }
+
+    /// The system protocol a flow with no owner speaks, by its wire shape alone, for the
+    /// no-owner row it is filed under.
+    ///
+    /// A datagram received on a multicast group has the group as its local address and the
+    /// peer that sent it as the remote one, so it is matched the other way round: as what
+    /// this host would send to the group. Several processes may listen on the group's port
+    /// (mDNS on 5353 is shared by the resolver and every browser), and the datagram is
+    /// delivered to each, so the system names no one owner for it.
+    ///
+    /// DNS is left out: a query nothing names a sender for is the unknown worth looking at,
+    /// not system traffic.
+    pub(crate) fn unowned_protocol(&self, key: &FlowKey) -> Option<SystemService> {
+        let sent = if key.local_addr.is_multicast() {
+            key.reverse()
+        } else {
+            *key
+        };
+        self.match_signature(&sent)
+            .map(|signature| signature.service)
+            .filter(|service| *service != SystemService::SystemDns)
     }
 
     /// Whether the resolved identity is an allowlisted OS component for this service.

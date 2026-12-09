@@ -43,7 +43,7 @@ impl<S: FlowStore> FlowTracker<S> {
 pub(super) fn closed_owner_kind(app_path: &str, app_name: &str) -> usize {
     if system_services::is_system_identity(app_path, app_name) {
         1
-    } else if app_path.is_empty() || app_path.eq_ignore_ascii_case("Unknown (No Owner)") {
+    } else if app_path.is_empty() || process_resolver::is_no_owner_placeholder(app_path) {
         3
     } else if app_path.eq_ignore_ascii_case("Unknown (Exited)") {
         4
@@ -54,10 +54,13 @@ pub(super) fn closed_owner_kind(app_path: &str, app_name: &str) -> usize {
     }
 }
 
+/// Whether the flow is filed under a stand-in for an owner nothing names: the unknown
+/// application, or a no-owner row named for the protocol the flow speaks.
 pub(super) fn is_unknown_attribution(flow: &ActiveFlow) -> bool {
     flow.app_name
         .eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
         || flow.app_path.eq_ignore_ascii_case("Unknown (Exited)")
+        || process_resolver::is_no_owner_placeholder(&flow.app_path)
 }
 
 /// Whether a flow owned by `known` takes the owner `incoming` that an event from netmet
