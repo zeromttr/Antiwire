@@ -146,7 +146,7 @@ pub(super) fn ai_domain_eligible(domain: &DomainKey) -> bool {
 
 pub(super) fn answer_is_ai_eligible(answer: &CachedAnswer) -> bool {
     matches!(
-        answer.parsed_message.metadata.response_code,
+        answer.message().metadata.response_code,
         ResponseCode::NoError | ResponseCode::NXDomain
     )
 }

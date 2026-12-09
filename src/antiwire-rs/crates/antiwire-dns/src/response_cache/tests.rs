@@ -13,6 +13,7 @@ use antiwire_tuning::{
 use hickory_proto::op::Message;
 use hickory_proto::rr::{RData, RecordType};
 
+use crate::answers::AnswerHint;
 use crate::messages::encode_message;
 use crate::{DnsError, Result};
 
@@ -446,7 +447,7 @@ async fn a_new_generation_never_adopts_a_stale_inflight_answer() {
     .expect("new generation resolves");
 
     assert_eq!(fetched.load(Ordering::SeqCst), 1, "stale cell was adopted");
-    assert_eq!(entry.parsed_message.answers[0].data, answer.answers[0].data);
+    assert_eq!(entry.message().answers[0].data, answer.answers[0].data);
     assert!(cache.inflight.is_empty());
 }
 
@@ -610,7 +611,7 @@ fn a_negative_answer_is_held_and_handed_out_for_no_longer_than_the_negative_limi
     );
 
     let entry = ResponseCache::entry_from_message(&upstream, true).expect("entry");
-    let handed_out = &entry.parsed_message;
+    let handed_out = entry.message();
     assert!(handed_out
         .authorities
         .iter()
@@ -655,7 +656,11 @@ fn fresh_response_drops_expired_auxiliary_records() {
 }
 
 fn age(entry: &CachedAnswer) -> Option<Arc<AgedSections>> {
-    ResponseCache::age_sections(entry)
+    entry.clone().serve_at(Instant::now()).sections
+}
+
+fn hint(entry: &CachedAnswer) -> Option<AnswerHint> {
+    entry.clone().serve_at(Instant::now()).hint()
 }
 
 /// A CNAME answer's hint is worked out once per elapsed second and shared by
@@ -685,14 +690,14 @@ fn an_answer_hint_is_kept_with_the_sections_it_was_read_from() {
     ));
     let message = Arc::new(response);
     let mut entry = ResponseCache::entry_from_message(&message, false).expect("entry");
-    let first = ResponseCache::answer_hint(&entry).expect("hint");
+    let first = hint(&entry).expect("hint");
     assert_eq!(
         first.addresses.len(),
         2,
         "unaged, both addresses: {first:?}"
     );
     assert_eq!(first.ttl_ms, 5_000);
-    let again = ResponseCache::answer_hint(&entry).expect("hint");
+    let again = hint(&entry).expect("hint");
     assert!(
         Arc::ptr_eq(&first.addresses, &again.addresses),
         "worked out once"
@@ -701,14 +706,14 @@ fn an_answer_hint_is_kept_with_the_sections_it_was_read_from() {
     entry.cached_at = Instant::now()
         .checked_sub(Duration::from_secs(10))
         .expect("instant supports subtraction");
-    let aged = ResponseCache::answer_hint(&entry).expect("hint");
+    let aged = hint(&entry).expect("hint");
     assert_eq!(
         *aged.addresses,
         [std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1))],
         "the expired additional is no longer sent, so it is no longer hinted"
     );
     assert_eq!(aged.ttl_ms, 290_000);
-    let again = ResponseCache::answer_hint(&entry).expect("hint");
+    let again = hint(&entry).expect("hint");
     assert!(
         Arc::ptr_eq(&aged.addresses, &again.addresses),
         "worked out once"
@@ -734,7 +739,7 @@ fn record_ttls_are_capped_at_the_cache_lifetime() {
         })
         .expect("entry"),
     ] {
-        let stored = &entry.parsed_message;
+        let stored = entry.message();
         assert_eq!(stored.answers[0].ttl, max, "served within the first second");
         assert_eq!(stored.additionals[0].ttl, max);
 

@@ -11,7 +11,7 @@ use crate::port_mapper::{
     deferred_query_owner, recorded_owners_available, reply_path_query_owner, Purpose, QueryClient,
     ReplyPathOwner,
 };
-use crate::response_cache::{CachedAnswer, ResponseCache};
+use crate::response_cache::ServedAnswer;
 
 impl<P> QueryEngine<P>
 where
@@ -35,7 +35,7 @@ where
         &self,
         client: Option<QueryClient<'_>>,
         domain: &str,
-        answer: &CachedAnswer,
+        answer: &ServedAnswer,
     ) {
         let Some(sink) = self.hint_sink.read().clone() else {
             return;
@@ -44,10 +44,14 @@ where
             return;
         };
         let context = client.context;
-        if self.provider_filter.read().is_block(&answer.parsed_message) {
+        if self
+            .provider_filter
+            .read()
+            .is_block(answer.cached.message())
+        {
             return;
         }
-        let Some(AnswerHint { addresses, ttl_ms }) = ResponseCache::answer_hint(answer) else {
+        let Some(AnswerHint { addresses, ttl_ms }) = answer.hint() else {
             return;
         };
         // The client has the address from this moment and can connect at

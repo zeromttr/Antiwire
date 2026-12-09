@@ -106,7 +106,7 @@ async fn foreground_retry_after_network_reset_uses_the_new_pool() {
         panic!("the retried answer must be cached under the new generation");
     };
     assert_eq!(
-        answer_ip(&entry.parsed_message),
+        answer_ip(entry.message()),
         Some(NEW_MARKER),
         "the cache must hold the new pool's answer"
     );
@@ -202,7 +202,7 @@ async fn prefetch_after_network_reset_uses_the_new_pool() {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let CacheProbe::Fresh(entry) = engine.response_cache().probe(&key) {
-                if answer_ip(&entry.parsed_message) == Some(NEW_MARKER) {
+                if answer_ip(entry.message()) == Some(NEW_MARKER) {
                     return;
                 }
             }

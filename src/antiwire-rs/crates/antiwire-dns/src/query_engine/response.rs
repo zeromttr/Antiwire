@@ -1,13 +1,12 @@
 //! The parsed response a reply is encoded from.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use hickory_proto::op::{Edns, Message, Metadata};
 use hickory_proto::rr::Record;
 
 use crate::ai::PostResponseWork;
-use crate::response_cache::{AgedSections, CachedAnswer, ResponseCache};
+use crate::response_cache::{AgedSections, ServedAnswer, StoredAnswer};
 
 /// Parsed response a reply is encoded from.
 ///
@@ -42,10 +41,10 @@ enum ResponseBody {
     /// Freshly built policy, special-use, error, or miss response.
     Owned(Message),
     /// Cached answer served exactly as stored.
-    Shared(Arc<Message>),
+    Shared(Arc<StoredAnswer>),
     /// Cached answer whose record TTLs have been counted down for this serve.
     Aged {
-        shared: Arc<Message>,
+        shared: Arc<StoredAnswer>,
         sections: Arc<AgedSections>,
     },
 }
@@ -56,7 +55,7 @@ impl PreparedResponse {
         match &self.body {
             ResponseBody::Owned(message) => message.edns.as_ref(),
             ResponseBody::Shared(shared) | ResponseBody::Aged { shared, .. } => {
-                shared.edns.as_ref()
+                shared.message.edns.as_ref()
             }
         }
     }
@@ -65,7 +64,7 @@ impl PreparedResponse {
     pub(crate) fn answers(&self) -> &[Record] {
         match &self.body {
             ResponseBody::Owned(message) => &message.answers,
-            ResponseBody::Shared(shared) => &shared.answers,
+            ResponseBody::Shared(shared) => &shared.message.answers,
             ResponseBody::Aged { sections, .. } => &sections.answers,
         }
     }
@@ -74,7 +73,7 @@ impl PreparedResponse {
     pub(crate) fn authorities(&self) -> &[Record] {
         match &self.body {
             ResponseBody::Owned(message) => &message.authorities,
-            ResponseBody::Shared(shared) => &shared.authorities,
+            ResponseBody::Shared(shared) => &shared.message.authorities,
             ResponseBody::Aged { sections, .. } => &sections.authorities,
         }
     }
@@ -83,7 +82,7 @@ impl PreparedResponse {
     pub(crate) fn additionals(&self) -> &[Record] {
         match &self.body {
             ResponseBody::Owned(message) => &message.additionals,
-            ResponseBody::Shared(shared) => &shared.additionals,
+            ResponseBody::Shared(shared) => &shared.message.additionals,
             ResponseBody::Aged { sections, .. } => &sections.additionals,
         }
     }
@@ -91,14 +90,19 @@ impl PreparedResponse {
 
 /// Serves a cached answer by sharing its parse tree with the encoder.
 ///
-/// Only the header is copied (it is `Copy`); records are cloned solely when
-/// [`ResponseCache::age_sections`] must count their TTLs down.
+/// Only the header is copied (it is `Copy`); the records are the stored ones,
+/// or the copy `served` took to count their TTLs down.
 pub(super) fn prepare_cached_message(
-    cached: CachedAnswer,
+    served: ServedAnswer,
     request: &Message,
     post_ai: Option<PostResponseWork>,
 ) -> PreparedResponse {
-    let mut metadata = cached.parsed_message.metadata;
+    let ServedAnswer {
+        cached,
+        stale,
+        sections,
+    } = served;
+    let mut metadata = cached.message().metadata;
     metadata.id = request.metadata.id;
     metadata.recursion_desired = request.metadata.recursion_desired;
     // RFC 6840 §5.8: AD goes only to a client that asked, by AD or DO.
@@ -107,13 +111,12 @@ pub(super) fn prepare_cached_message(
             .edns
             .as_ref()
             .is_some_and(|edns| edns.flags().dnssec_ok);
-    let stale = Instant::now() >= cached.fresh_until;
-    let body = match ResponseCache::age_sections(&cached) {
+    let body = match sections {
         Some(sections) => ResponseBody::Aged {
-            shared: cached.parsed_message,
+            shared: cached.stored,
             sections,
         },
-        None => ResponseBody::Shared(cached.parsed_message),
+        None => ResponseBody::Shared(cached.stored),
     };
     PreparedResponse {
         metadata,
