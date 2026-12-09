@@ -221,12 +221,13 @@ impl Engine {
     }
 
     /// Publishes the pending bytes whose coalescing interval has passed by `now`, and
-    /// releases what has been held as long as the hold allows.
-    pub(super) fn on_timer(&mut self, now: Instant, out: &mut Vec<FlowEvent>) {
+    /// releases what has been held as long as the hold allows by `applied`, when the worker
+    /// last had applied every native event queued by then.
+    pub(super) fn on_timer(&mut self, now: Instant, applied: Instant, out: &mut Vec<FlowEvent>) {
         for (key, delta) in self.coalescer.drain_due(now) {
             self.publish_bytes(key, delta, out);
         }
-        if let Some((dns, flows)) = self.hold.as_mut().map(|hold| hold.take_expired(now)) {
+        if let Some((dns, flows)) = self.hold.as_mut().map(|hold| hold.take_expired(applied)) {
             self.release(dns, flows, Release::Expired, Some(now), out);
         }
         if self
@@ -315,8 +316,17 @@ impl Engine {
             .flows
             .open(key, pid, process_at, unknown, cookie, timestamp);
         self.count_udp_open(&outcome, start_key);
-        self.name_by_start_key(&mut outcome, pid, start_key);
+        let resolved = outcome.key;
+        // A flow its bytes opened and the hold keeps is keyed in the hold, where the key can
+        // settle it, as its bytes would key it.
+        let held = !outcome.inserted && self.is_held(resolved);
+        if !held {
+            self.name_by_start_key(&mut outcome, pid, start_key);
+        }
         self.publish_upsert(outcome, start_key, now, out);
+        if held {
+            self.key_flow(resolved, pid, start_key, timestamp, now, out);
+        }
     }
 
     /// Closes the flow at `key` when a process with another start key than the flow's acts
@@ -664,19 +674,17 @@ impl Engine {
         identity: Option<ProcessIdentity>,
         out: &mut Vec<FlowEvent>,
     ) {
-        let first_heard = !self.processes.contains(pid);
+        let outcome = self
+            .processes
+            .stopped_with_identity(pid, timestamp, identity);
         // A stale stop belongs to an earlier process with this PID. The tracked one is still
         // running, so consumers must not hear of it. It can still show that a flow opened
         // after the earlier process stopped, and so is the tracked one's.
-        let stale = self
-            .processes
-            .stopped_with_identity(pid, timestamp, identity)
-            == StopOutcome::Stale;
+        let stale = outcome == StopOutcome::Stale;
         // A stop that names a process the table had not heard of is recorded as that process.
         // Consumers had not heard of it either, and a stop says only a PID and a time, so they
         // are told who started before they are told it stopped.
-        if !stale
-            && first_heard
+        if outcome == StopOutcome::Learned
             && let Some(identity) = self.processes.at(pid, timestamp)
         {
             out.push(FlowEvent::ProcessStarted(ProcessInfo {
