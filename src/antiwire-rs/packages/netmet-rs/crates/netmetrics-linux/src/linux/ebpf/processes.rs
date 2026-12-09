@@ -93,6 +93,14 @@ fn same_start(known: Option<u64>, seen: Option<u64>) -> Option<bool> {
     Some(known? == seen?)
 }
 
+/// What `exec`'s record says of its process, which ran the program at `path`.
+fn exec_reading(exec: &Exec, path: String, boot: &BootTime) -> Option<ProcessReading> {
+    Some(ProcessReading {
+        identity: recorded_process(path, &exec.name, exec.start_boottime_ns, boot)?,
+        start_ticks: boottime_ticks(exec.start_boottime_ns),
+    })
+}
+
 /// The processes reported so far, and those waiting for a name.
 #[derive(Debug)]
 pub(super) struct Processes {
@@ -144,7 +152,8 @@ impl Processes {
 
     /// What is known of `pid`: from its exec record when its program's path is known, with
     /// no read of its `/proc` entry, and otherwise from `/proc`, remembering the program's
-    /// path for the next process that runs it.
+    /// path for the next process that runs it. When `/proc` shows a later process than the
+    /// exec's, the exec's is the one that had the PID where the records read so far end.
     fn read(&mut self, proc_root: &Path, pid: u32, timestamp: u64) -> Option<ProcessReading> {
         self.forget_expired(timestamp);
         let boot = BootTime::new(proc_root);
@@ -156,12 +165,18 @@ impl Processes {
         {
             self.paths
                 .set_deadline(&exec.program, timestamp.saturating_add(PATH_RETENTION_MS));
-            return Some(ProcessReading {
-                identity: recorded_process(path, &exec.name, exec.start_boottime_ns, &boot)?,
-                start_ticks: boottime_ticks(exec.start_boottime_ns),
-            });
+            return exec_reading(exec, path, &boot);
         }
         let reading = read_process(proc_root, pid, &boot)?;
+        let same_process = same_start(exec_start.flatten(), reading.start_ticks);
+        // `/proc` is ahead of the records: the process that exec'd still had the PID where
+        // they end, or its exit record would have dropped its exec. What is named for the
+        // PID now is that process's. The later holder is read once that exit record is.
+        if same_process == Some(false)
+            && let Some(exec) = exec
+        {
+            return exec_reading(exec, self.exec_path(exec).unwrap_or_default(), &boot);
+        }
         // Only when the process read is the one that exec'd, and `exe` still links to the
         // file the exec named: the process can have run another program since, and a later
         // holder of the PID a hard link of the same file, by another path. Never the path of
@@ -171,7 +186,7 @@ impl Processes {
                 .is_ok_and(|metadata| is_file(&metadata, file))
         };
         if let Some(program) = program
-            && same_start(exec_start.flatten(), reading.start_ticks) == Some(true)
+            && same_process == Some(true)
             && !reading.identity.executable.is_empty()
             && !reading.identity.replaced
             && runs(program.file)
@@ -735,28 +750,58 @@ mod tests {
         }
     }
 
-    /// A path read from `/proc` is remembered for an exec's program only when the process
-    /// read is the one that exec'd: a later holder of the PID can run a hard link of the
-    /// same file, by another path.
+    /// The regression this guards: a PID read after the process whose exec was read had
+    /// exited, and another had taken the PID, was named for the later holder `/proc`
+    /// showed, and the exit record that followed was taken for an earlier holder's and
+    /// ignored. The exec's process is the one that had the PID where the records end; the
+    /// later holder is read once its exit record is. Nor is a path read from the later
+    /// holder, which can run a hard link of the same file, remembered for the program.
     #[test]
-    fn a_path_is_remembered_only_from_the_process_that_execd() {
+    fn a_pid_taken_since_the_records_end_is_named_for_the_process_that_execd() {
         let root = proc_root();
         let (first, _, file) = two_programs(&root);
         let link = root.join("bin-link").to_string_lossy().into_owned();
         fs::hard_link(&first, &link).expect("link program");
-        add_process_started(&root, 7, "prog", STARTED_AT_NS + 5_000_000_000);
+        add_process_started(&root, 7, "other", STARTED_AT_NS + 5_000_000_000);
         link_exe(&root, 7, &link);
         let (sink, events) = EventSink::channel(16);
         let mut processes = processes(MAX_FLOWS);
 
         processes.observe_from(&root, &exec_record(7, "prog", file, &first), 1, &sink);
         processes.refresh_from(&root, 7, 2, &sink);
-        processes.observe_from(&root, &exec_record(8, "prog", file, &first), 3, &sink);
+        let exit = record(WireProcessKind::Exit, 7, "prog", STARTED_AT_NS);
+        processes.observe_from(&root, &exit, 3, &sink);
+        assert!(!processes.knows(7), "its exit stopped it");
+        processes.refresh_from(&root, 7, 4, &sink);
+        processes.observe_from(&root, &exec_record(8, "prog", file, &first), 5, &sink);
         // PID 8 has no /proc entry.
-        processes.refresh_from(&root, 8, 4, &sink);
+        processes.refresh_from(&root, 8, 6, &sink);
+        let first = fs::canonicalize(&first).expect("canonical program");
         fs::remove_dir_all(&root).expect("remove proc root");
 
-        assert_eq!(started_paths(&events), [(7, link)]);
+        let reported: Vec<_> = events
+            .try_iter()
+            .map(|event| match event {
+                BackendEvent::ProcessStarted(process) => {
+                    (true, process.identity.name, process.identity.executable)
+                }
+                BackendEvent::ProcessStopped { identity, .. } => {
+                    let identity = identity.expect("the stopped process");
+                    (false, identity.name, identity.executable)
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let first = first.to_string_lossy().into_owned();
+        let event = |started, name: &str, path: &str| (started, name.to_owned(), path.to_owned());
+        assert_eq!(
+            reported,
+            [
+                event(true, "prog", &first),
+                event(false, "prog", &first),
+                event(true, "other", &link),
+            ]
+        );
     }
 
     /// Each hard link of a program is named by the path its own process ran: the path
