@@ -562,13 +562,15 @@ mod tests {
 
         // Either nothing has the identifier any more, or a new process has it and was
         // created at another time. Windows may hold the process object a moment longer.
+        // While another program holds a handle to it, the identifier still opens it and
+        // reads its creation time, though the process list no longer has it, so only the
+        // list says that it has exited.
         assert!(
             eventually(Duration::from_secs(5), || {
                 process_ids().is_some_and(|pids| owner_has_exited(&pids, (pid, created)))
             }),
             "process {pid} still reads as running after it was reaped"
         );
-        assert_ne!(process_creation_time(pid), Some(created));
     }
 
     // The elevated tests below start real ETW sessions. Two of them run a second
