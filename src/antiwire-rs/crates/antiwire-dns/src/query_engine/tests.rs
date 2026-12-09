@@ -58,6 +58,7 @@ use super::ai::*;
 use super::local::*;
 use super::prefetch::*;
 use super::request::*;
+use super::response::prepare_cached_message;
 use super::*;
 use crate::block::DnsQueryContext;
 use crate::domain_key;
@@ -452,6 +453,22 @@ impl crate::DnsHintSink for RecordingHints {
     fn record_resolution(&self, _query: &str, _answers: &[std::net::IpAddr]) {}
 }
 
+/// Waits until the attribution worker has recorded the hints queued so far.
+fn settle_hints(engine: &QueryEngine<AllowAll>) {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let mut job: crate::owner_worker::OwnerJob = Box::new(move || {
+        let _ = done_tx.send(());
+    });
+    // A full queue hands the job back; the worker is draining it.
+    while let Err(refused) = engine.owner_worker.submit(job) {
+        job = refused;
+        std::thread::yield_now();
+    }
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the attribution worker ran");
+}
+
 fn hint_context() -> DnsQueryContext {
     DnsQueryContext {
         client_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -494,9 +511,10 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
     engine.note_client_hint(
         Some(QueryClient::scanned_here(hint_context())),
         "hint.example",
-        &answer,
+        &answer.serve_at(Instant::now()),
     );
     let after = unix_ms();
+    settle_hints(&engine);
 
     assert_eq!(&*hints.0.lock(), &[(0, "hint.example".to_owned(), 1_000)]);
     let answered_at = hints.1.lock()[0];
@@ -504,6 +522,98 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
         (before..=after).contains(&answered_at),
         "the hint is stamped when the answer was served: {before} <= {answered_at} <= {after}"
     );
+}
+
+/// A serve reads the clock once, so what it sends, what it hints and whether
+/// it marks the answer stale agree on either side of every boundary: the end
+/// of the first second, where TTLs start counting down, and the end of the
+/// TTL, where the answer turns stale.
+#[test]
+fn a_served_answer_is_one_snapshot_on_either_side_of_each_boundary() {
+    use antiwire_tuning::DNS_STALE_ANSWER_TTL_SECONDS;
+
+    let address = std::net::Ipv4Addr::new(192, 0, 2, 1);
+    let entry = ResponseCache::entry_from_message(&hint_answer(address, 60), false).expect("entry");
+    assert_eq!(
+        entry.fresh_until,
+        entry.cached_at + Duration::from_secs(60),
+        "the entry is fresh for its TTL"
+    );
+    let request = a_query(7, "hint.example.");
+    let last_fresh = Duration::from_secs(60) - Duration::from_nanos(1);
+    for (moment, age, ttl, stale) in [
+        ("as it is cached", Duration::ZERO, 60, false),
+        (
+            "ending its first second",
+            Duration::from_millis(999),
+            60,
+            false,
+        ),
+        ("one second old", Duration::from_secs(1), 59, false),
+        ("in its last fresh instant", last_fresh, 1, false),
+        (
+            "as its TTL ends",
+            Duration::from_secs(60),
+            DNS_STALE_ANSWER_TTL_SECONDS,
+            true,
+        ),
+    ] {
+        let served = entry.clone().serve_at(entry.cached_at + age);
+        let hint = served.hint().expect("an address to hint");
+        let prepared = prepare_cached_message(served, &request, None);
+
+        let sent = prepared.answers();
+        assert_eq!(sent.len(), 1, "{moment}: the record is sent");
+        assert_eq!(sent[0].ttl, ttl, "{moment}: the TTL sent");
+        assert_eq!(
+            hint.ttl_ms,
+            u64::from(ttl) * 1_000,
+            "{moment}: the hint lasts as long as the record sent"
+        );
+        assert_eq!(*hint.addresses, [std::net::IpAddr::V4(address)], "{moment}");
+        assert_eq!(prepared.stale(), stale, "{moment}: the stale mark");
+    }
+}
+
+/// The sink looks up the process a hint names, which can take a native call
+/// or more. That must not run on the thread serving the answer.
+#[test]
+fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
+    let engine = spy_engine();
+    let hints = Arc::new(RecordingHints::default());
+    engine.set_hint_sink(hints.clone());
+    let message = hint_answer(std::net::Ipv4Addr::new(192, 0, 2, 1), 60);
+    let answer = ResponseCache::entry_from_message(&message, false).expect("entry");
+    let serve = || {
+        engine.note_client_hint(
+            Some(QueryClient::scanned_here(hint_context())),
+            "hint.example",
+            &answer.clone().serve_at(Instant::now()),
+        );
+    };
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let held = engine.owner_worker.submit(Box::new(move || {
+        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+    }));
+    assert!(held.is_ok(), "the attribution worker takes the job");
+
+    serve();
+    assert!(
+        hints.0.lock().is_empty(),
+        "the hint waits for the attribution worker"
+    );
+
+    while engine.owner_worker.submit(Box::new(|| {})).is_ok() {}
+    serve();
+    assert_eq!(
+        &*hints.0.lock(),
+        &[(0, "hint.example".to_owned(), 60_000)],
+        "a full queue records the hint at once, without an owner"
+    );
+
+    release_tx.send(()).expect("the worker is waiting");
+    settle_hints(&engine);
+    assert_eq!(hints.0.lock().len(), 2, "the queued hint is recorded too");
 }
 
 #[test]
@@ -520,7 +630,7 @@ fn cached_provider_block_does_not_create_a_hint() {
     engine.note_client_hint(
         Some(QueryClient::scanned_here(hint_context())),
         "hint.example",
-        &answer,
+        &answer.serve_at(Instant::now()),
     );
 
     assert!(hints.0.lock().is_empty());
@@ -543,6 +653,7 @@ async fn async_miss_credits_the_client_when_another_request_filled_the_cache() {
     let _ = engine
         .handle_parsed_miss(&request, Some(hint_context()), prepared, Instant::now())
         .await;
+    settle_hints(&engine);
 
     assert_eq!(hints.0.lock().len(), 1);
 }

@@ -2,10 +2,11 @@
 //! recorded, else the socket owner, judged against when each started.
 
 use netmetrics::Ownership;
-use time::OffsetDateTime;
 
 use super::PendingBlock;
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult, DnsQueryCorrelator};
+use crate::process_resolver::{is_synthetic_path, ResolvedIdentity};
+use crate::system_services::{is_dns_resolver, ResolverHost};
 
 pub(super) fn attributed_requesting_pid(correlation: DnsCorrelationResult) -> Option<u32> {
     if correlation.ambiguous {
@@ -19,13 +20,14 @@ pub(super) fn attributed_requesting_pid(correlation: DnsCorrelationResult) -> Op
     }
 }
 
-/// Whether a process created at `start_ts` (Unix milliseconds, zero when
-/// unknown) started after `event`, allowing the one second of skew the
-/// resolver's own creation-time checks allow.
-pub(super) fn started_after(start_ts: u64, event: OffsetDateTime) -> bool {
-    const SKEW_MS: i128 = 1_000;
-    let event_ms = event.unix_timestamp_nanos() / 1_000_000;
-    start_ts > 0 && i128::from(start_ts) > event_ms + SKEW_MS
+/// Whether a blocked query from a socket `owner` held is taken as its own, so
+/// it is written at once, rather than one a resolver sent for others, which
+/// waits for the caller's evidence (#32). Only the resolvers
+/// [`is_dns_resolver`] knows wait: a forwarder it does not know is taken as
+/// the sender. An owner whose path names no executable tells nothing, so its
+/// block waits.
+pub(super) fn sent_its_own_query(host: ResolverHost, owner: &ResolvedIdentity) -> bool {
+    !is_synthetic_path(&owner.path) && !is_dns_resolver(host, owner)
 }
 
 /// The process a block is recorded against.
@@ -39,15 +41,20 @@ pub(super) fn attributed_owner_pid(correlation: DnsCorrelationResult, ownership:
         .unwrap_or(0)
 }
 
+/// Correlates `block` with the recorded queries. `direct` says its socket
+/// owner is taken to have sent it for itself (see [`sent_its_own_query`]):
+/// caller-only evidence, which names whoever else asked the same name, is then
+/// not consulted. Evidence scoped to the owner still decides.
 pub(super) fn correlate_block(
     correlator: &DnsQueryCorrelator,
     block: &PendingBlock,
+    direct: bool,
 ) -> DnsCorrelationResult {
     match block.ownership {
         Ownership::NotFound => correlator.correlate(&block.domain, 0, Some(block.timestamp)),
         Ownership::Resolved(pid) => {
             let scoped = correlator.correlate(&block.domain, pid, Some(block.timestamp));
-            if attributed_requesting_pid(scoped).is_some() {
+            if direct || attributed_requesting_pid(scoped).is_some() {
                 scoped
             } else {
                 // The resolved owner is frequently the system resolver, whose

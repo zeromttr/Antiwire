@@ -11,9 +11,10 @@ kernel BTF. The script maps the build host architecture to libbpf's target
 macro; cross builds can set `ARCH` explicitly to a libbpf target name. Install
 the resulting object as
 `/usr/lib/netmetrics/netmetrics.bpf.o`, beside the daemon executable, or point
-`NETMETRICS_BPF_OBJECT` to it. Install `dns_filter.bpf.o` beside it, or point
-`NETMETRICS_DNS_FILTER_OBJECT` to that file. DNS packet hints are disabled explicitly if
-the verified filter cannot be loaded and attached.
+`NETMETRICS_BPF_OBJECT` to it. Install `dns_filter.bpf.o` beside it: the loader looks
+for it beside the object `NETMETRICS_BPF_OBJECT` names, and then in the same installed
+places. DNS packet hints are disabled explicitly if the verified filter cannot be loaded
+and attached.
 
 - tracepoint `inet_sock_set_state` attached to `sock/inet_sock_set_state`. It emits an
   open record (kind 1) when a socket becomes established (`ESTABLISHED` or `CLOSE_WAIT`),
@@ -30,7 +31,10 @@ the verified filter cannot be loaded and attached.
   `trace_udp_sendmsg`/`complete_udp_sendmsg`; only positive return values are
   emitted as sent bytes. The entry probes also emit an owner record (kind 5) naming
   the sending process before the packet can be delivered, at most once per 10 s per
-  socket while its owner and local endpoint are unchanged
+  socket while its owner and local endpoint are unchanged. An `AF_INET6` socket sends
+  to an IPv4 destination through both UDP functions, `udp_sendmsg` inside
+  `udpv6_sendmsg`: the pair counts that as one send, under the destination the outer
+  call was given
 - kprobe `trace_tcp_connect` on `tcp_connect` and kretprobe `trace_inet_csk_accept` on
   `inet_csk_accept`, which emit the same owner record when a process connects a TCP
   socket and when accept hands it one, before the connection carries data
@@ -43,7 +47,10 @@ the verified filter cannot be loaded and attached.
   fallback copy twice, and setting `TCP_QUICKACK` passes 1 having read nothing. LRU map
   `TCP_READ_SEQ` holds each socket's last position, set when the connection is
   established and removed when it closes. A socket without one, established before the
-  programs were attached, has its first call counted by the length
+  programs were attached, has its first call counted by the length. The reader is not
+  always the owner: readers driven from `sk_data_ready` (sockmap, kTLS, strparser) run in
+  softirq or a kernel thread. So the record names the owner `SEND_OWNERS` holds, and the
+  running task only when it holds none
 - paired kprobe/kretprobe `track_udp_recvmsg`/`trace_udp_recvmsg`, which emit a
   positive return value as received bytes, and kprobe `trace_skb_consume_udp` on
   `skb_consume_udp`, which the receive functions call once they have copied a datagram
@@ -65,40 +72,50 @@ the verified filter cannot be loaded and attached.
   the kernel assigns a cookie only when asked. They need Linux 5.12, and the `fentry`
   ones an architecture with BPF trampolines; a socket none of them reached is reported
   without a cookie
-- tracepoints `trace_process_exec` on `sched/sched_process_exec` and `trace_process_exit`
-  on `sched/sched_process_exit`, which emit a process record (kinds 6 and 7) with the
-  PID, start time and name of the thread group. The exit record is emitted once per
-  process, when its last thread exits
+- `trace_process_exec_btf` (`tp_btf/sched_process_exec`) and `trace_process_exit` on
+  `sched/sched_process_exit`, which emit a process record (kinds 6 and 7) with the PID,
+  start time and name of the thread group. The exec record also names the program's file
+  (its mount namespace, `s_dev` and inode, from `mm->exe_file`) and the path exec was
+  given for it (`bprm->interp`), with which the loader names a process from a path it
+  read once for that file. Without kernel BTF the loader attaches `trace_process_exec`
+  (the `sched/sched_process_exec` tracepoint) instead, whose records carry no path. The
+  exit record is emitted once per process, when its last thread exits
 - read-only globals `LOADER_PIDNS_DEV` and `LOADER_PIDNS_INO`, the device and inode of the
   loader's `/proc/self/ns/pid`. The loader sets them only when it runs outside the initial
   PID namespace, as in a container or WSL. Every record then carries the PID that namespace
   gives the process (`bpf_get_ns_current_pid_tgid()`, Linux 5.7), which is the number the
-  loader's `/proc` lists it under, and PID 0 for a process outside the namespace. Left at
+  loader's `/proc` lists it under, and PID 0 for a process outside the namespace, which a
+  flow record marks with `FLAG_OUTSIDE_NAMESPACE` in its flags byte; a kernel thread's
+  PID 0 never carries the flag. Left at
   zero, records carry the kernel's own PID, which is the same number in the initial
-  namespace. An object without the globals still loads and reports the kernel's PID
+  namespace. Outside the initial namespace the loader refuses an object without them
 - ring buffer map `EVENTS`
 - array map `LOST_RECORDS`, the count of records `EVENTS` had no room for. The kernel
   keeps no such count, so every program adds to this one when its reserve or output
   fails, and userspace reports what the count gains as
-  `DegradeReason::BufferOverflow`. An object without the map still works; its losses
-  cannot be reported, and the loader says so once
+  `DegradeReason::BufferOverflow`. The loader refuses an object without the map
 - bounded send-context maps and `SEND_DIAGNOSTICS`, which reports map pressure
   and unmatched return probes to userspace
 - LRU map `SEND_OWNERS`, the last owner record of each socket. It throttles owner
   records and supplies the owner where the running task is not one, and an entry is
-  removed when its socket closes. Its presence tells the loader the object emits owner
-  records; an object without it still accounts bytes, but endpoint ownership history
-  stays unavailable until the object is rebuilt
+  removed when its socket closes
+
+A kernel thread (`PF_KTHREAD`) is never a socket's owner: a record made in one names PID 0,
+or the owner `SEND_OWNERS` holds where the record takes it from there. Kernel threads use
+sockets for the kernel itself, as NFS, SMB, iSCSI and NVMe/TCP do
 
 Probe capabilities are attached independently. Entry/return pairs are transactional,
-and the loader tries both IPv4 and IPv6 UDP symbols. Missing lifecycle probes enable
-periodic procfs reconciliation, and a missing exit tracepoint a periodic check of
-`/proc` for processes that are gone; the backend falls back completely only when no byte
-capability or an essential object/ring resource is available.
+and the loader tries both IPv4 and IPv6 UDP symbols. A missing TCP state tracepoint
+enables periodic procfs reconciliation, and a missing exit tracepoint a periodic check of
+`/proc` for processes that are gone. A missing `trace_udp_destroy_sock` is reported, as
+`linux-ebpf-udp-lifecycle`, and nothing stands in for it: a UDP flow is then not closed
+when its socket is, and stays until the flow table evicts it. The backend falls back
+completely only when no byte capability or an essential object/ring resource is available.
 
 Every ring record starts with the `NMT1` magic, a version and a kind, and is decoded by
-`netmetrics_sys::WireRecord`: a flow record (`WireFlowRecord`, 76 bytes at version 3) or a
-process record (`WireProcessRecord`, 44 bytes). Keeping the kernel program as a separately
+`netmetrics_sys::WireRecord`: a flow record (`WireFlowRecord`, 76 bytes) or a process
+record (`WireProcessRecord`, 324 bytes), both at version 5. A flow record ends with the
+socket cookie, a flags byte and three reserved bytes. Keeping the kernel program as a separately
 built CO-RE artifact avoids binding the userspace crate to one kernel's
 `vmlinux.h`. If loading or privilege checks fail, the backend emits explicit
 `SourceUnavailable` and `SnapshotOnly` degradation events before using procfs.

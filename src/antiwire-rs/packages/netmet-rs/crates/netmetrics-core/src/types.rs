@@ -1,10 +1,8 @@
 use crate::{canonicalize_ip, unspecified_address};
-use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 
 /// Transport protocol represented by a flow.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Protocol {
     /// Transmission Control Protocol.
     Tcp,
@@ -12,8 +10,31 @@ pub enum Protocol {
     Udp,
 }
 
+impl Protocol {
+    /// The protocol's number in an IP header.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn ip_number(self) -> u8 {
+        match self {
+            Self::Tcp => 6,
+            Self::Udp => 17,
+        }
+    }
+
+    /// The protocol an IP header's protocol number names, when it is one of these.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn from_ip_number(number: u8) -> Option<Self> {
+        match number {
+            6 => Some(Self::Tcp),
+            17 => Some(Self::Udp),
+            _ => None,
+        }
+    }
+}
+
 /// Direction-independent identity of a network flow from the local host's view.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct FlowKey {
     /// TCP or UDP.
     pub protocol: Protocol,
@@ -41,6 +62,7 @@ impl FlowKey {
     /// address between them they have the same key, so a collector that kept the flow saw
     /// it change owner with each event, from the client's process to the server's and back.
     /// Two unspecified addresses are a socket with no peer yet, not a flow to itself.
+    #[doc(hidden)]
     pub fn stays_on_host(self) -> bool {
         self.is_loopback()
             || (self.local_addr == self.remote_addr && !self.local_addr.is_unspecified())
@@ -56,6 +78,7 @@ impl FlowKey {
     /// family of the other endpoint: a socket bound to `::` that exchanges IPv4 datagrams
     /// is bound to the IPv4 wildcard for that flow. Any other IPv6 address, `::1` and
     /// `::a.b.c.d` included, is left alone.
+    #[doc(hidden)]
     #[must_use]
     pub fn canonical(self) -> Self {
         let local_addr = canonicalize_ip(self.local_addr);
@@ -91,8 +114,7 @@ fn in_family_of(address: IpAddr, peer: IpAddr) -> IpAddr {
 }
 
 /// Origin of a [`SocketCookie`], recorded so consumers know how far to trust it.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum CookieSource {
     /// The kernel's socket cookie (`sk_cookie`, what `bpf_get_socket_cookie` returns). Unique
     /// for the boot lifetime and never reused. The kernel assigns it only when asked. The
@@ -118,7 +140,7 @@ pub enum CookieSource {
 /// A [`FlowKey`] alone cannot distinguish a long-lived connection from a new socket that
 /// reused the same ephemeral port after `TIME_WAIT`. Comparing cookies makes that boundary
 /// observable wherever the platform exposes a socket token.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct SocketCookie {
     /// Opaque identifier. Only meaningful when compared against the same [`CookieSource`].
     pub value: u64,
@@ -150,13 +172,10 @@ impl SocketCookie {
     /// The value is a deterministic digest of the flow tuple, owning PID and first-observation
     /// timestamp, so two sockets that reuse one tuple at different times receive different
     /// cookies. It cannot detect a close and reopen that the collector never observed.
+    #[doc(hidden)]
     #[must_use]
     pub fn synthetic(key: FlowKey, pid: u32, first_seen_ts: u64) -> Self {
-        let protocol = match key.protocol {
-            Protocol::Tcp => 6u8,
-            Protocol::Udp => 17u8,
-        };
-        let mut hash = fnv1a(FNV_OFFSET_BASIS, &[protocol]);
+        let mut hash = fnv1a(FNV_OFFSET_BASIS, &[key.protocol.ip_number()]);
         hash = fold_addr(hash, key.local_addr);
         hash = fnv1a(hash, &key.local_port.to_be_bytes());
         hash = fold_addr(hash, key.remote_addr);
@@ -181,7 +200,7 @@ impl SocketCookie {
 }
 
 /// Stable process identity across PID reuse.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessIdentity {
     /// Best available executable path.
     pub executable: String,
@@ -189,6 +208,14 @@ pub struct ProcessIdentity {
     pub name: String,
     /// Process creation timestamp, in Unix epoch milliseconds.
     pub start_ts: u64,
+    /// The program's file was unlinked while the process ran it: `executable` is the path
+    /// it ran from, which may since name another file or none. Only Linux tells.
+    pub replaced: bool,
+    /// What the operating system numbers the process by, unique since boot: on Windows its
+    /// `ProcessSequenceNumber`, which TCPIP's events give for each socket's process. Zero
+    /// when unknown, and on every other platform. On a flow's owner it is the key the
+    /// collector knew for the process when it named the flow, not learnt later.
+    pub start_key: u64,
 }
 
 impl ProcessIdentity {
@@ -197,10 +224,27 @@ impl ProcessIdentity {
     pub fn is_usable(&self) -> bool {
         !self.executable.is_empty() || !self.name.is_empty()
     }
+
+    /// Whether `executable` is a path, not a bare file name: Windows' rundown and process
+    /// stops give only the name of the image.
+    #[must_use]
+    pub fn has_path(&self) -> bool {
+        self.executable.contains(['\\', '/'])
+    }
+
+    /// The process's short name, or else the bare name its executable gives, when either
+    /// is known.
+    #[must_use]
+    pub fn short_name(&self) -> Option<&str> {
+        Some(self.name.as_str())
+            .filter(|name| !name.is_empty())
+            .or_else(|| self.executable.rsplit(['\\', '/']).next())
+            .filter(|name| !name.is_empty())
+    }
 }
 
 /// Process identity together with its current PID.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessInfo {
     /// Operating-system process identifier.
     pub pid: u32,
@@ -208,33 +252,80 @@ pub struct ProcessInfo {
     pub identity: ProcessIdentity,
 }
 
+/// Who owns a flow, as far as the sources tell.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum Owner {
+    /// A process, named by the path of its program.
+    Process(ProcessInfo),
+    /// A process known by its PID, and by a bare name or its start time when those are
+    /// known, but not by a path: its start was not heard of yet, or named no path.
+    Partial {
+        /// Operating-system process identifier.
+        pid: u32,
+        /// The process's short name, when one is known.
+        name: Option<String>,
+        /// Process creation timestamp, in Unix epoch milliseconds, or zero when unknown.
+        start_ts: u64,
+    },
+    /// The operating system's kernel, which on Windows sends and receives for other
+    /// processes as the System process.
+    Kernel,
+    /// No owner is known.
+    Unknown(UnknownCause),
+}
+
+impl Owner {
+    /// The owning process's PID, when a process owns the flow.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Process(process) => Some(process.pid),
+            Self::Partial { pid, .. } => Some(*pid),
+            Self::Kernel | Self::Unknown(_) => None,
+        }
+    }
+}
+
+/// Why a flow's owner is not known.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum UnknownCause {
+    /// No source named the flow's owner.
+    NoSource,
+    /// The native source is unavailable, and the socket-table fallback that reported the
+    /// flow ([`DegradeReason::SnapshotOnly`]) did not name its owner. On Windows also: the
+    /// flow's events named no owner while the backend did not read Microsoft-Windows-TCPIP
+    /// (before build 26100, while its self-test has not passed, or after it failed).
+    FallbackMode,
+    /// A DNS query a system resolver (`systemd-resolved`, `dnsmasq`, `unbound`, `named`,
+    /// `nscd`) sent for whichever process asked it. Only Linux tells, and only of DNS
+    /// events: a flow of the resolver's own stays the resolver's.
+    ViaSystemResolver,
+    /// The process that used the socket is outside the collector's PID namespace, which
+    /// cannot name it: a process on the host or in another container, seen by a collector
+    /// in a container. Only Linux tells.
+    OutsideNamespace,
+}
+
 /// Attribution attached to flow lifecycle events.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlowMeta {
-    /// Owning PID, or zero when the backend could not attribute it.
-    pub pid: u32,
-    /// Resolved process identity, retained briefly after process exit.
-    pub process: Option<ProcessIdentity>,
+    /// The flow's owner, which a later event may name better: a flow keeps the first
+    /// process it is given, and is renamed only for that process's path or for the
+    /// process that had its PID when it opened.
+    pub owner: Owner,
     /// Flow-open timestamp, in Unix epoch milliseconds.
     pub open_ts: u64,
     /// Per-socket identity, when the platform exposed one for this observation.
     ///
     /// Absent is common and never means "different socket": UDP on Windows, inferred opens,
     /// and any flow seen before its backend could resolve a token all report `None`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cookie: Option<SocketCookie>,
-    /// First inferred host interface index for this flow, when known.
-    ///
-    /// This is the interface that owns the local address when that address is
-    /// known, and otherwise a routing estimate captured when the flow was created.
-    /// A later bound answer may replace an estimate. An estimate does not replace
-    /// a bound answer, and a second estimate does not replace the first.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub if_index: Option<u32>,
 }
 
 /// Incremental byte counts. Values are never absolute counters.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ByteDelta {
     /// Bytes sent by the local host.
     pub sent: u64,
@@ -244,7 +335,7 @@ pub struct ByteDelta {
 
 impl ByteDelta {
     /// Returns the sum of both directions, saturating on overflow.
-    pub fn total(self) -> u64 {
+    pub(crate) fn total(self) -> u64 {
         self.sent.saturating_add(self.received)
     }
 
@@ -260,73 +351,17 @@ impl ByteDelta {
     }
 }
 
-/// Current lifecycle state of a flow.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FlowState {
-    /// The backend considers the flow active.
-    Open,
-    /// The flow's TCP connection is no longer established and its socket is still open
-    /// (see [`FlowEvent::Finishing`]).
-    Finishing,
-    /// A terminal close was observed.
-    Closed,
-}
-
-/// One row in a point-in-time flow snapshot.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+/// A flow the table holds or has just dropped: its identity and attribution.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FlowRecord {
     /// Flow identity.
     pub key: FlowKey,
     /// Process and open-time attribution.
     pub meta: FlowMeta,
-    /// Cumulative local send bytes seen by this collector session.
-    pub bytes_sent: u64,
-    /// Cumulative local receive bytes seen by this collector session.
-    pub bytes_received: u64,
-    /// Most recent activity timestamp, in Unix epoch milliseconds.
-    pub last_seen_ts: u64,
-    /// Lifecycle state.
-    pub state: FlowState,
-}
-
-/// Immutable copy of the collector's flow table.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub struct FlowSnapshot {
-    /// Time the snapshot was published, in Unix epoch milliseconds.
-    pub captured_at: u64,
-    /// Active flows, sorted by [`FlowKey`] for stable output.
-    pub flows: Vec<FlowRecord>,
-    /// Number of flow entries evicted since collector start.
-    pub evicted_flows: u64,
-}
-
-/// Interface-level cumulative counters.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct InterfaceStats {
-    /// Platform interface index.
-    pub index: u32,
-    /// Human-readable interface name.
-    pub name: String,
-    /// Cumulative received bytes.
-    pub rx_bytes: u64,
-    /// Cumulative transmitted bytes.
-    pub tx_bytes: u64,
-    /// Cumulative receive errors.
-    pub rx_errors: u64,
-    /// Cumulative transmit errors.
-    pub tx_errors: u64,
-    /// Cumulative receive drops.
-    pub rx_drops: u64,
-    /// Cumulative transmit drops.
-    pub tx_drops: u64,
-    /// Sample timestamp, in Unix epoch milliseconds.
-    pub timestamp: u64,
 }
 
 /// A normalized reason why collection is incomplete.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum DegradeReason {
     /// Native telemetry could not be opened with current privileges.
     PermissionDenied {
@@ -344,7 +379,8 @@ pub enum DegradeReason {
     /// could not hold: events in the collector's ingress queue, records in the eBPF ring on
     /// Linux, events in an ETW session's buffers on Windows, or packets in the kernel's
     /// capture buffer on macOS. Byte totals fall short by what was discarded, and a flow
-    /// whose close was discarded stays open.
+    /// whose close was discarded stays open. On Linux it also counts DNS packets the
+    /// capture read and had no room to queue, which leave no DNS hints.
     BufferOverflow {
         /// Events or packets discarded since the preceding report. On Windows this is the
         /// least that was lost: a buffer of events ETW could not deliver counts as one.
@@ -367,20 +403,20 @@ pub enum DegradeReason {
         /// Fallback source name.
         source: String,
     },
-    /// A native record did not match its documented schema.
+    /// A native record did not match its documented schema. Reported once per source run,
+    /// for the first such record.
     DecodeError {
         /// Decoder or provider name.
         source: String,
+        /// What the first record that did not match was, and what of it did not.
+        detail: String,
     },
-    /// No backend exists for the current target.
-    UnsupportedPlatform,
 }
 
 /// Process identities observed around a DNS operation, with roles kept explicit.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct DnsCallerIdentity {
     /// Process that generated/logged the ETW event. Its DNS role is event-schema dependent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logging_pid: Option<u32>,
     /// Original requesting application PID (from `ClientPID` payload or in-process caller).
     pub requesting_pid: Option<u32>,
@@ -389,7 +425,7 @@ pub struct DnsCallerIdentity {
 }
 
 /// Correlation identifiers for tracing a DNS query across ETW events.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub struct DnsCorrelationId {
     /// Activity GUID from the event header (16 bytes).
     pub activity_id: Option<[u8; 16]>,
@@ -397,23 +433,11 @@ pub struct DnsCorrelationId {
     pub query_blob: Option<u64>,
 }
 
-/// DNS query event carrying query details, status, and caller attribution.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DnsQueryEvent {
-    /// Native source event identifier, when supplied by the backend.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_id: Option<u16>,
-    /// Native source event schema version, when supplied by the backend.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_version: Option<u8>,
+/// A DNS query as a backend observed it, before the collector names who asked.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DnsQueryObservation {
     /// Query name.
     pub name: String,
-    /// DNS query record type (e.g. 1 = A, 28 = AAAA).
-    pub query_type: u16,
-    /// Resolution or response status code (0 = success): a Win32 error from the Windows
-    /// DNS client, and the DNS response code where the backend reads packets. A query
-    /// reported before its answer carries zero.
-    pub status: u32,
     /// Requesting and resolver caller identity.
     pub caller: DnsCallerIdentity,
     /// Correlation identifiers (`ActivityId`, `QueryBlob`).
@@ -422,71 +446,21 @@ pub struct DnsQueryEvent {
     pub timestamp: u64,
 }
 
-/// TCP payload-PID attribution counters for one native event ID/version.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct TcpPidAttributionSample {
-    /// TCP/IP ETW event type (the classic provider opcode).
-    pub event_id: u8,
-    /// Native event schema version.
-    pub event_version: u8,
-    /// Events observed after resolving this native schema.
-    pub observed: u64,
-    /// Events whose payload PID was absent or zero.
-    pub missing: u64,
-    /// Missing-PID events recovered from connection identity or ownership evidence.
-    pub recovered: u64,
-}
-
-/// Where the owner of each kernel network event came from, and how the
-/// sources compared.
-///
-/// An event can carry a PID of its own, and the flow it belongs to can have an
-/// owner recorded when it was established. Where both are present the event's
-/// PID is the one used, so the two disagreeing is a flow that one of the
-/// sources would attribute to another process.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct OwnerEvidenceStats {
-    /// Events whose own PID is the owner recorded at establishment.
-    pub agree: u64,
-    /// Events whose own PID is not the owner recorded at establishment.
-    pub disagree: u64,
-    /// Of those, events whose own PID is the kernel's.
-    pub disagree_event_system: u64,
-    /// Events with a PID of their own and no recorded owner.
-    pub event_only: u64,
-    /// Events with no PID of their own, given the recorded owner.
-    pub recorded_only: u64,
-    /// Events with neither, left to the socket tables and to what the
-    /// connection's earlier events said.
-    pub neither: u64,
-    /// Events that ended with no owner at all.
-    pub unowned: u64,
-}
-
-/// A flow whose kernel events carried a PID other than the owner recorded
-/// when it was established: one case of [`OwnerEvidenceStats::disagree`], with
-/// what is needed to tell why.
+/// DNS query event carrying the query name and caller attribution.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct OwnerDisagreement {
-    /// The flow, as the disagreeing event described it.
-    pub key: FlowKey,
-    /// The PID the event carried, which is the one used.
-    pub event_pid: u32,
-    /// The owner recorded at establishment.
-    pub recorded_pid: u32,
-    /// The recorded owner's executable, empty when it could not be read.
-    pub recorded_executable: String,
-    /// The recorded owner was found under the flow's addresses swapped, so
-    /// it is the process at the other end of a connection between two local
-    /// endpoints and not another claim to this end.
-    pub reversed: bool,
-    /// How long before the first disagreeing event the owner was recorded,
-    /// in milliseconds.
-    pub record_age_ms: u64,
-    /// Kernel event type of the first disagreeing event.
-    pub opcode: u8,
-    /// Disagreeing events seen for this flow and pair of PIDs.
-    pub events: u64,
+pub struct DnsQueryEvent {
+    /// Query name.
+    pub name: String,
+    /// Requesting and resolver caller identity.
+    pub caller: DnsCallerIdentity,
+    /// Correlation identifiers (`ActivityId`, `QueryBlob`).
+    pub correlation: DnsCorrelationId,
+    /// Original event timestamp (Unix epoch milliseconds).
+    pub timestamp: u64,
+    /// Who asked: the process `caller.requesting_pid` names, as the collector knows it, or
+    /// why no process is named. A query a system resolver sent for others is
+    /// `Unknown(ViaSystemResolver)`, and its PID is then `caller.resolver_pid`.
+    pub requester: Owner,
 }
 
 /// Requests to deliver DNS events ahead of the event source's own timer, and
@@ -501,19 +475,8 @@ pub struct DnsFlushStats {
     pub failures: u64,
 }
 
-/// Attribution scope attached to a DNS resolution hint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "scope", content = "pid", rename_all = "snake_case")]
-pub enum DnsResolutionAttribution {
-    /// The native source identified the querying process.
-    Process(u32),
-    /// The resolution is only safe as a system-wide hint.
-    Shared,
-}
-
 /// Unified event stream emitted on every supported operating system.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "event", content = "data", rename_all = "snake_case")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FlowEvent {
     /// A flow became visible to the native source.
     Opened(FlowKey, FlowMeta),
@@ -541,19 +504,11 @@ pub enum FlowEvent {
         /// Stop timestamp, in Unix epoch milliseconds.
         stop_ts: u64,
     },
-    /// Optional, best-effort DNS side-channel information.
-    DnsResolved {
-        /// Process that issued the query, when available.
-        pid: u32,
-        /// Normalized queried domain.
-        query: String,
-        /// Textual IP answers.
-        answers: Vec<String>,
-    },
     /// DNS side-channel information with native TTL and attribution provenance.
     DnsResolvedWithMetadata {
-        /// Scope of the native attribution evidence.
-        attribution: DnsResolutionAttribution,
+        /// Who asked, as for [`DnsQueryEvent::requester`]. An answer no process is named
+        /// for is only safe as a system-wide hint.
+        attribution: Owner,
         /// Normalized queried domain.
         query: String,
         /// Textual IP answers.
@@ -565,8 +520,6 @@ pub enum FlowEvent {
     },
     /// Process-level DNS query attempt.
     DnsQuery(DnsQueryEvent),
-    /// Cumulative interface counters.
-    Interface(InterfaceStats),
     /// Collection continues with reduced fidelity.
     Degraded {
         /// Normalized degradation reason.

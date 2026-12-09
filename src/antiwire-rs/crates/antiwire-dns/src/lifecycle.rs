@@ -1,7 +1,7 @@
 //! Live DNS interceptor start/stop when daemon settings change over gRPC.
 
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
@@ -16,6 +16,7 @@ use tracing::{info, warn};
 use crate::block::{DnsBlockSink, DnsHintSink};
 use crate::interceptor::DnsInterceptor;
 use crate::new_domain::RegistrationDates;
+use crate::port53_divert::{can_redirect, divert_differs};
 use crate::settings::dns_config_changed;
 use crate::Result;
 
@@ -113,7 +114,7 @@ pub async fn apply_dns_settings_change(
     // resolver starts. So a change to what becomes of DNS sent past the resolver restarts
     // it like a change to its configuration.
     let stub_changed =
-        dns_config_changed(previous, updated) || previous.dns_bypass() != updated.dns_bypass();
+        dns_config_changed(previous, updated) || divert_differs(previous, updated, can_redirect());
     let ai_changed = crate::ai_support::ai_config_changed(previous, updated);
 
     if !enabled_changed && !stub_changed && !ai_changed {
@@ -256,7 +257,7 @@ pub async fn bootstrap_dns_interceptor(
     arm_boot_recovery: bool,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    let _ = tokio::task::spawn_blocking(netmetrics::dns_divert::clear_leftover).await;
+    clear_leftover_divert(dependencies.data_dir.clone()).await;
     let store = Arc::clone(&dependencies.store);
     let alerts = dependencies.alerts.clone();
     let mut slot = interceptor.interceptor.lock().await;
@@ -367,6 +368,10 @@ fn retry_failed_start(
 /// change already under way finishes first, and the stop then takes the
 /// resolver it left.
 ///
+/// `data_dir` is the daemon's data directory: what is left of a port 53
+/// divert is removed last, with what it kept there, whether or not the slot
+/// held an interceptor.
+///
 /// Must be called from within a Tokio runtime.
 ///
 /// # Errors
@@ -376,9 +381,13 @@ fn retry_failed_start(
 /// redirect state is kept for recovery then.
 pub fn shutdown_dns_interceptor(
     interceptor: &Arc<DnsInterceptorSlot>,
+    data_dir: &Path,
 ) -> impl Future<Output = Result<()>> + Send + 'static {
     interceptor.closed.cancel();
-    let stop = tokio::spawn(stop_closed_slot(Arc::clone(interceptor)));
+    let stop = tokio::spawn(stop_closed_slot(
+        Arc::clone(interceptor),
+        data_dir.to_path_buf(),
+    ));
     async move {
         stop.await.unwrap_or_else(|error| {
             Err(crate::DnsError::Runtime(format!(
@@ -389,7 +398,7 @@ pub fn shutdown_dns_interceptor(
 }
 
 /// The stop [`shutdown_dns_interceptor`] hands to a task of its own.
-async fn stop_closed_slot(slot: Arc<DnsInterceptorSlot>) -> Result<()> {
+async fn stop_closed_slot(slot: Arc<DnsInterceptorSlot>, data_dir: PathBuf) -> Result<()> {
     // Waits for a settings change still holding the lock. The slot is
     // closed, so whatever it leaves here is the last interceptor there is.
     let taken = slot.interceptor.lock().await.take();
@@ -402,11 +411,18 @@ async fn stop_closed_slot(slot: Arc<DnsInterceptorSlot>) -> Result<()> {
         },
         None => Ok(()),
     };
-    let _ = tokio::task::spawn_blocking(netmetrics::dns_divert::clear_leftover).await;
+    clear_leftover_divert(data_dir).await;
     if let Err(error) = &stopped {
         warn!(error = %error, "dns interceptor stop failed");
     }
     stopped
+}
+
+/// Removes what is left of a port 53 divert, with what it kept in `data_dir`,
+/// on a blocking thread: on Linux and macOS it runs `nft` or `pfctl`.
+async fn clear_leftover_divert(data_dir: PathBuf) {
+    let _ =
+        tokio::task::spawn_blocking(move || crate::port53_divert::clear_leftover(&data_dir)).await;
 }
 
 #[cfg(test)]
@@ -417,7 +433,7 @@ mod tests {
         DnsDependencies {
             engine: Arc::new(RwLock::new(RuleEngine::new())),
             store: Arc::clone(store),
-            data_dir: store.path().parent().expect("data dir").to_path_buf(),
+            data_dir: crate::test_support::data_dir(store).to_path_buf(),
             block_sink: None,
             alerts: None,
             registration_dates: None,
@@ -442,7 +458,7 @@ mod tests {
         let (_dir, store) = crate::test_support::temp_store();
         let slot = Arc::new(DnsInterceptorSlot::new());
 
-        shutdown_dns_interceptor(&slot)
+        shutdown_dns_interceptor(&slot, crate::test_support::data_dir(&store))
             .await
             .expect("nothing to stop");
         assert!(slot.is_closed());
@@ -489,7 +505,7 @@ mod tests {
 
         let gave_up = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            shutdown_dns_interceptor(&slot),
+            shutdown_dns_interceptor(&slot, crate::test_support::data_dir(&store)),
         )
         .await
         .is_err();
@@ -514,7 +530,7 @@ mod tests {
     async fn bootstrap_after_shutdown_installs_no_interceptor() {
         let (_dir, store) = crate::test_support::temp_store();
         let slot = Arc::new(DnsInterceptorSlot::new());
-        shutdown_dns_interceptor(&slot)
+        shutdown_dns_interceptor(&slot, crate::test_support::data_dir(&store))
             .await
             .expect("nothing to stop");
 

@@ -32,9 +32,9 @@ pub struct CollectorHealth {
     /// Why the collector is polling socket snapshots instead of its native source, if it is.
     /// Cleared when the native source is back.
     fallback: Mutex<Option<String>>,
-    /// Why byte counts were dropped between the collector and the tracker, if any were.
-    /// Never cleared: those bytes are missing from the totals for good.
-    dropped_bytes: Mutex<Option<String>>,
+    /// Why the collector's events are arriving late, if they are. Cleared when they are
+    /// on time again.
+    delayed: Mutex<Option<String>>,
     /// Why local persistence is failing, if it is. Cleared on recovery.
     store: Mutex<Option<String>>,
     /// Why recorded events are being shed, if they are. Kept apart from `store` so the
@@ -97,21 +97,25 @@ impl CollectorHealth {
 
     /// Clears a snapshot fallback after the collector's native source is back.
     ///
-    /// Leaves a missing privilege and dropped byte counts in place: neither is undone by the
-    /// source coming back.
+    /// Leaves a missing privilege in place: the source coming back does not grant it.
     pub fn clear_snapshot_fallback(&self) {
         *self.fallback.lock() = None;
     }
 
-    /// Records that byte counts were dropped on their way from the collector, so traffic
-    /// totals are lower than the real volume.
+    /// Records that the collector's source is delivering its events late.
     ///
-    /// Never cleared: the dropped counts are not recovered.
-    pub fn mark_bytes_dropped(&self, detail: impl Into<String>) {
-        let mut current = self.dropped_bytes.lock();
+    /// Nothing is lost while it lasts, but what the dashboard shows is behind: connections
+    /// appear late, and one whose process has long exited may go unnamed.
+    pub fn mark_events_delayed(&self, detail: impl Into<String>) {
+        let mut current = self.delayed.lock();
         if current.is_none() {
             *current = Some(detail.into());
         }
+    }
+
+    /// Clears a delay report once events arrive on time again.
+    pub fn clear_events_delayed(&self) {
+        *self.delayed.lock() = None;
     }
 
     /// Records that observed traffic cannot be written to the local database.
@@ -174,14 +178,14 @@ impl CollectorHealth {
     /// A stopped tracker leads, then a stalled one: nothing downstream of either can run
     /// while they last. The collector's faults are next, a missing privilege first: the user
     /// can act on it, and it is the cause of the fallback that usually follows it. All of
-    /// those outrank a store or shed fault, which usually clear themselves.
+    /// those outrank late events and a store or shed fault, which usually clear themselves.
     fn by_priority(&self) -> [&Mutex<Option<String>>; 7] {
         [
             &self.tracker,
             &self.stalled,
             &self.elevation,
             &self.fallback,
-            &self.dropped_bytes,
+            &self.delayed,
             &self.store,
             &self.shed,
         ]
@@ -228,21 +232,14 @@ mod tests {
         assert_eq!(health.detail(), "snapshot only again");
     }
 
-    /// The source coming back neither grants the privilege nor recovers dropped counts.
+    /// The source coming back does not grant the privilege.
     #[test]
-    fn clearing_the_fallback_leaves_a_missing_privilege_and_dropped_bytes_alone() {
+    fn clearing_the_fallback_leaves_a_missing_privilege_alone() {
         let health = CollectorHealth::default();
         health.mark_collector_needs_elevation("needs Administrator");
         health.mark_snapshot_fallback("snapshot only");
         health.clear_snapshot_fallback();
         assert_eq!(health.detail(), "needs Administrator");
-
-        let health = CollectorHealth::default();
-        health.mark_bytes_dropped("some bytes were not counted");
-        health.mark_snapshot_fallback("snapshot only");
-        health.clear_snapshot_fallback();
-        assert!(!health.byte_accounting_available());
-        assert_eq!(health.detail(), "some bytes were not counted");
     }
 
     /// A store outage is transient, so its report has to be retractable — otherwise a
@@ -339,6 +336,23 @@ mod tests {
 
         assert!(!health.byte_accounting_available());
         assert_eq!(health.detail(), "flow recording stopped");
+    }
+
+    /// Late events are reported while they last, behind a fault of the collector itself.
+    #[test]
+    fn late_events_are_reported_and_cleared_when_on_time_again() {
+        let health = CollectorHealth::default();
+        health.mark_events_delayed("events are arriving late");
+        assert!(!health.byte_accounting_available());
+        assert_eq!(health.detail(), "events are arriving late");
+
+        health.mark_snapshot_fallback("snapshot only");
+        assert_eq!(health.detail(), "snapshot only");
+
+        health.clear_snapshot_fallback();
+        health.clear_events_delayed();
+        assert!(health.byte_accounting_available());
+        assert_eq!(health.detail(), "");
     }
 
     /// A shed report is a degradation the user has to see, and it clears independently.

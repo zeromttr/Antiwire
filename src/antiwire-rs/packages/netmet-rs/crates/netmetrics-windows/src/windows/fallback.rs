@@ -1,14 +1,9 @@
-//! IP Helper polling while ETW is unavailable, plus interface counters.
+//! IP Helper polling while ETW is unavailable.
 
 use crate::owner_module;
-use netmetrics_core::{FlowKey, InterfaceStats, unix_now_ms};
+use netmetrics_core::{FlowKey, unix_now_ms};
 use netmetrics_sys::{BackendError, BackendErrorKind, BackendEvent, EventSink};
 use std::collections::{HashMap, HashSet};
-use std::ptr;
-use std::slice;
-use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIfTable2, MIB_IF_ROW2, MIB_IF_TABLE2,
-};
 
 /// The fallback's name in the events it reports.
 pub(super) const IP_HELPER_SOURCE: &str = "windows-ip-helper";
@@ -47,9 +42,10 @@ impl IpHelperFallback {
                 sink.emit(BackendEvent::Opened {
                     key: socket.key,
                     pid: socket.pid,
+                    unknown: None,
                     cookie: Some(socket.cookie()),
                     timestamp,
-                    if_index: None,
+                    start_key: 0,
                 });
             }
         }
@@ -62,54 +58,7 @@ impl IpHelperFallback {
                 });
             }
         }
-        if let Ok(samples) = interface_stats(timestamp) {
-            for sample in samples {
-                sink.emit(BackendEvent::Interface(sample));
-            }
-        }
         self.previous = current;
         Ok(())
     }
-}
-
-pub(super) fn interface_stats(timestamp: u64) -> Result<Vec<InterfaceStats>, String> {
-    let mut table = ptr::null_mut::<MIB_IF_TABLE2>();
-    // SAFETY: the API initializes `table` on success.
-    let status = unsafe { GetIfTable2(&raw mut table) };
-    if status.0 != 0 || table.is_null() {
-        return Err(format!("GetIfTable2 failed with {}", status.0));
-    }
-    // SAFETY: successful API call returned a readable table header.
-    let count = unsafe { (*table).NumEntries as usize };
-    // SAFETY: variable-sized rows immediately follow the header.
-    let first = unsafe { ptr::addr_of!((*table).Table).cast::<MIB_IF_ROW2>() };
-    // SAFETY: the API's returned count describes rows in its allocation.
-    let rows = unsafe { slice::from_raw_parts(first, count) };
-    let samples = rows
-        .iter()
-        .map(|row| InterfaceStats {
-            index: row.InterfaceIndex,
-            name: utf16_c_string(&row.Alias),
-            rx_bytes: row.InOctets,
-            tx_bytes: row.OutOctets,
-            rx_errors: row.InErrors,
-            tx_errors: row.OutErrors,
-            rx_drops: row.InDiscards,
-            tx_drops: row.OutDiscards,
-            timestamp,
-        })
-        .collect();
-    // SAFETY: `table` came from GetIfTable2 and has not been freed.
-    unsafe {
-        FreeMibTable(table.cast());
-    }
-    Ok(samples)
-}
-
-fn utf16_c_string(value: &[u16]) -> String {
-    let end = value
-        .iter()
-        .position(|code_unit| *code_unit == 0)
-        .unwrap_or(value.len());
-    String::from_utf16_lossy(&value[..end])
 }

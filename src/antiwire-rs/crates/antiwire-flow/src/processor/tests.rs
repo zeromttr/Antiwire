@@ -1,18 +1,22 @@
 use super::*;
 use crate::domain_stats::executable_key;
 use crate::system_services;
+use crate::test_support::owner;
+use crate::timestamps::unix_ms;
 use antiwire_events::NotificationHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_secrets::UnixSecureFileKeyProvider;
-use antiwire_store::{ConnectionDomainUpgrade, Store};
-use netmetrics_core::{FlowMeta, ProcessIdentity, Protocol};
+use antiwire_store::{ConnectionDomainUpgrade, DnsCacheEntry, Store};
+use antiwire_tuning::{FLOW_DNS_ANSWER_HARD_CAP, FLOW_DNS_ANSWER_WRITE_AT};
+use netmetrics_core::{DnsHintAt, FlowMeta, ProcessIdentity, Protocol};
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 /// The opening of the connection `log` describes, by a process whose start
 /// time is unknown.
 fn opening_of(log: &NewConnectionLog) -> Opening {
-    Opening::at(u64::try_from(log.timestamp.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
+    Opening::at(unix_ms(log.timestamp))
 }
 
 /// What a lookup made as the connection `log` describes closed says of a
@@ -41,11 +45,24 @@ fn sample_key() -> FlowKey {
     }
 }
 
+/// An answer for `query` that no process is known to have asked for, taken two minutes
+/// ago and good for one second. Its hint has expired, so only the address tables, which
+/// every answer also feeds, can name a connection that opens now.
+fn expired_shared_answer(query: &str, answers: Vec<String>) -> FlowEvent {
+    FlowEvent::DnsResolvedWithMetadata {
+        attribution: crate::test_support::owner(0, None),
+        query: query.to_owned(),
+        answers,
+        ttl_ms: 1_000,
+        observed_at: netmetrics_core::unix_now_ms().saturating_sub(120_000),
+    }
+}
+
 fn test_processor(store: Arc<Store>, traffic_hub: TrafficStreamingHub) -> FlowProcessor {
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
     let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
     let siem = SiemExporter::new(SiemConfig::default());
-    FlowProcessor::new(
+    FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -57,6 +74,7 @@ fn test_processor(store: Arc<Store>, traffic_hub: TrafficStreamingHub) -> FlowPr
         traffic_hub,
         alerts,
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     )
 }
 
@@ -119,9 +137,10 @@ fn byte_totals_advance_without_a_traffic_subscriber() {
     assert_eq!(traffic_hub.total_bytes_received(), 256);
 }
 
-/// DNS answers are coalesced in memory and only reach SQLite on flush.
+/// A DNS answer names its address while it is buffered, and is in the store
+/// once the buffer's writer has saved it.
 #[test]
-fn dns_answers_are_buffered_until_the_flush() {
+fn a_buffered_dns_answer_names_its_address_and_is_then_saved() {
     let dir = tempdir().expect("tempdir");
     let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
     let store =
@@ -130,23 +149,15 @@ fn dns_answers_are_buffered_until_the_flush() {
     let ip = sample_key().remote_addr;
     let id = ip.to_string();
 
-    processor.handle_event(&FlowEvent::DnsResolved {
-        pid: 0,
-        query: "buffered.example".to_owned(),
-        answers: vec![id.clone()],
-    });
+    processor.handle_event(&expired_shared_answer("buffered.example", vec![id.clone()]));
 
-    assert!(
-        store.get_dns_cache(&id).expect("cache read").is_none(),
-        "the answer must not be written before the flush"
-    );
-    // Lookups still see it immediately through the pending buffer.
+    // Lookups see it at once through the buffer.
     assert_eq!(
         processor.lookup_domain(9999, &ip),
         "buffered.example (inferred)"
     );
 
-    processor.flush_dns_cache();
+    processor.dns_answers.flush();
 
     assert_eq!(
         store
@@ -224,11 +235,9 @@ fn dns_resolution_updates_cache_for_enrichment() {
     let processor = test_processor(store, traffic_hub);
     let key = sample_key();
 
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let observed_at = unix_ms(OffsetDateTime::now_utc());
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "example.com".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -278,12 +287,10 @@ fn shared_dns_hint_is_labeled_as_inferred() {
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let observed_at = unix_ms(OffsetDateTime::now_utc());
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Shared,
+        attribution: crate::test_support::owner(0, None),
         query: "shared.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -299,8 +306,8 @@ fn shared_dns_hint_is_labeled_as_inferred() {
 #[test]
 fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
     for attribution in [
-        DnsResolutionAttribution::Process(1234),
-        DnsResolutionAttribution::Shared,
+        crate::test_support::owner(1234, None),
+        crate::test_support::owner(0, None),
     ] {
         let dir = tempdir().expect("tempdir");
         let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
@@ -316,12 +323,10 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
             })
             .expect("upsert");
         let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
-        let observed_at =
-            u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-                .unwrap_or(0);
+        let observed_at = unix_ms(OffsetDateTime::now_utc());
         for query in ["first.example", "second.example"] {
             processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-                attribution,
+                attribution: attribution.clone(),
                 query: query.to_owned(),
                 answers: vec![key.remote_addr.to_string()],
                 ttl_ms: 60_000,
@@ -333,7 +338,7 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
             "",
             "ambiguous live candidates must not become one buffered global guess"
         );
-        processor.flush_dns_cache();
+        processor.dns_answers.flush();
         assert_eq!(
             processor.lookup_domain(1234, &key.remote_addr),
             "",
@@ -350,12 +355,9 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0)
-            .saturating_sub(100);
+    let observed_at = unix_ms(OffsetDateTime::now_utc()).saturating_sub(100);
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "discarded.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -363,7 +365,7 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
     });
     for index in 0..10 {
         processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-            attribution: DnsResolutionAttribution::Process(1234),
+            attribution: crate::test_support::owner(1234, None),
             query: format!("short-{index}.example"),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 1,
@@ -371,10 +373,10 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
         });
     }
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
-    processor.flush_dns_cache();
+    processor.dns_answers.flush();
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "retained.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -398,12 +400,10 @@ fn process_hint_wins_over_persistent_inference() {
         })
         .expect("upsert");
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let observed_at = unix_ms(OffsetDateTime::now_utc());
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "live.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -433,12 +433,10 @@ fn shared_hint_wins_over_persistent_inference() {
         })
         .expect("upsert");
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let observed_at = unix_ms(OffsetDateTime::now_utc());
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Shared,
+        attribution: crate::test_support::owner(0, None),
         query: "shared.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
@@ -459,16 +457,15 @@ fn record_dns_resolution_batches_canonical_deduped_answers() {
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
 
-    processor.handle_event(&FlowEvent::DnsResolved {
-        pid: 0,
-        query: "batch.example".to_owned(),
-        answers: vec![
+    processor.handle_event(&expired_shared_answer(
+        "batch.example",
+        vec![
             "93.184.216.34".to_owned(),
             "93.184.216.34".to_owned(),
             "not-an-ip".to_owned(),
             "2001:DB8::2".to_owned(),
         ],
-    });
+    ));
 
     let v4: IpAddr = "93.184.216.34".parse().expect("v4");
     let v6: IpAddr = "2001:db8::2".parse().expect("v6");
@@ -579,11 +576,10 @@ fn recorded_answer_is_visible_to_the_next_lookup() {
 
     // Unresolved first: no hint, no persistent mapping.
     assert_eq!(processor.lookup_domain(9999, &key.remote_addr), "");
-    processor.handle_event(&FlowEvent::DnsResolved {
-        pid: 0,
-        query: "recorded.example".to_owned(),
-        answers: vec![key.remote_addr.to_string()],
-    });
+    processor.handle_event(&expired_shared_answer(
+        "recorded.example",
+        vec![key.remote_addr.to_string()],
+    ));
     // The single-write path must be visible immediately, labeled inferred.
     assert_eq!(
         processor.lookup_domain(9999, &key.remote_addr),
@@ -601,7 +597,7 @@ fn dns_hint_uses_native_ttl_and_observation_time() {
     let key = sample_key();
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "short.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 50,
@@ -611,10 +607,14 @@ fn dns_hint_uses_native_ttl_and_observation_time() {
     let hints = processor.dns_hints.read();
     let hints = hints.processes();
     assert_eq!(
-        hints.resolve(1234, key.remote_addr, 1_050),
-        Some("short.example")
+        hints.name_at(1234, key.remote_addr, 1_050, 1_050, 0),
+        DnsHintAt::Live("short.example")
     );
-    assert_eq!(hints.resolve(1234, key.remote_addr, 1_051), None);
+    assert_eq!(
+        hints.name_at(1234, key.remote_addr, 1_051, 1_051, 0),
+        DnsHintAt::Retained("short.example"),
+        "the answer's own lifetime ended, so the name is only a kept one"
+    );
 }
 
 #[test]
@@ -794,7 +794,7 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
     engine.publish_blocklist(prepared);
     let rule_engine = Arc::new(RwLock::new(engine));
     let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::new(
+    let processor = FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -806,6 +806,7 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
         traffic_hub,
         alerts,
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     );
 
     let key = sample_key();
@@ -875,18 +876,47 @@ fn dns_resolved_names_are_sanitized_before_they_are_cached() {
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let ip = sample_key().remote_addr;
 
-    processor.handle_event(&FlowEvent::DnsResolved {
-        pid: 0,
-        query: "evil\nexample.com".to_owned(),
-        answers: vec![ip.to_string()],
-    });
+    processor.handle_event(&expired_shared_answer(
+        "evil\nexample.com",
+        vec![ip.to_string()],
+    ));
 
     assert_eq!(
         processor.lookup_domain(9999, &ip),
         "evilexample.com (inferred)"
     );
 
-    processor.flush_dns_cache();
+    processor.dns_answers.flush();
+    let row = store
+        .get_dns_cache(&ip.to_string())
+        .expect("cache read")
+        .expect("row");
+    assert_eq!(row.domain, "evilexample.com");
+}
+
+/// The stub's answers reach the address tables without passing through a hint, so the
+/// tables must sanitize the name themselves and wake the connections waiting on it.
+#[test]
+fn stub_resolution_names_are_sanitized_and_wake_waiting_connections() {
+    let dir = tempdir().expect("tempdir");
+    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
+    let store =
+        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
+    let ip = sample_key().remote_addr;
+
+    processor.record_stub_resolution("evil\nexample.com", &[ip]);
+
+    assert_eq!(
+        processor.lookup_domain(9999, &ip),
+        "evilexample.com (inferred)"
+    );
+    assert!(
+        !processor.take_newly_named().is_empty(),
+        "a stub answer must mark its address as newly named"
+    );
+
+    processor.dns_answers.flush();
     let row = store
         .get_dns_cache(&ip.to_string())
         .expect("cache read")
@@ -902,12 +932,10 @@ fn dns_metadata_hints_are_sanitized_before_they_are_cached() {
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let ip = sample_key().remote_addr;
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let observed_at = unix_ms(OffsetDateTime::now_utc());
 
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "hint\nforged.example".to_owned(),
         answers: vec![ip.to_string()],
         ttl_ms: 60_000,
@@ -932,7 +960,7 @@ fn system_test_fixture() -> (
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
     let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
     let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::new(
+    let processor = FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -944,6 +972,7 @@ fn system_test_fixture() -> (
         traffic_hub.clone(),
         alerts.clone(),
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     );
     (dir, store, traffic_hub, alerts, processor)
 }
@@ -970,43 +999,44 @@ fn dhcp_server_key() -> FlowKey {
 
 fn ownerless_meta() -> FlowMeta {
     FlowMeta {
-        pid: 0,
-        process: None,
+        owner: owner(0, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     }
 }
 
 fn app_meta(pid: u32, executable: &str, name: &str) -> FlowMeta {
     FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            executable: executable.to_owned(),
-            name: name.to_owned(),
-            start_ts: 0,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                executable: executable.to_owned(),
+                name: name.to_owned(),
+                start_ts: 0,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     }
 }
 
 fn verified_dhcp_meta(pid: u32, start_ts: u64) -> FlowMeta {
     FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            // The SCM-derived `::Dhcp` identity is deliberately supplied
-            // by the seeded cache below. An explicit decorated metadata
-            // path would be normalized as a plain svchost identity before
-            // the system allowlist sees it.
-            executable: String::new(),
-            name: String::new(),
-            start_ts,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                // The `::Dhcp` identity is the label a test gives the PID.
+                executable: String::new(),
+                name: String::new(),
+                start_ts,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     }
 }
 
@@ -1057,8 +1087,8 @@ macro_rules! recv_until_type {
 }
 
 #[test]
-fn system_fold_ownerless_dhcp_skips_resolution() {
-    let (_dir, store, _, _, processor) = system_test_fixture();
+fn an_ownerless_dhcp_flow_is_not_folded_to_system() {
+    let (_dir, _, _, _, processor) = system_test_fixture();
     let before = processor.system_attribution_stats();
 
     let (app_id, app_path, app_name) = processor.resolve_flow_app_inner(
@@ -1068,19 +1098,60 @@ fn system_fold_ownerless_dhcp_skips_resolution() {
         &ownerless_meta(),
     );
 
+    // It is not `System`, and no application: it is the no-owner row of its protocol.
     assert!(app_id > 0);
-    assert_eq!(app_path, "System");
-    assert_eq!(app_name, "system");
-    let app = store
-        .find_application_by_name("system")
-        .expect("application lookup")
-        .expect("system row exists");
-    assert_eq!(app.id, app_id);
-    assert_eq!(app.app_path, "System");
+    assert_eq!(
+        (app_path.as_str(), app_name.as_str()),
+        (
+            "Unknown (No Owner): DHCPv4 client",
+            "DHCPv4 client (no owner)"
+        )
+    );
+    assert!(crate::process_resolver::is_unknown_placeholder(&app_path));
+    assert!(crate::process_resolver::is_synthetic_path(&app_path));
 
     let after = processor.system_attribution_stats();
     assert!(after.matched > before.matched);
-    assert!(after.folded_ownerless > before.folded_ownerless);
+    assert!(after.no_rule > before.no_rule);
+}
+
+/// A datagram a LAN peer sent to the mDNS group is delivered to every listener on the
+/// port, so nothing owns it: it is filed under mDNS, as is the NTP query nothing names a
+/// sender for. An ownerless DNS query, or any other ownerless flow, stays unknown, and
+/// with attribution off nothing is filed by protocol.
+#[test]
+fn an_ownerless_flow_is_filed_under_the_system_protocol_it_speaks() {
+    let (_dir, _, _, _, processor) = system_test_fixture();
+    let udp = |local: &str, local_port, remote: &str, remote_port| FlowKey {
+        protocol: Protocol::Udp,
+        local_addr: local.parse().expect("local address"),
+        local_port,
+        remote_addr: remote.parse().expect("remote address"),
+        remote_port,
+    };
+    let filed = |enabled, key: &FlowKey| {
+        processor
+            .resolve_flow_app_inner(enabled, system_services::windows(), key, &ownerless_meta())
+            .1
+    };
+    let received_mdns = udp("224.0.0.251", 5353, "192.168.68.75", 5353);
+    assert_eq!(filed(true, &received_mdns), "Unknown (No Owner): mDNS");
+    assert_eq!(
+        filed(true, &udp("ff02::fb", 5353, "fe80::1", 5353)),
+        "Unknown (No Owner): mDNS"
+    );
+    assert_eq!(
+        filed(true, &udp("192.168.68.72", 53_493, "162.159.200.1", 123)),
+        "Unknown (No Owner): NTP"
+    );
+    for unknown in [
+        udp("192.168.68.72", 50_000, "192.168.68.1", 53),
+        udp("192.168.68.72", 50_000, "192.168.68.75", 5353),
+        udp("192.168.68.72", 50_000, "203.0.113.9", 4_000),
+    ] {
+        assert_eq!(filed(true, &unknown), "", "{unknown:?}");
+    }
+    assert_eq!(filed(false, &received_mdns), "");
 }
 
 #[tokio::test]
@@ -1089,13 +1160,10 @@ async fn system_fold_verified_dhcp_service() {
     let mut events = publisher.subscribe();
     let before = processor.system_attribution_stats();
 
-    // Production obtains this identity through SCM disambiguation of the live
-    // svchost instance (covered by the ignored live test). The cache seed
-    // carries the SCM-derived path/name, while the flow carries its known
-    // creation timestamp so the resolver can validate that generation
-    // without querying the fake PID.
+    // Production obtains this identity by asking the live svchost instance
+    // what it hosts (covered by the ignored live test).
     let pid = 459_105;
-    processor.processes().seed_cache(
+    processor.app_resolver.processes().label(
         pid,
         r"C:\Windows\System32\svchost.exe::Dhcp",
         "Dhcp (svchost.exe)",
@@ -1282,7 +1350,7 @@ fn system_disabled_mode_counts_without_folding() {
     assert_eq!((app_id, app_path.as_str(), app_name.as_str()), (0, "", ""));
 
     let pid = 459_106;
-    processor.processes().seed_cache(
+    processor.app_resolver.processes().label(
         pid,
         r"C:\Windows\System32\svchost.exe::Dhcp",
         "Dhcp (svchost.exe)",
@@ -1305,11 +1373,9 @@ fn system_disabled_mode_counts_without_folding() {
 fn system_never_folds_daemon_pid() {
     let (_dir, _, _, _, processor) = system_test_fixture();
     let meta = FlowMeta {
-        pid: std::process::id(),
-        process: None,
+        owner: owner(std::process::id(), None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let (app_id, app_path, app_name) =
         processor.resolve_flow_app_inner(true, system_services::windows(), &dhcp_key(), &meta);
@@ -1318,17 +1384,16 @@ fn system_never_folds_daemon_pid() {
     assert_ne!(app_name, "system");
 }
 
+#[cfg(windows)]
 #[test]
 fn system_pid_four_returns_system_without_further_rule() {
     let (_dir, _, _, _, processor) = system_test_fixture();
     let before = processor.system_attribution_stats();
 
     let meta = FlowMeta {
-        pid: 4,
-        process: None,
+        owner: owner(4, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let (app_id, app_path, app_name) =
         processor.resolve_flow_app_inner(true, system_services::windows(), &dhcp_key(), &meta);
@@ -1341,18 +1406,6 @@ fn system_pid_four_returns_system_without_further_rule() {
     assert!(after.no_rule > before.no_rule);
 }
 
-#[test]
-fn system_pid_zero_with_process_evidence_resolves_by_path() {
-    let (_dir, _, _, _, processor) = system_test_fixture();
-    let (app_path, app_name) = user_app();
-    let meta = app_meta(0, app_path, app_name);
-    let (app_id, resolved_path, resolved_name) =
-        processor.resolve_flow_app_inner(true, system_services::windows(), &dhcp_key(), &meta);
-    assert!(app_id > 0);
-    assert_eq!(resolved_path, app_path);
-    assert_eq!(resolved_name, app_name);
-}
-
 /// How [`FlakyDomainStore`] answers the writes it can break.
 #[derive(Clone, Copy, PartialEq)]
 enum StoreMode {
@@ -1360,6 +1413,8 @@ enum StoreMode {
     Failing,
     /// Answers a domain upgrade with fewer results than it was given.
     ShortAnswer,
+    /// Panics in a DNS cache write.
+    Panicking,
 }
 
 /// A real store whose DNS cache and domain-upgrade writes can be made to fail.
@@ -1367,6 +1422,10 @@ struct FlakyDomainStore {
     inner: Arc<Store>,
     mode: Mutex<StoreMode>,
     dns_writes: AtomicU64,
+    /// The name of the thread that last wrote the DNS cache.
+    dns_writer: Mutex<Option<String>>,
+    /// Held by a test to keep a DNS cache write from finishing.
+    dns_write_gate: Mutex<()>,
 }
 
 impl FlakyDomainStore {
@@ -1386,8 +1445,12 @@ impl DomainStore for FlakyDomainStore {
 
     fn upsert_dns_cache_batch(&self, entries: &[DnsCacheEntry]) -> antiwire_store::Result<()> {
         self.dns_writes.fetch_add(1, Ordering::Relaxed);
-        match *self.mode.lock() {
+        *self.dns_writer.lock() = std::thread::current().name().map(str::to_owned);
+        let _gate = self.dns_write_gate.lock();
+        let mode = *self.mode.lock();
+        match mode {
             StoreMode::Failing => Err(injected_failure()),
+            StoreMode::Panicking => panic!("injected panic"),
             _ => self.inner.upsert_dns_cache_batch(entries),
         }
     }
@@ -1405,14 +1468,17 @@ impl DomainStore for FlakyDomainStore {
         upgrades: &[ConnectionDomainUpgrade],
     ) -> antiwire_store::Result<Vec<bool>> {
         match *self.mode.lock() {
-            StoreMode::Working => self.inner.upgrade_connection_domains(upgrades),
+            StoreMode::Working | StoreMode::Panicking => {
+                self.inner.upgrade_connection_domains(upgrades)
+            }
             StoreMode::Failing => Err(injected_failure()),
             StoreMode::ShortAnswer => Ok(Vec::new()),
         }
     }
 }
 
-fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor) {
+/// A flaky store and the real one behind it.
+fn flaky_store() -> (tempfile::TempDir, Arc<FlakyDomainStore>, Arc<Store>) {
     let dir = tempdir().expect("tempdir");
     let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
     let inner =
@@ -1421,9 +1487,16 @@ fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor
         inner: Arc::clone(&inner),
         mode: Mutex::new(StoreMode::Working),
         dns_writes: AtomicU64::new(0),
+        dns_writer: Mutex::new(None),
+        dns_write_gate: Mutex::new(()),
     });
+    (dir, flaky, inner)
+}
+
+fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor) {
+    let (dir, flaky, inner) = flaky_store();
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
-    let processor = FlowProcessor::new(
+    let processor = FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             inner,
             alerts.clone(),
@@ -1435,58 +1508,186 @@ fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor
         TrafficStreamingHub::with_capacity(4),
         alerts,
         SiemExporter::new(SiemConfig::default()),
+        Arc::new(crate::DnsQueryCorrelator::default()),
     );
     (dir, flaky, processor)
 }
 
-fn distinct_answers(count: usize, offset: u32) -> Vec<String> {
+fn distinct_addresses(count: usize, offset: u32) -> Vec<IpAddr> {
     (0..count)
         .map(|index| {
             let index = u32::try_from(index).expect("small index") + offset;
-            Ipv4Addr::from(0x0A00_0000 + index).to_string()
+            IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + index))
         })
         .collect()
 }
 
-/// While the store is failing, a full DNS buffer used to be rewritten inline
-/// on every answer. It now waits for the flush tick and drops answers that
-/// do not fit, counting them.
-#[test]
-fn a_failing_dns_cache_write_waits_for_the_flush_tick() {
-    let (_dir, store, processor) = flaky_processor();
-    let cap = domain_names::DNS_CACHE_PENDING_CAP;
-    store.set_mode(StoreMode::Failing);
+/// An interval no test lasts, so a buffer's writer saves only when the
+/// buffer fills or the test asks.
+const NO_INTERVAL: Duration = Duration::from_secs(3_600);
 
-    processor.record_dns_resolution("full.example", &distinct_answers(cap, 0));
-    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 1);
+fn answer_buffer(store: &Arc<FlakyDomainStore>) -> (DnsAnswerBuffer, Arc<DomainLookupStats>) {
+    let stats = Arc::new(DomainLookupStats::default());
+    let store: Arc<dyn DomainStore> = Arc::<FlakyDomainStore>::clone(store);
+    let buffer = DnsAnswerBuffer::start(store, Arc::clone(&stats), NO_INTERVAL);
+    (buffer, stats)
+}
+
+/// Waits until the DNS cache has been offered `writes` batches.
+fn wait_for_dns_writes(store: &FlakyDomainStore, writes: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while store.dns_writes.load(Ordering::Relaxed) < writes {
+        assert!(
+            Instant::now() < deadline,
+            "the writer never reached the store"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// Recording an answer used to write the whole buffer on the caller's thread
+/// once it filled, and the callers include the DNS reply path.
+#[test]
+fn a_full_dns_answer_buffer_is_saved_by_its_writer_thread() {
+    let (_dir, store, _) = flaky_store();
+    let (buffer, _) = answer_buffer(&store);
+    let now = OffsetDateTime::now_utc();
+
+    let filling = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT - 1, 0);
+    buffer.record("filling.example", filling, now);
+    buffer.settle();
     assert_eq!(
-        processor.pending_dns.lock().len(),
-        cap,
-        "the batch is requeued"
+        store.dns_writes.load(Ordering::Relaxed),
+        0,
+        "no write is due below the threshold"
     );
 
-    for offset in 0..3 {
-        processor.record_dns_resolution("more.example", &distinct_answers(1, 100_000 + offset));
-    }
+    buffer.record("full.example", distinct_addresses(1, 100_000), now);
+    buffer.settle();
+    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        store.dns_writer.lock().as_deref(),
+        Some("antiwire-dns-cache")
+    );
+    assert_eq!(buffer.buffered(), 0);
+}
+
+/// While the store is failing, a full buffer is not offered to it again on
+/// every answer. The writer tries on its interval, and the buffer keeps
+/// answers up to its hard cap and counts the ones past it.
+#[test]
+fn a_failing_dns_cache_write_waits_for_the_interval() {
+    let (_dir, store, _) = flaky_store();
+    let (buffer, stats) = answer_buffer(&store);
+    let now = OffsetDateTime::now_utc();
+    store.set_mode(StoreMode::Failing);
+
+    let full = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT, 0);
+    buffer.record("full.example", full, now);
+    buffer.settle();
+    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        buffer.buffered(),
+        FLOW_DNS_ANSWER_WRITE_AT,
+        "the batch is put back"
+    );
+
+    let room = FLOW_DNS_ANSWER_HARD_CAP - FLOW_DNS_ANSWER_WRITE_AT;
+    let kept = buffer.record("more.example", distinct_addresses(room + 3, 100_000), now);
+    buffer.settle();
     assert_eq!(
         store.dns_writes.load(Ordering::Relaxed),
         1,
-        "no write is retried inline while the store is failing"
+        "no write is asked for while the store is failing"
     );
-    assert_eq!(processor.pending_dns.lock().len(), cap);
-    assert_eq!(processor.domain_lookup_stats().dns_answers_shed, 3);
+    assert_eq!(kept.len(), room);
+    assert_eq!(buffer.buffered(), FLOW_DNS_ANSWER_HARD_CAP);
+    assert_eq!(stats.snapshot().dns_answers_shed, 3);
 
     store.set_mode(StoreMode::Working);
-    processor.flush_dns_cache();
+    buffer.flush();
     assert_eq!(store.dns_writes.load(Ordering::Relaxed), 2);
-    assert!(processor.pending_dns.lock().is_empty());
+    assert_eq!(buffer.buffered(), 0);
 
-    processor.record_dns_resolution("again.example", &distinct_answers(1, 200_000));
+    buffer.record("again.example", distinct_addresses(1, 900_000), now);
     assert_eq!(
-        processor.pending_dns.lock().len(),
+        buffer.buffered(),
         1,
         "a recovered store buffers answers again"
     );
+}
+
+/// A lookup finds an answer the whole time it is on its way to the store,
+/// and a newer answer for the same address ahead of it.
+#[test]
+fn an_answer_being_written_still_names_its_address() {
+    let (_dir, store, _) = flaky_store();
+    let (buffer, _) = answer_buffer(&store);
+    let now = OffsetDateTime::now_utc();
+    let batch = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT, 0);
+    let ip = batch[0];
+
+    let gate = store.dns_write_gate.lock();
+    buffer.record("first.example", batch, now);
+    wait_for_dns_writes(&store, 1);
+    assert_eq!(buffer.buffered(), 0, "the writer has the batch");
+    assert_eq!(buffer.domain_of(&ip).as_deref(), Some("first.example"));
+
+    buffer.record("second.example", [ip], now);
+    assert_eq!(buffer.domain_of(&ip).as_deref(), Some("second.example"));
+
+    drop(gate);
+    buffer.settle();
+    assert_eq!(
+        buffer.domain_of(&ip).as_deref(),
+        Some("second.example"),
+        "the newer answer waits for the next write"
+    );
+    buffer.flush();
+    assert_eq!(buffer.domain_of(&ip), None);
+    let row = store
+        .get_dns_cache(&ip.to_string())
+        .expect("cache read")
+        .expect("row");
+    assert_eq!(row.domain, "second.example");
+}
+
+/// A panic in one write must not end the only writer.
+#[test]
+fn the_dns_cache_writer_survives_a_write_that_panics() {
+    let (_dir, store, _) = flaky_store();
+    let (buffer, _) = answer_buffer(&store);
+    store.set_mode(StoreMode::Panicking);
+
+    let full = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT, 0);
+    buffer.record("kept.example", full, OffsetDateTime::now_utc());
+    buffer.settle();
+    assert_eq!(
+        buffer.buffered(),
+        FLOW_DNS_ANSWER_WRITE_AT,
+        "the batch is put back"
+    );
+
+    store.set_mode(StoreMode::Working);
+    buffer.flush();
+    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 2);
+    assert_eq!(buffer.buffered(), 0);
+}
+
+#[tokio::test]
+async fn shutting_the_dns_answer_buffer_down_saves_what_is_buffered() {
+    let (_dir, store, _) = flaky_store();
+    let (buffer, _) = answer_buffer(&store);
+    let ip = distinct_addresses(1, 0)[0];
+
+    buffer.record("last.example", [ip], OffsetDateTime::now_utc());
+    buffer.shutdown().await;
+
+    let row = store
+        .get_dns_cache(&ip.to_string())
+        .expect("cache read")
+        .expect("row");
+    assert_eq!(row.domain, "last.example");
 }
 
 fn ready_upgrade(processor: &FlowProcessor, attempts: u8) {
@@ -1512,7 +1713,16 @@ fn upgrade_attempts_left(processor: &FlowProcessor) -> Vec<u8> {
         .collect()
 }
 
+/// Two applications, where each system keeps one: only an absolute location names an
+/// executable.
+#[cfg(windows)]
 const BROWSER: &str = r"C:\apps\browser\browser.exe";
+#[cfg(windows)]
+const EDITOR: &str = r"C:\apps\editor\editor.exe";
+#[cfg(not(windows))]
+const BROWSER: &str = "/apps/browser/browser.exe";
+#[cfg(not(windows))]
+const EDITOR: &str = "/apps/editor/editor.exe";
 
 /// Records a hint for `pid` as a process running `executable` would. A PID
 /// the host does not have cannot be resolved to its image, so the tests name
@@ -1682,17 +1892,27 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
     let store =
         Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
-    let pid = std::process::id();
-    let meta = FlowMeta {
+    let pid = 919_101;
+    let now_ms = netmetrics_core::unix_now_ms();
+    let (executable, name) = user_app();
+    let identity = ProcessIdentity {
+        executable: executable.to_owned(),
+        name: name.to_owned(),
+        start_ts: now_ms - 10_000,
+        replaced: false,
+        start_key: 0,
+    };
+    processor.handle_event(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
         pid,
-        process: None,
+        identity: identity.clone(),
+    }));
+    let meta = FlowMeta {
+        owner: owner(pid, Some(identity)),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
-    let connection = processor.resolve_app(pid, &meta);
-    let now_ms = netmetrics_core::unix_now_ms();
+    let connection = processor.resolve_app(&meta);
     let image = processor.hint_image(pid, now_ms);
 
     assert_ne!(image.executable, 0, "a running process has an image");
@@ -1701,6 +1921,48 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
         processor.hint_image(u32::MAX - 7, now_ms).executable,
         0,
         "a process that cannot be found shares its hints with no application"
+    );
+}
+
+/// An answer an earlier holder of a PID was given can be the first to arrive
+/// for the PID. The hints that follow are still those of the process that has
+/// it now.
+#[test]
+fn a_late_answer_to_an_earlier_holder_of_the_pid_does_not_name_its_successor() {
+    let dir = tempdir().expect("tempdir");
+    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
+    let store =
+        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
+    let pid = 919_102;
+    let now_ms = netmetrics_core::unix_now_ms();
+    let started = |executable: &str, name: &str, started_at: u64| {
+        processor.handle_event(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
+            pid,
+            identity: ProcessIdentity {
+                executable: executable.to_owned(),
+                name: name.to_owned(),
+                start_ts: started_at,
+                replaced: false,
+                start_key: 0,
+            },
+        }));
+    };
+    started(EDITOR, "editor.exe", now_ms - 20_000);
+    processor.handle_event(&FlowEvent::ProcessStopped {
+        pid,
+        stop_ts: now_ms - 15_000,
+    });
+    started(BROWSER, "browser.exe", now_ms - 10_000);
+
+    assert_eq!(
+        processor.hint_image(pid, now_ms - 18_000).executable,
+        executable_key(EDITOR)
+    );
+    assert_eq!(
+        processor.hint_image(pid, now_ms - 1_000).executable,
+        executable_key(BROWSER),
+        "the browser has the PID now"
     );
 }
 
@@ -1718,7 +1980,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
     let now_ms = netmetrics_core::unix_now_ms();
     // Asked two minutes ago, with an answer good for one second.
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(1234),
+        attribution: crate::test_support::owner(1234, None),
         query: "cached.example".to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 1_000,
@@ -1769,7 +2031,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
     let now_ms = netmetrics_core::unix_now_ms();
     let hint = |pid: u32, query: &str, observed_at| {
         processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-            attribution: DnsResolutionAttribution::Process(pid),
+            attribution: crate::test_support::owner(pid, None),
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 300_000,
@@ -1837,9 +2099,9 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
             observed_at,
         });
     };
-    let own = DnsResolutionAttribution::Process(1234);
-    hint(own, "first.example", now_ms - 120_000);
-    hint(own, "second.example", now_ms - 110_000);
+    let own = crate::test_support::owner(1234, None);
+    hint(own.clone(), "first.example", now_ms - 120_000);
+    hint(own.clone(), "second.example", now_ms - 110_000);
     // The name, and whether evidence arriving now could still change it.
     let name = |pid: u32, opened_at| {
         let mut log = closed_log(&key, 1234, "app.exe", "");
@@ -1872,7 +2134,7 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
     );
 
     // A name asked for just before the opening is a guess, final the same way.
-    hint(own, "just-asked.example", now_ms - 60_100);
+    hint(own.clone(), "just-asked.example", now_ms - 60_100);
     assert_eq!(
         name(1234, now_ms - 60_000),
         ("just-asked.example (inferred)".to_owned(), false)
@@ -1881,12 +2143,12 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
     // Competing hints no process is known for are not the last word: the
     // connection's own process may yet be heard from.
     hint(
-        DnsResolutionAttribution::Shared,
+        crate::test_support::owner(0, None),
         "shared.example",
         now_ms - 120_000,
     );
     hint(
-        DnsResolutionAttribution::Shared,
+        crate::test_support::owner(0, None),
         "shared-too.example",
         now_ms - 110_000,
     );
@@ -1894,7 +2156,7 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
 
     // A confirmed name is final, once every hint from its opening is in.
     hint(
-        DnsResolutionAttribution::Process(4321),
+        crate::test_support::owner(4321, None),
         "own.example",
         now_ms - 60_100,
     );
@@ -2177,14 +2439,10 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
             executable: BROWSER.to_owned(),
             name: "browser.exe".to_owned(),
             start_ts: started_at,
+            replaced: false,
+            start_key: 0,
         },
     }));
-    assert_eq!(
-        processor.hint_image(pid, started_at + 500).executable,
-        0,
-        "gone, and not yet known to have been running then"
-    );
-
     processor.handle_event(&FlowEvent::ProcessStopped {
         pid,
         stop_ts: started_at + 1_000,
@@ -2192,11 +2450,6 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
     assert_eq!(
         processor.hint_image(pid, started_at + 500).executable,
         executable_key(BROWSER)
-    );
-    assert_eq!(
-        processor.processes().resolution_stats().attempts,
-        0,
-        "identifying a hint's process is not a connection attribution"
     );
 }
 
@@ -2213,7 +2466,7 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
     let now_ms = netmetrics_core::unix_now_ms();
     let hint = |query: &str, observed_at| {
         processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-            attribution: DnsResolutionAttribution::Process(1234),
+            attribution: crate::test_support::owner(1234, None),
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 5_000,
@@ -2334,51 +2587,12 @@ fn a_short_domain_upgrade_answer_retries_the_rest() {
     assert_eq!(upgrade_attempts_left(&processor), [2]);
 }
 
-#[tokio::test]
-async fn a_process_created_after_the_flow_opened_is_not_its_owner() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
-    let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
-    // This test process is the PID's live holder. A flow that opened long
-    // before it started belonged to whichever process held the PID then.
-    let pid = std::process::id();
-    let meta = |open_ts| FlowMeta {
-        pid,
-        process: None,
-        open_ts,
-        cookie: None,
-        if_index: None,
-    };
-    let now_ms = u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
-        .expect("after the epoch");
-
-    let current = processor.resolve_app(pid, &meta(now_ms));
-    assert!(current.app_id > 0, "the live holder owns a flow opened now");
-    assert!(current.start_ts > 0 && current.start_ts <= now_ms);
-    let unknown_open = processor.resolve_app(pid, &meta(0));
-    assert_eq!(
-        unknown_open.app_id, current.app_id,
-        "no open time, no check"
-    );
-
-    let earlier = processor.resolve_app(pid, &meta(current.start_ts - 60_000));
-    assert_eq!(earlier.app_id, 0);
-    assert_eq!(earlier.app_path, "");
-    // Within the one second of clock skew creation-time checks allow, the
-    // live holder is still accepted.
-    let skewed = processor.resolve_app(pid, &meta(current.start_ts - 500));
-    assert_eq!(skewed.app_id, current.app_id);
-}
-
 /// The regression this guards: a PID's image was remembered without the time
 /// it held from. Once a new process had been given an answer, a delayed
 /// answer to the process that had the PID before it was credited to the new
 /// one's executable, and confirmed that name for its other processes.
 #[test]
 fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
-    const EDITOR: &str = r"C:\apps\editor\editor.exe";
     let dir = tempdir().expect("tempdir");
     let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
     let store =
@@ -2394,6 +2608,8 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
                 executable: executable.to_owned(),
                 name: name.to_owned(),
                 start_ts: started_at,
+                replaced: false,
+                start_key: 0,
             },
         }));
         processor.handle_event(&FlowEvent::ProcessStopped {
@@ -2402,7 +2618,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         });
     };
     // An editor had the PID, then a browser, whose own answer is recorded
-    // first and has its image remembered.
+    // first.
     ran(EDITOR, "editor.exe", now_ms - 20_000, now_ms - 15_000);
     ran(BROWSER, "browser.exe", now_ms - 10_000, now_ms - 5_000);
     let elsewhere = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
@@ -2428,13 +2644,13 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
     );
     assert_eq!(
         processor.hint_image(pid, now_ms - 18_000).executable,
-        0,
-        "the browser had not started when that answer was given"
+        executable_key(EDITOR),
+        "the editor had the PID when that answer was given"
     );
     assert_eq!(
         processor.hint_image(pid, now_ms - 9_000).executable,
         executable_key(BROWSER),
-        "and the browser is still the process remembered"
+        "and the browser's answers are still its own"
     );
 
     // Another browser process connects to the address the editor asked for.
@@ -2513,4 +2729,15 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
         "arriving now, long after the opening, only a confirmation would do"
     );
     assert_eq!(name_after(Some(3_000)), "just-asked.example (inferred)");
+}
+
+/// A DNS hint from PID 4 is the System process's only on Windows (#24).
+#[test]
+fn a_hint_from_pid_four_is_system_only_on_windows() {
+    let (_dir, _, _, _, processor) = system_test_fixture();
+    let owner = processor.hint_process(4, 1_000).owner;
+    assert_eq!(
+        owner == crate::domain_stats::HintOwner::System,
+        cfg!(windows)
+    );
 }

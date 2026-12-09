@@ -43,10 +43,6 @@ pub enum DnsEventKind {
 pub struct DnsCallerObservation {
     /// Request or completion.
     pub kind: DnsEventKind,
-    /// Native source event identifier.
-    pub event_id: u16,
-    /// Native source schema version.
-    pub event_version: u8,
     /// Query name, normalized by the recovery cache.
     pub name: String,
     /// DNS query record type.
@@ -78,25 +74,6 @@ pub struct DnsCallerResolution {
     pub ttl_ms: u64,
     /// Original answer timestamp, Unix epoch milliseconds.
     pub observed_at: u64,
-    /// True when this corrects an earlier shared emission.
-    pub upgrade: bool,
-}
-
-/// Cumulative recovery diagnostics.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DnsCallerRecoveryStats {
-    /// Completions attributed to a request-derived caller.
-    pub recovered: u64,
-    /// Transactions abandoned because callers contradicted each other.
-    pub ambiguous: u64,
-    /// Completions published without a process caller.
-    pub unmatched_completions: u64,
-    /// Retained transactions dropped after their window.
-    pub expirations: u64,
-    /// Retained transactions dropped to make room.
-    pub capacity_evictions: u64,
-    /// Transactions currently retained.
-    pub retained: u64,
 }
 
 /// Bounded request/completion transaction cache.
@@ -106,7 +83,6 @@ pub struct DnsCallerRecovery {
     capacity: usize,
     retention_ms: u64,
     match_window_ms: u64,
-    stats: DnsCallerRecoveryStats,
 }
 
 #[derive(Debug)]
@@ -120,6 +96,18 @@ struct TxnRecord {
     completion: Option<CompletionEvidence>,
     first_seen: u64,
     expires_at: u64,
+}
+
+impl TxnRecord {
+    /// Takes the identifiers a later event of the transaction adds, and keeps the record
+    /// for the retention after that event.
+    fn extend(&mut self, observation: &DnsCallerObservation, retention_ms: u64) {
+        self.activity = self.activity.or(observation.correlation.activity_id);
+        self.blob = self.blob.or(observation.correlation.query_blob);
+        self.expires_at = self
+            .expires_at
+            .max(observation.timestamp.saturating_add(retention_ms));
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -146,17 +134,23 @@ struct CompletionEvidence {
     emitted_process: Option<u32>,
 }
 
+impl CompletionEvidence {
+    fn new(observation: &DnsCallerObservation, caller: Option<CallerEvidence>) -> Self {
+        Self {
+            answers: observation.answers.clone(),
+            ttl_ms: observation.ttl_ms,
+            timestamp: observation.timestamp,
+            caller,
+            emitted_shared: false,
+            emitted_process: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Match {
     None,
     One(usize),
-    Ambiguous,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Resolution {
-    Shared,
-    Process(u32),
     Ambiguous,
 }
 
@@ -168,67 +162,48 @@ impl Default for DnsCallerRecovery {
 
 impl DnsCallerRecovery {
     /// Creates a cache holding at most `capacity` transactions.
-    #[must_use]
-    pub fn new(capacity: usize) -> Self {
+    fn new(capacity: usize) -> Self {
         Self::with_timings(capacity, RETENTION_MS, MATCH_WINDOW_MS)
     }
 
     /// Creates a cache with explicit retention and identifier-match windows.
-    #[must_use]
-    pub fn with_timings(capacity: usize, retention_ms: u64, match_window_ms: u64) -> Self {
+    fn with_timings(capacity: usize, retention_ms: u64, match_window_ms: u64) -> Self {
         Self {
             records: VecDeque::new(),
             capacity: capacity.clamp(1, MAX_CAPACITY),
             retention_ms,
             match_window_ms,
-            stats: DnsCallerRecoveryStats::default(),
         }
     }
 
-    /// Folds one decoded event in and returns any resolutions to publish.
+    /// Folds one decoded event in and returns the resolution to publish, if any.
     ///
-    /// The returned order is publish order: an immediate shared resolution may
-    /// precede a later process-scoped upgrade for the same answers.
-    // `observe` owns the decoded event because it is the boundary value built by
-    // the platform decoder; every read happens through a borrowed sub-function.
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn observe(&mut self, observation: DnsCallerObservation) -> Vec<DnsCallerResolution> {
-        self.sweep(observation.timestamp);
+    /// An immediate shared resolution may come before a later process-scoped upgrade
+    /// for the same answers.
+    pub fn observe(&mut self, observation: &DnsCallerObservation) -> Option<DnsCallerResolution> {
+        // Drops transactions whose retention window has passed.
+        self.records
+            .retain(|record| record.expires_at > observation.timestamp);
         let name = normalize_dns_name(&observation.name);
         if name.is_empty() {
-            return Vec::new();
+            return None;
         }
-        let caller = caller_evidence(&observation.caller);
+        let caller = observation
+            .caller
+            .requesting_pid
+            .filter(|pid| *pid > 0)
+            .map(|pid| CallerEvidence {
+                pid,
+                strength: if observation.caller.logging_pid == Some(pid) {
+                    CallerStrength::Weak
+                } else {
+                    CallerStrength::Strong
+                },
+            });
         match observation.kind {
-            DnsEventKind::Request => self.observe_request(&observation, &name, caller),
-            DnsEventKind::Completion => self.observe_completion(&observation, &name, caller),
+            DnsEventKind::Request => self.observe_request(observation, &name, caller),
+            DnsEventKind::Completion => self.observe_completion(observation, &name, caller),
         }
-    }
-
-    /// Drops transactions whose retention window has passed.
-    pub fn sweep(&mut self, now: u64) -> usize {
-        let before = self.records.len();
-        self.records.retain(|record| record.expires_at > now);
-        let removed = before - self.records.len();
-        self.stats.expirations = self
-            .stats
-            .expirations
-            .saturating_add(u64::try_from(removed).unwrap_or(u64::MAX));
-        removed
-    }
-
-    /// Returns cumulative counters.
-    #[must_use]
-    pub fn stats(&self) -> DnsCallerRecoveryStats {
-        DnsCallerRecoveryStats {
-            retained: u64::try_from(self.records.len()).unwrap_or(u64::MAX),
-            ..self.stats
-        }
-    }
-
-    /// Drops every retained transaction without touching the counters.
-    pub fn clear(&mut self) {
-        self.records.clear();
     }
 
     fn observe_request(
@@ -236,16 +211,14 @@ impl DnsCallerRecovery {
         observation: &DnsCallerObservation,
         name: &str,
         caller: Option<CallerEvidence>,
-    ) -> Vec<DnsCallerResolution> {
+    ) -> Option<DnsCallerResolution> {
         let activity = observation.correlation.activity_id;
         let blob = observation.correlation.query_blob;
         if activity.is_none() && blob.is_none() {
-            return Vec::new();
+            return None;
         }
         // A request without caller evidence cannot improve any completion.
-        let Some(caller) = caller else {
-            return Vec::new();
-        };
+        let caller = caller?;
 
         match self.find_match(
             activity,
@@ -254,10 +227,7 @@ impl DnsCallerRecovery {
             observation.query_type,
             observation.timestamp,
         ) {
-            Match::Ambiguous => {
-                self.stats.ambiguous = self.stats.ambiguous.saturating_add(1);
-                Vec::new()
-            }
+            Match::Ambiguous => None,
             Match::None => {
                 self.push_record(TxnRecord {
                     activity,
@@ -270,21 +240,21 @@ impl DnsCallerRecovery {
                     first_seen: observation.timestamp,
                     expires_at: observation.timestamp.saturating_add(self.retention_ms),
                 });
-                Vec::new()
+                None
             }
             Match::One(index) => {
-                let mut out = Vec::new();
-                {
-                    let record = &mut self.records[index];
-                    merge_request_evidence(record, caller);
-                    record.activity = record.activity.or(activity);
-                    record.blob = record.blob.or(blob);
-                    record.expires_at = record
-                        .expires_at
-                        .max(observation.timestamp.saturating_add(self.retention_ms));
+                let record = &mut self.records[index];
+                match record.request {
+                    None => record.request = Some(caller),
+                    Some(existing) if existing.pid == caller.pid => {
+                        if caller.strength == CallerStrength::Strong {
+                            record.request = Some(caller);
+                        }
+                    }
+                    Some(_) => record.request_conflict = true,
                 }
-                self.emit_resolution(index, &mut out);
-                out
+                record.extend(observation, self.retention_ms);
+                self.emit_resolution(index)
             }
         }
     }
@@ -294,33 +264,38 @@ impl DnsCallerRecovery {
         observation: &DnsCallerObservation,
         name: &str,
         caller: Option<CallerEvidence>,
-    ) -> Vec<DnsCallerResolution> {
+    ) -> Option<DnsCallerResolution> {
         if observation.status != 0 || observation.answers.is_empty() {
-            return Vec::new();
+            return None;
         }
         // An explicit zero lifetime means "do not cache"; a missing lifetime
         // (`None`) asks the collector for its configured default.
         if observation.ttl_ms == Some(0) {
-            return Vec::new();
+            return None;
         }
 
         let activity = observation.correlation.activity_id;
         let blob = observation.correlation.query_blob;
-        if activity.is_none() && blob.is_none() {
-            return self.emit_uncorrelated(observation, name, caller);
-        }
-
-        match self.find_match(
-            activity,
-            blob,
-            name,
-            observation.query_type,
-            observation.timestamp,
-        ) {
-            Match::Ambiguous => {
-                self.stats.ambiguous = self.stats.ambiguous.saturating_add(1);
-                self.emit_uncorrelated(observation, name, caller)
-            }
+        // A completion with no correlation id is published as it stands, like an ambiguous one.
+        let found = if activity.is_none() && blob.is_none() {
+            Match::Ambiguous
+        } else {
+            self.find_match(
+                activity,
+                blob,
+                name,
+                observation.query_type,
+                observation.timestamp,
+            )
+        };
+        match found {
+            Match::Ambiguous => Some(DnsCallerResolution {
+                pid: caller.map_or(0, |evidence| evidence.pid),
+                query: name.to_owned(),
+                answers: observation.answers.clone(),
+                ttl_ms: observation.ttl_ms.unwrap_or(0),
+                observed_at: observation.timestamp,
+            }),
             Match::None => {
                 self.push_record(TxnRecord {
                     activity,
@@ -329,151 +304,54 @@ impl DnsCallerRecovery {
                     qtype: observation.query_type,
                     request: None,
                     request_conflict: false,
-                    completion: Some(CompletionEvidence {
-                        answers: observation.answers.clone(),
-                        ttl_ms: observation.ttl_ms,
-                        timestamp: observation.timestamp,
-                        caller,
-                        emitted_shared: false,
-                        emitted_process: None,
-                    }),
+                    completion: Some(CompletionEvidence::new(observation, caller)),
                     first_seen: observation.timestamp,
                     expires_at: observation.timestamp.saturating_add(self.retention_ms),
                 });
-                let index = self.records.len() - 1;
-                let mut out = Vec::new();
-                self.emit_resolution(index, &mut out);
-                out
+                self.emit_resolution(self.records.len() - 1)
             }
             Match::One(index) => {
-                if self.records[index].completion.is_some() {
+                if let Some(completion) = self.records[index].completion.as_mut() {
                     // A second completion is useful only when it is the first
                     // event that names the caller. Anything else is a duplicate.
-                    let Some(caller) = caller else {
-                        return Vec::new();
-                    };
-                    {
-                        let completion = self.records[index]
-                            .completion
-                            .as_mut()
-                            .expect("completion was present");
-                        if completion.caller.is_some() || completion.emitted_process.is_some() {
-                            return Vec::new();
-                        }
-                        completion.caller = Some(caller);
+                    if completion.caller.is_some() || completion.emitted_process.is_some() {
+                        return None;
                     }
-                    let mut out = Vec::new();
-                    self.emit_resolution(index, &mut out);
-                    return out;
-                }
-                {
+                    completion.caller = Some(caller?);
+                } else {
                     let record = &mut self.records[index];
-                    record.activity = record.activity.or(activity);
-                    record.blob = record.blob.or(blob);
-                    record.completion = Some(CompletionEvidence {
-                        answers: observation.answers.clone(),
-                        ttl_ms: observation.ttl_ms,
-                        timestamp: observation.timestamp,
-                        caller,
-                        emitted_shared: false,
-                        emitted_process: None,
-                    });
-                    record.expires_at = record
-                        .expires_at
-                        .max(observation.timestamp.saturating_add(self.retention_ms));
+                    record.completion = Some(CompletionEvidence::new(observation, caller));
+                    record.extend(observation, self.retention_ms);
                 }
-                let mut out = Vec::new();
-                self.emit_resolution(index, &mut out);
-                out
+                self.emit_resolution(index)
             }
         }
     }
 
-    fn emit_uncorrelated(
-        &mut self,
-        observation: &DnsCallerObservation,
-        name: &str,
-        caller: Option<CallerEvidence>,
-    ) -> Vec<DnsCallerResolution> {
-        let pid = caller.map_or(0, |evidence| evidence.pid);
-        if pid == 0 {
-            self.stats.unmatched_completions = self.stats.unmatched_completions.saturating_add(1);
-        }
-        vec![DnsCallerResolution {
-            pid,
-            query: name.to_owned(),
-            answers: observation.answers.clone(),
-            ttl_ms: observation.ttl_ms.unwrap_or(0),
-            observed_at: observation.timestamp,
-            upgrade: false,
-        }]
-    }
-
-    fn emit_resolution(&mut self, index: usize, out: &mut Vec<DnsCallerResolution>) {
-        let (answer_pid, ambiguous) = match resolution(&self.records[index]) {
-            Resolution::Ambiguous => (0, true),
-            Resolution::Shared => (0, false),
-            Resolution::Process(pid) => (pid, false),
-        };
-        if ambiguous {
-            self.stats.ambiguous = self.stats.ambiguous.saturating_add(1);
-        }
-
-        let (query, answers, ttl_ms, observed_at, upgrade, recovered) = {
-            let record = &mut self.records[index];
-            let Some(completion) = record.completion.as_mut() else {
-                return;
-            };
-            if answer_pid == 0 {
-                // Ambiguous and unmatched answers are published as shared. A
-                // stronger process emission already made is never downgraded.
-                if completion.emitted_shared || completion.emitted_process.is_some() {
-                    return;
-                }
-                completion.emitted_shared = true;
-                (
-                    record.name.clone(),
-                    completion.answers.clone(),
-                    completion.ttl_ms.unwrap_or(0),
-                    completion.timestamp,
-                    false,
-                    false,
-                )
-            } else {
-                if completion.emitted_process == Some(answer_pid) {
-                    return;
-                }
-                let upgrade = completion.emitted_process.is_some() || completion.emitted_shared;
-                // "Recovered" means the completion itself did not already name
-                // this caller; the request supplied it.
-                let recovered = completion
-                    .caller
-                    .is_none_or(|evidence| evidence.pid != answer_pid);
-                completion.emitted_process = Some(answer_pid);
-                (
-                    record.name.clone(),
-                    completion.answers.clone(),
-                    completion.ttl_ms.unwrap_or(0),
-                    completion.timestamp,
-                    upgrade,
-                    recovered,
-                )
-            }
-        };
-
+    fn emit_resolution(&mut self, index: usize) -> Option<DnsCallerResolution> {
+        let answer_pid = resolved_pid(&self.records[index]);
+        let record = &mut self.records[index];
+        let completion = record.completion.as_mut()?;
         if answer_pid == 0 {
-            self.stats.unmatched_completions = self.stats.unmatched_completions.saturating_add(1);
-        } else if recovered {
-            self.stats.recovered = self.stats.recovered.saturating_add(1);
+            // Ambiguous and unmatched answers are published as shared. A
+            // stronger process emission already made is never downgraded.
+            if completion.emitted_shared || completion.emitted_process.is_some() {
+                return None;
+            }
+            completion.emitted_shared = true;
+        } else {
+            if completion.emitted_process == Some(answer_pid) {
+                return None;
+            }
+            completion.emitted_process = Some(answer_pid);
         }
-        out.push(DnsCallerResolution {
+        Some(DnsCallerResolution {
             pid: answer_pid,
-            query,
-            answers,
-            ttl_ms,
-            observed_at,
-            upgrade,
-        });
+            query: record.name.clone(),
+            answers: completion.answers.clone(),
+            ttl_ms: completion.ttl_ms.unwrap_or(0),
+            observed_at: completion.timestamp,
+        })
     }
 
     /// Finds the record this event belongs to.
@@ -489,115 +367,67 @@ impl DnsCallerRecovery {
         qtype: u16,
         now: u64,
     ) -> Match {
-        if let Some(activity) = activity {
-            let mut found = None;
-            let mut count = 0_usize;
-            for (index, record) in self.records.iter().enumerate() {
-                if record.activity == Some(activity) {
-                    count += 1;
-                    found = Some(index);
-                }
-            }
-            match count {
-                0 => {}
-                1 => return found.map_or(Match::None, Match::One),
-                _ => return Match::Ambiguous,
-            }
+        let by_activity = self.only(|record| activity.is_some() && record.activity == activity);
+        if by_activity != Match::None {
+            return by_activity;
         }
-        if let Some(blob) = blob {
-            let mut found = None;
-            let mut count = 0_usize;
-            for (index, record) in self.records.iter().enumerate() {
-                if record.blob == Some(blob)
-                    && record.qtype == qtype
-                    && record.name == name
-                    && now.abs_diff(record.first_seen) <= self.match_window_ms
-                {
-                    count += 1;
-                    found = Some(index);
-                }
-            }
-            match count {
-                0 => {}
-                1 => return found.map_or(Match::None, Match::One),
-                _ => return Match::Ambiguous,
-            }
+        self.only(|record| {
+            blob.is_some()
+                && record.blob == blob
+                && record.qtype == qtype
+                && record.name == name
+                && now.abs_diff(record.first_seen) <= self.match_window_ms
+        })
+    }
+
+    /// The one record `belongs` accepts.
+    fn only(&self, belongs: impl Fn(&TxnRecord) -> bool) -> Match {
+        let mut found = self
+            .records
+            .iter()
+            .enumerate()
+            .filter_map(|(index, record)| belongs(record).then_some(index));
+        match (found.next(), found.next()) {
+            (None, _) => Match::None,
+            (Some(index), None) => Match::One(index),
+            (Some(_), Some(_)) => Match::Ambiguous,
         }
-        Match::None
     }
 
     fn push_record(&mut self, record: TxnRecord) {
         while self.records.len() >= self.capacity {
             self.records.pop_front();
-            self.stats.capacity_evictions = self.stats.capacity_evictions.saturating_add(1);
         }
         self.records.push_back(record);
     }
 }
 
-fn merge_request_evidence(record: &mut TxnRecord, caller: CallerEvidence) {
-    match record.request {
-        None => record.request = Some(caller),
-        Some(existing) if existing.pid == caller.pid => {
-            if caller.strength == CallerStrength::Strong {
-                record.request = Some(caller);
+/// The process a record's evidence names, or zero, a shared mapping, when it names none
+/// or its callers contradict each other: the stronger of the request's caller and the
+/// completion's, which must agree when they are equally strong.
+fn resolved_pid(record: &TxnRecord) -> u32 {
+    if record.request_conflict {
+        return 0;
+    }
+    let completion = record.completion.as_ref().and_then(|entry| entry.caller);
+    match (record.request, completion) {
+        (None, None) => 0,
+        (Some(only), None) | (None, Some(only)) => only.pid,
+        (Some(request), Some(completion)) if request.strength == completion.strength => {
+            if request.pid == completion.pid {
+                request.pid
+            } else {
+                0
             }
         }
-        Some(_) => record.request_conflict = true,
-    }
-}
-
-/// Resolves the strongest unambiguous caller from a record's evidence.
-fn resolution(record: &TxnRecord) -> Resolution {
-    if record.request_conflict {
-        return Resolution::Ambiguous;
-    }
-    let mut strong: Option<u32> = None;
-    let mut weak: Option<u32> = None;
-    let mut strong_conflict = false;
-    let mut weak_conflict = false;
-    for candidate in [
-        record.request,
-        record.completion.as_ref().and_then(|entry| entry.caller),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match candidate.strength {
-            CallerStrength::Strong => match strong {
-                None => strong = Some(candidate.pid),
-                Some(pid) if pid == candidate.pid => {}
-                Some(_) => strong_conflict = true,
-            },
-            CallerStrength::Weak => match weak {
-                None => weak = Some(candidate.pid),
-                Some(pid) if pid == candidate.pid => {}
-                Some(_) => weak_conflict = true,
-            },
+        (Some(request), Some(completion)) => {
+            if request.strength == CallerStrength::Strong {
+                request.pid
+            } else {
+                completion.pid
+            }
         }
     }
-    if strong_conflict {
-        return Resolution::Ambiguous;
-    }
-    if let Some(pid) = strong {
-        return Resolution::Process(pid);
-    }
-    if weak_conflict {
-        return Resolution::Ambiguous;
-    }
-    if let Some(pid) = weak {
-        return Resolution::Process(pid);
-    }
-    Resolution::Shared
-}
-
-fn caller_evidence(caller: &DnsCallerIdentity) -> Option<CallerEvidence> {
-    let pid = caller.requesting_pid.filter(|pid| *pid > 0)?;
-    let strength = match caller.logging_pid {
-        Some(logging) if logging == pid => CallerStrength::Weak,
-        _ => CallerStrength::Strong,
-    };
-    Some(CallerEvidence { pid, strength })
 }
 
 #[cfg(test)]
@@ -623,8 +453,6 @@ mod tests {
     ) -> DnsCallerObservation {
         DnsCallerObservation {
             kind: DnsEventKind::Request,
-            event_id: 3006,
-            event_version: 0,
             name: name.to_owned(),
             query_type: 1,
             status: 0,
@@ -653,8 +481,6 @@ mod tests {
     ) -> DnsCallerObservation {
         DnsCallerObservation {
             kind: DnsEventKind::Completion,
-            event_id: 3018,
-            event_version: 2,
             name: name.to_owned(),
             query_type: 1,
             status: 0,
@@ -673,19 +499,12 @@ mod tests {
         }
     }
 
-    fn pids(resolutions: &[DnsCallerResolution]) -> Vec<u32> {
-        resolutions
-            .iter()
-            .map(|resolution| resolution.pid)
-            .collect()
-    }
-
     #[test]
     fn request_supplies_caller_and_completion_supplies_answers() {
         let mut recovery = DnsCallerRecovery::default();
         assert!(
             recovery
-                .observe(request(
+                .observe(&request(
                     "example.test",
                     activity_id(1),
                     Some(7),
@@ -693,9 +512,9 @@ mod tests {
                     1000,
                     10
                 ))
-                .is_empty()
+                .is_none()
         );
-        let out = recovery.observe(completion(
+        let out = recovery.observe(&completion(
             "example.test",
             activity_id(1),
             Some(7),
@@ -703,17 +522,16 @@ mod tests {
             1000,
             20,
         ));
-        assert_eq!(pids(&out), vec![4242]);
-        assert!(!out[0].upgrade);
-        assert_eq!(out[0].answers, vec![ip(1)]);
-        assert_eq!(out[0].ttl_ms, 30_000);
-        assert_eq!(recovery.stats().recovered, 1);
+        let out = out.expect("resolution");
+        assert_eq!(out.pid, 4242);
+        assert_eq!(out.answers, vec![ip(1)]);
+        assert_eq!(out.ttl_ms, 30_000);
     }
 
     #[test]
     fn later_completion_supplies_the_caller_the_first_one_missed() {
         let mut recovery = DnsCallerRecovery::default();
-        let first = recovery.observe(completion(
+        let first = recovery.observe(&completion(
             "example.test",
             activity_id(1),
             Some(7),
@@ -721,8 +539,8 @@ mod tests {
             1000,
             10,
         ));
-        assert_eq!(pids(&first), vec![0]);
-        let second = recovery.observe(completion(
+        assert_eq!(first.map(|resolution| resolution.pid), Some(0));
+        let second = recovery.observe(&completion(
             "example.test",
             activity_id(1),
             Some(7),
@@ -730,14 +548,13 @@ mod tests {
             1000,
             20,
         ));
-        assert_eq!(pids(&second), vec![4242]);
-        assert!(second[0].upgrade);
+        assert_eq!(second.map(|resolution| resolution.pid), Some(4242));
     }
 
     #[test]
     fn response_before_request_emits_shared_then_upgrade() {
         let mut recovery = DnsCallerRecovery::default();
-        let first = recovery.observe(completion(
+        let first = recovery.observe(&completion(
             "late.test",
             activity_id(2),
             None,
@@ -745,28 +562,24 @@ mod tests {
             1000,
             100,
         ));
-        assert_eq!(pids(&first), vec![0]);
-        assert!(!first[0].upgrade);
+        assert_eq!(first.map(|resolution| resolution.pid), Some(0));
 
-        let second = recovery.observe(request("late.test", activity_id(2), None, 4242, 1000, 150));
-        assert_eq!(pids(&second), vec![4242]);
-        assert!(second[0].upgrade);
+        let second = recovery.observe(&request("late.test", activity_id(2), None, 4242, 1000, 150));
+        let second = second.expect("upgrade");
+        assert_eq!(second.pid, 4242);
         assert_eq!(
-            second[0].observed_at, 100,
+            second.observed_at, 100,
             "the upgrade keeps the original answer timestamp"
         );
-        assert_eq!(second[0].ttl_ms, 30_000);
-        let stats = recovery.stats();
-        assert_eq!(stats.recovered, 1);
-        assert_eq!(stats.unmatched_completions, 1);
+        assert_eq!(second.ttl_ms, 30_000);
     }
 
     #[test]
     fn concurrent_identical_names_stay_separate() {
         let mut recovery = DnsCallerRecovery::default();
-        recovery.observe(request("same.test", activity_id(10), None, 1111, 1000, 10));
-        recovery.observe(request("same.test", activity_id(11), None, 2222, 1000, 10));
-        let first = recovery.observe(completion(
+        recovery.observe(&request("same.test", activity_id(10), None, 1111, 1000, 10));
+        recovery.observe(&request("same.test", activity_id(11), None, 2222, 1000, 10));
+        let first = recovery.observe(&completion(
             "same.test",
             activity_id(10),
             None,
@@ -774,7 +587,7 @@ mod tests {
             1000,
             20,
         ));
-        let second = recovery.observe(completion(
+        let second = recovery.observe(&completion(
             "same.test",
             activity_id(11),
             None,
@@ -782,15 +595,14 @@ mod tests {
             1000,
             21,
         ));
-        assert_eq!(pids(&first), vec![1111]);
-        assert_eq!(pids(&second), vec![2222]);
-        assert_eq!(recovery.stats().ambiguous, 0);
+        assert_eq!(first.map(|resolution| resolution.pid), Some(1111));
+        assert_eq!(second.map(|resolution| resolution.pid), Some(2222));
     }
 
     #[test]
     fn conflicting_callers_remain_ambiguous() {
         let mut recovery = DnsCallerRecovery::default();
-        recovery.observe(request(
+        recovery.observe(&request(
             "conflict.test",
             activity_id(20),
             None,
@@ -798,7 +610,7 @@ mod tests {
             1000,
             10,
         ));
-        recovery.observe(request(
+        recovery.observe(&request(
             "conflict.test",
             activity_id(20),
             None,
@@ -806,7 +618,7 @@ mod tests {
             1000,
             11,
         ));
-        let out = recovery.observe(completion(
+        let out = recovery.observe(&completion(
             "conflict.test",
             activity_id(20),
             None,
@@ -814,46 +626,63 @@ mod tests {
             1000,
             20,
         ));
-        assert_eq!(pids(&out), vec![0], "ambiguous answers stay shared");
-        assert!(recovery.stats().ambiguous >= 1);
+        assert_eq!(
+            out.map(|resolution| resolution.pid),
+            Some(0),
+            "ambiguous answers stay shared"
+        );
     }
 
     #[test]
     fn query_identifier_fallback_requires_name_type_and_time() {
         let mut recovery = DnsCallerRecovery::default();
-        recovery.observe(request("match.test", None, Some(99), 4242, 1000, 10));
-        let out = recovery.observe(completion("match.test", None, Some(99), None, 1000, 20));
-        assert_eq!(pids(&out), vec![4242]);
+        recovery.observe(&request("match.test", None, Some(99), 4242, 1000, 10));
+        let out = recovery.observe(&completion("match.test", None, Some(99), None, 1000, 20));
+        assert_eq!(out.map(|resolution| resolution.pid), Some(4242));
 
         let mut recovery = DnsCallerRecovery::default();
-        recovery.observe(request("first.test", None, Some(99), 4242, 1000, 10));
-        let out = recovery.observe(completion("second.test", None, Some(99), None, 1000, 20));
-        assert_eq!(pids(&out), vec![0], "a different name must not recover");
+        recovery.observe(&request("first.test", None, Some(99), 4242, 1000, 10));
+        let out = recovery.observe(&completion("second.test", None, Some(99), None, 1000, 20));
+        assert_eq!(
+            out.map(|resolution| resolution.pid),
+            Some(0),
+            "a different name must not recover"
+        );
 
         let mut recovery = DnsCallerRecovery::default();
-        recovery.observe(request("typed.test", None, Some(99), 4242, 1000, 10));
+        recovery.observe(&request("typed.test", None, Some(99), 4242, 1000, 10));
         let mut typed = completion("typed.test", None, Some(99), None, 1000, 20);
         typed.query_type = 28;
-        let out = recovery.observe(typed);
-        assert_eq!(pids(&out), vec![0], "a different type must not recover");
+        let out = recovery.observe(&typed);
+        assert_eq!(
+            out.map(|resolution| resolution.pid),
+            Some(0),
+            "a different type must not recover"
+        );
 
         let mut recovery = DnsCallerRecovery::with_timings(16, 100, 50);
-        recovery.observe(request("expired.test", None, Some(99), 4242, 1000, 0));
-        let out = recovery.observe(completion("expired.test", None, Some(99), None, 1000, 500));
-        assert_eq!(pids(&out), vec![0], "expired evidence must not recover");
-        assert!(recovery.stats().expirations >= 1);
+        recovery.observe(&request("expired.test", None, Some(99), 4242, 1000, 0));
+        let out = recovery.observe(&completion("expired.test", None, Some(99), None, 1000, 500));
+        assert_eq!(
+            out.map(|resolution| resolution.pid),
+            Some(0),
+            "expired evidence must not recover"
+        );
+        assert_eq!(
+            recovery.records.len(),
+            1,
+            "the expired request is dropped, leaving the completion"
+        );
     }
 
     #[test]
     fn header_fallback_caller_yields_to_an_explicit_request_caller() {
         let mut recovery = DnsCallerRecovery::default();
-        let mut weak = completion("fallback.test", activity_id(40), None, Some(1000), 1000, 10);
-        weak.event_id = 3008;
-        weak.event_version = 0;
-        let first = recovery.observe(weak);
-        assert_eq!(pids(&first), vec![1000]);
+        let weak = completion("fallback.test", activity_id(40), None, Some(1000), 1000, 10);
+        let first = recovery.observe(&weak);
+        assert_eq!(first.map(|resolution| resolution.pid), Some(1000));
 
-        let second = recovery.observe(request(
+        let second = recovery.observe(&request(
             "fallback.test",
             activity_id(40),
             None,
@@ -861,9 +690,7 @@ mod tests {
             1000,
             20,
         ));
-        assert_eq!(pids(&second), vec![4242]);
-        assert!(second[0].upgrade);
-        assert_eq!(recovery.stats().recovered, 1);
+        assert_eq!(second.map(|resolution| resolution.pid), Some(4242));
     }
 
     #[test]
@@ -871,10 +698,10 @@ mod tests {
         let mut recovery = DnsCallerRecovery::default();
         let mut failed = completion("failed.test", activity_id(30), None, None, 1000, 10);
         failed.status = 2;
-        assert!(recovery.observe(failed).is_empty());
+        assert!(recovery.observe(&failed).is_none());
         assert!(
             recovery
-                .observe(request(
+                .observe(&request(
                     "failed.test",
                     activity_id(30),
                     None,
@@ -882,18 +709,18 @@ mod tests {
                     1000,
                     20
                 ))
-                .is_empty()
+                .is_none()
         );
-        assert_eq!(recovery.stats().retained, 1);
+        assert_eq!(recovery.records.len(), 1);
 
         let mut zero = completion("zero.test", activity_id(31), None, None, 1000, 10);
         zero.ttl_ms = Some(0);
-        assert!(recovery.observe(zero).is_empty());
-        assert_eq!(recovery.stats().retained, 1);
+        assert!(recovery.observe(&zero).is_none());
+        assert_eq!(recovery.records.len(), 1);
 
         let mut recovery = DnsCallerRecovery::default();
-        recovery.observe(request("dup.test", activity_id(32), None, 4242, 1000, 10));
-        let first = recovery.observe(completion(
+        recovery.observe(&request("dup.test", activity_id(32), None, 4242, 1000, 10));
+        let first = recovery.observe(&completion(
             "dup.test",
             activity_id(32),
             None,
@@ -901,8 +728,8 @@ mod tests {
             1000,
             20,
         ));
-        assert_eq!(pids(&first), vec![4242]);
-        let duplicate = recovery.observe(completion(
+        assert_eq!(first.map(|resolution| resolution.pid), Some(4242));
+        let duplicate = recovery.observe(&completion(
             "dup.test",
             activity_id(32),
             None,
@@ -911,16 +738,15 @@ mod tests {
             30,
         ));
         assert!(
-            duplicate.is_empty(),
+            duplicate.is_none(),
             "a duplicate completion must not re-emit"
         );
-        assert_eq!(recovery.stats().recovered, 1);
     }
 
     #[test]
     fn contradictory_request_and_response_callers_stay_shared() {
         let mut recovery = DnsCallerRecovery::default();
-        recovery.observe(request(
+        recovery.observe(&request(
             "contradict.test",
             activity_id(50),
             None,
@@ -929,7 +755,7 @@ mod tests {
             10,
         ));
         // The completion names a different explicit caller for the same activity.
-        let out = recovery.observe(completion(
+        let out = recovery.observe(&completion(
             "contradict.test",
             activity_id(50),
             None,
@@ -937,9 +763,7 @@ mod tests {
             1000,
             20,
         ));
-        assert_eq!(pids(&out), vec![0]);
-        assert!(recovery.stats().ambiguous >= 1);
-        assert_eq!(recovery.stats().recovered, 0);
+        assert_eq!(out.map(|resolution| resolution.pid), Some(0));
     }
 
     #[test]
@@ -947,7 +771,7 @@ mod tests {
         let mut recovery = DnsCallerRecovery::with_timings(2, 100_000, 2_000);
         for (index, activity_byte) in [1_u8, 2, 3].into_iter().enumerate() {
             let timestamp = u64::try_from(index).unwrap();
-            recovery.observe(completion(
+            recovery.observe(&completion(
                 "cap.test",
                 activity_id(activity_byte),
                 None,
@@ -956,8 +780,44 @@ mod tests {
                 timestamp,
             ));
         }
-        let stats = recovery.stats();
-        assert_eq!(stats.retained, 2);
-        assert!(stats.capacity_evictions >= 1);
+        let kept: Vec<_> = recovery
+            .records
+            .iter()
+            .map(|record| record.activity)
+            .collect();
+        assert_eq!(
+            kept,
+            [activity_id(2), activity_id(3)],
+            "the third transaction evicted the first"
+        );
+    }
+
+    #[test]
+    fn the_stronger_caller_wins_and_equal_callers_must_agree() {
+        // A caller is weak when it only repeats the PID that logged the event.
+        const LOGGER: u32 = 1_000;
+        let weak = |pid| (pid, pid);
+        let strong = |pid| (pid, LOGGER);
+        for (asked, completed, expected) in [
+            (strong(7), strong(7), 7),
+            (strong(7), weak(8), 7),
+            (weak(7), strong(8), 8),
+            (weak(7), weak(7), 7),
+            (weak(7), weak(8), 0),
+            (strong(7), strong(8), 0),
+        ] {
+            let mut recovery = DnsCallerRecovery::default();
+            let lookup = activity_id(1);
+            assert_eq!(
+                recovery.observe(&request("pair.test", lookup, None, asked.0, asked.1, 0)),
+                None
+            );
+            let answer = completion("pair.test", lookup, None, Some(completed.0), completed.1, 1);
+            assert_eq!(
+                recovery.observe(&answer).map(|resolution| resolution.pid),
+                Some(expected),
+                "asked by {asked:?}, completed by {completed:?}"
+            );
+        }
     }
 }

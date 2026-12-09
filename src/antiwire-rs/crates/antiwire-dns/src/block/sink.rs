@@ -29,11 +29,11 @@ pub trait DnsBlockSink: Send + Sync {
 /// Receives stub answers so flow accounting can name connections.
 pub trait DnsHintSink: Send + Sync {
     /// An answer served to a client. `pid` is zero when the client socket has
-    /// no owner. `ttl_ms` is how long the addresses should stay attributed to
-    /// `query`, counted from `answered_at_ms`, the Unix epoch milliseconds at
-    /// which the answer was served. The client can connect as soon as it has
-    /// the answer, and this call can come some time later, once the client's
-    /// owner has been found.
+    /// no owner or its owner was not looked up. `ttl_ms` is how long the
+    /// addresses should stay attributed to `query`, counted from
+    /// `answered_at_ms`, the Unix epoch milliseconds at which the answer was
+    /// served. The client can connect as soon as it has the answer, and this
+    /// call can come some time later, once the client's owner has been found.
     fn record_hint(
         &self,
         pid: u32,

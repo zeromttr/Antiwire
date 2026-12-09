@@ -1,6 +1,6 @@
 //! Deterministic high-churn accounting and memory-bound tests.
 
-use netmetrics_core::{ByteDelta, FlowKey, FlowTable, IngressCoalescer, Protocol};
+use netmetrics_core::{ByteDelta, FlowKey, FlowTable, IngressCoalescer, Protocol, UnknownCause};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
@@ -35,12 +35,21 @@ fn scan_storm_stays_at_capacity() {
     const INSERTS: u32 = 100_000;
     let mut table = FlowTable::new(CAPACITY);
     for index in 0..INSERTS {
-        table.open(key(index), index, None, None, u64::from(index));
-        assert!(table.len() <= CAPACITY);
+        let outcome = table.open(
+            key(index),
+            index,
+            |_| None,
+            UnknownCause::NoSource,
+            None,
+            u64::from(index),
+        );
+        assert_eq!(
+            outcome.evicted.is_some(),
+            u64::from(index) >= CAPACITY as u64
+        );
     }
-    assert_eq!(table.len(), CAPACITY);
-    assert_eq!(table.stats().evicted, u64::from(INSERTS) - CAPACITY as u64);
-    assert_eq!(table.snapshot(u64::from(INSERTS)).flows.len(), CAPACITY);
+    assert_eq!(table.evicted(), u64::from(INSERTS) - CAPACITY as u64);
+    assert_eq!(table.close_all().len(), CAPACITY);
 }
 
 #[test]

@@ -61,7 +61,7 @@ const ROLE_LABEL_FNS: Record<string, () => string> = {
   'Optional unified hosts blocklist': m.settings_about_role_unified_hosts,
   'Optional hosts blocklist': m.settings_about_role_optional_hosts,
   'Windows packet capture driver (optional runtime)': m.settings_about_role_npcap,
-  'Windows flow ownership and DNS packet diversion (runtime)': m.settings_about_role_windivert,
+  'Windows DNS packet diversion (runtime)': m.settings_about_role_windivert,
   'Packet capture on macOS / Linux (planned platforms)': m.settings_about_role_libpcap,
 };
 

@@ -47,6 +47,8 @@ impl Ownership {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SocketOwnerSnapshot {
     tcp: HashMap<FlowKey, u32>,
+    /// The process behind the `tcp` rows on each local endpoint. `None` means several.
+    tcp_local: HashMap<LocalEndpoint, Option<u32>>,
     /// `None` means multiple PIDs own this local UDP endpoint.
     udp: HashMap<LocalEndpoint, Option<u32>>,
     /// `None` means multiple PIDs own this local TCP listening endpoint.
@@ -55,11 +57,32 @@ pub struct SocketOwnerSnapshot {
 
 impl SocketOwnerSnapshot {
     /// Records an established TCP socket owner.
+    #[doc(hidden)]
     pub fn insert_tcp(&mut self, key: FlowKey, pid: u32) {
         if pid == 0 || key.protocol != Protocol::Tcp {
             return;
         }
-        self.tcp.insert(key.canonical(), pid);
+        let key = key.canonical();
+        let local = LocalEndpoint {
+            address: key.local_addr,
+            port: key.local_port,
+        };
+        if self
+            .tcp
+            .insert(key, pid)
+            .is_some_and(|previous| previous != pid)
+        {
+            // The row changed hands, so the rows left on its endpoint are read again.
+            let on_endpoint =
+                |row: &FlowKey| row.local_addr == local.address && row.local_port == local.port;
+            let agree = self
+                .tcp
+                .iter()
+                .all(|(row, owner)| !on_endpoint(row) || *owner == pid);
+            self.tcp_local.insert(local, agree.then_some(pid));
+        } else {
+            add_owner(&mut self.tcp_local, local, pid);
+        }
     }
 
     /// Records a TCP listener owner, marking the endpoint ambiguous when PIDs disagree.
@@ -88,15 +111,36 @@ impl SocketOwnerSnapshot {
     #[must_use]
     pub fn lookup_owner_pid(&self, key: &FlowKey) -> Option<u32> {
         let key = &key.canonical();
+        let local = LocalEndpoint {
+            address: key.local_addr,
+            port: key.local_port,
+        };
         match key.protocol {
             Protocol::Tcp => self
                 .tcp
                 .get(key)
                 .or_else(|| self.tcp.get(&key.reverse()))
                 .copied()
-                .filter(|pid| *pid > 0)
-                .or_else(|| lookup_tcp_listener(&self.tcp_listeners, key)),
-            Protocol::Udp => lookup_local_bind(&self.udp, key),
+                .or_else(|| lookup_exact_or_wildcard(&self.tcp_listeners, local).copied()?),
+            Protocol::Udp => {
+                if let Some(owner) = lookup_exact_or_wildcard(&self.udp, local) {
+                    return *owner;
+                }
+                let mut candidate = None;
+                for (endpoint, owner) in &self.udp {
+                    if endpoint.port != local.port
+                        || endpoint.address.is_ipv4() != local.address.is_ipv4()
+                    {
+                        continue;
+                    }
+                    let pid = (*owner)?;
+                    if candidate.is_some_and(|existing| existing != pid) {
+                        return None;
+                    }
+                    candidate = Some(pid);
+                }
+                candidate
+            }
         }
     }
 
@@ -108,42 +152,19 @@ impl SocketOwnerSnapshot {
     #[must_use]
     pub fn local_endpoint_owner(&self, protocol: Protocol, endpoint: LocalEndpoint) -> Ownership {
         let endpoint = canonical_endpoint(endpoint);
-        let key = FlowKey {
-            protocol,
-            local_addr: endpoint.address,
-            local_port: endpoint.port,
-            remote_addr: unspecified_address(endpoint.address),
-            remote_port: 0,
-        };
         let owner = match protocol {
-            Protocol::Tcp => {
-                let mut owner = None;
-                for (row, &pid) in &self.tcp {
-                    if row.local_addr != endpoint.address || row.local_port != endpoint.port {
-                        continue;
-                    }
-                    if owner.is_some_and(|existing| existing != pid) {
-                        return Ownership::Ambiguous;
-                    }
-                    owner = Some(pid);
-                }
-                owner
-                    .map(Some)
-                    .or_else(|| lookup_exact_or_wildcard(&self.tcp_listeners, &key))
-            }
-            Protocol::Udp => lookup_exact_or_wildcard(&self.udp, &key),
+            Protocol::Tcp => self
+                .tcp_local
+                .get(&endpoint)
+                .or_else(|| lookup_exact_or_wildcard(&self.tcp_listeners, endpoint)),
+            Protocol::Udp => lookup_exact_or_wildcard(&self.udp, endpoint),
         };
-        ownership(owner)
-    }
-}
-
-/// Reads the tables' encoding: `None` is a miss and `Some(None)` an ambiguous endpoint.
-#[allow(clippy::option_option)]
-const fn ownership(owner: Option<Option<u32>>) -> Ownership {
-    match owner {
-        Some(Some(pid)) if pid > 0 => Ownership::Resolved(pid),
-        Some(Some(_)) | None => Ownership::NotFound,
-        Some(None) => Ownership::Ambiguous,
+        // The tables store no zero pid, and `None` for an endpoint several processes own.
+        match owner {
+            Some(Some(pid)) => Ownership::Resolved(*pid),
+            Some(None) => Ownership::Ambiguous,
+            None => Ownership::NotFound,
+        }
     }
 }
 
@@ -155,66 +176,37 @@ fn insert_local_bind(
     if pid == 0 || endpoint.port == 0 {
         return;
     }
-    let endpoint = canonical_endpoint(endpoint);
-    match table.get_mut(&endpoint) {
-        Some(existing) => {
+    add_owner(table, canonical_endpoint(endpoint), pid);
+}
+
+/// Adds `pid` to the owners of `endpoint`, which name a process only while they agree.
+fn add_owner(table: &mut HashMap<LocalEndpoint, Option<u32>>, endpoint: LocalEndpoint, pid: u32) {
+    table
+        .entry(endpoint)
+        .and_modify(|existing| {
             if *existing != Some(pid) {
                 *existing = None;
             }
-        }
-        None => {
-            table.insert(endpoint, Some(pid));
-        }
-    }
+        })
+        .or_insert(Some(pid));
 }
 
-#[allow(clippy::option_option)] // None = miss; Some(None) = present but ambiguous
+/// The entry for the bind at `endpoint`, or else for a wildcard bind that covers it.
 fn lookup_exact_or_wildcard(
     table: &HashMap<LocalEndpoint, Option<u32>>,
-    key: &FlowKey,
-) -> Option<Option<u32>> {
-    let exact = LocalEndpoint {
-        address: key.local_addr,
-        port: key.local_port,
-    };
-    if let Some(owner) = table.get(&exact) {
-        return Some(*owner);
-    }
-    wildcards_covering(key.local_addr)
-        .iter()
-        .filter(|address| **address != key.local_addr)
-        .find_map(|address| {
-            table
-                .get(&LocalEndpoint {
-                    address: *address,
-                    port: key.local_port,
+    endpoint: LocalEndpoint,
+) -> Option<&Option<u32>> {
+    table.get(&endpoint).or_else(|| {
+        wildcards_covering(endpoint.address)
+            .iter()
+            .filter(|address| **address != endpoint.address)
+            .find_map(|&address| {
+                table.get(&LocalEndpoint {
+                    address,
+                    ..endpoint
                 })
-                .copied()
-        })
-}
-
-fn lookup_tcp_listener(table: &HashMap<LocalEndpoint, Option<u32>>, key: &FlowKey) -> Option<u32> {
-    lookup_exact_or_wildcard(table, key).flatten()
-}
-
-fn lookup_local_bind(table: &HashMap<LocalEndpoint, Option<u32>>, key: &FlowKey) -> Option<u32> {
-    if let Some(owner) = lookup_exact_or_wildcard(table, key) {
-        return owner;
-    }
-
-    let mut candidate = None;
-    for (endpoint, owner) in table {
-        if endpoint.port != key.local_port || !same_address_family(endpoint.address, key.local_addr)
-        {
-            continue;
-        }
-        let pid = (*owner)?;
-        if candidate.is_some_and(|existing| existing != pid) {
-            return None;
-        }
-        candidate = Some(pid);
-    }
-    candidate
+            })
+    })
 }
 
 /// The unspecified (wildcard) address of `address`'s family.
@@ -229,10 +221,14 @@ pub const fn unspecified_address(address: IpAddr) -> IpAddr {
 /// The wildcard binds that receive traffic for `address`, the likelier owner first.
 ///
 /// IPv4 is also received by a socket bound to `::` unless it set `IPV6_V6ONLY`, which is
-/// off by default on Linux (`IPV6_V6ONLY(2const)`), and the socket tables do not say
-/// which sockets set it. An IPv4 socket on the port is the better owner, so `::` comes
-/// after `0.0.0.0`. An IPv6 address is never received by an IPv4 socket.
-pub(crate) const fn wildcards_covering(address: IpAddr) -> &'static [IpAddr] {
+/// off by default on Linux (`IPV6_V6ONLY(2const)`). On Windows it is on by default, and a
+/// dual-stack socket clears it ("Dual-Stack Sockets for IPv6 Winsock Applications",
+/// Microsoft Learn). No platform's socket tables say which sockets set it. An IPv4 socket
+/// on the port is the better owner, so `::` comes after `0.0.0.0`. An IPv6 address is never
+/// received by an IPv4 socket.
+#[doc(hidden)]
+#[must_use]
+pub const fn wildcards_covering(address: IpAddr) -> &'static [IpAddr] {
     const IPV4: [IpAddr; 2] = [
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -250,13 +246,6 @@ fn canonical_endpoint(endpoint: LocalEndpoint) -> LocalEndpoint {
         address: canonicalize_ip(endpoint.address),
         ..endpoint
     }
-}
-
-const fn same_address_family(left: IpAddr, right: IpAddr) -> bool {
-    matches!(
-        (left, right),
-        (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_))
-    )
 }
 
 #[cfg(test)]
@@ -304,6 +293,88 @@ mod tests {
         );
     }
 
+    /// A connection from `10.0.0.2:50000` to `port` on a remote host.
+    fn tcp_from_50000(port: u16) -> FlowKey {
+        FlowKey {
+            protocol: Protocol::Tcp,
+            local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            local_port: 50_000,
+            remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
+            remote_port: port,
+        }
+    }
+
+    fn owner_of_50000(snapshot: &SocketOwnerSnapshot) -> Ownership {
+        snapshot.local_endpoint_owner(Protocol::Tcp, endpoint(Ipv4Addr::new(10, 0, 0, 2), 50_000))
+    }
+
+    #[test]
+    fn tcp_connections_from_one_endpoint_name_their_process_only_when_it_is_the_same() {
+        let mut snapshot = SocketOwnerSnapshot::default();
+        snapshot.insert_tcp(tcp_from_50000(443), 4242);
+        snapshot.insert_tcp(tcp_from_50000(80), 4242);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Resolved(4242));
+        snapshot.insert_tcp(tcp_from_50000(22), 8484);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Ambiguous);
+    }
+
+    #[test]
+    fn a_tcp_connection_answers_for_its_endpoint_before_a_listener_does() {
+        let listener = endpoint(Ipv4Addr::new(10, 0, 0, 2), 50_000);
+        let mut snapshot = SocketOwnerSnapshot::default();
+        snapshot.insert_tcp_listener(listener, 7);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Resolved(7));
+        snapshot.insert_tcp(tcp_from_50000(443), 4242);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Resolved(4242));
+        // Two processes listening do not make the connection's owner ambiguous.
+        snapshot.insert_tcp_listener(listener, 8);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Resolved(4242));
+    }
+
+    #[test]
+    fn a_tcp_row_recorded_again_for_another_process_answers_with_the_later_one() {
+        let mut snapshot = SocketOwnerSnapshot::default();
+        snapshot.insert_tcp(tcp_from_50000(443), 4242);
+        snapshot.insert_tcp(tcp_from_50000(443), 8484);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Resolved(8484));
+        assert_eq!(snapshot.lookup_owner_pid(&tcp_from_50000(443)), Some(8484));
+        // A second connection of the first process then disagrees with it.
+        snapshot.insert_tcp(tcp_from_50000(80), 4242);
+        assert_eq!(owner_of_50000(&snapshot), Ownership::Ambiguous);
+    }
+
+    proptest::proptest! {
+        /// The index answers as reading every row did, whatever was recorded and in
+        /// whatever order: rows that share an endpoint, rows recorded again for another
+        /// process, and rows without an owner.
+        #[test]
+        fn the_tcp_endpoint_index_answers_as_a_scan_of_every_row_does(
+            rows in proptest::collection::vec((0_u16..3, 0_u16..3, 0_u32..3), 0..24),
+        ) {
+            let key = |local: u16, remote: u16| FlowKey {
+                local_port: 50_000 + local,
+                ..tcp_from_50000(443 + remote)
+            };
+            let mut snapshot = SocketOwnerSnapshot::default();
+            for (local, remote, pid) in rows {
+                snapshot.insert_tcp(key(local, remote), pid);
+            }
+            for local in 0..3 {
+                let mut owners = (0..3).filter_map(|remote| snapshot.tcp.get(&key(local, remote)));
+                let scanned = match owners.next() {
+                    None => Ownership::NotFound,
+                    Some(first) if owners.all(|owner| owner == first) => Ownership::Resolved(*first),
+                    Some(_) => Ownership::Ambiguous,
+                };
+                let asked = endpoint(Ipv4Addr::new(10, 0, 0, 2), 50_000 + local);
+                proptest::prop_assert_eq!(
+                    snapshot.local_endpoint_owner(Protocol::Tcp, asked),
+                    scanned
+                );
+            }
+        }
+    }
+
     #[test]
     fn local_endpoint_owner_keeps_ambiguity_and_exact_addresses() {
         let mut snapshot = SocketOwnerSnapshot::default();
@@ -324,7 +395,6 @@ mod tests {
 
     #[test]
     fn ownership_never_resolves_to_pid_zero() {
-        assert_eq!(ownership(Some(Some(0))), Ownership::NotFound);
         assert_eq!(Ownership::Resolved(0).resolved_pid(), None);
         assert_eq!(Ownership::Resolved(7).resolved_pid(), Some(7));
         assert_eq!(Ownership::Ambiguous.resolved_pid(), None);
@@ -760,6 +830,7 @@ pub struct SocketCount {
 
 impl SocketCount {
     /// A live sample that should be shown as current.
+    #[doc(hidden)]
     #[must_use]
     pub const fn fresh(count: u32) -> Self {
         Self {
@@ -769,6 +840,7 @@ impl SocketCount {
     }
 
     /// Last-known value after a refresh failed.
+    #[doc(hidden)]
     #[must_use]
     pub const fn stale(count: u32) -> Self {
         Self {
@@ -778,6 +850,7 @@ impl SocketCount {
     }
 
     /// No sample has ever been acquired.
+    #[doc(hidden)]
     pub const UNAVAILABLE: Self = Self {
         count: None,
         stale: false,

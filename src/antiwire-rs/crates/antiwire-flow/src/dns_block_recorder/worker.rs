@@ -12,24 +12,22 @@ use time::OffsetDateTime;
 use tracing::warn;
 
 use super::attribution::{
-    attributed_owner_pid, attributed_requesting_pid, correlate_block, started_after,
+    attributed_owner_pid, attributed_requesting_pid, correlate_block, sent_its_own_query,
 };
 use super::{
-    dns_dedup_window, is_daemon_executable, BatchRetry, DnsBlockKey, DnsBlockWorker, DnsWriteBatch,
+    dns_dedup_window, is_daemon_executable, DnsBlockKey, DnsBlockWorker, DnsWriteBatch,
     PendingBlock, PreparedBlock, ReceiveResult, RecentLru, RetryState, ShutdownState,
     SHUTDOWN_WRITE_RETRY_ATTEMPTS, WORKER_STOP_POLL, WRITE_BATCH_SIZE, WRITE_QUEUE_CAPACITY,
     WRITE_RETRY_BACKOFF,
 };
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
-use crate::timestamps::unix_secs;
+use crate::system_services::ResolverHost;
+use crate::timestamps::{unix_ms, unix_secs};
 
 impl DnsBlockWorker {
     pub(super) fn run(self, rx: &mpsc::Receiver<PendingBlock>, stop: &AtomicBool) {
         let dedup_window = dns_dedup_window();
-        let capacity = usize::try_from(RECENT_DNS_BLOCKS_CAP)
-            .unwrap_or(100_000)
-            .max(1);
-        let mut recent = RecentLru::new(capacity);
+        let mut recent = RecentLru::new(RECENT_DNS_BLOCKS_CAP);
         let mut pending: VecDeque<(Instant, PendingBlock)> =
             VecDeque::with_capacity(WRITE_QUEUE_CAPACITY);
 
@@ -37,10 +35,8 @@ impl DnsBlockWorker {
         let mut retry = RetryState::default();
         let mut shutdown = ShutdownState::default();
         'worker: loop {
-            match self.retry_batch(&mut batch, &mut retry, stop, &mut shutdown) {
-                BatchRetry::Ready => {}
-                BatchRetry::Wait => continue 'worker,
-                BatchRetry::Stop => break 'worker,
+            if !self.retry_batch(&mut batch, &mut retry, stop, &mut shutdown) {
+                continue 'worker;
             }
 
             if stop.load(Ordering::Acquire) || shutdown.connection_logs_failed {
@@ -63,15 +59,16 @@ impl DnsBlockWorker {
                 continue 'worker;
             }
 
-            let mut received = None;
-            match self.receive_next(rx, stop, &pending, &mut batch, &mut retry, &mut received) {
-                ReceiveResult::Item => self.process_received(
-                    received.expect("item result carried no pending block"),
-                    &mut pending,
-                    &mut recent,
-                    dedup_window,
-                    &mut batch,
-                ),
+            match self.receive_next(rx, stop, &pending, &mut batch, &mut retry) {
+                ReceiveResult::Item(item) => {
+                    self.process_received(
+                        item,
+                        &mut pending,
+                        &mut recent,
+                        dedup_window,
+                        &mut batch,
+                    );
+                }
                 ReceiveResult::Timeout | ReceiveResult::Retry => {}
                 ReceiveResult::Stop | ReceiveResult::Disconnected => break 'worker,
             }
@@ -85,14 +82,7 @@ impl DnsBlockWorker {
         // Admission is closed before the stop flag is set by the recorder.
         // Drain anything that was accepted before closure, including an item
         // that arrived after the worker's last empty `try_recv`.
-        self.drain_queued(
-            rx,
-            &mut pending,
-            &mut recent,
-            &mut batch,
-            &mut retry,
-            &mut shutdown,
-        );
+        self.drain_queued(rx, &mut pending, &mut recent, &mut batch);
         self.finish_pending_shutdown(
             pending,
             &mut recent,
@@ -109,11 +99,9 @@ impl DnsBlockWorker {
         pending: &VecDeque<(Instant, PendingBlock)>,
         batch: &mut DnsWriteBatch,
         retry: &mut RetryState,
-        received: &mut Option<PendingBlock>,
     ) -> ReceiveResult {
         if let Ok(item) = rx.try_recv() {
-            *received = Some(item);
-            return ReceiveResult::Item;
+            return ReceiveResult::Item(item);
         }
         if stop.load(Ordering::Acquire) {
             return ReceiveResult::Stop;
@@ -129,10 +117,7 @@ impl DnsBlockWorker {
                 .min(WORKER_STOP_POLL)
         });
         match rx.recv_timeout(wait) {
-            Ok(item) => {
-                *received = Some(item);
-                ReceiveResult::Item
-            }
+            Ok(item) => ReceiveResult::Item(item),
             Err(RecvTimeoutError::Timeout) => ReceiveResult::Timeout,
             Err(RecvTimeoutError::Disconnected) => ReceiveResult::Disconnected,
         }
@@ -146,60 +131,61 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        let correlation = correlate_block(&self.correlator, &item);
-        if attributed_requesting_pid(correlation).is_some() {
+        // A sender no process start has named yet may still be named by the
+        // time its block is written, so the block waits rather than take
+        // caller-only evidence, which may name another caller of the name.
+        let Some(direct) = self.sent_by_its_owner(&item) else {
+            self.enqueue_pending(item, pending, recent, dedup_window, batch);
+            return;
+        };
+        let correlation = correlate_block(&self.correlator, &item, direct);
+        if direct || attributed_requesting_pid(correlation).is_some() {
             self.persist_item_with_correlation(&item, correlation, recent, dedup_window, batch);
         } else {
             self.enqueue_pending(item, pending, recent, dedup_window, batch);
         }
     }
 
+    /// Whether `item`'s socket owner, the process that had its PID when the
+    /// query was sent, is taken to have sent the query itself (see
+    /// [`sent_its_own_query`]), so its block need not wait for caller
+    /// evidence. `None` when no process is known to have had the PID then:
+    /// its start may not have been heard of yet.
+    fn sent_by_its_owner(&self, item: &PendingBlock) -> Option<bool> {
+        let Some(pid) = item.ownership.resolved_pid() else {
+            return Some(false);
+        };
+        self.app_resolver
+            .processes()
+            .identity_at(pid, unix_ms(item.timestamp))
+            .map(|owner| sent_its_own_query(ResolverHost::CURRENT, &owner))
+    }
+
+    /// Retries the batch a failed write left behind, when its time has come.
+    /// Returns whether the worker may go on to newer blocks.
+    ///
+    /// A retry is only ever scheduled by a failed write, which leaves its
+    /// batch in place, and is cleared by whatever empties that batch. So a
+    /// scheduled retry always has a batch to write.
     fn retry_batch(
         &self,
         batch: &mut DnsWriteBatch,
         retry: &mut RetryState,
         stop: &AtomicBool,
         shutdown: &mut ShutdownState,
-    ) -> BatchRetry {
-        if batch.is_empty() {
-            let Some(next_attempt) = retry.at else {
-                retry.attempt = 0;
-                return BatchRetry::Ready;
-            };
-            if stop.load(Ordering::Acquire) {
-                return BatchRetry::Stop;
-            }
-            if Instant::now() < next_attempt {
-                let wait = next_attempt
-                    .saturating_duration_since(Instant::now())
-                    .min(WORKER_STOP_POLL);
-                std::thread::sleep(wait);
-                return BatchRetry::Wait;
-            }
-            retry.at = None;
-            retry.attempt = 0;
-            return BatchRetry::Ready;
-        }
+    ) -> bool {
         let Some(next_attempt) = retry.at else {
-            return BatchRetry::Ready;
+            return true;
         };
         if stop.load(Ordering::Acquire) {
             if shutdown.connection_logs_failed {
                 self.shed_batch(batch);
                 shutdown.records_shed = true;
-                retry.at = None;
-                retry.attempt = 0;
-                BatchRetry::Ready
-            } else if self.flush_batch_for_shutdown(batch, !shutdown.records_shed, shutdown) {
-                retry.at = None;
-                retry.attempt = 0;
-                BatchRetry::Ready
-            } else {
+            } else if !self.flush_batch_for_shutdown(batch, !shutdown.records_shed, shutdown) {
                 self.salvage_shutdown_batch(batch, shutdown);
-                retry.at = None;
-                retry.attempt = 0;
-                BatchRetry::Ready
             }
+            *retry = RetryState::default();
+            true
         } else if Instant::now() < next_attempt {
             // Keep the failed batch at the head of the stream. Do not receive
             // newer blocks while waiting, so the bounded channel absorbs the
@@ -208,11 +194,9 @@ impl DnsBlockWorker {
                 .saturating_duration_since(Instant::now())
                 .min(WORKER_STOP_POLL);
             std::thread::sleep(wait);
-            BatchRetry::Wait
-        } else if self.flush_batch_with_retry(batch, retry) {
-            BatchRetry::Ready
+            false
         } else {
-            BatchRetry::Wait
+            self.flush_batch_with_retry(batch, retry)
         }
     }
 
@@ -477,43 +461,17 @@ impl DnsBlockWorker {
         );
     }
 
-    fn shed_item(&self, item: &PendingBlock) {
-        self.shed.report();
-        warn!(domain = %item.domain, "shedding unresolved dns block");
-    }
-
     fn drain_queued(
         &self,
         rx: &mpsc::Receiver<PendingBlock>,
         pending: &mut VecDeque<(Instant, PendingBlock)>,
         recent: &mut RecentLru,
         batch: &mut DnsWriteBatch,
-        retry: &mut RetryState,
-        shutdown: &mut ShutdownState,
     ) {
         let dedup_window = dns_dedup_window();
         while let Ok(item) = rx.try_recv() {
-            if retry.at.is_some() {
-                self.defer_shutdown_item(item, pending, shutdown);
-            } else {
-                self.process_received(item, pending, recent, dedup_window, batch);
-            }
+            self.process_received(item, pending, recent, dedup_window, batch);
         }
-    }
-
-    fn defer_shutdown_item(
-        &self,
-        item: PendingBlock,
-        pending: &mut VecDeque<(Instant, PendingBlock)>,
-        shutdown: &mut ShutdownState,
-    ) {
-        if pending.len() >= WRITE_QUEUE_CAPACITY {
-            self.shed_item(&item);
-            shutdown.records_shed = true;
-            return;
-        }
-        pending.push_back((Instant::now(), item));
-        self.pending_reconciliations.fetch_add(1, Ordering::Relaxed);
     }
 
     fn shed_pending_and_queued(
@@ -559,7 +517,12 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        let correlation = correlate_block(&self.correlator, item);
+        // A block waits here because it could not be written at once or
+        // because its sender was not known yet. The second kind was never
+        // judged, so the sender is asked for again. One still unknown is not
+        // taken as direct.
+        let direct = self.sent_by_its_owner(item).unwrap_or(false);
+        let correlation = correlate_block(&self.correlator, item, direct);
         self.persist_item_with_correlation(item, correlation, recent, dedup_window, batch);
     }
 
@@ -575,9 +538,14 @@ impl DnsBlockWorker {
             pid: attributed_owner_pid(correlation, item.ownership),
             domain: item.domain.clone(),
         };
+        // The other queries of a lookup that has its row add nothing to history,
+        // SIEM or the activity totals: see `DNS_BLOCK_COLLAPSE_MS`.
+        if recent.repeats_recorded(&key, item.timestamp) {
+            return;
+        }
         let mut prepared = self.prepare_dns_block(item, correlation);
-        // History keeps every event: the dedup window only throttles the user
-        // notification, never the persisted row, SIEM event, or sighting.
+        // A later lookup inside the dedup window keeps its row, SIEM event and
+        // sighting: that window only throttles the user notification.
         let notify_admitted = recent.should_admit(key, Instant::now(), dedup_window);
         prepared.suppress_notification |= !notify_admitted;
         batch.push(prepared);
@@ -591,44 +559,31 @@ impl DnsBlockWorker {
         let domain = item.domain.as_str();
         let blocklist_names = &item.blocklist_names;
         let timestamp = item.timestamp;
+        let timestamp_ms = unix_ms(timestamp);
         let ownership = item.ownership;
         let resolver_pid = correlation.resolver_pid.unwrap_or(0);
         let owner_pid = attributed_owner_pid(correlation, ownership);
 
-        // The owner is resolved after the reconciliation delay. By then the PID
-        // may belong to a process that started after the query, which must not
-        // be credited with it.
-        let identity =
-            (owner_pid > 0).then(|| self.app_resolver.peek_identity(owner_pid, None, None, None));
-        let (app_id, app_path, app_name) = if let Some(identity) =
-            identity.filter(|identity| !started_after(identity.start_ts, timestamp))
-        {
-            let (id, path, name) = self.app_resolver.resolve_pid(
-                owner_pid,
-                Some(&identity.path)
-                    .filter(|path| !path.is_empty())
-                    .map(String::as_str),
-                Some(&identity.name)
-                    .filter(|name| !name.is_empty())
-                    .map(String::as_str),
-                Some(identity.start_ts),
-            );
-            if id > 0 {
-                (id, path, name)
-            } else if path.is_empty() || name.is_empty() {
+        // The owner is named after the reconciliation delay, as the process that
+        // had the PID when the query was sent: by now the PID may belong to a
+        // later process, which must not be credited with it.
+        let processes = self.app_resolver.processes();
+        let (app_id, app_path, app_name) =
+            if let Some(identity) = processes.identity_at(owner_pid, timestamp_ms) {
+                let (id, path, name) = self.app_resolver.application_for(identity).into_parts();
+                if id == 0 && (path.is_empty() || name.is_empty()) {
+                    self.app_resolver.unknown_exited()
+                } else {
+                    // An id of zero means the application write failed. The identity
+                    // stays with the block, and only this app key is retried during
+                    // batch flush.
+                    (id, path, name)
+                }
+            } else if owner_pid > 0 {
                 self.app_resolver.unknown_exited()
             } else {
-                // `resolve_pid` already attempted the application write. Keep
-                // its captured identity with the block and retry only this
-                // app key during batch flush; resolving the PID again could
-                // adopt a recycled process.
-                (id, path, name)
-            }
-        } else if owner_pid > 0 {
-            self.app_resolver.unknown_exited()
-        } else {
-            self.app_resolver.unknown_no_owner()
-        };
+                self.app_resolver.unknown_no_owner()
+            };
         // The daemon's own lookups are persisted either way; `log_daemon_connections`
         // only decides whether they notify the user. Suppressing the row itself let a
         // process that adopted the daemon's file name erase its blocked-DNS history.
@@ -637,14 +592,11 @@ impl DnsBlockWorker {
 
         // A resolver description only adds information when the record's owner
         // is a different process; the fallback owner *is* the resolver. It is only
-        // a label, so it is peeked rather than registered as an application, and a
-        // process that started after the query is not named, as for the owner.
+        // a label, so it is not registered as an application, and it names the
+        // process that had the PID when the query was sent, as for the owner.
         let resolver_desc = (resolver_pid > 0 && resolver_pid != owner_pid)
-            .then(|| {
-                self.app_resolver
-                    .peek_identity(resolver_pid, None, None, None)
-            })
-            .filter(|identity| !started_after(identity.start_ts, timestamp))
+            .then(|| processes.identity_at(resolver_pid, timestamp_ms))
+            .flatten()
             .map(|identity| identity.name)
             .filter(|name| {
                 !name.is_empty()

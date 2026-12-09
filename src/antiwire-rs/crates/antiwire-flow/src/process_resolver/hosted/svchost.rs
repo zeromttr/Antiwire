@@ -24,8 +24,6 @@ pub(super) fn hosted_services(pid: u32) -> Option<String> {
             .filter(|handle| !handle.is_invalid())
     }?;
     let _manager = ServiceHandleGuard(manager);
-    #[cfg(test)]
-    crate::test_support::native_probe("scm");
 
     let mut bytes_needed = 0u32;
     let mut services_returned = 0u32;

@@ -15,7 +15,7 @@
 
 use std::net::IpAddr;
 
-use netmetrics_core::{DnsHintAt, DnsHintMap, NearestHint};
+use netmetrics_core::{DnsHintAt, DnsHintMap, NearestHint, PROCESS_CLOCK_SKEW_MS};
 
 use crate::domain_stats::OPEN_SLACK_MS;
 
@@ -28,11 +28,6 @@ const APPLICATION_HINT_CAP: usize = 10_000;
 /// a minute; past half an hour the address has more likely been handed to
 /// another site.
 const HINT_RETENTION_MS: u64 = 30 * 60 * 1_000;
-/// How much earlier than its process's recorded start a hint may be recorded
-/// and still be that process's: the clocks the two times come from can differ
-/// by this much.
-const START_SKEW_MS: u64 = 1_000;
-
 /// When one of several names a process holds for an address is taken as the
 /// one its connection went to: the process asked for it within two seconds
 /// before connecting, and at least 750 ms after any other. A process asks and
@@ -46,8 +41,12 @@ const NEAREST: NearestHint = NearestHint {
 /// When a connection opened, as far as naming it needs.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Opening {
-    /// When it opened, in Unix epoch milliseconds.
+    /// When it opened, in Unix epoch milliseconds, on the clock its hints are stamped by.
     pub(crate) at_ms: u64,
+    /// When the tracker heard of it, in Unix epoch milliseconds on the system clock, which
+    /// also times the hints' arrivals: those from before it opened have all arrived within
+    /// `HINTS_ARRIVE_WITHIN_MS` of then.
+    pub(crate) heard_at: u64,
     /// When its process started, in Unix epoch milliseconds, or zero when
     /// unknown. Hints from before then belong to an earlier process that had
     /// the same PID.
@@ -60,6 +59,7 @@ impl Opening {
     pub(crate) fn at(at_ms: u64) -> Self {
         Self {
             at_ms,
+            heard_at: at_ms,
             process_started_ms: 0,
         }
     }
@@ -148,7 +148,11 @@ impl HintScopes {
     ) -> HintedName<'_> {
         let from = opening.at_ms;
         let until = from.saturating_add(OPEN_SLACK_MS);
-        let since = opening.process_started_ms.saturating_sub(START_SKEW_MS);
+        // A hint recorded this much before its process's recorded start is still
+        // that process's: the two times come from clocks that can differ.
+        let since = opening
+            .process_started_ms
+            .saturating_sub(PROCESS_CLOCK_SKEW_MS);
         let own = if pid == 0 {
             DnsHintAt::None
         } else {
@@ -298,8 +302,8 @@ mod tests {
         let mut hints = HintScopes::new();
         hints.insert(11, 0, "earlier-process.example", &[IP], 1_000, 100);
         let opening = Opening {
-            at_ms: 10_000,
             process_started_ms: 9_000,
+            ..Opening::at(10_000)
         };
         assert_eq!(hints.name(11, 0, IP, opening), HintedName::Unknown);
         assert_eq!(

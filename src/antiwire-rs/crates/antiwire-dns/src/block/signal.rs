@@ -112,7 +112,7 @@ impl BlockSignalLogger {
 
         Self {
             recent: Mutex::new(RecentBlockSignals::new(
-                antiwire_tuning::RECENT_BLOCK_SIGNALS_CAP as usize,
+                antiwire_tuning::RECENT_BLOCK_SIGNALS_CAP,
             )),
             event_tx,
             worker_stop,

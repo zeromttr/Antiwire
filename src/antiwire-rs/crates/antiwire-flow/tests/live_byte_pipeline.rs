@@ -8,16 +8,12 @@
 use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};
 use antiwire_flow::{AppIdResolver, FlowProcessor, FlowTracker, NetmetBridge};
 use antiwire_store::NewConnectionLog;
-use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, UNKNOWN_SOCKET_ATTRIBUTION_DELAY};
+use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, UNOWNED_FLOW_WRITE_DELAY};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[test]
 #[ignore = "requires Windows sudo; starts a real kernel ETW session"]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one end-to-end scenario, read top to bottom"
-)]
 fn live_traffic_reaches_the_store_with_byte_deltas() {
     let writes: Arc<Mutex<Vec<NewConnectionLog>>> = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&writes);
@@ -32,7 +28,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     );
     let traffic_hub = TrafficStreamingHub::with_capacity(16);
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(16), None);
-    let processor = Arc::new(FlowProcessor::new(
+    let processor = Arc::new(FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -44,6 +40,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
         traffic_hub.clone(),
         alerts,
         antiwire_platform::SiemExporter::new(antiwire_platform::SiemConfig::default()),
+        Arc::new(antiwire_flow::DnsQueryCorrelator::default()),
     ));
 
     let tracker = Arc::new(FlowTracker::with_processor(
@@ -87,10 +84,8 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
                 }
                 netmetrics_core::FlowEvent::ProcessStarted(..) => "process_started",
                 netmetrics_core::FlowEvent::ProcessStopped { .. } => "process_stopped",
-                netmetrics_core::FlowEvent::DnsResolved { .. }
-                | netmetrics_core::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
+                netmetrics_core::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
                 netmetrics_core::FlowEvent::DnsQuery(..) => "dns_query",
-                netmetrics_core::FlowEvent::Interface(..) => "interface",
                 netmetrics_core::FlowEvent::Degraded { .. } => "degraded",
                 netmetrics_core::FlowEvent::Restored { .. } => "restored",
                 netmetrics_core::FlowEvent::Finishing(_) => "finishing",
@@ -105,7 +100,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     drain_bridge(&mut bridge, &runtime, handle);
     // Include the collector's final window, including recently opened unknown
     // flows whose normal attribution grace would otherwise defer the last write.
-    std::thread::sleep(UNKNOWN_SOCKET_ATTRIBUTION_DELAY + Duration::from_millis(10));
+    std::thread::sleep(UNOWNED_FLOW_WRITE_DELAY + Duration::from_millis(10));
 
     // Force the periodic active-flow persist rather than waiting on its timer.
     tracker.flush_active_flows().expect("flush active flows");

@@ -8,25 +8,26 @@ use super::{
     AddrScope, Impersonation, OwnerKind, ServiceOwner, Signature, SystemProfile, SystemService,
 };
 
+/// The service host running the Windows DNS Client, which resolves names for
+/// other processes.
+#[cfg(any(test, target_os = "windows"))]
+pub(super) const DNS_CLIENT: OwnerKind = OwnerKind::SvchostService("Dnscache");
+
 const UDP: Option<Protocol> = Some(Protocol::Udp);
 const EITHER: Option<Protocol> = None;
 
 /// Wire signatures shared by all three profiles. Matching is first-hit: every
 /// server-role entry precedes its client entry, so server-shaped flows never
-/// reach the client shape. Client entries therefore leave the server-role
-/// fields empty; only server entries signal, and each entry decides the
-/// ownerless fold for exactly its own shape.
+/// reach the client shape. Client entries therefore leave the impersonation
+/// signal empty; only server entries signal.
 static SIGNATURES: &[Signature] = &[
-    // DHCPv4 server role (e.g. ICS): never folded ownerless, always an alert.
+    // DHCPv4 server role (e.g. ICS): always an alert.
     Signature {
         service: SystemService::DhcpV4Server,
         protocol: UDP,
         local_port: 67,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        fold_ownerless: false,
-        ownerless_scope: AddrScope::Any,
-        server_role_port: Some(67),
         impersonation: Some(Impersonation::Alert),
     },
     // DHCPv4 client: fixed source port, broadcast discovery or unicast renewal.
@@ -36,9 +37,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 68,
         remote_port: 67,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::Any,
-        server_role_port: None,
         impersonation: None,
     },
     Signature {
@@ -47,9 +45,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 547,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        fold_ownerless: false,
-        ownerless_scope: AddrScope::Any,
-        server_role_port: Some(547),
         impersonation: Some(Impersonation::Alert),
     },
     Signature {
@@ -58,24 +53,17 @@ static SIGNATURES: &[Signature] = &[
         local_port: 546,
         remote_port: 547,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::Any,
-        server_role_port: None,
         impersonation: None,
     },
-    // NTP server role. Ownerless folds either way (client and server share the
-    // port and cannot be told apart). Counted, not alerted: source port 123 is
-    // also the Windows client default, so a bound port cannot distinguish
-    // server impersonation from an ordinary client.
+    // NTP server role. Counted, not alerted: source port 123 is also the
+    // Windows client default, so a bound port cannot distinguish server
+    // impersonation from an ordinary client.
     Signature {
         service: SystemService::Ntp,
         protocol: UDP,
         local_port: 123,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::Any,
-        server_role_port: Some(123),
         impersonation: Some(Impersonation::Watch),
     },
     Signature {
@@ -84,22 +72,15 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 123,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::Any,
-        server_role_port: None,
         impersonation: None,
     },
-    // System DNS server role: ownerless responders stay unknown, because
-    // answering DNS without an owner is the takeover shape.
+    // System DNS server role.
     Signature {
         service: SystemService::SystemDns,
         protocol: EITHER,
         local_port: 53,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        fold_ownerless: false,
-        ownerless_scope: AddrScope::Any,
-        server_role_port: Some(53),
         impersonation: Some(Impersonation::Alert),
     },
     Signature {
@@ -108,25 +89,18 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 53,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::Any,
-        server_role_port: None,
         impersonation: None,
     },
     // Link-local discovery, server role first: a responder answering from the
     // service port is the same signature family as the query. Watch tier:
-    // legitimate desktop listeners exist. Ownerless folds require a
-    // multicast/loopback peer even on server entries, so tunneled traffic to
-    // unicast stays visible while known rogues answering unicast still signal.
+    // legitimate desktop listeners exist. Server entries match any peer, so
+    // a known rogue answering unicast still signals.
     Signature {
         service: SystemService::Mdns,
         protocol: UDP,
         local_port: 5353,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: Some(5353),
         impersonation: Some(Impersonation::Watch),
     },
     Signature {
@@ -135,9 +109,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 5353,
         remote_scope: AddrScope::MulticastOrLoopback,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: None,
         impersonation: None,
     },
     Signature {
@@ -146,9 +117,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 5355,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: Some(5355),
         impersonation: Some(Impersonation::Watch),
     },
     Signature {
@@ -157,9 +125,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 5355,
         remote_scope: AddrScope::MulticastOrLoopback,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: None,
         impersonation: None,
     },
     Signature {
@@ -168,9 +133,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 1900,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: Some(1900),
         impersonation: Some(Impersonation::Watch),
     },
     Signature {
@@ -179,9 +141,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 1900,
         remote_scope: AddrScope::MulticastOrLoopback,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: None,
         impersonation: None,
     },
     Signature {
@@ -190,9 +149,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 3702,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: Some(3702),
         impersonation: Some(Impersonation::Watch),
     },
     Signature {
@@ -201,22 +157,16 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 3702,
         remote_scope: AddrScope::MulticastOrLoopback,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::MulticastOrLoopback,
-        server_role_port: None,
         impersonation: None,
     },
-    // NetBIOS-NS: the Windows stack is kernel-resident, so ownerless folds;
-    // a user-mode responder still alerts.
+    // NetBIOS-NS: the Windows stack is kernel-resident; a user-mode responder
+    // still alerts.
     Signature {
         service: SystemService::NetBiosNs,
         protocol: UDP,
         local_port: 137,
         remote_port: 0,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::Any,
-        server_role_port: Some(137),
         impersonation: Some(Impersonation::Alert),
     },
     Signature {
@@ -225,9 +175,6 @@ static SIGNATURES: &[Signature] = &[
         local_port: 0,
         remote_port: 137,
         remote_scope: AddrScope::Any,
-        fold_ownerless: true,
-        ownerless_scope: AddrScope::Any,
-        server_role_port: None,
         impersonation: None,
     },
 ];
@@ -256,7 +203,7 @@ static WINDOWS_ALLOWLIST: &[ServiceOwner] = &[
     },
     ServiceOwner {
         service: SystemService::SystemDns,
-        kind: OwnerKind::SvchostService("Dnscache"),
+        kind: DNS_CLIENT,
     },
     ServiceOwner {
         service: SystemService::SystemDns,
@@ -264,25 +211,19 @@ static WINDOWS_ALLOWLIST: &[ServiceOwner] = &[
     },
     ServiceOwner {
         service: SystemService::SystemDns,
-        kind: OwnerKind::DirBoundName {
-            name: "dns.exe",
-            dirs: &["C:\\Windows\\System32\\"],
-        },
+        kind: OwnerKind::SystemBinary("dns.exe"),
     },
     ServiceOwner {
         service: SystemService::Mdns,
-        kind: OwnerKind::SvchostService("Dnscache"),
+        kind: DNS_CLIENT,
     },
     ServiceOwner {
         service: SystemService::Mdns,
-        kind: OwnerKind::DirBoundName {
-            name: "mDNSResponder.exe",
-            dirs: &["C:\\Windows\\System32\\", "C:\\Windows\\SysWOW64\\"],
-        },
+        kind: OwnerKind::SystemBinary("mDNSResponder.exe"),
     },
     ServiceOwner {
         service: SystemService::Llmnr,
-        kind: OwnerKind::SvchostService("Dnscache"),
+        kind: DNS_CLIENT,
     },
     ServiceOwner {
         service: SystemService::Ssdp,

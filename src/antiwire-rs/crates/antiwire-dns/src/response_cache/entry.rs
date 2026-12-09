@@ -23,8 +23,9 @@ use super::key::CacheKey;
 /// Cached DNS answer with freshness metadata.
 #[derive(Debug, Clone)]
 pub(crate) struct CachedAnswer {
-    /// Parsed response the cache-hit path encodes from.
-    pub(crate) parsed_message: Arc<Message>,
+    /// What every clone of this entry shares. One reference count covers all
+    /// of it, so handing a hit its copy of the entry costs one increment.
+    pub(crate) stored: Arc<StoredAnswer>,
     /// Encoded response size used for admission, cache weighting, and response
     /// buffer sizing without retaining a second copy of the DNS payload.
     pub(crate) encoded_len: usize,
@@ -37,12 +38,27 @@ pub(crate) struct CachedAnswer {
     /// False for answers too large to store. They are still returned to the
     /// client; they are just never retained.
     pub(crate) cacheable: bool,
+}
+
+/// The parts of a cached answer that all its clones share.
+#[derive(Debug)]
+pub(crate) struct StoredAnswer {
+    /// Parsed response the cache-hit path encodes from.
+    pub(crate) message: Message,
     /// Reused TTL-aged sections for repeated hits in the same elapsed-second
-    /// bucket. Shared across clones of this entry and bounded by cache eviction.
-    pub(super) aged: Arc<Mutex<Option<AgedBucket>>>,
+    /// bucket. Bounded by cache eviction.
+    pub(super) aged: Mutex<Option<AgedBucket>>,
     /// The address hint for serves in the first second, which send the stored
-    /// sections unaged (see `ResponseCache::answer_hint`). Shared across clones.
-    pub(super) unaged_hint: Arc<OnceLock<Option<AnswerHint>>>,
+    /// sections unaged (see `ServedAnswer::hint`).
+    pub(super) unaged_hint: OnceLock<Option<AnswerHint>>,
+}
+
+impl CachedAnswer {
+    /// The parsed response this entry holds.
+    #[must_use]
+    pub(crate) fn message(&self) -> &Message {
+        &self.stored.message
+    }
 }
 
 /// Result of a synchronous cache probe.
@@ -133,7 +149,7 @@ impl super::ResponseCache {
             encoded_len,
             Self::message_ttl_seconds(&message),
             negative,
-            Arc::new(message),
+            message,
         ))
     }
 
@@ -152,19 +168,14 @@ impl super::ResponseCache {
             Some(encoded_len) => encoded_len,
             None => encode_message(&message)?.len(),
         };
-        Ok(Self::entry(
-            encoded_len,
-            ttl_seconds,
-            negative,
-            Arc::new(message),
-        ))
+        Ok(Self::entry(encoded_len, ttl_seconds, negative, message))
     }
 
     fn entry(
         encoded_len: usize,
         ttl_seconds: u32,
         negative: bool,
-        parsed_message: Arc<Message>,
+        message: Message,
     ) -> CachedAnswer {
         let cacheable = encoded_len <= DNS_RESPONSE_CACHE_MAX_ENTRY_BYTES as usize;
 
@@ -189,7 +200,11 @@ impl super::ResponseCache {
             fresh_until
         };
         CachedAnswer {
-            parsed_message,
+            stored: Arc::new(StoredAnswer {
+                message,
+                aged: Mutex::new(None),
+                unaged_hint: OnceLock::new(),
+            }),
             encoded_len,
             fresh_until,
             stale_until,
@@ -197,8 +212,6 @@ impl super::ResponseCache {
             serve_stale: !negative,
             cached_at: now,
             cacheable,
-            aged: Arc::new(Mutex::new(None)),
-            unaged_hint: Arc::new(OnceLock::new()),
         }
     }
 }

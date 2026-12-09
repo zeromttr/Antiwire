@@ -17,40 +17,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+mod common;
+
+use common::{start, wait_until};
+
 const PAYLOAD_LEN: usize = 64 * 1024;
 const WAIT: Duration = Duration::from_secs(8);
-
-fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if predicate() {
-            return;
-        }
-        thread::sleep(Duration::from_millis(25));
-    }
-}
-
-/// Starts `builder`'s collector with short intervals, so a test sees its own traffic
-/// quickly, and returns it with every event it reports but the interface samples, which no
-/// test here reads and which would bury the rest of a failure's event list.
-fn start(builder: CollectorBuilder) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&events);
-    let mut collector = builder
-        .session_name(format!("netmetrics-linux-test-{}", std::process::id()))
-        .coalesce_interval_ms(25)
-        .poll_interval_ms(100)
-        .build()
-        .expect("collector");
-    collector
-        .start(Box::new(move |event| {
-            if !matches!(event, FlowEvent::Interface(_)) {
-                captured.lock().expect("events").push(event);
-            }
-        }))
-        .expect("start");
-    (collector, events)
-}
 
 /// Fails when the collector fell back to procfs or lost a required eBPF source, which
 /// would make a test's conclusions about the eBPF path meaningless.
@@ -86,13 +58,16 @@ fn assert_ebpf_was_used(events: &[FlowEvent]) {
 fn elevated_ebpf_observes_successful_tcp_send() {
     let accounting_object = std::env::var_os("NETMETRICS_BPF_OBJECT")
         .expect("NETMETRICS_BPF_OBJECT must name the compiled accounting object");
-    let dns_filter_object = std::env::var_os("NETMETRICS_DNS_FILTER_OBJECT")
-        .expect("NETMETRICS_DNS_FILTER_OBJECT must name the compiled DNS filter object");
-    assert!(std::path::Path::new(&accounting_object).is_file());
-    assert!(std::path::Path::new(&dns_filter_object).is_file());
+    let accounting_object = Path::new(&accounting_object);
+    assert!(accounting_object.is_file());
+    assert!(
+        accounting_object
+            .with_file_name("dns_filter.bpf.o")
+            .is_file(),
+        "the compiled DNS filter object must be beside the accounting object"
+    );
 
-    let (mut collector, events) =
-        start(Collector::builder().ignore_loopback(false).dns_hints(true));
+    let (mut collector, events) = start(Collector::builder().ignore_loopback(false));
     thread::sleep(Duration::from_millis(750));
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
@@ -150,10 +125,10 @@ fn elevated_ebpf_observes_successful_tcp_send() {
     );
 }
 
-/// Starts `builder`'s collector and waits for its eBPF source, which is ready once it
-/// publishes endpoint ownership.
+/// Starts `builder`'s collector without DNS capture, which these tests are not about, and
+/// waits for its eBPF source, which is ready once it publishes endpoint ownership.
 fn start_ebpf(builder: CollectorBuilder) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
-    let (collector, events) = start(builder);
+    let (collector, events) = start(builder.dns_hints(false));
     wait_until(WAIT, endpoint_owner::available);
     assert!(
         endpoint_owner::available(),
@@ -167,8 +142,9 @@ fn start_ebpf(builder: CollectorBuilder) -> (Collector, Arc<Mutex<Vec<FlowEvent>
 /// `::ffff:127.0.0.1`, a listener on `[::]` accepts it, the client sends [`PAYLOAD_LEN`]
 /// bytes and the server reads them all. Linux keeps both sockets' addresses in the
 /// IPv4-mapped form (`ipv6(7)`). Returns the connection as the client sees it, under the
-/// plain IPv4 addresses the collector must report.
-fn dual_stack_exchange() -> FlowKey {
+/// plain IPv4 addresses the collector must report, and when the client had written its
+/// payload, before it closed.
+fn dual_stack_exchange() -> (FlowKey, Instant) {
     let mapped_loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
     let listener = TcpListener::bind((Ipv6Addr::UNSPECIFIED, 0)).expect("listen on [::]");
     let port = listener.local_addr().expect("listener address").port();
@@ -186,19 +162,21 @@ fn dual_stack_exchange() -> FlowKey {
     client
         .write_all(&vec![7_u8; PAYLOAD_LEN])
         .expect("write payload");
+    let written = Instant::now();
     drop(client);
     assert_eq!(
         server.join().expect("server"),
         PAYLOAD_LEN as u64,
         "the server read the payload"
     );
-    FlowKey {
+    let connection = FlowKey {
         protocol: Protocol::Tcp,
         local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         local_port: client_address.port(),
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: port,
-    }
+    };
+    (connection, written)
 }
 
 /// The flow keys `events` report for `connection`'s ports, either way round and in any
@@ -234,17 +212,25 @@ fn bytes_reported(events: &[FlowEvent], wanted: FlowKey) -> ByteDelta {
         })
 }
 
-/// Waits until the eBPF source has read every record of `connection`, which it has once
-/// the endpoint history names the client's owner for a moment after the exchange.
-fn assert_owner_recorded(connection: FlowKey) {
+/// Waits until the eBPF source has read every record of `connection`: the endpoint history
+/// names the client's owner when it had `written` its payload, and has caught up with now.
+/// The client has closed by now, which ends its claim once the source reads the close.
+fn assert_owner_recorded(connection: FlowKey, written: Instant) {
+    use endpoint_owner::EndpointOwner::{NotFound, Resolved};
     let client = LocalEndpoint {
         address: connection.local_addr,
         port: connection.local_port,
     };
+    let owner = Resolved(std::process::id());
     assert_eq!(
-        endpoint_owner::owner_at(Protocol::Tcp, client, Instant::now(), WAIT),
-        endpoint_owner::EndpointOwner::Resolved(std::process::id()),
+        endpoint_owner::owner_at(Protocol::Tcp, client, written, WAIT),
+        owner,
         "the endpoint history does not name this process for {client:?}"
+    );
+    let now = endpoint_owner::owner_at(Protocol::Tcp, client, Instant::now(), WAIT);
+    assert!(
+        [owner, NotFound].contains(&now),
+        "the endpoint history did not catch up for {client:?}: {now:?}"
     );
 }
 
@@ -255,9 +241,9 @@ fn assert_owner_recorded(connection: FlowKey) {
 #[ignore = "requires Linux BTF plus BPF/PERFMON (or SYS_ADMIN) capabilities"]
 fn elevated_a_dual_stack_connection_is_one_ipv4_flow_per_end() {
     let (mut collector, events) = start_ebpf(Collector::builder().ignore_loopback(false));
-    let connection = dual_stack_exchange();
+    let (connection, written) = dual_stack_exchange();
     let accepted = connection.reverse();
-    assert_owner_recorded(connection);
+    assert_owner_recorded(connection, written);
     wait_until(WAIT, || {
         let events = events.lock().expect("events");
         bytes_reported(&events, connection).sent >= PAYLOAD_LEN as u64
@@ -277,7 +263,7 @@ fn elevated_a_dual_stack_connection_is_one_ipv4_flow_per_end() {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, FlowEvent::Opened(key, meta) if *key == end && meta.pid == pid)),
+                .any(|event| matches!(event, FlowEvent::Opened(key, meta) if *key == end && meta.owner.pid() == Some(pid))),
             "{end:?} was not attributed to this process: {events:#?}"
         );
     }
@@ -299,10 +285,10 @@ fn elevated_a_dual_stack_connection_is_one_ipv4_flow_per_end() {
 #[ignore = "requires Linux BTF plus BPF/PERFMON (or SYS_ADMIN) capabilities"]
 fn elevated_dual_stack_loopback_is_filtered_by_default() {
     let (mut collector, events) = start_ebpf(Collector::builder());
-    let connection = dual_stack_exchange();
+    let (connection, written) = dual_stack_exchange();
     // The eBPF source has emitted every record of the exchange by now; give the
     // collector several of its publication intervals to report any of them.
-    assert_owner_recorded(connection);
+    assert_owner_recorded(connection, written);
     thread::sleep(Duration::from_millis(500));
     collector.stop().expect("stop");
 
@@ -344,18 +330,12 @@ fn connection_read_with(read: impl FnOnce(TcpStream) + Send + 'static) -> FlowKe
     }
 }
 
-/// The bytes `events` report as received on `receiver`'s connection, under its key or the
-/// other end's.
+/// The bytes `events` report as received on `receiver`'s connection, under its own key.
 ///
-/// On loopback both ends are local. A TCP connection is opened at each end, so each has a
-/// flow. A UDP receiver that never sent has no flow of its own when its first bytes
-/// arrive, and the flow table then counts them on the flow the sender opened, as that
-/// flow's received bytes (`FlowTable::resolve_existing_key`). In these tests the sending
-/// end receives nothing, so the sum is what the receiver read.
+/// On loopback both ends are local, and each has a flow of its own: the flow table never
+/// counts one end's bytes on the other's (`FlowTable::resolve_existing_key`).
 fn received_on(events: &[FlowEvent], receiver: FlowKey) -> u64 {
-    bytes_reported(events, receiver)
-        .received
-        .saturating_add(bytes_reported(events, receiver.reverse()).received)
+    bytes_reported(events, receiver).received
 }
 
 /// Stops `collector` once it has reported [`READ_LEN`] bytes received on `receiver`'s
@@ -507,6 +487,59 @@ fn elevated_a_datagram_received_over_ipv6_is_counted_under_the_sender() {
     assert_received_once(collector, &events, receiving_end);
 }
 
+/// An `AF_INET6` socket sends to an IPv4 destination through `udp_sendmsg()`, which
+/// `udpv6_sendmsg()` calls for it (`net/ipv6/udp.c`), so both send probes run for the one
+/// datagram. It is one send from the address the socket is bound to, and neither return
+/// probe lost its context. The destination can be given as an IPv4-mapped `sockaddr_in6`
+/// or as a plain `sockaddr_in` (`ipv6(7)`); both name the same IPv4 end.
+#[test]
+#[ignore = "requires Linux BTF plus BPF/PERFMON (or SYS_ADMIN) capabilities"]
+fn elevated_a_datagram_an_ipv6_socket_sends_over_ipv4_is_one_send_from_its_address() {
+    let (mut collector, events) = start_ebpf(Collector::builder().ignore_loopback(false));
+    let mapped_loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
+    let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("receiver on IPv4");
+    let sender = UdpSocket::bind((mapped_loopback, 0)).expect("sender on IPv6");
+    let sent = FlowKey {
+        protocol: Protocol::Udp,
+        local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        local_port: sender.local_addr().expect("sender address").port(),
+        remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        remote_port: receiver.local_addr().expect("receiver address").port(),
+    };
+    let mut buffer = vec![0_u8; READ_LEN];
+    for destination in [IpAddr::V6(mapped_loopback), IpAddr::V4(Ipv4Addr::LOCALHOST)] {
+        sender
+            .send_to(&[7_u8; READ_LEN], (destination, sent.remote_port))
+            .expect("send");
+        assert_eq!(receiver.recv(&mut buffer).expect("read"), READ_LEN);
+    }
+    wait_until(WAIT, || {
+        bytes_reported(&events.lock().expect("events"), sent).sent >= 2 * READ_LEN as u64
+    });
+    // The eBPF source reads its count of lost send contexts once a second.
+    thread::sleep(Duration::from_millis(1500));
+    collector.stop().expect("stop");
+
+    let events = events.lock().expect("events");
+    assert_ebpf_was_used(&events);
+    assert!(
+        !events.iter().any(|event| {
+            matches!(
+                event,
+                FlowEvent::Degraded {
+                    reason: DegradeReason::SourceUnavailable { source, .. }
+                } if source == "linux-ebpf-send-context"
+            )
+        }),
+        "the nested send was reported as a lost send context: {events:#?}"
+    );
+    assert_eq!(
+        bytes_reported(&events, sent).sent,
+        2 * READ_LEN as u64,
+        "each datagram, counted once from the sender's address: {events:#?}"
+    );
+}
+
 /// The `st` column of the `/proc/net/tcp` row for `127.0.0.1:local_port` to
 /// `127.0.0.1:remote_port`, or `None` when there is no such row.
 ///
@@ -573,7 +606,7 @@ fn opened_by(events: &[FlowEvent], wanted: FlowKey) -> Vec<u32> {
     events
         .iter()
         .filter_map(|event| match event {
-            FlowEvent::Opened(key, meta) if *key == wanted => Some(meta.pid),
+            FlowEvent::Opened(key, meta) if *key == wanted => meta.owner.pid(),
             _ => None,
         })
         .collect()
@@ -679,7 +712,7 @@ fn close_positions(events: &[FlowEvent], key: FlowKey) -> Vec<usize> {
 #[ignore = "requires Linux BTF plus BPF/PERFMON (or SYS_ADMIN) capabilities"]
 fn elevated_a_closed_connection_is_reported_closed_at_each_end() {
     let (mut collector, events) = start_ebpf(Collector::builder().ignore_loopback(false));
-    let connection = dual_stack_exchange();
+    let (connection, _) = dual_stack_exchange();
     let accepted = connection.reverse();
     let closes = |key| close_positions(&events.lock().expect("events"), key).len();
     wait_until(WAIT, || closes(connection) > 0 && closes(accepted) > 0);
@@ -758,7 +791,9 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
     );
     let _remove = RemoveInstalled(&object);
 
-    let (mut collector, events) = start(Collector::builder().ignore_loopback(false));
+    // No DNS capture: the directory the object is installed in has no DNS filter object.
+    let (mut collector, events) =
+        start(Collector::builder().ignore_loopback(false).dns_hints(false));
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
     let server_port = listener.local_addr().expect("server address").port();
     let client = TcpStream::connect((Ipv4Addr::LOCALHOST, server_port)).expect("connect");
@@ -773,7 +808,7 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
     let pid = std::process::id();
     let listed_by_procfs = |events: &[FlowEvent]| {
         events.iter().any(|event| {
-            matches!(event, FlowEvent::Opened(key, meta) if *key == listed && meta.pid == pid)
+            matches!(event, FlowEvent::Opened(key, meta) if *key == listed && meta.owner.pid() == Some(pid))
         })
     };
     wait_until(WAIT, || listed_by_procfs(&events.lock().expect("events")));
@@ -804,8 +839,8 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
         "endpoint owners must be available once eBPF runs"
     );
 
-    let connection = dual_stack_exchange();
-    assert_owner_recorded(connection);
+    let (connection, written) = dual_stack_exchange();
+    assert_owner_recorded(connection, written);
     wait_until(WAIT, || {
         bytes_reported(&events.lock().expect("events"), connection).sent >= PAYLOAD_LEN as u64
     });
@@ -816,7 +851,7 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
     wait_until(WAIT, || {
         !close_positions(&events.lock().expect("events"), listed).is_empty()
     });
-    let restarts = collector.stats().backend_restarts;
+    let restarts = collector.backend_restarts();
     collector.stop().expect("stop");
 
     let events = events.lock().expect("events");

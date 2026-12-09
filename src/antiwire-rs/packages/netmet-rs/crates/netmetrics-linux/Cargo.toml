@@ -2,23 +2,24 @@
 name = "netmetrics-linux"
 description = "Linux eBPF and procfs fallback backend for netmetrics"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
-[features]
-default = ["ebpf"]
-ebpf = ["dep:aya"]
-
-[dependencies]
+# The crate is empty on every other target, so it depends on nothing there.
+[target.'cfg(target_os = "linux")'.dependencies]
 netmetrics-core.workspace = true
 netmetrics-sys.workspace = true
-
-[target.'cfg(target_os = "linux")'.dependencies]
-aya = { version = "0.13.1", optional = true }
+aya = "0.13.1"
 libc = "0.2"
 # `all` has `SockRef::set_mark`, the safe call for `SO_MARK`.
 socket2 = { version = "0.6", features = ["all"] }
+
+# For the unit tests that make no Linux system call, which run on every host.
+[dev-dependencies]
+netmetrics-core.workspace = true
+netmetrics-sys.workspace = true
 
 [lints]
 workspace = true
