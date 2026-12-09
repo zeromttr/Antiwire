@@ -315,8 +315,17 @@ impl Engine {
             .flows
             .open(key, pid, process_at, unknown, cookie, timestamp);
         self.count_udp_open(&outcome, start_key);
-        self.name_by_start_key(&mut outcome, pid, start_key);
+        let resolved = outcome.key;
+        // A flow its bytes opened and the hold keeps is keyed in the hold, where the key can
+        // settle it, as its bytes would key it.
+        let held = !outcome.inserted && self.is_held(resolved);
+        if !held {
+            self.name_by_start_key(&mut outcome, pid, start_key);
+        }
         self.publish_upsert(outcome, start_key, now, out);
+        if held {
+            self.key_flow(resolved, pid, start_key, timestamp, now, out);
+        }
     }
 
     /// Closes the flow at `key` when a process with another start key than the flow's acts

@@ -2701,6 +2701,26 @@ fn a_flow_whose_start_key_is_in_the_table_is_not_held() {
     assert_eq!(counted.holds_settled + counted.holds_expired, 0);
 }
 
+/// The regression this guards: a flow its bytes opened, held for its key, took no key from
+/// its open, which carried one. It waited for the hold's limit though the table held its
+/// process by that key. An open keys a held flow as its bytes do.
+#[test]
+fn an_open_with_a_start_key_settles_a_flow_its_bytes_hold() {
+    let key = test_key(false, 51_052);
+    let (events, counted) = trace_held_counted(vec![
+        Event(0, BackendEvent::StartKeys { expected: true }),
+        Event(1, started(42, keyed(1_000, 7))),
+        Event(2, traffic(key, 42, 10, 0, 1_500)),
+        Event(3, opened_keyed(key, 1_500, 7)),
+    ]);
+    assert_eq!(
+        opened_in(&events),
+        [FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500))],
+        "{events:#?}"
+    );
+    assert_eq!((counted.holds_settled, counted.holds_expired), (1, 0));
+}
+
 /// A flow known by its start key waits for exactly that start: the process session's
 /// progress past the open does not settle it, and the start with its key does, naming it
 /// for that process rather than the one before.
