@@ -119,7 +119,10 @@ mod notification {
 mod dns_interceptor {
     use super::Duration;
 
-    pub const RECENT_BLOCK_SIGNALS_CAP: i32 = 100_000;
+    /// How many blocked names the log throttle remembers. An entry matters for
+    /// `BLOCK_SIGNAL_THROTTLE_MS`, and the table is allocated whole at start. An evicted
+    /// entry costs one more log line.
+    pub const RECENT_BLOCK_SIGNALS_CAP: usize = 4_096;
     pub const BLOCK_SIGNAL_THROTTLE_MS: i64 = 30_000;
     pub const DNS_BLOCK_SIGNAL_QUEUE_CAPACITY: i32 = 4096;
     // Desktop scale. A single machine's working set of names is small; the
@@ -326,8 +329,18 @@ mod etw_dns_collector {
 
 // ---- Flow/DnsBlockRecorder ----
 mod dns_block_recorder {
-    pub const RECENT_DNS_BLOCKS_CAP: i32 = 100_000;
+    /// How many callers' blocks of a name the recorder remembers. An entry matters for
+    /// `DNS_BLOCK_DEDUP_MS`, and the table is allocated whole at start. An evicted entry
+    /// costs one more notification or history row.
+    pub const RECENT_DNS_BLOCKS_CAP: usize = 8_192;
     pub const DNS_BLOCK_DEDUP_MS: u64 = 30_000;
+    /// How long after a blocked query is written to history a repeat by the same process for
+    /// the same name counts as part of the same lookup, and is not written again. One lookup
+    /// arrives as several queries: one per record type, and the Windows resolver sends each
+    /// of those twice. It is shorter than `DNS_BLOCK_ANSWER_TTL_SECONDS`, after which a
+    /// client that kept the blocked answer asks again, and that is a new lookup. A query with
+    /// no known owner is always written.
+    pub const DNS_BLOCK_COLLAPSE_MS: u64 = 5_000;
     pub const DNS_BLOCK_RECONCILIATION_MS: u64 = 2_000;
 }
 

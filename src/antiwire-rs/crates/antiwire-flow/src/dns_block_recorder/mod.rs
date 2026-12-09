@@ -5,6 +5,11 @@
 //! requesting application for direct DNS and the system resolver (e.g.
 //! Dnscache) for mediated queries — so a block is labelled unattributed only
 //! when the platform offered no owner at all.
+//!
+//! One lookup reaches the resolver as several queries, so history gets one row
+//! for a process's blocks of a name inside [`DNS_BLOCK_COLLAPSE_MS`], not one
+//! per query. A block with no owner always gets its row: nothing tells one
+//! application's second query from another application's lookup.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +22,9 @@ use antiwire_dns::DnsBlockSink;
 use antiwire_events::{AlertPublisher, CollectorHealth};
 use antiwire_platform::SiemExporter;
 use antiwire_store::Store;
-use antiwire_tuning::{Backoff, DNS_BLOCK_DEDUP_MS, DNS_BLOCK_RECONCILIATION_MS};
+use antiwire_tuning::{
+    Backoff, DNS_BLOCK_COLLAPSE_MS, DNS_BLOCK_DEDUP_MS, DNS_BLOCK_RECONCILIATION_MS,
+};
 use arc_swap::ArcSwapOption;
 use netmetrics::Ownership;
 use parking_lot::Mutex;
@@ -442,8 +449,17 @@ fn is_daemon_executable(daemon_path: Option<&Path>, app_path: &str) -> bool {
     }
 }
 
+/// What the worker remembers of a caller's blocks of a name.
+#[derive(Clone, Copy, Default)]
+struct RecentBlock {
+    /// The block time of the row last written.
+    recorded: Option<OffsetDateTime>,
+    /// When a block last notified the user.
+    notified: Option<Instant>,
+}
+
 struct RecentLru {
-    map: lru::LruCache<DnsBlockKey, Instant>,
+    map: lru::LruCache<DnsBlockKey, RecentBlock>,
 }
 
 impl RecentLru {
@@ -455,19 +471,47 @@ impl RecentLru {
         }
     }
 
-    fn should_admit(&mut self, key: DnsBlockKey, now: Instant, window: Duration) -> bool {
-        // A suppressed duplicate must not refresh the admission window or recency.
-        if let Some(&seen) = self.map.peek(&key) {
-            if now.saturating_duration_since(seen) < window {
-                return false;
-            }
+    /// Whether a block at `at` belongs to a lookup that already has its row:
+    /// one was written for `key` less than [`DNS_BLOCK_COLLAPSE_MS`] before or
+    /// after it. A block that does not is remembered as that row.
+    ///
+    /// A block with no owner never does. Its row names no application, so two
+    /// of them may be two applications' lookups, and both are kept.
+    ///
+    /// The blocks' own times are compared, not when the worker reached them:
+    /// of two queries sent together, one can wait out the reconciliation delay.
+    /// A repeat does not move the remembered time, so an application that asks
+    /// without pause still gets a row for every window.
+    fn repeats_recorded(&mut self, key: &DnsBlockKey, at: OffsetDateTime) -> bool {
+        if key.pid == 0 {
+            return false;
         }
-        self.insert(key, now);
-        true
+        let window = Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
+        let recent = self.map.peek(key).copied().unwrap_or_default();
+        if recent
+            .recorded
+            .is_some_and(|recorded| (at - recorded).unsigned_abs() < window)
+        {
+            return true;
+        }
+        let recorded = Some(at);
+        self.map
+            .put(key.clone(), RecentBlock { recorded, ..recent });
+        false
     }
 
-    fn insert(&mut self, key: DnsBlockKey, now: Instant) {
-        self.map.put(key, now);
+    fn should_admit(&mut self, key: DnsBlockKey, now: Instant, window: Duration) -> bool {
+        // A suppressed duplicate must not refresh the admission window or recency.
+        let recent = self.map.peek(&key).copied().unwrap_or_default();
+        if recent
+            .notified
+            .is_some_and(|seen| now.saturating_duration_since(seen) < window)
+        {
+            return false;
+        }
+        let notified = Some(now);
+        self.map.put(key, RecentBlock { notified, ..recent });
+        true
     }
 }
 
