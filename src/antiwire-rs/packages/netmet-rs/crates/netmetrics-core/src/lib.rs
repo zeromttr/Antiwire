@@ -49,7 +49,8 @@ pub use dns_divert::{
     DivertReport, LINUX_DNS_DIVERT_EXEMPT_MARK, LINUX_IPTABLES_DIRS, LINUX_IPTABLES_DIVERT_TABLES,
     LINUX_NFT_PATHS, LinuxIptablesFamily, MACOS_DNS_DIVERT_ANCHOR, MacosPfctlCommand,
     linux_dns_divert_disable_args, linux_dns_divert_install_args, linux_dns_divert_list_args,
-    linux_dns_divert_ruleset, linux_iptables_divert_install_args,
+    linux_dns_divert_ruleset, linux_dns_divert_table_listed, linux_dns_divert_tables_args,
+    linux_iptables_divert_install_args, linux_iptables_divert_listed,
     linux_iptables_divert_remove_args, linux_iptables_divert_rules,
     linux_iptables_divert_save_args, linux_iptables_divert_script, macos_dns_divert_rules,
 };
