@@ -6,7 +6,9 @@
 //! process that had the PID before. The flow would be published under that process, and
 //! a flow that closes at once would stay so. The collector therefore holds a new flow's
 //! events, and the DNS events of a process it cannot yet name, until the process events
-//! have caught up with the flow, or for at most the backend's hold.
+//! have caught up with the flow, or for at most the backend's hold. The hold's limit runs
+//! only as far as the collector has applied the native events queued by then: behind a
+//! backlog, the events that settle what it holds may still be queued.
 //!
 //! A flow whose source names the start key of the process that opened it (Windows TCPIP)
 //! is settled by that key instead, once the process table holds the start with it, and is
@@ -545,16 +547,19 @@ impl Hold {
         self.dns.take_of(pid, |held| held.at <= at)
     }
 
-    /// Takes the flows and DNS events whose limit ran out by `now`. The DNS events are
-    /// held in the order of their holds' beginnings, so those due are the ones held longest.
+    /// Takes the flows and DNS events whose limit ran out by `applied`, when the collector
+    /// last had applied every native event queued by then: the events that would settle
+    /// them may be queued until then. The DNS events are held in the order of their holds'
+    /// beginnings, so those due are the ones held longest.
     pub(super) fn take_expired(
         &mut self,
-        now: Instant,
+        applied: Instant,
     ) -> (Vec<HeldDns>, Vec<(FlowKey, HeldFlow)>) {
         let limit = self.limit;
-        let dns = std::iter::from_fn(|| self.dns.pop_first_if(|held| held.since + limit <= now))
-            .collect();
-        let flows: Vec<_> = self.flows.pop_expired(now).collect();
+        let dns =
+            std::iter::from_fn(|| self.dns.pop_first_if(|held| held.since + limit <= applied))
+                .collect();
+        let flows: Vec<_> = self.flows.pop_expired(applied).collect();
         for (key, held) in &flows {
             forget_flow(&mut self.flows_of_pid, held.pid, key);
         }
