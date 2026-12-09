@@ -7,6 +7,7 @@ use super::{FlowConsumer, StopOnDrop, next_deadline};
 use crate::config::CollectorConfig;
 use netmetrics_core::{DegradeReason, FlowEvent, unix_now_ms};
 use netmetrics_sys::{Backend, BackendConfig, BackendError, EventSink, OrderedIngress, StopFlag};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -17,6 +18,8 @@ const INGRESS_CAPACITY: usize = 8_192;
 const INGRESS_CONTROL_CAPACITY: usize = 1_024;
 /// Most native events processed before the collector checks its timers and drains again.
 const INGRESS_DRAIN_BATCH: usize = 1_024;
+/// Most native events the ingress queues at once, of both classes.
+const INGRESS_QUEUED: usize = INGRESS_CAPACITY + INGRESS_CONTROL_CAPACITY;
 /// Most events delivered in one consumer call.
 const BATCH_SIZE: usize = 256;
 
@@ -97,14 +100,18 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
         self.supervise();
         let mut next_maintenance = next_deadline(Instant::now(), maintenance_interval);
         let mut last_batch_flush = Instant::now();
+        let mut applied = Applied::new(Instant::now());
         // A stop seen here, or after the sends, goes straight to shutting down, which alone
         // drains once the worker is stopping.
         while !self.stop_requested() {
+            let drain_began = Instant::now();
             let drained = self.drain(INGRESS_DRAIN_BATCH);
             let ingress_backlogged = drained == INGRESS_DRAIN_BATCH;
+            let applied_through = applied.drained(drain_began, drained, !ingress_backlogged);
 
             let timestamp = unix_now_ms();
-            self.engine.on_timer(Instant::now(), &mut self.staged);
+            self.engine
+                .on_timer(Instant::now(), applied_through, &mut self.staged);
 
             let now = Instant::now();
             if now >= next_maintenance {
@@ -240,6 +247,52 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
     }
 }
 
+/// When the worker last had applied every native event queued by then. The hold's limits
+/// run by it, not by the clock: until the worker has applied what was queued by the end of
+/// a limit, the events that settle what is held may still be queued, as they are behind the
+/// backlog a stalled worker comes back to. It lags the clock by at most the time the worker
+/// takes to drain a full queue.
+#[derive(Debug)]
+struct Applied {
+    through: Instant,
+    /// When each drain began since the last that emptied the queue, and how many events the
+    /// drains had taken before it.
+    began: VecDeque<(Instant, usize)>,
+    /// How many events the drains have taken.
+    taken: usize,
+}
+
+impl Applied {
+    fn new(now: Instant) -> Self {
+        Self {
+            through: now,
+            began: VecDeque::new(),
+            taken: 0,
+        }
+    }
+
+    /// Notes a drain that `began` then and took `taken` events, and returns when the worker
+    /// last had applied everything queued by then. A drain that `emptied` the queue applied
+    /// everything queued before it began. So did the drains that took as many events since
+    /// one began as the queue holds.
+    fn drained(&mut self, began: Instant, taken: usize, emptied: bool) -> Instant {
+        if emptied {
+            self.began.clear();
+            self.through = began;
+            return began;
+        }
+        self.began.push_back((began, self.taken));
+        self.taken = self.taken.wrapping_add(taken);
+        while let Some(&(began, before)) = self.began.front()
+            && self.taken.wrapping_sub(before) >= INGRESS_QUEUED
+        {
+            self.through = began;
+            self.began.pop_front();
+        }
+        self.through
+    }
+}
+
 /// Hands staged events to the consumer in order, in calls of at most [`BATCH_SIZE`].
 pub(super) struct Chunker {
     /// The buffer each call hands over. Whatever the consumer leaves in it is discarded,
@@ -282,5 +335,38 @@ impl Chunker {
     fn hand_over(&mut self, consumer: &mut dyn FlowConsumer) {
         consumer.on_batch(&mut self.chunk);
         self.chunk.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A drain that empties the queue has applied what was queued before it began. Behind a
+    /// backlog, a drain's start is applied once the drains since have taken a full queue.
+    #[test]
+    fn a_backlog_holds_back_what_is_applied_until_a_full_queue_is_taken() {
+        let start = Instant::now();
+        let at = |ms: usize| start + Duration::from_millis(u64::try_from(ms).expect("small"));
+        let mut applied = Applied::new(start);
+        assert_eq!(applied.drained(at(10), 3, true), at(10));
+        let full = INGRESS_QUEUED.div_ceil(INGRESS_DRAIN_BATCH);
+        for drain in 0..full - 1 {
+            assert_eq!(
+                applied.drained(at(20 + drain), INGRESS_DRAIN_BATCH, false),
+                at(10),
+                "drain {drain}"
+            );
+        }
+        assert_eq!(
+            applied.drained(at(20 + full - 1), INGRESS_DRAIN_BATCH, false),
+            at(20),
+            "the first backlogged drain's start"
+        );
+        assert_eq!(
+            applied.drained(at(20 + full), INGRESS_DRAIN_BATCH, false),
+            at(21)
+        );
+        assert_eq!(applied.drained(at(40), 5, true), at(40));
     }
 }

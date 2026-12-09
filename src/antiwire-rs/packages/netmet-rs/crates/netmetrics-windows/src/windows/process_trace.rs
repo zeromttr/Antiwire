@@ -17,7 +17,6 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{DegradeReason, ProcessIdentity, ProcessInfo};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
-use std::time::Instant;
 use windows::core::GUID;
 
 /// Microsoft-Windows-Kernel-Process.
@@ -39,9 +38,11 @@ const PROCESS_RUNDOWN: u16 = 15;
 /// reported as the source `windows-process-rundown` unavailable: the processes that
 /// started before the session are then named only as far as later events name them.
 pub(super) fn start(name: &str, sink: &EventSink) -> Result<FlushedTrace, BackendError> {
+    // Read before the session starts, so its rundown finds the volumes mounted now.
+    let paths = DevicePaths::start();
     let trace = start_sweeping_orphans("process image ETW", || {
         start_trace(
-            UserTrace::new().enable(provider(sink)),
+            UserTrace::new().enable(provider(sink, paths.clone())),
             name,
             SIDE_TRACE_BUFFER_MB,
             Buffers::Shared,
@@ -57,12 +58,12 @@ pub(super) fn start(name: &str, sink: &EventSink) -> Result<FlushedTrace, Backen
     Ok(FlushedTrace::new(trace, name, &PROCESS_EVENTS))
 }
 
-/// The process provider, with a callback that decodes its events into `sink`.
-fn provider(sink: &EventSink) -> Provider {
+/// The process provider, with a callback that decodes its events into `sink`, spelling
+/// images with `paths`.
+fn provider(sink: &EventSink, paths: DevicePaths) -> Provider {
     let sink = sink.clone();
     let mut reported = false;
     let mut lost_since = None;
-    let mut paths = DevicePaths::default();
     Provider::by_guid(PROCESS_GUID)
         .any(PROCESS_KEYWORD)
         .level(PROCESS_LEVEL)
@@ -72,7 +73,7 @@ fn provider(sink: &EventSink) -> Provider {
             PROCESS_RUNDOWN,
         ]))
         .add_callback(move |record: &EventRecord, locator: &SchemaLocator| {
-            let decoded = decode(record, locator, &mut paths).map_err(|unseen| {
+            let decoded = decode(record, locator, &paths).map_err(|unseen| {
                 if unseen.is_decode_error() {
                     report_decode_error_once(&sink, &mut reported, "windows-process-image", || {
                         format!("event {} version {}", record.event_id(), record.version())
@@ -169,7 +170,7 @@ fn may_be_a_start(event_id: u16) -> bool {
 fn decode(
     record: &EventRecord,
     locator: &SchemaLocator,
-    paths: &mut DevicePaths,
+    paths: &DevicePaths,
 ) -> Result<Option<BackendEvent>, Unseen> {
     let started = match record.event_id() {
         PROCESS_START | PROCESS_RUNDOWN => true,
@@ -193,7 +194,7 @@ fn decode(
         let image = parser
             .try_parse::<String>("ImageName")
             .map_err(|_| Unseen::Undecodable)?;
-        let executable = paths.win32(&image, Instant::now());
+        let executable = paths.win32(&image);
         return started_process(pid, start_ts, executable, parsed_start_key(&parser));
     }
     // A stop carries the stopped process's creation time and its exit time,

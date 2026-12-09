@@ -3,22 +3,29 @@
 //! An image comes as `\Device\HarddiskVolume3\dir\app.exe`. A consumer keys an application by
 //! its path, and every other source spells it `C:\dir\app.exe`, so the device is replaced by
 //! the Win32 path that names it: a volume's drive letter, or the folder it is mounted in.
-//! Those are read from the system, a few calls per volume and one per drive letter, so the
-//! map is kept and read again only when it is a minute old, or, at most once a second,
-//! after a path it did not know.
+//! Those are read from the system, a few calls per volume and one per drive letter, any of
+//! which can wait on the mount manager. The session's callback must not wait, so the map is
+//! read on a thread of its own and the callback reads the latest copy. The thread reads it
+//! again when it is a minute old, when the drive letters in use change, which it checks once
+//! a second, and, at most once a second, after a path it did not know.
 
+use arc_swap::ArcSwap;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 use windows::Win32::Storage::FileSystem::{
-    FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumePathNamesForVolumeNameW,
-    QueryDosDeviceW,
+    FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetLogicalDrives,
+    GetVolumePathNamesForVolumeNameW, QueryDosDeviceW,
 };
 use windows::core::PCWSTR;
 
-/// How old the map may grow before a conversion reads the drive letters again.
+/// How old the map may grow before it is read again.
 const MAX_AGE: Duration = Duration::from_secs(60);
 /// The shortest time between two reads forced by paths the map does not know, so a burst
 /// of them reads the drive letters once.
 const MISS_REBUILD: Duration = Duration::from_secs(1);
+/// How often the drive letters in use are checked for a change.
+const LETTER_CHECK: Duration = Duration::from_secs(1);
 /// The object manager's alias directory, which names DOS devices directly.
 const ALIAS: &str = r"\??\";
 const DEVICE: &str = r"\Device\";
@@ -28,14 +35,42 @@ const MUP: &str = r"\Device\Mup\";
 const GLOBAL_ROOT: &str = r"\\?\GLOBALROOT";
 
 /// NT devices and the Win32 path of each, such as `\Device\HarddiskVolume3` and `C:`.
-#[derive(Default)]
+type Drives = Vec<(String, String)>;
+
+/// The Win32 paths of NT devices, read on a thread of their own. Clones share the map and
+/// the thread, which ends once the last of them is dropped.
+#[derive(Clone)]
 pub(crate) struct DevicePaths {
-    drives: Vec<(String, String)>,
-    read_at: Option<Instant>,
+    drives: Arc<ArcSwap<Drives>>,
+    /// Tells the thread that a path was not in the map.
+    request_read: SyncSender<()>,
 }
 
 impl DevicePaths {
-    /// The Win32 spelling of `path`, an image path as Kernel-Process gives it, at `now`.
+    /// Reads the map on the calling thread, so the first conversions find the volumes mounted
+    /// now, and starts the thread that reads it again. Should the thread not start, the map
+    /// read now is kept.
+    pub(crate) fn start() -> Self {
+        let schedule = Schedule {
+            letters: logical_drives(),
+            read_at: Instant::now(),
+        };
+        let drives = Arc::new(ArcSwap::from_pointee(drive_devices()));
+        let (request_read, read_requests) = mpsc::sync_channel(1);
+        let reader = Arc::clone(&drives);
+        // Not joined: a read can wait on the mount manager, and stopping the session must
+        // not wait with it. The thread ends when it next finds every sender gone.
+        let _ = std::thread::Builder::new()
+            .name("netmetrics-device-paths".to_owned())
+            .spawn(move || keep_reading(&reader, &read_requests, schedule));
+        Self {
+            drives,
+            request_read,
+        }
+    }
+
+    /// The Win32 spelling of `path`, an image path as Kernel-Process gives it, from the map
+    /// as last read. It never calls the system.
     /// A path that names no device is returned as it is: it is a Win32 path already, or a
     /// bare name such as `Registry`. The result never starts with `\Device\`.
     ///
@@ -47,29 +82,75 @@ impl DevicePaths {
     ///   folder it is mounted in (the shortest path), else its `\\?\Volume{GUID}` name.
     ///   Should it get a letter or a folder later, the same file is then spelled with that.
     /// - A device that is no volume and has a drive letter becomes its lowest letter.
-    /// - Any other device is `\\?\GLOBALROOT\Device\…`, which opens the same file.
-    pub(crate) fn win32(&mut self, path: &str, now: Instant) -> String {
+    /// - Any other device is `\\?\GLOBALROOT\Device\…`, which opens the same file. So is a
+    ///   device the map does not name yet, such as a volume mounted since it was read, and
+    ///   the thread is asked to read it again.
+    pub(crate) fn win32(&self, path: &str) -> String {
         if let Some(converted) = without_device_map(path) {
             return converted;
         }
-        self.read_when_older_than(MAX_AGE, now);
-        if let Some(mapped) = map_device(&self.drives, path) {
+        if let Some(mapped) = map_device(&self.drives.load(), path) {
             return mapped;
         }
-        // A volume mounted since the last read is not in the map yet.
-        self.read_when_older_than(MISS_REBUILD, now);
-        map_device(&self.drives, path).unwrap_or_else(|| format!("{GLOBAL_ROOT}{path}"))
+        // A full channel holds a request already, which this one would only repeat.
+        let _ = self.request_read.try_send(());
+        format!("{GLOBAL_ROOT}{path}")
+    }
+}
+
+/// When the map was last read, and the drive letters in use then.
+#[derive(Clone, Copy)]
+struct Schedule {
+    read_at: Instant,
+    letters: u32,
+}
+
+impl Schedule {
+    /// How long a read asked for at `now`, after a path the map did not know, waits: until
+    /// the map is a second old, so a burst of such paths reads it once.
+    fn miss_wait(self, now: Instant) -> Duration {
+        MISS_REBUILD.saturating_sub(now.saturating_duration_since(self.read_at))
     }
 
-    fn read_when_older_than(&mut self, age: Duration, now: Instant) {
-        if self
-            .read_at
-            .is_none_or(|read_at| now.saturating_duration_since(read_at) >= age)
-        {
-            self.drives = drive_devices();
-            self.read_at = Some(now);
+    /// Whether the map is read again at `now`, unasked, with `letters` the drive letters in
+    /// use: when it is a minute old, or the letters changed.
+    fn is_stale(self, now: Instant, letters: u32) -> bool {
+        letters != self.letters || now.saturating_duration_since(self.read_at) >= MAX_AGE
+    }
+}
+
+/// Reads the map into `drives` again when `schedule` says or `read_requests` asks, until
+/// every sender of `read_requests` is gone.
+fn keep_reading(drives: &ArcSwap<Drives>, read_requests: &Receiver<()>, mut schedule: Schedule) {
+    loop {
+        let asked = match read_requests.recv_timeout(LETTER_CHECK) {
+            Ok(()) => true,
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        if asked {
+            std::thread::sleep(schedule.miss_wait(Instant::now()));
+        }
+        let letters = logical_drives();
+        let now = Instant::now();
+        if asked || schedule.is_stale(now, letters) {
+            // The letters are read first, so one that appears during this read is a change
+            // at the next check, and is read then.
+            drives.store(Arc::new(drive_devices()));
+            schedule = Schedule {
+                read_at: now,
+                letters,
+            };
         }
     }
+}
+
+/// The drive letters in use, one bit each, `A:` the lowest, or zero when the call fails
+/// (<https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getlogicaldrives>).
+#[expect(unsafe_code, reason = "calls GetLogicalDrives")]
+fn logical_drives() -> u32 {
+    // SAFETY: the call takes no arguments and only returns a value.
+    unsafe { GetLogicalDrives() }
 }
 
 /// The Win32 spelling of `path` when no drive letter is needed to give it, and `None` for
@@ -344,51 +425,103 @@ mod tests {
     /// nothing names through the object manager's root, never as a device path.
     #[test]
     fn a_live_device_gets_its_letter_and_an_unknown_one_the_global_root() {
-        let now = Instant::now();
-        let mut paths = DevicePaths::default();
+        let paths = DevicePaths::start();
         // The executable's own path, by its drive's device.
         let own = std::env::current_exe().expect("this test's path");
         let own = own.to_str().expect("a Unicode path");
         let device = dos_device(&own[..2]).expect("the drive's device");
         assert_eq!(
             paths
-                .win32(&format!("{device}{}", &own[2..]), now)
+                .win32(&format!("{device}{}", &own[2..]))
                 .to_lowercase(),
             own.to_lowercase()
         );
         assert_eq!(
-            paths.win32(r"\Device\NetmetricsNoSuchVolume\dir\tool.exe", now),
+            paths.win32(r"\Device\NetmetricsNoSuchVolume\dir\tool.exe"),
             r"\\?\GLOBALROOT\Device\NetmetricsNoSuchVolume\dir\tool.exe"
         );
     }
 
-    /// The drive letters are read when the map is a minute old, and after a path it does
-    /// not know only once a second.
+    /// A conversion reads only the map it holds: a device the map does not name is spelled
+    /// through the object manager's root, and asks for a read, which the requests still
+    /// waiting share.
     #[test]
-    fn the_drive_letters_are_read_again_only_when_due() {
-        let start = Instant::now();
-        let mut paths = DevicePaths::default();
-        let unknown = r"\Device\NetmetricsNoSuchVolume\tool.exe";
-        paths.win32(unknown, start);
-        assert_eq!(paths.read_at, Some(start));
-        let soon = start + MISS_REBUILD / 2;
-        paths.win32(unknown, soon);
-        assert_eq!(
-            paths.read_at,
-            Some(start),
-            "a miss within a second reads nothing"
+    fn a_device_the_map_does_not_name_asks_for_a_read_and_waits_for_none() {
+        let (request_read, read_requests) = mpsc::sync_channel(1);
+        let paths = DevicePaths {
+            drives: Arc::new(ArcSwap::from_pointee(drives(&[(
+                r"\Device\HarddiskVolume3",
+                "C:",
+            )]))),
+            request_read,
+        };
+        assert_eq!(paths.win32(r"\Device\HarddiskVolume3\a.exe"), r"C:\a.exe");
+        assert!(
+            read_requests.try_recv().is_err(),
+            "a known device asks for nothing"
         );
-        let later = start + MISS_REBUILD;
-        paths.win32(unknown, later);
-        assert_eq!(paths.read_at, Some(later));
-        let known = format!(r"{}\a.exe", paths.drives[0].0);
-        paths.win32(&known, later + MAX_AGE / 2);
-        assert_eq!(
-            paths.read_at,
-            Some(later),
-            "a hit on a young map reads nothing"
+        for path in [
+            r"\Device\HarddiskVolume7\a.exe",
+            r"\Device\HarddiskVolume8\b.exe",
+        ] {
+            assert_eq!(paths.win32(path), format!("{GLOBAL_ROOT}{path}"));
+        }
+        assert!(
+            read_requests.try_recv().is_ok(),
+            "an unknown device asks for a read"
         );
-        paths.win32(&known, later + MAX_AGE);
-        assert_eq!(paths.read_at, Some(later + MAX_AGE));
+        assert!(
+            read_requests.try_recv().is_err(),
+            "waiting requests share one read"
+        );
+    }
+
+    /// The map is read again unasked when it is a minute old or the drive letters in use
+    /// change, and after a path it did not know once it is a second old.
+    #[test]
+    fn the_map_is_read_again_only_when_due() {
+        let read_at = Instant::now();
+        let schedule = Schedule {
+            read_at,
+            letters: 0b100,
+        };
+        assert_eq!(schedule.miss_wait(read_at), MISS_REBUILD);
+        assert_eq!(
+            schedule.miss_wait(read_at + MISS_REBUILD / 4),
+            MISS_REBUILD * 3 / 4
+        );
+        assert_eq!(schedule.miss_wait(read_at + MISS_REBUILD), Duration::ZERO);
+        let young = read_at + MAX_AGE / 2;
+        assert!(
+            !schedule.is_stale(young, 0b100),
+            "a young map, the same letters"
+        );
+        assert!(schedule.is_stale(young, 0b1100), "a letter was added");
+        assert!(schedule.is_stale(young, 0), "the letters could not be read");
+        assert!(schedule.is_stale(read_at + MAX_AGE, 0b100), "a minute old");
+    }
+
+    /// The thread reads the map after a path it did not know, and ends once every sender is
+    /// gone.
+    #[test]
+    fn the_thread_reads_the_map_when_asked_and_ends_with_its_senders() {
+        let drives = Arc::new(ArcSwap::from_pointee(Drives::new()));
+        let (request_read, read_requests) = mpsc::sync_channel(1);
+        let now = Instant::now();
+        // Read a second ago, so the request is served at once.
+        let schedule = Schedule {
+            read_at: now.checked_sub(MISS_REBUILD).unwrap_or(now),
+            letters: logical_drives(),
+        };
+        let reader = Arc::clone(&drives);
+        let thread = std::thread::spawn(move || keep_reading(&reader, &read_requests, schedule));
+        request_read.send(()).expect("the thread is running");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while drives.load().is_empty() {
+            assert!(Instant::now() < deadline, "no read within ten seconds");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(request_read);
+        thread.join().expect("the thread ends");
     }
 }

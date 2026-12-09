@@ -104,9 +104,12 @@ impl OrderedQueue {
     }
 
     fn push(&self, event: BackendEvent) -> Result<(), BackendEvent> {
+        // An owner's key is not lifecycle, but a new TCP flow without one may be held until
+        // it comes, and a data burst must not cost it.
         let control = matches!(
             event,
             BackendEvent::Opened { .. }
+                | BackendEvent::OwnerKeyed { .. }
                 | BackendEvent::CookieResolved { .. }
                 | BackendEvent::Closed { .. }
                 | BackendEvent::Finishing { .. }
@@ -388,6 +391,27 @@ mod tests {
             Some(BackendEvent::Closed { timestamp: 3, .. })
         ));
         assert!(ingress.try_recv().is_none());
+    }
+
+    #[test]
+    fn an_owner_key_is_admitted_while_the_data_class_is_full() {
+        let (sink, ingress) = ordered(1, 1);
+        assert!(sink.emit(sample_bytes(1)));
+        assert!(!sink.emit(sample_bytes(2)), "the data class is full");
+        assert!(sink.emit(BackendEvent::OwnerKeyed {
+            key: sample_key(),
+            pid: 42,
+            start_key: 7,
+            timestamp: 3,
+        }));
+        assert!(matches!(
+            ingress.try_recv(),
+            Some(BackendEvent::Bytes { timestamp: 1, .. })
+        ));
+        assert!(matches!(
+            ingress.try_recv(),
+            Some(BackendEvent::OwnerKeyed { start_key: 7, .. })
+        ));
     }
 
     #[test]

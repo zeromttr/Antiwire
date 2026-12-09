@@ -982,6 +982,9 @@ enum Step {
     Event(u64, BackendEvent),
     /// The byte-coalescing timer fires.
     Timer(u64),
+    /// The timer fires at the first time, the worker having last applied every native event
+    /// queued by then at the second: it is behind.
+    Behind(u64, u64),
     /// Maintenance runs at this time, with this many native events dropped so far.
     Maintenance(u64, u64),
     /// The backend generation ended.
@@ -990,7 +993,7 @@ enum Step {
     Stop,
 }
 
-use Step::{BackendEnded, Event, Maintenance, Stop, Timer};
+use Step::{BackendEnded, Behind, Event, Maintenance, Stop, Timer};
 
 /// Runs `steps` through an engine with the default configuration and returns what it
 /// published, in order.
@@ -1076,7 +1079,8 @@ fn run_steps(mut engine: Engine, steps: Vec<Step>) -> Vec<FlowEvent> {
     for step in steps {
         match step {
             Event(ms, event) => engine.apply(event, at(ms), &mut out),
-            Timer(ms) => engine.on_timer(at(ms), &mut out),
+            Timer(ms) => engine.on_timer(at(ms), at(ms), &mut out),
+            Behind(ms, applied) => engine.on_timer(at(ms), at(applied), &mut out),
             Maintenance(ms, dropped) => engine.on_maintenance(ms, || dropped, &mut out),
             BackendEnded => {
                 engine.end_generation(&mut out);
@@ -1865,6 +1869,36 @@ fn a_start_moments_after_a_held_flow_opened_settles_it() {
     assert_eq!((counted.holds_settled, counted.holds_expired), (1, 0));
 }
 
+/// The regression this guards: holds expired by the clock, so a worker that stalled came
+/// back to release what it held as expired, before it applied the events queued behind
+/// the stall that would settle them. A hold's limit runs only as far as the worker has
+/// applied what was queued.
+#[test]
+fn a_hold_does_not_expire_while_what_settles_it_may_still_be_queued() {
+    let key = test_key(false, 51_053);
+    let opener = quick("/bin/opener", 1_490);
+    let (events, counted) = trace_held_counted(vec![
+        Event(0, opened(key, 1_500)),
+        Behind(2_000, 299),
+        Event(2_001, started(42, opener.clone())),
+    ]);
+    assert_eq!(
+        opened_in(&events),
+        [FlowEvent::Opened(key, named(42, opener, 1_500))],
+        "{events:#?}"
+    );
+    assert_eq!((counted.holds_settled, counted.holds_expired), (1, 0));
+
+    let (events, counted) =
+        trace_held_counted(vec![Event(0, opened(key, 1_500)), Behind(2_000, 300)]);
+    assert_eq!(
+        opened_in(&events),
+        [FlowEvent::Opened(key, meta(42, 1_500))],
+        "applied past its limit, it expires"
+    );
+    assert_eq!((counted.holds_settled, counted.holds_expired), (0, 1));
+}
+
 /// A held flow is not settled by the start of a process created long before it opened: that
 /// process may have given the PID up to the one that opened the flow, whose start is
 /// delivered after it. That start settles the flow and names it.
@@ -1939,6 +1973,40 @@ fn a_stop_renames_a_flow_whose_process_start_was_lost() {
             FlowEvent::Opened(key, named(42, lost, 728)),
         ],
         "{events:#?}"
+    );
+}
+
+/// The regression this guards: a stop that named a process created after the one the
+/// collector held for its PID, its start lost, was discarded as stale. The one held went
+/// on running in the table and naming the connections the later one opened, and consumers
+/// never heard of the later one.
+#[test]
+fn a_stop_that_names_a_later_process_publishes_its_start_and_renames_its_flows() {
+    let key = test_key(false, 50_045);
+    let before = quick("/bin/before", 100);
+    let lost = quick("/bin/lost", 500);
+    assert_eq!(
+        trace(vec![
+            Event(100, started(42, before.clone())),
+            Event(700, opened(key, 700)),
+            Event(900, stopped(42, 900, Some(lost.clone()))),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: before.clone(),
+            }),
+            FlowEvent::Opened(key, named(42, before, 700)),
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: lost.clone(),
+            }),
+            FlowEvent::Opened(key, named(42, lost, 700)),
+            FlowEvent::ProcessStopped {
+                pid: 42,
+                stop_ts: 900,
+            },
+        ]
     );
 }
 
@@ -2684,6 +2752,26 @@ fn a_flow_whose_start_key_is_in_the_table_is_not_held() {
         [FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500))]
     );
     assert_eq!(counted.holds_settled + counted.holds_expired, 0);
+}
+
+/// The regression this guards: a flow its bytes opened, held for its key, took no key from
+/// its open, which carried one. It waited for the hold's limit though the table held its
+/// process by that key. An open keys a held flow as its bytes do.
+#[test]
+fn an_open_with_a_start_key_settles_a_flow_its_bytes_hold() {
+    let key = test_key(false, 51_052);
+    let (events, counted) = trace_held_counted(vec![
+        Event(0, BackendEvent::StartKeys { expected: true }),
+        Event(1, started(42, keyed(1_000, 7))),
+        Event(2, traffic(key, 42, 10, 0, 1_500)),
+        Event(3, opened_keyed(key, 1_500, 7)),
+    ]);
+    assert_eq!(
+        opened_in(&events),
+        [FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500))],
+        "{events:#?}"
+    );
+    assert_eq!((counted.holds_settled, counted.holds_expired), (1, 0));
 }
 
 /// A flow known by its start key waits for exactly that start: the process session's
