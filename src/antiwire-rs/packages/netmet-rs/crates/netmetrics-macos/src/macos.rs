@@ -103,6 +103,14 @@ impl Backend for MacosBackend {
     ) -> Result<(), BackendError> {
         let poll_interval = Duration::from_millis(config.poll_interval_ms.max(250));
         let mut flows = KnownFlows::new(MAX_FLOWS);
+        let (kernel_processes, no_exit_reports) = KernelProcesses::new();
+        if let Some(error) = no_exit_reports {
+            sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
+                source: "macos-process-exit".to_owned(),
+                detail: format!("kqueue: {error}; process exits are polled for"),
+            }));
+        }
+        let mut processes = Processes::new(kernel_processes, MAX_FLOWS);
         let Some(interface) = env::var_os("NETMETRICS_PKTAP_INTERFACE") else {
             if config.dns_hints {
                 sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
@@ -119,25 +127,18 @@ impl Backend for MacosBackend {
                 poll_interval,
                 Duration::MAX,
                 || {
-                    snapshots.poll(&mut flows, &sink);
+                    snapshots.poll(&mut flows, &mut processes, &sink);
                     Ok::<(), Infallible>(())
                 },
             );
             flows.close_all(unix_now_ms(), &sink);
             return Ok(());
         };
-        let (kernel_processes, no_exit_reports) = KernelProcesses::new();
-        if let Some(error) = no_exit_reports {
-            sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
-                source: "macos-process-exit".to_owned(),
-                detail: format!("kqueue: {error}; process exits are polled for"),
-            }));
-        }
         let mut sources = PktapSources {
             interface: interface.to_string_lossy().into_owned(),
             dns_hints: config.dns_hints,
             poll_interval,
-            processes: Processes::new(kernel_processes, MAX_FLOWS),
+            processes,
             snapshots: SocketTablePoll::default(),
         };
         let result = run_with_fallback(
@@ -324,10 +325,7 @@ impl FlowSources for PktapSources {
         flows: &mut KnownFlows,
         sink: &EventSink,
     ) -> Result<(), BackendError> {
-        self.snapshots.poll(flows, sink);
-        let timestamp = unix_now_ms();
-        self.processes.apply_changes(timestamp, sink);
-        self.processes.sweep(timestamp, sink);
+        self.snapshots.poll(flows, &mut self.processes, sink);
         Ok(())
     }
 }
@@ -340,11 +338,24 @@ struct SocketTablePoll {
 }
 
 impl SocketTablePoll {
-    fn poll(&mut self, flows: &mut KnownFlows, sink: &EventSink) {
+    /// One poll: applies the execs and exits the kernel reported, reports each process the
+    /// table lists holding a connection that is not known yet, so its connections are named
+    /// when they are announced, brings `flows` in line with the table, and stops the
+    /// processes that are gone.
+    fn poll(
+        &mut self,
+        flows: &mut KnownFlows,
+        processes: &mut Processes<KernelProcesses>,
+        sink: &EventSink,
+    ) {
         let timestamp = unix_now_ms();
+        processes.apply_changes(timestamp, sink);
         match socket_table(None) {
             Ok(table) => {
                 self.reported_error = false;
+                for pid in table.connections.values() {
+                    processes.saw_listed(*pid, timestamp, sink);
+                }
                 flows.apply_snapshot(&table, timestamp, sink);
             }
             Err(error) => {
@@ -357,6 +368,7 @@ impl SocketTablePoll {
                 }
             }
         }
+        processes.sweep(timestamp, sink);
     }
 }
 

@@ -2,14 +2,15 @@
 //! exit records.
 
 use crate::linux::process::{
-    BootTime, ProcessReading, boottime_ticks, read_process, recorded_process,
+    BootTime, ProcessReading, boottime_ticks, read_process, read_start_ticks, recorded_process,
+    same_start,
 };
 use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{ProcessInfo, unix_now_ms};
 use netmetrics_sys::{
     BackendEvent, EventSink, ExecutableFile, MAX_FLOWS, WireProcessKind, WireProcessRecord,
 };
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
@@ -85,12 +86,6 @@ fn is_file(metadata: &fs::Metadata, file: ExecutableFile) -> bool {
 /// The mount namespace this process runs in, as `/proc/self/ns/mnt` shows it.
 fn own_mount_namespace() -> Option<u64> {
     fs::metadata("/proc/self/ns/mnt").ok().map(|ns| ns.ino())
-}
-
-/// Whether two start times, in clock ticks since boot, belong to one process. `None`
-/// when either is unknown: nothing then says whether a PID was reused in between.
-fn same_start(known: Option<u64>, seen: Option<u64>) -> Option<bool> {
-    Some(known? == seen?)
 }
 
 /// What `exec`'s record says of its process, which ran the program at `path`.
@@ -222,28 +217,26 @@ impl Processes {
             .then(|| path.to_string_lossy().into_owned())
     }
 
+    /// Reports `pid` when it is new or has changed. A process whose start the queue had no
+    /// room for waits for a name again, so the next record of it reads it again, and its exit
+    /// record names it if that comes first.
     fn refresh_from(&mut self, proc_root: &Path, pid: u32, timestamp: u64, sink: &EventSink) {
         let Some(mut reading) = self.read(proc_root, pid, timestamp) else {
             if !self.named.contains_key(&pid) {
-                self.unnamed
-                    .insert(pid, (), timestamp.saturating_add(UNNAMED_WAIT_MS));
+                self.wait_for_name(pid, timestamp);
             }
             return;
         };
         self.unnamed.remove(&pid);
         if let Some(current) = self.named.get(&pid) {
-            let same_process = same_start(current.start_ticks, reading.start_ticks) == Some(true);
-            if same_process {
-                // The start time first reported stands. Read again it can differ: it is
-                // counted from a boot time that follows the wall clock.
-                reading.identity.start_ts = current.identity.start_ts;
-            }
+            let same_process = reading.keep_known_start(current);
             if current.identity == reading.identity {
                 return;
             }
             // exec keeps the PID and the start, so the same process under a new program
-            // replaces its identity in place. Any other change is a new process on a
-            // reused PID, and the one known until now has ended.
+            // replaces its identity in place. Any other change is a new process on a reused
+            // PID, and the one known until now has ended. Should the queue have no room for
+            // that, the start of the process after it bounds it.
             if !same_process {
                 sink.emit(BackendEvent::ProcessStopped {
                     pid,
@@ -251,19 +244,31 @@ impl Processes {
                     identity: Some(current.identity.clone()),
                 });
             }
-        } else {
-            self.make_room(timestamp, sink);
+        } else if !self.make_room(timestamp, sink) {
+            self.wait_for_name(pid, timestamp);
+            return;
         }
         let identity = reading.identity.clone();
-        self.named.insert(pid, reading);
-        sink.emit(BackendEvent::ProcessStarted(ProcessInfo { pid, identity }));
+        if sink.emit(BackendEvent::ProcessStarted(ProcessInfo { pid, identity })) {
+            self.named.insert(pid, reading);
+        } else {
+            self.named.remove(&pid);
+            self.wait_for_name(pid, timestamp);
+        }
     }
 
-    /// Reports the process that started first as stopped when there is no room for
-    /// another, as the macOS backend does.
-    fn make_room(&mut self, timestamp: u64, sink: &EventSink) {
+    /// Remembers that `pid` used the network and is not named.
+    fn wait_for_name(&mut self, pid: u32, timestamp: u64) {
+        self.unnamed
+            .insert(pid, (), timestamp.saturating_add(UNNAMED_WAIT_MS));
+    }
+
+    /// Makes room for another process when there is none, by reporting the process that
+    /// started first as stopped, as the macOS backend does. Returns whether there is room,
+    /// which there is not while the queue has no room for that report.
+    fn make_room(&mut self, timestamp: u64, sink: &EventSink) -> bool {
         if self.named.len() < self.capacity {
-            return;
+            return true;
         }
         let Some(oldest) = self
             .named
@@ -271,15 +276,27 @@ impl Processes {
             .min_by_key(|(pid, known)| (known.identity.start_ts, **pid))
             .map(|(pid, _)| *pid)
         else {
-            return;
+            return true;
         };
-        if let Some(known) = self.named.remove(&oldest) {
-            sink.emit(BackendEvent::ProcessStopped {
-                pid: oldest,
-                timestamp,
-                identity: Some(known.identity),
-            });
+        self.stop_named(oldest, timestamp, sink)
+    }
+
+    /// Reports `pid`'s process stopped, and forgets it once the queue has taken the report.
+    /// Returns whether it did. One the queue had no room for stays, for the sweep a lost
+    /// report brings on to stop it.
+    fn stop_named(&mut self, pid: u32, timestamp: u64, sink: &EventSink) -> bool {
+        let Some(known) = self.named.get(&pid) else {
+            return true;
+        };
+        let stopped = sink.emit(BackendEvent::ProcessStopped {
+            pid,
+            timestamp,
+            identity: Some(known.identity.clone()),
+        });
+        if stopped {
+            self.named.remove(&pid);
         }
+        stopped
     }
 
     /// Applies an exec or exit record.
@@ -339,14 +356,25 @@ impl Processes {
                     .then(|| self.execs.remove(&pid))
                     .flatten()
                     .filter(|exec| exec.start_boottime_ns == record.start_boottime_ns);
-                let identity = if let Entry::Occupied(known) = self.named.entry(pid)
-                    && same_start(known.get().start_ticks, exit_ticks) != Some(false)
-                {
-                    Some(known.remove().identity)
-                } else if self.unnamed.remove(&pid).is_some() {
-                    // It used the network and exited before `/proc` was read. The record
-                    // still names it, so its flows are not left without a process.
-                    recorded_process(
+                let known_start = self.named.get(&pid).map(|known| known.start_ticks);
+                let exited_known =
+                    known_start.is_some_and(|known| same_start(known, exit_ticks) != Some(false));
+                // The process known started before the one that exited, so it had gone by
+                // then, and its exit record was lost.
+                let superseded = known_start
+                    .flatten()
+                    .zip(exit_ticks)
+                    .is_some_and(|(known, exited)| known < exited);
+                if exited_known || superseded {
+                    self.stop_named(pid, timestamp, sink);
+                }
+                if exited_known {
+                    return;
+                }
+                // It used the network and exited before `/proc` was read. The record still
+                // names it, so its flows are not left without a process.
+                if self.unnamed.remove(&pid).is_some()
+                    && let Some(identity) = recorded_process(
                         exec.as_ref()
                             .and_then(|exec| self.exec_path(exec))
                             .unwrap_or_default(),
@@ -354,16 +382,11 @@ impl Processes {
                         record.start_boottime_ns,
                         &BootTime::new(proc_root),
                     )
-                    .inspect(|identity| {
-                        sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
-                            pid,
-                            identity: identity.clone(),
-                        }));
-                    })
-                } else {
-                    None
-                };
-                if let Some(identity) = identity {
+                {
+                    sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
+                        pid,
+                        identity: identity.clone(),
+                    }));
                     sink.emit(BackendEvent::ProcessStopped {
                         pid,
                         timestamp,
@@ -374,9 +397,11 @@ impl Processes {
         }
     }
 
-    /// Reports the processes `/proc` no longer lists, and forgets the PIDs that waited too
-    /// long for their exit record. For a kernel whose exits are not reported as they
-    /// happen, and after the ring lost records, which may have been exits.
+    /// Reports the processes `/proc` no longer lists, under their PID or at all, and forgets
+    /// the PIDs that waited too long for their exit record. For a kernel whose exits are not
+    /// reported as they happen, for processes the procfs fallback reported, which may have
+    /// exited before the probes were attached, and after the ring lost records or the queue
+    /// had no room for reports, which may have been exits and stops.
     pub(super) fn sweep(&mut self, sink: &EventSink) {
         self.sweep_from(Path::new("/proc"), unix_now_ms(), sink);
     }
@@ -386,15 +411,15 @@ impl Processes {
         // takes the PID next without a read of `/proc`.
         self.execs.retain(|_, _, _| false);
         self.named.retain(|pid, known| {
-            let live = proc_root.join(pid.to_string()).exists();
-            if !live {
-                sink.emit(BackendEvent::ProcessStopped {
-                    pid: *pid,
-                    timestamp: now,
-                    identity: Some(known.identity.clone()),
-                });
-            }
-            live
+            let process = proc_root.join(pid.to_string());
+            let live = process.exists()
+                && same_start(known.start_ticks, read_start_ticks(&process)) != Some(false);
+            // A stop the queue had no room for is reported at the next sweep.
+            live || !sink.emit(BackendEvent::ProcessStopped {
+                pid: *pid,
+                timestamp: now,
+                identity: Some(known.identity.clone()),
+            })
         });
         self.unnamed.expire(now);
     }
@@ -403,14 +428,12 @@ impl Processes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::linux::process::clock_ticks_per_second;
+    use crate::linux::process::fake_proc::{
+        STARTED_AT_NS, add_process, add_process_started, proc_root, set_boot_time,
+    };
     use std::fs;
     use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::Receiver;
-
-    /// Ten seconds after boot, in the nanoseconds an exit record carries.
-    const STARTED_AT_NS: u64 = 10_000_000_000;
 
     /// A table with room for `capacity` named processes and nothing in it.
     fn processes(capacity: usize) -> Processes {
@@ -423,45 +446,6 @@ mod tests {
             mount_namespace: Some(MOUNT_NAMESPACE),
             exits_reported: true,
         }
-    }
-
-    /// A `/proc` stand-in for a host booted at second 1,000 of the epoch.
-    fn proc_root() -> PathBuf {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let root = std::env::temp_dir().join(format!(
-            "netmetrics-processes-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&root).expect("create proc root");
-        set_boot_time(&root, 1_000);
-        root
-    }
-
-    /// Sets the boot time `/proc/stat` reports, as setting the wall clock does.
-    fn set_boot_time(root: &Path, seconds: u64) {
-        fs::write(root.join("stat"), format!("cpu 0 0 0 0\nbtime {seconds}\n"))
-            .expect("write stat");
-    }
-
-    /// Adds a live process called `name` that started ten seconds after boot.
-    fn add_process(root: &Path, pid: u32, name: &str) {
-        add_process_started(root, pid, name, STARTED_AT_NS);
-    }
-
-    /// Adds a live process called `name` that started `started_ns` after boot.
-    fn add_process_started(root: &Path, pid: u32, name: &str, started_ns: u64) {
-        let ticks_per_second = clock_ticks_per_second().expect("clock ticks");
-        let directory = root.join(pid.to_string());
-        fs::create_dir_all(&directory).expect("create process");
-        fs::write(directory.join("comm"), format!("{name}\n")).expect("write comm");
-        let start_ticks = started_ns / (1_000_000_000 / ticks_per_second);
-        let fields = ["0"; 18].join(" ");
-        fs::write(
-            directory.join("stat"),
-            format!("{pid} ({name}) S {fields} {start_ticks} 0\n"),
-        )
-        .expect("write process stat");
     }
 
     fn record(
@@ -1158,6 +1142,119 @@ mod tests {
 
         assert_eq!(events.try_iter().count(), 1, "only the start was reported");
         assert!(processes.knows(7));
+    }
+
+    /// The PIDs and names of the processes `events` report stopped.
+    fn stopped(events: &Receiver<BackendEvent>) -> Vec<(u32, String)> {
+        events
+            .try_iter()
+            .filter_map(|event| match event {
+                BackendEvent::ProcessStopped {
+                    pid,
+                    identity: Some(identity),
+                    ..
+                } => Some((pid, identity.name)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The exit record of the process known under the PID was lost, and a later process
+    /// took the PID. That one's exit shows the known one had gone before it started.
+    #[test]
+    fn an_exit_of_a_later_holder_of_the_pid_stops_the_process_known_before_it() {
+        let root = proc_root();
+        add_process(&root, 7, "earlier");
+        let (sink, events) = EventSink::channel(16);
+        let mut processes = processes(MAX_FLOWS);
+        processes.refresh_from(&root, 7, 5, &sink);
+        processes.observe_from(
+            &root,
+            &record(WireProcessKind::Exit, 7, "later", STARTED_AT_NS * 2),
+            9,
+            &sink,
+        );
+        fs::remove_dir_all(&root).expect("remove proc root");
+
+        assert_eq!(stopped(&events), [(7, "earlier".to_owned())]);
+        assert!(!processes.knows(7));
+    }
+
+    /// A sweep stops a process whose PID `/proc` now lists for a later one.
+    #[test]
+    fn a_sweep_stops_a_process_whose_pid_a_later_one_holds() {
+        let root = proc_root();
+        add_process(&root, 7, "earlier");
+        let (sink, events) = EventSink::channel(16);
+        let mut processes = processes(MAX_FLOWS);
+        processes.refresh_from(&root, 7, 5, &sink);
+        add_process_started(&root, 7, "later", STARTED_AT_NS * 2);
+        processes.sweep_from(&root, 9, &sink);
+        fs::remove_dir_all(&root).expect("remove proc root");
+
+        assert_eq!(stopped(&events), [(7, "earlier".to_owned())]);
+        assert!(!processes.knows(7));
+    }
+
+    /// Fills `sink`'s one slot, so the next event finds no room.
+    fn fill(sink: &EventSink) {
+        assert!(sink.emit(BackendEvent::Degraded(
+            netmetrics_core::DegradeReason::BufferOverflow { dropped: 1 }
+        )));
+    }
+
+    /// A start the queue had no room for leaves the process waiting for a name, so the next
+    /// record of it reads it again.
+    #[test]
+    fn a_start_the_queue_refused_is_reported_with_the_next_record() {
+        let root = proc_root();
+        add_process(&root, 7, "curl");
+        let (sink, events) = EventSink::channel(1);
+        let mut processes = processes(MAX_FLOWS);
+        fill(&sink);
+        processes.refresh_from(&root, 7, 5, &sink);
+        let refused = processes.knows(7);
+        let _ = events.try_iter().count();
+        processes.refresh_from(&root, 7, 6, &sink);
+        fs::remove_dir_all(&root).expect("remove proc root");
+
+        assert!(!refused, "not known while the collector was not told");
+        assert_eq!(
+            events
+                .try_iter()
+                .filter_map(|event| started(&event).map(|(pid, ..)| pid))
+                .collect::<Vec<_>>(),
+            [7]
+        );
+        assert!(processes.knows(7));
+    }
+
+    /// A stop the queue had no room for keeps the process, and the sweep a lost report
+    /// brings on stops it.
+    #[test]
+    fn an_exit_the_queue_refused_is_reported_by_the_next_sweep() {
+        let root = proc_root();
+        add_process(&root, 7, "curl");
+        let (sink, events) = EventSink::channel(1);
+        let mut processes = processes(MAX_FLOWS);
+        processes.refresh_from(&root, 7, 5, &sink);
+        let _ = events.try_iter().count();
+        fill(&sink);
+        processes.observe_from(
+            &root,
+            &record(WireProcessKind::Exit, 7, "curl", STARTED_AT_NS),
+            9,
+            &sink,
+        );
+        let kept = processes.knows(7);
+        let _ = events.try_iter().count();
+        fs::remove_dir_all(root.join("7")).expect("process 7 exits");
+        processes.sweep_from(&root, 10, &sink);
+        fs::remove_dir_all(&root).expect("remove proc root");
+
+        assert!(kept, "known until the collector is told it stopped");
+        assert_eq!(stopped(&events), [(7, "curl".to_owned())]);
+        assert!(!processes.knows(7));
     }
 
     /// The fallback reported the process; the eBPF source that takes over neither reports it
