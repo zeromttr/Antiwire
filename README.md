@@ -16,7 +16,7 @@ lookups in one app.
 The daemon, which does the monitoring and enforcement, is written in Rust. The desktop app is
 built with React and Electron and talks to the daemon over gRPC.
 
-Antiwire is at version `0.1.0` and under active development.
+Antiwire is at version `0.1.2` (in beta) and under active development.
 
 ![Antiwire UI example](UI%20Example.png)
 
