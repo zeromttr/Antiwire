@@ -25,8 +25,8 @@ types, fields, parameters, imports, constants, settings, feature flags, IPC comm
 keys, scripts, test helpers, whole files. Do not comment code out, keep a stub for later, or hide
 it from the compiler or linter (`#[allow(dead_code)]`, `#[allow(unused)]`, a `_` prefix,
 `eslint-disable`). Git history keeps what was removed. The one exception is the public API of
-`firew` and `netmet`: other projects may call it, so it follows each library's compatibility
-rules, not Antiwire's call sites.
+`firew`: other projects may call it, so it follows that library's compatibility rules, not
+Antiwire's call sites.
 
 **No duplication.** Before adding a helper, type, constant, component or script, search for one
 that already does the job, and use or extend it. When two places need the same logic, move it to

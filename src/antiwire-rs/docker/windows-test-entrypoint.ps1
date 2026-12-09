@@ -136,12 +136,9 @@ function Invoke-LiveDaemon {
 
 function Invoke-LiveNetmet {
     Assert-Elevated
-    Invoke-Checked "netmetrics collector probe" (@(
-        "test", "--manifest-path", $Netmet, "-p", "netmetrics", "--test", "collector_probe", "--") +
-        $LiveFlags)
     Invoke-Checked "netmetrics native windows" (@(
-        "test", "--manifest-path", $Netmet, "-p", "netmetrics", "--test", "native_windows", "--") +
-        $LiveFlags)
+        "test", "--manifest-path", $Netmet, "-p", "netmetrics", "--test", "native_windows",
+        "--features", "test-support", "--") + $LiveFlags)
 }
 
 function Invoke-LiveFirew {

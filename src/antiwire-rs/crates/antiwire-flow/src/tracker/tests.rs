@@ -11,16 +11,14 @@ mod closed_identity;
 use super::*;
 use crate::processor::FlowProcessor;
 use crate::store::StoreFlowAdapter;
+use crate::test_support::owner;
 use antiwire_events::TrafficStreamingHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
 use antiwire_secrets::UnixSecureFileKeyProvider;
 use antiwire_store::ConnectionLogQuery;
 use antiwire_store::Store;
-use netmetrics_core::{
-    CookieSource, DnsCallerIdentity, DnsCallerObservation, DnsCallerRecovery, DnsCorrelationId,
-    DnsEventKind, DnsResolutionAttribution, FlowMeta, ProcessIdentity, ProcessInfo,
-};
+use netmetrics_core::{CookieSource, FlowMeta, ProcessIdentity, ProcessInfo};
 use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -95,6 +93,7 @@ fn defers_unknown_persist_until_socket_lookup_window() {
         open_ts: 0,
         finishing: false,
         opened_at: OffsetDateTime::now_utc(),
+        heard_at: OffsetDateTime::now_utc(),
         last_seen: OffsetDateTime::now_utc(),
     };
     assert!(should_defer_unknown_persist(&flow));
@@ -167,11 +166,9 @@ fn closing_attributed_flow_skips_socket_table_capture() {
     let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 12_345,
-        process: None,
+        owner: owner(12_345, None),
         open_ts: 1,
         cookie: None,
-        if_index: None,
     };
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
     let before = tracker.socket_snapshot_calls_for_test();
@@ -201,11 +198,9 @@ fn closing_unknown_flow_still_captures_socket_table() {
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            pid: 0,
-            process: None,
+            owner: owner(0, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
 
@@ -250,11 +245,9 @@ fn a_new_unknown_flow_is_attributed_from_the_shared_socket_table() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 0,
-            process: None,
+            owner: owner(0, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     assert_eq!(
@@ -305,6 +298,7 @@ fn idle_eviction_reuses_one_socket_capture_for_unknown_flows() {
         open_ts: 0,
         finishing: false,
         opened_at: stale,
+        heard_at: stale,
         last_seen: stale,
     };
     let mut second_key = sample_key();
@@ -329,22 +323,18 @@ fn zero_pid_open_never_downgrades_known_flow() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 12_345,
-            process: None,
+            owner: owner(12_345, None),
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
 
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 0,
-            process: None,
+            owner: owner(0, None),
             open_ts: 2,
             cookie: None,
-            if_index: None,
         },
     ));
 
@@ -361,15 +351,18 @@ fn duplicate_ownerless_open_never_displaces_a_real_owner() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid,
-            process: Some(ProcessIdentity {
-                executable: vpn_path.to_owned(),
-                name: vpn_name.to_owned(),
-                start_ts: 0,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: vpn_path.to_owned(),
+                    name: vpn_name.to_owned(),
+                    start_ts: 0,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     let (app_id, app_path, app_name) = tracker.flow_identity_for_test(&key).expect("flow");
@@ -403,45 +396,41 @@ fn duplicate_ownerless_open_never_displaces_a_real_owner() {
 }
 
 #[test]
-fn ownerless_timestamps_never_poison_instance_tracking() {
+fn an_ownerless_fold_does_not_block_a_later_owner() {
     let (_dir, store) = system_test_store();
     let tracker = system_tracker(&store);
     let key = dhcp_key();
-    // Ownerless evidence carrying a timestamp it cannot vouch for: the
-    // fold still applies, but the timestamp must not stick to the flow.
+    // An ownerless open of a system service's flow is folded into System.
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 0,
-            process: Some(ProcessIdentity {
-                executable: String::new(),
-                name: String::new(),
-                start_ts: 9_999,
-            }),
+            owner: owner(0, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     let (_, path, _) = tracker.flow_identity_for_test(&key).expect("flow");
     assert_eq!(path, "System");
 
-    // A later real owner with an unrelated timestamp must still adopt: the
-    // ownerless timestamp proved nothing and blocks nothing.
+    // A later real owner must still adopt: the ownerless open proved
+    // nothing and blocks nothing.
     let pid = 459_401;
     let (vpn_path, vpn_name) = user_app();
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid,
-            process: Some(ProcessIdentity {
-                executable: vpn_path.to_owned(),
-                name: vpn_name.to_owned(),
-                start_ts: 1_000,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: vpn_path.to_owned(),
+                    name: vpn_name.to_owned(),
+                    start_ts: 1_000,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     let (app_id, app_path, app_name) = tracker.flow_identity_for_test(&key).expect("flow");
@@ -489,6 +478,7 @@ fn system_identity_without_store_id_skips_socket_lookup() {
         open_ts: 0,
         finishing: false,
         opened_at: OffsetDateTime::now_utc(),
+        heard_at: OffsetDateTime::now_utc(),
         last_seen: OffsetDateTime::now_utc(),
     };
     assert!(!needs_socket_attribution(&folded));
@@ -514,11 +504,9 @@ fn coalescing_flush_does_not_scan_or_persist_active_flows() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 100,
-            process: None,
+            owner: owner(100, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -550,11 +538,9 @@ fn failed_store_write_remains_queued_for_retry() {
     });
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 100,
-        process: None,
+        owner: owner(100, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -658,7 +644,12 @@ fn udp_owner_can_resolve_on_a_later_retry() {
     tracker.expire_unknown_grace_for_test(&key);
     let mut active = tracker.active.lock();
     let flow = active.get_mut(&key).unwrap();
-    tracker.maybe_attempt_socket_attribution(flow, &key, &SocketOwnerSnapshot::default(), false);
+    tracker.maybe_attempt_socket_attribution(
+        flow,
+        &key,
+        Some(&SocketOwnerSnapshot::default()),
+        false,
+    );
     assert_eq!(flow.socket_lookup_attempts, 1);
     let mut snapshot = SocketOwnerSnapshot::default();
     snapshot.insert_udp(
@@ -669,10 +660,10 @@ fn udp_owner_can_resolve_on_a_later_retry() {
         4242,
     );
     // Another flow's snapshot must not bypass this flow's backoff.
-    tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, false);
+    tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), false);
     assert_eq!(flow.pid, 0);
     flow.next_socket_lookup = Some(Instant::now());
-    tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, false);
+    tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), false);
     assert_eq!(flow.pid, 4242);
     assert_eq!(
         flow.socket_lookup_attempts, 0,
@@ -732,7 +723,7 @@ fn newly_discovered_socket_pid_forces_identity_refresh_past_backoff() {
     {
         let mut active = tracker.active.lock();
         let flow = active.get_mut(&key).expect("flow");
-        tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, false);
+        tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), false);
         assert_eq!(flow.pid, pid);
     }
 
@@ -767,11 +758,9 @@ fn dhcp_server_key() -> FlowKey {
 
 fn ownerless_meta() -> FlowMeta {
     FlowMeta {
-        pid: 0,
-        process: None,
+        owner: owner(0, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     }
 }
 
@@ -954,15 +943,18 @@ fn verified_service_folds_on_late_socket_attribution() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid,
-            process: Some(ProcessIdentity {
-                executable: String::new(),
-                name: String::new(),
-                start_ts: 10_000,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: String::new(),
+                    name: String::new(),
+                    start_ts: 10_000,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -992,7 +984,7 @@ fn verified_service_folds_on_late_socket_attribution() {
         // Make the bounded retry due after the new same-generation
         // identity evidence arrives.
         flow.next_identity_retry = None;
-        tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, true);
+        tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), true);
         assert_eq!(flow.pid, pid);
     }
     tracker.processes_for_test().process_stopped(pid);
@@ -1026,15 +1018,18 @@ async fn rogue_dhcp_server_keeps_app_and_alerts() {
     };
     let key = dhcp_server_key();
     let meta = FlowMeta {
-        pid: 459_202,
-        process: Some(ProcessIdentity {
-            executable: evil_path.to_owned(),
-            name: evil_name.to_owned(),
-            start_ts: 0,
-        }),
+        owner: owner(
+            459_202,
+            Some(ProcessIdentity {
+                executable: evil_path.to_owned(),
+                name: evil_name.to_owned(),
+                start_ts: 0,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
 
@@ -1090,7 +1085,12 @@ fn tcp_listener_snapshot_resolves_an_inbound_flow_on_a_retry() {
     let mut active = tracker.active.lock();
     let flow = active.get_mut(&key).unwrap();
     // The transient established tuple is already gone from the table.
-    tracker.maybe_attempt_socket_attribution(flow, &key, &SocketOwnerSnapshot::default(), false);
+    tracker.maybe_attempt_socket_attribution(
+        flow,
+        &key,
+        Some(&SocketOwnerSnapshot::default()),
+        false,
+    );
     assert_eq!(flow.pid, 0);
 
     // The durable listener still names the process that accepts on this port.
@@ -1103,7 +1103,7 @@ fn tcp_listener_snapshot_resolves_an_inbound_flow_on_a_retry() {
         4242,
     );
     flow.next_socket_lookup = Some(Instant::now());
-    tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, false);
+    tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), false);
     assert_eq!(flow.pid, 4242);
     assert!(!needs_socket_attribution(flow));
     assert!(!should_retry_socket_lookup(flow));
@@ -1126,11 +1126,9 @@ fn periodic_flush_persists_active_flow_bytes() {
 
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 100,
-        process: None,
+        owner: owner(100, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta));
@@ -1181,11 +1179,9 @@ fn late_domain_still_backfills_an_already_persisted_active_flow() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 71_004,
-            process: None,
+            owner: owner(71_004, None),
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1205,11 +1201,7 @@ fn late_domain_still_backfills_an_already_persisted_active_flow() {
     // The answer arrives the way every answer does. It is what prompts the
     // flow to be looked up again: an idle flow is not retried on a timer.
     let processor = tracker.processor.as_ref().expect("processor");
-    processor.handle_event(&FlowEvent::DnsResolved {
-        pid: 0,
-        query: "late.example".to_owned(),
-        answers: vec![key.remote_addr.to_string()],
-    });
+    insert_dns_metadata(processor, &key, 0, "late.example");
 
     tracker
         .flush_active_flows()
@@ -1234,13 +1226,23 @@ fn enriched_flow_setup(
 ) {
     enriched_flow_setup_with_policy(
         pid,
+        a_minute_ago(),
         RuleEngine::new(),
         TrafficStreamingHub::with_capacity(4),
     )
 }
 
+/// A minute ago, in Unix epoch milliseconds: a flow opened and heard of then has every DNS
+/// answer from before it in, so the names the tests give it are final as they come.
+fn a_minute_ago() -> u64 {
+    netmetrics_core::unix_now_ms() - 60_000
+}
+
+/// [`enriched_flow_setup`], for a flow whose open event says it opened at `open_ts`, under
+/// the rules of `engine`.
 fn enriched_flow_setup_with_policy(
     pid: u32,
+    open_ts: u64,
     engine: RuleEngine,
     traffic_hub: TrafficStreamingHub,
 ) -> (
@@ -1267,15 +1269,18 @@ fn enriched_flow_setup_with_policy(
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid,
-            process: Some(ProcessIdentity {
-                executable: UPGRADE_PATH.to_owned(),
-                name: "upgrade.exe".to_owned(),
-                start_ts: 1,
-            }),
-            open_ts: 1,
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: UPGRADE_PATH.to_owned(),
+                    name: "upgrade.exe".to_owned(),
+                    start_ts: 1,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
+            open_ts,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1285,20 +1290,30 @@ fn enriched_flow_setup_with_policy(
             received: 128,
         },
     ));
+    tracker.heard_of_for_test(&key, a_minute_ago());
     tracker.expire_unknown_grace_for_test(&key);
     tracker.flush_active_flows().expect("persist initial bytes");
     (dir, store, processor, tracker, key)
 }
 
 fn insert_dns_metadata(processor: &FlowProcessor, key: &FlowKey, pid: u32, domain: &str) {
-    let observed_at =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
+    let now = crate::timestamps::unix_ms(OffsetDateTime::now_utc());
+    insert_dns_metadata_at(processor, key, pid, domain, now);
+}
+
+/// [`insert_dns_metadata`], for an answer stamped `observed_at`.
+fn insert_dns_metadata_at(
+    processor: &FlowProcessor,
+    key: &FlowKey,
+    pid: u32,
+    domain: &str,
+    observed_at: u64,
+) {
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
         attribution: if pid == 0 {
-            DnsResolutionAttribution::Shared
+            crate::test_support::owner(0, None)
         } else {
-            DnsResolutionAttribution::Process(pid)
+            crate::test_support::owner(pid, None)
         },
         query: domain.to_owned(),
         answers: vec![key.remote_addr.to_string()],
@@ -1336,6 +1351,27 @@ fn persisted_inferred_domain_upgrades_without_new_bytes() {
         "process-scoped evidence must drop the (inferred) suffix"
     );
     assert_eq!(processor.domain_upgrade_count(), 1);
+}
+
+/// The system clock was stepped an hour ahead of the clock that stamps the flow's open
+/// event and its process's DNS answers, as Windows stamps both by the same ETW session
+/// clock. The row is dated when the tracker heard of the flow (see
+/// `a_connection_is_stored_as_opened_when_it_was_seen_when_its_open_time_is_not_believed`),
+/// but the answer the process was given just before the open still names it.
+#[test]
+fn a_flow_is_named_by_answers_on_its_own_clock_when_the_system_clock_stepped() {
+    let open_ts = netmetrics_core::unix_now_ms() - 60 * 60_000;
+    let pid = 71_050;
+    let (_dir, store, processor, tracker, key) = enriched_flow_setup_with_policy(
+        pid,
+        open_ts,
+        RuleEngine::new(),
+        TrafficStreamingHub::with_capacity(4),
+    );
+    insert_dns_metadata_at(&processor, &key, pid, "stepped.example", open_ts - 1_000);
+    tracker.flush_active_flows().expect("flush");
+
+    assert_eq!(single_persisted_domain(&store), "stepped.example");
 }
 
 /// The regression this guards: every active flow without a confirmed name
@@ -1426,7 +1462,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
     key.local_port = first.local_port + 1;
     let hint = |from: u32, query: &str, observed_at| {
         processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-            attribution: DnsResolutionAttribution::Process(from),
+            attribution: crate::test_support::owner(from, None),
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 300_000,
@@ -1439,15 +1475,18 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid,
-            process: Some(ProcessIdentity {
-                executable: UPGRADE_PATH.to_owned(),
-                name: "upgrade.exe".to_owned(),
-                start_ts: 1,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: UPGRADE_PATH.to_owned(),
+                    name: "upgrade.exe".to_owned(),
+                    start_ts: 1,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             open_ts: opened_at,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1457,6 +1496,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
             received: 128,
         },
     ));
+    tracker.heard_of_for_test(&key, opened_at);
     tracker.expire_unknown_grace_for_test(&key);
     let before = lookups();
     tracker.flush_active_flows().expect("persist the flow");
@@ -1487,14 +1527,14 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
     assert_eq!(lookups(), settled, "a settled name is not looked up again");
 }
 
-/// A second flow of `pid` to an address of its own, opened `ago_ms` ago, with
-/// its first row written. `hint` records a name `pid` was given for the
-/// address at a time in Unix epoch milliseconds.
+/// A second flow of `pid` to an address of its own, opened at `opened_at` by its open
+/// event's clock and heard of at `heard_ms` by the system's, with its first row written.
 fn flow_opened_ago(
     tracker: &FlowTracker<StoreFlowAdapter>,
     first: FlowKey,
     pid: u32,
     opened_at: u64,
+    heard_ms: u64,
 ) -> FlowKey {
     let mut key = first;
     key.remote_addr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 90));
@@ -1502,15 +1542,18 @@ fn flow_opened_ago(
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid,
-            process: Some(ProcessIdentity {
-                executable: UPGRADE_PATH.to_owned(),
-                name: "upgrade.exe".to_owned(),
-                start_ts: 1,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: UPGRADE_PATH.to_owned(),
+                    name: "upgrade.exe".to_owned(),
+                    start_ts: 1,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             open_ts: opened_at,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1520,6 +1563,7 @@ fn flow_opened_ago(
             received: 128,
         },
     ));
+    tracker.heard_of_for_test(&key, heard_ms);
     tracker.expire_unknown_grace_for_test(&key);
     tracker.flush_active_flows().expect("first write");
     key
@@ -1527,7 +1571,7 @@ fn flow_opened_ago(
 
 fn hint_at(processor: &FlowProcessor, key: &FlowKey, pid: u32, query: &str, observed_at: u64) {
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(pid),
+        attribution: crate::test_support::owner(pid, None),
         query: query.to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 300_000,
@@ -1566,7 +1610,7 @@ fn a_hint_from_before_the_opening_that_arrives_late_corrects_a_confirmed_name() 
         "earlier.example",
         opened_at - 60_000,
     );
-    let key = flow_opened_ago(&tracker, first, pid, opened_at);
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, opened_at);
     assert_eq!(
         domain_of(&store, &key),
         "earlier.example",
@@ -1600,6 +1644,58 @@ fn a_hint_from_before_the_opening_that_arrives_late_corrects_a_confirmed_name() 
     );
 }
 
+/// The same with the open event's clock an hour behind the system's: whether a hint from
+/// before the opening may still arrive is judged from when the tracker heard of the flow,
+/// on the clock the hints' arrivals are timed by.
+#[test]
+fn a_late_hint_corrects_a_confirmed_name_when_the_event_clock_is_behind() {
+    let pid = 71_093;
+    let (_dir, store, processor, tracker, first) = enriched_flow_setup(pid);
+    let heard_ms = netmetrics_core::unix_now_ms() - 300;
+    let opened_at = heard_ms - 60 * 60_000;
+    let mut address = first;
+    address.remote_addr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 90));
+    hint_at(
+        &processor,
+        &address,
+        pid,
+        "earlier.example",
+        opened_at - 60_000,
+    );
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, heard_ms);
+    assert_eq!(domain_of(&store, &key), "earlier.example");
+
+    hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
+    tracker.flush_active_flows().expect("flush");
+    assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
+}
+
+/// With the open event's clock an hour ahead of the system's, a confirmed name is final
+/// once the hints from before the opening have had their time to arrive after the
+/// tracker heard of the flow, not an hour later.
+#[test]
+fn a_confirmed_name_is_final_soon_after_it_was_heard_of_when_the_event_clock_is_ahead() {
+    let pid = 71_094;
+    let (_dir, store, processor, tracker, first) = enriched_flow_setup(pid);
+    let heard_ms = netmetrics_core::unix_now_ms() - 10_000;
+    let opened_at = heard_ms + 60 * 60_000;
+    let mut address = first;
+    address.remote_addr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 90));
+    hint_at(
+        &processor,
+        &address,
+        pid,
+        "earlier.example",
+        opened_at - 60_000,
+    );
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, heard_ms);
+    assert_eq!(domain_of(&store, &key), "earlier.example");
+
+    hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
+    tracker.flush_active_flows().expect("flush");
+    assert_eq!(domain_of(&store, &key), "earlier.example");
+}
+
 /// The same for a flow that closed before the hint arrived: no log follows
 /// the one that closes a row, so the correction is written to the row itself.
 #[test]
@@ -1616,15 +1712,13 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
         "earlier.example",
         opened_at - 60_000,
     );
-    let key = flow_opened_ago(&tracker, first, pid, opened_at);
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, opened_at);
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            pid,
-            process: None,
+            owner: owner(pid, None),
             open_ts: opened_at,
             cookie: None,
-            if_index: None,
         },
     ));
     // The hint arrives before the log that closes the row has been written.
@@ -1671,7 +1765,7 @@ fn settled_flow_and_a_hint_from_before_it_opened(
         "opened-with.example",
         opened_at - 60_000,
     );
-    let key = flow_opened_ago(&tracker, first, pid, opened_at);
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, opened_at);
     assert_eq!(domain_of(&store, &key), "opened-with.example");
     hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
     (dir, store, processor, tracker, key, opened_at)
@@ -1705,11 +1799,9 @@ fn evidence_that_arrived_in_time_corrects_a_flow_that_closes_before_the_flush() 
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            pid,
-            process: None,
+            owner: owner(pid, None),
             open_ts: opened_at,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush the closed flow");
@@ -1733,7 +1825,7 @@ fn a_confirmed_name_is_final_once_every_hint_from_the_opening_is_in() {
         "opened-with.example",
         opened_at - 1_000,
     );
-    let key = flow_opened_ago(&tracker, first, pid, opened_at);
+    let key = flow_opened_ago(&tracker, first, pid, opened_at, opened_at);
     assert_eq!(domain_of(&store, &key), "opened-with.example");
 
     let lookups = processor.domain_lookup_stats().process_hint;
@@ -1768,11 +1860,9 @@ fn a_late_hint_for_the_process_confirms_a_closed_row() {
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            pid: 71_030,
-            process: None,
+            owner: owner(71_030, None),
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush closed flow");
@@ -1804,6 +1894,7 @@ fn domain_upgrade_blocking_engine() -> RuleEngine {
 fn domain_upgrade_without_new_bytes_preserves_observed_allowed_action() {
     let (_dir, store, processor, tracker, key) = enriched_flow_setup_with_policy(
         71_017,
+        a_minute_ago(),
         domain_upgrade_blocking_engine(),
         TrafficStreamingHub::with_capacity(4),
     );
@@ -1836,6 +1927,7 @@ async fn close_after_flushed_bytes_publishes_observed_allowed_action() {
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let (_dir, _store, processor, tracker, key) = enriched_flow_setup_with_policy(
         71_018,
+        a_minute_ago(),
         domain_upgrade_blocking_engine(),
         traffic_hub.clone(),
     );
@@ -1844,11 +1936,9 @@ async fn close_after_flushed_bytes_publishes_observed_allowed_action() {
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            pid: 71_018,
-            process: None,
+            owner: owner(71_018, None),
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush closed flow");
@@ -1942,15 +2032,18 @@ fn repeated_identical_evidence_produces_no_extra_write() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 71_015,
-            process: Some(ProcessIdentity {
-                executable: UPGRADE_PATH.to_owned(),
-                name: "upgrade.exe".to_owned(),
-                start_ts: 1,
-            }),
+            owner: owner(
+                71_015,
+                Some(ProcessIdentity {
+                    executable: UPGRADE_PATH.to_owned(),
+                    name: "upgrade.exe".to_owned(),
+                    start_ts: 1,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -1976,9 +2069,10 @@ fn repeated_identical_evidence_produces_no_extra_write() {
     assert_eq!(processor.domain_upgrade_count(), 0);
 }
 
-/// A completion that arrived before its request is upgraded once the
-/// matching request supplies the caller, and that recovered caller must be
-/// able to correct an already-persisted inferred domain.
+/// The collector publishes an answer as shared when its completion arrives
+/// before the request that names the caller, and again for the process once
+/// the request supplies it. That later answer must be able to correct an
+/// already-persisted inferred domain.
 #[test]
 fn recovered_process_caller_triggers_persisted_domain_upgrade() {
     let (_dir, store, processor, tracker, key) = enriched_flow_setup(71_016);
@@ -1989,65 +2083,7 @@ fn recovered_process_caller_triggers_persisted_domain_upgrade() {
         "recovered.example (inferred)"
     );
 
-    let now_ms =
-        u64::try_from((OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).max(0))
-            .unwrap_or(0);
-    let activity = Some([9_u8; 16]);
-    let mut recovery = DnsCallerRecovery::default();
-    let shared = recovery.observe(DnsCallerObservation {
-        kind: DnsEventKind::Completion,
-        event_id: 3018,
-        event_version: 2,
-        name: "recovered.example".to_owned(),
-        query_type: 1,
-        status: 0,
-        caller: DnsCallerIdentity {
-            logging_pid: Some(1000),
-            requesting_pid: None,
-            resolver_pid: None,
-        },
-        correlation: DnsCorrelationId {
-            activity_id: activity,
-            query_blob: None,
-        },
-        answers: vec![key.remote_addr],
-        ttl_ms: Some(60_000),
-        timestamp: now_ms,
-    });
-    assert_eq!(shared.len(), 1, "the response is published as shared first");
-
-    let recovered = recovery
-        .observe(DnsCallerObservation {
-            kind: DnsEventKind::Request,
-            event_id: 3006,
-            event_version: 0,
-            name: "recovered.example".to_owned(),
-            query_type: 1,
-            status: 0,
-            caller: DnsCallerIdentity {
-                logging_pid: Some(1000),
-                requesting_pid: Some(71_016),
-                resolver_pid: None,
-            },
-            correlation: DnsCorrelationId {
-                activity_id: activity,
-                query_blob: None,
-            },
-            answers: Vec::new(),
-            ttl_ms: None,
-            timestamp: now_ms.saturating_add(1),
-        })
-        .into_iter()
-        .find(|resolution| resolution.pid == 71_016)
-        .expect("the request recovers the caller");
-
-    processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(recovered.pid),
-        query: recovered.query.clone(),
-        answers: recovered.answers.iter().map(ToString::to_string).collect(),
-        ttl_ms: recovered.ttl_ms,
-        observed_at: recovered.observed_at,
-    });
+    insert_dns_metadata(&processor, &key, 71_016, "recovered.example");
     tracker
         .flush_active_flows()
         .expect("upgrade the persisted domain");
@@ -2068,11 +2104,9 @@ fn batches_closed_flow_writes() {
     let tracker = FlowTracker::new(store);
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 100,
-        process: None,
+        owner: owner(100, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
@@ -2102,11 +2136,9 @@ fn active_count_tracks_open_and_closed_flows() {
         ..sample_key()
     };
     let meta = FlowMeta {
-        pid: 100,
-        process: None,
+        owner: owner(100, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     assert_eq!(tracker.tracked_flow_count(), 0);
@@ -2128,15 +2160,18 @@ fn active_application_count_counts_distinct_owned_apps() {
     let tracker = system_tracker(&store);
     let (vpn_path, vpn_name) = user_app();
     let owned = |pid: u32| FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            executable: vpn_path.to_owned(),
-            name: vpn_name.to_owned(),
-            start_ts: 0,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                executable: vpn_path.to_owned(),
+                name: vpn_name.to_owned(),
+                start_ts: 0,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let key = |port: u16| FlowKey {
         local_port: port,
@@ -2167,15 +2202,18 @@ fn active_applications_group_live_flows_and_keep_closed_bytes() {
     let tracker = system_tracker(&store);
     let (vpn_path, vpn_name) = user_app();
     let owned = |pid: u32| FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            executable: vpn_path.to_owned(),
-            name: vpn_name.to_owned(),
-            start_ts: 0,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                executable: vpn_path.to_owned(),
+                name: vpn_name.to_owned(),
+                start_ts: 0,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let key = |port: u16| FlowKey {
         local_port: port,
@@ -2222,15 +2260,18 @@ fn a_finishing_flow_is_not_counted_and_keeps_its_bytes() {
     let tracker = system_tracker(&store);
     let (vpn_path, vpn_name) = user_app();
     let owned = FlowMeta {
-        pid: 459_403,
-        process: Some(ProcessIdentity {
-            executable: vpn_path.to_owned(),
-            name: vpn_name.to_owned(),
-            start_ts: 0,
-        }),
+        owner: owner(
+            459_403,
+            Some(ProcessIdentity {
+                executable: vpn_path.to_owned(),
+                name: vpn_name.to_owned(),
+                start_ts: 0,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let key = |port: u16| FlowKey {
         local_port: port,
@@ -2288,15 +2329,18 @@ fn application_flows_return_only_the_named_application() {
     let tracker = system_tracker(&store);
     let (vpn_path, vpn_name) = user_app();
     let owned = |path: &str, name: &str, pid: u32| FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            executable: path.to_owned(),
-            name: name.to_owned(),
-            start_ts: 0,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                executable: path.to_owned(),
+                name: name.to_owned(),
+                start_ts: 0,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let key = |port: u16| FlowKey {
         local_port: port,
@@ -2370,11 +2414,9 @@ fn inferred_flow_persists_as_unknown_no_owner_not_app_id_zero() {
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            pid: 0,
-            process: None,
+            owner: owner(0, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush");
@@ -2423,11 +2465,9 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            pid: 0,
-            process: None,
+            owner: owner(0, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush");
@@ -2486,7 +2526,7 @@ fn outbound_resolver_flow_does_not_take_a_loopback_dns_listener() {
     );
     let mut active = tracker.active.lock();
     let flow = active.get_mut(&key).unwrap();
-    tracker.maybe_attempt_socket_attribution(flow, &key, &snapshot, true);
+    tracker.maybe_attempt_socket_attribution(flow, &key, Some(&snapshot), true);
     assert_eq!(
         flow.pid, 0,
         "a loopback DNS listener must not claim outbound resolver traffic"
@@ -2531,15 +2571,18 @@ fn late_pid_attribution_moves_already_persisted_unknown_row() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 71_001,
-            process: Some(ProcessIdentity {
-                executable: BROWSER_PATH.to_owned(),
-                name: "browser.exe".to_owned(),
-                start_ts: 1,
-            }),
+            owner: owner(
+                71_001,
+                Some(ProcessIdentity {
+                    executable: BROWSER_PATH.to_owned(),
+                    name: "browser.exe".to_owned(),
+                    start_ts: 1,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker
@@ -2573,11 +2616,9 @@ fn reopened_tuple_starts_a_new_connection_row() {
     let tracker = FlowTracker::new(StoreFlowAdapter::new(Arc::clone(&store)));
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 100,
-        process: None,
+        owner: owner(100, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
@@ -2629,11 +2670,9 @@ fn close_of_fully_flushed_flow_records_close_in_store() {
     let tracker = FlowTracker::new(StoreFlowAdapter::new(Arc::clone(&store)));
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 100,
-        process: None,
+        owner: owner(100, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
@@ -2681,22 +2720,23 @@ fn reresolves_unknown_app_at_flow_close() {
 
     let key = sample_key();
     let open_meta = FlowMeta {
-        pid: 71_002,
-        process: None,
+        owner: owner(71_002, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let close_meta = FlowMeta {
-        pid: 71_002,
-        process: Some(ProcessIdentity {
-            executable: r"C:\Windows\System32\curl.exe".to_owned(),
-            name: "curl.exe".to_owned(),
-            start_ts: 0,
-        }),
+        owner: owner(
+            71_002,
+            Some(ProcessIdentity {
+                executable: r"C:\Windows\System32\curl.exe".to_owned(),
+                name: "curl.exe".to_owned(),
+                start_ts: 0,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, open_meta));
@@ -2708,9 +2748,10 @@ fn reresolves_unknown_app_at_flow_close() {
     assert!(batch[0].app_id > 0);
 }
 
-/// Opens a flow whose backend supplied only a bare executable name: the
-/// Elevated-process placeholder, with `start_ts` as its creation evidence
-/// (zero for none).
+/// Opens a flow whose process is known only by its name: the "Path
+/// unavailable" placeholder, with `start_ts` as its creation evidence (zero
+/// for none). Windows names such a process by its bare image name in the
+/// flow; elsewhere only a process start without a path names it.
 fn open_placeholder_flow(
     tracker: &FlowTracker<impl crate::store::FlowStore>,
     key: FlowKey,
@@ -2718,20 +2759,41 @@ fn open_placeholder_flow(
     name: &str,
     start_ts: u64,
 ) {
+    register_name_only(tracker, pid, name, start_ts);
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid,
-            process: Some(ProcessIdentity {
-                executable: name.to_owned(),
-                name: name.to_owned(),
-                start_ts,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: name.to_owned(),
+                    name: name.to_owned(),
+                    start_ts,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
+    let (_, path, _) = tracker.flow_identity_for_test(&key).expect("flow");
+    assert_eq!(path, antiwire_policy::BASENAME_FALLBACK_PATH);
+}
+
+/// Records, outside Windows, the start of `pid` with `name` and no path, as
+/// Linux and macOS report a process whose program they cannot read.
+fn register_name_only(
+    tracker: &FlowTracker<impl crate::store::FlowStore>,
+    pid: u32,
+    name: &str,
+    start_ts: u64,
+) {
+    if cfg!(not(windows)) {
+        tracker
+            .processes_for_test()
+            .process_started(pid, "", name, start_ts);
+    }
 }
 
 fn process_started_event(pid: u32, executable: &str, name: &str, start_ts: u64) -> FlowEvent {
@@ -2741,6 +2803,8 @@ fn process_started_event(pid: u32, executable: &str, name: &str, start_ts: u64) 
             executable: executable.to_owned(),
             name: name.to_owned(),
             start_ts,
+            replaced: false,
+            start_key: 0,
         },
     })
 }
@@ -2759,8 +2823,6 @@ fn placeholder_flow_upgrades_on_same_instance_process_start() {
     let pid = 451_001;
     let key = sample_key();
     open_placeholder_flow(&tracker, key, pid, "same-instance.exe", 777_000);
-    let (_, path, _) = tracker.flow_identity_for_test(&key).expect("flow");
-    assert_eq!(path, "Path unavailable");
     let before = tracker.identity_recovery_stats();
 
     // The same instance later resolves with a real path: PID plus
@@ -2876,11 +2938,9 @@ fn identity_recovery_retries_are_bounded() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 451_004,
-            process: None,
+            owner: owner(451_004, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     assert!(tracker.flow_identity_for_test(&key).is_some());
@@ -2931,15 +2991,18 @@ fn placeholder_flow_upgrades_at_close_with_creation_time_evidence() {
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            pid,
-            process: Some(ProcessIdentity {
-                executable: CLOSE_HEAL_PATH.to_owned(),
-                name: "close-heal.exe".to_owned(),
-                start_ts: 555_000,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: CLOSE_HEAL_PATH.to_owned(),
+                    name: "close-heal.exe".to_owned(),
+                    start_ts: 555_000,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush");
@@ -2975,11 +3038,9 @@ fn placeholder_flow_recovers_creation_time_from_earlier_lifecycle_event() {
     let pid = 451_006;
     let key = sample_key();
     let meta = FlowMeta {
-        pid,
-        process: None,
+        owner: owner(pid, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     tracker
         .processes_for_test()
@@ -3040,11 +3101,9 @@ fn earlier_lifecycle_creation_time_rejects_unverified_pid_identity() {
             key.remote_addr = "255.255.255.255".parse().expect("broadcast");
         }
         let meta = FlowMeta {
-            pid,
-            process: None,
+            owner: owner(pid, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         };
         tracker
             .processes_for_test()
@@ -3133,15 +3192,18 @@ fn close_recovery_rejects_another_process_instance() {
             flow,
             &key,
             &FlowMeta {
-                pid: close_pid,
-                process: Some(ProcessIdentity {
-                    executable: r"C:\apps\replacement.exe".to_owned(),
-                    name: "replacement.exe".to_owned(),
-                    start_ts: close_ts,
-                }),
+                owner: owner(
+                    close_pid,
+                    Some(ProcessIdentity {
+                        executable: r"C:\apps\replacement.exe".to_owned(),
+                        name: "replacement.exe".to_owned(),
+                        start_ts: close_ts,
+                        replaced: false,
+                        start_key: 0,
+                    }),
+                ),
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         );
         tracker.processes_for_test().process_stopped(pid);
@@ -3193,21 +3255,22 @@ fn recovery_preserves_ids_held_by_unflushed_flows_and_cache() {
             .any(|app| app.id == old_id),
         "an unflushed flow still owns this ID"
     );
+    register_name_only(&tracker, 453_003, "shared.exe", 0);
     let cached = processor
-        .resolve_app(
-            453_003,
-            &FlowMeta {
-                pid: 453_003,
-                process: Some(ProcessIdentity {
+        .resolve_app(&FlowMeta {
+            owner: owner(
+                453_003,
+                Some(ProcessIdentity {
                     executable: "shared.exe".to_owned(),
                     name: "shared.exe".to_owned(),
                     start_ts: 0,
+                    replaced: false,
+                    start_key: 0,
                 }),
-                open_ts: 0,
-                cookie: None,
-                if_index: None,
-            },
-        )
+            ),
+            open_ts: 0,
+            cookie: None,
+        })
         .app_id;
     assert!(
         store
@@ -3230,11 +3293,9 @@ fn merges_bytes_when_etw_tuple_orientation_differs() {
 
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 100,
-        process: None,
+        owner: owner(100, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
@@ -3305,15 +3366,18 @@ async fn publishes_attributed_update_after_opened_and_bytes() {
 
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 71_003,
-        process: Some(ProcessIdentity {
-            executable: BROWSER_PATH.to_owned(),
-            name: "browser.exe".to_owned(),
-            start_ts: 0,
-        }),
+        owner: owner(
+            71_003,
+            Some(ProcessIdentity {
+                executable: BROWSER_PATH.to_owned(),
+                name: "browser.exe".to_owned(),
+                start_ts: 0,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
 
     tracker.handle_event(&FlowEvent::Opened(key, meta));
@@ -3363,15 +3427,18 @@ async fn the_event_loop_names_closed_and_open_flows_from_hints_that_arrive_late(
     // is counted from here. The steps below take a few of the loop's ticks.
     let opened_at = netmetrics_core::unix_now_ms();
     let meta = FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            executable: UPGRADE_PATH.to_owned(),
-            name: "upgrade.exe".to_owned(),
-            start_ts: 1,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                executable: UPGRADE_PATH.to_owned(),
+                name: "upgrade.exe".to_owned(),
+                start_ts: 1,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: opened_at,
         cookie: None,
-        if_index: None,
     };
     let closed = sample_key();
     let mut open = closed;
@@ -3382,7 +3449,7 @@ async fn the_event_loop_names_closed_and_open_flows_from_hints_that_arrive_late(
         received: 20,
     };
     let hint = |key: &FlowKey, query: &str, observed_at| FlowEvent::DnsResolvedWithMetadata {
-        attribution: DnsResolutionAttribution::Process(pid),
+        attribution: crate::test_support::owner(pid, None),
         query: query.to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 300_000,
@@ -3471,20 +3538,25 @@ async fn process_start_is_applied_before_following_flow_resolution() {
             executable: r"C:\apps\ordered.exe".to_owned(),
             name: "ordered.exe".to_owned(),
             start_ts: 1,
+            replaced: false,
+            start_key: 0,
         },
     }))
     .await
     .expect("process start");
     let meta = FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            executable: String::new(),
-            name: String::new(),
-            start_ts: 1,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                executable: String::new(),
+                name: String::new(),
+                start_ts: 1,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 2,
         cookie: None,
-        if_index: None,
     };
     tx.send(FlowEvent::Opened(key, meta.clone()))
         .await
@@ -3600,21 +3672,6 @@ fn a_restored_source_leaves_a_missing_privilege_reported() {
     assert!(health.detail().contains("Administrator"));
 }
 
-/// Byte counts the bridge dropped stay missing from the totals, whatever the source does.
-#[test]
-fn a_restored_source_leaves_dropped_byte_counts_reported() {
-    let health = Arc::new(CollectorHealth::default());
-    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
-        .with_collector_health(Arc::clone(&health));
-
-    health.mark_bytes_dropped("some sent and received bytes were not counted");
-    tracker.handle_event(&snapshot_only());
-    tracker.handle_event(&restored());
-
-    assert!(!health.byte_accounting_available());
-    assert!(health.detail().contains("not counted"));
-}
-
 #[test]
 fn unrelated_degradation_leaves_byte_accounting_alone() {
     let health = Arc::new(CollectorHealth::default());
@@ -3643,14 +3700,12 @@ fn degradation_deduplication_ignores_changing_overflow_counts() {
 
 fn meta_with_cookie(pid: u32, cookie: u64) -> FlowMeta {
     FlowMeta {
-        pid,
-        process: None,
+        owner: owner(pid, None),
         open_ts: 0,
         cookie: Some(SocketCookie {
             value: cookie,
             source: CookieSource::LinuxSockCookie,
         }),
-        if_index: None,
     }
 }
 
@@ -3745,11 +3800,9 @@ fn open_without_a_cookie_never_splits_an_existing_flow() {
 
     // Backends that cannot resolve a cookie must never look like a socket change.
     let no_cookie = FlowMeta {
-        pid: 100,
-        process: None,
+        owner: owner(100, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     tracker.handle_event(&FlowEvent::Opened(key, no_cookie.clone()));
     tracker.handle_event(&FlowEvent::Closed(key, no_cookie));
@@ -3775,11 +3828,9 @@ fn a_late_cookie_is_adopted_without_splitting() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 100,
-            process: None,
+            owner: owner(100, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -3820,11 +3871,9 @@ async fn drive_open_close_flows<S: crate::store::FlowStore + 'static>(
             remote_port: 443,
         };
         let meta = FlowMeta {
-            pid: 71_100,
-            process: None,
+            owner: owner(71_100, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         };
         tx.send(FlowEvent::Opened(key, meta.clone()))
             .await
@@ -3904,11 +3953,9 @@ async fn a_panicking_tracker_is_reported_through_collector_health() {
     let (tx, rx) = mpsc::channel(8);
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 4242,
-        process: None,
+        owner: owner(4242, None),
         open_ts: 1,
         cookie: None,
-        if_index: None,
     };
     tx.send(FlowEvent::Opened(key, meta.clone()))
         .await
@@ -4017,11 +4064,9 @@ async fn a_wedged_tracker_is_reported_and_clears_when_progress_resumes() {
     let (tx, rx) = mpsc::channel(8);
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 4242,
-        process: None,
+        owner: owner(4242, None),
         open_ts: 1,
         cookie: None,
-        if_index: None,
     };
     tx.send(FlowEvent::Opened(key, meta.clone()))
         .await
@@ -4243,25 +4288,143 @@ fn a_different_nonzero_pid_does_not_overwrite_a_known_pid() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 111,
-            process: None,
+            owner: owner(111, None),
             open_ts: 1,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 222,
-            process: None,
+            owner: owner(222, None),
             open_ts: 2,
             cookie: None,
-            if_index: None,
         },
     ));
 
     assert_eq!(tracker.flow_pid_for_test(&key), Some(111));
+}
+
+/// On Windows the System process, PID 4, sends for others: a flow first owned by it takes
+/// the first user owner netmet republishes it with, and keeps that one, as `FlowTable` does
+/// (#27). Elsewhere PID 4 is a process like any other.
+#[test]
+fn a_flow_first_owned_by_system_takes_a_later_user_owner_once() {
+    let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+    let key = sample_key();
+    for (pid, open_ts) in [(4, 1), (42, 2), (4, 3), (43, 4)] {
+        tracker.handle_event(&FlowEvent::Opened(
+            key,
+            FlowMeta {
+                owner: owner(pid, None),
+                open_ts,
+                cookie: None,
+            },
+        ));
+    }
+
+    let expected = if cfg!(windows) { 42 } else { 4 };
+    assert_eq!(tracker.flow_pid_for_test(&key), Some(expected));
+    let (app_id, ..) = tracker.flow_identity_for_test(&key).expect("flow");
+    assert_eq!(
+        app_id,
+        i32::try_from(expected).expect("pid"),
+        "System's identity goes with its PID"
+    );
+    assert_eq!(
+        tracker.port_pid_for_test(&key),
+        Some(expected),
+        "and so does the port's"
+    );
+}
+
+/// The same when the first user owner comes with the close (#27).
+#[test]
+fn a_flow_first_owned_by_system_takes_a_user_owner_from_its_close() {
+    let writes = Arc::new(StdMutex::new(Vec::new()));
+    let writes_clone = Arc::clone(&writes);
+    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
+        writes_clone.lock().expect("lock").extend_from_slice(logs);
+        Ok(())
+    });
+    let key = sample_key();
+    let meta = |pid| FlowMeta {
+        owner: owner(pid, None),
+        open_ts: 1,
+        cookie: None,
+    };
+    tracker.handle_event(&FlowEvent::Opened(key, meta(4)));
+    tracker.handle_event(&FlowEvent::Closed(key, meta(42)));
+    tracker.flush().expect("flush");
+
+    let expected = if cfg!(windows) { 42 } else { 4 };
+    let writes = writes.lock().expect("lock");
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].app_id, expected);
+}
+
+/// A later open from another process is another socket on the tuple: the flow keeps its
+/// identity along with its PID, whether that process is the System process or any other.
+/// The other process started within the tolerance of the owner's start, so the start
+/// times alone cannot tell the two apart.
+#[test]
+fn another_processs_open_keeps_the_flows_identity() {
+    let (_dir, store) = system_test_store();
+    let tracker = system_tracker(&store);
+    let key = sample_key();
+    let (owner, other) = (459_242, 459_243);
+    tracker
+        .processes_for_test()
+        .process_started(owner, UPGRADE_PATH, "upgrade.exe", 1_000);
+    tracker
+        .processes_for_test()
+        .process_started(other, BROWSER_PATH, "browser.exe", 1_500);
+    let open = |pid, process| {
+        tracker.handle_event(&FlowEvent::Opened(
+            key,
+            FlowMeta {
+                owner: crate::test_support::owner(pid, process),
+                open_ts: 3_000,
+                cookie: None,
+            },
+        ));
+    };
+    open(
+        owner,
+        Some(ProcessIdentity {
+            executable: UPGRADE_PATH.to_owned(),
+            name: "upgrade.exe".to_owned(),
+            start_ts: 1_000,
+            replaced: false,
+            start_key: 0,
+        }),
+    );
+    let (_, path, _) = tracker.flow_identity_for_test(&key).expect("flow");
+    assert_eq!(path, UPGRADE_PATH);
+
+    let identity = || {
+        let (_, path, name) = tracker.flow_identity_for_test(&key).expect("flow");
+        (tracker.flow_pid_for_test(&key), path, name)
+    };
+    let owners = (
+        Some(owner),
+        UPGRADE_PATH.to_owned(),
+        "upgrade.exe".to_owned(),
+    );
+
+    open(
+        other,
+        Some(ProcessIdentity {
+            executable: BROWSER_PATH.to_owned(),
+            name: "browser.exe".to_owned(),
+            start_ts: 1_500,
+            replaced: false,
+            start_key: 0,
+        }),
+    );
+    assert_eq!(identity(), owners, "after another process's open");
+    open(4, None);
+    assert_eq!(identity(), owners, "after PID 4's open");
 }
 
 /// A flush that never touched the store must not be mistaken for recovery.
@@ -4348,6 +4511,7 @@ fn a_rejected_reattribution_does_not_block_byte_persistence() {
             open_ts: 0,
             finishing: false,
             opened_at: OffsetDateTime::now_utc(),
+            heard_at: OffsetDateTime::now_utc(),
             last_seen: OffsetDateTime::now_utc(),
         },
     );
@@ -4402,11 +4566,9 @@ fn failed_chunk_retries_do_not_repeat_successful_byte_writes() {
     tracker.on_opened(
         key,
         &FlowMeta {
-            pid: 42,
-            process: None,
+            owner: owner(42, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     );
     let log = FlowTracker::<StoreFlowAdapter>::build_connection_log(
@@ -4443,11 +4605,9 @@ fn closing_after_an_active_flush_does_not_double_count() {
     });
     let key = sample_key();
     let meta = FlowMeta {
-        pid: 100,
-        process: None,
+        owner: owner(100, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
     tracker.handle_event(&FlowEvent::Bytes(
@@ -4520,11 +4680,9 @@ fn evict_idle_finalizes_stale_flows_and_keeps_fresh_ones() {
         Ok(())
     });
     let meta = |pid| FlowMeta {
-        pid,
-        process: None,
+        owner: owner(pid, None),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     };
     let stale_key = sample_key();
     let fresh_key = FlowKey {
@@ -4588,11 +4746,9 @@ fn evict_idle_keeps_a_quiet_tcp_connection_that_is_still_established() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 100,
-            process: None,
+            owner: owner(100, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker
@@ -4621,11 +4777,9 @@ fn evict_idle_still_finalizes_a_quiet_udp_flow() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 100,
-            process: None,
+            owner: owner(100, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker
@@ -4666,11 +4820,9 @@ fn active_flow_cap_evicts_and_persists_the_oldest_flow() {
         tracker.handle_event(&FlowEvent::Opened(
             key,
             FlowMeta {
-                pid: 100,
-                process: None,
+                owner: owner(100, None),
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         ));
     }
@@ -4714,6 +4866,7 @@ fn attribution_backlog_is_capped() {
 /// answer: complete five seconds later, and final then or not.
 const NAMED_OPENING: Opening = Opening {
     at_ms: 1_000,
+    heard_at: 1_000,
     process_started_ms: 0,
 };
 

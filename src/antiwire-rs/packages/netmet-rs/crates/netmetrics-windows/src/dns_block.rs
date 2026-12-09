@@ -30,7 +30,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 
-use netmetrics_core::DivertReport;
+use netmetrics_core::{DivertReport, Protocol};
 use netmetrics_sys::{DivertRules, DivertWatch};
 use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
 
@@ -39,10 +39,6 @@ use crate::dns_bypass::{DNS_PORT, ENCRYPTED_DNS_PORT};
 #[cfg(test)]
 mod tests;
 mod wfp;
-
-/// IANA protocol numbers, as `FWPM_CONDITION_IP_PROTOCOL` takes them.
-const TCP: u8 = 6;
-const UDP: u8 = 17;
 
 /// The program that hosts the DNS Client service, in the system directory.
 const SERVICE_HOST: &str = "svchost.exe";
@@ -57,7 +53,7 @@ enum Family {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FilterSpec<'a> {
     family: Family,
-    protocol: u8,
+    protocol: Protocol,
     port: u16,
     /// The WFP id of the program this filter lets through. `None` is the block itself.
     permitted_app: Option<&'a [u8]>,
@@ -68,7 +64,7 @@ struct FilterSpec<'a> {
 fn filter_plan(exempt: &[Vec<u8>]) -> Vec<FilterSpec<'_>> {
     let mut plan = Vec::new();
     for family in [Family::V4, Family::V6] {
-        for protocol in [TCP, UDP] {
+        for protocol in [Protocol::Tcp, Protocol::Udp] {
             for port in [DNS_PORT, ENCRYPTED_DNS_PORT] {
                 let spec = |permitted_app| FilterSpec {
                     family,
@@ -87,6 +83,7 @@ fn filter_plan(exempt: &[Vec<u8>]) -> Vec<FilterSpec<'_>> {
 /// The system directory, as Windows reports it. The environment is not asked: whoever
 /// starts this process chooses its variables.
 /// <https://learn.microsoft.com/windows/win32/api/sysinfoapi/nf-sysinfoapi-getsystemdirectoryw>
+#[expect(unsafe_code, reason = "calls GetSystemDirectoryW")]
 fn system_directory() -> Result<PathBuf, String> {
     let mut buffer = [0_u16; 260];
     // SAFETY: the buffer is a live, writable slice, and the binding passes its length.
@@ -147,14 +144,8 @@ impl DivertRules for BlockRules {
 
 /// The live block. Dropping it removes its filters.
 pub(crate) struct ActiveBlock {
-    watch: DivertWatch<BlockRules>,
-}
-
-impl ActiveBlock {
-    /// Stops watching and removes the filters. Later calls do nothing.
-    pub(crate) fn disable(&mut self) {
-        self.watch.stop();
-    }
+    /// Held for its `Drop`, which stops watching and removes the filters.
+    _watch: DivertWatch<BlockRules>,
 }
 
 /// Installs the block, and keeps it in place until it drops.
@@ -174,6 +165,6 @@ pub(crate) fn install(report: DivertReport) -> Result<ActiveBlock, String> {
     };
     rules.install()?;
     Ok(ActiveBlock {
-        watch: DivertWatch::start(rules, report)?,
+        _watch: DivertWatch::start(rules, report)?,
     })
 }

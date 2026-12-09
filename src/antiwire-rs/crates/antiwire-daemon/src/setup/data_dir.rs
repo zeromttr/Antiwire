@@ -1,8 +1,8 @@
 //! Where the daemon keeps its database, logs and crash log: chosen from
-//! `--data-dir`, `ANTIWIRE_DATA_DIR` or a per-build default, read early,
-//! before the command line is parsed, and published to child processes.
+//! `--data-dir`, `ANTIWIRE_DATA_DIR` or a per-build default, and read early,
+//! before the command line is parsed.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use directories::ProjectDirs;
 
@@ -53,18 +53,6 @@ fn data_dir_arg(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Pa
         }
     }
     None
-}
-
-/// Publishes the resolved data directory as `ANTIWIRE_DATA_DIR`, for code in
-/// this process that reads it (the macOS pf token) and for the children it
-/// spawns, such as the reaper.
-///
-/// Call once, from `crate::run`, after parsing and before any thread exists: the
-/// session-end window, the service dispatcher and the async runtime all come
-/// later. Changing the environment while other threads may read it is not
-/// thread-safe on Unix.
-pub(crate) fn publish_data_dir(data_dir: &Path) {
-    std::env::set_var("ANTIWIRE_DATA_DIR", data_dir);
 }
 
 #[cfg(test)]

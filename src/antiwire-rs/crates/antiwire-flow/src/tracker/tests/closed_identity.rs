@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::owner;
 
 const LATE_PATH: &str = if cfg!(windows) {
     r"C:\apps\late-image.exe"
@@ -34,11 +35,9 @@ fn ownerless_close_can_recover_the_original_verified_process_instance() {
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            pid: 0,
-            process: None,
+            owner: owner(0, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     tracker.flush().expect("flush close");
@@ -94,11 +93,9 @@ fn closed_placeholder_recovers_exact_record_without_recounting_bytes() {
         tracker.handle_event(&FlowEvent::Closed(
             key,
             FlowMeta {
-                pid,
-                process: None,
+                owner: owner(pid, None),
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         ));
         if persist_before_evidence {
@@ -150,11 +147,9 @@ fn closed_placeholder_never_recovers_from_a_different_process_instance() {
         tracker.handle_event(&FlowEvent::Closed(
             key,
             FlowMeta {
-                pid,
-                process: None,
+                owner: owner(pid, None),
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         ));
         tracker.handle_event(&process_started_event(
@@ -185,11 +180,9 @@ fn closed_identity_queue_expires_candidates_and_evicts_oldest_at_capacity() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 914_001,
-            process: None,
+            owner: owner(914_001, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     let mut flow = tracker.active.lock().get(&key).expect("flow").clone();
@@ -220,11 +213,9 @@ fn a_process_closing_again_after_recovery_keeps_its_new_candidate() {
     tracker.handle_event(&FlowEvent::Opened(
         key,
         FlowMeta {
-            pid: 915_001,
-            process: None,
+            owner: owner(915_001, None),
             open_ts: 0,
             cookie: None,
-            if_index: None,
         },
     ));
     let mut flow = tracker.active.lock().get(&key).expect("flow").clone();
@@ -277,11 +268,9 @@ fn tracker_with_store() -> TrackerWithStore {
 /// Metadata naming `pid`, and nothing of its process, for a flow opened at `open_ts`.
 fn pid_only(pid: u32, open_ts: u64) -> FlowMeta {
     FlowMeta {
-        pid,
-        process: None,
+        owner: owner(pid, None),
         open_ts,
         cookie: None,
-        if_index: None,
     }
 }
 
@@ -633,11 +622,16 @@ fn a_later_process_does_not_date_a_connection_opened_before_it_started() {
     tracker.handle_event(&FlowEvent::Closed(
         key,
         FlowMeta {
-            process: Some(ProcessIdentity {
-                executable: LATE_PATH.to_owned(),
-                name: "late-image.exe".to_owned(),
-                start_ts: opened_at - 1_000,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: LATE_PATH.to_owned(),
+                    name: "late-image.exe".to_owned(),
+                    start_ts: opened_at - 1_000,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             ..pid_only(pid, opened_at)
         },
     ));
@@ -672,11 +666,16 @@ fn asking_about_an_earlier_process_keeps_what_is_known_of_the_current_one() {
     tracker.handle_event(&FlowEvent::Opened(
         delayed,
         FlowMeta {
-            process: Some(ProcessIdentity {
-                executable: String::new(),
-                name: String::new(),
-                start_ts: opened_at - 60_000,
-            }),
+            owner: owner(
+                pid,
+                Some(ProcessIdentity {
+                    executable: String::new(),
+                    name: String::new(),
+                    start_ts: opened_at - 60_000,
+                    replaced: false,
+                    start_key: 0,
+                }),
+            ),
             ..pid_only(pid, opened_at - 50_000)
         },
     ));
@@ -694,4 +693,55 @@ fn asking_about_an_earlier_process_keeps_what_is_known_of_the_current_one() {
         .find(|log| log.src_port == i32::from(key.local_port))
         .expect("the current process's connection");
     assert_eq!(log.app_path, LATE_PATH);
+}
+
+/// A connection is stored as opened when its open event says, to the millisecond, not
+/// when the tracker heard of it: the collector can hold a new flow before publishing it.
+/// Later evidence still finds the row by that time.
+#[test]
+fn a_connection_is_stored_as_opened_when_its_open_event_says() {
+    let pid = 917_101;
+    let opened_at = netmetrics_core::unix_now_ms() - 5_123;
+    let (_dir, store, processor, tracker) = closed_connection_of_an_unknown_process(pid, opened_at);
+    assert_eq!(
+        crate::timestamps::unix_ms(only_log(&store).timestamp),
+        opened_at
+    );
+
+    deliver(
+        &processor,
+        &tracker,
+        &process_started_event(pid, LATE_PATH, "late-image.exe", opened_at - 1_000),
+    );
+    let stopped = FlowEvent::ProcessStopped {
+        pid,
+        stop_ts: opened_at + 500,
+    };
+    deliver(&processor, &tracker, &stopped);
+    let log = only_log(&store);
+    assert_eq!(crate::timestamps::unix_ms(log.timestamp), opened_at);
+    assert_eq!(
+        log.app_path, LATE_PATH,
+        "the row is found again by its time"
+    );
+}
+
+/// An open event stamped after the tracker heard of it, by a clock ahead of this one, is
+/// dated no later than then; one stamped longer before then than an event takes to arrive,
+/// or with no time, is dated when the tracker heard of it.
+#[test]
+fn a_connection_is_stored_as_opened_when_it_was_seen_when_its_open_time_is_not_believed() {
+    let now = netmetrics_core::unix_now_ms();
+    let hour = 60 * 60_000;
+    for open_ts in [now + 60_000, now - hour, 0] {
+        let before = netmetrics_core::unix_now_ms();
+        let (_dir, store, _processor, _tracker) =
+            closed_connection_of_an_unknown_process(917_102, open_ts);
+        let after = netmetrics_core::unix_now_ms();
+        let stored = crate::timestamps::unix_ms(only_log(&store).timestamp);
+        assert!(
+            (before..=after).contains(&stored),
+            "open_ts {open_ts}: stored {stored}, seen between {before} and {after}"
+        );
+    }
 }

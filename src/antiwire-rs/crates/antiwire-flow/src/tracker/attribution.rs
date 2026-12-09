@@ -9,15 +9,16 @@ use super::{
 };
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
-use crate::processor::FlowProcessor;
+use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
 use crate::system_services;
 use antiwire_store::ConnectionLogAttribution;
 use antiwire_tuning::UNKNOWN_SOCKET_ATTRIBUTION_DELAY;
-use netmetrics::owner_cache::{CachedSnapshot, Wait};
+use netmetrics::owner_cache::{CachedSnapshot, Pending, Wait};
 use netmetrics::SocketOwnerCache;
 use netmetrics_core::{
-    CookieSource, FlowKey, FlowMeta, ProcessIdentity, Protocol, SocketCookie, SocketOwnerSnapshot,
+    CookieSource, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol, SocketCookie,
+    SocketOwnerSnapshot, UnknownCause,
 };
 use std::cell::OnceCell;
 use std::sync::atomic::Ordering;
@@ -175,7 +176,7 @@ impl<S: FlowStore> FlowTracker<S> {
         let Some(processor) = &self.processor else {
             return;
         };
-        let has_path = info.identity.executable.contains(['\\', '/']);
+        let has_path = info.identity.has_path();
         let candidates = self.closed_identities.lock().take_for(
             info.pid,
             info.identity.start_ts,
@@ -188,7 +189,7 @@ impl<S: FlowStore> FlowTracker<S> {
                     .restore(candidate, Instant::now());
                 continue;
             }
-            self.recover_closed(processor, candidate, info.pid, &info.identity);
+            self.recover_closed(processor, candidate, Owner::from(info.clone()));
         }
     }
 
@@ -225,48 +226,48 @@ impl<S: FlowStore> FlowTracker<S> {
                     .restore(candidate, Instant::now());
                 continue;
             }
-            let process = ProcessIdentity {
-                // The placeholder stands for a path nobody reported. It is not
-                // an executable, so the resolver is not handed it as one.
-                executable: if has_path {
-                    identity.path
-                } else {
-                    String::new()
-                },
-                name: identity.name,
-                start_ts: identity.start_ts,
+            // The placeholder stands for a path nobody reported. It is not an
+            // executable, so the resolver is not handed it as one.
+            let owner = if has_path {
+                Owner::Process(ProcessInfo {
+                    pid,
+                    identity: ProcessIdentity {
+                        executable: identity.path,
+                        name: identity.name,
+                        start_ts: identity.start_ts,
+                        replaced: false,
+                        start_key: 0,
+                    },
+                })
+            } else {
+                Owner::Partial {
+                    pid,
+                    name: (!identity.name.is_empty()).then_some(identity.name),
+                    start_ts: identity.start_ts,
+                }
             };
-            self.recover_closed(processor, candidate, pid, &process);
+            self.recover_closed(processor, candidate, owner);
         }
     }
 
-    /// Re-attributes the closed connection `candidate` to `process`, which
-    /// had `pid` when it was open, or keeps it for later if that fails.
+    /// Re-attributes the closed connection `candidate` to `owner`, the process
+    /// that had its PID when it was open, or keeps it for later if that fails.
     ///
     /// A connection with no name takes a name without a path. It is then kept
     /// as any connection closed under such a name is, for the path the same
     /// process may still report.
-    fn recover_closed(
-        &self,
-        processor: &FlowProcessor,
-        mut candidate: Candidate,
-        pid: u32,
-        process: &ProcessIdentity,
-    ) {
+    fn recover_closed(&self, processor: &FlowProcessor, mut candidate: Candidate, owner: Owner) {
         let named = process_resolver::is_recoverable_placeholder(&candidate.flow.app_path);
         self.identity_recovery_attempts
             .fetch_add(1, Ordering::Relaxed);
-        let resolved = processor.resolve_flow_app(
-            &candidate.key,
-            &FlowMeta {
-                pid,
-                process: Some(process.clone()),
-                open_ts: candidate.flow.open_ts,
-                cookie: candidate.flow.cookie,
-                if_index: None,
-            },
-        );
-        if resolved.start_ts != process.start_ts
+        let meta = FlowMeta {
+            owner,
+            open_ts: candidate.flow.open_ts,
+            cookie: candidate.flow.cookie,
+        };
+        let start_ts = ReportedOwner::of(&meta.owner).start_ts.unwrap_or(0);
+        let resolved = processor.resolve_flow_app(&candidate.key, &meta);
+        if resolved.start_ts != start_ts
             || resolved.app_id <= 0
             || (!identity_upgrade_acceptable(named, &resolved.app_path, &resolved.app_name)
                 && !system_services::is_system_identity(&resolved.app_path, &resolved.app_name))
@@ -309,7 +310,7 @@ impl<S: FlowStore> FlowTracker<S> {
         self.record_closed_bytes(&flow);
         self.record_identity_recovery(flow.opened_at);
         if process_resolver::is_recoverable_placeholder(&flow.app_path) {
-            flow.process_start_ts = Some(process.start_ts);
+            flow.process_start_ts = Some(start_ts);
             candidate.flow = flow;
             self.closed_identities
                 .lock()
@@ -346,16 +347,19 @@ impl<S: FlowStore> FlowTracker<S> {
         // An empty path with a creation timestamp lets the resolver validate
         // any cached or tracked identity for this PID without short-circuiting
         // to a path that was never observed for this flow.
+        let owner = if flow.pid == 0 {
+            Owner::Unknown(UnknownCause::NoSource)
+        } else {
+            Owner::Partial {
+                pid: flow.pid,
+                name: None,
+                start_ts: flow.process_start_ts.unwrap_or(0),
+            }
+        };
         let meta = FlowMeta {
-            pid: flow.pid,
-            process: flow.process_start_ts.map(|start_ts| ProcessIdentity {
-                executable: String::new(),
-                name: String::new(),
-                start_ts,
-            }),
+            owner,
             open_ts: flow.open_ts,
             cookie: flow.cookie,
-            if_index: None,
         };
         let ResolvedApplication {
             app_id,
@@ -390,6 +394,8 @@ impl<S: FlowStore> FlowTracker<S> {
         touch_unknown_state(flow);
     }
 
+    /// Counts a flow whose process was named after it opened, and how long after its open
+    /// event that was. That includes how late the open event reached the tracker.
     fn record_identity_recovery(&self, opened_at: OffsetDateTime) {
         self.identity_recoveries.fetch_add(1, Ordering::Relaxed);
         let latency_ms = u64::try_from(
@@ -406,7 +412,7 @@ impl<S: FlowStore> FlowTracker<S> {
         &self,
         flow: &mut ActiveFlow,
         key: &FlowKey,
-        snapshot: &SocketOwnerSnapshot,
+        snapshot: Option<&SocketOwnerSnapshot>,
         force: bool,
     ) {
         if !needs_socket_attribution(flow) {
@@ -417,9 +423,10 @@ impl<S: FlowStore> FlowTracker<S> {
         }
 
         self.maybe_attempt_port_cache_attribution(flow, key);
-        if !needs_socket_attribution(flow) {
+        // An unavailable table is no attempt: the flow is looked up again next pass.
+        let Some(snapshot) = snapshot.filter(|_| needs_socket_attribution(flow)) else {
             return;
-        }
+        };
 
         if !force {
             if !should_retry_socket_lookup(flow) {
@@ -456,7 +463,7 @@ impl<S: FlowStore> FlowTracker<S> {
     fn cached_owner_pid(&self, flow: &ActiveFlow, key: &FlowKey) -> Option<u32> {
         // Release the cache lock before falling back to the endpoint-owner table.
         let cached = self.port_pid_cache.lock().lookup(key);
-        cached.or_else(|| recorded_owner_pid(flow, key))
+        cached.or_else(|| recorded_owner_pid(flow.last_seen, key))
     }
 
     /// Fills a missing owner from [`Self::cached_owner_pid`], so a flow it
@@ -486,7 +493,8 @@ impl<S: FlowStore> FlowTracker<S> {
         }
     }
 
-    /// `protocol`'s socket owners from `tables`, read on first use.
+    /// `protocol`'s socket owners from `tables`, read on first use, or `None` when
+    /// the host's tables for it could not be read.
     ///
     /// Callers gate this behind [`needs_socket_attribution`]: a read can scan the
     /// host's entire socket table (or every `/proc` FD on Linux), so it must never
@@ -502,7 +510,7 @@ impl<S: FlowStore> FlowTracker<S> {
         &self,
         tables: &'t SocketTables,
         protocol: Protocol,
-    ) -> &'t SocketOwnerSnapshot {
+    ) -> Option<&'t SocketOwnerSnapshot> {
         tables.get(protocol, || {
             #[cfg(test)]
             self.socket_snapshot_calls.fetch_add(1, Ordering::Relaxed);
@@ -609,24 +617,31 @@ fn evidence_adds_nothing(candidate: &Candidate, has_path: bool) -> bool {
     !has_path && process_resolver::is_recoverable_placeholder(&candidate.flow.app_path)
 }
 
-/// Returns the observed process creation timestamp, when the backend supplied one.
-fn observed_process_start_ts(meta: &FlowMeta) -> Option<u64> {
-    meta.process
-        .as_ref()
-        .map(|process| process.start_ts)
-        .filter(|start_ts| *start_ts > 0)
+/// Whether a flow owned by `current` takes `incoming` as its owner although it has one: on
+/// Windows, a flow first owned by the System process, which sends for others, takes the
+/// first user owner netmet names, with that owner's identity. Mirrors netmet's `FlowTable`.
+pub(super) fn replaces_system(current: u32, incoming: u32) -> bool {
+    process_resolver::is_windows_system(current)
+        && incoming != 0
+        && !process_resolver::is_windows_system(incoming)
 }
 
-/// Creation timestamp attributable to a process instance: ownerless metadata
-/// carries none. A PID-less event must neither prove continuity (adopting a
-/// foreign identity) nor poison it (blocking a later real owner with a bogus
-/// timestamp that matches nothing observable).
+/// Whether evidence from process `incoming` speaks for a flow owned by `known`: either
+/// is unknown, or they are one process. A different known PID is another socket reusing
+/// the tuple, never a correction; [`replaces_system`] is the one exception, and its caller
+/// applies it first. Mirrors netmet's `should_update_process`.
+pub(super) fn same_owner(known: u32, incoming: u32) -> bool {
+    known == 0 || incoming == 0 || known == incoming
+}
+
+/// Creation timestamp of the process netmet names for the flow, when it gave one.
+/// Ownerless metadata carries none, so a PID-less event can neither prove
+/// continuity (adopting a foreign identity) nor poison it (blocking a later
+/// real owner with a bogus timestamp that matches nothing observable).
 pub(super) fn attributable_process_start_ts(meta: &FlowMeta) -> Option<u64> {
-    if system_services::has_owner_evidence(meta) {
-        observed_process_start_ts(meta)
-    } else {
-        None
-    }
+    ReportedOwner::of(&meta.owner)
+        .start_ts
+        .filter(|start_ts| *start_ts > 0)
 }
 
 /// How long a pass waits for a socket-table scan another caller is running
@@ -650,6 +665,8 @@ enum Table {
     Cached(Arc<CachedSnapshot>),
     /// Scanned directly because the cache could not answer in time.
     Scanned(SocketOwnerSnapshot),
+    /// The cache's scan could not read the protocol's tables.
+    Unavailable,
 }
 
 impl SocketTables {
@@ -672,8 +689,10 @@ impl SocketTables {
         ))
     }
 
-    /// `protocol`'s owners, read on first use, when `on_read` is called.
-    fn get(&self, protocol: Protocol, on_read: impl FnOnce()) -> &SocketOwnerSnapshot {
+    /// `protocol`'s owners, read on first use, when `on_read` is called, or `None`
+    /// when the host's tables for it could not be read. A table the cache could not
+    /// scan in time is scanned directly.
+    fn get(&self, protocol: Protocol, on_read: impl FnOnce()) -> Option<&SocketOwnerSnapshot> {
         let cell = match protocol {
             Protocol::Tcp => &self.tcp,
             Protocol::Udp => &self.udp,
@@ -685,12 +704,14 @@ impl SocketTables {
                 .map_or(Wait::Never, Wait::Until);
             match SocketOwnerCache::shared().snapshot_since(protocol, self.since, wait) {
                 Ok(snapshot) => Table::Cached(snapshot),
+                Err(Pending::ScanFailed) => Table::Unavailable,
                 Err(_) => Table::Scanned(netmetrics::socket_owner_snapshot_for(protocol)),
             }
         });
         match table {
-            Table::Cached(snapshot) => snapshot.owners(),
-            Table::Scanned(owners) => owners,
+            Table::Cached(snapshot) => Some(snapshot.owners()),
+            Table::Scanned(owners) => Some(owners),
+            Table::Unavailable => None,
         }
     }
 }
@@ -708,18 +729,29 @@ fn instant_at(at: OffsetDateTime, now_utc: OffsetDateTime, now: Instant) -> Inst
 const RECORDED_OWNER_SLACK: Duration = Duration::from_millis(50);
 
 /// Owner the FLOW listener recorded for `key`'s local endpoint while the flow
-/// was last seen. Exact after the socket has closed, which a socket table
+/// was `last_seen`. Exact after the socket has closed, which a socket table
 /// scan cannot be. Never waits; `None` without a listener or a record.
-fn recorded_owner_pid(flow: &ActiveFlow, key: &FlowKey) -> Option<u32> {
-    let at = recorded_lookup_instant(flow.last_seen, OffsetDateTime::now_utc(), Instant::now());
+///
+/// Asked first a little after `last_seen`, then at `last_seen` itself: where
+/// the history ends an owner at its socket's close, as on Linux, a close
+/// within the slack leaves no owner at the later instant.
+fn recorded_owner_pid(last_seen: OffsetDateTime, key: &FlowKey) -> Option<u32> {
+    let (now_utc, now) = (OffsetDateTime::now_utc(), Instant::now());
     let endpoint = netmetrics_core::LocalEndpoint {
         address: key.local_addr,
         port: key.local_port,
     };
-    match netmetrics::endpoint_owner::owner_at(key.protocol, endpoint, at, Duration::ZERO) {
-        netmetrics::endpoint_owner::EndpointOwner::Resolved(pid) => Some(pid),
-        _ => None,
-    }
+    [
+        recorded_lookup_instant(last_seen, now_utc, now),
+        instant_at(last_seen, now_utc, now),
+    ]
+    .into_iter()
+    .find_map(|at| {
+        match netmetrics::endpoint_owner::owner_at(key.protocol, endpoint, at, Duration::ZERO) {
+            netmetrics::endpoint_owner::EndpointOwner::Resolved(pid) => Some(pid),
+            _ => None,
+        }
+    })
 }
 
 /// The monotonic instant `last_seen` names, plus [`RECORDED_OWNER_SLACK`].
@@ -822,6 +854,41 @@ mod recorded_owner_tests {
             now + RECORDED_OWNER_SLACK,
             "a future last_seen is now"
         );
+    }
+
+    /// A socket that closed just after the flow was last seen has no owner
+    /// in the history from its close on, which the lookup's slack can reach.
+    /// The owner while it was last seen still answers.
+    #[test]
+    fn a_flow_that_closed_just_after_it_was_last_seen_keeps_its_recorded_owner() {
+        use netmetrics_core::endpoint_owner::{publish, withdraw, EndpointOwnerFeed, SocketClaim};
+        let feed = std::sync::Arc::new(EndpointOwnerFeed::default());
+        publish(&feed);
+        let (now, now_utc) = (Instant::now(), OffsetDateTime::now_utc());
+        let key = FlowKey {
+            protocol: netmetrics::Protocol::Tcp,
+            local_addr: std::net::Ipv4Addr::LOCALHOST.into(),
+            local_port: 50_917,
+            remote_addr: std::net::Ipv4Addr::LOCALHOST.into(),
+            remote_port: 443,
+        };
+        let endpoint = netmetrics_core::LocalEndpoint {
+            address: key.local_addr,
+            port: key.local_port,
+        };
+        let ago = |ms| now.checked_sub(Duration::from_millis(ms)).expect("past");
+        let claim = SocketClaim {
+            protocol: key.protocol,
+            endpoint,
+            pid: 4242,
+            cookie: None,
+            start_key: 0,
+        };
+        feed.received(ago(500), Some(claim), now);
+        feed.ended(ago(280), claim, now);
+        let owner = recorded_owner_pid(now_utc - time::Duration::milliseconds(300), &key);
+        withdraw(&feed);
+        assert_eq!(owner, Some(4242));
     }
 
     #[test]

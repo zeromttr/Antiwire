@@ -26,6 +26,11 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 
     #[cfg(test)]
+    pub(crate) fn port_pid_for_test(&self, key: &FlowKey) -> Option<u32> {
+        self.port_pid_cache.lock().lookup(key)
+    }
+
+    #[cfg(test)]
     pub(crate) fn remember_port_pid_for_test(&self, key: &FlowKey, pid: u32) {
         self.port_pid_cache.lock().remember(key, pid);
     }
@@ -47,6 +52,15 @@ impl<S: FlowStore> FlowTracker<S> {
                     .checked_sub(UNKNOWN_SOCKET_ATTRIBUTION_DELAY + Duration::from_millis(1))
                     .unwrap_or_else(Instant::now),
             );
+        }
+    }
+
+    /// Says the tracker heard of the flow at `key` at `heard_ms`, in Unix epoch
+    /// milliseconds, as if it had then.
+    #[cfg(test)]
+    pub(crate) fn heard_of_for_test(&self, key: &FlowKey, heard_ms: u64) {
+        if let Some(flow) = self.active.lock().get_mut(key) {
+            flow.heard_at = crate::timestamps::from_unix_ms(heard_ms).expect("a time");
         }
     }
 

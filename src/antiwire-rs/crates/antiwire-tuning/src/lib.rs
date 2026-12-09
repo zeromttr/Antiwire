@@ -62,6 +62,8 @@ mod flow_tracker {
     /// rate for latency; 100 ms matches the write coalescing window below.
     pub const FLOW_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
     pub const FLOW_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(10);
+    /// Least time between two info lines on how flows were attributed.
+    pub const FLOW_ATTRIBUTION_REPORT_INTERVAL: Duration = Duration::from_secs(60);
     pub const FLOW_WRITE_BATCH_SIZE: i32 = 250;
     pub const FLOW_WRITE_COALESCE_WINDOW: Duration = Duration::from_millis(100);
     /// Consecutive store-flush failures tolerated before the collector is reported
@@ -85,6 +87,12 @@ mod flow_tracker {
     pub const FLOW_PENDING_WRITE_HARD_CAP: usize = 50_000;
     /// Ceiling on queued re-attributions held in memory, for the same reason.
     pub const FLOW_PENDING_ATTRIBUTION_HARD_CAP: i32 = 10_000;
+    /// How long before the tracker hears of a flow its open event's own time is believed.
+    /// Open events reach it within seconds: ETW sessions flush every second and the
+    /// collector holds a new flow for 300 ms at most. A time older than this is a clock
+    /// fault, a stepped clock or a stale event, and the flow is dated by when the tracker
+    /// heard of it instead, as it is dated by that when the event carries no time.
+    pub const FLOW_OPEN_TIME_MAX_AGE: Duration = Duration::from_secs(10 * 60);
     /// Grace period before persisting unknown flows; socket tables are queried after this.
     pub const UNKNOWN_SOCKET_ATTRIBUTION_DELAY: Duration = Duration::from_secs(5);
 }
@@ -334,6 +342,12 @@ mod dns_block_recorder {
 // ---- Flow/FlowEventProcessor ----
 mod flow_event_processor {
     pub const SEEN_DOMAINS_CAP: usize = 100_000;
+    /// The longest a DNS hint is believed to have taken to arrive after the time it is
+    /// stamped with, in milliseconds. A DNS-Client hint waits out its session's one-second
+    /// flush timer, and a stub hint a few milliseconds. A longer gap, or a negative one,
+    /// says the stamp and the system clock disagree (a stepped clock, or a session on
+    /// another time reference), and the hint is counted as unclocked instead of as a delay.
+    pub const DNS_HINT_DELAY_BELIEVED_MS: u64 = 60_000;
 }
 
 // ---- Flow/AppIdResolver ----

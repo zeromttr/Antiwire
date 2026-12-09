@@ -30,15 +30,8 @@ use std::path::{Path, PathBuf};
 
 /// Live divert. Dropping it removes its rules.
 pub struct ActiveDivert {
-    watch: DivertWatch<LinuxDivert>,
-}
-
-impl ActiveDivert {
-    /// Stops watching and removes the rules. Later calls do nothing, so rules installed
-    /// after these are not removed by their owner's late cleanup.
-    pub fn disable(&mut self) {
-        self.watch.stop();
-    }
+    /// Held for its `Drop`, which stops watching and removes the rules.
+    _watch: DivertWatch<LinuxDivert>,
 }
 
 /// Installs the port 53 rules, and keeps them in place until the divert drops.
@@ -54,7 +47,7 @@ pub fn install(report: DivertReport) -> Result<ActiveDivert, String> {
     let mut rules = LinuxDivert::find()?;
     rules.install()?;
     Ok(ActiveDivert {
-        watch: DivertWatch::start(rules, report)?,
+        _watch: DivertWatch::start(rules, report)?,
     })
 }
 
@@ -145,18 +138,14 @@ impl DivertRules for NftDivert {
 
 impl Drop for NftDivert {
     fn drop(&mut self) {
-        delete_table(self.nft);
+        // nft fails when there is no table to delete, which is what a second removal finds.
+        let _ = run_command(self.nft, &linux_dns_divert_disable_args(), None);
     }
 }
 
 /// The divert's table as `nft list table` prints it. A missing table is an error.
 fn list_table(nft: &Path) -> Result<String, String> {
     Ok(run_command(nft, &linux_dns_divert_list_args(), None)?.stdout)
-}
-
-fn delete_table(nft: &Path) {
-    // nft fails when there is no table to delete, which is what a second removal finds.
-    let _ = run_command(nft, &linux_dns_divert_disable_args(), None);
 }
 
 /// The installed `nft`, found in the system directories distributions put it in.

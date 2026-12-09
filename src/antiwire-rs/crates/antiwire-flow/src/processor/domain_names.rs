@@ -16,8 +16,9 @@ use super::Naming;
 use crate::domain_stats::{executable_key, LookupOutcome};
 use crate::sanitize;
 
-/// How long after a connection opened a hint recorded before it can still
-/// arrive. A hint is stamped when its answer was given. A DNS-Client event
+/// How long after the tracker heard of a connection a hint recorded before it
+/// opened can still arrive, on the system clock that times both. A hint is
+/// stamped when its answer was given. A DNS-Client event
 /// then waits for its session's flush timer, which is a second, and a stub
 /// answer for the owner of its client's socket to be found.
 ///
@@ -26,7 +27,9 @@ use crate::sanitize;
 /// That was one capture of a lightly loaded machine, so this is over three
 /// times the slowest. Too short a wait lets a late hint find the name already
 /// final; too long only keeps a name correctable a little longer. The domain
-/// telemetry reports the delays (`hint_delay_max_ms`, `hints_late`).
+/// telemetry reports the delays (`hint_delay_max_ms`, `hints_late`). They take
+/// an ETW hint's stamp, on its session's clock, from the system clock, so a
+/// skew between the two is counted apart (`hints_unclocked`), not as delay.
 pub(super) const HINTS_ARRIVE_WITHIN_MS: u64 = 3_500;
 
 /// A connection's name as one lookup judged it.
@@ -380,9 +383,9 @@ impl FlowProcessor {
 }
 
 /// When every hint recorded before `opening` will have arrived, in Unix
-/// epoch milliseconds.
+/// epoch milliseconds on the system clock.
 fn complete_at(opening: Opening) -> u64 {
-    opening.at_ms.saturating_add(HINTS_ARRIVE_WITHIN_MS)
+    opening.heard_at.saturating_add(HINTS_ARRIVE_WITHIN_MS)
 }
 
 pub(super) fn strip_inferred_suffix(domain: &str) -> &str {

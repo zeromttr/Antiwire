@@ -2,9 +2,8 @@
 //! the eBPF source takes over.
 
 use super::{inode_pid_map, read_proc_flows, snapshot_row_is_news};
-use crate::linux::interface::{best_interface_index, emit_interface_samples};
 use crate::linux::io_error;
-use crate::linux::process::{ProcessReading, read_process};
+use crate::linux::process::{BootTime, ProcessReading, read_process};
 use netmetrics_core::{CookieSource, FlowKey, ProcessInfo, SocketCookie, unix_now_ms};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::collections::{HashMap, HashSet};
@@ -27,20 +26,18 @@ pub(in crate::linux) struct ProcfsListing {
 
 impl ProcfsListing {
     /// One poll of the fallback: reports the connections that appeared or went and the
-    /// processes that started or stopped holding a socket since the last poll, and samples
-    /// the interfaces.
+    /// processes that started or stopped holding a socket since the last poll.
     ///
     /// # Errors
     ///
     /// Returns why `/proc/net` could not be read.
     pub(in crate::linux) fn poll(&mut self, sink: &EventSink) -> Result<(), BackendError> {
         let timestamp = unix_now_ms();
-        let inode_pids = inode_pid_map(Path::new("/proc"));
+        let inode_pids = inode_pid_map(Path::new("/proc")).unwrap_or_default();
         let flows = read_proc_flows(Path::new("/proc/net"), &inode_pids)
             .map_err(|error| io_error("procfs sockets", &error))?;
         self.list_flows(flows, timestamp, sink);
         self.list_processes(inode_pids.values().copied().collect(), timestamp, sink);
-        emit_interface_samples(sink, timestamp);
         Ok(())
     }
 
@@ -51,10 +48,9 @@ impl ProcfsListing {
     /// # Errors
     ///
     /// Returns why `/proc/net` could not be read.
-    #[cfg(feature = "ebpf")]
     pub(in crate::linux) fn reconcile(&mut self, sink: &EventSink) -> Result<(), BackendError> {
         let timestamp = unix_now_ms();
-        let inode_pids = inode_pid_map(Path::new("/proc"));
+        let inode_pids = inode_pid_map(Path::new("/proc")).unwrap_or_default();
         let flows = read_proc_flows(Path::new("/proc/net"), &inode_pids)
             .map_err(|error| io_error("procfs eBPF reconciliation", &error))?;
         self.list_flows(flows, timestamp, sink);
@@ -62,7 +58,6 @@ impl ProcfsListing {
     }
 
     /// Hands over the processes the fallback reported, for the eBPF source to keep current.
-    #[cfg(feature = "ebpf")]
     pub(in crate::linux) fn take_processes(&mut self) -> HashMap<u32, ProcessReading> {
         std::mem::take(&mut self.processes)
     }
@@ -80,12 +75,13 @@ impl ProcfsListing {
                 sink.emit(BackendEvent::Opened {
                     key: *key,
                     pid: *pid,
+                    unknown: None,
                     cookie: Some(SocketCookie {
                         value: *inode,
                         source: CookieSource::LinuxInode,
                     }),
                     timestamp,
-                    if_index: best_interface_index(key.remote_addr),
+                    start_key: 0,
                 });
             }
         }
@@ -105,8 +101,10 @@ impl ProcfsListing {
     /// process, and each process reported before that no longer holds a socket as stopped.
     fn list_processes(&mut self, pids: HashSet<u32>, timestamp: u64, sink: &EventSink) {
         let mut current = HashMap::new();
+        let proc_root = Path::new("/proc");
+        let boot = BootTime::new(proc_root);
         for pid in pids {
-            if let Some(reading) = read_process(Path::new("/proc"), pid) {
+            if let Some(reading) = read_process(proc_root, pid, &boot) {
                 if self.processes.get(&pid).map(|known| &known.identity) != Some(&reading.identity)
                 {
                     sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
@@ -135,20 +133,10 @@ mod tests {
     use super::*;
     use netmetrics_core::Protocol;
     use std::net::Ipv4Addr;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::mpsc::{Receiver, sync_channel};
+    use std::sync::mpsc::Receiver;
 
     const PID: u32 = 7;
     const TIMESTAMP: u64 = 1_000_000;
-
-    fn sink() -> (EventSink, Receiver<BackendEvent>) {
-        let (sender, receiver) = sync_channel(64);
-        (
-            EventSink::new(sender, Arc::new(AtomicU64::new(0))),
-            receiver,
-        )
-    }
 
     /// A connection from one fixed local address, told apart by `local_port`.
     fn key(local_port: u16) -> FlowKey {
@@ -189,7 +177,7 @@ mod tests {
     /// there is not announced again, and one that went while the sources switched is closed.
     #[test]
     fn a_listing_announces_each_connection_once_and_closes_it_when_it_goes() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(64);
         let mut listing = ProcfsListing::default();
         listing.list_flows(listed(&[1, 2]), TIMESTAMP, &sink);
         assert_eq!(announced_and_closed(&events), (vec![1, 2], vec![]));
@@ -202,7 +190,7 @@ mod tests {
     /// lets the collector tell it from the one before.
     #[test]
     fn a_tuple_on_a_new_socket_is_announced_again() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(64);
         let mut listing = ProcfsListing::default();
         listing.list_flows(listed(&[1]), TIMESTAMP, &sink);
         let _ = events.try_iter().count();
@@ -211,10 +199,9 @@ mod tests {
         assert_eq!(announced_and_closed(&events), (vec![1], vec![]));
     }
 
-    #[cfg(feature = "ebpf")]
     #[test]
     fn handing_over_the_processes_leaves_none_to_report_stopped() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(64);
         let mut listing = ProcfsListing::default();
         listing.processes.insert(
             PID,
@@ -223,6 +210,8 @@ mod tests {
                     executable: "/usr/bin/curl".to_owned(),
                     name: "curl".to_owned(),
                     start_ts: TIMESTAMP,
+                    replaced: false,
+                    start_key: 0,
                 },
                 start_ticks: Some(1),
             },

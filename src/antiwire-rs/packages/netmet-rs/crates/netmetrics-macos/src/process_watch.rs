@@ -9,6 +9,20 @@ use std::ptr;
 
 /// Notifications taken from the queue in one call.
 const EVENT_BATCH: usize = 32;
+/// [`EVENT_BATCH`] as kevent(2) takes the length of its event list, `nevents`.
+const EVENT_BATCH_LEN: c_int = 32;
+const _: () = assert!(EVENT_BATCH_LEN as usize == EVENT_BATCH);
+
+/// A `struct kevent` that describes nothing, for the slots of an event list before
+/// kevent(2) fills them: every field is an integer or a pointer, and each is zero.
+const EMPTY_EVENT: libc::kevent = libc::kevent {
+    ident: 0,
+    filter: 0,
+    flags: 0,
+    fflags: 0,
+    data: 0,
+    udata: ptr::null_mut(),
+};
 
 /// The kernel's account of processes: `proc_pidinfo` and `proc_pidpath` describe one, and
 /// a kqueue with `EVFILT_PROC` says when a watched one execs or exits.
@@ -21,6 +35,7 @@ pub(crate) struct KernelProcesses {
 impl KernelProcesses {
     /// Creates the notification queue. Returns the source without one, and the reason,
     /// when kqueue(2) fails.
+    #[expect(unsafe_code, reason = "calls kqueue(2)")]
     pub(crate) fn new() -> (Self, Option<io::Error>) {
         // SAFETY: kqueue(2) takes no arguments and returns a new descriptor or -1.
         let fd = unsafe { libc::kqueue() };
@@ -39,6 +54,7 @@ impl KernelProcesses {
     }
 
     /// Adds or deletes the `EVFILT_PROC` filter for `pid`.
+    #[expect(unsafe_code, reason = "calls kevent(2)")]
     fn change(&self, pid: u32, flags: u16) -> io::Result<()> {
         let queue = self
             .queue
@@ -96,28 +112,32 @@ impl ProcessSource for KernelProcesses {
         let _ = self.change(pid, libc::EV_DELETE);
     }
 
+    #[expect(unsafe_code, reason = "calls kevent(2)")]
     fn take_changes(&mut self) -> Vec<(u32, ProcessChange)> {
         let Some(queue) = &self.queue else {
             return Vec::new();
         };
         let mut changes = Vec::new();
-        // SAFETY: all-zero is a valid `struct kevent`: integers and a null pointer.
-        let mut events: [libc::kevent; EVENT_BATCH] = unsafe { mem::zeroed() };
+        let mut events = [EMPTY_EVENT; EVENT_BATCH];
         let no_wait = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
         loop {
-            // SAFETY: `events` is writable for `EVENT_BATCH` entries, the change list is
-            // empty, `no_wait` is a valid zero timeout, and `queue` is an open kqueue.
-            // kevent(2) writes at most that many events and returns how many.
+            // SAFETY: kevent(2): "nevents determines the size of eventlist", and kevent
+            // "returns the number of events placed in the eventlist, up to the value given
+            // by nevents". `events` is writable for `EVENT_BATCH_LEN` entries, which the
+            // const assertion above makes its length. The change list is empty, `no_wait`
+            // is a zero timeout, which "effect[s] a poll", and `queue` is an open kqueue
+            // for as long as it is borrowed. A count below zero is a failure, after which
+            // nothing is read from `events`.
             let count = unsafe {
                 libc::kevent(
                     queue.as_raw_fd(),
                     ptr::null(),
                     0,
                     events.as_mut_ptr(),
-                    c_int::try_from(EVENT_BATCH).unwrap_or(c_int::MAX),
+                    EVENT_BATCH_LEN,
                     &raw const no_wait,
                 )
             };
@@ -151,6 +171,7 @@ impl ProcessSource for KernelProcesses {
 
 /// When `pid` started, in Unix epoch milliseconds, or `None` once it has exited. A zombie
 /// has exited: it only waits for its parent to collect it.
+#[expect(unsafe_code, reason = "calls proc_pidinfo")]
 fn process_start_ms(pid: u32) -> Option<u64> {
     let pid = i32::try_from(pid).ok()?;
     let mut info = mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
@@ -184,6 +205,7 @@ fn process_start_ms(pid: u32) -> Option<u64> {
 /// The executable `pid` is running, from `proc_pidpath`. `libproc.h` in the macOS SDK
 /// declares it: it writes the path into a buffer of at most `PROC_PIDPATHINFO_MAXSIZE`
 /// bytes and returns the path's length, or zero on failure.
+#[expect(unsafe_code, reason = "calls proc_pidpath")]
 fn process_path(pid: u32) -> Option<String> {
     const BUFFER_LEN: usize = 4 * 1024;
     const _: () = assert!(BUFFER_LEN == libc::PROC_PIDPATHINFO_MAXSIZE as usize);
@@ -200,4 +222,154 @@ fn process_path(pid: u32) -> Option<String> {
     };
     let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
     Some(String::from_utf8_lossy(buffer.get(..length)?).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Child, Command};
+    use std::time::{Duration, Instant};
+
+    /// How long a test waits for the kernel to report what a child did.
+    const WAIT: Duration = Duration::from_secs(10);
+
+    /// A child process that is killed and collected when the test ends, whatever it asserts.
+    struct Running(Child);
+
+    impl Running {
+        fn spawn(program: &str, arguments: &[&str]) -> Self {
+            Self(
+                Command::new(program)
+                    .args(arguments)
+                    .spawn()
+                    .expect("start a child"),
+            )
+        }
+
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// The changes the queue reports for `pid` until `done` accepts them or [`WAIT`] passes.
+    fn changes_of(
+        processes: &mut KernelProcesses,
+        pid: u32,
+        done: impl Fn(&[ProcessChange]) -> bool,
+    ) -> Vec<ProcessChange> {
+        let deadline = Instant::now() + WAIT;
+        let mut seen = Vec::new();
+        while !done(&seen) && Instant::now() < deadline {
+            seen.extend(
+                processes
+                    .take_changes()
+                    .into_iter()
+                    .filter(|(changed, _)| *changed == pid)
+                    .map(|(_, change)| change),
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        seen
+    }
+
+    #[test]
+    fn this_process_is_described_by_its_start_and_its_executable() {
+        let (processes, error) = KernelProcesses::new();
+        assert!(error.is_none(), "{error:?}");
+        assert!(processes.readiness_fd() >= 0);
+        let description = processes
+            .describe(std::process::id())
+            .expect("this process is running");
+        assert!(description.start_ts > 0);
+        let executable = std::env::current_exe().expect("this executable");
+        assert_eq!(
+            std::fs::canonicalize(&description.executable).expect("the described path"),
+            std::fs::canonicalize(executable).expect("this executable's path")
+        );
+    }
+
+    /// The kernel reports the exit of a watched child, and a child that has exited and
+    /// been collected is neither described nor watched.
+    #[test]
+    fn a_watched_child_is_reported_exited_and_then_is_gone() {
+        let (mut processes, _) = KernelProcesses::new();
+        let mut child = Running::spawn("/bin/sleep", &["30"]);
+        let pid = child.pid();
+        assert_eq!(processes.watch(pid), Watch::Watching);
+        child.0.kill().expect("kill the child");
+        child.0.wait().expect("collect the child");
+
+        let changes = changes_of(&mut processes, pid, |seen| {
+            seen.contains(&ProcessChange::Exited)
+        });
+        assert!(changes.contains(&ProcessChange::Exited), "{changes:?}");
+        assert_eq!(processes.describe(pid), None);
+        assert_eq!(processes.watch(pid), Watch::Gone);
+    }
+
+    /// A child that has exited and not been collected is a zombie, which has exited.
+    #[test]
+    fn a_child_that_exited_and_was_not_collected_is_not_described() {
+        let (processes, _) = KernelProcesses::new();
+        let mut child = Running::spawn("/bin/sleep", &["30"]);
+        let pid = child.pid();
+        assert!(processes.describe(pid).is_some(), "the child is running");
+        child.0.kill().expect("kill the child");
+        let deadline = Instant::now() + WAIT;
+        while processes.describe(pid).is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(processes.describe(pid), None);
+    }
+
+    /// A shell that replaces itself with another program keeps its PID and start time,
+    /// and the kernel reports the exec. macOS's `/bin/sh` first replaces itself with the
+    /// shell it stands for, which is reported the same way when the watch began before it.
+    #[test]
+    fn a_watched_child_that_execs_is_reported_replaced() {
+        let (mut processes, _) = KernelProcesses::new();
+        let child = Running::spawn("/bin/sh", &["-c", "/bin/sleep 1; exec /bin/sleep 30"]);
+        let pid = child.pid();
+        let before = processes.describe(pid).expect("the shell is running");
+        assert_eq!(processes.watch(pid), Watch::Watching);
+
+        let runs_sleep = |processes: &KernelProcesses| {
+            processes
+                .describe(pid)
+                .is_some_and(|program| program.executable == "/bin/sleep")
+        };
+        let deadline = Instant::now() + WAIT;
+        let mut changes = Vec::new();
+        while (changes.is_empty() || !runs_sleep(&processes)) && Instant::now() < deadline {
+            changes.extend(changes_of(&mut processes, pid, |seen| !seen.is_empty()));
+        }
+        assert!(!changes.is_empty(), "the exec is reported");
+        assert!(
+            changes
+                .iter()
+                .all(|change| *change == ProcessChange::Replaced),
+            "{changes:?}"
+        );
+        let after = processes.describe(pid).expect("the program is running");
+        assert_eq!(after.start_ts, before.start_ts);
+        assert_eq!(after.executable, "/bin/sleep");
+
+        processes.unwatch(pid);
+    }
+
+    /// Without a queue nothing can be watched, and nothing is reported.
+    #[test]
+    fn without_a_queue_a_process_cannot_be_watched() {
+        let mut processes = KernelProcesses { queue: None };
+        assert_eq!(processes.readiness_fd(), -1);
+        assert_eq!(processes.watch(std::process::id()), Watch::Unavailable);
+        assert_eq!(processes.take_changes(), []);
+    }
 }

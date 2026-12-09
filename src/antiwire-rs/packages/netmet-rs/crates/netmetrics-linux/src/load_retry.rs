@@ -52,16 +52,22 @@ mod tests {
         )
     }
 
+    /// Only a failure that repeats, of an object that can be told apart, holds that one
+    /// object back.
     #[test]
-    fn an_object_is_loaded_until_a_load_of_it_fails() {
-        let retry = LoadRetry::<u32>::default();
-        assert_eq!(retry.repeated_failure(Some(&1)), None);
+    fn a_failure_that_repeats_holds_back_only_its_own_object() {
+        let mut retry = LoadRetry::<u32>::default();
+        assert_eq!(retry.repeated_failure(Some(&1)), None, "nothing failed yet");
         assert_eq!(retry.repeated_failure(None), None);
-    }
 
-    #[test]
-    fn a_failure_that_repeats_is_not_loaded_again_until_the_object_changes() {
-        let mut retry = LoadRetry::default();
+        retry.failed(None, &rejected(), false);
+        assert_eq!(
+            retry.repeated_failure(None),
+            None,
+            "an object that cannot be told apart is loaded"
+        );
+        assert_eq!(retry.repeated_failure(Some(&1)), None);
+
         retry.failed(Some(1), &rejected(), false);
         assert_eq!(retry.repeated_failure(Some(&1)), Some(rejected()));
         assert_eq!(
@@ -69,34 +75,20 @@ mod tests {
             None,
             "a replaced object is loaded"
         );
-        assert_eq!(
-            retry.repeated_failure(None),
-            None,
-            "an object that cannot be told apart is loaded"
-        );
-    }
-
-    #[test]
-    fn a_failure_that_passes_is_loaded_again() {
-        let mut retry = LoadRetry::default();
-        retry.failed(Some(1), &rejected(), false);
-        retry.failed(Some(1), &rejected(), true);
-        assert_eq!(retry.repeated_failure(Some(&1)), None);
-    }
-
-    #[test]
-    fn a_failure_of_an_object_that_cannot_be_told_apart_is_loaded_again() {
-        let mut retry = LoadRetry::<u32>::default();
-        retry.failed(None, &rejected(), false);
         assert_eq!(retry.repeated_failure(None), None);
-        assert_eq!(retry.repeated_failure(Some(&1)), None);
     }
 
+    /// A held-back object is loaded again once a failure of it passes or any load succeeds.
     #[test]
-    fn a_success_forgets_the_failure() {
-        let mut retry = LoadRetry::default();
-        retry.failed(Some(1), &rejected(), false);
-        retry.succeeded();
-        assert_eq!(retry.repeated_failure(Some(&1)), None);
+    fn a_failure_is_forgotten_once_one_passes_or_a_load_succeeds() {
+        type Forget = fn(&mut LoadRetry<u32>);
+        let passes: Forget = |retry| retry.failed(Some(1), &rejected(), true);
+        let succeeds: Forget = LoadRetry::succeeded;
+        for forget in [passes, succeeds] {
+            let mut retry = LoadRetry::default();
+            retry.failed(Some(1), &rejected(), false);
+            forget(&mut retry);
+            assert_eq!(retry.repeated_failure(Some(&1)), None);
+        }
     }
 }

@@ -1,140 +1,121 @@
 //! Best-effort process-start image resolution with PID reuse validation.
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::filetime::filetime_to_unix_ms;
-use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE,
-};
+use std::sync::OnceLock;
+use windows::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, HANDLE};
 use windows::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    QueryFullProcessImageNameW,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::core::{Error, PWSTR};
 
-static ATTEMPTED: AtomicU64 = AtomicU64::new(0);
-static RESOLVED: AtomicU64 = AtomicU64::new(0);
-static DENIED: AtomicU64 = AtomicU64::new(0);
-
-/// Cumulative best-effort image queries for process start and rundown events.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ProcessImageResolutionStats {
-    /// Non-system start/DCStart events for which a query was attempted.
-    pub attempted: u64,
-    /// Queries that returned a full image path after creation-time validation.
-    pub resolved: u64,
-    /// Access-denied API results encountered during resolution.
-    pub denied: u64,
-}
-
-/// Reads process image query counters without resetting them.
-#[must_use]
-pub fn process_image_resolution_stats() -> ProcessImageResolutionStats {
-    ProcessImageResolutionStats {
-        attempted: ATTEMPTED.load(Ordering::Relaxed),
-        resolved: RESOLVED.load(Ordering::Relaxed),
-        denied: DENIED.load(Ordering::Relaxed),
-    }
-}
-
 struct ProcessHandle(HANDLE);
 impl Drop for ProcessHandle {
+    #[expect(unsafe_code, reason = "calls CloseHandle")]
     fn drop(&mut self) {
         // SAFETY: this guard uniquely owns a successfully opened process handle.
         let _ = unsafe { CloseHandle(self.0) };
     }
 }
 
-fn record_error(error: &Error) {
-    if error.code() == ERROR_ACCESS_DENIED.to_hresult() {
-        DENIED.fetch_add(1, Ordering::Relaxed);
-    }
-}
-
 /// Image path and creation time for a process that is still running.
 pub(crate) struct LiveProcessImage {
     /// Full executable path.
-    pub path: String,
+    pub(crate) path: String,
     /// Process creation time, Unix epoch milliseconds.
-    pub start_unix_ms: u64,
+    pub(crate) start_unix_ms: u64,
 }
 
-/// Resolves the image path and creation time while `pid` is still alive.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn resolve_live_process_image(pid: u32) -> Option<LiveProcessImage> {
-    let (handle, created) = open_process_image(pid)?;
-    let path = match query_full_image_path(&handle) {
-        Ok(path) => path,
-        Err(error) => {
-            record_error(&error);
-            return None;
-        }
-    };
-    RESOLVED.fetch_add(1, Ordering::Relaxed);
-    Some(LiveProcessImage {
-        path,
-        start_unix_ms: filetime_to_unix_ms(created).unwrap_or(0),
-    })
-}
-
+#[expect(unsafe_code, reason = "calls OpenProcess")]
 fn open_process_image(pid: u32) -> Option<(ProcessHandle, u64)> {
     if matches!(pid, 0 | 4) {
         return None;
     }
-    ATTEMPTED.fetch_add(1, Ordering::Relaxed);
     // SAFETY: query-only access; the returned handle is immediately guarded.
-    let handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(handle) => ProcessHandle(handle),
-        Err(error) => {
-            record_error(&error);
-            return None;
-        }
-    };
+    let handle =
+        ProcessHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
+    let created = creation_time(handle.0)?;
+    Some((handle, created))
+}
+
+/// The creation time of the process `process` refers to, as the raw `FILETIME`: 100 ns
+/// units since 1601. `None` when the handle is not a process handle that grants
+/// `PROCESS_QUERY_LIMITED_INFORMATION`, which `GetProcessTimes`
+/// (<https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes>)
+/// asks for. Any handle value is safe to pass: the system checks it and fails the call.
+#[expect(unsafe_code, reason = "calls GetProcessTimes")]
+fn creation_time(process: HANDLE) -> Option<u64> {
     let mut creation = FILETIME::default();
     let mut exit = FILETIME::default();
     let mut kernel = FILETIME::default();
     let mut user = FILETIME::default();
-    // SAFETY: valid process handle and writable FILETIME outputs.
-    let times = unsafe {
+    // SAFETY: the four outputs are live, writable `FILETIME`s of this frame, which is all
+    // the call writes to. It reads nothing through `process` in this process's memory.
+    unsafe {
         GetProcessTimes(
-            handle.0,
+            process,
             &raw mut creation,
             &raw mut exit,
             &raw mut kernel,
             &raw mut user,
         )
-    };
-    if let Err(error) = &times {
-        record_error(error);
     }
-    let created = (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
-    times.is_ok().then_some((handle, created))
+    .ok()?;
+    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
+/// The creation time of the running process `pid`, as the raw `FILETIME`. `None` when the
+/// process cannot be opened or read, which does not show that it has exited.
+pub(crate) fn process_creation_time(pid: u32) -> Option<u64> {
+    open_process_image(pid).map(|(_, created)| created)
+}
+
+/// This process's creation time, as the raw `FILETIME`, read once.
+///
+/// It is read through `GetCurrentProcess`, as the `OpenProcess` page advises
+/// (<https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess>):
+/// the pseudo handle carries `PROCESS_ALL_ACCESS`, so no security descriptor on this
+/// process can refuse the read.
+#[expect(unsafe_code, reason = "calls GetCurrentProcess")]
+pub(crate) fn own_creation_time() -> Option<u64> {
+    static CREATED: OnceLock<u64> = OnceLock::new();
+    if let Some(created) = CREATED.get() {
+        return Some(*created);
+    }
+    // SAFETY: `GetCurrentProcess` takes no arguments and cannot fail. It returns a pseudo
+    // handle, a constant that "need not be closed", so nothing here owns a handle
+    // (<https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocess>).
+    let this_process = unsafe { GetCurrentProcess() };
+    let created = creation_time(this_process)?;
+    Some(*CREATED.get_or_init(|| created))
+}
+
+/// The file name at the end of an image path: what follows its last `\` or `/`.
+pub(crate) fn file_name(path: &str) -> &str {
+    path.rsplit(['\\', '/']).next().unwrap_or_default()
+}
+
+/// Resolves the image path and creation time while `pid` is still alive, and only when
+/// its creation time is `created`, when that is given.
+///
 /// `created` is the raw event FILETIME, before conversion to milliseconds.
 pub(crate) fn resolve_process_image(pid: u32, created: Option<u64>) -> Option<LiveProcessImage> {
     let (handle, actual) = open_process_image(pid)?;
     if !creation_matches(created, Some(actual)) {
         return None;
     }
-    match query_full_image_path(&handle) {
-        Ok(path) => {
-            RESOLVED.fetch_add(1, Ordering::Relaxed);
-            Some(LiveProcessImage {
-                path,
-                start_unix_ms: filetime_to_unix_ms(actual).unwrap_or(0),
-            })
-        }
-        Err(error) => {
-            record_error(&error);
-            None
-        }
-    }
+    let path = query_full_image_path(&handle).ok()?;
+    Some(LiveProcessImage {
+        path,
+        start_unix_ms: filetime_to_unix_ms(actual).unwrap_or(0),
+    })
 }
 
 fn creation_matches(expected: Option<u64>, actual: Option<u64>) -> bool {
     expected.is_none() || expected == actual
 }
 
+#[expect(unsafe_code, reason = "calls QueryFullProcessImageNameW")]
 fn query_full_image_path(handle: &ProcessHandle) -> Result<String, Error> {
     let mut capacity = 1024u32;
     loop {
@@ -149,7 +130,16 @@ fn query_full_image_path(handle: &ProcessHandle) -> Result<String, Error> {
                 &raw mut size,
             )
         } {
-            Ok(()) => return Ok(String::from_utf16_lossy(&buffer[..size as usize])),
+            // On success `size` is "the number of characters written to the buffer, not
+            // including the null-terminating character"
+            // (<https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew>).
+            // A count the buffer does not hold names no path.
+            Ok(()) => {
+                return buffer
+                    .get(..size as usize)
+                    .map(String::from_utf16_lossy)
+                    .ok_or_else(|| ERROR_INSUFFICIENT_BUFFER.into());
+            }
             Err(error)
                 if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() && capacity < 32_768 =>
             {
@@ -177,5 +167,21 @@ mod tests {
     fn sentinel_processes_do_not_query_handles() {
         assert!(resolve_process_image(0, None).is_none());
         assert!(resolve_process_image(4, None).is_none());
+        assert_eq!(process_creation_time(0), None);
+        assert_eq!(process_creation_time(4), None);
+    }
+
+    #[test]
+    fn this_process_reads_one_creation_time_by_either_handle() {
+        let own = own_creation_time().expect("this process's creation time");
+        assert_ne!(own, 0);
+        assert_eq!(own_creation_time(), Some(own), "the cached value is stable");
+        assert_eq!(
+            process_creation_time(std::process::id()),
+            Some(own),
+            "a handle from OpenProcess and the pseudo handle name the same process"
+        );
+        let now = u64::try_from(crate::filetime::filetime_now()).expect("a time after 1601");
+        assert!(own <= now, "created at {own}, and it is now {now}");
     }
 }

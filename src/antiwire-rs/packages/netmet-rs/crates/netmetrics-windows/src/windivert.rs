@@ -19,9 +19,10 @@ use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerforma
 use crate::divert_error::DivertError;
 use crate::endpoint_owner::{self, EndpointOwnerFeed};
 use crate::flow_owner::{FlowOwner, FlowOwnerCache};
-use crate::process_image::resolve_live_process_image;
+use crate::process_image::{file_name, resolve_process_image};
 use crate::windivert_handle::{Divert, DivertAddress};
 use netmetrics_core::canonicalize_ip;
+use netmetrics_core::endpoint_owner::SocketClaim;
 
 #[cfg(test)]
 mod tests;
@@ -31,8 +32,6 @@ const EVENT_FLOW_ESTABLISHED: u32 = 1;
 const EVENT_FLOW_DELETED: u32 = 2;
 const FLAG_SNIFF: u64 = 0x0001;
 const FLAG_RECV_ONLY: u64 = 0x0004;
-const PROTOCOL_TCP: u8 = 6;
-const PROTOCOL_UDP: u8 = 17;
 
 /// FLOW-layer listener. Dropping it unblocks the receive thread and closes the handle.
 pub(crate) struct FlowListener {
@@ -141,7 +140,13 @@ fn record_event(
                 address: key.local_addr,
                 port: key.local_port,
             };
-            (key.protocol, local, pid)
+            SocketClaim {
+                protocol: key.protocol,
+                endpoint: local,
+                pid,
+                cookie: None,
+                start_key: 0,
+            }
         }),
         now,
     );
@@ -175,16 +180,11 @@ fn established_owner(address: &DivertAddress) -> Option<(FlowKey, u32)> {
 
 /// Owner of a flow `pid` just established, with its image while it is alive.
 fn flow_owner(pid: u32) -> FlowOwner {
-    let image = resolve_live_process_image(pid);
+    let image = resolve_process_image(pid, None);
     let (executable, name, start_ts) = image.map_or_else(
         || (String::new(), String::new(), 0),
         |image| {
-            let name = image
-                .path
-                .rsplit(['\\', '/'])
-                .next()
-                .unwrap_or_default()
-                .to_owned();
+            let name = file_name(&image.path).to_owned();
             (image.path, name, image.start_unix_ms)
         },
     );
@@ -193,6 +193,8 @@ fn flow_owner(pid: u32) -> FlowOwner {
         executable,
         name,
         start_ts,
+        start_key: 0,
+        logged_at: 0,
     }
 }
 
@@ -246,6 +248,7 @@ struct KernelClock {
 }
 
 impl KernelClock {
+    #[expect(unsafe_code, reason = "calls QueryPerformanceFrequency")]
     fn new() -> Self {
         let mut frequency = 0;
         // SAFETY: the out-pointer is a live local. The call cannot fail on
@@ -256,6 +259,7 @@ impl KernelClock {
         }
     }
 
+    #[expect(unsafe_code, reason = "calls QueryPerformanceCounter")]
     fn instant_of(&self, timestamp: i64, now: Instant) -> Instant {
         let mut counter = 0;
         // SAFETY: as above.
@@ -277,45 +281,33 @@ fn instant_of_ticks(timestamp: i64, counter: i64, ticks_per_second: i64, now: In
 }
 
 fn process_id(address: &DivertAddress) -> u32 {
-    u32::from_ne_bytes(copy_array(&address.data[16..20]))
+    address.data[16..]
+        .first_chunk()
+        .map_or(0, |pid| u32::from_ne_bytes(*pid))
 }
 
 /// Builds a flow key from a FLOW-layer address. IPv4 values arrive as mapped IPv6.
 fn flow_key_from_address(address: &DivertAddress) -> Option<FlowKey> {
-    let protocol = match address.data[56] {
-        PROTOCOL_TCP => Protocol::Tcp,
-        PROTOCOL_UDP => Protocol::Udp,
-        _ => return None,
-    };
-    let local_addr = address_from_words(&read_words(&address.data[20..36]))?;
-    let remote_addr = address_from_words(&read_words(&address.data[36..52]))?;
-    let local_port = u16::from_ne_bytes(copy_array(&address.data[52..54]));
-    let remote_port = u16::from_ne_bytes(copy_array(&address.data[54..56]));
+    let protocol = Protocol::from_ip_number(address.data[56])?;
+    let local_addr = address_from_words(&read_words(address.data[20..].first_chunk()?))?;
+    let remote_addr = address_from_words(&read_words(address.data[36..].first_chunk()?))?;
+    let local_port = u16::from_ne_bytes(*address.data[52..].first_chunk()?);
+    let remote_port = u16::from_ne_bytes(*address.data[54..].first_chunk()?);
     if local_port == 0 || remote_port == 0 {
         return None;
     }
     Some(FlowKey {
         protocol,
-        local_addr: canonicalize_ip(local_addr),
+        local_addr,
         local_port,
-        remote_addr: canonicalize_ip(remote_addr),
+        remote_addr,
         remote_port,
     })
 }
 
-fn read_words(bytes: &[u8]) -> [u32; 4] {
-    let mut words = [0u32; 4];
-    for (index, word) in words.iter_mut().enumerate() {
-        let start = index * 4;
-        *word = u32::from_ne_bytes(copy_array(&bytes[start..start + 4]));
-    }
-    words
-}
-
-fn copy_array<const N: usize>(bytes: &[u8]) -> [u8; N] {
-    let mut array = [0u8; N];
-    array.copy_from_slice(bytes);
-    array
+fn read_words(bytes: &[u8; 16]) -> [u32; 4] {
+    let (chunks, _) = bytes.as_chunks::<4>();
+    std::array::from_fn(|index| u32::from_ne_bytes(chunks[index]))
 }
 
 /// `WinDivert` stores a FLOW address as one host-order 128-bit value split
@@ -329,12 +321,9 @@ fn address_from_words(words: &[u32; 4]) -> Option<std::net::IpAddr> {
     if value == 0 {
         return None;
     }
-    let address = std::net::Ipv6Addr::from(value);
-    Some(
-        address
-            .to_ipv4_mapped()
-            .map_or(std::net::IpAddr::V6(address), std::net::IpAddr::V4),
-    )
+    Some(canonicalize_ip(std::net::IpAddr::V6(
+        std::net::Ipv6Addr::from(value),
+    )))
 }
 
 fn lock_cache(cache: &Mutex<FlowOwnerCache>) -> std::sync::MutexGuard<'_, FlowOwnerCache> {

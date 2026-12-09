@@ -3,22 +3,26 @@
 use super::attribution::SocketTables;
 use super::attribution::{
     application_identity, attributable_process_start_ts, closed_owner_kind,
-    identity_upgrade_acceptable, is_unknown_attribution, needs_socket_attribution,
-    should_upgrade_cookie, touch_unknown_state,
+    identity_upgrade_acceptable, is_unknown_attribution, needs_socket_attribution, replaces_system,
+    same_owner, should_upgrade_cookie, touch_unknown_state,
 };
 use super::persistence::protocol_label;
 use super::FlowTracker;
 use super::{ActiveFlow, AttributionLookup, NameLookup, CLOSED_APP_BYTES_CAP, RECEIVE_BATCH_LIMIT};
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
-use crate::processor::FlowProcessor;
+use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
 use crate::system_services;
+use crate::timestamps::{from_unix_ms, unix_ms};
 use crate::Result;
 use antiwire_events::CollectorHealth;
-use antiwire_tuning::{FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_INTERVAL, FLOW_MAINTENANCE_INTERVAL};
+use antiwire_tuning::{
+    FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_INTERVAL, FLOW_MAINTENANCE_INTERVAL,
+    FLOW_OPEN_TIME_MAX_AGE,
+};
 use futures_util::FutureExt;
-use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, SocketCookie};
+use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, SocketCookie, UnknownCause};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -173,29 +177,21 @@ impl<S: FlowStore> FlowTracker<S> {
     )]
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
         let observed = Instant::now();
+        let owner_pid = ReportedOwner::of(&meta.owner).pid;
         // Native resolution runs before taking the lifecycle gate. Creation and
         // supersession then exclude only active-flow transaction checkpoints, so
         // a replacement cannot inherit persisted bytes from its previous session.
         let resolved_key = self.resolve_active_key(key);
         let now = OffsetDateTime::now_utc();
-        let ResolvedApplication {
-            app_id,
-            app_path,
-            app_name,
-            start_ts,
-        } = self
-            .processor
-            .as_ref()
-            .map(|processor| processor.resolve_flow_app(&resolved_key, meta))
-            .unwrap_or(ResolvedApplication {
-                app_id: i32::try_from(meta.pid).unwrap_or(0),
-                app_path: String::new(),
-                app_name: String::new(),
-                start_ts: 0,
-            });
-        let resolved_start_ts = (meta.pid > 0 && start_ts > 0).then_some(start_ts);
-        let incoming_start_ts = attributable_process_start_ts(meta).or(resolved_start_ts);
-        let (app_id, app_path, app_name) = self.normalize_unattributed(app_id, app_path, app_name);
+        let (
+            ResolvedApplication {
+                app_id,
+                app_path,
+                app_name,
+                start_ts,
+            },
+            incoming_start_ts,
+        ) = self.incoming_application(&resolved_key, meta);
         let lifecycle = self.flush_gate.lock();
         let mut retired = Vec::new();
 
@@ -211,17 +207,27 @@ impl<S: FlowStore> FlowTracker<S> {
             let mut active = self.active.lock();
             if let Some(flow) = active.get_mut(&resolved_key) {
                 // A known non-zero PID is sticky: a later open carrying a different PID is a
-                // different socket reusing the tuple, not a correction. Mirrors `FlowTable`.
-                if meta.pid > 0 && flow.pid == 0 {
-                    flow.pid = meta.pid;
+                // different socket reusing the tuple, not a correction. Mirrors `FlowTable`,
+                // with its exception for the System process (see `replaces_system`).
+                let from_system = replaces_system(flow.pid, owner_pid);
+                if owner_pid > 0 && (flow.pid == 0 || from_system) {
+                    flow.pid = owner_pid;
                     flow.process_start_ts = incoming_start_ts;
                     adopted_pid = true;
+                }
+                if from_system {
+                    flow.app_id = app_id;
+                    flow.app_path.clone_from(&app_path);
+                    flow.app_name.clone_from(&app_name);
                 }
                 if should_upgrade_cookie(flow.cookie, meta.cookie) {
                     flow.cookie = meta.cookie;
                 }
                 flow.last_seen = now;
-                if !app_path.is_empty()
+                // Another process's open names another socket on the tuple: its
+                // identity is not this flow's.
+                if same_owner(flow.pid, owner_pid)
+                    && !app_path.is_empty()
                     && !app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
                 {
                     // An ownerless System inference is late evidence for an unknown
@@ -268,7 +274,9 @@ impl<S: FlowStore> FlowTracker<S> {
                 touch_unknown_state(flow);
                 drop(active);
                 if adopted_pid {
-                    self.port_pid_cache.lock().remember(&resolved_key, meta.pid);
+                    self.port_pid_cache
+                        .lock()
+                        .remember(&resolved_key, owner_pid);
                 }
                 drop(lifecycle);
                 for (key, flow) in retired {
@@ -299,11 +307,11 @@ impl<S: FlowStore> FlowTracker<S> {
 
         let mut flow = ActiveFlow {
             conn_id: self.next_conn_id.fetch_add(1, Ordering::Relaxed),
-            open_pid: meta.pid,
+            open_pid: owner_pid,
             app_id,
             app_path,
             app_name,
-            pid: meta.pid,
+            pid: owner_pid,
             protocol: protocol_label(resolved_key.protocol).to_owned(),
             src_ip: resolved_key.local_addr.to_string(),
             src_port: i32::from(resolved_key.local_port),
@@ -329,15 +337,18 @@ impl<S: FlowStore> FlowTracker<S> {
             process_start_ts: incoming_start_ts,
             open_ts: meta.open_ts,
             finishing: false,
-            opened_at: now,
+            opened_at: opened_at(meta.open_ts, now),
+            heard_at: now,
             last_seen: now,
         };
         touch_unknown_state(&mut flow);
         let needs_initial_socket_lookup = needs_socket_attribution(&flow);
         self.active.lock().insert(resolved_key, flow);
 
-        if meta.pid > 0 {
-            self.port_pid_cache.lock().remember(&resolved_key, meta.pid);
+        if owner_pid > 0 {
+            self.port_pid_cache
+                .lock()
+                .remember(&resolved_key, owner_pid);
         }
         drop(lifecycle);
         for (key, flow) in retired {
@@ -486,11 +497,9 @@ impl<S: FlowStore> FlowTracker<S> {
         self.on_opened(
             resolved,
             &FlowMeta {
-                pid: 0,
-                process: None,
+                owner: Owner::Unknown(UnknownCause::NoSource),
                 open_ts: 0,
                 cookie: None,
-                if_index: None,
             },
         );
         self.resolve_active_key(key)
@@ -568,6 +577,40 @@ impl<S: FlowStore> FlowTracker<S> {
         }
     }
 
+    /// The application `meta` names for the flow at `key`, with its name normalized, and the
+    /// creation time of its process when known.
+    fn incoming_application(
+        &self,
+        key: &FlowKey,
+        meta: &FlowMeta,
+    ) -> (ResolvedApplication, Option<u64>) {
+        let owner_pid = ReportedOwner::of(&meta.owner).pid;
+        let ResolvedApplication {
+            app_id,
+            app_path,
+            app_name,
+            start_ts,
+        } = self.processor.as_ref().map_or(
+            ResolvedApplication {
+                app_id: i32::try_from(owner_pid).unwrap_or(0),
+                app_path: String::new(),
+                app_name: String::new(),
+                start_ts: 0,
+            },
+            |processor| processor.resolve_flow_app(key, meta),
+        );
+        let resolved_start_ts = (owner_pid > 0 && start_ts > 0).then_some(start_ts);
+        let incoming_start_ts = attributable_process_start_ts(meta).or(resolved_start_ts);
+        let (app_id, app_path, app_name) = self.normalize_unattributed(app_id, app_path, app_name);
+        let application = ResolvedApplication {
+            app_id,
+            app_path,
+            app_name,
+            start_ts,
+        };
+        (application, incoming_start_ts)
+    }
+
     /// Re-attempts PID resolution at flow close when open-time attribution failed.
     ///
     /// Unknown rows and the path placeholder both get this final
@@ -581,6 +624,16 @@ impl<S: FlowStore> FlowTracker<S> {
         meta: &FlowMeta,
     ) -> ActiveFlow {
         flow.attribution_lookup = AttributionLookup::Idle;
+        let owner_pid = ReportedOwner::of(&meta.owner).pid;
+        if replaces_system(flow.pid, owner_pid) {
+            let (application, start_ts) = self.incoming_application(key, meta);
+            flow.pid = owner_pid;
+            flow.process_start_ts = start_ts;
+            flow.app_id = application.app_id;
+            flow.app_path = application.app_path;
+            flow.app_name = application.app_name;
+            return flow;
+        }
         let placeholder = process_resolver::is_recoverable_placeholder(&flow.app_path);
         if !placeholder
             && !flow
@@ -591,10 +644,10 @@ impl<S: FlowStore> FlowTracker<S> {
             return flow;
         }
 
-        if flow.pid != 0 && meta.pid != 0 && flow.pid != meta.pid {
+        if !same_owner(flow.pid, owner_pid) {
             return flow;
         }
-        if flow.pid != 0 && meta.pid == 0 {
+        if flow.pid != 0 && owner_pid == 0 {
             self.try_refresh_attribution(&mut flow, key, true);
             return flow;
         }
@@ -642,14 +695,14 @@ impl<S: FlowStore> FlowTracker<S> {
         } else if app_path.is_empty()
             || app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
         {
-            if flow.pid != 0 || meta.pid == 0 || !is_unknown_attribution(&flow) {
+            if flow.pid != 0 || owner_pid == 0 || !is_unknown_attribution(&flow) {
                 return flow;
             }
             // The close is the first to say which process had the connection,
             // and that process cannot be named now. Who it was is kept all the
             // same: its lifecycle events can name it after the close, and the
             // row is found again by this PID.
-            flow.pid = meta.pid;
+            flow.pid = owner_pid;
             flow.process_start_ts = attributable_process_start_ts(meta);
             if app_id > 0 {
                 // It had an owner, so the row says why that owner is unknown.
@@ -660,8 +713,8 @@ impl<S: FlowStore> FlowTracker<S> {
             return flow;
         }
 
-        let pid = if flow.pid == 0 && meta.pid > 0 {
-            meta.pid
+        let pid = if flow.pid == 0 && owner_pid > 0 {
+            owner_pid
         } else {
             flow.pid
         };
@@ -791,4 +844,42 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
     fn progress_count(&self) -> u64 {
         self.progress.load(Ordering::Relaxed)
     }
+}
+
+/// When a flow opened, in Unix epoch milliseconds: the time its open event carries
+/// (`open_ts`), else `received_ms`, when the tracker heard of it.
+///
+/// A flow's opening time has two uses, and only this choice is common to them:
+/// - Its DNS hints are judged at this time as it is ([`super::persistence`]'s `opening`).
+///   The hints of the Windows DNS-Client session are stamped by the same ETW clock as the
+///   open event, so however far that clock is from the system's, the two agree. Hints
+///   from Antiwire's own DNS stub are stamped by the system clock, so under such a skew
+///   they are judged on a clock other than the flow's.
+/// - Its row is dated by [`opened_at`], which keeps this within the system clock's reach,
+///   since the row's time is shown and searched as a time of day.
+///
+/// What sounds like a third use is not one: whether every hint from before the opening
+/// has arrived is judged from when the tracker heard of the flow (`heard_at`), not from
+/// this, because arrivals are timed by the system clock.
+///
+/// The flow keeps `open_ts` raw too, for its identity checks, which compare it with
+/// process start times on the event clock.
+pub(super) fn event_or_receipt_ms(open_ts: u64, received_ms: u64) -> u64 {
+    if open_ts == 0 {
+        received_ms
+    } else {
+        open_ts
+    }
+}
+
+/// When a flow's row says it opened ([`event_or_receipt_ms`]). Set once, when the flow is
+/// created: it is part of the key its row is found by. Never later than `now`, since an
+/// event stamped by a clock ahead of this one would otherwise date the flow after it was
+/// seen, nor more than `FLOW_OPEN_TIME_MAX_AGE` before it, since an event that old is not
+/// believed. So when the open event carries no time, `opened_at` is when the tracker heard
+/// of the flow.
+fn opened_at(open_ts: u64, now: OffsetDateTime) -> OffsetDateTime {
+    from_unix_ms(event_or_receipt_ms(open_ts, unix_ms(now)))
+        .filter(|opened| *opened >= now - FLOW_OPEN_TIME_MAX_AGE)
+        .map_or(now, |opened| opened.min(now))
 }

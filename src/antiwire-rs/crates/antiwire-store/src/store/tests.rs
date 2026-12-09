@@ -626,39 +626,35 @@ fn revisiting_a_path_refreshes_it_instead_of_consuming_a_second_slot() {
     assert_eq!(history[0].last_seen, base + time::Duration::hours(7));
 }
 
+/// A sighting known only by name cannot tell which program of that name ran, so it joins
+/// only the name's placeholder row, never a row with a real path: a name-only `curl` is not
+/// stored under `/usr/bin/curl`, which would name a program that may not have run (#29).
 #[test]
-fn a_placeholder_path_never_displaces_a_real_one() {
+fn a_name_only_sighting_joins_only_its_names_placeholder() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-01-01 00:00:00 UTC);
     let real = store
         .record_application_sighting("guarded.exe", r"C:\apps\guarded.exe", true, base)
         .expect("real path");
 
-    let fallback = store
-        .record_application_sighting(
-            "guarded.exe",
-            "System / Elevated Process",
-            false,
-            base + time::Duration::hours(1),
-        )
-        .expect("failed resolution");
-
-    assert_eq!(fallback.app_id, real.app_id);
+    let later = base + time::Duration::hours(1);
+    let sighting = |name: &str| {
+        store
+            .record_application_sighting(name, "System / Elevated Process", false, later)
+            .expect("failed resolution")
+    };
+    let fallback = sighting("guarded.exe");
+    assert_ne!(fallback.app_id, real.app_id);
+    assert!(fallback.is_new_application);
     assert_eq!(fallback.previous_path, None);
-    assert_eq!(
-        store
-            .get_application(real.app_id)
-            .expect("application")
-            .app_path,
-        r"C:\apps\guarded.exe"
-    );
-    assert_eq!(
-        store
-            .list_application_path_history(real.app_id)
-            .expect("history")
-            .len(),
-        1
-    );
+    let again = sighting("GUARDED.EXE");
+    assert_eq!(again.app_id, fallback.app_id);
+    assert!(!again.is_new_application);
+
+    let application = store.get_application(real.app_id).expect("application");
+    assert_eq!(application.app_path, r"C:\apps\guarded.exe");
+    let history = store.list_application_path_history(real.app_id);
+    assert_eq!(history.expect("history").len(), 1);
 }
 
 #[test]
@@ -685,7 +681,21 @@ fn placeholder_first_sighting_is_not_auto_merged_by_a_later_real_path() {
         .expect("real path");
 
     assert_ne!(real.app_id, fallback.app_id);
+    assert_eq!(
+        real.previous_path, None,
+        "a placeholder is no earlier location"
+    );
     assert_eq!(store.list_applications().expect("apps").len(), 2);
+
+    let moved = store
+        .record_application_sighting(
+            "guarded.exe",
+            r"C:\other\guarded.exe",
+            true,
+            base + time::Duration::hours(2),
+        )
+        .expect("another path");
+    assert_eq!(moved.previous_path.as_deref(), Some(r"C:\apps\guarded.exe"));
 }
 
 #[test]

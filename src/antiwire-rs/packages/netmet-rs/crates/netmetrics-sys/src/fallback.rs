@@ -213,19 +213,8 @@ mod tests {
     use std::collections::{BTreeSet, VecDeque};
     use std::convert::Infallible;
     use std::net::Ipv4Addr;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicU64;
-    use std::sync::mpsc::{Receiver, sync_channel};
 
     const SOURCE: &str = "test-snapshot";
-
-    fn sink() -> (EventSink, Receiver<BackendEvent>) {
-        let (sender, receiver) = sync_channel(64);
-        (
-            EventSink::new(sender, Arc::new(AtomicU64::new(0))),
-            receiver,
-        )
-    }
 
     fn snapshot_only() -> BackendEvent {
         BackendEvent::Degraded(DegradeReason::SnapshotOnly {
@@ -248,7 +237,7 @@ mod tests {
 
     #[test]
     fn the_fallback_is_reported_once_however_many_retries_fail() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(64);
         let stop = StopFlag::new();
         let mut fallback = SnapshotFallback::new(SOURCE);
         let mut polls = 0;
@@ -269,7 +258,7 @@ mod tests {
 
     #[test]
     fn a_native_start_ends_the_fallback_and_a_later_loss_is_reported_again() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(64);
         let stop = StopFlag::new();
         let mut fallback = SnapshotFallback::new(SOURCE);
         let mut polls = 0;
@@ -299,14 +288,14 @@ mod tests {
     /// The collector, not the backend, knows whether an earlier run left a fallback unended.
     #[test]
     fn a_native_start_is_reported_even_without_a_fallback() {
-        let (sink, events) = sink();
+        let (sink, events) = EventSink::channel(64);
         SnapshotFallback::new(SOURCE).native_started(&sink);
         assert_eq!(events.try_iter().collect::<Vec<_>>(), vec![restored()]);
     }
 
     #[test]
     fn stop_ends_the_fallback_between_polls() {
-        let (sink, _events) = sink();
+        let (sink, _events) = EventSink::channel(64);
         let stop = StopFlag::new();
         let mut fallback = SnapshotFallback::new(SOURCE);
         let mut polls = 0;
@@ -329,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_poll_error_ends_the_fallback_with_that_error() {
-        let (sink, _events) = sink();
+        let (sink, _events) = EventSink::channel(64);
         let stop = StopFlag::new();
         let result = SnapshotFallback::new(SOURCE).run(
             &sink,
@@ -343,7 +332,7 @@ mod tests {
 
     #[test]
     fn a_retry_time_past_the_end_of_the_clock_never_comes() {
-        let (sink, _events) = sink();
+        let (sink, _events) = EventSink::channel(64);
         let stop = StopFlag::new();
         let mut polls = 0;
         let Ok(exit) = SnapshotFallback::new(SOURCE).run(
@@ -390,9 +379,10 @@ mod tests {
                 sink.emit(BackendEvent::Opened {
                     key: key(port),
                     pid: PID,
+                    unknown: None,
                     cookie: None,
                     timestamp: TIMESTAMP,
-                    if_index: None,
+                    start_key: 0,
                 });
             }
         }
@@ -538,7 +528,7 @@ mod tests {
         sources: &mut FakeSources,
         retry_after: Duration,
     ) -> (Result<(), BackendError>, Vec<Seen>) {
-        let (sink, receiver) = sink();
+        let (sink, receiver) = EventSink::channel(64);
         let stop = sources.stop.clone();
         let mut flows = Announced::default();
         let result = run_with_fallback(

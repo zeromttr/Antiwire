@@ -1,8 +1,8 @@
-use super::poller::{PendingUdpClose, emit_tcp_table_row, tcp_table_event};
+use super::poller::{PendingUdpClose, emit_tcp_table_row, publish, tcp_table_event};
 use super::tables::{
     AlignedBuffer, MAX_TCP_TABLE_BYTES, OWNER_PID_BUFFERS, count_established_connections,
-    established_sockets, fetch_into_with, ingest_tcp, ingest_tcp_listeners, map_tcp_listeners,
-    map_tcp_rows, table_rows, tcp_socket, tcp_state, tcp_table_size_ok,
+    established_sockets, fetch_into_with, ingest_tcp, ingest_tcp_listeners, tcp_socket, tcp_state,
+    tcp_table_size_ok,
 };
 use super::*;
 use arc_swap::ArcSwap;
@@ -11,7 +11,6 @@ use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
-use std::sync::mpsc::sync_channel;
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     MIB_TCP_STATE, MIB_TCP_STATE_CLOSE_WAIT, MIB_TCP_STATE_CLOSED, MIB_TCP_STATE_CLOSING,
@@ -81,15 +80,19 @@ fn owns_local_endpoint_finds_this_process_tcp_and_udp_sockets() {
     let _accepted = listener.accept().expect("accept");
     let udp = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind udp");
     let pid = std::process::id();
-    let tcp_port = client.local_addr().expect("tcp addr").port();
-    let udp_port = udp.local_addr().expect("udp addr").port();
+    let tcp = client.local_addr().expect("tcp addr");
+    let udp = udp.local_addr().expect("udp addr");
 
-    let at = |port: u16| move |_: IpAddr, local_port: u16| local_port == port;
-    assert_eq!(owns_local_endpoint(true, pid, at(tcp_port)), Ok(true));
-    assert_eq!(owns_local_endpoint(false, pid, at(udp_port)), Ok(true));
-    // The same ports under another owner, or the wrong protocol, are foreign.
-    assert_eq!(owns_local_endpoint(true, pid + 1, at(tcp_port)), Ok(false));
-    assert_eq!(owns_local_endpoint(false, pid, at(tcp_port)), Ok(false));
+    // The address as well as the port: this process's UDP sockets, this test's and those of
+    // tests running beside it, are bound to a wildcard and may share the TCP port's number.
+    let at = |endpoint: std::net::SocketAddr| {
+        move |addr: IpAddr, port: u16| addr == endpoint.ip() && port == endpoint.port()
+    };
+    assert_eq!(owns_local_endpoint(true, pid, at(tcp)), Ok(true));
+    assert_eq!(owns_local_endpoint(false, pid, at(udp)), Ok(true));
+    // The same endpoints under another owner, or the wrong protocol, are foreign.
+    assert_eq!(owns_local_endpoint(true, pid + 1, at(tcp)), Ok(false));
+    assert_eq!(owns_local_endpoint(false, pid, at(tcp)), Ok(false));
 }
 
 fn tcp4_row(state: u32, pid: u32, created: i64) -> MIB_TCPROW_OWNER_MODULE {
@@ -173,8 +176,7 @@ fn seen_key(owners: &HashMap<FlowKey, TcpSeen>) -> FlowKey {
 
 #[test]
 fn rejected_seed_open_is_retried_as_an_open() {
-    let (sender, receiver) = sync_channel(1);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+    let (sink, receiver) = EventSink::channel(1);
     let key = FlowKey {
         protocol: Protocol::Tcp,
         local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -226,8 +228,7 @@ fn fallback_key(local_port: u16) -> FlowKey {
 /// where neither source could see it, and are closed. The first is ETW's to close.
 #[test]
 fn a_fallback_connection_that_ended_before_etw_started_is_closed() {
-    let (sender, receiver) = sync_channel(8);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+    let (sink, receiver) = EventSink::channel(8);
     let (alive, finishing, gone) = (fallback_key(1), fallback_key(2), fallback_key(3));
     let mut poller = poller_after_fallback(HashSet::from([alive, finishing, gone]));
     let seen = |established| TcpSeen {
@@ -258,8 +259,7 @@ fn a_fallback_connection_that_ended_before_etw_started_is_closed() {
 
 #[test]
 fn a_rejected_fallback_close_is_retried_at_the_next_poll() {
-    let (sender, receiver) = sync_channel(1);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+    let (sink, receiver) = EventSink::channel(1);
     let mut poller = poller_after_fallback(HashSet::from([fallback_key(1), fallback_key(2)]));
 
     poller.close_ended_fallback_flows(&sink, 9);
@@ -279,13 +279,11 @@ fn a_rejected_fallback_close_is_retried_at_the_next_poll() {
 
 #[test]
 fn rejected_udp_closes_are_retried_in_order_until_the_endpoint_is_bound_again() {
-    let (sender, receiver) = sync_channel(1);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+    let (sink, receiver) = EventSink::channel(1);
     let mut poller = poller_after_fallback(HashSet::new());
     let close = |port: u16| PendingUdpClose {
         key: (IpAddr::V4(Ipv4Addr::LOCALHOST), port),
         cookie: None,
-        timestamp: u64::from(port),
     };
     let port = |event: BackendEvent| match event {
         BackendEvent::LocalEndpointClosed { local_port, .. } => local_port,
@@ -324,6 +322,66 @@ fn ingest_tcp4_writes_rows_directly_into_the_working_map() {
     assert_eq!(seen.created, 133_000_000);
 }
 
+/// Fills a snapshot as the poller does: from the one it replaces.
+trait Repoll<K, V> {
+    /// Makes this the snapshot of a poll at `now` that listed `live`, observed at
+    /// `valid_through`.
+    fn repoll_at(
+        &mut self,
+        live: &HashMap<K, V>,
+        valid_through: i64,
+        now: Instant,
+        poll_interval: Duration,
+    );
+
+    fn repoll(&mut self, live: &HashMap<K, V>, valid_through: i64, poll_interval: Duration) {
+        self.repoll_at(live, valid_through, Instant::now(), poll_interval);
+    }
+}
+
+impl Repoll<FlowKey, TcpSeen> for TcpOwnerSnapshot {
+    fn repoll_at(
+        &mut self,
+        live: &HashMap<FlowKey, TcpSeen>,
+        valid_through: i64,
+        now: Instant,
+        poll_interval: Duration,
+    ) {
+        let previous = std::mem::take(self);
+        let listeners = &previous.listeners;
+        self.refresh(
+            &previous,
+            live,
+            listeners,
+            valid_through,
+            now,
+            poll_interval,
+        );
+    }
+}
+
+impl Repoll<(IpAddr, u16), UdpBind> for UdpOwnerSnapshot {
+    fn repoll_at(
+        &mut self,
+        live: &HashMap<(IpAddr, u16), UdpBind>,
+        valid_through: i64,
+        now: Instant,
+        poll_interval: Duration,
+    ) {
+        let previous = std::mem::take(self);
+        let binds = &previous.binds;
+        self.binds
+            .refresh(binds, live, valid_through, now, poll_interval);
+    }
+}
+
+/// A snapshot with no sockets whose observation reaches `valid_until`.
+fn listening_until(valid_until: i64) -> TcpOwnerSnapshot {
+    let mut snapshot = TcpOwnerSnapshot::default();
+    snapshot.owners.valid_until = valid_until;
+    snapshot
+}
+
 fn tcp_owner_snapshot(created: i64, valid_through: i64) -> (TcpOwnerSnapshot, FlowKey) {
     let socket = tcp_socket(&tcp4_row(5, 4242, created)).expect("owned TCP socket");
     let mut live = HashMap::new();
@@ -336,23 +394,33 @@ fn tcp_owner_snapshot(created: i64, valid_through: i64) -> (TcpOwnerSnapshot, Fl
         },
     );
     let mut snapshot = TcpOwnerSnapshot::default();
-    snapshot.fill_from(&live, valid_through, Duration::ZERO);
+    snapshot.repoll(&live, valid_through, Duration::ZERO);
     (snapshot, socket.key)
 }
 
+/// A live owner matches events from its creation to the poll's observation.
 #[test]
-fn tcp_owner_snapshot_requires_event_within_observed_socket_lifetime() {
-    let (snapshot, key) = tcp_owner_snapshot(100, 200);
-
-    assert_eq!(
-        snapshot.lookup(&key, 150).map(|owner| owner.pid),
-        Some(4242)
-    );
-    assert!(snapshot.lookup(&key, 99).is_none(), "event predates socket");
-    assert!(
-        snapshot.lookup(&key, 201).is_none(),
-        "event is newer than the table observation"
-    );
+fn a_live_owner_matches_events_within_its_observed_lifetime() {
+    let (tcp, key) = tcp_owner_snapshot(100, 200);
+    let endpoint = udp_endpoint(4242, 100);
+    let mut udp = UdpOwnerSnapshot::default();
+    let live = HashMap::from([(endpoint.key(), UdpBind::Unique(endpoint))]);
+    udp.repoll(&live, 200, Duration::ZERO);
+    let (address, port) = endpoint.key();
+    // 99 predates the socket, and 201 is newer than the table observation.
+    for (event, matches) in [(99, false), (100, true), (200, true), (201, false)] {
+        let pid = matches.then_some(4242);
+        assert_eq!(
+            tcp.lookup(&key, event).map(|owner| owner.pid),
+            pid,
+            "TCP {event}"
+        );
+        assert_eq!(
+            udp.lookup(address, port, event).map(|owner| owner.pid),
+            pid,
+            "UDP {event}"
+        );
+    }
 }
 
 #[test]
@@ -361,7 +429,7 @@ fn tcp_owner_snapshot_matches_reverse_ipv4_and_ipv6() {
     let mut key6 = key4;
     key6.local_addr = IpAddr::V6(Ipv6Addr::LOCALHOST);
     key6.remote_addr = "2001:db8::1".parse().unwrap();
-    snapshot.sockets.insert(
+    snapshot.owners.live.insert(
         key6,
         TcpSeen {
             pid: 4242,
@@ -372,13 +440,7 @@ fn tcp_owner_snapshot_matches_reverse_ipv4_and_ipv6() {
     for key in [key4, key6] {
         assert_eq!(snapshot.lookup(&key.reverse(), 150).unwrap().pid, 4242);
     }
-    snapshot.fill_from_at(
-        &HashMap::new(),
-        300,
-        Instant::now(),
-        CLOSED_OWNER_GRACE,
-        Duration::ZERO,
-    );
+    snapshot.repoll_at(&HashMap::new(), 300, Instant::now(), Duration::ZERO);
     for key in [key4, key6] {
         assert_eq!(snapshot.lookup(&key.reverse(), 250).unwrap().pid, 4242);
         assert!(snapshot.lookup(&key.reverse(), 301).is_none());
@@ -388,19 +450,19 @@ fn tcp_owner_snapshot_matches_reverse_ipv4_and_ipv6() {
 #[test]
 fn tcp_live_validity_is_bounded_by_one_poll_interval() {
     let (mut snapshot, key) = tcp_owner_snapshot(100, 200);
-    let live = snapshot.sockets.clone();
+    let live = snapshot.owners.live.clone();
     let interval = Duration::from_nanos(5_000);
-    snapshot.fill_from(&live, 200, interval);
+    snapshot.repoll(&live, 200, interval);
     for key in [key, key.reverse()] {
         assert!(snapshot.lookup(&key, 250).is_some());
         assert!(snapshot.lookup(&key, 251).is_none());
         assert!(snapshot.lookup(&key, 99).is_none());
     }
-    snapshot.fill_from(&HashMap::new(), 300, interval);
+    snapshot.repoll(&HashMap::new(), 300, interval);
     assert!(snapshot.lookup(&key.reverse(), 300).is_some());
     assert!(snapshot.lookup(&key.reverse(), 301).is_none());
-    snapshot.fill_from(&live, i64::MAX - 1, interval);
-    assert_eq!(snapshot.valid_until, i64::MAX);
+    snapshot.repoll(&live, i64::MAX - 1, interval);
+    assert_eq!(snapshot.owners.valid_until, i64::MAX);
 }
 
 #[test]
@@ -412,44 +474,10 @@ fn tcp_owner_snapshot_requires_an_exact_full_tuple() {
     assert!(snapshot.lookup(&contradictory, 150).is_none());
 }
 
+/// A key a new socket took names the new owner for its events and the closed one for the
+/// events before.
 #[test]
-fn disappeared_tcp_owner_still_pins_pid_within_grace() {
-    let t0 = Instant::now();
-    let (mut snapshot, key) = tcp_owner_snapshot(100, 200);
-    snapshot.fill_from_at(&HashMap::new(), 300, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-
-    assert_eq!(
-        snapshot.lookup(&key, 150).map(|owner| owner.pid),
-        Some(4242)
-    );
-    assert_eq!(
-        snapshot.lookup(&key, 250).map(|owner| owner.pid),
-        Some(4242)
-    );
-    assert!(
-        snapshot.lookup(&key, 301).is_none(),
-        "event is newer than close observation"
-    );
-}
-
-#[test]
-fn expired_closed_tcp_owner_does_not_pin() {
-    let t0 = Instant::now();
-    let (mut snapshot, key) = tcp_owner_snapshot(100, 200);
-    snapshot.fill_from_at(&HashMap::new(), 300, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-    snapshot.fill_from_at(
-        &HashMap::new(),
-        400,
-        t0 + CLOSED_OWNER_GRACE + Duration::from_millis(1),
-        CLOSED_OWNER_GRACE,
-        Duration::ZERO,
-    );
-
-    assert!(snapshot.lookup(&key, 150).is_none());
-}
-
-#[test]
-fn reused_tuple_uses_live_owner_for_new_events_and_closed_owner_for_old() {
+fn a_reused_key_names_the_live_owner_for_new_events_and_the_closed_one_for_old() {
     let t0 = Instant::now();
     let (mut snapshot, key) = tcp_owner_snapshot(100, 200);
     let mut live = HashMap::new();
@@ -461,7 +489,7 @@ fn reused_tuple_uses_live_owner_for_new_events_and_closed_owner_for_old() {
             established: false,
         },
     );
-    snapshot.fill_from_at(&live, 600, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
+    snapshot.repoll_at(&live, 600, t0, Duration::ZERO);
 
     assert_eq!(
         snapshot.lookup(&key, 550).map(|owner| owner.pid),
@@ -471,6 +499,25 @@ fn reused_tuple_uses_live_owner_for_new_events_and_closed_owner_for_old() {
         snapshot.lookup(&key, 150).map(|owner| owner.pid),
         Some(4242)
     );
+
+    let old = udp_endpoint(4242, 100);
+    let new = udp_endpoint(8484, 500);
+    let mut udp = UdpOwnerSnapshot::default();
+    udp.repoll_at(
+        &HashMap::from([(old.key(), UdpBind::Unique(old))]),
+        200,
+        t0,
+        Duration::ZERO,
+    );
+    udp.repoll_at(
+        &HashMap::from([(new.key(), UdpBind::Unique(new))]),
+        600,
+        t0,
+        Duration::ZERO,
+    );
+    let (address, port) = new.key();
+    assert_eq!(udp.lookup(address, port, 550), Some(new));
+    assert_eq!(udp.lookup(address, port, 150), Some(old));
 }
 
 fn owner_pid_buffer_capacities() -> (usize, usize) {
@@ -480,66 +527,110 @@ fn owner_pid_buffer_capacities() -> (usize, usize) {
     (buffers.0.capacity_bytes(), buffers.1.capacity_bytes())
 }
 
+/// The live table can grow between two reads, as any socket opened meanwhile makes it, so
+/// only what a read cannot undo is asserted here: both buffers stay allocated. That a read
+/// the buffer already fits reuses it is pinned by
+/// `a_table_that_fits_the_buffer_is_read_into_it_without_growing_it`.
 #[test]
 fn counting_sockets_retains_owner_pid_buffers_across_reads() {
-    let _ = count_owner_pid_tables();
+    count_owner_pid_tables().expect("the owner-PID tables can be read unelevated");
     let first = owner_pid_buffer_capacities();
-    let _ = count_owner_pid_tables();
-    assert_eq!(first, owner_pid_buffer_capacities());
-}
-
-#[test]
-fn established_rows_map_to_keyed_sockets() {
-    let mapped = map_tcp_rows(&[tcp4_row(5, 4242, 133_000_000)]);
-    assert_eq!(mapped.len(), 1);
-    assert_eq!(mapped[0].pid, 4242);
-    assert_eq!(mapped[0].key.local_port, 50_000);
-    assert_eq!(mapped[0].key.remote_port, 443);
-    assert_eq!(
-        mapped[0].key.local_addr,
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))
-    );
-    assert_eq!(
-        mapped[0].cookie().source,
-        CookieSource::WindowsCreateTimestamp
+    assert!(first.0 > 0 && first.1 > 0, "{first:?}");
+    count_owner_pid_tables().expect("a second read");
+    let second = owner_pid_buffer_capacities();
+    assert!(
+        second.0 >= first.0 && second.1 >= first.1,
+        "{first:?} {second:?}"
     );
 }
 
+/// A query that reports a table of `bytes` bytes, as `GetExtendedTcpTable` does: too short
+/// a size is refused with the size needed, and anything else is filled.
+fn table_of(bytes: u32) -> impl FnMut(Option<*mut core::ffi::c_void>, &mut u32) -> u32 {
+    move |_, size| {
+        let fits = *size >= bytes;
+        *size = bytes;
+        if fits {
+            NO_ERROR.0
+        } else {
+            ERROR_INSUFFICIENT_BUFFER.0
+        }
+    }
+}
+
+/// A table that fits the buffer is read into it in one call, even one larger than the last.
 #[test]
-fn listeners_and_unowned_rows_are_skipped() {
-    assert!(map_tcp_rows(&[tcp4_row(TCP_STATE_LISTEN, 4242, 1)]).is_empty());
-    assert!(map_tcp_rows(&[tcp4_row(5, 0, 1)]).is_empty());
+fn a_table_that_fits_the_buffer_is_read_into_it_in_one_call() {
+    let mut buffer = AlignedBuffer::new();
+    let calls = std::cell::Cell::new(0);
+    let read = |buffer: &mut AlignedBuffer, bytes| {
+        calls.set(0);
+        let mut table = table_of(bytes);
+        fetch_into_with(buffer, |pointer, size| {
+            calls.set(calls.get() + 1);
+            table(pointer, size)
+        })
+        .expect("a read");
+        calls.get()
+    };
+    assert_eq!(read(&mut buffer, 256), 2, "a sizing call first");
+    let (capacity, words) = (buffer.capacity_bytes(), buffer.words.as_ptr());
+    for bytes in [256, 128, 200] {
+        assert_eq!(read(&mut buffer, bytes), 1, "{bytes}");
+        assert_eq!(buffer.capacity_bytes(), capacity, "{bytes}");
+        assert_eq!(buffer.words.as_ptr(), words, "{bytes}");
+        assert_eq!(buffer.len, usize::try_from(bytes).expect("len"));
+    }
+    assert_eq!(
+        read(&mut buffer, 512),
+        2,
+        "a larger table asks for more room"
+    );
+    assert!(buffer.capacity_bytes() >= 512);
+    assert_eq!(buffer.len, 512);
 }
 
 #[test]
-fn listener_rows_map_to_local_bind_owners() {
-    let mapped = map_tcp_listeners(&[tcp4_row(TCP_STATE_LISTEN, 4242, 1)]);
-    assert_eq!(mapped.len(), 1);
-    assert_eq!(
-        mapped[0].0,
-        (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 50_000)
-    );
-    assert_eq!(
-        mapped[0].1,
-        TcpSeen {
-            pid: 4242,
+fn a_row_is_a_connection_a_listener_or_neither() {
+    let local = (IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 50_000);
+    // State, owning process, and whether the row is a connection or a listener.
+    let rows = [
+        (5, 4242, true, false),
+        (TCP_STATE_LISTEN, 4242, false, true),
+        (5, 0, false, false),
+        (TCP_STATE_LISTEN, 0, false, false),
+    ];
+    for (state, pid, connection, listener) in rows {
+        let row = tcp4_row(state, pid, 1);
+        let socket = tcp_socket(&row);
+        assert_eq!(
+            socket.map(|socket| (socket.key.local_addr, socket.key.local_port, socket.pid)),
+            connection.then_some((local.0, local.1, pid)),
+            "state {state}, pid {pid}"
+        );
+        assert!(socket.is_none_or(|socket| socket.key.remote_port == 443));
+        let mut listeners = HashMap::new();
+        ingest_tcp_listeners(&[row], &mut listeners);
+        let owner = TcpSeen {
+            pid,
             created: 1,
             established: false,
-        }
-    );
-    assert!(map_tcp_listeners(&[tcp4_row(5, 4242, 1)]).is_empty());
-    assert!(map_tcp_listeners(&[tcp4_row(TCP_STATE_LISTEN, 0, 1)]).is_empty());
+        };
+        assert_eq!(
+            listeners.get(&local),
+            listener.then_some(&Some(owner)),
+            "state {state}, pid {pid}"
+        );
+    }
 }
 
 #[test]
 fn listener_fallback_rejects_events_before_creation_and_after_snapshot_expiry() {
     let row = tcp4_row(TCP_STATE_LISTEN, 4242, 100);
-    let key = map_tcp_rows(&[tcp4_row(5, 4242, 100)])[0].key;
-    let mut snapshot = TcpOwnerSnapshot {
-        valid_through: 200,
-        valid_until: 250,
-        ..TcpOwnerSnapshot::default()
-    };
+    let key = tcp_socket(&tcp4_row(5, 4242, 100))
+        .expect("a connection")
+        .key;
+    let mut snapshot = listening_until(250);
     ingest_tcp_listeners(&[row], &mut snapshot.listeners);
     assert!(
         snapshot.lookup(&key, 99).is_none(),
@@ -555,12 +646,10 @@ fn listener_fallback_rejects_events_before_creation_and_after_snapshot_expiry() 
 
 #[test]
 fn listener_fallback_rejects_missing_creation_time() {
-    let key = map_tcp_rows(&[tcp4_row(5, 4242, 100)])[0].key;
-    let mut snapshot = TcpOwnerSnapshot {
-        valid_through: 200,
-        valid_until: 250,
-        ..TcpOwnerSnapshot::default()
-    };
+    let key = tcp_socket(&tcp4_row(5, 4242, 100))
+        .expect("a connection")
+        .key;
+    let mut snapshot = listening_until(250);
     ingest_tcp_listeners(
         &[tcp4_row(TCP_STATE_LISTEN, 4242, 0)],
         &mut snapshot.listeners,
@@ -570,11 +659,7 @@ fn listener_fallback_rejects_missing_creation_time() {
 
 #[test]
 fn listener_fallback_attributes_inbound_when_the_tuple_is_absent() {
-    let mut snapshot = TcpOwnerSnapshot {
-        valid_through: 200,
-        valid_until: 250,
-        ..TcpOwnerSnapshot::default()
-    };
+    let mut snapshot = listening_until(250);
     insert_tcp_listener(
         &mut snapshot.listeners,
         (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 50_000),
@@ -609,6 +694,78 @@ fn listener_fallback_attributes_inbound_when_the_tuple_is_absent() {
     );
 }
 
+/// A listener bound to `[::]` without `IPV6_V6ONLY` accepts IPv4 too, so an IPv4 flow on
+/// its port is its when no IPv4 socket has the port (#28). An IPv4 wildcard comes first.
+#[test]
+fn listener_fallback_reaches_a_dual_stack_listener() {
+    let mut snapshot = listening_until(250);
+    let listen = |snapshot: &mut TcpOwnerSnapshot, address: IpAddr, pid| {
+        insert_tcp_listener(
+            &mut snapshot.listeners,
+            (address, 50_000),
+            TcpSeen {
+                pid,
+                created: 100,
+                established: false,
+            },
+        );
+    };
+    listen(&mut snapshot, IpAddr::V6(Ipv6Addr::UNSPECIFIED), 6);
+    let inbound = FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        local_port: 50_000,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
+        remote_port: 51_000,
+    };
+    let owner = |snapshot: &TcpOwnerSnapshot| snapshot.lookup(&inbound, 150).map(|owner| owner.pid);
+    assert_eq!(owner(&snapshot), Some(6));
+    listen(&mut snapshot, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 4_242);
+    assert_eq!(
+        owner(&snapshot),
+        Some(4_242),
+        "an IPv4 socket is the likelier owner"
+    );
+}
+
+/// The same for UDP: an IPv4 datagram reaches a `[::]` bind when no IPv4 bind has the port,
+/// and an IPv6 one never reaches `0.0.0.0` (#28).
+#[test]
+fn a_udp_bind_on_the_ipv6_wildcard_owns_ipv4_traffic() {
+    let wildcard = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    let mut live = HashMap::new();
+    live.insert(
+        (wildcard, 5_353),
+        UdpBind::Unique(OwnedUdpEndpoint {
+            local_addr: wildcard,
+            local_port: 5_353,
+            pid: 66,
+            created: 1,
+        }),
+    );
+    live.insert(
+        (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5_354),
+        UdpBind::Unique(OwnedUdpEndpoint {
+            local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            local_port: 5_354,
+            pid: 44,
+            created: 1,
+        }),
+    );
+    let mut snapshot = UdpOwnerSnapshot::default();
+    snapshot.repoll(&live, 200, Duration::ZERO);
+    let owner = |address: IpAddr, port| {
+        snapshot
+            .lookup(address, port, 150)
+            .map(|endpoint| endpoint.pid)
+    };
+    assert_eq!(
+        owner(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 5_353),
+        Some(66)
+    );
+    assert_eq!(owner("2001:db8::10".parse().expect("address"), 5_354), None);
+}
+
 #[test]
 fn exact_socket_owner_wins_over_a_listener_fallback() {
     let (mut snapshot, key) = tcp_owner_snapshot(100, 200);
@@ -628,11 +785,7 @@ fn exact_socket_owner_wins_over_a_listener_fallback() {
 
 #[test]
 fn ambiguous_listener_is_not_attributed() {
-    let mut snapshot = TcpOwnerSnapshot {
-        valid_through: 200,
-        valid_until: 250,
-        ..TcpOwnerSnapshot::default()
-    };
+    let mut snapshot = listening_until(250);
     let endpoint = (IpAddr::V4(Ipv4Addr::UNSPECIFIED), 50_000);
     insert_tcp_listener(
         &mut snapshot.listeners,
@@ -660,20 +813,6 @@ fn ambiguous_listener_is_not_attributed() {
         remote_port: 51_000,
     };
     assert!(snapshot.lookup(&inbound, 150).is_none());
-}
-
-#[test]
-fn a_reused_tuple_with_a_later_timestamp_yields_a_contradicting_cookie() {
-    let first = map_tcp_rows(&[tcp4_row(5, 4242, 133_000_000)])[0].cookie();
-    let second = map_tcp_rows(&[tcp4_row(5, 4243, 133_000_500)])[0].cookie();
-    assert!(first.contradicts(second));
-}
-
-#[test]
-fn an_unchanged_socket_yields_a_stable_cookie() {
-    let first = map_tcp_rows(&[tcp4_row(5, 4242, 133_000_000)])[0].cookie();
-    let again = map_tcp_rows(&[tcp4_row(5, 4242, 133_000_000)])[0].cookie();
-    assert!(!first.contradicts(again));
 }
 
 #[test]
@@ -716,31 +855,42 @@ fn live_table_returns_established_sockets_with_stable_cookies() {
 }
 
 #[test]
-fn buffers_satisfy_the_alignment_the_row_structs_require() {
-    let mut buffer = AlignedBuffer::new();
-    buffer.ensure(1000);
-    assert_eq!(
-        buffer.as_bytes().as_ptr() as usize % align_of::<MIB_TCPROW_OWNER_MODULE>(),
-        0
-    );
-}
-
-#[test]
-fn truncated_tables_yield_no_rows_instead_of_reading_out_of_bounds() {
+fn a_table_yields_the_rows_its_bytes_hold_and_no_more() {
     let header = std::mem::offset_of!(MIB_TCPTABLE_OWNER_MODULE, table);
-    // Claims 100 rows but carries none.
-    let mut buffer = AlignedBuffer::new();
-    buffer.ensure(header);
-    // SAFETY: the buffer owns at least `header` bytes.
-    unsafe {
+    let row = size_of::<MIB_TCPROW_OWNER_MODULE>();
+    // A table that claims 100 rows, read with room for `bytes`.
+    let claiming_100 = |bytes: usize| {
+        let mut buffer = AlignedBuffer::new();
+        buffer.ensure(bytes.max(header));
+        let mut first = [0; 8];
+        first[..4].copy_from_slice(&100_u32.to_ne_bytes());
+        buffer.words[0] = u64::from_ne_bytes(first);
+        buffer.len = bytes;
         buffer
-            .as_mut_ptr()
-            .copy_from(100_u32.to_ne_bytes().as_ptr(), 4);
+    };
+    for (bytes, rows) in [
+        (0, 0),
+        (header - 1, 0),
+        (header, 0),
+        (header + row - 1, 0),
+        (header + row, 1),
+        (header + 2 * row + 1, 2),
+        (header + 100 * row, 100),
+        (header + 101 * row, 100),
+    ] {
+        let buffer = claiming_100(bytes);
+        assert_eq!(
+            buffer.rows::<MIB_TCPROW_OWNER_MODULE>().len(),
+            rows,
+            "{bytes} bytes"
+        );
     }
-    // SAFETY: `AlignedBuffer` satisfies the row alignment; the bounds clamp is the
-    // behaviour under test.
-    let rows: &[MIB_TCPROW_OWNER_MODULE] = unsafe { table_rows(buffer.as_bytes(), header) };
-    assert!(rows.is_empty());
+    let mut beyond = claiming_100(header + row);
+    beyond.len = usize::MAX;
+    assert!(
+        beyond.rows::<MIB_TCPROW_OWNER_MODULE>().len() <= beyond.capacity_bytes() / row,
+        "a length past the buffer is cut to it"
+    );
 }
 
 #[test]
@@ -804,7 +954,7 @@ fn conflicting_udp_binds_are_ambiguous_instead_of_last_write() {
         Some(&UdpBind::Ambiguous)
     );
     let mut snapshot = UdpOwnerSnapshot::default();
-    snapshot.fill_from(&map, 200, Duration::ZERO);
+    snapshot.repoll(&map, 200, Duration::ZERO);
     assert!(
         snapshot
             .lookup(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 53, 150)
@@ -828,7 +978,7 @@ fn ambiguous_exact_bind_does_not_fall_back_to_a_wildcard_owner() {
         }),
     );
     let mut snapshot = UdpOwnerSnapshot::default();
-    snapshot.fill_from(&live, 200, Duration::ZERO);
+    snapshot.repoll(&live, 200, Duration::ZERO);
     assert!(
         snapshot.lookup(specific, 53, 150).is_none(),
         "an ambiguous exact bind must not inherit a wildcard owner"
@@ -866,7 +1016,7 @@ fn udp_validity_is_bounded_and_closed_generations_stay_strict() {
         let live = HashMap::from([(endpoint.key(), UdpBind::Unique(endpoint))]);
         let mut snapshot = UdpOwnerSnapshot::default();
         let interval = Duration::from_nanos(5_000);
-        snapshot.fill_from(&live, 200, interval);
+        snapshot.repoll(&live, 200, interval);
         for address in [addr, local] {
             assert!(snapshot.lookup(address, endpoint.local_port, 250).is_some());
             assert!(snapshot.lookup(address, endpoint.local_port, 251).is_none());
@@ -877,7 +1027,7 @@ fn udp_validity_is_bounded_and_closed_generations_stay_strict() {
             created: 300,
             ..endpoint
         };
-        snapshot.fill_from(
+        snapshot.repoll(
             &HashMap::from([(endpoint.key(), UdpBind::Unique(replacement))]),
             350,
             interval,
@@ -896,50 +1046,11 @@ fn udp_validity_is_bounded_and_closed_generations_stay_strict() {
                 .pid,
             42
         );
-        snapshot.fill_from(&HashMap::new(), 450, interval);
+        snapshot.repoll(&HashMap::new(), 450, interval);
         assert!(snapshot.lookup(local, endpoint.local_port, 451).is_none());
-        snapshot.fill_from(&live, i64::MAX - 1, interval);
-        assert_eq!(snapshot.valid_until, i64::MAX);
+        snapshot.repoll(&live, i64::MAX - 1, interval);
+        assert_eq!(snapshot.binds.valid_until, i64::MAX);
     }
-}
-
-#[test]
-fn udp_rebind_cookie_splits_before_new_bytes_are_charged() {
-    let old = udp_endpoint(42, 100);
-    let new = udp_endpoint(99, 300);
-    let key = FlowKey {
-        protocol: Protocol::Udp,
-        local_addr: old.local_addr,
-        local_port: old.local_port,
-        remote_addr: "198.51.100.1".parse().unwrap(),
-        remote_port: 9999,
-    };
-    let mut table = netmetrics_core::FlowTable::new(4);
-    table.add_attributed_bytes_ref(
-        key,
-        old.pid,
-        None,
-        netmetrics_core::ByteDelta {
-            sent: 1,
-            received: 0,
-        },
-        1,
-        Some(old.cookie()),
-    );
-    let outcome = table.add_attributed_bytes_ref(
-        key,
-        new.pid,
-        None,
-        netmetrics_core::ByteDelta {
-            sent: 2,
-            received: 0,
-        },
-        2,
-        Some(new.cookie()),
-    );
-    assert_eq!(outcome.superseded.unwrap().bytes_sent, 1);
-    assert_eq!(table.get(&key).unwrap().meta.pid, 99);
-    assert_eq!(table.get(&key).unwrap().bytes_sent, 2);
 }
 
 #[test]
@@ -954,113 +1065,6 @@ fn identical_udp_rows_stay_unique() {
 }
 
 #[test]
-fn udp_owner_snapshot_requires_event_within_observed_bind_lifetime() {
-    let endpoint = udp_endpoint(4242, 100);
-    let mut live = HashMap::new();
-    live.insert(endpoint.key(), UdpBind::Unique(endpoint));
-    let mut snapshot = UdpOwnerSnapshot::default();
-    snapshot.fill_from(&live, 200, Duration::ZERO);
-
-    assert!(
-        snapshot
-            .lookup(endpoint.local_addr, endpoint.local_port, 150)
-            .is_some()
-    );
-    assert!(
-        snapshot
-            .lookup(endpoint.local_addr, endpoint.local_port, 99)
-            .is_none(),
-        "event predates bind"
-    );
-    assert!(
-        snapshot
-            .lookup(endpoint.local_addr, endpoint.local_port, 201)
-            .is_none(),
-        "event is newer than the table observation"
-    );
-}
-
-#[test]
-fn disappeared_udp_owner_still_pins_pid_within_grace() {
-    let t0 = Instant::now();
-    let endpoint = udp_endpoint(4242, 10);
-    let mut live = HashMap::new();
-    live.insert(endpoint.key(), UdpBind::Unique(endpoint));
-    let mut snapshot = UdpOwnerSnapshot::default();
-    snapshot.fill_from_at(&live, 200, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-    snapshot.fill_from_at(&HashMap::new(), 300, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-
-    assert_eq!(
-        snapshot
-            .lookup(endpoint.local_addr, endpoint.local_port, 250)
-            .map(|owner| owner.pid),
-        Some(4242)
-    );
-}
-
-#[test]
-fn closed_udp_owner_does_not_pin_an_event_after_disappearance() {
-    let t0 = Instant::now();
-    let endpoint = udp_endpoint(4242, 100);
-    let mut live = HashMap::new();
-    live.insert(endpoint.key(), UdpBind::Unique(endpoint));
-    let mut snapshot = UdpOwnerSnapshot::default();
-    snapshot.fill_from_at(&live, 200, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-    snapshot.fill_from_at(&HashMap::new(), 300, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-
-    assert!(
-        snapshot
-            .lookup(endpoint.local_addr, endpoint.local_port, 301)
-            .is_none(),
-        "an event newer than the disappearance observation belongs to an unknown or reused bind"
-    );
-}
-
-#[test]
-fn closed_udp_owner_does_not_pin_an_event_before_creation() {
-    let t0 = Instant::now();
-    let endpoint = udp_endpoint(4242, 100);
-    let mut live = HashMap::new();
-    live.insert(endpoint.key(), UdpBind::Unique(endpoint));
-    let mut snapshot = UdpOwnerSnapshot::default();
-    snapshot.fill_from_at(&live, 200, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-    snapshot.fill_from_at(&HashMap::new(), 300, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-
-    assert!(
-        snapshot
-            .lookup(endpoint.local_addr, endpoint.local_port, 99)
-            .is_none(),
-        "an event predating the retained bind cannot belong to it"
-    );
-}
-
-#[test]
-fn reused_udp_bind_uses_live_owner_for_new_events_and_closed_owner_for_old() {
-    let t0 = Instant::now();
-    let old = udp_endpoint(4242, 100);
-    let new = udp_endpoint(8484, 500);
-    let mut live = HashMap::new();
-    live.insert(old.key(), UdpBind::Unique(old));
-    let mut snapshot = UdpOwnerSnapshot::default();
-    snapshot.fill_from_at(&live, 200, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-    live.insert(new.key(), UdpBind::Unique(new));
-    snapshot.fill_from_at(&live, 600, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-
-    assert_eq!(
-        snapshot
-            .lookup(new.local_addr, new.local_port, 550)
-            .map(|owner| owner.pid),
-        Some(8484)
-    );
-    assert_eq!(
-        snapshot
-            .lookup(old.local_addr, old.local_port, 150)
-            .map(|owner| owner.pid),
-        Some(4242)
-    );
-}
-
-#[test]
 fn newest_closed_udp_generation_replaces_the_older_one() {
     let t0 = Instant::now();
     let old = udp_endpoint(4242, 100);
@@ -1068,10 +1072,10 @@ fn newest_closed_udp_generation_replaces_the_older_one() {
     let mut live = HashMap::new();
     live.insert(old.key(), UdpBind::Unique(old));
     let mut snapshot = UdpOwnerSnapshot::default();
-    snapshot.fill_from_at(&live, 200, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
+    snapshot.repoll_at(&live, 200, t0, Duration::ZERO);
     live.insert(new.key(), UdpBind::Unique(new));
-    snapshot.fill_from_at(&live, 600, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-    snapshot.fill_from_at(&HashMap::new(), 700, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
+    snapshot.repoll_at(&live, 600, t0, Duration::ZERO);
+    snapshot.repoll_at(&HashMap::new(), 700, t0, Duration::ZERO);
 
     assert_eq!(
         snapshot
@@ -1081,95 +1085,198 @@ fn newest_closed_udp_generation_replaces_the_older_one() {
     );
 }
 
-#[test]
-fn expired_closed_udp_owner_does_not_pin() {
-    let t0 = Instant::now();
-    let endpoint = udp_endpoint(4242, 10);
-    let mut live = HashMap::new();
-    live.insert(endpoint.key(), UdpBind::Unique(endpoint));
-    let mut snapshot = UdpOwnerSnapshot::default();
-    snapshot.fill_from_at(&live, 200, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-    snapshot.fill_from_at(&HashMap::new(), 300, t0, CLOSED_OWNER_GRACE, Duration::ZERO);
-    snapshot.fill_from_at(
-        &HashMap::new(),
-        400,
-        t0 + CLOSED_OWNER_GRACE + Duration::from_millis(1),
-        CLOSED_OWNER_GRACE,
-        Duration::ZERO,
-    );
+fn cached_count(count: u32, sampled_at: Instant) -> CachedTcpCount {
+    CachedTcpCount { count, sampled_at }
+}
 
+#[test]
+fn a_tcp_count_is_reused_while_fresh_and_kept_as_stale_when_a_read_fails() {
+    let now = Instant::now();
+    let fresh = Some(cached_count(7, now));
+    let old = now
+        .checked_sub(TCP_COUNT_TTL + Duration::from_secs(1))
+        .map(|sampled_at| cached_count(7, sampled_at));
+    assert!(old.is_some(), "a clock that reaches back past the TTL");
+    let read = |count: u32| move || Ok::<_, String>(count);
+    let fails = || Err::<u32, _>("access denied".to_owned());
+
+    let fresh_read = resolve_tcp_socket_count(fresh, now, TCP_COUNT_TTL, || {
+        panic!("fresh cache must not walk OWNER_PID")
+    });
+    let cases = [
+        (fresh_read, (SocketCount::fresh(7), None), "fresh cache"),
+        (
+            resolve_tcp_socket_count(old, now, TCP_COUNT_TTL, read(11)),
+            (SocketCount::fresh(11), Some(11)),
+            "stale cache, read",
+        ),
+        (
+            resolve_tcp_socket_count(old, now, TCP_COUNT_TTL, fails),
+            (SocketCount::stale(7), None),
+            "stale cache, failed read",
+        ),
+        (
+            resolve_tcp_socket_count(None, now, TCP_COUNT_TTL, read(4)),
+            (SocketCount::fresh(4), Some(4)),
+            "no cache, read",
+        ),
+        (
+            resolve_tcp_socket_count(None, now, TCP_COUNT_TTL, fails),
+            (SocketCount::UNAVAILABLE, None),
+            "no cache, failed read",
+        ),
+    ];
+    for (resolved, expected, case) in cases {
+        assert_eq!(resolved, expected, "{case}");
+    }
+}
+
+/// A TCP owner of `port` on a fixed tuple, created at `created`.
+fn tcp_seen_on(port: u16, created: i64) -> (FlowKey, TcpSeen) {
+    let key = FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        local_port: port,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        remote_port: 443,
+    };
+    let seen = TcpSeen {
+        pid: 4242,
+        created,
+        established: true,
+    };
+    (key, seen)
+}
+
+/// A closed owner matches events from its creation to the poll that missed it, at later
+/// polls too, until its grace ends.
+#[test]
+fn closed_owners_outlive_later_polls_until_their_grace_ends() {
+    let t0 = Instant::now();
+    let grace_ends = t0 + CLOSED_OWNER_GRACE;
+    let just_before = t0 + CLOSED_OWNER_GRACE.saturating_sub(Duration::from_millis(1));
+
+    let (key, seen) = tcp_seen_on(1, 100);
+    let mut tcp = TcpOwnerSnapshot::default();
+    tcp.repoll_at(&HashMap::from([(key, seen)]), 200, t0, Duration::ZERO);
+    tcp.repoll_at(&HashMap::new(), 300, t0, Duration::ZERO);
+    tcp.repoll_at(&HashMap::new(), 400, just_before, Duration::ZERO);
+    for (event, pid) in [
+        (99, None),
+        (100, Some(4242)),
+        (300, Some(4242)),
+        (301, None),
+    ] {
+        assert_eq!(
+            tcp.lookup(&key, event).map(|owner| owner.pid),
+            pid,
+            "{event}"
+        );
+    }
+    tcp.repoll_at(&HashMap::new(), 500, grace_ends, Duration::ZERO);
+    assert!(tcp.lookup(&key, 250).is_none(), "its grace has ended");
+
+    let endpoint = udp_endpoint(4242, 100);
+    let mut udp = UdpOwnerSnapshot::default();
+    let live = HashMap::from([(endpoint.key(), UdpBind::Unique(endpoint))]);
+    udp.repoll_at(&live, 200, t0, Duration::ZERO);
+    udp.repoll_at(&HashMap::new(), 300, t0, Duration::ZERO);
+    udp.repoll_at(&HashMap::new(), 400, just_before, Duration::ZERO);
+    let (address, port) = endpoint.key();
+    for (event, owner) in [
+        (99, None),
+        (100, Some(endpoint)),
+        (300, Some(endpoint)),
+        (301, None),
+    ] {
+        assert_eq!(udp.lookup(address, port, event), owner, "{event}");
+    }
+    udp.repoll_at(&HashMap::new(), 500, grace_ends, Duration::ZERO);
     assert!(
-        snapshot
-            .lookup(endpoint.local_addr, endpoint.local_port, 250)
-            .is_none()
+        udp.lookup(address, port, 250).is_none(),
+        "its grace has ended"
     );
 }
 
-fn cached_count(count: u32, sampled_at: Instant) -> CachedTcpCount {
-    CachedTcpCount {
-        sample: SocketCountSample {
-            count,
-            sampled_at_ms: 0,
-        },
-        sampled_at,
+#[test]
+fn at_the_closed_owner_bound_the_ones_whose_grace_ends_first_are_dropped() {
+    let t0 = Instant::now();
+    let grace = CLOSED_OWNER_GRACE;
+    let bound = u16::try_from(MAX_CLOSED_OWNERS).expect("ports");
+    // Ports 1 to the bound are closed already, each with a grace that ends a millisecond
+    // after the last one's. The two ports above the bound close later than all of them.
+    let keep_until = |port: u16| t0 + grace + Duration::from_millis(u64::from(port));
+    let later = t0 + Duration::from_millis(u64::from(bound) + 5);
+    let closing = [bound + 1, bound + 2];
+
+    let mut tcp = TcpOwnerSnapshot::default();
+    let live = closing.map(|port| tcp_seen_on(port, 100));
+    tcp.repoll_at(&HashMap::from(live), 200, t0, Duration::ZERO);
+    for port in 1..=bound {
+        let (key, seen) = tcp_seen_on(port, 100);
+        let closed = Closed {
+            owner: seen,
+            valid_through: 200,
+            keep_until: keep_until(port),
+        };
+        tcp.owners.closed.insert(key, closed);
+    }
+    tcp.repoll_at(&HashMap::new(), 300, later, Duration::ZERO);
+    assert_eq!(tcp.owners.closed.len(), MAX_CLOSED_OWNERS);
+    for port in 1..=bound + 2 {
+        let (key, _) = tcp_seen_on(port, 100);
+        assert_eq!(tcp.lookup(&key, 150).is_some(), port > 2, "TCP port {port}");
+    }
+
+    let on = |port| OwnedUdpEndpoint {
+        local_port: port,
+        ..udp_endpoint(4242, 100)
+    };
+    let mut udp = UdpOwnerSnapshot::default();
+    let live = closing.map(|port| (on(port).key(), UdpBind::Unique(on(port))));
+    udp.repoll_at(&HashMap::from(live), 200, t0, Duration::ZERO);
+    for port in 1..=bound {
+        let closed = Closed {
+            owner: on(port),
+            valid_through: 200,
+            keep_until: keep_until(port),
+        };
+        udp.binds.closed.insert(on(port).key(), closed);
+    }
+    udp.repoll_at(&HashMap::new(), 300, later, Duration::ZERO);
+    assert_eq!(udp.binds.closed.len(), MAX_CLOSED_OWNERS);
+    for port in 1..=bound + 2 {
+        let (address, port_number) = on(port).key();
+        assert_eq!(
+            udp.lookup(address, port_number, 150).is_some(),
+            port > 2,
+            "UDP port {port}"
+        );
     }
 }
 
 #[test]
-fn fresh_tcp_count_is_returned_without_walking_the_table() {
-    let now = Instant::now();
-    let (count, refresh) =
-        resolve_tcp_socket_count(Some(cached_count(7, now)), now, TCP_COUNT_TTL, || {
-            panic!("fresh cache must not walk OWNER_PID")
-        });
-    assert_eq!(count, SocketCount::fresh(7));
-    assert_eq!(refresh, None);
-}
+fn a_published_snapshot_is_filled_again_once_no_reader_holds_it() {
+    let first = Vec::<u32>::with_capacity(64);
+    let first_buffer = first.as_ptr();
+    let slot = ArcSwap::from_pointee(first);
+    let mut spare = None;
+    let fill = |next: &mut Vec<u32>, previous: &Vec<u32>| {
+        next.clone_from(previous);
+        next.push(1);
+    };
 
-#[test]
-fn stale_tcp_count_uses_the_independent_table_reader() {
-    let now = Instant::now();
-    let sampled_at = now
-        .checked_sub(TCP_COUNT_TTL + Duration::from_secs(1))
-        .expect("ttl");
-    let (count, refresh) = resolve_tcp_socket_count(
-        Some(cached_count(7, sampled_at)),
-        now,
-        TCP_COUNT_TTL,
-        || Ok(11),
-    );
-    assert_eq!(count, SocketCount::fresh(11));
-    assert_eq!(refresh, Some(11));
-}
+    publish(&slot, &mut spare, fill);
+    assert_eq!(**slot.load(), [1]);
+    assert_eq!(spare.as_ref().map(Vec::as_ptr), Some(first_buffer));
 
-#[test]
-fn stale_tcp_count_keeps_last_known_when_the_reader_fails() {
-    let now = Instant::now();
-    let sampled_at = now
-        .checked_sub(TCP_COUNT_TTL + Duration::from_secs(1))
-        .expect("ttl");
-    let (count, refresh) = resolve_tcp_socket_count(
-        Some(cached_count(7, sampled_at)),
-        now,
-        TCP_COUNT_TTL,
-        || Err("access denied".into()),
-    );
-    assert_eq!(count, SocketCount::stale(7));
-    assert_eq!(refresh, None);
-}
+    publish(&slot, &mut spare, fill);
+    assert_eq!(**slot.load(), [1, 1]);
+    assert_eq!(slot.load().as_ptr(), first_buffer, "the spare was filled");
 
-#[test]
-fn missing_tcp_count_is_none_when_the_reader_fails() {
-    let (count, refresh) = resolve_tcp_socket_count(None, Instant::now(), TCP_COUNT_TTL, || {
-        Err("access denied".into())
-    });
-    assert_eq!(count, SocketCount::UNAVAILABLE);
-    assert_eq!(refresh, None);
-}
-
-#[test]
-fn missing_tcp_count_stores_a_successful_walk() {
-    let (count, refresh) = resolve_tcp_socket_count(None, Instant::now(), TCP_COUNT_TTL, || Ok(4));
-    assert_eq!(count, SocketCount::fresh(4));
-    assert_eq!(refresh, Some(4));
+    let reader = slot.load_full();
+    publish(&slot, &mut spare, fill);
+    assert_eq!(**slot.load(), [1, 1, 1]);
+    assert!(spare.is_none(), "a snapshot a reader holds is not reused");
+    drop(reader);
 }

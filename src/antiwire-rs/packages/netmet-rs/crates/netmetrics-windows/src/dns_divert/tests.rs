@@ -1,19 +1,31 @@
-use super::nat::{NAT_RETENTION, NatTable, OriginalKey, PortReservation};
+use super::nat::{NAT_CAPACITY, NAT_RETENTION, NatTable, OriginalKey, PortReservation};
 use super::packet::{
     PacketView, Redirect, bound_address_covers, interface_indices, owned_by_us, redirect_packet,
     stub_for,
 };
 use super::*;
+use netmetrics_core::endpoint_owner::SocketClaim;
 use socket2::{Domain, Socket, Type};
+use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
+use std::sync::mpsc;
+use std::thread;
 
+/// Held by every test that reserves alias ports or installs the divert. `NatTable` starts
+/// at the same port each time, so two tables reserving at once take each other's ports.
 static DIVERT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    DIVERT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 struct TestNat;
 
 impl Drop for TestNat {
     fn drop(&mut self) {
-        *active_nat().lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *active_nat() = None;
     }
 }
 
@@ -65,6 +77,7 @@ fn address(outbound: bool, loopback: bool, if_idx: u32) -> DivertAddress {
 
 #[test]
 fn bypassed_query_is_aimed_at_the_stub_and_the_reply_restores_the_server() {
+    let _serial = serial();
     let mut nat = NatTable::default();
     let now = Instant::now();
     let mut query = udp_query();
@@ -112,6 +125,44 @@ fn unreadable_outbound_dns_is_dropped_rather_than_sent_unfiltered() {
     assert_eq!(
         handle_packet(&mut fragment, &mut addr, 0, Instant::now()),
         Verdict::Drop
+    );
+}
+
+#[test]
+fn a_packet_cut_short_is_unreadable_and_bytes_after_it_change_nothing() {
+    for query in [udp_query(), ipv6_udp_query_with_destination_options()] {
+        for len in 0..query.len() {
+            assert!(PacketView::parse(&query[..len]).is_none(), "cut to {len}");
+        }
+        let ports = |packet: &[u8]| {
+            let view = PacketView::parse(packet).expect("readable packet");
+            (view.src_port, view.dst_port, view.transport_offset)
+        };
+        let mut longer = query.clone();
+        longer.extend([0xff; 16]);
+        assert_eq!(ports(&longer), ports(&query));
+        assert_eq!(ports(&query).0, 50_000);
+    }
+}
+
+/// The view is of the whole query, and the packet handed over with it ends inside the
+/// ports.
+#[test]
+fn a_rewrite_that_does_not_fit_the_packet_is_refused() {
+    let _serial = serial();
+    let query = udp_query();
+    let view = PacketView::parse(&query).expect("readable packet");
+    let mut cut = query[..21].to_vec();
+    assert_eq!(
+        redirect_packet(
+            &mut cut,
+            &view,
+            &mut address(true, false, 1),
+            &mut NatTable::default(),
+            false,
+            Instant::now()
+        ),
+        Redirect::Unredirectable
     );
 }
 
@@ -182,14 +233,16 @@ fn the_flow_listener_answers_ownership_without_a_socket_table_read() {
     let established = Instant::now();
     feed.received(
         established,
-        Some((
-            Protocol::Udp,
-            LocalEndpoint {
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint: LocalEndpoint {
                 address: view.src,
                 port,
             },
-            our_pid,
-        )),
+            pid: our_pid,
+            cookie: None,
+            start_key: 0,
+        }),
         established,
     );
     let sent = Instant::now();
@@ -225,8 +278,28 @@ fn a_system_flow_owner_defers_to_the_socket_table() {
     let sent = Instant::now();
     let established = sent.checked_sub(Duration::from_millis(10)).expect("past");
     let echoed = sent.checked_sub(Duration::from_millis(5)).expect("past");
-    feed.received(established, Some((Protocol::Udp, endpoint, our_pid)), sent);
-    feed.received(echoed, Some((Protocol::Udp, endpoint, SYSTEM_PID)), sent);
+    feed.received(
+        established,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint,
+            pid: our_pid,
+            cookie: None,
+            start_key: 0,
+        }),
+        sent,
+    );
+    feed.received(
+        echoed,
+        Some(SocketClaim {
+            protocol: Protocol::Udp,
+            endpoint,
+            pid: SYSTEM_PID,
+            cookie: None,
+            start_key: 0,
+        }),
+        sent,
+    );
     feed.received(sent + Duration::from_millis(1), None, sent);
     let owner = owned_by_us(&view, our_pid, sent);
     withdraw(&feed);
@@ -235,25 +308,36 @@ fn a_system_flow_owner_defers_to_the_socket_table() {
 }
 
 #[test]
-fn wildcard_bind_covers_the_interface_address_chosen_for_the_packet() {
-    let iface = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
-    assert!(bound_address_covers(iface, iface));
-    assert!(bound_address_covers(
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        iface
-    ));
-    assert!(bound_address_covers(
-        IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-        iface
-    ));
-    assert!(!bound_address_covers(
-        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
-        iface
-    ));
-    assert!(!bound_address_covers(
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(Ipv6Addr::LOCALHOST)
-    ));
+fn a_bind_covers_its_own_address_and_a_wildcard_bind_what_it_receives() {
+    let [iface, other, any4, v6, any6, mapped, mapped_any] = [
+        "192.0.2.10",
+        "192.0.2.11",
+        "0.0.0.0",
+        "2001:db8::10",
+        "::",
+        "::ffff:192.0.2.10",
+        "::ffff:0.0.0.0",
+    ]
+    .map(|address| address.parse::<IpAddr>().expect("address"));
+    // Each bind, and the packet sources it covers besides its own address. `::` is listed
+    // for a dual-stack socket, whose IPv4 packets carry the interface address.
+    let binds = [
+        (any4, vec![iface, other]),
+        (any6, vec![iface, other, any4, v6, mapped, mapped_any]),
+        (iface, vec![]),
+        (v6, vec![]),
+        (mapped, vec![]),
+        (mapped_any, vec![]),
+    ];
+    for (bound, covered) in binds {
+        for source in [iface, other, any4, v6, any6, mapped, mapped_any] {
+            assert_eq!(
+                bound_address_covers(bound, source),
+                bound == source || covered.contains(&source),
+                "a socket bound to {bound}, a packet from {source}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -274,6 +358,7 @@ fn traffic_already_at_the_stub_is_left_alone() {
 
 #[test]
 fn one_client_port_can_query_two_resolvers_without_reply_source_collision() {
+    let _serial = serial();
     let mut nat = NatTable::default();
     let now = Instant::now();
     let mut first = udp_query();
@@ -321,6 +406,7 @@ fn one_client_port_can_query_two_resolvers_without_reply_source_collision() {
 
 #[test]
 fn redirect_origins_are_scoped_and_release_reserved_ports_on_expiry() {
+    let _serial = serial();
     let now = Instant::now();
     for (protocol, tcp) in [(Protocol::Udp, false), (Protocol::Tcp, true)] {
         for client in [
@@ -414,6 +500,7 @@ fn redirect_origins_are_scoped_and_release_reserved_ports_on_expiry() {
 
 #[test]
 fn redirect_alias_does_not_claim_an_existing_wildcard_client_port() {
+    let _serial = serial();
     let client = UdpSocket::bind("0.0.0.0:0").expect("bind direct stub client");
     let client_port = client.local_addr().expect("client port").port();
     let mut nat = NatTable::with_next_port(client_port);
@@ -436,15 +523,137 @@ fn redirect_alias_does_not_claim_an_existing_wildcard_client_port() {
     );
 }
 
+/// Opening the handle can take minutes, when the package has to be downloaded first, and
+/// the DNS listener asks for the origin of every query it receives meanwhile.
+#[test]
+fn a_query_origin_is_answered_while_the_divert_is_still_opening() {
+    let _serial = serial();
+    let (opening, is_opening) = mpsc::channel();
+    let (finish, finished) = mpsc::channel::<()>();
+    let install = thread::spawn(move || {
+        install_with(
+            move || {
+                opening.send(()).expect("the test waits for the open");
+                let _ = finished.recv();
+                Err(DivertError::lasting("the test opens no driver"))
+            },
+            Box::new(|_| {}),
+        )
+        .map(drop)
+    });
+    is_opening
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the install reached its open");
+
+    let (answer, answered) = mpsc::channel();
+    let lookup = thread::spawn(move || {
+        let stub_client = LocalEndpoint {
+            address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port: 50_000,
+        };
+        let _ = answer.send(original_endpoint(Protocol::Udp, stub_client));
+    });
+    let origin = answered.recv_timeout(Duration::from_secs(5));
+    finish.send(()).expect("the open is still waiting");
+    lookup.join().expect("lookup");
+
+    assert_eq!(
+        install.join().expect("install"),
+        Err("the test opens no driver".to_owned())
+    );
+    assert_eq!(origin, Ok(None), "the lookup waited for the open to finish");
+}
+
+/// `WinDivert` turned off, and a driver that refuses this process, fail the same way at
+/// every attempt.
+#[test]
+fn a_reopen_that_cannot_pass_is_tried_once() {
+    let refusals: [fn() -> DivertError; 2] = [DivertError::turned_off, || {
+        DivertError::lasting("WinDivertOpen failed: access is denied")
+    }];
+    for refusal in refusals {
+        let supervisor = Supervisor::default();
+        let attempts = Cell::new(0_u32);
+        let reported = RefCell::new(Vec::new());
+        let reopened = reopen(
+            &supervisor,
+            &mut RetrySchedule::new(Duration::from_millis(1), Duration::from_millis(4)),
+            || {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 3 {
+                    // Ends a supervisor that keeps trying, so that this test ends too.
+                    supervisor.lock().stopping = true;
+                }
+                Err::<(), _>(refusal())
+            },
+            &|event| reported.borrow_mut().push(event),
+        );
+        assert_eq!(reopened, None);
+        assert_eq!(attempts.get(), 1, "{}", refusal());
+        assert_eq!(
+            reported.into_inner(),
+            [DivertEvent::RestoreFailed(format!(
+                "WinDivert could not reopen, and it is not tried again: {}",
+                refusal()
+            ))]
+        );
+    }
+}
+
+/// A failure that can pass, as when the package's site cannot be reached, is tried
+/// again, after a wait twice as long as the last.
+#[test]
+fn a_reopen_that_can_pass_is_tried_until_it_opens() {
+    let supervisor = Supervisor::default();
+    let attempts = Cell::new(0_u32);
+    let reported = RefCell::new(Vec::new());
+    let mut retry = RetrySchedule::new(Duration::from_millis(1), Duration::from_secs(1));
+    let reopened = reopen(
+        &supervisor,
+        &mut retry,
+        || {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() < 3 {
+                Err(DivertError::passing("the site cannot be reached"))
+            } else {
+                Ok(attempts.get())
+            }
+        },
+        &|event| reported.borrow_mut().push(event),
+    );
+    assert_eq!(reopened, Some(3));
+    let failed =
+        DivertEvent::RestoreFailed("WinDivert could not reopen: the site cannot be reached".into());
+    assert_eq!(reported.into_inner(), [failed.clone(), failed]);
+    assert_eq!(
+        retry.next_delay(),
+        Duration::from_millis(8),
+        "it waited three times, each wait twice the last"
+    );
+}
+
+/// Bypassing DNS is unfiltered while the reader is closed, so a reader that keeps failing
+/// to reopen is tried again at least once a minute, not on the hourly schedule of the
+/// FLOW listener.
+#[test]
+fn a_reopen_waits_a_second_at_first_and_a_minute_at_most() {
+    let mut retry = reopen_schedule();
+    assert_eq!(retry.next_delay(), Duration::from_secs(1));
+    assert_eq!(retry.next_delay(), Duration::from_secs(2));
+    let waits: Vec<_> = std::iter::repeat_with(|| retry.next_delay())
+        .take(64)
+        .collect();
+    assert_eq!(waits.iter().max(), Some(&Duration::from_secs(60)));
+    assert_eq!(waits.last(), Some(&Duration::from_secs(60)));
+}
+
 #[test]
 #[ignore = "reads live Windows socket owners and binds an adapter socket; run elevated"]
 fn redirected_udp_query_retains_the_real_socket_owner() {
     use netmetrics_core::{LocalEndpoint, Protocol};
     use std::net::UdpSocket;
 
-    let _guard = DIVERT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _serial = serial();
 
     // UDP connect chooses a route without sending traffic. Bind explicitly to
     // that adapter: a wildcard bind would hide the address lost by redirection.
@@ -459,7 +668,7 @@ fn redirected_udp_query_retains_the_real_socket_owner() {
     drop(route);
     let client = UdpSocket::bind((adapter, 0)).expect("bind real adapter DNS client");
     let original = client.local_addr().expect("client endpoint");
-    let owners = crate::owner_module::socket_owner_snapshot();
+    let owners = crate::owner_module::socket_owner_scan(None).owners;
     let original_owner = owners.local_endpoint_owner(
         Protocol::Udp,
         LocalEndpoint {
@@ -486,7 +695,7 @@ fn redirected_udp_query_retains_the_real_socket_owner() {
             ) == netmetrics_core::Ownership::NotFound
         })
         .expect("an unused redirected source port");
-    *active_nat().lock().expect("active NAT") = Some(NatTable::with_next_port(alias_port));
+    *active_nat() = Some(NatTable::with_next_port(alias_port));
     let _cleanup = TestNat;
     let mut query = udp_query();
     query[12..16].copy_from_slice(&adapter.octets());
@@ -512,7 +721,7 @@ fn redirected_udp_query_retains_the_real_socket_owner() {
             port: original.port()
         }
     );
-    let owners_after_redirect = crate::owner_module::socket_owner_snapshot();
+    let owners_after_redirect = crate::owner_module::socket_owner_scan(None).owners;
     let redirected_owner =
         owners_after_redirect.local_endpoint_owner(Protocol::Udp, recovered_endpoint);
     eprintln!(
@@ -532,9 +741,7 @@ fn live_bypassed_udp_query_reaches_stub_and_reply_keeps_original_resolver() {
     use std::net::UdpSocket;
     use std::process::Command;
 
-    let _guard = DIVERT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _serial = serial();
 
     let _windivert = crate::windivert_opt_in::testing::allowed();
     let stub = UdpSocket::bind("127.0.0.1:53").expect("bind test DNS stub");
@@ -575,8 +782,9 @@ fn live_bypassed_udp_query_reaches_stub_and_reply_keeps_original_resolver() {
         },
     )
     .expect("divert preserves the DNS client's original endpoint");
-    let owner =
-        crate::owner_module::socket_owner_snapshot().local_endpoint_owner(Protocol::Udp, origin);
+    let owner = crate::owner_module::socket_owner_scan(None)
+        .owners
+        .local_endpoint_owner(Protocol::Udp, origin);
     assert_eq!(
         owner,
         netmetrics_core::Ownership::Resolved(child.id()),
@@ -593,11 +801,11 @@ fn live_bypassed_udp_query_reaches_stub_and_reply_keeps_original_resolver() {
             .success()
     );
     divert.disable();
-    assert!(active_nat().lock().expect("active NAT").is_none());
+    assert!(active_nat().is_none());
     let replacement =
         install(Box::new(|_| {})).expect("reinstall while disabled handle is retained");
     drop(divert);
-    assert!(active_nat().lock().expect("active NAT").is_some());
+    assert!(active_nat().is_some());
     drop(replacement);
 }
 
@@ -608,9 +816,7 @@ fn live_bypassed_tcp_query_reaches_stub_and_reply_keeps_original_resolver() {
     use std::net::TcpListener;
     use std::process::Command;
 
-    let _guard = DIVERT_TEST_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let _serial = serial();
 
     let _windivert = crate::windivert_opt_in::testing::allowed();
     let stub = TcpListener::bind("127.0.0.1:53").expect("bind test DNS stub");
@@ -657,8 +863,9 @@ fn live_bypassed_tcp_query_reaches_stub_and_reply_keeps_original_resolver() {
         },
     )
     .expect("divert preserves the TCP client's original endpoint");
-    let owner =
-        crate::owner_module::socket_owner_snapshot().local_endpoint_owner(Protocol::Tcp, origin);
+    let owner = crate::owner_module::socket_owner_scan(None)
+        .owners
+        .local_endpoint_owner(Protocol::Tcp, origin);
     assert_eq!(
         owner,
         netmetrics_core::Ownership::Resolved(child.id()),
@@ -674,4 +881,90 @@ fn live_bypassed_tcp_query_reaches_stub_and_reply_keeps_original_resolver() {
             .status
             .success()
     );
+}
+
+/// The redirect of a UDP query from `port` on a documentation address.
+fn query_from(port: u16) -> OriginalKey {
+    OriginalKey {
+        tcp: false,
+        client: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        port,
+        server: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+    }
+}
+
+/// Where a redirect from `port` is still known, by the alias it was given.
+fn known(nat: &mut NatTable, alias: u16, now: Instant) -> bool {
+    let mapped = LocalEndpoint {
+        address: stub_for(query_from(0).client),
+        port: alias,
+    };
+    nat.original_endpoint(Protocol::Udp, mapped, now).is_some()
+}
+
+#[test]
+fn a_redirect_lives_until_its_retention_ends_and_each_use_extends_it() {
+    let _serial = serial();
+    let t0 = Instant::now();
+    // Just short of the retention: an alias still known then has not expired.
+    let short = NAT_RETENTION.saturating_sub(Duration::from_nanos(1));
+    let mut nat = NatTable::default();
+    let alias = nat
+        .map_query(query_from(50_000), 12, 0, t0)
+        .expect("an alias");
+    assert!(known(&mut nat, alias, t0 + short));
+    assert!(
+        !known(&mut nat, alias, t0 + NAT_RETENTION),
+        "gone at its deadline"
+    );
+
+    // The query from the same port is a new redirect now.
+    let renewed = t0 + NAT_RETENTION;
+    let alias = nat
+        .map_query(query_from(50_000), 12, 0, renewed)
+        .expect("an alias");
+    // A reply and a repeated query each push the deadline out.
+    let replied = renewed + NAT_RETENTION / 2;
+    let key = super::nat::NatKey {
+        tcp: false,
+        port: alias,
+    };
+    assert!(nat.get(key, replied).is_some());
+    assert!(known(&mut nat, alias, replied + short));
+    let asked = replied + short;
+    assert_eq!(nat.map_query(query_from(50_000), 12, 0, asked), Some(alias));
+    assert!(known(&mut nat, alias, asked + short));
+    assert!(!known(&mut nat, alias, asked + NAT_RETENTION));
+}
+
+#[test]
+fn a_full_table_forgets_the_redirect_closest_to_its_deadline() {
+    let _serial = serial();
+    let t0 = Instant::now();
+    let at = |index: usize| t0 + Duration::from_nanos(u64::try_from(index).expect("index"));
+    let mut nat = NatTable::default();
+    let aliases: Vec<u16> = (0..NAT_CAPACITY)
+        .map(|index| {
+            let port = 1 + u16::try_from(index).expect("port");
+            nat.map_query(query_from(port), 12, 0, at(index))
+                .expect("an alias")
+        })
+        .collect();
+    let now = at(NAT_CAPACITY);
+    let newest = nat
+        .map_query(query_from(60_000), 12, 0, now)
+        .expect("an alias past the bound");
+    assert!(
+        !known(&mut nat, aliases[0], now),
+        "the first redirect is forgotten"
+    );
+    for alias in &aliases[1..] {
+        assert!(known(&mut nat, *alias, now), "alias {alias}");
+    }
+    assert!(known(&mut nat, newest, now));
+    // The forgotten query is no longer mapped: asking again makes a new redirect, which
+    // takes the place of the next closest to its deadline.
+    let again = nat.map_query(query_from(1), 12, 0, now).expect("an alias");
+    assert!(known(&mut nat, again, now));
+    assert!(!known(&mut nat, aliases[1], now));
 }

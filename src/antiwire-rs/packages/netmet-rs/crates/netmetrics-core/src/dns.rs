@@ -6,37 +6,10 @@ type DnsKey = (u32, IpAddr);
 type Expiration = (u64, u64, DnsKey);
 const MAX_DOMAINS_PER_KEY: usize = 10;
 
-/// Resolved domain associated with a PID and remote address.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DnsHint {
-    /// Lowercase domain without a trailing dot.
-    pub domain: String,
-    /// Expiry timestamp, in Unix epoch milliseconds.
-    pub expires_at: u64,
-}
-
-/// Evidence scope for a resolved DNS hint.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DnsHintProvenance {
-    /// The hint was recorded for the same process.
-    Process,
-    /// The hint came from the PID-zero shared namespace.
-    Shared,
-}
-
-/// A live DNS hint together with its attribution provenance.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ResolvedDnsHint<'a> {
-    /// Lowercase domain without a trailing dot.
-    pub domain: &'a str,
-    /// Scope from which the hint was resolved.
-    pub provenance: DnsHintProvenance,
-}
-
 /// What a hint map says an address was for one process around a point in time.
 ///
-/// Returned by [`DnsHintMap::name_at`], which unlike the `resolve` methods
-/// also uses hints kept past their expiry.
+/// Returned by [`DnsHintMap::name_at`], which also uses hints kept past their
+/// expiry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DnsHintAt<'a> {
     /// The one name valid in the window asked about.
@@ -68,12 +41,11 @@ pub struct NearestHint {
 /// expiry. A repeated name refreshes that candidate; an eleventh distinct name
 /// evicts the least recently recorded candidate.
 ///
-/// A map made by [`Self::with_retention`] keeps each candidate for a while
-/// after it expires. The `resolve` methods never return an expired candidate;
-/// [`Self::name_at`] does, when nothing better is known.
+/// The map keeps each candidate for a while after it expires, and
+/// [`Self::name_at`] returns it when nothing better is known.
 #[derive(Debug)]
 pub struct DnsHintMap {
-    entries: HashMap<DnsKey, DnsCandidates>,
+    entries: HashMap<DnsKey, Vec<DnsEntry>>,
     expirations: BTreeSet<Expiration>,
     generation: u64,
     max_entries: usize,
@@ -81,60 +53,37 @@ pub struct DnsHintMap {
     retention_ms: u64,
 }
 
+/// A name resolved for a PID and remote address, or the marker for the names the
+/// per-key cap discarded.
 #[derive(Debug)]
 struct DnsEntry {
-    hint: DnsHint,
+    /// Lowercase domain without a trailing dot. `None` in the marker, which stands for
+    /// the discarded names so the kept ones are not mistaken for the only ones while a
+    /// discarded one would still be valid. A pair has at most one.
+    domain: Option<String>,
+    /// Expiry timestamp, in Unix epoch milliseconds. The marker has the longest of the
+    /// discarded names'.
+    expires_at: u64,
+    /// Of the insert that `expires_at` came from.
     generation: u64,
-    /// When the answer was recorded, in Unix epoch milliseconds.
+    /// When the answer was recorded, in Unix epoch milliseconds. The marker has the
+    /// latest of the discarded names', so a PID generation cutoff can tell whether any
+    /// of them belong to the new process.
     recorded_at: u64,
 }
 
-/// Names discarded by the per-key cap, summarized so the retained set is not
-/// mistaken for unique while they would still be valid.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct OmittedEvidence {
-    /// Longest validity among the discarded names; indexed in `expirations`.
-    expires_at: u64,
-    /// Generation of the name `expires_at` came from.
-    generation: u64,
-    /// When the most recently recorded discarded name was recorded, so a PID
-    /// generation cutoff can tell whether any of them belong to the new process.
-    newest_recorded_at: u64,
-}
-
-#[derive(Debug, Default)]
-struct DnsCandidates {
-    entries: Vec<DnsEntry>,
-    omitted: Option<OmittedEvidence>,
-}
-
-impl DnsCandidates {
-    fn has_live_evidence(&self, now: u64) -> bool {
-        self.omitted
-            .is_some_and(|omitted| now <= omitted.expires_at)
-            || self
-                .entries
-                .iter()
-                .any(|entry| now <= entry.hint.expires_at)
+impl DnsEntry {
+    /// Whether this may have been valid in a window that starts at `from`: recorded since
+    /// `since`, not yet expired at `from`, and recorded by `until`. Nothing says when a
+    /// discarded name was recorded, so the marker is not held to `until`.
+    fn live(&self, from: u64, until: u64, since: u64) -> bool {
+        self.recorded_at >= since
+            && from <= self.expires_at
+            && (self.domain.is_none() || self.recorded_at <= until)
     }
 }
 
 impl DnsHintMap {
-    /// Clears all cached process and shared DNS hints.
-    #[doc(hidden)]
-    pub fn clear(&mut self) {
-        self.entries.clear();
-        self.expirations.clear();
-    }
-    /// Creates a DNS hint cache limited to `max_entries` PID/address pairs.
-    ///
-    /// # Panics
-    ///
-    /// Panics when `max_entries` is zero.
-    pub fn new(max_entries: usize) -> Self {
-        Self::with_retention(max_entries, 0)
-    }
-
     /// Creates a DNS hint cache limited to `max_entries` PID/address pairs
     /// that keeps each hint for `retention_ms` after it expires.
     ///
@@ -175,140 +124,52 @@ impl DnsHintMap {
             self.generation = self.generation.wrapping_add(1);
             let generation = self.generation;
             let candidates = self.entries.entry(key).or_default();
-            let duplicate = candidates
-                .entries
-                .iter()
-                .position(|entry| entry.hint.domain == domain);
-            if let Some(index) = duplicate {
-                let replaced = candidates.entries.remove(index);
-                self.expirations
-                    .remove(&(replaced.hint.expires_at, replaced.generation, key));
-            } else if candidates.entries.len() == MAX_DOMAINS_PER_KEY {
-                let evicted = candidates.entries.remove(0);
-                self.expirations
-                    .remove(&(evicted.hint.expires_at, evicted.generation, key));
-                let newest_recorded_at = candidates.omitted.map_or(evicted.recorded_at, |prior| {
-                    prior.newest_recorded_at.max(evicted.recorded_at)
-                });
-                match &mut candidates.omitted {
-                    Some(prior) if prior.expires_at >= evicted.hint.expires_at => {
-                        prior.newest_recorded_at = newest_recorded_at;
+            let position = |candidates: &[DnsEntry], domain: Option<&str>| {
+                candidates
+                    .iter()
+                    .position(|entry| entry.domain.as_deref() == domain)
+            };
+            let marker = position(candidates, None);
+            let named = candidates.len() - usize::from(marker.is_some());
+            // The entry this insert makes room for: the name itself when it is known,
+            // or with the cap reached the least recently recorded name, which joins the
+            // discarded ones.
+            let mut leaving = position(candidates, Some(&domain));
+            if leaving.is_none() && named == MAX_DOMAINS_PER_KEY {
+                let oldest = usize::from(marker == Some(0));
+                let (expiry, recorded_at) = (
+                    candidates[oldest].expires_at,
+                    candidates[oldest].recorded_at,
+                );
+                match marker.map(|marker| &mut candidates[marker]) {
+                    // The marker already outlasts it.
+                    Some(marker) if marker.expires_at >= expiry => {
+                        marker.recorded_at = marker.recorded_at.max(recorded_at);
+                        leaving = Some(oldest);
                     }
-                    slot => {
-                        if let Some(prior) = slot.take() {
-                            self.expirations
-                                .remove(&(prior.expires_at, prior.generation, key));
-                        }
-                        *slot = Some(OmittedEvidence {
-                            expires_at: evicted.hint.expires_at,
-                            generation: evicted.generation,
-                            newest_recorded_at,
-                        });
-                        self.expirations
-                            .insert((evicted.hint.expires_at, evicted.generation, key));
+                    // It becomes the marker.
+                    prior => {
+                        let latest =
+                            prior.map_or(recorded_at, |prior| prior.recorded_at.max(recorded_at));
+                        candidates[oldest].domain = None;
+                        candidates[oldest].recorded_at = latest;
+                        leaving = marker;
                     }
                 }
             }
-            candidates.entries.push(DnsEntry {
-                hint: DnsHint {
-                    domain: domain.clone(),
-                    expires_at,
-                },
+            if let Some(index) = leaving {
+                let left = candidates.remove(index);
+                self.expirations
+                    .remove(&(left.expires_at, left.generation, key));
+            }
+            candidates.push(DnsEntry {
+                domain: Some(domain.clone()),
+                expires_at,
                 generation,
                 recorded_at: now,
             });
             self.expirations.insert((expires_at, generation, key));
         }
-    }
-
-    /// Resolves a unique live hint, preferring the exact PID and then PID zero.
-    ///
-    /// Returns `None` if multiple candidates remain in the preferred scope.
-    pub fn resolve(&self, pid: u32, remote: IpAddr, now: u64) -> Option<&str> {
-        self.resolve_with_provenance(pid, remote, now)
-            .map(|resolved| resolved.domain)
-    }
-
-    /// Resolves a unique live hint and reports whether it is process-scoped or shared.
-    ///
-    /// An ambiguous process-scoped match does not fall back to shared hints.
-    pub fn resolve_with_provenance(
-        &self,
-        pid: u32,
-        remote: IpAddr,
-        now: u64,
-    ) -> Option<ResolvedDnsHint<'_>> {
-        if self.is_ambiguous(pid, remote, now) {
-            return None;
-        }
-        self.resolve_candidates(pid, remote, now).next()
-    }
-
-    /// Returns up to ten live candidates, most recently recorded first.
-    ///
-    /// Prefers process-scoped candidates. Shared candidates are used only when
-    /// the process has no live evidence. All returned hints have the same scope.
-    /// Check [`Self::is_ambiguous`] before selecting a name: capacity eviction
-    /// can leave omitted live evidence even if fewer than two names are returned.
-    pub fn resolve_candidates(
-        &self,
-        pid: u32,
-        remote: IpAddr,
-        now: u64,
-    ) -> impl Iterator<Item = ResolvedDnsHint<'_>> {
-        self.preferred_candidates(pid, remote, now)
-            .into_iter()
-            .flat_map(move |(candidates, provenance)| {
-                candidates
-                    .entries
-                    .iter()
-                    .rev()
-                    .filter(move |entry| now <= entry.hint.expires_at)
-                    .map(move |entry| ResolvedDnsHint {
-                        domain: &entry.hint.domain,
-                        provenance,
-                    })
-            })
-    }
-
-    /// Whether the preferred scope contains multiple possible domains.
-    ///
-    /// Includes evidence discarded by the ten-domain cap until its TTL expires.
-    pub fn is_ambiguous(&self, pid: u32, remote: IpAddr, now: u64) -> bool {
-        self.preferred_candidates(pid, remote, now)
-            .is_some_and(|(candidates, _)| {
-                candidates
-                    .omitted
-                    .is_some_and(|omitted| now <= omitted.expires_at)
-                    || candidates
-                        .entries
-                        .iter()
-                        .filter(|entry| now <= entry.hint.expires_at)
-                        .take(2)
-                        .count()
-                        > 1
-            })
-    }
-
-    fn preferred_candidates(
-        &self,
-        pid: u32,
-        remote: IpAddr,
-        now: u64,
-    ) -> Option<(&DnsCandidates, DnsHintProvenance)> {
-        let remote = canonicalize_ip(remote);
-        if pid > 0
-            && let Some(candidates) = self
-                .entries
-                .get(&(pid, remote))
-                .filter(|candidates| candidates.has_live_evidence(now))
-        {
-            return Some((candidates, DnsHintProvenance::Process));
-        }
-        self.entries
-            .get(&(0, remote))
-            .filter(|candidates| candidates.has_live_evidence(now))
-            .map(|candidates| (candidates, DnsHintProvenance::Shared))
     }
 
     /// The name `pid` had for `remote` in the window `from..=until`, in Unix
@@ -336,26 +197,24 @@ impl DnsHintMap {
         let Some(candidates) = self.entries.get(&(pid, canonicalize_ip(remote))) else {
             return DnsHintAt::None;
         };
-        let kept = |expires_at: u64| expires_at.saturating_add(self.retention_ms) >= from;
-        let omitted = candidates
-            .omitted
-            .filter(|omitted| omitted.newest_recorded_at >= since && kept(omitted.expires_at));
-        let omitted_live = omitted.is_some_and(|omitted| from <= omitted.expires_at);
-        let mut known = candidates
-            .entries
+        let mut known = candidates.iter().filter(|entry| {
+            entry.recorded_at >= since && entry.expires_at.saturating_add(self.retention_ms) >= from
+        });
+        let mut live = candidates
             .iter()
-            .filter(|entry| entry.recorded_at >= since && kept(entry.hint.expires_at));
-        let mut live = known
-            .clone()
-            .filter(|entry| entry.recorded_at <= until && from <= entry.hint.expires_at);
+            .filter(|entry| entry.live(from, until, since));
+        // Discarded names alone are several names, whichever they were.
         match (live.next(), live.next()) {
             (Some(_), Some(_)) => DnsHintAt::Ambiguous,
-            (Some(_), None) | (None, _) if omitted_live => DnsHintAt::Ambiguous,
-            (Some(entry), None) => DnsHintAt::Live(&entry.hint.domain),
-            // A discarded name would be a second one, whichever it was.
-            (None, _) if omitted.is_some() => DnsHintAt::None,
+            (Some(entry), None) => entry
+                .domain
+                .as_deref()
+                .map_or(DnsHintAt::Ambiguous, DnsHintAt::Live),
             (None, _) => match (known.next(), known.next()) {
-                (Some(entry), None) => DnsHintAt::Retained(&entry.hint.domain),
+                (Some(entry), None) => entry
+                    .domain
+                    .as_deref()
+                    .map_or(DnsHintAt::None, DnsHintAt::Retained),
                 _ => DnsHintAt::None,
             },
         }
@@ -382,29 +241,21 @@ impl DnsHintMap {
         rule: NearestHint,
     ) -> Option<&str> {
         let candidates = self.entries.get(&(pid, canonicalize_ip(remote)))?;
-        let kept = |expires_at: u64| expires_at.saturating_add(self.retention_ms) >= from;
-        let discarded = candidates.omitted.is_some_and(|omitted| {
-            omitted.newest_recorded_at >= since
-                && kept(omitted.expires_at)
-                && from <= omitted.expires_at
-        });
-        if discarded {
+        let live = || {
+            candidates
+                .iter()
+                .filter(|entry| entry.live(from, until, since))
+        };
+        if live().any(|entry| entry.domain.is_none()) {
             return None;
         }
-        let live = || {
-            candidates.entries.iter().filter(|entry| {
-                entry.recorded_at >= since
-                    && entry.recorded_at <= until
-                    && from <= entry.hint.expires_at
-            })
-        };
         let nearest = live().max_by_key(|entry| entry.recorded_at)?;
         let recent = nearest.recorded_at.saturating_add(rule.within_ms) >= from;
         let leads = live().all(|entry| {
             std::ptr::eq(entry, nearest)
                 || entry.recorded_at.saturating_add(rule.lead_ms) <= nearest.recorded_at
         });
-        (recent && leads).then_some(nearest.hint.domain.as_str())
+        nearest.domain.as_deref().filter(|_| recent && leads)
     }
 
     /// Forgets the hints `pid` recorded before `started_at`, in Unix epoch
@@ -427,25 +278,20 @@ impl DnsHintMap {
                 continue;
             };
             let expirations = &mut self.expirations;
-            candidates.entries.retain(|entry| {
-                let keep = entry.recorded_at >= started_at;
+            // Discarded names all recorded before the start belonged to the earlier
+            // process too, and must not keep this one's names ambiguous. Nor do they keep
+            // a pair that has no name left.
+            let named = candidates
+                .iter()
+                .any(|entry| entry.domain.is_some() && entry.recorded_at >= started_at);
+            candidates.retain(|entry| {
+                let keep = named && entry.recorded_at >= started_at;
                 if !keep {
-                    expirations.remove(&(entry.hint.expires_at, entry.generation, key));
+                    expirations.remove(&(entry.expires_at, entry.generation, key));
                 }
                 keep
             });
-            // Discarded names all recorded before the start belonged to the
-            // earlier process too, and must not keep this one's names ambiguous.
-            if (candidates.entries.is_empty()
-                || candidates
-                    .omitted
-                    .is_some_and(|omitted| omitted.newest_recorded_at < started_at))
-                && let Some(omitted) = candidates.omitted.take()
-            {
-                self.expirations
-                    .remove(&(omitted.expires_at, omitted.generation, key));
-            }
-            if candidates.entries.is_empty() {
+            if !named {
                 self.entries.remove(&key);
                 removed += 1;
             }
@@ -455,7 +301,7 @@ impl DnsHintMap {
 
     /// Deletes candidates that expired longer ago than the map retains them,
     /// and returns the number of PID/address pairs emptied.
-    pub fn sweep(&mut self, now: u64) -> usize {
+    fn sweep(&mut self, now: u64) -> usize {
         let before = self.entries.len();
         let retention_ms = self.retention_ms;
         while self
@@ -463,19 +309,12 @@ impl DnsHintMap {
             .first()
             .is_some_and(|(expires_at, _, _)| expires_at.saturating_add(retention_ms) < now)
         {
-            let Some((expires_at, generation, key)) = self.expirations.pop_first() else {
+            let Some((_, generation, key)) = self.expirations.pop_first() else {
                 break;
             };
             if let Some(candidates) = self.entries.get_mut(&key) {
-                candidates
-                    .entries
-                    .retain(|entry| entry.generation != generation);
-                if candidates.omitted.is_some_and(|omitted| {
-                    (omitted.expires_at, omitted.generation) == (expires_at, generation)
-                }) {
-                    candidates.omitted = None;
-                }
-                if candidates.entries.is_empty() && candidates.omitted.is_none() {
+                candidates.retain(|entry| entry.generation != generation);
+                if candidates.is_empty() {
                     self.entries.remove(&key);
                 }
             }
@@ -483,36 +322,16 @@ impl DnsHintMap {
         before - self.entries.len()
     }
 
-    /// Returns the number of cached `(pid, address)` mappings.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns true when no DNS evidence is retained.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
     fn evict_one(&mut self) {
         while let Some((_, generation, key)) = self.expirations.pop_first() {
-            if self.entries.get(&key).is_some_and(|entries| {
-                entries
-                    .omitted
-                    .is_some_and(|omitted| omitted.generation == generation)
-                    || entries
-                        .entries
-                        .iter()
-                        .any(|entry| entry.generation == generation)
-            }) {
-                if let Some(entries) = self.entries.remove(&key) {
-                    for entry in entries.entries {
-                        self.expirations
-                            .remove(&(entry.hint.expires_at, entry.generation, key));
-                    }
-                    if let Some(omitted) = entries.omitted {
-                        self.expirations
-                            .remove(&(omitted.expires_at, omitted.generation, key));
-                    }
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entries| entries.iter().any(|entry| entry.generation == generation))
+            {
+                for entry in self.entries.remove(&key).into_iter().flatten() {
+                    self.expirations
+                        .remove(&(entry.expires_at, entry.generation, key));
                 }
                 return;
             }
@@ -531,23 +350,32 @@ mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
 
+    /// A map that drops a hint the moment it expires.
+    fn without_retention(max_entries: usize) -> DnsHintMap {
+        DnsHintMap::with_retention(max_entries, 0)
+    }
+
+    /// What `pid` had for `ip` at the instant `now`, whenever its process started.
+    fn name_now(hints: &DnsHintMap, pid: u32, ip: IpAddr, now: u64) -> DnsHintAt<'_> {
+        hints.name_at(pid, ip, now, now, 0)
+    }
+
     #[test]
     fn normalizes_and_expires_hints() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(2);
+        let mut hints = without_retention(2);
         hints.insert(9, "Example.COM.", [ip], 100, 50);
-        assert_eq!(hints.resolve(9, ip, 150), Some("example.com"));
-        assert_eq!(hints.resolve(9, ip, 151), None);
+        assert_eq!(name_now(&hints, 9, ip, 150), DnsHintAt::Live("example.com"));
+        assert_eq!(name_now(&hints, 9, ip, 151), DnsHintAt::None);
         assert_eq!(hints.sweep(151), 1);
     }
 
     #[test]
-    fn an_expired_hint_is_kept_for_the_retention_and_only_name_at_reads_it() {
+    fn an_expired_hint_is_kept_for_the_retention() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
         let mut hints = DnsHintMap::with_retention(4, 1_000);
         hints.insert(9, "cached.test", [ip], 100, 50);
 
-        assert_eq!(hints.resolve(9, ip, 151), None, "expired for the live API");
         assert_eq!(hints.sweep(1_150), 0, "still inside the retention");
         assert_eq!(
             hints.name_at(9, ip, 120, 130, 0),
@@ -571,7 +399,7 @@ mod tests {
         assert_eq!(hints.name_at(8, ip, 120, 130, 0), DnsHintAt::None);
         assert_eq!(hints.name_at(0, ip, 120, 130, 0), DnsHintAt::None);
         assert_eq!(hints.sweep(1_151), 1);
-        assert!(hints.is_empty());
+        assert_eq!(hints.entries.len(), 0);
     }
 
     #[test]
@@ -721,34 +549,42 @@ mod tests {
     #[test]
     fn multiple_domains_for_one_process_address_are_ambiguous() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(2);
+        let mut hints = without_retention(2);
         hints.insert(9, "first.test", [ip], 0, 100);
         hints.insert(9, "second.test", [ip], 1, 100);
-        assert_eq!(hints.resolve(9, ip, 2), None);
+        assert_eq!(name_now(&hints, 9, ip, 2), DnsHintAt::Ambiguous);
     }
 
     #[test]
     fn older_domain_remains_when_a_newer_candidate_expires() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(2);
+        let mut hints = without_retention(2);
         hints.insert(9, "long-lived.test", [ip], 0, 100);
         hints.insert(9, "short-lived.test", [ip], 1, 10);
-        assert_eq!(hints.resolve(9, ip, 12), Some("long-lived.test"));
+        assert_eq!(
+            name_now(&hints, 9, ip, 12),
+            DnsHintAt::Live("long-lived.test")
+        );
         assert_eq!(hints.sweep(12), 0, "the PID/IP still has a live candidate");
-        assert_eq!(hints.resolve(9, ip, 12), Some("long-lived.test"));
+        assert_eq!(
+            name_now(&hints, 9, ip, 12),
+            DnsHintAt::Live("long-lived.test")
+        );
     }
 
     #[test]
     fn retains_ten_distinct_candidates_and_evicts_the_least_recently_recorded() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(1);
+        let mut hints = without_retention(1);
         for index in 0..10 {
             hints.insert(9, &format!("{index}.test"), [ip], index, 100);
         }
+        // Most recently recorded first.
         let names = |hints: &DnsHintMap| {
-            hints
-                .resolve_candidates(9, ip, 12)
-                .map(|hint| hint.domain.to_owned())
+            hints.entries[&(9, ip)]
+                .iter()
+                .rev()
+                .filter_map(|entry| entry.domain.clone())
                 .collect::<Vec<_>>()
         };
         assert_eq!(
@@ -767,7 +603,7 @@ mod tests {
                 "3.test", "2.test"
             ]
         );
-        assert_eq!(hints.len(), 1);
+        assert_eq!(hints.entries.len(), 1);
         assert_eq!(
             hints.expirations.len(),
             11,
@@ -778,107 +614,97 @@ mod tests {
     #[test]
     fn repeated_normalized_names_refresh_only_their_own_ttl() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(1);
+        let mut hints = without_retention(1);
         hints.insert(9, "first.test", [ip], 0, 10);
         hints.insert(9, "second.test", [ip], 0, 20);
         hints.insert(9, " FIRST.TEST. ", [ip], 5, 100);
-        assert_eq!(hints.resolve_candidates(9, ip, 6).count(), 2);
-        assert_eq!(hints.resolve(9, ip, 21), Some("first.test"));
+        assert_eq!(hints.entries[&(9, ip)].len(), 2);
+        assert_eq!(name_now(&hints, 9, ip, 21), DnsHintAt::Live("first.test"));
         assert_eq!(hints.sweep(21), 0);
         assert_eq!(hints.expirations.len(), 1);
-        assert_eq!(hints.resolve(9, ip, 105), Some("first.test"));
+        assert_eq!(name_now(&hints, 9, ip, 105), DnsHintAt::Live("first.test"));
         assert_eq!(hints.sweep(106), 1);
-        assert!(hints.is_empty());
-        assert!(hints.expirations.is_empty());
-    }
-
-    #[test]
-    fn ambiguous_process_candidates_do_not_fall_back_to_shared_hints() {
-        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(3);
-        hints.insert(0, "shared.test", [ip], 0, 100);
-        hints.insert(9, "first.test", [ip], 0, 10);
-        hints.insert(9, "second.test", [ip], 0, 10);
-        assert_eq!(hints.resolve(9, ip, 1), None);
-        assert!(
-            hints
-                .resolve_candidates(9, ip, 1)
-                .all(|hint| hint.provenance == DnsHintProvenance::Process)
-        );
-        assert_eq!(hints.resolve(10, ip, 1), Some("shared.test"));
-        assert_eq!(hints.resolve(9, ip, 11), Some("shared.test"));
-        hints.insert(0, "another-shared.test", [ip], 1, 100);
-        assert_eq!(hints.resolve(10, ip, 11), None);
+        assert_eq!(hints.entries.len(), 0);
+        assert_eq!(hints.expirations.len(), 0);
     }
 
     #[test]
     fn capacity_eviction_removes_a_whole_pair_and_all_its_candidate_indexes() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(2);
+        let mut hints = without_retention(2);
         hints.insert(9, "first.test", [ip], 0, 10);
         hints.insert(9, "second.test", [ip], 0, 20);
         hints.insert(10, "other.test", [ip], 0, 100);
         hints.insert(11, "new.test", [ip], 0, 100);
-        assert_eq!(hints.resolve_candidates(9, ip, 1).count(), 0);
-        assert_eq!(hints.resolve(10, ip, 1), Some("other.test"));
-        assert_eq!(hints.resolve(11, ip, 1), Some("new.test"));
-        assert_eq!(hints.len(), 2);
+        assert!(!hints.entries.contains_key(&(9, ip)));
+        assert_eq!(name_now(&hints, 10, ip, 1), DnsHintAt::Live("other.test"));
+        assert_eq!(name_now(&hints, 11, ip, 1), DnsHintAt::Live("new.test"));
+        assert_eq!(hints.entries.len(), 2);
         assert_eq!(hints.expirations.len(), 2);
-        hints.clear();
-        assert!(hints.is_empty());
-        assert!(hints.expirations.is_empty());
     }
 
     #[test]
     fn an_unexpired_evicted_name_keeps_the_remaining_candidate_ambiguous() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(1);
+        let mut hints = without_retention(1);
         hints.insert(9, "evicted.test", [ip], 0, 1_000);
         for index in 0..9 {
             hints.insert(9, &format!("short-{index}.test"), [ip], 1, 10);
         }
         hints.insert(9, "retained.test", [ip], 2, 1_000);
         assert_eq!(
-            hints.resolve(9, ip, 12),
-            None,
+            name_now(&hints, 9, ip, 12),
+            DnsHintAt::Ambiguous,
             "a still-live evicted name makes the retained name uncertain"
         );
-        assert_eq!(hints.resolve(9, ip, 1_000), None);
-        assert_eq!(hints.resolve(9, ip, 1_001), Some("retained.test"));
+        assert_eq!(name_now(&hints, 9, ip, 1_000), DnsHintAt::Ambiguous);
+        assert_eq!(
+            name_now(&hints, 9, ip, 1_001),
+            DnsHintAt::Live("retained.test")
+        );
     }
 
     #[test]
-    fn an_unexpired_evicted_name_prevents_shared_fallback_when_retained_names_expire() {
+    fn an_unexpired_evicted_name_keeps_its_pair_after_the_retained_names_expire() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(2);
+        let mut hints = without_retention(2);
         hints.insert(0, "shared.test", [ip], 0, 2_000);
         hints.insert(9, "evicted.test", [ip], 0, 1_000);
         for index in 0..10 {
             hints.insert(9, &format!("short-{index}.test"), [ip], 1, 10);
         }
         hints.sweep(12);
-        assert_eq!(hints.resolve(9, ip, 12), None);
-        assert_eq!(hints.resolve(9, ip, 1_001), Some("shared.test"));
+        assert_eq!(name_now(&hints, 9, ip, 12), DnsHintAt::Ambiguous);
+        assert_eq!(name_now(&hints, 9, ip, 1_001), DnsHintAt::None);
+        assert_eq!(
+            name_now(&hints, 0, ip, 1_001),
+            DnsHintAt::Live("shared.test")
+        );
         hints.sweep(1_001);
-        assert_eq!(hints.len(), 1);
+        assert_eq!(hints.entries.len(), 1);
         assert_eq!(hints.expirations.len(), 1);
     }
 
     #[test]
     fn repeated_overflow_keeps_one_longest_expiry_marker_and_releases_it_on_eviction() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(1);
+        let mut hints = without_retention(1);
         for index in 0..100 {
             hints.insert(9, &format!("{index}.test"), [ip], 0, 1_000 - index);
             assert!(hints.expirations.len() <= 11);
         }
-        assert_eq!(hints.resolve_candidates(9, ip, 950).count(), 0);
-        assert!(hints.is_ambiguous(9, ip, 950));
+        assert!(
+            hints.entries[&(9, ip)]
+                .iter()
+                .all(|entry| entry.domain.is_none() || entry.expires_at < 950),
+            "no kept name is still valid"
+        );
+        assert_eq!(name_now(&hints, 9, ip, 950), DnsHintAt::Ambiguous);
         hints.sweep(950);
         assert_eq!(hints.expirations.len(), 1);
         hints.insert(10, "other.test", [ip], 950, 100);
-        assert!(!hints.is_ambiguous(9, ip, 950));
-        assert_eq!(hints.resolve(10, ip, 950), Some("other.test"));
+        assert_eq!(name_now(&hints, 9, ip, 950), DnsHintAt::None);
+        assert_eq!(name_now(&hints, 10, ip, 950), DnsHintAt::Live("other.test"));
         assert_eq!(hints.expirations.len(), 1);
     }
 
@@ -886,75 +712,71 @@ mod tests {
     fn a_reused_pid_forgets_only_the_earlier_process_hints() {
         let old = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
         let new = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11));
-        let mut hints = DnsHintMap::new(8);
+        let mut hints = without_retention(8);
         hints.insert(9, "old.test", [old], 100, 10_000);
         hints.insert(9, "new.test", [new], 300, 10_000);
         hints.insert(10, "other.test", [old], 100, 10_000);
         assert_eq!(hints.forget_before(9, 200), 1);
-        assert_eq!(hints.resolve(9, old, 400), None);
-        assert_eq!(hints.resolve(9, new, 400), Some("new.test"));
-        assert_eq!(hints.resolve(10, old, 400), Some("other.test"));
+        assert_eq!(name_now(&hints, 9, old, 400), DnsHintAt::None);
+        assert_eq!(name_now(&hints, 9, new, 400), DnsHintAt::Live("new.test"));
+        assert_eq!(
+            name_now(&hints, 10, old, 400),
+            DnsHintAt::Live("other.test")
+        );
         assert_eq!(hints.expirations.len(), 2);
     }
 
     #[test]
     fn a_reused_pid_forgets_names_the_cap_discarded_before_its_start() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12));
-        let mut hints = DnsHintMap::new(8);
+        let mut hints = without_retention(8);
         for index in 0..11 {
             hints.insert(9, &format!("old-{index}.test"), [ip], 100 + index, 10_000);
         }
         hints.insert(9, "new-process.test", [ip], 300, 10_000);
         hints.forget_before(9, 200);
-        assert!(!hints.is_ambiguous(9, ip, 400));
-        assert_eq!(hints.resolve(9, ip, 400), Some("new-process.test"));
+        assert_eq!(
+            name_now(&hints, 9, ip, 400),
+            DnsHintAt::Live("new-process.test")
+        );
         assert_eq!(hints.expirations.len(), 1);
     }
 
     #[test]
     fn names_the_cap_discarded_after_a_start_stay_ambiguous() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 13));
-        let mut hints = DnsHintMap::new(8);
+        let mut hints = without_retention(8);
         for index in 0..11 {
             hints.insert(9, &format!("new-{index}.test"), [ip], 300 + index, 10_000);
         }
         hints.forget_before(9, 200);
-        assert!(hints.is_ambiguous(9, ip, 400));
+        assert_eq!(name_now(&hints, 9, ip, 400), DnsHintAt::Ambiguous);
     }
 
     #[test]
-    fn system_hint_is_a_fallback() {
-        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(2);
-        hints.insert(0, "system.test", [ip], 0, 100);
-        assert_eq!(hints.resolve(55, ip, 1), Some("system.test"));
-        let resolved = hints
-            .resolve_with_provenance(55, ip, 1)
-            .expect("shared hint");
-        assert_eq!(resolved.domain, "system.test");
-        assert_eq!(resolved.provenance, DnsHintProvenance::Shared);
+    fn a_name_the_cap_discarded_competes_whenever_it_was_recorded() {
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 14));
+        let mut hints = DnsHintMap::with_retention(1, 100_000);
+        for index in 0..11 {
+            hints.insert(9, &format!("{index}.test"), [ip], 100, 10_000);
+        }
+        // No kept name had been recorded by then, but nothing says when the discarded
+        // one was.
+        assert_eq!(hints.name_at(9, ip, 5, 6, 0), DnsHintAt::Ambiguous);
     }
 
     #[test]
-    fn exact_pid_hint_reports_process_provenance() {
-        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 6));
-        let mut hints = DnsHintMap::new(2);
-        hints.insert(55, "process.test", [ip], 0, 100);
-
-        let resolved = hints
-            .resolve_with_provenance(55, ip, 1)
-            .expect("process hint");
-        assert_eq!(resolved.domain, "process.test");
-        assert_eq!(resolved.provenance, DnsHintProvenance::Process);
-    }
-
-    #[test]
-    fn expired_process_hint_does_not_mask_live_system_hint() {
-        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5));
-        let mut hints = DnsHintMap::new(2);
-        hints.insert(0, "system.test", [ip], 0, 100);
-        hints.insert(55, "process.test", [ip], 0, 10);
-        assert_eq!(hints.resolve(55, ip, 11), Some("system.test"));
+    fn a_pair_left_with_only_discarded_names_is_forgotten_whole() {
+        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 15));
+        let mut hints = without_retention(8);
+        hints.insert(9, "discarded.test", [ip], 300, 10_000);
+        for index in 0..10 {
+            hints.insert(9, &format!("early-{index}.test"), [ip], 100, 10_000);
+        }
+        // The discarded name is the new process's, and every kept one the earlier's.
+        assert_eq!(hints.forget_before(9, 200), 1);
+        assert_eq!(hints.entries.len(), 0);
+        assert_eq!(hints.expirations.len(), 0);
     }
 
     #[test]
@@ -962,36 +784,37 @@ mod tests {
         let first = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
         let second = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2));
         let third = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 3));
-        let mut hints = DnsHintMap::new(2);
+        let mut hints = without_retention(2);
         hints.insert(1, "first.test", [first], 0, 10);
         hints.insert(1, "second.test", [second], 0, 20);
         hints.insert(1, "third.test", [third], 1, 30);
-        assert_eq!(hints.resolve(1, first, 1), None);
-        assert_eq!(hints.resolve(1, second, 1), Some("second.test"));
-        assert_eq!(hints.resolve(1, third, 1), Some("third.test"));
+        assert_eq!(name_now(&hints, 1, first, 1), DnsHintAt::None);
+        assert_eq!(
+            name_now(&hints, 1, second, 1),
+            DnsHintAt::Live("second.test")
+        );
+        assert_eq!(name_now(&hints, 1, third, 1), DnsHintAt::Live("third.test"));
     }
 
     #[test]
     fn refreshes_replace_expiration_index_entries() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
-        let mut hints = DnsHintMap::new(2);
+        let mut hints = without_retention(2);
         for now in 0..10_000 {
             hints.insert(1, "refresh.test", [ip], now, 100);
         }
-        assert_eq!(hints.len(), 1);
+        assert_eq!(hints.entries.len(), 1);
         assert_eq!(hints.expirations.len(), 1);
     }
 
     #[test]
     fn ipv4_mapped_answers_resolve_as_ipv4() {
-        use std::net::Ipv6Addr;
         let v4 = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
         let mapped = IpAddr::V6(Ipv4Addr::new(203, 0, 113, 9).to_ipv6_mapped());
-        let mut hints = DnsHintMap::new(8);
+        let mut hints = without_retention(8);
         hints.insert(4, "dual.test", [mapped], 0, 100);
-        assert_eq!(hints.resolve(4, v4, 1), Some("dual.test"));
-        assert_eq!(hints.resolve(4, mapped, 1), Some("dual.test"));
-        assert_eq!(hints.len(), 1);
-        let _ = Ipv6Addr::UNSPECIFIED;
+        assert_eq!(name_now(&hints, 4, v4, 1), DnsHintAt::Live("dual.test"));
+        assert_eq!(name_now(&hints, 4, mapped, 1), DnsHintAt::Live("dual.test"));
+        assert_eq!(hints.entries.len(), 1);
     }
 }

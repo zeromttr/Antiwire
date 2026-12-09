@@ -43,8 +43,8 @@ pub trait DivertRules: Send + 'static {
 /// [`DIVERT_CHECK_INTERVAL`], installs them again when they are not in effect, and reports
 /// each change as a [`DivertEvent`].
 ///
-/// Dropping it, like [`DivertWatch::stop`], ends the thread and then drops the rules, which
-/// removes them.
+/// Dropping it ends the thread and then drops the rules, which removes them. The drop waits
+/// for a check or repair in progress, whose commands are bounded, to finish.
 pub struct DivertWatch<R: DivertRules> {
     stop: StopFlag,
     thread: Option<JoinHandle<R>>,
@@ -74,27 +74,17 @@ impl<R: DivertRules> DivertWatch<R> {
             thread: Some(thread),
         })
     }
-
-    /// Stops watching and removes the rules. Later calls do nothing.
-    ///
-    /// It waits for a check or repair in progress, whose commands are bounded, to finish.
-    pub fn stop(&mut self) {
-        let Some(thread) = self.thread.take() else {
-            return;
-        };
-        self.stop.stop();
-        // The rules come back only from a thread that has ended, so the removal that dropping
-        // them runs comes after the last check or repair. A thread that panicked dropped them
-        // as it unwound, also after its last one.
-        if let Ok(rules) = thread.join() {
-            drop(rules);
-        }
-    }
 }
 
 impl<R: DivertRules> Drop for DivertWatch<R> {
     fn drop(&mut self) {
-        self.stop();
+        self.stop.stop();
+        // The rules come back only from a thread that has ended, so the removal that dropping
+        // them runs comes after the last check or repair. A thread that panicked dropped them
+        // as it unwound, also after its last one.
+        if let Some(Ok(rules)) = self.thread.take().map(JoinHandle::join) {
+            drop(rules);
+        }
     }
 }
 

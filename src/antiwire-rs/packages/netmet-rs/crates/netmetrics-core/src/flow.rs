@@ -1,53 +1,31 @@
 //! Capacity-bounded flow storage shared by every platform backend.
 
-use crate::{FlowKey, FlowMeta, FlowRecord, FlowState};
-use std::collections::{BTreeSet, HashMap, VecDeque};
-use std::sync::Arc;
+use crate::attribution_stats::{ATTRIBUTION, AttributionCounters};
+use crate::{FlowKey, FlowMeta, FlowRecord};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 
-mod accounting;
 mod attribution;
 mod lifecycle;
-mod snapshot;
 #[cfg(test)]
 mod tests;
 
-#[doc(hidden)]
-pub use snapshot::FlowSnapshotSeed;
-
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct FlowEntry {
-    meta: Arc<FlowMeta>,
-    bytes_sent: u64,
-    bytes_received: u64,
-    last_seen_ts: u64,
+    meta: FlowMeta,
     generation: u64,
-    identity_generation: u64,
-    /// True once `if_index` came from the interface that owns the local address,
-    /// or from an index the backend observed on the event. A route estimate stays false.
-    interface_bound: bool,
     /// True once the backend reported the connection no longer established
     /// ([`FlowTable::finish`]).
     finishing: bool,
+    /// The start key of the process that opened it, or zero when unknown
+    /// ([`FlowTable::name_by_start_key`]).
+    start_key: u64,
 }
 
 impl FlowEntry {
-    /// The state of a flow still in the table.
-    fn live_state(&self) -> FlowState {
-        if self.finishing {
-            FlowState::Finishing
-        } else {
-            FlowState::Open
-        }
-    }
-
-    fn record(&self, key: FlowKey, state: FlowState) -> FlowRecord {
+    fn record(&self, key: FlowKey) -> FlowRecord {
         FlowRecord {
             key,
-            meta: (*self.meta).clone(),
-            bytes_sent: self.bytes_sent,
-            bytes_received: self.bytes_received,
-            last_seen_ts: self.last_seen_ts,
-            state,
+            meta: self.meta.clone(),
         }
     }
 }
@@ -69,31 +47,19 @@ pub struct UpsertOutcome {
     ///
     /// Distinct from [`UpsertOutcome::evicted`], which signals capacity pressure.
     pub superseded: Option<FlowRecord>,
-    /// Stable identity generation for this socket instance.
-    ///
-    /// Unchanged by byte updates. A delayed interface estimate must match this
-    /// value or it is ignored.
-    pub identity_generation: u64,
-}
-
-/// Flow table operational counters.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct FlowTableStats {
-    /// Entries evicted because the table was full.
-    pub evicted: u64,
-    /// Byte events that implicitly opened a previously unseen flow.
-    pub inferred_opens: u64,
 }
 
 /// Single-owner, capacity-bounded flow accounting table.
 #[derive(Debug)]
 pub struct FlowTable {
     entries: HashMap<FlowKey, FlowEntry>,
-    ordered_keys: BTreeSet<FlowKey>,
     lru: VecDeque<(FlowKey, u64)>,
     generation: u64,
     max_flows: usize,
-    stats: FlowTableStats,
+    /// Entries evicted because the table was full.
+    evicted: u64,
+    /// Where naming flows is counted: [`ATTRIBUTION`], or a test's own.
+    counters: &'static AttributionCounters,
 }
 
 impl FlowTable {
@@ -106,27 +72,37 @@ impl FlowTable {
         assert!(max_flows > 0, "flow capacity must be non-zero");
         Self {
             entries: HashMap::with_capacity(max_flows.min(4096)),
-            ordered_keys: BTreeSet::new(),
             lru: VecDeque::with_capacity(max_flows.min(4096)),
             generation: 0,
             max_flows,
-            stats: FlowTableStats::default(),
+            evicted: 0,
+            counters: &ATTRIBUTION,
         }
     }
 
-    /// Returns the number of active flow rows.
-    pub fn len(&self) -> usize {
-        self.entries.len()
+    /// [`Self::new`], counting naming flows into `counters` rather than [`ATTRIBUTION`], so
+    /// a test of the crates that build on this one counts apart from the others. No
+    /// compatibility promise.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `max_flows` is zero.
+    #[cfg(feature = "test-support")]
+    pub fn counting_into(max_flows: usize, counters: &'static AttributionCounters) -> Self {
+        Self {
+            counters,
+            ..Self::new(max_flows)
+        }
     }
 
-    /// Returns true when no active rows exist.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    /// Returns how many entries were evicted because the table was full.
+    pub fn evicted(&self) -> u64 {
+        self.evicted
     }
 
-    /// Returns operational counters.
-    pub fn stats(&self) -> FlowTableStats {
-        self.stats
+    /// Looks up a flow record.
+    pub fn get(&self, key: &FlowKey) -> Option<FlowRecord> {
+        self.entries.get(key).map(|entry| entry.record(*key))
     }
 
     fn ensure_capacity(&mut self) -> Option<FlowRecord> {
@@ -134,30 +110,25 @@ impl FlowTable {
             return None;
         }
         while let Some((key, generation)) = self.lru.pop_front() {
-            if self
-                .entries
-                .get(&key)
-                .is_none_or(|entry| entry.generation != generation)
+            if let Entry::Occupied(entry) = self.entries.entry(key)
+                && entry.get().generation == generation
             {
-                continue;
+                self.evicted = self.evicted.saturating_add(1);
+                return Some(entry.remove().record(key));
             }
-            let Some(entry) = self.entries.remove(&key) else {
-                continue;
-            };
-            self.ordered_keys.remove(&key);
-            self.stats.evicted = self.stats.evicted.saturating_add(1);
-            return Some(entry.record(key, FlowState::Closed));
         }
         None
     }
 
-    fn next_generation(&mut self) -> u64 {
-        self.generation = self.generation.wrapping_add(1);
-        self.generation
+    /// Advances the table's `generation` counter. It takes the counter, not the table,
+    /// so a caller can hold a row while it does.
+    fn next_generation(generation: &mut u64) -> u64 {
+        *generation = generation.wrapping_add(1);
+        *generation
     }
 
     fn record_access(&mut self, key: FlowKey, generation: u64) {
-        let queue_cap = self.max_flows.saturating_mul(4).max(self.max_flows);
+        let queue_cap = self.max_flows.saturating_mul(4);
         if self.lru.len() >= queue_cap {
             let mut live: Vec<_> = self
                 .entries
@@ -175,14 +146,18 @@ impl FlowTable {
 
     /// Maps a byte/disconnect tuple to an already-open flow when a backend reports
     /// the reverse orientation (UDP Recv, or a TCP event that missed Connect).
+    ///
+    /// Never for a key that stays on this host: both ends of that connection are here, each
+    /// its own socket that every backend reports the right way round, so the reversed tuple
+    /// is the other end, not this one.
     fn resolve_existing_key(&self, key: FlowKey) -> FlowKey {
-        if self.entries.contains_key(&key) {
-            return key;
+        if !key.stays_on_host()
+            && !self.entries.contains_key(&key)
+            && self.entries.contains_key(&key.reverse())
+        {
+            key.reverse()
+        } else {
+            key
         }
-        let reversed = key.reverse();
-        if self.entries.contains_key(&reversed) {
-            return reversed;
-        }
-        key
     }
 }

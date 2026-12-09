@@ -1,5 +1,6 @@
 use super::attribution::closed_owner_kind;
 use super::*;
+use crate::test_support::owner;
 use crate::test_support::{allocations, fixture, processor};
 use antiwire_events::TrafficStreamingHub;
 
@@ -115,15 +116,18 @@ fn delayed_native_results_cannot_overwrite_changed_flow_evidence() {
 
 fn metadata(pid: u32, path: &str, name: &str, start_ts: u64) -> FlowMeta {
     FlowMeta {
-        pid,
-        process: Some(ProcessIdentity {
-            executable: path.to_owned(),
-            name: name.to_owned(),
-            start_ts,
-        }),
+        owner: owner(
+            pid,
+            Some(ProcessIdentity {
+                executable: path.to_owned(),
+                name: name.to_owned(),
+                start_ts,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
         open_ts: 0,
         cookie: None,
-        if_index: None,
     }
 }
 
@@ -281,6 +285,8 @@ fn forced_lifecycle_refresh_survives_an_in_flight_failed_lookup_at_the_retry_cap
             executable: r"C:\Validation\captured.exe".to_owned(),
             name: "captured.exe".to_owned(),
             start_ts: old_start,
+            replaced: false,
+            start_key: 0,
         },
     });
     // The production dispatcher registers lifecycle evidence before the tracker.
@@ -416,7 +422,7 @@ fn a_closed_connection_is_counted_by_the_kind_of_owner_it_ended_with() {
     let system_path = crate::system_services::SYSTEM_APP_PATH;
     let system_name = crate::system_services::SYSTEM_APP_NAME;
     for (path, name, kind) in [
-        (r"C:\Program Files\Apppp.exe", "app.exe", 0),
+        (r"C:\Program Files\App\app.exe", "app.exe", 0),
         (system_path, system_name, 1),
         ("Path unavailable", "app.exe", 2),
         ("", "", 3),

@@ -42,17 +42,14 @@ use antiwire_tuning::{IMPERSONATION_ALERT_CACHE_CAP, IMPERSONATION_ALERT_TTL_SEC
 
 #[cfg(any(test, target_os = "windows"))]
 use crate::process_resolver::is_system_host_binary;
+use crate::process_resolver::ResolvedIdentity;
+use crate::processor::ReportedOwner;
 
 mod tables;
 
-/// Whether the flow metadata names any owner at all: a nonzero PID or any
-/// process evidence. Ownerless opens carry neither.
+/// Whether the flow metadata names any owner at all. Ownerless opens name none.
 pub(crate) fn has_owner_evidence(meta: &FlowMeta) -> bool {
-    meta.pid != 0
-        || meta
-            .process
-            .as_ref()
-            .is_some_and(|process| !process.executable.is_empty() || !process.name.is_empty())
+    ReportedOwner::of(&meta.owner).pid != 0
 }
 
 /// Canonical `System` application identity. The path is synthetic (see
@@ -64,6 +61,69 @@ pub(crate) const SYSTEM_APP_NAME: &str = "system";
 /// Returns true for the canonical `System` identity the classifier folds to.
 pub(crate) fn is_system_identity(app_path: &str, app_name: &str) -> bool {
     app_path.eq_ignore_ascii_case(SYSTEM_APP_PATH) && app_name.eq_ignore_ascii_case(SYSTEM_APP_NAME)
+}
+
+/// A host, as far as telling its DNS resolver from other processes goes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ResolverHost {
+    #[cfg(any(test, windows))]
+    Windows,
+    #[cfg(any(test, target_os = "macos"))]
+    Macos,
+    #[cfg(target_os = "linux")]
+    Linux,
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    Other,
+}
+
+impl ResolverHost {
+    #[cfg(windows)]
+    pub(crate) const CURRENT: Self = Self::Windows;
+    #[cfg(target_os = "macos")]
+    pub(crate) const CURRENT: Self = Self::Macos;
+    #[cfg(target_os = "linux")]
+    pub(crate) const CURRENT: Self = Self::Linux;
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    pub(crate) const CURRENT: Self = Self::Other;
+}
+
+/// Whether `owner` is, or may be, `host`'s DNS resolver, which sends queries
+/// for the processes that ask it: on Windows and macOS a `SystemDns` owner of
+/// the host's allowlist (the DNS Client, `dns.exe` and Internet Connection
+/// Sharing on Windows, `mDNSResponder` on macOS), and on Linux a system
+/// resolver as netmet knows one (`netmetrics::is_system_resolver`).
+///
+/// The set is closed, and the resolvers a user runs are not in it: a
+/// forwarder such as `dnsmasq` or Pi-hole outside a system directory, Acrylic,
+/// or `tailscaled` counts as any other process. A block it sends for a caller
+/// is then filed under the forwarder, not the caller. Telling those apart by
+/// the port-53 listener they hold would need the socket table, which the block
+/// recorder does not read.
+pub(crate) fn is_dns_resolver(host: ResolverHost, owner: &ResolvedIdentity) -> bool {
+    let path = owner.path.as_str();
+    match host {
+        #[cfg(any(test, windows))]
+        // A service host whose services are not known yet (the SCM lookup
+        // failed) may be the DNS Client's, so it counts as one.
+        ResolverHost::Windows => {
+            windows().allows(SystemService::SystemDns, path, &owner.name)
+                || is_system_host_binary(path, "svchost.exe")
+        }
+        #[cfg(any(test, target_os = "macos"))]
+        ResolverHost::Macos => macos().allows(SystemService::SystemDns, path, &owner.name),
+        #[cfg(target_os = "linux")]
+        ResolverHost::Linux => netmetrics::is_system_resolver(path),
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        ResolverHost::Other => false,
+    }
+}
+
+/// Whether `owner` is the service host running the Windows DNS Client
+/// (`Dnscache`), which resolves names for other processes, as the allowlist
+/// names it ([`tables::DNS_CLIENT`]).
+#[cfg(any(test, windows))]
+pub(crate) fn hosts_dns_client(owner: &ResolvedIdentity) -> bool {
+    tables::DNS_CLIENT.matches(windows(), &owner.path, &owner.name)
 }
 
 /// Well-known service roles recognized by the classifier.
@@ -241,10 +301,16 @@ impl Signature {
 enum OwnerKind {
     /// Executable filename that must live directly under one of the directories.
     /// A same-named binary anywhere else (temp, profile, downloads) never matches.
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     DirBoundName {
         name: &'static str,
         dirs: &'static [&'static str],
     },
+    /// Windows executable that must be the image directly in the system directory,
+    /// `<SystemRoot>\System32` or `<SystemRoot>\SysWOW64`, wherever Windows is
+    /// installed. A same-named binary anywhere else never matches.
+    #[cfg(any(test, target_os = "windows"))]
+    SystemBinary(&'static str),
     /// Windows service-host identity: the disambiguated `path::{label}` form produced by
     /// SCM enumeration, so the tag names a real hosted service rather than a filename.
     #[cfg(any(test, target_os = "windows"))]
@@ -320,6 +386,7 @@ impl SystemProfile {
     /// Whether `dir` (always stored with a trailing separator) is the immediate
     /// parent directory: subdirectories, `..` segments, and bare filenames
     /// never match.
+    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     fn dir_is_parent(&self, normalized: &str, dir: &str) -> bool {
         parent_dir(normalized).is_some_and(|parent| self.eq(parent, dir))
     }
@@ -406,6 +473,7 @@ impl SystemProfile {
 impl OwnerKind {
     fn matches(&self, profile: &SystemProfile, path: &str, name: &str) -> bool {
         match self {
+            #[cfg(any(test, target_os = "linux", target_os = "macos"))]
             Self::DirBoundName {
                 name: expected,
                 dirs,
@@ -422,6 +490,11 @@ impl OwnerKind {
                 })
             }
             #[cfg(any(test, target_os = "windows"))]
+            Self::SystemBinary(file) => {
+                profile.name_corroborates(name, file)
+                    && is_system_host_binary(profile.normalize(path), file)
+            }
+            #[cfg(any(test, target_os = "windows"))]
             Self::SvchostService(tag) => profile.matches_svchost_service(path, name, tag),
         }
     }
@@ -431,12 +504,14 @@ impl OwnerKind {
 const KERNEL_NAME_MIN_BYTES: usize = 15;
 
 /// Parent directory of a normalized path, with trailing separator.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn parent_dir(normalized: &str) -> Option<&str> {
     let index = normalized.rfind(['\\', '/'])?;
     normalized.get(..=index)
 }
 
 /// Executable filename of a normalized path.
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 fn file_name(normalized: &str) -> Option<&str> {
     let file = normalized.rsplit(['\\', '/']).next()?;
     (!file.is_empty()).then_some(file)
@@ -690,6 +765,29 @@ mod tests {
         assert!(std::ptr::eq(current(), linux()));
         #[cfg(target_os = "macos")]
         assert!(std::ptr::eq(current(), macos()));
+    }
+
+    /// Only a real service host labelled with the DNS Client hosts it.
+    #[test]
+    fn the_dns_client_host_is_the_allowlisted_one() {
+        let hosts = |path: &str, name: &str| {
+            let owner = ResolvedIdentity {
+                path: path.to_owned(),
+                name: name.to_owned(),
+                start_ts: 0,
+            };
+            hosts_dns_client(&owner)
+        };
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+        let shared = format!(r"{root}\System32\svchost.exe::Dnscache,NlaSvc");
+        assert!(hosts(&shared, "Dnscache,NlaSvc (svchost.exe)"));
+        assert!(!hosts(&shared, "svchost.exe"), "a name that does not match");
+        let impostor = r"C:\Users\me\svchost.exe::Dnscache";
+        assert!(!hosts(impostor, "Dnscache (svchost.exe)"));
+        let bits = format!(r"{root}\System32\svchost.exe::BITS");
+        assert!(!hosts(&bits, "BITS (svchost.exe)"));
+        let unlabelled = format!(r"{root}\System32\svchost.exe");
+        assert!(!hosts(&unlabelled, "svchost.exe"));
     }
 
     #[test]
@@ -1440,5 +1538,15 @@ mod tests {
             r"c:\windows\system32\dns.exe",
             "dns.exe"
         ));
+    }
+
+    /// Windows can be installed anywhere, so no Windows owner may name a fixed directory:
+    /// a hardcoded `C:\Windows` never verified the services of any other install (#30).
+    #[test]
+    fn no_windows_owner_is_bound_to_a_fixed_directory() {
+        assert!(windows()
+            .allowlist
+            .iter()
+            .all(|owner| !matches!(owner.kind, OwnerKind::DirBoundName { .. })));
     }
 }

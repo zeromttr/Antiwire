@@ -10,9 +10,9 @@
 #include <bpf/bpf_tracing.h>
 
 #define NETMETRICS_MAGIC 0x31544d4e
-// Version 2 appends the socket cookie. Loaders accept both, so an object built
-// before this change still decodes.
-#define NETMETRICS_VERSION 3
+// The loader accepts this version only (netmetrics_sys, wire.rs): a change to a
+// record's layout changes the version and the decoder together.
+#define NETMETRICS_VERSION 5
 #define FLOW_OPEN 1
 #define FLOW_CLOSE 2
 #define FLOW_SENT 3
@@ -30,6 +30,11 @@
 #define TCP_ESTABLISHED_VALUE 1
 #define TCP_CLOSE_VALUE 7
 #define TCP_CLOSE_WAIT_VALUE 8
+// include/linux/sched.h: the task is a kernel thread.
+#define PF_KTHREAD_VALUE 0x00200000
+// wire_flow_record.flags: the running process is outside the loader's PID namespace, so
+// the record names it with PID zero.
+#define FLAG_OUTSIDE_NAMESPACE 1
 // How long a socket's unchanged owner goes unrepeated. Well inside the
 // userspace history retention, so a live owner never ages out.
 #define OWNER_REFRESH_NS (10ULL * 1000 * 1000 * 1000)
@@ -49,8 +54,9 @@ struct wire_flow_record {
     __u8 remote_addr[16];
     // Socket cookie, or zero when the kernel has not assigned one (see socket_cookie).
     __u64 cookie;
-    // skc_bound_dev_if, or zero when the socket is unbound.
-    __u32 ifindex;
+    // FLAG_OUTSIDE_NAMESPACE, or zero.
+    __u8 flags;
+    __u8 reserved[3];
 } __attribute__((packed));
 
 // A process changing its program or ending, in the same ring as the flow records and
@@ -67,6 +73,15 @@ struct wire_process_record {
     __u64 start_boottime;
     // The thread group leader's comm, as /proc/<pid>/comm shows it.
     char comm[16];
+    // The program an exec record started, as the kernel identifies its file: the inode
+    // number of the mount namespace the process runs in, the file system's device (the
+    // kernel's s_dev, not stat(2)'s st_dev) and the file's inode. Zero in an exit record.
+    __u64 mnt_ns;
+    __u64 dev;
+    __u64 ino;
+    // The path exec was given for the program it ran (bprm->interp: the interpreter of a
+    // script), NUL-terminated and cut to fit, or empty when the kernel did not give it.
+    char interp[256];
 } __attribute__((packed));
 
 // The loader's PID namespace, as stat(2) reports /proc/self/ns/pid: its device and inode.
@@ -77,17 +92,41 @@ volatile const __u64 LOADER_PIDNS_DEV = 0;
 volatile const __u64 LOADER_PIDNS_INO = 0;
 
 // The running process's PID as the loader sees it in /proc, or zero for a process outside
-// the loader's PID namespace, which /proc there does not list at all.
-static __always_inline __u32 current_pid(void)
+// the loader's PID namespace, which /proc there does not list at all; `flags` then takes
+// FLAG_OUTSIDE_NAMESPACE.
+static __always_inline __u32 current_pid(__u8 *flags)
 {
     if (LOADER_PIDNS_INO) {
         struct bpf_pidns_info ns = {};
-        if (bpf_get_ns_current_pid_tgid(LOADER_PIDNS_DEV, LOADER_PIDNS_INO, &ns, sizeof(ns)))
+        if (bpf_get_ns_current_pid_tgid(LOADER_PIDNS_DEV, LOADER_PIDNS_INO, &ns, sizeof(ns))) {
+            *flags |= FLAG_OUTSIDE_NAMESPACE;
             return 0;
+        }
         return ns.tgid;
     }
     return bpf_get_current_pid_tgid() >> 32;
 }
+
+// The running task as the owner of a socket it uses: its PID, or zero for a kernel thread.
+// A kernel thread uses sockets for the kernel (NFS, SMB, iSCSI, NVMe/TCP, a workqueue
+// reading for kTLS or sockmap), and is never a process that owns one. It is checked first:
+// whatever namespace it is in, it is no process outside the loader's.
+static __always_inline __u32 task_owner_pid(__u8 *flags)
+{
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    if (BPF_CORE_READ(task, flags) & PF_KTHREAD_VALUE)
+        return 0;
+    return current_pid(flags);
+}
+
+// The other end of a datagram, as a sockaddr or the datagram's own headers name it: the IP
+// version of its address (4 or 6), or zero when nothing named it, and its port and address
+// as they carry them. An IPv4 address takes the first four bytes.
+struct peer {
+    __u8 version;
+    __be16 port;
+    __u8 addr[16];
+};
 
 struct recv_args {
     struct sock *sk;
@@ -95,18 +134,40 @@ struct recv_args {
     // Set by trace_skb_consume_udp when the read left its datagram queued.
     __u64 peeked;
     // The datagram's sender, which trace_skb_consume_udp reads from its headers when the
-    // read takes it from an unconnected socket: the IP version of the datagram (4 or 6), or
-    // zero when it did not, and the address and port as the headers carry them.
-    __u8 sender_version;
-    __be16 sender_port;
-    __u8 sender_addr[16];
+    // read takes it from an unconnected socket.
+    struct peer sender;
 };
 
+// How far a UDP send has got, kept in the context its thread stored at entry. A datagram
+// an AF_INET6 socket sends to an IPv4 destination passes through both send functions:
+// udpv6_sendmsg() calls udp_sendmsg() for it, on the same thread and socket
+// (do_udp_sendmsg and the pending AF_INET case in net/ipv6/udp.c). The probes on the two
+// functions share one program pair and one context per thread, so the context says which
+// of the two calls an entry or a return belongs to.
+//
+// A missed return probe leaves its context behind, in any of the three states, and the
+// next entry on the thread replaces it. The one exception is a context left in
+// SEND_ENTERED for the AF_INET6 socket that sends next, which that send's first entry
+// takes for an outer call. If the send makes one call, its bytes are counted under the
+// destination the old context holds; if it makes two, the second entry replaces the
+// context and the outer return is counted as unmatched. The send after that is counted
+// as any other.
+enum send_nesting {
+    // One call has entered.
+    SEND_ENTERED = 0,
+    // udp_sendmsg() has entered inside udpv6_sendmsg(), and neither has returned.
+    SEND_NESTED = 1,
+    // The first of the two calls to return has emitted the bytes.
+    SEND_COUNTED = 2,
+};
+
+// A UDP send's context, by thread, from its entry probe to its return probe.
 struct send_args {
     struct sock *sk;
-    __u8 remote_family;
-    __be16 remote_port;
-    __u8 remote_addr[16];
+    // An enum send_nesting.
+    __u8 nesting;
+    // The destination the caller gave in msg_name, if any.
+    struct peer remote;
 };
 
 struct {
@@ -121,11 +182,13 @@ struct {
     __type(value, struct recv_args);
 } UDP_RECV_ARGS SEC(".maps");
 
+// The socket each thread's tcp_sendmsg() was called with, for its return probe: a TCP
+// record names its remote end from the socket, so the socket is the whole context.
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 16384);
     __type(key, __u64);
-    __type(value, struct send_args);
+    __type(value, __u64);
 } TCP_SEND_ARGS SEC(".maps");
 
 struct {
@@ -139,9 +202,13 @@ struct {
 // running task cannot (see recorded_owner). Keyed by the socket's kernel address, not its
 // cookie, because a socket can have no cookie (see socket_cookie). A freed socket's address
 // can be reused by a new one, so the entry is removed when its socket closes, and one the
-// map kept anyway counts only while the local endpoint still matches.
+// map kept anyway counts only while the local endpoint still matches. The map has room for
+// a busy server's sockets: one evicted while its socket lives leaves that socket's state
+// records without an owner, and lets its repeated owner records through the throttle.
 struct owner_seen {
     __u32 pid;
+    // The record's flags: why `pid` is zero.
+    __u8 flags;
     __be16 local_port;
     __u8 local_addr[16];
     __u64 emitted_at;
@@ -149,7 +216,7 @@ struct owner_seen {
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __uint(max_entries, 16384);
+    __uint(max_entries, 65536);
     __type(key, __u64);
     __type(value, struct owner_seen);
 } SEND_OWNERS SEC(".maps");
@@ -232,13 +299,17 @@ static __always_inline int remote_unspecified(const struct wire_flow_record *rec
     return 1;
 }
 
-// The sender address the kernel copied to the reader's msg_name. Only a kernel that sets
-// msg_namelen before udp_recvmsg() returns lets the return probe read it: Linux 6.8 sets it
-// in inet_recvmsg() afterwards (net/ipv4/af_inet.c), and the system calls zero it before
-// (net/socket.c), so there the probe always sees zero. A read that asks for no address, as
-// recv(2) does, has no msg_name at all. So this only stands in for the sender the datagram
-// itself names (see overlay_sender), when trace_skb_consume_udp is not attached.
-static __always_inline void overlay_msg_name(struct wire_flow_record *record, struct msghdr *msg)
+// The end a sockaddr_in or sockaddr_in6 in msg_name names (ip(7), ipv6(7)). Leaves `peer`
+// unchanged when there is none or it cannot be read.
+//
+// A send's msg_name is the destination its caller gave. A receive's is the sender the
+// kernel copies to the reader, and only a kernel that sets msg_namelen before udp_recvmsg()
+// returns lets the return probe read it: Linux 6.8 sets it in inet_recvmsg() afterwards
+// (net/ipv4/af_inet.c), and the system calls zero it before (net/socket.c), so there the
+// probe always sees zero. A read that asks for no address, as recv(2) does, has no msg_name
+// at all. So for a receive this only stands in for the sender the datagram itself names
+// (see trace_skb_consume_udp), when that probe is not attached.
+static __always_inline void read_msg_name(struct peer *peer, struct msghdr *msg)
 {
     if (!msg)
         return;
@@ -254,71 +325,40 @@ static __always_inline void overlay_msg_name(struct wire_flow_record *record, st
     __u16 family = 0;
     __builtin_memcpy(&family, buf, sizeof(family));
     if (family == AF_INET_VALUE && copy >= 16) {
-        record->family = FAMILY_V4;
-        __builtin_memcpy(record->remote_addr, buf + 4, 4);
-        __builtin_memset(record->remote_addr + 4, 0, 12);
-        __builtin_memcpy(&record->remote_port, buf + 2, 2);
+        peer->version = 4;
+        __builtin_memcpy(peer->addr, buf + 4, 4);
+        __builtin_memcpy(&peer->port, buf + 2, 2);
     } else if (family == AF_INET6_VALUE && copy >= 28) {
-        record->family = FAMILY_V6;
-        __builtin_memcpy(record->remote_addr, buf + 8, 16);
-        __builtin_memcpy(&record->remote_port, buf + 2, 2);
+        peer->version = 6;
+        __builtin_memcpy(peer->addr, buf + 8, 16);
+        __builtin_memcpy(&peer->port, buf + 2, 2);
     }
 }
 
-// Names the remote end of a datagram an unconnected socket received: its sender, as the
-// kernel gives it to the reader in msg_name. A connected socket receives only from the end
-// its record already names.
-static __always_inline void overlay_sender(
+// Names the remote end of an unconnected socket's datagram: `peer`, in the record's own
+// family, which its local address has. An IPv6 socket names an IPv4 end by its IPv4-mapped
+// address, as the kernel does (ipv6_addr_set_v4mapped() in udpv6_recvmsg(),
+// net/ipv6/udp.c); an IPv4 socket has no IPv6 end. A connected socket's record already
+// names its remote end.
+static __always_inline void overlay_peer(
     struct wire_flow_record *record,
-    const struct recv_args *received
+    const struct peer *peer
 ) {
     if (!remote_unspecified(record))
         return;
-    if (received->sender_version == 4) {
+    if (peer->version == 4) {
         if (record->family == FAMILY_V6) {
-            // An IPv6 socket gives an IPv4 sender as an IPv4-mapped address
-            // (ipv6_addr_set_v4mapped() in udpv6_recvmsg(), net/ipv6/udp.c). The rest of
-            // the address is already zero.
+            // The rest of the address is already zero.
             record->remote_addr[10] = 0xff;
             record->remote_addr[11] = 0xff;
-            __builtin_memcpy(record->remote_addr + 12, received->sender_addr, 4);
+            __builtin_memcpy(record->remote_addr + 12, peer->addr, 4);
         } else {
-            __builtin_memcpy(record->remote_addr, received->sender_addr, 4);
+            __builtin_memcpy(record->remote_addr, peer->addr, 4);
         }
-        record->remote_port = received->sender_port;
-        return;
-    }
-    if (received->sender_version == 6 && record->family == FAMILY_V6) {
-        __builtin_memcpy(record->remote_addr, received->sender_addr, 16);
-        record->remote_port = received->sender_port;
-        return;
-    }
-    overlay_msg_name(record, received->msg);
-}
-
-static __always_inline void capture_msg_name(struct send_args *args, struct msghdr *msg)
-{
-    if (!msg)
-        return;
-    void *name = NULL;
-    BPF_CORE_READ_INTO(&name, msg, msg_name);
-    int namelen = BPF_CORE_READ(msg, msg_namelen);
-    if (!name || namelen < 8)
-        return;
-    unsigned char buf[28] = {};
-    __u32 copy = namelen > 28 ? 28 : namelen;
-    if (read_ptr(buf, copy, name) != 0)
-        return;
-    __u16 family = 0;
-    __builtin_memcpy(&family, buf, sizeof(family));
-    if (family == AF_INET_VALUE && copy >= 16) {
-        args->remote_family = FAMILY_V4;
-        __builtin_memcpy(args->remote_addr, buf + 4, 4);
-        __builtin_memcpy(&args->remote_port, buf + 2, 2);
-    } else if (family == AF_INET6_VALUE && copy >= 28) {
-        args->remote_family = FAMILY_V6;
-        __builtin_memcpy(args->remote_addr, buf + 8, 16);
-        __builtin_memcpy(&args->remote_port, buf + 2, 2);
+        record->remote_port = peer->port;
+    } else if (peer->version == 6 && record->family == FAMILY_V6) {
+        __builtin_memcpy(record->remote_addr, peer->addr, 16);
+        record->remote_port = peer->port;
     }
 }
 
@@ -355,12 +395,11 @@ static __always_inline int fill_from_sock(
 ) {
     __u16 family = BPF_CORE_READ(sk, __sk_common.skc_family);
     record->protocol = protocol;
-    record->pid = current_pid();
+    record->pid = task_owner_pid(&record->flags);
     record->timestamp = bpf_ktime_get_ns();
     // Never reused for the lifetime of the boot, so a changed cookie on an unchanged
     // tuple is proof of a new socket.
     record->cookie = socket_cookie(sk);
-    record->ifindex = BPF_CORE_READ(sk, __sk_common.skc_bound_dev_if);
     record->local_port = socket_local_port(sk);
     record->remote_port = BPF_CORE_READ(sk, __sk_common.skc_dport);
 
@@ -399,76 +438,90 @@ static __always_inline int same_local_address(
     return 1;
 }
 
-// The process last seen using `sk` from one of its own system calls, or 0 when none was:
-// what connect, accept or a send recorded in SEND_OWNERS.
-static __always_inline __u32 recorded_owner(
+// Whether connect, accept or a send recorded an owner for `sk` in SEND_OWNERS, and if so
+// sets `pid` and `flags` to it: the process last seen using `sk` from one of its own system
+// calls. That owner is 0 for a socket only the kernel uses (NFS, SMB, iSCSI, NVMe/TCP),
+// which is still an owner recorded: the task running when such a socket is processed is not
+// its owner. It is 0 with FLAG_OUTSIDE_NAMESPACE for a process outside the loader's PID
+// namespace.
+static __always_inline int recorded_owner(
     struct sock *sk,
-    const struct wire_flow_record *record
+    const struct wire_flow_record *record,
+    __u32 *pid,
+    __u8 *flags
 ) {
     __u64 socket = (__u64)sk;
     struct owner_seen *seen = bpf_map_lookup_elem(&SEND_OWNERS, &socket);
-    if (seen && same_local_address(seen, record))
-        return seen->pid;
-    return 0;
+    if (!seen || !same_local_address(seen, record))
+        return 0;
+    *pid = seen->pid;
+    *flags = seen->flags;
+    return 1;
 }
 
-// `owned_by_task` is false where the running task is not evidence of the socket's owner.
-// The record then names the owner an earlier system call on the socket recorded, if any.
-// `received` is the UDP read whose bytes the record counts, and NULL for every other record.
+// The first bytes of every record in EVENTS (see wire_flow_record, wire_process_record).
+struct record_header {
+    __u32 magic;
+    __u8 version;
+    __u8 kind;
+} __attribute__((packed));
+
+// Reserves a `size`-byte record of `kind` in EVENTS, zeroed but for its header, or counts it
+// lost and returns NULL when the ring has no room.
+static __always_inline void *reserve_record(__u64 size, __u8 kind)
+{
+    struct record_header *header = bpf_ringbuf_reserve(&EVENTS, size, 0);
+    if (!header) {
+        count_lost_record();
+        return NULL;
+    }
+    __builtin_memset(header, 0, size);
+    header->magic = NETMETRICS_MAGIC;
+    header->version = NETMETRICS_VERSION;
+    header->kind = kind;
+    return header;
+}
+
+// Whom a record names as its socket's owner.
+enum owner_from {
+    // The owner an earlier system call on the socket recorded, if any: the running task is
+    // not evidence of the owner.
+    OWNER_RECORDED,
+    // The running task: the record comes from the owner's own system call.
+    OWNER_TASK,
+    // The recorded owner, or the running task when none was recorded: the probe runs in
+    // the owner's system call, or on its behalf where the running task is another.
+    OWNER_RECORDED_OR_TASK,
+};
+
+// `peer` is the other end of the datagram whose bytes the record counts, which names an
+// unconnected UDP socket's remote end, and NULL for every other record.
 static __always_inline int emit_socket(
     struct sock *sk,
-    const struct recv_args *received,
+    const struct peer *peer,
     __u8 protocol,
     __u8 kind,
     __u64 byte_count,
-    int owned_by_task
+    enum owner_from owner
 ) {
-    struct wire_flow_record *record = bpf_ringbuf_reserve(&EVENTS, sizeof(*record), 0);
-    if (!record) {
-        count_lost_record();
+    struct wire_flow_record *record = reserve_record(sizeof(*record), kind);
+    if (!record)
         return 0;
-    }
-    __builtin_memset(record, 0, sizeof(*record));
-    record->magic = NETMETRICS_MAGIC;
-    record->version = NETMETRICS_VERSION;
-    record->kind = kind;
     record->byte_count = byte_count;
     if (fill_from_sock(record, sk, protocol) != 0) {
         bpf_ringbuf_discard(record, 0);
         return 0;
     }
-    if (!owned_by_task)
-        record->pid = recorded_owner(sk, record);
-    if (received)
-        overlay_sender(record, received);
-    bpf_ringbuf_submit(record, 0);
-    return 0;
-}
-
-static __always_inline int emit_send(
-    const struct send_args *args,
-    __u8 protocol,
-    __u64 byte_count
-) {
-    struct wire_flow_record *record = bpf_ringbuf_reserve(&EVENTS, sizeof(*record), 0);
-    if (!record) {
-        count_lost_record();
-        return 0;
+    if (owner != OWNER_TASK) {
+        __u32 recorded = 0;
+        __u8 recorded_flags = 0;
+        if (recorded_owner(sk, record, &recorded, &recorded_flags) || owner == OWNER_RECORDED) {
+            record->pid = recorded;
+            record->flags = recorded_flags;
+        }
     }
-    __builtin_memset(record, 0, sizeof(*record));
-    record->magic = NETMETRICS_MAGIC;
-    record->version = NETMETRICS_VERSION;
-    record->kind = FLOW_SENT;
-    record->byte_count = byte_count;
-    if (fill_from_sock(record, args->sk, protocol) != 0) {
-        bpf_ringbuf_discard(record, 0);
-        return 0;
-    }
-    if (protocol == PROTO_UDP && remote_unspecified(record) && args->remote_family != 0) {
-        record->family = args->remote_family;
-        record->remote_port = args->remote_port;
-        __builtin_memcpy(record->remote_addr, args->remote_addr, sizeof(record->remote_addr));
-    }
+    if (peer)
+        overlay_peer(record, peer);
     bpf_ringbuf_submit(record, 0);
     return 0;
 }
@@ -490,9 +543,16 @@ static __always_inline void emit_owner(struct sock *sk, __u8 protocol)
     record.timestamp = started_at;
     __u64 socket = (__u64)sk;
     struct owner_seen *seen = bpf_map_lookup_elem(&SEND_OWNERS, &socket);
-    if (seen && seen->pid == record.pid && same_local_address(seen, &record) &&
-        started_at - seen->emitted_at < OWNER_REFRESH_NS)
-        return;
+    if (seen && same_local_address(seen, &record)) {
+        if (seen->pid == record.pid && seen->flags == record.flags
+            && started_at - seen->emitted_at < OWNER_REFRESH_NS)
+            return;
+        // A kernel thread sending on a process's socket (kTLS, sockmap) is no new owner,
+        // and would leave the socket's later records with none, or without the reason a
+        // process outside the loader's PID namespace has none.
+        if (record.pid == 0 && (seen->pid != 0 || (seen->flags && !record.flags)))
+            return;
+    }
     // The owner is not remembered either, so the next call on the socket emits it again.
     if (bpf_ringbuf_output(&EVENTS, &record, sizeof(record), 0) != 0) {
         count_lost_record();
@@ -500,6 +560,7 @@ static __always_inline void emit_owner(struct sock *sk, __u8 protocol)
     }
     struct owner_seen next = {
         .pid = record.pid,
+        .flags = record.flags,
         .local_port = record.local_port,
         .emitted_at = started_at,
     };
@@ -554,7 +615,7 @@ int inet_sock_set_state(struct trace_event_raw_inet_sock_set_state *ctx) {
     // PID 0 until trace_inet_csk_accept, a byte probe or procfs reconciliation names one.
     struct sock *sk = (struct sock *)ctx->skaddr;
     __u64 socket = (__u64)sk;
-    emit_socket(sk, NULL, PROTO_TCP, kind, 0, 0);
+    emit_socket(sk, NULL, PROTO_TCP, kind, 0, OWNER_RECORDED);
     if (kind == FLOW_OPEN) {
         // Nothing has been read from a connection that has just been established, so
         // its reads are counted from here (see trace_tcp_cleanup_rbuf).
@@ -593,8 +654,8 @@ int BPF_KPROBE(
 ) {
     __u64 id = bpf_get_current_pid_tgid();
     emit_owner(sk, PROTO_TCP);
-    struct send_args args = {.sk = sk};
-    if (bpf_map_update_elem(&TCP_SEND_ARGS, &id, &args, BPF_ANY) != 0)
+    __u64 socket = (__u64)sk;
+    if (bpf_map_update_elem(&TCP_SEND_ARGS, &id, &socket, BPF_ANY) != 0)
         count_send_diagnostic(SEND_ENTRY_STORE_FAILED);
     return 0;
 }
@@ -605,16 +666,16 @@ SEC("kretprobe/tcp_sendmsg")
 // failed send of -ECONNRESET would count as 4,294,967,192 bytes sent.
 int BPF_KRETPROBE(complete_tcp_sendmsg, int sent) {
     __u64 id = bpf_get_current_pid_tgid();
-    struct send_args *stored = bpf_map_lookup_elem(&TCP_SEND_ARGS, &id);
+    __u64 *stored = bpf_map_lookup_elem(&TCP_SEND_ARGS, &id);
     if (!stored) {
         count_send_diagnostic(SEND_RETURN_CONTEXT_MISSING);
         return 0;
     }
-    struct send_args args = *stored;
+    struct sock *sk = (struct sock *)*stored;
     bpf_map_delete_elem(&TCP_SEND_ARGS, &id);
     if (sent <= 0)
         return 0;
-    return emit_send(&args, PROTO_TCP, sent);
+    return emit_socket(sk, NULL, PROTO_TCP, FLOW_SENT, sent, OWNER_TASK);
 }
 
 // Every path that takes bytes off a TCP receive queue ends in tcp_cleanup_rbuf(sk, copied):
@@ -638,6 +699,11 @@ int BPF_KRETPROBE(complete_tcp_sendmsg, int sent) {
 // A socket first seen here has no position yet: it was established before the programs
 // were attached, or it left the map. Its first call is counted by `copied`, as every call
 // once was.
+//
+// The reader is not always the owner. tcp_read_sock() readers driven from sk_data_ready
+// (sockmap, kTLS, strparser) run in softirq, where the running task is whichever one was
+// interrupted, or in a kernel thread. So the record names the owner connect, accept or a
+// send recorded first, and the running task only when none was.
 SEC("kprobe/tcp_cleanup_rbuf")
 int BPF_KPROBE(trace_tcp_cleanup_rbuf, struct sock *sk, int copied) {
     __u64 socket = (__u64)sk;
@@ -655,7 +721,7 @@ int BPF_KPROBE(trace_tcp_cleanup_rbuf, struct sock *sk, int copied) {
     }
     if (consumed <= 0)
         return 0;
-    return emit_socket(sk, NULL, PROTO_TCP, FLOW_RECEIVED, consumed, 1);
+    return emit_socket(sk, NULL, PROTO_TCP, FLOW_RECEIVED, consumed, OWNER_RECORDED_OR_TASK);
 }
 
 SEC("kprobe/udp_sendmsg")
@@ -667,15 +733,26 @@ int BPF_KPROBE(
 ) {
     __u64 id = bpf_get_current_pid_tgid();
     emit_owner(sk, PROTO_UDP);
+    struct send_args *entered = bpf_map_lookup_elem(&UDP_SEND_ARGS, &id);
+    if (entered && entered->sk == sk && entered->nesting == SEND_ENTERED &&
+        BPF_CORE_READ(sk, __sk_common.skc_family) == AF_INET6_VALUE) {
+        // udp_sendmsg() inside udpv6_sendmsg(). The context keeps the destination the
+        // outer call was given; this call is given the same one as a sockaddr_in.
+        entered->nesting = SEND_NESTED;
+        return 0;
+    }
     struct send_args args = {.sk = sk};
-    capture_msg_name(&args, msg);
+    read_msg_name(&args.remote, msg);
     if (bpf_map_update_elem(&UDP_SEND_ARGS, &id, &args, BPF_ANY) != 0)
         count_send_diagnostic(SEND_ENTRY_STORE_FAILED);
     return 0;
 }
 
 SEC("kretprobe/udp_sendmsg")
-// udp_sendmsg() returns int as well: see complete_tcp_sendmsg.
+// udp_sendmsg() returns int as well: see complete_tcp_sendmsg. udpv6_sendmsg() returns
+// what the udp_sendmsg() it called returned, so the first of the two returns counts the
+// send and the second only removes the context. Counting at the first also counts a send
+// whose other return probe was missed.
 int BPF_KRETPROBE(complete_udp_sendmsg, int sent) {
     __u64 id = bpf_get_current_pid_tgid();
     struct send_args *stored = bpf_map_lookup_elem(&UDP_SEND_ARGS, &id);
@@ -683,11 +760,18 @@ int BPF_KRETPROBE(complete_udp_sendmsg, int sent) {
         count_send_diagnostic(SEND_RETURN_CONTEXT_MISSING);
         return 0;
     }
+    if (stored->nesting == SEND_COUNTED) {
+        bpf_map_delete_elem(&UDP_SEND_ARGS, &id);
+        return 0;
+    }
     struct send_args args = *stored;
-    bpf_map_delete_elem(&UDP_SEND_ARGS, &id);
+    if (stored->nesting == SEND_NESTED)
+        stored->nesting = SEND_COUNTED;
+    else
+        bpf_map_delete_elem(&UDP_SEND_ARGS, &id);
     if (sent <= 0)
         return 0;
-    return emit_send(&args, PROTO_UDP, sent);
+    return emit_socket(args.sk, &args.remote, PROTO_UDP, FLOW_SENT, sent, OWNER_TASK);
 }
 
 SEC("kprobe/udp_recvmsg")
@@ -708,15 +792,22 @@ int BPF_KRETPROBE(trace_udp_recvmsg, int copied) {
     bpf_map_delete_elem(&UDP_RECV_ARGS, &id);
     if (copied <= 0 || received.peeked)
         return 0;
-    return emit_socket(received.sk, &received, PROTO_UDP, FLOW_RECEIVED, copied, 1);
+    // An unconnected socket's sender, where trace_skb_consume_udp did not read it from the
+    // datagram, is the one msg_name names, if any. The socket is read through a plain
+    // pointer: BPF_CORE_READ on received.sk would relocate recv_args, which the kernel's
+    // BTF does not have, and the loader would reject the program.
+    struct sock *sk = received.sk;
+    if (!received.sender.version && BPF_CORE_READ(sk, __sk_common.skc_dport) == 0)
+        read_msg_name(&received.sender, received.msg);
+    return emit_socket(sk, &received.sender, PROTO_UDP, FLOW_RECEIVED, copied, OWNER_TASK);
 }
 
-// Reads the sender of the datagram `skb` from its IP and UDP headers into `args`: the same
+// Reads the sender of the datagram `skb` from its IP and UDP headers into `sender`: the same
 // fields udp_recvmsg() and udpv6_recvmsg() copy to msg_name, ip_hdr(skb)->saddr or
 // ipv6_hdr(skb)->saddr and udp_hdr(skb)->source (net/ipv4/udp.c, net/ipv6/udp.c). An IPv6
 // socket can receive IPv4, so the version comes from the IP header, not from the socket.
-// Leaves `args` unchanged when a header cannot be read.
-static __always_inline void read_sender(struct recv_args *args, struct sk_buff *skb)
+// Leaves `sender` unchanged when a header cannot be read.
+static __always_inline void read_sender(struct peer *sender, struct sk_buff *skb)
 {
     unsigned char *head = BPF_CORE_READ(skb, head);
     __u16 network = BPF_CORE_READ(skb, network_header);
@@ -745,9 +836,9 @@ static __always_inline void read_sender(struct recv_args *args, struct sk_buff *
     } else {
         return;
     }
-    __builtin_memcpy(args->sender_addr, addr, sizeof(addr));
-    args->sender_port = port;
-    args->sender_version = version;
+    __builtin_memcpy(sender->addr, addr, sizeof(addr));
+    sender->port = port;
+    sender->version = version;
 }
 
 // udp_recvmsg() and udpv6_recvmsg() end in skb_consume_udp(sk, skb, peeking ? -err : err)
@@ -755,7 +846,7 @@ static __always_inline void read_sender(struct recv_args *args, struct sk_buff *
 // datagram out. The length is negative when the read was MSG_PEEK: the datagram is then
 // still queued, and the read that takes it is the one to count. Otherwise the read took the
 // datagram, and for an unconnected socket its sender is read here, from the datagram itself,
-// since the return probe can rely on nothing else (see overlay_msg_name). Without this probe
+// since the return probe can rely on nothing else (see read_msg_name). Without this probe
 // a peeked datagram is counted at each read, and an unconnected socket's sender is named
 // only where msg_name can be read.
 SEC("kprobe/skb_consume_udp")
@@ -768,16 +859,19 @@ int BPF_KPROBE(trace_skb_consume_udp, struct sock *sk, struct sk_buff *skb, int 
         args->peeked = 1;
         return 0;
     }
-    // A connected socket's record already names its remote end (see overlay_sender).
+    // A connected socket's record already names its remote end (see overlay_peer).
     if (BPF_CORE_READ(sk, __sk_common.skc_dport) == 0)
-        read_sender(args, skb);
+        read_sender(&args->sender, skb);
     return 0;
 }
 
+// The socket can be destroyed after its last reference is dropped, in softirq or by
+// another task, so the close names the owner recorded for it, as a TCP close does. That
+// owner and the cookie say whose claim to the endpoint the close ends.
 SEC("kprobe/udp_destroy_sock")
 int BPF_KPROBE(trace_udp_destroy_sock, struct sock *sk) {
     __u64 socket = (__u64)sk;
-    emit_socket(sk, NULL, PROTO_UDP, FLOW_CLOSE, 0, 1);
+    emit_socket(sk, NULL, PROTO_UDP, FLOW_CLOSE, 0, OWNER_RECORDED);
     bpf_map_delete_elem(&SEND_OWNERS, &socket);
     return 0;
 }
@@ -811,30 +905,54 @@ int BPF_PROG(assign_udp6_cookie, struct sock *sk) {
 
 // Reports the running process: who it is (its PID, start time and name are enough to tell
 // it from an earlier process with the same PID) and that it changed program or ended.
-static __always_inline int emit_process(struct task_struct *task, __u8 kind)
-{
-    struct wire_process_record *record = bpf_ringbuf_reserve(&EVENTS, sizeof(*record), 0);
-    if (!record) {
-        count_lost_record();
+// An exec record also names the program's file and, given `bprm`, the path exec was
+// given for it.
+static __always_inline int emit_process(
+    struct task_struct *task,
+    __u8 kind,
+    struct linux_binprm *bprm
+) {
+    struct wire_process_record *record = reserve_record(sizeof(*record), kind);
+    if (!record)
         return 0;
-    }
-    __builtin_memset(record, 0, sizeof(*record));
-    record->magic = NETMETRICS_MAGIC;
-    record->version = NETMETRICS_VERSION;
-    record->kind = kind;
-    record->pid = current_pid();
+    // A process outside the loader's PID namespace is reported with PID zero, which names
+    // no process the loader tracks. Only flow records carry why.
+    __u8 outside = 0;
+    record->pid = current_pid(&outside);
     record->timestamp = bpf_ktime_get_ns();
     // /proc/<pid> describes the thread group leader, whichever thread is running.
     record->start_boottime = BPF_CORE_READ(task, group_leader, start_boottime);
     BPF_CORE_READ_STR_INTO(&record->comm, task, group_leader, comm);
+    if (kind == PROCESS_EXEC) {
+        // exec has installed the new program as the mm's exe_file by now, the file
+        // /proc/<pid>/exe links to.
+        struct inode *inode = BPF_CORE_READ(task, mm, exe_file, f_inode);
+        if (inode) {
+            record->dev = BPF_CORE_READ(inode, i_sb, s_dev);
+            record->ino = BPF_CORE_READ(inode, i_ino);
+        }
+        record->mnt_ns = BPF_CORE_READ(task, nsproxy, mnt_ns, ns.inum);
+        if (bprm)
+            bpf_probe_read_kernel_str(
+                &record->interp, sizeof(record->interp), BPF_CORE_READ(bprm, interp));
+    }
     bpf_ringbuf_submit(record, 0);
     return 0;
 }
 
-// Fires once exec has replaced the program, with the new comm already set.
+// Fires once exec has replaced the program, with the new comm already set. Needs kernel
+// BTF, which hands it the exec's linux_binprm; the loader attaches trace_process_exec
+// instead where it cannot.
+SEC("tp_btf/sched_process_exec")
+int BPF_PROG(trace_process_exec_btf, struct task_struct *task, pid_t old_pid,
+             struct linux_binprm *bprm) {
+    return emit_process(task, PROCESS_EXEC, bprm);
+}
+
+// The same, without the path exec was given.
 SEC("tracepoint/sched/sched_process_exec")
 int trace_process_exec(void *ctx) {
-    return emit_process((struct task_struct *)bpf_get_current_task(), PROCESS_EXEC);
+    return emit_process((struct task_struct *)bpf_get_current_task(), PROCESS_EXEC, NULL);
 }
 
 // Fires for every exiting thread. do_exit() has by then taken the thread out of
@@ -845,7 +963,7 @@ int trace_process_exit(void *ctx) {
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     if (BPF_CORE_READ(task, signal, live.counter) != 0)
         return 0;
-    return emit_process(task, PROCESS_EXIT);
+    return emit_process(task, PROCESS_EXIT, NULL);
 }
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

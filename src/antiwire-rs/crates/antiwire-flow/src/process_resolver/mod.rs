@@ -43,6 +43,17 @@ pub(crate) struct ResolvedIdentity {
     pub start_ts: u64,
 }
 
+/// Whether `pid` is the Windows System process. Elsewhere PID 4 is an ordinary process.
+pub(crate) fn is_windows_system(pid: u32) -> bool {
+    cfg!(windows) && pid == netmetrics_core::WINDOWS_SYSTEM_PID
+}
+
+/// Whether `pid` names a process with an executable of its own: not PID 0, and not the
+/// Windows System process (#24).
+pub(crate) fn has_own_image(pid: u32) -> bool {
+    pid != 0 && !is_windows_system(pid)
+}
+
 /// Creation timestamps compared across sources are allowed one second of skew:
 /// `sysinfo` reports whole seconds while ETW reports milliseconds.
 const START_TS_TOLERANCE_MS: u64 = 1_000;
@@ -170,7 +181,7 @@ impl ProcessIdentities {
     /// This counts nothing towards [`Self::resolution_stats`], which describe
     /// attributing connections, and discards no cached identity.
     pub(crate) fn identity_at(&self, pid: u32, at_ms: u64) -> Option<ResolvedIdentity> {
-        if pid <= 4 || at_ms == 0 {
+        if !has_own_image(pid) || at_ms == 0 {
             return None;
         }
         let started_by_then = |start_ts: u64| start_ts != 0 && !started_after(start_ts, at_ms);
@@ -218,7 +229,7 @@ impl ProcessIdentities {
     /// when trustworthy and falling back to lifecycle evidence or a cached live
     /// lookup when needed.
     ///
-    /// `meta_start_ts` is `FlowMeta.process.start_ts` when the event carried one.
+    /// `meta_start_ts` is the start time of the process the event named, when it gave one.
     /// It is validated against any cached or tracked identity so a recycled PID
     /// cannot inherit the previous process's identity after a lost lifecycle
     /// event.
@@ -280,7 +291,7 @@ impl ProcessIdentities {
                 start_ts: 0,
             };
         }
-        if pid == 4 {
+        if is_windows_system(pid) {
             // The kernel itself: a genuine identity, not a resolution failure.
             return ResolvedIdentity {
                 path: "System".to_owned(),
@@ -503,7 +514,7 @@ impl ProcessIdentities {
         // Only real paths are cached. A cached placeholder would keep serving the
         // fallback after the path becomes resolvable, permanently hiding the
         // recovery the retry machinery exists to perform.
-        if pid > 4 && !identity.path.is_empty() && !is_synthetic_path(&identity.path) {
+        if has_own_image(pid) && !identity.path.is_empty() && !is_synthetic_path(&identity.path) {
             self.cache.insert(pid, identity.clone());
         }
         identity
@@ -571,8 +582,8 @@ fn fallback_from_basename(
 ///
 /// The file is real but its DOS spelling is unknown right now; reporting the
 /// verbatim NT string would fork a second application identity the moment the
-/// DOS spelling arrives. The placeholder joins the application's existing row
-/// by name instead, and the conversion is retried while the process is alive.
+/// DOS spelling arrives. The placeholder is filed under its name's placeholder
+/// row instead, and the conversion is retried while the process is alive.
 fn fallback_from_unmapped_nt(
     meta_path: Option<&str>,
     meta_name: Option<&str>,
@@ -718,9 +729,7 @@ mod tests {
     fn a_past_moment_is_answered_by_a_running_process_that_had_started_by_then() {
         let processes = ProcessIdentities::new();
         let pid = std::process::id();
-        let now_ms =
-            u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
-                .expect("after the epoch");
+        let now_ms = crate::timestamps::unix_ms(time::OffsetDateTime::now_utc());
         let identity = processes.identity_at(pid, now_ms).expect("this process");
         assert!(has_path_separators(&identity.path));
         assert!(identity.start_ts > 0 && identity.start_ts <= now_ms);
@@ -796,11 +805,21 @@ mod tests {
         assert_eq!(name, "");
     }
 
+    /// PID 4 is the System process only on Windows; elsewhere it is an ordinary process,
+    /// a kernel thread on Linux (#24).
     #[test]
-    fn sentinel_pid_four_returns_system() {
+    fn pid_four_is_system_only_on_windows() {
         let (path, name) = resolve(&ProcessIdentities::new(), 4, None, None, None);
-        assert_eq!(path, "System");
-        assert_eq!(name, "system");
+        assert_eq!(path == "System" && name == "system", cfg!(windows));
+
+        let processes = ProcessIdentities::new();
+        processes.process_started(4, CURL_PATH, "curl.exe", 10_000);
+        processes.process_stopped_at(4, 12_000);
+        assert_eq!(
+            processes.identity_at(4, 11_000).is_some(),
+            !cfg!(windows),
+            "a process with PID 4 is vouched for wherever it is one"
+        );
     }
 
     #[test]

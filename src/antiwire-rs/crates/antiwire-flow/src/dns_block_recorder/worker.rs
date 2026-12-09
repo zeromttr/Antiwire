@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use tracing::warn;
 
 use super::attribution::{
-    attributed_owner_pid, attributed_requesting_pid, correlate_block, started_after,
+    attributed_owner_pid, attributed_requesting_pid, correlate_block, sent_its_own_query,
 };
 use super::{
     dns_dedup_window, is_daemon_executable, BatchRetry, DnsBlockKey, DnsBlockWorker, DnsWriteBatch,
@@ -21,7 +21,9 @@ use super::{
     WRITE_RETRY_BACKOFF,
 };
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
-use crate::timestamps::unix_secs;
+use crate::process_resolver::started_after;
+use crate::system_services::ResolverHost;
+use crate::timestamps::{unix_ms, unix_secs};
 
 impl DnsBlockWorker {
     pub(super) fn run(self, rx: &mpsc::Receiver<PendingBlock>, stop: &AtomicBool) {
@@ -146,12 +148,26 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        let correlation = correlate_block(&self.correlator, &item);
-        if attributed_requesting_pid(correlation).is_some() {
+        let direct = self.sent_by_its_owner(&item);
+        let correlation = correlate_block(&self.correlator, &item, direct);
+        if direct || attributed_requesting_pid(correlation).is_some() {
             self.persist_item_with_correlation(&item, correlation, recent, dedup_window, batch);
         } else {
             self.enqueue_pending(item, pending, recent, dedup_window, batch);
         }
+    }
+
+    /// Whether `item`'s socket owner, as it runs now, is taken to have sent
+    /// the query itself (see [`sent_its_own_query`]), so its block need not
+    /// wait for caller evidence. An owner that started after the query is a
+    /// later process on the PID, which tells nothing about the sender.
+    fn sent_by_its_owner(&self, item: &PendingBlock) -> bool {
+        let Some(pid) = item.ownership.resolved_pid() else {
+            return false;
+        };
+        let owner = self.app_resolver.peek_identity(pid, None, None, None);
+        !started_after(owner.start_ts, unix_ms(item.timestamp))
+            && sent_its_own_query(ResolverHost::CURRENT, &owner)
     }
 
     fn retry_batch(
@@ -559,7 +575,11 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        let correlation = correlate_block(&self.correlator, item);
+        // A block waits here because it could not be written at once, or
+        // because it arrived while a shutdown write was being retried. The
+        // second kind was never judged, so a direct sender's block may take
+        // caller-only evidence too; that window is one retry long.
+        let correlation = correlate_block(&self.correlator, item, false);
         self.persist_item_with_correlation(item, correlation, recent, dedup_window, batch);
     }
 
@@ -591,6 +611,7 @@ impl DnsBlockWorker {
         let domain = item.domain.as_str();
         let blocklist_names = &item.blocklist_names;
         let timestamp = item.timestamp;
+        let timestamp_ms = unix_ms(timestamp);
         let ownership = item.ownership;
         let resolver_pid = correlation.resolver_pid.unwrap_or(0);
         let owner_pid = attributed_owner_pid(correlation, ownership);
@@ -601,7 +622,7 @@ impl DnsBlockWorker {
         let identity =
             (owner_pid > 0).then(|| self.app_resolver.peek_identity(owner_pid, None, None, None));
         let (app_id, app_path, app_name) = if let Some(identity) =
-            identity.filter(|identity| !started_after(identity.start_ts, timestamp))
+            identity.filter(|identity| !started_after(identity.start_ts, timestamp_ms))
         {
             let (id, path, name) = self.app_resolver.resolve_pid(
                 owner_pid,
@@ -644,7 +665,7 @@ impl DnsBlockWorker {
                 self.app_resolver
                     .peek_identity(resolver_pid, None, None, None)
             })
-            .filter(|identity| !started_after(identity.start_ts, timestamp))
+            .filter(|identity| !started_after(identity.start_ts, timestamp_ms))
             .map(|identity| identity.name)
             .filter(|name| {
                 !name.is_empty()

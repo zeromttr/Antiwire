@@ -129,8 +129,9 @@ pub fn is_unknown_placeholder(path: &str) -> bool {
 
 /// Stable identity used to decide whether two sightings are the same application.
 ///
-/// Non-authoritative paths are name-keyed so a fallback sighting joins the real
-/// application's row. Authoritative paths are keyed by their version family.
+/// Non-authoritative paths are name-keyed, so a name's fallback sightings share
+/// one placeholder row, apart from any real path's. Authoritative paths are
+/// keyed by their version family.
 #[must_use]
 pub fn stable_identity(app_name: &str, app_path: &str, authoritative: bool) -> String {
     stable_identity_with(app_name, app_path, authoritative, current_platform())

@@ -171,8 +171,10 @@ impl TrackedProcesses {
 
     #[cfg(test)]
     pub(super) fn stopped(&self, pid: u32) {
-        let now = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-        self.stopped_at(pid, u64::try_from(now).unwrap_or(0));
+        self.stopped_at(
+            pid,
+            crate::timestamps::unix_ms(time::OffsetDateTime::now_utc()),
+        );
     }
 
     /// Records a process exit, which starts its retention period.

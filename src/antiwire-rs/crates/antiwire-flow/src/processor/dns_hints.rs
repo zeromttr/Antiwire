@@ -7,6 +7,8 @@ use super::FlowProcessor;
 use crate::domain_stats::{executable_key, HintOwner, HintProcess, HintSource};
 use crate::process_resolver::started_after;
 use crate::sanitize;
+#[cfg(windows)]
+use crate::system_services::hosts_dns_client;
 
 impl FlowProcessor {
     /// Records a stub answer against the querying process.
@@ -81,7 +83,8 @@ impl FlowProcessor {
         if observed_at > 0 {
             self.domain_stats.record_hint_delay(
                 source,
-                netmetrics_core::unix_now_ms().saturating_sub(observed_at),
+                observed_at,
+                netmetrics_core::unix_now_ms(),
             );
         }
         // A hint from a process that asks on others' behalf, such as the DNS
@@ -101,10 +104,10 @@ impl FlowProcessor {
 
     /// The kind of process `pid` was at `at_ms`, when it was given an answer,
     /// and which executable it ran.
-    fn hint_process(&self, pid: u32, at_ms: u64) -> HintProcess {
+    pub(super) fn hint_process(&self, pid: u32, at_ms: u64) -> HintProcess {
         let (owner, executable) = if pid == 0 {
             (HintOwner::Unowned, 0)
-        } else if pid == 4 {
+        } else if crate::process_resolver::is_windows_system(pid) {
             (HintOwner::System, 0)
         } else if pid == std::process::id() {
             (HintOwner::Daemon, 0)
@@ -144,8 +147,13 @@ impl FlowProcessor {
         let Some(identity) = self.app_resolver.processes().identity_at(pid, at_ms) else {
             return HintImage::default();
         };
+        // Only Windows has a DNS Client that asks on applications' behalf.
+        #[cfg(windows)]
+        let dns_client = hosts_dns_client(&identity);
+        #[cfg(not(windows))]
+        let dns_client = false;
         let image = HintImage {
-            hosts_dns_client: path_hosts_dns_client(&identity.path),
+            hosts_dns_client: dns_client,
             executable: executable_key(&identity.path),
             started_ms: identity.start_ts,
         };
@@ -169,14 +177,4 @@ pub(super) struct HintImage {
     pub(super) executable: u64,
     /// When the process started, in Unix epoch milliseconds.
     started_ms: u64,
-}
-
-/// Whether a resolved identity path names a service host running `Dnscache`.
-/// Service hosts are labelled `svchost.exe::<service>[,<service>...]`.
-fn path_hosts_dns_client(path: &str) -> bool {
-    path.rsplit_once("::").is_some_and(|(_, services)| {
-        services
-            .split(',')
-            .any(|service| service.trim().eq_ignore_ascii_case("Dnscache"))
-    })
 }

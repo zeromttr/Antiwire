@@ -199,7 +199,7 @@ pub fn enumerate_process_ids() -> Vec<u32> {
 pub fn running_processes(mut seed: impl FnMut(u32, &ResolvedIdentity)) -> super::BootstrapStats {
     let mut stats = super::BootstrapStats::default();
     for pid in enumerate_process_ids() {
-        if pid <= 4 {
+        if !super::has_own_image(pid) {
             continue;
         }
         stats.enumerated += 1;
@@ -273,7 +273,7 @@ fn query_full_image_path(handle: HANDLE) -> Result<String, super::ProcessLookupE
 
 /// Reads the process creation time, in Unix epoch milliseconds.
 ///
-/// This is the value `FlowMeta.process.start_ts` carries, so a cached or
+/// This is the start time a flow's owner carries, so a cached or
 /// tracked identity can be validated against a lifecycle event even when that
 /// event arrived on a different path. Zero means the query failed and no
 /// validation is possible.

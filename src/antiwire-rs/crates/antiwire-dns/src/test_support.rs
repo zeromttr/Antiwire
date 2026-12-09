@@ -1,5 +1,6 @@
 //! Fixtures shared by the crate's unit tests.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use antiwire_secrets::UnixSecureFileKeyProvider;
@@ -15,6 +16,11 @@ pub(crate) fn temp_store() -> (TempDir, Arc<Store>) {
     let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
     let store = Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("store");
     (dir, Arc::new(store))
+}
+
+/// The directory `store` is in, which stands for the daemon's data directory.
+pub(crate) fn data_dir(store: &Store) -> &Path {
+    store.path().parent().expect("data dir")
 }
 
 /// A store for fixtures that cannot hold its directory, such as a helper that
