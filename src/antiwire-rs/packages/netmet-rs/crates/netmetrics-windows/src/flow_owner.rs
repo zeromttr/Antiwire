@@ -1,20 +1,16 @@
-//! Process identity captured when a flow is established.
+//! The process that made each TCP connection, as Microsoft-Windows-TCPIP names it.
 //!
 //! Kernel ETW often omits the payload PID. A connect-time owner, keyed by the
-//! 5-tuple, fills that gap before the socket disappears from the owner tables.
+//! 5-tuple, fills that gap before the socket disappears from the owner tables, and
+//! carries the process's start key.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use std::time::Instant;
 
-use netmetrics_core::{FlowKey, ProcessIdentity, ProcessInfo, expiring_map::ExpiringMap};
+use netmetrics_core::{FlowKey, expiring_map::ExpiringMap, start_keys_agree};
 
 /// How long an established flow's owner stays usable after its last observation.
-#[cfg(target_arch = "x86_64")]
 const RETENTION: Duration = Duration::from_secs(30);
-/// How long a deleted flow's owner remains visible to a late event.
-///
-/// This is a hard cap: a second delete must not push the deadline out again.
-#[cfg(target_arch = "x86_64")]
-const DELETE_GRACE: Duration = Duration::from_secs(5);
 /// Bound on retained flow owners.
 const CAPACITY: usize = 8_192;
 
@@ -22,90 +18,89 @@ const CAPACITY: usize = 8_192;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FlowOwner {
     /// Process that created the flow.
-    pub pid: u32,
-    /// Executable path captured while the process was alive.
-    pub executable: String,
-    /// File name from `executable`.
-    pub name: String,
-    /// Process creation time, Unix epoch milliseconds. Zero when unknown.
-    pub start_ts: u64,
+    pub(crate) pid: u32,
+    /// The process's start key (`ProcessIdentity::start_key`). Zero when unknown.
+    pub(crate) start_key: u64,
+    /// When TCPIP logged the action it was recorded from, Unix epoch milliseconds. Zero
+    /// when unknown.
+    pub(crate) logged_at: u64,
 }
 
 impl FlowOwner {
-    /// Process identity for the collector, when a path was captured.
-    pub(crate) fn process_info(&self) -> Option<ProcessInfo> {
-        if self.executable.is_empty() || self.pid == 0 {
-            return None;
-        }
-        Some(ProcessInfo {
+    /// Whether this record and `held` can be of one process: the same PID and no two
+    /// different start keys.
+    fn same_process(&self, held: &Self) -> bool {
+        self.pid == held.pid && start_keys_agree(self.start_key, held.start_key)
+    }
+
+    /// This owner, recorded again for a flow `held` was recorded for by the same process
+    /// ([`Self::same_process`]): the key either record had, and the later log time.
+    fn merged_with(self, held: &Self) -> Self {
+        Self {
             pid: self.pid,
-            identity: ProcessIdentity {
-                executable: self.executable.clone(),
-                name: self.name.clone(),
-                start_ts: self.start_ts,
+            start_key: if self.start_key == 0 {
+                held.start_key
+            } else {
+                self.start_key
             },
-        })
+            logged_at: self.logged_at.max(held.logged_at),
+        }
     }
 }
 
-/// Bounded `5-tuple -> owner` memory shared by the flow listener and ETW decode.
-#[derive(Debug, Default)]
+/// Bounded `5-tuple -> owner` memory that TCPIP's callback writes and kernel ETW's decode
+/// reads.
+#[derive(Debug)]
 pub(crate) struct FlowOwnerCache {
-    /// Each owner with the time it was recorded.
-    entries: ExpiringMap<FlowKey, (FlowOwner, Instant), CAPACITY>,
+    entries: ExpiringMap<FlowKey, FlowOwner>,
+}
+
+impl Default for FlowOwnerCache {
+    fn default() -> Self {
+        Self {
+            entries: ExpiringMap::new(CAPACITY),
+        }
+    }
 }
 
 /// An owner found for a flow, and how the record relates to it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct FoundOwner {
-    pub owner: FlowOwner,
+    pub(crate) owner: FlowOwner,
     /// The record is under the flow's addresses swapped. Between two local
     /// endpoints that is the other end's owner.
-    pub reversed: bool,
-    /// How long ago the owner was recorded.
-    pub age: Duration,
+    pub(crate) reversed: bool,
 }
 
 impl FlowOwnerCache {
-    /// Records the owner of `key` until it is removed or expires.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn insert(&mut self, key: FlowKey, owner: FlowOwner, now: Instant) {
+    /// Records the owner of `key` until it expires, and returns whether it did. A record
+    /// of the same process there is merged with it. A record of another process, or of
+    /// another process with the same PID, logged before the one held is dropped: TCPIP's
+    /// session delivers the events of two CPUs in either order, so the later arrival is
+    /// not always the later action. Any other record there is a new socket on the same
+    /// addresses.
+    pub(crate) fn insert(&mut self, key: FlowKey, owner: FlowOwner, now: Instant) -> bool {
         if owner.pid == 0 {
-            return;
+            return false;
         }
         self.entries.expire(now);
+        let owner = match self.entries.get(&key) {
+            Some(held) if owner.same_process(held) => owner.merged_with(held),
+            Some(held) if owner.logged_at != 0 && owner.logged_at < held.logged_at => {
+                return false;
+            }
+            _ => owner,
+        };
         let expires_at = now.checked_add(RETENTION).unwrap_or(now);
-        self.entries.insert(key, (owner, now), expires_at);
+        self.entries.insert(key, owner, expires_at);
+        true
     }
 
-    /// Keeps a deleted flow's owner for [`DELETE_GRACE`] and no longer.
-    ///
-    /// A deadline that is already inside that window is left alone, so a
-    /// repeated delete cannot stretch the grace.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn retain_after_delete(&mut self, key: &FlowKey, now: Instant) {
-        let grace_end = now.checked_add(DELETE_GRACE).unwrap_or(now);
-        if self.cap_expiry(key, grace_end) {
-            return;
-        }
-        let reversed = key.reverse();
-        self.cap_expiry(&reversed, grace_end);
-    }
-
-    /// Returns the owner of `key`, trying the reversed tuple when the first misses.
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn lookup(&mut self, key: &FlowKey, now: Instant) -> Option<FlowOwner> {
-        self.find(key, now).map(|found| found.owner)
-    }
-
-    /// [`Self::lookup`], with which way round the record matched and its age.
+    /// The owner of `key`, trying the reversed tuple when the first misses, with which
+    /// way round the record matched.
     pub(crate) fn find(&mut self, key: &FlowKey, now: Instant) -> Option<FoundOwner> {
         self.entries.expire(now);
-        let found = |(owner, recorded): (FlowOwner, Instant), reversed| FoundOwner {
-            owner,
-            reversed,
-            age: now.saturating_duration_since(recorded),
-        };
+        let found = |owner, reversed| FoundOwner { owner, reversed };
         self.lookup_live(key)
             .map(|record| found(record, false))
             .or_else(|| {
@@ -114,30 +109,12 @@ impl FlowOwnerCache {
             })
     }
 
-    #[cfg(all(test, target_arch = "x86_64"))]
-    pub(crate) fn contains_pid(&mut self, pid: u32, now: Instant) -> bool {
-        self.entries.expire(now);
-        self.entries.values().any(|(owner, _)| owner.pid == pid)
-    }
-
-    fn lookup_live(&self, key: &FlowKey) -> Option<(FlowOwner, Instant)> {
+    fn lookup_live(&self, key: &FlowKey) -> Option<FlowOwner> {
         self.entries.get(key).cloned()
-    }
-
-    /// Pulls `key`'s deadline back to `deadline` when it is later than that.
-    #[cfg(target_arch = "x86_64")]
-    fn cap_expiry(&mut self, key: &FlowKey, deadline: Instant) -> bool {
-        let Some(expires_at) = self.entries.deadline(key) else {
-            return false;
-        };
-        if expires_at > deadline {
-            self.entries.set_deadline(key, deadline);
-        }
-        true
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr};
@@ -152,13 +129,76 @@ mod tests {
         }
     }
 
-    fn owner(pid: u32) -> FlowOwner {
+    /// The record held for `flow`.
+    fn held(cache: &mut FlowOwnerCache, flow: FlowKey, now: Instant) -> Option<FlowOwner> {
+        cache.find(&flow, now).map(|found| found.owner)
+    }
+
+    /// The record of the process with start key `start_key`, logged at `logged_at`.
+    fn keyed(pid: u32, start_key: u64, logged_at: u64) -> FlowOwner {
         FlowOwner {
             pid,
-            executable: r"C:\apps\browser.exe".to_owned(),
-            name: "browser.exe".to_owned(),
-            start_ts: 50,
+            start_key,
+            logged_at,
         }
+    }
+
+    /// A record with a start key and one without, for the same PID, are kept together, in
+    /// whichever order they come; another PID's record replaces both.
+    #[test]
+    fn records_of_one_process_are_merged() {
+        let now = Instant::now();
+        for records in [
+            [keyed(42, 7, 60), keyed(42, 0, 50)],
+            [keyed(42, 0, 50), keyed(42, 7, 60)],
+        ] {
+            let mut cache = FlowOwnerCache::default();
+            for record in records {
+                assert!(cache.insert(key(40_004), record, now));
+            }
+            assert_eq!(held(&mut cache, key(40_004), now), Some(keyed(42, 7, 60)));
+        }
+        let mut cache = FlowOwnerCache::default();
+        cache.insert(key(40_005), keyed(42, 7, 0), now);
+        cache.insert(key(40_005), keyed(43, 0, 0), now);
+        assert_eq!(held(&mut cache, key(40_005), now), Some(keyed(43, 0, 0)));
+    }
+
+    /// Two processes that had one PID, one after the other, are not merged, and the record
+    /// logged later is kept, in whichever order they arrive.
+    #[test]
+    fn records_of_two_processes_with_one_pid_are_not_merged() {
+        let now = Instant::now();
+        for (records, kept) in [
+            ([keyed(42, 8, 200), keyed(42, 7, 100)], [true, false]),
+            ([keyed(42, 7, 100), keyed(42, 8, 200)], [true, true]),
+        ] {
+            let mut cache = FlowOwnerCache::default();
+            let inserted = records.map(|record| cache.insert(key(40_008), record, now));
+            assert_eq!(inserted, kept);
+            assert_eq!(held(&mut cache, key(40_008), now), Some(keyed(42, 8, 200)));
+        }
+    }
+
+    /// Of two PIDs' records for one connection, the one logged later is kept, in whichever
+    /// order they arrive; a record with no time replaces any.
+    #[test]
+    fn the_later_logged_of_two_processes_is_kept() {
+        let now = Instant::now();
+        for records in [
+            [keyed(42, 0, 100), keyed(43, 0, 200)],
+            [keyed(43, 0, 200), keyed(42, 0, 100)],
+        ] {
+            let mut cache = FlowOwnerCache::default();
+            for record in records {
+                cache.insert(key(40_006), record, now);
+            }
+            assert_eq!(held(&mut cache, key(40_006), now), Some(keyed(43, 0, 200)));
+        }
+        let mut cache = FlowOwnerCache::default();
+        cache.insert(key(40_007), keyed(43, 0, 200), now);
+        cache.insert(key(40_007), keyed(42, 0, 0), now);
+        assert_eq!(held(&mut cache, key(40_007), now), Some(keyed(42, 0, 0)));
     }
 
     #[test]
@@ -166,46 +206,20 @@ mod tests {
         let mut cache = FlowOwnerCache::default();
         let now = Instant::now();
         let forward = key(40_000);
-        cache.insert(forward, owner(42), now);
-        let found = cache
-            .lookup(&forward.reverse(), now)
-            .expect("reverse tuple");
-        assert_eq!(found.pid, 42);
-        assert!(found.process_info().is_some());
+        cache.insert(forward, keyed(42, 0, 0), now);
+        let found = cache.find(&forward.reverse(), now).expect("reverse tuple");
+        assert_eq!(found.owner.pid, 42);
+        assert!(found.reversed);
     }
 
     #[test]
     fn expired_and_zero_pid_owners_are_not_returned() {
         let mut cache = FlowOwnerCache::default();
         let now = Instant::now();
-        cache.insert(key(40_001), owner(7), now);
-        assert!(
-            cache
-                .lookup(&key(40_001), now + RETENTION + Duration::from_millis(1))
-                .is_none()
-        );
-        cache.insert(key(40_002), owner(0), now);
-        assert!(cache.lookup(&key(40_002), now).is_none());
-    }
-
-    #[test]
-    fn deleted_owner_lasts_a_few_seconds_and_no_longer() {
-        let mut cache = FlowOwnerCache::default();
-        let now = Instant::now();
-        let flow = key(40_003);
-        cache.insert(flow, owner(42), now);
-
-        cache.retain_after_delete(&flow.reverse(), now);
-        let still_kept = (now + DELETE_GRACE)
-            .checked_sub(Duration::from_millis(1))
-            .expect("inside the grace");
-        assert_eq!(cache.lookup(&flow, still_kept).unwrap().pid, 42);
-
-        let later = now + Duration::from_secs(2);
-        cache.retain_after_delete(&flow, later);
-        assert!(
-            cache.lookup(&flow, now + DELETE_GRACE).is_none(),
-            "the grace ends at five seconds and a second delete does not extend it"
-        );
+        cache.insert(key(40_001), keyed(7, 0, 0), now);
+        let expired = now + RETENTION + Duration::from_millis(1);
+        assert!(held(&mut cache, key(40_001), expired).is_none());
+        assert!(!cache.insert(key(40_002), keyed(0, 0, 0), now));
+        assert!(held(&mut cache, key(40_002), now).is_none());
     }
 }

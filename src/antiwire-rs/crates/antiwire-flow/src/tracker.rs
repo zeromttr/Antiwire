@@ -1,25 +1,19 @@
-use crate::port_pid_cache::PortPidCache;
-use crate::process_resolver::BootstrapStats;
 use crate::processor::{FlowProcessor, NameRequest, Naming, Opening};
 use crate::store::FlowStore;
 #[cfg(test)]
 use crate::Result;
 use antiwire_events::CollectorHealth;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
-use antiwire_tuning::{
-    Backoff, FLOW_CLOSED_IDENTITY_CAPACITY, FLOW_CLOSED_IDENTITY_RETENTION, FLOW_IDLE_TIMEOUT_MS,
-    FLOW_PENDING_ATTRIBUTION_HARD_CAP, FLOW_PENDING_WRITE_HARD_CAP, FLOW_WRITE_BATCH_SIZE,
-    FLOW_WRITE_COALESCE_WINDOW,
-};
 #[cfg(test)]
 use antiwire_tuning::{
-    FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_FAILURES_BEFORE_DEGRADED,
-    UNKNOWN_SOCKET_ATTRIBUTION_DELAY,
+    FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, UNOWNED_FLOW_WRITE_DELAY,
+};
+use antiwire_tuning::{
+    FLOW_IDLE_TIMEOUT_MS, FLOW_PENDING_ATTRIBUTION_HARD_CAP, FLOW_PENDING_WRITE_HARD_CAP,
+    FLOW_WRITE_BATCH_SIZE, FLOW_WRITE_COALESCE_WINDOW,
 };
 #[cfg(test)]
 use netmetrics_core::FlowEvent;
-#[cfg(test)]
-use netmetrics_core::SocketOwnerSnapshot;
 #[cfg(test)]
 use netmetrics_core::{ByteDelta, DegradeReason, FlowMeta, ProcessIdentity, Protocol};
 use netmetrics_core::{FlowKey, SocketCookie};
@@ -27,16 +21,14 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use time::OffsetDateTime;
 #[cfg(test)]
 use tokio::sync::mpsc;
 
-mod closed_identity;
-use closed_identity::ClosedIdentityQueue;
-
 mod attribution;
 mod degradation;
+use degradation::AttributionReport;
 mod lifecycle;
 mod persistence;
 #[cfg(test)]
@@ -65,18 +57,6 @@ impl Default for WatchdogTiming {
             stall_ticks: 4,
         }
     }
-}
-
-/// Cumulative process-identity recovery counters (see
-/// [`FlowTracker::identity_recovery_stats`]).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) struct IdentityRecoveryStats {
-    /// Identity refresh resolutions attempted for recoverable flows.
-    pub attempts: u64,
-    /// Flows upgraded from a placeholder/unknown identity to a real one.
-    pub recoveries: u64,
-    /// Mean open-to-upgrade latency in milliseconds, over recovered flows.
-    pub mean_recovery_latency_ms: u64,
 }
 
 /// Distinct applications whose finished-flow bytes are remembered for rates.
@@ -139,28 +119,11 @@ struct ActiveFlow {
     persisted_domain: String,
     name_lookup: NameLookup,
     traffic_template: Option<Arc<antiwire_events::TrafficEvent>>,
-    /// When this flow was first classified as unknown (socket-table grace window).
-    unknown_since: Option<Instant>,
-    /// Set when port-cache or socket-table lookup fully resolved attribution.
-    unknown_socket_lookup_done: bool,
-    /// Bounded scheduled retries; forced close lookup is independent.
-    socket_lookup_attempts: u8,
-    next_socket_lookup: Option<Instant>,
-    /// Bounded retries for process-identity recovery while the flow is alive.
-    /// Unthrottled retries would re-run a failing `OpenProcess` on every
-    /// packet of a long-lived unknown flow.
-    identity_lookup_attempts: u8,
-    next_identity_retry: Option<Instant>,
-    /// Only one off-lock lookup may update this flow at a time.
-    attribution_lookup: AttributionLookup,
     /// Per-socket identity, when a backend resolved one for this flow.
     cookie: Option<SocketCookie>,
-    /// Creation timestamp of `pid` from flow metadata or the selected cached,
-    /// tracked, or live process identity.
-    ///
-    /// Retained so a later re-attribution can validate a cached identity
-    /// against the process it actually belongs to, instead of inheriting a
-    /// recycled PID's cache entry after a lost lifecycle event.
+    /// Creation timestamp of `pid`, when netmet gave one. A later owner
+    /// netmet names for the flow is checked against it, so another process
+    /// that took the PID over cannot rename the flow.
     process_start_ts: Option<u64>,
     /// When the backend saw the flow open, Unix milliseconds, zero when it did
     /// not say. A process created after it is a later holder of the PID.
@@ -170,14 +133,9 @@ struct ActiveFlow {
     /// application's connections, and still takes bytes until it closes.
     finishing: bool,
     opened_at: OffsetDateTime,
+    /// When the tracker heard of the flow, on the system clock.
+    heard_at: OffsetDateTime,
     last_seen: OffsetDateTime,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AttributionLookup {
-    Idle,
-    Running,
-    RefreshPending,
 }
 
 /// When an active flow's name should be looked up again, and what the
@@ -262,41 +220,10 @@ impl NameLookup {
     }
 }
 
-struct AttributionVersion {
-    conn_id: u64,
-    pid: u32,
-    start_ts: Option<u64>,
-    cookie: Option<SocketCookie>,
-    app_id: i32,
-    app_path: String,
-    app_name: String,
-}
-
-impl AttributionVersion {
-    fn capture(flow: &ActiveFlow) -> Self {
-        Self {
-            conn_id: flow.conn_id,
-            pid: flow.pid,
-            start_ts: flow.process_start_ts,
-            cookie: flow.cookie,
-            app_id: flow.app_id,
-            app_path: flow.app_path.clone(),
-            app_name: flow.app_name.clone(),
-        }
-    }
-
-    fn matches(&self, flow: &ActiveFlow) -> bool {
-        self.conn_id == flow.conn_id
-            && self.pid == flow.pid
-            && self.start_ts == flow.process_start_ts
-            && self.cookie == flow.cookie
-            && self.app_id == flow.app_id
-            && self.app_path == flow.app_path
-            && self.app_name == flow.app_name
-    }
-}
-
 /// Aggregates [`FlowEvent`]s and writes connection logs in batches.
+///
+/// [`Self::run`] does one unit of work at a time, so the tracker's state has
+/// one writer. The mutexes are there for the readers on other threads.
 pub struct FlowTracker<S: FlowStore> {
     store: S,
     processor: Option<Arc<FlowProcessor>>,
@@ -304,18 +231,14 @@ pub struct FlowTracker<S: FlowStore> {
     /// Bytes of finished flows per application identity, so an application's
     /// running total survives its connections closing.
     closed_app_bytes: Mutex<HashMap<String, (u64, u64)>>,
-    closed_identities: Mutex<ClosedIdentityQueue>,
-    port_pid_cache: Mutex<PortPidCache>,
     pending_attributions: Mutex<Vec<ConnectionLogAttribution>>,
     pending: Mutex<Vec<NewConnectionLog>>,
     /// Degradation reasons already reported, so a backend restart loop cannot spam the log.
     reported_degradations: Mutex<HashSet<String>>,
+    /// When attribution was last reported at info level, and what it showed.
+    attribution_report: Mutex<AttributionReport>,
     /// Capability status shared with the IPC layer, when the daemon wired one in.
     collector_health: Option<Arc<CollectorHealth>>,
-    /// Excludes lifecycle changes only while a bounded active-flow write commits.
-    flush_gate: Mutex<()>,
-    /// Serializes persistence passes without blocking lifecycle callbacks.
-    persistence_gate: Mutex<()>,
     /// Consecutive failures of the queued-write flush (closed logs and
     /// re-attributions), for degradation reporting.
     queue_flush_failures: AtomicU32,
@@ -329,16 +252,11 @@ pub struct FlowTracker<S: FlowStore> {
     /// Monotonic event-loop iteration counter, sampled by the stall watchdog.
     progress: AtomicU64,
     watchdog: WatchdogTiming,
-    /// Identity-recovery telemetry: attempts, same-instance upgrades, and
-    /// total open-to-upgrade latency (see [`IdentityRecoveryStats`]).
-    identity_recovery_attempts: AtomicU64,
-    identity_recoveries: AtomicU64,
-    identity_recovery_latency_ms: AtomicU64,
     /// Closed connections by the kind of owner they ended with.
-    closed_owners: [AtomicU64; 6],
-    /// Test-only count of OS socket-table captures, so lookup gates stay observable.
-    #[cfg(test)]
-    socket_snapshot_calls: AtomicU64,
+    closed_owners: [AtomicU64; 5],
+    /// Flows opened on their first bytes, because no open was heard for them. Such a
+    /// flow has no owner until netmet names one.
+    inferred_opens: AtomicU64,
     batch_size: usize,
     pending_cap: usize,
     attribution_cap: usize,
@@ -393,17 +311,11 @@ impl<S: FlowStore> FlowTracker<S> {
             processor,
             active: Mutex::new(HashMap::new()),
             closed_app_bytes: Mutex::new(HashMap::new()),
-            closed_identities: Mutex::new(ClosedIdentityQueue::new(
-                FLOW_CLOSED_IDENTITY_CAPACITY,
-                FLOW_CLOSED_IDENTITY_RETENTION,
-            )),
-            port_pid_cache: Mutex::new(PortPidCache::default()),
             pending_attributions: Mutex::new(Vec::new()),
             pending: Mutex::new(Vec::new()),
             reported_degradations: Mutex::new(HashSet::new()),
+            attribution_report: Mutex::default(),
             collector_health: None,
-            flush_gate: Mutex::new(()),
-            persistence_gate: Mutex::new(()),
             queue_flush_failures: AtomicU32::new(0),
             active_flush_failures: AtomicU32::new(0),
             shed_records: AtomicU64::new(0),
@@ -412,12 +324,8 @@ impl<S: FlowStore> FlowTracker<S> {
             next_conn_id: AtomicU64::new(1),
             progress: AtomicU64::new(0),
             watchdog: WatchdogTiming::default(),
-            identity_recovery_attempts: AtomicU64::new(0),
-            identity_recoveries: AtomicU64::new(0),
-            identity_recovery_latency_ms: AtomicU64::new(0),
             closed_owners: Default::default(),
-            #[cfg(test)]
-            socket_snapshot_calls: AtomicU64::new(0),
+            inferred_opens: AtomicU64::new(0),
             batch_size: FLOW_WRITE_BATCH_SIZE as usize,
             pending_cap: FLOW_PENDING_WRITE_HARD_CAP,
             attribution_cap: usize::try_from(FLOW_PENDING_ATTRIBUTION_HARD_CAP)
@@ -435,40 +343,20 @@ impl<S: FlowStore> FlowTracker<S> {
         self
     }
 
-    /// Cumulative identity-recovery telemetry.
-    ///
-    /// `mean_recovery_latency_ms` is the mean open-to-upgrade time over
-    /// recovered flows only; it stays zero until the first recovery.
-    #[must_use]
-    pub(crate) fn identity_recovery_stats(&self) -> IdentityRecoveryStats {
-        let recoveries = self.identity_recoveries.load(Ordering::Relaxed);
-        let total_latency_ms = self.identity_recovery_latency_ms.load(Ordering::Relaxed);
-        IdentityRecoveryStats {
-            attempts: self.identity_recovery_attempts.load(Ordering::Relaxed),
-            recoveries,
-            mean_recovery_latency_ms: total_latency_ms.checked_div(recoveries).unwrap_or(0),
-        }
-    }
-
     /// Closed connections by the kind of owner they ended with: an
     /// application with a real executable path, `System`, a process known by
-    /// name only, no owner, a process that had exited, and any other unknown.
+    /// name only, no owner, and a process that had exited.
     #[must_use]
-    pub(crate) fn closed_owner_stats(&self) -> [u64; 6] {
+    pub(crate) fn closed_owner_stats(&self) -> [u64; 5] {
         self.closed_owners
             .each_ref()
             .map(|count| count.load(Ordering::Relaxed))
     }
 
-    /// Seeds process evidence from processes already running at daemon start
-    /// (parity with ETW `ProcessDCStart` rundown), so their first flows resolve
-    /// before any lifecycle event arrives. A tracker without a processor
-    /// resolves no identities, so it seeds nothing.
-    pub fn bootstrap_running_processes(&self) -> BootstrapStats {
-        self.processor
-            .as_ref()
-            .map(|processor| processor.processes().bootstrap_running_processes())
-            .unwrap_or_default()
+    /// Flows opened on their first bytes, with no open heard for them.
+    #[must_use]
+    pub(crate) fn inferred_opens(&self) -> u64 {
+        self.inferred_opens.load(Ordering::Relaxed)
     }
 
     /// Returns the number of flows currently tracked for connection logging.
@@ -585,18 +473,6 @@ impl<S: FlowStore> FlowTracker<S> {
             .collect()
     }
 }
-
-const MAX_SOCKET_LOOKUP_ATTEMPTS: u8 = 4;
-/// Wait between socket-owner lookups for a flow: 2, 4, 8, then 16 s.
-const SOCKET_LOOKUP_BACKOFF: Backoff =
-    Backoff::new(Duration::from_secs(2), Duration::from_secs(16));
-
-/// Bounded identity-recovery retries per flow; lifecycle events and the
-/// close-time reresolve bypass this budget with forced refreshes.
-const MAX_IDENTITY_LOOKUP_ATTEMPTS: u8 = 6;
-/// Wait between identity retries: `2^attempts` seconds, at most a minute.
-const IDENTITY_RETRY_BACKOFF: Backoff =
-    Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
 
 #[cfg(test)]
 mod tests;

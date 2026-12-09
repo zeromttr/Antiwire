@@ -38,7 +38,7 @@ pub const UNKNOWN_APP_NAME: &str = if cfg!(windows) {
 const SYNTHETIC_PATHS: [&str; 6] = [
     BASENAME_FALLBACK_PATH,
     "System / Elevated Process", // Older daemon records and clients.
-    "Unknown (No Owner)",
+    NO_OWNER_PATH,
     "Unknown (Exited)",
     "Unknown (Access Denied)",
     "System",
@@ -48,11 +48,34 @@ const SYNTHETIC_PATHS: [&str; 6] = [
 ///
 /// Each reason is its own identity: no-owner, exited, and access-denied rows
 /// must not merge.
-const UNKNOWN_PATHS: [&str; 3] = [
-    "Unknown (No Owner)",
-    "Unknown (Exited)",
-    "Unknown (Access Denied)",
-];
+const UNKNOWN_PATHS: [&str; 3] = [NO_OWNER_PATH, "Unknown (Exited)", "Unknown (Access Denied)"];
+
+/// The path stand-in of a flow with no owner, the whole of it or what a protocol's name
+/// follows ([`unowned_protocol_path`]).
+const NO_OWNER_PATH: &str = "Unknown (No Owner)";
+
+/// The path stand-in for flows with no owner that speak `protocol`, a system protocol
+/// known by its ports and addresses (`"mDNS"`, `"DHCPv4 client"`).
+///
+/// It names no application: nothing observed says which process sent the flow, and the
+/// ports alone do not, since any process may use them. Each protocol is an identity of its
+/// own, like each reason a resolution failed.
+#[must_use]
+pub fn unowned_protocol_path(protocol: &str) -> String {
+    format!("{NO_OWNER_PATH}: {protocol}")
+}
+
+/// Returns true when `path` stands in for a flow with no owner, whether or not it names the
+/// protocol the flow speaks.
+#[must_use]
+pub fn is_no_owner_placeholder(path: &str) -> bool {
+    let path = path.trim();
+    let Some(head) = path.get(..NO_OWNER_PATH.len()) else {
+        return false;
+    };
+    let rest = &path[NO_OWNER_PATH.len()..];
+    head.eq_ignore_ascii_case(NO_OWNER_PATH) && (rest.is_empty() || rest.starts_with(": "))
+}
 
 /// Replacement written in place of a version token.
 const VERSION_TOKEN: &str = "{v}";
@@ -113,24 +136,27 @@ fn current_platform() -> Platform {
 #[must_use]
 pub fn is_synthetic_placeholder(path: &str) -> bool {
     let path = path.trim();
-    SYNTHETIC_PATHS
-        .iter()
-        .any(|synthetic| synthetic.eq_ignore_ascii_case(path))
+    is_no_owner_placeholder(path)
+        || SYNTHETIC_PATHS
+            .iter()
+            .any(|synthetic| synthetic.eq_ignore_ascii_case(path))
 }
 
 /// Returns true when `path` stands in for a specific failed resolution.
 #[must_use]
 pub fn is_unknown_placeholder(path: &str) -> bool {
     let path = path.trim();
-    UNKNOWN_PATHS
-        .iter()
-        .any(|unknown| unknown.eq_ignore_ascii_case(path))
+    is_no_owner_placeholder(path)
+        || UNKNOWN_PATHS
+            .iter()
+            .any(|unknown| unknown.eq_ignore_ascii_case(path))
 }
 
 /// Stable identity used to decide whether two sightings are the same application.
 ///
-/// Non-authoritative paths are name-keyed so a fallback sighting joins the real
-/// application's row. Authoritative paths are keyed by their version family.
+/// Non-authoritative paths are name-keyed, so a name's fallback sightings share
+/// one placeholder row, apart from any real path's. Authoritative paths are
+/// keyed by their version family.
 #[must_use]
 pub fn stable_identity(app_name: &str, app_path: &str, authoritative: bool) -> String {
     stable_identity_with(app_name, app_path, authoritative, current_platform())
@@ -988,6 +1014,33 @@ mod tests {
         assert!(!is_unknown_placeholder("System / Elevated Process"));
         assert!(!is_unknown_placeholder("System"));
         assert!(!is_synthetic_placeholder(r"C:\apps\real.exe"));
+    }
+
+    /// A no-owner stand-in that names its protocol is a stand-in like the plain one, and
+    /// nothing else that merely starts the same way is.
+    #[test]
+    fn no_owner_placeholders_may_name_a_protocol() {
+        let mdns = unowned_protocol_path("mDNS");
+        assert_eq!(mdns, "Unknown (No Owner): mDNS");
+        for path in [
+            mdns.as_str(),
+            " unknown (no owner): DHCPv4 client ",
+            "Unknown (No Owner)",
+        ] {
+            assert!(is_no_owner_placeholder(path), "{path}");
+            assert!(is_unknown_placeholder(path), "{path}");
+            assert!(is_synthetic_placeholder(path), "{path}");
+        }
+        for path in [
+            "Unknown (Exited)",
+            "Unknown (No Owner)x",
+            "Unknown (No Owner):mDNS",
+            r"C:\Unknown (No Owner): mDNS\a.exe",
+            "Unknown (No Own\u{e9}r)",
+            "",
+        ] {
+            assert!(!is_no_owner_placeholder(path), "{path}");
+        }
     }
 
     #[test]

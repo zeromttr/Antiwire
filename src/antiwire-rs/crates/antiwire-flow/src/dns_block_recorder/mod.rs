@@ -34,6 +34,7 @@ use tracing::warn;
 use crate::app_resolver::AppIdResolver;
 use crate::correlator::{DnsCorrelationResult, DnsQueryCorrelator};
 use crate::sanitize;
+use crate::worker_join::join_stopped;
 
 mod attribution;
 mod worker;
@@ -45,8 +46,6 @@ const WRITE_RETRY_BACKOFF: Backoff =
 const SHUTDOWN_WRITE_RETRY_ATTEMPTS: u32 = 4;
 /// How long the worker may block on the queue before re-checking its stop flag.
 const WORKER_STOP_POLL: Duration = Duration::from_millis(250);
-/// How long [`DnsBlockRecorder::shutdown`] waits for the worker's final flush.
-const WORKER_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
 struct PreparedBlock {
@@ -65,14 +64,8 @@ struct PreparedBlock {
 
 type DnsWriteBatch = Vec<PreparedBlock>;
 
-enum BatchRetry {
-    Ready,
-    Wait,
-    Stop,
-}
-
 enum ReceiveResult {
-    Item,
+    Item(PendingBlock),
     Timeout,
     Retry,
     Stop,
@@ -191,22 +184,6 @@ struct DnsBlockWorker {
 
 impl DnsBlockRecorder {
     #[must_use]
-    pub fn new(
-        app_resolver: Arc<AppIdResolver>,
-        store: Arc<Store>,
-        alerts: AlertPublisher,
-        siem: SiemExporter,
-    ) -> Arc<Self> {
-        Self::with_correlator(
-            app_resolver,
-            store,
-            alerts,
-            siem,
-            Arc::new(DnsQueryCorrelator::default()),
-        )
-    }
-
-    #[must_use]
     pub fn with_correlator(
         app_resolver: Arc<AppIdResolver>,
         store: Arc<Store>,
@@ -315,13 +292,7 @@ impl DnsBlockRecorder {
         let Some(worker) = self.worker.lock().take() else {
             return;
         };
-        // A timed-out spawn_blocking(join) still holds up Tokio runtime teardown.
-        // Poll the native handle and join only after the worker has actually exited.
-        let deadline = Instant::now() + WORKER_JOIN_TIMEOUT;
-        while !worker.is_finished() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        finish_worker(worker);
+        join_stopped(worker, "dns block recorder").await;
     }
 }
 
@@ -333,14 +304,6 @@ impl Drop for DnsBlockRecorder {
     fn drop(&mut self) {
         self.tx.lock().take();
         self.worker_stop.store(true, Ordering::Release);
-    }
-}
-
-fn finish_worker(worker: JoinHandle<()>) {
-    if !worker.is_finished() {
-        warn!("dns block persistence worker did not stop in time; it may still be writing");
-    } else if worker.join().is_err() {
-        warn!("dns block persistence worker panicked");
     }
 }
 

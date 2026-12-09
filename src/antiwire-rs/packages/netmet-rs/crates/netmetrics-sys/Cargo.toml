@@ -2,9 +2,11 @@
 name = "netmetrics-sys"
 description = "Private backend contract and native record decoders for netmetrics"
 version.workspace = true
-edition = "2024"
+publish = false
+edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 
 [dependencies]
 crossbeam-queue = "0.3"

@@ -1,108 +1,26 @@
-use super::dns_trace::{DNS_CLIENT_EVENT_IDS, classify_dns_caller, split_dns_answers};
-use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback, interface_stats};
+use super::dns_trace::{DNS_CLIENT_EVENT_IDS, classify_dns_caller};
+use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 #[cfg(target_arch = "x86_64")]
+use super::network::PreferredOwner;
 use super::network::prefer_flow_owner;
 use super::network::{
-    CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, DecodedNetwork, NetworkAttribution,
-    NetworkClass, PROCESS_REANNOUNCE, ProcessAnnouncements, TCP_EVENT_IDS, TcpPidMetrics,
-    classify_network_opcode, emit_decoded, orient_network_key, tuple_is_reversed,
+    CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, NetworkAttribution, NetworkClass,
+    bound_start_key, classify_network_opcode, fallback_cause, tuple_is_reversed, udp_owner,
+    users_disagree,
 };
 use super::session::{
-    LossWatch, ProcessingWorker, SessionLosses, SessionOwner, SessionOwners, classify_trace_error,
-    etw_trace_properties, failed_start_may_own_session, is_session_collision, session_losses,
-    stop_stale_session,
+    Buffers, EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
+    SessionLosses, etw_trace_properties, failed_start_may_own_session, session_losses,
 };
 use super::*;
 use crate::owner_module::OwnedSocket;
 use ferrisetw::native::EvntraceNativeError;
-use ferrisetw::trace::TraceError;
-use netmetrics_core::{
-    DnsCallerIdentity, FlowKey, ProcessIdentity, ProcessInfo, TcpPidAttributionSample,
-};
+use ferrisetw::trace::{LoggingMode, TraceError};
+use netmetrics_core::{DnsCallerIdentity, FlowKey};
 use netmetrics_sys::BackendErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::AtomicU64;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::Receiver;
 use std::thread;
-
-#[test]
-fn a_flow_owner_identity_is_announced_once_until_it_changes_or_goes_stale() {
-    let (sender, receiver) = mpsc::sync_channel(16);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
-    let mut announced = ProcessAnnouncements::default();
-    let process = |start_ts| ProcessInfo {
-        pid: 42,
-        identity: ProcessIdentity {
-            executable: r"C:\app.exe".to_owned(),
-            name: "app.exe".to_owned(),
-            start_ts,
-        },
-    };
-    let packet = |start_ts| DecodedNetwork {
-        event: BackendEvent::ProcessStopped {
-            pid: 1,
-            timestamp: 0,
-            identity: None,
-        },
-        process: Some(process(start_ts)),
-    };
-    let starts = |receiver: &Receiver<BackendEvent>| {
-        receiver
-            .try_iter()
-            .filter(|event| matches!(event, BackendEvent::ProcessStarted(_)))
-            .count()
-    };
-    for _ in 0..3 {
-        emit_decoded(&sink, packet(10), &mut announced);
-    }
-    assert_eq!(
-        starts(&receiver),
-        1,
-        "repeats of one identity are suppressed"
-    );
-    emit_decoded(&sink, packet(20), &mut announced);
-    assert_eq!(
-        starts(&receiver),
-        1,
-        "a reused PID's new identity is announced"
-    );
-
-    let earlier = Instant::now()
-        .checked_sub(PROCESS_REANNOUNCE)
-        .expect("monotonic clock past the re-announce interval");
-    announced.record(process(20), earlier);
-    emit_decoded(&sink, packet(20), &mut announced);
-    assert_eq!(starts(&receiver), 1, "a stale announcement is repeated");
-}
-
-#[test]
-fn a_rejected_announcement_is_retried_on_the_next_packet() {
-    let (sender, receiver) = mpsc::sync_channel(0);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
-    let mut announced = ProcessAnnouncements::default();
-    let process = ProcessInfo {
-        pid: 42,
-        identity: ProcessIdentity {
-            executable: r"C:\app.exe".to_owned(),
-            name: "app.exe".to_owned(),
-            start_ts: 10,
-        },
-    };
-    emit_decoded(
-        &sink,
-        DecodedNetwork {
-            event: BackendEvent::ProcessStopped {
-                pid: 1,
-                timestamp: 0,
-                identity: None,
-            },
-            process: Some(process.clone()),
-        },
-        &mut announced,
-    );
-    drop(receiver);
-    assert!(announced.is_due(&process, Instant::now()));
-}
 
 #[test]
 fn ip_helper_fallback_yields_to_etw_retries_without_reannouncing_sockets() {
@@ -113,8 +31,7 @@ fn ip_helper_fallback_yields_to_etw_retries_without_reannouncing_sockets() {
     let _accepted = listener.accept().expect("accept");
     let ours = client.local_addr().expect("client addr");
 
-    let (sender, receiver) = mpsc::sync_channel(65_536);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+    let (sink, receiver) = EventSink::channel(65_536);
     let interval = Duration::from_millis(250);
     let stop = StopFlag::new();
     let mut fallback = SnapshotFallback::new(IP_HELPER_SOURCE);
@@ -185,58 +102,46 @@ fn ip_helper_fallback_yields_to_etw_retries_without_reannouncing_sockets() {
 
 #[test]
 #[cfg(target_arch = "x86_64")]
-fn flow_cache_supplies_image_for_matching_payload_pid() {
-    let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
-    let key = network_key(443);
-    let now = Instant::now();
-    cache.lock().expect("cache").insert(
-        key,
-        crate::flow_owner::FlowOwner {
-            pid: 42,
-            executable: r"C:\apps\short-lived.exe".to_owned(),
-            name: "short-lived.exe".to_owned(),
-            start_ts: 9,
-        },
-        now,
-    );
-    let snapshot = Some((42, None));
-    let (owner, process) = prefer_flow_owner(42, &key, snapshot, &cache, now);
-    assert_eq!(owner, snapshot);
-    let process = process.expect("captured image must remain usable with a payload PID");
-    assert_eq!(process.pid, 42);
-    assert_eq!(process.identity.executable, r"C:\apps\short-lived.exe");
-    assert_eq!(process.identity.start_ts, 9);
-    let (_, conflicting) = prefer_flow_owner(42, &key, Some((7, None)), &cache, now);
-    assert!(conflicting.is_none());
-    let (_, expired) = prefer_flow_owner(42, &key, snapshot, &cache, now + Duration::from_secs(31));
-    assert!(expired.is_none());
-}
-
-#[test]
-#[cfg(target_arch = "x86_64")]
-fn flow_cache_supplies_pid_and_process_when_payload_pid_is_missing() {
+fn the_flow_cache_supplies_the_pid_when_the_payload_names_none() {
     let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
     let key = network_key(443);
     cache.lock().expect("cache").insert(
         key,
         crate::flow_owner::FlowOwner {
             pid: 42,
-            executable: r"C:\apps\browser.exe".to_owned(),
-            name: "browser.exe".to_owned(),
-            start_ts: 9,
+            start_key: 0,
+            logged_at: 0,
         },
         Instant::now(),
     );
     let snapshot = Some((7, None));
-    let (owner, process) = prefer_flow_owner(0, &key, snapshot, &cache, Instant::now());
+    let PreferredOwner { owner, .. } = prefer_flow_owner(0, &key, snapshot, &cache, Instant::now());
     assert_eq!(owner.map(|(pid, _)| pid), Some(42));
-    let process = process.expect("process identity");
-    assert_eq!(process.pid, 42);
-    assert_eq!(process.identity.executable, r"C:\apps\browser.exe");
-    let (payload_owner, payload_process) =
-        prefer_flow_owner(11, &key, snapshot, &cache, Instant::now());
+    let PreferredOwner {
+        owner: payload_owner,
+        ..
+    } = prefer_flow_owner(11, &key, snapshot, &cache, Instant::now());
     assert_eq!(payload_owner.map(|(pid, _)| pid), Some(7));
-    assert!(payload_process.is_none());
+}
+
+/// The System process sends for others, so a payload naming it gives way to a user process
+/// TCPIP recorded for the flow (#27).
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_system_payload_pid_yields_to_the_recorded_user_owner() {
+    let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
+    let key = network_key(443);
+    let now = Instant::now();
+    let PreferredOwner { owner, .. } = prefer_flow_owner(4, &key, None, &cache, now);
+    assert_eq!(owner, None, "nothing else names the flow");
+    let browser = crate::flow_owner::FlowOwner {
+        pid: 42,
+        start_key: 0,
+        logged_at: 0,
+    };
+    cache.lock().expect("cache").insert(key, browser, now);
+    let PreferredOwner { owner, .. } = prefer_flow_owner(4, &key, Some((4, None)), &cache, now);
+    assert_eq!(owner.map(|(pid, _)| pid), Some(42));
 }
 
 #[test]
@@ -255,19 +160,20 @@ fn a_snapshot_cookie_never_attaches_to_a_different_owner() {
         key,
         crate::flow_owner::FlowOwner {
             pid: 42,
-            executable: String::new(),
-            name: String::new(),
-            start_ts: 0,
+            start_key: 0,
+            logged_at: 0,
         },
         now,
     );
-    let (owner, _) = prefer_flow_owner(0, &key, Some((7, cookie(700))), &cache, now);
+    let PreferredOwner { owner, .. } =
+        prefer_flow_owner(0, &key, Some((7, cookie(700))), &cache, now);
     assert_eq!(
         owner,
         Some((42, None)),
-        "FLOW's owner keeps no foreign cookie"
+        "the recorded owner keeps no foreign cookie"
     );
-    let (owner, _) = prefer_flow_owner(0, &key, Some((42, cookie(420))), &cache, now);
+    let PreferredOwner { owner, .. } =
+        prefer_flow_owner(0, &key, Some((42, cookie(420))), &cache, now);
     assert_eq!(owner, Some((42, cookie(420))));
 
     let mut connids = ConnIdCache::default();
@@ -285,7 +191,10 @@ fn a_snapshot_cookie_never_attaches_to_a_different_owner() {
 
 #[test]
 fn classifies_every_documented_network_opcode() {
-    for opcode in TCP_EVENT_IDS {
+    // https://learn.microsoft.com/en-us/windows/win32/etw/tcpip
+    for opcode in [
+        10_u8, 11, 12, 13, 14, 15, 16, 18, 26, 27, 28, 29, 30, 31, 32, 34,
+    ] {
         assert!(
             classify_network_opcode(Protocol::Tcp, opcode).is_some(),
             "{opcode}"
@@ -334,7 +243,6 @@ fn connid_supplies_a_missing_payload_pid_from_the_same_connection() {
         NetworkAttribution {
             pid: 42,
             cookie: Some(cookie),
-            recovered: false,
         }
     );
     // A later byte event lost its payload PID and missed the owner table;
@@ -344,9 +252,79 @@ fn connid_supplies_a_missing_payload_pid_from_the_same_connection() {
         NetworkAttribution {
             pid: 42,
             cookie: Some(cookie),
-            recovered: true,
         }
     );
+}
+
+/// A payload naming the System process gives way to a user owner from the owner lookup, or
+/// remembered for the connection; with neither, it stands (#27).
+#[test]
+fn a_system_payload_pid_yields_to_a_user_owner() {
+    let mut cache = ConnIdCache::default();
+    let now = Instant::now();
+    let key = network_key(443);
+    let cookie = test_cookie(key, 42, 100);
+    let owned = NetworkAttribution {
+        pid: 42,
+        cookie: Some(cookie),
+    };
+    assert_eq!(
+        cache.observe(Some(7), &key, 4, Some((42, Some(cookie))), now),
+        owned
+    );
+    assert_eq!(cache.observe(Some(7), &key, 4, None, now), owned);
+    assert_eq!(cache.observe(Some(7), &key, 4, Some((4, None)), now), owned);
+    let other = network_key(444);
+    assert_eq!(cache.observe(Some(8), &other, 4, None, now).pid, 4);
+    assert_eq!(
+        cache.observe(Some(9), &other, 4, Some((4, None)), now).pid,
+        4
+    );
+}
+
+/// A System owner from the snapshot or TCPIP never replaces a user owner the connection
+/// already has, whatever the payload (#27).
+#[test]
+fn a_system_owner_never_replaces_a_cached_user_owner() {
+    let mut cache = ConnIdCache::default();
+    let now = Instant::now();
+    let key = network_key(443);
+    let cookie = test_cookie(key, 42, 100);
+    let owned = NetworkAttribution {
+        pid: 42,
+        cookie: Some(cookie),
+    };
+    assert_eq!(
+        cache.observe(Some(7), &key, 42, Some((42, Some(cookie))), now),
+        owned
+    );
+    assert_eq!(cache.observe(Some(7), &key, 0, Some((4, None)), now), owned);
+    assert_eq!(cache.observe(Some(7), &key, 0, None, now), owned);
+    let other = network_key(444);
+    assert_eq!(
+        cache.observe(Some(8), &other, 0, Some((4, None)), now).pid,
+        4,
+        "with no user owner, System is still the owner"
+    );
+}
+
+/// A user owner in the socket snapshot, with its cookie, wins over a System owner TCPIP
+/// recorded when the payload names nobody (#27).
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn a_snapshot_user_owner_wins_over_a_recorded_system_owner() {
+    let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
+    let key = network_key(443);
+    let now = Instant::now();
+    let system = crate::flow_owner::FlowOwner {
+        pid: 4,
+        start_key: 0,
+        logged_at: 0,
+    };
+    cache.lock().expect("cache").insert(key, system, now);
+    let cookie = Some(test_cookie(key, 42, 100));
+    let PreferredOwner { owner, .. } = prefer_flow_owner(0, &key, Some((42, cookie)), &cache, now);
+    assert_eq!(owner, Some((42, cookie)));
 }
 
 #[test]
@@ -368,7 +346,6 @@ fn per_event_owner_wins_over_the_cached_connection_owner() {
         NetworkAttribution {
             pid: 99,
             cookie: Some(replacement),
-            recovered: true,
         }
     );
     assert_eq!(cache.observe(Some(7), &key, 0, None, now).pid, 99);
@@ -387,7 +364,6 @@ fn payload_pid_keeps_the_connections_remembered_cookie() {
         NetworkAttribution {
             pid: 42,
             cookie: Some(cookie),
-            recovered: false,
         }
     );
 }
@@ -405,7 +381,6 @@ fn payload_pid_change_drops_the_previous_sockets_cookie() {
         NetworkAttribution {
             pid: 99,
             cookie: None,
-            recovered: false,
         }
     );
     assert_eq!(
@@ -413,7 +388,6 @@ fn payload_pid_change_drops_the_previous_sockets_cookie() {
         NetworkAttribution {
             pid: 99,
             cookie: None,
-            recovered: true,
         }
     );
 }
@@ -428,16 +402,13 @@ fn connid_refresh_extends_retention_without_growing_the_expiration_queue() {
         cache.observe(Some(1), &key, 42, None, start);
     }
     assert_eq!(cache.entries.len(), 1);
-    assert_eq!(cache.entries.deadline_count(), 1);
 
     let refreshed = start + Duration::from_secs(20);
     cache.observe(Some(1), &key, 42, None, refreshed);
-    assert_eq!(cache.entries.deadline_count(), 1);
 
     let still_live_at = start + CONNID_RETENTION + Duration::from_secs(1);
     let still_live = cache.observe(Some(1), &key, 0, None, still_live_at);
     assert_eq!(still_live.pid, 42);
-    assert_eq!(cache.entries.deadline_count(), 1);
 
     let expired = cache.observe(
         Some(1),
@@ -469,7 +440,6 @@ fn connid_mappings_expire() {
         NetworkAttribution {
             pid: 0,
             cookie: None,
-            recovered: false,
         }
     );
 }
@@ -483,7 +453,6 @@ fn connid_mappings_are_bounded() {
         cache.observe(Some(connid), &key, 42, None, now);
     }
     assert!(cache.entries.len() <= CONNID_CACHE_CAPACITY);
-    assert!(cache.entries.deadline_count() <= CONNID_CACHE_CAPACITY);
 }
 
 #[test]
@@ -517,7 +486,6 @@ fn connid_refresh_cannot_hide_an_expired_owner_behind_a_later_deadline() {
         NetworkAttribution {
             pid: 0,
             cookie: None,
-            recovered: false
         }
     );
     assert_eq!(cache.entries.len(), 1, "only the later connection survives");
@@ -535,7 +503,6 @@ fn recycled_connid_does_not_keep_the_previous_flows_pid() {
         NetworkAttribution {
             pid: 0,
             cookie: None,
-            recovered: false,
         }
     );
     assert_eq!(cache.observe(Some(7), &first, 0, None, now).pid, 42);
@@ -566,7 +533,6 @@ fn absent_connid_leaves_attribution_to_owner_evidence() {
         NetworkAttribution {
             pid: 0,
             cookie: None,
-            recovered: false,
         }
     );
     assert_eq!(
@@ -574,30 +540,20 @@ fn absent_connid_leaves_attribution_to_owner_evidence() {
         NetworkAttribution {
             pid: 42,
             cookie: None,
-            recovered: true,
         }
     );
 }
 
 #[test]
 fn reconnect_and_copy_are_attribution_observations() {
-    for (opcode, ipv6, reverse) in [
-        (16, false, false),
-        (32, true, false),
-        (18, false, false),
-        (34, true, false),
-    ] {
+    for (opcode, ipv6) in [(16, false), (32, true), (18, false), (34, true)] {
         assert_eq!(
             classify_network_opcode(Protocol::Tcp, opcode),
             Some(NetworkClass::Open {
                 protocol: Protocol::Tcp,
-                ipv6,
-                reverse
+                ipv6
             })
         );
-        let metrics = TcpPidMetrics::new();
-        metrics.observe(opcode, 2, 42);
-        assert_eq!(metrics.snapshot()[0].event_id, opcode);
     }
 }
 
@@ -615,7 +571,11 @@ fn udp_receive_first_uses_the_destination_as_local_bind() {
             remote_port: 12345,
         };
         let class = classify_network_opcode(Protocol::Udp, opcode).expect("UDP receive");
-        let key = orient_network_key(wire, tuple_is_reversed(class));
+        let key = if tuple_is_reversed(class) {
+            wire.reverse()
+        } else {
+            wire
+        };
         let mut owners = netmetrics_core::SocketOwnerSnapshot::default();
         owners.insert_udp(
             netmetrics_core::LocalEndpoint {
@@ -644,7 +604,11 @@ fn tcp_accept_keeps_saddr_as_the_local_listener() {
             remote_port: 51_000,
         };
         let class = classify_network_opcode(Protocol::Tcp, opcode).expect("TCP accept");
-        let key = orient_network_key(wire, tuple_is_reversed(class));
+        let key = if tuple_is_reversed(class) {
+            wire.reverse()
+        } else {
+            wire
+        };
         assert_eq!(key.local_addr, local.parse::<IpAddr>().unwrap());
         assert_eq!(key.local_port, 53);
         let mut owners = netmetrics_core::SocketOwnerSnapshot::default();
@@ -677,7 +641,11 @@ fn tcp_recv_keeps_saddr_as_local_so_upstream_dns_is_not_inverted() {
             matches!(class, NetworkClass::Bytes { received: true, .. }),
             "{opcode} must still count as received bytes"
         );
-        let key = orient_network_key(wire, tuple_is_reversed(class));
+        let key = if tuple_is_reversed(class) {
+            wire.reverse()
+        } else {
+            wire
+        };
         assert_eq!(key.local_addr, local.parse::<IpAddr>().unwrap());
         assert_eq!(key.local_port, 52_946);
         assert_eq!(key.remote_addr, remote.parse::<IpAddr>().unwrap());
@@ -714,136 +682,98 @@ fn tcp_recv_keeps_saddr_as_local_so_upstream_dns_is_not_inverted() {
     }
 }
 
+/// The header PID is always the logging process. The requester is the event's explicit
+/// `ClientPID`, which the completion, outcome and error events carry (so a blocked
+/// NXDOMAIN, NODATA or timeout still names it when the request and completion were
+/// missed); without one, only 3008 v0 is known to be logged by the caller itself.
 #[test]
-fn udp_metrics_partition_missing_and_recovered_payloads() {
-    let metrics = TcpPidMetrics::new();
-    for opcode in [10, 11, 26, 27] {
-        metrics.observe(opcode, 2, 42);
-        metrics.observe(opcode, 2, 0);
-        metrics.observe(opcode, 2, 0);
-        metrics.recover(opcode, 2);
-    }
-    for sample in metrics.snapshot() {
-        assert_eq!(
-            (sample.observed, sample.missing, sample.recovered),
-            (3, 2, 1)
-        );
-    }
-}
-
-#[test]
-fn tcp_pid_metrics_are_partitioned_by_event_id_and_version() {
-    let metrics = TcpPidMetrics::new();
-    metrics.observe(12, 2, 4242);
-    metrics.observe(12, 2, 0);
-    metrics.observe(12, 2, 0);
-    metrics.recover(12, 2);
-    metrics.observe(28, 1, 0);
-
-    assert_eq!(
-        metrics.snapshot(),
-        vec![
-            TcpPidAttributionSample {
-                event_id: 12,
-                event_version: 2,
-                observed: 3,
-                missing: 2,
-                recovered: 1,
-            },
-            TcpPidAttributionSample {
-                event_id: 28,
-                event_version: 1,
-                observed: 1,
-                missing: 1,
-                recovered: 0,
-            },
-        ]
-    );
-}
-
-#[test]
-fn dns_answer_parser_ignores_non_addresses() {
-    assert_eq!(
-        split_dns_answers("203.0.113.1;not-an-ip,2001:db8::1"),
-        vec!["203.0.113.1", "2001:db8::1"]
-    );
-    assert_eq!(
-        split_dns_answers("::ffff:203.0.113.5 TTL: 12"),
-        vec!["203.0.113.5"]
-    );
-}
-
-#[test]
-fn dns_3008_v0_uses_header_pid_as_requester() {
-    assert_eq!(
-        classify_dns_caller(3008, 0, 4242, None),
-        DnsCallerIdentity {
-            logging_pid: Some(4242),
-            requesting_pid: Some(4242),
-            resolver_pid: None,
-        }
-    );
-}
-
-#[test]
-fn dns_event_with_client_pid_keeps_header_as_logging_process_only() {
-    assert_eq!(
-        classify_dns_caller(3018, 2, 1000, Some(4242)),
-        DnsCallerIdentity {
-            logging_pid: Some(1000),
-            requesting_pid: Some(4242),
-            resolver_pid: None,
-        }
-    );
-}
-
-#[test]
-fn dns_event_without_supported_pid_semantics_remains_unattributed() {
-    assert_eq!(
-        classify_dns_caller(3018, 0, 1000, None),
-        DnsCallerIdentity {
-            logging_pid: Some(1000),
-            requesting_pid: None,
-            resolver_pid: None,
-        }
-    );
-}
-
-/// Outcome and error events carry the same explicit `ClientPID` as the
-/// completion schemas, so a blocked NXDOMAIN/NODATA/timeout still names the
-/// requesting process even when the request/completion pair was missed.
-#[test]
-fn dns_outcome_events_supply_explicit_caller_evidence() {
-    for event_id in [1013, 1015, 1016, 1017, 1018, 1027, 3012, 3023] {
+fn the_requester_is_the_client_pid_or_the_header_only_for_3008_v0() {
+    let with_client_pid = [1013, 1015, 1016, 1017, 1018, 1027, 3012, 3023]
+        .map(|event_id| (event_id, 0))
+        .into_iter()
+        .chain([(3018, 2)])
+        .map(|(event_id, version)| (event_id, version, 1000, Some(4242), Some(4242)));
+    let header_only = [
+        (3008, 0, 4242, None, Some(4242)),
+        (3018, 0, 1000, None, None),
+    ];
+    for (event_id, version, header_pid, client_pid, requesting_pid) in
+        header_only.into_iter().chain(with_client_pid)
+    {
         assert!(
             DNS_CLIENT_EVENT_IDS.contains(&event_id),
-            "event {event_id} must be decoded for caller evidence"
+            "{event_id} is decoded"
         );
         assert_eq!(
-            classify_dns_caller(event_id, 0, 1000, Some(4242)),
+            classify_dns_caller(event_id, version, header_pid, client_pid),
             DnsCallerIdentity {
-                logging_pid: Some(1000),
-                requesting_pid: Some(4242),
+                logging_pid: Some(header_pid),
+                requesting_pid,
                 resolver_pid: None,
-            }
+            },
+            "event {event_id} v{version}"
         );
     }
 }
 
 #[test]
-fn access_errors_are_normalized() {
-    let error = classify_trace_error("ETW", "Access is denied");
-    assert_eq!(error.kind, BackendErrorKind::PermissionDenied);
+fn a_refused_caller_is_told_apart_by_the_error_code_not_its_text() {
+    use windows::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_NO_SYSTEM_RESOURCES, ERROR_PRIVILEGE_NOT_HELD, WIN32_ERROR,
+    };
+    let io = |raw: i32| {
+        EtwError::Native(TraceError::EtwNativeError(EvntraceNativeError::IoError(
+            std::io::Error::from_raw_os_error(raw),
+        )))
+    };
+    let hresult = |code: WIN32_ERROR| io(code.to_hresult().0);
+    let win32 = |code: WIN32_ERROR| io(i32::try_from(code.0).expect("a Win32 code"));
+    let cases = [
+        (
+            hresult(ERROR_ACCESS_DENIED),
+            BackendErrorKind::PermissionDenied,
+        ),
+        (
+            win32(ERROR_ACCESS_DENIED),
+            BackendErrorKind::PermissionDenied,
+        ),
+        (
+            hresult(ERROR_PRIVILEGE_NOT_HELD),
+            BackendErrorKind::PermissionDenied,
+        ),
+        (
+            win32(ERROR_PRIVILEGE_NOT_HELD),
+            BackendErrorKind::PermissionDenied,
+        ),
+        (
+            hresult(ERROR_NO_SYSTEM_RESOURCES),
+            BackendErrorKind::SessionLost,
+        ),
+        (
+            EtwError::Native(TraceError::InvalidTraceName),
+            BackendErrorKind::SessionLost,
+        ),
+        (
+            EtwError::Worker("Access is denied".to_owned()),
+            BackendErrorKind::SessionLost,
+        ),
+    ];
+    for (error, kind) in cases {
+        let detail = error.detail();
+        let reported = error.into_backend_error("kernel ETW");
+        assert_eq!(
+            reported,
+            BackendError::new(kind, "kernel ETW", detail),
+            "{reported:?}"
+        );
+    }
 }
 
 #[test]
-fn stale_recovery_only_handles_already_existing_sessions() {
-    assert!(is_session_collision(&TraceError::EtwNativeError(
-        EvntraceNativeError::AlreadyExist
-    )));
-    assert!(!is_session_collision(&TraceError::InvalidTraceName));
+fn a_failed_start_may_have_left_a_session_unless_etw_never_saw_the_name() {
     assert!(!failed_start_may_own_session(&TraceError::InvalidTraceName));
-    assert!(!failed_start_may_own_session(&TraceError::EtwNativeError(
+    // The name is this run's alone, so a session that already has it is this run's own.
+    assert!(failed_start_may_own_session(&TraceError::EtwNativeError(
         EvntraceNativeError::AlreadyExist
     )));
     assert!(failed_start_may_own_session(&TraceError::EtwNativeError(
@@ -874,106 +804,46 @@ fn processing_worker_exposes_success_and_failure() {
 }
 
 #[test]
-fn etw_logger_names_stay_inside_the_netmetrics_prefix() {
-    let names = SessionNames::new("Antiwire-Net", true).unwrap();
-    assert_eq!(names.kernel(), "netmetrics-Antiwire-Net");
-    assert_eq!(names.dns(), Some("netmetrics-Antiwire-Net-dns"));
-    let default_names = SessionNames::new("netmetrics", true).unwrap();
-    assert_eq!(default_names.kernel(), "netmetrics");
-    assert_eq!(default_names.dns(), Some("netmetrics-dns"));
-    let owners = SessionOwners::acquire(&names).unwrap();
-    assert_eq!(stop_stale_session(&owners, "NT Kernel Logger"), 4201);
-}
-
-#[test]
-fn derived_aliases_contend_for_the_same_live_owner() {
-    let first = SessionNames::new("owner-alias", true).unwrap();
-    let kernel_alias = SessionNames::new("NETMETRICS-OWNER-ALIAS", false).unwrap();
-    let dns_alias = SessionNames::new("owner-alias-dns", false).unwrap();
-    let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-    let (release_sender, release_receiver) = std::sync::mpsc::channel();
-    let worker = thread::spawn(move || {
-        let _owners = SessionOwners::acquire(&first).expect("first owner");
-        ready_sender.send(()).unwrap();
-        release_receiver.recv().unwrap();
-    });
-    ready_receiver.recv().unwrap();
-    assert!(SessionOwners::acquire(&kernel_alias).is_err());
-    assert!(SessionOwners::acquire(&dns_alias).is_err());
-    release_sender.send(()).unwrap();
-    worker.join().unwrap();
-}
-
-#[test]
-fn live_session_owner_cannot_be_displaced() {
-    let session_name = format!(
-        "netmetrics-owner-test-{}-{}",
-        std::process::id(),
-        unix_now_ms()
-    );
-    let worker_name = session_name.clone();
-    let (ready_sender, ready_receiver) = std::sync::mpsc::channel();
-    let (release_sender, release_receiver) = std::sync::mpsc::channel();
-    let worker = thread::spawn(move || {
-        let _owner = SessionOwner::acquire(&worker_name).expect("first owner");
-        ready_sender.send(()).expect("ready signal");
-        release_receiver.recv().expect("release signal");
-    });
-    ready_receiver.recv().expect("owner ready");
-    assert!(SessionOwner::acquire(&session_name).is_err());
-    release_sender.send(()).expect("release owner");
-    worker.join().expect("owner worker");
-    assert!(SessionOwner::acquire(&session_name).is_ok());
-}
-
-#[test]
-fn session_lock_failure_uses_ip_helper_instead_of_exiting() {
-    let session_name = format!(
-        "netmetrics-fallback-{}-{}",
-        std::process::id(),
-        unix_now_ms()
-    );
-    let _owner = SessionOwner::acquire(&session_name).expect("live owner");
-    let (sender, receiver) = std::sync::mpsc::sync_channel(256);
-    let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+fn a_failed_etw_start_uses_ip_helper_instead_of_exiting() {
+    let (sink, receiver) = EventSink::channel(65_536);
     let stop = StopFlag::new();
-    let config = BackendConfig {
-        session_name,
-        buffer_mb: 8,
-        poll_interval_ms: 250,
-        dns_hints: false,
-    };
     let worker_stop = stop.clone();
-    let worker = thread::spawn(move || WindowsBackend.run(&config, sink, worker_stop));
+    let worker = thread::spawn(move || {
+        let mut reports = Vec::new();
+        let started =
+            start_or_poll_ip_helper(&sink, &worker_stop, Duration::from_millis(250), |report| {
+                reports.push(report);
+                None::<()>
+            });
+        (
+            started.map(|native| native.map(|(native, _)| native)),
+            reports,
+        )
+    });
 
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut saw_lock_failure = false;
     let mut saw_fallback = false;
-    while Instant::now() < deadline && !(saw_lock_failure && saw_fallback) {
-        let Ok(event) = receiver.recv_timeout(Duration::from_millis(50)) else {
-            continue;
-        };
-        match event {
-            BackendEvent::Degraded(DegradeReason::SourceUnavailable { source, .. })
-                if source == "windows-etw-session" =>
-            {
-                saw_lock_failure = true;
-            }
-            BackendEvent::Degraded(DegradeReason::SnapshotOnly { source })
-                if source == "windows-ip-helper" =>
-            {
-                saw_fallback = true;
-            }
-            _ => {}
-        }
+    while Instant::now() < deadline && !saw_fallback {
+        saw_fallback = matches!(
+            receiver.recv_timeout(Duration::from_millis(50)),
+            Ok(BackendEvent::Degraded(DegradeReason::SnapshotOnly { source }))
+                if source == IP_HELPER_SOURCE
+        );
     }
+    assert!(!worker.is_finished(), "a failed start must not end the run");
     stop.stop();
-    worker
-        .join()
-        .expect("backend thread")
-        .expect("fallback run");
-    assert!(saw_lock_failure, "mutex failure should be reported");
+    let (started, reports) = worker.join().expect("backend thread");
     assert!(saw_fallback, "IP Helper fallback should run");
+    assert_eq!(
+        started.expect("the fallback polls without error"),
+        None,
+        "the run ends only because it was stopped"
+    );
+    assert_eq!(
+        reports,
+        [true],
+        "the first failure is reported, and the next attempt is a minute away"
+    );
 }
 
 #[test]
@@ -992,66 +862,60 @@ fn a_session_loses_each_event_and_at_least_one_per_buffer() {
     assert_eq!(watch.since_last(lost(9, 3)), 0, "nothing new was lost");
 }
 
+/// The buffer count covers the memory asked for, rounded up, never below two buffers
+/// nor above 1,024, and the maximum is twice the minimum under the same ceiling.
 #[test]
-fn etw_total_buffer_hint_is_bounded() {
-    let properties = etw_trace_properties(32);
-    assert_eq!(properties.buffer_size, 64);
-    assert_eq!(properties.min_buffer, 512);
-    assert_eq!(etw_trace_properties(u32::MAX).max_buffer, 1024);
-}
-
-#[test]
-fn ip_helper_interface_query_is_well_formed() {
-    let samples = interface_stats(7).expect("GetIfTable2 should be available");
-    assert!(!samples.is_empty());
-    assert!(samples.iter().all(|sample| sample.timestamp == 7));
-}
-
-/// A flow whose kernel event names another process than the one recorded at
-/// establishment is kept with both, once however many events repeat it, so
-/// the cause can be told from the log.
-#[test]
-#[cfg(target_arch = "x86_64")]
-fn a_flow_whose_owner_sources_disagree_is_noted_once_with_both_processes() {
-    let key = FlowKey {
-        protocol: Protocol::Tcp,
-        local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77)),
-        local_port: 51_777,
-        remote_addr: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 77)),
-        remote_port: 443,
-    };
-    let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
-    let recorded = Instant::now();
-    cache.lock().expect("cache").insert(
-        key.reverse(),
-        crate::flow_owner::FlowOwner {
-            pid: 4_242,
-            executable: r"C:\apps\other-end.exe".to_owned(),
-            name: "other-end.exe".to_owned(),
-            start_ts: 9,
-        },
-        recorded,
-    );
-    let later = recorded + Duration::from_millis(1_500);
-    for _ in 0..3 {
-        let (owner, _) = prefer_flow_owner(7_777, &key, None, &cache, later);
-        assert_eq!(owner, None, "the event's own PID still stands");
+fn etw_buffer_counts_cover_the_memory_asked_for_within_their_bounds() {
+    for (megabytes, min_buffer, max_buffer) in [
+        (0, 2, 4),
+        (1, 16, 32),
+        (SIDE_TRACE_BUFFER_MB, 128, 256),
+        (KERNEL_TRACE_BUFFER_MB, 512, 1024),
+        (64, 1024, 1024),
+        (u32::MAX, 1024, 1024),
+    ] {
+        let properties = etw_trace_properties(megabytes, Buffers::Shared);
+        assert_eq!(
+            (properties.min_buffer, properties.max_buffer),
+            (min_buffer, max_buffer),
+            "{megabytes} MB"
+        );
     }
-    // An event that agrees with the record is not a disagreement.
-    let _ = prefer_flow_owner(4_242, &key, None, &cache, later);
+}
 
-    // Other tests share the list; this flow's addresses are its own.
-    let noted: Vec<_> = super::network::take_owner_disagreements()
-        .into_iter()
-        .filter(|noted| noted.key == key)
-        .collect();
-    assert_eq!(noted.len(), 1, "{noted:?}");
-    let noted = &noted[0];
-    assert_eq!((noted.event_pid, noted.recorded_pid), (7_777, 4_242));
-    assert_eq!(noted.recorded_executable, r"C:\apps\other-end.exe");
-    assert!(noted.reversed, "the record is the other end's");
-    assert_eq!(noted.record_age_ms, 1_500);
-    assert_eq!(noted.events, 3);
+/// Every session is real time. A shared one logs the events of every CPU to one buffer, so
+/// the process session delivers them in the order they were logged, as the collector's
+/// hold relies on; the TCPIP session has a buffer for each CPU.
+#[test]
+fn etw_sessions_are_real_time_with_the_buffers_asked_for() {
+    for megabytes in [SIDE_TRACE_BUFFER_MB, KERNEL_TRACE_BUFFER_MB] {
+        assert_eq!(
+            etw_trace_properties(megabytes, Buffers::Shared).log_file_mode,
+            LoggingMode::EVENT_TRACE_REAL_TIME_MODE
+                | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
+            "{megabytes} MB"
+        );
+    }
+    assert_eq!(
+        etw_trace_properties(SIDE_TRACE_BUFFER_MB, Buffers::PerCpu).log_file_mode,
+        LoggingMode::EVENT_TRACE_REAL_TIME_MODE
+    );
+}
+
+/// An event's own PID and the owner recorded for its flow disagree only when both are user
+/// processes, and different ones: the System process sends for others (#27).
+#[test]
+fn only_two_different_user_processes_disagree_on_a_flows_owner() {
+    assert!(users_disagree(7_777, 4_242));
+    for (event, recorded) in [
+        (4_242, 4_242),
+        (0, 4_242),
+        (4, 4_242),
+        (7_777, 4),
+        (7_777, 0),
+    ] {
+        assert!(!users_disagree(event, recorded), "{event} {recorded}");
+    }
 }
 
 /// The regression this guards: the owner lookup falls back to the flow's
@@ -1078,32 +942,22 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
         server_side.reverse(),
         crate::flow_owner::FlowOwner {
             pid: 3_128,
-            executable: r"C:\apps\client.exe".to_owned(),
-            name: "client.exe".to_owned(),
-            start_ts: 9,
+            start_key: 0,
+            logged_at: 0,
         },
         now,
     );
 
-    let (owner, process) = prefer_flow_owner(0, &server_side, None, &cache, now);
+    let PreferredOwner { owner, .. } = prefer_flow_owner(0, &server_side, None, &cache, now);
     assert_eq!(owner, None, "the client does not own the server's end");
-    assert!(process.is_none());
     let table = Some((21_612, None));
-    let (owner, _) = prefer_flow_owner(0, &server_side, table, &cache, now);
+    let PreferredOwner { owner, .. } = prefer_flow_owner(0, &server_side, table, &cache, now);
     assert_eq!(owner, table, "the socket table still answers for this end");
 
-    let _ = prefer_flow_owner(21_612, &server_side, None, &cache, now);
-    assert!(
-        super::network::take_owner_disagreements()
-            .iter()
-            .all(|noted| noted.key != server_side),
-        "two ends with two owners do not disagree"
-    );
-
     // The client's own events still find the client's record.
-    let (owner, process) = prefer_flow_owner(0, &server_side.reverse(), None, &cache, now);
+    let PreferredOwner { owner, .. } =
+        prefer_flow_owner(0, &server_side.reverse(), None, &cache, now);
     assert_eq!(owner, Some((3_128, None)));
-    assert!(process.is_some());
 
     // The same address at each end is local too, loopback or not.
     let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 68, 50));
@@ -1116,11 +970,190 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
         same_host.reverse(),
         crate::flow_owner::FlowOwner {
             pid: 3_128,
-            executable: r"C:\apps\client.exe".to_owned(),
-            name: "client.exe".to_owned(),
-            start_ts: 9,
+            start_key: 0,
+            logged_at: 0,
         },
         now,
     );
-    assert_eq!(prefer_flow_owner(0, &same_host, None, &cache, now).0, None);
+    assert_eq!(
+        prefer_flow_owner(0, &same_host, None, &cache, now).owner,
+        None
+    );
+}
+
+/// A side session whose processing has ended when `ended` holds a result.
+struct FakeSession {
+    ended: Option<Result<(), String>>,
+}
+
+impl SideSession for FakeSession {
+    fn processing_result(&self) -> Option<Result<(), String>> {
+        self.ended.clone()
+    }
+
+    fn report_losses(&mut self, _sink: &EventSink) -> bool {
+        false
+    }
+}
+
+fn degraded(receiver: &Receiver<BackendEvent>) -> Vec<DegradeReason> {
+    receiver
+        .try_iter()
+        .filter_map(|event| match event {
+            BackendEvent::Degraded(reason) => Some(reason),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
+    let refused = || {
+        Err::<FakeSession, _>(BackendError::new(
+            BackendErrorKind::SessionLost,
+            "test ETW",
+            "no slot",
+        ))
+    };
+    let lost = |backend: &str| DegradeReason::SessionLost {
+        backend: backend.to_owned(),
+        detail: "no slot".to_owned(),
+    };
+    let second = Duration::from_secs(1);
+    for (kind, reports_restarts) in [(&PROCESS_IMAGE, false), (&DNS_CLIENT, true)] {
+        let (sink, receiver) = EventSink::channel(64);
+        let start = Instant::now();
+        let mut slot = SideTrace::start(kind, &sink, start, refused);
+        assert!(!slot.is_running());
+        assert_eq!(degraded(&receiver), [lost(kind.backend)], "{}", kind.label);
+
+        // Retries come after 1 s, then 2 s, then 4 s, then every 5 s.
+        let mut at = start;
+        for wait in [1, 2, 4, 5, 5] {
+            slot.poll(
+                &sink,
+                at + (second * wait).saturating_sub(Duration::from_millis(1)),
+                || panic!("{}: a retry came early", kind.label),
+            );
+            at += second * wait;
+            slot.poll(&sink, at, refused);
+            let expected = if reports_restarts {
+                vec![lost(kind.backend)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(degraded(&receiver), expected, "{}", kind.label);
+        }
+
+        slot.poll(&sink, at + second * 5, || Ok(FakeSession { ended: None }));
+        assert!(slot.is_running());
+        slot.poll(&sink, at + second * 60, || {
+            panic!("a running trace is not restarted")
+        });
+        assert_eq!(degraded(&receiver), []);
+
+        // A trace that ends is reported under its source and tried again a second later,
+        // whatever the waits before it started had grown to.
+        slot.trace = Some(FakeSession {
+            ended: Some(Err("buffers lost".to_owned())),
+        });
+        let ended = at + second * 100;
+        slot.poll(&sink, ended, || panic!("no retry before the first wait"));
+        assert!(!slot.is_running());
+        assert_eq!(
+            degraded(&receiver),
+            [DegradeReason::SourceUnavailable {
+                source: kind.source.to_owned(),
+                detail: format!("{} processing failed: buffers lost", kind.label),
+            }]
+        );
+        slot.poll(&sink, ended + second, || Ok(FakeSession { ended: None }));
+        assert!(slot.is_running());
+    }
+}
+
+/// A flow no source names is in fallback mode while the TCPIP source is not read, and
+/// otherwise has no source; a flow with a PID has an owner.
+#[test]
+fn a_flow_without_a_pid_is_in_fallback_mode_until_tcpip_is_read() {
+    assert_eq!(
+        fallback_cause(0, false),
+        Some(netmetrics_core::UnknownCause::FallbackMode)
+    );
+    assert_eq!(fallback_cause(0, true), None);
+    assert_eq!(fallback_cause(42, false), None);
+}
+
+/// A flow's open carries the start key TCPIP recorded for its process, and none recorded
+/// for another process, on this host for the other end, or before the open by more than the
+/// clocks can disagree (an earlier socket's on the same addresses, perhaps of the PID's
+/// previous process, whose record lives 30 s).
+#[test]
+fn an_open_carries_the_start_key_recorded_for_its_process() {
+    let owners = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
+    let now = Instant::now();
+    let key = FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        local_port: 50_000,
+        remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        remote_port: 443,
+    };
+    let keyed = |pid| crate::flow_owner::FlowOwner {
+        pid,
+        start_key: 7,
+        logged_at: 1_000,
+    };
+    let start_key_at = |key: &FlowKey, pid, opened| {
+        prefer_flow_owner(pid, key, None, &owners, now).start_key_of(pid, opened)
+    };
+    let start_key = |key: &FlowKey, pid| start_key_at(key, pid, 1_500);
+    assert_eq!(start_key(&key, 42), 0);
+    owners.lock().unwrap().insert(key, keyed(42), now);
+    assert_eq!(start_key(&key, 42), 7);
+    assert_eq!(start_key(&key, 43), 0);
+    assert_eq!(start_key(&key.reverse(), 42), 0);
+    let skew = netmetrics_core::PROCESS_CLOCK_SKEW_MS;
+    assert_eq!(start_key_at(&key, 42, 1_000 + skew), 7);
+    assert_eq!(start_key_at(&key, 42, 1_001 + skew), 0);
+}
+
+/// A UDP flow's owner is the process TCPIP saw bind its socket before the socket table's,
+/// which keeps its cookie only for the same process.
+#[test]
+fn a_udp_flow_is_owned_by_the_process_tcpip_saw_bind_it() {
+    let cookie = Some(netmetrics_core::SocketCookie {
+        source: netmetrics_core::CookieSource::WindowsCreateTimestamp,
+        value: 9,
+    });
+    assert_eq!(udp_owner(0, None, Some((7, cookie))), Some((7, cookie)));
+    assert_eq!(
+        udp_owner(0, Some((42, 3)), Some((7, cookie))),
+        Some((42, None))
+    );
+    assert_eq!(
+        udp_owner(0, Some((42, 3)), Some((42, cookie))),
+        Some((42, cookie))
+    );
+    assert_eq!(udp_owner(0, Some((42, 3)), None), Some((42, None)));
+    assert_eq!(udp_owner(0, None, None), None);
+    // An event that names the table's process keeps the table's cookie, though another
+    // process bound the port last (a shared port).
+    assert_eq!(
+        udp_owner(7, Some((42, 3)), Some((7, cookie))),
+        Some((7, cookie))
+    );
+    assert_eq!(
+        udp_owner(42, Some((42, 3)), Some((7, cookie))),
+        Some((42, None))
+    );
+}
+
+/// UDP bytes carry the start key of the process TCPIP saw bind their socket, when their
+/// PID is that process's.
+#[test]
+fn udp_bytes_carry_the_start_key_of_their_socket_s_bind() {
+    assert_eq!(bound_start_key(Some((42, 3)), 42), 3);
+    assert_eq!(bound_start_key(Some((42, 3)), 7), 0);
+    assert_eq!(bound_start_key(None, 42), 0);
 }

@@ -32,6 +32,8 @@ mod udp_server;
 #[cfg(windows)]
 mod udp_socket;
 mod upstream;
+#[cfg(windows)]
+mod windivert;
 
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
@@ -60,20 +62,46 @@ pub use records::{
 pub use settings::{check_upstream_settings, is_known_dns_protocol};
 
 /// Removes a port-53 divert left behind by a process that did not shut down.
-pub fn clear_port53_divert() {
-    netmetrics::dns_divert::clear_leftover();
+///
+/// `data_dir` is that process's data directory, where its divert kept what this needs to
+/// finish the removal: on macOS, the token of the pf reference it held.
+pub fn clear_port53_divert(data_dir: &std::path::Path) {
+    port53_divert::clear_leftover(data_dir);
 }
 
 /// Allows or forbids `WinDivert` for this process, as `settings` say. It is forbidden
 /// until this allows it, and Windows is the only place it does anything.
 ///
-/// Both users of the driver follow it: the flow collector's connect-time owners, at once,
-/// and the port 53 divert, when the resolver next starts: with the driver it sends DNS
-/// that bypasses the resolver back to it, and without it Windows can only refuse that DNS,
-/// which it does when the settings ask. So call this before either starts, and before
-/// [`apply_dns_settings_change`] when the setting changes.
-pub fn apply_windivert_setting(settings: &antiwire_store::DaemonSetting) {
-    netmetrics::windivert::set_enabled(settings.windivert_enabled);
+/// The port 53 divert follows it when the resolver next starts: with the driver it sends
+/// DNS that bypasses the resolver back to it, and without it Windows can only refuse that
+/// DNS, which it does when the settings ask. So call this before the resolver starts, and
+/// before [`apply_dns_settings_change`] when the setting changes.
+///
+/// # Errors
+///
+/// When the settings allow `WinDivert` and it could not be turned on, because the
+/// directory its package is kept in cannot be named: `LOCALAPPDATA` is not set, is not an
+/// absolute path, or names no drive letter. The driver is then not used, and the resolver
+/// does not send DNS that bypasses it back: it refuses that DNS if the settings ask for that as well, and otherwise leaves it
+/// alone and raises the alert for filtering that is incomplete.
+#[cfg(windows)]
+pub fn apply_windivert_setting(
+    settings: &antiwire_store::DaemonSetting,
+) -> std::result::Result<(), String> {
+    windivert::apply(settings.windivert_enabled)
+}
+
+/// Does nothing: `WinDivert` is a Windows driver, and `netmetrics` has no switch for it
+/// elsewhere.
+///
+/// # Errors
+///
+/// Never, off Windows.
+#[cfg(not(windows))]
+pub fn apply_windivert_setting(
+    _settings: &antiwire_store::DaemonSetting,
+) -> std::result::Result<(), String> {
+    Ok(())
 }
 
 /// Whether this build can use `WinDivert`, so whether the setting that allows it is worth

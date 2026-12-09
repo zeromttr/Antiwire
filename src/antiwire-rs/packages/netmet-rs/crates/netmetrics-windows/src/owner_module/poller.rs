@@ -1,9 +1,7 @@
 //! Reusable owner-table polling buffers, snapshot publication, and lifecycle events.
 
 use super::tables::{AlignedBuffer, fetch_rows, ingest_tcp, ingest_tcp_listeners, ingest_udp};
-use super::{
-    SocketCountSample, TcpOwnerSnapshot, TcpSeen, UdpBind, UdpOwnerSnapshot, store_tcp_socket_count,
-};
+use super::{TcpOwnerSnapshot, TcpSeen, UdpBind, UdpOwnerSnapshot, store_tcp_socket_count};
 use crate::filetime::filetime_now;
 use arc_swap::ArcSwap;
 use netmetrics_core::{FlowKey, Protocol, SocketCookie};
@@ -11,7 +9,7 @@ use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::NetworkManagement::IpHelper::{
     MIB_TCP6ROW_OWNER_MODULE, MIB_TCPROW_OWNER_MODULE, MIB_UDP6ROW_OWNER_MODULE,
     MIB_UDPROW_OWNER_MODULE,
@@ -29,15 +27,17 @@ pub(crate) fn tcp_table_event(
         BackendEvent::Opened {
             key,
             pid,
+            unknown: None,
             cookie: Some(cookie),
             timestamp,
-            if_index: None,
+            start_key: 0,
         }
     } else {
         BackendEvent::CookieResolved {
             key,
             pid,
-            cookie,
+            unknown: None,
+            cookie: Some(cookie),
             timestamp,
         }
     }
@@ -77,8 +77,10 @@ pub(crate) struct CookiePoller {
     pub(super) working_udp: HashMap<(IpAddr, u16), UdpBind>,
     tcp_owners: Arc<ArcSwap<TcpOwnerSnapshot>>,
     udp_owners: Arc<ArcSwap<UdpOwnerSnapshot>>,
-    spare_tcp: Option<Arc<TcpOwnerSnapshot>>,
-    spare_udp: Option<Arc<UdpOwnerSnapshot>>,
+    /// The snapshots published before the current ones, which no reader held any more:
+    /// the next poll fills them again instead of allocating.
+    spare_tcp: Option<TcpOwnerSnapshot>,
+    spare_udp: Option<UdpOwnerSnapshot>,
     /// False until the first successful TCP poll has seeded existing connections.
     tcp_seeded: bool,
     /// First-poll opens rejected by the bounded control channel are retried.
@@ -99,7 +101,6 @@ const PENDING_UDP_CLOSE_CAPACITY: usize = 4_096;
 pub(super) struct PendingUdpClose {
     pub(super) key: (IpAddr, u16),
     pub(super) cookie: Option<SocketCookie>,
-    pub(super) timestamp: u64,
 }
 
 impl PendingUdpClose {
@@ -109,7 +110,6 @@ impl PendingUdpClose {
             local_addr: self.key.0,
             local_port: self.key.1,
             cookie: self.cookie,
-            timestamp: self.timestamp,
         }
     }
 }
@@ -117,7 +117,7 @@ impl PendingUdpClose {
 impl CookiePoller {
     /// `fallback_tcp` is what the IP Helper fallback announced while ETW was down
     /// ([`Self::close_ended_fallback_flows`]), and empty when ETW started at once.
-    pub fn new(
+    pub(crate) fn new(
         tcp_owners: Arc<ArcSwap<TcpOwnerSnapshot>>,
         udp_owners: Arc<ArcSwap<UdpOwnerSnapshot>>,
         poll_interval: Duration,
@@ -177,9 +177,9 @@ impl CookiePoller {
     ///
     /// TCP and UDP tables are polled independently: a UDP failure does not imply every bind
     /// disappeared, and does not roll back a successful TCP poll.
-    pub fn poll(&mut self, sink: &EventSink, timestamp: u64) -> Result<(), String> {
+    pub(crate) fn poll(&mut self, sink: &EventSink, timestamp: u64) -> Result<(), String> {
         let tcp = self.poll_tcp(sink, timestamp);
-        let udp = self.poll_udp(sink, timestamp);
+        let udp = self.poll_udp(sink);
         match (tcp, udp) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -231,45 +231,23 @@ impl CookiePoller {
             .filter(|seen| seen.established)
             .count();
         let count = u32::try_from(established).unwrap_or(u32::MAX);
-        store_tcp_socket_count(SocketCountSample {
-            count,
-            sampled_at_ms: timestamp,
+        store_tcp_socket_count(count);
+        publish(&self.tcp_owners, &mut self.spare_tcp, |next, previous| {
+            next.refresh(
+                previous,
+                &self.working_tcp,
+                &self.working_listeners,
+                valid_through,
+                Instant::now(),
+                self.poll_interval,
+            );
         });
-        self.publish_tcp_snapshot(valid_through);
         std::mem::swap(&mut self.seen_tcp, &mut self.working_tcp);
         self.working_tcp.clear();
         Ok(())
     }
 
-    fn publish_tcp_snapshot(&mut self, valid_through: i64) {
-        let previous = self.tcp_owners.load();
-        let mut snapshot = self.take_exclusive_tcp_snapshot();
-        snapshot.sockets.clone_from(&self.seen_tcp);
-        snapshot.closed.clone_from(&previous.closed);
-        snapshot.listeners.clone_from(&self.working_listeners);
-        snapshot.fill_from(&self.working_tcp, valid_through, self.poll_interval);
-        let published = Arc::new(snapshot);
-        let old = self.tcp_owners.swap(published);
-        self.spare_tcp = None;
-        if Arc::strong_count(&old) == 1 {
-            let mut old = old;
-            if let Some(inner) = Arc::get_mut(&mut old) {
-                inner.clear();
-                self.spare_tcp = Some(old);
-            }
-        }
-    }
-
-    fn take_exclusive_tcp_snapshot(&mut self) -> TcpOwnerSnapshot {
-        if let Some(mut spare) = self.spare_tcp.take()
-            && let Some(inner) = Arc::get_mut(&mut spare)
-        {
-            return std::mem::take(inner);
-        }
-        TcpOwnerSnapshot::default()
-    }
-
-    fn poll_udp(&mut self, sink: &EventSink, timestamp: u64) -> Result<(), String> {
+    fn poll_udp(&mut self, sink: &EventSink) -> Result<(), String> {
         let valid_through = filetime_now();
         let rows4 = fetch_rows::<MIB_UDPROW_OWNER_MODULE>(&mut self.udp4)?;
         let rows6 = fetch_rows::<MIB_UDP6ROW_OWNER_MODULE>(&mut self.udp6)?;
@@ -284,14 +262,19 @@ impl CookiePoller {
                 UdpBind::Unique(endpoint) => Some(endpoint.cookie()),
                 UdpBind::Ambiguous => None,
             };
-            self.pending_udp_closes.push(PendingUdpClose {
-                key: *key,
-                cookie,
-                timestamp,
-            });
+            self.pending_udp_closes
+                .push(PendingUdpClose { key: *key, cookie });
         }
         self.emit_udp_closes(sink);
-        self.publish_udp_snapshot(valid_through);
+        publish(&self.udp_owners, &mut self.spare_udp, |next, previous| {
+            next.binds.refresh(
+                &previous.binds,
+                &self.working_udp,
+                valid_through,
+                Instant::now(),
+                self.poll_interval,
+            );
+        });
         std::mem::swap(&mut self.seen_udp, &mut self.working_udp);
         self.working_udp.clear();
         Ok(())
@@ -315,33 +298,20 @@ impl CookiePoller {
             .saturating_sub(PENDING_UDP_CLOSE_CAPACITY);
         self.pending_udp_closes.drain(..excess);
     }
+}
 
-    fn publish_udp_snapshot(&mut self, valid_through: i64) {
-        let previous = self.udp_owners.load();
-        let mut snapshot = self.take_exclusive_snapshot();
-        snapshot.binds.clone_from(&self.seen_udp);
-        snapshot.closed.clone_from(&previous.closed);
-        snapshot.fill_from(&self.working_udp, valid_through, self.poll_interval);
-        let published = Arc::new(snapshot);
-        let old = self.udp_owners.swap(Arc::clone(&published));
-        self.spare_udp = None;
-        if Arc::strong_count(&old) == 1 {
-            let mut old = old;
-            if let Some(inner) = Arc::get_mut(&mut old) {
-                inner.clear();
-                self.spare_udp = Some(old);
-            }
-        }
-        let _ = published;
-    }
-
-    fn take_exclusive_snapshot(&mut self) -> UdpOwnerSnapshot {
-        if let Some(mut spare) = self.spare_udp.take()
-            && let Some(inner) = Arc::get_mut(&mut spare)
-        {
-            let snapshot = std::mem::take(inner);
-            return snapshot;
-        }
-        UdpOwnerSnapshot::default()
-    }
+/// Publishes the snapshot `fill` writes over `spare` from the one `slot` holds, and keeps
+/// the one it replaces as the next spare when no reader holds it any more. `fill` must
+/// overwrite everything a spare holds.
+pub(super) fn publish<S: Default>(
+    slot: &ArcSwap<S>,
+    spare: &mut Option<S>,
+    fill: impl FnOnce(&mut S, &S),
+) {
+    let mut next = spare.take().unwrap_or_default();
+    // The guard is dropped before the swap: one still held would keep the replaced
+    // snapshot shared, and it could never be reused.
+    fill(&mut next, &slot.load());
+    let replaced = slot.swap(Arc::new(next));
+    *spare = Arc::try_unwrap(replaced).ok();
 }

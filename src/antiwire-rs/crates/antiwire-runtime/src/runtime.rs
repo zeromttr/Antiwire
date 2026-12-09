@@ -13,7 +13,7 @@ use antiwire_store::Store;
 use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, SHUTDOWN_DRAIN_TIMEOUT, SHUTDOWN_REVERT_TIMEOUT};
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 use crate::context::{assemble_daemon_context, build_update_service, DaemonContext};
 use crate::host_revert::OrphanedPending;
@@ -118,8 +118,7 @@ impl AntiwireRuntime {
         let lookups = LookupClients::online().context("lookup clients")?;
         let context =
             assemble_daemon_context(data_paths, store, settings, enforce, updates, lookups);
-        let bridge =
-            NetmetBridge::new().with_collector_health(Arc::clone(&context.collector_health));
+        let bridge = NetmetBridge::new();
 
         Ok(Self {
             context,
@@ -197,12 +196,35 @@ impl AntiwireRuntime {
         let settings = self.context.settings.current();
 
         // Before the resolver and the flow collector start: both use the driver only once
-        // this allows it.
-        antiwire_dns::apply_windivert_setting(&settings);
+        // this allows it. Where it cannot be allowed they start without it, and the
+        // resolver tells the user what that leaves unfiltered.
+        if let Err(error) = antiwire_dns::apply_windivert_setting(&settings) {
+            error!(%error, "WinDivert was not turned on");
+        }
 
         // Before DNS starts: ordinary DNS stays fail-closed until the
         // selected hosts blocklists load.
         self.context.services.hosts_blocklist.start();
+
+        // Before the flow tracker starts, so the first flows are enriched.
+        self.context.services.geo_database.start().await;
+
+        // Before DNS starts: the collector reports the processes already running,
+        // which names the senders of the queries the resolver blocks or answers.
+        let rx = self
+            .bridge
+            .lock()
+            .start(FLOW_EVENT_QUEUE_CAPACITY)
+            .context("netmet bridge")?;
+
+        let tracker = Arc::clone(&self.context.flow_tracker);
+        let task = tracker.spawn_supervised(
+            rx,
+            Arc::clone(&self.context.collector_health),
+            self.context.shutdown.clone(),
+        );
+        *self.flow_abort.lock() = Some(task.abort_handle());
+        *self.flow_task.lock() = Some(task);
 
         bootstrap_dns_interceptor(
             &self.context.dns_interceptor,
@@ -234,8 +256,6 @@ impl AntiwireRuntime {
             Err(error) => warn!(%error, "could not apply DoH blocking"),
         }
 
-        // Before the flow tracker starts, so the first flows are enriched.
-        self.context.services.geo_database.start().await;
         if let Err(error) = self.context.services.network_mapping.start().await {
             warn!(%error, "network mapping did not start; scans and presence checks are off");
         }
@@ -253,38 +273,6 @@ impl AntiwireRuntime {
 
         let scheduler = RetentionScheduler::start(Arc::clone(&self.context.store));
         *self.retention_scheduler.lock() = Some(scheduler);
-
-        let tracker = Arc::clone(&self.context.flow_tracker);
-        let process_rundown = run_blocking("bootstrap running processes", move || {
-            tracker.bootstrap_running_processes()
-        })
-        .await?;
-        info!(
-            enumerated = process_rundown.enumerated,
-            seeded = process_rundown.seeded,
-            "seeded process identities from startup rundown"
-        );
-        if process_rundown.enumerated > 0 && process_rundown.seeded == 0 {
-            warn!(
-                "startup process rundown seeded nothing; early flows will resolve \
-                 without lifecycle evidence until their processes re-resolve"
-            );
-        }
-
-        let rx = self
-            .bridge
-            .lock()
-            .start(FLOW_EVENT_QUEUE_CAPACITY)
-            .context("netmet bridge")?;
-
-        let tracker = Arc::clone(&self.context.flow_tracker);
-        let task = tracker.spawn_supervised(
-            rx,
-            Arc::clone(&self.context.collector_health),
-            self.context.shutdown.clone(),
-        );
-        *self.flow_abort.lock() = Some(task.abort_handle());
-        *self.flow_task.lock() = Some(task);
         Ok(())
     }
 
@@ -386,15 +374,18 @@ impl AntiwireRuntime {
         }
     }
 
-    /// Saves the blocked queries and alerts still queued, by `deadline`.
+    /// Saves the blocked queries, DNS answers and alerts still queued, by
+    /// `deadline`.
     ///
     /// After the revert and the drain, because both feed these: the resolver
-    /// records blocked queries until it stops, and the revert and the final
-    /// flow window raise alerts. Both are bounded on their own; the deadline
+    /// records blocked queries and answers until it stops, the collector
+    /// records answers until the drain stops it, and the revert and the final
+    /// flow window raise alerts. Each is bounded on its own; the deadline
     /// only keeps a stuck store write from holding the stop past it.
     async fn save_final_records(&self, deadline: tokio::time::Instant) {
         let saved = tokio::time::timeout_at(deadline, async {
             self.context.dns_block_recorder.shutdown().await;
+            self.context.flow_processor.shutdown().await;
             let alerts = self.context.alerts.clone();
             if let Err(error) = run_blocking("flush alerts", move || alerts.flush()).await {
                 warn!(error = %error, "alert flush task failed");
@@ -404,7 +395,7 @@ impl AntiwireRuntime {
         if saved.is_err() {
             warn!(
                 timeout = ?SHUTDOWN_DRAIN_TIMEOUT,
-                "blocked queries or alerts were still being saved at the shutdown deadline"
+                "blocked queries, dns answers or alerts were still being saved at the shutdown deadline"
             );
         }
     }
@@ -443,7 +434,7 @@ struct DrainParts {
 async fn revert_host_state(context: &DaemonContext) -> OrphanedPending {
     let dns = tokio::time::timeout(
         SHUTDOWN_REVERT_TIMEOUT,
-        shutdown_dns_interceptor(&context.dns_interceptor),
+        shutdown_dns_interceptor(&context.dns_interceptor, &context.services.dns.data_dir),
     );
 
     // `EnforcementClient::close` blocks on a reply from the firewall worker

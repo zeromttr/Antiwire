@@ -1,7 +1,5 @@
-use std::collections::HashMap;
-use std::net::IpAddr;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use antiwire_events::{
@@ -10,12 +8,12 @@ use antiwire_events::{
 use antiwire_geo::GeoIpLookup;
 use antiwire_platform::SiemExporter;
 use antiwire_policy::{DomainBlockSource, RuleEngine, Verdict, FIREWALL_RULE_LABEL};
-use antiwire_store::{DnsCacheEntry, NewConnectionLog};
-use antiwire_tuning::SEEN_DOMAINS_CAP;
+use antiwire_store::NewConnectionLog;
+use antiwire_tuning::{FLOW_FLUSH_INTERVAL, SEEN_DOMAINS_CAP};
 use arc_swap::ArcSwap;
 use lru::LruCache;
 use netmetrics_core::{
-    ByteDelta, DnsResolutionAttribution, FlowEvent, FlowKey, FlowMeta, Protocol,
+    ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, ProcessInfo, Protocol, WINDOWS_SYSTEM_PID,
 };
 use parking_lot::{Mutex, RwLock};
 use time::OffsetDateTime;
@@ -23,13 +21,13 @@ use time::OffsetDateTime;
 use crate::app_resolver::{AppIdResolver, ResolvedApplication};
 use crate::correlator::DnsQueryCorrelator;
 use crate::domain_stats::{DomainLookupSnapshot, DomainLookupStats, HintSource};
-use crate::process_resolver::ProcessIdentities;
 use crate::sanitize;
 use crate::store::DomainStore;
 use crate::system_services::SystemAttributor;
 use crate::timestamps::unix_secs;
 
 mod closed_names;
+mod dns_answers;
 mod dns_hints;
 mod domain_names;
 mod hint_scopes;
@@ -37,14 +35,11 @@ mod newly_named;
 mod system_attribution;
 
 use closed_names::{ClosedNames, ReadyUpgrade};
+use dns_answers::DnsAnswerBuffer;
 use domain_names::{needs_dns_sanitization, strip_inferred_suffix};
 use hint_scopes::HintScopes;
 pub(crate) use hint_scopes::Opening;
 pub(crate) use newly_named::NewlyNamed;
-
-/// PIDs whose image is remembered for classifying their DNS hints; past
-/// this, the one used least recently is forgotten.
-const HINT_IMAGE_CACHE_CAP: usize = 4_096;
 
 /// How far the answer of one name lookup can be relied on.
 ///
@@ -61,7 +56,7 @@ const HINT_IMAGE_CACHE_CAP: usize = 4_096;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct Naming {
     /// When every hint recorded before the connection opened will have
-    /// arrived, in Unix epoch milliseconds.
+    /// arrived, in Unix epoch milliseconds on the system clock.
     pub(crate) complete_at_ms: u64,
     /// Whether the answer is final once it is complete.
     pub(crate) lasting: bool,
@@ -126,11 +121,8 @@ pub struct FlowProcessor {
     siem: SiemExporter,
     correlator: Arc<DnsQueryCorrelator>,
     dns_hints: RwLock<HintScopes>,
-    /// DNS answers observed since the last flush, keyed by canonical IP.
-    pending_dns: Mutex<HashMap<IpAddr, DnsCacheEntry>>,
-    /// Set while the last DNS cache write failed, so a full buffer waits for the
-    /// flush tick instead of retrying inline on every answer.
-    dns_cache_failing: AtomicBool,
+    /// DNS answers not yet in the store, and the thread that saves them.
+    dns_answers: DnsAnswerBuffer,
     /// Domains already recorded in `seen_domains`, so a repeated close does not
     /// compile and run an `INSERT OR IGNORE` for a domain it has already seen.
     /// A domain that falls out is announced again, which the store ignores.
@@ -138,9 +130,7 @@ pub struct FlowProcessor {
     /// Inferred-to-confirmed domain upgrades performed by enrichment.
     domain_upgrades: AtomicU64,
     /// Which lookup step named each connection, and where hints came from.
-    domain_stats: DomainLookupStats,
-    /// What a hinting PID's image says about it, until the process stops.
-    hint_images: Mutex<LruCache<u32, dns_hints::HintImage>>,
+    domain_stats: Arc<DomainLookupStats>,
     /// Closed connections whose name could still change.
     closed_names: Mutex<ClosedNames>,
     /// Addresses DNS evidence has arrived for since the tracker last asked.
@@ -154,28 +144,6 @@ pub struct FlowProcessor {
 
 impl FlowProcessor {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        app_resolver: Arc<AppIdResolver>,
-        geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
-        rule_engine: Arc<RwLock<RuleEngine>>,
-        store: Arc<impl DomainStore + 'static>,
-        traffic_hub: TrafficStreamingHub,
-        alerts: AlertPublisher,
-        siem: SiemExporter,
-    ) -> Self {
-        Self::with_correlator(
-            app_resolver,
-            geo,
-            rule_engine,
-            store,
-            traffic_hub,
-            alerts,
-            siem,
-            Arc::new(DnsQueryCorrelator::default()),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn with_correlator(
         app_resolver: Arc<AppIdResolver>,
         geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
@@ -186,22 +154,26 @@ impl FlowProcessor {
         siem: SiemExporter,
         correlator: Arc<DnsQueryCorrelator>,
     ) -> Self {
+        let store: Arc<dyn DomainStore> = store;
+        let domain_stats = Arc::new(DomainLookupStats::default());
         Self {
             app_resolver,
             geo,
             rule_engine,
+            dns_answers: DnsAnswerBuffer::start(
+                Arc::clone(&store),
+                Arc::clone(&domain_stats),
+                FLOW_FLUSH_INTERVAL,
+            ),
             store,
             traffic_hub,
             alerts,
             siem,
             correlator,
             dns_hints: RwLock::new(HintScopes::new()),
-            pending_dns: Mutex::new(HashMap::new()),
-            dns_cache_failing: AtomicBool::new(false),
             seen_domains: Mutex::new(bounded(SEEN_DOMAINS_CAP)),
             domain_upgrades: AtomicU64::new(0),
-            domain_stats: DomainLookupStats::default(),
-            hint_images: Mutex::new(bounded(HINT_IMAGE_CACHE_CAP)),
+            domain_stats,
             closed_names: Mutex::new(ClosedNames::default()),
             newly_named: Mutex::new(NewlyNamed::default()),
             ready_domain_upgrades: Mutex::new(Vec::new()),
@@ -209,15 +181,19 @@ impl FlowProcessor {
         }
     }
 
+    /// Saves the DNS answers still buffered and stops their writer thread,
+    /// waiting a bounded time for it.
+    ///
+    /// Call it once nothing records answers any more: after the resolver
+    /// and the flow tracker have stopped.
+    pub async fn shutdown(&self) {
+        self.dns_answers.shutdown().await;
+    }
+
     /// Number of inferred domains that process-scoped evidence upgraded.
     #[must_use]
     pub fn domain_upgrade_count(&self) -> u64 {
         self.domain_upgrades.load(Ordering::Relaxed)
-    }
-
-    /// The process evidence flows are attributed from.
-    pub(crate) fn processes(&self) -> &ProcessIdentities {
-        self.app_resolver.processes()
     }
 
     /// Counters for how connection domains were named.
@@ -228,9 +204,6 @@ impl FlowProcessor {
 
     pub(crate) fn handle_event(&self, event: &FlowEvent) {
         match event {
-            FlowEvent::DnsResolved { answers, query, .. } => {
-                self.record_dns_resolution(query, answers);
-            }
             FlowEvent::DnsResolvedWithMetadata {
                 attribution,
                 answers,
@@ -238,10 +211,7 @@ impl FlowProcessor {
                 ttl_ms,
                 observed_at,
             } => {
-                let pid = match attribution {
-                    DnsResolutionAttribution::Process(pid) => *pid,
-                    DnsResolutionAttribution::Shared => 0,
-                };
+                let pid = ReportedOwner::of(attribution).pid;
                 self.record_hint(HintSource::Etw, pid, query, answers, *ttl_ms, *observed_at);
             }
             FlowEvent::DnsQuery(query) => {
@@ -254,15 +224,9 @@ impl FlowProcessor {
                 }
             }
             FlowEvent::ProcessStarted(process) => {
-                self.app_resolver.processes().process_started(
-                    process.pid,
-                    &process.identity.executable,
-                    &process.identity.name,
-                    process.identity.start_ts,
-                );
+                self.app_resolver.processes().process_started(process);
                 // A reused PID must not inherit its predecessor's names as
                 // confirmed. Hints recorded since the start are this process's.
-                self.hint_images.lock().pop(&process.pid);
                 if process.identity.start_ts > 0 {
                     self.dns_hints
                         .write()
@@ -272,33 +236,16 @@ impl FlowProcessor {
             FlowEvent::ProcessStopped { pid, stop_ts } => {
                 self.app_resolver
                     .processes()
-                    .process_stopped_at(*pid, *stop_ts);
-                self.hint_images.lock().pop(pid);
+                    .process_stopped(*pid, *stop_ts);
             }
             _ => {}
         }
     }
 
-    pub(crate) fn resolve_app(&self, pid: u32, meta: &FlowMeta) -> ResolvedApplication {
-        let process = meta.process.as_ref();
-        let meta_path = process.map(|process| process.executable.as_str());
-        let meta_name = process.map(|process| process.name.as_str());
-        let meta_start_ts = process.map(|process| process.start_ts);
-        let identity =
-            self.app_resolver
-                .processes()
-                .resolve(pid, meta_path, meta_name, meta_start_ts);
-        // A process created after the flow opened took over the PID once the
-        // flow's own process had exited, so it is not the flow's owner.
-        if crate::process_resolver::started_after(identity.start_ts, meta.open_ts) {
-            return self
-                .app_resolver
-                .application_for(crate::process_resolver::ResolvedIdentity {
-                    path: String::new(),
-                    name: String::new(),
-                    start_ts: 0,
-                });
-        }
+    /// The application of the owner netmet names for a flow. netmet names the process
+    /// that had the PID when the flow opened, never one that took the PID over since.
+    pub(crate) fn resolve_app(&self, meta: &FlowMeta) -> ResolvedApplication {
+        let identity = self.app_resolver.processes().identity_of(&meta.owner);
         self.app_resolver.application_for(identity)
     }
 
@@ -482,7 +429,28 @@ impl FlowProcessor {
     }
 }
 
-fn protocol_label(protocol: Protocol) -> &'static str {
+/// Which process netmet says owns a flow: its PID, zero for none, and the creation time
+/// it gives. The kernel is the System process's PID on Windows and no owner elsewhere.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReportedOwner {
+    pub(crate) pid: u32,
+    pub(crate) start_ts: Option<u64>,
+}
+
+impl ReportedOwner {
+    pub(crate) fn of(owner: &Owner) -> Self {
+        let (pid, start_ts) = match owner {
+            Owner::Process(ProcessInfo { pid, identity }) => (*pid, Some(identity.start_ts)),
+            Owner::Partial { pid, start_ts, .. } => (*pid, Some(*start_ts)),
+            Owner::Kernel if cfg!(windows) => (WINDOWS_SYSTEM_PID, None),
+            _ => (0, None),
+        };
+        Self { pid, start_ts }
+    }
+}
+
+/// The protocol name a connection log stores.
+pub(crate) fn protocol_label(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::Tcp => "TCP",
         Protocol::Udp => "UDP",

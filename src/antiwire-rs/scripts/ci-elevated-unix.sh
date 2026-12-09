@@ -35,7 +35,6 @@ case "$SUITE:$(uname -s)" in
     bash ./scripts/ci-install-ebpf-deps.sh
     (cd "$EBPF" && sh ./build.sh)
     export NETMETRICS_BPF_OBJECT="$ROOT/$EBPF/netmetrics.bpf.o"
-    export NETMETRICS_DNS_FILTER_OBJECT="$ROOT/$EBPF/dns_filter.bpf.o"
     RECOVERY=elevated_ebpf_that_cannot_start_falls_back_and_takes_over
     run "netmetrics eBPF live" --manifest-path "$NETMET" -p netmetrics --test native_linux \
       --all-features -- --skip "$RECOVERY" "${FLAGS[@]}"
@@ -50,9 +49,9 @@ case "$SUITE:$(uname -s)" in
         --test native_linux --all-features -- "$RECOVERY" --exact "${FLAGS[@]}"
     )
     run "netmetrics endpoint owner" --manifest-path "$NETMET" -p netmetrics --test endpoint_owner \
-      -- "${FLAGS[@]}"
+      --features test-support -- "${FLAGS[@]}"
     run "netmetrics native Unix" --manifest-path "$NETMET" -p netmetrics --test native_unix \
-      -- "${FLAGS[@]}"
+      --features test-support -- "${FLAGS[@]}"
     # The divert is installed with nft, which a runner image does not have to carry.
     test -x /usr/sbin/nft || sudo apt-get install -y --no-install-recommends nftables
     run "netmetrics port 53 divert" --manifest-path "$NETMET" -p netmetrics --test dns_divert \
@@ -60,15 +59,17 @@ case "$SUITE:$(uname -s)" in
     ;;
   netmet:Darwin)
     export NETMETRICS_PKTAP_INTERFACE=pktap0
+    run "netmetrics-macos BPF device" --manifest-path "$NETMET" -p netmetrics-macos --lib \
+      -- "${FLAGS[@]}"
     run "netmetrics endpoint owner" --manifest-path "$NETMET" -p netmetrics --test endpoint_owner \
-      -- "${FLAGS[@]}"
+      --features test-support -- "${FLAGS[@]}"
     run "netmetrics native Unix" --manifest-path "$NETMET" -p netmetrics --test native_unix \
-      -- "${FLAGS[@]}"
+      --features test-support -- "${FLAGS[@]}"
     # A name no interface cloner matches, so PKTAP cannot start and the host is not changed.
     (
       export NETMETRICS_PKTAP_INTERFACE=nmnocapture0
       run "netmetrics PKTAP fallback" --manifest-path "$NETMET" -p netmetrics \
-        --test pktap_fallback -- "${FLAGS[@]}"
+        --test pktap_fallback --features test-support -- "${FLAGS[@]}"
     )
     run "netmetrics port 53 divert" --manifest-path "$NETMET" -p netmetrics --test dns_divert \
       -- "${FLAGS[@]}"

@@ -1,6 +1,5 @@
 //! What every mode of the daemon does first: point the crash log and the
-//! tracing log at the data directory, parse the command line, and publish
-//! the data directory to child processes.
+//! tracing log at the data directory, and parse the command line.
 
 use std::path::{Path, PathBuf};
 
@@ -14,7 +13,7 @@ pub(crate) mod data_dir;
 pub(crate) mod logging;
 
 /// Starts crash logging and tracing, parses the command line, and resolves
-/// and publishes the data directory. On macOS it also turns packet capture on.
+/// the data directory. On macOS it also turns packet capture on.
 pub(crate) fn startup() -> (Cli, PathBuf) {
     let early_dir = data_dir::early_data_dir();
     init_crash_logging(&early_dir);
@@ -26,7 +25,6 @@ pub(crate) fn startup() -> (Cli, PathBuf) {
         .clone()
         .unwrap_or_else(data_dir::default_data_dir);
     crash::set_data_dir(&data_dir);
-    data_dir::publish_data_dir(&data_dir);
     #[cfg(target_os = "macos")]
     default_packet_capture();
     (cli, data_dir)
@@ -40,7 +38,10 @@ pub(crate) fn startup() -> (Cli, PathBuf) {
 /// counts and cannot tell which process asked for a name. A value already set is kept, so a
 /// run can name another interface.
 ///
-/// Same rule as [`data_dir::publish_data_dir`]: once, before any thread exists.
+/// Call once, from [`startup`], after parsing and before any thread exists: the
+/// session-end window, the service dispatcher and the async runtime all come
+/// later. Changing the environment while other threads may read it is not
+/// thread-safe on Unix.
 #[cfg(target_os = "macos")]
 fn default_packet_capture() {
     const VARIABLE: &str = "NETMETRICS_PKTAP_INTERFACE";

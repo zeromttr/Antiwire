@@ -3,7 +3,9 @@
 //! The rules, `netmetrics_core::macos_dns_divert_rules`, route such a query to
 //! `lo0` and redirect it to the stub there. `pfctl -E` returns a reference
 //! token. Shutdown flushes only this anchor and releases that token, so pf is
-//! not turned off for the rest of the system.
+//! not turned off for the rest of the system. The token is also recorded in a
+//! file, in the directory the application names, so that a later process can
+//! release the reference of one that ended without doing so.
 //!
 //! Any root process can take the divert away. `pfctl -a <anchor> -F` flushes the anchor, and
 //! pf deletes an anchor left empty. `pfctl -d` stops pf whatever references are held, and drops
@@ -17,23 +19,23 @@ use netmetrics_sys::{CommandOutput, DivertRules, DivertWatch, run_command};
 use std::path::{Path, PathBuf};
 
 const PFCTL: &str = "/sbin/pfctl";
+/// The file the token of the pf reference is recorded in, in the state directory.
 const TOKEN_FILE: &str = "pf-enable-token";
 
 /// Live pf anchor. Dropping it flushes the anchor and releases the enable token.
 pub struct ActiveDivert {
-    watch: DivertWatch<PfDivert>,
-}
-
-impl ActiveDivert {
-    /// Stops watching, flushes the anchor and releases the pf reference. Later
-    /// calls do nothing, so a divert installed after this one keeps its anchor.
-    pub fn disable(&mut self) {
-        self.watch.stop();
-    }
+    /// Held for its `Drop`, which stops watching, flushes the anchor and releases the pf
+    /// reference.
+    _watch: DivertWatch<PfDivert>,
 }
 
 /// Loads the port 53 divert into its anchor and takes a pf enable reference, and keeps both
 /// in place until the divert drops.
+///
+/// The token of the reference is recorded in `state_directory` for as long as it is held, so
+/// that [`clear`], given the same directory, can release it from a later process. The caller
+/// has checked that the path is absolute (`netmetrics::dns_divert`). The directory is not
+/// created: where it does not exist, no token is recorded.
 ///
 /// `report` hears when the divert is lost, when it is back, and when it could not be put back.
 ///
@@ -41,10 +43,11 @@ impl ActiveDivert {
 ///
 /// Returns an error when `pfctl` is missing, when the main ruleset would not run
 /// the anchor's rules, or when `pfctl` rejects them.
-pub fn install(report: DivertReport) -> Result<ActiveDivert, String> {
+pub fn install(state_directory: &Path, report: DivertReport) -> Result<ActiveDivert, String> {
     check_main_ruleset()?;
     let mut rules = PfDivert {
         token: None,
+        token_file: token_file(state_directory),
         installed: String::new(),
     };
     // Owning the reference from here on means every failure below releases it
@@ -52,14 +55,15 @@ pub fn install(report: DivertReport) -> Result<ActiveDivert, String> {
     rules.take_reference()?;
     rules.load()?;
     Ok(ActiveDivert {
-        watch: DivertWatch::start(rules, report)?,
+        _watch: DivertWatch::start(rules, report)?,
     })
 }
 
-/// The loaded anchor, the reference that keeps pf enabled for it, and how pfctl listed the
-/// anchor when it was loaded.
+/// The loaded anchor, the reference that keeps pf enabled for it, where that reference's
+/// token is recorded, and how pfctl listed the anchor when it was loaded.
 struct PfDivert {
     token: Option<String>,
+    token_file: PathBuf,
     installed: String,
 }
 
@@ -70,8 +74,8 @@ impl PfDivert {
         let enabled = pfctl(MacosPfctlCommand::Enable, None)?;
         self.token = parse_token(&enabled.stderr).or_else(|| parse_token(&enabled.stdout));
         match self.token.as_deref() {
-            Some(token) => persist_token(token),
-            None => forget_persisted_token(),
+            Some(token) => persist_token(&self.token_file, token),
+            None => forget_persisted_token(&self.token_file),
         }
         Ok(())
     }
@@ -116,7 +120,7 @@ impl DivertRules for PfDivert {
 
 impl Drop for PfDivert {
     fn drop(&mut self) {
-        disable(self.token.take());
+        disable(self.token.take(), Some(&self.token_file));
     }
 }
 
@@ -166,44 +170,53 @@ fn pfctl(command: MacosPfctlCommand<'_>, input: Option<&str>) -> Result<CommandO
     run_command(Path::new(PFCTL), &command.args(), input)
 }
 
+/// Removes a divert left by this process or a previous one: flushes the anchor and releases
+/// the reference whose token is recorded in `state_directory`.
+///
+/// `None` is for a caller whose directory was refused (`netmetrics::dns_divert` checks that
+/// the path is absolute): the anchor is flushed all the same, and no recorded token is
+/// looked for.
+pub fn clear(state_directory: Option<&Path>) {
+    disable(None, state_directory.map(token_file).as_deref());
+}
+
 /// Flushes the anchor. `token` releases a reference taken by `pfctl -E`.
 ///
-/// A missing token is read from the data directory, so a process that did not
-/// run this destructor can still release the reference.
-pub fn disable(token: Option<String>) {
+/// A missing token is read from `token_file`, so a process that did not run this
+/// destructor can still release the reference.
+fn disable(token: Option<String>, token_file: Option<&Path>) {
     // pfctl fails to flush an anchor pf has already deleted, which is what a second
     // removal finds.
     let _ = pfctl(MacosPfctlCommand::FlushAnchor, None);
-    if let Some(token) = token.or_else(take_persisted_token) {
+    if let Some(token) = token.or_else(|| token_file.and_then(take_persisted_token)) {
         // pfctl fails for a reference that `pfctl -d` already dropped; there is nothing
         // left to release then.
         let _ = pfctl(MacosPfctlCommand::Release(&token), None);
-        forget_persisted_token();
+        if let Some(token_file) = token_file {
+            forget_persisted_token(token_file);
+        }
     }
 }
 
-fn token_path() -> Option<PathBuf> {
-    std::env::var_os("ANTIWIRE_DATA_DIR").map(|dir| PathBuf::from(dir).join(TOKEN_FILE))
+/// Where the token of the pf reference is recorded under `state_directory`. The name is
+/// this crate's, and the same in every version, so a token one version recorded is found
+/// by the next.
+fn token_file(state_directory: &Path) -> PathBuf {
+    state_directory.join(TOKEN_FILE)
 }
 
-fn persist_token(token: &str) {
-    let Some(path) = token_path() else {
-        return;
-    };
-    let _ = std::fs::write(path, token);
+fn persist_token(token_file: &Path, token: &str) {
+    let _ = std::fs::write(token_file, token);
 }
 
-fn take_persisted_token() -> Option<String> {
-    let path = token_path()?;
-    let token = std::fs::read_to_string(&path).ok()?;
+fn take_persisted_token(token_file: &Path) -> Option<String> {
+    let token = std::fs::read_to_string(token_file).ok()?;
     let token = token.trim();
     is_token(token).then(|| token.to_owned())
 }
 
-fn forget_persisted_token() {
-    if let Some(path) = token_path() {
-        let _ = std::fs::remove_file(path);
-    }
+fn forget_persisted_token(token_file: &Path) {
+    let _ = std::fs::remove_file(token_file);
 }
 
 fn parse_token(text: &str) -> Option<String> {
@@ -288,6 +301,56 @@ mod tests {
         assert!(!is_token("12 34"));
         assert!(!is_token("18446744073709551616"));
         assert_eq!(parse_token("Token : -d\n"), None);
+    }
+
+    /// The file name is part of what a later process must agree on: a daemon that finds the
+    /// token an older one recorded releases that one's reference.
+    #[test]
+    fn the_token_is_recorded_in_a_file_of_a_fixed_name_in_the_state_directory() {
+        let directory = std::env::temp_dir().join("netmetrics-state");
+        assert_eq!(token_file(&directory), directory.join("pf-enable-token"));
+    }
+
+    #[test]
+    fn a_recorded_token_is_read_back_until_it_is_forgotten() {
+        let directory = std::env::temp_dir().join(format!(
+            "netmetrics-pf-token-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&directory).expect("state directory");
+        let file = token_file(&directory);
+
+        assert_eq!(take_persisted_token(&file), None, "nothing recorded yet");
+        persist_token(&file, "844218394");
+        assert_eq!(take_persisted_token(&file), Some("844218394".to_owned()));
+        // A line end after the token, as an editor leaves one, is not part of it.
+        std::fs::write(&file, "844218394\n").expect("token with a line end");
+        assert_eq!(take_persisted_token(&file), Some("844218394".to_owned()));
+        // Nothing but a token is taken from the file, since it goes to `pfctl -X`.
+        std::fs::write(&file, "-d\n").expect("not a token");
+        assert_eq!(take_persisted_token(&file), None);
+
+        persist_token(&file, "844218394");
+        forget_persisted_token(&file);
+        assert!(!file.exists());
+        assert_eq!(take_persisted_token(&file), None);
+        forget_persisted_token(&file);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// A state directory that does not exist is not created: the reference is then held
+    /// without a record, as it was while no directory was named.
+    #[test]
+    fn no_token_is_recorded_in_a_directory_that_does_not_exist() {
+        let directory = std::env::temp_dir().join(format!(
+            "netmetrics-pf-token-missing-{}",
+            std::process::id()
+        ));
+        let file = token_file(&directory);
+        persist_token(&file, "844218394");
+        assert!(!directory.exists());
+        assert_eq!(take_persisted_token(&file), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Lifetime and timestamp conversion for native endpoint ownership sources.
 
-use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, publish, withdraw};
+use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, SocketClaim, publish, withdraw};
 use netmetrics_core::{FlowKey, LocalEndpoint};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,13 +13,29 @@ pub struct EndpointOwnerSource {
 
 impl Default for EndpointOwnerSource {
     fn default() -> Self {
-        let feed = Arc::new(EndpointOwnerFeed::default());
-        publish(&feed);
-        Self { feed }
+        Self::publishing(EndpointOwnerFeed::default())
     }
 }
 
 impl EndpointOwnerSource {
+    fn publishing(feed: EndpointOwnerFeed) -> Self {
+        let feed = Arc::new(feed);
+        publish(&feed);
+        Self { feed }
+    }
+
+    /// Publishes the reader of the ring buffer `ring`. A lookup then takes the
+    /// ring being empty, once the reader waits, as proof every owner from
+    /// before the query is recorded, rather than how long the reader has
+    /// waited: a reader slow to wake for an event in the ring has not caught up.
+    #[cfg(target_os = "linux")]
+    pub fn reading(ring: std::os::fd::OwnedFd) -> Self {
+        use std::os::fd::AsFd;
+        Self::publishing(
+            EndpointOwnerFeed::default().with_backlog(move || crate::poll::has_data(ring.as_fd())),
+        )
+    }
+
     /// Call before reading or processing a batch of native events.
     pub fn processing(&self) {
         self.feed.processing();
@@ -35,29 +51,44 @@ impl EndpointOwnerSource {
     /// Events must arrive in time order, since each one is also proof of
     /// progress; use [`Self::observe`] for any that may not. PID 0 names no
     /// process, so it advances progress without replacing a known owner.
-    pub fn record(&self, key: FlowKey, pid: u32, event_at: Instant) {
-        let established = (pid != 0).then(|| (key.protocol, local_endpoint(key), pid));
+    /// `cookie` is the socket's, where the source has one.
+    pub fn record(&self, key: FlowKey, pid: u32, cookie: Option<u64>, event_at: Instant) {
+        let established = (pid != 0).then(|| claim(key, pid, cookie));
         self.feed.received(event_at, established, Instant::now());
     }
 
     /// Adds an owner to history from an event that may arrive out of time
     /// order. It never lets a lookup stop waiting. PID 0 is ignored.
-    pub fn observe(&self, key: FlowKey, pid: u32, event_at: Instant) {
+    pub fn observe(&self, key: FlowKey, pid: u32, cookie: Option<u64>, event_at: Instant) {
         if pid != 0 {
-            self.feed.observed(
-                event_at,
-                key.protocol,
-                local_endpoint(key),
-                pid,
-                Instant::now(),
-            );
+            self.feed
+                .observed(event_at, claim(key, pid, cookie), Instant::now());
         }
+    }
+
+    /// Records that the socket of `pid` and `cookie` on `key`'s local endpoint
+    /// closed at `event_at`, which ends that socket's claim to it. It may
+    /// arrive out of time order.
+    pub fn closed(&self, key: FlowKey, pid: u32, cookie: Option<u64>, event_at: Instant) {
+        self.feed
+            .ended(event_at, claim(key, pid, cookie), Instant::now());
     }
 }
 
 impl Drop for EndpointOwnerSource {
     fn drop(&mut self) {
         withdraw(&self.feed);
+    }
+}
+
+/// The claim of the socket `pid` and `cookie` name to `key`'s local endpoint.
+fn claim(key: FlowKey, pid: u32, cookie: Option<u64>) -> SocketClaim {
+    SocketClaim {
+        protocol: key.protocol,
+        endpoint: local_endpoint(key),
+        pid,
+        cookie,
+        start_key: 0,
     }
 }
 
@@ -78,50 +109,157 @@ pub(crate) fn take_publishing_turn() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Maps a native timestamp to the monotonic lookup clock using a nearby sample.
-/// Future or invalid timestamps do not establish historical ownership.
-pub fn instant_from_sample(
-    timestamp: Duration,
-    sampled: Duration,
-    now: Instant,
-) -> Option<Instant> {
+/// Maps a native timestamp to the monotonic lookup clock using a nearby sample:
+/// `sampled` is the native clock's reading at `now`. Future or invalid timestamps do
+/// not establish historical ownership.
+fn instant_from_sample(timestamp: Duration, sampled: Duration, now: Instant) -> Option<Instant> {
     if timestamp.is_zero() {
         return None;
     }
     now.checked_sub(sampled.checked_sub(timestamp)?)
 }
 
-/// Converts Linux `bpf_ktime_get_ns` (`CLOCK_MONOTONIC`) to the lookup clock.
+/// How many times [`ClockSample`] reads the clocks, at most, for a narrow bracket.
+const BRACKET_TRIES: usize = 3;
+/// A bracket narrow enough to keep: a few clock reads, with no preemption between them.
+const NARROW_BRACKET: Duration = Duration::from_micros(20);
+
+/// The clock a native timestamp is on and the lookup clock, read together, so that a
+/// native time from no later than the reading maps onto the lookup clock. The native
+/// clock is `CLOCK_MONOTONIC` for Linux eBPF records, which `bpf_ktime_get_ns` reads, and
+/// Unix time for captured packets, which the kernel stamps on Linux and BPF on macOS, and
+/// for the Windows ETW events whose `FILETIME`s are mapped to it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ClockSample {
+    sampled: Duration,
+    now: Instant,
+}
+
+impl ClockSample {
+    /// Reads `CLOCK_MONOTONIC` and the lookup clock, or `None` when `CLOCK_MONOTONIC`
+    /// cannot be read.
+    #[cfg(target_os = "linux")]
+    pub fn monotonic() -> Option<Self> {
+        Self::paired_with(monotonic_now)
+    }
+
+    /// Reads the Unix time and the lookup clock, or `None` when the system clock is
+    /// before the Unix epoch.
+    ///
+    /// The Unix time can be set. A time stamped before the clock was set back looks later
+    /// than this reading, and maps to nothing: [`Self::event_time`] returns `None`, and a
+    /// caller then uses the time it read the event instead. One stamped before the clock
+    /// was set forward maps that much earlier than it was.
+    pub fn realtime() -> Option<Self> {
+        Self::paired_with(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+        })
+    }
+
+    /// Pairs `read`, a reading of the native clock, with the lookup clock. The two cannot
+    /// be read at once, and a thread can be preempted between them, so `read` runs between
+    /// two readings of the lookup clock and is paired with their middle: a time mapped
+    /// through the sample is off by at most half that bracket, either way, rather than
+    /// always earlier by the whole of it. Of up to [`BRACKET_TRIES`] tries the narrowest is
+    /// kept, and one within [`NARROW_BRACKET`] ends them.
+    fn paired_with(read: impl Fn() -> Option<Duration>) -> Option<Self> {
+        let mut narrowest: Option<(Duration, Self)> = None;
+        for _ in 0..BRACKET_TRIES {
+            let before = Instant::now();
+            let sampled = read()?;
+            let width = before.elapsed();
+            let sample = Self {
+                sampled,
+                now: before + width / 2,
+            };
+            if narrowest.is_none_or(|(narrowest, _)| width < narrowest) {
+                narrowest = Some((width, sample));
+            }
+            if width <= NARROW_BRACKET {
+                break;
+            }
+        }
+        narrowest.map(|(_, sample)| sample)
+    }
+
+    /// Whether the kernel time `nanos` is no later than this reading.
+    #[cfg(target_os = "linux")]
+    pub fn covers(&self, nanos: u64) -> bool {
+        Duration::from_nanos(nanos) <= self.sampled
+    }
+
+    /// The native time `timestamp` on the lookup clock: `None` for zero, or for a time
+    /// after this reading.
+    pub fn event_time(&self, timestamp: Duration) -> Option<Instant> {
+        instant_from_sample(timestamp, self.sampled, self.now)
+    }
+
+    /// The native time `timestamp` on the lookup clock, as [`Self::event_time`] gives it,
+    /// except that a time after this reading by no more than `skew` is taken for the
+    /// reading itself: the clock that stamped it ran up to `skew` ahead of the one read
+    /// here.
+    #[cfg(windows)]
+    pub fn event_time_within(&self, timestamp: Duration, skew: Duration) -> Option<Instant> {
+        match timestamp.checked_sub(self.sampled) {
+            Some(ahead) if !ahead.is_zero() => (ahead <= skew).then_some(self.now),
+            _ => self.event_time(timestamp),
+        }
+    }
+}
+
+/// Reads `CLOCK_MONOTONIC`, the clock `bpf_ktime_get_ns` reads (`bpf-helpers(7)`), or
+/// `None` when the call fails.
 #[cfg(target_os = "linux")]
-pub fn monotonic_event_time(nanos: u64) -> Option<Instant> {
+#[expect(unsafe_code, reason = "calls clock_gettime(2)")]
+pub fn monotonic_now() -> Option<Duration> {
     let mut sample = std::mem::MaybeUninit::<libc::timespec>::uninit();
-    let now = Instant::now();
-    // SAFETY: clock_gettime initializes the pointed-to timespec on success.
+    // SAFETY: clock_gettime(2) writes one timespec through its pointer and returns 0 on
+    // success, -1 on failure; `sample` is a writable timespec for the duration of the call.
     if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, sample.as_mut_ptr()) } != 0 {
         return None;
     }
-    // SAFETY: the successful call initialized the complete timespec.
+    // SAFETY: the call returned 0, so it initialized the complete timespec.
     let sample = unsafe { sample.assume_init() };
-    let sampled = Duration::new(
+    Some(Duration::new(
         u64::try_from(sample.tv_sec).ok()?,
         u32::try_from(sample.tv_nsec).ok()?,
-    );
-    instant_from_sample(Duration::from_nanos(nanos), sampled, now)
-}
-
-/// Converts a BPF capture's Unix timestamp to the monotonic lookup clock.
-#[cfg(target_os = "macos")]
-pub fn realtime_event_time(timestamp: Duration) -> Option<Instant> {
-    let now = Instant::now();
-    let sampled = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    instant_from_sample(timestamp, sampled, now)
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A native clock read that takes a while, as one does when the thread is preempted
+    /// in it, is paired with the middle of that while on the lookup clock, not its start:
+    /// a time mapped through the sample is then off by at most half of it, either way.
+    #[test]
+    fn a_slow_clock_read_is_paired_with_the_middle_of_its_bracket() {
+        const READ: Duration = Duration::from_millis(20);
+        let start = Instant::now();
+        let sample = ClockSample::paired_with(|| {
+            std::thread::sleep(READ);
+            Some(Duration::from_secs(100))
+        })
+        .expect("a sample");
+        let end = Instant::now();
+        let paired = sample
+            .event_time(Duration::from_secs(100))
+            .expect("the sampled time");
+        let middle_of_some_read = |at: Instant| {
+            // Of the tries, the narrowest read is kept: it began after `start` and ended
+            // before `end`, and is at least READ long.
+            at >= start + READ / 2 && at + READ / 2 <= end
+        };
+        assert!(
+            middle_of_some_read(paired),
+            "paired {:?} after the start, {:?} before the end",
+            paired.duration_since(start),
+            end.duration_since(paired)
+        );
+    }
 
     #[test]
     fn delayed_events_keep_capture_time_and_invalid_times_are_rejected() {
@@ -154,9 +292,9 @@ mod tests {
         let now = Instant::now();
         let first = now.checked_sub(Duration::from_millis(20)).unwrap();
         let later = now.checked_sub(Duration::from_millis(10)).unwrap();
-        source.record(key, 42, first);
-        source.record(key, 0, later);
-        source.observe(key, 0, later);
+        source.record(key, 42, None, first);
+        source.record(key, 0, None, later);
+        source.observe(key, 0, None, later);
         source.drained();
         assert_eq!(
             netmetrics_core::endpoint_owner::endpoint_owner_at(

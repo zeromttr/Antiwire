@@ -14,6 +14,8 @@ use netmetrics_core::DnsQueryEvent;
 use parking_lot::Mutex;
 use time::OffsetDateTime;
 
+use crate::timestamps::unix_ms;
+
 const DEFAULT_CAPACITY: usize = 4096;
 const DEFAULT_CORRELATION_WINDOW_MS: u64 = 5000;
 const CLOCK_SKEW_TOLERANCE_MS: u64 = 1000;
@@ -213,10 +215,7 @@ impl DnsQueryCorrelator {
             };
         }
 
-        let target_ms = event_time.map_or_else(
-            || unix_timestamp_ms(OffsetDateTime::now_utc()),
-            unix_timestamp_ms,
-        );
+        let target_ms = event_time.map_or_else(|| unix_ms(OffsetDateTime::now_utc()), unix_ms);
 
         let lock = self.entries.lock();
 
@@ -224,7 +223,7 @@ impl DnsQueryCorrelator {
         // a request/response pair reported through different caller roles cannot
         // look like two callers. Events without an id stay independent.
         let earliest = target_ms.saturating_sub(self.window_ms);
-        let latest = target_ms.saturating_add(self.window_ms.max(CLOCK_SKEW_TOLERANCE_MS));
+        let latest = target_ms.saturating_add(CLOCK_SKEW_TOLERANCE_MS);
         let start = lock.partition_point(|entry| entry.timestamp_ms < earliest);
         let end = lock.partition_point(|entry| entry.timestamp_ms <= latest);
         let mut merged: Vec<MergedQuery> = Vec::new();
@@ -354,13 +353,18 @@ fn resolve_caller_only(merged: &[MergedQuery]) -> DnsCorrelationResult {
     }
 }
 
-/// Whether a recorded query matches the target domain inside the correlation window.
+/// Whether a recorded query matches the target domain inside the correlation
+/// window: up to `window_ms` before the target, and after it only within the
+/// clock-skew tolerance, since a query cannot cause a block sent before it.
 fn entry_matches(entry: &QueryEntry, normalized: &str, target_ms: u64, window_ms: u64) -> bool {
     if entry.normalized_name != normalized {
         return false;
     }
-    let diff = entry.timestamp_ms.abs_diff(target_ms);
-    diff <= window_ms || (entry.timestamp_ms > target_ms && diff <= CLOCK_SKEW_TOLERANCE_MS)
+    if entry.timestamp_ms <= target_ms {
+        target_ms - entry.timestamp_ms <= window_ms
+    } else {
+        entry.timestamp_ms - target_ms <= CLOCK_SKEW_TOLERANCE_MS
+    }
 }
 
 /// Accumulator for one candidate bucket.
@@ -435,10 +439,6 @@ impl Tally {
     }
 }
 
-fn unix_timestamp_ms(timestamp: OffsetDateTime) -> u64 {
-    u64::try_from(timestamp.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
-}
-
 fn normalize_domain(domain: &str) -> String {
     domain.trim_end_matches('.').to_ascii_lowercase()
 }
@@ -446,6 +446,7 @@ fn normalize_domain(domain: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timestamps::from_unix_ms;
     use netmetrics_core::{DnsCallerIdentity, DnsCorrelationId};
 
     #[test]
@@ -454,11 +455,7 @@ mod tests {
         let now_ms = 1_000_000;
 
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "malicious.example.com".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(4242),
@@ -466,15 +463,14 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(4242, None),
         });
 
         // Query arrives from socket owned by Dnscache (pid 1000)
         let result = correlator.correlate(
             "malicious.example.com.",
             1000,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000).unwrap(),
-            ),
+            Some(from_unix_ms(now_ms).unwrap()),
         );
 
         assert_eq!(result.requesting_pid, Some(4242));
@@ -489,11 +485,7 @@ mod tests {
 
         // Query 1: from PID 4242 via resolver PID 1000
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "example.com".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(4242),
@@ -501,15 +493,12 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(4242, None),
         });
 
         // Query 2: from PID 9999 via resolver PID 2000
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "example.com".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(9999),
@@ -517,16 +506,11 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(9999, None),
         });
 
         // Correlate with socket owner 1000
-        let result = correlator.correlate(
-            "example.com",
-            1000,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000).unwrap(),
-            ),
-        );
+        let result = correlator.correlate("example.com", 1000, Some(from_unix_ms(now_ms).unwrap()));
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -539,11 +523,7 @@ mod tests {
         let now_ms = 1_000_000;
 
         correlator.record_query(&DnsQueryEvent {
-            event_id: Some(3018),
-            event_version: Some(2),
             name: "example.com".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: Some(1000),
                 requesting_pid: Some(4242),
@@ -551,15 +531,10 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(4242, None),
         });
 
-        let result = correlator.correlate(
-            "example.com",
-            1000,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000).unwrap(),
-            ),
-        );
+        let result = correlator.correlate("example.com", 1000, Some(from_unix_ms(now_ms).unwrap()));
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -572,11 +547,7 @@ mod tests {
         let now_ms = 1_000_000;
 
         correlator.record_query(&DnsQueryEvent {
-            event_id: Some(3008),
-            event_version: Some(0),
             name: "example.com".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: Some(4242),
                 requesting_pid: Some(4242),
@@ -584,15 +555,10 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(4242, None),
         });
 
-        let result = correlator.correlate(
-            "example.com",
-            4242,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000).unwrap(),
-            ),
-        );
+        let result = correlator.correlate("example.com", 4242, Some(from_unix_ms(now_ms).unwrap()));
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, None);
@@ -605,11 +571,7 @@ mod tests {
 
         // Two queries for same domain with different requesting PIDs under same resolver
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "shared.example".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(1111),
@@ -617,13 +579,10 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(1111, None),
         });
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "shared.example".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(2222),
@@ -631,15 +590,11 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(2222, None),
         });
 
-        let result = correlator.correlate(
-            "shared.example",
-            1000,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000).unwrap(),
-            ),
-        );
+        let result =
+            correlator.correlate("shared.example", 1000, Some(from_unix_ms(now_ms).unwrap()));
 
         assert!(result.ambiguous);
         assert_eq!(result.requesting_pid, None);
@@ -652,11 +607,7 @@ mod tests {
         let now_ms = 1_000_000;
 
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "old.example".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(4242),
@@ -664,16 +615,14 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: now_ms,
+            requester: crate::test_support::owner(4242, None),
         });
 
         // Block event happens 10 seconds later
         let result = correlator.correlate(
             "old.example",
             1000,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms + 10_000) * 1_000_000)
-                    .unwrap(),
-            ),
+            Some(from_unix_ms(now_ms + 10_000).unwrap()),
         );
 
         assert_eq!(result.requesting_pid, None);
@@ -688,11 +637,7 @@ mod tests {
     fn unrelated_resolver_does_not_replace_a_known_socket_owner() {
         let correlator = DnsQueryCorrelator::default();
         correlator.record_query(&DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: "shared.example".to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid: None,
                 requesting_pid: Some(4242),
@@ -700,6 +645,7 @@ mod tests {
             },
             correlation: DnsCorrelationId::default(),
             timestamp: 1_000_000,
+            requester: crate::test_support::owner(4242, None),
         });
 
         let result = correlator.correlate(
@@ -753,14 +699,8 @@ mod tests {
             target_ms - 3_000,
         ));
 
-        let result = correlator.correlate(
-            "popular.example",
-            0,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(target_ms) * 1_000_000)
-                    .unwrap(),
-            ),
-        );
+        let result =
+            correlator.correlate("popular.example", 0, Some(from_unix_ms(target_ms).unwrap()));
 
         assert_eq!(result.requesting_pid, Some(1111));
         assert_eq!(result.status, DnsAttributionStatus::Inferred);
@@ -787,10 +727,7 @@ mod tests {
         let result = correlator.correlate(
             "simultaneous.example",
             0,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(target_ms) * 1_000_000)
-                    .unwrap(),
-            ),
+            Some(from_unix_ms(target_ms).unwrap()),
         );
 
         assert_eq!(result.requesting_pid, None);
@@ -815,14 +752,8 @@ mod tests {
             ));
         }
 
-        let result = correlator.correlate(
-            "stale.example",
-            0,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(target_ms) * 1_000_000)
-                    .unwrap(),
-            ),
-        );
+        let result =
+            correlator.correlate("stale.example", 0, Some(from_unix_ms(target_ms).unwrap()));
 
         assert_eq!(result.requesting_pid, None);
         assert!(result.ambiguous);
@@ -837,11 +768,7 @@ mod tests {
         timestamp: u64,
     ) -> DnsQueryEvent {
         DnsQueryEvent {
-            event_id: None,
-            event_version: None,
             name: name.to_owned(),
-            query_type: 1,
-            status: 0,
             caller: DnsCallerIdentity {
                 logging_pid,
                 requesting_pid,
@@ -849,6 +776,7 @@ mod tests {
             },
             correlation,
             timestamp,
+            requester: crate::test_support::owner(requesting_pid.unwrap_or(0), None),
         }
     }
 
@@ -884,13 +812,8 @@ mod tests {
             now_ms,
         ));
 
-        let result = correlator.correlate(
-            "role.example",
-            1000,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000).unwrap(),
-            ),
-        );
+        let result =
+            correlator.correlate("role.example", 1000, Some(from_unix_ms(now_ms).unwrap()));
 
         assert_eq!(result.requesting_pid, Some(4242));
         assert_eq!(result.resolver_pid, Some(1000));
@@ -918,13 +841,8 @@ mod tests {
             ));
         }
 
-        let result = correlator.correlate(
-            "multi.example",
-            1000,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000).unwrap(),
-            ),
-        );
+        let result =
+            correlator.correlate("multi.example", 1000, Some(from_unix_ms(now_ms).unwrap()));
 
         assert!(result.ambiguous);
         assert_eq!(result.requesting_pid, None);
@@ -939,7 +857,7 @@ mod tests {
         let target_ms = 1_000_000;
         let window = DEFAULT_CORRELATION_WINDOW_MS;
         for (pid, timestamp) in [
-            (3333, target_ms + window.max(CLOCK_SKEW_TOLERANCE_MS) + 1),
+            (3333, target_ms + CLOCK_SKEW_TOLERANCE_MS + 1),
             (1111, target_ms - window),
             (2222, target_ms - window - 1),
         ] {
@@ -960,17 +878,39 @@ mod tests {
             .collect();
         assert!(timestamps.is_sorted());
 
-        let result = correlator.correlate(
-            "edge.example",
-            0,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(target_ms) * 1_000_000)
-                    .unwrap(),
-            ),
-        );
+        let result =
+            correlator.correlate("edge.example", 0, Some(from_unix_ms(target_ms).unwrap()));
 
         assert_eq!(result.requesting_pid, Some(1111));
         assert!(!result.ambiguous);
+    }
+
+    /// A query cannot cause a block sent before it. One stamped after the
+    /// block counts only within the clock-skew tolerance, not the whole
+    /// window, so a process that asks for a blocked name later is never
+    /// given the earlier block.
+    #[test]
+    fn a_query_after_the_block_counts_only_within_the_clock_skew() {
+        let target_ms = 1_000_000;
+        let block_time = from_unix_ms(target_ms).unwrap();
+        let caller_at = |timestamp| {
+            let correlator = DnsQueryCorrelator::default();
+            correlator.record_query(&query_event(
+                "later.example",
+                None,
+                Some(4444),
+                None,
+                DnsCorrelationId::default(),
+                timestamp,
+            ));
+            correlator
+                .correlate("later.example", 0, Some(block_time))
+                .requesting_pid
+        };
+
+        assert_eq!(caller_at(target_ms + CLOCK_SKEW_TOLERANCE_MS), Some(4444));
+        assert_eq!(caller_at(target_ms + CLOCK_SKEW_TOLERANCE_MS + 1), None);
+        assert_eq!(caller_at(target_ms + DEFAULT_CORRELATION_WINDOW_MS), None);
     }
 
     /// A resolver match that names no caller used to end the search, so a
@@ -996,13 +936,8 @@ mod tests {
             now_ms,
         ));
 
-        let result = correlator.correlate(
-            "direct.example",
-            3000,
-            Some(
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(now_ms) * 1_000_000).unwrap(),
-            ),
-        );
+        let result =
+            correlator.correlate("direct.example", 3000, Some(from_unix_ms(now_ms).unwrap()));
 
         assert_eq!(result.requesting_pid, Some(3000));
         assert_eq!(result.status, DnsAttributionStatus::Correlated);

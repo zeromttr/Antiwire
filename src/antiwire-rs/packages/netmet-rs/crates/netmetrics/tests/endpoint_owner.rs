@@ -8,6 +8,9 @@ use netmetrics_core::FlowKey;
 use netmetrics_sys::endpoint_owner::EndpointOwnerSource;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+mod common;
+
 #[test]
 fn native_history_survives_socket_closure_and_port_reuse_through_the_public_api() {
     assert!(!endpoint_owner::available());
@@ -25,8 +28,8 @@ fn native_history_survives_socket_closure_and_port_reuse_through_the_public_api(
     let query = now.checked_sub(Duration::from_millis(20)).unwrap();
     let reused = now.checked_sub(Duration::from_millis(10)).unwrap();
     // Delivery is delayed; event time, not processing time, selects the owner.
-    source.record(key, 111, old);
-    source.record(key, 222, reused);
+    source.record(key, 111, None, old);
+    source.record(key, 222, None, reused);
     source.drained();
     let endpoint = LocalEndpoint {
         address: key.local_addr,
@@ -55,23 +58,10 @@ fn native_history_survives_socket_closure_and_port_reuse_through_the_public_api(
 fn elevated_native_source_retains_a_closed_udp_sender() {
     use netmetrics::{Collector, FlowEvent};
     use std::net::UdpSocket;
-    use std::sync::{Arc, Mutex};
-    let mut collector = Collector::builder()
-        .ignore_loopback(false)
-        .dns_hints(false)
-        .build()
-        .unwrap();
     // The collector's own events are the only account of why a lookup failed: a source
     // that did not start says so in a degradation, and the flows show what it saw.
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let reported = Arc::clone(&events);
-    collector
-        .start(Box::new(move |event: FlowEvent| {
-            if !matches!(event, FlowEvent::Interface(_)) {
-                reported.lock().unwrap().push(event);
-            }
-        }))
-        .unwrap();
+    let (mut collector, events) =
+        common::start(Collector::builder().ignore_loopback(false).dns_hints(false));
     let degraded = || {
         events
             .lock()
@@ -81,10 +71,7 @@ fn elevated_native_source_retains_a_closed_udp_sender() {
             .cloned()
             .collect::<Vec<_>>()
     };
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !endpoint_owner::available() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    common::wait_until(Duration::from_secs(5), endpoint_owner::available);
     assert!(
         endpoint_owner::available(),
         "native ownership source did not start: {:#?}",

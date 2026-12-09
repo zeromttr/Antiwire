@@ -8,6 +8,10 @@
 //!
 //! Adding objects needs Administrator: by default only the Administrators group has
 //! `FWPM_ACTRL_ADD` (<https://learn.microsoft.com/windows/win32/fwp/access-control>).
+#![allow(
+    unsafe_code,
+    reason = "this module is the calls into the Windows Filtering Platform"
+)]
 
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
@@ -70,17 +74,33 @@ fn check(call: &str, status: u32) -> Result<(), String> {
     }
 }
 
-/// Frees what a WFP function allocated.
+/// What a WFP function allocated, freed with `FwpmFreeMemory0` when dropped, so no path
+/// out of the caller leaks it.
 /// <https://learn.microsoft.com/windows/win32/api/fwpmu/nf-fwpmu-fwpmfreememory0>
-///
-/// # Safety
-///
-/// `pointer` must come from a WFP function documented to be freed with `FwpmFreeMemory0`,
-/// and must not have been freed before.
-unsafe fn free(mut pointer: *mut c_void) {
-    // SAFETY: the caller guarantees `pointer` is such an allocation; the call takes the
-    // address of the pointer, which is this live local.
-    unsafe { FwpmFreeMemory0(&raw mut pointer) };
+struct WfpAlloc<T>(ptr::NonNull<T>);
+
+impl<T> WfpAlloc<T> {
+    /// Takes ownership of `pointer`, when it is not null.
+    ///
+    /// # Safety
+    ///
+    /// `pointer` must come from a successful call of a WFP function documented to be freed
+    /// with `FwpmFreeMemory0`, and nothing else may free it.
+    #[expect(unsafe_code, reason = "the guard frees what it is given")]
+    unsafe fn new(pointer: *mut T) -> Option<Self> {
+        ptr::NonNull::new(pointer).map(Self)
+    }
+}
+
+impl<T> Drop for WfpAlloc<T> {
+    #[expect(unsafe_code, reason = "calls FwpmFreeMemory0")]
+    fn drop(&mut self) {
+        let mut pointer = self.0.as_ptr().cast::<c_void>();
+        // SAFETY: `new`'s contract makes this WFP's allocation, freed only here, once. The
+        // call takes the address of the pointer, which is this live local. It returns
+        // nothing: https://learn.microsoft.com/windows/win32/api/fwpmu/nf-fwpmu-fwpmfreememory0
+        unsafe { FwpmFreeMemory0(&raw mut pointer) };
+    }
 }
 
 /// The id WFP knows the program at `path` by, which is what
@@ -90,26 +110,34 @@ unsafe fn free(mut pointer: *mut c_void) {
 /// # Errors
 ///
 /// When the path holds a NUL, or WFP cannot name the file, such as when it does not exist.
+#[expect(
+    unsafe_code,
+    reason = "calls FwpmGetAppIdFromFileName0 and reads its blob"
+)]
 pub(super) fn app_id(path: &Path) -> Result<Vec<u8>, String> {
-    let name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let mut name: Vec<u16> = path.as_os_str().encode_wide().collect();
     if name.contains(&0) {
         return Err(format!("{} holds a NUL character", path.display()));
     }
-    let name: Vec<u16> = name.into_iter().chain(iter::once(0)).collect();
+    name.push(0);
     let mut blob: *mut FWP_BYTE_BLOB = ptr::null_mut();
     // SAFETY: `name` is NUL-terminated and lives past the call, and `blob` is a valid place
     // for the pointer the function returns.
     let status = unsafe { FwpmGetAppIdFromFileName0(PCWSTR(name.as_ptr()), &raw mut blob) };
-    if status != ERROR_SUCCESS || blob.is_null() {
-        return Err(format!(
-            "{}: {}",
-            path.display(),
-            failure("FwpmGetAppIdFromFileName0", status)
-        ));
-    }
-    // SAFETY: the call succeeded, so `blob` points to a blob WFP allocated, which stays
-    // valid until it is freed below.
-    let FWP_BYTE_BLOB { size, data } = unsafe { *blob };
+    let blob = (status == ERROR_SUCCESS)
+        // SAFETY: the call succeeded, so `blob` is WFP's allocation, which the function's
+        // documentation says to free with `FwpmFreeMemory0`. Only the guard frees it.
+        .then(|| unsafe { WfpAlloc::new(blob) })
+        .flatten()
+        .ok_or_else(|| {
+            format!(
+                "{}: {}",
+                path.display(),
+                failure("FwpmGetAppIdFromFileName0", status)
+            )
+        })?;
+    // SAFETY: the guard keeps the blob WFP allocated valid until it is dropped.
+    let FWP_BYTE_BLOB { size, data } = unsafe { *blob.0.as_ptr() };
     let bytes = match usize::try_from(size) {
         Ok(size) if !data.is_null() => {
             // SAFETY: a blob WFP returns holds `size` readable bytes at `data`.
@@ -117,9 +145,7 @@ pub(super) fn app_id(path: &Path) -> Result<Vec<u8>, String> {
         }
         _ => Vec::new(),
     };
-    // SAFETY: `blob` came from `FwpmGetAppIdFromFileName0`, whose documentation names
-    // `FwpmFreeMemory0`, and this is the one place that frees it.
-    unsafe { free(blob.cast()) };
+    drop(blob);
     if bytes.is_empty() {
         return Err(format!("{}: WFP returned an empty id", path.display()));
     }
@@ -177,53 +203,46 @@ impl Engine {
         check("FwpmTransactionBegin0", unsafe {
             FwpmTransactionBegin0(self.handle, 0)
         })?;
-        let added = self.add_all(filters).and_then(|ids| {
-            // SAFETY: `handle` is open, and the transaction begun above is in progress.
-            check("FwpmTransactionCommit0", unsafe {
-                FwpmTransactionCommit0(self.handle)
-            })?;
-            Ok(ids)
-        });
+        let added = GUID::new()
+            .map_err(|error| format!("no GUID for the sublayer: {error}"))
+            .and_then(|sublayer| {
+                // <https://learn.microsoft.com/windows/win32/api/fwpmu/nf-fwpmu-fwpmsublayeradd0>
+                let mut name = wide("netmetrics DNS block");
+                let mut description = wide("Refuses DNS that bypasses the local resolver");
+                let layer = FWPM_SUBLAYER0 {
+                    subLayerKey: sublayer,
+                    displayData: FWPM_DISPLAY_DATA0 {
+                        name: PWSTR(name.as_mut_ptr()),
+                        description: PWSTR(description.as_mut_ptr()),
+                    },
+                    weight: SUBLAYER_WEIGHT,
+                    ..FWPM_SUBLAYER0::default()
+                };
+                // SAFETY: `handle` is open. `layer` and the strings it points to live past
+                // the call, and a null security descriptor asks for the default one.
+                check("FwpmSubLayerAdd0", unsafe {
+                    FwpmSubLayerAdd0(
+                        self.handle,
+                        &raw const layer,
+                        PSECURITY_DESCRIPTOR::default(),
+                    )
+                })?;
+                let ids = filters
+                    .iter()
+                    .map(|filter| self.add_filter(sublayer, filter))
+                    .collect::<Result<_, _>>()?;
+                // SAFETY: `handle` is open, and the transaction begun above is in progress.
+                check("FwpmTransactionCommit0", unsafe {
+                    FwpmTransactionCommit0(self.handle)
+                })?;
+                Ok(ids)
+            });
         if added.is_err() {
             // SAFETY: `handle` is open. Aborting when the transaction has already ended
             // only returns an error, which changes nothing here: the first one is reported.
             let _ = unsafe { FwpmTransactionAbort0(self.handle) };
         }
         added
-    }
-
-    fn add_all(&self, filters: &[FilterSpec<'_>]) -> Result<Vec<u64>, String> {
-        let sublayer = GUID::new().map_err(|error| format!("no GUID for the sublayer: {error}"))?;
-        self.add_sublayer(sublayer)?;
-        filters
-            .iter()
-            .map(|filter| self.add_filter(sublayer, filter))
-            .collect()
-    }
-
-    /// <https://learn.microsoft.com/windows/win32/api/fwpmu/nf-fwpmu-fwpmsublayeradd0>
-    fn add_sublayer(&self, key: GUID) -> Result<(), String> {
-        let mut name = wide("netmetrics DNS block");
-        let mut description = wide("Refuses DNS that bypasses the local resolver");
-        let sublayer = FWPM_SUBLAYER0 {
-            subLayerKey: key,
-            displayData: FWPM_DISPLAY_DATA0 {
-                name: PWSTR(name.as_mut_ptr()),
-                description: PWSTR(description.as_mut_ptr()),
-            },
-            weight: SUBLAYER_WEIGHT,
-            ..FWPM_SUBLAYER0::default()
-        };
-        // SAFETY: `handle` is open. `sublayer` and the strings it points to live past the
-        // call, and a null security descriptor asks for the default one.
-        let status = unsafe {
-            FwpmSubLayerAdd0(
-                self.handle,
-                &raw const sublayer,
-                PSECURITY_DESCRIPTOR::default(),
-            )
-        };
-        check("FwpmSubLayerAdd0", status)
     }
 
     /// <https://learn.microsoft.com/windows/win32/api/fwpmu/nf-fwpmu-fwpmfilteradd0>
@@ -247,7 +266,7 @@ impl Engine {
                 FWP_MATCH_EQUAL,
                 FWP_UINT8,
                 FWP_CONDITION_VALUE0_0 {
-                    uint8: spec.protocol,
+                    uint8: spec.protocol.ip_number(),
                 },
             ),
             condition(
@@ -335,17 +354,16 @@ impl Engine {
     /// # Errors
     ///
     /// When it is gone, or the engine cannot say, as after it restarted.
+    #[expect(unsafe_code, reason = "calls FwpmFilterGetById0")]
     pub(super) fn filter_is_there(&self, id: u64) -> Result<(), String> {
         let mut filter: *mut FWPM_FILTER0 = ptr::null_mut();
         // SAFETY: `handle` is this session's handle, and `filter` is a valid place for the
         // pointer the function returns.
         let status = unsafe { FwpmFilterGetById0(self.handle, id, &raw mut filter) };
         check("FwpmFilterGetById0", status)?;
-        if !filter.is_null() {
-            // SAFETY: the call succeeded, so `filter` is WFP's allocation, which its
-            // documentation says to free with `FwpmFreeMemory0`. Nothing else frees it.
-            unsafe { free(filter.cast()) };
-        }
+        // SAFETY: the call succeeded, so `filter` is WFP's allocation, which its
+        // documentation says to free with `FwpmFreeMemory0`. Only the guard frees it.
+        drop(unsafe { WfpAlloc::new(filter) });
         Ok(())
     }
 }

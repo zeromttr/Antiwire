@@ -4,28 +4,22 @@ use crate::load_retry::LoadRetry;
 use netmetrics_core::DegradeReason;
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, FlowSources,
-    NATIVE_RETRY_INTERVAL, StopFlag, run_with_fallback,
+    MAX_FLOWS, NATIVE_RETRY_INTERVAL, StopFlag, run_with_fallback,
 };
 use std::env;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-#[cfg(feature = "ebpf")]
 mod ebpf;
-#[cfg(not(feature = "ebpf"))]
-#[path = "linux/ebpf_unavailable.rs"]
-mod ebpf;
-mod interface;
 mod process;
 mod procfs;
 
+pub use process::process_executable;
 use procfs::ProcfsListing;
-pub use procfs::{active_socket_count, socket_owner_snapshot, socket_owner_snapshot_for};
+pub use procfs::{active_socket_count, socket_owner_scan};
 
 const CAP_SYS_ADMIN: u32 = 21;
 const CAP_BPF: u32 = 39;
@@ -52,16 +46,16 @@ impl Backend for LinuxBackend {
         stop: StopFlag,
     ) -> Result<(), BackendError> {
         // The sniffer reads its own socket with its own filter and names a query's sender
-        // from /proc, so it runs once for the whole run, whichever flow source is up.
-        let dns_stop = Arc::new(AtomicBool::new(false));
-        let dns_thread = if config.dns_hints {
+        // from whichever flow source is up: the eBPF owner history, or /proc in procfs
+        // mode. So it runs once for the whole run.
+        // Dropping it, on return or unwind, stops it and waits for it.
+        let _dns_sniffer = if config.dns_hints {
             match dns_sniffer::spawn(
                 sink.clone(),
-                Arc::clone(&dns_stop),
-                sink.native_capacity(),
-                find_dns_filter_object().as_deref(),
+                MAX_FLOWS,
+                find_dns_filter_object(configured_object().as_deref()).as_deref(),
             ) {
-                Ok(handle) => Some(handle),
+                Ok(sniffer) => Some(sniffer),
                 Err(error) => {
                     sink.emit(BackendEvent::Degraded(DegradeReason::SourceUnavailable {
                         source: "linux-dns-hints".to_owned(),
@@ -78,25 +72,20 @@ impl Backend for LinuxBackend {
             poll_interval,
             retry: LoadRetry::default(),
         };
-        let result = run_with_fallback(
+        run_with_fallback(
             &mut sources,
             &mut ProcfsListing::default(),
             &sink,
             &stop,
             poll_interval,
             NATIVE_RETRY_INTERVAL,
-        );
-        dns_stop.store(true, Ordering::Release);
-        if let Some(handle) = dns_thread {
-            let _ = handle.join();
-        }
-        result
+        )
     }
 }
 
 /// eBPF, and the procfs fallback that stands in while it cannot start.
 struct LinuxSources {
-    /// How often the fallback polls, and the eBPF source samples interfaces and reconciles.
+    /// How often the fallback polls, and the eBPF source reconciles.
     poll_interval: Duration,
     /// Whether a retry would load the object again.
     retry: LoadRetry<ObjectFile>,
@@ -121,8 +110,17 @@ impl FlowSources for LinuxSources {
     /// has changed. The object pins nothing and names no kernel object another instance
     /// could hold, so a start cannot fail for an instance that is still stopping.
     fn start_native(&mut self, sink: &EventSink) -> Result<ebpf::Probes, BackendError> {
-        let Some(object) = find_bpf_object() else {
-            let detail = if has_bpf_capability() {
+        let Some(object) = find_bpf_object(configured_object()) else {
+            let capable = fs::read_to_string("/proc/self/status")
+                .ok()
+                .and_then(|status| {
+                    status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("CapEff:\t"))
+                        .and_then(|value| u64::from_str_radix(value, 16).ok())
+                })
+                .is_some_and(|value| value & ((1_u64 << CAP_SYS_ADMIN) | (1_u64 << CAP_BPF)) != 0);
+            let detail = if capable {
                 "NETMETRICS_BPF_OBJECT does not name a compiled CO-RE object"
             } else {
                 "CAP_BPF/CAP_SYS_ADMIN is unavailable and no BPF object was configured"
@@ -208,50 +206,55 @@ impl ObjectFile {
     }
 }
 
-fn find_bpf_object() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("NETMETRICS_BPF_OBJECT").map(PathBuf::from) {
-        return path.is_file().then_some(path);
-    }
-    let mut candidates = vec![
-        PathBuf::from("/usr/lib/netmetrics/netmetrics.bpf.o"),
-        PathBuf::from("/usr/local/lib/netmetrics/netmetrics.bpf.o"),
-    ];
-    if let Ok(executable) = env::current_exe()
-        && let Some(parent) = executable.parent()
-    {
-        candidates.push(parent.join("netmetrics.bpf.o"));
-    }
-    candidates.into_iter().find(|path| path.is_file())
+/// The file name of the compiled DNS socket filter.
+const DNS_FILTER_OBJECT: &str = "dns_filter.bpf.o";
+
+/// The accounting object `NETMETRICS_BPF_OBJECT` names, when it is set.
+fn configured_object() -> Option<PathBuf> {
+    env::var_os("NETMETRICS_BPF_OBJECT").map(PathBuf::from)
 }
 
-fn find_dns_filter_object() -> Option<PathBuf> {
-    if let Some(path) = env::var_os("NETMETRICS_DNS_FILTER_OBJECT").map(PathBuf::from) {
-        return path.is_file().then_some(path);
+/// The accounting object: `configured` and nothing else when a path is configured, so a
+/// path that names no file finds no object, and otherwise the installed one.
+fn find_bpf_object(configured: Option<PathBuf>) -> Option<PathBuf> {
+    match configured {
+        Some(path) => path.is_file().then_some(path),
+        None => installed_object("netmetrics.bpf.o"),
     }
-    let mut candidates = vec![
-        PathBuf::from("/usr/lib/netmetrics/dns_filter.bpf.o"),
-        PathBuf::from("/usr/local/lib/netmetrics/dns_filter.bpf.o"),
-    ];
-    if let Ok(executable) = env::current_exe()
-        && let Some(parent) = executable.parent()
-    {
-        candidates.push(parent.join("dns_filter.bpf.o"));
-    }
-    candidates.into_iter().find(|path| path.is_file())
 }
 
-fn has_bpf_capability() -> bool {
-    let Ok(status) = fs::read_to_string("/proc/self/status") else {
-        return false;
-    };
-    let Some(value) = status
-        .lines()
-        .find_map(|line| line.strip_prefix("CapEff:\t"))
-        .and_then(|value| u64::from_str_radix(value, 16).ok())
-    else {
-        return false;
-    };
-    value & ((1_u64 << CAP_SYS_ADMIN) | (1_u64 << CAP_BPF)) != 0
+/// Where the DNS socket filter belongs beside the `configured` accounting object: in its
+/// directory, when that path names a file. A path that names no file has nothing beside
+/// it: an empty one would mean the working directory and a directory would mean its
+/// parent, and neither is a place the configuration named.
+fn dns_filter_beside(configured: &Path) -> Option<PathBuf> {
+    configured
+        .is_file()
+        .then_some(configured)
+        .and_then(Path::parent)
+        .map(|directory| directory.join(DNS_FILTER_OBJECT))
+}
+
+/// The DNS socket filter: the one beside the `configured` accounting object, see
+/// [`dns_filter_beside`], and otherwise the installed one.
+fn find_dns_filter_object(configured: Option<&Path>) -> Option<PathBuf> {
+    configured
+        .and_then(dns_filter_beside)
+        .filter(|path| path.is_file())
+        .or_else(|| installed_object(DNS_FILTER_OBJECT))
+}
+
+/// The object called `name` where a package or an install script puts it, or beside this
+/// executable.
+fn installed_object(name: &str) -> Option<PathBuf> {
+    let beside_executable = env::current_exe()
+        .ok()
+        .and_then(|executable| Some(executable.parent()?.join(name)));
+    ["/usr/lib/netmetrics", "/usr/local/lib/netmetrics"]
+        .into_iter()
+        .map(|directory| Path::new(directory).join(name))
+        .chain(beside_executable)
+        .find(|path| path.is_file())
 }
 
 fn io_error(source: &str, error: &io::Error) -> BackendError {
@@ -266,6 +269,46 @@ fn io_error(source: &str, error: &io::Error) -> BackendError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dns_filter_is_found_beside_a_configured_object_that_is_a_file() {
+        let directory = env::temp_dir().join(format!("netmetrics-filter-{}", std::process::id()));
+        let nested = directory.join("nested");
+        fs::create_dir_all(&nested).expect("create directories");
+        let object = directory.join("netmetrics.bpf.o");
+        let filter = directory.join(DNS_FILTER_OBJECT);
+        fs::write(&filter, b"filter").expect("write filter");
+
+        // The accounting object is not there, as before a test or an upgrade installs it.
+        let place_beside_missing = dns_filter_beside(&object);
+        let beside_missing = find_dns_filter_object(Some(&object));
+        let accounting = find_bpf_object(Some(object.clone()));
+        // A directory's parent holds a filter.
+        let place_beside_directory = dns_filter_beside(&nested);
+        let beside_directory = find_dns_filter_object(Some(&nested));
+        fs::write(&object, b"object").expect("write object");
+        let place_beside_file = dns_filter_beside(&object);
+        let beside_file = find_dns_filter_object(Some(&object));
+        fs::remove_dir_all(&directory).expect("remove directory");
+
+        // Where the filter is looked for, whether or not one is there.
+        assert_eq!(
+            dns_filter_beside(Path::new("")),
+            None,
+            "an empty path names no file: the working directory is not beside it"
+        );
+        assert_eq!(place_beside_missing, None, "a path that names nothing");
+        assert_eq!(place_beside_directory, None, "a directory is not an object");
+        assert_eq!(place_beside_file.as_ref(), Some(&filter));
+        // What is found there, or installed.
+        assert_eq!(beside_file.as_ref(), Some(&filter));
+        assert_ne!(beside_missing.as_ref(), Some(&filter));
+        assert_ne!(beside_directory.as_ref(), Some(&filter));
+        assert_eq!(
+            accounting, None,
+            "a configured path that names no file is not replaced by an installed object"
+        );
+    }
 
     #[test]
     fn replacing_an_object_changes_its_file() {

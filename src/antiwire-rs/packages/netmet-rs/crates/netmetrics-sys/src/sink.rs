@@ -1,65 +1,55 @@
-use crate::BackendEvent;
+use crate::{BackendEvent, StopFlag};
 use crossbeam_queue::ArrayQueue;
+use netmetrics_core::{ATTRIBUTION, AttributionCounters};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
+use std::thread::{self, Thread};
+use std::time::Duration;
 
-/// Shared producer/consumer notification flag for the collector wake channel.
-///
-/// Producers enqueue first, then try to move this from unnotified to notified.
-/// Only that transition sends a wake token. The consumer clears it and rechecks
-/// work before sleeping.
-///
-/// The queue is lock-free, so nothing else orders a producer's enqueue against
-/// the consumer's recheck. Both sides fence with `SeqCst`: either the consumer's
-/// recheck sees the event, or the producer sees the cleared flag and sends a
-/// wake token. Without the fences both could miss, and the event would wait
-/// for the consumer's next timeout.
-#[derive(Clone, Debug)]
-pub struct WakeState {
-    notified: Arc<AtomicBool>,
-}
-
-impl WakeState {
-    /// Creates an unnotified state.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            notified: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    /// Marks notified. Returns true when this caller performed the unnotified→notified transition.
-    ///
-    /// Call after the event is enqueued.
-    pub fn notify(&self) -> bool {
-        fence(Ordering::SeqCst);
-        !self.notified.swap(true, Ordering::AcqRel)
-    }
-
-    /// Clears the notified flag. The caller must recheck queued work before sleeping.
-    pub fn clear(&self) {
-        self.notified.store(false, Ordering::Release);
-        fence(Ordering::SeqCst);
-    }
-}
-
-impl Default for WakeState {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+/// How long [`EventSink::emit_until_admitted`] waits between tries. The collector drains
+/// its queue at least this often while it keeps up.
+const RETRY_WAIT: Duration = Duration::from_millis(10);
 
 /// Non-blocking ingress handle used inside native callbacks.
 #[derive(Clone, Debug)]
 pub struct EventSink {
     channels: SinkChannels,
     dropped: Arc<AtomicU64>,
+    /// Lifecycle events the queue had no room for, of those `dropped` counts.
+    lifecycle_dropped: Arc<AtomicU64>,
     enabled: Option<Arc<AtomicBool>>,
-    native_capacity: usize,
 }
 
-const DEFAULT_NATIVE_CAPACITY: usize = 65_536;
+/// Why an event was not queued.
+enum Refused {
+    /// Its class of the queue was full, so it may fit later.
+    Full(BackendEvent),
+    /// Nothing receives any more.
+    Disconnected(BackendEvent),
+    /// Its backend run was revoked.
+    Revoked,
+}
+
+/// Whether `event` is lifecycle, which has room of its own in the queue: anything but byte
+/// counts, DNS and socket bookkeeping. An owner's key is not lifecycle, but a new TCP flow
+/// without one may be held until it comes, and a data burst must not cost it.
+fn is_lifecycle(event: &BackendEvent) -> bool {
+    matches!(
+        event,
+        BackendEvent::Opened { .. }
+            | BackendEvent::OwnerKeyed { .. }
+            | BackendEvent::CookieResolved { .. }
+            | BackendEvent::Closed { .. }
+            | BackendEvent::Finishing { .. }
+            | BackendEvent::LocalEndpointClosed { .. }
+            | BackendEvent::ProcessStarted(_)
+            | BackendEvent::ProcessStopped { .. }
+            | BackendEvent::ProcessEventsReached { .. }
+            | BackendEvent::Degraded(_)
+            | BackendEvent::Restored { .. }
+    )
+}
 
 /// Revokes every clone of a backend-run event producer.
 #[doc(hidden)]
@@ -77,11 +67,10 @@ impl EventGate {
 enum SinkChannels {
     /// A plain channel, for backend tests that read events directly.
     Shared(SyncSender<BackendEvent>),
-    /// The collector's queue.
+    /// The collector's queue, and the thread that drains it.
     Ordered {
         queue: Arc<OrderedQueue>,
-        wake: SyncSender<()>,
-        wake_state: WakeState,
+        consumer: Thread,
     },
 }
 
@@ -152,7 +141,7 @@ impl OrderedQueue {
     }
 
     fn push(&self, event: BackendEvent) -> Result<(), BackendEvent> {
-        let control = is_control_event(&event);
+        let control = is_lifecycle(&event);
         let class = self.class(control);
         if !class.try_reserve() {
             return Err(event);
@@ -171,6 +160,9 @@ impl OrderedQueue {
 }
 
 /// Consumer half of a bounded admission-order ingress queue.
+///
+/// It belongs to the thread that called [`EventSink::ordered`]: that is the thread every
+/// emitted event wakes, so only it may [`wait`](Self::wait).
 #[doc(hidden)]
 #[derive(Clone, Debug)]
 pub struct OrderedIngress {
@@ -179,8 +171,27 @@ pub struct OrderedIngress {
 
 impl OrderedIngress {
     /// Returns whether an event is currently queued.
-    pub fn has_pending(&self) -> bool {
+    fn has_pending(&self) -> bool {
         !self.queue.events.is_empty()
+    }
+
+    /// Parks the consumer thread until an event is queued or `timeout` passes, and returns
+    /// at once when one is already queued.
+    ///
+    /// Every emit unparks the consumer after it queues its event. An event queued between
+    /// the check here and the park is not missed: std keeps an `unpark` that comes before
+    /// `park` as a token, and "if the token is already available, it will return immediately"
+    /// (`std::thread::park`, <https://doc.rust-lang.org/std/thread/fn.park.html>). The same
+    /// page says `unpark` synchronizes-with the `park` that takes its token, so the event the
+    /// producer queued first is visible to the consumer that returns.
+    ///
+    /// `park_timeout` may also return with nothing queued ("spurious wake-ups"), as may a
+    /// park another `unpark` of this thread ends. The caller drains what is queued, which is
+    /// nothing, and waits again: an early return costs one turn of its loop.
+    pub fn wait(&self, timeout: Duration) {
+        if !self.has_pending() {
+            thread::park_timeout(timeout);
+        }
     }
 
     /// Removes the earliest successfully admitted event.
@@ -190,20 +201,24 @@ impl OrderedIngress {
 }
 
 impl EventSink {
-    /// Wraps a bounded channel and shared drop counter.
+    /// A sink that sends into a channel holding up to `capacity` events, and the receiving
+    /// end of that channel.
     ///
-    /// Backend tests use this to read emitted events directly; the collector
-    /// uses [`EventSink::ordered`].
-    pub fn new(sender: SyncSender<BackendEvent>, dropped: Arc<AtomicU64>) -> Self {
-        Self {
+    /// Backend tests use this to read emitted events directly; the collector uses
+    /// [`EventSink::ordered`].
+    pub fn channel(capacity: usize) -> (Self, Receiver<BackendEvent>) {
+        let (sender, receiver) = sync_channel(capacity);
+        let sink = Self {
             channels: SinkChannels::Shared(sender),
-            dropped,
+            dropped: Arc::default(),
+            lifecycle_dropped: Arc::default(),
             enabled: None,
-            native_capacity: DEFAULT_NATIVE_CAPACITY,
-        }
+        };
+        (sink, receiver)
     }
 
-    /// Creates one bounded lock-free queue whose admission order is event order.
+    /// Creates one bounded lock-free queue whose admission order is event order, drained by
+    /// the calling thread: each event emitted unparks it.
     ///
     /// Data and lifecycle events have separate bounds, so the lifecycle reserve does not
     /// reduce the configured data capacity. Native callbacks drop an event only when its
@@ -212,8 +227,6 @@ impl EventSink {
     pub fn ordered(
         data_capacity: usize,
         control_capacity: usize,
-        wake: SyncSender<()>,
-        wake_state: WakeState,
         dropped: Arc<AtomicU64>,
     ) -> (Self, OrderedIngress) {
         assert!(data_capacity > 0);
@@ -223,12 +236,11 @@ impl EventSink {
             Self {
                 channels: SinkChannels::Ordered {
                     queue: Arc::clone(&queue),
-                    wake,
-                    wake_state,
+                    consumer: thread::current(),
                 },
                 dropped,
+                lifecycle_dropped: Arc::default(),
                 enabled: None,
-                native_capacity: DEFAULT_NATIVE_CAPACITY,
             },
             OrderedIngress { queue },
         )
@@ -242,26 +254,11 @@ impl EventSink {
             Self {
                 channels: self.channels.clone(),
                 dropped: Arc::clone(&self.dropped),
+                lifecycle_dropped: Arc::clone(&self.lifecycle_dropped),
                 enabled: Some(Arc::clone(&enabled)),
-                native_capacity: self.native_capacity,
             },
             EventGate(enabled),
         )
-    }
-
-    /// Associates the collector's native staging bound with this sink.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn with_native_capacity(mut self, capacity: usize) -> Self {
-        assert!(capacity > 0);
-        self.native_capacity = capacity;
-        self
-    }
-
-    /// Returns the native staging bound associated with this sink.
-    #[doc(hidden)]
-    pub fn native_capacity(&self) -> usize {
-        self.native_capacity
     }
 
     /// Attempts to enqueue without ever blocking a native callback.
@@ -272,60 +269,79 @@ impl EventSink {
     /// native source used.
     ///
     /// Returns `false` when the queue is full or disconnected.
-    pub fn emit(&self, mut event: BackendEvent) -> bool {
-        if self
-            .enabled
-            .as_ref()
-            .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
-        {
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        event.canonicalize();
-        let result = match &self.channels {
-            SinkChannels::Shared(sender) => sender.try_send(event),
-            SinkChannels::Ordered {
-                queue,
-                wake,
-                wake_state,
-            } => {
-                let result = queue.push(event).map_err(TrySendError::Full);
-                if result.is_ok() && wake_state.notify() {
-                    let _ = wake.try_send(());
-                }
-                result
-            }
-        };
-        match result {
+    pub fn emit(&self, event: BackendEvent) -> bool {
+        match self.offer(event) {
             Ok(()) => true,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
+            Err(refused) => {
+                self.count(&refused);
                 false
             }
         }
     }
 
-    /// Returns the shared cumulative drop counter.
-    #[cfg(test)]
-    pub fn dropped(&self) -> u64 {
-        self.dropped.load(Ordering::Relaxed)
+    /// [`Self::emit`], trying again every few milliseconds while the queue has no room for
+    /// `event`, until it is admitted, its backend run is revoked, or `stop` is requested.
+    /// Returns whether it was admitted.
+    ///
+    /// For a report whose loss would leave the consumer believing the wrong thing, such as
+    /// the start or the end of a fallback. Never from a native callback, which must not wait.
+    pub fn emit_until_admitted(&self, mut event: BackendEvent, stop: &StopFlag) -> bool {
+        loop {
+            match self.offer(event) {
+                Ok(()) => return true,
+                Err(Refused::Full(refused)) if !stop.is_stop_requested() => {
+                    stop.wait_timeout(RETRY_WAIT);
+                    event = refused;
+                }
+                Err(refused) => {
+                    self.count(&refused);
+                    return false;
+                }
+            }
+        }
     }
-}
 
-fn is_control_event(event: &BackendEvent) -> bool {
-    matches!(
-        event,
-        BackendEvent::Opened { .. }
-            | BackendEvent::CookieResolved { .. }
-            | BackendEvent::Closed { .. }
-            | BackendEvent::Finishing { .. }
-            | BackendEvent::LocalEndpointClosed { .. }
-            | BackendEvent::ProcessStarted(_)
-            | BackendEvent::ProcessStopped { .. }
-            | BackendEvent::InterfaceHint { .. }
-            | BackendEvent::Degraded(_)
-            | BackendEvent::Restored { .. }
-    )
+    /// Lifecycle events emitted through this sink, or any sink of the same queue, that the
+    /// queue had no room for. A backend that sees this grow knows that a start, a stop, an
+    /// opening or a close may be missing, and can read its source again.
+    pub fn lifecycle_dropped(&self) -> u64 {
+        self.lifecycle_dropped.load(Ordering::Relaxed)
+    }
+
+    /// Queues `event`, or says why not.
+    fn offer(&self, mut event: BackendEvent) -> Result<(), Refused> {
+        if self
+            .enabled
+            .as_ref()
+            .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
+        {
+            return Err(Refused::Revoked);
+        }
+        event.canonicalize();
+        match &self.channels {
+            SinkChannels::Shared(sender) => sender.try_send(event).map_err(|error| match error {
+                TrySendError::Full(event) => Refused::Full(event),
+                TrySendError::Disconnected(event) => Refused::Disconnected(event),
+            }),
+            SinkChannels::Ordered { queue, consumer } => {
+                queue.push(event).map_err(Refused::Full)?;
+                consumer.unpark();
+                Ok(())
+            }
+        }
+    }
+
+    /// Counts an event that was not queued: lifecycle the queue had no room for apart too,
+    /// but nothing a revoked run sent, which was meant to go.
+    fn count(&self, refused: &Refused) {
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        if let Refused::Full(event) | Refused::Disconnected(event) = refused
+            && is_lifecycle(event)
+        {
+            self.lifecycle_dropped.fetch_add(1, Ordering::Relaxed);
+            AttributionCounters::count(&ATTRIBUTION.lifecycle_events_lost);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -335,9 +351,7 @@ mod tests {
     use netmetrics_core::{DegradeReason, FlowEvent};
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::Barrier;
-    use std::sync::mpsc::{Receiver, sync_channel};
-    use std::thread;
-    use std::time::Duration;
+    use std::time::Instant;
 
     fn sample_key() -> FlowKey {
         FlowKey {
@@ -353,13 +367,14 @@ mod tests {
         BackendEvent::Bytes {
             key: sample_key(),
             pid: 1,
+            unknown: None,
             delta: ByteDelta {
                 sent: 1,
                 received: 0,
             },
             timestamp,
-            if_index: None,
             cookie: None,
+            start_key: 0,
         }
     }
 
@@ -371,31 +386,18 @@ mod tests {
         }
     }
 
-    fn ordered(
-        data_capacity: usize,
-        control_capacity: usize,
-    ) -> (EventSink, OrderedIngress, WakeState, Receiver<()>) {
-        let (wake_sender, wake_receiver) = sync_channel(1);
-        let wake_state = WakeState::new();
-        let (sink, ingress) = EventSink::ordered(
-            data_capacity,
-            control_capacity,
-            wake_sender,
-            wake_state.clone(),
-            Arc::new(AtomicU64::new(0)),
-        );
-        (sink, ingress, wake_state, wake_receiver)
+    /// A queue this thread drains.
+    fn ordered(data_capacity: usize, control_capacity: usize) -> (EventSink, OrderedIngress) {
+        EventSink::ordered(data_capacity, control_capacity, Arc::default())
     }
 
     #[test]
     fn full_queue_is_counted_without_blocking() {
-        let (sender, _receiver) = sync_channel(1);
-        let dropped = Arc::new(AtomicU64::new(0));
-        let sink = EventSink::new(sender, dropped);
-        let event = BackendEvent::Degraded(DegradeReason::UnsupportedPlatform);
+        let (sink, _receiver) = EventSink::channel(1);
+        let event = BackendEvent::Degraded(DegradeReason::BufferOverflow { dropped: 1 });
         assert!(sink.emit(event.clone()));
         assert!(!sink.emit(event));
-        assert_eq!(sink.dropped(), 1);
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
 
         // Keep the public type imported here to ensure backend and facade
         // degradation variants remain intentionally distinct.
@@ -406,8 +408,7 @@ mod tests {
     /// collector must see the plain IPv4 form every other source uses.
     #[test]
     fn emitted_flow_addresses_are_canonical() {
-        let (sender, receiver) = sync_channel(4);
-        let sink = EventSink::new(sender, Arc::new(AtomicU64::new(0)));
+        let (sink, receiver) = EventSink::channel(4);
         let plain = sample_key();
         let mapped = |address: IpAddr| match address {
             IpAddr::V4(address) => IpAddr::V6(address.to_ipv6_mapped()),
@@ -420,20 +421,20 @@ mod tests {
                 ..plain
             },
             pid: 1,
+            unknown: None,
             delta: ByteDelta {
                 sent: 1,
                 received: 0,
             },
             timestamp: 1,
-            if_index: None,
             cookie: None,
+            start_key: 0,
         }));
         assert!(sink.emit(BackendEvent::LocalEndpointClosed {
             protocol: Protocol::Udp,
             local_addr: mapped(plain.local_addr),
             local_port: 53,
             cookie: None,
-            timestamp: 2,
         }));
         assert_eq!(receiver.try_recv(), Ok(sample_bytes(1)));
         assert!(matches!(
@@ -444,12 +445,12 @@ mod tests {
 
     #[test]
     fn saturated_data_class_preserves_lifecycle_capacity() {
-        let (sink, ingress, _wake_state, _wake) = ordered(1, 1);
+        let (sink, ingress) = ordered(1, 1);
         assert!(sink.emit(sample_bytes(1)));
         assert!(!sink.emit(sample_bytes(2)), "the data class is full");
         assert!(sink.emit(sample_closed(3)), "lifecycle keeps its own room");
         assert!(!sink.emit(sample_closed(4)), "the lifecycle class is full");
-        assert_eq!(sink.dropped(), 2);
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 2);
 
         assert!(matches!(
             ingress.try_recv(),
@@ -463,8 +464,29 @@ mod tests {
     }
 
     #[test]
+    fn an_owner_key_is_admitted_while_the_data_class_is_full() {
+        let (sink, ingress) = ordered(1, 1);
+        assert!(sink.emit(sample_bytes(1)));
+        assert!(!sink.emit(sample_bytes(2)), "the data class is full");
+        assert!(sink.emit(BackendEvent::OwnerKeyed {
+            key: sample_key(),
+            pid: 42,
+            start_key: 7,
+            timestamp: 3,
+        }));
+        assert!(matches!(
+            ingress.try_recv(),
+            Some(BackendEvent::Bytes { timestamp: 1, .. })
+        ));
+        assert!(matches!(
+            ingress.try_recv(),
+            Some(BackendEvent::OwnerKeyed { start_key: 7, .. })
+        ));
+    }
+
+    #[test]
     fn a_received_event_frees_its_class_slot() {
-        let (sink, ingress, _wake_state, _wake) = ordered(1, 1);
+        let (sink, ingress) = ordered(1, 1);
         assert!(sink.emit(sample_bytes(1)));
         assert!(!sink.emit(sample_bytes(2)));
         assert!(ingress.try_recv().is_some());
@@ -473,7 +495,7 @@ mod tests {
 
     #[test]
     fn ordered_ingress_preserves_cross_class_admission_order() {
-        let (sink, ingress, _wake_state, _wake) = ordered(2, 1);
+        let (sink, ingress) = ordered(2, 1);
         assert!(sink.emit(sample_bytes(1)));
         assert!(sink.emit(sample_closed(2)));
         assert!(sink.emit(sample_bytes(3)));
@@ -500,7 +522,7 @@ mod tests {
         const PRODUCERS: u64 = 4;
         const PER_PRODUCER: u64 = 20_000;
         let capacity = usize::try_from(PRODUCERS * PER_PRODUCER).expect("capacity");
-        let (sink, ingress, _wake_state, _wake) = ordered(capacity, 1);
+        let (sink, ingress) = ordered(capacity, 1);
         let start = Arc::new(Barrier::new(usize::try_from(PRODUCERS).expect("count") + 1));
         let producers: Vec<_> = (0..PRODUCERS)
             .map(|producer| {
@@ -523,107 +545,146 @@ mod tests {
             }
             producers.retain(|producer| !producer.is_finished());
         }
-        assert_eq!(sink.dropped(), 0, "no event may be lost to contention");
+        assert_eq!(
+            sink.dropped.load(Ordering::Relaxed),
+            0,
+            "no event may be lost to contention"
+        );
         assert_eq!(received, PRODUCERS * PER_PRODUCER);
     }
 
+    /// What `wait` does when the consumer finds the queue empty and an event is queued
+    /// before it parks: the producer's unpark comes first, and the park returns at once.
     #[test]
-    fn burst_producers_send_one_wake_until_the_consumer_clears() {
-        let (sink, ingress, wake_state, wake_receiver) = ordered(64, 8);
-        for timestamp in 0..16 {
-            assert!(sink.emit(sample_bytes(timestamp)));
-        }
-        assert!(wake_receiver.try_recv().is_ok());
+    fn a_wake_sent_before_the_consumer_parks_is_not_lost() {
+        let (sink, ingress) = ordered(8, 8);
+        assert!(!ingress.has_pending(), "the consumer finds nothing queued");
+        thread::spawn(move || assert!(sink.emit(sample_bytes(1))))
+            .join()
+            .expect("producer");
+        let parked = Instant::now();
+        thread::park_timeout(Duration::from_secs(5));
         assert!(
-            wake_receiver.try_recv().is_err(),
-            "a burst must not enqueue a second wake token"
+            parked.elapsed() < Duration::from_secs(1),
+            "the wake sent before the park was lost"
         );
-        let mut drained = 0;
-        while ingress.try_recv().is_some() {
-            drained += 1;
-        }
-        assert_eq!(drained, 16);
-
-        wake_state.clear();
-        assert!(sink.emit(sample_bytes(99)));
-        assert!(wake_receiver.try_recv().is_ok());
+        assert!(ingress.try_recv().is_some());
     }
 
     #[test]
-    fn clear_then_recheck_observes_a_racing_enqueue() {
-        let (sink, ingress, wake_state, wake_receiver) = ordered(8, 8);
-        let cleared = Arc::new(Barrier::new(2));
-        let producer = {
-            let sink = sink.clone();
-            let cleared = Arc::clone(&cleared);
-            thread::spawn(move || {
-                cleared.wait();
-                assert!(sink.emit(sample_bytes(7)));
-            })
-        };
-
-        wake_state.clear();
-        cleared.wait();
-        let queued = ingress.has_pending();
-        let woke = wake_receiver.try_recv().is_ok()
-            || wake_receiver
-                .recv_timeout(Duration::from_millis(200))
-                .is_ok();
-        let queued = queued || ingress.has_pending();
+    fn a_waiting_consumer_wakes_when_an_event_is_emitted() {
+        let (sink, ingress) = ordered(8, 8);
+        let producer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            assert!(sink.emit(sample_closed(1)));
+        });
+        let waited = Instant::now();
+        ingress.wait(Duration::from_secs(5));
         assert!(
-            queued || woke,
-            "after clear, a recheck of the queue or the wake token must see the enqueue"
+            waited.elapsed() < Duration::from_secs(1),
+            "the emit did not wake the consumer"
         );
+        assert!(ingress.try_recv().is_some());
         producer.join().expect("producer");
     }
 
     #[test]
-    fn concurrent_producers_do_not_lose_the_wake_handshake() {
-        let (sink, ingress, _wake_state, wake_receiver) = ordered(256, 8);
-        let start = Arc::new(Barrier::new(5));
-        let workers: Vec<_> = (0_u32..4)
-            .map(|worker| {
-                let sink = sink.clone();
-                let start = Arc::clone(&start);
-                thread::spawn(move || {
-                    start.wait();
-                    for offset in 0_u32..32 {
-                        assert!(
-                            sink.emit(sample_bytes(u64::from(worker) * 32 + u64::from(offset)))
-                        );
-                    }
-                })
-            })
-            .collect();
-        start.wait();
-        for worker in workers {
-            worker.join().expect("producer");
-        }
+    fn a_consumer_with_an_event_queued_does_not_park() {
+        let (sink, ingress) = ordered(8, 8);
+        assert!(sink.emit(sample_bytes(1)));
+        // Takes the token the emit left, so only the queued event can end the wait at once.
+        thread::park_timeout(Duration::ZERO);
+        let waited = Instant::now();
+        ingress.wait(Duration::from_secs(5));
+        assert!(waited.elapsed() < Duration::from_secs(1));
+        assert!(ingress.try_recv().is_some());
+    }
 
-        let mut seen = 0_usize;
-        while ingress.try_recv().is_some() {
-            seen += 1;
-        }
-        assert_eq!(seen, 128);
-        assert!(
-            wake_receiver.try_recv().is_ok(),
-            "at least one producer must have sent the wake token"
-        );
+    /// A lifecycle event the queue had no room for is counted apart, for every sink of the
+    /// queue; a byte count is not, nor is what a revoked run sent.
+    #[test]
+    fn lifecycle_events_without_room_are_counted_apart() {
+        let (sink, _ingress) = ordered(1, 1);
+        let (scoped, gate) = sink.revocable();
+        assert!(sink.emit(sample_bytes(1)));
+        assert!(sink.emit(sample_closed(2)));
+        assert!(!sink.emit(sample_bytes(3)));
+        assert!(!scoped.emit(sample_closed(4)));
+        gate.revoke();
+        assert!(!scoped.emit(sample_closed(5)));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 3);
+        assert_eq!(sink.lifecycle_dropped(), 1);
+        assert_eq!(scoped.lifecycle_dropped(), 1, "clones share the count");
+    }
+
+    /// An event that waits for room is admitted once the consumer takes what filled its
+    /// class, and counts as nothing lost.
+    #[test]
+    fn an_event_that_waits_for_room_is_admitted_once_there_is_some() {
+        let (sink, ingress) = ordered(1, 1);
+        assert!(sink.emit(sample_closed(1)));
+        let consumer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            let first = ingress.try_recv();
+            (first, ingress)
+        });
+        assert!(sink.emit_until_admitted(sample_closed(2), &StopFlag::new()));
+        let (first, ingress) = consumer.join().expect("consumer");
+        assert!(matches!(
+            first,
+            Some(BackendEvent::Closed { timestamp: 1, .. })
+        ));
+        assert!(matches!(
+            ingress.try_recv(),
+            Some(BackendEvent::Closed { timestamp: 2, .. })
+        ));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(sink.lifecycle_dropped(), 0);
+    }
+
+    /// Waiting for room ends, with the event counted lost once, when stop is requested, and
+    /// at once when the run is revoked.
+    #[test]
+    fn waiting_for_room_ends_on_stop_and_at_once_when_revoked() {
+        let (sink, _ingress) = ordered(1, 1);
+        assert!(sink.emit(sample_closed(1)));
+        let stop = StopFlag::new();
+        let (report, outcome) = sync_channel(1);
+        let emitter = {
+            let (sink, stop) = (sink.clone(), stop.clone());
+            thread::spawn(move || {
+                let admitted = sink.emit_until_admitted(sample_closed(2), &stop);
+                report.send(admitted).expect("the test waits");
+            })
+        };
+        thread::sleep(Duration::from_millis(50));
+        stop.stop();
+        let admitted = outcome
+            .recv_timeout(Duration::from_secs(5))
+            .expect("stop must end the wait");
+        assert!(!admitted);
+        emitter.join().expect("emitter");
+        assert_eq!(sink.lifecycle_dropped(), 1);
+
+        let (scoped, gate) = sink.revocable();
+        gate.revoke();
+        let waited = Instant::now();
+        assert!(!scoped.emit_until_admitted(sample_closed(3), &StopFlag::new()));
+        assert!(waited.elapsed() < Duration::from_secs(1));
+        assert_eq!(sink.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(sink.lifecycle_dropped(), 1);
     }
 
     #[test]
     fn revocation_rejects_every_clone_from_an_old_backend_run() {
-        let (sender, receiver) = sync_channel(2);
-        let dropped = Arc::new(AtomicU64::new(0));
-        let base = EventSink::new(sender, Arc::clone(&dropped)).with_native_capacity(7);
+        let (base, receiver) = EventSink::channel(2);
         let (scoped, gate) = base.revocable();
         let late = scoped.clone();
-        assert_eq!(scoped.native_capacity(), 7);
         assert!(scoped.emit(sample_bytes(1)));
         gate.revoke();
         assert!(!late.emit(sample_bytes(2)));
         assert!(base.emit(sample_bytes(3)));
         assert_eq!(receiver.try_iter().count(), 2);
-        assert_eq!(dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(base.dropped.load(Ordering::Relaxed), 1);
     }
 }
