@@ -13,7 +13,7 @@
 use crate::divert_error::DivertError;
 pub(super) use crate::dns_bypass::DNS_PORT;
 use crate::dns_bypass::ENCRYPTED_DNS_PORT;
-use crate::retry::{FIRST_RETRY, RetrySchedule};
+use crate::retry::RetrySchedule;
 use crate::windivert_handle::{Divert, DivertAddress};
 use nat::NatTable;
 use netmetrics_core::{DivertEvent, DivertReport, LocalEndpoint, Protocol};
@@ -32,21 +32,18 @@ mod tests;
 const LAYER_NETWORK: u32 = 0;
 pub(super) const OUTBOUND_BIT: u32 = 1 << 17;
 pub(super) const LOOPBACK_BIT: u32 = 1 << 18;
-/// How long a packet waits for the FLOW listener to name its socket's owner
-/// before the socket table is read instead.
-pub(super) const FLOW_OWNER_WAIT: Duration = Duration::from_millis(10);
 /// A reader that ran this long before stopping is reopened on a new [`RetrySchedule`],
 /// so after the first wait again. One that stops sooner waits longer each time.
 const STABLE_RUN: Duration = Duration::from_secs(60);
+/// How long after the reader first stops it is reopened.
+const FIRST_RETRY: Duration = Duration::from_secs(1);
 /// The longest wait before reopening. Bypassing DNS goes unfiltered while the divert is
 /// lost, so it waits no more than a minute, even when an attempt asks the package's site.
 const LONGEST_REOPEN: Duration = Duration::from_secs(60);
 
 // Queries already on loopback are left alone by `redirect_packet`, so they
-// are not captured: re-sending one makes the FLOW listener record `System` as
-// the client endpoint's owner, which costs DNS attribution its event-recorded
-// owner and forces a socket-table scan per query. Loopback replies from the
-// stub are still captured, to undo the NAT for redirected queries.
+// are not captured. Loopback replies from the stub are, to undo the NAT for
+// redirected queries.
 const FILTER: &str = "(outbound and !loopback and (udp.DstPort == 53 or tcp.DstPort == 53 or udp.DstPort == 853 or tcp.DstPort == 853)) or (outbound and loopback and (udp.SrcPort == 53 or tcp.SrcPort == 53))";
 
 /// Stops capturing port 53 when disabled or dropped.
@@ -329,8 +326,8 @@ enum Verdict {
 
 /// Decides one captured packet, rewriting it when it is redirected.
 ///
-/// Ownership is settled before the NAT lock is taken: it can wait on the FLOW
-/// listener or read the socket table, and DNS attribution takes the same lock.
+/// Ownership is settled before the NAT lock is taken: it reads the socket table,
+/// and DNS attribution takes the same lock.
 fn handle_packet(
     packet: &mut [u8],
     address: &mut DivertAddress,
@@ -347,7 +344,7 @@ fn handle_packet(
         let Some(view) = view else {
             return Verdict::Drop;
         };
-        let owner = owned_by_us(&view, our_pid, received_at);
+        let owner = owned_by_us(&view, our_pid);
         if view.dst_port == ENCRYPTED_DNS_PORT {
             // Foreign DoT/DoQ cannot be redirected to the stub, so it is
             // dropped. A failed owner lookup keeps the daemon's own upstream.

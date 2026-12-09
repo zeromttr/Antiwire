@@ -4,9 +4,9 @@
 //! checksum with `WinDivertHelperCalcChecksums` before reinjecting.
 
 use super::nat::{NatKey, NatTable, OriginalKey};
-use super::{DNS_PORT, FLOW_OWNER_WAIT, LOOPBACK_BIT, OUTBOUND_BIT};
+use super::{DNS_PORT, LOOPBACK_BIT, OUTBOUND_BIT};
 use crate::windivert_handle::DivertAddress;
-use netmetrics_core::{LocalEndpoint, Protocol, locate_transport, wildcards_covering};
+use netmetrics_core::{Protocol, locate_transport, wildcards_covering};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::Instant;
 
@@ -89,35 +89,10 @@ pub(super) fn redirect_packet(
     Redirect::Unchanged
 }
 
-/// `Some(true)` when this process owns the sending socket. `None` when neither
-/// source can say, so a failed lookup does not drop the daemon's own upstream.
-///
-/// The FLOW listener answers from memory. The socket table is read only when
-/// it cannot: a full read of both tables per packet, which a process sending
-/// its own DNS would otherwise cause for every packet. A `System` owner is not
-/// taken as an answer: a packet this divert reinjected comes back as a
-/// `System` flow, which the listener filters out, so if one gets through
-/// anyway the socket table decides rather than this dropping our own upstream.
-pub(super) fn owned_by_us(view: &PacketView, our_pid: u32, received_at: Instant) -> Option<bool> {
-    let protocol = if view.tcp {
-        Protocol::Tcp
-    } else {
-        Protocol::Udp
-    };
-    let endpoint = LocalEndpoint {
-        address: view.src,
-        port: view.src_port,
-    };
-    if let Some(pid) = crate::endpoint_owner::current_endpoint_owner_at(
-        protocol,
-        endpoint,
-        received_at,
-        FLOW_OWNER_WAIT,
-    )
-    .filter(|&pid| pid != crate::endpoint_owner::SYSTEM_PID)
-    {
-        return Some(pid == our_pid);
-    }
+/// `Some(true)` when this process owns the sending socket, by the socket table: a
+/// read of the protocol's table for each packet. `None` when the table cannot be
+/// read, so a failed lookup does not drop the daemon's own upstream.
+pub(super) fn owned_by_us(view: &PacketView, our_pid: u32) -> Option<bool> {
     crate::owner_module::owns_local_endpoint(view.tcp, our_pid, |local_addr, local_port| {
         local_port == view.src_port && bound_address_covers(local_addr, view.src)
     })

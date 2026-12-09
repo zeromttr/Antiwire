@@ -18,6 +18,10 @@ pub struct BackendConfig {
     pub poll_interval_ms: u64,
     /// Whether the backend should start its DNS side channel.
     pub dns_hints: bool,
+    /// Whether the collector ignores flows that stay on this host
+    /// ([`FlowKey::stays_on_host`]). It drops their events itself; a backend that sees
+    /// every packet may drop them sooner, before it decodes and queues them.
+    pub ignore_loopback: bool,
 }
 
 /// Internal, minimally processed event produced by a native backend.

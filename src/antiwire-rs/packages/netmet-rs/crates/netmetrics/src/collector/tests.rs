@@ -1152,6 +1152,25 @@ fn closed(key: FlowKey, pid: u32, timestamp: u64) -> BackendEvent {
     }
 }
 
+/// A flow delivered long after its process stopped is still named for it. The source of
+/// flows can run far behind the source of process events: here the open arrives 98 seconds
+/// after the stop, with maintenance run in between, as it did on a host whose kernel
+/// session fell behind.
+#[test]
+fn a_flow_delivered_long_after_its_process_stopped_is_named_for_it() {
+    let key = test_key(false, 50_000);
+    let events = trace(vec![
+        Event(0, started(42, identity(1_000))),
+        Event(0, stopped(42, 6_000, None)),
+        Maintenance(104_000, 0),
+        Event(0, opened(key, 2_000)),
+    ]);
+    assert_eq!(
+        opened_in(&events),
+        [FlowEvent::Opened(key, named(42, identity(1_000), 2_000))]
+    );
+}
+
 fn started(pid: u32, identity: ProcessIdentity) -> BackendEvent {
     BackendEvent::ProcessStarted(ProcessInfo { pid, identity })
 }
@@ -2918,6 +2937,45 @@ fn a_settled_flow_is_named_by_a_start_key_learned_after_it_was_released() {
     );
 }
 
+/// A flow whose own events named no process is not held, and takes the process TCPIP names
+/// for it afterwards, unless that was logged before the flow opened: then it is an earlier
+/// socket's on the same addresses.
+#[test]
+fn an_unowned_flow_takes_the_owner_named_for_it_later() {
+    let key = test_key(false, 51_039);
+    let stale = test_key(false, 51_040);
+    let unowned = |key, timestamp| BackendEvent::Opened {
+        key,
+        pid: 0,
+        unknown: None,
+        cookie: None,
+        timestamp,
+        start_key: 0,
+    };
+    let keyed_event = |key, timestamp| BackendEvent::OwnerKeyed {
+        key,
+        pid: 42,
+        start_key: 7,
+        timestamp,
+    };
+    let events = trace_held(vec![
+        Event(0, started(42, keyed(1_000, 7))),
+        Event(1, unowned(key, 1_500)),
+        Event(2, unowned(stale, 3_000)),
+        Event(3, keyed_event(key, 1_500)),
+        Event(4, keyed_event(stale, 1_000)),
+    ]);
+    assert_eq!(
+        events[1..],
+        [
+            FlowEvent::Opened(key, meta(0, 1_500)),
+            FlowEvent::Opened(stale, meta(0, 3_000)),
+            FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500)),
+        ],
+        "{events:#?}"
+    );
+}
+
 /// A held flow takes its start key whatever TCPIP's clock says against the kernel
 /// session's: the hold matches it by PID, so a key logged seconds "before" the open still
 /// settles it.
@@ -3397,6 +3455,60 @@ fn a_flow_waiting_for_its_key_is_asked_for_again_halfway() {
             "start key {start_key}, awaits key {awaits_key}"
         );
     }
+}
+
+/// What is held is found by its PID, whatever else is held and however it left: a start
+/// takes its own process's flows and DNS events in the order they were held and leaves the
+/// rest, a flow taken or expired is not found again, and nothing is left behind at the end.
+#[test]
+fn a_start_takes_what_its_own_process_holds_and_nothing_else() {
+    let start = Instant::now();
+    let after = |ms| start + Duration::from_millis(ms);
+    let counters: &'static netmetrics_core::AttributionCounters = Box::leak(Box::default());
+    let mut hold = super::hold::Hold::new(HOLD, counters);
+    let reached = |timestamp| BackendEvent::ProcessEventsReached {
+        timestamp,
+        lost_since: None,
+    };
+    let [first, second, other, taken, late] =
+        [51_070, 51_071, 51_072, 51_073, 51_074].map(|port| test_key(false, port));
+    for (key, pid, at) in [
+        (second, 42, 2),
+        (other, 43, 1),
+        (first, 42, 1),
+        (taken, 42, 3),
+        (late, 42, 250),
+    ] {
+        assert!(
+            hold.hold_flow(key, (pid, 0, 1_500), false, after(at))
+                .is_none()
+        );
+    }
+    for (pid, at) in [(42, 1_400), (43, 1_401), (42, 1_402), (42, 1_900)] {
+        assert!(hold.hold_dns(pid, at, start, reached(at)).is_none());
+    }
+    assert!(hold.take_flow(&taken).is_some());
+
+    let (dns, flows) = hold.take_started(42, |at, _| at <= 1_500);
+    let sent: Vec<_> = dns.iter().map(|held| (held.pid, held.at)).collect();
+    assert_eq!(sent, [(42, 1_400), (42, 1_402)]);
+    let keys: Vec<_> = flows.iter().map(|(key, _)| *key).collect();
+    assert_eq!(keys, [first, second, late]);
+    let (dns, flows) = hold.take_started(42, |_, _| true);
+    assert_eq!(
+        (dns.len(), flows.len()),
+        (1, 0),
+        "the later DNS event alone"
+    );
+
+    let (dns, flows) = hold.take_expired(after(1) + HOLD);
+    assert_eq!(dns.len(), 1, "PID 43's, held at the start");
+    assert_eq!(flows.len(), 1);
+    assert_eq!(flows[0].0, other);
+    let (dns, flows) = hold.take_started(43, |_, _| true);
+    assert!(dns.is_empty() && flows.is_empty());
+    let (dns, flows) = hold.take_all();
+    assert!(dns.is_empty() && flows.is_empty());
 }
 
 /// An open of a row by a process with another start key than the row's is a new socket on

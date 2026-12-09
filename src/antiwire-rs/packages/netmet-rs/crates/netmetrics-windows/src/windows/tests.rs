@@ -4,9 +4,8 @@ use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 use super::network::PreferredOwner;
 use super::network::prefer_flow_owner;
 use super::network::{
-    CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, DecodedNetwork, NetworkAttribution,
-    NetworkClass, PROCESS_REANNOUNCE, ProcessAnnouncements, bound_start_key,
-    classify_network_opcode, emit_decoded, fallback_cause, tuple_is_reversed, udp_owner,
+    CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, NetworkAttribution, NetworkClass,
+    bound_start_key, classify_network_opcode, fallback_cause, tuple_is_reversed, udp_owner,
     users_disagree,
 };
 use super::session::{
@@ -17,92 +16,11 @@ use super::*;
 use crate::owner_module::OwnedSocket;
 use ferrisetw::native::EvntraceNativeError;
 use ferrisetw::trace::{LoggingMode, TraceError};
-use netmetrics_core::{DnsCallerIdentity, FlowKey, ProcessIdentity, ProcessInfo};
+use netmetrics_core::{DnsCallerIdentity, FlowKey};
 use netmetrics_sys::BackendErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::mpsc::Receiver;
 use std::thread;
-
-#[test]
-fn a_flow_owner_identity_is_announced_once_until_it_changes_or_goes_stale() {
-    let (sink, receiver) = EventSink::channel(16);
-    let mut announced = ProcessAnnouncements::default();
-    let process = |start_ts| ProcessInfo {
-        pid: 42,
-        identity: ProcessIdentity {
-            executable: r"C:\app.exe".to_owned(),
-            name: "app.exe".to_owned(),
-            start_ts,
-            replaced: false,
-            start_key: 0,
-        },
-    };
-    let packet = |start_ts| DecodedNetwork {
-        event: BackendEvent::ProcessStopped {
-            pid: 1,
-            timestamp: 0,
-            identity: None,
-        },
-        process: Some(process(start_ts)),
-    };
-    let starts = |receiver: &Receiver<BackendEvent>| {
-        receiver
-            .try_iter()
-            .filter(|event| matches!(event, BackendEvent::ProcessStarted(_)))
-            .count()
-    };
-    for _ in 0..3 {
-        emit_decoded(&sink, packet(10), &mut announced);
-    }
-    assert_eq!(
-        starts(&receiver),
-        1,
-        "repeats of one identity are suppressed"
-    );
-    emit_decoded(&sink, packet(20), &mut announced);
-    assert_eq!(
-        starts(&receiver),
-        1,
-        "a reused PID's new identity is announced"
-    );
-
-    let earlier = Instant::now()
-        .checked_sub(PROCESS_REANNOUNCE)
-        .expect("monotonic clock past the re-announce interval");
-    announced.record(process(20), earlier);
-    emit_decoded(&sink, packet(20), &mut announced);
-    assert_eq!(starts(&receiver), 1, "a stale announcement is repeated");
-}
-
-#[test]
-fn a_rejected_announcement_is_retried_on_the_next_packet() {
-    let (sink, receiver) = EventSink::channel(0);
-    let mut announced = ProcessAnnouncements::default();
-    let process = ProcessInfo {
-        pid: 42,
-        identity: ProcessIdentity {
-            executable: r"C:\app.exe".to_owned(),
-            name: "app.exe".to_owned(),
-            start_ts: 10,
-            replaced: false,
-            start_key: 0,
-        },
-    };
-    emit_decoded(
-        &sink,
-        DecodedNetwork {
-            event: BackendEvent::ProcessStopped {
-                pid: 1,
-                timestamp: 0,
-                identity: None,
-            },
-            process: Some(process.clone()),
-        },
-        &mut announced,
-    );
-    drop(receiver);
-    assert!(announced.is_due(&process, Instant::now()));
-}
 
 #[test]
 fn ip_helper_fallback_yields_to_etw_retries_without_reannouncing_sockets() {
@@ -184,75 +102,30 @@ fn ip_helper_fallback_yields_to_etw_retries_without_reannouncing_sockets() {
 
 #[test]
 #[cfg(target_arch = "x86_64")]
-fn flow_cache_supplies_image_for_matching_payload_pid() {
-    let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
-    let key = network_key(443);
-    let now = Instant::now();
-    cache.lock().expect("cache").insert(
-        key,
-        crate::flow_owner::FlowOwner {
-            pid: 42,
-            executable: r"C:\apps\short-lived.exe".to_owned(),
-            name: "short-lived.exe".to_owned(),
-            start_ts: 9,
-            start_key: 0,
-            logged_at: 0,
-        },
-        now,
-    );
-    let snapshot = Some((42, None));
-    let PreferredOwner { owner, process, .. } = prefer_flow_owner(42, &key, snapshot, &cache, now);
-    assert_eq!(owner, snapshot);
-    let process = process.expect("captured image must remain usable with a payload PID");
-    assert_eq!(process.pid, 42);
-    assert_eq!(process.identity.executable, r"C:\apps\short-lived.exe");
-    assert_eq!(process.identity.start_ts, 9);
-    let PreferredOwner {
-        process: conflicting,
-        ..
-    } = prefer_flow_owner(42, &key, Some((7, None)), &cache, now);
-    assert!(conflicting.is_none());
-    let PreferredOwner {
-        process: expired, ..
-    } = prefer_flow_owner(42, &key, snapshot, &cache, now + Duration::from_secs(31));
-    assert!(expired.is_none());
-}
-
-#[test]
-#[cfg(target_arch = "x86_64")]
-fn flow_cache_supplies_pid_and_process_when_payload_pid_is_missing() {
+fn the_flow_cache_supplies_the_pid_when_the_payload_names_none() {
     let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
     let key = network_key(443);
     cache.lock().expect("cache").insert(
         key,
         crate::flow_owner::FlowOwner {
             pid: 42,
-            executable: r"C:\apps\browser.exe".to_owned(),
-            name: "browser.exe".to_owned(),
-            start_ts: 9,
             start_key: 0,
             logged_at: 0,
         },
         Instant::now(),
     );
     let snapshot = Some((7, None));
-    let PreferredOwner { owner, process, .. } =
-        prefer_flow_owner(0, &key, snapshot, &cache, Instant::now());
+    let PreferredOwner { owner, .. } = prefer_flow_owner(0, &key, snapshot, &cache, Instant::now());
     assert_eq!(owner.map(|(pid, _)| pid), Some(42));
-    let process = process.expect("process identity");
-    assert_eq!(process.pid, 42);
-    assert_eq!(process.identity.executable, r"C:\apps\browser.exe");
     let PreferredOwner {
         owner: payload_owner,
-        process: payload_process,
         ..
     } = prefer_flow_owner(11, &key, snapshot, &cache, Instant::now());
     assert_eq!(payload_owner.map(|(pid, _)| pid), Some(7));
-    assert!(payload_process.is_none());
 }
 
 /// The System process sends for others, so a payload naming it gives way to a user process
-/// FLOW recorded for the flow (#27).
+/// TCPIP recorded for the flow (#27).
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn a_system_payload_pid_yields_to_the_recorded_user_owner() {
@@ -263,17 +136,12 @@ fn a_system_payload_pid_yields_to_the_recorded_user_owner() {
     assert_eq!(owner, None, "nothing else names the flow");
     let browser = crate::flow_owner::FlowOwner {
         pid: 42,
-        executable: r"C:\apps\browser.exe".to_owned(),
-        name: "browser.exe".to_owned(),
-        start_ts: 9,
         start_key: 0,
         logged_at: 0,
     };
     cache.lock().expect("cache").insert(key, browser, now);
-    let PreferredOwner { owner, process, .. } =
-        prefer_flow_owner(4, &key, Some((4, None)), &cache, now);
+    let PreferredOwner { owner, .. } = prefer_flow_owner(4, &key, Some((4, None)), &cache, now);
     assert_eq!(owner.map(|(pid, _)| pid), Some(42));
-    assert_eq!(process.expect("the recorded image").pid, 42);
 }
 
 #[test]
@@ -292,9 +160,6 @@ fn a_snapshot_cookie_never_attaches_to_a_different_owner() {
         key,
         crate::flow_owner::FlowOwner {
             pid: 42,
-            executable: String::new(),
-            name: String::new(),
-            start_ts: 0,
             start_key: 0,
             logged_at: 0,
         },
@@ -305,7 +170,7 @@ fn a_snapshot_cookie_never_attaches_to_a_different_owner() {
     assert_eq!(
         owner,
         Some((42, None)),
-        "FLOW's owner keeps no foreign cookie"
+        "the recorded owner keeps no foreign cookie"
     );
     let PreferredOwner { owner, .. } =
         prefer_flow_owner(0, &key, Some((42, cookie(420))), &cache, now);
@@ -417,7 +282,7 @@ fn a_system_payload_pid_yields_to_a_user_owner() {
     );
 }
 
-/// A System owner from the snapshot or FLOW never replaces a user owner the connection
+/// A System owner from the snapshot or TCPIP never replaces a user owner the connection
 /// already has, whatever the payload (#27).
 #[test]
 fn a_system_owner_never_replaces_a_cached_user_owner() {
@@ -443,7 +308,7 @@ fn a_system_owner_never_replaces_a_cached_user_owner() {
     );
 }
 
-/// A user owner in the socket snapshot, with its cookie, wins over a System owner FLOW
+/// A user owner in the socket snapshot, with its cookie, wins over a System owner TCPIP
 /// recorded when the payload names nobody (#27).
 #[test]
 #[cfg(target_arch = "x86_64")]
@@ -453,18 +318,13 @@ fn a_snapshot_user_owner_wins_over_a_recorded_system_owner() {
     let now = Instant::now();
     let system = crate::flow_owner::FlowOwner {
         pid: 4,
-        executable: String::new(),
-        name: String::new(),
-        start_ts: 0,
         start_key: 0,
         logged_at: 0,
     };
     cache.lock().expect("cache").insert(key, system, now);
     let cookie = Some(test_cookie(key, 42, 100));
-    let PreferredOwner { owner, process, .. } =
-        prefer_flow_owner(0, &key, Some((42, cookie)), &cache, now);
+    let PreferredOwner { owner, .. } = prefer_flow_owner(0, &key, Some((42, cookie)), &cache, now);
     assert_eq!(owner, Some((42, cookie)));
-    assert!(process.is_none());
 }
 
 #[test]
@@ -1082,28 +942,22 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
         server_side.reverse(),
         crate::flow_owner::FlowOwner {
             pid: 3_128,
-            executable: r"C:\apps\client.exe".to_owned(),
-            name: "client.exe".to_owned(),
-            start_ts: 9,
             start_key: 0,
             logged_at: 0,
         },
         now,
     );
 
-    let PreferredOwner { owner, process, .. } =
-        prefer_flow_owner(0, &server_side, None, &cache, now);
+    let PreferredOwner { owner, .. } = prefer_flow_owner(0, &server_side, None, &cache, now);
     assert_eq!(owner, None, "the client does not own the server's end");
-    assert!(process.is_none());
     let table = Some((21_612, None));
     let PreferredOwner { owner, .. } = prefer_flow_owner(0, &server_side, table, &cache, now);
     assert_eq!(owner, table, "the socket table still answers for this end");
 
     // The client's own events still find the client's record.
-    let PreferredOwner { owner, process, .. } =
+    let PreferredOwner { owner, .. } =
         prefer_flow_owner(0, &server_side.reverse(), None, &cache, now);
     assert_eq!(owner, Some((3_128, None)));
-    assert!(process.is_some());
 
     // The same address at each end is local too, loopback or not.
     let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 68, 50));
@@ -1116,9 +970,6 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
         same_host.reverse(),
         crate::flow_owner::FlowOwner {
             pid: 3_128,
-            executable: r"C:\apps\client.exe".to_owned(),
-            name: "client.exe".to_owned(),
-            start_ts: 9,
             start_key: 0,
             logged_at: 0,
         },
@@ -1172,13 +1023,8 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
     for (kind, reports_restarts) in [(&PROCESS_IMAGE, false), (&DNS_CLIENT, true)] {
         let (sink, receiver) = EventSink::channel(64);
         let start = Instant::now();
-        let running = Arc::new(AtomicBool::new(false));
-        let mut slot = SideTrace::start(kind, &sink, start, Arc::clone(&running), refused);
-        let is_running = |slot: &SideTrace<FakeSession>| {
-            assert_eq!(slot.trace.is_some(), running.load(Ordering::Acquire));
-            slot.trace.is_some()
-        };
-        assert!(!is_running(&slot));
+        let mut slot = SideTrace::start(kind, &sink, start, refused);
+        assert!(!slot.is_running());
         assert_eq!(degraded(&receiver), [lost(kind.backend)], "{}", kind.label);
 
         // Retries come after 1 s, then 2 s, then 4 s, then every 5 s.
@@ -1200,7 +1046,7 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
         }
 
         slot.poll(&sink, at + second * 5, || Ok(FakeSession { ended: None }));
-        assert!(is_running(&slot));
+        assert!(slot.is_running());
         slot.poll(&sink, at + second * 60, || {
             panic!("a running trace is not restarted")
         });
@@ -1213,7 +1059,7 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
         });
         let ended = at + second * 100;
         slot.poll(&sink, ended, || panic!("no retry before the first wait"));
-        assert!(!is_running(&slot));
+        assert!(!slot.is_running());
         assert_eq!(
             degraded(&receiver),
             [DegradeReason::SourceUnavailable {
@@ -1222,7 +1068,7 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
             }]
         );
         slot.poll(&sink, ended + second, || Ok(FakeSession { ended: None }));
-        assert!(is_running(&slot));
+        assert!(slot.is_running());
     }
 }
 
@@ -1255,9 +1101,6 @@ fn an_open_carries_the_start_key_recorded_for_its_process() {
     };
     let keyed = |pid| crate::flow_owner::FlowOwner {
         pid,
-        executable: String::new(),
-        name: String::new(),
-        start_ts: 0,
         start_key: 7,
         logged_at: 1_000,
     };

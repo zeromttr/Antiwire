@@ -1,18 +1,16 @@
 //! Opting in to `WinDivert`, the third-party kernel driver the Windows backend can use.
 //!
 //! `WinDivert` is off until `enable` turns it on. While it is off, nothing is
-//! downloaded, loaded or run for it: the collector takes flow owners from kernel ETW and
-//! the socket tables alone, [`crate::endpoint_owner`] reports
-//! [`EndpointOwner::Unavailable`](crate::endpoint_owner::EndpointOwner::Unavailable), and
-//! [`crate::dns_divert::start`] refuses DNS that bypasses the stub, with the Windows
-//! Filtering Platform, where `WinDivert` would send it to the stub.
+//! downloaded, loaded or run for it, and [`crate::dns_divert::start`] refuses DNS that
+//! bypasses the stub, with the Windows Filtering Platform, where `WinDivert` would send
+//! it to the stub. The collector does not use `WinDivert`: it takes flow owners from ETW
+//! and the socket tables, whatever the switch says.
 //!
 //! It is off by default because a loaded packet-capture driver is something anti-cheat
 //! software can treat as an integrity violation: a game may refuse to start, or ban the
 //! account. Turn it on only when the user asked for it.
 //!
-//! Turning it on gives the Windows collector connect-time flow owners and lets the
-//! port-53 divert redirect. The first use downloads the official package from
+//! Turning it on lets the port-53 divert redirect. The first use downloads the official package from
 //! <https://reqrypt.org/download/WinDivert-2.2.2-A.zip> into the directory the application
 //! names: this library chooses none.
 //!
@@ -23,7 +21,6 @@
 /// Turns `WinDivert` on for this process, and names the directory its package is kept
 /// under. It is off until this is called.
 ///
-/// A running collector follows the switch within one poll: it starts its FLOW listener.
 /// A [`DnsDivert`](crate::dns_divert::DnsDivert) that is already running keeps the form it
 /// started in, so drop it and start it again after turning `WinDivert` on.
 ///
@@ -62,7 +59,6 @@ pub fn enable(package_directory: &std::path::Path) -> Result<(), String> {
 
 /// Turns `WinDivert` off for this process again.
 ///
-/// A running collector follows the switch within one poll: it closes its FLOW listener.
 /// A [`DnsDivert`](crate::dns_divert::DnsDivert) that is already running keeps the form it
 /// started in, so drop it and start it again after turning `WinDivert` off.
 ///

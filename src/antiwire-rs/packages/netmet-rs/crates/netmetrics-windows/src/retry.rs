@@ -1,27 +1,14 @@
-//! When to try again what failed for a reason that can pass: opening `WinDivert`.
+//! When to try again what failed for a reason that can pass.
 
 use std::time::{Duration, Instant};
 
-/// How long after the first failure the next attempt is made.
-pub(crate) const FIRST_RETRY: Duration = Duration::from_secs(1);
-/// The longest wait of the default schedule. An attempt can ask the package's site for the
-/// archive, so one that keeps failing asks no more than hourly.
-pub(crate) const LONGEST_RETRY: Duration = Duration::from_secs(60 * 60);
-
 /// When to try again: a first wait after the first failure, then twice as long after each
-/// further one, up to a longest wait. The default waits [`FIRST_RETRY`], then up to
-/// [`LONGEST_RETRY`].
+/// further one, up to a longest wait.
 #[derive(Debug)]
 pub(crate) struct RetrySchedule {
     at: Option<Instant>,
     delay: Duration,
     longest: Duration,
-}
-
-impl Default for RetrySchedule {
-    fn default() -> Self {
-        Self::new(FIRST_RETRY, LONGEST_RETRY)
-    }
 }
 
 impl RetrySchedule {
@@ -64,22 +51,23 @@ mod tests {
     #[test]
     fn each_failure_doubles_the_wait_up_to_the_longest() {
         let start = Instant::now();
-        let mut retry = RetrySchedule::default();
+        let (first, longest) = (Duration::from_secs(1), Duration::from_secs(60 * 60));
+        let mut retry = RetrySchedule::new(first, longest);
         assert!(!retry.due(start), "nothing is due before a failure");
 
         retry.failed(start);
         assert!(!retry.due(start));
-        assert!(retry.due(start + FIRST_RETRY));
-        assert!(!retry.due(start + FIRST_RETRY), "a due start is due once");
+        assert!(retry.due(start + first));
+        assert!(!retry.due(start + first), "a due start is due once");
 
         retry.failed(start);
-        assert!(!retry.due(start + FIRST_RETRY));
-        assert!(retry.due(start + FIRST_RETRY * 2));
+        assert!(!retry.due(start + first));
+        assert!(retry.due(start + first * 2));
 
         for _ in 0..64 {
             retry.failed(start);
         }
-        assert!(!retry.due(start + LONGEST_RETRY / 2));
-        assert!(retry.due(start + LONGEST_RETRY));
+        assert!(!retry.due(start + longest / 2));
+        assert!(retry.due(start + longest));
     }
 }

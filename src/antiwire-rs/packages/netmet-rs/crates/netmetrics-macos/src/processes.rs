@@ -41,6 +41,8 @@ pub(crate) enum Watch {
 pub(crate) struct ProcessDescription {
     /// Creation time, in Unix epoch milliseconds.
     pub(crate) start_ts: u64,
+    /// The kernel's short name for it, which its packets carry too.
+    pub(crate) name: String,
     /// Executable path, empty when it cannot be read.
     pub(crate) executable: String,
 }
@@ -116,7 +118,7 @@ impl<S: ProcessSource> Processes<S> {
     }
 
     /// Reports the process a packet named, the first time it is seen and when its name
-    /// changes. Describing one again takes the entry out, and puts back what it then is.
+    /// changes.
     pub(crate) fn saw(&mut self, pid: u32, command: &str, timestamp: u64, sink: &EventSink) {
         if self.knows(pid, command, timestamp) {
             return;
@@ -125,6 +127,34 @@ impl<S: ProcessSource> Processes<S> {
             self.saw_gone(pid, command, timestamp, sink);
             return;
         };
+        self.report(pid, command, description, timestamp, sink);
+    }
+
+    /// Reports a process the socket table lists holding a connection, the first time it is
+    /// seen and after an exec, under the name the kernel gives it: while capture is down no
+    /// packet names it. One gone by now is left to its packets, if capture saw any.
+    pub(crate) fn saw_listed(&mut self, pid: u32, timestamp: u64, sink: &EventSink) {
+        if pid == 0 || self.known.get(&pid).is_some_and(|known| !known.stale_name) {
+            return;
+        }
+        if let Some(description) = self.source.describe(pid) {
+            let name = description.name.clone();
+            self.report(pid, &name, description, timestamp, sink);
+        }
+    }
+
+    /// Reports the process `pid`, running as `description` says under the name `command`.
+    /// Describing one again takes the entry out, and puts back what it then is. A start the
+    /// queue has no room for leaves it unknown, so the next packet or listing describes it
+    /// again.
+    fn report(
+        &mut self,
+        pid: u32,
+        command: &str,
+        description: ProcessDescription,
+        timestamp: u64,
+        sink: &EventSink,
+    ) {
         self.gone.remove(&pid);
         let identity = ProcessIdentity {
             executable: description.executable,
@@ -156,7 +186,7 @@ impl<S: ProcessSource> Processes<S> {
                 self.source.watch(pid)
             }
         };
-        sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
+        let started = sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
             pid,
             identity: identity.clone(),
         }));
@@ -167,6 +197,12 @@ impl<S: ProcessSource> Processes<S> {
                 timestamp,
                 identity: Some(identity),
             });
+            return;
+        }
+        if !started {
+            if watch == Watch::Watching {
+                self.source.unwatch(pid);
+            }
             return;
         }
         let start_ts = identity.start_ts;
@@ -253,18 +289,26 @@ impl<S: ProcessSource> Processes<S> {
                     {
                         continue;
                     }
-                    sink.emit(BackendEvent::ProcessStopped {
+                    let stopped = sink.emit(BackendEvent::ProcessStopped {
                         pid,
                         timestamp,
-                        identity: self.known.remove(&pid).map(|known| known.identity),
+                        identity: Some(known.identity.clone()),
                     });
+                    if stopped {
+                        self.known.remove(&pid);
+                    } else {
+                        // Its stop is reported by the next sweep, which looks only at the
+                        // processes the kernel is not watching.
+                        known.watched = false;
+                    }
                 }
             }
         }
     }
 
     /// Reports the processes the kernel is not watching that are gone, or whose PID now
-    /// names another. With every process watched this looks at nothing.
+    /// names another: those it could not watch, and those whose exit was reported when the
+    /// queue had no room for their stop. With every process watched this looks at nothing.
     pub(crate) fn sweep(&mut self, timestamp: u64, sink: &EventSink) {
         let source = &self.source;
         self.known.retain(|pid, known, _| {
@@ -272,14 +316,13 @@ impl<S: ProcessSource> Processes<S> {
                 && source
                     .describe(*pid)
                     .is_none_or(|description| description.start_ts != known.identity.start_ts);
-            if stale {
-                sink.emit(BackendEvent::ProcessStopped {
+            // A stop the queue has no room for is reported by the next sweep.
+            !stale
+                || !sink.emit(BackendEvent::ProcessStopped {
                     pid: *pid,
                     timestamp,
                     identity: Some(known.identity.clone()),
-                });
-            }
-            !stale
+                })
         });
     }
 }
@@ -305,6 +348,7 @@ pub(crate) mod fake {
                 pid,
                 ProcessDescription {
                     start_ts,
+                    name: executable.rsplit('/').next().unwrap_or_default().to_owned(),
                     executable: executable.to_owned(),
                 },
             );
@@ -634,5 +678,78 @@ mod tests {
             summary(&events),
             [row(false, 7, "curl", "/usr/bin/curl", 500)]
         );
+    }
+
+    /// Fills `sink`'s one slot, so the next event finds no room.
+    fn fill(sink: &EventSink) {
+        assert!(sink.emit(BackendEvent::Degraded(
+            netmetrics_core::DegradeReason::BufferOverflow { dropped: 1 }
+        )));
+    }
+
+    /// A start the queue had no room for leaves the process unknown and unwatched, so its
+    /// next packet describes it again.
+    #[test]
+    fn a_start_the_queue_refused_is_reported_at_the_next_packet() {
+        let (sink, events) = EventSink::channel(1);
+        let mut source = FakeSource::default();
+        source.run(7, 500, "/usr/bin/curl");
+        let mut processes = Processes::new(source, 8);
+        fill(&sink);
+        processes.saw(7, "curl", 1_000, &sink);
+        assert!(processes.known.is_empty());
+        assert!(processes.source().watched.is_empty());
+        let _ = summary(&events);
+
+        processes.saw(7, "curl", 1_001, &sink);
+        assert_eq!(
+            summary(&events),
+            [row(true, 7, "curl", "/usr/bin/curl", 500)]
+        );
+        assert_eq!(processes.source().watched, [7]);
+    }
+
+    /// An exit the kernel reported when the queue had no room for the stop is reported by
+    /// the next sweep.
+    #[test]
+    fn a_stop_the_queue_refused_is_reported_by_the_next_sweep() {
+        let (sink, events) = EventSink::channel(1);
+        let mut source = FakeSource::default();
+        source.run(7, 500, "/usr/bin/curl");
+        let mut processes = Processes::new(source, 8);
+        processes.saw(7, "curl", 1_000, &sink);
+        let _ = summary(&events);
+        processes.source.exit(7);
+        fill(&sink);
+        processes.apply_changes(1_001, &sink);
+        assert!(summary(&events).is_empty(), "the queue had no room");
+        assert_eq!(processes.known.len(), 1);
+
+        processes.sweep(1_002, &sink);
+        assert_eq!(
+            summary(&events),
+            [row(false, 7, "curl", "/usr/bin/curl", 500)]
+        );
+        assert!(processes.known.is_empty());
+    }
+
+    /// While capture is down no packet names a process. One the socket table lists is
+    /// reported once, under the name the kernel gives it, which its packets carry too.
+    #[test]
+    fn a_process_the_socket_table_lists_is_reported_once() {
+        let (sink, events) = EventSink::channel(32);
+        let mut source = FakeSource::default();
+        source.run(7, 500, "/usr/bin/curl");
+        let mut processes = Processes::new(source, 8);
+        processes.saw_listed(7, 1_000, &sink);
+        processes.saw_listed(7, 1_001, &sink);
+        processes.saw(7, "curl", 1_002, &sink);
+        processes.saw_listed(8, 1_003, &sink);
+        processes.saw_listed(0, 1_003, &sink);
+        assert_eq!(
+            summary(&events),
+            [row(true, 7, "curl", "/usr/bin/curl", 500)]
+        );
+        assert_eq!(processes.source().watched, [7]);
     }
 }

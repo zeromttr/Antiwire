@@ -2,6 +2,7 @@
 
 use crate::processes::{ProcessChange, ProcessDescription, ProcessSource, Watch};
 use libc::c_int;
+use netmetrics_sys::c_str_lossy;
 use std::io;
 use std::mem;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -91,8 +92,10 @@ impl KernelProcesses {
 
 impl ProcessSource for KernelProcesses {
     fn describe(&self, pid: u32) -> Option<ProcessDescription> {
+        let (start_ts, name) = process_start_and_name(pid)?;
         Some(ProcessDescription {
-            start_ts: process_start_ms(pid)?,
+            start_ts,
+            name,
             executable: process_path(pid).unwrap_or_default(),
         })
     }
@@ -169,10 +172,10 @@ impl ProcessSource for KernelProcesses {
     }
 }
 
-/// When `pid` started, in Unix epoch milliseconds, or `None` once it has exited. A zombie
-/// has exited: it only waits for its parent to collect it.
+/// When `pid` started, in Unix epoch milliseconds, and its short name, `pbi_comm`, or `None`
+/// once it has exited. A zombie has exited: it only waits for its parent to collect it.
 #[expect(unsafe_code, reason = "calls proc_pidinfo")]
-fn process_start_ms(pid: u32) -> Option<u64> {
+fn process_start_and_name(pid: u32) -> Option<(u64, String)> {
     let pid = i32::try_from(pid).ok()?;
     let mut info = mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
     let size = c_int::try_from(mem::size_of::<libc::proc_bsdinfo>()).ok()?;
@@ -195,11 +198,15 @@ fn process_start_ms(pid: u32) -> Option<u64> {
     if info.pbi_status == libc::SZOMB {
         return None;
     }
-    Some(
-        info.pbi_start_tvsec
-            .saturating_mul(1_000)
-            .saturating_add(info.pbi_start_tvusec / 1_000),
-    )
+    let start_ms = info
+        .pbi_start_tvsec
+        .saturating_mul(1_000)
+        .saturating_add(info.pbi_start_tvusec / 1_000);
+    // Up to `MAXCOMLEN` bytes, ended by a NUL when shorter.
+    let name = info
+        .pbi_comm
+        .map(|byte| u8::from_ne_bytes(byte.to_ne_bytes()));
+    Some((start_ms, c_str_lossy(&name).into_owned()))
 }
 
 /// The executable `pid` is running, from `proc_pidpath`. `libproc.h` in the macOS SDK

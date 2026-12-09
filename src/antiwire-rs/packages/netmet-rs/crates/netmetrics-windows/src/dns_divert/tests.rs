@@ -4,7 +4,6 @@ use super::packet::{
     stub_for,
 };
 use super::*;
-use netmetrics_core::endpoint_owner::SocketClaim;
 use socket2::{Domain, Socket, Type};
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, UdpSocket};
@@ -210,55 +209,7 @@ fn a_query_behind_ipv6_extension_headers_is_seen_and_not_sent_on() {
 }
 
 #[test]
-fn the_flow_listener_answers_ownership_without_a_socket_table_read() {
-    use crate::endpoint_owner::{EndpointOwnerFeed, publish, tests::SERIAL, withdraw};
-
-    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-    // A port nothing on this machine holds, so the socket table would
-    // answer "not ours".
-    let free = UdpSocket::bind("0.0.0.0:0").expect("bind");
-    let port = free.local_addr().expect("port").port();
-    drop(free);
-    let view = PacketView::parse(&{
-        let mut query = udp_query();
-        query[20..22].copy_from_slice(&port.to_be_bytes());
-        query
-    })
-    .expect("query");
-    let our_pid = std::process::id();
-    assert_eq!(owned_by_us(&view, our_pid, Instant::now()), Some(false));
-
-    let feed = Arc::new(EndpointOwnerFeed::new(crate::endpoint_owner::trusted_owner));
-    publish(&feed);
-    let established = Instant::now();
-    feed.received(
-        established,
-        Some(SocketClaim {
-            protocol: Protocol::Udp,
-            endpoint: LocalEndpoint {
-                address: view.src,
-                port,
-            },
-            pid: our_pid,
-            cookie: None,
-            start_key: 0,
-        }),
-        established,
-    );
-    let sent = Instant::now();
-    feed.received(sent + Duration::from_millis(1), None, sent);
-    let owner = owned_by_us(&view, our_pid, sent);
-    withdraw(&feed);
-    assert_eq!(owner, Some(true), "the FLOW record decides");
-}
-
-/// The regression this guards: a `System` owner recorded after ours, as a
-/// reinjected packet's flow reports, made the divert drop our own `DoQ`.
-#[test]
-fn a_system_flow_owner_defers_to_the_socket_table() {
-    use crate::endpoint_owner::{EndpointOwnerFeed, SYSTEM_PID, publish, tests::SERIAL, withdraw};
-
-    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+fn the_socket_table_says_whether_a_packets_socket_is_ours() {
     let held = UdpSocket::bind("0.0.0.0:0").expect("bind");
     let port = held.local_addr().expect("port").port();
     let view = PacketView::parse(&{
@@ -268,43 +219,11 @@ fn a_system_flow_owner_defers_to_the_socket_table() {
     })
     .expect("query");
     let our_pid = std::process::id();
-    let endpoint = LocalEndpoint {
-        address: view.src,
-        port,
-    };
-
-    let feed = Arc::new(EndpointOwnerFeed::new(crate::endpoint_owner::trusted_owner));
-    publish(&feed);
-    let sent = Instant::now();
-    let established = sent.checked_sub(Duration::from_millis(10)).expect("past");
-    let echoed = sent.checked_sub(Duration::from_millis(5)).expect("past");
-    feed.received(
-        established,
-        Some(SocketClaim {
-            protocol: Protocol::Udp,
-            endpoint,
-            pid: our_pid,
-            cookie: None,
-            start_key: 0,
-        }),
-        sent,
-    );
-    feed.received(
-        echoed,
-        Some(SocketClaim {
-            protocol: Protocol::Udp,
-            endpoint,
-            pid: SYSTEM_PID,
-            cookie: None,
-            start_key: 0,
-        }),
-        sent,
-    );
-    feed.received(sent + Duration::from_millis(1), None, sent);
-    let owner = owned_by_us(&view, our_pid, sent);
-    withdraw(&feed);
+    assert_eq!(owned_by_us(&view, our_pid), Some(true));
+    assert_eq!(owned_by_us(&view, our_pid + 1), Some(false));
+    // A port nothing on this machine holds is not ours.
     drop(held);
-    assert_eq!(owner, Some(true), "the socket table names us");
+    assert_eq!(owned_by_us(&view, our_pid), Some(false));
 }
 
 #[test]
@@ -633,8 +552,7 @@ fn a_reopen_that_can_pass_is_tried_until_it_opens() {
 }
 
 /// Bypassing DNS is unfiltered while the reader is closed, so a reader that keeps failing
-/// to reopen is tried again at least once a minute, not on the hourly schedule of the
-/// FLOW listener.
+/// to reopen is tried again at least once a minute.
 #[test]
 fn a_reopen_waits_a_second_at_first_and_a_minute_at_most() {
     let mut retry = reopen_schedule();

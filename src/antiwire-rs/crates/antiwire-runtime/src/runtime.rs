@@ -206,6 +206,26 @@ impl AntiwireRuntime {
         // selected hosts blocklists load.
         self.context.services.hosts_blocklist.start();
 
+        // Before the flow tracker starts, so the first flows are enriched.
+        self.context.services.geo_database.start().await;
+
+        // Before DNS starts: the collector reports the processes already running,
+        // which names the senders of the queries the resolver blocks or answers.
+        let rx = self
+            .bridge
+            .lock()
+            .start(FLOW_EVENT_QUEUE_CAPACITY)
+            .context("netmet bridge")?;
+
+        let tracker = Arc::clone(&self.context.flow_tracker);
+        let task = tracker.spawn_supervised(
+            rx,
+            Arc::clone(&self.context.collector_health),
+            self.context.shutdown.clone(),
+        );
+        *self.flow_abort.lock() = Some(task.abort_handle());
+        *self.flow_task.lock() = Some(task);
+
         bootstrap_dns_interceptor(
             &self.context.dns_interceptor,
             self.context.services.dns.clone(),
@@ -236,8 +256,6 @@ impl AntiwireRuntime {
             Err(error) => warn!(%error, "could not apply DoH blocking"),
         }
 
-        // Before the flow tracker starts, so the first flows are enriched.
-        self.context.services.geo_database.start().await;
         if let Err(error) = self.context.services.network_mapping.start().await {
             warn!(%error, "network mapping did not start; scans and presence checks are off");
         }
@@ -255,38 +273,6 @@ impl AntiwireRuntime {
 
         let scheduler = RetentionScheduler::start(Arc::clone(&self.context.store));
         *self.retention_scheduler.lock() = Some(scheduler);
-
-        let tracker = Arc::clone(&self.context.flow_tracker);
-        let process_rundown = run_blocking("bootstrap running processes", move || {
-            tracker.bootstrap_running_processes()
-        })
-        .await?;
-        info!(
-            enumerated = process_rundown.enumerated,
-            seeded = process_rundown.seeded,
-            "seeded process identities from startup rundown"
-        );
-        if process_rundown.enumerated > 0 && process_rundown.seeded == 0 {
-            warn!(
-                "startup process rundown seeded nothing; early flows will resolve \
-                 without lifecycle evidence until their processes re-resolve"
-            );
-        }
-
-        let rx = self
-            .bridge
-            .lock()
-            .start(FLOW_EVENT_QUEUE_CAPACITY)
-            .context("netmet bridge")?;
-
-        let tracker = Arc::clone(&self.context.flow_tracker);
-        let task = tracker.spawn_supervised(
-            rx,
-            Arc::clone(&self.context.collector_health),
-            self.context.shutdown.clone(),
-        );
-        *self.flow_abort.lock() = Some(task.abort_handle());
-        *self.flow_task.lock() = Some(task);
         Ok(())
     }
 

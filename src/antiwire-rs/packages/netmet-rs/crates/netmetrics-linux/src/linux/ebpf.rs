@@ -19,8 +19,10 @@ use std::time::{Duration, Instant};
 
 mod probes;
 mod processes;
+mod reported_owners;
 use probes::{CapabilityMatrix, attach_probes, loader_error};
 use processes::Processes;
+use reported_owners::ReportedOwners;
 
 const RING_DRAIN_BUDGET: usize = 1_024;
 /// Longest wait for ring data before the stop flag is checked again.
@@ -157,7 +159,11 @@ fn passes(error: &(dyn Error + 'static)) -> bool {
 /// It starts by reconciling `listing`, which holds what the procfs fallback last listed when
 /// it ran: a connection the fallback announced is not announced again, one that has gone is
 /// closed, and the rest close as any connection does on eBPF. The processes the fallback
-/// reported are kept current from then on.
+/// reported are kept current from then on, and swept at once: one that exited before the
+/// probes were attached has no exit record to come.
+///
+/// The process table is swept again whenever the ring lost records or the queue had no
+/// room for a lifecycle event, either of which may have been an exit or a stop.
 pub(super) fn read(
     probes: Probes,
     listing: &mut ProcfsListing,
@@ -178,7 +184,10 @@ pub(super) fn read(
         listing.take_processes(),
         !capabilities.needs_process_sweep(),
     );
+    processes.sweep(sink);
     let mut next_process_sweep = Instant::now();
+    let mut lifecycle_lost = sink.lifecycle_dropped();
+    let mut reported_owners = ReportedOwners::default();
     let mut reported_decode_error = false;
     let mut reported_send_context_loss = false;
     let mut next_diagnostic_poll = Instant::now();
@@ -222,7 +231,7 @@ pub(super) fn read(
                 record_owner(owners, &record, clock);
             }
             if let Some(event) = record.backend_event(clock.unix_ms) {
-                sink.emit(event);
+                reported_owners.emit(event, sink);
             }
         }
         if capabilities.needs_process_sweep() && Instant::now() >= next_process_sweep {
@@ -237,9 +246,12 @@ pub(super) fn read(
             if !reported_send_context_loss {
                 reported_send_context_loss = report_send_context_loss(&diagnostics, sink);
             }
-            if report_lost_records(&lost_records, &mut lost, sink) {
+            let ring_lost = report_lost_records(&lost_records, &mut lost, sink);
+            let queue_lost = sink.lifecycle_dropped();
+            if ring_lost || queue_lost != lifecycle_lost {
                 processes.sweep(sink);
             }
+            lifecycle_lost = queue_lost;
             next_diagnostic_poll = Instant::now() + Duration::from_secs(1);
         }
         if received == 0 {

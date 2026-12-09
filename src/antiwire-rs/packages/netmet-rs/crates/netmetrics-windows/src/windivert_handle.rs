@@ -214,7 +214,7 @@ impl Divert {
     /// held to the length of `packet`: a count is never taken for more bytes than there
     /// are.
     ///
-    /// An empty `packet` receives the event only, as at the FLOW layer. Returns `None`
+    /// An empty `packet` receives the event only. Returns `None`
     /// once the handle has been shut down or fails.
     pub(crate) fn recv(&self, packet: &mut [u8], address: &mut DivertAddress) -> Option<usize> {
         let (buffer, len) = if packet.is_empty() {

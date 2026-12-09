@@ -31,8 +31,8 @@ pub struct AttributionStats {
     /// Times a flow named for one process with its PID was renamed for the process that
     /// had the PID when it opened.
     pub generation_corrected: u64,
-    /// Kernel events whose own user PID differed from the user owner the flow listener
-    /// recorded for their flow (Windows only).
+    /// Kernel events whose own user PID differed from the user owner TCPIP recorded for
+    /// their flow (Windows only).
     pub user_pid_disagreements: u64,
     /// Owner records dropped because their time could not be placed on the lookup clock
     /// (Linux and macOS; on Windows, TCPIP's UDP binds and closes, and the kernel events
@@ -98,6 +98,10 @@ pub struct AttributionStats {
     /// bind's owner stays until a newer bind on the address or 120 seconds without a lookup
     /// (Windows only). Counted by event.
     pub udp_bound_closes_unbound: u64,
+    /// Lifecycle events a backend emitted that the collector's queue had no room for: a
+    /// flow's opening or close, a process's start or stop, or a report. Byte counts are not
+    /// among them; every event lost is in [`crate::DegradeReason::BufferOverflow`].
+    pub lifecycle_events_lost: u64,
     /// The longest a flow or DNS event was held before its owner settled or the limit ran
     /// out, in milliseconds (Windows only). A maximum, not a count.
     pub max_hold_ms: u64,
@@ -159,6 +163,8 @@ pub struct AttributionCounters {
     pub udp_closes_unbound: AtomicU64,
     /// See [`AttributionStats::udp_bound_closes_unbound`].
     pub udp_bound_closes_unbound: AtomicU64,
+    /// See [`AttributionStats::lifecycle_events_lost`].
+    pub lifecycle_events_lost: AtomicU64,
     max_hold_ms: AtomicU64,
 }
 
@@ -207,6 +213,7 @@ impl AttributionCounters {
             udp_bind_flushes: AtomicU64::new(0),
             udp_closes_unbound: AtomicU64::new(0),
             udp_bound_closes_unbound: AtomicU64::new(0),
+            lifecycle_events_lost: AtomicU64::new(0),
             max_hold_ms: AtomicU64::new(0),
         }
     }
@@ -272,6 +279,7 @@ impl AttributionCounters {
             udp_bind_flushes: load(&self.udp_bind_flushes),
             udp_closes_unbound: load(&self.udp_closes_unbound),
             udp_bound_closes_unbound: load(&self.udp_bound_closes_unbound),
+            lifecycle_events_lost: load(&self.lifecycle_events_lost),
             max_hold_ms: load(&self.max_hold_ms),
         }
     }

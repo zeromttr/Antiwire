@@ -529,9 +529,6 @@ impl OwnerFeed {
         .canonical();
         let recorded = FlowOwner {
             pid: owner.pid,
-            executable: String::new(),
-            name: String::new(),
-            start_ts: 0,
             start_key: owner.start_key,
             logged_at,
         };
@@ -679,7 +676,7 @@ impl<T: SideSession> TcpipSource<T> {
         start: impl FnOnce() -> Result<T, BackendError>,
     ) -> Self {
         Self {
-            trace: Some(SideTrace::start(&TCPIP, sink, now, Arc::default(), start)),
+            trace: Some(SideTrace::start(&TCPIP, sink, now, start)),
             self_test: SelfTest::new(Arc::clone(&readers.watch), self_test_wait),
             readers,
             self_test_wait,
@@ -718,18 +715,18 @@ impl<T: SideSession> TcpipSource<T> {
     ) {
         let Some(trace) = self.trace.as_mut() else {
             if self.retry.due(now) {
-                self.trace = Some(SideTrace::start(&TCPIP, sink, now, Arc::default(), start));
+                self.trace = Some(SideTrace::start(&TCPIP, sink, now, start));
                 self.self_test =
                     SelfTest::new(Arc::clone(&self.readers.watch), self.self_test_wait);
             }
             return;
         };
-        if !trace.running.load(Ordering::Acquire) {
+        if !trace.is_running() {
             self.stop_until_retry(now);
             return;
         }
         trace.poll(sink, now, start);
-        match self.self_test.poll(trace.running.load(Ordering::Acquire)) {
+        match self.self_test.poll(trace.is_running()) {
             Some(Ok(())) => {
                 self.retry = self_test_retry();
                 self.readers.feed.owners.start_reading();

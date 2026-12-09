@@ -9,12 +9,17 @@
 mod rundll32;
 mod svchost;
 
+use std::time::Duration;
+
+use antiwire_tuning::{HOST_LABEL_CACHE_CAP, HOST_LABEL_CACHE_TTL_MS};
+use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 
 use super::path::{
     has_path_separators, is_synthetic_path, is_system_host_binary, path_ends_with_ignore_ascii_case,
 };
-use super::{start_ts_compatible, ResolvedIdentity};
+use super::ResolvedIdentity;
+use netmetrics_core::PROCESS_CLOCK_SKEW_MS;
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -71,7 +76,11 @@ impl Host {
         Self {
             file,
             label,
-            cache: super::cache::identity_cache(),
+            cache: Cache::builder()
+                .max_capacity(HOST_LABEL_CACHE_CAP)
+                .time_to_live(Duration::from_millis(HOST_LABEL_CACHE_TTL_MS))
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
             #[cfg(test)]
             queries: AtomicU64::new(0),
         }
@@ -87,9 +96,7 @@ impl Host {
 
     fn disambiguate(&self, pid: u32, identity: ResolvedIdentity) -> ResolvedIdentity {
         // Only a real image path can be checked against the Windows directory. A
-        // placeholder keeps its identity: looking the PID up again here would skip
-        // the creation-time check the resolver already applied, and could label a
-        // recycled PID's new occupant.
+        // placeholder keeps its identity.
         if !has_path_separators(&identity.path) || is_synthetic_path(&identity.path) {
             return identity;
         }
@@ -103,7 +110,7 @@ impl Host {
 
     fn cached(&self, pid: u32, start_ts: u64) -> Option<ResolvedIdentity> {
         let cached = self.cache.get(&pid)?;
-        if start_ts_compatible(cached.start_ts, Some(start_ts)) {
+        if same_process(cached.start_ts, start_ts) {
             return Some(cached);
         }
         // The PID was recycled onto a new process; the label belongs to the
@@ -140,6 +147,13 @@ impl Host {
     }
 }
 
+/// Whether creation times `held` and `asked` can be one process's. Times from different
+/// sources may differ by the skew netmet allows, and zero means unknown, which is never a
+/// mismatch.
+fn same_process(held: u64, asked: u64) -> bool {
+    held == 0 || asked == 0 || held.abs_diff(asked) < PROCESS_CLOCK_SKEW_MS
+}
+
 /// The identity of one workload inside a host. The `exe::label` path keeps the
 /// executable recoverable for icon lookup, and `label (host.exe)` names the
 /// row. Both are stored, so changing either renames existing applications.
@@ -155,6 +169,14 @@ fn hosted_identity(plain: &ResolvedIdentity, file: &str, label: &str) -> Resolve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creation_times_a_second_apart_are_two_processes() {
+        assert!(same_process(1_000, 1_500));
+        assert!(!same_process(1_000, 2_000));
+        assert!(same_process(0, 2_000), "unknown is no mismatch");
+        assert!(same_process(1_000, 0), "unknown is no mismatch");
+    }
 
     fn identity(path: &str, name: &str) -> ResolvedIdentity {
         ResolvedIdentity {

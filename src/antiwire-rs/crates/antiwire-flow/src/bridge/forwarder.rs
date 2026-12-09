@@ -71,7 +71,6 @@ impl Queue {
             FlowEvent::Opened(key, _) | FlowEvent::Closed(key, _) => {
                 self.merge.remove(key);
             }
-            FlowEvent::ProcessStarted(_) | FlowEvent::ProcessStopped { .. } => self.merge.clear(),
             _ => {}
         }
         if self.order.len() >= self.capacity {
@@ -291,13 +290,13 @@ mod tests {
         let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
         let mut queue = Queue::new(2);
         assert!(queue.push(bytes(1)).is_none());
-        assert!(queue
-            .push(FlowEvent::ProcessStopped {
-                pid: 42,
-                stop_ts: 1,
-            })
-            .is_none());
-        // A lifecycle barrier ends merging, so these bytes need a slot.
+        let closed = FlowMeta {
+            owner: owner(42, None),
+            open_ts: 0,
+            cookie: None,
+        };
+        assert!(queue.push(FlowEvent::Closed(key(), closed)).is_none());
+        // The flow's close ends merging into its bytes, so these need a slot.
         assert!(matches!(queue.push(bytes(2)), Some(FlowEvent::Bytes(..))));
         assert!(matches!(
             queue.push(FlowEvent::ProcessStopped {

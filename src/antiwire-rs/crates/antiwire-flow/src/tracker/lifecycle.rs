@@ -1,19 +1,16 @@
 //! Flow lifecycle: event intake, the receive loop, open/byte/close handling, and the supervised task.
 
-use super::attribution::SocketTables;
 use super::attribution::{
-    application_identity, attributable_process_start_ts, closed_owner_kind,
-    identity_upgrade_acceptable, is_unknown_attribution, needs_socket_attribution, replaces_system,
-    same_owner, should_upgrade_cookie, touch_unknown_state,
+    application_identity, attributable_process_start_ts, closed_owner_kind, is_unknown_attribution,
+    should_upgrade_cookie, takes_owner,
 };
 use super::persistence::protocol_label;
 use super::FlowTracker;
-use super::{ActiveFlow, AttributionLookup, NameLookup, CLOSED_APP_BYTES_CAP, RECEIVE_BATCH_LIMIT};
+use super::{ActiveFlow, NameLookup, CLOSED_APP_BYTES_CAP, RECEIVE_BATCH_LIMIT};
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
 use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
-use crate::system_services;
 use crate::timestamps::{from_unix_ms, unix_ms};
 use crate::Result;
 use antiwire_events::CollectorHealth;
@@ -26,7 +23,6 @@ use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, SocketCook
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio::time::{self as tokio_time, Instant as TokioInstant};
@@ -39,14 +35,6 @@ impl<S: FlowStore> FlowTracker<S> {
             FlowEvent::Bytes(key, delta) => self.on_bytes(*key, *delta),
             FlowEvent::Finishing(key) => self.on_finishing(*key),
             FlowEvent::Closed(key, meta) => self.on_closed(*key, meta),
-            FlowEvent::ProcessStarted(info) => {
-                self.refresh_active_flows_for_pid(info.pid, info.identity.start_ts);
-                self.recover_closed_identities(info);
-                self.recover_closed_unstarted(info.pid);
-            }
-            // A stop completes what is known of a process that exited before
-            // its connections were looked at: its start and stop now bracket them.
-            FlowEvent::ProcessStopped { pid, .. } => self.recover_closed_unstarted(*pid),
             FlowEvent::Degraded { reason } => self.on_degraded(reason),
             FlowEvent::Restored { source } => self.on_restored(source),
             _ => {}
@@ -56,7 +44,7 @@ impl<S: FlowStore> FlowTracker<S> {
     /// Drives the tracker until the event channel closes, flushing on a coalescing
     /// deadline, a periodic timer, and a maintenance tick.
     ///
-    /// Store writes and OS socket-table enumeration are dispatched to the blocking pool,
+    /// Store writes and the idle sweep's socket-table read are dispatched to the blocking pool,
     /// so a slow `SQLite` transaction cannot park an async runtime worker.
     ///
     /// Flush failures are reported through collector health and retried rather than
@@ -92,9 +80,9 @@ impl<S: FlowStore> FlowTracker<S> {
                     if event_count == 0 {
                         break;
                     }
-                    // Event handling resolves processes, walks the OS socket table, and
-                    // writes application sightings; running the batch on the blocking
-                    // pool keeps all of that off the async worker.
+                    // Event handling names service hosts and writes application
+                    // sightings; running the batch on the blocking pool keeps that off
+                    // the async worker.
                     let batch = std::mem::take(&mut events);
                     let handled = self
                         .offload_blocking(move |tracker| {
@@ -171,12 +159,7 @@ impl<S: FlowStore> FlowTracker<S> {
         .expect("final flow tracker flush panicked")
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "supersede, cap-evict, adopt, and insert must stay in one place to keep their ordering auditable"
-    )]
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
-        let observed = Instant::now();
         let owner_pid = ReportedOwner::of(&meta.owner).pid;
         // Native resolution runs before taking the lifecycle gate. Creation and
         // supersession then exclude only active-flow transaction checkpoints, so
@@ -188,7 +171,7 @@ impl<S: FlowStore> FlowTracker<S> {
                 app_id,
                 app_path,
                 app_name,
-                start_ts,
+                ..
             },
             incoming_start_ts,
         ) = self.incoming_application(&resolved_key, meta);
@@ -199,90 +182,29 @@ impl<S: FlowStore> FlowTracker<S> {
         // the previous flow first so the two never share byte totals or attribution.
         if let Some(superseded) = self.take_superseded_flow(&resolved_key, meta.cookie) {
             retired.push((resolved_key, superseded));
-            self.port_pid_cache.lock().forget(&resolved_key);
         }
 
-        let mut adopted_pid = false;
         {
             let mut active = self.active.lock();
             if let Some(flow) = active.get_mut(&resolved_key) {
-                // A known non-zero PID is sticky: a later open carrying a different PID is a
-                // different socket reusing the tuple, not a correction. Mirrors `FlowTable`,
-                // with its exception for the System process (see `replaces_system`).
-                let from_system = replaces_system(flow.pid, owner_pid);
-                if owner_pid > 0 && (flow.pid == 0 || from_system) {
+                // netmet names an open flow again when it learns its owner better, so
+                // the flow takes the owner this open names.
+                if takes_owner(flow.pid, owner_pid) {
                     flow.pid = owner_pid;
                     flow.process_start_ts = incoming_start_ts;
-                    adopted_pid = true;
-                }
-                if from_system {
                     flow.app_id = app_id;
-                    flow.app_path.clone_from(&app_path);
-                    flow.app_name.clone_from(&app_name);
+                    flow.app_path = app_path;
+                    flow.app_name = app_name;
                 }
                 if should_upgrade_cookie(flow.cookie, meta.cookie) {
                     flow.cookie = meta.cookie;
                 }
                 flow.last_seen = now;
-                // Another process's open names another socket on the tuple: its
-                // identity is not this flow's.
-                if same_owner(flow.pid, owner_pid)
-                    && !app_path.is_empty()
-                    && !app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
-                {
-                    // An ownerless System inference is late evidence for an unknown
-                    // flow, never a downgrade: a stale duplicate open (e.g. after a
-                    // backend restart re-emits opens without PIDs) must not rewind
-                    // a resolved owner back to System.
-                    let displaces_named = !system_services::has_owner_evidence(meta)
-                        && system_services::is_system_identity(&app_path, &app_name)
-                        && !is_unknown_attribution(flow);
-                    if !displaces_named {
-                        // Adopt only same-instance evidence: when both sides carry
-                        // a creation timestamp they must agree, or a recycled
-                        // PID's new occupant would rename the previous instance's
-                        // flow. Missing timestamps learn rather than block.
-                        let incoming_ts = incoming_start_ts;
-                        let placeholder_upgrade =
-                            process_resolver::is_recoverable_placeholder(&flow.app_path)
-                                && (!process_resolver::is_synthetic_path(&app_path)
-                                    || system_services::is_system_identity(&app_path, &app_name));
-                        let same_instance = if placeholder_upgrade {
-                            start_ts > 0
-                                && flow.process_start_ts.is_some_and(|known| {
-                                    process_resolver::start_ts_compatible(start_ts, Some(known))
-                                })
-                        } else {
-                            match (flow.process_start_ts, incoming_ts) {
-                                (Some(known), Some(incoming)) => {
-                                    process_resolver::start_ts_compatible(known, Some(incoming))
-                                }
-                                _ => true,
-                            }
-                        };
-                        if same_instance {
-                            flow.app_id = app_id;
-                            flow.app_path = app_path;
-                            flow.app_name = app_name;
-                            if flow.process_start_ts.is_none() {
-                                flow.process_start_ts = incoming_ts;
-                            }
-                        }
-                    }
-                }
-                Self::mark_lookup_resolved(flow);
-                touch_unknown_state(flow);
                 drop(active);
-                if adopted_pid {
-                    self.port_pid_cache
-                        .lock()
-                        .remember(&resolved_key, owner_pid);
-                }
                 drop(lifecycle);
                 for (key, flow) in retired {
-                    self.finalize_and_queue_log(key, flow, None);
+                    self.finalize_and_queue_log(key, flow);
                 }
-                self.refresh_active_attribution(&resolved_key, false, None);
                 return;
             }
         }
@@ -302,10 +224,9 @@ impl<S: FlowStore> FlowTracker<S> {
         };
         if let Some((evicted_key, flow)) = evicted {
             retired.push((evicted_key, flow));
-            self.port_pid_cache.lock().forget(&evicted_key);
         }
 
-        let mut flow = ActiveFlow {
+        let flow = ActiveFlow {
             conn_id: self.next_conn_id.fetch_add(1, Ordering::Relaxed),
             open_pid: owner_pid,
             app_id,
@@ -326,13 +247,6 @@ impl<S: FlowStore> FlowTracker<S> {
             persisted_domain: String::new(),
             name_lookup: NameLookup::default(),
             traffic_template: None,
-            unknown_since: None,
-            unknown_socket_lookup_done: false,
-            socket_lookup_attempts: 0,
-            next_socket_lookup: None,
-            identity_lookup_attempts: 0,
-            attribution_lookup: AttributionLookup::Idle,
-            next_identity_retry: None,
             cookie: meta.cookie,
             process_start_ts: incoming_start_ts,
             open_ts: meta.open_ts,
@@ -341,31 +255,10 @@ impl<S: FlowStore> FlowTracker<S> {
             heard_at: now,
             last_seen: now,
         };
-        touch_unknown_state(&mut flow);
-        let needs_initial_socket_lookup = needs_socket_attribution(&flow);
         self.active.lock().insert(resolved_key, flow);
-
-        if owner_pid > 0 {
-            self.port_pid_cache
-                .lock()
-                .remember(&resolved_key, owner_pid);
-        }
         drop(lifecycle);
         for (key, flow) in retired {
-            self.finalize_and_queue_log(key, flow, None);
-        }
-        self.refresh_active_attribution(&resolved_key, false, None);
-        // The pass above may have found a cached or recorded owner.
-        let needs_initial_socket_lookup = needs_initial_socket_lookup
-            && self
-                .active
-                .lock()
-                .get(&resolved_key)
-                .is_some_and(needs_socket_attribution);
-        if needs_initial_socket_lookup {
-            // The socket was open when this handler began.
-            let tables = SocketTables::since(observed);
-            self.refresh_active_attribution(&resolved_key, true, Some(&tables));
+            self.finalize_and_queue_log(key, flow);
         }
     }
 
@@ -391,7 +284,7 @@ impl<S: FlowStore> FlowTracker<S> {
     pub(super) fn on_bytes(&self, key: FlowKey, delta: ByteDelta) {
         let resolved_key = self.ensure_active_flow(key);
         let now = OffsetDateTime::now_utc();
-        let (conn_id, refresh, mut template) = {
+        let template = {
             let mut active = self.active.lock();
             let Some(flow) = active.get_mut(&resolved_key) else {
                 return;
@@ -399,26 +292,8 @@ impl<S: FlowStore> FlowTracker<S> {
             flow.bytes_sent = flow.bytes_sent.saturating_add(delta.sent);
             flow.bytes_received = flow.bytes_received.saturating_add(delta.received);
             flow.last_seen = now;
-            let refresh = is_unknown_attribution(flow);
-            (
-                flow.conn_id,
-                refresh,
-                if refresh {
-                    None
-                } else {
-                    self.byte_template(flow, &resolved_key)
-                },
-            )
+            self.byte_template(flow, &resolved_key)
         };
-        if refresh {
-            self.refresh_active_attribution(&resolved_key, false, None);
-            template = self
-                .active
-                .lock()
-                .get_mut(&resolved_key)
-                .filter(|flow| flow.conn_id == conn_id)
-                .and_then(|flow| self.byte_template(flow, &resolved_key));
-        }
         // Publishing and protobuf construction never hold the active-flow mutex.
         if let Some(processor) = &self.processor {
             if let Some(template) = template {
@@ -492,6 +367,7 @@ impl<S: FlowStore> FlowTracker<S> {
             }
             key
         };
+        self.inferred_opens.fetch_add(1, Ordering::Relaxed);
         // An inferred open has no cookie: absent is the only honest value here, and it also
         // guarantees this path can never look like a socket change.
         self.on_opened(
@@ -521,42 +397,14 @@ impl<S: FlowStore> FlowTracker<S> {
             let Some(flow) = self.active.lock().remove(&resolved_key) else {
                 return;
             };
-            self.port_pid_cache.lock().forget(&resolved_key);
             (resolved_key, flow)
         };
-        let flow = self.maybe_reresolve_flow(flow, &resolved_key, meta);
-        self.finalize_and_queue_log(resolved_key, flow, None);
+        let flow = self.take_closing_owner(flow, &resolved_key, meta);
+        self.finalize_and_queue_log(resolved_key, flow);
     }
 
     /// Finalizes a completed flow and queues its connection log.
-    ///
-    /// `socket_snapshot` is a capture shared by the surrounding eviction batch, when
-    /// one was already taken. Known flows never consult it — or capture a new one:
-    /// enumerating the whole OS socket table on every close, idle eviction, cap
-    /// eviction, and cookie supersession was pure waste for attributed flows.
-    pub(super) fn finalize_and_queue_log(
-        &self,
-        key: FlowKey,
-        mut flow: ActiveFlow,
-        socket_tables: Option<&SocketTables>,
-    ) {
-        // This flow has left the active map; an older speculative lookup can
-        // no longer merge into it. Close-time recovery owns this local value.
-        flow.attribution_lookup = AttributionLookup::Idle;
-        if needs_socket_attribution(&flow) && !flow.unknown_socket_lookup_done {
-            self.maybe_attempt_port_cache_attribution(&mut flow, &key);
-        }
-        if needs_socket_attribution(&flow) && !flow.unknown_socket_lookup_done {
-            let own;
-            let tables = if let Some(tables) = socket_tables {
-                tables
-            } else {
-                own = SocketTables::after(flow.last_seen);
-                &own
-            };
-            let snapshot = self.socket_table(tables, key.protocol);
-            self.maybe_attempt_socket_attribution(&mut flow, &key, snapshot, true);
-        }
+    pub(super) fn finalize_and_queue_log(&self, key: FlowKey, mut flow: ActiveFlow) {
         self.normalize_active_flow(&mut flow);
         self.record_closed_bytes(&flow);
         // The close was observed now: stamp it so the final delta and the close
@@ -565,16 +413,6 @@ impl<S: FlowStore> FlowTracker<S> {
         self.closed_owners[closed_owner_kind(&flow.app_path, &flow.app_name)]
             .fetch_add(1, Ordering::Relaxed);
         self.queue_log(key, &flow, true);
-        // A named placeholder may yet get its path, and a connection whose
-        // process had exited before it could be asked may yet get its process:
-        // the lifecycle events for either can arrive after the close.
-        if process_resolver::is_recoverable_placeholder(&flow.app_path)
-            || (flow.pid != 0 && is_unknown_attribution(&flow))
-        {
-            self.closed_identities
-                .lock()
-                .remember(key, flow, Instant::now());
-        }
     }
 
     /// The application `meta` names for the flow at `key`, with its name normalized, and the
@@ -611,125 +449,35 @@ impl<S: FlowStore> FlowTracker<S> {
         (application, incoming_start_ts)
     }
 
-    /// Re-attempts PID resolution at flow close when open-time attribution failed.
-    ///
-    /// Unknown rows and the path placeholder both get this final
-    /// chance. Placeholder upgrades keep the strict same-instance rule: an
-    /// authoritative path plus matching process creation evidence, so a
-    /// recycled PID observed only by the socket table cannot rename the flow.
-    pub(super) fn maybe_reresolve_flow(
+    /// Gives the flow the owner its close names: netmet closes a flow with the owner it
+    /// ended with. A close that repeats the process the flow is named for is not resolved
+    /// again.
+    pub(super) fn take_closing_owner(
         &self,
         mut flow: ActiveFlow,
         key: &FlowKey,
         meta: &FlowMeta,
     ) -> ActiveFlow {
-        flow.attribution_lookup = AttributionLookup::Idle;
         let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        if replaces_system(flow.pid, owner_pid) {
-            let (application, start_ts) = self.incoming_application(key, meta);
-            flow.pid = owner_pid;
-            flow.process_start_ts = start_ts;
-            flow.app_id = application.app_id;
-            flow.app_path = application.app_path;
-            flow.app_name = application.app_name;
+        if !takes_owner(flow.pid, owner_pid) {
             return flow;
         }
-        let placeholder = process_resolver::is_recoverable_placeholder(&flow.app_path);
-        if !placeholder
-            && !flow
-                .app_name
-                .eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
-            && flow.app_id > 0
+        let named = flow.app_id > 0
+            && !is_unknown_attribution(&flow)
+            && !process_resolver::is_recoverable_placeholder(&flow.app_path);
+        if named
+            && flow.pid == owner_pid
+            && flow.process_start_ts == attributable_process_start_ts(meta)
         {
             return flow;
         }
-
-        if !same_owner(flow.pid, owner_pid) {
-            return flow;
-        }
-        if flow.pid != 0 && owner_pid == 0 {
-            self.try_refresh_attribution(&mut flow, key, true);
-            return flow;
-        }
-        let incoming_ts = attributable_process_start_ts(meta);
-        if let (Some(known), Some(incoming)) = (flow.process_start_ts, incoming_ts) {
-            if !process_resolver::start_ts_compatible(known, Some(incoming)) {
-                return flow;
-            }
-        }
-        if placeholder {
-            if flow.process_start_ts.is_none() {
-                return flow;
-            }
-            if incoming_ts.is_none() {
-                // Untimestamped close metadata cannot prove ownership. Query
-                // using the original instance's timestamp instead.
-                self.try_refresh_attribution(&mut flow, key, true);
-                return flow;
-            }
-        }
-
-        let Some(processor) = &self.processor else {
-            return flow;
-        };
-
-        let ResolvedApplication {
-            app_id,
-            app_path,
-            app_name,
-            start_ts,
-        } = processor.resolve_flow_app(key, meta);
-        if placeholder {
-            if start_ts == 0
-                || !process_resolver::start_ts_compatible(start_ts, flow.process_start_ts)
-            {
-                return flow;
-            }
-            // A verified System fold is the one placeholder upgrade that needs
-            // no real path: the allowlist match is the proof of ownership.
-            if !identity_upgrade_acceptable(true, &app_path, &app_name)
-                && !system_services::is_system_identity(&app_path, &app_name)
-            {
-                return flow;
-            }
-        } else if app_path.is_empty()
-            || app_name.eq_ignore_ascii_case(process_resolver::UNKNOWN_APP_NAME)
-        {
-            if flow.pid != 0 || owner_pid == 0 || !is_unknown_attribution(&flow) {
-                return flow;
-            }
-            // The close is the first to say which process had the connection,
-            // and that process cannot be named now. Who it was is kept all the
-            // same: its lifecycle events can name it after the close, and the
-            // row is found again by this PID.
-            flow.pid = owner_pid;
-            flow.process_start_ts = attributable_process_start_ts(meta);
-            if app_id > 0 {
-                // It had an owner, so the row says why that owner is unknown.
-                flow.app_id = app_id;
-                flow.app_path = app_path;
-                flow.app_name = app_name;
-            }
-            return flow;
-        }
-
-        let pid = if flow.pid == 0 && owner_pid > 0 {
-            owner_pid
-        } else {
-            flow.pid
-        };
-        let process_start_ts = flow
-            .process_start_ts
-            .or_else(|| attributable_process_start_ts(meta))
-            .or_else(|| (pid > 0 && start_ts > 0).then_some(start_ts));
-        ActiveFlow {
-            app_id,
-            app_path,
-            app_name,
-            pid,
-            process_start_ts,
-            ..flow
-        }
+        let (application, start_ts) = self.incoming_application(key, meta);
+        flow.pid = owner_pid;
+        flow.process_start_ts = start_ts;
+        flow.app_id = application.app_id;
+        flow.app_path = application.app_path;
+        flow.app_name = application.app_name;
+        flow
     }
 }
 
@@ -818,7 +566,7 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
 
     /// Runs one unit of blocking tracker work on the blocking pool.
     ///
-    /// A flush writes `SQLite`, and the active-flow pass can walk the host's whole
+    /// A flush writes `SQLite`, and the idle sweep can read the host's whole TCP
     /// socket table; running either inline parks an async runtime worker for the
     /// duration. Serialization stays with the tracker's own locks, so dispatching to
     /// the blocking pool cannot interleave a flush with a close.

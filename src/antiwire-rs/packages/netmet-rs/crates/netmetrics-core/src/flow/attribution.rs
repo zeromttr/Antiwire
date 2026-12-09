@@ -355,7 +355,7 @@ impl FlowTable {
     /// key, unless the table shows that process stopped before the flow opened (the key is
     /// then an earlier socket's), when it gets its PID alone. Two exceptions keep what the
     /// flow knows. A flow already named for the process with its key keeps that name once
-    /// the table no longer holds the key: the process was dropped, as one is a minute after
+    /// the table no longer holds the key: the process was dropped, as one is some time after
     /// it stops, and a later process of the PID says nothing of it. And a key the table
     /// cannot match ([`StartKeyMatch::Keyless`] or [`StartKeyMatch::Unknown`]) changes
     /// nothing when the table knows no process of `pid` at the flow's time at all and does

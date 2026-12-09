@@ -80,34 +80,13 @@ impl AppIdResolver {
         self
     }
 
-    /// The process evidence this resolver draws on, which lifecycle events feed.
+    /// The process identities this resolver draws on, which lifecycle events feed.
+    ///
+    /// Naming an owner through them touches no applications table: a caller that
+    /// may fold a flow into `System` does so before [`Self::application_for`] mints
+    /// the owner's row and its new-application alert.
     pub(crate) fn processes(&self) -> &ProcessIdentities {
         &self.processes
-    }
-
-    /// Returns `(app_id, app_path, app_name)`. `app_id` is zero when resolution fails.
-    pub(crate) fn resolve_pid(
-        &self,
-        pid: u32,
-        meta_path: Option<&str>,
-        meta_name: Option<&str>,
-        meta_start_ts: Option<u64>,
-    ) -> (i32, String, String) {
-        self.resolve_pid_identity(pid, meta_path, meta_name, meta_start_ts)
-            .into_parts()
-    }
-
-    pub(crate) fn resolve_pid_identity(
-        &self,
-        pid: u32,
-        meta_path: Option<&str>,
-        meta_name: Option<&str>,
-        meta_start_ts: Option<u64>,
-    ) -> ResolvedApplication {
-        let identity = self
-            .processes
-            .resolve(pid, meta_path, meta_name, meta_start_ts);
-        self.application_for(identity)
     }
 
     /// The application row for an already resolved identity, created on first
@@ -123,22 +102,6 @@ impl AppIdResolver {
             app_name: identity.name,
             start_ts: identity.start_ts,
         }
-    }
-
-    /// Resolves the executable identity without touching the applications table.
-    ///
-    /// Used to test allowlist membership before deciding whether a flow folds
-    /// into `System`: a verified fold must not mint the service's application
-    /// row (or its new-application alert) on the way there.
-    pub(crate) fn peek_identity(
-        &self,
-        pid: u32,
-        meta_path: Option<&str>,
-        meta_name: Option<&str>,
-        meta_start_ts: Option<u64>,
-    ) -> ResolvedIdentity {
-        self.processes
-            .resolve(pid, meta_path, meta_name, meta_start_ts)
     }
 
     /// Returns `(app_id, app_path, app_name)` for a flow with no observed owner.
@@ -918,18 +881,5 @@ mod tests {
         let event = events.recv().await.expect("new app event");
         assert!(!event.message.contains('\n'));
         assert!(!event.message.contains('\u{0}'));
-    }
-
-    #[test]
-    fn prefers_flow_meta_process_path() {
-        let expected_path = if cfg!(windows) {
-            r"C:\Windows\System32\curl.exe"
-        } else {
-            "/usr/bin/curl"
-        };
-        let identity =
-            ProcessIdentities::new().resolve(0, Some(expected_path), Some("curl.exe"), None);
-        assert_eq!(identity.path, expected_path);
-        assert_eq!(identity.name, "curl.exe");
     }
 }

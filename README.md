@@ -35,10 +35,15 @@ Antiwire is at version `0.1.0` and under active development.
 
 | Platform | Monitoring | Firewall | Rules on applications | DNS redirection |
 | --- | --- | --- | --- | --- |
-| Windows x64 | ETW (falls back to IP Helper). With WinDivert turned on, also the app that opened each connection, as it opens | Windows Firewall (falls back to WFP) | Yes | WinDivert, once you turn it on. Without it, such queries can be blocked (WFP), also once you turn that on |
+| Windows x64 | ETW (falls back to IP Helper) | Windows Firewall (falls back to WFP) | Yes | WinDivert, once you turn it on. Without it, such queries can be blocked (WFP), also once you turn that on |
 | Windows ARM64 | ETW (falls back to IP Helper) | Windows Firewall (falls back to WFP) | Yes | None. Such queries can be blocked (WFP), once you turn that on |
 | Linux | eBPF (falls back to procfs) | nftables (falls back to iptables) | No | nftables (falls back to iptables) |
 | macOS | PKTAP | PF | No | PF |
+
+On Windows, naming the app behind each connection works best on Windows 11 24H2 and
+Windows Server 2025, or later: there Windows reports which process opened each connection.
+Earlier versions are supported, but they more often show a connection without its app, or
+with the wrong one when a process ID was reused, mostly for programs that run only briefly.
 
 DNS redirection sends DNS queries that try to skip Antiwire's resolver back through it. On Linux
 that covers every program, those running as root included; on macOS programs running as root are
@@ -66,12 +71,11 @@ A rule on an address never covers this computer's own loopback range (`127.0.0.0
 `::1`), so blocking a wide range such as `0.0.0.0/0` does not cut programs off from services
 on the same machine, Antiwire's resolver among them.
 
-WinDivert is a third-party Windows driver, and Antiwire does not use it unless you turn it
-on, in Settings under "DNS & privacy". Anti-cheat software may treat the driver as an integrity
+WinDivert is a third-party Windows driver. Antiwire uses it for DNS redirection only, and
+not unless you turn it on, in Settings under "DNS & privacy". Anti-cheat software may treat the driver as an integrity
 violation: a game may refuse to run, or ban the account. While it is off, Antiwire neither
-downloads nor loads it. Which app opened a connection then comes from ETW and the socket tables
-alone, and DNS sent straight to another resolver is not redirected (the adapters still point
-at Antiwire's resolver); it can be blocked instead, as above. Turning WinDivert on downloads the
+downloads nor loads it, and DNS sent straight to another resolver is not redirected (the
+adapters still point at Antiwire's resolver); it can be blocked instead, as above. Turning WinDivert on downloads the
 driver from the WinDivert website. After you turn it off again, Windows keeps the driver loaded
 until the computer restarts.
 
@@ -274,7 +278,7 @@ These are the only connections Antiwire makes to the internet.
 
 | What | Where to | What is sent | Why |
 | --- | --- | --- | --- |
-| WinDivert download (Windows x64 only) | `reqrypt.org` | Nothing | Downloads the official signed driver once, checks its hash, and keeps it locally. A download that fails is tried again, at intervals that grow to an hour, until one succeeds or you turn WinDivert off |
+| WinDivert download (Windows x64 only) | `reqrypt.org` | Nothing | Downloads the official signed driver once, checks its hash, and keeps it locally. A download that fails is tried again the next time DNS redirection starts: when Antiwire starts, or when you change its DNS settings |
 | Blocklists | The list's host (GitHub, jsDelivr, GitLab, or the URL you add) | Nothing | Downloads ad, tracker, and malware block lists, daily by default |
 | GeoIP | `cdn.jsdelivr.net` | Nothing | Downloads a country/city database about every 90 days. Lookups then happen locally |
 | Newly registered domain blocking | IANA and each domain's registry (RDAP or WHOIS) | Registered domain names (`example.com` for `www.example.com`) | Looks up when each domain was registered and blocks those younger than the age you pick (1 week to 3 months). Dates are cached for a day |

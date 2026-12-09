@@ -2,19 +2,21 @@
 
 use super::FlowTracker;
 use crate::store::FlowStore;
-use antiwire_tuning::FLOW_ATTRIBUTION_REPORT_INTERVAL;
-use netmetrics_core::{AttributionStats, DegradeReason};
+use antiwire_events::CollectorHealth;
+use antiwire_tuning::{FLOW_ATTRIBUTION_REPORT_INTERVAL, FLOW_EVENT_LAG_REPORT};
+use netmetrics_core::{AttributionStats, ClockLag, DegradeReason};
 use std::time::Instant;
 
 /// When attribution was last reported at info level, and the counts it showed.
 ///
 /// Maintenance runs every few seconds; the report comes at most once per
 /// [`FLOW_ATTRIBUTION_REPORT_INTERVAL`], and only when flows went unowned, the owner
-/// sources disagreed or owner records were dropped since the last one.
+/// sources disagreed, or owner records or process lifecycle events were dropped since the
+/// last one.
 #[derive(Default)]
 pub(super) struct AttributionReport {
     reported_at: Option<Instant>,
-    counts: [u64; 5],
+    counts: [u64; 6],
 }
 
 impl AttributionReport {
@@ -26,6 +28,7 @@ impl AttributionReport {
             stats.flows_unknown_outside_namespace,
             stats.user_pid_disagreements,
             stats.clock_drops,
+            stats.lifecycle_events_lost,
         ];
         let rested = self
             .reported_at
@@ -39,15 +42,30 @@ impl AttributionReport {
     }
 }
 
+/// Tells `health` whether the collector's source delivers its events late, by the latest
+/// `lag` it measured: the smallest gap between an event and its delivery over a minute, so
+/// one slow event does not count, and a minute in which every event was late does.
+///
+/// It measures the source alone (Windows kernel ETW; elsewhere nothing is measured and
+/// nothing is reported), not the queues between it and the tracker, and it measures only
+/// while events arrive: a report stays until a later minute's events are on time.
+fn report_event_lag(health: &CollectorHealth, lag: &ClockLag) {
+    let limit_ms = i64::try_from(FLOW_EVENT_LAG_REPORT.as_millis()).unwrap_or(i64::MAX);
+    match lag.latest_ms.filter(|latest_ms| *latest_ms >= limit_ms) {
+        Some(latest_ms) => {
+            tracing::warn!(latest_ms, "network events are arriving late");
+            health.mark_events_delayed(
+                "Network events are reaching Antiwire late. Recent connections appear after a                  delay, and some may show no application until it catches up.",
+            );
+        }
+        None => health.clear_events_delayed(),
+    }
+}
+
 impl<S: FlowStore> FlowTracker<S> {
     /// Logs identity telemetry at debug level, so the rate of unresolved
-    /// processes can be measured before another recovery source is added.
+    /// processes can be measured, and reports events that arrive late.
     pub(super) fn log_identity_telemetry(&self) {
-        let recovery = self.identity_recovery_stats();
-        let resolution = self
-            .processor
-            .as_ref()
-            .map(|processor| processor.processes().resolution_stats());
         let closed_owners = self.closed_owner_stats();
         let attribution = netmetrics::attribution_stats();
         let system_folds = self
@@ -55,9 +73,8 @@ impl<S: FlowStore> FlowTracker<S> {
             .as_ref()
             .map(|processor| processor.system_attribution_stats());
         tracing::debug!(
-            ?recovery,
-            ?resolution,
             ?closed_owners,
+            inferred_opens = self.inferred_opens(),
             ?attribution,
             ?system_folds,
             "flow identity telemetry"
@@ -80,6 +97,9 @@ impl<S: FlowStore> FlowTracker<S> {
                 windows = lag.windows,
                 "event clock lag"
             );
+        }
+        if let Some(health) = &self.collector_health {
+            report_event_lag(health, &lag);
         }
         if let Some(processor) = &self.processor {
             let domains = processor.domain_lookup_stats();
@@ -195,10 +215,33 @@ pub(super) fn degradation_key(reason: &DegradeReason) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::AttributionReport;
+    use super::{report_event_lag, AttributionReport};
+    use antiwire_events::CollectorHealth;
     use antiwire_tuning::FLOW_ATTRIBUTION_REPORT_INTERVAL;
-    use netmetrics_core::AttributionStats;
+    use netmetrics_core::{AttributionStats, ClockLag};
     use std::time::Instant;
+
+    /// A source with no measurement (every host but Windows) reports nothing; one whose
+    /// events all came late for a minute is reported until a minute's events are on time.
+    #[test]
+    fn late_events_are_reported_until_they_are_on_time_again() {
+        let health = CollectorHealth::default();
+        let measured = |latest_ms| ClockLag {
+            latest_ms: Some(latest_ms),
+            baseline_ms: Some(3),
+            windows: 2,
+        };
+
+        report_event_lag(&health, &ClockLag::default());
+        report_event_lag(&health, &measured(9_999));
+        assert_eq!(health.detail(), "");
+
+        report_event_lag(&health, &measured(98_000));
+        assert!(health.detail().contains("late"), "{}", health.detail());
+
+        report_event_lag(&health, &measured(4));
+        assert_eq!(health.detail(), "");
+    }
 
     #[test]
     fn attribution_is_reported_once_a_minute_and_only_when_its_failures_changed() {
@@ -228,6 +271,7 @@ mod tests {
             |stats: &mut AttributionStats| stats.flows_unknown_fallback_mode += 1,
             |stats: &mut AttributionStats| stats.flows_unknown_outside_namespace += 1,
             |stats: &mut AttributionStats| stats.user_pid_disagreements += 1,
+            |stats: &mut AttributionStats| stats.lifecycle_events_lost += 1,
         ] {
             failure(&mut stats);
             let at = report.reported_at.unwrap() + FLOW_ATTRIBUTION_REPORT_INTERVAL;

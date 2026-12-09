@@ -32,6 +32,9 @@ pub struct CollectorHealth {
     /// Why the collector is polling socket snapshots instead of its native source, if it is.
     /// Cleared when the native source is back.
     fallback: Mutex<Option<String>>,
+    /// Why the collector's events are arriving late, if they are. Cleared when they are
+    /// on time again.
+    delayed: Mutex<Option<String>>,
     /// Why local persistence is failing, if it is. Cleared on recovery.
     store: Mutex<Option<String>>,
     /// Why recorded events are being shed, if they are. Kept apart from `store` so the
@@ -99,6 +102,22 @@ impl CollectorHealth {
         *self.fallback.lock() = None;
     }
 
+    /// Records that the collector's source is delivering its events late.
+    ///
+    /// Nothing is lost while it lasts, but what the dashboard shows is behind: connections
+    /// appear late, and one whose process has long exited may go unnamed.
+    pub fn mark_events_delayed(&self, detail: impl Into<String>) {
+        let mut current = self.delayed.lock();
+        if current.is_none() {
+            *current = Some(detail.into());
+        }
+    }
+
+    /// Clears a delay report once events arrive on time again.
+    pub fn clear_events_delayed(&self) {
+        *self.delayed.lock() = None;
+    }
+
     /// Records that observed traffic cannot be written to the local database.
     ///
     /// Separate from the collector's faults so that [`Self::clear_store_unavailable`] cannot
@@ -159,13 +178,14 @@ impl CollectorHealth {
     /// A stopped tracker leads, then a stalled one: nothing downstream of either can run
     /// while they last. The collector's faults are next, a missing privilege first: the user
     /// can act on it, and it is the cause of the fallback that usually follows it. All of
-    /// those outrank a store or shed fault, which usually clear themselves.
-    fn by_priority(&self) -> [&Mutex<Option<String>>; 6] {
+    /// those outrank late events and a store or shed fault, which usually clear themselves.
+    fn by_priority(&self) -> [&Mutex<Option<String>>; 7] {
         [
             &self.tracker,
             &self.stalled,
             &self.elevation,
             &self.fallback,
+            &self.delayed,
             &self.store,
             &self.shed,
         ]
@@ -316,6 +336,23 @@ mod tests {
 
         assert!(!health.byte_accounting_available());
         assert_eq!(health.detail(), "flow recording stopped");
+    }
+
+    /// Late events are reported while they last, behind a fault of the collector itself.
+    #[test]
+    fn late_events_are_reported_and_cleared_when_on_time_again() {
+        let health = CollectorHealth::default();
+        health.mark_events_delayed("events are arriving late");
+        assert!(!health.byte_accounting_available());
+        assert_eq!(health.detail(), "events are arriving late");
+
+        health.mark_snapshot_fallback("snapshot only");
+        assert_eq!(health.detail(), "snapshot only");
+
+        health.clear_snapshot_fallback();
+        health.clear_events_delayed();
+        assert!(health.byte_accounting_available());
+        assert_eq!(health.detail(), "");
     }
 
     /// A shed report is a degradation the user has to see, and it clears independently.

@@ -8,11 +8,9 @@ use netmetrics_core::{FlowKey, FlowMeta};
 
 use super::{FlowProcessor, ReportedOwner};
 use crate::app_resolver::ResolvedApplication;
-use crate::process_resolver;
 use crate::sanitize;
 use crate::system_services::{
-    self, AttributionOutcome, FoldEvidence, Impersonation, OwnerEvidence, SystemAttributionStats,
-    SystemService,
+    self, AttributionOutcome, Impersonation, OwnerEvidence, SystemAttributionStats, SystemService,
 };
 
 /// Maximum executable-path characters kept in an impersonation alert. The
@@ -40,11 +38,9 @@ impl FlowProcessor {
     /// Resolves an application and its process creation time, folding recognized
     /// OS-originated traffic into the canonical `System` identity first.
     ///
-    /// Ownerless system-service signatures never trigger identity work: matching by
-    /// flow key alone avoids the socket-table, `OpenProcess`, and SCM lookups that
-    /// unattributable flows would otherwise burn. A resolvable, non-allowlisted owner
-    /// is never replaced; at most an impersonation signal is raised. The daemon's own
-    /// PID is always resolved normally.
+    /// A flow nothing names an owner for is never folded: a wire shape alone names no
+    /// application. A named, non-allowlisted owner is never replaced; at most an
+    /// impersonation signal is raised. The daemon's own PID is always resolved normally.
     pub(crate) fn resolve_flow_app(&self, key: &FlowKey, meta: &FlowMeta) -> ResolvedApplication {
         self.resolve_flow_app_identity_inner(
             SYSTEM_ATTRIBUTION_ENABLED,
@@ -73,68 +69,34 @@ impl FlowProcessor {
             note(AttributionOutcome::NoRule);
             return self.resolve_app(meta);
         }
-        let owner = ReportedOwner::of(&meta.owner);
-        if !system_services::has_owner_evidence(meta) {
-            // Ownerless fast path: no resolution work at all. A socket cookie
-            // without a PID is preserved on the flow for session splitting but
-            // cannot attribute: the collector only attaches cookies alongside a
-            // resolved owner.
-            return if let system_services::SystemVerdict::FoldSystem { .. } =
-                profile.classify(key, OwnerEvidence::None)
-            {
-                note(AttributionOutcome::FoldedOwnerless);
-                self.app_resolver.resolved_system_identity(0)
-            } else {
-                note(AttributionOutcome::NoRule);
-                self.resolve_app(meta)
-            };
-        }
-        if owner.pid == std::process::id() {
-            // The daemon's own sockets keep daemon attribution, always.
+        let pid = ReportedOwner::of(&meta.owner).pid;
+        if pid == 0 || pid == std::process::id() {
+            // No owner, so nothing to verify; and the daemon's own sockets keep
+            // daemon attribution, always.
             note(AttributionOutcome::NoRule);
             return self.resolve_app(meta);
         }
-        // Peek without store side effects: a verified fold must not mint the
-        // service's application row (or its NEW_APP alert) on the way to
-        // `System`. Only the non-folding path below records a sighting.
-        let process_resolver::ResolvedIdentity {
-            path: peek_path,
-            name: peek_name,
-            start_ts: peek_start_ts,
-        } = self
-            .app_resolver
-            .peek_identity(owner.pid, owner.path, owner.name, owner.start_ts);
-        if matches!(
-            profile.classify(key, OwnerEvidence::from_identity(&peek_path, &peek_name)),
-            system_services::SystemVerdict::FoldSystem {
-                evidence: FoldEvidence::VerifiedService,
-                ..
-            }
-        ) {
+        // Classify before the application row is made: a verified fold must not
+        // mint the service's row (or its NEW_APP alert) on the way to `System`.
+        let identity = self.app_resolver.processes().identity_of(&meta.owner);
+        let verdict = profile.classify(
+            key,
+            OwnerEvidence::from_identity(&identity.path, &identity.name),
+        );
+        if matches!(verdict, system_services::SystemVerdict::FoldSystem { .. }) {
             note(AttributionOutcome::FoldedVerified);
-            return self.app_resolver.resolved_system_identity(peek_start_ts);
+            return self
+                .app_resolver
+                .resolved_system_identity(identity.start_ts);
         }
-        let resolved = self.resolve_app(meta);
+        let resolved = self.app_resolver.application_for(identity);
         if system_services::is_system_identity(&resolved.app_path, &resolved.app_name) {
             // Already the System identity (e.g. PID 4): nothing to fold and no
             // rule to apply. Counted as matched above, nothing further.
             note(AttributionOutcome::NoRule);
             return resolved;
         }
-        let evidence = OwnerEvidence::from_identity(&resolved.app_path, &resolved.app_name);
-        match profile.classify(key, evidence) {
-            system_services::SystemVerdict::FoldSystem {
-                evidence: FoldEvidence::VerifiedService,
-                ..
-            } => {
-                // Reached only when the peek missed but the recorded sighting
-                // verified — a process boundary crossed between the two
-                // back-to-back resolutions. The row was already minted, so this
-                // fold corrects the record without hiding the sighting.
-                note(AttributionOutcome::FoldedVerified);
-                self.app_resolver
-                    .resolved_system_identity(resolved.start_ts)
-            }
+        match verdict {
             system_services::SystemVerdict::KeepOwner {
                 service,
                 impersonation: Impersonation::Alert,
@@ -142,20 +104,14 @@ impl FlowProcessor {
                 if self.maybe_publish_impersonation(service, &resolved, key) {
                     note(AttributionOutcome::ImpersonationAlert);
                 }
-                resolved
             }
             system_services::SystemVerdict::KeepOwner {
                 impersonation: Impersonation::Watch,
                 ..
-            } => {
-                note(AttributionOutcome::ImpersonationWatch);
-                resolved
-            }
-            _ => {
-                note(AttributionOutcome::NoRule);
-                resolved
-            }
+            } => note(AttributionOutcome::ImpersonationWatch),
+            _ => note(AttributionOutcome::NoRule),
         }
+        resolved
     }
 
     #[cfg(test)]

@@ -1,10 +1,9 @@
 //! Windows kernel ETW backend.
 //!
-//! `WinDivert` (connect-time flow owners, and sending DNS that bypasses the resolver back
-//! to it) is off until the application turns it on with [`enable_windivert`]: until then
-//! nothing downloads, installs, or loads it. The collector then runs on ETW and the
-//! socket tables alone, and bypassing DNS is refused with the Windows Filtering Platform,
-//! which needs no driver. Turning it on names the directory its package is kept under;
+//! `WinDivert` (sending DNS that bypasses the resolver back to it) is off until the application turns it on with [`enable_windivert`]: until then
+//! nothing downloads, installs, or loads it, and bypassing DNS is refused with the Windows
+//! Filtering Platform, which needs no driver. The collector never uses it: it runs on ETW
+//! and the socket tables. Turning it on names the directory its package is kept under;
 //! this crate chooses none.
 //!
 //! `WinDivert` is compiled only for `x86_64`. The official 2.2.2 package ships no ARM64
@@ -13,24 +12,19 @@
 //! The crate is empty on any other target.
 #![cfg(windows)]
 
+mod device_path;
+#[cfg(target_arch = "x86_64")]
 mod divert_error;
 mod dns_block;
 mod dns_bypass;
 #[cfg(target_arch = "x86_64")]
 mod dns_divert;
-#[cfg(target_arch = "x86_64")]
-mod endpoint_owner;
 mod filetime;
 mod flow_owner;
 mod owner_module;
 mod process_image;
 mod retry;
 mod session_names;
-#[cfg(target_arch = "x86_64")]
-mod windivert;
-#[cfg(not(target_arch = "x86_64"))]
-#[path = "windivert_unavailable.rs"]
-mod windivert;
 #[cfg(target_arch = "x86_64")]
 mod windivert_handle;
 mod windivert_opt_in;

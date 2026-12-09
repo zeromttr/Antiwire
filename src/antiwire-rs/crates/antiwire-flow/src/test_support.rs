@@ -1,8 +1,6 @@
-//! Test fixtures and thread-local native query/allocation probes.
+//! Test fixtures and the thread-local allocation probe.
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-#[cfg(windows)]
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};
@@ -32,14 +30,13 @@ pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
 }
 
 /// A PID no process can have on any OS: a multiple of four, as Windows PIDs are, above
-/// Windows' handle-table range, Linux's 4 194 304 and macOS's 99 999. A live lookup of it
-/// always fails, so what a test seeded for it is all that names it.
+/// Windows' handle-table range, Linux's 4 194 304 and macOS's 99 999. What a test seeded
+/// for it is all that names it.
 pub const NO_SUCH_PID: u32 = u32::MAX - 3;
 
-/// Seeds `resolver` with a process on [`NO_SUCH_PID`] that ran this host's system DNS
-/// resolver and has exited, so the PID names that resolver by its path. Returns the
-/// resolver's name.
-pub fn seed_exited_system_resolver(resolver: &AppIdResolver) -> &'static str {
+/// Seeds `resolver` with a process on [`NO_SUCH_PID`] that runs this host's system DNS
+/// resolver, so the PID names that resolver by its path. Returns the resolver's name.
+pub fn seed_system_resolver(resolver: &AppIdResolver) -> &'static str {
     #[cfg(windows)]
     let (path, name) = (
         format!(
@@ -52,10 +49,27 @@ pub fn seed_exited_system_resolver(resolver: &AppIdResolver) -> &'static str {
     let (path, name) = ("/usr/sbin/dnsmasq".to_owned(), "dnsmasq");
     #[cfg(target_os = "macos")]
     let (path, name) = ("/usr/sbin/mDNSResponder".to_owned(), "mDNSResponder");
-    let processes = resolver.processes();
-    processes.process_started(NO_SUCH_PID, &path, name, 1);
-    processes.process_stopped(NO_SUCH_PID);
+    resolver.processes().started(NO_SUCH_PID, &path, name, 1);
     name
+}
+
+/// Where an executable named `stem` would be on this system. Only an absolute
+/// location names an executable, and what is absolute differs by system.
+pub fn app_path(stem: &str) -> String {
+    if cfg!(windows) {
+        format!(r"C:\apps\{stem}.exe")
+    } else {
+        format!("/apps/{stem}.exe")
+    }
+}
+
+/// Tells `resolver` of this test process, as netmet reports every running process.
+pub fn seed_own_process(resolver: &AppIdResolver) {
+    let path = std::env::current_exe().expect("test executable");
+    let name = path.file_name().expect("name").to_string_lossy();
+    resolver
+        .processes()
+        .started(std::process::id(), &path.to_string_lossy(), &name, 0);
 }
 
 pub struct Fixture {
@@ -104,13 +118,8 @@ pub fn processor(f: &Fixture, traffic: TrafficStreamingHub) -> Arc<FlowProcessor
     ))
 }
 
-#[cfg(windows)]
-type NativeProbe = (&'static str, Box<dyn FnOnce()>);
-
 thread_local! {
     static ALLOCS: Cell<Option<[usize; 5]>> = const { Cell::new(None) };
-    #[cfg(windows)]
-    static NATIVE_PROBE: RefCell<Option<NativeProbe>> = const { RefCell::new(None) };
 }
 
 struct CountingAllocator;
@@ -159,24 +168,4 @@ pub fn allocations(name_len: usize, path_len: usize, work: impl FnOnce()) -> [us
     work();
     let counts = ALLOCS.with(|state| state.replace(None).unwrap());
     [counts[2], counts[3], counts[4]]
-}
-
-#[cfg(windows)]
-pub fn install_native_probe(query: &'static str, probe: impl FnOnce() + 'static) {
-    NATIVE_PROBE.with(|state| *state.borrow_mut() = Some((query, Box::new(probe))));
-}
-
-#[cfg(windows)]
-pub fn native_probe(query: &str) {
-    let probe = NATIVE_PROBE.with(|state| {
-        let mut slot = state.borrow_mut();
-        if slot.as_ref().is_some_and(|(target, _)| *target == query) {
-            slot.take()
-        } else {
-            None
-        }
-    });
-    if let Some((_, probe)) = probe {
-        probe();
-    }
 }
