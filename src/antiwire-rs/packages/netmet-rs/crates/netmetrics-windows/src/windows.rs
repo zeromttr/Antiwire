@@ -117,6 +117,7 @@ impl Backend for WindowsBackend {
         let mut next_cookie_poll = Instant::now();
         let mut reported_cookie_error = false;
         let mut next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
+        let mut resync = process_trace::Resync::new(sink.lifecycle_dropped());
         while !stop.is_stop_requested() {
             process_trace.poll(&sink, Instant::now(), start_process);
             if let Some(tcpip) = tcpip.as_mut() {
@@ -156,12 +157,18 @@ impl Backend for WindowsBackend {
             }
             if Instant::now() >= next_loss_poll {
                 kernel_trace.report_losses(&sink);
-                process_trace.report_losses(&sink);
+                let process_lost = process_trace.report_losses(&sink);
                 if let Some(trace) = dns_trace.as_mut() {
                     trace.report_losses(&sink);
                 }
                 if let Some(tcpip) = tcpip.as_mut() {
                     tcpip.report_losses(&sink);
+                }
+                // A trace that is down is asked for its rundown when it starts again.
+                if resync.due(sink.lifecycle_dropped(), process_lost, Instant::now())
+                    && process_trace.is_running()
+                {
+                    process_trace::request_rundown(names.process(), &sink);
                 }
                 next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
             }
@@ -336,7 +343,7 @@ fn start_or_poll_ip_helper<T>(
     let mut ip_helper = IpHelperFallback::default();
     loop {
         if let Some(native) = start(!fallback.is_active()) {
-            fallback.native_started(sink);
+            fallback.native_started(sink, stop);
             return Ok(Some((native, ip_helper)));
         }
         match fallback.run(sink, stop, poll_interval, NATIVE_RETRY_INTERVAL, || {

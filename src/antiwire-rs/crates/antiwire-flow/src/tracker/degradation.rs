@@ -11,11 +11,12 @@ use std::time::Instant;
 ///
 /// Maintenance runs every few seconds; the report comes at most once per
 /// [`FLOW_ATTRIBUTION_REPORT_INTERVAL`], and only when flows went unowned, the owner
-/// sources disagreed or owner records were dropped since the last one.
+/// sources disagreed, or owner records or process lifecycle events were dropped since the
+/// last one.
 #[derive(Default)]
 pub(super) struct AttributionReport {
     reported_at: Option<Instant>,
-    counts: [u64; 5],
+    counts: [u64; 6],
 }
 
 impl AttributionReport {
@@ -27,6 +28,7 @@ impl AttributionReport {
             stats.flows_unknown_outside_namespace,
             stats.user_pid_disagreements,
             stats.clock_drops,
+            stats.lifecycle_events_lost,
         ];
         let rested = self
             .reported_at
@@ -269,6 +271,7 @@ mod tests {
             |stats: &mut AttributionStats| stats.flows_unknown_fallback_mode += 1,
             |stats: &mut AttributionStats| stats.flows_unknown_outside_namespace += 1,
             |stats: &mut AttributionStats| stats.user_pid_disagreements += 1,
+            |stats: &mut AttributionStats| stats.lifecycle_events_lost += 1,
         ] {
             failure(&mut stats);
             let at = report.reported_at.unwrap() + FLOW_ATTRIBUTION_REPORT_INTERVAL;
