@@ -9,7 +9,7 @@
 //! release newer than the one installed.
 //!
 //! Each channel has its own feed: the stable one is GitHub's `latest` release,
-//! which skips prereleases, and the others are fixed `channel-{name}` releases
+//! which skips prereleases, and the others are fixed `feed-{name}` releases
 //! whose manifests CI replaces with the newest release of that channel.
 
 use semver::Version;

@@ -66,13 +66,16 @@ impl Trust {
     ///
     /// The stable feed is GitHub's `latest` redirect, which goes to the newest
     /// non-prerelease, non-draft release and is what daemons from before
-    /// channels read. The other feeds are fixed `channel-{name}` releases,
+    /// channels read. The other feeds are fixed `feed-{name}` releases,
     /// whose manifests CI replaces with those of the channel's newest release.
+    /// Versions 0.1.1 and 0.1.2-beta.1 read `channel-{name}`, a name GitHub
+    /// no longer lets this repository use, so they are offered stable
+    /// releases only.
     #[must_use]
     pub fn feed_url(&self, channel: Channel, asset: &str) -> String {
         match channel {
             Channel::Stable => format!("{}/latest/download/{asset}", self.releases_url),
-            other => format!("{}/download/channel-{other}/{asset}", self.releases_url),
+            other => format!("{}/download/feed-{other}/{asset}", self.releases_url),
         }
     }
 
@@ -186,11 +189,11 @@ mod tests {
         );
         assert_eq!(
             trust.feed_url(Channel::Beta, MANIFEST_ASSET),
-            "https://github.com/example/antiwire/releases/download/channel-beta/manifest.json"
+            "https://github.com/example/antiwire/releases/download/feed-beta/manifest.json"
         );
         assert_eq!(
             trust.feed_url(Channel::Nightly, PACKAGE_MANIFEST_ASSET),
-            "https://github.com/example/antiwire/releases/download/channel-nightly/manifest-linux.json"
+            "https://github.com/example/antiwire/releases/download/feed-nightly/manifest-linux.json"
         );
     }
 }

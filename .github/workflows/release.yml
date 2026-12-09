@@ -25,9 +25,17 @@ name: Release
 # picks the channel. vX.Y.Z is stable, vX.Y.Z-beta.N and vX.Y.Z-rc.N are beta, and
 # vX.Y.Z-nightly.DATE.RUN is nightly (nightly.yml tags and calls this workflow). Any other
 # prerelease label is refused in `prepare`. Stable daemons read GitHub's `latest` release,
-# which skips prereleases. Each other channel has a fixed `channel-beta` / `channel-nightly`
+# which skips prereleases. Each other channel has a fixed `feed-beta` / `feed-nightly`
 # prerelease whose manifests `channel-feed` replaces with the channel's newest release. A
 # daemon reads the feeds of its channel and every more stable one and takes the newest.
+#
+# A feed has to stay writable, and this workflow never creates one. While the repository's
+# immutable releases setting is on, GitHub locks a release's assets when it is published and
+# never lets its tag name be used again once the release is deleted: `channel-beta`, the
+# beta feed's first name, was lost that way. A release published while the setting is off
+# stays writable after it is turned back on. So to add a feed, turn the setting off
+# (Settings → General → Releases), create the `feed-<channel>` prerelease by hand, and turn
+# it back on.
 on:
   push:
     tags:
@@ -677,7 +685,7 @@ jobs:
       contents: write
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      FEED: channel-${{ needs.prepare.outputs.channel }}
+      FEED: feed-${{ needs.prepare.outputs.channel }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Checkout
@@ -688,12 +696,9 @@ jobs:
       - name: Update the channel feed
         run: |
           set -euo pipefail
-          if ! gh release view "$FEED" >/dev/null 2>&1; then
-            gh release create "$FEED" \
-              --prerelease \
-              --target "$GITHUB_SHA" \
-              --title "Antiwire ${FEED#channel-} channel" \
-              --notes "Update feed for the ${FEED#channel-} channel. Its manifests are the newest ${FEED#channel-} release's; the release files are on that release. Do not download from here."
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$FEED" --jq .immutable)" != "false" ]; then
+            echo "::error::The $FEED release is missing or immutable, so it cannot be updated. See the top of release.yml."
+            exit 1
           fi
 
           CURRENT=""
