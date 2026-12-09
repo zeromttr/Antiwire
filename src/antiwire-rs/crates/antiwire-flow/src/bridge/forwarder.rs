@@ -9,6 +9,10 @@
 //! cannot account for. The forwarding thread then sends each batch to the
 //! tracker in queue order and waits for channel room, so one queue holds
 //! everything the tracker has not taken yet.
+//!
+//! Stopping the collector does not wait for the tracker. The bridge lifts the
+//! queue's limit first ([`QueueLimit`]), so the collector's last events are
+//! queued past the capacity, and reach the tracker in order as it drains.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -32,6 +36,9 @@ struct Queue {
     capacity: usize,
     /// Times the collector has had to wait for room, for throttled warnings.
     full_waits: u64,
+    /// Whether a full queue makes the collector wait. Lifted as the collector
+    /// stops, so its last events are queued past the capacity.
+    limited: bool,
     closed: bool,
 }
 
@@ -44,12 +51,14 @@ impl Queue {
             next_id: 0,
             capacity,
             full_waits: 0,
+            limited: true,
             closed: false,
         }
     }
 
-    /// Queues `event`, or hands it back when the queue is full and it needs a
-    /// slot of its own. Once the queue is closed, events are discarded.
+    /// Queues `event`, or hands it back when the queue is full, its limit
+    /// holds, and the event needs a slot of its own. Once the queue is closed,
+    /// events are discarded.
     fn push(&mut self, event: FlowEvent) -> Option<FlowEvent> {
         if self.closed {
             return None;
@@ -73,7 +82,7 @@ impl Queue {
             }
             _ => {}
         }
-        if self.order.len() >= self.capacity {
+        if self.limited && self.order.len() >= self.capacity {
             return Some(event);
         }
         match event {
@@ -112,7 +121,8 @@ struct Shared {
     queue: Mutex<Queue>,
     /// Signalled when events are queued or the queue closes.
     ready: Condvar,
-    /// Signalled when the forwarding thread frees room or stops.
+    /// Signalled when the forwarding thread frees room or stops, or the limit
+    /// is lifted.
     space: Condvar,
 }
 
@@ -146,20 +156,37 @@ impl Drop for CloseOnExit {
     }
 }
 
+/// The queue's limit, held by the bridge while its collector runs. Dropping it
+/// lifts the limit and wakes a collector waiting for room: the bridge drops it
+/// just before it stops the collector, whose last events then queue past the
+/// capacity instead of waiting for the tracker.
+pub(super) struct QueueLimit(Arc<Shared>);
+
+impl Drop for QueueLimit {
+    fn drop(&mut self) {
+        self.0.queue.lock().limited = false;
+        self.0.space.notify_all();
+    }
+}
+
 pub(super) struct CollectorForwarder {
     shared: Arc<Shared>,
     _worker: JoinHandle<()>,
 }
 
 impl CollectorForwarder {
-    pub(super) fn new(tx: mpsc::Sender<FlowEvent>) -> std::io::Result<Self> {
+    /// A forwarder into `tx`, and the limit of its queue.
+    pub(super) fn new(tx: mpsc::Sender<FlowEvent>) -> std::io::Result<(Self, QueueLimit)> {
         let capacity = antiwire_tuning::FLOW_ACTIVE_FLOWS_HARD_CAP
             .saturating_mul(2)
             .max(1024);
         Self::with_capacity(tx, capacity)
     }
 
-    fn with_capacity(tx: mpsc::Sender<FlowEvent>, capacity: usize) -> std::io::Result<Self> {
+    fn with_capacity(
+        tx: mpsc::Sender<FlowEvent>,
+        capacity: usize,
+    ) -> std::io::Result<(Self, QueueLimit)> {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::new(capacity)),
             ready: Condvar::new(),
@@ -193,10 +220,11 @@ impl CollectorForwarder {
                     }
                 }
             })?;
-        Ok(Self {
-            shared,
+        let forwarder = Self {
+            shared: Arc::clone(&shared),
             _worker: worker,
-        })
+        };
+        Ok((forwarder, QueueLimit(shared)))
     }
 }
 
@@ -250,7 +278,7 @@ mod tests {
     #[test]
     fn a_batch_reaches_the_tracker_in_collector_order() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut forwarder = CollectorForwarder::with_capacity(tx, 16).unwrap();
+        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 16).unwrap();
         let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
         let mut events = vec![
             bytes(1),
@@ -284,7 +312,7 @@ mod tests {
     #[test]
     fn collector_stays_nonblocking_and_final_bytes_precede_close() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut forwarder = CollectorForwarder::with_capacity(tx, 16).unwrap();
+        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 16).unwrap();
         let started = Instant::now();
         for _ in 0..1000 {
             forwarder.on_batch(&mut vec![FlowEvent::Bytes(
@@ -407,7 +435,7 @@ mod tests {
     #[test]
     fn a_burst_larger_than_the_queue_loses_no_lifecycle_event() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut forwarder = CollectorForwarder::with_capacity(tx, 4).unwrap();
+        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 4).unwrap();
         let receiver = std::thread::spawn(move || {
             let mut ports = Vec::new();
             while let Some(event) = rx.blocking_recv() {
@@ -426,5 +454,52 @@ mod tests {
         }
         drop(forwarder);
         assert_eq!(receiver.join().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    /// The regression this guards: a stop waited for the tracker. A collector
+    /// waiting for room is released when the limit is lifted, and the tracker
+    /// still gets every event, in order, once it reads.
+    #[test]
+    fn lifting_the_limit_releases_a_collector_waiting_for_room_and_loses_nothing() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (mut forwarder, limit) = CollectorForwarder::with_capacity(tx, 1).unwrap();
+        let shared = Arc::clone(&forwarder.shared);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let collector = std::thread::spawn(move || {
+            let mut events = (0..8)
+                .map(|port| {
+                    let key = FlowKey {
+                        local_port: port,
+                        ..key()
+                    };
+                    FlowEvent::Opened(key, meta())
+                })
+                .collect();
+            forwarder.on_batch(&mut events);
+            done_tx.send(()).unwrap();
+            forwarder
+        });
+        // The tracker reads nothing: the queue, the batch in flight and the
+        // channel hold three of the eight events, so the collector waits.
+        while shared.queue.lock().full_waits == 0 {
+            std::thread::yield_now();
+        }
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the collector must wait while the limit holds"
+        );
+
+        drop(limit);
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("lifting the limit must release the collector");
+        drop(collector.join().unwrap());
+        let mut ports = Vec::new();
+        while let Some(event) = rx.blocking_recv() {
+            if let FlowEvent::Opened(key, _) = event {
+                ports.push(key.local_port);
+            }
+        }
+        assert_eq!(ports, (0..8).collect::<Vec<_>>());
     }
 }

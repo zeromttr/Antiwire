@@ -5,11 +5,19 @@ use tokio::sync::mpsc;
 use crate::{FlowError, Result};
 
 mod forwarder;
-use forwarder::CollectorForwarder;
+use forwarder::{CollectorForwarder, QueueLimit};
 
 /// Spawns a [`Collector`] worker thread and forwards events into a Tokio channel.
 pub struct NetmetBridge {
-    collector: Option<Collector>,
+    running: Option<Running>,
+}
+
+/// A started collector, and the limit of the queue it forwards into.
+struct Running {
+    /// Declared first, so dropping a running bridge lifts the limit before the
+    /// collector is dropped, which stops it.
+    limit: QueueLimit,
+    collector: Collector,
 }
 
 impl Default for NetmetBridge {
@@ -21,7 +29,7 @@ impl Default for NetmetBridge {
 impl NetmetBridge {
     #[must_use]
     pub fn new() -> Self {
-        Self { collector: None }
+        Self { running: None }
     }
 
     /// Starts collection and returns the Tokio receiver side of the bridge.
@@ -39,35 +47,48 @@ impl NetmetBridge {
                 "event queue capacity must be at least 1".to_owned(),
             ));
         }
-        if self.collector.as_ref().is_some_and(Collector::is_running) {
+        if self
+            .running
+            .as_ref()
+            .is_some_and(|running| running.collector.is_running())
+        {
             return Err(FlowError::AlreadyRunning);
         }
         // A worker that died is reaped by `Collector::start`; clear it so the restart is
         // allowed rather than reporting a running collector that no longer exists.
-        self.collector = None;
+        self.running = None;
 
         let (tx, rx) = mpsc::channel(capacity);
         let mut collector = Collector::builder().build().map_err(FlowError::Metrics)?;
-        let forwarder = CollectorForwarder::new(tx).map_err(FlowError::WorkerSpawn)?;
+        let (forwarder, limit) = CollectorForwarder::new(tx).map_err(FlowError::WorkerSpawn)?;
         collector
             .start(Box::new(forwarder))
             .map_err(FlowError::Metrics)?;
 
-        self.collector = Some(collector);
+        self.running = Some(Running { limit, collector });
         Ok(rx)
     }
 
     /// Stops collection. Idempotent: stopping an already-stopped bridge succeeds.
-    /// Queued events continue draining until the returned receiver reaches EOF.
+    /// It does not wait for the receiver: the collector's last events are queued
+    /// whatever the room, and continue draining until the returned receiver
+    /// reaches EOF.
     ///
     /// # Errors
     ///
     /// Returns [`FlowError::Metrics`] when the backend reports a failure other than
     /// "not running", which is treated as success.
     pub fn stop(&mut self) -> Result<()> {
-        let Some(mut collector) = self.collector.take() else {
+        let Some(Running {
+            limit,
+            mut collector,
+        }) = self.running.take()
+        else {
             return Ok(());
         };
+        // The collector publishes what it still holds as it stops. Waiting for the
+        // tracker to make room for that would hold up the stop.
+        drop(limit);
         match collector.stop() {
             Ok(()) | Err(netmetrics_core::MetricsError::NotRunning) => Ok(()),
             Err(error) => Err(FlowError::Metrics(error)),
