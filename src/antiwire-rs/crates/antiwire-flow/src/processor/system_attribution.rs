@@ -72,9 +72,9 @@ impl FlowProcessor {
                 |service| self.app_resolver.unowned_protocol(service.label()),
             )
         };
-        if profile.match_signature(key).is_none() {
+        let Some(signature) = profile.match_signature(key) else {
             return unclassified();
-        }
+        };
         let note = |outcome| self.system_attributor.note(outcome);
         note(AttributionOutcome::Matched);
         if !enabled {
@@ -91,8 +91,8 @@ impl FlowProcessor {
         // Classify before the application row is made: a verified fold must not
         // mint the service's row (or its NEW_APP alert) on the way to `System`.
         let identity = self.app_resolver.processes().identity_of(&meta.owner);
-        let verdict = profile.classify(
-            key,
+        let verdict = profile.verdict(
+            signature,
             OwnerEvidence::from_identity(&identity.path, &identity.name),
         );
         if matches!(verdict, system_services::SystemVerdict::FoldSystem { .. }) {

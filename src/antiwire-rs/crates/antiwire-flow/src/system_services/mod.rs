@@ -230,14 +230,14 @@ pub(crate) struct Signature {
     /// `0` matches any port.
     remote_port: u16,
     remote_scope: AddrScope,
-    /// A local port equal to this means the host acts as the server for the service.
-    server_role_port: Option<u16>,
-    /// Signal for a non-allowlisted owner holding the server role.
+    /// Signal for a non-allowlisted owner of this shape. Set on the entries
+    /// where the host acts as the server for the service, which fix the
+    /// local port, and on no others.
     impersonation: Option<Impersonation>,
 }
 
 impl Signature {
-    fn matches(&self, key: &FlowKey) -> bool {
+    fn matches(self, key: &FlowKey) -> bool {
         // Port zero on the wire is degenerate data, never a real bind.
         if key.local_port == 0 || key.remote_port == 0 {
             return false;
@@ -255,11 +255,6 @@ impl Signature {
             return false;
         }
         self.remote_scope.allows(key.remote_addr)
-    }
-
-    fn is_server_role(&self, key: &FlowKey) -> bool {
-        self.server_role_port
-            .is_some_and(|port| port == key.local_port)
     }
 }
 
@@ -306,8 +301,8 @@ pub(crate) struct SystemProfile {
 impl SystemProfile {
     /// Signatures matching this flow, if any. First match wins; tables are
     /// ordered so server-role entries precede overlapping client entries.
-    pub(crate) fn match_signature(&self, key: &FlowKey) -> Option<&Signature> {
-        self.signatures.iter().find(|sig| sig.matches(key))
+    pub(crate) fn match_signature(&self, key: &FlowKey) -> Option<Signature> {
+        self.signatures.iter().copied().find(|sig| sig.matches(key))
     }
 
     /// The system protocol a flow with no owner speaks, by its wire shape alone, for the
@@ -420,13 +415,11 @@ impl SystemProfile {
         self.eq(name_label, labels) && labels.split(',').any(|label| self.eq(label.trim(), tag))
     }
 
-    /// Pure classification. The caller is responsible for acting on the verdict
-    /// (folding, alerting, counting), and for a flow with no owner, which is never
-    /// classified.
-    pub(crate) fn classify(&self, key: &FlowKey, owner: OwnerEvidence<'_>) -> SystemVerdict {
-        let Some(sig) = self.match_signature(key) else {
-            return SystemVerdict::NoMatch;
-        };
+    /// Pure classification of a flow against `sig`, the signature
+    /// [`Self::match_signature`] found for it. The caller is responsible for
+    /// acting on the verdict (folding, alerting, counting), and for a flow with
+    /// no owner, which is never classified.
+    pub(crate) fn verdict(&self, sig: Signature, owner: OwnerEvidence<'_>) -> SystemVerdict {
         match owner {
             OwnerEvidence::Unresolved => SystemVerdict::NoMatch,
             OwnerEvidence::Known { path, name } if self.allows(sig.service, path, name) => {
@@ -435,15 +428,15 @@ impl SystemProfile {
                 }
             }
             // Only a non-allowlisted owner holding the server role signals.
-            OwnerEvidence::Known { .. } => sig
-                .impersonation
-                .filter(|_| sig.is_server_role(key))
-                .map_or(SystemVerdict::NoMatch, |impersonation| {
-                    SystemVerdict::KeepOwner {
-                        service: sig.service,
-                        impersonation,
-                    }
-                }),
+            OwnerEvidence::Known { .. } => {
+                sig.impersonation
+                    .map_or(SystemVerdict::NoMatch, |impersonation| {
+                        SystemVerdict::KeepOwner {
+                            service: sig.service,
+                            impersonation,
+                        }
+                    })
+            }
         }
     }
 }
@@ -701,6 +694,19 @@ mod tests {
 
     fn dhcp_client_key() -> FlowKey {
         udp_key("192.168.68.50", 68, "192.168.68.1", 67)
+    }
+
+    /// Classifies a flow as the processor does: against its first matching
+    /// signature, or `NoMatch` without one.
+    trait ClassifyFlow {
+        fn classify(&self, key: &FlowKey, owner: OwnerEvidence<'_>) -> SystemVerdict;
+    }
+
+    impl ClassifyFlow for SystemProfile {
+        fn classify(&self, key: &FlowKey, owner: OwnerEvidence<'_>) -> SystemVerdict {
+            self.match_signature(key)
+                .map_or(SystemVerdict::NoMatch, |sig| self.verdict(sig, owner))
+        }
     }
 
     /// The service whose wire shape `key` has, if any.

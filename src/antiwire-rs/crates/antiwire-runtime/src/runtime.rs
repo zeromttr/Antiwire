@@ -374,15 +374,18 @@ impl AntiwireRuntime {
         }
     }
 
-    /// Saves the blocked queries and alerts still queued, by `deadline`.
+    /// Saves the blocked queries, DNS answers and alerts still queued, by
+    /// `deadline`.
     ///
     /// After the revert and the drain, because both feed these: the resolver
-    /// records blocked queries until it stops, and the revert and the final
-    /// flow window raise alerts. Both are bounded on their own; the deadline
+    /// records blocked queries and answers until it stops, the collector
+    /// records answers until the drain stops it, and the revert and the final
+    /// flow window raise alerts. Each is bounded on its own; the deadline
     /// only keeps a stuck store write from holding the stop past it.
     async fn save_final_records(&self, deadline: tokio::time::Instant) {
         let saved = tokio::time::timeout_at(deadline, async {
             self.context.dns_block_recorder.shutdown().await;
+            self.context.flow_processor.shutdown().await;
             let alerts = self.context.alerts.clone();
             if let Err(error) = run_blocking("flush alerts", move || alerts.flush()).await {
                 warn!(error = %error, "alert flush task failed");
@@ -392,7 +395,7 @@ impl AntiwireRuntime {
         if saved.is_err() {
             warn!(
                 timeout = ?SHUTDOWN_DRAIN_TIMEOUT,
-                "blocked queries or alerts were still being saved at the shutdown deadline"
+                "blocked queries, dns answers or alerts were still being saved at the shutdown deadline"
             );
         }
     }

@@ -3,7 +3,7 @@
 //! The event source's owner for a query can lag the query by a moment, and a
 //! lookup that waits for it must not hold up the answer. Work submitted here
 //! runs in order on one thread, started on first use. A full queue refuses
-//! the job and the caller records what it already has.
+//! the job and the caller records its hint without an owner.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};

@@ -15,7 +15,7 @@ use super::attribution::{
     attributed_owner_pid, attributed_requesting_pid, correlate_block, sent_its_own_query,
 };
 use super::{
-    dns_dedup_window, is_daemon_executable, BatchRetry, DnsBlockKey, DnsBlockWorker, DnsWriteBatch,
+    dns_dedup_window, is_daemon_executable, DnsBlockKey, DnsBlockWorker, DnsWriteBatch,
     PendingBlock, PreparedBlock, ReceiveResult, RecentLru, RetryState, ShutdownState,
     SHUTDOWN_WRITE_RETRY_ATTEMPTS, WORKER_STOP_POLL, WRITE_BATCH_SIZE, WRITE_QUEUE_CAPACITY,
     WRITE_RETRY_BACKOFF,
@@ -38,10 +38,8 @@ impl DnsBlockWorker {
         let mut retry = RetryState::default();
         let mut shutdown = ShutdownState::default();
         'worker: loop {
-            match self.retry_batch(&mut batch, &mut retry, stop, &mut shutdown) {
-                BatchRetry::Ready => {}
-                BatchRetry::Wait => continue 'worker,
-                BatchRetry::Stop => break 'worker,
+            if !self.retry_batch(&mut batch, &mut retry, stop, &mut shutdown) {
+                continue 'worker;
             }
 
             if stop.load(Ordering::Acquire) || shutdown.connection_logs_failed {
@@ -64,15 +62,16 @@ impl DnsBlockWorker {
                 continue 'worker;
             }
 
-            let mut received = None;
-            match self.receive_next(rx, stop, &pending, &mut batch, &mut retry, &mut received) {
-                ReceiveResult::Item => self.process_received(
-                    received.expect("item result carried no pending block"),
-                    &mut pending,
-                    &mut recent,
-                    dedup_window,
-                    &mut batch,
-                ),
+            match self.receive_next(rx, stop, &pending, &mut batch, &mut retry) {
+                ReceiveResult::Item(item) => {
+                    self.process_received(
+                        item,
+                        &mut pending,
+                        &mut recent,
+                        dedup_window,
+                        &mut batch,
+                    );
+                }
                 ReceiveResult::Timeout | ReceiveResult::Retry => {}
                 ReceiveResult::Stop | ReceiveResult::Disconnected => break 'worker,
             }
@@ -86,14 +85,7 @@ impl DnsBlockWorker {
         // Admission is closed before the stop flag is set by the recorder.
         // Drain anything that was accepted before closure, including an item
         // that arrived after the worker's last empty `try_recv`.
-        self.drain_queued(
-            rx,
-            &mut pending,
-            &mut recent,
-            &mut batch,
-            &mut retry,
-            &mut shutdown,
-        );
+        self.drain_queued(rx, &mut pending, &mut recent, &mut batch);
         self.finish_pending_shutdown(
             pending,
             &mut recent,
@@ -110,11 +102,9 @@ impl DnsBlockWorker {
         pending: &VecDeque<(Instant, PendingBlock)>,
         batch: &mut DnsWriteBatch,
         retry: &mut RetryState,
-        received: &mut Option<PendingBlock>,
     ) -> ReceiveResult {
         if let Ok(item) = rx.try_recv() {
-            *received = Some(item);
-            return ReceiveResult::Item;
+            return ReceiveResult::Item(item);
         }
         if stop.load(Ordering::Acquire) {
             return ReceiveResult::Stop;
@@ -130,10 +120,7 @@ impl DnsBlockWorker {
                 .min(WORKER_STOP_POLL)
         });
         match rx.recv_timeout(wait) {
-            Ok(item) => {
-                *received = Some(item);
-                ReceiveResult::Item
-            }
+            Ok(item) => ReceiveResult::Item(item),
             Err(RecvTimeoutError::Timeout) => ReceiveResult::Timeout,
             Err(RecvTimeoutError::Disconnected) => ReceiveResult::Disconnected,
         }
@@ -177,52 +164,31 @@ impl DnsBlockWorker {
             .map(|owner| sent_its_own_query(ResolverHost::CURRENT, &owner))
     }
 
+    /// Retries the batch a failed write left behind, when its time has come.
+    /// Returns whether the worker may go on to newer blocks.
+    ///
+    /// A retry is only ever scheduled by a failed write, which leaves its
+    /// batch in place, and is cleared by whatever empties that batch. So a
+    /// scheduled retry always has a batch to write.
     fn retry_batch(
         &self,
         batch: &mut DnsWriteBatch,
         retry: &mut RetryState,
         stop: &AtomicBool,
         shutdown: &mut ShutdownState,
-    ) -> BatchRetry {
-        if batch.is_empty() {
-            let Some(next_attempt) = retry.at else {
-                retry.attempt = 0;
-                return BatchRetry::Ready;
-            };
-            if stop.load(Ordering::Acquire) {
-                return BatchRetry::Stop;
-            }
-            if Instant::now() < next_attempt {
-                let wait = next_attempt
-                    .saturating_duration_since(Instant::now())
-                    .min(WORKER_STOP_POLL);
-                std::thread::sleep(wait);
-                return BatchRetry::Wait;
-            }
-            retry.at = None;
-            retry.attempt = 0;
-            return BatchRetry::Ready;
-        }
+    ) -> bool {
         let Some(next_attempt) = retry.at else {
-            return BatchRetry::Ready;
+            return true;
         };
         if stop.load(Ordering::Acquire) {
             if shutdown.connection_logs_failed {
                 self.shed_batch(batch);
                 shutdown.records_shed = true;
-                retry.at = None;
-                retry.attempt = 0;
-                BatchRetry::Ready
-            } else if self.flush_batch_for_shutdown(batch, !shutdown.records_shed, shutdown) {
-                retry.at = None;
-                retry.attempt = 0;
-                BatchRetry::Ready
-            } else {
+            } else if !self.flush_batch_for_shutdown(batch, !shutdown.records_shed, shutdown) {
                 self.salvage_shutdown_batch(batch, shutdown);
-                retry.at = None;
-                retry.attempt = 0;
-                BatchRetry::Ready
             }
+            *retry = RetryState::default();
+            true
         } else if Instant::now() < next_attempt {
             // Keep the failed batch at the head of the stream. Do not receive
             // newer blocks while waiting, so the bounded channel absorbs the
@@ -231,11 +197,9 @@ impl DnsBlockWorker {
                 .saturating_duration_since(Instant::now())
                 .min(WORKER_STOP_POLL);
             std::thread::sleep(wait);
-            BatchRetry::Wait
-        } else if self.flush_batch_with_retry(batch, retry) {
-            BatchRetry::Ready
+            false
         } else {
-            BatchRetry::Wait
+            self.flush_batch_with_retry(batch, retry)
         }
     }
 
@@ -500,43 +464,17 @@ impl DnsBlockWorker {
         );
     }
 
-    fn shed_item(&self, item: &PendingBlock) {
-        self.shed.report();
-        warn!(domain = %item.domain, "shedding unresolved dns block");
-    }
-
     fn drain_queued(
         &self,
         rx: &mpsc::Receiver<PendingBlock>,
         pending: &mut VecDeque<(Instant, PendingBlock)>,
         recent: &mut RecentLru,
         batch: &mut DnsWriteBatch,
-        retry: &mut RetryState,
-        shutdown: &mut ShutdownState,
     ) {
         let dedup_window = dns_dedup_window();
         while let Ok(item) = rx.try_recv() {
-            if retry.at.is_some() {
-                self.defer_shutdown_item(item, pending, shutdown);
-            } else {
-                self.process_received(item, pending, recent, dedup_window, batch);
-            }
+            self.process_received(item, pending, recent, dedup_window, batch);
         }
-    }
-
-    fn defer_shutdown_item(
-        &self,
-        item: PendingBlock,
-        pending: &mut VecDeque<(Instant, PendingBlock)>,
-        shutdown: &mut ShutdownState,
-    ) {
-        if pending.len() >= WRITE_QUEUE_CAPACITY {
-            self.shed_item(&item);
-            shutdown.records_shed = true;
-            return;
-        }
-        pending.push_back((Instant::now(), item));
-        self.pending_reconciliations.fetch_add(1, Ordering::Relaxed);
     }
 
     fn shed_pending_and_queued(
@@ -582,10 +520,10 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        // A block waits here because it could not be written at once, because
-        // its sender was not known yet, or because it arrived while a shutdown
-        // write was being retried. The last two kinds were never judged, so the
-        // sender is asked for again. One still unknown is not taken as direct.
+        // A block waits here because it could not be written at once or
+        // because its sender was not known yet. The second kind was never
+        // judged, so the sender is asked for again. One still unknown is not
+        // taken as direct.
         let direct = self.sent_by_its_owner(item).unwrap_or(false);
         let correlation = correlate_block(&self.correlator, item, direct);
         self.persist_item_with_correlation(item, correlation, recent, dedup_window, batch);

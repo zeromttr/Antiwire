@@ -95,6 +95,13 @@ mod flow_tracker {
     /// How long the row of a flow nothing names an owner for is put off, so that an
     /// owner the collector names in that time is the one the row is created with.
     pub const UNOWNED_FLOW_WRITE_DELAY: Duration = Duration::from_secs(5);
+    /// DNS answers buffered for the store's address cache before their writer
+    /// thread is woken ahead of `FLOW_FLUSH_INTERVAL`.
+    pub const FLOW_DNS_ANSWER_WRITE_AT: usize = 8_192;
+    /// Ceiling on those answers, the batch being written included. A writer
+    /// this far behind has a store that is not taking writes, so answers for
+    /// further addresses are dropped and counted.
+    pub const FLOW_DNS_ANSWER_HARD_CAP: usize = 32_768;
 }
 
 // ---- Log retention: shared by the IPC service and LogRetentionScheduler.

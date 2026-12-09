@@ -6,9 +6,11 @@ use crate::timestamps::unix_ms;
 use antiwire_events::NotificationHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_secrets::UnixSecureFileKeyProvider;
-use antiwire_store::{ConnectionDomainUpgrade, Store};
+use antiwire_store::{ConnectionDomainUpgrade, DnsCacheEntry, Store};
+use antiwire_tuning::{FLOW_DNS_ANSWER_HARD_CAP, FLOW_DNS_ANSWER_WRITE_AT};
 use netmetrics_core::{DnsHintAt, FlowMeta, ProcessIdentity, Protocol};
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 /// The opening of the connection `log` describes, by a process whose start
@@ -60,7 +62,7 @@ fn test_processor(store: Arc<Store>, traffic_hub: TrafficStreamingHub) -> FlowPr
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
     let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
     let siem = SiemExporter::new(SiemConfig::default());
-    FlowProcessor::new(
+    FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -72,6 +74,7 @@ fn test_processor(store: Arc<Store>, traffic_hub: TrafficStreamingHub) -> FlowPr
         traffic_hub,
         alerts,
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     )
 }
 
@@ -134,9 +137,10 @@ fn byte_totals_advance_without_a_traffic_subscriber() {
     assert_eq!(traffic_hub.total_bytes_received(), 256);
 }
 
-/// DNS answers are coalesced in memory and only reach SQLite on flush.
+/// A DNS answer names its address while it is buffered, and is in the store
+/// once the buffer's writer has saved it.
 #[test]
-fn dns_answers_are_buffered_until_the_flush() {
+fn a_buffered_dns_answer_names_its_address_and_is_then_saved() {
     let dir = tempdir().expect("tempdir");
     let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
     let store =
@@ -147,17 +151,13 @@ fn dns_answers_are_buffered_until_the_flush() {
 
     processor.handle_event(&expired_shared_answer("buffered.example", vec![id.clone()]));
 
-    assert!(
-        store.get_dns_cache(&id).expect("cache read").is_none(),
-        "the answer must not be written before the flush"
-    );
-    // Lookups still see it immediately through the pending buffer.
+    // Lookups see it at once through the buffer.
     assert_eq!(
         processor.lookup_domain(9999, &ip),
         "buffered.example (inferred)"
     );
 
-    processor.flush_dns_cache();
+    processor.dns_answers.flush();
 
     assert_eq!(
         store
@@ -338,7 +338,7 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
             "",
             "ambiguous live candidates must not become one buffered global guess"
         );
-        processor.flush_dns_cache();
+        processor.dns_answers.flush();
         assert_eq!(
             processor.lookup_domain(1234, &key.remote_addr),
             "",
@@ -373,7 +373,7 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
         });
     }
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
-    processor.flush_dns_cache();
+    processor.dns_answers.flush();
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
     processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
         attribution: crate::test_support::owner(1234, None),
@@ -794,7 +794,7 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
     engine.publish_blocklist(prepared);
     let rule_engine = Arc::new(RwLock::new(engine));
     let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::new(
+    let processor = FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -806,6 +806,7 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
         traffic_hub,
         alerts,
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     );
 
     let key = sample_key();
@@ -885,7 +886,7 @@ fn dns_resolved_names_are_sanitized_before_they_are_cached() {
         "evilexample.com (inferred)"
     );
 
-    processor.flush_dns_cache();
+    processor.dns_answers.flush();
     let row = store
         .get_dns_cache(&ip.to_string())
         .expect("cache read")
@@ -915,7 +916,7 @@ fn stub_resolution_names_are_sanitized_and_wake_waiting_connections() {
         "a stub answer must mark its address as newly named"
     );
 
-    processor.flush_dns_cache();
+    processor.dns_answers.flush();
     let row = store
         .get_dns_cache(&ip.to_string())
         .expect("cache read")
@@ -959,7 +960,7 @@ fn system_test_fixture() -> (
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
     let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
     let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::new(
+    let processor = FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -971,6 +972,7 @@ fn system_test_fixture() -> (
         traffic_hub.clone(),
         alerts.clone(),
         siem,
+        Arc::new(crate::DnsQueryCorrelator::default()),
     );
     (dir, store, traffic_hub, alerts, processor)
 }
@@ -1411,6 +1413,8 @@ enum StoreMode {
     Failing,
     /// Answers a domain upgrade with fewer results than it was given.
     ShortAnswer,
+    /// Panics in a DNS cache write.
+    Panicking,
 }
 
 /// A real store whose DNS cache and domain-upgrade writes can be made to fail.
@@ -1418,6 +1422,10 @@ struct FlakyDomainStore {
     inner: Arc<Store>,
     mode: Mutex<StoreMode>,
     dns_writes: AtomicU64,
+    /// The name of the thread that last wrote the DNS cache.
+    dns_writer: Mutex<Option<String>>,
+    /// Held by a test to keep a DNS cache write from finishing.
+    dns_write_gate: Mutex<()>,
 }
 
 impl FlakyDomainStore {
@@ -1437,8 +1445,12 @@ impl DomainStore for FlakyDomainStore {
 
     fn upsert_dns_cache_batch(&self, entries: &[DnsCacheEntry]) -> antiwire_store::Result<()> {
         self.dns_writes.fetch_add(1, Ordering::Relaxed);
-        match *self.mode.lock() {
+        *self.dns_writer.lock() = std::thread::current().name().map(str::to_owned);
+        let _gate = self.dns_write_gate.lock();
+        let mode = *self.mode.lock();
+        match mode {
             StoreMode::Failing => Err(injected_failure()),
+            StoreMode::Panicking => panic!("injected panic"),
             _ => self.inner.upsert_dns_cache_batch(entries),
         }
     }
@@ -1456,14 +1468,17 @@ impl DomainStore for FlakyDomainStore {
         upgrades: &[ConnectionDomainUpgrade],
     ) -> antiwire_store::Result<Vec<bool>> {
         match *self.mode.lock() {
-            StoreMode::Working => self.inner.upgrade_connection_domains(upgrades),
+            StoreMode::Working | StoreMode::Panicking => {
+                self.inner.upgrade_connection_domains(upgrades)
+            }
             StoreMode::Failing => Err(injected_failure()),
             StoreMode::ShortAnswer => Ok(Vec::new()),
         }
     }
 }
 
-fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor) {
+/// A flaky store and the real one behind it.
+fn flaky_store() -> (tempfile::TempDir, Arc<FlakyDomainStore>, Arc<Store>) {
     let dir = tempdir().expect("tempdir");
     let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
     let inner =
@@ -1472,9 +1487,16 @@ fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor
         inner: Arc::clone(&inner),
         mode: Mutex::new(StoreMode::Working),
         dns_writes: AtomicU64::new(0),
+        dns_writer: Mutex::new(None),
+        dns_write_gate: Mutex::new(()),
     });
+    (dir, flaky, inner)
+}
+
+fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor) {
+    let (dir, flaky, inner) = flaky_store();
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
-    let processor = FlowProcessor::new(
+    let processor = FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             inner,
             alerts.clone(),
@@ -1486,58 +1508,186 @@ fn flaky_processor() -> (tempfile::TempDir, Arc<FlakyDomainStore>, FlowProcessor
         TrafficStreamingHub::with_capacity(4),
         alerts,
         SiemExporter::new(SiemConfig::default()),
+        Arc::new(crate::DnsQueryCorrelator::default()),
     );
     (dir, flaky, processor)
 }
 
-fn distinct_answers(count: usize, offset: u32) -> Vec<String> {
+fn distinct_addresses(count: usize, offset: u32) -> Vec<IpAddr> {
     (0..count)
         .map(|index| {
             let index = u32::try_from(index).expect("small index") + offset;
-            Ipv4Addr::from(0x0A00_0000 + index).to_string()
+            IpAddr::V4(Ipv4Addr::from(0x0A00_0000 + index))
         })
         .collect()
 }
 
-/// While the store is failing, a full DNS buffer used to be rewritten inline
-/// on every answer. It now waits for the flush tick and drops answers that
-/// do not fit, counting them.
-#[test]
-fn a_failing_dns_cache_write_waits_for_the_flush_tick() {
-    let (_dir, store, processor) = flaky_processor();
-    let cap = domain_names::DNS_CACHE_PENDING_CAP;
-    store.set_mode(StoreMode::Failing);
+/// An interval no test lasts, so a buffer's writer saves only when the
+/// buffer fills or the test asks.
+const NO_INTERVAL: Duration = Duration::from_secs(3_600);
 
-    processor.record_dns_resolution("full.example", &distinct_answers(cap, 0));
-    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 1);
+fn answer_buffer(store: &Arc<FlakyDomainStore>) -> (DnsAnswerBuffer, Arc<DomainLookupStats>) {
+    let stats = Arc::new(DomainLookupStats::default());
+    let store: Arc<dyn DomainStore> = Arc::<FlakyDomainStore>::clone(store);
+    let buffer = DnsAnswerBuffer::start(store, Arc::clone(&stats), NO_INTERVAL);
+    (buffer, stats)
+}
+
+/// Waits until the DNS cache has been offered `writes` batches.
+fn wait_for_dns_writes(store: &FlakyDomainStore, writes: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while store.dns_writes.load(Ordering::Relaxed) < writes {
+        assert!(
+            Instant::now() < deadline,
+            "the writer never reached the store"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// Recording an answer used to write the whole buffer on the caller's thread
+/// once it filled, and the callers include the DNS reply path.
+#[test]
+fn a_full_dns_answer_buffer_is_saved_by_its_writer_thread() {
+    let (_dir, store, _) = flaky_store();
+    let (buffer, _) = answer_buffer(&store);
+    let now = OffsetDateTime::now_utc();
+
+    let filling = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT - 1, 0);
+    buffer.record("filling.example", filling, now);
+    buffer.settle();
     assert_eq!(
-        processor.pending_dns.lock().len(),
-        cap,
-        "the batch is requeued"
+        store.dns_writes.load(Ordering::Relaxed),
+        0,
+        "no write is due below the threshold"
     );
 
-    for offset in 0..3 {
-        processor.record_dns_resolution("more.example", &distinct_answers(1, 100_000 + offset));
-    }
+    buffer.record("full.example", distinct_addresses(1, 100_000), now);
+    buffer.settle();
+    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        store.dns_writer.lock().as_deref(),
+        Some("antiwire-dns-cache")
+    );
+    assert_eq!(buffer.buffered(), 0);
+}
+
+/// While the store is failing, a full buffer is not offered to it again on
+/// every answer. The writer tries on its interval, and the buffer keeps
+/// answers up to its hard cap and counts the ones past it.
+#[test]
+fn a_failing_dns_cache_write_waits_for_the_interval() {
+    let (_dir, store, _) = flaky_store();
+    let (buffer, stats) = answer_buffer(&store);
+    let now = OffsetDateTime::now_utc();
+    store.set_mode(StoreMode::Failing);
+
+    let full = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT, 0);
+    buffer.record("full.example", full, now);
+    buffer.settle();
+    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        buffer.buffered(),
+        FLOW_DNS_ANSWER_WRITE_AT,
+        "the batch is put back"
+    );
+
+    let room = FLOW_DNS_ANSWER_HARD_CAP - FLOW_DNS_ANSWER_WRITE_AT;
+    let kept = buffer.record("more.example", distinct_addresses(room + 3, 100_000), now);
+    buffer.settle();
     assert_eq!(
         store.dns_writes.load(Ordering::Relaxed),
         1,
-        "no write is retried inline while the store is failing"
+        "no write is asked for while the store is failing"
     );
-    assert_eq!(processor.pending_dns.lock().len(), cap);
-    assert_eq!(processor.domain_lookup_stats().dns_answers_shed, 3);
+    assert_eq!(kept.len(), room);
+    assert_eq!(buffer.buffered(), FLOW_DNS_ANSWER_HARD_CAP);
+    assert_eq!(stats.snapshot().dns_answers_shed, 3);
 
     store.set_mode(StoreMode::Working);
-    processor.flush_dns_cache();
+    buffer.flush();
     assert_eq!(store.dns_writes.load(Ordering::Relaxed), 2);
-    assert!(processor.pending_dns.lock().is_empty());
+    assert_eq!(buffer.buffered(), 0);
 
-    processor.record_dns_resolution("again.example", &distinct_answers(1, 200_000));
+    buffer.record("again.example", distinct_addresses(1, 900_000), now);
     assert_eq!(
-        processor.pending_dns.lock().len(),
+        buffer.buffered(),
         1,
         "a recovered store buffers answers again"
     );
+}
+
+/// A lookup finds an answer the whole time it is on its way to the store,
+/// and a newer answer for the same address ahead of it.
+#[test]
+fn an_answer_being_written_still_names_its_address() {
+    let (_dir, store, _) = flaky_store();
+    let (buffer, _) = answer_buffer(&store);
+    let now = OffsetDateTime::now_utc();
+    let batch = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT, 0);
+    let ip = batch[0];
+
+    let gate = store.dns_write_gate.lock();
+    buffer.record("first.example", batch, now);
+    wait_for_dns_writes(&store, 1);
+    assert_eq!(buffer.buffered(), 0, "the writer has the batch");
+    assert_eq!(buffer.domain_of(&ip).as_deref(), Some("first.example"));
+
+    buffer.record("second.example", [ip], now);
+    assert_eq!(buffer.domain_of(&ip).as_deref(), Some("second.example"));
+
+    drop(gate);
+    buffer.settle();
+    assert_eq!(
+        buffer.domain_of(&ip).as_deref(),
+        Some("second.example"),
+        "the newer answer waits for the next write"
+    );
+    buffer.flush();
+    assert_eq!(buffer.domain_of(&ip), None);
+    let row = store
+        .get_dns_cache(&ip.to_string())
+        .expect("cache read")
+        .expect("row");
+    assert_eq!(row.domain, "second.example");
+}
+
+/// A panic in one write must not end the only writer.
+#[test]
+fn the_dns_cache_writer_survives_a_write_that_panics() {
+    let (_dir, store, _) = flaky_store();
+    let (buffer, _) = answer_buffer(&store);
+    store.set_mode(StoreMode::Panicking);
+
+    let full = distinct_addresses(FLOW_DNS_ANSWER_WRITE_AT, 0);
+    buffer.record("kept.example", full, OffsetDateTime::now_utc());
+    buffer.settle();
+    assert_eq!(
+        buffer.buffered(),
+        FLOW_DNS_ANSWER_WRITE_AT,
+        "the batch is put back"
+    );
+
+    store.set_mode(StoreMode::Working);
+    buffer.flush();
+    assert_eq!(store.dns_writes.load(Ordering::Relaxed), 2);
+    assert_eq!(buffer.buffered(), 0);
+}
+
+#[tokio::test]
+async fn shutting_the_dns_answer_buffer_down_saves_what_is_buffered() {
+    let (_dir, store, _) = flaky_store();
+    let (buffer, _) = answer_buffer(&store);
+    let ip = distinct_addresses(1, 0)[0];
+
+    buffer.record("last.example", [ip], OffsetDateTime::now_utc());
+    buffer.shutdown().await;
+
+    let row = store
+        .get_dns_cache(&ip.to_string())
+        .expect("cache read")
+        .expect("row");
+    assert_eq!(row.domain, "last.example");
 }
 
 fn ready_upgrade(processor: &FlowProcessor, attempts: u8) {

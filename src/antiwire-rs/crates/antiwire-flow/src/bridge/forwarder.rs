@@ -6,7 +6,13 @@
 //! and anything else that finds the queue full makes the collector wait for
 //! room, as it did before the queue existed. Lifecycle events are never
 //! discarded, because a lost open or close leaves the tracker with a flow it
-//! cannot account for.
+//! cannot account for. The forwarding thread then sends each batch to the
+//! tracker in queue order and waits for channel room, so one queue holds
+//! everything the tracker has not taken yet.
+//!
+//! Stopping the collector does not wait for the tracker. The bridge lifts the
+//! queue's limit first ([`QueueLimit`]), so the collector's last events are
+//! queued past the capacity, and reach the tracker in order as it drains.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -16,8 +22,6 @@ use netmetrics::FlowConsumer;
 use netmetrics_core::{ByteDelta, FlowEvent, FlowKey};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use tokio::sync::mpsc;
-
-use super::BridgeConsumer;
 
 enum Queued {
     Control(FlowEvent),
@@ -32,6 +36,9 @@ struct Queue {
     capacity: usize,
     /// Times the collector has had to wait for room, for throttled warnings.
     full_waits: u64,
+    /// Whether a full queue makes the collector wait. Lifted as the collector
+    /// stops, so its last events are queued past the capacity.
+    limited: bool,
     closed: bool,
 }
 
@@ -44,12 +51,14 @@ impl Queue {
             next_id: 0,
             capacity,
             full_waits: 0,
+            limited: true,
             closed: false,
         }
     }
 
-    /// Queues `event`, or hands it back when the queue is full and it needs a
-    /// slot of its own. Once the queue is closed, events are discarded.
+    /// Queues `event`, or hands it back when the queue is full, its limit
+    /// holds, and the event needs a slot of its own. Once the queue is closed,
+    /// events are discarded.
     fn push(&mut self, event: FlowEvent) -> Option<FlowEvent> {
         if self.closed {
             return None;
@@ -73,7 +82,7 @@ impl Queue {
             }
             _ => {}
         }
-        if self.order.len() >= self.capacity {
+        if self.limited && self.order.len() >= self.capacity {
             return Some(event);
         }
         match event {
@@ -112,7 +121,8 @@ struct Shared {
     queue: Mutex<Queue>,
     /// Signalled when events are queued or the queue closes.
     ready: Condvar,
-    /// Signalled when the forwarding thread frees room or stops.
+    /// Signalled when the forwarding thread frees room or stops, or the limit
+    /// is lifted.
     space: Condvar,
 }
 
@@ -146,20 +156,37 @@ impl Drop for CloseOnExit {
     }
 }
 
+/// The queue's limit, held by the bridge while its collector runs. Dropping it
+/// lifts the limit and wakes a collector waiting for room: the bridge drops it
+/// just before it stops the collector, whose last events then queue past the
+/// capacity instead of waiting for the tracker.
+pub(super) struct QueueLimit(Arc<Shared>);
+
+impl Drop for QueueLimit {
+    fn drop(&mut self) {
+        self.0.queue.lock().limited = false;
+        self.0.space.notify_all();
+    }
+}
+
 pub(super) struct CollectorForwarder {
     shared: Arc<Shared>,
     _worker: JoinHandle<()>,
 }
 
 impl CollectorForwarder {
-    pub(super) fn new(tx: mpsc::Sender<FlowEvent>) -> std::io::Result<Self> {
+    /// A forwarder into `tx`, and the limit of its queue.
+    pub(super) fn new(tx: mpsc::Sender<FlowEvent>) -> std::io::Result<(Self, QueueLimit)> {
         let capacity = antiwire_tuning::FLOW_ACTIVE_FLOWS_HARD_CAP
             .saturating_mul(2)
             .max(1024);
         Self::with_capacity(tx, capacity)
     }
 
-    fn with_capacity(tx: mpsc::Sender<FlowEvent>, capacity: usize) -> std::io::Result<Self> {
+    fn with_capacity(
+        tx: mpsc::Sender<FlowEvent>,
+        capacity: usize,
+    ) -> std::io::Result<(Self, QueueLimit)> {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::new(capacity)),
             ready: Condvar::new(),
@@ -170,27 +197,34 @@ impl CollectorForwarder {
             .name("antiwire-flow-forward".into())
             .spawn(move || {
                 let _close = CloseOnExit(Arc::clone(&worker_shared));
-                let mut consumer = BridgeConsumer::new(tx);
-                loop {
-                    let mut batch = {
+                'forward: loop {
+                    let batch = {
                         let mut queue = worker_shared.queue.lock();
                         while queue.order.is_empty() && !queue.closed {
                             worker_shared.ready.wait(&mut queue);
                         }
-                        if consumer.tx.is_closed() || (queue.closed && queue.order.is_empty()) {
+                        if queue.order.is_empty() {
                             break;
                         }
                         let batch = queue.take_batch();
                         worker_shared.space.notify_all();
                         batch
                     };
-                    consumer.on_batch(&mut batch);
+                    // Sent in queue order, waiting for room: bytes counted
+                    // before a flow's open or close reach the tracker first.
+                    for event in batch {
+                        if tx.blocking_send(event).is_err() {
+                            tracing::debug!("flow bridge receiver closed");
+                            break 'forward;
+                        }
+                    }
                 }
             })?;
-        Ok(Self {
-            shared,
+        let forwarder = Self {
+            shared: Arc::clone(&shared),
             _worker: worker,
-        })
+        };
+        Ok((forwarder, QueueLimit(shared)))
     }
 }
 
@@ -231,10 +265,54 @@ mod tests {
         }
     }
 
+    fn meta() -> FlowMeta {
+        FlowMeta {
+            owner: owner(42, None),
+            open_ts: 0,
+            cookie: None,
+        }
+    }
+
+    /// Bytes counted before a flow's open or close reach the tracker ahead of
+    /// it, and bytes counted after it never merge backwards across it.
+    #[test]
+    fn a_batch_reaches_the_tracker_in_collector_order() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 16).unwrap();
+        let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
+        let mut events = vec![
+            bytes(1),
+            FlowEvent::Opened(key(), meta()),
+            bytes(2),
+            bytes(3),
+            FlowEvent::Closed(key(), meta()),
+        ];
+        forwarder.on_batch(&mut events);
+        assert_eq!(events, []);
+        drop(forwarder);
+
+        let mut seen = Vec::new();
+        while let Some(event) = rx.blocking_recv() {
+            seen.push(event);
+        }
+        assert!(
+            matches!(
+                seen[..],
+                [
+                    FlowEvent::Bytes(_, ByteDelta { sent: 1, .. }),
+                    FlowEvent::Opened(..),
+                    FlowEvent::Bytes(_, ByteDelta { sent: 5, .. }),
+                    FlowEvent::Closed(..),
+                ]
+            ),
+            "got {seen:?}"
+        );
+    }
+
     #[test]
     fn collector_stays_nonblocking_and_final_bytes_precede_close() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut forwarder = CollectorForwarder::with_capacity(tx, 16).unwrap();
+        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 16).unwrap();
         let started = Instant::now();
         for _ in 0..1000 {
             forwarder.on_batch(&mut vec![FlowEvent::Bytes(
@@ -245,14 +323,7 @@ mod tests {
                 },
             )]);
         }
-        forwarder.on_batch(&mut vec![FlowEvent::Closed(
-            key(),
-            FlowMeta {
-                owner: owner(42, None),
-                open_ts: 0,
-                cookie: None,
-            },
-        )]);
+        forwarder.on_batch(&mut vec![FlowEvent::Closed(key(), meta())]);
         drop(forwarder);
         assert!(
             started.elapsed() < Duration::from_secs(1),
@@ -290,11 +361,7 @@ mod tests {
         let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
         let mut queue = Queue::new(2);
         assert!(queue.push(bytes(1)).is_none());
-        let closed = FlowMeta {
-            owner: owner(42, None),
-            open_ts: 0,
-            cookie: None,
-        };
+        let closed = meta();
         assert!(queue.push(FlowEvent::Closed(key(), closed)).is_none());
         // The flow's close ends merging into its bytes, so these need a slot.
         assert!(matches!(queue.push(bytes(2)), Some(FlowEvent::Bytes(..))));
@@ -333,11 +400,7 @@ mod tests {
                     local_port: port,
                     ..key()
                 },
-                FlowMeta {
-                    owner: owner(42, None),
-                    open_ts: 0,
-                    cookie: None,
-                },
+                meta(),
             )
         };
         assert!(shared.queue.lock().push(opened(1)).is_none());
@@ -372,7 +435,7 @@ mod tests {
     #[test]
     fn a_burst_larger_than_the_queue_loses_no_lifecycle_event() {
         let (tx, mut rx) = mpsc::channel(1);
-        let mut forwarder = CollectorForwarder::with_capacity(tx, 4).unwrap();
+        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 4).unwrap();
         let receiver = std::thread::spawn(move || {
             let mut ports = Vec::new();
             while let Some(event) = rx.blocking_recv() {
@@ -387,16 +450,56 @@ mod tests {
                 local_port: port,
                 ..key()
             };
-            forwarder.on_batch(&mut vec![FlowEvent::Opened(
-                key,
-                FlowMeta {
-                    owner: owner(42, None),
-                    open_ts: 0,
-                    cookie: None,
-                },
-            )]);
+            forwarder.on_batch(&mut vec![FlowEvent::Opened(key, meta())]);
         }
         drop(forwarder);
         assert_eq!(receiver.join().unwrap(), (0..200).collect::<Vec<_>>());
+    }
+
+    /// The regression this guards: a stop waited for the tracker. A collector
+    /// waiting for room is released when the limit is lifted, and the tracker
+    /// still gets every event, in order, once it reads.
+    #[test]
+    fn lifting_the_limit_releases_a_collector_waiting_for_room_and_loses_nothing() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (mut forwarder, limit) = CollectorForwarder::with_capacity(tx, 1).unwrap();
+        let shared = Arc::clone(&forwarder.shared);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let collector = std::thread::spawn(move || {
+            let mut events = (0..8)
+                .map(|port| {
+                    let key = FlowKey {
+                        local_port: port,
+                        ..key()
+                    };
+                    FlowEvent::Opened(key, meta())
+                })
+                .collect();
+            forwarder.on_batch(&mut events);
+            done_tx.send(()).unwrap();
+            forwarder
+        });
+        // The tracker reads nothing: the queue, the batch in flight and the
+        // channel hold three of the eight events, so the collector waits.
+        while shared.queue.lock().full_waits == 0 {
+            std::thread::yield_now();
+        }
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "the collector must wait while the limit holds"
+        );
+
+        drop(limit);
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("lifting the limit must release the collector");
+        drop(collector.join().unwrap());
+        let mut ports = Vec::new();
+        while let Some(event) = rx.blocking_recv() {
+            if let FlowEvent::Opened(key, _) = event {
+                ports.push(key.local_port);
+            }
+        }
+        assert_eq!(ports, (0..8).collect::<Vec<_>>());
     }
 }

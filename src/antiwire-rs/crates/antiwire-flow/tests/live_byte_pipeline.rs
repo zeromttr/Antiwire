@@ -28,7 +28,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     );
     let traffic_hub = TrafficStreamingHub::with_capacity(16);
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(16), None);
-    let processor = Arc::new(FlowProcessor::new(
+    let processor = Arc::new(FlowProcessor::with_correlator(
         Arc::new(AppIdResolver::new(
             Arc::clone(&store),
             alerts.clone(),
@@ -40,6 +40,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
         traffic_hub.clone(),
         alerts,
         antiwire_platform::SiemExporter::new(antiwire_platform::SiemConfig::default()),
+        Arc::new(antiwire_flow::DnsQueryCorrelator::default()),
     ));
 
     let tracker = Arc::new(FlowTracker::with_processor(

@@ -1,7 +1,5 @@
-use std::collections::HashMap;
-use std::net::IpAddr;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use antiwire_events::{
@@ -10,8 +8,8 @@ use antiwire_events::{
 use antiwire_geo::GeoIpLookup;
 use antiwire_platform::SiemExporter;
 use antiwire_policy::{DomainBlockSource, RuleEngine, Verdict, FIREWALL_RULE_LABEL};
-use antiwire_store::{DnsCacheEntry, NewConnectionLog};
-use antiwire_tuning::SEEN_DOMAINS_CAP;
+use antiwire_store::NewConnectionLog;
+use antiwire_tuning::{FLOW_FLUSH_INTERVAL, SEEN_DOMAINS_CAP};
 use arc_swap::ArcSwap;
 use lru::LruCache;
 use netmetrics_core::{
@@ -29,6 +27,7 @@ use crate::system_services::SystemAttributor;
 use crate::timestamps::unix_secs;
 
 mod closed_names;
+mod dns_answers;
 mod dns_hints;
 mod domain_names;
 mod hint_scopes;
@@ -36,6 +35,7 @@ mod newly_named;
 mod system_attribution;
 
 use closed_names::{ClosedNames, ReadyUpgrade};
+use dns_answers::DnsAnswerBuffer;
 use domain_names::{needs_dns_sanitization, strip_inferred_suffix};
 use hint_scopes::HintScopes;
 pub(crate) use hint_scopes::Opening;
@@ -121,11 +121,8 @@ pub struct FlowProcessor {
     siem: SiemExporter,
     correlator: Arc<DnsQueryCorrelator>,
     dns_hints: RwLock<HintScopes>,
-    /// DNS answers observed since the last flush, keyed by canonical IP.
-    pending_dns: Mutex<HashMap<IpAddr, DnsCacheEntry>>,
-    /// Set while the last DNS cache write failed, so a full buffer waits for the
-    /// flush tick instead of retrying inline on every answer.
-    dns_cache_failing: AtomicBool,
+    /// DNS answers not yet in the store, and the thread that saves them.
+    dns_answers: DnsAnswerBuffer,
     /// Domains already recorded in `seen_domains`, so a repeated close does not
     /// compile and run an `INSERT OR IGNORE` for a domain it has already seen.
     /// A domain that falls out is announced again, which the store ignores.
@@ -133,7 +130,7 @@ pub struct FlowProcessor {
     /// Inferred-to-confirmed domain upgrades performed by enrichment.
     domain_upgrades: AtomicU64,
     /// Which lookup step named each connection, and where hints came from.
-    domain_stats: DomainLookupStats,
+    domain_stats: Arc<DomainLookupStats>,
     /// Closed connections whose name could still change.
     closed_names: Mutex<ClosedNames>,
     /// Addresses DNS evidence has arrived for since the tracker last asked.
@@ -147,28 +144,6 @@ pub struct FlowProcessor {
 
 impl FlowProcessor {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        app_resolver: Arc<AppIdResolver>,
-        geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
-        rule_engine: Arc<RwLock<RuleEngine>>,
-        store: Arc<impl DomainStore + 'static>,
-        traffic_hub: TrafficStreamingHub,
-        alerts: AlertPublisher,
-        siem: SiemExporter,
-    ) -> Self {
-        Self::with_correlator(
-            app_resolver,
-            geo,
-            rule_engine,
-            store,
-            traffic_hub,
-            alerts,
-            siem,
-            Arc::new(DnsQueryCorrelator::default()),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     pub fn with_correlator(
         app_resolver: Arc<AppIdResolver>,
         geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
@@ -179,26 +154,40 @@ impl FlowProcessor {
         siem: SiemExporter,
         correlator: Arc<DnsQueryCorrelator>,
     ) -> Self {
+        let store: Arc<dyn DomainStore> = store;
+        let domain_stats = Arc::new(DomainLookupStats::default());
         Self {
             app_resolver,
             geo,
             rule_engine,
+            dns_answers: DnsAnswerBuffer::start(
+                Arc::clone(&store),
+                Arc::clone(&domain_stats),
+                FLOW_FLUSH_INTERVAL,
+            ),
             store,
             traffic_hub,
             alerts,
             siem,
             correlator,
             dns_hints: RwLock::new(HintScopes::new()),
-            pending_dns: Mutex::new(HashMap::new()),
-            dns_cache_failing: AtomicBool::new(false),
             seen_domains: Mutex::new(bounded(SEEN_DOMAINS_CAP)),
             domain_upgrades: AtomicU64::new(0),
-            domain_stats: DomainLookupStats::default(),
+            domain_stats,
             closed_names: Mutex::new(ClosedNames::default()),
             newly_named: Mutex::new(NewlyNamed::default()),
             ready_domain_upgrades: Mutex::new(Vec::new()),
             system_attributor: SystemAttributor::new(),
         }
+    }
+
+    /// Saves the DNS answers still buffered and stops their writer thread,
+    /// waiting a bounded time for it.
+    ///
+    /// Call it once nothing records answers any more: after the resolver
+    /// and the flow tracker have stopped.
+    pub async fn shutdown(&self) {
+        self.dns_answers.shutdown().await;
     }
 
     /// Number of inferred domains that process-scoped evidence upgraded.
@@ -460,7 +449,8 @@ impl ReportedOwner {
     }
 }
 
-fn protocol_label(protocol: Protocol) -> &'static str {
+/// The protocol name a connection log stores.
+pub(crate) fn protocol_label(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::Tcp => "TCP",
         Protocol::Udp => "UDP",

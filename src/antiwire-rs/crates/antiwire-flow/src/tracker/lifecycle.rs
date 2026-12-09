@@ -4,11 +4,11 @@ use super::attribution::{
     application_identity, attributable_process_start_ts, closed_owner_kind, is_unknown_attribution,
     should_upgrade_cookie, takes_owner,
 };
-use super::persistence::protocol_label;
 use super::FlowTracker;
 use super::{ActiveFlow, NameLookup, CLOSED_APP_BYTES_CAP, RECEIVE_BATCH_LIMIT};
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
+use crate::processor::protocol_label;
 use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
 use crate::timestamps::{from_unix_ms, unix_ms};
@@ -116,11 +116,6 @@ impl<S: FlowStore> FlowTracker<S> {
                 }
                 _ = db_flush.tick() => {
                     self.offload_blocking(|tracker| {
-                        // Coalesced DNS answers ride the same tick, keeping their
-                        // SQLite transaction off the per-event path.
-                        if let Some(processor) = &tracker.processor {
-                            processor.flush_dns_cache();
-                        }
                         tracker.note_active_flush_outcome(tracker.flush_active_flows());
                         // The opportunistic paths above stand down while the store is
                         // failing — a backlog stuck above the batch threshold would
@@ -143,9 +138,6 @@ impl<S: FlowStore> FlowTracker<S> {
         // later retry and the caller is entitled to know the last window was lost.
         // Both halves run regardless, so a failure in one cannot skip the other.
         self.offload_blocking(|tracker| {
-            if let Some(processor) = &tracker.processor {
-                processor.flush_dns_cache();
-            }
             let active = tracker.flush_active_flows_final();
             let pending = tracker.flush();
             // A closed connection's later name waits for its row, which the
@@ -161,9 +153,6 @@ impl<S: FlowStore> FlowTracker<S> {
 
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
         let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        // Native resolution runs before taking the lifecycle gate. Creation and
-        // supersession then exclude only active-flow transaction checkpoints, so
-        // a replacement cannot inherit persisted bytes from its previous session.
         let resolved_key = self.resolve_active_key(key);
         let now = OffsetDateTime::now_utc();
         let (
@@ -175,7 +164,6 @@ impl<S: FlowStore> FlowTracker<S> {
             },
             incoming_start_ts,
         ) = self.incoming_application(&resolved_key, meta);
-        let lifecycle = self.flush_gate.lock();
         let mut retired = Vec::new();
 
         // A contradicting cookie proves the tuple was recycled onto a different socket. Close
@@ -201,7 +189,6 @@ impl<S: FlowStore> FlowTracker<S> {
                 }
                 flow.last_seen = now;
                 drop(active);
-                drop(lifecycle);
                 for (key, flow) in retired {
                     self.finalize_and_queue_log(key, flow);
                 }
@@ -256,7 +243,6 @@ impl<S: FlowStore> FlowTracker<S> {
             last_seen: now,
         };
         self.active.lock().insert(resolved_key, flow);
-        drop(lifecycle);
         for (key, flow) in retired {
             self.finalize_and_queue_log(key, flow);
         }
@@ -391,13 +377,9 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 
     pub(super) fn on_closed(&self, key: FlowKey, meta: &FlowMeta) {
-        let (resolved_key, flow) = {
-            let _flush = self.flush_gate.lock();
-            let resolved_key = self.resolve_active_key(key);
-            let Some(flow) = self.active.lock().remove(&resolved_key) else {
-                return;
-            };
-            (resolved_key, flow)
+        let resolved_key = self.resolve_active_key(key);
+        let Some(flow) = self.active.lock().remove(&resolved_key) else {
+            return;
         };
         let flow = self.take_closing_owner(flow, &resolved_key, meta);
         self.finalize_and_queue_log(resolved_key, flow);
@@ -412,7 +394,7 @@ impl<S: FlowStore> FlowTracker<S> {
         flow.last_seen = OffsetDateTime::now_utc();
         self.closed_owners[closed_owner_kind(&flow.app_path, &flow.app_name)]
             .fetch_add(1, Ordering::Relaxed);
-        self.queue_log(key, &flow, true);
+        self.queue_closing_log(key, &flow);
     }
 
     /// The application `meta` names for the flow at `key`, with its name normalized, and the
@@ -568,8 +550,8 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
     ///
     /// A flush writes `SQLite`, and the idle sweep can read the host's whole TCP
     /// socket table; running either inline parks an async runtime worker for the
-    /// duration. Serialization stays with the tracker's own locks, so dispatching to
-    /// the blocking pool cannot interleave a flush with a close.
+    /// duration. [`Self::run`] awaits each unit before it starts the next, so the
+    /// tracker's state has one writer and a flush cannot interleave with a close.
     ///
     /// A panic in the work is logged and yields `None`, so one bad event or
     /// flush costs that unit of work instead of stopping connection logging.

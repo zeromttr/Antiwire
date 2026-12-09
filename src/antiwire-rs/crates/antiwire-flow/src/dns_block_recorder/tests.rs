@@ -3,6 +3,7 @@ use super::*;
 use crate::correlator::DnsAttributionStatus;
 use crate::test_support::{app_path, seed_own_process, seed_system_resolver, NO_SUCH_PID};
 use crate::timestamps::unix_ms;
+use crate::worker_join::WORKER_JOIN_TIMEOUT;
 use antiwire_events::{AlertKind, NotificationHub};
 
 /// Dropping the last reference must not wait for a worker stuck in a write:
@@ -1413,7 +1414,13 @@ async fn records_blocked_dns_query_in_connection_logs() {
     assert!(app_id > 0);
 
     let siem = SiemExporter::new(SiemConfig::default());
-    let recorder = DnsBlockRecorder::new(app_resolver, Arc::clone(&store), alerts, siem);
+    let recorder = DnsBlockRecorder::with_correlator(
+        app_resolver,
+        Arc::clone(&store),
+        alerts,
+        siem,
+        Arc::new(DnsQueryCorrelator::default()),
+    );
 
     store
         .insert_dns_block_log(

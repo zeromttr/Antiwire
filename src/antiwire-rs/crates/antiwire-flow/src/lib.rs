@@ -24,6 +24,7 @@ mod store;
 mod system_services;
 mod timestamps;
 mod tracker;
+mod worker_join;
 
 #[cfg(test)]
 mod test_support;
