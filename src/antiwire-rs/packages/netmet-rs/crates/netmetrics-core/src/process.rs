@@ -194,6 +194,9 @@ fn insert_earlier(
 pub enum StopOutcome {
     /// The PID's latest process is now stopped.
     Stopped,
+    /// The stop named a process the table did not hold, its start lost, and that process
+    /// is now the PID's latest, recorded from the stop's identity and stopped.
+    Learned,
     /// The PID is not tracked, and the stop carries no usable identity to
     /// record. Another consumer may still track it.
     Untracked,
@@ -316,9 +319,9 @@ impl ProcessTable {
 
     /// Marks a process stopped: the one `identity`'s creation time and start key name, or
     /// else the latest that had started by `stop_ts`. The process the stop names by its
-    /// creation time learns the stop's start key when it had none; one created before the
-    /// latest that the table does not hold is placed among the PID's processes as a start
-    /// would be. Unknown PIDs are ignored unless `identity` is supplied.
+    /// creation time learns the stop's start key when it had none; one the table does not
+    /// hold is recorded as its start would have been, before the latest or as the latest.
+    /// Unknown PIDs are ignored unless `identity` is supplied.
     /// A stop never moves later than one already recorded, which for an earlier process is
     /// no later than the next one's start.
     ///
@@ -335,6 +338,7 @@ impl ProcessTable {
             .as_ref()
             .map_or((0, 0), |identity| (identity.start_ts, identity.start_key));
         let mut usable = identity.filter(ProcessIdentity::is_usable);
+        let mut learned = false;
         if !self.entries.contains_key(&pid) {
             let Some(identity) = usable.take() else {
                 return StopOutcome::Untracked;
@@ -343,6 +347,7 @@ impl ProcessTable {
                 return StopOutcome::Untracked;
             }
             self.started(ProcessInfo { pid, identity });
+            learned = true;
         }
         let stopped = |holders: &Holders| {
             holders.generations.iter().position(|held| {
@@ -356,14 +361,16 @@ impl ProcessTable {
             return StopOutcome::Untracked;
         };
         let mut index = stopped(holders);
-        // A stop that names a process created before the latest, which the table does not
-        // hold (its start was lost), places it among the PID's processes, so the flows it
-        // opened can be named for it. One whose creation time a held process has, with
-        // another key, names neither: the table keeps its own.
+        // A stop that names a process the table does not hold (its start was lost) records
+        // it as its start would have been, so the flows it opened can be named for it: among
+        // the PID's processes when it was created before the latest, or as the latest, which
+        // its reuse of the PID says had ended by then. One whose creation time a held process
+        // has, with another key, names neither: the table keeps its own. Nor is it ordered
+        // against a latest whose creation time is unknown.
         if index.is_none()
             && named != 0
             && named <= stop_ts
-            && named < holders.generations[0].identity.start_ts
+            && holders.generations[0].identity.start_ts != 0
             && holders
                 .generations
                 .iter()
@@ -372,6 +379,7 @@ impl ProcessTable {
         {
             self.started(ProcessInfo { pid, identity });
             index = self.entries.get(&pid).and_then(stopped);
+            learned = true;
         }
         let (Some(holders), Some(index)) = (self.entries.get_mut(&pid), index) else {
             return StopOutcome::Stale;
@@ -383,10 +391,10 @@ impl ProcessTable {
             generation.identity.start_key = named_key;
         }
         self.order.stop(pid, generation, stop_ts);
-        if index == 0 {
-            StopOutcome::Stopped
-        } else {
-            StopOutcome::Stale
+        match index {
+            0 if learned => StopOutcome::Learned,
+            0 => StopOutcome::Stopped,
+            _ => StopOutcome::Stale,
         }
     }
 
@@ -501,12 +509,6 @@ impl ProcessTable {
             removed += usize::from(self.forget(pid, id));
         }
         removed
-    }
-
-    /// Whether a process is retained for `pid`, running or stopped.
-    #[must_use]
-    pub fn contains(&self, pid: u32) -> bool {
-        self.entries.contains_key(&pid)
     }
 
     /// Removes the earliest to leave of the stopped processes, or else the earliest started
@@ -922,7 +924,7 @@ mod tests {
             StopOutcome::Stopped
         );
         assert_eq!(table.sweep(1_100 + RETENTION_MS + 1), 2, "the two kept");
-        assert!(!table.contains(7));
+        assert!(!table.entries.contains_key(&7));
     }
 
     /// A stop that names a process created before the latest one, whose start the table
@@ -946,6 +948,36 @@ mod tests {
             table.stopped_with_identity(7, 1_100, None),
             StopOutcome::Stopped,
             "the latest still ran"
+        );
+    }
+
+    /// A stop that names a process created after the latest one, whose start the table
+    /// never had, records it as the latest: the PID's reuse ended the one before by its
+    /// start, and the time since names the stopped one rather than the one before.
+    #[test]
+    fn a_stop_names_a_later_process_whose_start_was_lost() {
+        let mut table = ProcessTable::new(4);
+        table.started(process(7, 100));
+        let lost = ProcessIdentity {
+            start_key: 9,
+            ..identity("/bin/lost", "lost", 500)
+        };
+        assert_eq!(
+            table.stopped_with_identity(7, 900, Some(lost.clone())),
+            StopOutcome::Learned
+        );
+        assert_eq!(table.at(7, 700), Some(&lost));
+        assert_eq!(table.at_with_start_key(7, 9, 700), Some(&lost));
+        assert_eq!(table.at(7, 300).expect("the one before").start_ts, 100);
+        assert_eq!(
+            table.at(7, 900 + PROCESS_CLOCK_SKEW_MS + 1),
+            None,
+            "both have stopped"
+        );
+        assert_eq!(
+            table.stopped_with_identity(7, 950, Some(lost)),
+            StopOutcome::Stopped,
+            "a second stop for it finds it held"
         );
     }
 
@@ -975,7 +1007,7 @@ mod tests {
         table.stopped_with_identity(2, 3, None);
         table.started(process(3, 4));
         assert!(table.at(1, 4).is_some());
-        assert!(!table.contains(2));
+        assert!(!table.entries.contains_key(&2));
         assert!(table.at(3, 4).is_some());
     }
 
@@ -1084,12 +1116,15 @@ mod tests {
             table.stopped_with_identity(7, 300, None),
             StopOutcome::Untracked
         );
-        assert!(!table.contains(7));
+        assert!(!table.entries.contains_key(&7));
         assert_eq!(
             table.stopped_with_identity(8, 300, Some(process(8, 200).identity)),
-            StopOutcome::Stopped
+            StopOutcome::Learned
         );
-        assert!(table.contains(8), "a stopped process is still retained");
+        assert!(
+            table.entries.contains_key(&8),
+            "a stopped process is still retained"
+        );
         assert_eq!(table.at(8, 350).expect("retained").start_ts, 200);
     }
 }

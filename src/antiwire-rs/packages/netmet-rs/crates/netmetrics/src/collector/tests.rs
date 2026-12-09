@@ -1923,6 +1923,40 @@ fn a_stop_renames_a_flow_whose_process_start_was_lost() {
     );
 }
 
+/// The regression this guards: a stop that named a process created after the one the
+/// collector held for its PID, its start lost, was discarded as stale. The one held went
+/// on running in the table and naming the connections the later one opened, and consumers
+/// never heard of the later one.
+#[test]
+fn a_stop_that_names_a_later_process_publishes_its_start_and_renames_its_flows() {
+    let key = test_key(false, 50_045);
+    let before = quick("/bin/before", 100);
+    let lost = quick("/bin/lost", 500);
+    assert_eq!(
+        trace(vec![
+            Event(100, started(42, before.clone())),
+            Event(700, opened(key, 700)),
+            Event(900, stopped(42, 900, Some(lost.clone()))),
+        ]),
+        [
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: before.clone(),
+            }),
+            FlowEvent::Opened(key, named(42, before, 700)),
+            FlowEvent::ProcessStarted(ProcessInfo {
+                pid: 42,
+                identity: lost.clone(),
+            }),
+            FlowEvent::Opened(key, named(42, lost, 700)),
+            FlowEvent::ProcessStopped {
+                pid: 42,
+                stop_ts: 900,
+            },
+        ]
+    );
+}
+
 /// A start for an earlier, older or unverified generation of a PID is not republished as
 /// the process the table holds, and does not replace it.
 #[test]

@@ -652,19 +652,17 @@ impl Engine {
         identity: Option<ProcessIdentity>,
         out: &mut Vec<FlowEvent>,
     ) {
-        let first_heard = !self.processes.contains(pid);
+        let outcome = self
+            .processes
+            .stopped_with_identity(pid, timestamp, identity);
         // A stale stop belongs to an earlier process with this PID. The tracked one is still
         // running, so consumers must not hear of it. It can still show that a flow opened
         // after the earlier process stopped, and so is the tracked one's.
-        let stale = self
-            .processes
-            .stopped_with_identity(pid, timestamp, identity)
-            == StopOutcome::Stale;
+        let stale = outcome == StopOutcome::Stale;
         // A stop that names a process the table had not heard of is recorded as that process.
         // Consumers had not heard of it either, and a stop says only a PID and a time, so they
         // are told who started before they are told it stopped.
-        if !stale
-            && first_heard
+        if outcome == StopOutcome::Learned
             && let Some(identity) = self.processes.at(pid, timestamp)
         {
             out.push(FlowEvent::ProcessStarted(ProcessInfo {
