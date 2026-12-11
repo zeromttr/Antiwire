@@ -29,6 +29,7 @@ pub struct MacOsBackend {
 
 /// What an aborted or failed transaction restores.
 struct PfSnapshot {
+    dirty: bool,
     rules: BTreeMap<RuleKey, Rule>,
     unrecognized: Vec<(Option<RuleKey>, String)>,
 }
@@ -113,6 +114,30 @@ impl MacOsBackend {
         NativeRuleRef::new("pf", self.config.display_name(&key), key)
     }
 
+    fn sync_or_stage(&mut self, undo: impl FnOnce(&mut Self)) -> Result<(), Error> {
+        if let Some(snapshot) = &mut self.transaction_snapshot {
+            snapshot.dirty = true;
+            return Ok(());
+        }
+        match self.sync_anchor() {
+            Err(error) if error.kind() == ErrorKind::PartialMutation => {
+                self.refresh_from_native().map_err(|read| {
+                    Error::new(
+                        ErrorKind::PartialMutation,
+                        format!("{error}; reading the resulting PF state failed"),
+                    )
+                    .with_source(read)
+                })?;
+                Err(error)
+            }
+            Err(error) => {
+                undo(self);
+                Err(error)
+            }
+            Ok(()) => Ok(()),
+        }
+    }
+
     fn sync_anchor(&self) -> Result<(), Error> {
         // Cleanup must remain possible if the host disabled PF after open.
         if !self.rules.is_empty() {
@@ -142,6 +167,7 @@ impl MacOsBackend {
 
     fn snapshot(&self) -> PfSnapshot {
         PfSnapshot {
+            dirty: false,
             rules: self.rules.clone(),
             unrecognized: self.unrecognized.clone(),
         }
@@ -191,12 +217,9 @@ impl Backend for MacOsBackend {
         }
 
         self.rules.insert(key.clone(), rule.clone());
-        if self.transaction_snapshot.is_none() {
-            if let Err(error) = self.sync_anchor() {
-                self.rules.remove(&key);
-                return Err(error);
-            }
-        }
+        self.sync_or_stage(|backend| {
+            backend.rules.remove(&key);
+        })?;
         Ok(self.native_ref(key))
     }
 
@@ -216,12 +239,9 @@ impl Backend for MacOsBackend {
             .cloned()
             .ok_or_else(|| firew_sys::rule_not_found(&key))?;
         self.rules.insert(key.clone(), rule.clone());
-        if self.transaction_snapshot.is_none() {
-            if let Err(error) = self.sync_anchor() {
-                self.rules.insert(key, previous);
-                return Err(error);
-            }
-        }
+        self.sync_or_stage(|backend| {
+            backend.rules.insert(key.clone(), previous);
+        })?;
         Ok(self.native_ref(key))
     }
 
@@ -241,12 +261,9 @@ impl Backend for MacOsBackend {
         // they have to go explicitly or they stay in the anchor.
         self.unrecognized
             .retain(|(line_key, _)| line_key.as_ref() != Some(key));
-        if self.transaction_snapshot.is_none() {
-            if let Err(error) = self.sync_anchor() {
-                self.restore(previous);
-                return Err(error);
-            }
-        }
+        self.sync_or_stage(|backend| {
+            backend.restore(previous);
+        })?;
         Ok(())
     }
 
@@ -280,10 +297,10 @@ impl Backend for MacOsBackend {
 
     fn commit_transaction(&mut self) -> Result<(), Error> {
         if let Some(snapshot) = self.transaction_snapshot.take() {
-            if let Err(error) = self.sync_anchor() {
-                self.restore(snapshot);
-                return Err(error);
+            if !snapshot.dirty {
+                return Ok(());
             }
+            return self.sync_or_stage(|backend| backend.restore(snapshot));
         }
         Ok(())
     }
@@ -309,12 +326,13 @@ impl Backend for MacOsBackend {
     }
 
     fn remove_all_managed(&mut self) -> Result<(), Error> {
-        self.rules.clear();
-        self.unrecognized.clear();
+        let rules = std::mem::take(&mut self.rules);
+        let unrecognized = std::mem::take(&mut self.unrecognized);
+        self.sync_or_stage(|backend| {
+            backend.rules = rules;
+            backend.unrecognized = unrecognized;
+        })?;
         self.drift.clear();
-        if self.transaction_snapshot.is_none() {
-            self.sync_anchor()?;
-        }
         Ok(())
     }
 
@@ -342,4 +360,31 @@ impl Backend for MacOsBackend {
 
 fn unsupported(rule: &Rule, field: &str) -> Result<(), Error> {
     Err(unsupported_matcher("PF", "pf", rule, field))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_only_commit_skips_anchor_load() {
+        // Empty anchor names are rejected before pfctl can run.
+        let mut backend = MacOsBackend {
+            config: BackendConfig::new("readonly"),
+            anchor: String::new(),
+            legacy_set_anchor: String::new(),
+            rules: BTreeMap::new(),
+            unrecognized: Vec::new(),
+            drift: DriftTracker::new(),
+            transaction_snapshot: None,
+        };
+        backend.transaction_snapshot = Some(backend.snapshot());
+        assert!(backend.list_rules(&RuleFilter::new()).unwrap().is_empty());
+        backend.commit_transaction().unwrap();
+        assert!(backend.transaction_snapshot.is_none());
+
+        backend.transaction_snapshot = Some(backend.snapshot());
+        backend.remove_all_managed().unwrap();
+        assert!(backend.commit_transaction().is_err());
+    }
 }

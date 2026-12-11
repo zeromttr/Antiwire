@@ -129,11 +129,16 @@ from a persistent owner, as extras.
 operation/item index. Evaluation order is delete, update, create, then read;
 results are returned in caller order.
 
-When a native transaction fails and its rollback fails too, the request returns
-`ErrorKind::RollbackFailed`. Desired state returns to where it was before the
-request, and the native-reference cache is rebuilt from a fresh listing, so a
-rule the failed rollback left installed is still known and is not installed a
-second time.
+If a commit applies only part of a batch, the request returns
+`ErrorKind::PartialMutation`. A failed rollback returns `ErrorKind::RollbackFailed`.
+In either case, the library restores the previous desired state and tries to
+rebuild its native references from a fresh listing. If that read also fails,
+the cached references may be stale. Check the live rules before retrying.
+
+Read-only PF transactions leave both anchors untouched. On Linux, iptables
+stages replacement address sets separately. Address-only updates swap set
+contents in place to preserve rule order. Changes spanning multiple iptables
+rows remain sequential.
 
 ## Async adapters
 

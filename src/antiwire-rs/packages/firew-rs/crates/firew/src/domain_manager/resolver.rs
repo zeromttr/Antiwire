@@ -280,18 +280,30 @@ fn apply_refresh(
 
     let new_native = if state.backend.supports_transactions() {
         state.backend.begin_transaction()?;
-        let updated = match state.backend.update_rule(&native, &expanded) {
+        match state
+            .backend
+            .update_rule(&native, &expanded)
+            .and_then(|updated| state.backend.commit_transaction().map(|()| updated))
+        {
             Ok(updated) => updated,
             Err(error) => {
-                let _ = state.backend.abort_transaction();
+                let error = firew_sys::rollback_error(
+                    rule.logical_key(),
+                    error,
+                    [state.backend.abort_transaction()],
+                );
+                if matches!(
+                    error.kind(),
+                    ErrorKind::PartialMutation | ErrorKind::RollbackFailed
+                ) {
+                    let _ = crate::engine::Engine::list_native_rules(
+                        &mut state,
+                        &firew_sys::RuleFilter::new(),
+                    );
+                }
                 return Err(error);
             }
-        };
-        if let Err(error) = state.backend.commit_transaction() {
-            let _ = state.backend.abort_transaction();
-            return Err(error);
         }
-        updated
     } else {
         state.backend.update_rule(&native, &expanded)?
     };

@@ -18,8 +18,9 @@ pub mod mock;
 
 pub use backend::{
     classify_cli_failure, duplicate_rule, key_mismatch, reject_application_matchers,
-    reject_unresolved_domains, reports_missing_object, rule_not_found, unsupported_matcher,
-    validate_address_set, validate_native_rule, Backend, APPLICATION_MATCHERS_SUPPORTED,
+    reject_unresolved_domains, reports_missing_object, rollback_error, rule_not_found,
+    unsupported_matcher, validate_address_set, validate_native_rule, Backend,
+    APPLICATION_MATCHERS_SUPPORTED,
 };
 pub use command::run_tool;
 pub use config::{

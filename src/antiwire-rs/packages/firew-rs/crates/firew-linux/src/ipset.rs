@@ -55,16 +55,16 @@ pub fn set_name_for(namespace: &ManagedNamespace, key: &RuleKey) -> String {
     name
 }
 
-/// Creates `name` and fills it with `nets`, replacing any existing set.
-///
-/// Uses `ipset restore`, which applies the whole script as one operation, so a
-/// large list costs one process rather than one per address. Building into a
-/// temporary set and swapping keeps the live set intact if the load fails.
-///
-/// # Errors
-///
-/// Returns an error when `ipset` cannot be spawned or exits non-zero.
-pub fn create_and_fill(name: &str, nets: &[IpNet]) -> Result<(), Error> {
+/// The two owned names alternate so staged rows never change the active set.
+pub(crate) fn alternate_name(base: &str) -> String {
+    let name = format!("{base}_b");
+    debug_assert!(name.len() <= MAX_SET_NAME_LEN);
+    name
+}
+
+/// Create exclusively before filling. ipset(8) restore can fail after
+/// applying earlier commands, so clean up only a set we just created.
+pub(crate) fn stage(key: &RuleKey, name: &str, nets: &[IpNet]) -> Result<(), Error> {
     if nets.len() > MAX_SET_ENTRIES {
         return Err(Error::new(
             ErrorKind::LimitExceeded,
@@ -75,21 +75,17 @@ pub fn create_and_fill(name: &str, nets: &[IpNet]) -> Result<(), Error> {
         ));
     }
 
-    let temp = temp_name(name);
-    let mut script = String::with_capacity(nets.len() * 20 + 256);
-    writeln!(script, "create {temp} hash:net family inet -exist")
-        .expect("writing to a String cannot fail");
-    writeln!(script, "flush {temp}").expect("writing to a String cannot fail");
+    let mut script = String::with_capacity(nets.len() * 32);
     for net in nets {
-        let canonical = net.trunc();
-        writeln!(script, "add {temp} {canonical}").expect("writing to a String cannot fail");
+        writeln!(script, "add {name} {}", net.trunc()).expect("writing to a String cannot fail");
     }
-    writeln!(script, "create {name} hash:net family inet -exist")
-        .expect("writing to a String cannot fail");
-    writeln!(script, "swap {temp} {name}").expect("writing to a String cannot fail");
-    writeln!(script, "destroy {temp}").expect("writing to a String cannot fail");
+    run_restore(&format!("create {name} hash:net family inet\n"))?;
+    run_restore(&script).map_err(|error| firew_sys::rollback_error(key, error, [destroy(name)]))
+}
 
-    run_restore(&script)
+/// ipset(8) swap changes membership without moving a rule in its chain.
+pub(crate) fn swap(active: &str, staged: &str) -> Result<(), Error> {
+    run_restore(&format!("swap {active} {staged}\n"))
 }
 
 /// Removes `name`, ignoring a set that is already gone.
@@ -191,15 +187,6 @@ fn parse_save_output(text: &str, name: &str) -> Result<Vec<IpNet>, Error> {
             Ok(net)
         })
         .collect()
-}
-
-fn temp_name(name: &str) -> String {
-    let mut temp = name.to_owned();
-    if temp.len() + 2 > MAX_SET_NAME_LEN {
-        temp.truncate(MAX_SET_NAME_LEN - 2);
-    }
-    temp.push_str("_t");
-    temp
 }
 
 pub(crate) fn classify_cli_stderr(stderr: &str) -> ErrorKind {
@@ -327,13 +314,6 @@ mod tests {
             assert!(parse_save_output(&format!("{listing}{row}"), "fw_x").is_err());
         }
         assert!(parse_save_output("", "fw_x").is_err());
-    }
-
-    #[test]
-    fn temp_name_stays_within_the_name_limit() {
-        let long = "f".repeat(MAX_SET_NAME_LEN);
-        assert!(temp_name(&long).len() <= MAX_SET_NAME_LEN);
-        assert!(temp_name("fw_short").len() <= MAX_SET_NAME_LEN);
     }
 
     #[test]

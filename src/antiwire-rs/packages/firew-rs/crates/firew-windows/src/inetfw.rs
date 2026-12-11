@@ -103,11 +103,16 @@ impl InetFwWorker {
                 &native_group,
                 false,
             ) {
-                for added_name in &names {
-                    let _ = self.session.remove_rule(added_name, &native_group, key);
-                }
+                let failure = firew_sys::rollback_error(
+                    key,
+                    error,
+                    names
+                        .iter()
+                        .rev()
+                        .map(|name| self.session.remove_rule(name, &native_group, key)),
+                );
                 let _ = self.refresh_from_native();
-                return Err(error);
+                return Err(failure);
             }
             names.push(part.name);
         }

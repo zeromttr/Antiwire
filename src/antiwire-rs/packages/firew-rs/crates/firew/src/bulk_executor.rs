@@ -309,6 +309,15 @@ impl BulkExecutor {
             )
             .with_source(rollback_source));
         }
+        // A backend may have committed part of the change before failing.
+        // Ending its staging transaction cannot undo those native writes.
+        if matches!(
+            source.kind(),
+            ErrorKind::PartialMutation | ErrorKind::RollbackFailed
+        ) {
+            checkpoint.restore_after_failed_rollback(state, domains);
+            return Err(source);
+        }
         checkpoint.restore(state, domains);
         Err(Error::new(
             ErrorKind::TransactionFailed,
@@ -532,9 +541,25 @@ mod tests {
     }
 
     #[test]
+    fn partial_commit_reloads_native_rules_even_when_abort_succeeds() {
+        let (mut state, domains, control) = harness(true);
+        control.fail_commit(ErrorKind::PartialMutation);
+        let created = rule("created", 6);
+        let request =
+            BulkRequest::prefer_native(vec![BulkOperation::Create(vec![created.clone()])]);
+        let error = BulkExecutor::execute(&mut state, &domains, Duration::from_secs(1), &request)
+            .expect_err("partial commit");
+        assert_eq!(error.kind(), ErrorKind::PartialMutation);
+        assert!(state.registry.is_empty());
+        assert!(state.native_rules.contains_key(created.logical_key()));
+        assert_eq!(control.calls().last(), Some(&BackendCall::List));
+        assert_eq!(control.rules(), vec![created]);
+    }
+
+    #[test]
     fn commit_and_abort_failure_reports_rollback_failure() {
         let (mut state, domains, control) = harness(true);
-        control.fail_commit();
+        control.fail_commit(ErrorKind::TransactionFailed);
         control.fail_abort();
         let request =
             BulkRequest::prefer_native(vec![BulkOperation::Create(vec![rule("created", 6)])]);
