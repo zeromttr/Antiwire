@@ -162,6 +162,16 @@ pub(super) fn parse_native_row(
         remote_set,
         remote_set_selector,
     } = matchers;
+    if remote_set
+        .as_ref()
+        .is_some_and(|name| *name != crate::ipset::set_name_for(namespace, key))
+    {
+        return Err(Error::new(
+            ErrorKind::CorruptNativeState,
+            "managed iptables row references a foreign set",
+        )
+        .with_logical_key(key));
+    }
     // A set holds remote addresses: the source of an inbound packet and the
     // destination of an outbound one. Matched against the other end, the
     // row filters the local host's own address instead.

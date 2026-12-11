@@ -1,6 +1,7 @@
 //! Private backend contract for firew-rs.
 
 mod backend;
+mod command;
 mod config;
 mod drift;
 mod expansion;
@@ -20,6 +21,7 @@ pub use backend::{
     reject_unresolved_domains, reports_missing_object, rule_not_found, unsupported_matcher,
     validate_address_set, validate_native_rule, Backend, APPLICATION_MATCHERS_SUPPORTED,
 };
+pub use command::run_tool;
 pub use config::{
     BackendConfig, BackendPreference, DEFAULT_INETFW_ADDRESS_SET_LIMIT, MAX_MANAGER_NAME_LEN,
 };

@@ -257,7 +257,13 @@ fn parses_named_protocols_bare_host_ips_and_isolates_foreign_or_missing_ipset_ro
         .build()
         .expect("set rule");
     for (chain, spec) in backend
-        .build_set_rule_rows(&missing_set_rule, "fw_missing")
+        .build_set_rule_rows(
+            &missing_set_rule,
+            &crate::ipset::set_name_for(
+                &backend.config.managed_namespace(),
+                missing_set_rule.logical_key(),
+            ),
+        )
         .expect("rows")
     {
         mock.append("filter", &chain, &spec).expect("append");
@@ -294,7 +300,13 @@ fn failing_to_read_an_ipset_fails_enumeration_instead_of_quarantining() {
         .remote_address_set(["198.51.100.1/32".parse().expect("ip")])
         .build()
         .expect("set rule");
-    for (chain, spec) in backend.build_set_rule_rows(&rule, "fw_live").expect("rows") {
+    for (chain, spec) in backend
+        .build_set_rule_rows(
+            &rule,
+            &crate::ipset::set_name_for(&backend.config.managed_namespace(), rule.logical_key()),
+        )
+        .expect("rows")
+    {
         mock.append("filter", &chain, &spec).expect("append");
     }
 
@@ -352,4 +364,33 @@ fn a_set_match_against_the_local_end_is_not_read_as_the_rule() {
         .expect("enumerate");
     assert!(!enumerated.rules.contains_key(rule.logical_key()));
     assert!(enumerated.broken_records.contains_key(rule.logical_key()));
+}
+
+#[test]
+fn foreign_set_is_never_read_or_scheduled_for_deletion() {
+    let backend = test_backend();
+    let mock = MockIptables::new_with_parents();
+    let rule = Rule::builder("foreign", Action::Block, Direction::Outbound)
+        .remote_address_set(["192.0.2.1/32".parse().unwrap()])
+        .build()
+        .unwrap();
+    for (chain, spec) in backend.build_set_rule_rows(&rule, "unrelated").unwrap() {
+        mock.append("filter", &chain, &spec).unwrap();
+    }
+    let listed = backend
+        .enumerate_with(&mock, |_| panic!("foreign set read"))
+        .unwrap();
+    assert!(listed.broken_records[rule.logical_key()].set_name.is_none());
+}
+
+#[test]
+fn ipset_rejects_zero_prefix_before_writing() {
+    let rule = Rule::builder("all", Action::Block, Direction::Outbound)
+        .remote_address_set(["0.0.0.0/0".parse().unwrap()])
+        .build()
+        .unwrap();
+    assert_eq!(
+        test_backend().validate_rule(&rule).unwrap_err().kind(),
+        ErrorKind::UnsupportedMatcher
+    );
 }

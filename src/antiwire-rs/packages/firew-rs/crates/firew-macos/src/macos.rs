@@ -8,32 +8,22 @@ use firew_sys::{
     unsupported_matcher, Backend, BackendConfig, BackendPreference, DriftTracker, HealthSnapshot,
     NativeRuleRef, RuleFilter,
 };
-use pfctl::{AnchorChange, AnchorKind, PfCtl};
+use pfctl::AnchorKind;
 
-use crate::pf_rules::{build_filter_rules, map_pf_err_kind};
+use crate::pf_rules::{ensure_pf_enabled, map_pf_err_kind, open_pf, pf_enabled};
 use crate::pf_table::AnchorListing;
 
 /// macOS PF anchor backend.
 pub struct MacOsBackend {
     config: BackendConfig,
     anchor: String,
-    /// Legacy sub-anchor flushed on open/sync so upgrades leave no stale rules behind.
+    /// Legacy set anchor migrated on the next successful rewrite.
     legacy_set_anchor: String,
-    /// Whether the `pfctl` binary is usable; probed once at open.
-    pfctl_available: bool,
-    pf: PfCtl,
     rules: BTreeMap<RuleKey, Rule>,
     /// Anchor lines the last listing could not rebuild into `rules`, written
     /// back on every load so an anchor rewrite never deletes them.
     unrecognized: Vec<(Option<RuleKey>, String)>,
     drift: DriftTracker,
-    /// Whether `rules` and `unrecognized` hold everything in the anchor.
-    /// Always true with `pfctl`, which lists the anchor. Without it the anchor
-    /// cannot be read, so this owner must not rewrite it until it has written
-    /// or cleared the anchor itself: a rewrite from an empty map would delete
-    /// persistent rules an earlier owner installed.
-    anchor_known: bool,
-    transaction_open: bool,
     transaction_snapshot: Option<PfSnapshot>,
 }
 
@@ -41,16 +31,14 @@ pub struct MacOsBackend {
 struct PfSnapshot {
     rules: BTreeMap<RuleKey, Rule>,
     unrecognized: Vec<(Option<RuleKey>, String)>,
-    anchor_known: bool,
 }
 
 impl MacOsBackend {
-    /// Opens the managed PF anchor, ensuring the PF packet filter is enabled.
+    /// Opens the managed anchor only when the host has already enabled PF.
     ///
     /// # Errors
     ///
-    /// Returns an error when `/dev/pf` cannot be accessed, PF is disabled and
-    /// cannot be enabled, or the managed anchor cannot be initialized.
+    /// Returns an error when `/dev/pf` cannot be accessed, PF is disabled, or the managed anchor cannot be initialized.
     pub fn open(config: &BackendConfig) -> Result<Self, Error> {
         if !matches!(
             config.prefer_backend,
@@ -64,66 +52,45 @@ impl MacOsBackend {
 
         let anchor = format!("firew_rs/{}", config.managed_namespace().as_str());
         let legacy_set_anchor = format!("{anchor}_sets");
-        let mut pf = PfCtl::new().map_err(|e| map_pf_err_kind(&e, ErrorKind::PermissionDenied))?;
+        let mut pf = open_pf()?;
 
-        // Ensure PF is enabled so installed rules actually enforce packet filtering (#14).
-        if let Err(enable_err) = pf.try_enable() {
-            return Err(map_pf_err_kind(&enable_err, ErrorKind::BackendUnavailable));
-        }
+        ensure_pf_enabled(&mut pf)?;
 
         pf.try_add_anchor(&anchor, AnchorKind::Filter)
             .map_err(|e| map_pf_err_kind(&e, ErrorKind::Internal))?;
-        let _ = pf.try_add_anchor(&legacy_set_anchor, AnchorKind::Filter);
+        pf.try_add_anchor(&legacy_set_anchor, AnchorKind::Filter)
+            .map_err(|e| map_pf_err_kind(&e, ErrorKind::Internal))?;
 
-        let pfctl_available = crate::pf_table::is_available();
         let mut backend = Self {
             config: config.clone(),
             anchor,
             legacy_set_anchor,
-            pfctl_available,
-            pf,
             rules: BTreeMap::new(),
             unrecognized: Vec::new(),
             drift: DriftTracker::new(),
-            anchor_known: pfctl_available,
-            transaction_open: false,
             transaction_snapshot: None,
         };
         backend.refresh_from_native()?;
         Ok(backend)
     }
 
-    fn ensure_pf_enabled(&mut self) -> Result<(), Error> {
-        self.pf
-            .try_enable()
-            .map_err(|e| map_pf_err_kind(&e, ErrorKind::BackendUnavailable))
-    }
-
     /// Lists the managed anchor, with the legacy set anchor folded in.
     fn read_listing(&self) -> Result<AnchorListing, Error> {
         let namespace = self.config.managed_namespace();
         let mut listing = crate::pf_table::query_anchor_rules(&self.anchor, &namespace)?;
-        if let Ok(legacy) = crate::pf_table::query_anchor_rules(&self.legacy_set_anchor, &namespace)
-        {
-            for (k, r) in legacy.rules {
-                listing.rules.entry(k).or_insert(r);
-            }
-            listing.drifted.extend(legacy.drifted);
-            // The legacy anchor is emptied on every load; carry its unparsed
-            // lines into the main anchor rather than dropping them.
-            listing.unrecognized.extend(legacy.unrecognized);
+        let legacy = crate::pf_table::query_anchor_rules(&self.legacy_set_anchor, &namespace)?;
+        for (k, r) in legacy.rules {
+            listing.rules.entry(k).or_insert(r);
         }
+        listing.drifted.extend(legacy.drifted);
+        // The legacy anchor is emptied on every load; carry its unparsed
+        // lines into the main anchor rather than dropping them.
+        listing.unrecognized.extend(legacy.unrecognized);
         Ok(listing)
     }
 
-    /// Whether reads go to the anchor. A transaction reads its own staged
-    /// view, and without `pfctl` the anchor cannot be listed.
-    fn reads_anchor(&self) -> bool {
-        !self.transaction_open && self.pfctl_available
-    }
-
     fn refresh_from_native(&mut self) -> Result<(), Error> {
-        if !self.reads_anchor() {
+        if self.transaction_snapshot.is_some() {
             return Ok(());
         }
         let listing = self.read_listing()?;
@@ -134,83 +101,55 @@ impl MacOsBackend {
         Ok(())
     }
 
-    /// The rules a read reports: a fresh anchor listing, or this process's
-    /// view while a transaction is open or `pfctl` is unavailable. Failing to
-    /// list the anchor is an error, never a cue to answer from memory.
+    /// Only an open transaction reads its staged view.
     fn visible_rules(&self) -> Result<Cow<'_, BTreeMap<RuleKey, Rule>>, Error> {
-        if !self.reads_anchor() {
+        if self.transaction_snapshot.is_some() {
             return Ok(Cow::Borrowed(&self.rules));
         }
-        let namespace = self.config.managed_namespace();
-        Ok(Cow::Owned(
-            crate::pf_table::query_anchor_rules(&self.anchor, &namespace)?.rules,
-        ))
+        Ok(Cow::Owned(self.read_listing()?.rules))
     }
 
     fn native_ref(&self, key: RuleKey) -> NativeRuleRef {
         NativeRuleRef::new("pf", self.config.display_name(&key), key)
     }
 
-    /// Commits all rules (both Cartesian and Set) atomically into `self.anchor`,
-    /// refusing when the anchor holds rules this owner cannot see.
-    fn sync_anchor(&mut self) -> Result<(), Error> {
-        if !self.anchor_known {
-            return Err(Error::new(
-                ErrorKind::BackendUnavailable,
-                format!(
-                    "pfctl is unavailable, so the rules already in PF anchor {} cannot be read \
-                     and rewriting it would delete them; remove all rules to take the anchor over",
-                    self.anchor
-                ),
-            ));
+    fn sync_anchor(&self) -> Result<(), Error> {
+        // Cleanup must remain possible if the host disabled PF after open.
+        if !self.rules.is_empty() {
+            ensure_pf_enabled(&mut open_pf()?)?;
         }
-        self.write_anchor()
-    }
-
-    /// Replaces the anchor with `rules` and the lines kept from the last listing.
-    fn write_anchor(&mut self) -> Result<(), Error> {
-        self.ensure_pf_enabled()?;
         let namespace = self.config.managed_namespace();
-        if self.pfctl_available {
-            let mut ruleset = crate::pf_table::render_full_anchor(&self.rules, &namespace)?;
-            // Loading replaces the whole anchor. Lines that did not parse are
-            // written back unchanged, except those of a key this owner now
-            // holds a valid rule for, which the new rendering supersedes.
-            for (key, line) in &self.unrecognized {
-                if key.as_ref().is_some_and(|key| self.rules.contains_key(key)) {
-                    continue;
-                }
-                ruleset.push_str(line);
-                ruleset.push('\n');
+        let mut ruleset = crate::pf_table::render_full_anchor(&self.rules, &namespace)?;
+        // Loading replaces the whole anchor. Lines that did not parse are
+        // written back unchanged, except those of a key this owner now
+        // holds a valid rule for, which the new rendering supersedes.
+        for (key, line) in &self.unrecognized {
+            if key.as_ref().is_some_and(|key| self.rules.contains_key(key)) {
+                continue;
             }
-            crate::pf_table::load_anchor(&self.anchor, &ruleset)?;
-            let _ = crate::pf_table::load_anchor(&self.legacy_set_anchor, "");
-            Ok(())
-        } else {
-            let filter_rules = build_filter_rules(&self.rules, &namespace)?;
-            let mut change = AnchorChange::new();
-            change.set_filter_rules(filter_rules);
-            self.pf
-                .set_rules(&self.anchor, change)
-                .map_err(|e| map_pf_err_kind(&e, ErrorKind::Internal))?;
-            // The anchor now holds exactly `rules`.
-            self.anchor_known = true;
-            Ok(())
+            ruleset.push_str(line);
+            ruleset.push('\n');
         }
+        crate::pf_table::load_anchor(&self.anchor, &ruleset)?;
+        crate::pf_table::load_anchor(&self.legacy_set_anchor, "").map_err(|e| {
+            Error::new(
+                ErrorKind::PartialMutation,
+                "PF anchor updated but legacy anchor cleanup failed",
+            )
+            .with_source(e)
+        })
     }
 
     fn snapshot(&self) -> PfSnapshot {
         PfSnapshot {
             rules: self.rules.clone(),
             unrecognized: self.unrecognized.clone(),
-            anchor_known: self.anchor_known,
         }
     }
 
     fn restore(&mut self, snapshot: PfSnapshot) {
         self.rules = snapshot.rules;
         self.unrecognized = snapshot.unrecognized;
-        self.anchor_known = snapshot.anchor_known;
     }
 }
 
@@ -228,8 +167,7 @@ impl Backend for MacOsBackend {
     }
 
     fn max_address_set_entries(&self) -> Option<usize> {
-        self.pfctl_available
-            .then_some(crate::pf_table::MAX_TABLE_ENTRIES)
+        Some(crate::pf_table::MAX_TABLE_ENTRIES)
     }
 
     fn validate_rule(&self, rule: &Rule) -> Result<(), Error> {
@@ -253,7 +191,7 @@ impl Backend for MacOsBackend {
         }
 
         self.rules.insert(key.clone(), rule.clone());
-        if !self.transaction_open {
+        if self.transaction_snapshot.is_none() {
             if let Err(error) = self.sync_anchor() {
                 self.rules.remove(&key);
                 return Err(error);
@@ -278,7 +216,7 @@ impl Backend for MacOsBackend {
             .cloned()
             .ok_or_else(|| firew_sys::rule_not_found(&key))?;
         self.rules.insert(key.clone(), rule.clone());
-        if !self.transaction_open {
+        if self.transaction_snapshot.is_none() {
             if let Err(error) = self.sync_anchor() {
                 self.rules.insert(key, previous);
                 return Err(error);
@@ -303,7 +241,7 @@ impl Backend for MacOsBackend {
         // they have to go explicitly or they stay in the anchor.
         self.unrecognized
             .retain(|(line_key, _)| line_key.as_ref() != Some(key));
-        if !self.transaction_open {
+        if self.transaction_snapshot.is_none() {
             if let Err(error) = self.sync_anchor() {
                 self.restore(previous);
                 return Err(error);
@@ -329,7 +267,7 @@ impl Backend for MacOsBackend {
     }
 
     fn begin_transaction(&mut self) -> Result<(), Error> {
-        if self.transaction_open {
+        if self.transaction_snapshot.is_some() {
             return Err(Error::new(
                 ErrorKind::TransactionFailed,
                 "transaction already open",
@@ -337,50 +275,32 @@ impl Backend for MacOsBackend {
         }
         self.refresh_from_native()?;
         self.transaction_snapshot = Some(self.snapshot());
-        self.transaction_open = true;
         Ok(())
     }
 
     fn commit_transaction(&mut self) -> Result<(), Error> {
-        if self.transaction_open {
+        if let Some(snapshot) = self.transaction_snapshot.take() {
             if let Err(error) = self.sync_anchor() {
-                if let Some(snapshot) = self.transaction_snapshot.take() {
-                    self.restore(snapshot);
-                }
-                self.transaction_open = false;
+                self.restore(snapshot);
                 return Err(error);
             }
-            self.transaction_open = false;
-            self.transaction_snapshot = None;
         }
         Ok(())
     }
 
     fn abort_transaction(&mut self) -> Result<(), Error> {
-        if self.transaction_open {
-            if let Some(snapshot) = self.transaction_snapshot.take() {
-                self.restore(snapshot);
-            }
-            self.transaction_open = false;
+        if let Some(snapshot) = self.transaction_snapshot.take() {
+            self.restore(snapshot);
         }
         Ok(())
     }
 
     fn health_probe(&self, expected_keys: &[RuleKey]) -> Result<HealthSnapshot, Error> {
-        if self.reads_anchor() {
-            let output = std::process::Command::new("pfctl")
-                .args(["-s", "info"])
-                .stdin(std::process::Stdio::null())
-                .output();
-            if let Ok(out) = output {
-                let text = String::from_utf8_lossy(&out.stdout);
-                if text.contains("Status: Disabled") {
-                    return Ok(HealthSnapshot::from_present(
-                        std::iter::empty(),
-                        expected_keys,
-                    ));
-                }
-            }
+        if !pf_enabled(&mut open_pf()?)? {
+            return Ok(HealthSnapshot::from_present(
+                std::iter::empty(),
+                expected_keys,
+            ));
         }
         Ok(HealthSnapshot::from_present(
             self.visible_rules()?.keys(),
@@ -392,16 +312,10 @@ impl Backend for MacOsBackend {
         self.rules.clear();
         self.unrecognized.clear();
         self.drift.clear();
-        // Emptying the anchor is the one rewrite that needs no listing: it is
-        // meant to delete whatever is there. `write_anchor` records that the
-        // anchor is known; a transaction records it now and restores the old
-        // value if it aborts.
-        if self.transaction_open {
-            self.anchor_known = true;
-            Ok(())
-        } else {
-            self.write_anchor()
+        if self.transaction_snapshot.is_none() {
+            self.sync_anchor()?;
         }
+        Ok(())
     }
 
     fn take_drift(&mut self) -> Result<Vec<String>, Error> {
@@ -411,7 +325,7 @@ impl Backend for MacOsBackend {
 
     fn incomplete_keys(&self) -> Result<Vec<RuleKey>, Error> {
         let fresh;
-        let (rules, unrecognized) = if self.reads_anchor() {
+        let (rules, unrecognized) = if self.transaction_snapshot.is_none() {
             fresh = self.read_listing()?;
             (&fresh.rules, &fresh.unrecognized)
         } else {

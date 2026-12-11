@@ -22,6 +22,14 @@ mod tests;
 
 use reconstruct::{ensure_rule_handles, reconstruct_from_ruleset, ReconstructedNftables};
 
+pub(crate) fn program() -> &'static str {
+    crate::system_tool(["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"])
+}
+
+fn apply(ruleset: &Nftables<'_>) -> Result<(), NftablesError> {
+    helper::apply_ruleset_with_args(ruleset, Some(program()), helper::DEFAULT_ARGS)
+}
+
 const TABLE_NAME: &str = "firew_rs";
 const FAMILY: NfFamily = NfFamily::INet;
 
@@ -107,7 +115,12 @@ impl NftablesBackend {
     }
 
     pub(crate) fn map_nft_err(err: &NftablesError) -> Error {
-        let text = err.to_string();
+        let text = match err {
+            NftablesError::NftFailed { stderr, .. } if !stderr.trim().is_empty() => {
+                stderr.trim().to_owned()
+            }
+            _ => err.to_string(),
+        };
         let kind = match err {
             NftablesError::NftExecution { .. } => ErrorKind::BackendUnavailable,
             NftablesError::NftInvalidJson { .. } | NftablesError::NftOutputEncoding { .. } => {
@@ -127,7 +140,7 @@ impl NftablesBackend {
     /// than dumping and deserializing the entire host ruleset via `nft -j list ruleset`.
     fn ensure_infrastructure(&self) -> Result<(), Error> {
         let batch = Self::infrastructure_batch(&self.out_chain, &self.in_chain);
-        helper::apply_ruleset(&batch.to_nftables()).map_err(|e| Self::map_nft_err(&e))?;
+        apply(&batch.to_nftables()).map_err(|e| Self::map_nft_err(&e))?;
         Ok(())
     }
 
@@ -155,7 +168,7 @@ impl NftablesBackend {
                 ..Default::default()
             }));
         }
-        let _ = helper::apply_ruleset(&batch.to_nftables());
+        let _ = apply(&batch.to_nftables());
     }
 
     pub(crate) fn infrastructure_batch(out_chain: &str, in_chain: &str) -> Batch<'static> {
@@ -215,7 +228,7 @@ impl NftablesBackend {
     /// guessed handle would target the wrong rule and leave the real one.
     fn list_table() -> Result<Nftables<'static>, Error> {
         let ruleset = helper::get_current_ruleset_with_args(
-            helper::DEFAULT_NFT,
+            Some(program()),
             ["-a", "list", "table", "inet", TABLE_NAME],
         )
         .map_err(|e| Self::map_nft_err(&e))?;
@@ -276,11 +289,15 @@ impl NftablesBackend {
             return Ok(());
         }
         if want_handles {
-            let returned =
-                helper::apply_and_return_ruleset(&nftables).map_err(|e| Self::map_nft_err(&e))?;
+            let returned = helper::apply_and_return_ruleset_with_args(
+                &nftables,
+                Some(program()),
+                helper::DEFAULT_ARGS,
+            )
+            .map_err(|e| Self::map_nft_err(&e))?;
             self.assign_handles_from_echo(&returned);
         } else {
-            helper::apply_ruleset(&nftables).map_err(|e| Self::map_nft_err(&e))?;
+            apply(&nftables).map_err(|e| Self::map_nft_err(&e))?;
         }
         Ok(())
     }

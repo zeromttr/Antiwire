@@ -11,9 +11,8 @@
 
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+use firew_sys::run_tool;
 use std::collections::BTreeMap;
-use std::io::Write as _;
-use std::process::{Command, Stdio};
 
 use firew_core::{Error, ErrorKind, Rule, RuleKey};
 use firew_sys::{parse_native_net, ManagedNamespace};
@@ -37,14 +36,26 @@ pub const MAX_PF_TABLE_NAME_LEN: usize = 31;
 
 /// Returns whether the `pfctl` binary is usable on this host.
 pub fn is_available() -> bool {
-    Command::new("pfctl")
-        .arg("-s")
-        .arg("info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    run_tool(PFCTL, &["-s", "info"], None).is_ok_and(|out| out.status.success())
+}
+
+const PFCTL: &str = "/sbin/pfctl";
+
+// pfctl(8) -a defaults to the main ruleset. Reject empty, recursive
+// and relative anchor components before submitting a command.
+fn validate_anchor(anchor: &str) -> Result<(), Error> {
+    if anchor.split('/').any(|part| {
+        matches!(part, "" | "." | "..")
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    }) {
+        return Err(Error::new(
+            ErrorKind::InvalidConfiguration,
+            "invalid PF anchor path",
+        ));
+    }
+    Ok(())
 }
 
 /// Derives a namespace-scoped pf table name from a rule key.
@@ -80,37 +91,8 @@ pub fn classify_pfctl_stderr(stderr: &str) -> ErrorKind {
 ///
 /// Returns an error when `pfctl` cannot be spawned or rejects the ruleset.
 pub fn load_anchor(anchor: &str, ruleset: &str) -> Result<(), Error> {
-    let mut child = Command::new("pfctl")
-        .args(["-a", anchor, "-f", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            Error::new(
-                ErrorKind::BackendUnavailable,
-                format!("failed to run pfctl: {error}"),
-            )
-        })?;
-
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| Error::new(ErrorKind::Internal, "pfctl stdin unavailable"))?
-        .write_all(ruleset.as_bytes())
-        .map_err(|error| {
-            Error::new(
-                ErrorKind::Internal,
-                format!("failed to write pf ruleset: {error}"),
-            )
-        })?;
-
-    let output = child.wait_with_output().map_err(|error| {
-        Error::new(
-            ErrorKind::Internal,
-            format!("failed to wait for pfctl: {error}"),
-        )
-    })?;
+    validate_anchor(anchor)?;
+    let output = run_tool(PFCTL, &["-a", anchor, "-f", "-"], Some(ruleset))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let trimmed = stderr.trim();
@@ -151,16 +133,8 @@ pub fn query_anchor_rules(
     anchor: &str,
     namespace: &ManagedNamespace,
 ) -> Result<AnchorListing, Error> {
-    let output = Command::new("pfctl")
-        .args(["-a", anchor, "-s", "rules"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
-            Error::new(
-                ErrorKind::BackendUnavailable,
-                format!("failed to run pfctl -s rules: {error}"),
-            )
-        })?;
+    validate_anchor(anchor)?;
+    let output = run_tool(PFCTL, &["-a", anchor, "-s", "rules"], None)?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let trimmed = stderr.trim();
@@ -169,23 +143,16 @@ pub fn query_anchor_rules(
             format!("pfctl -a {anchor} -s rules failed: {trimmed}"),
         ));
     }
-    let rules_text = String::from_utf8_lossy(&output.stdout);
-    reconstruct_anchor_text(&rules_text, namespace, |table_name| {
+    let rules_text = std::str::from_utf8(&output.stdout).map_err(|e| {
+        Error::new(ErrorKind::CorruptNativeState, "invalid PF rule text").with_source(e)
+    })?;
+    reconstruct_anchor_text(rules_text, namespace, |table_name| {
         read_table_entries(anchor, table_name)
     })
 }
 
 fn read_table_entries(anchor: &str, table_name: &str) -> Result<Option<Vec<IpNet>>, Error> {
-    let output = Command::new("pfctl")
-        .args(["-a", anchor, "-t", table_name, "-T", "show"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
-            Error::new(
-                ErrorKind::BackendUnavailable,
-                format!("failed to run pfctl table show: {error}"),
-            )
-        })?;
+    let output = run_tool(PFCTL, &["-a", anchor, "-t", table_name, "-T", "show"], None)?;
     table_show_outcome(
         table_name,
         output.status.success(),
@@ -213,15 +180,18 @@ fn table_show_outcome(
             format!("pfctl table <{table_name}> show failed: {trimmed}"),
         ));
     }
-    let nets: Vec<IpNet> = stdout
+    let nets = stdout
         .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            parse_native_net(trimmed)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            parse_native_net(line).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::CorruptNativeState,
+                    format!("unsupported entry in PF table <{table_name}>"),
+                )
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(nets))
 }

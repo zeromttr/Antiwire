@@ -421,7 +421,11 @@ pub(super) fn set_entries(
 }
 
 /// Derives an nftables set name from a rule key and address family.
-fn set_name_for(namespace: &firew_sys::ManagedNamespace, key: &RuleKey, is_v4: bool) -> String {
+pub(super) fn set_name_for(
+    namespace: &firew_sys::ManagedNamespace,
+    key: &RuleKey,
+    is_v4: bool,
+) -> String {
     let token = namespace.native_object_token(key);
     let suffix = if is_v4 { "v4" } else { "v6" };
     format!("fw_{token}_{suffix}")

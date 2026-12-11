@@ -76,3 +76,14 @@ fn wildcard_properties_need_no_reset() {
     assert!(!is_wildcard("80,443"));
     assert!(!is_wildcard("1000-2000"));
 }
+
+#[test]
+fn item_lookup_distinguishes_absence_from_denied_access() {
+    let lookup = |code| item_result::<()>(Err(windows::core::Error::from_hresult(code)), &key());
+    assert!(lookup(ERROR_FILE_NOT_FOUND.to_hresult()).unwrap().is_none());
+    assert_eq!(
+        lookup(E_ACCESSDENIED).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert!(lookup(E_INVALIDARG).is_err());
+}

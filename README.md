@@ -138,7 +138,8 @@ sudo dnf install -y libpcap nftables iptables ipset
 <details>
 <summary>macOS</summary>
 
-Nothing extra is needed. macOS already includes libpcap and PF.
+macOS includes libpcap and PF. To enforce address and port rules, PF must
+already be enabled. The firewall library won't enable it system-wide.
 
 The installer package is not signed with an Apple Developer ID, so macOS refuses to open it
 on a double-click. Try once, then allow it under System Settings → Privacy & Security → Open

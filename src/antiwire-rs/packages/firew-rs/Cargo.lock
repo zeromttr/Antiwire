@@ -524,7 +524,6 @@ dependencies = [
  "firew-rs",
  "firew-sys",
  "ipnet",
- "ipnetwork",
  "pfctl",
 ]
 

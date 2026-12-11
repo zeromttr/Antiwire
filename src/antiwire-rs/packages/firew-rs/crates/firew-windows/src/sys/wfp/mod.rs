@@ -11,14 +11,13 @@ use windows::Win32::Foundation::{
     FWP_E_FILTER_NOT_FOUND, HANDLE,
 };
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
-    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0,
-    FwpmFilterDeleteByKey0, FwpmProviderAdd0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
-    FwpmTransactionBegin0, FwpmTransactionCommit0, FWPM_ACTION0, FWPM_ACTION0_0,
-    FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER0_0, FWPM_FILTER_FLAGS,
-    FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
-    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
-    FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
-    FWPM_SUBLAYER_FLAG_PERSISTENT,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0, FwpmProviderAdd0,
+    FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+    FWPM_ACTION0, FWPM_ACTION0_0, FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER0_0,
+    FWPM_FILTER_FLAGS, FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0, FWPM_PROVIDER_FLAG_PERSISTENT,
+    FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT,
 };
 
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
@@ -281,18 +280,18 @@ impl WfpEngine {
         };
 
         let mut filter_id = 0u64;
-        let add = |id: &mut u64| {
-            // SAFETY: FwpmFilterAdd0 borrows filter, conditions, masks, application
-            // and display buffers for this call. Only a successful call produces an ID.
-            unsafe { FwpmFilterAdd0(self.handle, &raw const filter, None, Some(id)) }
+        // FwpmFilterAdd0: an existing key does not establish ownership. Updates
+        // already remove verified IDs inside the transaction. Never delete by key.
+        // SAFETY: The engine, filter and all backing buffers remain live through
+        // the call. The ID is read only after a successful return.
+        let status = unsafe {
+            FwpmFilterAdd0(
+                self.handle,
+                &raw const filter,
+                None,
+                Some(&raw mut filter_id),
+            )
         };
-        let mut status = add(&mut filter_id);
-        if status_is_exists(status) {
-            // SAFETY: FwpmFilterDeleteByKey0 borrows this namespace's live filter key.
-            let deleted = unsafe { FwpmFilterDeleteByKey0(self.handle, &raw const filter_key) };
-            check_deleted(deleted, "FwpmFilterDeleteByKey0")?;
-            status = add(&mut filter_id);
-        }
         check_status(status, "FwpmFilterAdd0")?;
         Ok(filter_id)
     }
@@ -306,20 +305,18 @@ impl Drop for WfpEngine {
     }
 }
 
-/// The shape [`WfpEngine::add_filters_for_rule`] gives `rule`'s filter number
-/// `part`, or `None` when the rule has no such filter.
+/// What the selected filter slot must enforce.
 ///
 /// `app_id` is the application's id, used when the rule names one.
-fn expected_filter_shape(rule: &Rule, part: usize, app_id: Vec<u8>) -> Option<FilterShape> {
-    let slot = *filter_slots(rule).get(part)?;
+fn expected_filter_shape(rule: &Rule, slot: &FilterSlot<'_>, app_id: Vec<u8>) -> FilterShape {
     let app_id = rule.application_path().map(|_| app_id);
-    Some(FilterShape::new(
+    FilterShape::new(
         slot.layer(),
         map_filter_action(rule.action()),
         rule_conditions(rule, slot.remote)
             .chain(app_id.map(ListedCondition::AppId))
             .collect(),
-    ))
+    )
 }
 
 fn encode_rule_payload(rule: &Rule) -> Result<String, Error> {

@@ -108,37 +108,44 @@ impl ComInetFwSession {
         })
     }
 
-    /// Updates an existing owned rule in place when present in our group, or adds a new one.
-    pub(crate) fn upsert_rule(
+    /// `INetFwRules::Item` documents only `ERROR_FILE_NOT_FOUND` as absence.
+    /// `INetFwRules::Add` can overwrite an existing identifier, so an uncertain
+    /// lookup must never authorize an insert.
+    fn lookup(&self, name: &BSTR, key: &RuleKey) -> Result<Option<INetFwRule>, Error> {
+        // SAFETY: INetFwRules::Item borrows the name on the session thread.
+        let result = unsafe { self.rules.Item(name) };
+        item_result(result, key)
+    }
+
+    /// Adds a new row or updates one already owned by this group.
+    pub(crate) fn write_rule(
         &self,
         rule: &Rule,
         direction: Direction,
         native_name: &str,
         marker: &str,
         native_group: &str,
+        replace: bool,
     ) -> Result<(), Error> {
-        let bstr_name = BSTR::from(native_name);
-        let expected_group = BSTR::from(native_group);
-
-        // SAFETY: INetFwRules::Item borrows the name on the session thread.
-        if let Ok(existing) = unsafe { self.rules.Item(&bstr_name) } {
-            // SAFETY: INetFwRule::Grouping uses the live interface in its apartment.
-            if unsafe { existing.Grouping() }
-                .map_err(|e| map_com_mutation_err(&e, "Rule.Grouping", rule.logical_key()))?
-                == expected_group
-            {
-                return Self::apply_rule_properties(
-                    &existing,
-                    rule,
-                    direction,
-                    native_name,
-                    marker,
-                    native_group,
-                    true,
-                );
-            }
+        let key = rule.logical_key();
+        let Some(existing) = self.lookup(&BSTR::from(native_name), key)? else {
+            return self.create_rule(rule, direction, native_name, marker, native_group);
+        };
+        // SAFETY: INetFwRule::Grouping reads an owned string in the current apartment.
+        let group = unsafe { existing.Grouping() }
+            .map_err(|e| map_com_mutation_err(&e, "Rule.Grouping", key))?;
+        if !replace || group != native_group {
+            return Err(firew_sys::duplicate_rule(key));
         }
-        self.add_rule(rule, direction, native_name, marker, native_group)
+        Self::apply_rule_properties(
+            &existing,
+            rule,
+            direction,
+            native_name,
+            marker,
+            native_group,
+            true,
+        )
     }
 
     /// Removes a rule by its display name after verifying that it belongs to `expected_group`.
@@ -263,6 +270,14 @@ impl ComInetFwSession {
             drifted,
             drifted_by_key,
         })
+    }
+}
+
+fn item_result<T>(result: windows::core::Result<T>, key: &RuleKey) -> Result<Option<T>, Error> {
+    match result {
+        Ok(item) => Ok(Some(item)),
+        Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(None),
+        Err(error) => Err(map_com_mutation_err(&error, "Rules.Item", key)),
     }
 }
 

@@ -11,6 +11,8 @@ use firew_sys::{
 };
 
 mod ops;
+#[cfg(target_os = "linux")]
+pub(crate) use ops::available;
 mod parse;
 mod rows;
 #[cfg(test)]
@@ -72,9 +74,6 @@ impl IptablesBackend {
             drift: DriftTracker::new(),
             ipset_available: crate::ipset::is_available(),
         };
-        let ipt = Self::ipt()?;
-        Self::ensure_chain_with(&ipt, &backend.in_chain, "INPUT")?;
-        Self::ensure_chain_with(&ipt, &backend.out_chain, "OUTPUT")?;
         backend.refresh_from_native()?;
         Ok(backend)
     }
@@ -448,6 +447,15 @@ impl Backend for IptablesBackend {
             || rule.protocol() == Protocol::IcmpV6
         {
             return unsupported(rule, "IPv6 matchers");
+        }
+        // ipset(8), hash:net cannot store a network with a zero prefix.
+        if rule.address_set_mode() == AddressSetMode::Set
+            && rule
+                .remote_addresses()
+                .iter()
+                .any(|net| net.prefix_len() == 0)
+        {
+            return unsupported(rule, "zero-prefix ipset networks");
         }
         Ok(())
     }

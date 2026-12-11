@@ -1381,7 +1381,6 @@ dependencies = [
  "firew-core",
  "firew-sys",
  "ipnet",
- "ipnetwork",
  "pfctl",
 ]
 

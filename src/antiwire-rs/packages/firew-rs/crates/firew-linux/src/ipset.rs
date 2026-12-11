@@ -15,9 +15,8 @@
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 use firew_sys::parse_native_net;
+use firew_sys::run_tool;
 use std::fmt::Write as _;
-use std::io::Write as _;
-use std::process::{Command, Stdio};
 
 use firew_core::{Error, ErrorKind, RuleKey};
 use firew_sys::ManagedNamespace;
@@ -37,13 +36,16 @@ pub const MAX_SET_ENTRIES: usize = 65_536;
 /// Probed once when the backend opens: without it the backend cannot offer
 /// native address sets and reports no set capability, so callers chunk instead.
 pub fn is_available() -> bool {
-    Command::new("ipset")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    run_tool(program(), &["--version"], None).is_ok_and(|out| out.status.success())
+}
+
+fn program() -> &'static str {
+    crate::system_tool([
+        "/usr/sbin/ipset",
+        "/sbin/ipset",
+        "/usr/bin/ipset",
+        "/bin/ipset",
+    ])
 }
 
 /// Derives an ipset name from a rule key.
@@ -97,17 +99,7 @@ pub fn create_and_fill(name: &str, nets: &[IpNet]) -> Result<(), Error> {
 /// Returns an error when `ipset` cannot be spawned, or when it fails for any
 /// reason other than the set not existing, such as a rule still using it.
 pub fn destroy(name: &str) -> Result<(), Error> {
-    let output = Command::new("ipset")
-        .args(["destroy", name])
-        .stdout(Stdio::null())
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
-            Error::new(
-                ErrorKind::BackendUnavailable,
-                format!("failed to run ipset destroy: {error}"),
-            )
-        })?;
+    let output = run_tool(program(), &["destroy", name], None)?;
     destroy_outcome(
         name,
         output.status.success(),
@@ -137,16 +129,7 @@ fn destroy_outcome(name: &str, succeeded: bool, stderr: &str) -> Result<(), Erro
 /// reason other than the set not existing, such as missing privileges. Those
 /// are not "missing": the set may still be in use by an enforcing rule.
 pub fn list_entries_opt(name: &str) -> Result<Option<Vec<IpNet>>, Error> {
-    let output = Command::new("ipset")
-        .args(["list", name, "-o", "save"])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| {
-            Error::new(
-                ErrorKind::BackendUnavailable,
-                format!("failed to run ipset list: {error}"),
-            )
-        })?;
+    let output = run_tool(program(), &["list", name, "-o", "save"], None)?;
     list_outcome(
         name,
         output.status.success(),
@@ -164,7 +147,7 @@ fn list_outcome(
     stderr: &str,
 ) -> Result<Option<Vec<IpNet>>, Error> {
     if succeeded {
-        return Ok(Some(parse_save_output(stdout, name)));
+        return parse_save_output(stdout, name).map(Some);
     }
     if firew_sys::reports_missing_object(stderr) {
         return Ok(None);
@@ -176,16 +159,36 @@ fn list_outcome(
     ))
 }
 
-/// Extracts `add <name> <cidr>` entries from `ipset save` output.
-pub(crate) fn parse_save_output(text: &str, name: &str) -> Vec<IpNet> {
-    text.lines()
-        .filter_map(|line| {
-            let mut parts = line.split_whitespace();
-            if parts.next()? != "add" || parts.next()? != name {
-                return None;
+/// ipset(8) save format. Reject exclusions, timeouts and foreign members
+/// instead of treating them as ordinary permanent networks.
+fn parse_save_output(text: &str, name: &str) -> Result<Vec<IpNet>, Error> {
+    let invalid = || {
+        Error::new(
+            ErrorKind::CorruptNativeState,
+            format!("invalid ipset listing for {name}"),
+        )
+    };
+    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    let mut header = lines.next().ok_or_else(invalid)?.split_whitespace();
+    if !header.by_ref().take(3).eq(["create", name, "hash:net"])
+        || header.any(|word| word == "inet6")
+    {
+        return Err(invalid());
+    }
+    lines
+        .map(|line| {
+            let mut words = line.split_whitespace();
+            if words.next() != Some("add") || words.next() != Some(name) {
+                return Err(invalid());
             }
-            let token = parts.next()?;
-            parse_native_net(token)
+            let net = words
+                .next()
+                .and_then(parse_native_net)
+                .ok_or_else(invalid)?;
+            if !net.addr().is_ipv4() || net.prefix_len() == 0 || words.next().is_some() {
+                return Err(invalid());
+            }
+            Ok(net)
         })
         .collect()
 }
@@ -207,37 +210,7 @@ pub(crate) fn classify_cli_stderr(stderr: &str) -> ErrorKind {
 }
 
 fn run_restore(script: &str) -> Result<(), Error> {
-    let mut child = Command::new("ipset")
-        .arg("restore")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| {
-            Error::new(
-                ErrorKind::BackendUnavailable,
-                format!("failed to run ipset restore: {error}"),
-            )
-        })?;
-
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| Error::new(ErrorKind::Internal, "ipset stdin unavailable"))?
-        .write_all(script.as_bytes())
-        .map_err(|error| {
-            Error::new(
-                ErrorKind::Internal,
-                format!("failed to write ipset script: {error}"),
-            )
-        })?;
-
-    let output = child.wait_with_output().map_err(|error| {
-        Error::new(
-            ErrorKind::Internal,
-            format!("failed to wait for ipset: {error}"),
-        )
-    })?;
+    let output = run_tool(program(), &["restore"], Some(script))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let trimmed = stderr.trim();
@@ -259,8 +232,7 @@ mod tests {
             list_outcome(
                 "s",
                 true,
-                "add s 192.0.2.0/24
-",
+                "create s hash:net family inet\nadd s 192.0.2.0/24\n",
                 ""
             )
             .expect("listed"),
@@ -338,20 +310,23 @@ mod tests {
     }
 
     #[test]
-    fn save_output_parsing_keeps_only_matching_entries() {
-        let text = "create fw_x hash:net family inet hashsize 1024 maxelem 65536\n\
-                    add fw_x 203.0.113.0/24\n\
-                    add fw_x 198.51.100.7\n\
-                    add fw_other 10.0.0.0/8\n\
-                    add fw_x not-an-address\n";
-        let entries = parse_save_output(text, "fw_x");
+    fn save_output_rejects_partial_or_unsupported_sets() {
+        let listing = "create fw_x hash:net family inet hashsize 1024 maxelem 65536\nadd fw_x 203.0.113.0/24\nadd fw_x 198.51.100.7\n";
         assert_eq!(
-            entries,
-            vec![
-                "203.0.113.0/24".parse::<IpNet>().expect("net"),
-                "198.51.100.7/32".parse::<IpNet>().expect("net"),
+            parse_save_output(listing, "fw_x").unwrap(),
+            [
+                "203.0.113.0/24".parse::<IpNet>().unwrap(),
+                "198.51.100.7/32".parse().unwrap()
             ]
         );
+        for row in [
+            "add fw_other 10.0.0.0/8",
+            "add fw_x garbage",
+            "add fw_x 192.0.2.1 nomatch",
+        ] {
+            assert!(parse_save_output(&format!("{listing}{row}"), "fw_x").is_err());
+        }
+        assert!(parse_save_output("", "fw_x").is_err());
     }
 
     #[test]

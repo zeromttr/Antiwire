@@ -7,15 +7,15 @@ use firew_sys::BackendPreference;
 use nftables::batch::Batch;
 #[cfg(target_os = "linux")]
 use nftables::helper;
-use nftables::schema::{NfListObject, Table};
+use nftables::schema::{NfCmd, NfListObject, Table};
 use nftables::types::NfFamily;
 
 static PROBE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Generates a unique, unhooked scratch table name for one operational probe.
 ///
-/// Using a per-call token (process ID + monotonic counter) ensures concurrent
-/// probes never collide and a preexisting table is never touched or deleted.
+/// The process ID and counter distinguish concurrent probes. Exclusive
+/// creation protects existing tables even if a process ID is reused.
 #[must_use]
 pub fn unique_probe_table_name() -> String {
     let pid = std::process::id();
@@ -32,16 +32,15 @@ pub fn unique_probe_table_name() -> String {
 #[must_use]
 pub fn build_probe_batch(table_name: &str) -> Batch<'static> {
     let mut batch = Batch::new();
-    batch.add(NfListObject::Table(Table {
+    // nft(8): create fails if a table already exists. Add would allow
+    // the following delete to remove a table left by another process.
+    let table = NfListObject::Table(Table {
         family: NfFamily::INet,
         name: Cow::Owned(table_name.to_owned()),
         ..Default::default()
-    }));
-    batch.delete(NfListObject::Table(Table {
-        family: NfFamily::INet,
-        name: Cow::Owned(table_name.to_owned()),
-        ..Default::default()
-    }));
+    });
+    batch.add_cmd(NfCmd::Create(table.clone()));
+    batch.delete(table);
     batch
 }
 
@@ -59,37 +58,16 @@ pub fn nftables_available() -> bool {
 
 #[cfg(target_os = "linux")]
 fn nftables_operational() -> bool {
-    let table_name = unique_probe_table_name();
-    let batch = build_probe_batch(&table_name);
-    if helper::apply_ruleset(&batch.to_nftables()).is_ok() {
-        return true;
-    }
-
-    // Fallback for older kernels/binaries that disallow add+delete in one batch:
-    // create the unique unhooked table (no chains/hooks/rules) and delete it.
-    let mut create = Batch::new();
-    create.add(NfListObject::Table(Table {
-        family: NfFamily::INet,
-        name: Cow::Owned(table_name.clone()),
-        ..Default::default()
-    }));
-    if helper::apply_ruleset(&create.to_nftables()).is_err() {
-        return false;
-    }
-    let mut cleanup = Batch::new();
-    cleanup.delete(NfListObject::Table(Table {
-        family: NfFamily::INet,
-        name: Cow::Owned(table_name),
-        ..Default::default()
-    }));
-    helper::apply_ruleset(&cleanup.to_nftables()).is_ok()
+    // nft(8) --check validates the batch without changing kernel state.
+    let probe = build_probe_batch(&unique_probe_table_name()).to_nftables();
+    helper::apply_ruleset_with_args(&probe, Some(crate::nftables::program()), ["--check"]).is_ok()
 }
 
 /// Probes `iptables` command availability.
 pub fn iptables_available() -> bool {
     #[cfg(target_os = "linux")]
     {
-        iptables::new(false).is_ok()
+        crate::iptables::available()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -167,14 +145,9 @@ mod tests {
         assert_ne!(name_a, name_b);
 
         let ruleset = build_probe_batch(&name_a).to_nftables();
-        for obj in ruleset.objects.iter() {
-            match obj {
-                NfObject::CmdObject(_) => {}
-                NfObject::ListObject(list_obj) => {
-                    panic!("unexpected list object in probe batch: {list_obj:?}");
-                }
-            }
-        }
+        assert!(matches!(ruleset.objects.as_ref(), [
+            NfObject::CmdObject(NfCmd::Create(a)), NfObject::CmdObject(NfCmd::Delete(b))
+        ] if a == b));
         let json = serde_json::to_string(&ruleset).expect("serialize probe batch");
         assert!(
             !json.contains("drop"),

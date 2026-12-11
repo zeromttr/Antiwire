@@ -25,7 +25,7 @@ The current 1.0 backend capability boundary is intentionally conservative:
 | Backend | Exact portable coverage | Preflight exclusions |
 |---|---|---|
 | nftables | local/remote addresses and ports, alternatives, both directions, numeric protocols, allow/drop/reject | application path, package SID |
-| iptables | IPv4 local/remote addresses and ports, alternatives, both directions, numeric protocols, allow/drop/reject | IPv6, application path, package SID |
+| iptables | IPv4 local/remote addresses and ports, alternatives, both directions, numeric protocols, allow/drop/reject | IPv6, zero-prefix ipset entries, application path, package SID |
 | INetFw | local/remote alternatives, both directions, numeric protocols, application path, package SID | reject |
 | WFP | remote addresses, one remote port or port range, both directions, numeric protocols, application path | local endpoints, multiple remote ports, package SID, reject |
 | PF | local/remote addresses and ports, alternatives, both directions, allow/drop/return-style reject | application path, package SID, custom protocol numbers |
@@ -159,7 +159,7 @@ runtime's blocking facility and exposes ordinary method names such as `add_rule`
 |---|---|---|
 | Linux | nftables, with iptables fallback | `CAP_NET_ADMIN` or root |
 | Windows | INetFw, with WFP fallback | Administrator |
-| macOS | PF anchor | root |
+| macOS | PF anchor | root, PF already enabled and `/sbin/pfctl` available |
 
 From the repository root:
 

@@ -13,7 +13,7 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
 };
 
 use super::conditions::{app_id_bytes, FilterShape};
-use super::{check_status, expected_filter_shape, WfpEngine, ERROR_SUCCESS};
+use super::{check_status, expected_filter_shape, filter_slots, WfpEngine, ERROR_SUCCESS};
 
 pub(crate) struct EnumeratedWfpState {
     pub(crate) rules: HashMap<RuleKey, Rule>,
@@ -255,14 +255,23 @@ fn shape_matches(
     shape: FilterShape,
     app_id: &impl Fn(&std::path::Path) -> Option<Vec<u8>>,
 ) -> bool {
+    // An edited marker cannot redefine the key or shrink the number of
+    // filters required to enforce both directions or both address families.
+    if rule.logical_key() != &marker.key {
+        return false;
+    }
+    let slots = filter_slots(rule);
+    if slots.len() != usize::from(marker.total) {
+        return false;
+    }
+    let Some(slot) = slots.get(usize::from(marker.part)) else {
+        return false;
+    };
     let known_id = rule.application_path().and_then(app_id);
     // An id that cannot be computed now, such as for an application removed
     // since, cannot be compared byte for byte; only its presence is checked.
     let id_unknown = rule.application_path().is_some() && known_id.is_none();
-    let part = usize::from(marker.part);
-    let Some(expected) = expected_filter_shape(rule, part, known_id.unwrap_or_default()) else {
-        return false;
-    };
+    let expected = expected_filter_shape(rule, slot, known_id.unwrap_or_default());
     if id_unknown {
         expected.without_app_id_bytes() == shape.without_app_id_bytes()
     } else {

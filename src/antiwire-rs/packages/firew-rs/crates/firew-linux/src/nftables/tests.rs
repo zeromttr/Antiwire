@@ -448,3 +448,20 @@ fn empty_transaction_closes_once_and_rejects_nesting() {
     backend.abort_transaction().unwrap();
     backend.commit_transaction().unwrap();
 }
+
+#[test]
+fn foreign_set_never_becomes_an_orphan_cleanup_target() {
+    let mut backend = test_backend();
+    let rule = Rule::builder("foreign", Action::Block, Direction::Outbound)
+        .remote_address_set(["192.0.2.0/24".parse().unwrap()])
+        .build()
+        .unwrap();
+    let install = backend.build_set_objects(&rule).unwrap();
+    let text = serde_json::to_string(&listing(install.sets, install.rules))
+        .unwrap()
+        .replace(&install.set_names[0], "unrelated");
+    backend.apply_reconstructed_ruleset(&serde_json::from_str(&text).unwrap());
+    assert!(backend.orphan_handles.contains_key(rule.logical_key()));
+    assert!(backend.orphan_sets.is_empty());
+    assert!(backend.rules.is_empty());
+}

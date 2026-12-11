@@ -69,15 +69,15 @@ pub(super) fn reconstruct_from_ruleset(
         if set.table != TABLE_NAME {
             continue;
         }
-        let mut nets = Vec::new();
-        if let Some(elems) = &set.elem {
-            for expr in elems.iter() {
-                if let Some(net) = parse_ip_expression(expr) {
-                    nets.push(net.trunc());
-                }
-            }
+        // A partially parsed set would describe a different rule.
+        if let Some(nets) = set.elem.as_deref().and_then(|entries| {
+            entries
+                .iter()
+                .map(parse_ip_expression)
+                .collect::<Option<Vec<_>>>()
+        }) {
+            set_elements.insert(set.name.to_string(), nets);
         }
-        set_elements.insert(set.name.to_string(), nets);
     }
 
     let mut grouped: BTreeMap<RuleKey, Vec<ParsedNftRow>> = BTreeMap::new();
@@ -111,7 +111,8 @@ pub(super) fn reconstruct_from_ruleset(
             drifted.push(comment.to_owned());
             continue;
         };
-        let Some(parsed) = parse_nft_rule_statements(rule, inbound, marker.clone()) else {
+        let Some(parsed) = parse_nft_rule_statements(rule, inbound, marker.clone(), namespace)
+        else {
             orphan_handles
                 .entry(marker.key)
                 .or_default()
@@ -170,6 +171,7 @@ fn parse_nft_rule_statements(
     nft_rule: &NftRule<'_>,
     inbound: bool,
     marker: ManagedMarker,
+    namespace: &ManagedNamespace,
 ) -> Option<ParsedNftRow> {
     let mut scan = ScannedRule::new();
     for stmt in nft_rule.expr.iter() {
@@ -179,6 +181,12 @@ fn parse_nft_rule_statements(
             Statement::Reject(_) => scan.action = Some(Action::Reject),
             Statement::Match(m) => scan.matched(m, &marker.key)?,
             _ => return None,
+        }
+    }
+    // Only sets generated for this rule can become cleanup targets.
+    if let Some((name, source, v4)) = &scan.remote_set {
+        if *source != inbound || *name != super::build::set_name_for(namespace, &marker.key, *v4) {
+            return None;
         }
     }
     scan.into_row(nft_rule, inbound, marker)
@@ -220,7 +228,7 @@ struct ScannedRule {
     protocol: Protocol,
     source_address: Option<IpNet>,
     dest_address: Option<IpNet>,
-    remote_set: Option<String>,
+    remote_set: Option<(String, bool, bool)>,
     source_port: PortBounds,
     dest_port: PortBounds,
 }
@@ -282,7 +290,11 @@ impl ScannedRule {
                 }
                 if let Expression::String(text) = &m.right {
                     if let Some(set_name) = text.strip_prefix('@') {
-                        self.remote_set = Some(set_name.to_owned());
+                        if self.remote_set.is_some() {
+                            return None;
+                        }
+                        self.remote_set =
+                            Some((set_name.to_owned(), field == "saddr", protocol == "ip"));
                         return Some(());
                     }
                 }
@@ -354,7 +366,7 @@ impl ScannedRule {
             local_address,
             remote_port,
             local_port,
-            remote_set: self.remote_set,
+            remote_set: self.remote_set.map(|(name, ..)| name),
         })
     }
 }

@@ -253,3 +253,23 @@ fn a_changed_address_family_is_not_dropped() {
     let narrowed = text.replace(" quick", " quick inet6");
     assert!(!reads_back(&narrowed, &rule), "{narrowed}");
 }
+
+#[test]
+fn pfctl_rejects_ambiguous_anchors_and_partial_tables() {
+    for anchor in ["", "/", "*", "firew_rs/*", "a/../b", "a//b"] {
+        assert!(validate_anchor(anchor).is_err());
+    }
+    assert!(validate_anchor("firew_rs/ABC_sets").is_ok());
+    assert!(table_show_outcome("t", true, "192.0.2.0/24\n!192.0.2.1", "").is_err());
+}
+
+#[test]
+fn a_foreign_pf_table_is_drift_without_a_lookup() {
+    let rule = rule_with(Direction::Outbound, &["192.0.2.0/24"]);
+    let name = table_name_for(&test_ns(), rule.logical_key());
+    let anchor = anchor_for(rule).replace(&name, "other");
+    let listing =
+        reconstruct_anchor_text(&anchor, &test_ns(), |_| panic!("foreign table lookup")).unwrap();
+    assert!(listing.rules.is_empty());
+    assert_eq!(listing.unrecognized.len(), 1);
+}

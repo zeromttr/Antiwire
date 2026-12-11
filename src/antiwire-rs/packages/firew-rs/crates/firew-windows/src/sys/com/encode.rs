@@ -13,7 +13,7 @@ use super::{com_enumeration_error, map_com_mutation_err, ComInetFwSession, SET_M
 
 impl ComInetFwSession {
     /// Builds an `INetFw` rule object from a logical rule.
-    pub(crate) fn add_rule(
+    pub(super) fn create_rule(
         &self,
         rule: &Rule,
         direction: Direction,

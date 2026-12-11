@@ -95,12 +95,13 @@ impl InetFwWorker {
         let native_group = self.native_group();
         let mut names: Vec<String> = Vec::new();
         for part in self.parts_for(rule)? {
-            if let Err(error) = self.session.add_rule(
+            if let Err(error) = self.session.write_rule(
                 rule,
                 part.direction,
                 &part.name,
                 &part.marker,
                 &native_group,
+                false,
             ) {
                 for added_name in &names {
                     let _ = self.session.remove_rule(added_name, &native_group, key);
@@ -138,12 +139,13 @@ impl InetFwWorker {
         }
         if touched_in_place {
             for part in self.parts_for(previous_rule)? {
-                if let Err(error) = self.session.upsert_rule(
+                if let Err(error) = self.session.write_rule(
                     previous_rule,
                     part.direction,
                     &part.name,
                     &part.marker,
                     &native_group,
+                    true,
                 ) {
                     first_failure.get_or_insert(error);
                 }
@@ -246,12 +248,13 @@ impl NativeWorker for InetFwWorker {
             // Mark the part before writing it: a rewrite that fails partway has
             // still changed the live rule.
             touched_in_place |= previous_names.contains(&part.name);
-            if let Err(error) = self.session.upsert_rule(
+            if let Err(error) = self.session.write_rule(
                 rule,
                 part.direction,
                 &part.name,
                 &part.marker,
                 &native_group,
+                true,
             ) {
                 if let Err(rollback) = self.roll_back_update(
                     &previous_rule,
