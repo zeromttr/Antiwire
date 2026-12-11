@@ -95,14 +95,13 @@ impl InetFwWorker {
         let native_group = self.native_group();
         let mut names: Vec<String> = Vec::new();
         for part in self.parts_for(rule)? {
-            let fw_rule = ComInetFwSession::build_rule(
+            if let Err(error) = self.session.add_rule(
                 rule,
                 part.direction,
                 &part.name,
                 &part.marker,
                 &native_group,
-            )?;
-            if let Err(error) = self.session.add_rule(&fw_rule, key) {
+            ) {
                 for added_name in &names {
                     let _ = self.session.remove_rule(added_name, &native_group, key);
                 }

@@ -50,10 +50,11 @@ fn live_inetfw_add_list_remove() {
     assert_eq!(listed[0].1, rule);
 
     fw.remove_rule(&id).expect("remove");
-    assert!(fw
-        .list_rules(&RuleFilter::new().with_key_prefix(RuleKey::try_from(key).expect("key")))
-        .expect("list after remove")
-        .is_empty());
+    assert_eq!(
+        fw.list_rules(&RuleFilter::new().with_key_prefix(RuleKey::try_from(key).expect("key")))
+            .expect("list after remove"),
+        []
+    );
     fw.close().expect("close");
 }
 
@@ -171,7 +172,7 @@ fn live_memory_mode_cleanup_on_close() {
             &RuleFilter::new().with_key_prefix(RuleKey::try_from("mem-close").expect("key")),
         )
         .expect("list");
-    assert!(listed.is_empty());
+    assert_eq!(listed, []);
     let _ = id;
     fw2.close().expect("close2");
 }
@@ -303,14 +304,15 @@ fn live_inetfw_shrinking_both_to_one_direction_leaves_no_stale_half() {
         fw.take_drift().expect("drift").is_empty(),
         "the old inbound half must be gone, not quarantined"
     );
-    assert!(fw
-        .list_rules(
+    assert_eq!(
+        fw.list_rules(
             &RuleFilter::new()
                 .with_key_prefix(key)
                 .with_direction(Direction::Inbound),
         )
-        .expect("list inbound")
-        .is_empty());
+        .expect("list inbound"),
+        []
+    );
     fw.close().expect("close");
 }
 
@@ -338,8 +340,8 @@ fn live_health_monitor_cycle() {
         "unexpected health errors: {:?}",
         report.errors
     );
-    assert!(report.missing_keys.is_empty());
-    assert!(report.extra_keys.is_empty());
+    assert_eq!(report.missing_keys, Vec::<RuleKey>::new());
+    assert_eq!(report.extra_keys, Vec::<RuleKey>::new());
 
     let rec = fw
         .reconcile(std::slice::from_ref(&rule))
@@ -453,7 +455,7 @@ fn live_inetfw_address_set_ceiling() {
     assert!(best > 0, "INetFw accepted no address set at all");
 }
 
-/// Runs a `NetSecurity` PowerShell command against this test's native rules.
+/// Runs a `NetSecurity` `PowerShell` command against this test's native rules.
 fn powershell(script: &str) -> String {
     let output = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
@@ -467,7 +469,7 @@ fn powershell(script: &str) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
-/// A PowerShell pipeline start selecting the native `INetFw` rows of `key`.
+/// A `PowerShell` pipeline start selecting the native `INetFw` rows of `key`.
 fn native_rows(key: &str) -> String {
     format!("Get-NetFirewallRule -DisplayName '*:{key} `[*' -ErrorAction SilentlyContinue")
 }

@@ -70,7 +70,7 @@ mod tests {
         drift.observe(names(&["a", "b"]));
         assert_eq!(drift.take(), names(&["a", "b"]));
         drift.observe(names(&["a", "b"]));
-        assert!(drift.take().is_empty());
+        assert_eq!(drift.take(), Vec::<String>::new());
     }
 
     #[test]
@@ -98,6 +98,6 @@ mod tests {
         let mut drift = DriftTracker::new();
         drift.observe(names(&["a"]));
         drift.clear();
-        assert!(drift.take().is_empty());
+        assert_eq!(drift.take(), Vec::<String>::new());
     }
 }

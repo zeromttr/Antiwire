@@ -70,7 +70,6 @@ pub struct NftablesBackend {
     orphan_sets: HashMap<RuleKey, Vec<String>>,
     unkeyed_orphans: Vec<NftHandle>,
     drift: DriftTracker,
-    in_transaction: bool,
     transaction_snapshot: Option<HashMap<RuleKey, RuleRecord>>,
     /// Orphan rows an open transaction has taken over: deleted by its commit,
     /// handed back to the orphan maps if it does not commit.
@@ -97,7 +96,6 @@ impl NftablesBackend {
             orphan_sets: HashMap::new(),
             unkeyed_orphans: Vec::new(),
             drift: DriftTracker::new(),
-            in_transaction: false,
             transaction_snapshot: None,
             staged_orphans: Vec::new(),
         };
@@ -202,7 +200,7 @@ impl NftablesBackend {
     }
 
     fn refresh_from_native(&mut self) -> Result<(), Error> {
-        if self.in_transaction {
+        if self.transaction_snapshot.is_some() {
             return Ok(());
         }
         let ruleset = Self::list_table()?;
@@ -230,7 +228,7 @@ impl NftablesBackend {
     /// authoritative, and failing to read it is an error, never a cue to
     /// answer from process memory.
     fn visible_rules(&self) -> Result<Cow<'_, HashMap<RuleKey, RuleRecord>>, Error> {
-        if self.in_transaction {
+        if self.transaction_snapshot.is_some() {
             return Ok(Cow::Borrowed(&self.rules));
         }
         Ok(Cow::Owned(self.reconstruct_live()?.rules))
@@ -336,12 +334,9 @@ impl NftablesBackend {
 
     /// Closes a transaction that did not reach the kernel: the rules return
     /// to `snapshot` and staged orphans to the orphan maps.
-    fn end_transaction_unapplied(&mut self, snapshot: Option<HashMap<RuleKey, RuleRecord>>) {
-        if let Some(snapshot) = snapshot {
-            self.rules = snapshot;
-        }
+    fn end_transaction_unapplied(&mut self, snapshot: HashMap<RuleKey, RuleRecord>) {
+        self.rules = snapshot;
         self.restore_staged_orphans();
-        self.in_transaction = false;
     }
 
     /// Returns orphans staged by a transaction that did not commit.
@@ -371,7 +366,7 @@ impl NftablesBackend {
             return Err(firew_sys::duplicate_rule(key));
         }
 
-        if self.in_transaction {
+        if self.transaction_snapshot.is_some() {
             let set_names = self.staged_set_names(rule)?;
             // Leftover rows of a damaged earlier install would keep matching
             // beside the new rule; the commit deletes them.
@@ -427,7 +422,7 @@ impl NftablesBackend {
             .cloned()
             .ok_or_else(|| firew_sys::rule_not_found(&key))?;
 
-        if self.in_transaction {
+        if self.transaction_snapshot.is_some() {
             let set_names = self.staged_set_names(rule)?;
             self.rules.insert(
                 key.clone(),
@@ -469,7 +464,7 @@ impl NftablesBackend {
             return Err(firew_sys::rule_not_found(&key));
         }
 
-        if self.in_transaction {
+        if self.transaction_snapshot.is_some() {
             // The commit deletes the record's rows by diffing against the
             // snapshot. Orphan rows are not in it, so they are staged instead.
             self.rules.remove(&key);
@@ -627,7 +622,7 @@ impl Backend for NftablesBackend {
     }
 
     fn begin_transaction(&mut self) -> Result<(), Error> {
-        if self.in_transaction {
+        if self.transaction_snapshot.is_some() {
             return Err(Error::new(
                 ErrorKind::TransactionFailed,
                 "transaction already open",
@@ -636,30 +631,26 @@ impl Backend for NftablesBackend {
         // The snapshot is what an abort restores; it must reflect the kernel.
         self.refresh_from_native()?;
         self.transaction_snapshot = Some(self.rules.clone());
-        self.in_transaction = true;
         Ok(())
     }
 
     fn commit_transaction(&mut self) -> Result<(), Error> {
-        if !self.in_transaction {
+        let Some(snapshot) = self.transaction_snapshot.take() else {
             return Ok(());
-        }
-        let snapshot = self.transaction_snapshot.take().unwrap_or_default();
+        };
         let committed = self
             .build_commit_batch(&snapshot)
             .and_then(|(batch, want_handles)| self.apply_batch(batch, want_handles));
         if committed.is_ok() {
             self.staged_orphans.clear();
-            self.in_transaction = false;
         } else {
-            self.end_transaction_unapplied(Some(snapshot));
+            self.end_transaction_unapplied(snapshot);
         }
         committed
     }
 
     fn abort_transaction(&mut self) -> Result<(), Error> {
-        if self.in_transaction {
-            let snapshot = self.transaction_snapshot.take();
+        if let Some(snapshot) = self.transaction_snapshot.take() {
             self.end_transaction_unapplied(snapshot);
         }
         Ok(())
@@ -673,7 +664,7 @@ impl Backend for NftablesBackend {
     }
 
     fn remove_all_managed(&mut self) -> Result<(), Error> {
-        if self.in_transaction {
+        if self.transaction_snapshot.is_some() {
             self.rules.clear();
             // Orphan sets are only recorded for keys with orphan rows.
             let keys: Vec<RuleKey> = self.orphan_handles.keys().cloned().collect();
@@ -720,7 +711,7 @@ impl Backend for NftablesBackend {
     }
 
     fn incomplete_keys(&self) -> Result<Vec<RuleKey>, Error> {
-        if self.in_transaction {
+        if self.transaction_snapshot.is_some() {
             return Ok(self.orphan_handles.keys().cloned().collect());
         }
         Ok(self

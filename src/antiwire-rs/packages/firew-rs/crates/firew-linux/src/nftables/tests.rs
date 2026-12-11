@@ -21,7 +21,6 @@ fn test_backend() -> NftablesBackend {
         orphan_sets: HashMap::new(),
         unkeyed_orphans: Vec::new(),
         drift: DriftTracker::new(),
-        in_transaction: false,
         transaction_snapshot: None,
         staged_orphans: Vec::new(),
     }
@@ -46,7 +45,6 @@ fn listing(sets: Vec<Set<'static>>, rows: Vec<NftRule<'static>>) -> Nftables<'st
 /// these tests run without `nft`.
 fn open_transaction(backend: &mut NftablesBackend) {
     backend.transaction_snapshot = Some(backend.rules.clone());
-    backend.in_transaction = true;
 }
 
 /// Handles of the rules committing the open transaction deletes.
@@ -435,4 +433,18 @@ fn a_set_rule_holding_both_families_reads_back() {
         .expect("one row per family and direction");
     assert_eq!(recovered.rule, rule);
     assert_eq!(recovered.handles.len(), 4);
+}
+
+#[test]
+fn empty_transaction_closes_once_and_rejects_nesting() {
+    let mut backend = test_backend();
+    open_transaction(&mut backend);
+    assert_eq!(
+        backend.begin_transaction().unwrap_err().kind(),
+        ErrorKind::TransactionFailed
+    );
+    backend.commit_transaction().unwrap();
+    assert!(backend.transaction_snapshot.is_none());
+    backend.abort_transaction().unwrap();
+    backend.commit_transaction().unwrap();
 }

@@ -393,8 +393,8 @@ mod tests {
             .expect_err("native transaction must be required");
 
         assert_eq!(error.kind(), ErrorKind::UnsupportedOperation);
-        assert!(control.calls().is_empty());
-        assert!(control.rules().is_empty());
+        assert_eq!(control.calls(), []);
+        assert_eq!(control.rules(), []);
         assert!(state.registry.is_empty());
     }
 
@@ -438,7 +438,7 @@ mod tests {
                 BackendCall::Abort,
             ]
         );
-        assert!(control.rules().is_empty());
+        assert_eq!(control.rules(), []);
         assert!(state.registry.is_empty());
         assert!(state.native_rules.is_empty());
     }

@@ -39,73 +39,116 @@ impl WfpEngine {
 
     /// Every filter in this namespace's sublayer, copied out of WFP's buffers.
     fn list_sublayer_filters(&self) -> Result<Vec<ListedFilter>, Error> {
-        // SAFETY: `self.handle` is an open WFP engine handle on this worker thread,
-        // `enum_handle` is destroyed before returning, and `entries` buffers are freed
-        // with `FwpmFreeMemory0` after their filters are copied out.
-        unsafe {
-            let mut enum_handle = HANDLE::default();
-            let status = FwpmFilterCreateEnumHandle0(self.handle, None, &raw mut enum_handle);
-            check_status(status, "FwpmFilterCreateEnumHandle0")?;
-
-            let mut listed = Vec::new();
-            loop {
-                let mut entries: *mut *mut FWPM_FILTER0 = ptr::null_mut();
-                let mut num_entries = 0u32;
-                let enum_status = FwpmFilterEnum0(
-                    self.handle,
-                    enum_handle,
-                    256,
-                    &raw mut entries,
-                    &raw mut num_entries,
-                );
-                if enum_status != ERROR_SUCCESS {
-                    let _ = FwpmFilterDestroyEnumHandle0(self.handle, enum_handle);
-                    return Err(Error::new(
-                        ErrorKind::CorruptNativeState,
-                        format!("WFP FwpmFilterEnum0 failed with status {enum_status:#x}"),
-                    ));
-                }
-                if num_entries == 0 || entries.is_null() {
-                    if !entries.is_null() {
-                        let mut mem = entries.cast::<core::ffi::c_void>();
-                        FwpmFreeMemory0(&raw mut mem);
-                    }
-                    break;
-                }
-
-                let slice = std::slice::from_raw_parts(entries, num_entries as usize);
-                for &filter_ptr in slice {
-                    if filter_ptr.is_null() {
-                        continue;
-                    }
-                    let filter = &*filter_ptr;
-                    if filter.subLayerKey != self.sublayer_key {
-                        continue;
-                    }
-                    let name = if filter.displayData.name.is_null() {
-                        String::new()
-                    } else {
-                        filter.displayData.name.to_string().unwrap_or_default()
-                    };
-                    listed.push(ListedFilter {
-                        filter_id: filter.filterId,
-                        rule: decode_wfp_filter(&name),
-                        // SAFETY: `filter` and its conditions belong to this
-                        // listing, freed only after the loop.
-                        shape: FilterShape::of_listed(filter),
-                        name,
-                    });
-                }
-
-                let mut mem = entries.cast::<core::ffi::c_void>();
-                FwpmFreeMemory0(&raw mut mem);
+        let mut handle = HANDLE::default();
+        // SAFETY: FwpmFilterCreateEnumHandle0 writes the enumerator for this live engine.
+        let status = unsafe { FwpmFilterCreateEnumHandle0(self.handle, None, &raw mut handle) };
+        check_status(status, "FwpmFilterCreateEnumHandle0")?;
+        if handle.is_invalid() {
+            return Err(corrupt("invalid WFP enumerator"));
+        }
+        let enumerator = FilterEnumerator {
+            engine: self,
+            handle,
+        };
+        let mut listed = Vec::new();
+        loop {
+            let page = enumerator.next_page()?;
+            if page.count == 0 {
+                return Ok(listed);
             }
-
-            let _ = FwpmFilterDestroyEnumHandle0(self.handle, enum_handle);
-            Ok(listed)
+            // SAFETY: FwpmFilterEnum0 returned a non-null page of count pointers,
+            // bounded by PAGE_SIZE and owned by page for the entire loop.
+            let entries = unsafe { std::slice::from_raw_parts(page.entries, page.count) };
+            for &entry in entries {
+                // SAFETY: Non-null entries point to FWPM_FILTER0s owned by this page.
+                let filter = unsafe { entry.as_ref() }.ok_or_else(|| corrupt("null WFP filter"))?;
+                if filter.subLayerKey != self.sublayer_key {
+                    continue;
+                }
+                let name = if filter.displayData.name.is_null() {
+                    String::new()
+                } else {
+                    // SAFETY: FWPM_DISPLAY_DATA0 supplies a terminated UTF-16 name valid until page drop.
+                    unsafe { filter.displayData.name.to_string() }.unwrap_or_default()
+                };
+                // SAFETY: The filter and all its conditions belong to this live page.
+                let shape = unsafe { FilterShape::of_listed(filter) };
+                listed.push(ListedFilter {
+                    filter_id: filter.filterId,
+                    rule: decode_wfp_filter(&name),
+                    shape,
+                    name,
+                });
+            }
         }
     }
 }
+
+fn corrupt(message: impl Into<String>) -> Error {
+    Error::new(ErrorKind::CorruptNativeState, message)
+}
+
+struct FilterEnumerator<'a> {
+    engine: &'a WfpEngine,
+    handle: HANDLE,
+}
+
+const PAGE_SIZE: u32 = 256;
+
+impl FilterEnumerator<'_> {
+    fn next_page(&self) -> Result<FilterPage, Error> {
+        let mut entries = ptr::null_mut();
+        let mut count = 0;
+        // SAFETY: FwpmFilterEnum0 receives its parent engine and writable output slots.
+        let status = unsafe {
+            FwpmFilterEnum0(
+                self.engine.handle,
+                self.handle,
+                PAGE_SIZE,
+                &raw mut entries,
+                &raw mut count,
+            )
+        };
+        if status != ERROR_SUCCESS.0 {
+            return Err(corrupt(format!(
+                "WFP FwpmFilterEnum0 failed with status {status:#x}"
+            )));
+        }
+        let mut page = FilterPage { entries, count: 0 };
+        page.count = page_len(count, entries.is_null())?;
+        Ok(page)
+    }
+}
+
+fn page_len(count: u32, null: bool) -> Result<usize, Error> {
+    if count > PAGE_SIZE || (count != 0 && null) {
+        return Err(corrupt("invalid WFP enumeration page"));
+    }
+    usize::try_from(count).map_err(|_| corrupt("invalid WFP page length"))
+}
+
+impl Drop for FilterEnumerator<'_> {
+    fn drop(&mut self) {
+        // SAFETY: FwpmFilterDestroyEnumHandle0 consumes this unique handle before its parent closes.
+        unsafe { FwpmFilterDestroyEnumHandle0(self.engine.handle, self.handle) };
+    }
+}
+
+struct FilterPage {
+    entries: *mut *mut FWPM_FILTER0,
+    count: usize,
+}
+
+impl Drop for FilterPage {
+    fn drop(&mut self) {
+        if !self.entries.is_null() {
+            let mut memory = self.entries.cast();
+            // SAFETY: FwpmFilterEnum0 transfers one allocation, including all nested filters.
+            unsafe { FwpmFreeMemory0(&raw mut memory) };
+        }
+    }
+}
+
 /// The rule a filter's display name encodes. Only a claim: [`group_filters`]
 /// checks it against the filter's actual shape.
 fn decode_wfp_filter(display_name: &str) -> Option<Rule> {
@@ -224,5 +267,18 @@ fn shape_matches(
         expected.without_app_id_bytes() == shape.without_app_id_bytes()
     } else {
         expected == shape
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_inconsistent_enumeration_pages() {
+        assert_eq!(page_len(0, true).unwrap(), 0);
+        assert_eq!(page_len(PAGE_SIZE, false).unwrap(), 256);
+        assert!(page_len(1, true).is_err());
+        assert!(page_len(PAGE_SIZE + 1, false).is_err());
     }
 }

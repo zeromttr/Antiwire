@@ -28,7 +28,7 @@ firew-macos = { workspace = true, optional = true }
 
 [dependencies.tokio]
 version = "1.43"
-features = ["rt", "sync"]
+features = ["rt"]
 optional = true
 
 [dependencies.async-std]

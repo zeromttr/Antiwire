@@ -24,4 +24,3 @@ pfctl = "0.7"
 
 [dev-dependencies]
 firew-rs.workspace = true
-ipnet = "2.11"

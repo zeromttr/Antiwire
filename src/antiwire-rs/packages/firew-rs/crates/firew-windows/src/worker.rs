@@ -10,63 +10,6 @@ fn worker_dead_error() -> Error {
     Error::new(ErrorKind::Internal, "native worker thread stopped")
 }
 
-/// Handle to a worker thread that processes synchronous requests.
-struct WorkerHandle<Req> {
-    tx: Sender<Req>,
-    join: Option<JoinHandle<()>>,
-}
-
-impl<Req: Send> WorkerHandle<Req> {
-    /// Spawns a worker thread, runs `init` once, then `run` with the initialized state.
-    fn spawn<State, FInit, FRun>(thread_name: &str, init: FInit, run: FRun) -> Result<Self, Error>
-    where
-        FInit: FnOnce() -> Result<State, Error> + Send + 'static,
-        FRun: FnOnce(&Receiver<Req>, State) + Send + 'static,
-        Req: Send + 'static,
-    {
-        let (tx, rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::channel();
-
-        let join = thread::Builder::new()
-            .name(thread_name.to_owned())
-            .spawn(move || {
-                let state = match init() {
-                    Ok(state) => {
-                        let _ = ready_tx.send(Ok(()));
-                        state
-                    }
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                        return;
-                    }
-                };
-                run(&rx, state);
-            })
-            .map_err(|e| Error::new(ErrorKind::Internal, format!("spawn {thread_name}: {e}")))?;
-
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self {
-                tx,
-                join: Some(join),
-            }),
-            Ok(Err(err)) => Err(err),
-            Err(_) => Err(worker_dead_error()),
-        }
-    }
-
-    fn send(&self, request: Req) -> Result<(), Error> {
-        self.tx.send(request).map_err(|_| worker_dead_error())
-    }
-}
-
-impl<Req> Drop for WorkerHandle<Req> {
-    fn drop(&mut self) {
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
-    }
-}
-
 /// Native state owned by a worker thread, driven one request at a time.
 ///
 /// `INetFw` and WFP both keep their COM or Fwpm session on a dedicated thread.
@@ -90,7 +33,7 @@ pub(crate) trait NativeWorker: 'static {
 type Reply<T> = Sender<Result<T, Error>>;
 
 /// One [`NativeWorker`] call and the channel its result goes back on.
-enum Request {
+pub(crate) enum Request {
     AddRule(Rule, Reply<NativeRuleRef>),
     UpdateRule(NativeRuleRef, Rule, Reply<NativeRuleRef>),
     RemoveRule(NativeRuleRef, Reply<()>),
@@ -134,7 +77,8 @@ fn serve<W: NativeWorker>(rx: &Receiver<Request>, mut worker: W) {
 ///
 /// Dropping the client stops the worker and waits for its thread to exit.
 pub(crate) struct WorkerClient {
-    worker: WorkerHandle<Request>,
+    tx: Sender<Request>,
+    join: Option<JoinHandle<()>>,
 }
 
 impl WorkerClient {
@@ -145,69 +89,42 @@ impl WorkerClient {
         thread_name: &str,
         init: impl FnOnce() -> Result<W, Error> + Send + 'static,
     ) -> Result<Self, Error> {
-        let worker = WorkerHandle::spawn(thread_name, init, serve::<W>)?;
-        Ok(Self { worker })
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        let join = thread::Builder::new()
+            .name(thread_name.to_owned())
+            .spawn(move || {
+                let state = match init() {
+                    Ok(state) => {
+                        let _ = ready_tx.send(Ok(()));
+                        state
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                serve(&rx, state);
+            })
+            .map_err(|e| Error::new(ErrorKind::Internal, format!("spawn {thread_name}: {e}")))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                tx,
+                join: Some(join),
+            }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err(worker_dead_error()),
+        }
     }
 
-    fn call<T>(&self, request: impl FnOnce(Reply<T>) -> Request) -> Result<T, Error> {
+    pub(crate) fn call<T>(&self, request: impl FnOnce(Reply<T>) -> Request) -> Result<T, Error> {
         let (reply, result) = mpsc::channel();
-        self.worker.send(request(reply))?;
+        self.tx
+            .send(request(reply))
+            .map_err(|_| worker_dead_error())?;
         result.recv().map_err(|_| worker_dead_error())?
-    }
-
-    pub(crate) fn add_rule(&self, rule: &Rule) -> Result<NativeRuleRef, Error> {
-        self.call(|reply| Request::AddRule(rule.clone(), reply))
-    }
-
-    pub(crate) fn update_rule(
-        &self,
-        id: &NativeRuleRef,
-        rule: &Rule,
-    ) -> Result<NativeRuleRef, Error> {
-        self.call(|reply| Request::UpdateRule(id.clone(), rule.clone(), reply))
-    }
-
-    pub(crate) fn remove_rule(&self, id: &NativeRuleRef) -> Result<(), Error> {
-        self.call(|reply| Request::RemoveRule(id.clone(), reply))
-    }
-
-    pub(crate) fn get_rule(&self, id: &NativeRuleRef) -> Result<Rule, Error> {
-        self.call(|reply| Request::GetRule(id.clone(), reply))
-    }
-
-    pub(crate) fn list_rules(
-        &self,
-        filter: &RuleFilter,
-    ) -> Result<Vec<(NativeRuleRef, Rule)>, Error> {
-        self.call(|reply| Request::ListRules(filter.clone(), reply))
-    }
-
-    pub(crate) fn begin_transaction(&self) -> Result<(), Error> {
-        self.call(Request::BeginTransaction)
-    }
-
-    pub(crate) fn commit_transaction(&self) -> Result<(), Error> {
-        self.call(Request::CommitTransaction)
-    }
-
-    pub(crate) fn abort_transaction(&self) -> Result<(), Error> {
-        self.call(Request::AbortTransaction)
-    }
-
-    pub(crate) fn health_probe(&self, expected_keys: &[RuleKey]) -> Result<HealthSnapshot, Error> {
-        self.call(|reply| Request::HealthProbe(expected_keys.to_vec(), reply))
-    }
-
-    pub(crate) fn remove_all_managed(&self) -> Result<(), Error> {
-        self.call(Request::RemoveAllManaged)
-    }
-
-    pub(crate) fn take_drift(&self) -> Result<Vec<String>, Error> {
-        self.call(Request::TakeDrift)
-    }
-
-    pub(crate) fn incomplete_keys(&self) -> Result<Vec<RuleKey>, Error> {
-        self.call(Request::IncompleteKeys)
     }
 }
 
@@ -219,80 +136,60 @@ impl WorkerClient {
 /// backend still writes `open`, `name`, its capabilities, and `validate_rule`.
 macro_rules! forward_to_worker {
     ($field:ident) => {
-        fn add_rule(
-            &mut self,
-            rule: &::firew_core::Rule,
-        ) -> ::core::result::Result<::firew_sys::NativeRuleRef, ::firew_core::Error> {
+        fn add_rule(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error> {
             self.validate_rule(rule)?;
-            self.$field.add_rule(rule)
+            self.$field
+                .call(|reply| $crate::worker::Request::AddRule(rule.clone(), reply))
         }
 
-        fn update_rule(
-            &mut self,
-            id: &::firew_sys::NativeRuleRef,
-            rule: &::firew_core::Rule,
-        ) -> ::core::result::Result<::firew_sys::NativeRuleRef, ::firew_core::Error> {
+        fn update_rule(&mut self, id: &NativeRuleRef, rule: &Rule) -> Result<NativeRuleRef, Error> {
             self.validate_rule(rule)?;
-            self.$field.update_rule(id, rule)
+            self.$field
+                .call(|reply| $crate::worker::Request::UpdateRule(id.clone(), rule.clone(), reply))
         }
 
-        fn remove_rule(
-            &mut self,
-            id: &::firew_sys::NativeRuleRef,
-        ) -> ::core::result::Result<(), ::firew_core::Error> {
-            self.$field.remove_rule(id)
+        fn remove_rule(&mut self, id: &NativeRuleRef) -> Result<(), Error> {
+            self.$field
+                .call(|reply| $crate::worker::Request::RemoveRule(id.clone(), reply))
         }
 
-        fn get_rule(
-            &self,
-            id: &::firew_sys::NativeRuleRef,
-        ) -> ::core::result::Result<::firew_core::Rule, ::firew_core::Error> {
-            self.$field.get_rule(id)
+        fn get_rule(&self, id: &NativeRuleRef) -> Result<Rule, Error> {
+            self.$field
+                .call(|reply| $crate::worker::Request::GetRule(id.clone(), reply))
         }
 
-        fn list_rules(
-            &self,
-            filter: &::firew_sys::RuleFilter,
-        ) -> ::core::result::Result<
-            ::std::vec::Vec<(::firew_sys::NativeRuleRef, ::firew_core::Rule)>,
-            ::firew_core::Error,
-        > {
-            self.$field.list_rules(filter)
+        fn list_rules(&self, filter: &RuleFilter) -> Result<Vec<(NativeRuleRef, Rule)>, Error> {
+            self.$field
+                .call(|reply| $crate::worker::Request::ListRules(filter.clone(), reply))
         }
 
-        fn begin_transaction(&mut self) -> ::core::result::Result<(), ::firew_core::Error> {
-            self.$field.begin_transaction()
+        fn begin_transaction(&mut self) -> Result<(), Error> {
+            self.$field.call($crate::worker::Request::BeginTransaction)
         }
 
-        fn commit_transaction(&mut self) -> ::core::result::Result<(), ::firew_core::Error> {
-            self.$field.commit_transaction()
+        fn commit_transaction(&mut self) -> Result<(), Error> {
+            self.$field.call($crate::worker::Request::CommitTransaction)
         }
 
-        fn abort_transaction(&mut self) -> ::core::result::Result<(), ::firew_core::Error> {
-            self.$field.abort_transaction()
+        fn abort_transaction(&mut self) -> Result<(), Error> {
+            self.$field.call($crate::worker::Request::AbortTransaction)
         }
 
-        fn health_probe(
-            &self,
-            expected_keys: &[::firew_core::RuleKey],
-        ) -> ::core::result::Result<::firew_sys::HealthSnapshot, ::firew_core::Error> {
-            self.$field.health_probe(expected_keys)
+        fn health_probe(&self, expected_keys: &[RuleKey]) -> Result<HealthSnapshot, Error> {
+            self.$field
+                .call(|reply| $crate::worker::Request::HealthProbe(expected_keys.to_vec(), reply))
         }
 
-        fn remove_all_managed(&mut self) -> ::core::result::Result<(), ::firew_core::Error> {
-            self.$field.remove_all_managed()
+        fn remove_all_managed(&mut self) -> Result<(), Error> {
+            self.$field.call($crate::worker::Request::RemoveAllManaged)
         }
 
-        fn take_drift(
-            &mut self,
-        ) -> ::core::result::Result<::std::vec::Vec<::std::string::String>, ::firew_core::Error> {
-            self.$field.take_drift()
+        fn take_drift(&mut self) -> Result<Vec<String>, Error> {
+            self.$field.call($crate::worker::Request::TakeDrift)
         }
 
-        fn incomplete_keys(
-            &self,
-        ) -> ::core::result::Result<::std::vec::Vec<::firew_core::RuleKey>, ::firew_core::Error> {
-            self.$field.incomplete_keys()
+        fn incomplete_keys(&self) -> Result<Vec<RuleKey>, Error> {
+            self.$field.call($crate::worker::Request::IncompleteKeys)
         }
     };
 }
@@ -300,6 +197,9 @@ pub(crate) use forward_to_worker;
 
 impl Drop for WorkerClient {
     fn drop(&mut self) {
-        let _ = self.worker.send(Request::Shutdown);
+        let _ = self.tx.send(Request::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }

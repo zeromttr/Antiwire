@@ -111,8 +111,8 @@ fn duplicate_reconcile_input_fails_before_native_enumeration_or_mutation() {
         .expect_err("duplicate desired key");
 
     assert_eq!(error.kind(), ErrorKind::InvalidRule);
-    assert!(control.calls().is_empty());
-    assert!(control.rules().is_empty());
+    assert_eq!(control.calls(), []);
+    assert_eq!(control.rules(), []);
 }
 
 #[test]
@@ -125,7 +125,7 @@ fn close_obeys_persistent_memory_and_idempotent_lifecycle_contracts() {
 
     persistent.close().expect("persistent close");
     assert_eq!(persistent_control.rules(), vec![persistent_rule]);
-    assert!(persistent_control.calls().is_empty());
+    assert_eq!(persistent_control.calls(), []);
     assert_eq!(
         persistent
             .list_rules(&RuleFilter::new())
@@ -142,7 +142,7 @@ fn close_obeys_persistent_memory_and_idempotent_lifecycle_contracts() {
 
     memory.close().expect("memory close");
     memory.close().expect("idempotent close");
-    assert!(memory_control.rules().is_empty());
+    assert_eq!(memory_control.rules(), []);
     assert_eq!(memory_control.calls(), vec![BackendCall::RemoveAll]);
 }
 
@@ -255,7 +255,7 @@ fn health_monitor_preserves_recovered_persistent_rules_before_desired_initializa
         .recv_report_timeout(Duration::from_secs(1))
         .expect("recv")
         .expect("report");
-    assert!(report.extra_keys.is_empty());
+    assert_eq!(report.extra_keys, Vec::<RuleKey>::new());
     assert_eq!(control.rules(), vec![recovered]);
     monitor.stop();
     firewall.close().expect("close");
@@ -410,7 +410,7 @@ fn single_add_does_not_let_health_delete_recovered_rules() {
         .expect("recv")
         .expect("report");
 
-    assert!(report.extra_keys.is_empty());
+    assert_eq!(report.extra_keys, Vec::<RuleKey>::new());
     let mut rules = control.rules();
     rules.sort_by(|a, b| a.logical_key().cmp(b.logical_key()));
     assert_eq!(rules, vec![added, recovered]);
@@ -440,7 +440,7 @@ fn removing_an_already_deleted_rule_drops_it_from_desired_state() {
         .recv_report_timeout(Duration::from_secs(1))
         .expect("recv")
         .expect("report");
-    assert!(report.repaired_keys.is_empty());
+    assert_eq!(report.repaired_keys, Vec::<RuleKey>::new());
     assert!(control.rules().is_empty(), "health must not re-add it");
     monitor.stop();
     firewall.close().expect("close");
@@ -469,7 +469,7 @@ fn health_repair_keeps_a_live_rule_when_its_update_fails() {
         .expect("report");
 
     assert!(!report.errors.is_empty());
-    assert!(report.repaired_keys.is_empty());
+    assert_eq!(report.repaired_keys, Vec::<RuleKey>::new());
     assert_eq!(
         control.rules(),
         vec![drifted],
@@ -522,7 +522,7 @@ fn drop_falls_back_to_removing_rules_one_at_a_time() {
 
     drop(firewall);
 
-    assert!(control.rules().is_empty());
+    assert_eq!(control.rules(), []);
 }
 
 #[test]
@@ -574,7 +574,7 @@ fn removing_a_damaged_rule_deletes_its_remaining_rows() {
     firewall
         .remove_rule(&id)
         .expect("the remaining rows are removed, not reported missing");
-    assert!(control.fragments().is_empty());
+    assert_eq!(control.fragments(), Vec::<RuleKey>::new());
     let error = firewall.remove_rule(&id).expect_err("nothing is left");
     assert_eq!(error.kind(), ErrorKind::RuleNotFound);
 }
@@ -601,6 +601,6 @@ fn reconcile_removes_damaged_undesired_rules_and_reinstalls_desired_ones() {
         status(&report, "dropped"),
         ReconcileStatus::Removed
     ));
-    assert!(control.fragments().is_empty());
+    assert_eq!(control.fragments(), Vec::<RuleKey>::new());
     assert_eq!(control.rules(), vec![kept]);
 }

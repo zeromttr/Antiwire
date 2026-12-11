@@ -39,22 +39,21 @@ if (Test-Path $packageLog) {
 }
 
 Write-Host "Building elevated test binaries..."
-& cargo test --manifest-path crates/firew-windows/Cargo.toml --test live_windows --no-run
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to build live_windows test binary (exit code $LASTEXITCODE)"
-}
-& cargo test --manifest-path crates/firew/Cargo.toml --test integration --no-run
-if ($LASTEXITCODE -ne 0) {
-    throw "Failed to build integration test binary (exit code $LASTEXITCODE)"
+# Cargo Book, External Tools: compiler-artifact identifies the exact executable
+# for this build, independent of target directory layout or stale binaries.
+function Build-FirewallTest([string]$Package, [string]$TestName) {
+    $executables = @(& cargo test -p $Package --test $TestName --no-run --message-format=json-render-diagnostics |
+        ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+        Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq $TestName -and $_.executable } |
+        ForEach-Object { $_.executable })
+    if ($LASTEXITCODE -ne 0 -or $executables.Count -ne 1) {
+        throw "Failed to locate the built $TestName executable (exit code $LASTEXITCODE)"
+    }
+    return $executables[0]
 }
 
-$depsDir = Join-Path $PackageRoot "target\debug\deps"
-$winExe = (Get-ChildItem (Join-Path $depsDir "live_windows-*.exe") | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-$intExe = (Get-ChildItem (Join-Path $depsDir "integration-*.exe") | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName
-
-if (-not $winExe -or -not $intExe) {
-    throw "Could not locate built test executables in $depsDir"
-}
+$winExe = Build-FirewallTest firew-windows live_windows
+$intExe = Build-FirewallTest firew-rs integration
 
 $runId = [Guid]::NewGuid().ToString("N")
 $tempOut = Join-Path $env:TEMP "firew-rs-elevated-$runId.log"

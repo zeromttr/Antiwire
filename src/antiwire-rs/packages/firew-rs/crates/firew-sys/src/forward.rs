@@ -142,9 +142,6 @@ mod tests {
             wrapper.supports_transactions(),
             direct.supports_transactions()
         );
-        assert!(wrapper
-            .list_rules(&RuleFilter::new())
-            .expect("list")
-            .is_empty());
+        assert_eq!(wrapper.list_rules(&RuleFilter::new()).expect("list"), []);
     }
 }

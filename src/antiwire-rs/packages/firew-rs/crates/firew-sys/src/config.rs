@@ -12,7 +12,7 @@ pub const MAX_MANAGER_NAME_LEN: usize = 64;
 /// Measured, not guessed: `INetFwRules::Add` accepts exactly 10,000 remote
 /// addresses and rejects 10,001 with `RPC_S_INVALID_BOUND` (0x800706C6). The
 /// limit is on the address *count* rather than the rendered string length, and
-/// the COM path and PowerShell's `New-NetFirewallRule` hit it identically.
+/// the COM path and `PowerShell`'s `New-NetFirewallRule` hit it identically.
 ///
 /// At 10,000 the round trip is exact — read-back preserves the count, the set,
 /// and the ordering — and installation costs roughly 90 ms.

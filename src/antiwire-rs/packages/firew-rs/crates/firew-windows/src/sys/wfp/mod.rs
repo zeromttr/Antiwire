@@ -6,7 +6,10 @@ use firew_sys::{BackendConfig, PartMarkers};
 use ipnet::IpNet;
 use sha2::{Digest, Sha256};
 use windows::core::HSTRING;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_SUCCESS, E_ACCESSDENIED, FWP_E_ALREADY_EXISTS,
+    FWP_E_FILTER_NOT_FOUND, HANDLE,
+};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterDeleteById0,
     FwpmFilterDeleteByKey0, FwpmProviderAdd0, FwpmSubLayerAdd0, FwpmTransactionAbort0,
@@ -14,9 +17,11 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_DISPLAY_DATA0, FWPM_FILTER0, FWPM_FILTER0_0, FWPM_FILTER_FLAGS,
     FWPM_FILTER_FLAG_PERSISTENT, FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6,
     FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_PROVIDER0,
-    FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SESSION0, FWPM_SUBLAYER0, FWPM_SUBLAYER_FLAG_PERSISTENT,
-    FWP_BYTE_BLOB,
+    FWPM_PROVIDER_FLAG_PERSISTENT, FWPM_SESSION0, FWPM_SESSION_FLAG_DYNAMIC, FWPM_SUBLAYER0,
+    FWPM_SUBLAYER_FLAG_PERSISTENT,
 };
+
+use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
 mod conditions;
 mod listing;
@@ -24,20 +29,12 @@ mod listing;
 mod tests;
 
 use conditions::{
-    empty_weight, expected_conditions, map_filter_action, AppIdBlob, FilterShape, PinnedConditions,
+    map_filter_action, rule_conditions, AppIdBlob, ConditionStorage, FilterShape, ListedCondition,
 };
 
-fn pwstr(h: &HSTRING) -> windows_core::PWSTR {
-    windows_core::PWSTR(h.as_ptr().cast_mut())
+fn pwstr(h: &HSTRING) -> windows::core::PWSTR {
+    windows::core::PWSTR(h.as_ptr().cast_mut())
 }
-
-const ERROR_SUCCESS: u32 = 0;
-const ERROR_ACCESS_DENIED: u32 = 5;
-const FWP_E_FILTER_NOT_FOUND: u32 = 0x8032_0003;
-const FWP_E_OBJECT_EXISTS: u32 = 0x8032_0009;
-const FWP_E_ALREADY_EXISTS: u32 = 0x8032_000A;
-const FWP_E_ACCESS_DENIED: u32 = 0x8032_0022;
-const FWPM_SESSION_FLAG_DYNAMIC_VALUE: u32 = 0x0000_0001;
 
 /// Returns the IPv6 layer booleans to use when `remote_addresses` is empty.
 pub(crate) fn layers_for_empty_remote(protocol: Protocol) -> &'static [bool] {
@@ -51,61 +48,62 @@ pub(crate) fn layers_for_empty_remote(protocol: Protocol) -> &'static [bool] {
 /// Open WFP engine handle with managed provider and sublayer.
 pub(crate) struct WfpEngine {
     handle: HANDLE,
-    provider_key: windows_core::GUID,
-    sublayer_key: windows_core::GUID,
+    provider_key: windows::core::GUID,
+    sublayer_key: windows::core::GUID,
 }
 
 impl WfpEngine {
     /// Opens a WFP engine session and registers managed objects.
-    ///
-    /// # Safety
-    ///
-    /// Must be called once on the WFP worker thread before any other WFP API in this module.
     pub(crate) fn open(config: &BackendConfig) -> Result<Self, Error> {
-        // SAFETY: all pointers refer to initialized stack values for the duration
-        // of the call, and the returned handle is closed by `Drop`.
-        unsafe {
-            let session = FWPM_SESSION0 {
-                flags: if config.memory_mode {
-                    FWPM_SESSION_FLAG_DYNAMIC_VALUE
-                } else {
-                    0
-                },
-                ..FWPM_SESSION0::default()
-            };
-            let mut engine_handle = HANDLE::default();
-            let status = FwpmEngineOpen0(
+        let session = FWPM_SESSION0 {
+            flags: if config.memory_mode {
+                FWPM_SESSION_FLAG_DYNAMIC
+            } else {
+                0
+            },
+            ..FWPM_SESSION0::default()
+        };
+        let mut engine_handle = HANDLE::default();
+        // SAFETY: FwpmEngineOpen0 borrows the local session and writes the owned handle on success.
+        let status = unsafe {
+            FwpmEngineOpen0(
                 None,
-                10,
+                RPC_C_AUTHN_WINNT,
                 None,
                 Some(&raw const session),
                 &raw mut engine_handle,
-            );
-            if status != ERROR_SUCCESS {
-                let kind = if is_access_denied(status) {
-                    ErrorKind::PermissionDenied
-                } else {
-                    ErrorKind::BackendUnavailable
-                };
-                return Err(Error::new(
-                    kind,
-                    format!("FwpmEngineOpen0 status {status:#x}"),
-                ));
-            }
-
-            let namespace = config.managed_namespace();
-            let provider_key = guid_from_seed(&format!("firew-rs-provider:{}", namespace.as_str()));
-            let sublayer_key = guid_from_seed(&format!("firew-rs-sublayer:{}", namespace.as_str()));
-
-            let engine = Self {
-                handle: engine_handle,
-                provider_key,
-                sublayer_key,
+            )
+        };
+        if status != ERROR_SUCCESS.0 {
+            let kind = if is_access_denied(status) {
+                ErrorKind::PermissionDenied
+            } else {
+                ErrorKind::BackendUnavailable
             };
-            engine.ensure_provider(config)?;
-            engine.ensure_sublayer(config)?;
-            Ok(engine)
+            return Err(Error::new(
+                kind,
+                format!("FwpmEngineOpen0 status {status:#x}"),
+            ));
         }
+
+        if engine_handle.is_invalid() {
+            return Err(Error::new(
+                ErrorKind::BackendUnavailable,
+                "WFP returned an invalid engine handle",
+            ));
+        }
+        let namespace = config.managed_namespace();
+        let provider_key = guid_from_seed(&format!("firew-rs-provider:{}", namespace.as_str()));
+        let sublayer_key = guid_from_seed(&format!("firew-rs-sublayer:{}", namespace.as_str()));
+
+        let engine = Self {
+            handle: engine_handle,
+            provider_key,
+            sublayer_key,
+        };
+        engine.ensure_provider(config)?;
+        engine.ensure_sublayer(config)?;
+        Ok(engine)
     }
 
     pub(crate) fn add_filters_for_rule(
@@ -129,14 +127,7 @@ impl WfpEngine {
         let mut ids = Vec::with_capacity(slots.len());
         let result = slots.iter().try_for_each(|slot| {
             let marker = markers.encode_next()?;
-            ids.push(self.add_filter(
-                config,
-                rule,
-                &encoded_rule,
-                app_id.as_ptr(),
-                slot,
-                &marker,
-            )?);
+            ids.push(self.add_filter(config, rule, &encoded_rule, &app_id, slot, &marker)?);
             Ok::<(), Error>(())
         });
 
@@ -153,47 +144,33 @@ impl WfpEngine {
     pub(crate) fn delete_filter_by_id(&self, filter_id: u64) -> Result<(), Error> {
         // SAFETY: `self.handle` is an open engine handle and `filter_id` was
         // returned by WFP for that engine.
-        unsafe {
-            let status = FwpmFilterDeleteById0(self.handle, filter_id);
-            if status == FWP_E_FILTER_NOT_FOUND {
-                return Ok(());
-            }
-            check_status(status, "FwpmFilterDeleteById0")?;
-        }
-        Ok(())
+        let status = unsafe { FwpmFilterDeleteById0(self.handle, filter_id) };
+        check_deleted(status, "FwpmFilterDeleteById0")
     }
 
     pub(crate) fn transaction_begin(&self) -> Result<(), Error> {
         // SAFETY: `self.handle` is an open WFP engine handle owned by this object.
-        unsafe {
-            let status = FwpmTransactionBegin0(self.handle, 0);
-            check_status(status, "FwpmTransactionBegin0")?;
-        }
-        Ok(())
+        let status = unsafe { FwpmTransactionBegin0(self.handle, 0) };
+        check_status(status, "FwpmTransactionBegin0")
     }
 
     pub(crate) fn transaction_commit(&self) -> Result<(), Error> {
         // SAFETY: `self.handle` has an active transaction started by this engine.
-        unsafe {
-            let status = FwpmTransactionCommit0(self.handle);
-            check_status(status, "FwpmTransactionCommit0")?;
-        }
-        Ok(())
+        let status = unsafe { FwpmTransactionCommit0(self.handle) };
+        check_status(status, "FwpmTransactionCommit0")
     }
 
     pub(crate) fn transaction_abort(&self) -> Result<(), Error> {
         // SAFETY: `self.handle` is an open engine handle; abort status is checked
         // so the caller never reports a rollback that failed natively.
-        unsafe {
-            let status = FwpmTransactionAbort0(self.handle);
-            if status == ERROR_SUCCESS {
-                Ok(())
-            } else {
-                Err(Error::new(
-                    ErrorKind::RollbackFailed,
-                    format!("WFP FwpmTransactionAbort0 failed with status {status:#x}"),
-                ))
-            }
+        let status = unsafe { FwpmTransactionAbort0(self.handle) };
+        if status == ERROR_SUCCESS.0 {
+            Ok(())
+        } else {
+            Err(Error::new(
+                ErrorKind::RollbackFailed,
+                format!("WFP FwpmTransactionAbort0 failed with status {status:#x}"),
+            ))
         }
     }
 
@@ -215,13 +192,11 @@ impl WfpEngine {
         };
         // SAFETY: all pointer fields reference live stack values and HSTRING
         // buffers for the duration of `FwpmProviderAdd0`.
-        unsafe {
-            let status = FwpmProviderAdd0(self.handle, &raw const provider, None);
-            if status == ERROR_SUCCESS || status_is_exists(status) {
-                Ok(())
-            } else {
-                check_status(status, "FwpmProviderAdd0")
-            }
+        let status = unsafe { FwpmProviderAdd0(self.handle, &raw const provider, None) };
+        if status_is_exists(status) {
+            Ok(())
+        } else {
+            check_status(status, "FwpmProviderAdd0")
         }
     }
 
@@ -246,13 +221,11 @@ impl WfpEngine {
         };
         // SAFETY: all pointer fields reference live stack values and HSTRING
         // buffers for the duration of `FwpmSubLayerAdd0`.
-        unsafe {
-            let status = FwpmSubLayerAdd0(self.handle, &raw const sublayer, None);
-            if status == ERROR_SUCCESS || status_is_exists(status) {
-                Ok(())
-            } else {
-                check_status(status, "FwpmSubLayerAdd0")
-            }
+        let status = unsafe { FwpmSubLayerAdd0(self.handle, &raw const sublayer, None) };
+        if status_is_exists(status) {
+            Ok(())
+        } else {
+            check_status(status, "FwpmSubLayerAdd0")
         }
     }
 
@@ -261,7 +234,7 @@ impl WfpEngine {
         config: &BackendConfig,
         rule: &Rule,
         encoded_rule: &str,
-        app_id: *mut FWP_BYTE_BLOB,
+        app_id: &AppIdBlob,
         slot: &FilterSlot<'_>,
         marker: &str,
     ) -> Result<u64, Error> {
@@ -277,8 +250,8 @@ impl WfpEngine {
             marker, wfp_dir, slot.net_idx, slot.layer_idx, slot.is_v6
         ));
 
-        let mut pinned = PinnedConditions::default();
-        let conditions = pinned.build_for_rule(rule, slot.remote, slot.is_v6, app_id);
+        let mut storage = ConditionStorage::default();
+        let conditions = storage.build_for_rule(rule, slot.remote, app_id);
 
         let action_type = map_filter_action(rule.action());
         let mut provider_key = self.provider_key;
@@ -296,7 +269,6 @@ impl WfpEngine {
             providerKey: &raw mut provider_key,
             layerKey: layer,
             subLayerKey: self.sublayer_key,
-            weight: empty_weight(),
             numFilterConditions: u32::try_from(conditions.len())
                 .map_err(|_| Error::new(ErrorKind::Internal, "too many WFP filter conditions"))?,
             filterCondition: conditions.as_ptr().cast_mut(),
@@ -309,39 +281,28 @@ impl WfpEngine {
         };
 
         let mut filter_id = 0u64;
-        // SAFETY: the filter and condition pointers remain valid through the call;
-        // WFP copies their contents before returning.
-        unsafe {
-            let mut status = FwpmFilterAdd0(
-                self.handle,
-                &raw const filter,
-                None,
-                Some(&raw mut filter_id),
-            );
-            if status_is_exists(status) {
-                let _ = FwpmFilterDeleteByKey0(self.handle, &raw const filter_key);
-                status = FwpmFilterAdd0(
-                    self.handle,
-                    &raw const filter,
-                    None,
-                    Some(&raw mut filter_id),
-                );
-            }
-            check_status(status, "FwpmFilterAdd0")?;
+        let add = |id: &mut u64| {
+            // SAFETY: FwpmFilterAdd0 borrows filter, conditions, masks, application
+            // and display buffers for this call. Only a successful call produces an ID.
+            unsafe { FwpmFilterAdd0(self.handle, &raw const filter, None, Some(id)) }
+        };
+        let mut status = add(&mut filter_id);
+        if status_is_exists(status) {
+            // SAFETY: FwpmFilterDeleteByKey0 borrows this namespace's live filter key.
+            let deleted = unsafe { FwpmFilterDeleteByKey0(self.handle, &raw const filter_key) };
+            check_deleted(deleted, "FwpmFilterDeleteByKey0")?;
+            status = add(&mut filter_id);
         }
+        check_status(status, "FwpmFilterAdd0")?;
         Ok(filter_id)
     }
 }
 
 impl Drop for WfpEngine {
     fn drop(&mut self) {
-        if !self.handle.is_invalid() {
-            // SAFETY: this object uniquely owns the open engine handle and closes
-            // it exactly once during destruction.
-            unsafe {
-                let _ = FwpmEngineClose0(self.handle);
-            }
-        }
+        // SAFETY: this object uniquely owns the open engine handle and closes
+        // it exactly once during destruction.
+        unsafe { FwpmEngineClose0(self.handle) };
     }
 }
 
@@ -355,7 +316,9 @@ fn expected_filter_shape(rule: &Rule, part: usize, app_id: Vec<u8>) -> Option<Fi
     Some(FilterShape::new(
         slot.layer(),
         map_filter_action(rule.action()),
-        expected_conditions(rule, slot.remote, slot.is_v6, app_id),
+        rule_conditions(rule, slot.remote)
+            .chain(app_id.map(ListedCondition::AppId))
+            .collect(),
     ))
 }
 
@@ -387,7 +350,7 @@ struct FilterSlot<'a> {
 }
 
 impl FilterSlot<'_> {
-    fn layer(&self) -> windows_core::GUID {
+    fn layer(&self) -> windows::core::GUID {
         layer_for_direction(self.direction, self.is_v6)
     }
 }
@@ -430,7 +393,7 @@ fn wfp_directions(direction: Direction) -> &'static [WfpDirection] {
     }
 }
 
-fn layer_for_direction(wfp_dir: WfpDirection, is_v6: bool) -> windows_core::GUID {
+fn layer_for_direction(wfp_dir: WfpDirection, is_v6: bool) -> windows::core::GUID {
     match (wfp_dir, is_v6) {
         (WfpDirection::Outbound, false) => FWPM_LAYER_ALE_AUTH_CONNECT_V4,
         (WfpDirection::Outbound, true) => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
@@ -439,23 +402,31 @@ fn layer_for_direction(wfp_dir: WfpDirection, is_v6: bool) -> windows_core::GUID
     }
 }
 
-fn guid_from_seed(seed: &str) -> windows_core::GUID {
+fn guid_from_seed(seed: &str) -> windows::core::GUID {
     let digest = Sha256::digest(seed.as_bytes());
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
-    windows_core::GUID::from_u128(u128::from_be_bytes(bytes))
+    windows::core::GUID::from_u128(u128::from_be_bytes(bytes))
 }
 
 fn status_is_exists(status: u32) -> bool {
-    status == FWP_E_OBJECT_EXISTS || status == FWP_E_ALREADY_EXISTS
+    status == FWP_E_ALREADY_EXISTS.0.cast_unsigned()
 }
 
 fn is_access_denied(status: u32) -> bool {
-    status == ERROR_ACCESS_DENIED || status == FWP_E_ACCESS_DENIED
+    status == ERROR_ACCESS_DENIED.0 || status == E_ACCESSDENIED.0.cast_unsigned()
+}
+
+fn check_deleted(status: u32, op: &str) -> Result<(), Error> {
+    if status == FWP_E_FILTER_NOT_FOUND.0.cast_unsigned() {
+        Ok(())
+    } else {
+        check_status(status, op)
+    }
 }
 
 fn check_status(status: u32, op: &str) -> Result<(), Error> {
-    if status == ERROR_SUCCESS {
+    if status == ERROR_SUCCESS.0 {
         Ok(())
     } else if is_access_denied(status) {
         Err(Error::new(

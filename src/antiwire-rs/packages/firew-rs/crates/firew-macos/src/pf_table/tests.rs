@@ -89,7 +89,7 @@ fn set_rules_differing_in_local_addresses_and_local_ports_render_distinct_text_a
     assert!(text_a.contains("port = 443"));
 
     let listing = reconstruct_anchor_text(&text_a, &ns, |_| Ok(None)).expect("reconstruct");
-    assert!(listing.drifted.is_empty());
+    assert_eq!(listing.drifted, Vec::<String>::new());
     assert_eq!(listing.rules.get(rule_a.logical_key()), Some(&rule_a));
 }
 
@@ -128,8 +128,8 @@ fn full_anchor_renders_and_reconstructs_mixed_cartesian_and_set_rules() {
 
     let text = render_full_anchor(&map, &ns).expect("render full");
     let listing = reconstruct_anchor_text(&text, &ns, |_| Ok(None)).expect("reconstruct");
-    assert!(listing.drifted.is_empty());
-    assert!(listing.unrecognized.is_empty());
+    assert_eq!(listing.drifted, Vec::<String>::new());
+    assert_eq!(listing.unrecognized, []);
     assert_eq!(listing.rules, map);
 }
 

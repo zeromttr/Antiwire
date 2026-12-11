@@ -9,157 +9,144 @@ use windows::Win32::NetworkManagement::WindowsFirewall::{
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
-use super::{map_com_mutation_err, ComInetFwSession, SET_MODE_TOKEN};
+use super::{com_enumeration_error, map_com_mutation_err, ComInetFwSession, SET_MODE_TOKEN};
 
 impl ComInetFwSession {
     /// Builds an `INetFw` rule object from a logical rule.
-    pub(crate) fn build_rule(
-        rule: &Rule,
-        direction: Direction,
-        native_name: &str,
-        marker: &str,
-        native_group: &str,
-    ) -> Result<INetFwRule, Error> {
-        firew_sys::reject_unresolved_domains(rule)?;
-
-        // SAFETY: COM is initialized on this worker thread, all BSTR arguments
-        // remain alive for each call, and the returned interface stays thread-confined.
-        unsafe {
-            let fw_rule: INetFwRule = CoCreateInstance(
-                &windows::Win32::NetworkManagement::WindowsFirewall::NetFwRule,
-                None,
-                CLSCTX_INPROC_SERVER,
-            )
-            .map_err(|e| Error::new(ErrorKind::Internal, format!("NetFwRule: {e}")))?;
-
-            Self::apply_rule_properties(
-                &fw_rule,
-                rule,
-                direction,
-                native_name,
-                marker,
-                native_group,
-            )?;
-            Ok(fw_rule)
-        }
-    }
-
-    /// Applies all properties of `rule` onto an `INetFwRule` COM instance.
-    ///
-    /// Used both when constructing a new COM rule and when updating an existing
-    /// owned COM rule in place so replacement never drops enforcement first.
-    pub(crate) fn apply_rule_properties(
-        fw_rule: &INetFwRule,
+    pub(crate) fn add_rule(
+        &self,
         rule: &Rule,
         direction: Direction,
         native_name: &str,
         marker: &str,
         native_group: &str,
     ) -> Result<(), Error> {
-        // SAFETY: `fw_rule` is a valid COM object on this worker thread and all
-        // BSTR values live for the duration of each property setter call.
-        unsafe {
-            fw_rule
-                .SetName(&BSTR::from(native_name))
-                .map_err(|e| map_com_mutation_err(&e, "SetName", rule.logical_key()))?;
-            let label = rule.label().unwrap_or("firew-rs managed rule");
-            let description = if rule.address_set_mode() == AddressSetMode::Set {
-                format!("{marker} {SET_MODE_TOKEN} {label}")
-            } else {
-                format!("{marker} {label}")
-            };
-            fw_rule
-                .SetDescription(&BSTR::from(description.as_str()))
-                .map_err(|e| map_com_mutation_err(&e, "SetDescription", rule.logical_key()))?;
-            fw_rule
-                .SetEnabled(VARIANT_TRUE)
-                .map_err(|e| map_com_mutation_err(&e, "SetEnabled", rule.logical_key()))?;
-            fw_rule
-                .SetAction(map_action(rule.action()))
-                .map_err(|e| map_com_mutation_err(&e, "SetAction", rule.logical_key()))?;
-            fw_rule
-                .SetDirection(map_direction(direction))
-                .map_err(|e| map_com_mutation_err(&e, "SetDirection", rule.logical_key()))?;
-            fw_rule
-                .SetProfiles(NET_FW_PROFILE2_ALL.0)
-                .map_err(|e| map_com_mutation_err(&e, "SetProfiles", rule.logical_key()))?;
+        firew_sys::reject_unresolved_domains(rule)?;
 
-            // Clear port matchers before changing protocol so switching from TCP/UDP
-            // to a portless protocol (such as Any or ICMP) in place never fails COM validation.
-            if rule.remote_ports().is_empty() {
-                let _ = fw_rule.SetRemotePorts(&BSTR::from("*"));
-            }
-            if rule.local_ports().is_empty() {
-                let _ = fw_rule.SetLocalPorts(&BSTR::from("*"));
-            }
-
-            fw_rule
-                .SetProtocol(map_protocol(rule.protocol()))
-                .map_err(|e| map_com_mutation_err(&e, "SetProtocol", rule.logical_key()))?;
-            fw_rule
-                .SetGrouping(&BSTR::from(native_group))
-                .map_err(|e| map_com_mutation_err(&e, "SetGrouping", rule.logical_key()))?;
-
-            let remote_addrs = if rule.remote_addresses().is_empty() {
-                "*".to_owned()
-            } else {
-                join_display(rule.remote_addresses())
-            };
-            fw_rule
-                .SetRemoteAddresses(&BSTR::from(remote_addrs.as_str()))
-                .map_err(|e| map_com_mutation_err(&e, "SetRemoteAddresses", rule.logical_key()))?;
-
-            let local_addrs = if rule.local_addresses().is_empty() {
-                "*".to_owned()
-            } else {
-                join_display(rule.local_addresses())
-            };
-            fw_rule
-                .SetLocalAddresses(&BSTR::from(local_addrs.as_str()))
-                .map_err(|e| map_com_mutation_err(&e, "SetLocalAddresses", rule.logical_key()))?;
-
-            if !rule.remote_ports().is_empty() {
-                fw_rule
-                    .SetRemotePorts(&BSTR::from(join_ports(rule.remote_ports())))
-                    .map_err(|e| map_com_mutation_err(&e, "SetRemotePorts", rule.logical_key()))?;
-            }
-
-            if !rule.local_ports().is_empty() {
-                fw_rule
-                    .SetLocalPorts(&BSTR::from(join_ports(rule.local_ports())))
-                    .map_err(|e| map_com_mutation_err(&e, "SetLocalPorts", rule.logical_key()))?;
-            }
-
-            let app_str = rule
-                .application_path()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            fw_rule
-                .SetApplicationName(&BSTR::from(app_str.as_str()))
-                .map_err(|e| map_com_mutation_err(&e, "SetApplicationName", rule.logical_key()))?;
-
-            if let Some(package_sid) = rule.package_sid() {
-                let fw_rule3: INetFwRule3 = fw_rule.cast().map_err(|source| {
-                    Error::new(
-                        ErrorKind::UnsupportedMatcher,
-                        "INetFwRule3 is unavailable for the package SID matcher",
-                    )
-                    .with_logical_key(rule.logical_key())
-                    .with_source(source)
-                })?;
-                fw_rule3
-                    .SetLocalAppPackageId(&BSTR::from(package_sid))
-                    .map_err(|source| {
-                        Error::new(ErrorKind::InvalidRule, "INetFw rejected the package SID")
-                            .with_logical_key(rule.logical_key())
-                            .with_source(source)
-                    })?;
-            } else if let Ok(fw_rule3) = fw_rule.cast::<INetFwRule3>() {
-                let _ = fw_rule3.SetLocalAppPackageId(&BSTR::new());
-            }
-
-            Ok(())
+        // SAFETY: CoCreateInstance runs on the session thread with no aggregation.
+        let fw_rule: INetFwRule = unsafe {
+            CoCreateInstance(
+                &windows::Win32::NetworkManagement::WindowsFirewall::NetFwRule,
+                None,
+                CLSCTX_INPROC_SERVER,
+            )
         }
+        .map_err(|e| Error::new(ErrorKind::Internal, format!("NetFwRule: {e}")))?;
+
+        Self::apply_rule_properties(
+            &fw_rule,
+            rule,
+            direction,
+            native_name,
+            marker,
+            native_group,
+            false,
+        )?;
+        // SAFETY: INetFwRules::Add receives a live rule from the same apartment.
+        unsafe { self.rules.Add(&fw_rule) }
+            .map_err(|e| map_com_mutation_err(&e, "Rules.Add", rule.logical_key()))
+    }
+
+    /// Applies all properties of `rule` onto an `INetFwRule` COM instance.
+    ///
+    /// Used both when constructing a new COM rule and when updating an existing
+    /// owned COM rule in place so replacement never drops enforcement first.
+    pub(super) fn apply_rule_properties(
+        fw_rule: &INetFwRule,
+        rule: &Rule,
+        direction: Direction,
+        native_name: &str,
+        marker: &str,
+        native_group: &str,
+        updating: bool,
+    ) -> Result<(), Error> {
+        macro_rules! set {
+            ($property:ident, $value:expr) => {{
+                let value = $value;
+                // SAFETY: INetFwRule setters borrow the value only during this call
+                // on the apartment thread that owns fw_rule.
+                unsafe { fw_rule.$property(value) }.map_err(|e| {
+                    map_com_mutation_err(&e, stringify!($property), rule.logical_key())
+                })?;
+            }};
+        }
+        set!(SetName, &BSTR::from(native_name));
+        let label = rule.label().unwrap_or("firew-rs managed rule");
+        let description = if rule.address_set_mode() == AddressSetMode::Set {
+            format!("{marker} {SET_MODE_TOKEN} {label}")
+        } else {
+            format!("{marker} {label}")
+        };
+        set!(SetDescription, &BSTR::from(description.as_str()));
+        set!(SetEnabled, VARIANT_TRUE);
+        set!(SetAction, map_action(rule.action()));
+        set!(SetDirection, map_direction(direction));
+        set!(SetProfiles, NET_FW_PROFILE2_ALL.0);
+
+        // INetFwRule::put_LocalPorts and put_RemotePorts require an existing
+        // protocol. Only an update can have old port restrictions to clear.
+        if updating
+            && rule.remote_ports().is_empty()
+            && !super::is_wildcard(&property!(fw_rule, RemotePorts)?.to_string())
+        {
+            set!(SetRemotePorts, &BSTR::from("*"));
+        }
+        if updating
+            && rule.local_ports().is_empty()
+            && !super::is_wildcard(&property!(fw_rule, LocalPorts)?.to_string())
+        {
+            set!(SetLocalPorts, &BSTR::from("*"));
+        }
+
+        set!(SetProtocol, map_protocol(rule.protocol()));
+        set!(SetGrouping, &BSTR::from(native_group));
+
+        set!(SetRemoteAddresses, &addresses(rule.remote_addresses()));
+        set!(SetLocalAddresses, &addresses(rule.local_addresses()));
+        if !rule.remote_ports().is_empty() {
+            set!(SetRemotePorts, &BSTR::from(join_ports(rule.remote_ports())));
+        }
+
+        if !rule.local_ports().is_empty() {
+            set!(SetLocalPorts, &BSTR::from(join_ports(rule.local_ports())));
+        }
+
+        let app_str = rule
+            .application_path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        set!(SetApplicationName, &BSTR::from(app_str.as_str()));
+
+        if let Some(package_sid) = rule.package_sid() {
+            let fw_rule3: INetFwRule3 = fw_rule.cast().map_err(|source| {
+                Error::new(
+                    ErrorKind::UnsupportedMatcher,
+                    "INetFwRule3 is unavailable for the package SID matcher",
+                )
+                .with_logical_key(rule.logical_key())
+                .with_source(source)
+            })?;
+            // SAFETY: INetFwRule3::SetLocalAppPackageId borrows the SID in this apartment.
+            unsafe { fw_rule3.SetLocalAppPackageId(&BSTR::from(package_sid)) }.map_err(
+                |source| {
+                    Error::new(ErrorKind::InvalidRule, "INetFw rejected the package SID")
+                        .with_logical_key(rule.logical_key())
+                        .with_source(source)
+                },
+            )?;
+        } else if updating {
+            if let Ok(fw_rule3) = fw_rule.cast::<INetFwRule3>() {
+                if property!(fw_rule3, LocalAppPackageId)?.is_empty() {
+                    return Ok(());
+                }
+                // SAFETY: The same INetFwRule3 setter borrows an empty string to clear the SID.
+                unsafe { fw_rule3.SetLocalAppPackageId(&BSTR::new()) }.map_err(|e| {
+                    map_com_mutation_err(&e, "SetLocalAppPackageId", rule.logical_key())
+                })?;
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -187,12 +174,17 @@ fn map_protocol(protocol: Protocol) -> i32 {
         .map_or(NET_FW_IP_PROTOCOL_ANY.0, i32::from)
 }
 
-fn join_display<T: std::fmt::Display>(values: &[T]) -> String {
-    values
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",")
+fn addresses(values: &[ipnet::IpNet]) -> BSTR {
+    if values.is_empty() {
+        return BSTR::from("*");
+    }
+    BSTR::from(
+        values
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(","),
+    )
 }
 
 fn join_ports(ports: &[firew_core::PortRange]) -> String {

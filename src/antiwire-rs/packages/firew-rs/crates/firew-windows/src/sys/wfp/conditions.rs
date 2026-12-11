@@ -1,6 +1,5 @@
 //! Filter conditions and the native buffers they point into.
 
-use std::net::IpAddr;
 use std::ptr;
 
 use firew_core::{Action, Error, ErrorKind, Rule};
@@ -11,10 +10,9 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
     FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE,
     FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0,
-    FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE, FWP_EMPTY, FWP_MATCH_EQUAL, FWP_MATCH_RANGE,
-    FWP_MATCH_TYPE, FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT8,
-    FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0,
-    FWP_VALUE0_0,
+    FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_MATCH_TYPE,
+    FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
+    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
 };
 
 use super::ERROR_SUCCESS;
@@ -41,160 +39,137 @@ impl AppIdBlob {
 
     /// The id WFP derives from `path`, or the failing status, such as when
     /// the file does not exist.
-    pub(super) fn from_path(path: &std::path::Path) -> Result<Self, u32> {
+    fn from_path(path: &std::path::Path) -> Result<Self, u32> {
         let path_h = HSTRING::from(path.as_os_str().to_string_lossy().as_ref());
         let mut blob: *mut FWP_BYTE_BLOB = ptr::null_mut();
         // SAFETY: COM-style WFP allocation receives a valid output pointer;
         // ownership is retained in `AppIdBlob` and freed once on drop.
         let status = unsafe { FwpmGetAppIdFromFileName0(&path_h, &raw mut blob) };
-        if status == ERROR_SUCCESS {
-            Ok(Self { blob })
-        } else {
-            Err(status)
+        if status != ERROR_SUCCESS.0 {
+            return Err(status);
         }
-    }
-
-    pub(super) fn as_ptr(&self) -> *mut FWP_BYTE_BLOB {
-        self.blob
-    }
-
-    /// The id's bytes, empty when there is no id.
-    pub(super) fn bytes(&self) -> Vec<u8> {
-        // SAFETY: a non-null `blob` is WFP's allocation, alive until drop.
-        unsafe { self.blob.as_ref().map(|blob| blob_bytes(blob)) }.unwrap_or_default()
+        if blob.is_null() {
+            return Err(windows::Win32::Foundation::ERROR_INVALID_DATA.0);
+        }
+        Ok(Self { blob })
     }
 }
 
-/// Copies out the bytes a blob points to.
-///
 /// # Safety
-///
-/// `blob.data` must be null or point to `blob.size` readable bytes.
-unsafe fn blob_bytes(blob: &FWP_BYTE_BLOB) -> Vec<u8> {
-    if blob.data.is_null() {
-        Vec::new()
-    } else {
-        // SAFETY: guaranteed by the caller.
-        unsafe { std::slice::from_raw_parts(blob.data, blob.size as usize) }.to_vec()
+/// A non-null pointer must be a live WFP blob with its data allocation intact.
+unsafe fn blob_bytes(ptr: *const FWP_BYTE_BLOB) -> Option<Vec<u8>> {
+    // SAFETY: The owner keeps any non-null WFP blob alive through the copy.
+    let blob = unsafe { ptr.as_ref() }?;
+    let len = usize::try_from(blob.size).ok()?;
+    if len == 0 || blob.data.is_null() || isize::try_from(len).is_err() {
+        return None;
     }
+    // SAFETY: FWP_BYTE_BLOB::size counts readable bytes in this live allocation.
+    Some(unsafe { std::slice::from_raw_parts(blob.data, len) }.to_vec())
 }
 
 impl Drop for AppIdBlob {
     fn drop(&mut self) {
         if !self.blob.is_null() {
+            let mut memory = self.blob.cast();
             // SAFETY: `blob` came from `FwpmGetAppIdFromFileName0` and is freed
             // once through the matching WFP allocator.
-            unsafe {
-                let mut ptr = self.blob.cast::<core::ffi::c_void>();
-                FwpmFreeMemory0(&raw mut ptr);
-            }
-            self.blob = ptr::null_mut();
+            unsafe { FwpmFreeMemory0(&raw mut memory) };
         }
     }
 }
 
+// At most one address, protocol, port and application per filter.
+const MAX_CONDITIONS: usize = 4;
+
+/// Storage stays on the caller's stack until `FwpmFilterAdd0` returns.
 #[derive(Default)]
-pub(super) struct PinnedConditions {
-    v4_mask: Option<Box<FWP_V4_ADDR_AND_MASK>>,
-    v6_mask: Option<Box<FWP_V6_ADDR_AND_MASK>>,
-    range: Option<Box<FWP_RANGE0>>,
+pub(super) struct ConditionStorage {
+    v4: FWP_V4_ADDR_AND_MASK,
+    v6: FWP_V6_ADDR_AND_MASK,
+    range: FWP_RANGE0,
 }
 
-impl PinnedConditions {
+impl ConditionStorage {
     pub(super) fn build_for_rule(
         &mut self,
         rule: &Rule,
         remote: Option<&IpNet>,
-        is_v6: bool,
-        app_id: *mut FWP_BYTE_BLOB,
+        app_id: &AppIdBlob,
     ) -> Vec<FWPM_FILTER_CONDITION0> {
-        let mut conditions = Vec::with_capacity(4);
-
-        if let Some(net) = remote {
-            if is_v6 {
-                if let IpAddr::V6(addr) = net.network() {
-                    let mut v6 = Box::new(FWP_V6_ADDR_AND_MASK {
-                        addr: addr.octets(),
-                        prefixLength: net.prefix_len(),
-                    });
-                    let ptr = &raw mut *v6;
-                    self.v6_mask = Some(v6);
-                    conditions.push(condition(
+        let mut conditions = Vec::with_capacity(MAX_CONDITIONS);
+        for matcher in rule_conditions(rule, remote) {
+            conditions.push(match matcher {
+                ListedCondition::RemoteV4 { addr, mask } => {
+                    self.v4 = FWP_V4_ADDR_AND_MASK { addr, mask };
+                    condition(
+                        FWPM_CONDITION_IP_REMOTE_ADDRESS,
+                        FWP_V4_ADDR_MASK,
+                        FWP_CONDITION_VALUE0_0 {
+                            v4AddrMask: &raw mut self.v4,
+                        },
+                    )
+                }
+                ListedCondition::RemoteV6 { addr, prefix } => {
+                    self.v6 = FWP_V6_ADDR_AND_MASK {
+                        addr,
+                        prefixLength: prefix,
+                    };
+                    condition(
                         FWPM_CONDITION_IP_REMOTE_ADDRESS,
                         FWP_V6_ADDR_MASK,
-                        FWP_CONDITION_VALUE0_0 { v6AddrMask: ptr },
-                    ));
+                        FWP_CONDITION_VALUE0_0 {
+                            v6AddrMask: &raw mut self.v6,
+                        },
+                    )
                 }
-            } else if let IpAddr::V4(addr) = net.network() {
-                let mask = v4_mask(net.prefix_len());
-                let mut v4 = Box::new(FWP_V4_ADDR_AND_MASK {
-                    addr: u32::from_be_bytes(addr.octets()),
-                    mask,
-                });
-                let ptr = &raw mut *v4;
-                self.v4_mask = Some(v4);
-                conditions.push(condition(
-                    FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                    FWP_V4_ADDR_MASK,
-                    FWP_CONDITION_VALUE0_0 { v4AddrMask: ptr },
-                ));
-            }
-        }
-
-        if let Some(proto) = rule.protocol().number() {
-            conditions.push(condition(
-                FWPM_CONDITION_IP_PROTOCOL,
-                FWP_UINT8,
-                FWP_CONDITION_VALUE0_0 { uint8: proto },
-            ));
-        }
-
-        if let Some(port) = rule.remote_ports().first() {
-            if port.is_single() {
-                conditions.push(condition(
+                ListedCondition::Protocol(uint8) => condition(
+                    FWPM_CONDITION_IP_PROTOCOL,
+                    FWP_UINT8,
+                    FWP_CONDITION_VALUE0_0 { uint8 },
+                ),
+                ListedCondition::RemotePort(uint16) => condition(
                     FWPM_CONDITION_IP_REMOTE_PORT,
                     FWP_UINT16,
-                    FWP_CONDITION_VALUE0_0 {
-                        uint16: port.start(),
-                    },
-                ));
-            } else {
-                let mut range = Box::new(FWP_RANGE0 {
-                    valueLow: FWP_VALUE0 {
+                    FWP_CONDITION_VALUE0_0 { uint16 },
+                ),
+                ListedCondition::RemotePortRange(start, end) => {
+                    let port = |uint16| FWP_VALUE0 {
                         r#type: FWP_UINT16,
-                        Anonymous: FWP_VALUE0_0 {
-                            uint16: port.start(),
+                        Anonymous: FWP_VALUE0_0 { uint16 },
+                    };
+                    self.range = FWP_RANGE0 {
+                        valueLow: port(start),
+                        valueHigh: port(end),
+                    };
+                    condition(
+                        FWPM_CONDITION_IP_REMOTE_PORT,
+                        FWP_RANGE_TYPE,
+                        FWP_CONDITION_VALUE0_0 {
+                            rangeValue: &raw mut self.range,
                         },
-                    },
-                    valueHigh: FWP_VALUE0 {
-                        r#type: FWP_UINT16,
-                        Anonymous: FWP_VALUE0_0 { uint16: port.end() },
-                    },
-                });
-                let ptr = &raw mut *range;
-                self.range = Some(range);
-                conditions.push(condition(
-                    FWPM_CONDITION_IP_REMOTE_PORT,
-                    FWP_RANGE_TYPE,
-                    FWP_CONDITION_VALUE0_0 { rangeValue: ptr },
-                ));
-            }
+                    )
+                }
+                ListedCondition::AppId(_) | ListedCondition::Foreign => {
+                    unreachable!("only address, protocol and port are derived from the rule")
+                }
+            });
         }
-
-        if !app_id.is_null() {
+        if !app_id.blob.is_null() {
             conditions.push(condition(
                 FWPM_CONDITION_ALE_APP_ID,
                 FWP_BYTE_BLOB_TYPE,
-                FWP_CONDITION_VALUE0_0 { byteBlob: app_id },
+                FWP_CONDITION_VALUE0_0 {
+                    byteBlob: app_id.blob,
+                },
             ));
         }
-
         conditions
     }
 }
 
-pub(super) fn condition(
-    field_key: windows_core::GUID,
+fn condition(
+    field_key: windows::core::GUID,
     value_type: FWP_DATA_TYPE,
     value: FWP_CONDITION_VALUE0_0,
 ) -> FWPM_FILTER_CONDITION0 {
@@ -225,16 +200,6 @@ pub(super) fn map_filter_action(action: Action) -> FWP_ACTION_TYPE {
     }
 }
 
-fn v4_mask(prefix_len: u8) -> u32 {
-    if prefix_len == 0 {
-        0
-    } else if prefix_len >= 32 {
-        0xffff_ffff
-    } else {
-        (!0u32) << (32 - prefix_len)
-    }
-}
-
 /// A filter condition as WFP lists it, reduced to the kinds this backend writes.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ListedCondition {
@@ -259,14 +224,14 @@ pub(super) enum ListedCondition {
 /// what WFP actually applies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FilterShape {
-    pub(super) layer: windows_core::GUID,
+    pub(super) layer: windows::core::GUID,
     pub(super) action: FWP_ACTION_TYPE,
     pub(super) conditions: Vec<ListedCondition>,
 }
 
 impl FilterShape {
     pub(super) fn new(
-        layer: windows_core::GUID,
+        layer: windows::core::GUID,
         action: FWP_ACTION_TYPE,
         mut conditions: Vec<ListedCondition>,
     ) -> Self {
@@ -282,19 +247,20 @@ impl FilterShape {
     ///
     /// # Safety
     ///
-    /// `filter` must come from `FwpmFilterEnum0`, with its condition array and
-    /// every pointer inside it still valid.
+    /// `filter` must contain a live array of the indicated length when non-null,
+    /// with all nested pointers valid for their tagged types.
     pub(super) unsafe fn of_listed(filter: &FWPM_FILTER0) -> Self {
-        let count = filter.numFilterConditions as usize;
-        let conditions = if filter.filterCondition.is_null() || count == 0 {
-            Vec::new()
-        } else {
-            // SAFETY: WFP lists `numFilterConditions` conditions at `filterCondition`.
-            unsafe { std::slice::from_raw_parts(filter.filterCondition, count) }
-                .iter()
-                // SAFETY: each condition's pointers belong to the same listing.
-                .map(|condition| unsafe { listed_condition(condition) })
-                .collect()
+        let conditions = match usize::try_from(filter.numFilterConditions) {
+            Ok(0) => Vec::new(),
+            Ok(count) if count <= MAX_CONDITIONS && !filter.filterCondition.is_null() => {
+                // SAFETY: FWPM_FILTER0 owns this bounded array until its page is freed.
+                unsafe { std::slice::from_raw_parts(filter.filterCondition, count) }
+                    .iter()
+                    // SAFETY: Each tagged value belongs to the same live page.
+                    .map(|condition| unsafe { listed_condition(condition) })
+                    .collect()
+            }
+            _ => vec![ListedCondition::Foreign],
         };
         Self::new(filter.layerKey, filter.action.r#type, conditions)
     }
@@ -314,106 +280,110 @@ impl FilterShape {
 
 /// # Safety
 ///
-/// `condition` must come from a live `FwpmFilterEnum0` listing.
+/// `condition` must have a valid tagged union with live nested allocations.
 unsafe fn listed_condition(condition: &FWPM_FILTER_CONDITION0) -> ListedCondition {
     let value = &condition.conditionValue;
-    let field = condition.fieldKey;
-    let equal = condition.matchType == FWP_MATCH_EQUAL;
-    // SAFETY: the union member read is the one `value.r#type` names, and its
-    // pointer is checked for null before it is dereferenced.
-    unsafe {
-        if field == FWPM_CONDITION_IP_REMOTE_ADDRESS && equal {
-            if value.r#type == FWP_V4_ADDR_MASK && !value.Anonymous.v4AddrMask.is_null() {
-                let mask = &*value.Anonymous.v4AddrMask;
-                return ListedCondition::RemoteV4 {
-                    addr: mask.addr,
-                    mask: mask.mask,
-                };
-            }
-            if value.r#type == FWP_UINT32 {
-                return ListedCondition::RemoteV4 {
-                    addr: value.Anonymous.uint32,
-                    mask: u32::MAX,
-                };
-            }
-            if value.r#type == FWP_V6_ADDR_MASK && !value.Anonymous.v6AddrMask.is_null() {
-                let mask = &*value.Anonymous.v6AddrMask;
-                return ListedCondition::RemoteV6 {
-                    addr: mask.addr,
-                    prefix: mask.prefixLength,
-                };
-            }
-            if value.r#type == FWP_BYTE_ARRAY16_TYPE && !value.Anonymous.byteArray16.is_null() {
-                return ListedCondition::RemoteV6 {
-                    addr: (*value.Anonymous.byteArray16).byteArray16,
-                    prefix: 128,
-                };
-            }
-        }
-        if field == FWPM_CONDITION_IP_PROTOCOL && equal && value.r#type == FWP_UINT8 {
-            return ListedCondition::Protocol(value.Anonymous.uint8);
-        }
-        if field == FWPM_CONDITION_IP_REMOTE_PORT {
-            if equal && value.r#type == FWP_UINT16 {
-                return ListedCondition::RemotePort(value.Anonymous.uint16);
-            }
-            if condition.matchType == FWP_MATCH_RANGE
-                && value.r#type == FWP_RANGE_TYPE
-                && !value.Anonymous.rangeValue.is_null()
-            {
-                let range = &*value.Anonymous.rangeValue;
-                if range.valueLow.r#type == FWP_UINT16 && range.valueHigh.r#type == FWP_UINT16 {
-                    return ListedCondition::RemotePortRange(
-                        range.valueLow.Anonymous.uint16,
-                        range.valueHigh.Anonymous.uint16,
-                    );
+    let data = &value.Anonymous;
+    match (condition.fieldKey, condition.matchType, value.r#type) {
+        (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_V4_ADDR_MASK) => {
+            // SAFETY: FWP_V4_ADDR_MASK selects the live IPv4 mask pointer.
+            unsafe { data.v4AddrMask.as_ref() }.map_or(ListedCondition::Foreign, |m| {
+                ListedCondition::RemoteV4 {
+                    addr: m.addr,
+                    mask: m.mask,
                 }
+            })
+        }
+        (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_UINT32) => {
+            ListedCondition::RemoteV4 {
+                // SAFETY: FWP_UINT32 selects the inline IPv4 address.
+                addr: unsafe { data.uint32 },
+                mask: u32::MAX,
             }
         }
-        if field == FWPM_CONDITION_ALE_APP_ID
-            && equal
-            && value.r#type == FWP_BYTE_BLOB_TYPE
-            && !value.Anonymous.byteBlob.is_null()
-        {
-            return ListedCondition::AppId(blob_bytes(&*value.Anonymous.byteBlob));
+        (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_V6_ADDR_MASK) => {
+            // SAFETY: FWP_V6_ADDR_MASK selects the live IPv6 mask pointer.
+            unsafe { data.v6AddrMask.as_ref() }.map_or(ListedCondition::Foreign, |m| {
+                ListedCondition::RemoteV6 {
+                    addr: m.addr,
+                    prefix: m.prefixLength,
+                }
+            })
         }
+        (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL, FWP_BYTE_ARRAY16_TYPE) => {
+            // SAFETY: FWP_BYTE_ARRAY16_TYPE selects the live 16-byte address pointer.
+            unsafe { data.byteArray16.as_ref() }.map_or(ListedCondition::Foreign, |m| {
+                ListedCondition::RemoteV6 {
+                    addr: m.byteArray16,
+                    prefix: 128,
+                }
+            })
+        }
+        (FWPM_CONDITION_IP_PROTOCOL, FWP_MATCH_EQUAL, FWP_UINT8) => {
+            // SAFETY: FWP_UINT8 selects the inline protocol.
+            ListedCondition::Protocol(unsafe { data.uint8 })
+        }
+        (FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_EQUAL, FWP_UINT16) => {
+            // SAFETY: FWP_UINT16 selects the inline port.
+            ListedCondition::RemotePort(unsafe { data.uint16 })
+        }
+        (FWPM_CONDITION_IP_REMOTE_PORT, FWP_MATCH_RANGE, FWP_RANGE_TYPE) => {
+            // SAFETY: FWP_RANGE_TYPE selects the live range pointer.
+            let Some(range) = (unsafe { data.rangeValue.as_ref() }) else {
+                return ListedCondition::Foreign;
+            };
+            if range.valueLow.r#type != FWP_UINT16 || range.valueHigh.r#type != FWP_UINT16 {
+                return ListedCondition::Foreign;
+            }
+            // SAFETY: Both endpoints are tagged as inline UINT16 values.
+            let (start, end) = unsafe {
+                (
+                    range.valueLow.Anonymous.uint16,
+                    range.valueHigh.Anonymous.uint16,
+                )
+            };
+            ListedCondition::RemotePortRange(start, end)
+        }
+        (FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE) => {
+            // SAFETY: FWP_BYTE_BLOB_TYPE selects the blob owned by this live page.
+            unsafe { blob_bytes(data.byteBlob) }
+                .map_or(ListedCondition::Foreign, ListedCondition::AppId)
+        }
+        _ => ListedCondition::Foreign,
     }
-    ListedCondition::Foreign
 }
 
-/// The conditions [`PinnedConditions::build_for_rule`] writes for `rule` on
-/// the filter matching `remote`, read back the way a listing reads them.
-/// `app_id` is the application's id when the rule names one.
-pub(super) fn expected_conditions(
+/// Shared by installation and drift detection. Only the native write needs
+/// pointers. The application ID is supplied separately by WFP.
+pub(super) fn rule_conditions(
     rule: &Rule,
     remote: Option<&IpNet>,
-    is_v6: bool,
-    app_id: Option<Vec<u8>>,
-) -> Vec<ListedCondition> {
-    let mut app_id = app_id;
-    let mut blob = app_id.as_mut().map(|bytes| FWP_BYTE_BLOB {
-        size: u32::try_from(bytes.len()).unwrap_or(u32::MAX),
-        data: bytes.as_mut_ptr(),
+) -> impl Iterator<Item = ListedCondition> {
+    let address = remote.map(|net| match net {
+        IpNet::V4(net) => ListedCondition::RemoteV4 {
+            addr: net.network().into(),
+            mask: net.netmask().into(),
+        },
+        IpNet::V6(net) => ListedCondition::RemoteV6 {
+            addr: net.network().octets(),
+            prefix: net.prefix_len(),
+        },
     });
-    let blob_ptr = blob.as_mut().map_or(ptr::null_mut(), ptr::from_mut);
-    let mut pinned = PinnedConditions::default();
-    let conditions = pinned.build_for_rule(rule, remote, is_v6, blob_ptr);
-    conditions
-        .iter()
-        // SAFETY: every condition points into `pinned` or `app_id`, both alive.
-        .map(|condition| unsafe { listed_condition(condition) })
-        .collect()
+    let protocol = rule.protocol().number().map(ListedCondition::Protocol);
+    let port = rule.remote_ports().first().map(|p| {
+        if p.is_single() {
+            ListedCondition::RemotePort(p.start())
+        } else {
+            ListedCondition::RemotePortRange(p.start(), p.end())
+        }
+    });
+    [address, protocol, port].into_iter().flatten()
 }
 
 /// The application id WFP derives from `path`, or `None` when it cannot,
 /// such as when the file no longer exists.
 pub(super) fn app_id_bytes(path: &std::path::Path) -> Option<Vec<u8>> {
-    AppIdBlob::from_path(path).ok().map(|blob| blob.bytes())
-}
-
-pub(super) fn empty_weight() -> FWP_VALUE0 {
-    FWP_VALUE0 {
-        r#type: FWP_EMPTY,
-        Anonymous: FWP_VALUE0_0::default(),
-    }
+    let id = AppIdBlob::from_path(path).ok()?;
+    // SAFETY: FwpmGetAppIdFromFileName0 owns the allocation until id drops.
+    unsafe { blob_bytes(id.blob) }
 }

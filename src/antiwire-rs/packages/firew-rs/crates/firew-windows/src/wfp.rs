@@ -12,8 +12,6 @@ use crate::sys::{layers_for_empty_remote, WfpEngine};
 use crate::validation::{refuse_reject, validate_application_path};
 use crate::worker::{forward_to_worker, NativeWorker, WorkerClient};
 
-type WfpSnapshot = (HashMap<RuleKey, Rule>, HashMap<RuleKey, Vec<u64>>);
-
 struct WfpWorker {
     config: BackendConfig,
     engine: WfpEngine,
@@ -23,8 +21,6 @@ struct WfpWorker {
     unkeyed_orphan_ids: Vec<u64>,
     drift: DriftTracker,
     transaction_open: bool,
-    transaction_snapshot: Option<WfpSnapshot>,
-    state_uncertain: bool,
 }
 
 impl WfpWorker {
@@ -39,8 +35,6 @@ impl WfpWorker {
             unkeyed_orphan_ids: Vec::new(),
             drift: DriftTracker::new(),
             transaction_open: false,
-            transaction_snapshot: None,
-            state_uncertain: false,
         };
         worker.refresh_from_native()?;
         Ok(worker)
@@ -58,7 +52,6 @@ impl WfpWorker {
         self.unkeyed_orphan_ids = enumerated.unkeyed_orphan_ids;
 
         self.drift.observe(enumerated.drifted);
-        self.state_uncertain = false;
         Ok(())
     }
 
@@ -99,7 +92,6 @@ impl WfpWorker {
             }
             Err(op_err) => {
                 if let Err(abort_err) = self.engine.transaction_abort() {
-                    self.state_uncertain = true;
                     let _ = self.refresh_from_native();
                     return Err(Error::new(
                         ErrorKind::RollbackFailed,
@@ -157,25 +149,12 @@ impl NativeWorker for WfpWorker {
             return Err(firew_sys::rule_not_found(&key));
         }
         self.run_in_auto_transaction(|worker| {
-            let old_rule = worker.cache.get(&key).cloned();
             let old_ids = worker.filter_ids.get(&key).cloned().unwrap_or_default();
             worker.delete_filters_for_key(&key, &old_ids)?;
-            match worker.add_filters(rule) {
-                Ok(new_ids) => {
-                    worker.filter_ids.insert(key.clone(), new_ids);
-                    worker.cache.insert(key.clone(), rule.clone());
-                    Ok(worker.native_ref_for(&key))
-                }
-                Err(error) => {
-                    if worker.transaction_open {
-                        if let Some(old) = old_rule {
-                            worker.cache.insert(key.clone(), old);
-                        }
-                        worker.filter_ids.insert(key, old_ids);
-                    }
-                    Err(error)
-                }
-            }
+            let new_ids = worker.add_filters(rule)?;
+            worker.filter_ids.insert(key.clone(), new_ids);
+            worker.cache.insert(key.clone(), rule.clone());
+            Ok(worker.native_ref_for(&key))
         })
     }
 
@@ -236,16 +215,14 @@ impl NativeWorker for WfpWorker {
         self.refresh_from_native()?;
         self.run_in_auto_transaction(|worker| {
             let mut all_ids = BTreeSet::new();
-            for ids in worker.filter_ids.values() {
-                for &id in ids {
-                    all_ids.insert(id);
-                }
-            }
-            for ids in worker.orphan_ids.values() {
-                for &id in ids {
-                    all_ids.insert(id);
-                }
-            }
+            all_ids.extend(
+                worker
+                    .filter_ids
+                    .values()
+                    .chain(worker.orphan_ids.values())
+                    .flatten()
+                    .copied(),
+            );
             // Unmarked filters in our sublayer belong to this namespace too;
             // leaving them would keep enforcing after a full cleanup.
             all_ids.extend(worker.unkeyed_orphan_ids.iter().copied());
@@ -270,7 +247,6 @@ impl NativeWorker for WfpWorker {
         }
         self.refresh_from_native()?;
         self.engine.transaction_begin()?;
-        self.transaction_snapshot = Some((self.cache.clone(), self.filter_ids.clone()));
         self.transaction_open = true;
         Ok(())
     }
@@ -281,7 +257,6 @@ impl NativeWorker for WfpWorker {
         }
         self.engine.transaction_commit()?;
         self.transaction_open = false;
-        self.transaction_snapshot = None;
         Ok(())
     }
 
@@ -290,21 +265,10 @@ impl NativeWorker for WfpWorker {
             return Ok(());
         }
         self.transaction_open = false;
-        match self.engine.transaction_abort() {
-            Ok(()) => {
-                if let Some((cache, filter_ids)) = self.transaction_snapshot.take() {
-                    self.cache = cache;
-                    self.filter_ids = filter_ids;
-                }
-                Ok(())
-            }
-            Err(err) => {
-                self.transaction_snapshot = None;
-                self.state_uncertain = true;
-                let _ = self.refresh_from_native();
-                Err(err)
-            }
-        }
+        // Every operation using cached rules refreshes from WFP outside a transaction.
+        self.engine.transaction_abort().inspect_err(|_| {
+            let _ = self.refresh_from_native();
+        })
     }
 
     fn take_drift(&mut self) -> Vec<String> {
@@ -342,10 +306,6 @@ impl Backend for WfpBackend {
 
     fn supports_transactions(&self) -> bool {
         true
-    }
-
-    fn max_address_set_entries(&self) -> Option<usize> {
-        None
     }
 
     fn validate_rule(&self, rule: &Rule) -> Result<(), Error> {
