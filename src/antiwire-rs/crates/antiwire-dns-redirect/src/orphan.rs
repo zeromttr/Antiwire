@@ -12,16 +12,13 @@ use crate::{record, RedirectError};
 /// What [`restore_orphaned`] found and restored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OrphanedRedirect {
-    /// No redirect was recorded. A journal or boot recovery left over from
-    /// one is cleared.
+    /// Neither copy records a redirect.
     Clean,
     /// System DNS was restored, and its record, the journal and boot
     /// recovery cleared.
     Restored,
     /// The database could not be read, and system DNS was restored from the
-    /// journal beside it. The journal and boot recovery are cleared; a
-    /// database that can be read later still holds its record, and the next
-    /// start restores again from it.
+    /// journal beside it. A trusted completion replaces the snapshot.
     RestoredFromJournal,
 }
 
@@ -40,8 +37,7 @@ pub enum OrphanedRedirect {
 /// - [`RedirectError::RestoreNotConfirmed`]: the restore ran and was not
 ///   confirmed. Everything is kept for a retry.
 /// - [`RedirectError::RecordNotCleared`]: DNS was restored, but its record
-///   could not be cleared. The journal and boot recovery are kept with it, so
-///   the next start or boot restores again, which writes the same servers.
+///   could not be cleared. Boot recovery remains armed.
 /// - [`RedirectError::NoRecord`]: the database could not be read and there is
 ///   no journal beside it, so there is nothing to restore from.
 pub fn restore_orphaned(
@@ -57,49 +53,32 @@ fn restore_orphaned_with(
     data_dir: &Path,
     backend: RedirectBackend,
 ) -> Result<OrphanedRedirect, RedirectError> {
-    let Some(store) = store else {
-        return restore_from_journal(data_dir, backend);
-    };
-    let recorded = match record::load(store) {
-        Ok(recorded) => recorded,
-        Err(error) => {
-            warn!(%error, "the redirect record could not be read");
-            return restore_from_journal(data_dir, backend);
-        }
-    };
-    let Some(snapshot) = recorded else {
-        redirect_journal::remove(data_dir);
+    let row = record::database(store);
+    // Only a readable database can be cleared after journal recovery.
+    let store = store.filter(|_| row.is_ok());
+    if let Err(RedirectError::RecordUnreadable(error)) = &row {
+        warn!(%error,"DNS database record unavailable, checking journal");
+    }
+    let Some((generation, snapshot)) = record::load(row, data_dir, backend.valid)? else {
         (backend.disarm_boot_recovery)();
         return Ok(OrphanedRedirect::Clean);
     };
-
-    info!("restoring the DNS redirect a stopped daemon left behind");
     if !(backend.restore)(&snapshot) {
-        warn!("DNS restore was not confirmed; the redirect record is kept");
+        warn!("DNS restore was not confirmed; recovery state kept");
         return Err(RedirectError::RestoreNotConfirmed);
     }
-    record::clear(store, data_dir).map_err(RedirectError::RecordNotCleared)?;
+    let outcome = if let Some(store) = store {
+        record::clear(store, data_dir).map_err(RedirectError::RecordNotCleared)?;
+        OrphanedRedirect::Restored
+    } else {
+        redirect_journal::Entry::Restored { generation }
+            .save(data_dir)
+            .map_err(|e| RedirectError::RecordNotCleared(e.into()))?;
+        OrphanedRedirect::RestoredFromJournal
+    };
     (backend.disarm_boot_recovery)();
     info!("DNS restored");
-    Ok(OrphanedRedirect::Restored)
-}
-
-/// Restores from the journal, the only record of the adapters' real DNS
-/// when the database cannot be read.
-fn restore_from_journal(
-    data_dir: &Path,
-    backend: RedirectBackend,
-) -> Result<OrphanedRedirect, RedirectError> {
-    let saved = redirect_journal::read(data_dir).ok_or(RedirectError::NoRecord)?;
-    warn!("the database is unavailable; restoring DNS from the redirect journal");
-    if !(backend.restore)(&saved) {
-        warn!("DNS restore from the redirect journal was not confirmed");
-        return Err(RedirectError::RestoreNotConfirmed);
-    }
-    redirect_journal::remove(data_dir);
-    (backend.disarm_boot_recovery)();
-    info!("DNS restored from the redirect journal");
-    Ok(OrphanedRedirect::RestoredFromJournal)
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -150,18 +129,57 @@ mod tests {
     }
 
     #[test]
-    fn without_a_recorded_redirect_a_leftover_journal_is_cleared() {
-        let (dir, store) = temp_store();
-        redirect_journal::write(dir.path(), "stale").expect("journal");
-
-        let restored = restore_orphaned_with(
-            Some(&store),
-            dir.path(),
-            restoring(|_| panic!("nothing is recorded as redirected")),
-        );
-
-        assert_eq!(restored.ok(), Some(OrphanedRedirect::Clean));
+    fn a_process_exit_without_destructors_preserves_the_restore_record() {
+        const CHILD: &str = "ANTIWIRE_TEST_REDIRECT_CHILD";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let dir = Path::new(&path);
+            let store = Store::open(dir.join("db.sqlite")).unwrap();
+            record::save(&store, dir, "wifi+vpn").unwrap();
+            std::process::exit(33);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "orphan::tests::a_process_exit_without_destructors_preserves_the_restore_record",
+            ])
+            .env(CHILD, dir.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(33));
+        let store = Store::open_for_recovery(dir.path().join("db.sqlite")).unwrap();
+        assert!(journal_exists(dir.path()));
+        let outcome =
+            restore_orphaned_with(Some(&store), dir.path(), restoring(|s| s == "wifi+vpn"))
+                .unwrap();
+        assert_eq!(outcome, OrphanedRedirect::Restored);
         assert!(!journal_exists(dir.path()));
+    }
+
+    #[test]
+    fn recovery_never_creates_a_missing_database() {
+        let (dir, store) = temp_store();
+        let path = store.path().to_path_buf();
+        record::save(&store, dir.path(), "original").unwrap();
+        drop(store);
+        std::fs::rename(&path, dir.path().join("lost")).unwrap();
+        assert!(Store::open_for_recovery(&path).is_err());
+        assert!(!path.exists());
+        assert!(journal_exists(dir.path()));
+    }
+
+    #[test]
+    fn an_inaccessible_journal_never_means_clean() {
+        let (dir, store) = temp_store();
+        std::fs::create_dir(dir.path().join("dns-redirect-state.json")).unwrap();
+        for db in [None, Some(store.as_ref())] {
+            let error =
+                restore_orphaned_with(db, dir.path(), restoring(|_| panic!("no usable snapshot")))
+                    .unwrap_err();
+            assert!(matches!(error, RedirectError::Journal(_)));
+            assert!(error.is_retryable());
+            assert!(journal_exists(dir.path()));
+        }
     }
 
     #[test]
@@ -173,18 +191,22 @@ mod tests {
 
         let restored = restore_orphaned_with(None, dir.path(), restoring(|_| true));
 
-        if journaled.is_some() {
+        if matches!(journaled, Ok(Some(_))) {
             assert_eq!(restored.ok(), Some(OrphanedRedirect::RestoredFromJournal));
-            assert!(!journal_exists(dir.path()));
+            assert_eq!(
+                restore_orphaned_with(None, dir.path(), restoring(|_| panic!("already restored")))
+                    .unwrap(),
+                OrphanedRedirect::Clean
+            );
         } else {
             // The journal is trusted only when a privileged account owns it,
             // which a test run by an ordinary user may not satisfy.
-            assert!(matches!(restored, Err(RedirectError::NoRecord)));
+            assert!(matches!(restored, Err(RedirectError::Journal(_))));
         }
     }
 
     #[test]
-    fn without_a_database_or_a_journal_there_is_nothing_to_restore() {
+    fn an_unavailable_database_with_no_journal_remains_unknown() {
         let dir = tempfile::tempdir().expect("tempdir");
         let restored = restore_orphaned_with(
             None,
@@ -193,6 +215,6 @@ mod tests {
         );
         let error = restored.expect_err("nothing records a redirect");
         assert!(matches!(error, RedirectError::NoRecord));
-        assert!(!error.is_retryable());
+        assert!(error.is_retryable());
     }
 }

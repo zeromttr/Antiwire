@@ -131,32 +131,49 @@ fn add_new_services(prior: &str, current: &str) -> String {
     ) else {
         return prior.to_owned();
     };
-    let before = merged.len();
+    let mut changed = false;
     for entry in current {
-        let described = merged
-            .iter()
-            .any(|recorded| recorded.service == entry.service);
-        if !described && !points_at_loopback(&entry.servers) {
+        if points_at_loopback(&entry.servers) {
+            continue;
+        }
+        if let Some(saved) = merged.iter_mut().find(|s| s.service == entry.service) {
+            if saved.servers == entry.servers {
+                continue;
+            }
+            *saved = entry;
+        } else {
             merged.push(entry);
         }
+        changed = true;
     }
-    if merged.len() == before {
+    if !changed {
         return prior.to_owned();
     }
     serde_json::to_string(&merged).unwrap_or_else(|_| prior.to_owned())
 }
 
+pub fn valid_snapshot(snapshot: &str) -> bool {
+    serde_json::from_str::<Vec<NetworkServiceDns>>(snapshot).is_ok_and(|entries| {
+        entries.iter().all(|e| {
+            !e.service.trim().is_empty()
+                && e.servers
+                    .iter()
+                    .all(|s| s.parse::<std::net::IpAddr>().is_ok())
+        })
+    })
+}
+
 pub fn restore(saved_state_json: &str) -> bool {
     restore_using(
         saved_state_json,
-        network_services,
+        || list_network_services(true),
         dns_servers,
         set_dns_servers,
     )
 }
 
-/// Restores each service the snapshot describes, then resets every other
-/// enabled service still pointing at this resolver to automatic (DHCP) DNS.
+/// Restore only services still pointing at the stub, including disabled
+/// services. A deleted service no longer has a setting to restore.
 ///
 /// A service can be on loopback with no usable original: one added while the
 /// redirect was being applied, one whose entry holds something other than
@@ -179,49 +196,33 @@ fn restore_using(
         warn!("saved macOS DNS state is invalid; refusing to change network services");
         return false;
     };
-    let mut restored = true;
-    let mut handled = Vec::new();
-    let mut unknown = Vec::new();
-    for entry in &entries {
-        if entry.service.trim().is_empty() {
-            continue;
-        }
-        handled.push(entry.service.clone());
-        if entry
-            .servers
-            .iter()
-            .any(|ip| ip.parse::<std::net::IpAddr>().is_err())
-        {
-            unknown.push(entry.service.clone());
-            continue;
-        }
-        let servers = if entry.servers.is_empty() {
-            vec!["Empty"]
-        } else {
-            entry.servers.iter().map(String::as_str).collect()
-        };
-        restored &= set_dns(&entry.service, &servers);
-    }
     let Some(services) = list_services() else {
-        warn!(
-            "could not list macOS network services; services left on loopback DNS were not reset"
-        );
         return false;
     };
-    unknown.extend(
-        services
-            .into_iter()
-            .filter(|service| !handled.contains(service)),
-    );
-    for service in unknown {
-        match read_dns(&service) {
-            Some(servers) if points_at_loopback(&servers) => {
-                warn!(%service, "original DNS unknown; resetting the redirected service to automatic");
-                restored &= set_dns(&service, &["Empty"]);
-            }
-            Some(_) => {}
-            None => restored = false,
+    let mut restored = true;
+    for service in services {
+        let Some(current) = read_dns(&service) else {
+            restored = false;
+            continue;
+        };
+        if !points_at_loopback(&current) {
+            continue;
         }
+        let servers = entries
+            .iter()
+            .find(|entry| entry.service == service)
+            .filter(|entry| {
+                !entry.servers.is_empty()
+                    && entry
+                        .servers
+                        .iter()
+                        .all(|s| s.parse::<std::net::IpAddr>().is_ok())
+            })
+            .map_or_else(
+                || vec!["Empty"],
+                |entry| entry.servers.iter().map(String::as_str).collect(),
+            );
+        restored &= set_dns(&service, &servers);
     }
     restored
 }
@@ -232,7 +233,7 @@ fn points_at_loopback(servers: &[String]) -> bool {
         && servers.iter().all(|server| {
             server
                 .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
+                .is_ok_and(|ip| matches!(ip.to_string().as_str(), LOOPBACK_V4 | LOOPBACK_V6))
         })
 }
 
@@ -246,6 +247,9 @@ pub fn flush_cache() {
 }
 
 fn network_services() -> Option<Vec<String>> {
+    list_network_services(false)
+}
+fn list_network_services(include_disabled: bool) -> Option<Vec<String>> {
     let Ok(output) = Command::new(NETWORKSETUP)
         .arg("-listallnetworkservices")
         .output()
@@ -257,19 +261,22 @@ fn network_services() -> Option<Vec<String>> {
         warn!("networksetup failed to list macOS network services");
         return None;
     }
-    Some(parse_network_services(&String::from_utf8_lossy(
-        &output.stdout,
-    )))
+    Some(parse_network_services(
+        &String::from_utf8_lossy(&output.stdout),
+        include_disabled,
+    ))
 }
 
-fn parse_network_services(output: &str) -> Vec<String> {
+fn parse_network_services(output: &str, include_disabled: bool) -> Vec<String> {
     output
         .lines()
         .map(str::trim)
         .filter(|line| {
-            !line.is_empty() && !line.starts_with("An asterisk") && !line.starts_with('*')
+            !line.is_empty()
+                && !line.starts_with("An asterisk")
+                && (include_disabled || !line.starts_with('*'))
         })
-        .map(str::to_owned)
+        .map(|line| line.strip_prefix('*').unwrap_or(line).trim().to_owned())
         .collect()
 }
 
@@ -584,7 +591,19 @@ mod tests {
             },
         );
         assert!(!restored, "unrecorded services may still be on loopback");
-        assert_eq!(changes, ["Wi-Fi"], "recorded services are still restored");
+        assert_eq!(changes, Vec::<String>::new());
+    }
+
+    #[test]
+    fn removed_and_reconfigured_vpns_are_left_alone() {
+        let old = r#"[{"service":"VPN","servers":["192.0.2.1"]}]"#;
+        assert_eq!(restore_fake(old, &[]), (true, vec![]));
+        assert_eq!(
+            restore_fake(old, &[("VPN", &["192.0.2.2"])]),
+            (true, vec![])
+        );
+        let current = r#"[{"service":"VPN","servers":["192.0.2.2"]}]"#;
+        assert_eq!(add_new_services(old, current), current);
     }
 
     #[test]
@@ -601,6 +620,6 @@ mod tests {
     #[test]
     fn service_parser_skips_header_and_disabled_services() {
         let output = "An asterisk (*) denotes that a network service is disabled.\nWi-Fi\n*Thunderbolt Bridge\nUSB LAN\n";
-        assert_eq!(parse_network_services(output), ["Wi-Fi", "USB LAN"]);
+        assert_eq!(parse_network_services(output, false), ["Wi-Fi", "USB LAN"]);
     }
 }

@@ -24,6 +24,8 @@ struct RedirectState {
     /// original DNS, which a restore writes back. `None` while no redirect is
     /// in place.
     redirected: Option<String>,
+    /// An inherited redirect may have only one surviving recovery copy.
+    needs_commit: bool,
     /// Set while adapters may be missing from the redirect because their
     /// originals could not be captured or persisted, or the redirect could
     /// not be applied to them: when to extend it again.
@@ -31,6 +33,13 @@ struct RedirectState {
     /// A redirect the resolver is waiting to make: none is applied because
     /// none could be when it started, as before any adapter is up.
     wanted: bool,
+}
+
+impl RedirectState {
+    fn record(&mut self, snapshot: String, needs_commit: bool) {
+        self.redirected = Some(snapshot);
+        self.needs_commit = needs_commit;
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,7 +73,15 @@ impl SharedRedirect {
 
     /// Records a redirect in place, reversed by `snapshot`.
     pub(crate) fn record(&self, snapshot: String) {
-        self.state.lock().redirected = Some(snapshot);
+        self.state.lock().record(snapshot, false);
+    }
+
+    pub(crate) fn inherit(&self, snapshot: String) {
+        self.state.lock().record(snapshot, true);
+    }
+
+    pub(crate) fn needs_commit(&self) -> bool {
+        self.state.lock().needs_commit
     }
 
     /// Records that no redirect is left in place.
@@ -104,11 +121,15 @@ impl SharedRedirect {
     /// Records `plan` as applied if a redirect is still wanted and none is in
     /// place. A first redirect writes nothing unless this returns `true`.
     pub(crate) fn claim(&self, plan: &str) -> bool {
+        self.claim_snapshot(plan, false)
+    }
+
+    pub(crate) fn claim_snapshot(&self, plan: &str, needs_commit: bool) -> bool {
         let mut state = self.state.lock();
         if !state.wanted || state.redirected.is_some() {
             return false;
         }
-        state.redirected = Some(plan.to_owned());
+        state.record(plan.to_owned(), needs_commit);
         true
     }
 

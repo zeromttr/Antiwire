@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use crate::blocking::blocking_os;
 use crate::host::Host;
-use crate::restore::restore_redirect;
+use crate::restore::{load_outstanding, restore_redirect};
 use crate::state::SharedRedirect;
 
 pub(crate) struct RestoreRetry {
@@ -33,7 +33,7 @@ impl RestoreRetry {
                     () = cancelled.cancelled() => return,
                     guard = redirect.lock_changes() => guard,
                 };
-                if cancelled.is_cancelled() || !redirect.applied() {
+                if cancelled.is_cancelled() {
                     return;
                 }
                 let job = Arc::clone(&redirect);
@@ -41,13 +41,21 @@ impl RestoreRetry {
                 // Do not race cancellation against the blocking job: stopping
                 // this task must wait for any OS write and its settling before
                 // a new listener is allowed to redirect DNS again.
-                match blocking_os(move || restore_redirect(&job, &host)).await {
+                match blocking_os(move || {
+                    load_outstanding(&job, &host)?;
+                    restore_redirect(&job, &host)
+                })
+                .await
+                {
                     Some(Ok(())) => {
                         info!("adapter DNS restored by background recovery");
                         return;
                     }
                     // Restored; the record left behind is the next start's to clear.
-                    Some(Err(error)) if error.dns_restored() => return,
+                    Some(Err(error)) if !error.is_retryable() => {
+                        tracing::warn!(%error,"DNS recovery stopped with saved state retained");
+                        return;
+                    }
                     _ => {}
                 }
                 delay = delay.saturating_mul(2).min(DNS_RESTORE_RETRY_MAX_DELAY);

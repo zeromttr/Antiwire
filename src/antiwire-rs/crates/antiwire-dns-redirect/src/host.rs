@@ -43,8 +43,13 @@ impl Host {
     }
 
     /// The snapshot that restores a redirect an earlier run left recorded.
-    pub(crate) fn load_record(&self) -> Result<Option<String>, StoreError> {
-        record::load(&self.store)
+    pub(crate) fn load_record(&self) -> Result<Option<String>, crate::RedirectError> {
+        record::load(
+            record::database(Some(&self.store)),
+            &self.data_dir,
+            self.backend.valid,
+        )
+        .map(|row| row.map(|(_, snapshot)| snapshot))
     }
 
     /// Records a redirect in place that `snapshot` restores.

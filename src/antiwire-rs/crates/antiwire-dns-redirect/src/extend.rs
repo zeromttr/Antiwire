@@ -111,6 +111,7 @@ where
             Err(RedirectError::RestoreNotConfirmed)
         )
     };
+    let reader = host.clone();
     let persist = move |snapshot: &str| {
         host.save_record(snapshot)?;
         // Boot recovery restores the recorded snapshot after an unclean
@@ -118,7 +119,29 @@ where
         host.arm_boot_recovery();
         Ok(())
     };
-    blocking_os(move || extend_now(&job, persist, plan, apply, undo)).await;
+    blocking_os(move || {
+        if job.wanted() && !job.applied() {
+            match reader.load_record() {
+                Ok(Some(prior)) => {
+                    if !job.claim_snapshot(&prior, true) {
+                        return;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    warn!(%error,"cannot recover previous DNS before redirect");
+                    if error.is_retryable() {
+                        job.defer_extension();
+                    } else {
+                        job.cancel_pending();
+                    }
+                    return;
+                }
+            }
+        }
+        extend_now(&job, persist, plan, apply, undo);
+    })
+    .await;
 }
 
 /// The blocking half of [`extend_to_new_adapters`]. `persist` makes a
@@ -132,113 +155,58 @@ where
     U: FnOnce() -> bool,
 {
     let _os = redirect.lock_os();
-    let Some(prior) = redirect.snapshot() else {
-        // Without a redirect in place there is nothing to extend: either a
-        // restore ran first and released it, and extending it now would put
-        // adapters back on a resolver that is going away, or none has been
-        // made yet. Only the second is wanted.
-        if redirect.wanted() {
-            make_first_redirect(redirect, persist, plan, apply, undo);
-        }
+    let prior = redirect.snapshot();
+    let first = prior.is_none();
+    if first && !redirect.wanted() {
         return;
-    };
-    let Some(planned) = plan(Some(&prior)) else {
+    }
+    let Some(planned) = plan(prior.as_deref()) else {
         defer_extension(redirect, "adapter DNS could not be captured");
         return;
     };
-    let extended = planned != prior;
-    if extended {
-        // The new adapters' originals reach disk before any of them changes.
-        // If they cannot, nothing changes now: an adapter is never redirected
-        // without a record that could put it back.
+    // Claim before persisting so a concurrent stop either prevents the write
+    // or waits for this job and restores what it changed.
+    if first && !redirect.claim(&planned) {
+        return;
+    }
+    let changed = prior.as_deref() != Some(&planned);
+    if changed || redirect.needs_commit() {
         if let Err(error) = persist(&planned) {
-            warn!(%error, "could not persist the DNS of new adapters");
-            defer_extension(redirect, "the new adapters' DNS could not be persisted");
+            warn!(%error, "could not persist adapter DNS before redirecting");
+            if first {
+                redirect.release();
+            }
+            defer_extension(redirect, "adapter DNS could not be persisted");
             return;
         }
-        // Recorded before the write too, so a clean stop reverses whatever
-        // the write changes, even if it fails partway or never reports back.
-        // Restoring an adapter it did not change writes back what it has.
-        redirect.record(planned.clone());
-    }
-    let Some(applied) = apply(&planned) else {
-        defer_extension(redirect, "the redirect could not be applied");
-        return;
-    };
-    settle_applied(redirect, applied.coverage);
-    let snapshot = applied.snapshot;
-    // `snapshot` is `planned` less legacy entries whose adapter went away, so
-    // the record already on disk covers it even if this write fails.
-    if snapshot != planned {
-        redirect.record(snapshot.clone());
-        if let Err(error) = persist(&snapshot) {
-            warn!(%error, "failed to persist the extended dns redirect state");
+        if !first {
+            redirect.record(planned.clone());
         }
     }
-    if extended {
-        info!("dns redirect extended to adapters added since it was applied");
-    }
-}
-
-/// Makes the redirect a start could not, such as one at boot before any
-/// adapter was up, from a fresh capture. Runs under the OS gate.
-///
-/// The plan is claimed before anything is written: from then on a stop finds
-/// the redirect in place and restores it, and a stop that came first leaves
-/// it unwanted and nothing is written. Then, as at a start, the plan reaches
-/// disk before any adapter changes, and a write that fails is undone.
-fn make_first_redirect<S, P, A, U>(
-    redirect: &SharedRedirect,
-    mut persist: S,
-    plan: P,
-    apply: A,
-    undo: U,
-) where
-    S: FnMut(&str) -> Result<(), StoreError>,
-    P: FnOnce(Option<&str>) -> Option<String>,
-    A: FnOnce(&str) -> Option<AppliedRedirect>,
-    U: FnOnce() -> bool,
-{
-    let Some(planned) = plan(None) else {
-        defer_extension(redirect, "there is no adapter DNS to redirect yet");
-        return;
-    };
-    if !redirect.claim(&planned) {
-        return;
-    }
-    if let Err(error) = persist(&planned) {
-        warn!(%error, "could not persist adapter DNS before redirecting");
-        redirect.release();
-        defer_extension(redirect, "adapter DNS could not be persisted");
-        return;
-    }
     let Some(applied) = apply(&planned) else {
-        // The write may have changed some adapters before it failed.
-        // Restoring the plan puts back whatever it changed and settles the
-        // redirect; one that cannot be confirmed stays owed to the stop.
-        if !undo() {
+        // An extension must leave the existing redirect in place. A failed
+        // first write may have changed adapters, so undo it under the OS gate.
+        if first && !undo() {
             warn!("a failed DNS redirect could not be confirmed undone; adapter DNS will be restored when the resolver stops");
         }
         defer_extension(redirect, "the redirect could not be applied");
         return;
     };
-    settle_applied(redirect, applied.coverage);
-    let snapshot = applied.snapshot;
-    if snapshot != planned {
-        redirect.record(snapshot.clone());
-        if let Err(error) = persist(&snapshot) {
+    redirect.settle(applied.coverage);
+    if applied.coverage == RedirectCoverage::Partial {
+        defer_extension(redirect, "some adapters could not be redirected");
+    }
+    // The plan already covers the final snapshot if this narrower save fails.
+    if applied.snapshot != planned {
+        redirect.record(applied.snapshot.clone());
+        if let Err(error) = persist(&applied.snapshot) {
             warn!(%error, "failed to persist the final dns redirect state");
         }
     }
-    info!("OS DNS redirected to the resolver now that adapters can be");
-}
-
-/// Settles a redirect that `apply` put in place. One that missed some
-/// adapters is retried for them, since they still resolve unfiltered.
-fn settle_applied(redirect: &SharedRedirect, coverage: RedirectCoverage) {
-    redirect.settle(coverage);
-    if coverage == RedirectCoverage::Partial {
-        defer_extension(redirect, "some adapters could not be redirected");
+    if first {
+        info!("OS DNS redirected to the resolver now that adapters can be");
+    } else if changed {
+        info!("dns redirect extended to adapters added since it was applied");
     }
 }
 

@@ -17,6 +17,10 @@ pub enum RedirectError {
     /// again, which writes back the same servers.
     #[error("DNS was restored, but its redirect record could not be cleared: {0}")]
     RecordNotCleared(StoreError),
+    #[error("DNS journal could not be read: {0}")]
+    Journal(std::io::Error),
+    #[error("no valid DNS redirect snapshot could be recovered")]
+    InvalidSnapshot,
     /// Nothing records a redirect to restore: the database could not be read,
     /// and there is no journal beside it.
     #[error("the DNS redirect record could not be read, and there is no redirect journal")]
@@ -26,8 +30,12 @@ pub enum RedirectError {
 impl RedirectError {
     /// Whether a restore is still owed and worth trying again.
     #[must_use]
-    pub const fn is_retryable(&self) -> bool {
-        matches!(self, Self::RestoreNotConfirmed)
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            Self::InvalidSnapshot | Self::RecordNotCleared(_) => false,
+            Self::Journal(error) => error.kind() != std::io::ErrorKind::InvalidData,
+            _ => true,
+        }
     }
 
     /// Whether system DNS was restored despite the error.

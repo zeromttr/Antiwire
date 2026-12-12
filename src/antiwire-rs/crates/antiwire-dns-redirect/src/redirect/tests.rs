@@ -25,6 +25,65 @@ fn apply_all(_: bool, plan: &str) -> Option<AppliedRedirect> {
     Some(AppliedRedirect::complete(plan))
 }
 
+#[tokio::test]
+async fn an_unwritable_journal_blocks_a_new_redirect_even_after_recovery() {
+    static APPLIED: AtomicUsize = AtomicUsize::new(0);
+    let (dir, store) = temp_store();
+    store.set_dns_redirect("wifi").unwrap();
+    std::fs::create_dir(dir.path().join("dns-redirect-state.json")).unwrap();
+    let backend = redirecting(|_, _| {
+        APPLIED.fetch_add(1, Ordering::SeqCst);
+        None
+    });
+    let mut redirect = DnsRedirect::with_backend(store, dir.path(), false, backend);
+    assert_eq!(
+        redirect.redirect(true).await.unwrap(),
+        RedirectOutcome::Failed
+    );
+    redirect.extender(true).unwrap().extend().await;
+    assert_eq!(APPLIED.load(Ordering::SeqCst), 0);
+    assert_eq!(redirect.snapshot().as_deref(), Some("wifi"));
+}
+
+#[tokio::test]
+async fn delayed_read_recovers_original_before_capture() {
+    let (dir, store) = temp_store();
+    let path = dir.path().join("dns-redirect-state.json");
+    std::fs::create_dir(&path).unwrap();
+    let mut redirect = DnsRedirect::with_backend(
+        Arc::clone(&store),
+        dir.path(),
+        false,
+        redirecting(apply_all),
+    );
+    assert!(redirect.redirect(true).await.unwrap_err().is_retryable());
+    let extender = redirect.extender(true).unwrap();
+    extender.extend().await;
+    assert!(!redirect.is_applied());
+    std::fs::remove_dir(path).unwrap();
+    store.set_dns_redirect("original").unwrap();
+    extender.extend().await;
+    assert_eq!(redirect.snapshot().as_deref(), Some("original"));
+}
+
+#[tokio::test]
+async fn stop_before_retry_must_resolve_the_unread_record() {
+    let (dir, store) = temp_store();
+    let path = dir.path().join("dns-redirect-state.json");
+    std::fs::create_dir(&path).unwrap();
+    let backend = RedirectBackend {
+        restore: |s| s == "original",
+        ..redirecting(apply_all)
+    };
+    let mut redirect = DnsRedirect::with_backend(Arc::clone(&store), dir.path(), false, backend);
+    assert!(redirect.redirect(true).await.is_err());
+    assert!(redirect.restore().await.is_err());
+    std::fs::remove_dir(path).unwrap();
+    store.set_dns_redirect("original").unwrap();
+    redirect.restore().await.unwrap();
+    assert_eq!(recorded(&store), None);
+}
+
 fn recorded(store: &Store) -> Option<String> {
     store.get_dns_redirect().expect("record")
 }

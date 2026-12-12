@@ -41,7 +41,10 @@ impl From<antiwire_dns_redirect::RedirectError> for DnsError {
     fn from(error: antiwire_dns_redirect::RedirectError) -> Self {
         // A restore that was not confirmed is retried; the rest are the
         // redirect record's.
-        if error.is_retryable() {
+        if matches!(
+            error,
+            antiwire_dns_redirect::RedirectError::RestoreNotConfirmed
+        ) {
             Self::Runtime(error.to_string())
         } else {
             Self::Store(error.to_string())

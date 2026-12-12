@@ -28,6 +28,8 @@ pub struct RedirectBackend {
     /// Points what a plan records, and nothing else, at the loopback
     /// resolver. `None` when nothing was redirected.
     pub apply: fn(ipv6: bool, plan: &str) -> Option<AppliedRedirect>,
+    /// Whether the OS can decode the complete recovery record.
+    pub valid: fn(&str) -> bool,
     /// Writes a snapshot back. Whether every part of it was confirmed.
     pub restore: fn(snapshot: &str) -> bool,
     /// Arms recovery of the recorded snapshot at the next boot, for a daemon
@@ -45,6 +47,7 @@ impl RedirectBackend {
         // The OS calls take an empty snapshot to mean none.
         plan: |ipv6, prior| os::plan_redirect(ipv6, prior.unwrap_or_default()),
         apply: os::apply_redirect,
+        valid: os::valid_snapshot,
         restore: os::restore,
         arm_boot_recovery: os::register_boot_heal,
         disarm_boot_recovery: os::unregister_boot_heal,
@@ -57,6 +60,7 @@ impl RedirectBackend {
         can_redirect: || false,
         plan: |_, _| None,
         apply: |_, _| None,
+        valid: |_| true,
         restore: |_| false,
         arm_boot_recovery: |_| {},
         disarm_boot_recovery: || {},

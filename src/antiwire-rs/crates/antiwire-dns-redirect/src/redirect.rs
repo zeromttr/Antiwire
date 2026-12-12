@@ -12,7 +12,7 @@ use crate::backend::RedirectBackend;
 use crate::blocking::{blocking_os, run_off_runtime};
 use crate::extend::RedirectExtender;
 use crate::host::Host;
-use crate::restore::restore_redirect;
+use crate::restore::{load_outstanding, restore_redirect};
 use crate::restore_retry::RestoreRetry;
 use crate::state::SharedRedirect;
 use crate::RedirectError;
@@ -59,6 +59,8 @@ pub struct DnsRedirect {
     host: Host,
     /// Owed restore after a failed one. Stopped before any new redirect.
     restore_retry: Option<RestoreRetry>,
+    /// Startup failed before we could tell whether a prior redirect exists.
+    unread_record: bool,
     /// Whether `Drop` should still try an emergency restore. Cleared once
     /// [`Self::finish_failed_restore`] has started its own final attempt,
     /// which runs to completion whether or not it is awaited.
@@ -88,6 +90,7 @@ impl DnsRedirect {
             shared: Arc::default(),
             host,
             restore_retry: None,
+            unread_record: false,
             restore_on_drop: true,
         }
     }
@@ -119,15 +122,17 @@ impl DnsRedirect {
     /// # Errors
     ///
     /// [`RedirectError::RecordUnreadable`] when the record of an earlier
-    /// redirect could not be read. Nothing changes then, and nothing is
-    /// retried: a fresh capture could take adapters an earlier run left on
-    /// loopback for their originals.
+    /// redirect could not be read. A transient failure schedules another read before any capture.
     pub async fn redirect(&mut self, ipv6: bool) -> Result<RedirectOutcome, RedirectError> {
         self.stop_restoring().await;
-        let recovered = self
-            .host
-            .load_record()
-            .map_err(RedirectError::RecordUnreadable)?;
+        let recovered = self.host.load_record();
+        self.unread_record = recovered.is_err();
+        let recovered = recovered.inspect_err(|error| {
+            if self.can_redirect() && error.is_retryable() {
+                self.shared.want();
+                self.shared.defer_extension();
+            }
+        })?;
         if recovered.is_some() && !self.shared.applied() {
             warn!("recovered saved DNS state from previous unclean shutdown");
         }
@@ -143,7 +148,8 @@ impl DnsRedirect {
         };
         if let Some(recovered) = recovered {
             if !self.shared.applied() {
-                self.owe_recovered_restore(recovered);
+                // A prior run may still have adapters pointing at loopback.
+                self.shared.inherit(recovered);
             }
         }
         Ok(outcome)
@@ -185,7 +191,7 @@ impl DnsRedirect {
         // same job, so a stop reverses whatever the write changes even if it
         // fails partway or never reports back, and a start cancelled mid-call
         // still leaves the redirect for `Drop` to find and restore.
-        let redirected = if let Some(plan) = durable.as_ref().map(|plan| plan.snapshot.clone()) {
+        let redirected = if let Some(plan) = durable.clone() {
             let job = Arc::clone(&redirect);
             let host = self.host.clone();
             blocking_os(move || {
@@ -212,7 +218,7 @@ impl DnsRedirect {
             // What was redirected is the plan, less only legacy entries whose
             // adapter went away, so the plan on disk already covers it if this
             // write fails.
-            if durable.as_ref().map(|plan| &plan.snapshot) != Some(&applied.snapshot) {
+            if durable.as_ref() != Some(&applied.snapshot) {
                 if let Err(error) = self.host.save_record(&applied.snapshot) {
                     warn!(%error, "failed to persist the final dns redirect state");
                 }
@@ -239,9 +245,7 @@ impl DnsRedirect {
             // one, or on a retry.
             self.shared.want();
             self.shared.defer_extension();
-        } else if coverage != Some(RedirectCoverage::Complete)
-            || durable.as_ref().is_some_and(|plan| !plan.complete)
-        {
+        } else if coverage != Some(RedirectCoverage::Complete) {
             // Adapters the plan could not cover, adapters the redirect did not
             // reach, and a redirect that is owed but did not apply, are
             // retried by the extender without waiting for the network to
@@ -273,55 +277,20 @@ impl DnsRedirect {
     /// adapter it does not cover, and persists it. Returns the plan now on
     /// disk.
     ///
-    /// A `recovered` snapshot is already persisted: if the larger plan cannot
-    /// be captured or written, `recovered` alone is returned, marked
-    /// incomplete, so only adapters it records are redirected and the rest
-    /// are retried. `None`, leaving DNS alone, when nothing durable can be
-    /// had.
-    async fn persist_redirect_plan(
-        &self,
-        ipv6: bool,
-        recovered: Option<&str>,
-    ) -> Option<DurablePlan> {
+    /// If the plan cannot be captured or committed, the old record is still
+    /// owed a restore. Applying it could overwrite a newer VPN setting.
+    async fn persist_redirect_plan(&self, ipv6: bool, recovered: Option<&str>) -> Option<String> {
         let prior = recovered.map(str::to_owned);
         let plan_redirect = self.host.backend.plan;
         let planned = blocking_os(move || plan_redirect(ipv6, prior.as_deref()))
             .await
             .flatten();
-        let Some(plan) = planned else {
-            if let Some(recovered) = recovered {
-                warn!("could not capture adapter DNS; only adapters recorded by the last run are redirected, and the rest are retried");
-                return Some(DurablePlan::recovered(recovered));
-            }
-            warn!("could not capture adapter DNS; OS DNS not redirected");
+        let plan = planned?;
+        if let Err(error) = self.host.save_record(&plan) {
+            error!(%error, "could not persist adapter DNS before redirecting");
             return None;
-        };
-        if recovered == Some(plan.as_str()) {
-            return Some(DurablePlan::complete(plan));
         }
-        match (self.host.save_record(&plan), recovered) {
-            (Ok(()), _) => Some(DurablePlan::complete(plan)),
-            (Err(error), Some(recovered)) => {
-                warn!(%error, "could not persist the DNS of adapters added since the last run; they are not redirected yet, and are retried");
-                Some(DurablePlan::recovered(recovered))
-            }
-            (Err(error), None) => {
-                error!(%error, "could not persist adapter DNS before redirecting; OS DNS not redirected");
-                None
-            }
-        }
-    }
-
-    /// Arms the restore of a snapshot recovered from an unclean shutdown that
-    /// this start did not redirect over.
-    ///
-    /// Adapters may still point at loopback from the previous run, so the
-    /// snapshot is owed even though nothing was redirected now: without it,
-    /// [`Self::restore`] would skip the restore and the resolver would stop
-    /// serving the only listener those adapters can reach. The snapshot is
-    /// already persisted.
-    fn owe_recovered_restore(&self, recovered: String) {
-        self.shared.record(recovered);
+        Some(plan)
     }
 
     /// What extends this redirect to adapters that come up later, and retries
@@ -353,15 +322,22 @@ impl DnsRedirect {
     pub async fn restore(&mut self) -> Result<(), RedirectError> {
         // Nothing may make a redirect the stopping resolver was waiting for.
         self.shared.cancel_pending();
-        self.revert().await
+        self.revert(false).await
     }
 
     /// Restores the redirect when one is in place.
-    async fn revert(&self) -> Result<(), RedirectError> {
+    async fn revert(&mut self, final_attempt: bool) -> Result<(), RedirectError> {
         let redirect = Arc::clone(&self.shared);
         let _changes = redirect.lock_changes().await;
+        if self.unread_record {
+            load_outstanding(&redirect, &self.host)?;
+            self.unread_record = false;
+        }
         if !redirect.applied() {
             return Ok(());
+        }
+        if final_attempt {
+            self.restore_on_drop = false;
         }
         self.restore_off_runtime().await
     }
@@ -377,19 +353,8 @@ impl DnsRedirect {
     /// is then retried in the background.
     pub async fn restore_if_dirty(&mut self) -> Result<(), RedirectError> {
         self.stop_restoring().await;
-        if !self.shared.applied() {
-            let recorded = self
-                .host
-                .load_record()
-                .map_err(RedirectError::RecordUnreadable)?;
-            let Some(recorded) = recorded else {
-                return Ok(());
-            };
-            self.shared.record(recorded);
-        }
-
-        warn!("restoring DNS adapter settings from previous redirect");
-        let restored = self.revert().await;
+        self.unread_record = true;
+        let restored = self.revert(false).await;
         if restored.as_ref().is_err_and(RedirectError::is_retryable) {
             self.keep_restoring();
         }
@@ -430,13 +395,7 @@ impl DnsRedirect {
     /// Those of [`Self::restore`].
     pub async fn finish_failed_restore(&mut self) -> Result<(), RedirectError> {
         self.stop_restoring().await;
-        let redirect = Arc::clone(&self.shared);
-        let _changes = redirect.lock_changes().await;
-        if !redirect.applied() {
-            return Ok(());
-        }
-        self.restore_on_drop = false;
-        self.restore_off_runtime().await
+        self.revert(true).await
     }
 
     /// Runs [`Self::restore_job`] off the runtime and waits for it. A job that
@@ -516,30 +475,6 @@ impl Drop for DnsRedirect {
             run_off_runtime(move || {
                 let _ = job();
             });
-        }
-    }
-}
-
-/// A redirect plan that is on disk.
-struct DurablePlan {
-    snapshot: String,
-    /// Whether it covers every adapter there was. A plan that fell back to
-    /// the recovered snapshot leaves adapters added since to an extension.
-    complete: bool,
-}
-
-impl DurablePlan {
-    const fn complete(snapshot: String) -> Self {
-        Self {
-            snapshot,
-            complete: true,
-        }
-    }
-
-    fn recovered(recovered: &str) -> Self {
-        Self {
-            snapshot: recovered.to_owned(),
-            complete: false,
         }
     }
 }

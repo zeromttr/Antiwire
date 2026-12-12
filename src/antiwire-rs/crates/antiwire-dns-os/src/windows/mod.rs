@@ -117,6 +117,10 @@ pub fn apply_redirect(redirect_v6: bool, plan: &str) -> Option<AppliedRedirect> 
     }
 }
 
+pub fn valid_snapshot(snapshot: &str) -> bool {
+    state::parse_restore_snapshot(snapshot).is_some()
+}
+
 pub fn restore(saved_state_json: &str) -> bool {
     match dns_backend() {
         DnsBackend::Native => native::restore(saved_state_json),
