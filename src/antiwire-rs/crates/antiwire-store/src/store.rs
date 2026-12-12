@@ -77,22 +77,11 @@ impl Store {
     /// Removes unreferenced resolution placeholders before runtime consumers
     /// can retain application IDs. Call only during database startup.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref().to_path_buf();
-        let db = Db::open_local(&path)?;
-        let mut store = Self {
-            path,
-            db,
-            db_key: None,
-            dns_front: crate::dns_front::DnsFrontCache::new(),
-            decision_cache: crate::store::query::domain_decisions::DecisionCache::new(),
-            decision_write_lock: Mutex::new(()),
-            dns_write_lock: Mutex::new(()),
-            settings_write_lock: Mutex::new(()),
-            active_conns: Mutex::new(HashSet::new()),
-            #[cfg(test)]
-            dns_after_commit: Mutex::new(None),
-            dns_purge_at: Mutex::new(None),
-        };
+        Self::open_local(path.as_ref(), None)
+    }
+
+    fn open_local(path: &Path, key: Option<SecretBytes>) -> Result<Self> {
+        let mut store = Self::from_database(path, Db::open_local(path)?, key);
         store.migrate()?;
         store.prune_startup_placeholders()?;
         Ok(store)
@@ -104,13 +93,25 @@ impl Store {
     /// ACL protects them.
     /// Performs the same startup placeholder cleanup as [`Self::open`].
     pub fn open_with_keystore(path: impl AsRef<Path>, keystore: &dyn KeyStore) -> Result<Self> {
-        let key = resolve_db_key(keystore)?;
-        let path = path.as_ref().to_path_buf();
-        let db = Db::open_local(&path)?;
-        let mut store = Self {
-            path,
+        Self::open_local(path.as_ref(), Some(resolve_db_key(keystore)?))
+    }
+
+    /// Opens only an existing database, without running migrations or touching
+    /// credentials. Recovery uses the unencrypted redirect and persistence
+    /// columns, even when a failed upgrade left an older schema in place.
+    ///
+    /// # Errors
+    /// Returns an error when the existing database cannot be opened.
+    pub fn open_for_recovery(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        Ok(Self::from_database(path, Db::open_existing(path)?, None))
+    }
+
+    fn from_database(path: &Path, db: Db, db_key: Option<SecretBytes>) -> Self {
+        Self {
+            path: path.to_path_buf(),
             db,
-            db_key: Some(key),
+            db_key,
             dns_front: crate::dns_front::DnsFrontCache::new(),
             decision_cache: crate::store::query::domain_decisions::DecisionCache::new(),
             decision_write_lock: Mutex::new(()),
@@ -120,10 +121,7 @@ impl Store {
             #[cfg(test)]
             dns_after_commit: Mutex::new(None),
             dns_purge_at: Mutex::new(None),
-        };
-        store.migrate()?;
-        store.prune_startup_placeholders()?;
-        Ok(store)
+        }
     }
 
     /// Returns the filesystem path backing this store.
