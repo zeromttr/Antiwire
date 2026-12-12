@@ -7,7 +7,16 @@ PLIST_DST="/Library/LaunchDaemons/${LABEL}.plist"
 DATA_DIR="/var/lib/antiwire"
 
 if sudo launchctl print "system/${LABEL}" >/dev/null 2>&1; then
-  sudo launchctl bootout "system/${LABEL}" || true
+  sudo launchctl bootout "system/${LABEL}"
+fi
+
+# The active daemon can be a self-update in a different version tree.
+if [[ -f "$PLIST_DST" ]]; then
+  daemon="$(/usr/bin/plutil -extract ProgramArguments.0 raw -o - "$PLIST_DST")"
+  sudo "$daemon" --verify-stopped-dns --data-dir "$DATA_DIR"
+elif [[ -d /usr/local/libexec/antiwire/versions ]]; then
+  echo "Cannot identify the installed daemon to verify DNS recovery." >&2
+  exit 1
 fi
 
 sudo rm -f "$PLIST_DST"

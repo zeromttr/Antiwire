@@ -506,6 +506,17 @@ begin
                        mbError, MB_OK, IDOK);
 end;
 
+function VerifyStoppedDns: Boolean;
+var
+  Code: Integer;
+begin
+  Result := Exec(ExpandConstant('{app}\current\daemon\{#DaemonExe}'),
+                 '--verify-stopped-dns --data-dir "' + ExpandConstant(DataDir) + '"',
+                 '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if Result then
+    Result := Code = 0;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   { usUninstall runs before any files are removed, so the daemon gets its full teardown
@@ -514,9 +525,16 @@ begin
     Exit;
 
   if not StopDaemonService then
-    SuppressibleMsgBox('The {#ServiceDisplay} service did not stop in time. Adapter DNS ' +
-                       'settings and Antiwire firewall rules may need to be removed by hand.',
+  begin
+    SuppressibleMsgBox('The service did not stop. Uninstall cancelled so DNS recovery remains available.',
                        mbError, MB_OK, IDOK);
-
+    Abort;
+  end;
+  if not VerifyStoppedDns then
+  begin
+    SuppressibleMsgBox('DNS recovery could not be confirmed. Uninstall cancelled. Retry after recovery completes.',
+                       mbError, MB_OK, IDOK);
+    Abort;
+  end;
   DeleteDaemonService;
 end;

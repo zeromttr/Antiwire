@@ -12,19 +12,22 @@ set -eu
 # just restarted. Disabling it on any upgrade would leave it off after reboot.
 action="${1:-}"
 
-if ! command -v systemctl >/dev/null 2>&1; then
-  exit 0
-fi
+stop_and_verify() {
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl stop antiwire-daemon.service
+  fi
+  /usr/bin/antiwire-daemon --verify-stopped-dns --data-dir /var/lib/antiwire
+}
 
 case "$action" in
   remove | deconfigure | 0 | "")
-    systemctl stop antiwire-daemon.service || true
+    stop_and_verify
     systemctl disable antiwire-daemon.service || true
     systemctl daemon-reload || true
     ;;
   upgrade | failed-upgrade)
     # Debian replaces the files next; the new postinst starts the service again.
-    systemctl stop antiwire-daemon.service || true
+    stop_and_verify
     ;;
   *)
     # An RPM upgrade: the new package's %post has already restarted the service.
