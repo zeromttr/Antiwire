@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  ANTIWIRE_VERSION: 0.1.2-beta.2
+  ANTIWIRE_VERSION: 0.1.2-beta.3
   RUST_BACKTRACE: "1"
 
 jobs:
