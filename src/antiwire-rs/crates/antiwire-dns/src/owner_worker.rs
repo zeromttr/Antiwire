@@ -124,6 +124,23 @@ fn run(rx: &Receiver<OwnerJob>, stopped: &AtomicBool) {
 }
 
 #[cfg(test)]
+impl OwnerWorker {
+    /// The receiver signals that the job has left the queue. Sending or
+    /// dropping the release handle lets the worker take the next job.
+    pub(crate) fn queue_gate(&self) -> (Receiver<()>, mpsc::Sender<()>) {
+        let (started_tx, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        assert!(self
+            .submit(Box::new(move || {
+                let _ = started_tx.send(());
+                let _ = gate.recv();
+            }))
+            .is_ok());
+        (started, release)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -172,14 +189,10 @@ mod tests {
     #[test]
     fn a_full_queue_hands_the_job_back() {
         let worker = OwnerWorker::default();
-        let (release, gate) = mpsc::channel::<()>();
-        let gate = Arc::new(std::sync::Mutex::new(gate));
-        let blocker = Arc::clone(&gate);
-        assert!(worker
-            .submit(Box::new(move || {
-                let _ = blocker.lock().expect("gate").recv();
-            }))
-            .is_ok());
+        let (started, release) = worker.queue_gate();
+        started
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first job runs");
         let ran = Arc::new(AtomicUsize::new(0));
         let mut refused = 0;
         for _ in 0..=QUEUE_CAPACITY + 1 {
@@ -201,14 +214,7 @@ mod tests {
     #[test]
     fn shutdown_abandons_queued_jobs_and_refuses_new_ones() {
         let worker = OwnerWorker::default();
-        let (started_tx, started) = mpsc::channel();
-        let (release, gate) = mpsc::channel::<()>();
-        assert!(worker
-            .submit(Box::new(move || {
-                started_tx.send(()).expect("started");
-                let _ = gate.recv_timeout(Duration::from_secs(5));
-            }))
-            .is_ok());
+        let (started, release) = worker.queue_gate();
         started
             .recv_timeout(Duration::from_secs(5))
             .expect("first job runs");
