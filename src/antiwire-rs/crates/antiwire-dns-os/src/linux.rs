@@ -77,7 +77,7 @@ pub fn plan_redirect(_redirect_v6: bool, prior_saved_json: &str) -> Option<Strin
 
 fn plan_file(path: &Path, prior_saved_json: &str) -> Option<String> {
     if prior_saved_json.trim().is_empty() {
-        return capture_file(path);
+        return capture_file(path).filter(|snapshot| valid_snapshot(snapshot));
     }
     let prior = || Some(prior_saved_json.to_owned());
     match fs::read_to_string(path) {
@@ -92,7 +92,7 @@ fn plan_file(path: &Path, prior_saved_json: &str) -> Option<String> {
 /// is always complete. A plan restore could not write back is refused before
 /// anything changes.
 pub fn apply_redirect(redirect_v6: bool, plan: &str) -> Option<AppliedRedirect> {
-    if serde_json::from_str::<ResolverState>(plan).is_err() {
+    if !valid_snapshot(plan) {
         warn!("Linux resolver redirect plan is invalid; resolv.conf left unchanged");
         return None;
     }
@@ -102,6 +102,11 @@ pub fn apply_redirect(redirect_v6: bool, plan: &str) -> Option<AppliedRedirect> 
         |redirect_v6, _plan| redirect(redirect_v6).then_some(RedirectCoverage::Complete),
         flush_cache,
     )
+}
+
+pub fn valid_snapshot(snapshot: &str) -> bool {
+    serde_json::from_str::<ResolverState>(snapshot)
+        .is_ok_and(|state| !holds_redirect(&state.contents))
 }
 
 pub fn restore(saved_state_json: &str) -> bool {
@@ -184,6 +189,9 @@ fn replace_resolver(path: &Path, contents: &str) -> io::Result<()> {
     temp.as_file().set_permissions(metadata.permissions())?;
     temp.as_file().sync_all()?;
     temp.persist(&target).map_err(|error| error.error)?;
+    // Commit the restored directory entry before clearing the recovery record.
+    #[cfg(unix)]
+    fs::File::open(parent)?.sync_all()?;
     Ok(())
 }
 
@@ -298,6 +306,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("resolv.conf");
         fs::write(&path, format!("{REDIRECT_MARKER}\nnameserver 127.0.0.1\n")).unwrap();
+        assert_eq!(plan_file(&path, ""), None);
         let prior = saved("nameserver 192.0.2.1\n");
         assert_eq!(plan_file(&path, &prior).as_deref(), Some(prior.as_str()));
         assert_eq!(

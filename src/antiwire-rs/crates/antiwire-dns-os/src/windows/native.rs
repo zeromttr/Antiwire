@@ -137,7 +137,7 @@ pub fn redirect_capturing(redirect_v6: bool, prior_saved_json: &str) -> Option<A
 /// without changing anything.
 ///
 /// Entries of `prior_saved_json`, a snapshot recovered from an earlier run,
-/// are kept as they are: those adapters may point at loopback right now.
+/// are kept while still redirected. New externally supplied settings replace them.
 /// Prior entries for adapters that are down or absent, or for a family not
 /// redirected this time, are kept too, since they are still owed a restore:
 /// an absent adapter keeps its interface key, and restore writes its original
@@ -150,13 +150,11 @@ pub fn redirect_capturing(redirect_v6: bool, prior_saved_json: &str) -> Option<A
 /// was lost, and recording loopback as the original would make every later
 /// restore write loopback back. Restore's loopback sweep resets it instead.
 ///
-/// `None` when the adapters cannot be listed and there is no prior snapshot.
+/// `None` when the previous snapshot or current configuration cannot be read.
 pub fn plan_redirect(redirect_v6: bool, prior_saved_json: &str) -> Option<String> {
     let recovering = !prior_saved_json.trim().is_empty();
-    let Some(up) = try_adapters(/* require_up */ true) else {
-        return recovering.then(|| prior_saved_json.to_owned());
-    };
-    let mut prior = entry_map(prior_saved_json);
+    let mut prior = entry_map(prior_saved_json)?;
+    let up = try_adapters(/* require_up */ true)?;
     let mut plan: HashMap<EntryKey, AdapterDnsEntry> = HashMap::new();
 
     for adapter in &up {
@@ -164,7 +162,16 @@ pub fn plan_redirect(redirect_v6: bool, prior_saved_json: &str) -> Option<String
         for (family, _) in redirected_families(redirect_v6) {
             let key = (guid_str.clone(), family);
             if let Some(recorded) = take_prior(&mut prior, &key, &adapter.friendly_name) {
-                plan.insert(key, recorded);
+                // A VPN may have replaced our static setting since the last plan.
+                let current = snapshot_family(adapter, family)?;
+                plan.insert(
+                    key,
+                    if points_at_antiwire_loopback(&current) {
+                        recorded
+                    } else {
+                        current
+                    },
+                );
                 continue;
             }
             let Some(original) = snapshot_family(adapter, family) else {
@@ -281,7 +288,24 @@ struct EffectiveCheck {
     loopback_expected: bool,
 }
 
-/// Writes every recorded adapter's original DNS back and confirms it.
+/// An empty `NameServer` restores DHCP. A null API value alone does not.
+fn restore_value(entry: &AdapterDnsEntry) -> String {
+    if entry.dhcp {
+        String::new()
+    } else if entry.servers.is_empty() {
+        fallback_servers(entry.address_family).to_owned()
+    } else {
+        entry.servers.join(",")
+    }
+}
+
+/// A newer external setting is left alone. A previous partial restore
+/// can have written the registry while the client still needs the API call.
+fn needs_restore(raw: &str, saved: &str, ipv6: bool) -> bool {
+    contains_loopback(&raw_tokens(raw), ipv6) || server_tokens(raw) == server_tokens(saved)
+}
+
+/// Restores recorded adapters still redirected and confirms the result.
 ///
 /// An adapter family counts as restored only when the configuration read
 /// back afterwards is the one written, and, for an adapter that is up, its
@@ -307,9 +331,9 @@ pub fn restore(saved_state_json: &str) -> bool {
         .iter()
         .map(|a| (a.friendly_name.to_lowercase(), a.guid))
         .collect::<HashMap<_, _>>();
-    let up_by_guid = adapters
+    let by_guid = adapters
         .iter()
-        .map(|a| (a.guid.to_u128(), a.up))
+        .map(|a| (a.guid.to_u128(), a))
         .collect::<HashMap<_, _>>();
 
     let mut ok = 0u32;
@@ -329,26 +353,30 @@ pub fn restore(saved_state_json: &str) -> bool {
             continue;
         };
         let ipv6 = entry.address_family == AF_IPV6;
-        let label = if entry.interface_alias.is_empty() {
-            entry.interface_guid.as_str()
-        } else {
-            entry.interface_alias.as_str()
-        };
-        // Empty NameServer = DHCP. NULL alone does not clear a prior static
-        // value (e.g. 127.0.0.1) from the interface registry key.
-        let value = if entry.dhcp {
-            String::new()
-        } else if entry.servers.is_empty() {
-            fallback_servers(entry.address_family).to_owned()
-        } else {
-            entry.servers.join(",")
-        };
-
-        let restored = match up_by_guid.get(&guid.to_u128()) {
+        let adapter = by_guid.get(&guid.to_u128());
+        // netsh takes the current alias. The old alias may now name a different NIC.
+        let label = adapter.map_or(entry.interface_guid.as_str(), |a| a.friendly_name.as_str());
+        let value = restore_value(entry);
+        match registry_name_server(guid, ipv6) {
+            Ok(Some(raw)) if needs_restore(&raw, &value, ipv6) => {}
+            Ok(_) => continue,
+            Err(code) => {
+                warn!(
+                    alias = label,
+                    ipv6,
+                    code = code.0,
+                    "cannot verify DNS ownership"
+                );
+                fail += 1;
+                continue;
+            }
+        }
+        let restored = match adapter {
             None if enumerated => restore_absent_adapter(guid, ipv6, &value, label),
-            up => {
-                let restored = restore_name_server(guid, ipv6, Some(value.as_str()), label);
-                if restored && up == Some(&true) {
+            listed => {
+                let alias = listed.map_or("", |a| a.friendly_name.as_str());
+                let restored = restore_name_server(guid, ipv6, Some(value.as_str()), alias);
+                if restored && listed.is_some_and(|a| a.up) {
                     checks.push(EffectiveCheck {
                         guid,
                         ipv6,
@@ -455,20 +483,21 @@ fn saved_restore_entries(saved_state_json: &str) -> Option<Vec<AdapterDnsEntry>>
     parse_restore_snapshot(saved_state_json)
 }
 
-fn entry_map(json: &str) -> HashMap<EntryKey, AdapterDnsEntry> {
-    deserialize_entries(json)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|entry| {
-            let key_id = if entry.interface_guid.trim().is_empty() {
-                // Legacy alias-only entries still participate via alias on restore.
-                entry.interface_alias.to_lowercase()
-            } else {
-                entry.interface_guid.to_lowercase()
-            };
-            ((key_id, entry.address_family), entry)
-        })
-        .collect()
+fn entry_map(json: &str) -> Option<HashMap<EntryKey, AdapterDnsEntry>> {
+    Some(
+        parse_restore_snapshot(json)?
+            .into_iter()
+            .map(|entry| {
+                let key_id = if entry.interface_guid.trim().is_empty() {
+                    // Legacy alias-only entries still participate via alias on restore.
+                    entry.interface_alias.to_lowercase()
+                } else {
+                    entry.interface_guid.to_lowercase()
+                };
+                ((key_id, entry.address_family), entry)
+            })
+            .collect(),
+    )
 }
 
 /// Consume a prior snapshot entry for `adapter`, preferring the GUID key and
@@ -888,22 +917,6 @@ fn restore_name_server(guid: GUID, ipv6: bool, name_server: Option<&str>, alias:
 /// first, best effort, for the DNS client to pick the change up if the
 /// adapter is in fact there. Its failure is expected and not reported.
 fn restore_absent_adapter(guid: GUID, ipv6: bool, value: &str, alias: &str) -> bool {
-    match registry_name_server(guid, ipv6) {
-        Ok(None) => {
-            info!(alias, ipv6, "adapter no longer exists; nothing to restore");
-            return true;
-        }
-        Ok(Some(_)) => {}
-        Err(code) => {
-            warn!(
-                alias,
-                ipv6,
-                code = code.0,
-                "could not read an absent adapter's saved DNS"
-            );
-            return false;
-        }
-    }
     let api = call_set_interface_dns(guid, ipv6, value);
     if api != WIN32_ERROR(0) {
         debug!(
@@ -1248,7 +1261,8 @@ mod tests {
             {"InterfaceAlias":"Wi-Fi","InterfaceGuid":"{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}","AddressFamily":2,"Dhcp":true,"Servers":[]},
             {"InterfaceAlias":"Ethernet","InterfaceGuid":"{11111111-2222-3333-4444-555555555555}","AddressFamily":2,"Dhcp":false,"Servers":["8.8.8.8"]}
         ]"#;
-        let map = entry_map(json);
+        assert!(entry_map("{").is_none());
+        let map = entry_map(json).expect("valid snapshot");
         assert_eq!(map.len(), 2);
         assert!(map.contains_key(&("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".to_owned(), AF_IPV4)));
     }
@@ -1257,7 +1271,7 @@ mod tests {
     fn take_prior_falls_back_to_alias_for_legacy_snapshot() {
         let json =
             r#"[{"InterfaceAlias":"Wi-Fi","AddressFamily":2,"Dhcp":false,"Servers":["8.8.8.8"]}]"#;
-        let mut prior = entry_map(json);
+        let mut prior = entry_map(json).expect("valid snapshot");
         let guid_key = ("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".to_owned(), AF_IPV4);
         let entry = take_prior(&mut prior, &guid_key, "Wi-Fi").expect("alias fallback");
         assert_eq!(entry.servers, ["8.8.8.8"]);
@@ -1328,7 +1342,7 @@ mod tests {
             {"InterfaceAlias":"Wi-Fi","InterfaceGuid":"{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}","AddressFamily":2,"Dhcp":false,"Servers":["8.8.8.8"]},
             {"InterfaceAlias":"Wi-Fi","AddressFamily":2,"Dhcp":false,"Servers":["1.1.1.1"]}
         ]"#;
-        let mut prior = entry_map(json);
+        let mut prior = entry_map(json).expect("valid snapshot");
         let guid_key = ("{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}".to_owned(), AF_IPV4);
         let entry = take_prior(&mut prior, &guid_key, "Wi-Fi").expect("guid match");
         assert_eq!(entry.servers, ["8.8.8.8"]);
@@ -1361,6 +1375,14 @@ mod tests {
             !recorded.contains("{bbbbbbbb-0000-0000-0000-000000000000}", "Other", AF_IPV4),
             "a pair absent from the snapshot must still be swept"
         );
+    }
+
+    #[test]
+    fn a_new_vpn_configuration_supersedes_the_saved_setting() {
+        assert!(!needs_restore("192.0.2.2", "192.0.2.1", false));
+        assert!(!needs_restore("", "192.0.2.1", false));
+        assert!(needs_restore("127.0.0.1", "192.0.2.1", false));
+        assert!(needs_restore("::1", "", true));
     }
 
     #[test]

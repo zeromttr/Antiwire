@@ -21,12 +21,13 @@ use std::path::Path;
 use semver::Version;
 
 use crate::apply::{
-    backup_database, clean_staging, discard_backup, finish_rollback, record, record_failure,
-    record_reason_before_restart, remove_dir_if_present, restore_backup,
+    backup_database, clean_staging, discard_backup, finish_rollback, prepare_change, record,
+    record_failure, record_reason_before_restart, remove_dir_if_present, restore_backup,
+    stop_for_rollback,
 };
 use crate::package::{PackageFormat, PackagePlan, INSTALLED_RECORD_FILE};
 use crate::package_install::PackageInstaller;
-use crate::service_control::{DaemonService, SETTLE_TIME, START_TIMEOUT, STOP_TIMEOUT};
+use crate::service_control::{DaemonService, SETTLE_TIME, START_TIMEOUT};
 use crate::state::{ApplyPhase, InstallState};
 use crate::{UpdateError, UpdatePaths};
 
@@ -82,6 +83,7 @@ pub fn apply(
     state.store(&state_path)?;
     tracing::info!(%version, format = %plan.format, "installing the new package");
 
+    prepare_change(paths, &mut state, service)?;
     match install(paths, version, plan.format, &package, service, installer) {
         Ok(()) => commit(paths, &mut state, version, &current, &package),
         Err(cause) => {
@@ -138,7 +140,6 @@ fn install(
     service: &dyn DaemonService,
     installer: &dyn PackageInstaller,
 ) -> Result<(), UpdateError> {
-    service.stop(STOP_TIMEOUT)?;
     backup_database(paths, version)?;
     installer.install(format, package, false)?;
     service.start_healthy(START_TIMEOUT, SETTLE_TIME)?;
@@ -213,12 +214,7 @@ fn roll_back(
 ) -> Result<(), UpdateError> {
     let staged = paths.verified(version);
     let mut failures = Vec::new();
-    let stopped = record(
-        &mut failures,
-        "the service could not be stopped for rollback",
-        service.stop(STOP_TIMEOUT),
-    );
-    if stopped {
+    if stop_for_rollback(service, &mut failures) {
         restore_backup(paths, version, &mut failures);
         record_reason_before_restart(paths, state, cause, &failures);
         match PackagePlan::load(&staged) {

@@ -67,13 +67,15 @@ pub fn add_new_entries(prior: &str, current: &str) -> String {
     };
     let covered = |candidate: &AdapterDnsEntry, recorded: &AdapterDnsEntry| {
         candidate.address_family == recorded.address_family
-            && ((!candidate.interface_guid.is_empty()
-                && candidate
-                    .interface_guid
-                    .eq_ignore_ascii_case(&recorded.interface_guid))
-                || candidate
+            && if candidate.interface_guid.is_empty() || recorded.interface_guid.is_empty() {
+                candidate
                     .interface_alias
-                    .eq_ignore_ascii_case(&recorded.interface_alias))
+                    .eq_ignore_ascii_case(&recorded.interface_alias)
+            } else {
+                candidate
+                    .interface_guid
+                    .eq_ignore_ascii_case(&recorded.interface_guid)
+            }
     };
     let mut added = false;
     for entry in current {
@@ -83,8 +85,15 @@ pub fn add_new_entries(prior: &str, current: &str) -> String {
                 .parse::<IpAddr>()
                 .is_ok_and(|ip| ip.is_loopback())
         });
-        if !on_loopback && !merged.iter().any(|recorded| covered(&entry, recorded)) {
-            merged.push(entry);
+        if !on_loopback {
+            if let Some(saved) = merged.iter_mut().find(|s| covered(&entry, s)) {
+                if *saved == entry {
+                    continue;
+                }
+                *saved = entry;
+            } else {
+                merged.push(entry);
+            }
             added = true;
         }
     }
@@ -209,6 +218,8 @@ mod tests {
             "the prior original is kept"
         );
         assert_eq!(add_new_entries("not json", current), "not json");
+        let changed = prior.replace("192.0.2.1", "192.0.2.2");
+        assert_eq!(add_new_entries(prior, &changed), changed);
     }
 
     #[test]

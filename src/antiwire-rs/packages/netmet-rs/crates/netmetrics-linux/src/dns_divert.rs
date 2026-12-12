@@ -58,8 +58,15 @@ pub struct ActiveDivert {
 ///
 /// Returns an error when neither `nft` nor the iptables programs are installed, or when the
 /// one that is rejects the rules.
-pub fn install(report: DivertReport) -> Result<ActiveDivert, String> {
+pub fn install(state_directory: &Path, report: DivertReport) -> Result<ActiveDivert, String> {
     let mut rules = LinuxDivert::find()?;
+    let (backend, record) = match &mut rules {
+        LinuxDivert::Nft(rules) => (NFT, &mut rules.record),
+        LinuxDivert::Iptables(rules) => (IPTABLES, &mut rules.record),
+    };
+    let path = state_directory.join(BACKEND_FILE);
+    netmetrics_sys::save_divert_state(&path, backend)?;
+    *record = Some(path);
     rules.install()?;
     Ok(ActiveDivert {
         _watch: DivertWatch::start(rules, report)?,
@@ -79,22 +86,71 @@ pub fn exempt_socket(socket: &impl std::os::fd::AsFd) -> std::io::Result<()> {
     socket2::SockRef::from(socket).set_mark(netmetrics_core::LINUX_DNS_DIVERT_EXEMPT_MARK)
 }
 
+const BACKEND_FILE: &str = "dns-divert-backend";
+const NFT: &str = "nft";
+const IPTABLES: &str = "iptables";
+
+fn verify_backend(
+    record: Option<&str>,
+    nft_available: bool,
+    iptables_available: bool,
+) -> Result<(), String> {
+    match record {
+        None => Ok(()),
+        Some(NFT) if nft_available => Ok(()),
+        Some(IPTABLES) if iptables_available => Ok(()),
+        Some(NFT | IPTABLES) => Err("required port 53 divert removal tools unavailable".into()),
+        Some(_) => Err("invalid port 53 divert backend record".into()),
+    }
+}
+
 /// Removes rules left by this process or a previous one, in either form.
-pub fn disable() {
-    // Dropping the rules removes them, whether or not this process installed them.
-    drop(nft().map(NftDivert::new));
-    drop(IptablesDivert::find());
+///
+/// # Errors
+/// Returns an error when removing the residual divert cannot be confirmed.
+pub fn disable(state_directory: Option<&Path>) -> Result<(), String> {
+    let mut clean = true;
+    let tool = nft();
+    let mut iptables_available = true;
+    if let Ok(nft) = &tool {
+        clean &= remove_in_time(|_| delete_table(nft), || table_listed(nft));
+    }
+    // A family can outlive the tools for the other family.
+    for family in LinuxIptablesFamily::ALL {
+        if let Ok(family) = IptablesFamily::find(family) {
+            clean &= remove_in_time(|deadline| family.remove(deadline), || family.left());
+        } else {
+            iptables_available = false;
+        }
+    }
+    if let Some(dir) = state_directory {
+        let path = dir.join(BACKEND_FILE);
+        let record = match std::fs::read_to_string(&path) {
+            Ok(value) => Some(value),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("cannot read divert backend: {e}")),
+        };
+        verify_backend(record.as_deref(), tool.is_ok(), iptables_available)?;
+        if clean && record.is_some() {
+            netmetrics_sys::remove_divert_state(&path)?;
+        }
+    }
+    if clean {
+        Ok(())
+    } else {
+        Err("port 53 divert removal could not be confirmed".into())
+    }
 }
 
 /// Runs `remove` unless `left` shows none of the divert in place, and again while it shows
 /// some left, for at most [`REMOVAL_TIME`].
-fn remove_in_time(remove: impl FnMut(Instant), left: impl FnMut() -> Option<bool>) {
+fn remove_in_time(remove: impl FnMut(Instant), left: impl FnMut() -> Option<bool>) -> bool {
     remove_until_gone(
         Instant::now() + REMOVAL_TIME,
         REMOVAL_RETRY_WAIT,
         remove,
         left,
-    );
+    )
 }
 
 /// Runs `remove`, which starts no command past `deadline`, unless `left` shows none of the
@@ -107,14 +163,15 @@ fn remove_until_gone(
     retry_wait: Duration,
     mut remove: impl FnMut(Instant),
     mut left: impl FnMut() -> Option<bool>,
-) {
+) -> bool {
     if left() == Some(false) {
-        return;
+        return true;
     }
     loop {
         remove(deadline);
-        if Instant::now() + retry_wait >= deadline || left() != Some(true) {
-            return;
+        let remaining = left();
+        if Instant::now() + retry_wait >= deadline || remaining != Some(true) {
+            return remaining == Some(false);
         }
         thread::sleep(retry_wait);
     }
@@ -159,6 +216,7 @@ impl DivertRules for LinuxDivert {
 struct NftDivert {
     nft: &'static Path,
     installed: String,
+    record: Option<PathBuf>,
 }
 
 impl NftDivert {
@@ -167,6 +225,7 @@ impl NftDivert {
         Self {
             nft,
             installed: String::new(),
+            record: None,
         }
     }
 }
@@ -191,10 +250,20 @@ impl DivertRules for NftDivert {
     }
 }
 
+// If deletion fails the next explicit cleanup reads the marker and verifies again.
+fn finish_removal(record: Option<&Path>, confirmed: bool) {
+    if let Some(path) = record.filter(|_| confirmed) {
+        let _ = netmetrics_sys::remove_divert_state(path);
+    }
+}
+
 impl Drop for NftDivert {
     fn drop(&mut self) {
         let nft = self.nft;
-        remove_in_time(|_| delete_table(nft), || table_listed(nft));
+        finish_removal(
+            self.record.as_deref(),
+            remove_in_time(|_| delete_table(nft), || table_listed(nft)),
+        );
     }
 }
 
@@ -229,6 +298,7 @@ fn nft() -> Result<&'static Path, String> {
 struct IptablesDivert {
     families: [IptablesFamily; 2],
     installed: String,
+    record: Option<PathBuf>,
 }
 
 /// The programs of one address family.
@@ -248,6 +318,7 @@ impl IptablesDivert {
         Ok(Self {
             families: [IptablesFamily::find(v4)?, IptablesFamily::find(v6)?],
             installed: String::new(),
+            record: None,
         })
     }
 
@@ -276,14 +347,10 @@ impl IptablesDivert {
     fn left(&self) -> Option<bool> {
         let mut shown = Some(false);
         for family in &self.families {
-            for table in LINUX_IPTABLES_DIVERT_TABLES {
-                match run_command(&family.save, &linux_iptables_divert_save_args(table), None) {
-                    Ok(listing) if linux_iptables_divert_listed(&listing.stdout) => {
-                        return Some(true);
-                    }
-                    Ok(_) => {}
-                    Err(_) => shown = None,
-                }
+            match family.left() {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => shown = None,
             }
         }
         shown
@@ -321,11 +388,25 @@ impl DivertRules for IptablesDivert {
 
 impl Drop for IptablesDivert {
     fn drop(&mut self) {
-        remove_in_time(|deadline| self.remove(deadline), || self.left());
+        finish_removal(
+            self.record.as_deref(),
+            remove_in_time(|deadline| self.remove(deadline), || self.left()),
+        );
     }
 }
 
 impl IptablesFamily {
+    fn left(&self) -> Option<bool> {
+        let mut shown = Some(false);
+        for table in LINUX_IPTABLES_DIVERT_TABLES {
+            match run_command(&self.save, &linux_iptables_divert_save_args(table), None) {
+                Ok(listing) if linux_iptables_divert_listed(&listing.stdout) => return Some(true),
+                Ok(_) => {}
+                Err(_) => shown = None,
+            }
+        }
+        shown
+    }
     fn find(family: LinuxIptablesFamily) -> Result<Self, String> {
         Ok(Self {
             family,
@@ -357,6 +438,25 @@ fn iptables_program(name: &str) -> Result<PathBuf, String> {
         .map(|directory| Path::new(directory).join(name))
         .find(|path| path.is_file())
         .ok_or_else(|| format!("{name} is not installed: it is in none of {LINUX_IPTABLES_DIRS:?}"))
+}
+
+#[test]
+fn backend_marker_survives_unconfirmed_removal() {
+    let path = std::env::temp_dir().join(format!("netmetrics-backend-{}", std::process::id()));
+    netmetrics_sys::save_divert_state(&path, NFT).unwrap();
+    finish_removal(Some(&path), false);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), NFT);
+    finish_removal(Some(&path), true);
+    assert!(!path.try_exists().unwrap());
+}
+
+#[test]
+fn missing_tools_only_block_a_recorded_backend() {
+    assert!(verify_backend(None, false, false).is_ok());
+    assert!(verify_backend(Some(NFT), false, true).is_err());
+    assert!(verify_backend(Some(IPTABLES), true, false).is_err());
+    assert!(verify_backend(Some(NFT), true, false).is_ok());
+    assert!(verify_backend(Some(""), true, true).is_err());
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -405,12 +505,13 @@ mod tests {
     fn a_removal_that_leaves_rules_behind_stops_at_its_deadline() {
         let started = Instant::now();
         let removals = Cell::new(0);
-        remove_until_gone(
+        let clean = remove_until_gone(
             started + Duration::from_millis(100),
             Duration::from_millis(10),
             |_| removals.set(removals.get() + 1),
             || Some(true),
         );
+        assert!(!clean);
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(removals.get() > 1, "{}", removals.get());
     }
@@ -480,7 +581,7 @@ mod tests {
         divert.install().expect("install");
         std::mem::forget(divert);
 
-        disable();
+        disable(None).expect("remove divert");
         let families = IptablesDivert::find().expect("the iptables programs");
         assert_eq!(families.left(), Some(false));
         assert_eq!(

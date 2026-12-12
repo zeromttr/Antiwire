@@ -43,7 +43,12 @@ pub fn run_apply(data_dir: &Path, version: &str, request_id: &str) -> Result<()>
     let paths = update_paths(data_dir)?;
     with_helper_lock(IfBusy::Fail, || {
         tracing::info!(%version, "apply helper started");
-        antiwire_update::apply::apply(&paths, &version, request_id, &DaemonService::default())?;
+        antiwire_update::apply::apply(
+            &paths,
+            &version,
+            request_id,
+            &RecoveryService::new(data_dir),
+        )?;
         Ok(())
     })
 }
@@ -66,7 +71,7 @@ pub fn run_apply(data_dir: &Path, version: &str, request_id: &str) -> Result<()>
             &paths,
             &version,
             request_id,
-            &DaemonService::default(),
+            &RecoveryService::new(data_dir),
             &SystemPackageInstaller,
         )?;
         Ok(())
@@ -87,7 +92,7 @@ pub fn run_recover(data_dir: &Path) -> Result<()> {
     with_helper_lock(IfBusy::Skip, || {
         antiwire_update::package_apply::recover(
             &paths,
-            &DaemonService::default(),
+            &RecoveryService::new(data_dir),
             &SystemPackageInstaller,
         )?;
         Ok(())
@@ -104,7 +109,7 @@ pub fn run_recover(data_dir: &Path) -> Result<()> {
 pub fn run_recover(data_dir: &Path) -> Result<()> {
     let paths = update_paths(data_dir)?;
     with_helper_lock(IfBusy::Skip, || {
-        antiwire_update::apply::recover(&paths, &DaemonService::default())?;
+        antiwire_update::apply::recover(&paths, &RecoveryService::new(data_dir))?;
         Ok(())
     })
 }
@@ -138,6 +143,46 @@ type DaemonService = antiwire_update::service_control::WindowsDaemonService;
 type DaemonService = antiwire_update::service_control::LaunchdDaemonService;
 #[cfg(target_os = "linux")]
 type DaemonService = antiwire_update::service_control::SystemdDaemonService;
+
+/// Every backup and rollback follows a service stop. Gate the stop result
+/// on DNS recovery so neither can overwrite the only usable record.
+struct RecoveryService<'a> {
+    inner: DaemonService,
+    data_dir: &'a Path,
+}
+
+impl<'a> RecoveryService<'a> {
+    fn new(data_dir: &'a Path) -> Self {
+        Self {
+            inner: DaemonService::default(),
+            data_dir,
+        }
+    }
+}
+
+impl antiwire_update::service_control::DaemonService for RecoveryService<'_> {
+    fn stop(&self, timeout: std::time::Duration) -> Result<(), antiwire_update::UpdateError> {
+        self.inner.stop(timeout)
+    }
+    fn verify_stopped(&self) -> Result<(), antiwire_update::UpdateError> {
+        crate::heal::verify_stopped_dns(self.data_dir).map_err(|error| {
+            antiwire_update::UpdateError::Service(format!("DNS recovery failed: {error:#}"))
+        })
+    }
+    fn image(&self) -> Result<std::path::PathBuf, antiwire_update::UpdateError> {
+        self.inner.image()
+    }
+    fn set_image(&self, exe: &Path, data: &Path) -> Result<(), antiwire_update::UpdateError> {
+        self.inner.set_image(exe, data)
+    }
+    fn start_healthy(
+        &self,
+        timeout: std::time::Duration,
+        settle: std::time::Duration,
+    ) -> Result<(), antiwire_update::UpdateError> {
+        self.inner.start_healthy(timeout, settle)
+    }
+}
 
 /// Lock shared by apply and recover, so the two never run together.
 #[cfg(windows)]

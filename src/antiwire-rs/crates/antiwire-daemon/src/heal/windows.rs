@@ -11,7 +11,7 @@
 
 use std::path::PathBuf;
 
-use antiwire_dns_redirect::{restore_orphaned, OrphanedRedirect, RedirectError};
+use antiwire_dns_redirect::OrphanedRedirect;
 use antiwire_platform::DataPaths;
 use anyhow::Context;
 use tracing::info;
@@ -54,12 +54,7 @@ pub(crate) fn heal_host_state(data_dir: PathBuf) -> anyhow::Result<Healed> {
 /// The store is read on every attempt rather than once: a daemon that ran
 /// between two attempts may have settled or changed the record.
 fn heal_once(paths: &DataPaths) -> anyhow::Result<Option<Healed>> {
-    use antiwire_secrets::WindowsDpapiKeyProvider;
-    use antiwire_store::Store;
-
-    let keystore = WindowsDpapiKeyProvider::new(paths.db_key());
-    let store = Store::open_with_keystore(paths.database(), &keystore).context("open store");
-    match restore_orphaned(store.as_ref().ok(), &paths.root) {
+    match antiwire_runtime::restore_adapter_dns(&paths.root) {
         Ok(OrphanedRedirect::Clean) => {
             info!("heal-host-state: no dirty DNS redirect");
             Ok(Some(Healed::Nothing))
@@ -68,12 +63,10 @@ fn heal_once(paths: &DataPaths) -> anyhow::Result<Option<Healed>> {
             info!("heal-host-state: DNS restore succeeded");
             Ok(Some(Healed::Restored))
         }
-        Err(error) if error.is_retryable() => Ok(None),
-        Err(RedirectError::NoRecord) => Err(match store {
-            // Why the store could not be read says more than that.
-            Err(error) => error,
-            Ok(_) => RedirectError::NoRecord.into(),
-        }),
+        Err(error) if error.is_retryable() => {
+            tracing::warn!(%error,"boot DNS recovery remains pending");
+            Ok(None)
+        }
         Err(error) => Err(anyhow::Error::new(error).context(
             "heal-host-state: DNS redirect recovery did not finish; the record and the boot task are kept",
         )),

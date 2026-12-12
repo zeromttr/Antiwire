@@ -26,7 +26,6 @@ impl Db {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-
         let conn = Connection::open(path)?;
         let tables: i64 = conn.query_row(
             "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'",
@@ -57,6 +56,15 @@ impl Db {
         })
     }
 
+    /// No schema initialization, journal mode changes or file creation.
+    pub(crate) fn open_existing(path: &Path) -> Result<Self> {
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+            reader: None,
+        })
+    }
+
     pub(crate) fn execute_batch(&self, sql: &str) -> Result<()> {
         let conn = self.conn.lock();
         conn.execute_batch(sql)?;
@@ -73,6 +81,17 @@ impl Db {
         let checkpoint = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         conn.pragma_update(None, "busy_timeout", timeout)?;
         checkpoint?;
+        Ok(())
+    }
+
+    pub(crate) fn execute_durable(&self, sql: &str, params: impl rusqlite::Params) -> Result<()> {
+        let conn = self.conn.lock();
+        let previous: i64 = conn.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        let written = conn.execute(sql, params);
+        let reset = conn.pragma_update(None, "synchronous", previous);
+        written?;
+        reset?;
         Ok(())
     }
 

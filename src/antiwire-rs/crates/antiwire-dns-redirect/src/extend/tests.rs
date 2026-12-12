@@ -174,6 +174,34 @@ fn a_failed_persist_changes_nothing_and_retries() {
     assert!(redirect.extension_due_at(far_future()));
 }
 
+#[test]
+fn first_and_extended_redirects_save_the_narrower_applied_snapshot() {
+    for first in [true, false] {
+        let redirect = SharedRedirect::default();
+        if first {
+            redirect.want();
+        } else {
+            redirect.record("wifi".into());
+        }
+        let mut writes = Vec::new();
+        extend_now(
+            &redirect,
+            |snapshot| {
+                writes.push(snapshot.to_owned());
+                Ok(())
+            },
+            |_| Some("wifi+legacy".into()),
+            |plan| {
+                assert_eq!(redirect.snapshot().as_deref(), Some(plan));
+                Some(AppliedRedirect::complete("wifi"))
+            },
+            never_undone,
+        );
+        assert_eq!(writes, ["wifi+legacy", "wifi"]);
+        assert_eq!(redirect.snapshot().as_deref(), Some("wifi"));
+    }
+}
+
 /// A retry that finishes clears the schedule, and a plan with nothing new
 /// re-applies the record without persisting it again.
 #[test]

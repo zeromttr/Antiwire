@@ -32,6 +32,15 @@ pub trait DaemonService {
     /// [`UpdateError::Service`] when it is still running after `timeout`.
     fn stop(&self, timeout: Duration) -> Result<(), UpdateError>;
 
+    /// Verify host recovery before replacing files. Service managers without
+    /// host changes have nothing to verify.
+    ///
+    /// # Errors
+    /// Fails when a stopped daemon still owns unresolved host state.
+    fn verify_stopped(&self) -> Result<(), UpdateError> {
+        Ok(())
+    }
+
     /// The executable the service is configured to run.
     ///
     /// # Errors

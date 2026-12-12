@@ -8,7 +8,6 @@ use tracing::warn;
 
 use super::state::{
     escape_ps_single_quoted, fallback_servers, parse_restore_snapshot, AdapterDnsEntry, AF_IPV6,
-    CLOUDFLARE_IPV4, CLOUDFLARE_IPV6,
 };
 use crate::RedirectCoverage;
 
@@ -120,16 +119,8 @@ fn build_redirect_script(redirect_v6: bool, plan: &str) -> Option<String> {
 /// The adapter is found by its GUID when the entry has one, since a friendly
 /// name can move to a different adapter, whose original is not recorded.
 fn append_redirect_entry(script: &mut String, entry: &AdapterDnsEntry) {
-    let (family, loopback) = if entry.address_family == AF_IPV6 {
-        ("IPv6", "::1")
-    } else {
-        ("IPv4", "127.0.0.1")
-    };
-    let adapter = if entry.interface_guid.is_empty() {
-        ps_single_quoted(&entry.interface_alias)
-    } else {
-        adapter_name_by_guid(&entry.interface_guid)
-    };
+    let (family, loopback) = family_and_loopback(entry);
+    let adapter = alias_expr(entry);
     let _ = write!(
         script,
         "$n = {adapter}; \
@@ -139,15 +130,29 @@ fn append_redirect_entry(script: &mut String, entry: &AdapterDnsEntry) {
     );
 }
 
+fn family_and_loopback(entry: &AdapterDnsEntry) -> (&'static str, &'static str) {
+    if entry.address_family == AF_IPV6 {
+        ("IPv6", "::1")
+    } else {
+        ("IPv4", "127.0.0.1")
+    }
+}
+
 fn build_restore_script(saved_state_json: &str) -> Option<String> {
     let entries = parse_restore_snapshot(saved_state_json)?;
-    if entries.is_empty() {
-        return Some(empty_snapshot_restore_script());
-    }
 
     let mut script = String::from("$fail = 0; ");
     for entry in &entries {
+        let alias = alias_expr(entry);
+        let (family, local) = family_and_loopback(entry);
+        let _ = write!(
+            script,
+            "try {{ $n = {alias}; if (-not $n) {{ $fail++ }} else {{ \
+             $dns = Get-DnsClientServerAddress -InterfaceAlias $n -AddressFamily {family} -ErrorAction Stop; \
+             if (@($dns.ServerAddresses) -contains '{local}') {{ "
+        );
         append_restore_entry(&mut script, entry);
+        script.push_str(" } } } catch { $fail++ }; ");
     }
     append_residual_sweep(&mut script, &entries);
     script.push_str(
@@ -156,28 +161,9 @@ fn build_restore_script(saved_state_json: &str) -> Option<String> {
     Some(script)
 }
 
-fn empty_snapshot_restore_script() -> String {
-    let v6 = CLOUDFLARE_IPV6.replace(',', "','");
-    let v4 = CLOUDFLARE_IPV4.replace(',', "','");
-    format!(
-        "$fail = 0; \
-         $ifs = Get-NetIPInterface | Where-Object {{ $_.InterfaceAlias -ne 'Loopback Pseudo-Interface 1' }}; \
-         foreach ($if in @($ifs)) {{ \
-           if (-not $if -or -not $if.InterfaceAlias) {{ $fail++; continue }}; \
-           $servers = if ($if.AddressFamily -eq 'IPv6' -or [int]$if.AddressFamily -eq 23) {{ @('{v6}') }} else {{ @('{v4}') }}; \
-           try {{ \
-             Set-DnsClientServerAddress -InterfaceAlias $if.InterfaceAlias -ServerAddresses $servers -ErrorAction Stop \
-           }} catch {{ $fail++ }} \
-         }}; \
-         Clear-DnsClientCache -ErrorAction SilentlyContinue; \
-         if ($fail -ne 0) {{ exit 1 }}"
-    )
-}
-
 fn append_restore_entry(script: &mut String, entry: &AdapterDnsEntry) {
-    let alias_expr = alias_expr(entry);
     if entry.dhcp {
-        append_dhcp_restore(script, entry, &alias_expr);
+        append_dhcp_restore(script, entry);
         return;
     }
 
@@ -189,7 +175,7 @@ fn append_restore_entry(script: &mut String, entry: &AdapterDnsEntry) {
         .join(",");
     let _ = write!(
         script,
-        "try {{ Set-DnsClientServerAddress -InterfaceAlias {alias_expr} -ServerAddresses @({addr_array}) -ErrorAction Stop }} catch {{ $fail++ }}; "
+        "try {{ Set-DnsClientServerAddress -InterfaceAlias $n -ServerAddresses @({addr_array}) -ErrorAction Stop }} catch {{ $fail++ }}; "
     );
 }
 
@@ -229,7 +215,7 @@ fn append_residual_sweep(script: &mut String, entries: &[AdapterDnsEntry]) {
     let _ = write!(
         script,
         "$recorded = @({recorded}); \
-         foreach ($d in @(Get-DnsClientServerAddress -ErrorAction SilentlyContinue)) {{ \
+         foreach ($d in @(Get-DnsClientServerAddress -ErrorAction Stop)) {{ \
            if (-not $d -or -not $d.InterfaceAlias -or $d.InterfaceAlias -eq '{LOOPBACK_INTERFACE}') {{ continue }}; \
            $af = [int]$d.AddressFamily; \
            $lo = if ($af -eq {AF_IPV6}) {{ '::1' }} else {{ '127.0.0.1' }}; \
@@ -244,10 +230,10 @@ fn append_residual_sweep(script: &mut String, entries: &[AdapterDnsEntry]) {
 }
 
 fn alias_expr(entry: &AdapterDnsEntry) -> String {
-    if entry.interface_alias.is_empty() {
-        adapter_name_by_guid(&entry.interface_guid)
-    } else {
+    if entry.interface_guid.is_empty() {
         ps_single_quoted(&entry.interface_alias)
+    } else {
+        adapter_name_by_guid(&entry.interface_guid)
     }
 }
 
@@ -264,24 +250,16 @@ fn ps_single_quoted(value: &str) -> String {
     format!("'{}'", escape_ps_single_quoted(value))
 }
 
-fn append_dhcp_restore(script: &mut String, entry: &AdapterDnsEntry, alias_expr: &str) {
+fn append_dhcp_restore(script: &mut String, entry: &AdapterDnsEntry) {
     let netsh_family = if entry.address_family == AF_IPV6 {
         "ipv6"
     } else {
         "ipv4"
     };
-    if entry.interface_alias.is_empty() {
-        let _ = write!(
-            script,
-            "$n = {alias_expr}; if ($n) {{ try {{ netsh interface {netsh_family} set dnsservers name=\"$n\" source=dhcp >$null; if ($LASTEXITCODE -ne 0) {{ $fail++ }} }} catch {{ $fail++ }} }} else {{ $fail++ }}; "
-        );
-    } else {
-        let escaped = escape_ps_single_quoted(&entry.interface_alias);
-        let _ = write!(
-            script,
-            "try {{ netsh interface {netsh_family} set dnsservers name='{escaped}' source=dhcp >$null; if ($LASTEXITCODE -ne 0) {{ $fail++ }} }} catch {{ $fail++ }}; "
-        );
-    }
+    let _ = write!(
+        script,
+        r#"try {{ netsh interface {netsh_family} set dnsservers name="$n" source=dhcp >$null; if ($LASTEXITCODE -ne 0) {{ $fail++ }} }} catch {{ $fail++ }}; "#
+    );
 }
 
 fn execute_with_output(command: &str) -> Option<String> {
@@ -393,8 +371,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_snapshot_restore_script_detects_numeric_ipv6_family() {
+    fn empty_snapshot_only_resets_residual_loopback() {
         let script = build_restore_script("[]").expect("empty snapshot is restorable");
+        assert!(script.contains("-notcontains $lo"));
+        assert!(!script.contains("Set-DnsClientServerAddress"));
         assert!(
             script.contains("-eq 23"),
             "Get-NetIPInterface.AddressFamily may be 23 rather than 'IPv6'"

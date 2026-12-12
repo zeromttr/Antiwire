@@ -74,6 +74,7 @@ pub fn apply(
     state.store(&state_path)?;
     tracing::info!(%version, "swapping the daemon service to the new version");
 
+    prepare_change(paths, &mut state, service)?;
     match swap(paths, version, service) {
         Ok(()) => commit(paths, &mut state, version, &current),
         Err(cause) => {
@@ -120,6 +121,57 @@ pub fn recover(paths: &UpdatePaths, service: &dyn DaemonService) -> Result<(), U
     )
 }
 
+/// At this point the configured image and database are still the original
+/// pair. A failed verification must not enter the destructive rollback path.
+pub(crate) fn prepare_change(
+    paths: &UpdatePaths,
+    state: &mut InstallState,
+    service: &dyn DaemonService,
+) -> Result<(), UpdateError> {
+    service
+        .stop(STOP_TIMEOUT)
+        .inspect_err(|error| record_reason_before_restart(paths, state, error, &[]))?;
+    if let Err(error) = service.verify_stopped() {
+        record_reason_before_restart(paths, state, &error, &[]);
+        let mut failures = Vec::new();
+        restart_in_place(service, &mut failures);
+        if let Err(problem) = finish_rollback(paths, state, &error, failures) {
+            tracing::error!(%problem,"could not resume the original service");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn restart_in_place(service: &dyn DaemonService, failures: &mut Vec<String>) {
+    record(
+        failures,
+        "could not restart the configured daemon",
+        service.start_healthy(START_TIMEOUT, SETTLE_TIME),
+    );
+}
+
+/// A blocked rollback keeps its backup and pending phase. Only restart the
+/// currently configured image, which still matches the live database.
+pub(crate) fn stop_for_rollback(service: &dyn DaemonService, failures: &mut Vec<String>) -> bool {
+    if !record(
+        failures,
+        "the service could not be stopped for rollback",
+        service.stop(STOP_TIMEOUT),
+    ) {
+        return false;
+    }
+    if !record(
+        failures,
+        "host recovery blocked rollback",
+        service.verify_stopped(),
+    ) {
+        restart_in_place(service, failures);
+        return false;
+    }
+    true
+}
+
 /// The steps between the request and the health check. Any error here means
 /// the swap must roll back.
 fn swap(
@@ -127,7 +179,6 @@ fn swap(
     version: &Version,
     service: &dyn DaemonService,
 ) -> Result<(), UpdateError> {
-    service.stop(STOP_TIMEOUT)?;
     backup_database(paths, version)?;
     service.set_image(&paths.daemon_exe(version), paths.data_dir())?;
     service.start_healthy(START_TIMEOUT, SETTLE_TIME)
@@ -286,12 +337,7 @@ fn roll_back(
     cause: &UpdateError,
 ) -> Result<(), UpdateError> {
     let mut failures = Vec::new();
-    let stopped = record(
-        &mut failures,
-        "the service could not be stopped for rollback",
-        service.stop(STOP_TIMEOUT),
-    );
-    if stopped {
+    if stop_for_rollback(service, &mut failures) {
         restore_backup(paths, version, &mut failures);
         record(
             &mut failures,
@@ -324,7 +370,7 @@ pub(crate) fn record_reason_before_restart(
     }
 }
 
-/// Ends a rollback: clears `pending` and records why the install failed, with
+/// Ends a rollback, clearing the pending phase only on success. Records
 /// every rollback step in `failures`.
 ///
 /// # Errors
@@ -336,7 +382,9 @@ pub(crate) fn finish_rollback(
     cause: &UpdateError,
     mut failures: Vec<String>,
 ) -> Result<(), UpdateError> {
-    state.pending = None;
+    if failures.is_empty() {
+        state.pending = None;
+    }
     if let Err(error) = store_reason(paths, state, cause, &failures) {
         failures.push(format!("the failure could not be recorded: {error}"));
     }
@@ -597,6 +645,7 @@ mod tests {
         data_dir: PathBuf,
         image: RefCell<PathBuf>,
         failing: Option<PathBuf>,
+        verification_fails: bool,
         calls: RefCell<Vec<Call>>,
         state_path: PathBuf,
         /// The install state each started daemon read, as a daemon reads it
@@ -611,6 +660,7 @@ mod tests {
                 state_path: paths.install_state(),
                 image: RefCell::new(paths.daemon_exe(running)),
                 failing: None,
+                verification_fails: false,
                 calls: RefCell::new(Vec::new()),
                 read_at_start: RefCell::new(Vec::new()),
             }
@@ -620,6 +670,13 @@ mod tests {
     impl DaemonService for FakeDaemonService {
         fn stop(&self, _timeout: Duration) -> Result<(), UpdateError> {
             self.calls.borrow_mut().push(Call::Stop);
+            Ok(())
+        }
+
+        fn verify_stopped(&self) -> Result<(), UpdateError> {
+            if self.verification_fails {
+                return Err(UpdateError::Service("DNS recovery blocked".into()));
+            }
             Ok(())
         }
 
@@ -846,6 +903,43 @@ mod tests {
 
         assert!(matches!(error, UpdateError::NoRequest));
         assert!(service.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn blocked_verification_restarts_without_replacing_the_database() {
+        let fx = fixture();
+        let paths = &fx.paths;
+        let service = FakeDaemonService {
+            verification_fails: true,
+            ..FakeDaemonService::new(paths, &old())
+        };
+        let mut state = InstallState {
+            current: Some(old()),
+            previous: None,
+            pending: Some(pending(ApplyPhase::Requested)),
+            last_error: None,
+        };
+        save(paths, &state);
+        assert!(apply(paths, &new(), "req-1", &service).is_err());
+        assert_eq!(
+            *service.calls.borrow(),
+            [Call::Stop, Call::Start(paths.daemon_exe(&old()))]
+        );
+        assert!(InstallState::load(&paths.install_state())
+            .unwrap()
+            .pending
+            .is_none());
+        state.pending = Some(pending(ApplyPhase::Swapping));
+        save(paths, &state);
+        backup_database(paths, &new()).unwrap();
+        fs::write(paths.data_dir().join(DB), b"live").unwrap();
+        assert!(recover(paths, &service).is_err());
+        assert!(InstallState::load(&paths.install_state())
+            .unwrap()
+            .pending
+            .is_some());
+        assert!(paths.db_backup(&new()).exists());
+        assert_eq!(fs::read(paths.data_dir().join(DB)).unwrap(), b"live");
     }
 
     #[test]

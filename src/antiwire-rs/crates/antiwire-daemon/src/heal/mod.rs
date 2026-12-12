@@ -28,6 +28,37 @@ pub(crate) const RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(8),
 ];
 
+/// A reaper may still own the lock after the service manager reports a stop.
+/// Neither a busy lock nor a failed restore permits removing recovery state.
+pub(crate) fn verify_stopped_dns(data_dir: &Path) -> Result<()> {
+    verify_with(
+        || crate::process_lock::while_no_daemon(|| antiwire_runtime::restore_stopped_dns(data_dir)),
+        std::thread::sleep,
+    )
+}
+
+fn verify_with(
+    mut attempt: impl FnMut() -> Result<Option<Result<()>>>,
+    sleep: impl FnMut(Duration),
+) -> Result<()> {
+    let mut last = None;
+    let done = retry(
+        || {
+            match attempt()? {
+                Some(Ok(())) => return Ok(Some(Healed::Restored)),
+                Some(Err(error)) => last = Some(error),
+                None => last = Some(anyhow::anyhow!("daemon or reaper still owns the host")),
+            }
+            Ok(None)
+        },
+        sleep,
+    )?;
+    if done.is_none() {
+        return Err(last.unwrap_or_else(|| anyhow::anyhow!("DNS recovery not confirmed")));
+    }
+    Ok(())
+}
+
 /// How a heal ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Healed {
@@ -105,7 +136,8 @@ fn heal_orphaned(
                 })
             } else {
                 info!(
-                    dns = pending.dns,
+                    divert = pending.divert,
+                    dns = ?pending.dns,
                     firewall = pending.firewall,
                     "heal-host-state: retrying the revert"
                 );
@@ -114,6 +146,9 @@ fn heal_orphaned(
             Ok(match now {
                 None => Some(Healed::HandedOver),
                 Some(now) if !now.any() => Some(Healed::Restored),
+                Some(now) if !now.retryable() => anyhow::bail!(
+                    "automatic DNS recovery blocked, check the database and redirect journal"
+                ),
                 Some(now) => {
                     pending = now;
                     None
@@ -126,7 +161,10 @@ fn heal_orphaned(
     if let Some(healed) = healed {
         return Ok(healed);
     }
-    if pending.dns {
+    if pending.divert {
+        anyhow::bail!("port 53 diversion could not be removed");
+    }
+    if pending.dns.is_some() {
         anyhow::bail!("adapter DNS could not be restored; the next daemon start retries");
     }
     anyhow::bail!("firewall rules could not be removed; the next daemon start clears them")
@@ -173,12 +211,14 @@ mod tests {
     use antiwire_runtime::{OrphanedPending, OrphanedRevert};
 
     const DNS: OrphanedPending = OrphanedPending {
-        dns: true,
+        dns: Some(antiwire_runtime::PendingDns::Retry),
         firewall: false,
+        divert: false,
     };
     const NOTHING: OrphanedPending = OrphanedPending {
-        dns: false,
+        dns: None,
         firewall: false,
+        divert: false,
     };
 
     #[expect(
@@ -269,6 +309,43 @@ mod tests {
             |_| panic!("no wait"),
         );
         assert_eq!(healed.ok(), Some(Healed::HandedOver));
+    }
+
+    #[test]
+    fn removal_requires_the_lock_and_confirmed_recovery() {
+        assert!(verify_with(|| Ok(None), |_| {}).is_err());
+        assert!(verify_with(
+            || Ok(Some(Err(anyhow::anyhow!("still redirected")))),
+            |_| {}
+        )
+        .is_err());
+        let mut attempts = 0;
+        verify_with(
+            || {
+                attempts += 1;
+                Ok((attempts == 2).then_some(Ok(())))
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+
+    #[test]
+    fn a_divert_failure_alone_requires_recovery() {
+        let pending = OrphanedPending {
+            divert: true,
+            ..NOTHING
+        };
+        let healed = heal_orphaned(
+            || reverted(pending),
+            |retry| {
+                assert_eq!(retry, pending);
+                Ok(Some(NOTHING))
+            },
+            |_| {},
+        );
+        assert_eq!(healed.ok(), Some(Healed::Restored));
     }
 
     #[test]

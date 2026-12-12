@@ -1029,12 +1029,45 @@ fn settings_saves_never_touch_the_dns_redirect_record() {
 }
 
 #[test]
+fn recovery_can_read_an_older_schema_without_migrating_it() {
+    let file = NamedTempFile::new().unwrap();
+    let conn = rusqlite::Connection::open(file.path()).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE dns_redirect(id INTEGER PRIMARY KEY, snapshot TEXT);
+        INSERT INTO dns_redirect VALUES(1,'vpn');
+        CREATE TABLE daemon_settings(id INTEGER PRIMARY KEY,persist_rules_offline INTEGER);
+        INSERT INTO daemon_settings VALUES(1,1);",
+    )
+    .unwrap();
+    let recovery = Store::open_for_recovery(file.path()).unwrap();
+    assert!(recovery.persist_rules_offline().unwrap());
+    assert_eq!(recovery.get_dns_redirect().unwrap().as_deref(), Some("vpn"));
+    recovery.clear_dns_redirect().unwrap();
+    assert_eq!(recovery.get_dns_redirect().unwrap(), None);
+    let tables: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE type='table'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tables, 2);
+}
+
+#[test]
 fn the_dns_redirect_record_is_replaced_and_cleared() {
     let (_file, store) = temp_store();
     assert_eq!(store.get_dns_redirect().expect("nothing recorded"), None);
 
-    store.set_dns_redirect("wifi").expect("record");
+    // Simulate a journal written before the clock moved backwards.
+    let future = 4_000_000_000_000_000_000;
+    let first = store.save_dns_redirect("wifi", future).unwrap();
+    assert_eq!(first, future + 1);
     store.set_dns_redirect("wifi+vpn").expect("replace");
+    assert_eq!(
+        store.dns_redirect_record().unwrap(),
+        Some((first + 1, "wifi+vpn".into()))
+    );
     assert_eq!(
         store.get_dns_redirect().expect("record").as_deref(),
         Some("wifi+vpn")

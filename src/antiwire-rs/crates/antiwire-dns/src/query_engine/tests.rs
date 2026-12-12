@@ -584,36 +584,51 @@ fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
     engine.set_hint_sink(hints.clone());
     let message = hint_answer(std::net::Ipv4Addr::new(192, 0, 2, 1), 60);
     let answer = ResponseCache::entry_from_message(&message, false).expect("entry");
-    let serve = || {
+    let served = answer.clone().serve_at(answer.cached_at);
+    let serve = |domain: &str| {
         engine.note_client_hint(
             Some(QueryClient::scanned_here(hint_context())),
-            "hint.example",
-            &answer.clone().serve_at(Instant::now()),
+            domain,
+            &served,
         );
     };
-    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-    let held = engine.owner_worker.submit(Box::new(move || {
-        let _ = release_rx.recv_timeout(Duration::from_secs(5));
-    }));
-    assert!(held.is_ok(), "the attribution worker takes the job");
-
-    serve();
+    let (started, first) = engine.owner_worker.queue_gate();
+    started
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker started");
+    let (next, second) = engine.owner_worker.queue_gate();
+    serve("queued.example");
     assert!(
         hints.0.lock().is_empty(),
         "the hint waits for the attribution worker"
     );
 
     while engine.owner_worker.submit(Box::new(|| {})).is_ok() {}
-    serve();
+    // A refusal only describes that submission. Taking the next job
+    // frees exactly one slot, even though that job is still blocked.
+    first.send(()).unwrap();
+    next.recv_timeout(Duration::from_secs(5))
+        .expect("one slot freed");
+    serve("accepted.example");
+    assert!(hints.0.lock().is_empty(), "the open slot took the hint");
+    serve("full.example");
     assert_eq!(
         &*hints.0.lock(),
-        &[(0, "hint.example".to_owned(), 60_000)],
+        &[(0, "full.example".to_owned(), 60_000)],
         "a full queue records the hint at once, without an owner"
     );
 
-    release_tx.send(()).expect("the worker is waiting");
+    second.send(()).expect("the worker is waiting");
     settle_hints(&engine);
-    assert_eq!(hints.0.lock().len(), 2, "the queued hint is recorded too");
+    let recorded = hints.0.lock();
+    let domains: Vec<_> = recorded
+        .iter()
+        .map(|(_, domain, _)| domain.as_str())
+        .collect();
+    assert_eq!(
+        domains,
+        ["full.example", "queued.example", "accepted.example"]
+    );
 }
 
 #[test]

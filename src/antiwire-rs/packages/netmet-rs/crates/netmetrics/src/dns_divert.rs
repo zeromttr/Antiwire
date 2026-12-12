@@ -15,12 +15,9 @@
 //! later process needs to finish removing a divert that this one leaves behind. This library
 //! chooses no directory of its own, and reads no environment variable to find one.
 //!
-//! Only macOS keeps anything there today: the token of the pf reference the divert holds
-//! (`pfctl -E`), in the file `pf-enable-token`, for as long as it holds it. A process that
-//! ends without dropping its divert leaves pf enabled on that reference, and
-//! [`clear_leftover`], given the same directory, releases it. The directory must exist, or
-//! nothing is recorded. Name one that only root can write to: what the file holds is
-//! released with `pfctl -X`, and only a decimal token is taken from it.
+//! Linux records the selected backend so cleanup can detect missing tools.
+//! macOS records the pf reference token for release by a later process.
+//! On both platforms supply an existing directory writable only by root.
 //!
 //! Every platform refuses a path that is not absolute, so that a mistake shows wherever it
 //! is made.
@@ -103,9 +100,9 @@ pub fn start(
 ) -> Result<DnsDivert, String> {
     clear_leftover(state_directory)?;
     let report: netmetrics_core::DivertReport = Box::new(report);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     let inner = platform::install_dns_divert(report)?;
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     let inner = platform::install_dns_divert(state_directory, report)?;
     Ok(DnsDivert { _inner: inner })
 }
@@ -132,14 +129,12 @@ pub fn exempt_socket(socket: &impl std::os::fd::AsFd) -> std::io::Result<()> {
 ///
 /// # Errors
 ///
-/// When `state_directory` is not an absolute path. The rules are removed all the same; what
+/// When cleanup fails or the state directory is relative. For a relative path, what
 /// is left then is a pf reference recorded on macOS, which is not looked for.
 pub fn clear_leftover(state_directory: &Path) -> Result<(), String> {
     let checked = netmetrics_sys::require_absolute(state_directory, STATE_DIRECTORY);
-    #[cfg(target_os = "linux")]
-    platform::clear_dns_divert();
-    #[cfg(target_os = "macos")]
-    platform::clear_dns_divert(checked.is_ok().then_some(state_directory));
+    #[cfg(unix)]
+    platform::clear_dns_divert(checked.is_ok().then_some(state_directory))?;
     checked
 }
 

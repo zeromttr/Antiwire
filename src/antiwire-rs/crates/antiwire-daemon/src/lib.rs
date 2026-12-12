@@ -30,6 +30,9 @@ fn run_oneshot(cli: &Cli, data_dir: &Path) -> Option<Result<()>> {
     if let Some(result) = run_update_helper(cli, data_dir) {
         return Some(result);
     }
+    if cli.verify_stopped_dns {
+        return Some(heal::verify_stopped_dns(data_dir));
+    }
     if cli.heal_host_state {
         return Some(heal::heal_host_state(data_dir));
     }

@@ -12,6 +12,15 @@ use crate::models::{bool_to_i64, format_timestamp, i64_to_bool, DaemonSetting};
 use crate::store::get_timestamp;
 
 impl crate::store::Store {
+    /// Recovery needs no secrets or version-specific settings.
+    pub fn persist_rules_offline(&self) -> Result<bool> {
+        self.db.query_row(
+            "SELECT persist_rules_offline FROM daemon_settings WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     /// Returns the singleton daemon settings row (`id = 1`).
     pub fn get_settings(&self) -> Result<DaemonSetting> {
         let mut settings = self

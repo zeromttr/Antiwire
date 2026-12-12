@@ -29,15 +29,8 @@ pub(crate) fn redirect_capturing(
 /// refuses the redirect rather than persisting an empty snapshot that restore
 /// would later apply.
 ///
-/// A prior snapshot, even a persisted `"[]"`, is never replaced: adapters it
-/// covers may already point at `127.0.0.1` / `::1`, and recapturing them would
-/// record that loopback as the "original". `add_new` instead adds what the
-/// current capture holds for adapters the prior does not cover.
-///
-/// `None` whenever the capture fails, even with a prior snapshot. Applying
-/// the prior alone would be safe, since [`apply_redirect`] changes only what
-/// a plan records, but it would hide that adapters added since were neither
-/// recorded nor redirected. `None` tells the caller to try again later.
+/// Keep originals for families still on loopback. Merge new services and
+/// external changes before reapplying. Failed capture defers the redirect.
 #[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn plan_redirect(
     prior_saved_json: &str,

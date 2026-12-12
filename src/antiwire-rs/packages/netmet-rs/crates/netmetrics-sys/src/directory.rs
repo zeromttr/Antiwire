@@ -1,6 +1,38 @@
 //! The check on a directory that the application names for netmet to keep files in.
 
+use std::fs::{self, File};
+use std::io::{self, Write as _};
 use std::path::Path;
+
+/// Create a new recovery record before installing a divert.
+///
+/// # Errors
+/// Reports an existing record or a failed write or sync.
+pub fn save_divert_state(path: &Path, value: &str) -> Result<(), String> {
+    let persist = || -> io::Result<()> {
+        let mut file = File::create_new(path)?;
+        file.write_all(value.as_bytes())?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            File::open(dir)?.sync_all()?;
+        }
+        Ok(())
+    };
+    persist().map_err(|e| format!("could not persist {}: {e}", path.display()))
+}
+
+/// Remove a recovery record after confirmed cleanup.
+///
+/// # Errors
+/// Reports any failure except an already absent file.
+pub fn remove_divert_state(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("could not remove {}: {e}", path.display())),
+    }
+}
 
 /// Refuses `directory` unless its path is absolute. `role` names the directory in the error.
 ///

@@ -406,6 +406,11 @@ impl DnsInterceptor {
         // back is restored again, harmlessly, at the next start.
         if let Err(error) = self.redirect.restore().await {
             if !error.dns_restored() {
+                if !error.is_retryable() {
+                    return Err(DnsError::Runtime(format!(
+                        "DNS recovery requires attention: {error}"
+                    )));
+                }
                 if !self.is_running() {
                     self.redirect.keep_restoring();
                     return Err(DnsError::Runtime(
