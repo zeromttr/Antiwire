@@ -9,7 +9,10 @@ export function rulesToDto(r: RulesResponse) {
 
 /** Which kinds of rule the daemon's firewall can enforce on this system. */
 export function ruleSupportToDto(r: RulesResponse) {
-  return { applicationRules: !r.applicationRulesUnsupported };
+  return {
+    applicationRules: !r.applicationRulesUnsupported,
+    enforcementWarning: r.enforcementWarning ?? '',
+  };
 }
 
 /** A country block as the UI sees it: one row, with a count rather than the networks themselves. */

@@ -223,3 +223,28 @@ fn a_move_that_cannot_be_undone_is_reported() {
         "the saved row is put back even though the firewall could not be"
     );
 }
+
+#[test]
+fn moving_a_rejected_app_restores_only_the_rule_that_was_installed() {
+    let h = harness();
+    let moved = h.service.add_rule(&app(V1, Verdict::Block)).unwrap();
+    let other = h
+        .service
+        .add_rule(&app(r"C:\other.exe", Verdict::Block))
+        .unwrap();
+    h.firewall.fail(2, is_add);
+    h.service.install_saved_rules().unwrap();
+    h.service.retarget_app_rules(V1, V2, true).unwrap();
+    assert!(h.engine.read().rule(moved.id).is_some());
+    assert!(h.engine.read().rule(other.id).is_none());
+    h.firewall.clear();
+    h.service.check_enforcement(None);
+    assert_eq!(
+        h.firewall
+            .applied()
+            .iter()
+            .map(EnforcementOp::rule_id)
+            .collect::<Vec<_>>(),
+        [Some(other.id)]
+    );
+}

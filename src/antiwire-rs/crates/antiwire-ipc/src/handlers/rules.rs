@@ -31,6 +31,7 @@ impl RulesApi {
                 .iter()
                 .map(country_summary_to_proto)
                 .collect(),
+            enforcement_warning: listing.enforcement_warning,
             application_rules_unsupported: !antiwire_enforce::APPLICATION_RULES_SUPPORTED,
         }))
     }

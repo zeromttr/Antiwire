@@ -171,6 +171,7 @@ export interface RulesResponse {
   countryRules: CountryRuleSummary[];
   /** Set by a daemon whose firewall cannot enforce a rule on an application. */
   applicationRulesUnsupported: boolean;
+  enforcementWarning?: string;
 }
 
 export interface AiDecisionsRequest {

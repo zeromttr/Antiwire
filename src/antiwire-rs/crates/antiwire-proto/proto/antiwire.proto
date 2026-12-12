@@ -572,6 +572,8 @@ message RulesResponse {
   // Windows firewall can. AddRule then refuses one, so the client offers none. Stated as
   // the exception so that a daemon from before this field reads as able to.
   bool application_rules_unsupported = 3;
+  // Empty when the daemon knows of no gaps in packet enforcement.
+  string enforcement_warning = 4;
 }
 
 message ActionResponse {

@@ -4,13 +4,14 @@ use ahash::AHashMap;
 use ipnet::IpNet;
 use prefix_trie::joint::JointPrefixMap;
 
-use crate::rule::{RuleSnapshot, Verdict};
+use crate::rule::{RuleDirection, RuleSnapshot, Verdict};
 
 /// Compact value stored per network in the IP trie.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct IpRuleEntry {
     pub(crate) id: i32,
     pub(crate) verdict: Verdict,
+    pub(crate) direction: RuleDirection,
 }
 
 pub(crate) fn upsert_keyed_rule<K: Eq + Hash>(

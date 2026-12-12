@@ -36,6 +36,13 @@
   margin-left: auto;
 }
 
+.warning {
+  margin: 10px 0 0;
+  color: var(--warn);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
 .tabs {
   flex: none;
   margin: 10px 0 14px;

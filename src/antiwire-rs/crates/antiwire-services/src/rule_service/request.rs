@@ -57,6 +57,8 @@ pub struct CountryRuleSummary {
 /// Every saved rule, read at one moment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RuleListing {
+    /// Current coverage limitations, empty when none are known.
+    pub enforcement_warning: String,
     /// Rules on one application, address, or domain, oldest first.
     pub rules: Vec<FirewallRule>,
     /// Country blocks, oldest first.

@@ -122,3 +122,57 @@ fn rules_a_previous_run_left_behind_are_cleared_before_installing() {
         .expect("startup installs the saved rules");
     assert!(clear < first_apply, "{events:?}");
 }
+
+#[tokio::test]
+async fn startup_reports_cleanup_and_rejection_then_retries_only_missing_rules() {
+    let mut h = harness();
+    for ip in ["203.0.113.1", "203.0.113.2"] {
+        h.store
+            .insert_rule(&saved_rule(RuleTargetKind::Ip, ip))
+            .unwrap();
+    }
+    h.firewall.state.lock().fail_cleanup = true;
+    h.firewall.fail(1, super::is_add);
+    h.service.install_saved_rules().unwrap();
+    let alert = h.alerts.recv().await.unwrap();
+    assert!(alert.message.contains("cleanup failed"));
+    assert!(alert.message.contains("not enforced"));
+    assert_eq!(h.service.list().unwrap().enforcement_warning, alert.message);
+    assert_eq!(h.engine.read().rule_count(), 1);
+    h.firewall.clear();
+    h.service.check_enforcement(None);
+    assert_eq!(h.firewall.applied().len(), 1);
+    assert_eq!(h.engine.read().rule_count(), 2);
+    assert_eq!(h.service.list().unwrap().enforcement_warning, "");
+    assert!(h.alerts.recv().await.unwrap().title.contains("restored"));
+    h.firewall.clear();
+    h.service.check_enforcement(None);
+    assert_eq!(h.firewall.applied(), Vec::<EnforcementOp>::new());
+}
+
+#[test]
+fn deleting_a_rejected_rule_cancels_its_retry() {
+    let h = harness();
+    let saved = h
+        .service
+        .add_rule(&rule(TargetType::Ip, "192.0.2.4", Verdict::Block))
+        .unwrap();
+    h.firewall.fail(1, super::is_add);
+    h.service.install_saved_rules().unwrap();
+    h.service
+        .remove_rule(&crate::rule_service::RuleSelector::Id(saved.id))
+        .unwrap();
+    h.firewall.clear();
+    h.service.check_enforcement(None);
+    assert_eq!(h.firewall.applied(), Vec::<EnforcementOp>::new());
+    assert_eq!(h.engine.read().rule_count(), 0);
+}
+
+#[tokio::test]
+async fn idle_repair_reports_native_changes() {
+    let mut h = harness();
+    h.firewall.state.lock().repairs = 2;
+    h.service.check_enforcement(None);
+    let alert = h.alerts.recv().await.unwrap();
+    assert!(alert.message.contains("2 managed"));
+}

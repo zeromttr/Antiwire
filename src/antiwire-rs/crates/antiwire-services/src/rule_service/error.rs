@@ -42,6 +42,7 @@ impl RuleServiceError {
     pub fn is_inconsistent(&self) -> bool {
         match self {
             Self::Inconsistent { .. } => true,
+            Self::Enforce(error) => error.is_inconsistent(),
             Self::Several(errors) => errors.iter().any(Self::is_inconsistent),
             _ => false,
         }

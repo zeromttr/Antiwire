@@ -52,7 +52,17 @@ impl<'a> RuleChange<'a> {
         };
         match steps(&mut change) {
             Ok(value) => Ok(value),
-            Err(error) => Err(change.undo_all(error)),
+            Err(error) => {
+                let service = change.service;
+                let failure = change.undo_all(error);
+                if failure.is_inconsistent() {
+                    service.report_rollback_failure(matches!(
+                        failure,
+                        RuleServiceError::Inconsistent { .. }
+                    ));
+                }
+                Err(failure)
+            }
         }
     }
 
@@ -87,7 +97,10 @@ impl<'a> RuleChange<'a> {
     /// so it needs no undo. A row already gone counts as deleted.
     pub(super) fn delete_row(&mut self, id: i32) -> Result<()> {
         match self.service.store.delete_rule(id) {
-            Ok(()) | Err(StoreError::RuleNotFound(_)) => Ok(()),
+            Ok(()) | Err(StoreError::RuleNotFound(_)) => {
+                self.service.clear_pending(id);
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }

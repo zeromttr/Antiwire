@@ -49,6 +49,19 @@ pub trait FirewallFilter: Send {
         Ok(())
     }
 
+    /// Reconcile the last committed set and count repaired native rules.
+    fn check_rules(&mut self) -> Result<usize> {
+        Ok(0)
+    }
+
+    fn supports_ipv6(&self) -> bool {
+        true
+    }
+
+    fn persistence_requires_restart(&self) -> bool {
+        false
+    }
+
     /// Drains managed rules that drifted out of recognition.
     ///
     /// Returns the native names of rules still carrying our ownership grouping

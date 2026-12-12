@@ -28,6 +28,9 @@ struct FakeFirewall {
 #[derive(Default)]
 struct FirewallState {
     started: bool,
+    fail_cleanup: bool,
+    ipv4_only: bool,
+    repairs: usize,
     /// Ops the firewall accepted, in order. A failed op is not here.
     applied: Vec<EnforcementOp>,
     /// Lifecycle calls and applies, in order.
@@ -113,8 +116,19 @@ impl FirewallFilter for FakeFilter {
     }
 
     fn remove_all_managed(&mut self) -> antiwire_enforce::Result<()> {
-        self.0.state.lock().events.push("remove_all_managed");
+        let mut state = self.0.state.lock();
+        state.events.push("remove_all_managed");
+        if state.fail_cleanup {
+            return Err(EnforceError::InvalidOp("cleanup failed".into()));
+        }
         Ok(())
+    }
+
+    fn supports_ipv6(&self) -> bool {
+        !self.0.state.lock().ipv4_only
+    }
+    fn check_rules(&mut self) -> antiwire_enforce::Result<usize> {
+        Ok(std::mem::take(&mut self.0.state.lock().repairs))
     }
 
     fn take_drift(&mut self) -> antiwire_enforce::Result<Vec<String>> {

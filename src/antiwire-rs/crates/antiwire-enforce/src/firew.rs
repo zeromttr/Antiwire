@@ -2,20 +2,23 @@ use std::collections::HashMap;
 
 use antiwire_policy::EnforcementOp;
 use firew_rs::{
-    BulkOperation, BulkOutcome, BulkRequest, BulkUpdate, ErrorKind, Firewall, Rule, RuleFilter,
-    RuleId, RuleKey,
+    BulkExecution, BulkOperation, BulkOutcome, BulkRequest, BulkUpdate, ErrorKind, Firewall,
+    ReconcileStatus, Rule, RuleFilter, RuleKey,
 };
 
 use crate::country::BackendCaps;
 use crate::filter::FirewallFilter;
+use crate::mapping::DOH_KEY_PREFIX;
 use crate::mapping::{apply_country_op, apply_op, op_rule_keys};
-use crate::mapping::{country_key_prefix, DOH_KEY_PREFIX};
 use crate::{EnforceError, Result, MANAGER_PREFIX};
 
 /// [`FirewallFilter`] backed by [`firew_rs::Firewall`] on all supported platforms.
 pub(crate) struct FirewFilter {
     firewall: Option<Firewall>,
-    installed: HashMap<String, InstalledRule>,
+    /// Last fully committed rules, even if native rollback needs another attempt.
+    installed: HashMap<String, Rule>,
+    owns_namespace: bool,
+    needs_repair: bool,
     doh_rule_keys: Vec<String>,
     /// Keys installed for each country rule id.
     ///
@@ -27,12 +30,6 @@ pub(crate) struct FirewFilter {
     /// The open backend's rules go when this process ends, so it cannot
     /// leave them installed on a stop. See [`open_backend`].
     rules_end_with_process: bool,
-}
-
-#[derive(Clone)]
-struct InstalledRule {
-    id: RuleId,
-    rule: Rule,
 }
 
 impl Default for FirewFilter {
@@ -47,6 +44,8 @@ impl FirewFilter {
         Self {
             firewall: None,
             installed: HashMap::new(),
+            owns_namespace: false,
+            needs_repair: false,
             doh_rule_keys: Vec::new(),
             country_rule_keys: HashMap::new(),
             caps: BackendCaps::default(),
@@ -96,340 +95,130 @@ impl FirewFilter {
             )));
         }
 
-        let previous_keys = self
+        let old = self
             .country_rule_keys
             .get(&rule_id)
             .cloned()
             .unwrap_or_default();
-        let mut to_update = Vec::new();
-        let mut to_create = Vec::new();
+        let keys = self.replace(&old, rules)?;
+        self.country_rule_keys.insert(rule_id, keys);
+        Ok(())
+    }
+
+    /// Make additions before retiring old chunks. Publish tracking only after both
+    /// batches succeed. Sequential backends can partially apply even one batch.
+    fn replace(&mut self, old: &[String], rules: Vec<(String, Rule)>) -> Result<Vec<String>> {
+        self.replace_with(
+            old,
+            rules,
+            |filter, request| {
+                let firewall = filter.firewall.as_mut().ok_or(EnforceError::NotStarted)?;
+                Ok(firewall.execute_bulk(request)?)
+            },
+            Self::repair,
+        )
+    }
+
+    fn replace_with(
+        &mut self,
+        old: &[String],
+        rules: Vec<(String, Rule)>,
+        mut execute: impl FnMut(&mut Self, &BulkRequest) -> Result<BulkExecution>,
+        restore: impl FnOnce(&mut Self) -> Result<usize>,
+    ) -> Result<Vec<String>> {
+        let mut create = Vec::new();
+        let mut update = Vec::new();
         for (key, rule) in &rules {
-            if previous_keys.contains(key) || self.installed.contains_key(key) {
-                to_update.push(BulkUpdate {
+            match self.installed.get(key) {
+                Some(previous) if is_installed_as(previous, rule) => {}
+                Some(_) => update.push(BulkUpdate {
                     logical_key: rule.logical_key().clone(),
                     rule: rule.clone(),
-                });
-            } else {
-                to_create.push(rule.clone());
+                }),
+                None => create.push(rule.clone()),
             }
         }
-        let mut operations = Vec::with_capacity(2);
-        if !to_update.is_empty() {
-            operations.push(BulkOperation::Update(to_update));
-        }
-        if !to_create.is_empty() {
-            operations.push(BulkOperation::Create(to_create));
-        }
-
-        let firewall = self.firewall.as_mut().ok_or(EnforceError::NotStarted)?;
-        let execution = firewall.execute_bulk(&BulkRequest::prefer_native(operations))?;
-        let mut created = Vec::new();
-        let mut updated = Vec::new();
-        let mut failure = None;
-        for item in execution.results {
-            match item.outcome {
-                Ok(BulkOutcome::Created(key)) => created.push(key),
-                Ok(BulkOutcome::Updated(key)) => updated.push(key),
-                Ok(_) => {}
-                Err(error) => {
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        if let Some(error) = failure {
-            // Whatever this call changed must be undone, so a failed install never
-            // leaves a partial or half-replaced block behind.
-            self.roll_back_country_install(created, updated);
-            return Err(error.into());
-        }
-
-        let new_keys: Vec<String> = rules.iter().map(|(key, _)| key.clone()).collect();
-        let stale: Vec<String> = previous_keys
-            .into_iter()
-            .filter(|key| !new_keys.contains(key))
-            .collect();
-        // Tracked before anything else can fail, so every chunk now installed
-        // stays removable by key.
-        let mut tracked = new_keys.clone();
-        tracked.extend(stale.iter().cloned());
-        self.country_rule_keys.insert(rule_id, tracked);
-
-        // `RuleId` cannot be constructed outside `firew_rs`, so the ids are read
-        // back from the installed set. One listing covers every chunk. Removal
-        // works by key, so a failed read-back only loses the rollback copies.
-        match self.country_rule_ids(code) {
-            Ok(installed_ids) => {
-                for (key, rule) in rules {
-                    if let Some(id) = installed_ids.get(&key) {
-                        self.installed.insert(
-                            key,
-                            InstalledRule {
-                                id: id.clone(),
-                                rule,
-                            },
-                        );
-                    }
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, code, "could not read back installed country rules");
-                for key in &new_keys {
-                    self.installed.remove(key);
-                }
-            }
-        }
-
-        // The new generation is enforcing, so an old chunk that will not go away
-        // only over-blocks. It stays tracked for the next removal.
-        let (remaining, result) = self.delete_country_keys(stale);
-        let mut tracked = new_keys;
-        tracked.extend(remaining);
-        self.country_rule_keys.insert(rule_id, tracked);
-        if let Err(error) = result {
-            tracing::warn!(%error, code, "could not remove superseded country rules");
-        }
-        Ok(())
-    }
-
-    /// Undoes a sequential bulk install that failed part-way.
-    ///
-    /// Created chunks are deleted and updated chunks get their previous
-    /// definition back. A native transaction has already rolled itself back and
-    /// reports neither.
-    fn roll_back_country_install(&mut self, created: Vec<RuleKey>, updated: Vec<RuleKey>) {
-        let restores: Vec<BulkUpdate> = updated
-            .into_iter()
-            .filter_map(|key| {
-                self.installed.get(key.as_str()).map(|previous| BulkUpdate {
-                    logical_key: key,
-                    rule: previous.rule.clone(),
-                })
-            })
-            .collect();
-        let mut operations = Vec::with_capacity(2);
-        if !created.is_empty() {
-            operations.push(BulkOperation::Delete(created));
-        }
-        if !restores.is_empty() {
-            operations.push(BulkOperation::Update(restores));
-        }
-        let Some(firewall) = self.firewall.as_mut() else {
-            return;
-        };
-        if operations.is_empty() {
-            return;
-        }
-        match firewall.execute_bulk(&BulkRequest::new(operations)) {
-            Ok(execution) => {
-                for error in execution
-                    .results
-                    .into_iter()
-                    .filter_map(|item| item.outcome.err())
-                {
-                    tracing::error!(%error, "could not roll back a partial country block");
-                }
-            }
-            Err(error) => tracing::error!(%error, "could not roll back a partial country block"),
-        }
-    }
-
-    /// Deletes country chunks by logical key.
-    ///
-    /// Returns the keys still installed alongside the first failure. Chunks are
-    /// addressed by key rather than by read-back id, so a chunk stays removable
-    /// even if the read-back after install failed. A chunk the backend no longer
-    /// has counts as removed, so drift cannot pin a key in tracking forever.
-    fn delete_country_keys(&mut self, keys: Vec<String>) -> (Vec<String>, Result<()>) {
-        if keys.is_empty() {
-            return (keys, Ok(()));
-        }
-        let mut rule_keys = Vec::with_capacity(keys.len());
-        for key in &keys {
-            match RuleKey::try_from(key.as_str()) {
-                Ok(rule_key) => rule_keys.push(rule_key),
-                Err(error) => return (keys, Err(EnforceError::InvalidOp(error.to_string()))),
-            }
-        }
-        let Some(firewall) = self.firewall.as_mut() else {
-            return (keys, Err(EnforceError::NotStarted));
-        };
-        // Sequential, so one missing chunk cannot roll back the deletion of the rest.
-        let request = BulkRequest::new(vec![BulkOperation::Delete(rule_keys)]);
-        let execution = match firewall.execute_bulk(&request) {
-            Ok(execution) => execution,
-            Err(error) => return (keys, Err(error.into())),
-        };
-
-        let mut remaining = Vec::new();
-        let mut failure = None;
-        for item in execution.results {
-            let Some(key) = keys.get(item.item_index) else {
-                continue;
-            };
-            match item.outcome {
-                Ok(BulkOutcome::Deleted(_)) => {
-                    self.installed.remove(key);
-                }
-                Err(error) if error.kind() == ErrorKind::RuleNotFound => {
-                    self.installed.remove(key);
-                }
-                Ok(_) => remaining.push(key.clone()),
-                Err(error) => {
-                    remaining.push(key.clone());
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        (remaining, failure.map_or(Ok(()), |error| Err(error.into())))
-    }
-
-    /// Reads back the native ids for one country's rules, keyed by logical key.
-    fn country_rule_ids(&self, code: &str) -> Result<HashMap<String, RuleId>> {
-        let firewall = self.firewall.as_ref().ok_or(EnforceError::NotStarted)?;
-        let prefix = country_key_prefix(code);
-        let filter = RuleFilter::new().with_key_prefix(
-            RuleKey::try_from(prefix.as_str())
-                .map_err(|error| EnforceError::InvalidOp(error.to_string()))?,
-        );
-        Ok(firewall
-            .list_rules(&filter)?
-            .into_iter()
-            .map(|(id, _)| (id.key().as_str().to_owned(), id))
-            .collect())
-    }
-
-    fn install_rules(&mut self, op: &EnforcementOp) -> Result<()> {
-        let rules = apply_op(op, self.caps)?;
-        let firewall = self.firewall.as_mut().ok_or(EnforceError::NotStarted)?;
-        let mut changes = Vec::new();
-
-        for (key, rule) in rules {
-            let previous = self.installed.get(&key).cloned();
-            // Writing a rule again costs a native round trip even when nothing
-            // changes: re-applying the DoH block's hundred rules took most of
-            // a minute on Windows.
-            if previous
-                .as_ref()
-                .is_some_and(|installed| is_installed_as(&installed.rule, &rule))
-            {
-                continue;
-            }
-            let result = match &previous {
-                Some(installed) => firewall
-                    .update_rule(&installed.id, rule.clone())
-                    .map(|()| installed.id.clone()),
-                None => firewall.add_rule(rule.clone()),
-            };
-            match result {
-                Ok(id) => {
-                    self.installed
-                        .insert(key.clone(), InstalledRule { id, rule });
-                    changes.push((key, previous));
-                }
-                Err(error) => {
-                    for (changed_key, old) in changes.into_iter().rev() {
-                        match old {
-                            Some(old) => {
-                                let _ = firewall.update_rule(&old.id, old.rule.clone());
-                                self.installed.insert(changed_key, old);
-                            }
-                            None => {
-                                if let Some(added) = self.installed.remove(&changed_key) {
-                                    let _ = firewall.remove_rule(&added.id);
-                                }
-                            }
-                        }
-                    }
-                    return Err(error.into());
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    fn remove_keys(&mut self, keys: &[String]) -> Result<()> {
-        // A backend that is not started holds none of this process's rules, so a removal
-        // has nothing to do. Refusing it instead kept a rule from ever being deleted while
-        // the firewall is off, as it is under Private Relay compatibility.
-        let Some(firewall) = self.firewall.as_mut() else {
-            return Ok(());
-        };
-
-        let mut removed: Vec<(String, InstalledRule)> = Vec::new();
-        for key in keys {
-            if let Some(installed) = self.installed.get(key).cloned() {
-                if let Err(error) = firewall.remove_rule(&installed.id) {
-                    for (removed_key, removed_rule) in removed {
-                        if let Ok(id) = firewall.add_rule(removed_rule.rule.clone()) {
-                            self.installed.insert(
-                                removed_key,
-                                InstalledRule {
-                                    id,
-                                    rule: removed_rule.rule,
-                                },
-                            );
-                        }
-                    }
-                    return Err(error.into());
-                }
-                self.installed.remove(key);
-                removed.push((key.clone(), installed));
-            }
-        }
-
-        Ok(())
-    }
-
-    fn replace_doh_rules(&mut self, op: &EnforcementOp, new_keys: Vec<String>) -> Result<()> {
-        let old_keys = self.doh_rule_keys.clone();
-        let old_rules: Vec<_> = old_keys
+        let keys: Vec<_> = rules.iter().map(|(key, _)| key.clone()).collect();
+        let delete: Vec<_> = old
             .iter()
-            .filter_map(|key| {
-                self.installed
-                    .get(key)
-                    .cloned()
-                    .map(|rule| (key.clone(), rule))
-            })
+            .filter(|key| !keys.contains(key))
+            .filter_map(|key| self.installed.get(key))
+            .map(|rule| rule.logical_key().clone())
             .collect();
-
-        self.install_rules(op)?;
-        let stale: Vec<_> = old_keys
-            .iter()
-            .filter(|key| !new_keys.contains(key))
-            .cloned()
-            .collect();
-        if let Err(error) = self.remove_keys(&stale) {
-            let added: Vec<_> = new_keys
-                .iter()
-                .filter(|key| !old_keys.contains(key))
-                .cloned()
-                .collect();
-            let _ = self.remove_keys(&added);
-
-            if let Some(firewall) = self.firewall.as_mut() {
-                for (key, old) in old_rules {
-                    if let Some(current) = self.installed.get(&key).cloned() {
-                        if firewall.update_rule(&current.id, old.rule.clone()).is_ok() {
-                            self.installed.insert(
-                                key,
-                                InstalledRule {
-                                    id: current.id,
-                                    rule: old.rule,
-                                },
-                            );
+        let mut writes = Vec::new();
+        if !update.is_empty() {
+            writes.push(BulkOperation::Update(update));
+        }
+        if !create.is_empty() {
+            writes.push(BulkOperation::Create(create));
+        }
+        let mut changed = false;
+        // Bulk requests sort deletes first. Use two requests to keep the old
+        // generation enforcing until all additions have succeeded.
+        let batches = (!writes.is_empty())
+            .then(|| BulkRequest::prefer_native(writes))
+            .into_iter()
+            .chain(
+                (!delete.is_empty()).then(|| BulkRequest::new(vec![BulkOperation::Delete(delete)])),
+            );
+        for batch in batches {
+            let deleting = matches!(batch.operations.first(), Some(BulkOperation::Delete(_)));
+            let result = execute(self, &batch).and_then(|execution| {
+                let mut failure = None;
+                // A sequential batch keeps going past failures. Inspect every result.
+                for item in execution.results {
+                    match item.outcome {
+                        Ok(BulkOutcome::RolledBack) => {}
+                        Ok(_) => changed = true,
+                        Err(error) if deleting && error.kind() == ErrorKind::RuleNotFound => {
+                            changed = true;
                         }
-                    } else if let Ok(id) = firewall.add_rule(old.rule.clone()) {
-                        self.installed
-                            .insert(key, InstalledRule { id, rule: old.rule });
+                        Err(error) => {
+                            let error = EnforceError::Firewall(error);
+                            changed |= error.is_inconsistent();
+                            failure.get_or_insert(error);
+                        }
                     }
                 }
+                failure.map_or(Ok(()), Err)
+            });
+            if let Err(error) = result {
+                if changed || error.is_inconsistent() {
+                    self.needs_repair = true;
+                    if let Err(rollback) = restore(self) {
+                        return Err(EnforceError::Inconsistent(format!(
+                            "{error}. Recovery failed: {rollback}"
+                        )));
+                    }
+                    self.needs_repair = false;
+                }
+                return Err(error);
             }
-            return Err(error);
         }
+        for key in old {
+            self.installed.remove(key);
+        }
+        self.installed.extend(rules);
+        Ok(keys)
+    }
 
-        self.doh_rule_keys = new_keys;
-        Ok(())
+    fn repair(&mut self) -> Result<usize> {
+        // A freshly opened persistent backend can still contain another run's
+        // rules. Only the explicit namespace reset authorizes full reconciliation.
+        if !self.owns_namespace {
+            return Err(EnforceError::InvalidOp(
+                "firewall namespace has not been initialized".into(),
+            ));
+        }
+        let desired: Vec<_> = self.installed.values().cloned().collect();
+        let fw = self.firewall.as_mut().ok_or(EnforceError::NotStarted)?;
+        let report = fw.reconcile(&desired)?.into_result()?;
+        self.needs_repair = false;
+        Ok(report
+            .items
+            .iter()
+            .filter(|item| !matches!(item.status, ReconcileStatus::Unchanged))
+            .count())
     }
 }
 
@@ -455,6 +244,8 @@ impl FirewFilter {
     /// [`open_backend`] for the one case that uses memory mode.
     fn close(&mut self, cleanup: impl FnOnce(&mut Firewall) -> Result<()>) -> Result<()> {
         let firewall = self.firewall.take();
+        self.owns_namespace = false;
+        self.needs_repair = false;
         self.installed.clear();
         self.doh_rule_keys.clear();
         self.country_rule_keys.clear();
@@ -599,39 +390,34 @@ impl FirewallFilter for FirewFilter {
     }
 
     fn apply(&mut self, op: EnforcementOp) -> Result<()> {
+        if self.needs_repair {
+            self.repair()?;
+        }
         match &op {
             EnforcementOp::RemoveIpRule { .. }
             | EnforcementOp::RemoveAppRule { .. }
             | EnforcementOp::RemoveDnsRule { .. } => {
-                let keys = op_rule_keys(&op)?;
-                self.remove_keys(&keys)?;
+                if self.is_enforcing() {
+                    self.replace(&op_rule_keys(&op)?, Vec::new())?;
+                }
                 return Ok(());
             }
             EnforcementOp::RemoveDohBlocks => {
-                let keys = self.doh_rule_keys.clone();
-                self.remove_keys(&keys)?;
-                self.doh_rule_keys.clear();
+                if !self.doh_rule_keys.is_empty() {
+                    self.replace(&self.doh_rule_keys.clone(), Vec::new())?;
+                    self.doh_rule_keys.clear();
+                }
                 return Ok(());
             }
             EnforcementOp::RemoveCountryBlock { rule_id, .. } => {
-                // Tracking is dropped only for chunks that are actually gone, so a
-                // failed removal can be retried instead of reporting success.
-                let keys = self
-                    .country_rule_keys
-                    .get(rule_id)
-                    .cloned()
-                    .unwrap_or_default();
-                let (remaining, result) = self.delete_country_keys(keys);
-                if remaining.is_empty() {
+                if let Some(keys) = self.country_rule_keys.get(rule_id).cloned() {
+                    self.replace(&keys, Vec::new())?;
                     self.country_rule_keys.remove(rule_id);
-                } else {
-                    self.country_rule_keys.insert(*rule_id, remaining);
                 }
-                return result;
+                return Ok(());
             }
             _ => {}
         }
-
         if !self.is_enforcing() {
             return Err(EnforceError::NotStarted);
         }
@@ -643,8 +429,9 @@ impl FirewallFilter for FirewFilter {
                     .enforceable("DNS-over-HTTPS", doh_ips, |ip| ip.contains(':')),
                 port: *port,
             };
-            let keys = op_rule_keys(&op)?;
-            return self.replace_doh_rules(&op, keys);
+            self.doh_rule_keys =
+                self.replace(&self.doh_rule_keys.clone(), apply_op(&op, self.caps)?)?;
+            return Ok(());
         }
         if let EnforcementOp::AddCountryBlock {
             rule_id,
@@ -656,17 +443,36 @@ impl FirewallFilter for FirewFilter {
         {
             return self.install_country_block(*rule_id, code, networks, *verdict, *direction);
         }
-        self.install_rules(&op)?;
+        self.replace(&[], apply_op(&op, self.caps)?)?;
         Ok(())
     }
 
     fn remove_all_managed(&mut self) -> Result<()> {
         let firewall = self.firewall.as_mut().ok_or(EnforceError::NotStarted)?;
-        firewall.remove_all_rules()?;
+        self.owns_namespace = true;
+        let result = firewall.remove_all_rules();
+        // Retry cleanup in the periodic check without blocking unrelated installs.
+        self.needs_repair = false;
         self.installed.clear();
         self.doh_rule_keys.clear();
         self.country_rule_keys.clear();
-        Ok(())
+        result.map_err(Into::into)
+    }
+
+    fn check_rules(&mut self) -> Result<usize> {
+        if self.is_enforcing() && self.owns_namespace {
+            self.repair()
+        } else {
+            Ok(0)
+        }
+    }
+
+    fn supports_ipv6(&self) -> bool {
+        !self.caps.ipv4_only
+    }
+
+    fn persistence_requires_restart(&self) -> bool {
+        self.rules_end_with_process && self.is_enforcing()
     }
 
     fn take_drift(&mut self) -> Result<Vec<String>> {
@@ -743,6 +549,76 @@ mod tests {
     use super::*;
     use antiwire_policy::{RuleDirection, Verdict};
     use firew_rs::{Action, Direction};
+
+    #[test]
+    fn partial_country_deletes_restore_the_committed_set_or_report_failed_recovery() {
+        use firew_rs::{BulkItemResult, ExecutionAtomicity};
+        let rules = apply_country_op(
+            "US",
+            &[
+                "192.0.2.0/24".parse().unwrap(),
+                "198.51.100.0/24".parse().unwrap(),
+            ],
+            Verdict::Block,
+            RuleDirection::Both,
+            BackendCaps {
+                max_address_set_entries: Some(1),
+                ipv4_only: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 2);
+        let keys: Vec<_> = rules.iter().map(|(key, _)| key.clone()).collect();
+        for fail in [false, true] {
+            let mut filter = FirewFilter::new();
+            filter.installed.extend(rules.clone());
+            let before = filter.installed.clone();
+            let mut restored = false;
+            let error = filter
+                .replace_with(
+                    &keys,
+                    Vec::new(),
+                    |_, request| {
+                        let [BulkOperation::Delete(chunk_keys)] = request.operations.as_slice()
+                        else {
+                            panic!("expected one delete batch")
+                        };
+                        Ok(BulkExecution {
+                            atomicity: ExecutionAtomicity::SequentialBestEffort,
+                            results: vec![
+                                BulkItemResult {
+                                    operation_index: 0,
+                                    item_index: 0,
+                                    outcome: Err(firew_rs::Error::new(
+                                        ErrorKind::Internal,
+                                        "delete failed",
+                                    )),
+                                },
+                                BulkItemResult {
+                                    operation_index: 0,
+                                    item_index: 1,
+                                    outcome: Ok(BulkOutcome::Deleted(chunk_keys[1].clone())),
+                                },
+                            ],
+                        })
+                    },
+                    |state| {
+                        assert_eq!(state.installed, before);
+                        restored = true;
+                        if fail {
+                            Err(EnforceError::NotStarted)
+                        } else {
+                            Ok(1)
+                        }
+                    },
+                )
+                .unwrap_err();
+            assert!(restored);
+            assert_eq!(filter.installed, before);
+            assert_eq!(error.is_inconsistent(), fail);
+            assert_eq!(filter.needs_repair, fail);
+        }
+    }
 
     #[test]
     fn only_a_rule_that_differs_from_the_installed_one_is_written_again() {
