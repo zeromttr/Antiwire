@@ -35,6 +35,23 @@ pub fn run_tool(program: &str, args: &[&str], input: Option<&str>) -> Result<Out
     })
 }
 
+/// Returns stdout for commands where every unsuccessful exit is a failure.
+///
+/// # Errors
+/// Classifies stderr with the calling backend's error vocabulary.
+pub fn checked_stdout(
+    output: Output,
+    context: impl std::fmt::Display,
+    classify: fn(&str) -> ErrorKind,
+) -> Result<Vec<u8>, Error> {
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    Err(Error::new(classify(detail), format!("{context}: {detail}")))
+}
+
 fn read_limited(reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut data = Vec::new();
     let size = reader.take(limit + 1).read_to_end(&mut data)?;

@@ -22,7 +22,7 @@ pub use backend::{
     unsupported_matcher, validate_address_set, validate_native_rule, Backend,
     APPLICATION_MATCHERS_SUPPORTED,
 };
-pub use command::run_tool;
+pub use command::{checked_stdout, run_tool};
 pub use config::{
     BackendConfig, BackendPreference, DEFAULT_INETFW_ADDRESS_SET_LIMIT, MAX_MANAGER_NAME_LEN,
 };

@@ -114,19 +114,39 @@ macro_rules! forward_to_worker {
         }
 
         fn get_rule(&self, id: &NativeRuleRef) -> Result<Rule, Error> {
-            let id = id.clone();
-            self.$field.call(move |worker| worker.get_rule(&id))
+            let key = id.logical_key().clone();
+            self.$field.call(move |worker| {
+                worker.refresh_from_native()?;
+                worker
+                    .cache
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| firew_sys::rule_not_found(&key))
+            })
         }
 
         fn list_rules(&self, filter: &RuleFilter) -> Result<Vec<(NativeRuleRef, Rule)>, Error> {
             let filter = filter.clone();
-            self.$field.call(move |worker| worker.list_rules(&filter))
+            self.$field.call(move |worker| {
+                worker.refresh_from_native()?;
+                Ok(worker
+                    .cache
+                    .iter()
+                    .filter(|(key, rule)| filter.matches(key, rule))
+                    .map(|(key, rule)| (worker.native_ref_for(key), rule.clone()))
+                    .collect())
+            })
         }
 
         fn health_probe(&self, expected_keys: &[RuleKey]) -> Result<HealthSnapshot, Error> {
             let expected_keys = expected_keys.to_vec();
-            self.$field
-                .call(move |worker| worker.health_probe(&expected_keys))
+            self.$field.call(move |worker| {
+                worker.refresh_from_native()?;
+                Ok(HealthSnapshot::from_present(
+                    worker.cache.keys(),
+                    &expected_keys,
+                ))
+            })
         }
 
         fn remove_all_managed(&mut self) -> Result<(), Error> {

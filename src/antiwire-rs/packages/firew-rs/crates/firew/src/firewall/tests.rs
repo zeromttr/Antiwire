@@ -7,6 +7,22 @@ use ipnet::IpNet;
 use super::*;
 use crate::test_support::{BackendCall, ScriptedBackend};
 
+fn repair_monitor(firewall: &Firewall, interval_ms: u64) -> HealthMonitorHandle {
+    firewall
+        .spawn_health_monitor(&HealthMonitorConfig {
+            interval: Duration::from_millis(interval_ms),
+            auto_repair: true,
+        })
+        .expect("spawn monitor")
+}
+
+fn next_report(monitor: &HealthMonitorHandle) -> crate::health::HealthReport {
+    monitor
+        .recv_report_timeout(Duration::from_secs(1))
+        .expect("recv")
+        .expect("report")
+}
+
 fn rule(key: &str, host: u8, action: Action) -> Rule {
     Rule::builder(key, action, Direction::Outbound)
         .remote_address(
@@ -223,17 +239,9 @@ fn health_monitor_preserves_recovered_persistent_rules_before_desired_initializa
     control.seed(recovered.clone());
     let mut firewall = firewall(backend, false);
 
-    let mut monitor = firewall
-        .spawn_health_monitor(&HealthMonitorConfig {
-            interval: Duration::from_millis(20),
-            auto_repair: true,
-        })
-        .expect("spawn monitor");
+    let mut monitor = repair_monitor(&firewall, 20);
 
-    let report = monitor
-        .recv_report_timeout(Duration::from_secs(1))
-        .expect("recv")
-        .expect("report");
+    let report = next_report(&monitor);
     assert_eq!(report.extra_keys, Vec::<RuleKey>::new());
     assert_eq!(control.rules(), vec![recovered]);
     monitor.stop();
@@ -250,19 +258,11 @@ fn health_monitor_detects_and_repairs_content_drift_and_merges_unread_reports() 
     // Externally alter the rule's action from Block to Allow!
     control.seed(rule("guarded", 15, Action::Allow));
 
-    let mut monitor = firewall
-        .spawn_health_monitor(&HealthMonitorConfig {
-            interval: Duration::from_millis(25),
-            auto_repair: true,
-        })
-        .expect("spawn monitor");
+    let mut monitor = repair_monitor(&firewall, 25);
 
     // Wait across multiple intervals without reading so report merging is exercised.
     std::thread::sleep(Duration::from_millis(80));
-    let report = monitor
-        .recv_report_timeout(Duration::from_secs(1))
-        .expect("recv")
-        .expect("report");
+    let report = next_report(&monitor);
     assert_eq!(
         report.repaired_keys,
         vec![RuleKey::try_from("guarded").expect("key")]
@@ -378,16 +378,8 @@ fn single_add_does_not_let_health_delete_recovered_rules() {
         )]))
         .expect("bulk read");
 
-    let mut monitor = firewall
-        .spawn_health_monitor(&HealthMonitorConfig {
-            interval: Duration::from_millis(20),
-            auto_repair: true,
-        })
-        .expect("spawn monitor");
-    let report = monitor
-        .recv_report_timeout(Duration::from_secs(1))
-        .expect("recv")
-        .expect("report");
+    let mut monitor = repair_monitor(&firewall, 20);
+    let report = next_report(&monitor);
 
     assert_eq!(report.extra_keys, Vec::<RuleKey>::new());
     let mut rules = control.rules();
@@ -409,16 +401,8 @@ fn removing_an_already_deleted_rule_drops_it_from_desired_state() {
     assert_eq!(error.kind(), ErrorKind::RuleNotFound);
     assert!(firewall.state.lock().registry.get(id.key()).is_none());
 
-    let mut monitor = firewall
-        .spawn_health_monitor(&HealthMonitorConfig {
-            interval: Duration::from_millis(20),
-            auto_repair: true,
-        })
-        .expect("spawn monitor");
-    let report = monitor
-        .recv_report_timeout(Duration::from_secs(1))
-        .expect("recv")
-        .expect("report");
+    let mut monitor = repair_monitor(&firewall, 20);
+    let report = next_report(&monitor);
     assert_eq!(report.repaired_keys, Vec::<RuleKey>::new());
     assert!(control.rules().is_empty(), "health must not re-add it");
     monitor.stop();
@@ -436,16 +420,8 @@ fn health_repair_keeps_a_live_rule_when_its_update_fails() {
     control.seed(drifted.clone());
     control.fail_update("live");
 
-    let mut monitor = firewall
-        .spawn_health_monitor(&HealthMonitorConfig {
-            interval: Duration::from_millis(20),
-            auto_repair: true,
-        })
-        .expect("spawn monitor");
-    let report = monitor
-        .recv_report_timeout(Duration::from_secs(1))
-        .expect("recv")
-        .expect("report");
+    let mut monitor = repair_monitor(&firewall, 20);
+    let report = next_report(&monitor);
 
     assert!(!report.errors.is_empty());
     assert_eq!(report.repaired_keys, Vec::<RuleKey>::new());

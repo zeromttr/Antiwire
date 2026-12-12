@@ -65,10 +65,10 @@ pub struct Rule {
     inner: Arc<RuleInner>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename(serialize = "RuleRef", deserialize = "RuleRepr"))]
-struct RuleInner {
-    logical_key: RuleKey,
+struct RuleInner<K = RuleKey> {
+    logical_key: K,
     label: Option<String>,
     action: Action,
     direction: Direction,

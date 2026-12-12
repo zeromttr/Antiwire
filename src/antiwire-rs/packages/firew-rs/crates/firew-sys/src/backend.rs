@@ -340,29 +340,23 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::RollbackFailed);
     }
 
-    fn nets(count: usize) -> Vec<IpNet> {
-        (0..count)
-            .map(|index| {
-                let octets = u32::try_from(index).expect("index").to_be_bytes();
-                IpNet::new(
-                    std::net::Ipv4Addr::new(10, octets[1], octets[2], octets[3]).into(),
-                    32,
-                )
-                .expect("net")
-            })
-            .collect()
-    }
-
     fn set_rule(count: usize) -> Rule {
         Rule::builder("k", Action::Block, Direction::Outbound)
-            .remote_address_set(nets(count))
+            .remote_address_set(
+                "192.0.2.0/24"
+                    .parse::<IpNet>()
+                    .unwrap()
+                    .subnets(32)
+                    .unwrap()
+                    .take(count),
+            )
             .build()
             .expect("rule")
     }
 
     fn cartesian_rule() -> Rule {
         Rule::builder("k", Action::Block, Direction::Outbound)
-            .remote_address(nets(1)[0])
+            .remote_address("192.0.2.1/32".parse().unwrap())
             .build()
             .expect("rule")
     }

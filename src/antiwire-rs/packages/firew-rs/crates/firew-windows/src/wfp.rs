@@ -183,34 +183,6 @@ impl WfpWorker {
         })
     }
 
-    fn get_rule(&mut self, id: &NativeRuleRef) -> Result<Rule, Error> {
-        self.refresh_from_native()?;
-        self.cache
-            .get(id.logical_key())
-            .cloned()
-            .ok_or_else(|| firew_sys::rule_not_found(id.logical_key()))
-    }
-
-    fn list_rules(&mut self, filter: &RuleFilter) -> Result<Vec<(NativeRuleRef, Rule)>, Error> {
-        self.refresh_from_native()?;
-        let mut out = Vec::new();
-        for (key, rule) in &self.cache {
-            if !filter.matches(key, rule) {
-                continue;
-            }
-            out.push((self.native_ref_for(key), rule.clone()));
-        }
-        Ok(out)
-    }
-
-    fn health_probe(&mut self, expected_keys: &[RuleKey]) -> Result<HealthSnapshot, Error> {
-        self.refresh_from_native()?;
-        Ok(HealthSnapshot::from_present(
-            self.cache.keys(),
-            expected_keys,
-        ))
-    }
-
     fn remove_all_managed(&mut self) -> Result<(), Error> {
         self.refresh_from_native()?;
         self.run_in_auto_transaction(|worker| {

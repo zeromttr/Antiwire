@@ -326,59 +326,26 @@ impl InetFwWorker {
         Ok(())
     }
 
-    fn get_rule(&mut self, id: &NativeRuleRef) -> Result<Rule, Error> {
-        self.refresh_from_native()?;
-        self.cache
-            .get(id.logical_key())
-            .cloned()
-            .ok_or_else(|| firew_sys::rule_not_found(id.logical_key()))
-    }
-
-    fn list_rules(&mut self, filter: &RuleFilter) -> Result<Vec<(NativeRuleRef, Rule)>, Error> {
-        self.refresh_from_native()?;
-        let mut out = Vec::new();
-        for (key, rule) in &self.cache {
-            if !filter.matches(key, rule) {
-                continue;
-            }
-            let names = self.native_names.get(key).cloned().unwrap_or_default();
-            out.push((
-                NativeRuleRef::from_handles("inetfw", names, key.clone()),
-                rule.clone(),
-            ));
-        }
-        Ok(out)
-    }
-
-    fn health_probe(&mut self, expected_keys: &[RuleKey]) -> Result<HealthSnapshot, Error> {
-        self.refresh_from_native()?;
-        Ok(HealthSnapshot::from_present(
-            self.cache.keys(),
-            expected_keys,
-        ))
+    fn native_ref_for(&self, key: &RuleKey) -> NativeRuleRef {
+        let names = self.native_names.get(key).cloned().unwrap_or_default();
+        NativeRuleRef::from_handles("inetfw", names, key.clone())
     }
 
     fn remove_all_managed(&mut self) -> Result<(), Error> {
         self.refresh_from_native()?;
         let fallback_key = RuleKey::try_from("cleanup").expect("valid cleanup key");
 
-        let mut all_names = BTreeSet::new();
-        for names in self.native_names.values() {
-            for name in names {
-                all_names.insert(name.clone());
-            }
-        }
-        for names in self.drifted_by_key.values() {
-            for name in names {
-                all_names.insert(name.clone());
-            }
-        }
-        for name in self.drift.active() {
-            all_names.insert(name.to_owned());
-        }
+        let all_names: BTreeSet<_> = self
+            .native_names
+            .values()
+            .chain(self.drifted_by_key.values())
+            .flatten()
+            .map(String::as_str)
+            .chain(self.drift.active())
+            .collect();
 
         for name in all_names {
-            self.session.remove_verified_rule(&name, &fallback_key)?;
+            self.session.remove_verified_rule(name, &fallback_key)?;
         }
 
         self.cache.clear();

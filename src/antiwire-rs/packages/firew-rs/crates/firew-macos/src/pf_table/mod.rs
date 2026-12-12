@@ -93,14 +93,7 @@ pub fn classify_pfctl_stderr(stderr: &str) -> ErrorKind {
 pub fn load_anchor(anchor: &str, ruleset: &str) -> Result<(), Error> {
     validate_anchor(anchor)?;
     let output = run_tool(PFCTL, &["-a", anchor, "-f", "-"], Some(ruleset))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let trimmed = stderr.trim();
-        return Err(Error::new(
-            classify_pfctl_stderr(trimmed),
-            format!("pfctl anchor load failed: {trimmed}"),
-        ));
-    }
+    firew_sys::checked_stdout(output, "pfctl anchor load failed", classify_pfctl_stderr)?;
     Ok(())
 }
 
@@ -135,15 +128,12 @@ pub fn query_anchor_rules(
 ) -> Result<AnchorListing, Error> {
     validate_anchor(anchor)?;
     let output = run_tool(PFCTL, &["-a", anchor, "-s", "rules"], None)?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let trimmed = stderr.trim();
-        return Err(Error::new(
-            classify_pfctl_stderr(trimmed),
-            format!("pfctl -a {anchor} -s rules failed: {trimmed}"),
-        ));
-    }
-    let rules_text = std::str::from_utf8(&output.stdout).map_err(|e| {
+    let stdout = firew_sys::checked_stdout(
+        output,
+        format_args!("pfctl -a {anchor} -s rules failed"),
+        classify_pfctl_stderr,
+    )?;
+    let rules_text = std::str::from_utf8(&stdout).map_err(|e| {
         Error::new(ErrorKind::CorruptNativeState, "invalid PF rule text").with_source(e)
     })?;
     reconstruct_anchor_text(rules_text, namespace, |table_name| {

@@ -66,14 +66,8 @@ pub(crate) fn candidates(base: String) -> impl Iterator<Item = String> {
 /// another writer takes the chosen name between listing and staging.
 pub(crate) fn list_names() -> Result<String, Error> {
     let output = run_tool(program(), &["list", "-n"], None)?;
-    if !output.status.success() {
-        let detail = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::new(
-            classify_cli_stderr(&detail),
-            format!("ipset list -n: {}", detail.trim()),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let stdout = firew_sys::checked_stdout(output, "ipset list -n", classify_cli_stderr)?;
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 /// Create exclusively before filling. ipset(8) restore can fail after
@@ -212,14 +206,7 @@ pub(crate) fn classify_cli_stderr(stderr: &str) -> ErrorKind {
 
 fn run_restore(script: &str) -> Result<(), Error> {
     let output = run_tool(program(), &["restore"], Some(script))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let trimmed = stderr.trim();
-        return Err(Error::new(
-            classify_cli_stderr(trimmed),
-            format!("ipset restore failed: {trimmed}"),
-        ));
-    }
+    firew_sys::checked_stdout(output, "ipset restore failed", classify_cli_stderr)?;
     Ok(())
 }
 
