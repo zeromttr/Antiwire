@@ -26,7 +26,7 @@ pub use backend::{
 };
 pub use background::BackgroundRead;
 pub use command::{CommandOutput, run_command};
-pub use directory::require_absolute;
+pub use directory::{remove_divert_state, require_absolute, save_divert_state};
 pub use divert_watch::{DIVERT_CHECK_INTERVAL, DivertRules, DivertWatch};
 pub use dns_capture::DnsCapture;
 pub use fallback::{
