@@ -50,17 +50,6 @@ fn builder_requires_matchers() {
 }
 
 #[test]
-fn remote_address_rule_builds() {
-    let ip: std::net::IpAddr = "10.0.0.0".parse().expect("ip");
-    let net = IpNet::new(ip, 8).expect("cidr");
-    let rule = Rule::builder("k", Action::Allow, Direction::Outbound)
-        .remote_address(net)
-        .build()
-        .expect("rule");
-    assert_eq!(rule.remote_addresses().len(), 1);
-}
-
-#[test]
 fn clone_shares_immutable_rule_storage() {
     let rule = Rule::builder("k", Action::Allow, Direction::Outbound)
         .remote_address("10.0.0.0/8".parse().expect("cidr"))

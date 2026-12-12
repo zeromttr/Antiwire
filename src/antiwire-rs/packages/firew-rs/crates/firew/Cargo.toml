@@ -35,8 +35,9 @@ optional = true
 version = "1.13"
 optional = true
 
-[dependencies.smol]
-version = "2.0"
+# smol::unblock is a re-export of blocking::unblock.
+[dependencies.blocking]
+version = "1.6"
 optional = true
 
 [features]
@@ -46,4 +47,4 @@ windows = ["dep:firew-windows"]
 macos = ["dep:firew-macos"]
 tokio = ["dep:tokio"]
 async-std = ["dep:async-std"]
-smol = ["dep:smol"]
+smol = ["dep:blocking"]

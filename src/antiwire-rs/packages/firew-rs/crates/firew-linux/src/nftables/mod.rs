@@ -5,11 +5,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 
-use firew_core::{AddressSetMode, Error, ErrorKind, PortRange, Rule, RuleKey};
+use firew_core::{AddressSetMode, Error, ErrorKind, Rule, RuleKey};
 use firew_sys::{
     Backend, BackendConfig, DriftTracker, HealthSnapshot, ManagedMarker, NativeRuleRef, RuleFilter,
 };
-use ipnet::IpNet;
 use nftables::batch::Batch;
 use nftables::helper::{self, NftablesError};
 use nftables::schema::{Chain, NfListObject, NfObject, Nftables, Rule as NftRule, Set, Table};
@@ -57,15 +56,6 @@ pub(crate) struct SetInstall {
     pub(crate) sets: Vec<Set<'static>>,
     pub(crate) rules: Vec<NftRule<'static>>,
     pub(crate) set_names: Vec<String>,
-}
-
-#[derive(Clone, Copy)]
-struct RuleVariant<'a> {
-    inbound: bool,
-    remote_address: Option<&'a IpNet>,
-    local_address: Option<&'a IpNet>,
-    remote_port: Option<&'a PortRange>,
-    local_port: Option<&'a PortRange>,
 }
 
 /// nftables backend using `nftables-rs`.
@@ -376,102 +366,58 @@ impl NftablesBackend {
         }
     }
 
-    fn add_rule_inner(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error> {
+    fn install(&mut self, rule: &Rule, replacing: bool) -> Result<NativeRuleRef, Error> {
         self.refresh_from_native()?;
-        let key = rule.logical_key().clone();
-        if self.rules.contains_key(&key) {
-            return Err(firew_sys::duplicate_rule(key));
+        let key = rule.logical_key();
+        let previous = self.rules.get(key);
+        match (replacing, previous) {
+            (true, None) => return Err(firew_sys::rule_not_found(key)),
+            (false, Some(_)) => return Err(firew_sys::duplicate_rule(key)),
+            _ => {}
         }
-
-        if self.transaction_snapshot.is_some() {
-            let set_names = self.staged_set_names(rule)?;
-            // Leftover rows of a damaged earlier install would keep matching
-            // beside the new rule; the commit deletes them.
-            self.stage_orphans_of(&key);
-            self.rules.insert(
-                key.clone(),
-                RuleRecord {
-                    rule: rule.clone(),
-                    handles: Vec::new(),
-                    sets: set_names,
-                    dirty: true,
-                },
-            );
-            return Ok(self.native_ref_for(&key));
-        }
-
+        let dirty = self.transaction_snapshot.is_some();
         let mut batch = Batch::new();
-        if let Some(orphans) = self.orphan_handles.remove(&key) {
-            let orphan_sets = self.orphan_sets.remove(&key).unwrap_or_default();
-            Self::append_record_deletion_to_batch(&mut batch, &orphans, &orphan_sets);
-        }
-        Self::append_infrastructure(&mut batch, &self.out_chain, &self.in_chain);
-        let set_names = self.append_rule_install_to_batch(&mut batch, rule)?;
-        self.rules.insert(
+        let sets = if dirty {
+            let sets = self.staged_set_names(rule)?;
+            if !replacing {
+                self.stage_orphans_of(key);
+            }
+            sets
+        } else {
+            if let Some(old) = previous {
+                Self::append_record_deletion_to_batch(&mut batch, &old.handles, &old.sets);
+            } else if let Some(handles) = self.orphan_handles.get(key) {
+                let sets = self.orphan_sets.get(key).map_or(&[][..], Vec::as_slice);
+                Self::append_record_deletion_to_batch(&mut batch, handles, sets);
+            }
+            Self::append_infrastructure(&mut batch, &self.out_chain, &self.in_chain);
+            self.append_rule_install_to_batch(&mut batch, rule)?
+        };
+        // Echoed handles are assigned to the new record during apply.
+        let old = self.rules.insert(
             key.clone(),
             RuleRecord {
                 rule: rule.clone(),
                 handles: Vec::new(),
-                sets: set_names,
-                dirty: false,
+                sets,
+                dirty,
             },
         );
-        if let Err(error) = self.apply_batch(batch, true) {
-            self.rules.remove(&key);
-            return Err(error);
+        if !dirty {
+            if let Err(error) = self.apply_batch(batch, true) {
+                if let Some(old) = old {
+                    self.rules.insert(key.clone(), old);
+                } else {
+                    self.rules.remove(key);
+                }
+                return Err(error);
+            }
+            if !replacing {
+                self.orphan_handles.remove(key);
+                self.orphan_sets.remove(key);
+            }
         }
-        Ok(self.native_ref_for(&key))
-    }
-
-    fn update_rule_inner(
-        &mut self,
-        id: &NativeRuleRef,
-        rule: &Rule,
-    ) -> Result<NativeRuleRef, Error> {
-        self.refresh_from_native()?;
-        let key = id.logical_key().clone();
-        if &key != rule.logical_key() {
-            return Err(firew_sys::key_mismatch(rule));
-        }
-        let previous = self
-            .rules
-            .get(&key)
-            .cloned()
-            .ok_or_else(|| firew_sys::rule_not_found(&key))?;
-
-        if self.transaction_snapshot.is_some() {
-            let set_names = self.staged_set_names(rule)?;
-            self.rules.insert(
-                key.clone(),
-                RuleRecord {
-                    rule: rule.clone(),
-                    handles: Vec::new(),
-                    sets: set_names,
-                    dirty: true,
-                },
-            );
-            return Ok(self.native_ref_for(&key));
-        }
-
-        // Single atomic kernel batch: delete previous handles/sets and add replacement.
-        let mut batch = Batch::new();
-        Self::append_record_deletion_to_batch(&mut batch, &previous.handles, &previous.sets);
-        Self::append_infrastructure(&mut batch, &self.out_chain, &self.in_chain);
-        let set_names = self.append_rule_install_to_batch(&mut batch, rule)?;
-        self.rules.insert(
-            key.clone(),
-            RuleRecord {
-                rule: rule.clone(),
-                handles: Vec::new(),
-                sets: set_names,
-                dirty: false,
-            },
-        );
-        if let Err(error) = self.apply_batch(batch, true) {
-            self.rules.insert(key, previous);
-            return Err(error);
-        }
-        Ok(self.native_ref_for(&key))
+        Ok(self.native_ref_for(key))
     }
 
     fn remove_rule_inner(&mut self, id: &NativeRuleRef) -> Result<(), Error> {
@@ -610,12 +556,15 @@ impl Backend for NftablesBackend {
 
     fn add_rule(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error> {
         self.validate_rule(rule)?;
-        self.add_rule_inner(rule)
+        self.install(rule, false)
     }
 
     fn update_rule(&mut self, id: &NativeRuleRef, rule: &Rule) -> Result<NativeRuleRef, Error> {
         self.validate_rule(rule)?;
-        self.update_rule_inner(id, rule)
+        if id.logical_key() != rule.logical_key() {
+            return Err(firew_sys::key_mismatch(rule));
+        }
+        self.install(rule, true)
     }
 
     fn remove_rule(&mut self, id: &NativeRuleRef) -> Result<(), Error> {

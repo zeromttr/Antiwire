@@ -1,5 +1,5 @@
 use super::*;
-use firew_core::{Action, Direction, RuleRegistry};
+use firew_core::{Action, Direction};
 use firew_sys::{BackendConfig, NativeRuleRef};
 
 use crate::test_support::ScriptedBackend;
@@ -17,8 +17,8 @@ fn domain_rule() -> Rule {
 }
 
 #[test]
-fn queued_unregister_keeps_a_newer_resolution_of_the_same_key() {
-    let manager = DomainSetManager::new(Duration::from_secs(60), Weak::new()).expect("manager");
+fn unregister_then_register_keeps_the_newer_resolution() {
+    let manager = DomainSetManager::new(Duration::from_secs(60), Weak::new());
     let rule = domain_rule();
     let key = rule.logical_key().clone();
     manager
@@ -28,9 +28,6 @@ fn queued_unregister_keeps_a_newer_resolution_of_the_same_key() {
     manager
         .register_resolved(&rule, Arc::from([host(2)]))
         .expect("second registration");
-
-    // Give the worker time to drain the queued commands.
-    thread::sleep(Duration::from_millis(100));
 
     assert_eq!(manager.resolved_for(&key).as_deref(), Some(&[host(2)][..]));
     manager.shutdown();
@@ -65,19 +62,11 @@ fn slow_refresh_neither_blocks_initial_lookups_nor_overwrites_newer_intent() {
         Ok(vec![host(3)])
     });
 
-    let state = Arc::new(Mutex::new(FirewallState {
-        backend: Box::new(backend),
-        config: BackendConfig::new("refresh-test"),
-        registry: RuleRegistry::new(),
-        native_rules,
-        desired_initialized: false,
-        desired_generation: 0,
-        closed: false,
-        monitors: Vec::new(),
-        dns_resolver: Some(resolver),
-    }));
-    let manager =
-        DomainSetManager::new(Duration::from_millis(10), Arc::downgrade(&state)).expect("manager");
+    let mut state = FirewallState::new(Box::new(backend), BackendConfig::new("refresh-test"));
+    state.native_rules = native_rules;
+    state.dns_resolver = Some(resolver);
+    let state = Arc::new(Mutex::new(state));
+    let manager = DomainSetManager::new(Duration::from_millis(10), Arc::downgrade(&state));
     manager
         .register_resolved(&rule, Arc::from([host(1)]))
         .expect("register");
@@ -120,36 +109,16 @@ fn slow_refresh_neither_blocks_initial_lookups_nor_overwrites_newer_intent() {
 
 #[test]
 fn resolved_network_reads_share_the_snapshot() {
-    let manager = DomainSetManager::new(Duration::from_secs(60), Weak::new()).expect("manager");
-    let key = RuleKey::try_from("key").expect("key");
+    let manager = DomainSetManager::new(Duration::from_secs(60), Weak::new());
+    let rule = domain_rule();
+    let key = rule.logical_key();
     let networks: ResolvedNetworks = Arc::from([
         "192.0.2.1/32".parse::<IpNet>().expect("network"),
         "2001:db8::1/128".parse::<IpNet>().expect("network"),
     ]);
-    manager
-        .inner
-        .bookkeeping
-        .lock()
-        .resolutions
-        .insert(key.clone(), networks);
-
-    let first = manager
-        .inner
-        .bookkeeping
-        .lock()
-        .resolutions
-        .get(&key)
-        .cloned()
-        .expect("resolution");
-    let second = manager
-        .inner
-        .bookkeeping
-        .lock()
-        .resolutions
-        .get(&key)
-        .cloned()
-        .expect("resolution");
-
+    manager.register_resolved(&rule, networks).unwrap();
+    let first = manager.resolved_for(key).unwrap();
+    let second = manager.resolved_for(key).unwrap();
     assert!(Arc::ptr_eq(&first, &second));
 }
 
@@ -189,4 +158,31 @@ fn dual_stack_resolution_filters_to_ipv4_on_ipv4_only_backend() {
     ];
     let filtered = support.filter(&raw);
     assert_eq!(filtered, vec!["192.0.2.1/32".parse::<IpNet>().expect("v4")]);
+}
+
+#[test]
+fn resolver_starts_only_for_domain_rules_and_enforces_the_lookup_limit() {
+    let manager = DomainSetManager::new(Duration::from_secs(60), Weak::new());
+    let rule = domain_rule();
+    let numeric = expand_with_networks(&rule, &[host(1)], None).unwrap();
+    let resolve = |rule| {
+        manager.resolve_initial_for_family(
+            rule,
+            Duration::from_secs(1),
+            FamilySupport::default(),
+            None,
+        )
+    };
+    assert!(resolve(&numeric).unwrap().is_empty());
+    assert!(manager.inner.worker.lock().is_none());
+    let active = &manager.inner.active_lookups;
+    active.store(MAX_CONCURRENT_LOOKUPS, Ordering::Release);
+    assert_eq!(resolve(&rule).unwrap_err().kind(), ErrorKind::LimitExceeded);
+    assert_eq!(active.load(Ordering::Acquire), MAX_CONCURRENT_LOOKUPS);
+    assert!(manager.inner.worker.lock().is_some());
+    manager.shutdown();
+    assert_eq!(
+        resolve(&rule).unwrap_err().kind(),
+        ErrorKind::DnsResolutionFailed
+    );
 }

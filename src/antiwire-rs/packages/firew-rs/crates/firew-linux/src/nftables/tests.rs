@@ -334,29 +334,22 @@ fn reconstructs_l4proto_when_nft_lists_it_by_name() {
 
 #[test]
 fn addressless_icmp_rules_emit_nfproto_constraint() {
-    let icmp4 = Rule::builder("icmp4", Action::Block, Direction::Outbound)
-        .protocol(Protocol::IcmpV4)
-        .application_path("/usr/bin/ping")
-        .build()
-        .expect("icmp4");
-    let stmts4 = NftablesBackend::build_statements(&icmp4, false, None, None, None, None);
-    let json4 = serde_json::to_string(&stmts4).expect("json");
-    assert!(
-        json4.contains("ipv4"),
-        "ICMPv4 without addresses must bind nfproto ipv4: {json4}"
-    );
-
-    let icmp6 = Rule::builder("icmp6", Action::Block, Direction::Outbound)
-        .protocol(Protocol::IcmpV6)
-        .application_path("/usr/bin/ping6")
-        .build()
-        .expect("icmp6");
-    let stmts6 = NftablesBackend::build_statements(&icmp6, false, None, None, None, None);
-    let json6 = serde_json::to_string(&stmts6).expect("json");
-    assert!(
-        json6.contains("ipv6"),
-        "ICMPv6 without addresses must bind nfproto ipv6: {json6}"
-    );
+    for (protocol, family) in [(Protocol::IcmpV4, "ipv4"), (Protocol::IcmpV6, "ipv6")] {
+        // Supply a non-address matcher for portable validation. Here we test
+        // only statement rendering, before backend capability checks.
+        let rule = Rule::builder("icmp", Action::Block, Direction::Outbound)
+            .protocol(protocol)
+            .application_path("/usr/bin/ping")
+            .build()
+            .unwrap();
+        let row = firew_sys::rule_rows(&rule)[0];
+        let stmts = NftablesBackend::build_statements(&rule, row, None);
+        let json = serde_json::to_string(&stmts).unwrap();
+        assert!(
+            json.contains(family),
+            "ICMP must bind nfproto {family}: {json}"
+        );
+    }
 }
 
 #[test]

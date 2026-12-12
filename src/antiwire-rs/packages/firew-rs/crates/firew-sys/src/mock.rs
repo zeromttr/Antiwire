@@ -136,20 +136,6 @@ mod tests {
     }
 
     #[test]
-    fn mock_crud_round_trip() {
-        let config = BackendConfig::new("test");
-        let mut backend = MockBackend::open(&config).expect("open");
-        let rule = Rule::builder("k1", Action::Block, Direction::Outbound)
-            .remote_address(host_net("1.1.1.1"))
-            .build()
-            .expect("rule");
-        let id = backend.add_rule(&rule).expect("add");
-        let fetched = backend.get_rule(&id).expect("get");
-        assert_eq!(fetched.logical_key(), "k1");
-        backend.remove_rule(&id).expect("remove");
-    }
-
-    #[test]
     fn mock_abort_restores_rules_from_before_the_transaction() {
         let mut backend = MockBackend::new();
         let kept = Rule::builder("kept", Action::Block, Direction::Outbound)

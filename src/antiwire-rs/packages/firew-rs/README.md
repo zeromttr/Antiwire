@@ -41,6 +41,18 @@ table is shared by every manager on the host and stays.
 
 ## Quick start
 
+Use Rust 1.90 or newer. From a neighboring project, point Cargo at the
+facade crate and adjust the relative path to your checkout.
+
+```toml
+[dependencies]
+firew-rs = { path = "../firew-rs/crates/firew" }
+```
+
+The default features select the native backend for your build target.
+Async adapters are opt-in. A firewall starts its DNS refresh thread only
+when you first use a domain rule.
+
 ```rust
 use firew_rs::{Action, Direction, Firewall, Rule};
 
@@ -166,7 +178,20 @@ runtime's blocking facility and exposes ordinary method names such as `add_rule`
 | Windows | INetFw, with WFP fallback | Administrator |
 | macOS | PF anchor | root, PF already enabled and `/sbin/pfctl` available |
 
-From the repository root:
+From the firew-rs workspace, build the example without touching the firewall.
+Running it with a manager and application name lists that namespace's rules.
+Opening the backend can create native chains or anchors.
+
+```bash
+cargo build --release --example list_rules
+```
+
+The workspace release profile uses a single codegen unit and optimizes
+backends for size. Applications using firew as a dependency control these
+settings in their own workspace. Measure the linked executable for your
+target before adopting this profile.
+
+Run the offline checks from the same directory.
 
 ```bash
 ./scripts/run-offline-tests.sh
@@ -175,8 +200,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-See [testing](docs/testing.md) for privileged tiers and
-[architecture](docs/architecture.md) for ownership markers and lifecycle details.
+Live tests are ignored by default. They require the privileges listed above
+and modify native rules in test namespaces.
 
 ## License
 

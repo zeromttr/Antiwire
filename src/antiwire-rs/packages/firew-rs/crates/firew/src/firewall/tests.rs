@@ -19,34 +19,13 @@ fn rule(key: &str, host: u8, action: Action) -> Rule {
 fn firewall(backend: ScriptedBackend, memory_mode: bool) -> Firewall {
     let mut config = BackendConfig::new("facade-test");
     config.memory_mode = memory_mode;
-    let mut state = FirewallState {
-        backend: Box::new(backend),
+    Firewall::with_backend(
+        Box::new(backend),
         config,
-        registry: RuleRegistry::new(),
-        native_rules: HashMap::new(),
-        desired_initialized: false,
-        desired_generation: 0,
-        closed: false,
-        monitors: Vec::new(),
-        dns_resolver: None,
-    };
-    for (native, _) in state
-        .backend
-        .list_rules(&RuleFilter::new())
-        .expect("initial enumeration")
-    {
-        state
-            .native_rules
-            .insert(native.logical_key().clone(), native);
-    }
-    let state = Arc::new(Mutex::new(state));
-    Firewall {
-        domain_manager: DomainSetManager::new(Duration::from_secs(60), Arc::downgrade(&state))
-            .expect("domain manager"),
-        state,
-        dns_timeout: Duration::from_secs(1),
-        closed: false,
-    }
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+    )
+    .expect("test firewall")
 }
 
 fn status<'a>(report: &'a ReconcileReport, key: &str) -> &'a ReconcileStatus {

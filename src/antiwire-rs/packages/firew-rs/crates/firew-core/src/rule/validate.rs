@@ -34,6 +34,11 @@ pub fn cartesian_exceeds_limits(
     remote_addresses > MAX_MATCHERS_PER_FIELD || rows > MAX_NATIVE_EXPANSION
 }
 
+fn family_counts(nets: &[ipnet::IpNet]) -> [usize; 2] {
+    let v4 = nets.iter().filter(|n| n.addr().is_ipv4()).count();
+    [v4, nets.len() - v4]
+}
+
 impl Rule {
     /// Validates that the rule has at least one matcher.
     ///
@@ -156,64 +161,25 @@ impl Rule {
     }
 
     fn validate_address_families(&self) -> Result<(), Error> {
-        let has_any_v4 = self
-            .inner
-            .remote_addresses
-            .iter()
-            .chain(&self.inner.local_addresses)
-            .any(|net| net.addr().is_ipv4());
-        let has_any_v6 = self
-            .inner
-            .remote_addresses
-            .iter()
-            .chain(&self.inner.local_addresses)
-            .any(|net| net.addr().is_ipv6());
-
-        if self.inner.protocol == Protocol::IcmpV4 && has_any_v6 {
-            return Err(Error::new(
-                ErrorKind::InvalidRule,
-                "ICMPv4 protocol cannot be combined with IPv6 address matchers",
-            )
-            .with_logical_key(&self.inner.logical_key));
-        }
-        if self.inner.protocol == Protocol::IcmpV6 && has_any_v4 {
-            return Err(Error::new(
-                ErrorKind::InvalidRule,
-                "ICMPv6 protocol cannot be combined with IPv4 address matchers",
-            )
-            .with_logical_key(&self.inner.logical_key));
-        }
-
-        if !self.inner.remote_addresses.is_empty() && !self.inner.local_addresses.is_empty() {
-            let remote_v4 = self
-                .inner
-                .remote_addresses
-                .iter()
-                .any(|net| net.addr().is_ipv4());
-            let remote_v6 = self
-                .inner
-                .remote_addresses
-                .iter()
-                .any(|net| net.addr().is_ipv6());
-            let local_v4 = self
-                .inner
-                .local_addresses
-                .iter()
-                .any(|net| net.addr().is_ipv4());
-            let local_v6 = self
-                .inner
-                .local_addresses
-                .iter()
-                .any(|net| net.addr().is_ipv6());
-            if !(remote_v4 && local_v4 || remote_v6 && local_v6) {
-                return Err(Error::new(
-                    ErrorKind::InvalidRule,
-                    "remote and local address matchers have disjoint IP families",
-                )
-                .with_logical_key(&self.inner.logical_key));
+        let [r4, r6] = family_counts(self.remote_addresses());
+        let [l4, l6] = family_counts(self.local_addresses());
+        let reason = match self.protocol() {
+            Protocol::IcmpV4 if r6 > 0 || l6 > 0 => {
+                "ICMPv4 protocol cannot be combined with IPv6 address matchers"
             }
-        }
-        Ok(())
+            Protocol::IcmpV6 if r4 > 0 || l4 > 0 => {
+                "ICMPv6 protocol cannot be combined with IPv4 address matchers"
+            }
+            _ if !self.remote_addresses().is_empty()
+                && !self.local_addresses().is_empty()
+                && (r4 == 0 || l4 == 0)
+                && (r6 == 0 || l6 == 0) =>
+            {
+                "remote and local address matchers have disjoint IP families"
+            }
+            _ => return Ok(()),
+        };
+        Err(self.error(ErrorKind::InvalidRule, reason))
     }
 
     /// Returns the conservative number of native rows required by the rule.
@@ -227,60 +193,28 @@ impl Rule {
     ///
     /// Returns an error when the expansion calculation overflows.
     pub fn native_expansion(&self) -> Result<usize, Error> {
-        let address_factor = match self.inner.address_set_mode {
-            AddressSetMode::Cartesian => {
-                if !self.remote_addresses().is_empty() && !self.local_addresses().is_empty() {
-                    let remote_v4 = self
-                        .remote_addresses()
-                        .iter()
-                        .filter(|n| n.addr().is_ipv4())
-                        .count();
-                    let remote_v6 = self.remote_addresses().len() - remote_v4;
-                    let local_v4 = self
-                        .local_addresses()
-                        .iter()
-                        .filter(|n| n.addr().is_ipv4())
-                        .count();
-                    let local_v6 = self.local_addresses().len() - local_v4;
-                    remote_v4
-                        .checked_mul(local_v4)
-                        .and_then(|v4| {
-                            remote_v6
-                                .checked_mul(local_v6)
-                                .and_then(|v6| v4.checked_add(v6))
-                        })
-                        .ok_or_else(|| {
-                            Error::new(ErrorKind::LimitExceeded, "native expansion overflow")
-                                .with_logical_key(self.logical_key())
-                        })?
-                        .max(1)
-                } else {
-                    self.remote_addresses()
-                        .len()
-                        .max(1)
-                        .checked_mul(self.local_addresses().len().max(1))
-                        .ok_or_else(|| {
-                            Error::new(ErrorKind::LimitExceeded, "native expansion overflow")
-                                .with_logical_key(self.logical_key())
-                        })?
-                }
+        let overflow = || self.error(ErrorKind::LimitExceeded, "native expansion overflow");
+        let remote = self.remote_addresses();
+        let local = self.local_addresses();
+        let address_factor = if remote.is_empty() {
+            local.len().max(1)
+        } else if local.is_empty() {
+            if self.address_set_mode() == AddressSetMode::Set {
+                1
+            } else {
+                remote.len()
             }
-            AddressSetMode::Set => {
-                if self.local_addresses().is_empty() {
-                    1
-                } else {
-                    let has_remote_v4 = self.remote_addresses().iter().any(|n| n.addr().is_ipv4());
-                    let has_remote_v6 = self.remote_addresses().iter().any(|n| n.addr().is_ipv6());
-                    self.local_addresses()
-                        .iter()
-                        .filter(|n| {
-                            (n.addr().is_ipv4() && has_remote_v4)
-                                || (n.addr().is_ipv6() && has_remote_v6)
-                        })
-                        .count()
-                        .max(1)
-                }
+        } else {
+            let mut counts = family_counts(remote);
+            if self.address_set_mode() == AddressSetMode::Set {
+                counts = counts.map(|count| count.min(1));
             }
+            counts
+                .into_iter()
+                .zip(family_counts(local))
+                .try_fold(0usize, |sum, (r, l)| sum.checked_add(r.checked_mul(l)?))
+                .ok_or_else(overflow)?
+                .max(1)
         };
         let factors = [
             if self.direction() == Direction::Both {
@@ -293,10 +227,7 @@ impl Rule {
             self.local_ports().len().max(1),
         ];
         factors.into_iter().try_fold(1usize, |total, factor| {
-            total.checked_mul(factor).ok_or_else(|| {
-                Error::new(ErrorKind::LimitExceeded, "native expansion overflow")
-                    .with_logical_key(self.logical_key())
-            })
+            total.checked_mul(factor).ok_or_else(overflow)
         })
     }
 }

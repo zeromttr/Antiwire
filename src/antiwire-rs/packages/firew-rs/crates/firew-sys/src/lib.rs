@@ -27,7 +27,7 @@ pub use config::{
     BackendConfig, BackendPreference, DEFAULT_INETFW_ADDRESS_SET_LIMIT, MAX_MANAGER_NAME_LEN,
 };
 pub use drift::DriftTracker;
-pub use expansion::{address_pairs, alternatives};
+pub use expansion::{address_pairs, alternatives, expand_rows, rule_rows, RuleRow};
 pub use filter::RuleFilter;
 pub use health::HealthSnapshot;
 pub use marker::{split_directions, ManagedMarker, ManagedNamespace, PartMarkers};

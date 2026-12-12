@@ -1,101 +1,42 @@
 //! Synchronous request channel to a dedicated native worker thread.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
-use firew_core::{Error, ErrorKind, Rule, RuleKey};
-use firew_sys::{HealthSnapshot, NativeRuleRef, RuleFilter};
+use firew_core::{Error, ErrorKind};
 
 fn worker_dead_error() -> Error {
     Error::new(ErrorKind::Internal, "native worker thread stopped")
 }
 
-/// Native state owned by a worker thread, driven one request at a time.
-///
-/// `INetFw` and WFP both keep their COM or Fwpm session on a dedicated thread.
-/// They implement this, and [`WorkerClient`] carries each call across. The
-/// state is built on its thread and never leaves it, so it need not be `Send`.
-pub(crate) trait NativeWorker: 'static {
-    fn add_rule(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error>;
-    fn update_rule(&mut self, id: &NativeRuleRef, rule: &Rule) -> Result<NativeRuleRef, Error>;
-    fn remove_rule(&mut self, id: &NativeRuleRef) -> Result<(), Error>;
-    fn get_rule(&mut self, id: &NativeRuleRef) -> Result<Rule, Error>;
-    fn list_rules(&mut self, filter: &RuleFilter) -> Result<Vec<(NativeRuleRef, Rule)>, Error>;
-    fn begin_transaction(&mut self) -> Result<(), Error>;
-    fn commit_transaction(&mut self) -> Result<(), Error>;
-    fn abort_transaction(&mut self) -> Result<(), Error>;
-    fn health_probe(&mut self, expected_keys: &[RuleKey]) -> Result<HealthSnapshot, Error>;
-    fn remove_all_managed(&mut self) -> Result<(), Error>;
-    fn take_drift(&mut self) -> Vec<String>;
-    fn incomplete_keys(&mut self) -> Result<Vec<RuleKey>, Error>;
-}
+// Only the operation and its owned arguments cross threads. The COM or WFP
+// session stays on the thread that initialized it.
+type Job<W> = Box<dyn FnOnce(&mut W) + Send>;
 
-type Reply<T> = Sender<Result<T, Error>>;
-
-/// One [`NativeWorker`] call and the channel its result goes back on.
-pub(crate) enum Request {
-    AddRule(Rule, Reply<NativeRuleRef>),
-    UpdateRule(NativeRuleRef, Rule, Reply<NativeRuleRef>),
-    RemoveRule(NativeRuleRef, Reply<()>),
-    GetRule(NativeRuleRef, Reply<Rule>),
-    ListRules(RuleFilter, Reply<Vec<(NativeRuleRef, Rule)>>),
-    BeginTransaction(Reply<()>),
-    CommitTransaction(Reply<()>),
-    AbortTransaction(Reply<()>),
-    HealthProbe(Vec<RuleKey>, Reply<HealthSnapshot>),
-    RemoveAllManaged(Reply<()>),
-    TakeDrift(Reply<Vec<String>>),
-    IncompleteKeys(Reply<Vec<RuleKey>>),
-    Shutdown,
-}
-
-/// Answers requests until the client shuts down or goes away.
-fn serve<W: NativeWorker>(rx: &Receiver<Request>, mut worker: W) {
-    while let Ok(request) = rx.recv() {
-        // A dropped receiver means the client gave up waiting; nothing to report.
-        match request {
-            Request::AddRule(rule, reply) => drop(reply.send(worker.add_rule(&rule))),
-            Request::UpdateRule(id, rule, reply) => {
-                drop(reply.send(worker.update_rule(&id, &rule)));
-            }
-            Request::RemoveRule(id, reply) => drop(reply.send(worker.remove_rule(&id))),
-            Request::GetRule(id, reply) => drop(reply.send(worker.get_rule(&id))),
-            Request::ListRules(filter, reply) => drop(reply.send(worker.list_rules(&filter))),
-            Request::BeginTransaction(reply) => drop(reply.send(worker.begin_transaction())),
-            Request::CommitTransaction(reply) => drop(reply.send(worker.commit_transaction())),
-            Request::AbortTransaction(reply) => drop(reply.send(worker.abort_transaction())),
-            Request::HealthProbe(keys, reply) => drop(reply.send(worker.health_probe(&keys))),
-            Request::RemoveAllManaged(reply) => drop(reply.send(worker.remove_all_managed())),
-            Request::TakeDrift(reply) => drop(reply.send(Ok(worker.take_drift()))),
-            Request::IncompleteKeys(reply) => drop(reply.send(worker.incomplete_keys())),
-            Request::Shutdown => break,
-        }
-    }
-}
-
-/// Calling side of a [`NativeWorker`] running on its own thread.
+/// The worker W lives on its own thread and need not be Send.
 ///
 /// Dropping the client stops the worker and waits for its thread to exit.
-pub(crate) struct WorkerClient {
-    tx: Sender<Request>,
+pub(crate) struct WorkerClient<W> {
+    tx: Sender<Option<Job<W>>>,
     join: Option<JoinHandle<()>>,
 }
 
-impl WorkerClient {
+impl<W: 'static> WorkerClient<W> {
     /// Starts a thread named `thread_name` that builds its worker with `init`.
     ///
     /// Returns once `init` has finished, with its error if it failed.
-    pub(crate) fn spawn<W: NativeWorker>(
+    pub(crate) fn spawn(
         thread_name: &str,
         init: impl FnOnce() -> Result<W, Error> + Send + 'static,
     ) -> Result<Self, Error> {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<Option<Job<W>>>();
         let (ready_tx, ready_rx) = mpsc::channel();
 
         let join = thread::Builder::new()
             .name(thread_name.to_owned())
             .spawn(move || {
-                let state = match init() {
+                let mut state = match init() {
                     Ok(state) => {
                         let _ = ready_tx.send(Ok(()));
                         state
@@ -105,7 +46,9 @@ impl WorkerClient {
                         return;
                     }
                 };
-                serve(&rx, state);
+                while let Ok(Some(job)) = rx.recv() {
+                    job(&mut state);
+                }
             })
             .map_err(|e| Error::new(ErrorKind::Internal, format!("spawn {thread_name}: {e}")))?;
 
@@ -119,16 +62,31 @@ impl WorkerClient {
         }
     }
 
-    pub(crate) fn call<T>(&self, request: impl FnOnce(Reply<T>) -> Request) -> Result<T, Error> {
-        let (reply, result) = mpsc::channel();
+    pub(crate) fn call<T: Send + Sync + 'static>(
+        &self,
+        operation: impl FnOnce(&mut W) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        // Use one channel type for every method. The completion signal is
+        // sent after the worker releases its reference to the typed result.
+        let (done, ready) = mpsc::channel();
+        let result = Arc::new(OnceLock::new());
+        let reply = result.clone();
+        let job = move |worker: &mut W| {
+            let _ = reply.set(operation(worker));
+            drop(reply);
+            let _ = done.send(());
+        };
         self.tx
-            .send(request(reply))
+            .send(Some(Box::new(job)))
             .map_err(|_| worker_dead_error())?;
-        result.recv().map_err(|_| worker_dead_error())?
+        ready.recv().map_err(|_| worker_dead_error())?;
+        Arc::into_inner(result)
+            .and_then(OnceLock::into_inner)
+            .ok_or_else(worker_dead_error)?
     }
 }
 
-/// Expands, inside an `impl Backend` block, to every rule and transaction
+/// Expands, inside an `impl Backend` block, to every rule and health
 /// method, each sent to the [`WorkerClient`] stored in `self.$field`.
 ///
 /// `add_rule` and `update_rule` first run the backend's own `validate_rule`, so
@@ -138,68 +96,94 @@ macro_rules! forward_to_worker {
     ($field:ident) => {
         fn add_rule(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error> {
             self.validate_rule(rule)?;
-            self.$field
-                .call(|reply| $crate::worker::Request::AddRule(rule.clone(), reply))
+            let rule = rule.clone();
+            self.$field.call(move |worker| worker.add_rule(&rule))
         }
 
         fn update_rule(&mut self, id: &NativeRuleRef, rule: &Rule) -> Result<NativeRuleRef, Error> {
             self.validate_rule(rule)?;
+            let id = id.clone();
+            let rule = rule.clone();
             self.$field
-                .call(|reply| $crate::worker::Request::UpdateRule(id.clone(), rule.clone(), reply))
+                .call(move |worker| worker.update_rule(&id, &rule))
         }
 
         fn remove_rule(&mut self, id: &NativeRuleRef) -> Result<(), Error> {
-            self.$field
-                .call(|reply| $crate::worker::Request::RemoveRule(id.clone(), reply))
+            let id = id.clone();
+            self.$field.call(move |worker| worker.remove_rule(&id))
         }
 
         fn get_rule(&self, id: &NativeRuleRef) -> Result<Rule, Error> {
-            self.$field
-                .call(|reply| $crate::worker::Request::GetRule(id.clone(), reply))
+            let id = id.clone();
+            self.$field.call(move |worker| worker.get_rule(&id))
         }
 
         fn list_rules(&self, filter: &RuleFilter) -> Result<Vec<(NativeRuleRef, Rule)>, Error> {
-            self.$field
-                .call(|reply| $crate::worker::Request::ListRules(filter.clone(), reply))
-        }
-
-        fn begin_transaction(&mut self) -> Result<(), Error> {
-            self.$field.call($crate::worker::Request::BeginTransaction)
-        }
-
-        fn commit_transaction(&mut self) -> Result<(), Error> {
-            self.$field.call($crate::worker::Request::CommitTransaction)
-        }
-
-        fn abort_transaction(&mut self) -> Result<(), Error> {
-            self.$field.call($crate::worker::Request::AbortTransaction)
+            let filter = filter.clone();
+            self.$field.call(move |worker| worker.list_rules(&filter))
         }
 
         fn health_probe(&self, expected_keys: &[RuleKey]) -> Result<HealthSnapshot, Error> {
+            let expected_keys = expected_keys.to_vec();
             self.$field
-                .call(|reply| $crate::worker::Request::HealthProbe(expected_keys.to_vec(), reply))
+                .call(move |worker| worker.health_probe(&expected_keys))
         }
 
         fn remove_all_managed(&mut self) -> Result<(), Error> {
-            self.$field.call($crate::worker::Request::RemoveAllManaged)
+            self.$field.call(|worker| worker.remove_all_managed())
         }
 
         fn take_drift(&mut self) -> Result<Vec<String>, Error> {
-            self.$field.call($crate::worker::Request::TakeDrift)
+            self.$field.call(|worker| Ok(worker.take_drift()))
         }
 
         fn incomplete_keys(&self) -> Result<Vec<RuleKey>, Error> {
-            self.$field.call($crate::worker::Request::IncompleteKeys)
+            self.$field.call(|worker| worker.incomplete_keys())
         }
     };
 }
 pub(crate) use forward_to_worker;
 
-impl Drop for WorkerClient {
+impl<W> Drop for WorkerClient<W> {
     fn drop(&mut self) {
-        let _ = self.tx.send(Request::Shutdown);
+        let _ = self.tx.send(None);
         if let Some(join) = self.join.take() {
             let _ = join.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::rc::Rc;
+
+    #[test]
+    fn non_send_state_stays_on_the_worker_across_calls() {
+        let worker =
+            WorkerClient::spawn("test-worker", || Ok(Rc::new(thread::current().id()))).unwrap();
+        let id = worker.call(|state| Ok(**state)).unwrap();
+        assert_ne!(id, thread::current().id());
+        assert!(worker
+            .call(|state| Ok(**state == thread::current().id()))
+            .unwrap());
+        let err = worker
+            .call::<()>(|_| Err(Error::new(ErrorKind::InvalidRule, "rejected")))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidRule);
+        assert_eq!(worker.call(|state| Ok(**state)).unwrap(), id);
+    }
+
+    #[test]
+    fn worker_panic_disconnects_current_and_future_calls() {
+        let worker = WorkerClient::spawn("test-panic", || Ok(())).unwrap();
+        let err = worker
+            .call::<()>(|()| panic!("worker failure"))
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Internal);
+        assert_eq!(
+            worker.call(|()| Ok(())).unwrap_err().kind(),
+            ErrorKind::Internal
+        );
     }
 }

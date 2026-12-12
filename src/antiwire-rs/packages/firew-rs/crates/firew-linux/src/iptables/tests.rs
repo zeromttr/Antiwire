@@ -1,4 +1,4 @@
-use firew_core::{Action, Direction};
+use firew_core::{Action, Direction, PortRange};
 
 use super::parse::parse_address;
 use super::*;
@@ -200,7 +200,9 @@ fn set_rule_rows_expand_local_addresses_and_all_ports_and_round_trip() {
 
     let set_name =
         crate::ipset::set_name_for(&backend.config.managed_namespace(), rule.logical_key());
-    let rows = backend.build_set_rule_rows(&rule, &set_name).expect("rows");
+    let rows = backend
+        .build_rule_rows(&rule, Some(&set_name))
+        .expect("rows");
     // 2 directions * 2 local addresses * 2 remote ports * 1 local port = 8 rows.
     assert_eq!(rows.len(), 8);
     for (chain, spec) in &rows {
@@ -252,7 +254,7 @@ fn parses_named_protocols_bare_host_ips_and_isolates_foreign_or_missing_ipset_ro
         .remote_address("192.0.2.10/32".parse().expect("ip"))
         .build()
         .expect("healthy");
-    for (chain, spec) in backend.build_rule_rows(&healthy).expect("rows") {
+    for (chain, spec) in backend.build_rule_rows(&healthy, None).expect("rows") {
         // Simulate `iptables -S` rendering `-p 47` as `-p gre` and omitting `/32`!
         let rendered = spec
             .replace("-p 47", "-p gre")
@@ -265,12 +267,12 @@ fn parses_named_protocols_bare_host_ips_and_isolates_foreign_or_missing_ipset_ro
         .build()
         .expect("set rule");
     for (chain, spec) in backend
-        .build_set_rule_rows(
+        .build_rule_rows(
             &missing_set_rule,
-            &crate::ipset::set_name_for(
+            Some(&crate::ipset::set_name_for(
                 &backend.config.managed_namespace(),
                 missing_set_rule.logical_key(),
-            ),
+            )),
         )
         .expect("rows")
     {
@@ -309,9 +311,12 @@ fn failing_to_read_an_ipset_fails_enumeration_instead_of_quarantining() {
         .build()
         .expect("set rule");
     for (chain, spec) in backend
-        .build_set_rule_rows(
+        .build_rule_rows(
             &rule,
-            &crate::ipset::set_name_for(&backend.config.managed_namespace(), rule.logical_key()),
+            Some(&crate::ipset::set_name_for(
+                &backend.config.managed_namespace(),
+                rule.logical_key(),
+            )),
         )
         .expect("rows")
     {
@@ -356,7 +361,9 @@ fn a_set_match_against_the_local_end_is_not_read_as_the_rule() {
         .expect("rule");
     let set_name =
         crate::ipset::set_name_for(&backend.config.managed_namespace(), rule.logical_key());
-    let rows = backend.build_set_rule_rows(&rule, &set_name).expect("rows");
+    let rows = backend
+        .build_rule_rows(&rule, Some(&set_name))
+        .expect("rows");
     assert_eq!(rows.len(), 1);
     let (chain, spec) = &rows[0];
     assert!(
@@ -382,7 +389,7 @@ fn foreign_set_is_never_read_or_scheduled_for_deletion() {
         .remote_address_set(["192.0.2.1/32".parse().unwrap()])
         .build()
         .unwrap();
-    for (chain, spec) in backend.build_set_rule_rows(&rule, "unrelated").unwrap() {
+    for (chain, spec) in backend.build_rule_rows(&rule, Some("unrelated")).unwrap() {
         mock.append("filter", &chain, &spec).unwrap();
     }
     let listed = backend

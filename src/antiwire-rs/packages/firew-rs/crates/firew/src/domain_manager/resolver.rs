@@ -1,71 +1,39 @@
-//! The resolver worker: queued commands, background refresh passes, and lookups.
+//! The resolver worker: periodic refresh passes and bounded lookups.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::net::ToSocketAddrs;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use firew_core::{Error, ErrorKind, Rule, RuleKey};
+use firew_core::{Error, ErrorKind};
 use ipnet::IpNet;
 use parking_lot::Mutex;
 
 use crate::firewall::FirewallState;
 
 use super::{
-    expand_with_networks, CustomDnsResolver, DomainCommand, FamilySupport, RefreshErrors,
-    ResolvedNetworks, SharedBookkeeping, MAX_CONCURRENT_LOOKUPS, MAX_REFRESH_ERRORS,
+    expand_with_networks, CustomDnsResolver, FamilySupport, RefreshErrors, Registration,
+    SharedBookkeeping, MAX_REFRESH_ERRORS,
 };
 
 pub(super) fn run_resolver(
-    rx: &Receiver<DomainCommand>,
     bookkeeping: &SharedBookkeeping,
     refresh_errors: &RefreshErrors,
     stopped: &Arc<AtomicBool>,
     state: &Weak<Mutex<FirewallState>>,
     refresh_interval: Duration,
 ) {
-    let mut registry: HashMap<RuleKey, Rule> = HashMap::new();
-    let active_lookups = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut next_refresh = Instant::now() + refresh_interval;
-    // The refresh pass runs on its own thread so this loop keeps serving
-    // commands: an initial lookup for `add_rule` must not wait behind every
-    // registered domain being re-resolved, and shutdown must not wait for it.
+    // Never join a blocked OS lookup during owner shutdown. At most one
+    // refresh pass runs at a time, independently of initial lookups.
     let mut refresh_pass: Option<JoinHandle<()>> = None;
-
     loop {
-        if stopped.load(Ordering::Acquire) {
-            return;
+        let start = Instant::now();
+        while !stopped.load(Ordering::Acquire) && start.elapsed() < refresh_interval {
+            thread::park_timeout(refresh_interval.saturating_sub(start.elapsed()));
         }
-        let now = Instant::now();
-        let wait = next_refresh.saturating_duration_since(now);
-        match rx.recv_timeout(wait) {
-            Ok(command) => {
-                if apply_command(command, &mut registry, &active_lookups) {
-                    return;
-                }
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
-
-        while let Ok(command) = rx.try_recv() {
-            if apply_command(command, &mut registry, &active_lookups) {
-                return;
-            }
-        }
-
-        if stopped.load(Ordering::Acquire) {
-            return;
-        }
-        if Instant::now() < next_refresh {
-            continue;
-        }
-        next_refresh = Instant::now() + refresh_interval;
-
-        if state.strong_count() == 0 {
+        if stopped.load(Ordering::Acquire) || state.strong_count() == 0 {
             return;
         }
         if refresh_pass
@@ -75,13 +43,10 @@ pub(super) fn run_resolver(
             // The previous pass is still resolving; skip this tick.
             continue;
         }
-        if registry.is_empty() {
+        let snapshot: Vec<_> = bookkeeping.lock().values().cloned().collect();
+        if snapshot.is_empty() {
             continue;
         }
-        let snapshot: Vec<(RuleKey, Rule)> = registry
-            .iter()
-            .map(|(key, rule)| (key.clone(), rule.clone()))
-            .collect();
         let pass_bookkeeping = bookkeeping.clone();
         let pass_errors = refresh_errors.clone();
         let pass_stopped = stopped.clone();
@@ -112,7 +77,7 @@ pub(super) fn run_resolver(
 
 /// Re-resolves every registered domain rule once and installs changed results.
 fn run_refresh_pass(
-    snapshot: &[(RuleKey, Rule)],
+    snapshot: &[Registration],
     bookkeeping: &SharedBookkeeping,
     refresh_errors: &RefreshErrors,
     stopped: &AtomicBool,
@@ -134,13 +99,14 @@ fn run_refresh_pass(
     };
     drop(upgraded_state);
 
-    for (key, rule) in snapshot {
+    for entry in snapshot {
+        let rule = &entry.rule;
         if stopped.load(Ordering::Acquire) {
             return;
         }
-        // The resolution this lookup would replace. If anything installs a
-        // newer one while the lookup runs, this result is stale and dropped.
-        let baseline = bookkeeping.lock().resolutions.get(key).cloned();
+        if !entry.is_current(bookkeeping) {
+            continue;
+        }
         let family = FamilySupport::for_rule(rule, backend_supports_ipv6);
         let resolution_result = if let Some(ref resolver) = override_resolver {
             resolve_with_custom(rule.remote_domains(), family, resolver)
@@ -149,24 +115,15 @@ fn run_refresh_pass(
         };
         match resolution_result {
             Ok(networks) if !networks.is_empty() => {
-                let should_apply = {
-                    let bookkeeping = bookkeeping.lock();
-                    bookkeeping.registrations.get(key) == Some(rule)
-                        && same_resolution(bookkeeping.resolutions.get(key), baseline.as_ref())
-                        && baseline
-                            .as_ref()
-                            .is_none_or(|current| current.as_ref() != networks)
-                };
-                if !should_apply {
+                if entry.networks.as_ref() == networks {
                     continue;
                 }
                 if let Err(error) = apply_refresh(
                     state,
                     bookkeeping,
                     stopped,
-                    rule,
-                    &networks,
-                    baseline.as_ref(),
+                    entry,
+                    networks,
                     max_set_entries,
                 ) {
                     record_refresh_error(refresh_errors, error);
@@ -187,13 +144,16 @@ fn run_refresh_pass(
     }
 }
 
-/// Whether two resolution snapshots are the same installed value, not merely
-/// equal addresses: every install stores a fresh `Arc`.
-fn same_resolution(left: Option<&ResolvedNetworks>, right: Option<&ResolvedNetworks>) -> bool {
-    match (left, right) {
-        (None, None) => true,
-        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-        _ => false,
+impl Registration {
+    // A fresh registration can have identical addresses. Identity tells us
+    // whether this is still the exact resolution our lookup would replace.
+    fn is_current(&self, bookkeeping: &SharedBookkeeping) -> bool {
+        bookkeeping
+            .lock()
+            .get(self.rule.logical_key())
+            .is_some_and(|current| {
+                Arc::ptr_eq(&self.networks, &current.networks) && current.rule == self.rule
+            })
     }
 }
 
@@ -220,27 +180,15 @@ fn record_refresh_error(errors: &RefreshErrors, error: Error) {
     errors.push_back(error);
 }
 
-pub(super) fn restore_entry<K: Eq + std::hash::Hash, V>(
-    entries: &mut HashMap<K, V>,
-    key: K,
-    previous: Option<V>,
-) {
-    if let Some(previous) = previous {
-        entries.insert(key, previous);
-    } else {
-        entries.remove(&key);
-    }
-}
-
 fn apply_refresh(
     state: &Weak<Mutex<FirewallState>>,
     bookkeeping: &SharedBookkeeping,
     stopped: &AtomicBool,
-    rule: &Rule,
-    networks: &[IpNet],
-    baseline: Option<&ResolvedNetworks>,
+    entry: &Registration,
+    networks: Vec<IpNet>,
     max_set_entries: Option<usize>,
 ) -> Result<(), Error> {
+    let rule = &entry.rule;
     let state = state.upgrade().ok_or_else(|| {
         Error::new(
             ErrorKind::DnsResolutionFailed,
@@ -249,20 +197,9 @@ fn apply_refresh(
         .with_logical_key(rule.logical_key())
     })?;
     let mut state = state.lock();
-    if state.closed || stopped.load(Ordering::Acquire) {
+    // All desired-state writers hold the firewall lock. Check again after DNS.
+    if state.closed || stopped.load(Ordering::Acquire) || !entry.is_current(bookkeeping) {
         return Ok(());
-    }
-    {
-        // Re-check under the firewall lock, which every writer of desired state
-        // holds: the rule must still be registered, and no newer resolution may
-        // have been installed while the lookup ran. The logical rule alone is
-        // not enough, because re-resolving an unchanged rule leaves it equal.
-        let bookkeeping = bookkeeping.lock();
-        if bookkeeping.registrations.get(rule.logical_key()) != Some(rule)
-            || !same_resolution(bookkeeping.resolutions.get(rule.logical_key()), baseline)
-        {
-            return Ok(());
-        }
     }
     let native = state
         .native_rules
@@ -275,7 +212,7 @@ fn apply_refresh(
             )
             .with_logical_key(rule.logical_key())
         })?;
-    let expanded = expand_with_networks(rule, networks, max_set_entries)?;
+    let expanded = expand_with_networks(rule, &networks, max_set_entries)?;
     state.backend.validate_rule(&expanded)?;
 
     let new_native = if state.backend.supports_transactions() {
@@ -310,67 +247,10 @@ fn apply_refresh(
     state
         .native_rules
         .insert(rule.logical_key().clone(), new_native);
-    let still_registered = bookkeeping.lock().registrations.get(rule.logical_key()) == Some(rule);
-    if still_registered {
-        bookkeeping
-            .lock()
-            .resolutions
-            .insert(rule.logical_key().clone(), networks.to_vec().into());
+    if let Some(current) = bookkeeping.lock().get_mut(rule.logical_key()) {
+        current.networks = networks.into();
     }
     Ok(())
-}
-
-fn apply_command(
-    command: DomainCommand,
-    registry: &mut HashMap<RuleKey, Rule>,
-    active_lookups: &Arc<std::sync::atomic::AtomicUsize>,
-) -> bool {
-    match command {
-        DomainCommand::Register(rule) => {
-            registry.insert(rule.logical_key().clone(), rule);
-            false
-        }
-        DomainCommand::Unregister(key) => {
-            // `unregister` already cleared the bookkeeping when it queued this.
-            // Touching it here would delete a newer resolution registered for
-            // the same key after the command was queued.
-            registry.remove(&key);
-            false
-        }
-        DomainCommand::Replace(replacement) => {
-            *registry = replacement;
-            false
-        }
-        DomainCommand::Resolve {
-            domains,
-            family,
-            reply,
-        } => {
-            let current = active_lookups.fetch_add(1, Ordering::AcqRel);
-            if current >= MAX_CONCURRENT_LOOKUPS {
-                active_lookups.fetch_sub(1, Ordering::AcqRel);
-                let _ = reply.try_send(Err(Error::new(
-                    ErrorKind::LimitExceeded,
-                    "too many concurrent DNS resolution requests",
-                )));
-                return false;
-            }
-            let counter = active_lookups.clone();
-            if thread::Builder::new()
-                .name("firew-rs-dns-lookup".to_owned())
-                .spawn(move || {
-                    let result = resolve_domains(&domains, family);
-                    counter.fetch_sub(1, Ordering::AcqRel);
-                    let _ = reply.try_send(result);
-                })
-                .is_err()
-            {
-                active_lookups.fetch_sub(1, Ordering::AcqRel);
-            }
-            false
-        }
-        DomainCommand::Shutdown => true,
-    }
 }
 
 pub(super) fn resolve_domains(

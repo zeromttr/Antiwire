@@ -40,6 +40,20 @@ pub(crate) fn closed_error() -> Error {
 }
 
 impl FirewallState {
+    pub(crate) fn new(backend: Box<dyn Backend>, config: BackendConfig) -> Self {
+        Self {
+            backend,
+            config,
+            registry: RuleRegistry::new(),
+            native_rules: HashMap::new(),
+            desired_initialized: false,
+            desired_generation: 0,
+            closed: false,
+            monitors: Vec::new(),
+            dns_resolver: None,
+        }
+    }
+
     pub(crate) fn ensure_open(&self) -> Result<(), Error> {
         if self.closed {
             Err(closed_error())
@@ -96,9 +110,7 @@ impl ReconcileReport {
     /// Whether any rule failed to reach its desired state.
     #[must_use]
     pub fn has_errors(&self) -> bool {
-        self.items
-            .iter()
-            .any(|item| matches!(item.status, ReconcileStatus::Error(_)))
+        self.errors().next().is_some()
     }
 
     /// The failed rules and their errors, in key order.
@@ -117,11 +129,7 @@ impl ReconcileReport {
     /// first failure attached as the source.
     pub fn into_result(mut self) -> Result<Self, Error> {
         let total = self.items.len();
-        let failed = self
-            .items
-            .iter()
-            .filter(|item| matches!(item.status, ReconcileStatus::Error(_)))
-            .count();
+        let failed = self.errors().count();
         let Some(index) = self
             .items
             .iter()
@@ -147,7 +155,6 @@ pub struct Firewall {
     state: Arc<Mutex<FirewallState>>,
     domain_manager: DomainSetManager,
     dns_timeout: Duration,
-    closed: bool,
 }
 
 impl Firewall {
@@ -164,28 +171,22 @@ impl Firewall {
     ) -> Result<Self, Error> {
         config.validate()?;
         let backend = open_backend(&config)?;
-        let mut state = FirewallState {
-            backend,
-            config,
-            registry: RuleRegistry::new(),
-            native_rules: HashMap::new(),
-            desired_initialized: false,
-            desired_generation: 0,
-            closed: false,
-            monitors: Vec::new(),
-            dns_resolver: None,
-        };
-        for (native, _) in state.backend.list_rules(&RuleFilter::new())? {
-            state
-                .native_rules
-                .insert(native.logical_key().clone(), native);
-        }
+        Self::with_backend(backend, config, dns_timeout, refresh_interval)
+    }
+
+    fn with_backend(
+        backend: Box<dyn Backend>,
+        config: BackendConfig,
+        dns_timeout: Duration,
+        refresh_interval: Duration,
+    ) -> Result<Self, Error> {
+        let mut state = FirewallState::new(backend, config);
+        Engine::list_native_rules(&mut state, &RuleFilter::new())?;
         let state = Arc::new(Mutex::new(state));
         Ok(Self {
-            domain_manager: DomainSetManager::new(refresh_interval, Arc::downgrade(&state))?,
+            domain_manager: DomainSetManager::new(refresh_interval, Arc::downgrade(&state)),
             state,
             dns_timeout,
-            closed: false,
         })
     }
 
@@ -226,8 +227,7 @@ impl Firewall {
     ///
     /// Returns an error when the backend cannot be queried.
     pub fn take_drift(&mut self) -> Result<Vec<String>, Error> {
-        self.ensure_open()?;
-        self.state.lock().backend.take_drift()
+        self.lock_open()?.backend.take_drift()
     }
 
     /// Adds a rule to the native firewall.
@@ -238,7 +238,6 @@ impl Firewall {
     /// native insertion fails.
     #[allow(clippy::needless_pass_by_value)]
     pub fn add_rule(&mut self, rule: Rule) -> Result<RuleId, Error> {
-        self.ensure_open()?;
         let prepared = self.prepare(&rule)?;
         let mut state = self.lock_open()?;
         let result = Engine::add_prepared_rule(&mut state, &self.domain_manager, prepared);
@@ -252,8 +251,8 @@ impl Firewall {
     ///
     /// Returns an error when the rule does not exist or native state cannot be read.
     pub fn get_rule(&self, id: &RuleId) -> Result<Rule, Error> {
-        self.ensure_open()?;
-        Engine::get_rule(&mut self.state.lock(), &self.domain_manager, id)
+        let mut state = self.lock_open()?;
+        Engine::get_rule(&mut state, &self.domain_manager, id)
     }
 
     /// Updates an existing rule.
@@ -281,8 +280,7 @@ impl Firewall {
     ///
     /// Returns an error when the rule does not exist or native removal fails.
     pub fn remove_rule(&mut self, id: &RuleId) -> Result<(), Error> {
-        self.ensure_open()?;
-        let mut state = self.state.lock();
+        let mut state = self.lock_open()?;
         // A failed removal can still change the registry (a rule already gone
         // is dropped from desired state), so the generation moves either way.
         let result = Engine::remove_rule(&mut state, &self.domain_manager, id);
@@ -296,8 +294,8 @@ impl Firewall {
     ///
     /// Returns an error when native enumeration or reconstruction fails.
     pub fn list_rules(&self, filter: &RuleFilter) -> Result<Vec<(RuleId, Rule)>, Error> {
-        self.ensure_open()?;
-        Engine::list_rules(&mut self.state.lock(), &self.domain_manager, filter)
+        let mut state = self.lock_open()?;
+        Engine::list_rules(&mut state, &self.domain_manager, filter)
     }
 
     /// Removes every rule owned by this manager namespace.
@@ -306,8 +304,7 @@ impl Firewall {
     ///
     /// Returns an error when native cleanup fails.
     pub fn remove_all_rules(&mut self) -> Result<(), Error> {
-        self.ensure_open()?;
-        let mut state = self.state.lock();
+        let mut state = self.lock_open()?;
         Engine::remove_all_rules(&mut state, &self.domain_manager)?;
         state.desired_initialized = true;
         state.bump_generation();
@@ -471,7 +468,6 @@ impl Firewall {
     /// setup, commit, or rollback itself fails. Per-item errors are reported in the
     /// returned execution.
     pub fn execute_bulk(&mut self, request: &BulkRequest) -> Result<BulkExecution, Error> {
-        self.ensure_open()?;
         BulkExecutor::execute_unlocked(&self.state, &self.domain_manager, self.dns_timeout, request)
     }
 
@@ -503,7 +499,7 @@ impl Firewall {
     ///
     /// Returns an error when memory-mode native cleanup fails.
     pub fn close(&mut self) -> Result<(), Error> {
-        if self.closed {
+        if self.is_closed() {
             return Ok(());
         }
         self.stop_monitors();
@@ -517,15 +513,11 @@ impl Firewall {
     /// Returns whether this owner has been closed.
     #[must_use]
     pub fn is_closed(&self) -> bool {
-        self.closed || self.state.lock().closed
+        self.state.lock().closed
     }
 
     fn ensure_open(&self) -> Result<(), Error> {
-        if self.is_closed() {
-            Err(closed_error())
-        } else {
-            Ok(())
-        }
+        self.state.lock().ensure_open()
     }
 
     /// Locks the shared state, failing when the owner was closed meanwhile.
@@ -557,13 +549,12 @@ impl Firewall {
     fn finish_close(&mut self) {
         self.domain_manager.shutdown();
         self.state.lock().closed = true;
-        self.closed = true;
     }
 }
 
 impl Drop for Firewall {
     fn drop(&mut self) {
-        if self.closed {
+        if self.is_closed() {
             return;
         }
         self.stop_monitors();

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use firew_core::{AddressSetMode, Error, ErrorKind, PortRange, Protocol, Rule, RuleKey};
+use firew_core::{AddressSetMode, Error, ErrorKind, Protocol, Rule, RuleKey};
 use firew_sys::{
     unsupported_matcher, Backend, BackendConfig, DriftTracker, HealthSnapshot, NativeRuleRef,
     RuleFilter,
@@ -47,18 +47,6 @@ pub(crate) struct IptablesRecord {
 pub(crate) struct BrokenIptablesRecord {
     pub(crate) rows: Vec<(String, String)>,
     pub(crate) sets: BTreeSet<String>,
-}
-
-#[derive(Clone)]
-struct RuleVariant<'a> {
-    inbound: bool,
-    /// When set, remote addresses live in this ipset instead of `-s`/`-d`.
-    remote_set: Option<&'a str>,
-    remote_address: Option<&'a ipnet::IpNet>,
-    local_address: Option<&'a ipnet::IpNet>,
-    remote_port: Option<&'a PortRange>,
-    local_port: Option<&'a PortRange>,
-    marker: String,
 }
 
 impl IptablesRecord {
@@ -270,10 +258,7 @@ impl IptablesBackend {
                 base
             }
         });
-        let rows = match &set_name {
-            Some(name) => self.build_set_rule_rows(rule, name)?,
-            None => self.build_rule_rows(rule)?,
-        };
+        let rows = self.build_rule_rows(rule, set_name.as_deref())?;
         Ok(IptablesRecord {
             rule: rule.clone(),
             rows,
@@ -313,7 +298,7 @@ impl IptablesBackend {
         if let (Some(active), Some(staged)) = (&old_record.set_name, &next.set_name) {
             // Compare rendered rows, since iptables -S normalizes their syntax.
             // An address-only refresh must preserve first-match position.
-            if self.build_set_rule_rows(&old_record.rule, staged)? == next.rows {
+            if self.build_rule_rows(&old_record.rule, Some(staged))? == next.rows {
                 crate::ipset::stage(&key, staged, rule.remote_addresses())?;
                 if let Err(error) = crate::ipset::swap(active, staged) {
                     return Err(firew_sys::rollback_error(

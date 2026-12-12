@@ -25,7 +25,6 @@ pub const MAX_RULE_LABEL_LEN: usize = 128;
 const MAX_PACKAGE_SID_LEN: usize = 256;
 
 mod builder;
-mod repr;
 #[cfg(test)]
 mod tests;
 mod validate;
@@ -66,7 +65,8 @@ pub struct Rule {
     inner: Arc<RuleInner>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename(serialize = "RuleRef", deserialize = "RuleRepr"))]
 struct RuleInner {
     logical_key: RuleKey,
     label: Option<String>,
@@ -80,7 +80,22 @@ struct RuleInner {
     application_path: Option<PathBuf>,
     package_sid: Option<String>,
     remote_domains: Vec<String>,
+    // Payloads predating native sets use Cartesian expansion.
+    #[serde(default)]
     address_set_mode: AddressSetMode,
+}
+
+impl Serialize for Rule {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.inner.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Rule {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let inner = RuleInner::deserialize(deserializer)?;
+        Self::construct_and_validate(inner).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Rule {
@@ -196,13 +211,8 @@ fn canonicalize_addresses(addresses: Vec<IpNet>, collapse_contained: bool) -> Ve
     if !collapse_contained || nets.len() <= 1 {
         return nets;
     }
-    let mut collapsed: Vec<IpNet> = Vec::with_capacity(nets.len());
-    for net in nets {
-        if !collapsed.last().is_some_and(|prev| prev.contains(&net)) {
-            collapsed.push(net);
-        }
-    }
-    collapsed
+    nets.dedup_by(|next, previous| previous.contains(&*next));
+    nets
 }
 
 /// Compares matchers only.
@@ -214,9 +224,18 @@ fn canonicalize_addresses(addresses: Vec<IpNet>, collapse_contained: bool) -> Ve
 /// every pass.
 impl PartialEq for Rule {
     fn eq(&self, other: &Self) -> bool {
+        self.direction() == other.direction() && self.same_matchers_except_direction(other)
+    }
+}
+
+impl Eq for Rule {}
+
+impl Rule {
+    /// Compares rule matchers when joining separately listed inbound and outbound parts.
+    #[must_use]
+    pub fn same_matchers_except_direction(&self, other: &Self) -> bool {
         self.inner.logical_key == other.inner.logical_key
             && self.inner.action == other.inner.action
-            && self.inner.direction == other.inner.direction
             && self.inner.protocol == other.inner.protocol
             && self.inner.remote_addresses == other.inner.remote_addresses
             && self.inner.local_addresses == other.inner.local_addresses
@@ -227,5 +246,3 @@ impl PartialEq for Rule {
             && self.inner.remote_domains == other.inner.remote_domains
     }
 }
-
-impl Eq for Rule {}

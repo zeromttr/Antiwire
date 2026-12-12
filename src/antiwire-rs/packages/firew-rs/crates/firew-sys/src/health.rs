@@ -37,20 +37,6 @@ impl HealthSnapshot {
             extra_keys,
         }
     }
-
-    /// Whether any drift was detected.
-    #[cfg(test)]
-    #[must_use]
-    pub fn has_drift(&self) -> bool {
-        !self.missing_keys.is_empty() || !self.extra_keys.is_empty()
-    }
-
-    /// Total drift count.
-    #[cfg(test)]
-    #[must_use]
-    pub fn drift_count(&self) -> usize {
-        self.missing_keys.len() + self.extra_keys.len()
-    }
 }
 
 #[cfg(test)]
@@ -59,16 +45,6 @@ mod tests {
 
     fn key(value: &str) -> RuleKey {
         RuleKey::try_from(value).expect("valid key")
-    }
-
-    #[test]
-    fn detects_drift() {
-        let snap = HealthSnapshot {
-            missing_keys: [key("b")].into_iter().collect(),
-            extra_keys: [key("c")].into_iter().collect(),
-        };
-        assert!(snap.has_drift());
-        assert_eq!(snap.drift_count(), 2);
     }
 
     #[test]

@@ -10,7 +10,7 @@ use firew_sys::{
 
 use crate::sys::{layers_for_empty_remote, WfpEngine};
 use crate::validation::{refuse_reject, validate_application_path};
-use crate::worker::{forward_to_worker, NativeWorker, WorkerClient};
+use crate::worker::{forward_to_worker, WorkerClient};
 
 struct WfpWorker {
     config: BackendConfig,
@@ -117,7 +117,7 @@ impl WfpWorker {
     }
 }
 
-impl NativeWorker for WfpWorker {
+impl WfpWorker {
     fn add_rule(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error> {
         self.refresh_from_native()?;
         let key = rule.logical_key().clone();
@@ -283,7 +283,7 @@ impl NativeWorker for WfpWorker {
 
 /// WFP fallback backend using Fwpm APIs on a dedicated worker thread.
 pub struct WfpBackend {
-    worker: WorkerClient,
+    worker: WorkerClient<WfpWorker>,
 }
 
 impl WfpBackend {
@@ -342,6 +342,18 @@ impl Backend for WfpBackend {
             .with_platform_detail("wfp"));
         }
         validate_application_path("WFP", rule)
+    }
+
+    fn begin_transaction(&mut self) -> Result<(), Error> {
+        self.worker.call(WfpWorker::begin_transaction)
+    }
+
+    fn commit_transaction(&mut self) -> Result<(), Error> {
+        self.worker.call(WfpWorker::commit_transaction)
+    }
+
+    fn abort_transaction(&mut self) -> Result<(), Error> {
+        self.worker.call(WfpWorker::abort_transaction)
     }
 
     forward_to_worker!(worker);

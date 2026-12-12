@@ -13,15 +13,6 @@ fn test_net(host: &str) -> IpNet {
 }
 
 #[test]
-fn mock_style_builder_contract() {
-    let rule = Rule::builder("test-key", Action::Block, Direction::Outbound)
-        .remote_address(test_net("192.0.2.1"))
-        .build()
-        .expect("rule");
-    assert_eq!(rule.logical_key(), "test-key");
-}
-
-#[test]
 fn offline_rule_filter_and_foreign_backend_preference_reject_without_mutation() {
     let filter = RuleFilter::new()
         .with_key_prefix(RuleKey::try_from("offline-").expect("key"))

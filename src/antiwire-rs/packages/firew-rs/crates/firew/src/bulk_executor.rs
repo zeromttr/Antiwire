@@ -47,7 +47,7 @@ impl Checkpoint {
     fn restore(self, state: &mut FirewallState, domains: &DomainSetManager) {
         state.registry = self.registry;
         state.native_rules = self.native_rules;
-        domains.restore(&self.domains);
+        domains.restore(self.domains);
     }
 
     /// Recovers after a native rollback failed, leaving native state unknown.
@@ -60,7 +60,7 @@ impl Checkpoint {
     /// cache keeps the post-transaction references, the closer guess.
     fn restore_after_failed_rollback(self, state: &mut FirewallState, domains: &DomainSetManager) {
         state.registry = self.registry;
-        domains.restore(&self.domains);
+        domains.restore(self.domains);
         let _ = Engine::list_native_rules(state, &RuleFilter::new());
     }
 }
@@ -354,11 +354,10 @@ fn bulk_priority(operation: &BulkOperation) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{Arc, Weak};
 
-    use firew_core::{Action, BulkUpdate, Direction, Rule, RuleRegistry};
+    use firew_core::{Action, BulkUpdate, Direction, Rule};
     use firew_sys::BackendConfig;
     use ipnet::IpNet;
 
@@ -376,19 +375,8 @@ mod tests {
 
     fn harness(supports_transactions: bool) -> (FirewallState, DomainSetManager, ScriptControl) {
         let (backend, control) = ScriptedBackend::new(supports_transactions);
-        let state = FirewallState {
-            backend: Box::new(backend),
-            config: BackendConfig::new("bulk-test"),
-            registry: RuleRegistry::new(),
-            native_rules: HashMap::new(),
-            desired_initialized: false,
-            desired_generation: 0,
-            closed: false,
-            monitors: Vec::new(),
-            dns_resolver: None,
-        };
-        let domains =
-            DomainSetManager::new(Duration::from_secs(60), Weak::new()).expect("domain manager");
+        let state = FirewallState::new(Box::new(backend), BackendConfig::new("bulk-test"));
+        let domains = DomainSetManager::new(Duration::from_secs(60), Weak::new());
         (state, domains, control)
     }
 
