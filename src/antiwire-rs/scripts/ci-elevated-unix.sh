@@ -24,7 +24,23 @@ run() {
   cargo test "$@"
 }
 
-case "$SUITE:$(uname -s)" in
+platform="$(uname -s)"
+if [[ "$platform" == Darwin && ( "$SUITE" == firew || "$SUITE" == daemon ) ]]; then
+  # macOS pfctl(8) -E takes a reference even when PF is already enabled.
+  # Release only this runner's reference with -X, including on test failure.
+  if ! pf_output="$(sudo /sbin/pfctl -E 2>&1)"; then
+    echo "$pf_output" >&2
+    exit 1
+  fi
+  pf_token="$(printf '%s\n' "$pf_output" | awk '$1 == "Token" && $2 == ":" {print $3}')"
+  if [[ ! "$pf_token" =~ ^[0-9]+$ ]]; then
+    echo "error: pfctl -E returned no usable release token: $pf_output" >&2
+    exit 1
+  fi
+  trap 'sudo /sbin/pfctl -X "$pf_token"' EXIT
+fi
+
+case "$SUITE:$platform" in
   daemon:*)
     run "antiwire-enforce live firewall" -p antiwire-enforce --test live_firewall -- "${FLAGS[@]}"
     run "antiwire-enforce shutdown" -p antiwire-enforce --lib -- firew::shutdown_tests "${FLAGS[@]}"

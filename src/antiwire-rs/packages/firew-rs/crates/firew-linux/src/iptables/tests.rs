@@ -420,19 +420,22 @@ fn failed_set_replacement_only_unwinds_the_staged_generation() {
             .unwrap()
     };
     let old = backend
-        .plan_record(&make(Action::Allow, "192.0.2.1/32"), None)
+        .plan_record(&make(Action::Allow, "192.0.2.1/32"), None, || {
+            Ok(String::new())
+        })
         .unwrap();
     let new = backend
         .plan_record(
             &make(Action::Block, "192.0.2.2/32"),
             old.set_name.as_deref(),
+            || Ok(String::new()),
         )
         .unwrap();
     let staged = new.set_name.as_deref().unwrap();
     assert_ne!(old.set_name, new.set_name);
     assert_eq!(
         backend
-            .plan_record(&old.rule, Some(staged))
+            .plan_record(&old.rule, Some(staged), || Ok(String::new()))
             .unwrap()
             .set_name,
         old.set_name
@@ -490,6 +493,41 @@ fn failed_set_replacement_only_unwinds_the_staged_generation() {
 }
 
 #[test]
+fn retry_after_interrupted_stage_skips_occupied_sets_and_round_trips() {
+    let backend = test_backend();
+    let rule = Rule::builder("retry", Action::Block, Direction::Outbound)
+        .remote_address_set(["192.0.2.1/32".parse().unwrap()])
+        .build()
+        .unwrap();
+    let base = crate::ipset::set_name_for(&backend.config.managed_namespace(), rule.logical_key());
+    let occupied = format!("{base}\n{base}_b\n");
+    for active in [None, Some(base.as_str())] {
+        let retry = backend
+            .plan_record(&rule, active, || Ok(occupied.clone()))
+            .unwrap();
+        let mock = MockIptables::new_with_parents();
+        retry
+            .install(
+                &mock,
+                &[],
+                |_, name, _| {
+                    assert!(!occupied.lines().any(|existing| existing == name));
+                    Ok(())
+                },
+                |_| panic!("unexpected cleanup"),
+            )
+            .unwrap();
+        let listed = backend
+            .enumerate_with(&mock, |name| {
+                assert_eq!(Some(name), retry.set_name.as_deref());
+                Ok(Some(rule.remote_addresses().to_vec()))
+            })
+            .unwrap();
+        assert_eq!(listed.rules[rule.logical_key()].rule, rule);
+    }
+}
+
+#[test]
 fn mixed_generations_are_quarantined_before_loading_either_set() {
     let backend = test_backend();
     let rule = Rule::builder("mixed", Action::Block, Direction::Both)
@@ -497,9 +535,11 @@ fn mixed_generations_are_quarantined_before_loading_either_set() {
         .local_address("192.0.2.2/32".parse().unwrap())
         .build()
         .unwrap();
-    let first = backend.plan_record(&rule, None).unwrap();
+    let first = backend
+        .plan_record(&rule, None, || Ok(String::new()))
+        .unwrap();
     let second = backend
-        .plan_record(&rule, first.set_name.as_deref())
+        .plan_record(&rule, first.set_name.as_deref(), || Ok(String::new()))
         .unwrap();
     let mock = MockIptables::new_with_parents();
     for (chain, spec) in [&first.rows[0], &second.rows[1]] {

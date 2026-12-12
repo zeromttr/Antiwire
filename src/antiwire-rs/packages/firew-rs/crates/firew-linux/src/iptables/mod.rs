@@ -241,23 +241,36 @@ impl IptablesBackend {
             return Err(firew_sys::duplicate_rule(key));
         }
 
-        let record = self.plan_record(rule, None)?;
+        let record = self.plan_record(rule, None, crate::ipset::list_names)?;
         let ipt = Self::ipt()?;
         self.cleanup_broken_key(&ipt, &key)?;
         record.install(&ipt, &[], crate::ipset::stage, crate::ipset::destroy)?;
         Ok(self.remember(record))
     }
 
-    fn plan_record(&self, rule: &Rule, active: Option<&str>) -> Result<IptablesRecord, Error> {
-        let set_name = (rule.address_set_mode() == AddressSetMode::Set).then(|| {
+    fn plan_record(
+        &self,
+        rule: &Rule,
+        active: Option<&str>,
+        list_names: impl FnOnce() -> Result<String, Error>,
+    ) -> Result<IptablesRecord, Error> {
+        let set_name = if rule.address_set_mode() == AddressSetMode::Set {
             let base =
                 crate::ipset::set_name_for(&self.config.managed_namespace(), rule.logical_key());
-            if active == Some(base.as_str()) {
-                crate::ipset::alternate_name(&base)
-            } else {
-                base
-            }
-        });
+            let names = list_names()?;
+            let available = crate::ipset::candidates(base)
+                .find(|candidate| {
+                    Some(candidate.as_str()) != active
+                        && !names.lines().any(|name| name == candidate)
+                })
+                .ok_or_else(|| {
+                    Error::new(ErrorKind::LimitExceeded, "no free ipset staging name")
+                        .with_logical_key(rule.logical_key())
+                })?;
+            Some(available)
+        } else {
+            None
+        };
         let rows = self.build_rule_rows(rule, set_name.as_deref())?;
         Ok(IptablesRecord {
             rule: rule.clone(),
@@ -293,7 +306,11 @@ impl IptablesBackend {
             .cloned()
             .ok_or_else(|| firew_sys::rule_not_found(&key))?;
 
-        let next = self.plan_record(rule, old_record.set_name.as_deref())?;
+        let next = self.plan_record(
+            rule,
+            old_record.set_name.as_deref(),
+            crate::ipset::list_names,
+        )?;
         let ipt = Self::ipt()?;
         if let (Some(active), Some(staged)) = (&old_record.set_name, &next.set_name) {
             // Compare rendered rows, since iptables -S normalizes their syntax.

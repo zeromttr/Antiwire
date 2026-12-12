@@ -164,7 +164,7 @@ pub(super) fn parse_native_row(
     } = matchers;
     if remote_set.as_ref().is_some_and(|name| {
         let base = crate::ipset::set_name_for(namespace, key);
-        *name != base && *name != crate::ipset::alternate_name(&base)
+        !crate::ipset::candidates(base).any(|candidate| candidate == *name)
     }) {
         return Err(Error::new(
             ErrorKind::CorruptNativeState,

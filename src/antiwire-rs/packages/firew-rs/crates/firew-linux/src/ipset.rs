@@ -55,11 +55,25 @@ pub fn set_name_for(namespace: &ManagedNamespace, key: &RuleKey) -> String {
     name
 }
 
-/// The two owned names alternate so staged rows never change the active set.
-pub(crate) fn alternate_name(base: &str) -> String {
-    let name = format!("{base}_b");
-    debug_assert!(name.len() <= MAX_SET_NAME_LEN);
-    name
+/// Keep the original base and _b first. An interrupted stage or retirement
+/// can leave either occupied without a row proving who owns it.
+pub(crate) fn candidates(base: String) -> impl Iterator<Item = String> {
+    debug_assert!(base.len() + 2 <= MAX_SET_NAME_LEN);
+    std::iter::once(base.clone()).chain(('b'..='z').map(move |suffix| format!("{base}_{suffix}")))
+}
+
+/// ipset(8) list -n returns names only. Creation remains exclusive in case
+/// another writer takes the chosen name between listing and staging.
+pub(crate) fn list_names() -> Result<String, Error> {
+    let output = run_tool(program(), &["list", "-n"], None)?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::new(
+            classify_cli_stderr(&detail),
+            format!("ipset list -n: {}", detail.trim()),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 /// Create exclusively before filling. ipset(8) restore can fail after
