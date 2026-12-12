@@ -28,6 +28,8 @@ pub enum AlertKind {
     NetworkDeviceDisconnected,
     /// A firewall rule was changed outside Antiwire.
     FirewallRuleDrift,
+    /// Managed firewall coverage changed or could not be verified.
+    FirewallEnforcement,
     /// An application moved but its rules could not follow it.
     ApplicationRulesNotMoved,
     /// Some configured DNS upstreams were invalid and are not used.
@@ -56,6 +58,7 @@ impl AlertKind {
             Self::NetworkDeviceConnected => "NETWORK_DEVICE_CONNECTED",
             Self::NetworkDeviceDisconnected => "NETWORK_DEVICE_DISCONNECTED",
             Self::FirewallRuleDrift => "FIREWALL_RULE_DRIFT",
+            Self::FirewallEnforcement => "FIREWALL_ENFORCEMENT",
             Self::ApplicationRulesNotMoved => "APP_RULES_NOT_MOVED",
             Self::DnsUpstreamSkipped => "DNS_UPSTREAM_SKIPPED",
             Self::DnsEnforcementIncomplete => "DNS_ENFORCEMENT_INCOMPLETE",

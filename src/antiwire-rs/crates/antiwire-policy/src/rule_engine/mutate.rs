@@ -81,6 +81,7 @@ impl RuleEngine {
                     IpRuleEntry {
                         id: rule.id,
                         verdict: rule.verdict,
+                        direction: rule.direction,
                     },
                 );
             }
@@ -143,6 +144,7 @@ impl RuleEngine {
                 IpRuleEntry {
                     id: country.id,
                     verdict: country.verdict,
+                    direction: country.direction,
                 },
             );
         }

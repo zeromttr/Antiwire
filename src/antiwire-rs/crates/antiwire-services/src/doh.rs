@@ -24,7 +24,7 @@ pub enum DohBlockError {
 pub struct DohBlocker {
     store: Arc<Store>,
     enforce: EnforcementClient,
-    gate: Mutex<()>,
+    retry: Mutex<bool>,
 }
 
 impl DohBlocker {
@@ -33,7 +33,7 @@ impl DohBlocker {
         Self {
             store,
             enforce,
-            gate: Mutex::new(()),
+            retry: Mutex::new(false),
         }
     }
 
@@ -51,7 +51,23 @@ impl DohBlocker {
     /// [`DohBlockError::Settings`] when the settings cannot be read, and
     /// [`DohBlockError::Enforce`] when the firewall rejects the change.
     pub fn reconcile(&self, also_spare: &[&DaemonSetting]) -> Result<(), DohBlockError> {
-        let _gate = self.gate.lock();
+        let mut retry = self.retry.lock();
+        let result = self.apply(also_spare);
+        // Never replace a temporary exemption while the resolver is switching.
+        *retry = also_spare.is_empty() && result.is_err();
+        result
+    }
+
+    pub(crate) fn retry_failed(&self) -> Result<(), DohBlockError> {
+        let mut retry = self.retry.lock();
+        if *retry {
+            self.apply(&[])?;
+            *retry = false;
+        }
+        Ok(())
+    }
+
+    fn apply(&self, also_spare: &[&DaemonSetting]) -> Result<(), DohBlockError> {
         let settings = self.store.get_settings()?;
         let op = if doh_block_wanted(&settings) {
             let mut in_use = vec![&settings];
@@ -99,6 +115,9 @@ mod tests {
         }
 
         fn apply(&mut self, op: EnforcementOp) -> antiwire_enforce::Result<()> {
+            if !self.started {
+                return Err(EnforceError::NotStarted);
+            }
             self.applied.lock().push(op);
             Ok(())
         }
@@ -131,6 +150,25 @@ mod tests {
             }
             other => panic!("expected a DoH block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn retries_a_failed_block_once_and_respects_temporary_exemptions() {
+        let (_file, store, recorded, doh) = blocker();
+        let mut settings = store.get_settings().unwrap();
+        settings.doh_blocking_enabled = true;
+        store.update_settings(&settings).unwrap();
+        doh.enforce.stop().unwrap();
+        assert!(doh.reconcile(&[]).is_err());
+        doh.enforce.start().unwrap();
+        doh.retry_failed().unwrap();
+        doh.retry_failed().unwrap();
+        assert_eq!(recorded.lock().len(), 1);
+        doh.enforce.stop().unwrap();
+        assert!(doh.reconcile(&[&settings]).is_err());
+        doh.enforce.start().unwrap();
+        doh.retry_failed().unwrap();
+        assert_eq!(recorded.lock().len(), 1);
     }
 
     #[test]

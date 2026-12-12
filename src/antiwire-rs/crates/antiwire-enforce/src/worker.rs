@@ -40,6 +40,9 @@ enum Command {
     ApplyMany(Vec<EnforcementOp>, SyncSender<Result<Vec<FailedOp>>>),
     RemoveAllManaged(SyncSender<Result<()>>),
     IsEnforcing(SyncSender<Result<bool>>),
+    CheckRules(SyncSender<Result<usize>>),
+    SupportsIpv6(SyncSender<Result<bool>>),
+    PersistenceRequiresRestart(SyncSender<Result<bool>>),
     TakeDrift(SyncSender<Result<Vec<String>>>),
     Shutdown,
 }
@@ -215,6 +218,19 @@ impl EnforcementClient {
         self.request(Command::IsEnforcing)
     }
 
+    /// Repair missing or changed managed rules. Never writes after close.
+    pub fn check_rules(&self) -> Result<usize> {
+        self.request(Command::CheckRules)
+    }
+
+    pub fn supports_ipv6(&self) -> Result<bool> {
+        self.request(Command::SupportsIpv6)
+    }
+
+    pub fn persistence_requires_restart(&self) -> Result<bool> {
+        self.request(Command::PersistenceRequiresRestart)
+    }
+
     /// Drains managed rules that drifted out of recognition.
     ///
     /// Each call returns only newly observed drift, so a caller can poll this
@@ -277,6 +293,10 @@ fn refuse_once_closed(closed: bool, command: Command) -> Option<Command> {
             let _ = reply.send(Err(EnforceError::Closed));
             None
         }
+        Command::CheckRules(reply) => {
+            let _ = reply.send(Err(EnforceError::Closed));
+            None
+        }
         Command::ApplyMany(_, reply) => {
             let _ = reply.send(Err(EnforceError::Closed));
             None
@@ -319,6 +339,15 @@ fn handle(filter: &mut impl FirewallFilter, command: Command) -> bool {
         }
         Command::RemoveAllManaged(reply) => {
             let _ = reply.send(filter.remove_all_managed());
+        }
+        Command::CheckRules(reply) => {
+            let _ = reply.send(filter.check_rules());
+        }
+        Command::SupportsIpv6(reply) => {
+            let _ = reply.send(Ok(filter.supports_ipv6()));
+        }
+        Command::PersistenceRequiresRestart(reply) => {
+            let _ = reply.send(Ok(filter.persistence_requires_restart()));
         }
         Command::IsEnforcing(reply) => {
             let _ = reply.send(Ok(filter.is_enforcing()));
@@ -581,6 +610,7 @@ mod tests {
         client.start().expect("start");
 
         assert!(client.close(false).is_err());
+        assert!(matches!(client.check_rules(), Err(EnforceError::Closed)));
         assert!(
             client.is_enforcing().expect("state"),
             "the backend is still open"

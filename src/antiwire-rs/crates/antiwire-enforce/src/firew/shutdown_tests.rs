@@ -30,6 +30,9 @@ impl NativeRules {
         let mut filter = FirewFilter::new();
         filter.firewall = Some(open());
         filter
+            .remove_all_managed()
+            .expect("initialize isolated namespace");
+        filter
             .apply(EnforcementOp::AddIpRule {
                 rule_id: 1,
                 ip: "192.0.2.1".to_owned(),
@@ -214,4 +217,21 @@ fn live_ordinary_stop_and_drop_still_remove_all_rules() {
         drop(filter);
         assert_eq!(rules.keys(), [] as [String; 0]);
     }
+}
+
+#[test]
+#[ignore = "requires administrator and native firewall access"]
+fn live_health_restores_externally_deleted_rule_and_leaves_healthy_rules_alone() {
+    let (mut rules, mut filter) = NativeRules::seed();
+    let before = rules.keys();
+    let (id, _) = rules
+        .observer
+        .list_rules(&RuleFilter::new())
+        .unwrap()
+        .pop()
+        .unwrap();
+    rules.observer.remove_rule(&id).unwrap();
+    assert_eq!(filter.check_rules().unwrap(), 1);
+    assert_eq!(rules.keys(), before);
+    assert_eq!(filter.check_rules().unwrap(), 0);
 }

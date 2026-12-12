@@ -180,6 +180,22 @@ async fn apply(
         }
     }
 
+    if !previous.persist_rules_offline
+        && updated.persist_rules_offline
+        && updated.uses_packet_rules()
+    {
+        let rules = Arc::clone(&parts.rules);
+        match tokio::task::spawn_blocking(move || rules.persistence_requires_restart()).await {
+            Ok(Ok(false)) => {}
+            Ok(Ok(true)) => not_applied.push(
+                "Restart the daemon to keep WFP firewall rules active while Antiwire is offline."
+                    .into(),
+            ),
+            Ok(Err(error)) => not_applied.push(format!("Firewall persistence: {error}")),
+            Err(error) => not_applied.push(format!("Firewall persistence: {error}")),
+        }
+    }
+
     // Before the resolver restarts: it installs the port 53 divert only once this allows
     // the driver, and the flow collector follows it on its own.
     not_applied.extend(windivert_not_applied(

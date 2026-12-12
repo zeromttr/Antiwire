@@ -151,6 +151,13 @@ fn a_failed_removal_that_cannot_reinstall_says_so() {
         .expect_err("removal fails");
 
     assert!(error.is_inconsistent(), "{error}");
+    h.service.check_enforcement(None);
+    assert!(h
+        .service
+        .list()
+        .unwrap()
+        .enforcement_warning
+        .contains("Restart"));
     assert!(
         error.to_string().contains(&format!(
             "the firewall rule for rule {} was not restored",
@@ -163,5 +170,35 @@ fn a_failed_removal_that_cannot_reinstall_says_so() {
         h.engine.read().rule_count(),
         1,
         "the engine still matches the saved rule"
+    );
+}
+
+#[test]
+fn ipv4_backend_preserves_saved_ipv6_without_evaluating_it() {
+    let h = harness();
+    h.firewall.state.lock().ipv4_only = true;
+    let saved = h
+        .service
+        .add_country_rule(&country("US", &["192.0.2.0/24", "2001:db8::/32"]))
+        .unwrap();
+    assert_eq!(h.store.list_rule_cidrs(saved.id).unwrap().len(), 2);
+    assert_eq!(h.engine.read().evaluate("", "2001:db8::1", ""), None);
+    h.service.install_saved_rules().unwrap();
+    assert!(h
+        .service
+        .list()
+        .unwrap()
+        .enforcement_warning
+        .contains("IPv4"));
+    assert_eq!(
+        h.engine.read().evaluate("", "192.0.2.1", ""),
+        Some(Verdict::Block)
+    );
+    assert_eq!(h.engine.read().evaluate("", "2001:db8::1", ""), None);
+    h.firewall.state.lock().ipv4_only = false;
+    h.service.install_saved_rules().unwrap();
+    assert_eq!(
+        h.engine.read().evaluate("", "2001:db8::1", ""),
+        Some(Verdict::Block)
     );
 }

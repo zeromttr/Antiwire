@@ -45,6 +45,7 @@ pub struct DomainServicesParts {
 /// both build their services here, so they cannot drift apart.
 #[derive(Clone)]
 pub struct DomainServices {
+    firewall_checks: crate::background::BackgroundTasks,
     pub rules: Arc<RuleService>,
     pub doh: Arc<DohBlocker>,
     pub hosts_blocklist: Arc<HostsBlocklistService>,
@@ -58,6 +59,35 @@ pub struct DomainServices {
 }
 
 impl DomainServices {
+    /// Run one blocking verification at a time, after the startup installs.
+    pub fn start_firewall_checks(&self) {
+        let rules = Arc::clone(&self.rules);
+        let doh = Arc::clone(&self.doh);
+        self.firewall_checks
+            .every(antiwire_tuning::FIREWALL_CHECK_INTERVAL, move || {
+                let rules = Arc::clone(&rules);
+                let doh = Arc::clone(&doh);
+                async move {
+                    if let Err(error) = tokio::task::spawn_blocking(move || {
+                        let doh_error = doh
+                            .retry_failed()
+                            .err()
+                            .map(|error| format!("DNS-over-HTTPS enforcement failed: {error}"));
+                        rules.check_enforcement(doh_error);
+                    })
+                    .await
+                    {
+                        tracing::error!(%error, "firewall check failed");
+                    }
+                }
+            });
+    }
+
+    /// Called once the daemon shutdown token is cancelled.
+    pub async fn join_firewall_checks(&self) {
+        self.firewall_checks.join().await;
+    }
+
     #[must_use]
     pub fn assemble(parts: DomainServicesParts) -> Self {
         let DomainServicesParts {
@@ -100,6 +130,7 @@ impl DomainServices {
             siem,
         }));
         Self {
+            firewall_checks: crate::background::BackgroundTasks::new(context.shutdown.clone()),
             rules,
             doh,
             hosts_blocklist,

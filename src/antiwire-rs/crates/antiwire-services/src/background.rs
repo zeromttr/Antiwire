@@ -12,6 +12,7 @@ use tokio_util::task::TaskTracker;
 /// Every task stops at its next await once shutdown begins, and no task
 /// starts after it, so [`BackgroundTasks::join`] returns promptly even when a
 /// download was in flight.
+#[derive(Clone)]
 pub(crate) struct BackgroundTasks {
     tracker: TaskTracker,
     shutdown: CancellationToken,

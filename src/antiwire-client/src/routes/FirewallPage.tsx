@@ -75,10 +75,11 @@ const firewallHost: FirewallHost = {
 export default function FirewallPage() {
   const [fw] = useState(() => new FirewallWorkspace(api, firewallHost));
   useReactive(fw);
-  const { connected } = useSelector(
+  const { connected, enforcementWarning } = useSelector(
     daemon,
     (d) => ({
       connected: d.state.connected,
+      enforcementWarning: d.state.enforcementWarning,
       rules: d.state.rules,
       countryRules: d.state.countryRules,
       appSummaries: d.state.appSummaries,
@@ -177,6 +178,11 @@ export default function FirewallPage() {
           <DaemonOffline text={m.firewall_empty_disconnected()} />
         ) : (
           <>
+            {enforcementWarning && (
+              <p className={styles.warning} role="status">
+                {enforcementWarning}
+              </p>
+            )}
             <div className={styles.tabs} data-motion-stage="1">
               <UnderlineTabs
                 tabs={fw.listTypes.map((type) => ({

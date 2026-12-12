@@ -175,6 +175,7 @@ export interface CountryRule {
 export interface RuleSupport {
   /** False on Linux and macOS, whose firewalls match addresses and not programs. */
   applicationRules: boolean;
+  enforcementWarning: string;
 }
 
 export interface NotificationEvent {

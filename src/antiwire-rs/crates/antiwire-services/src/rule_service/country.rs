@@ -117,6 +117,7 @@ impl RuleService {
             created_at: OffsetDateTime::now_utc(),
         };
         let saved: Vec<String> = networks.iter().map(ToString::to_string).collect();
+        let networks = self.effective_networks(networks)?;
         let network_count = u32::try_from(saved.len()).unwrap_or(u32::MAX);
         RuleChange::run(&guard, |change| {
             let id = change.insert_country_row(&stored, &saved)?;

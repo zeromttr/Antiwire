@@ -56,6 +56,7 @@ export interface DaemonState {
   rulesLoaded: boolean;
   /** Whether the daemon can enforce a rule on an application; true until it says otherwise. */
   applicationRulesSupported: boolean;
+  enforcementWarning: string;
   /** Unfiltered app rollups for the dashboard and as a firewall fallback. */
   appSummaries: AppSummary[];
   /** Whether the daemon has answered for `appSummaries`. */
@@ -142,6 +143,7 @@ function initialState(): DaemonState {
     countryRules: [],
     rulesLoaded: false,
     applicationRulesSupported: true,
+    enforcementWarning: '',
     appSummaries: [],
     appSummariesLoaded: false,
     ...emptyHistoryViews(),
@@ -544,6 +546,7 @@ export class DaemonStore extends Reactive {
       countryRules,
       rulesLoaded: true,
       applicationRulesSupported: support.applicationRules,
+      enforcementWarning: support.enforcementWarning,
     });
   };
 
@@ -607,6 +610,7 @@ export class DaemonStore extends Reactive {
         patch.countryRules = rulesResult.value.countryRules;
         patch.rulesLoaded = true;
         patch.applicationRulesSupported = rulesResult.value.support.applicationRules;
+        patch.enforcementWarning = rulesResult.value.support.enforcementWarning;
       }
 
       if (summariesResult.status === 'fulfilled' && historyCurrent) {
@@ -856,6 +860,9 @@ export class DaemonStore extends Reactive {
     }
     if (added.length > 0) {
       this.#setNotifications([...added].reverse().concat(this.#state.notifications).slice(0, 100));
+    }
+    if (added.some((alert) => alert.tag === 'FIREWALL_ENFORCEMENT')) {
+      void this.refreshRules().catch(() => {});
     }
     return added;
   };

@@ -4,7 +4,7 @@ use antiwire_policy::Verdict;
 use antiwire_store::FirewallRule;
 
 use super::change::RuleChange;
-use super::classify::{rule_snapshot, snapshots};
+use super::classify::rule_snapshot;
 use super::error::{Result, RuleServiceError};
 use super::service::{ChangeGuard, RuleService};
 
@@ -101,7 +101,10 @@ impl RuleService {
                 continue;
             }
             match move_app_rule(&guard, rule, new_path, in_effect) {
-                Ok(true) => outcome.moved += 1,
+                Ok(true) => {
+                    self.clear_pending(rule.id);
+                    outcome.moved += 1;
+                }
                 Ok(false) => {}
                 Err(error) if error.is_inconsistent() => failures.push(error),
                 Err(error) => tracing::warn!(
@@ -127,16 +130,6 @@ impl RuleService {
             1 => Err(failures.remove(0)),
             _ => Err(RuleServiceError::Several(failures)),
         }
-    }
-
-    /// Rebuilds the engine's rules in saved order. The caller holds the gate,
-    /// so what is read here is current.
-    fn rebuild_engine_from_store(&self) -> Result<()> {
-        let rules = self.store.list_rules()?;
-        let networks = self.store.list_all_rule_cidrs()?;
-        let (simple, countries) = snapshots(&rules, &networks);
-        self.engine.write().replace_user_rules(simple, countries);
-        Ok(())
     }
 }
 

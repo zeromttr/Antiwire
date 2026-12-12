@@ -275,7 +275,7 @@ export function createPreviewBackend(clock = Date.now) {
         return {
           rules: fixtures.rules,
           countryRules: fixtures.countryRules,
-          support: { applicationRules: true },
+          support: { applicationRules: true, enforcementWarning: '' },
         };
       case 'add_rule':
         fixtures.rules.push({

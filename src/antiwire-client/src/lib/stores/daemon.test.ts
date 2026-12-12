@@ -44,7 +44,7 @@ beforeEach(() => {
   stub('getRulesState', async () => ({
     rules: [rule],
     countryRules: [],
-    support: { applicationRules: true },
+    support: { applicationRules: true, enforcementWarning: '' },
   }));
   stub('getAppSummaries', async () => ({ applications: [], totalCount: 0, blockedCount: 0 }));
   stub('getActivityBuckets', async () => []);
@@ -59,6 +59,31 @@ afterEach(() => {
 });
 
 describe('DaemonStore', () => {
+  test('a firewall recovery alert refreshes the current enforcement warning', async () => {
+    let enforcementWarning = 'Firewall rules incomplete';
+    stub('getRulesState', async () => ({
+      rules: [rule],
+      countryRules: [],
+      support: { applicationRules: true, enforcementWarning },
+    }));
+    await store.connect();
+    await settle();
+    expect(store.state.enforcementWarning).toBe(enforcementWarning);
+    enforcementWarning = '';
+    store.addNotifications([
+      {
+        id: 'recovery',
+        title: 'Recovered',
+        body: '',
+        severity: 'info',
+        timestamp: '',
+        tag: 'FIREWALL_ENFORCEMENT',
+      },
+    ]);
+    await settle();
+    expect(store.state.enforcementWarning).toBe('');
+  });
+
   test('connect loads a snapshot and replaces state instead of mutating it', async () => {
     const before = store.state;
     await store.connect();

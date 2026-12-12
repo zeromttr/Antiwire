@@ -256,6 +256,7 @@ impl AntiwireRuntime {
             Err(error) => warn!(%error, "could not apply DoH blocking"),
         }
 
+        self.context.services.start_firewall_checks();
         if let Err(error) = self.context.services.network_mapping.start().await {
             warn!(%error, "network mapping did not start; scans and presence checks are off");
         }
@@ -505,6 +506,7 @@ async fn drain(parts: DrainParts) -> Result<()> {
     } = parts;
     let services = async {
         tokio::join!(
+            context.services.join_firewall_checks(),
             context.services.hosts_blocklist.shutdown(),
             context.services.geo_database.shutdown(),
             context.services.network_mapping.shutdown(),

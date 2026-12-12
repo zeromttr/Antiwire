@@ -16,7 +16,8 @@ pub struct RuleService {
     pub(super) store: Arc<Store>,
     pub(super) engine: Arc<RwLock<RuleEngine>>,
     pub(super) enforce: EnforcementClient,
-    alerts: AlertPublisher,
+    pub(super) alerts: AlertPublisher,
+    pub(super) health: Mutex<super::load::Health>,
     /// Held for the whole of every change and every listing. A change spans
     /// the store, the engine, and the firewall, each with its own lock;
     /// without this, two changes could interleave between them, and a
@@ -40,6 +41,7 @@ impl RuleService {
             engine,
             enforce,
             alerts,
+            health: Mutex::default(),
             gate: Mutex::new(()),
             domain_rule_changed: Box::new(|| {}),
         }
@@ -76,6 +78,10 @@ impl RuleService {
             "rules on addresses, applications and countries are off while Private Relay \
              compatibility is on; only rules on domains are in effect",
         ))
+    }
+
+    pub(crate) fn persistence_requires_restart(&self) -> Result<bool> {
+        Ok(self.enforce.persistence_requires_restart()?)
     }
 
     /// Holds the gate for one change. When the change ends, any firewall rule
@@ -117,11 +123,11 @@ impl RuleService {
         let message = match drifted.as_slice() {
             [only] => format!(
                 "\"{only}\" was changed outside Antiwire and is no longer managed. \
-                 Delete it in Windows Firewall, then re-create the rule here."
+                 Review the native firewall and the saved rule."
             ),
             many => format!(
                 "{} firewall rules were changed outside Antiwire and are no longer managed. \
-                 Delete them in Windows Firewall, then re-create the rules here.",
+                 Review the native firewall and the saved rules.",
                 many.len()
             ),
         };

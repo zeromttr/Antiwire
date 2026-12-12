@@ -377,6 +377,8 @@ mod app_id_resolver {
 
 // ---- RuleEngine ----
 mod rule_engine {
+    /// Interval between managed firewall checks and retries of rejected rules.
+    pub const FIREWALL_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
     pub const MAX_DNS_RULE_TARGET_LENGTH: i32 = 253;
     pub const MAX_APP_RULE_TARGET_LENGTH: i32 = 4096;
 }
