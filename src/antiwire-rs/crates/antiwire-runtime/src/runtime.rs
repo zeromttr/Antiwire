@@ -485,7 +485,8 @@ async fn revert_host_state(context: &DaemonContext) -> OrphanedPending {
     };
 
     OrphanedPending {
-        dns: !dns_restored,
+        dns: (!dns_restored).then_some(crate::PendingDns::Retry),
+        divert: false,
         firewall: !firewall_stopped,
     }
 }

@@ -7,13 +7,19 @@
 use std::path::Path;
 
 use antiwire_dns::clear_port53_divert;
-use antiwire_dns_redirect::{restore_orphaned, OrphanedRedirect};
+use antiwire_dns_redirect::{restore_orphaned, OrphanedRedirect, RedirectError};
 use antiwire_platform::DataPaths;
-use antiwire_store::{DaemonSetting, Store};
+use antiwire_store::Store;
 use anyhow::Context;
 use tracing::{info, warn};
 
-use crate::keystore::platform_keystore;
+/// Outstanding DNS work. A blocked record remains an error until repaired.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingDns {
+    Retry,
+    Missing(u8),
+    Blocked,
+}
 
 /// The parts of the daemon's host changes that are not reverted yet, after
 /// a daemon's own stop or after a dead daemon's revert.
@@ -22,7 +28,9 @@ use crate::keystore::platform_keystore;
 pub struct OrphanedPending {
     /// Adapter DNS is still recorded as redirected and was not confirmed
     /// restored.
-    pub dns: bool,
+    pub dns: Option<PendingDns>,
+    /// A residual port 53 filter could still intercept DNS.
+    pub divert: bool,
     /// Removing the firewall rules failed.
     pub firewall: bool,
 }
@@ -31,14 +39,27 @@ impl OrphanedPending {
     /// Whether anything is still owed a revert.
     #[must_use]
     pub const fn any(self) -> bool {
-        self.dns || self.firewall
+        self.dns.is_some() || self.divert || self.firewall
+    }
+
+    /// Whether another automatic attempt can make progress.
+    #[must_use]
+    pub const fn retryable(self) -> bool {
+        self.divert || self.needs_store()
+    }
+
+    const fn needs_store(self) -> bool {
+        self.firewall || matches!(self.dns, Some(PendingDns::Retry | PendingDns::Missing(_)))
     }
 
     /// What is still owed, for a stop that reports it.
     pub(crate) fn describe(self) -> String {
         let mut pending = Vec::new();
-        if self.dns {
+        if self.dns.is_some() {
             pending.push("adapter DNS was not confirmed restored");
+        }
+        if self.divert {
+            pending.push("port 53 diversion was not removed");
         }
         if self.firewall {
             pending.push("firewall rules were not removed");
@@ -71,38 +92,57 @@ pub struct OrphanedRevert {
 /// `data_dir` is the dead daemon's: the macOS pf enable token its divert
 /// recorded is found there.
 pub fn revert_orphaned_host_state(data_dir: &Path) -> OrphanedRevert {
-    clear_port53_divert(data_dir);
-
-    let loaded = open_settings(data_dir);
-    let pending = OrphanedPending {
-        dns: restore_dns(data_dir, &loaded),
-        firewall: !revert_firewall(&loaded),
-    };
-    OrphanedRevert {
-        pending,
-        result: loaded.map(|_| ()),
-    }
+    revert_pending(
+        data_dir,
+        OrphanedPending {
+            divert: true,
+            dns: Some(PendingDns::Retry),
+            firewall: true,
+        },
+    )
 }
 
-/// Tries again what `pending` says [`revert_orphaned_host_state`] left
-/// undone, and nothing else. Returns what is still pending.
+/// Retry only work left over from a previous attempt.
 pub fn retry_orphaned_host_state(data_dir: &Path, pending: OrphanedPending) -> OrphanedPending {
-    let loaded = open_settings(data_dir);
-    OrphanedPending {
-        dns: pending.dns && restore_dns(data_dir, &loaded),
-        firewall: pending.firewall && !revert_firewall(&loaded),
+    revert_pending(data_dir, pending).pending
+}
+
+fn revert_pending(data_dir: &Path, mut pending: OrphanedPending) -> OrphanedRevert {
+    pending.divert = pending.divert && !clear_port53_divert(data_dir);
+    if !pending.needs_store() {
+        return OrphanedRevert {
+            pending,
+            result: Ok(()),
+        };
+    }
+    let (store, persist) = match open_store(data_dir) {
+        Ok(db) => {
+            let setting = pending
+                .firewall
+                .then(|| db.persist_rules_offline().context("settings"))
+                .transpose();
+            (Some(db), setting)
+        }
+        Err(error) => (None, Err(error)),
+    };
+    pending.dns = pending
+        .dns
+        .and_then(|previous| restore_dns(data_dir, store.as_ref(), previous));
+    pending.firewall =
+        pending.firewall && !revert_firewall(persist.as_ref().ok().copied().flatten());
+    OrphanedRevert {
+        pending,
+        result: persist.map(|_| ()),
     }
 }
 
 /// Removes the firewall rules the persistence setting says must go. Returns
 /// whether that succeeded.
-fn revert_firewall(loaded: &anyhow::Result<(Store, DaemonSetting)>) -> bool {
-    let persist = if let Ok((_, settings)) = loaded {
-        settings.persist_rules_offline
-    } else {
+fn revert_firewall(persist: Option<bool>) -> bool {
+    let persist = persist.unwrap_or_else(|| {
         warn!("reaper: settings unavailable; removing managed firewall rules");
         false
-    };
+    });
     finish_revert(
         persist,
         || antiwire_enforce::purge_ephemeral_rules().map_err(Into::into),
@@ -110,32 +150,57 @@ fn revert_firewall(loaded: &anyhow::Result<(Store, DaemonSetting)>) -> bool {
     )
 }
 
-fn open_settings(data_dir: &Path) -> anyhow::Result<(Store, DaemonSetting)> {
+fn open_store(data_dir: &Path) -> anyhow::Result<Store> {
     let paths = DataPaths::new(data_dir.to_path_buf());
-    paths.ensure_root().context("data dir")?;
-    let keystore = platform_keystore(&paths);
-    let store = Store::open_with_keystore(paths.database(), &keystore).context("open store")?;
-    let settings = store.get_settings().context("settings")?;
-    Ok((store, settings))
+    Store::open_for_recovery(paths.database())
+        .context("open store")
+        .inspect_err(|error| warn!(%error,"recovery store unavailable"))
 }
 
-/// Restores the recorded redirect, from the database or, when that cannot be
-/// opened, from the journal beside it in `data_dir`. Returns whether a
-/// restore is still owed.
-fn restore_dns(data_dir: &Path, loaded: &anyhow::Result<(Store, DaemonSetting)>) -> bool {
-    if let Err(error) = loaded {
-        warn!(%error, "reaper: database unavailable; looking for the redirect journal");
+/// Restore adapter DNS under the daemon lock, falling back to the journal.
+///
+/// # Errors
+/// Reports an unreadable record or unconfirmed recovery.
+pub fn restore_adapter_dns(data_dir: &Path) -> Result<OrphanedRedirect, RedirectError> {
+    restore_orphaned(open_store(data_dir).as_ref().ok(), data_dir)
+}
+
+/// Called under the daemon lock before replacing the database or removing
+/// the last recovery executable. A failed cleanup must block both operations.
+///
+/// # Errors
+/// Fails when DNS recovery or divert cleanup cannot be confirmed.
+pub fn restore_stopped_dns(data_dir: &Path) -> anyhow::Result<()> {
+    let divert = clear_port53_divert(data_dir);
+    restore_adapter_dns(data_dir)?;
+    anyhow::ensure!(divert, "port 53 diversion still pending");
+    Ok(())
+}
+
+fn restore_dns(data_dir: &Path, store: Option<&Store>, previous: PendingDns) -> Option<PendingDns> {
+    if previous == PendingDns::Blocked {
+        return Some(previous);
     }
-    let store = loaded.as_ref().ok().map(|(store, _)| store);
     match restore_orphaned(store, data_dir) {
-        Ok(OrphanedRedirect::Clean) => false,
+        Ok(OrphanedRedirect::Clean) => None,
         Ok(outcome) => {
             info!(?outcome, "reaper: DNS redirect recovery finished");
-            false
+            None
         }
         Err(error) => {
             warn!(%error, "reaper: DNS redirect recovery did not finish");
-            error.is_retryable()
+            match error {
+                RedirectError::NoRecord | RedirectError::RecordUnreadable(_) => {
+                    Some(match previous {
+                        PendingDns::Missing(0..=1) => PendingDns::Blocked,
+                        PendingDns::Missing(n) => PendingDns::Missing(n - 1),
+                        _ => PendingDns::Missing(3),
+                    })
+                }
+                _ if error.dns_restored() => None,
+                _ if error.is_retryable() => Some(PendingDns::Retry),
+                _ => Some(PendingDns::Blocked),
+            }
         }
     }
 }
@@ -215,9 +280,23 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_journal_and_store_owe_no_dns_restore() {
+    fn an_unavailable_store_without_a_journal_remains_pending() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let loaded = Err(anyhow::anyhow!("store failed"));
-        assert!(!restore_dns(dir.path(), &loaded));
+        let mut state = PendingDns::Retry;
+        for _ in 0..4 {
+            state = restore_dns(dir.path(), None, state).unwrap();
+        }
+        assert_eq!(state, PendingDns::Blocked);
+        let pending = OrphanedPending {
+            dns: Some(state),
+            ..Default::default()
+        };
+        assert!(pending.any());
+        assert!(!pending.retryable());
+        assert!(OrphanedPending {
+            divert: true,
+            ..pending
+        }
+        .retryable());
     }
 }

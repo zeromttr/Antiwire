@@ -86,9 +86,14 @@ pub fn reap(pid: u32, data_dir: &Path) -> Result<()> {
     let mut pending = reverted.pending;
     let mut backoff = Backoff::new();
     while pending.any() {
+        anyhow::ensure!(
+            pending.retryable(),
+            "automatic DNS recovery blocked, check the database and redirect journal"
+        );
         tracing::warn!(
             retry_in = ?backoff.next(),
-            dns = pending.dns,
+            divert = pending.divert,
+            dns = ?pending.dns,
             firewall = pending.firewall,
             "host state is not fully reverted yet; the reaper will retry"
         );

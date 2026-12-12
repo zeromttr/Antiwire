@@ -55,6 +55,10 @@ pub(crate) struct Cli {
     #[arg(long)]
     pub(crate) heal_host_state: bool,
 
+    /// Require confirmed DNS recovery before uninstalling the daemon.
+    #[arg(long, hide = true)]
+    pub(crate) verify_stopped_dns: bool,
+
     /// Watch this pid and revert host state when it exits. Hidden reaper mode.
     #[arg(long, hide = true)]
     pub(crate) reap_parent: Option<u32>,

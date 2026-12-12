@@ -65,8 +65,8 @@ pub use settings::{check_upstream_settings, is_known_dns_protocol};
 ///
 /// `data_dir` is that process's data directory, where its divert kept what this needs to
 /// finish the removal: on macOS, the token of the pf reference it held.
-pub fn clear_port53_divert(data_dir: &std::path::Path) {
-    port53_divert::clear_leftover(data_dir);
+pub fn clear_port53_divert(data_dir: &std::path::Path) -> bool {
+    port53_divert::clear_leftover(data_dir)
 }
 
 /// Allows or forbids `WinDivert` for this process, as `settings` say. It is forbidden

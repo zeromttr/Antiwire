@@ -148,10 +148,12 @@ fn state_dir(data_dir: &Path) -> PathBuf {
 
 /// Removes whatever is left of a divert on this host, with the state that a divert which
 /// kept it in `data_dir` left there. On Linux and macOS that runs `nft` or `pfctl`.
-pub(crate) fn clear_leftover(data_dir: &Path) {
+pub(crate) fn clear_leftover(data_dir: &Path) -> bool {
     if let Err(error) = netmetrics::dns_divert::clear_leftover(&state_dir(data_dir)) {
         warn!(%error, "what a port 53 bypass divert left behind was not all removed");
+        return false;
     }
+    true
 }
 
 impl Port53Divert {

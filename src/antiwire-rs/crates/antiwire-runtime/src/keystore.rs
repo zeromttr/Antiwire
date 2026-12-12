@@ -2,8 +2,7 @@
 
 use antiwire_platform::DataPaths;
 
-/// The key store for the database in `data_paths`. The runtime and the
-/// orphaned-state revert both open the database through it.
+/// The key store for encrypted runtime settings.
 pub(crate) fn platform_keystore(data_paths: &DataPaths) -> impl antiwire_secrets::KeyStore + use<> {
     #[cfg(windows)]
     {
