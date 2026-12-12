@@ -1,8 +1,6 @@
 //! The `iptables` command surface, behind a trait so chain handling is testable.
 
-use firew_core::Error;
-#[cfg(not(target_os = "linux"))]
-use firew_core::ErrorKind;
+use firew_core::{Error, ErrorKind};
 
 use super::IptablesBackend;
 
@@ -24,9 +22,12 @@ pub(super) struct NativeIptables(iptables::IPTables);
 #[cfg(target_os = "linux")]
 impl IptablesOps for NativeIptables {
     fn chain_exists(&self, table: &str, chain: &str) -> Result<bool, Error> {
-        self.0
-            .chain_exists(table, chain)
-            .map_err(|e| map_ipt(e.as_ref()))
+        // iptables(8) -S lists chain declarations. A failed per-chain
+        // lookup cannot distinguish a missing chain from an access error.
+        let lines = self.list(table, "")?;
+        Ok(lines
+            .iter()
+            .any(|line| line.strip_prefix("-N ") == Some(chain)))
     }
 
     fn new_chain(&self, table: &str, chain: &str) -> Result<(), Error> {
@@ -36,7 +37,17 @@ impl IptablesOps for NativeIptables {
     }
 
     fn list(&self, table: &str, chain: &str) -> Result<Vec<String>, Error> {
-        self.0.list(table, chain).map_err(|e| map_ipt(e.as_ref()))
+        // iptables 0.6 get_list discards the exit status. execute preserves it.
+        let command = if chain.is_empty() {
+            "-S".to_owned()
+        } else {
+            format!("-S {chain}")
+        };
+        let output = self
+            .0
+            .execute(table, &command)
+            .map_err(|e| map_ipt(e.as_ref()))?;
+        checked_listing(output.status.success(), &output.stdout, &output.stderr)
     }
 
     fn insert(&self, table: &str, chain: &str, rule: &str, position: i32) -> Result<(), Error> {
@@ -64,12 +75,57 @@ impl IptablesOps for NativeIptables {
     }
 }
 
+fn checked_listing(success: bool, stdout: &[u8], stderr: &[u8]) -> Result<Vec<String>, Error> {
+    if !success {
+        let message = String::from_utf8_lossy(stderr);
+        return Err(Error::new(
+            crate::ipset::classify_cli_stderr(&message),
+            format!("iptables -S: {}", message.trim()),
+        ));
+    }
+    let text = std::str::from_utf8(stdout).map_err(|e| {
+        Error::new(ErrorKind::CorruptNativeState, "invalid iptables listing").with_source(e)
+    })?;
+    // The filter table and every chain we list start with a policy or declaration.
+    if !text.starts_with("-P ") && !text.starts_with("-N ") {
+        return Err(Error::new(
+            ErrorKind::CorruptNativeState,
+            "iptables listing has no chain declaration",
+        ));
+    }
+    Ok(text.lines().map(str::to_owned).collect())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn available() -> bool {
+    IptablesBackend::ipt()
+        .and_then(|ipt| ipt.list("filter", "INPUT"))
+        .is_ok()
+}
+
 impl IptablesBackend {
     #[cfg(target_os = "linux")]
     pub(super) fn ipt() -> Result<NativeIptables, Error> {
-        iptables::new(false)
-            .map(NativeIptables)
-            .map_err(|e| map_ipt(e.as_ref()))
+        // iptables 0.6 new() runs a bare executable to probe -C and -w.
+        // We do not use -C. Avoid its unbounded --wait on the xtables lock.
+        let cmd = crate::system_tool([
+            "/usr/sbin/iptables",
+            "/sbin/iptables",
+            "/usr/bin/iptables",
+            "/bin/iptables",
+        ]);
+        if !std::path::Path::new(cmd).is_file() {
+            return Err(Error::new(
+                ErrorKind::BackendUnavailable,
+                "iptables executable missing",
+            ));
+        }
+        Ok(NativeIptables(iptables::IPTables {
+            cmd,
+            has_check: false,
+            has_wait: false,
+            is_numeric: true,
+        }))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -97,7 +153,7 @@ impl IptablesBackend {
             ipt.insert("filter", parent, &jump_spec, 1)?;
         } else if count > 1 {
             for _ in 1..count {
-                let _ = ipt.delete("filter", parent, &jump_spec);
+                ipt.delete("filter", parent, &jump_spec)?;
             }
         }
         Ok(())
@@ -171,4 +227,24 @@ fn map_ipt(err: &dyn std::error::Error) -> Error {
     let text = err.to_string();
     let kind = crate::ipset::classify_cli_stderr(&text);
     Error::new(kind, format!("iptables: {text}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn listing_requires_success_and_a_chain_header() {
+        let listing = b"-N FWI_test\n";
+        assert_eq!(
+            checked_listing(false, listing, b"Permission denied")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::PermissionDenied
+        );
+        assert!(checked_listing(true, b"", b"").is_err());
+        assert_eq!(
+            checked_listing(true, listing, b"").unwrap(),
+            ["-N FWI_test"]
+        );
+    }
 }

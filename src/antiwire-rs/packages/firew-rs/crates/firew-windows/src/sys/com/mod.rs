@@ -18,6 +18,15 @@ use windows::Win32::System::Variant::VARIANT;
 
 use crate::naming::native_display_name;
 
+// INetFwRule and INetFwRule3 property getters have no input buffers.
+macro_rules! property {
+    ($rule:ident, $getter:ident) => {{
+        // SAFETY: The enumerator keeps the rule alive in its apartment. Getters
+        // return owned strings or scalars, and errors propagate before use.
+        unsafe { $rule.$getter() }.map_err(com_enumeration_error)
+    }};
+}
+
 mod decode;
 mod encode;
 #[cfg(test)]
@@ -26,6 +35,10 @@ mod tests;
 use decode::decode_rule;
 
 const SET_MODE_TOKEN: &str = "[set]";
+
+fn is_wildcard(value: &str) -> bool {
+    value.is_empty() || value == "*"
+}
 
 struct ComApartment;
 
@@ -60,89 +73,79 @@ pub(crate) struct InetFwNativeRow {
 
 impl ComInetFwSession {
     /// Initializes COM and opens the `INetFw` rules collection.
-    ///
-    /// # Safety
-    ///
-    /// Must be called once on the `INetFw` worker thread before any other COM API in this module.
     pub(crate) fn open() -> Result<Self, Error> {
-        // SAFETY: all COM values remain confined to the dedicated worker thread,
-        // and `ComApartment` balances successful initialization on that thread.
-        unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED)
-                .ok()
-                .map_err(|source| {
-                    Error::new(
-                        ErrorKind::BackendUnavailable,
-                        "failed to initialize the COM apartment",
-                    )
-                    .with_source(source)
-                })?;
-            let apartment = ComApartment;
-            let policy: INetFwPolicy2 = CoCreateInstance(
+        // SAFETY: CoInitializeEx reserves the first argument. The guard balances even S_FALSE on this worker.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .map_err(|source| {
+                Error::new(
+                    ErrorKind::BackendUnavailable,
+                    "failed to initialize the COM apartment",
+                )
+                .with_source(source)
+            })?;
+        let apartment = ComApartment;
+        // SAFETY: CoCreateInstance runs in the initialized apartment without aggregation.
+        let policy: INetFwPolicy2 = unsafe {
+            CoCreateInstance(
                 &windows::Win32::NetworkManagement::WindowsFirewall::NetFwPolicy2,
                 None,
                 CLSCTX_INPROC_SERVER,
             )
-            .map_err(|e| {
-                Error::new(
-                    ErrorKind::BackendUnavailable,
-                    format!("CoCreateInstance: {e}"),
-                )
-            })?;
-            let rules = policy
-                .Rules()
-                .map_err(|e| Error::new(ErrorKind::BackendUnavailable, format!("Rules(): {e}")))?;
-            Ok(Self {
-                rules,
-                _apartment: apartment,
-            })
         }
+        .map_err(|e| {
+            Error::new(
+                ErrorKind::BackendUnavailable,
+                format!("CoCreateInstance: {e}"),
+            )
+        })?;
+        // SAFETY: INetFwPolicy2::Rules returns an owned interface in this apartment.
+        let rules = unsafe { policy.Rules() }
+            .map_err(|e| Error::new(ErrorKind::BackendUnavailable, format!("Rules(): {e}")))?;
+        Ok(Self {
+            rules,
+            _apartment: apartment,
+        })
     }
 
-    /// Updates an existing owned rule in place when present in our group, or adds a new one.
-    pub(crate) fn upsert_rule(
+    /// `INetFwRules::Item` documents only `ERROR_FILE_NOT_FOUND` as absence.
+    /// `INetFwRules::Add` can overwrite an existing identifier, so an uncertain
+    /// lookup must never authorize an insert.
+    fn lookup(&self, name: &BSTR, key: &RuleKey) -> Result<Option<INetFwRule>, Error> {
+        // SAFETY: INetFwRules::Item borrows the name on the session thread.
+        let result = unsafe { self.rules.Item(name) };
+        item_result(result, key)
+    }
+
+    /// Adds a new row or updates one already owned by this group.
+    pub(crate) fn write_rule(
         &self,
         rule: &Rule,
         direction: Direction,
         native_name: &str,
         marker: &str,
         native_group: &str,
+        replace: bool,
     ) -> Result<(), Error> {
-        let bstr_name = BSTR::from(native_name);
-        let expected_group = BSTR::from(native_group);
-        // SAFETY: `self.rules` is a valid COM interface confined to this worker thread.
-        unsafe {
-            if let Ok(existing) = self.rules.Item(&bstr_name) {
-                if existing.Grouping().ok().as_ref() == Some(&expected_group) {
-                    return Self::apply_rule_properties(
-                        &existing,
-                        rule,
-                        direction,
-                        native_name,
-                        marker,
-                        native_group,
-                    );
-                }
-            }
+        let key = rule.logical_key();
+        let Some(existing) = self.lookup(&BSTR::from(native_name), key)? else {
+            return self.create_rule(rule, direction, native_name, marker, native_group);
+        };
+        // SAFETY: INetFwRule::Grouping reads an owned string in the current apartment.
+        let group = unsafe { existing.Grouping() }
+            .map_err(|e| map_com_mutation_err(&e, "Rule.Grouping", key))?;
+        if !replace || group != native_group {
+            return Err(firew_sys::duplicate_rule(key));
         }
-        let fw_rule = Self::build_rule(rule, direction, native_name, marker, native_group)?;
-        self.add_rule(&fw_rule, rule.logical_key())
-    }
-
-    /// Adds a rule to the native rules collection.
-    pub(crate) fn add_rule(
-        &self,
-        fw_rule: &INetFwRule,
-        logical_key: &RuleKey,
-    ) -> Result<(), Error> {
-        // SAFETY: `fw_rule` and the rules collection are valid COM interfaces
-        // confined to the initialized worker apartment.
-        unsafe {
-            self.rules
-                .Add(fw_rule)
-                .map_err(|e| map_com_mutation_err(&e, "Rules.Add", logical_key))?;
-        }
-        Ok(())
+        Self::apply_rule_properties(
+            &existing,
+            rule,
+            direction,
+            native_name,
+            marker,
+            native_group,
+            true,
+        )
     }
 
     /// Removes a rule by its display name after verifying that it belongs to `expected_group`.
@@ -154,33 +157,26 @@ impl ComInetFwSession {
     ) -> Result<(), Error> {
         let bstr_name = BSTR::from(display_name);
         let bstr_group = BSTR::from(expected_group);
-        // SAFETY: the rules collection is a valid COM interface confined to the
-        // initialized worker apartment and the BSTRs live for the call.
-        unsafe {
-            match self.rules.Item(&bstr_name) {
-                Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(()),
-                Err(_) => {
-                    // `Item(name)` may not resolve duplicate or legacy names directly;
-                    // verify ownership via the enumerator before calling `Remove(name)`.
-                    if !self.has_rule_in_group(display_name, &bstr_group)? {
-                        return Ok(());
-                    }
-                }
-                Ok(existing) => {
-                    let group = existing
-                        .Grouping()
-                        .map_err(|e| map_com_mutation_err(&e, "Rule.Grouping", logical_key))?;
-                    if group != bstr_group {
-                        // Never delete a rule belonging to another namespace/group.
-                        return Ok(());
-                    }
+
+        // SAFETY: INetFwRules::Item borrows the name on the session thread.
+        match unsafe { self.rules.Item(&bstr_name) } {
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(()),
+            Err(_) => {
+                // Duplicate or legacy names may require an enumeration.
+                if !self.visit_group(&bstr_group, |_, name| Ok(name == bstr_name))? {
+                    return Ok(());
                 }
             }
-            match self.rules.Remove(&bstr_name) {
-                Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(()),
-                result => result.map_err(|e| map_com_mutation_err(&e, "Rules.Remove", logical_key)),
+            Ok(existing) => {
+                // SAFETY: INetFwRule::Grouping uses the live interface in its apartment.
+                let group = unsafe { existing.Grouping() }
+                    .map_err(|e| map_com_mutation_err(&e, "Rule.Grouping", logical_key))?;
+                if group != bstr_group {
+                    return Ok(());
+                }
             }
         }
+        self.remove_verified_rule(display_name, logical_key)
     }
 
     /// Removes a rule whose group ownership was already verified during enumeration.
@@ -190,39 +186,41 @@ impl ComInetFwSession {
         logical_key: &RuleKey,
     ) -> Result<(), Error> {
         let bstr_name = BSTR::from(display_name);
-        // SAFETY: the rules collection is a valid COM interface confined to the
-        // initialized worker apartment and the BSTR lives for the call.
-        unsafe {
-            match self.rules.Remove(&bstr_name) {
-                Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(()),
-                result => result.map_err(|e| map_com_mutation_err(&e, "Rules.Remove", logical_key)),
-            }
+
+        // SAFETY: INetFwRules::Remove borrows the verified name on the session thread.
+        match unsafe { self.rules.Remove(&bstr_name) } {
+            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(()),
+            result => result.map_err(|e| map_com_mutation_err(&e, "Rules.Remove", logical_key)),
         }
     }
 
-    fn has_rule_in_group(&self, display_name: &str, expected_group: &BSTR) -> Result<bool, Error> {
-        // SAFETY: COM is initialized on this worker thread and all COM objects stay confined here.
-        unsafe {
-            let unknown = self.rules._NewEnum().map_err(com_enumeration_error)?;
-            let enumerator: IEnumVARIANT = unknown.cast().map_err(com_enumeration_error)?;
-            let expected_name = BSTR::from(display_name);
-            loop {
-                let mut values = [VARIANT::default()];
-                let mut fetched = 0u32;
-                enumerator
-                    .Next(&mut values, &raw mut fetched)
-                    .ok()
-                    .map_err(com_enumeration_error)?;
-                if fetched == 0 {
-                    return Ok(false);
-                }
-                let dispatch = IDispatch::try_from(&values[0]).map_err(com_enumeration_error)?;
-                let native: INetFwRule = dispatch.cast().map_err(com_enumeration_error)?;
-                if native.Grouping().map_err(com_enumeration_error)? == *expected_group
-                    && native.Name().map_err(com_enumeration_error)? == expected_name
-                {
-                    return Ok(true);
-                }
+    /// Stops at the first matching visit. Ownership is checked before reading the name.
+    fn visit_group(
+        &self,
+        group: &BSTR,
+        mut visit: impl FnMut(&INetFwRule, BSTR) -> Result<bool, Error>,
+    ) -> Result<bool, Error> {
+        // SAFETY: INetFwRules::get__NewEnum runs on the collection's apartment thread.
+        let unknown = unsafe { self.rules._NewEnum() }.map_err(com_enumeration_error)?;
+        let enumerator: IEnumVARIANT = unknown.cast().map_err(com_enumeration_error)?;
+        loop {
+            let mut values = [VARIANT::default()];
+            let mut fetched = 0;
+            // SAFETY: IEnumVARIANT::Next receives one initialized variant and a live count.
+            unsafe { enumerator.Next(&mut values, &raw mut fetched) }
+                .ok()
+                .map_err(com_enumeration_error)?;
+            if fetched == 0 {
+                return Ok(false);
+            }
+            let dispatch = IDispatch::try_from(&values[0]).map_err(com_enumeration_error)?;
+            let native: INetFwRule = dispatch.cast().map_err(com_enumeration_error)?;
+            if property!(native, Grouping)? != *group {
+                continue;
+            }
+            let name = property!(native, Name)?;
+            if visit(&native, name)? {
+                return Ok(true);
             }
         }
     }
@@ -232,75 +230,60 @@ impl ComInetFwSession {
         namespace: &ManagedNamespace,
         native_group: &str,
     ) -> Result<EnumeratedRules, Error> {
-        // SAFETY: COM is initialized for this worker thread; all returned
-        // interfaces and variants remain thread-confined and `VARIANT` clears itself.
-        unsafe {
-            let unknown = self.rules._NewEnum().map_err(com_enumeration_error)?;
-            let enumerator: IEnumVARIANT = unknown.cast().map_err(com_enumeration_error)?;
-            let expected_group = BSTR::from(native_group);
-            let mut rows = Vec::new();
-            let mut drifted = Vec::new();
-            let mut drifted_by_key: HashMap<RuleKey, Vec<String>> = HashMap::new();
-            loop {
-                let mut values = [VARIANT::default()];
-                let mut fetched = 0u32;
-                enumerator
-                    .Next(&mut values, &raw mut fetched)
-                    .ok()
-                    .map_err(com_enumeration_error)?;
-                if fetched == 0 {
-                    break;
-                }
-                let dispatch = IDispatch::try_from(&values[0]).map_err(com_enumeration_error)?;
-                let native: INetFwRule = dispatch.cast().map_err(com_enumeration_error)?;
-                if native.Grouping().map_err(com_enumeration_error)? != expected_group {
-                    continue;
-                }
-                let mut name = native.Name().map_err(com_enumeration_error)?.to_string();
-                let description = native
-                    .Description()
-                    .map_err(com_enumeration_error)?
-                    .to_string();
+        let mut rows = Vec::new();
+        let mut drifted = Vec::new();
+        let mut drifted_by_key: HashMap<RuleKey, Vec<String>> = HashMap::new();
+        self.visit_group(&BSTR::from(native_group), |native, name| {
+            let mut name = name.to_string();
+            let description = property!(native, Description)?.to_string();
+            let Ok(marker) = ManagedMarker::parse(&description, namespace)
+                .or_else(|_| ManagedMarker::parse(&name, namespace))
+            else {
+                drifted.push(name);
+                return Ok(false);
+            };
 
-                let Ok(marker) = ManagedMarker::parse(&description, namespace)
-                    .or_else(|_| ManagedMarker::parse(&name, namespace))
-                else {
-                    drifted.push(name);
-                    continue;
-                };
-
-                // Deliberately migrate legacy names in place while holding the
-                // group-verified COM object so future removals never use bare names.
-                let canonical_name =
-                    native_display_name(namespace, &marker.key, marker.part, marker.total);
-                if name != canonical_name
-                    && native.SetName(&BSTR::from(canonical_name.as_str())).is_ok()
-                {
-                    name = canonical_name;
-                }
-
-                let Ok(rule) = decode_rule(&native, &description, &marker.key) else {
-                    drifted_by_key
-                        .entry(marker.key)
-                        .or_default()
-                        .push(name.clone());
-                    drifted.push(name);
-                    continue;
-                };
-                rows.push(InetFwNativeRow { marker, name, rule });
+            // Deliberately migrate legacy names in place while holding the
+            // group-verified COM object so future removals never use bare names.
+            let canonical_name =
+                native_display_name(namespace, &marker.key, marker.part, marker.total);
+            // SAFETY: INetFwRule::SetName borrows the new name for this call only.
+            if name != canonical_name
+                && unsafe { native.SetName(&BSTR::from(canonical_name.as_str())) }.is_ok()
+            {
+                name = canonical_name;
             }
-            Ok(EnumeratedRules {
-                rows,
-                drifted,
-                drifted_by_key,
-            })
-        }
+
+            let Ok(rule) = decode_rule(native, &description, &marker.key) else {
+                drifted_by_key
+                    .entry(marker.key)
+                    .or_default()
+                    .push(name.clone());
+                drifted.push(name);
+                return Ok(false);
+            };
+            rows.push(InetFwNativeRow { marker, name, rule });
+            Ok(false)
+        })?;
+        Ok(EnumeratedRules {
+            rows,
+            drifted,
+            drifted_by_key,
+        })
+    }
+}
+
+fn item_result<T>(result: windows::core::Result<T>, key: &RuleKey) -> Result<Option<T>, Error> {
+    match result {
+        Ok(item) => Ok(Some(item)),
+        Err(error) if error.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Ok(None),
+        Err(error) => Err(map_com_mutation_err(&error, "Rules.Item", key)),
     }
 }
 
 const HRESULT_RPC_S_INVALID_BOUND: HRESULT = HRESULT(0x8007_06C6_u32.cast_signed());
 
-fn map_com_mutation_err(err: &windows_core::Error, op: &str, logical_key: &RuleKey) -> Error {
+fn map_com_mutation_err(err: &windows::core::Error, op: &str, logical_key: &RuleKey) -> Error {
     let code = err.code();
     let kind = if code == E_ACCESSDENIED || code == ERROR_ACCESS_DENIED.to_hresult() {
         ErrorKind::PermissionDenied
@@ -339,7 +322,7 @@ pub(crate) fn needs_set_mode(
             ))
 }
 
-fn com_enumeration_error(source: windows_core::Error) -> Error {
+fn com_enumeration_error(source: windows::core::Error) -> Error {
     Error::new(
         ErrorKind::CorruptNativeState,
         "failed to enumerate or decode managed INetFw state",

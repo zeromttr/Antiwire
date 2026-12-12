@@ -162,6 +162,16 @@ pub(super) fn parse_native_row(
         remote_set,
         remote_set_selector,
     } = matchers;
+    if remote_set.as_ref().is_some_and(|name| {
+        let base = crate::ipset::set_name_for(namespace, key);
+        !crate::ipset::candidates(base).any(|candidate| candidate == *name)
+    }) {
+        return Err(Error::new(
+            ErrorKind::CorruptNativeState,
+            "managed iptables row references a foreign set",
+        )
+        .with_logical_key(key));
+    }
     // A set holds remote addresses: the source of an inbound packet and the
     // destination of an outbound one. Matched against the other end, the
     // row filters the local host's own address instead.
@@ -393,6 +403,14 @@ where
     F: Fn(&str) -> Result<Option<Vec<ipnet::IpNet>>, Error>,
 {
     let rule = firew_sys::rebuild_rule(&key, &mut rows, |rows| {
+        // Unlike nftables, all parts of an iptables rule share one IPv4 set.
+        if rows.iter().any(|row| row.remote_set != rows[0].remote_set) {
+            return Err(Error::new(
+                ErrorKind::CorruptNativeState,
+                "iptables rows reference different address sets",
+            )
+            .with_logical_key(&key));
+        }
         rows[0]
             .remote_set
             .as_deref()

@@ -25,7 +25,7 @@ struct ScriptState {
     fail_add: BTreeSet<RuleKey>,
     fail_update: BTreeSet<RuleKey>,
     delete_on_fail_update: BTreeSet<RuleKey>,
-    fail_commit: bool,
+    fail_commit: Option<ErrorKind>,
     fail_abort: bool,
     fail_remove_all: bool,
     supports_ipv6: bool,
@@ -44,7 +44,7 @@ impl Default for ScriptState {
             fail_add: BTreeSet::new(),
             fail_update: BTreeSet::new(),
             delete_on_fail_update: BTreeSet::new(),
-            fail_commit: false,
+            fail_commit: None,
             fail_abort: false,
             fail_remove_all: false,
             supports_ipv6: true,
@@ -111,8 +111,8 @@ impl ScriptControl {
         guard.delete_on_fail_update.insert(k);
     }
 
-    pub(crate) fn fail_commit(&self) {
-        self.state.lock().fail_commit = true;
+    pub(crate) fn fail_commit(&self, kind: ErrorKind) {
+        self.state.lock().fail_commit = Some(kind);
     }
 
     pub(crate) fn fail_abort(&self) {
@@ -296,11 +296,11 @@ impl Backend for ScriptedBackend {
     fn commit_transaction(&mut self) -> Result<(), Error> {
         let mut state = self.state.lock();
         state.calls.push(BackendCall::Commit);
-        if state.fail_commit {
-            return Err(Error::new(
-                ErrorKind::TransactionFailed,
-                "scripted commit failure",
-            ));
+        if let Some(kind) = state.fail_commit {
+            if kind == ErrorKind::PartialMutation {
+                state.transaction_snapshot = None;
+            }
+            return Err(Error::new(kind, "scripted commit failure"));
         }
         state.transaction_snapshot = None;
         Ok(())

@@ -50,17 +50,6 @@ fn builder_requires_matchers() {
 }
 
 #[test]
-fn remote_address_rule_builds() {
-    let ip: std::net::IpAddr = "10.0.0.0".parse().expect("ip");
-    let net = IpNet::new(ip, 8).expect("cidr");
-    let rule = Rule::builder("k", Action::Allow, Direction::Outbound)
-        .remote_address(net)
-        .build()
-        .expect("rule");
-    assert_eq!(rule.remote_addresses().len(), 1);
-}
-
-#[test]
 fn clone_shares_immutable_rule_storage() {
     let rule = Rule::builder("k", Action::Allow, Direction::Outbound)
         .remote_address("10.0.0.0/8".parse().expect("cidr"))
@@ -73,15 +62,12 @@ fn clone_shares_immutable_rule_storage() {
 }
 
 fn nets(count: usize) -> Vec<IpNet> {
-    (0..count)
-        .map(|index| {
-            let octets = u32::try_from(index).expect("index").to_be_bytes();
-            IpNet::new(
-                std::net::Ipv4Addr::new(10, octets[1], octets[2], octets[3]).into(),
-                32,
-            )
-            .expect("net")
-        })
+    "10.0.0.0/8"
+        .parse::<IpNet>()
+        .unwrap()
+        .subnets(32)
+        .unwrap()
+        .take(count)
         .collect()
 }
 

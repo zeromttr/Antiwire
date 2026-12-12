@@ -4,13 +4,15 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use firew_core::{AddressSetMode, Error, ErrorKind, PortRange, Protocol, Rule, RuleKey};
+use firew_core::{AddressSetMode, Error, ErrorKind, Protocol, Rule, RuleKey};
 use firew_sys::{
     unsupported_matcher, Backend, BackendConfig, DriftTracker, HealthSnapshot, NativeRuleRef,
     RuleFilter,
 };
 
 mod ops;
+#[cfg(target_os = "linux")]
+pub(crate) use ops::available;
 mod parse;
 mod rows;
 #[cfg(test)]
@@ -44,19 +46,38 @@ pub(crate) struct IptablesRecord {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BrokenIptablesRecord {
     pub(crate) rows: Vec<(String, String)>,
-    pub(crate) set_name: Option<String>,
+    pub(crate) sets: BTreeSet<String>,
 }
 
-#[derive(Clone)]
-struct RuleVariant<'a> {
-    inbound: bool,
-    /// When set, remote addresses live in this ipset instead of `-s`/`-d`.
-    remote_set: Option<&'a str>,
-    remote_address: Option<&'a ipnet::IpNet>,
-    local_address: Option<&'a ipnet::IpNet>,
-    remote_port: Option<&'a PortRange>,
-    local_port: Option<&'a PortRange>,
-    marker: String,
+impl IptablesRecord {
+    fn install(
+        &self,
+        ipt: &dyn IptablesOps,
+        previous: &[(String, String)],
+        stage: impl FnOnce(&RuleKey, &str, &[ipnet::IpNet]) -> Result<(), Error>,
+        destroy: impl FnMut(&str) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let key = self.rule.logical_key();
+        if let Some(name) = &self.set_name {
+            stage(key, name, self.rule.remote_addresses())?;
+        }
+        let mut added: Vec<&(String, String)> = Vec::new();
+        for row in &self.rows {
+            if previous.contains(row) {
+                continue;
+            }
+            if let Err(error) = ipt.append("filter", &row.0, &row.1) {
+                let cleanup = added
+                    .into_iter()
+                    .rev()
+                    .map(|(chain, spec)| ipt.delete("filter", chain, spec))
+                    .chain(self.set_name.as_deref().into_iter().map(destroy));
+                return Err(firew_sys::rollback_error(key, error, cleanup));
+            }
+            added.push(row);
+        }
+        Ok(())
+    }
 }
 
 impl IptablesBackend {
@@ -72,9 +93,6 @@ impl IptablesBackend {
             drift: DriftTracker::new(),
             ipset_available: crate::ipset::is_available(),
         };
-        let ipt = Self::ipt()?;
-        Self::ensure_chain_with(&ipt, &backend.in_chain, "INPUT")?;
-        Self::ensure_chain_with(&ipt, &backend.out_chain, "OUTPUT")?;
         backend.refresh_from_native()?;
         Ok(backend)
     }
@@ -156,9 +174,7 @@ impl IptablesBackend {
                     // Another row for this key failed to parse earlier; quarantine the whole key.
                     let entry = broken_records.entry(key.clone()).or_default();
                     entry.rows.extend(record.rows);
-                    if entry.set_name.is_none() {
-                        entry.set_name = record.set_name;
-                    }
+                    entry.sets.extend(record.set_name);
                     drifted.push(key.to_string());
                 } else {
                     rules.insert(key, record);
@@ -166,9 +182,7 @@ impl IptablesBackend {
             } else {
                 let entry = broken_records.entry(key.clone()).or_default();
                 for row in rows {
-                    if entry.set_name.is_none() && row.remote_set.is_some() {
-                        entry.set_name = row.remote_set;
-                    }
+                    entry.sets.extend(row.remote_set);
                     entry.rows.push((row.chain, row.spec));
                 }
                 drifted.push(key.to_string());
@@ -196,7 +210,7 @@ impl IptablesBackend {
             ipt.delete("filter", chain, spec)
                 .map_err(|source| source.with_logical_key(key))?;
         }
-        if let Some(set_name) = &broken.set_name {
+        for set_name in &broken.sets {
             crate::ipset::destroy(set_name)?;
         }
         Ok(())
@@ -227,51 +241,53 @@ impl IptablesBackend {
             return Err(firew_sys::duplicate_rule(key));
         }
 
+        let record = self.plan_record(rule, None, crate::ipset::list_names)?;
         let ipt = Self::ipt()?;
         self.cleanup_broken_key(&ipt, &key)?;
+        record.install(&ipt, &[], crate::ipset::stage, crate::ipset::destroy)?;
+        Ok(self.remember(record))
+    }
 
+    fn plan_record(
+        &self,
+        rule: &Rule,
+        active: Option<&str>,
+        list_names: impl FnOnce() -> Result<String, Error>,
+    ) -> Result<IptablesRecord, Error> {
         let set_name = if rule.address_set_mode() == AddressSetMode::Set {
-            let name = crate::ipset::set_name_for(&self.config.managed_namespace(), &key);
-            crate::ipset::create_and_fill(&name, rule.remote_addresses())?;
-            Some(name)
+            let base =
+                crate::ipset::set_name_for(&self.config.managed_namespace(), rule.logical_key());
+            let names = list_names()?;
+            let available = crate::ipset::candidates(base)
+                .find(|candidate| {
+                    Some(candidate.as_str()) != active
+                        && !names.lines().any(|name| name == candidate)
+                })
+                .ok_or_else(|| {
+                    Error::new(ErrorKind::LimitExceeded, "no free ipset staging name")
+                        .with_logical_key(rule.logical_key())
+                })?;
+            Some(available)
         } else {
             None
         };
+        let rows = self.build_rule_rows(rule, set_name.as_deref())?;
+        Ok(IptablesRecord {
+            rule: rule.clone(),
+            rows,
+            set_name,
+        })
+    }
 
-        let rows = match &set_name {
-            Some(name) => self.build_set_rule_rows(rule, name)?,
-            None => self.build_rule_rows(rule)?,
-        };
-        for (index, (chain, spec)) in rows.iter().enumerate() {
-            if let Err(source) = ipt.append("filter", chain, spec) {
-                for (added_chain, added_spec) in &rows[..index] {
-                    let _ = ipt.delete("filter", added_chain, added_spec);
-                }
-                if let Some(name) = &set_name {
-                    let _ = crate::ipset::destroy(name);
-                }
-                return Err(Error::new(
-                    ErrorKind::PartialMutation,
-                    format!("added {index} of {} iptables rows", rows.len()),
-                )
-                .with_logical_key(&key)
-                .with_source(source));
-            }
-        }
-
-        let handles: Vec<String> = rows
+    fn remember(&mut self, record: IptablesRecord) -> NativeRuleRef {
+        let key = record.rule.logical_key().clone();
+        let handles: Vec<_> = record
+            .rows
             .iter()
             .map(|(chain, spec)| format!("{chain}:{spec}"))
             .collect();
-        self.rules.insert(
-            key.clone(),
-            IptablesRecord {
-                rule: rule.clone(),
-                rows,
-                set_name,
-            },
-        );
-        Ok(NativeRuleRef::from_handles("iptables", handles, key))
+        self.rules.insert(key.clone(), record);
+        NativeRuleRef::from_handles("iptables", handles, key)
     }
 
     fn update_rule_inner(
@@ -290,45 +306,37 @@ impl IptablesBackend {
             .cloned()
             .ok_or_else(|| firew_sys::rule_not_found(&key))?;
 
-        let new_set_name = if rule.address_set_mode() == AddressSetMode::Set {
-            let name = crate::ipset::set_name_for(&self.config.managed_namespace(), &key);
-            crate::ipset::create_and_fill(&name, rule.remote_addresses())?;
-            Some(name)
-        } else {
-            None
-        };
-
-        let new_rows = match &new_set_name {
-            Some(name) => self.build_set_rule_rows(rule, name)?,
-            None => self.build_rule_rows(rule)?,
-        };
-
+        let next = self.plan_record(
+            rule,
+            old_record.set_name.as_deref(),
+            crate::ipset::list_names,
+        )?;
         let ipt = Self::ipt()?;
-        let mut added_rows: Vec<(String, String)> = Vec::new();
-        for (chain, spec) in &new_rows {
-            if old_record
-                .rows
-                .iter()
-                .any(|(old_c, old_s)| old_c == chain && old_s == spec)
-            {
-                continue;
-            }
-            if let Err(source) = ipt.append("filter", chain, spec) {
-                for (added_chain, added_spec) in &added_rows {
-                    let _ = ipt.delete("filter", added_chain, added_spec);
+        if let (Some(active), Some(staged)) = (&old_record.set_name, &next.set_name) {
+            // Compare rendered rows, since iptables -S normalizes their syntax.
+            // An address-only refresh must preserve first-match position.
+            if self.build_rule_rows(&old_record.rule, Some(staged))? == next.rows {
+                crate::ipset::stage(&key, staged, rule.remote_addresses())?;
+                if let Err(error) = crate::ipset::swap(active, staged) {
+                    return Err(firew_sys::rollback_error(
+                        &key,
+                        error,
+                        [crate::ipset::destroy(staged)],
+                    ));
                 }
-                if old_record.set_name.is_some() {
-                    let _ = crate::ipset::create_and_fill(
-                        old_record.set_name.as_deref().unwrap_or_default(),
-                        old_record.rule.remote_addresses(),
-                    );
-                } else if let Some(name) = &new_set_name {
-                    let _ = crate::ipset::destroy(name);
-                }
-                return Err(source.with_logical_key(&key));
+                Self::retire_set(&key, staged)?;
+                return Ok(self.remember(IptablesRecord {
+                    rule: rule.clone(),
+                    ..old_record
+                }));
             }
-            added_rows.push((chain.clone(), spec.clone()));
         }
+        next.install(
+            &ipt,
+            &old_record.rows,
+            crate::ipset::stage,
+            crate::ipset::destroy,
+        )?;
 
         // Remove obsolete old rows only after all new rows are active. The new
         // rows are appended, so an old row left behind sits ahead of them in a
@@ -338,7 +346,8 @@ impl IptablesBackend {
         let mut stale_rows = 0usize;
         let mut first_failure = None;
         for (old_chain, old_spec) in &old_record.rows {
-            if !new_rows
+            if !next
+                .rows
                 .iter()
                 .any(|(new_c, new_s)| new_c == old_chain && new_s == old_spec)
             {
@@ -362,24 +371,20 @@ impl IptablesBackend {
             .with_source(source));
         }
         if let Some(old_set) = &old_record.set_name {
-            if new_set_name.as_ref() != Some(old_set) {
-                let _ = crate::ipset::destroy(old_set);
-            }
+            Self::retire_set(&key, old_set)?;
         }
+        Ok(self.remember(next))
+    }
 
-        let handles: Vec<String> = new_rows
-            .iter()
-            .map(|(chain, spec)| format!("{chain}:{spec}"))
-            .collect();
-        self.rules.insert(
-            key.clone(),
-            IptablesRecord {
-                rule: rule.clone(),
-                rows: new_rows,
-                set_name: new_set_name,
-            },
-        );
-        Ok(NativeRuleRef::from_handles("iptables", handles, key))
+    fn retire_set(key: &RuleKey, name: &str) -> Result<(), Error> {
+        crate::ipset::destroy(name).map_err(|error| {
+            Error::new(
+                ErrorKind::PartialMutation,
+                "replacement installed but obsolete ipset cleanup failed",
+            )
+            .with_logical_key(key)
+            .with_source(error)
+        })
     }
 
     fn remove_rule_inner(&mut self, id: &NativeRuleRef) -> Result<(), Error> {
@@ -448,6 +453,15 @@ impl Backend for IptablesBackend {
             || rule.protocol() == Protocol::IcmpV6
         {
             return unsupported(rule, "IPv6 matchers");
+        }
+        // ipset(8), hash:net cannot store a network with a zero prefix.
+        if rule.address_set_mode() == AddressSetMode::Set
+            && rule
+                .remote_addresses()
+                .iter()
+                .any(|net| net.prefix_len() == 0)
+        {
+            return unsupported(rule, "zero-prefix ipset networks");
         }
         Ok(())
     }
@@ -535,29 +549,25 @@ impl Backend for IptablesBackend {
                 first_error.get_or_insert(error);
             }
         };
-        let mut all_sets = BTreeSet::new();
-        let rows = self
+        let all_sets: BTreeSet<_> = self
             .rules
             .values()
-            .map(|record| (&record.rows, &record.set_name))
-            .chain(
-                self.broken_records
-                    .values()
-                    .map(|broken| (&broken.rows, &broken.set_name)),
-            );
-        for (rows, set_name) in rows {
-            for (chain, spec) in rows {
-                note(ipt.delete("filter", chain, spec));
-            }
-            if let Some(set_name) = set_name {
-                all_sets.insert(set_name.clone());
-            }
+            .filter_map(|record| record.set_name.as_ref())
+            .chain(self.broken_records.values().flat_map(|broken| &broken.sets))
+            .collect();
+        for (chain, spec) in self
+            .rules
+            .values()
+            .flat_map(|record| &record.rows)
+            .chain(self.broken_records.values().flat_map(|broken| &broken.rows))
+        {
+            note(ipt.delete("filter", chain, spec));
         }
         for (chain, spec) in &self.orphan_rows {
             note(ipt.delete("filter", chain, spec));
         }
         for set_name in all_sets {
-            note(crate::ipset::destroy(&set_name));
+            note(crate::ipset::destroy(set_name));
         }
         if let Some(error) = first_error {
             return Err(error);

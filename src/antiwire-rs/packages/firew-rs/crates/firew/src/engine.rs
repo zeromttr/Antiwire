@@ -275,9 +275,7 @@ impl Engine {
         domains: &DomainSetManager,
         filter: &RuleFilter,
     ) -> Result<Vec<(RuleId, Rule)>, Error> {
-        let listed = state.backend.list_rules(filter)?;
-        Self::sync_native_cache_from_listing(state, filter, &listed);
-        Ok(listed
+        Ok(Self::list_native_rules(state, filter)?
             .into_iter()
             .map(|(native, actual_rule)| {
                 let key = native.logical_key().clone();

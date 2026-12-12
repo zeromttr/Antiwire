@@ -3,58 +3,59 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use firew_core::{
-    Action, AddressSetMode, Direction, Error, ErrorKind, PortRange, Protocol, Rule, RuleKey,
-};
-use firew_sys::{address_pairs, alternatives, PartMarkers};
+use firew_core::{Action, AddressSetMode, Direction, Error, PortRange, Protocol, Rule, RuleKey};
+use firew_sys::{address_pairs, expand_rows, PartMarkers, RuleRow};
 use ipnet::IpNet;
 use nftables::batch::Batch;
 use nftables::expr::{Expression, Meta, MetaKey, NamedExpression, Payload, PayloadField, Prefix};
 use nftables::schema::{NfListObject, Rule as NftRule, Set, SetFlag, SetType, SetTypeValue};
 use nftables::stmt::{Match, Operator, Statement};
 
-use super::{NftHandle, NftablesBackend, RuleVariant, SetInstall, FAMILY, TABLE_NAME};
+use super::{NftHandle, NftablesBackend, SetInstall, FAMILY, TABLE_NAME};
 
 impl NftablesBackend {
-    pub(crate) fn build_statements(
+    pub(super) fn build_statements(
         rule: &Rule,
-        inbound: bool,
-        remote_address: Option<&IpNet>,
-        local_address: Option<&IpNet>,
-        remote_port: Option<&PortRange>,
-        local_port: Option<&PortRange>,
+        row: RuleRow<'_>,
+        set: Option<(&str, bool)>,
     ) -> Vec<Statement<'static>> {
+        let RuleRow {
+            direction,
+            remote_address,
+            local_address,
+            remote_port,
+            local_port,
+        } = row;
+        let inbound = direction == Direction::Inbound;
         let mut statements = Vec::with_capacity(8);
-
-        if let Some(net) = remote_address {
+        if let Some((name, v4)) = set {
+            let protocol = if v4 { "ip" } else { "ip6" };
+            let field = if inbound { "saddr" } else { "daddr" };
+            statements.push(Statement::Match(Match {
+                left: payload_field(protocol, field),
+                right: Expression::String(Cow::Owned(format!("@{name}"))),
+                op: Operator::EQ,
+            }));
+        } else if let Some(net) = remote_address {
             statements.push(address_match(net, inbound, false));
         }
         if let Some(net) = local_address {
             statements.push(address_match(net, inbound, true));
         }
 
-        if remote_address.is_none() && local_address.is_none() {
-            match rule.protocol() {
-                Protocol::IcmpV4 => {
-                    statements.push(Statement::Match(Match {
-                        left: Expression::Named(NamedExpression::Meta(Meta {
-                            key: MetaKey::Nfproto,
-                        })),
-                        right: Expression::String(Cow::Borrowed("ipv4")),
-                        op: Operator::EQ,
-                    }));
-                }
-                Protocol::IcmpV6 => {
-                    statements.push(Statement::Match(Match {
-                        left: Expression::Named(NamedExpression::Meta(Meta {
-                            key: MetaKey::Nfproto,
-                        })),
-                        right: Expression::String(Cow::Borrowed("ipv6")),
-                        op: Operator::EQ,
-                    }));
-                }
-                _ => {}
-            }
+        if statements.is_empty() && matches!(rule.protocol(), Protocol::IcmpV4 | Protocol::IcmpV6) {
+            let family = if rule.protocol() == Protocol::IcmpV4 {
+                "ipv4"
+            } else {
+                "ipv6"
+            };
+            statements.push(Statement::Match(Match {
+                left: Expression::Named(NamedExpression::Meta(Meta {
+                    key: MetaKey::Nfproto,
+                })),
+                right: Expression::String(Cow::Borrowed(family)),
+                op: Operator::EQ,
+            }));
         }
 
         if let Some(proto) = rule.protocol().number() {
@@ -83,101 +84,54 @@ impl NftablesBackend {
         statements
     }
 
-    fn build_nft_rule(
-        rule: &Rule,
-        chain_name: &str,
-        variant: RuleVariant<'_>,
-        marker: String,
-    ) -> Result<NftRule<'static>, Error> {
-        firew_sys::reject_unresolved_domains(rule)?;
-        if rule.application_path().is_some() {
-            return Err(Error::new(
-                ErrorKind::UnsupportedMatcher,
-                "application-only rules require cgroup integration on linux",
-            )
-            .with_logical_key(rule.logical_key()));
+    // Keep the established marker order for existing dual-direction rules.
+    fn directions(rule: &Rule) -> &[Direction] {
+        match rule.direction() {
+            Direction::Both => &[Direction::Outbound, Direction::Inbound],
+            one => firew_sys::split_directions(one),
         }
-
-        let expr = Self::build_statements(
-            rule,
-            variant.inbound,
-            variant.remote_address,
-            variant.local_address,
-            variant.remote_port,
-            variant.local_port,
-        );
-        Ok(managed_rule(chain_name, expr, marker))
     }
 
-    /// This namespace's chain for one direction.
-    fn chain(&self, inbound: bool) -> &str {
-        if inbound {
+    fn build_row(
+        &self,
+        rule: &Rule,
+        row: RuleRow<'_>,
+        set: Option<(&str, bool)>,
+        marker: String,
+    ) -> NftRule<'static> {
+        let chain = if row.direction == Direction::Inbound {
             &self.in_chain
         } else {
             &self.out_chain
-        }
+        };
+        managed_rule(chain, Self::build_statements(rule, row, set), marker)
     }
 
-    fn chains_for_direction(direction: Direction) -> &'static [bool] {
-        match direction {
-            Direction::Outbound => &[false],
-            Direction::Inbound => &[true],
-            Direction::Both => &[false, true],
-        }
-    }
-
-    /// Builds the named sets and referencing rules for an address-set rule.
-    ///
-    /// Preserves OR semantics within `local_addresses`, `remote_ports`, and
-    /// `local_ports`, and AND semantics across populated fields.
     pub(crate) fn build_set_objects(&self, rule: &Rule) -> Result<SetInstall, Error> {
         let key = rule.logical_key();
-        let directions = Self::chains_for_direction(rule.direction());
-        let remote_ports = alternatives(rule.remote_ports());
-        let local_ports = alternatives(rule.local_ports());
-        let plans = family_plans(rule);
-
-        let total_rows: usize = plans
-            .iter()
-            .map(|plan| {
-                directions.len() * plan.local_alts.len() * remote_ports.len() * local_ports.len()
-            })
-            .sum();
         let namespace = self.config.managed_namespace();
-        let mut markers = PartMarkers::new("nftables", key, &namespace, total_rows)?;
+        let plans = family_plans(rule);
+        let total = plans.iter().map(|plan| plan.rows.len()).sum();
+        let mut markers = PartMarkers::new("nftables", key, &namespace, total)?;
         let mut install = SetInstall {
             sets: Vec::with_capacity(plans.len()),
-            rules: Vec::with_capacity(total_rows),
+            rules: Vec::with_capacity(total),
             set_names: Vec::with_capacity(plans.len()),
         };
-
-        for plan in &plans {
-            let set_name = set_name_for(&namespace, key, plan.is_v4);
+        for plan in plans {
+            let name = set_name_for(&namespace, key, plan.is_v4);
             install
                 .sets
-                .push(set_object(&set_name, plan.is_v4, Some(&plan.nets)));
-            for &inbound in directions {
-                for &local_address in &plan.local_alts {
-                    for &remote_port in &remote_ports {
-                        for &local_port in &local_ports {
-                            let expr = Self::build_set_statements(
-                                rule,
-                                inbound,
-                                plan.is_v4,
-                                &set_name,
-                                local_address,
-                                remote_port,
-                                local_port,
-                            );
-                            let marker = markers.encode_next()?;
-                            install
-                                .rules
-                                .push(managed_rule(self.chain(inbound), expr, marker));
-                        }
-                    }
-                }
+                .push(set_object(&name, plan.is_v4, Some(&plan.nets)));
+            for row in plan.rows {
+                install.rules.push(self.build_row(
+                    rule,
+                    row,
+                    Some((&name, plan.is_v4)),
+                    markers.encode_next()?,
+                ));
             }
-            install.set_names.push(set_name);
+            install.set_names.push(name);
         }
         Ok(install)
     }
@@ -186,89 +140,14 @@ impl NftablesBackend {
         &self,
         rule: &Rule,
     ) -> Result<Vec<NftRule<'static>>, Error> {
-        let key = rule.logical_key().clone();
-        let directions = Self::chains_for_direction(rule.direction());
-        let remote_ports = alternatives(rule.remote_ports());
-        let local_ports = alternatives(rule.local_ports());
-
-        let address_pairs = address_pairs(rule);
-
-        let total_rows =
-            directions.len() * address_pairs.len() * remote_ports.len() * local_ports.len();
+        firew_sys::reject_unresolved_domains(rule)?;
+        firew_sys::reject_application_matchers("nftables", "nftables", rule)?;
+        let rows = expand_rows(rule, Self::directions(rule), &address_pairs(rule));
         let namespace = self.config.managed_namespace();
-        let mut markers = PartMarkers::new("nftables", &key, &namespace, total_rows)?;
-        let mut out = Vec::with_capacity(total_rows);
-
-        for &inbound in directions {
-            for &(remote_address, local_address) in &address_pairs {
-                for &remote_port in &remote_ports {
-                    for &local_port in &local_ports {
-                        let variant = RuleVariant {
-                            inbound,
-                            remote_address,
-                            local_address,
-                            remote_port,
-                            local_port,
-                        };
-                        let marker = markers.encode_next()?;
-                        out.push(Self::build_nft_rule(
-                            rule,
-                            self.chain(inbound),
-                            variant,
-                            marker,
-                        )?);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    /// Statements for a rule whose remote addresses live in a named set.
-    pub(crate) fn build_set_statements(
-        rule: &Rule,
-        inbound: bool,
-        is_v4: bool,
-        set_name: &str,
-        local_address: Option<&IpNet>,
-        remote_port: Option<&PortRange>,
-        local_port: Option<&PortRange>,
-    ) -> Vec<Statement<'static>> {
-        let mut statements = Vec::with_capacity(8);
-        let protocol = if is_v4 { "ip" } else { "ip6" };
-        let field = if inbound { "saddr" } else { "daddr" };
-        statements.push(Statement::Match(Match {
-            left: payload_field(protocol, field),
-            right: Expression::String(Cow::Owned(format!("@{set_name}"))),
-            op: Operator::EQ,
-        }));
-
-        if let Some(local_net) = local_address {
-            statements.push(address_match(local_net, inbound, true));
-        }
-
-        if let Some(proto) = rule.protocol().number() {
-            statements.push(Statement::Match(Match {
-                left: Expression::Named(NamedExpression::Meta(Meta {
-                    key: MetaKey::L4proto,
-                })),
-                right: Expression::Number(u32::from(proto)),
-                op: Operator::EQ,
-            }));
-        }
-        if let Some(port) = remote_port {
-            statements.extend(port_matches(*port, rule.protocol(), inbound, false));
-        }
-        if let Some(port) = local_port {
-            statements.extend(port_matches(*port, rule.protocol(), inbound, true));
-        }
-
-        match rule.action() {
-            Action::Allow => statements.push(Statement::Accept(None)),
-            Action::Block => statements.push(Statement::Drop(None)),
-            Action::Reject => statements.push(Statement::Reject(None)),
-        }
-        statements
+        let mut markers = PartMarkers::new("nftables", rule.logical_key(), &namespace, rows.len())?;
+        rows.into_iter()
+            .map(|row| Ok(self.build_row(rule, row, None, markers.encode_next()?)))
+            .collect()
     }
 
     pub(super) fn append_rule_install_to_batch(
@@ -321,7 +200,7 @@ impl NftablesBackend {
 struct FamilyPlan<'a> {
     is_v4: bool,
     nets: Vec<IpNet>,
-    local_alts: Vec<Option<&'a IpNet>>,
+    rows: Vec<RuleRow<'a>>,
 }
 
 /// Splits a set-mode rule by address family, pairing each family's remote set
@@ -337,16 +216,16 @@ fn family_plans(rule: &Rule) -> Vec<FamilyPlan<'_>> {
         if nets.is_empty() {
             continue;
         }
-        let local_alts: Vec<Option<&IpNet>> = if rule.local_addresses().is_empty() {
-            vec![None]
+        let pairs: Vec<_> = if rule.local_addresses().is_empty() {
+            vec![(None, None)]
         } else {
             rule.local_addresses()
                 .iter()
                 .filter(|local| local.addr().is_ipv4() == is_v4)
-                .map(Some)
+                .map(|net| (None, Some(net)))
                 .collect()
         };
-        if local_alts.is_empty() {
+        if pairs.is_empty() {
             continue;
         }
         // A set-mode rule's addresses are already canonical: truncated, sorted,
@@ -356,7 +235,7 @@ fn family_plans(rule: &Rule) -> Vec<FamilyPlan<'_>> {
         plans.push(FamilyPlan {
             is_v4,
             nets,
-            local_alts,
+            rows: expand_rows(rule, NftablesBackend::directions(rule), &pairs),
         });
     }
     plans
@@ -421,7 +300,11 @@ pub(super) fn set_entries(
 }
 
 /// Derives an nftables set name from a rule key and address family.
-fn set_name_for(namespace: &firew_sys::ManagedNamespace, key: &RuleKey, is_v4: bool) -> String {
+pub(super) fn set_name_for(
+    namespace: &firew_sys::ManagedNamespace,
+    key: &RuleKey,
+    is_v4: bool,
+) -> String {
     let token = namespace.native_object_token(key);
     let suffix = if is_v4 { "v4" } else { "v6" };
     format!("fw_{token}_{suffix}")

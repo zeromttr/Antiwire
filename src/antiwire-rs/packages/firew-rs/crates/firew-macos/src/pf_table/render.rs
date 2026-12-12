@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use firew_core::{
     Action, AddressSetMode, Direction, Error, ErrorKind, PortRange, Protocol, Rule, RuleKey,
 };
-use firew_sys::{address_pairs, alternatives, split_directions, ManagedNamespace, PartMarkers};
+use firew_sys::{rule_rows, ManagedNamespace, PartMarkers, RuleRow};
 use ipnet::IpNet;
 
 use super::{table_name_for, MAX_TABLE_ENTRIES};
@@ -46,17 +46,18 @@ pub fn render_full_anchor(
     }
 
     for (key, rule) in rules {
-        if rule.address_set_mode() == AddressSetMode::Set {
-            let table = table_name_for(namespace, key);
-            for line in set_rule_lines(rule, &table, namespace)? {
-                text.push_str(&line);
-                text.push('\n');
-            }
-        } else {
-            for line in cartesian_rule_lines(rule, namespace)? {
-                text.push_str(&line);
-                text.push('\n');
-            }
+        let table = (rule.address_set_mode() == AddressSetMode::Set)
+            .then(|| format!("<{}>", table_name_for(namespace, key)));
+        let rows = rule_rows(rule);
+        let mut markers = PartMarkers::new("PF", rule.logical_key(), namespace, rows.len())?;
+        for row in rows {
+            write_rule(
+                &mut text,
+                rule,
+                row,
+                table.as_deref(),
+                &markers.encode_next()?,
+            );
         }
     }
 
@@ -103,106 +104,6 @@ fn render_net(net: IpNet) -> String {
     }
 }
 
-fn set_rule_lines(
-    rule: &Rule,
-    table: &str,
-    namespace: &ManagedNamespace,
-) -> Result<Vec<String>, Error> {
-    let directions = split_directions(rule.direction());
-    let has_remote_v4 = rule.remote_addresses().iter().any(|n| n.addr().is_ipv4());
-    let has_remote_v6 = rule.remote_addresses().iter().any(|n| n.addr().is_ipv6());
-
-    let local_addresses: Vec<Option<&IpNet>> = if rule.local_addresses().is_empty() {
-        vec![None]
-    } else {
-        rule.local_addresses()
-            .iter()
-            .filter(|local| {
-                (local.addr().is_ipv4() && has_remote_v4)
-                    || (local.addr().is_ipv6() && has_remote_v6)
-            })
-            .map(Some)
-            .collect()
-    };
-    let remote_ports = alternatives(rule.remote_ports());
-    let local_ports = alternatives(rule.local_ports());
-
-    let total_rows =
-        directions.len() * local_addresses.len() * remote_ports.len() * local_ports.len();
-    let mut markers = PartMarkers::new("PF", rule.logical_key(), namespace, total_rows)?;
-
-    let remote_table_target = format!("<{table}>");
-    let mut lines = Vec::with_capacity(total_rows);
-
-    for &direction in directions {
-        for &local_net in &local_addresses {
-            for &remote_port in &remote_ports {
-                for &local_port in &local_ports {
-                    let marker = markers.encode_next()?;
-                    let local_target =
-                        local_net.map_or_else(|| "any".to_owned(), |n| render_net(*n));
-                    let af = set_addr_family_word(rule, local_net);
-                    lines.push(format_pf_rule_line(&PfRuleLine {
-                        action: rule.action(),
-                        direction,
-                        addr_family: af,
-                        protocol: rule.protocol(),
-                        remote_target: &remote_table_target,
-                        local_target: &local_target,
-                        remote_port,
-                        local_port,
-                        marker: &marker,
-                    }));
-                }
-            }
-        }
-    }
-
-    Ok(lines)
-}
-
-fn cartesian_rule_lines(rule: &Rule, namespace: &ManagedNamespace) -> Result<Vec<String>, Error> {
-    let directions = split_directions(rule.direction());
-    let remote_ports = alternatives(rule.remote_ports());
-    let local_ports = alternatives(rule.local_ports());
-
-    let address_pairs = address_pairs(rule);
-
-    let total_rows =
-        directions.len() * address_pairs.len() * remote_ports.len() * local_ports.len();
-    let mut markers = PartMarkers::new("PF", rule.logical_key(), namespace, total_rows)?;
-
-    let mut lines = Vec::with_capacity(total_rows);
-
-    for &direction in directions {
-        for &(remote_net, local_net) in &address_pairs {
-            for &remote_port in &remote_ports {
-                for &local_port in &local_ports {
-                    let marker = markers.encode_next()?;
-                    let remote_target =
-                        remote_net.map_or_else(|| "any".to_owned(), |n| render_net(*n));
-                    let local_target =
-                        local_net.map_or_else(|| "any".to_owned(), |n| render_net(*n));
-                    let af = cartesian_addr_family_word(rule.protocol(), remote_net, local_net);
-                    lines.push(format_pf_rule_line(&PfRuleLine {
-                        action: rule.action(),
-                        direction,
-                        addr_family: af,
-                        protocol: rule.protocol(),
-                        remote_target: &remote_target,
-                        local_target: &local_target,
-                        remote_port,
-                        local_port,
-                        marker: &marker,
-                    }));
-                }
-            }
-        }
-    }
-
-    Ok(lines)
-}
-
 pub(super) fn set_addr_family_word(rule: &Rule, local_net: Option<&IpNet>) -> Option<&'static str> {
     if let Some(local) = local_net {
         return Some(if local.addr().is_ipv4() {
@@ -246,32 +147,25 @@ pub(super) fn cartesian_addr_family_word(
     }
 }
 
-/// One rendered PF rule: a single direction, endpoint pair, and port pair.
-struct PfRuleLine<'a> {
-    action: Action,
-    direction: Direction,
-    addr_family: Option<&'a str>,
-    protocol: Protocol,
-    remote_target: &'a str,
-    local_target: &'a str,
-    remote_port: Option<&'a PortRange>,
-    local_port: Option<&'a PortRange>,
-    marker: &'a str,
-}
-
-fn format_pf_rule_line(line: &PfRuleLine<'_>) -> String {
-    let PfRuleLine {
-        action,
+fn write_rule(line: &mut String, rule: &Rule, row: RuleRow<'_>, table: Option<&str>, marker: &str) {
+    let RuleRow {
         direction,
-        addr_family,
-        protocol,
-        remote_target,
-        local_target,
+        remote_address,
+        local_address,
         remote_port,
         local_port,
-        marker,
-    } = *line;
-    let action_word = match action {
+    } = row;
+    let protocol = rule.protocol();
+    let addr_family = if table.is_some() {
+        set_addr_family_word(rule, local_address)
+    } else {
+        cartesian_addr_family_word(protocol, remote_address, local_address)
+    };
+    let remote = remote_address.copied().map(render_net);
+    let local = local_address.copied().map(render_net);
+    let remote_target = table.or(remote.as_deref()).unwrap_or("any");
+    let local_target = local.as_deref().unwrap_or("any");
+    let action_word = match rule.action() {
         Action::Allow => "pass",
         Action::Block => "block drop",
         Action::Reject => "block return",
@@ -281,7 +175,7 @@ fn format_pf_rule_line(line: &PfRuleLine<'_>) -> String {
         Direction::Outbound | Direction::Both => "out",
     };
 
-    let mut line = format!("{action_word} {dir_word} quick");
+    write!(line, "{action_word} {dir_word} quick").expect("writing to a String cannot fail");
     if let Some(af) = addr_family {
         write!(line, " {af}").expect("writing to a String cannot fail");
     }
@@ -305,14 +199,13 @@ fn format_pf_rule_line(line: &PfRuleLine<'_>) -> String {
 
     write!(line, " from {from_target}").expect("writing to a String cannot fail");
     if let Some(port) = from_port {
-        write_port_clause(&mut line, *port);
+        write_port_clause(line, *port);
     }
     write!(line, " to {to_target}").expect("writing to a String cannot fail");
     if let Some(port) = to_port {
-        write_port_clause(&mut line, *port);
+        write_port_clause(line, *port);
     }
-    write!(line, " label \"{marker}\"").expect("writing to a String cannot fail");
-    line
+    writeln!(line, " label \"{marker}\"").expect("writing to a String cannot fail");
 }
 
 fn write_port_clause(line: &mut String, port: PortRange) {

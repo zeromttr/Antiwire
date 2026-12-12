@@ -1,8 +1,8 @@
 //! Domain name resolution for ephemeral firewall rules.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -19,19 +19,21 @@ mod resolver;
 #[cfg(test)]
 mod tests;
 
-use resolver::{resolve_with_custom, restore_entry, run_resolver};
+use resolver::{resolve_domains, resolve_with_custom, run_resolver};
 
 pub(crate) type ResolvedNetworks = Arc<[IpNet]>;
 pub(crate) type CustomDnsResolver = Arc<dyn Fn(&str) -> Result<Vec<IpNet>, Error> + Send + Sync>;
 type RefreshErrors = Arc<Mutex<VecDeque<Error>>>;
 
-#[derive(Default)]
-struct DomainBookkeeping {
-    registrations: HashMap<RuleKey, Rule>,
-    resolutions: HashMap<RuleKey, ResolvedNetworks>,
+/// A registration and its last installed resolution change together.
+#[derive(Clone)]
+pub(crate) struct Registration {
+    rule: Rule,
+    networks: ResolvedNetworks,
 }
 
-type SharedBookkeeping = Arc<Mutex<DomainBookkeeping>>;
+pub(crate) type DomainCheckpoint = HashMap<RuleKey, Registration>;
+type SharedBookkeeping = Arc<Mutex<DomainCheckpoint>>;
 
 const MAX_REFRESH_ERRORS: usize = 64;
 const MAX_CONCURRENT_LOOKUPS: usize = 8;
@@ -81,20 +83,10 @@ impl FamilySupport {
     }
 }
 
-enum DomainCommand {
-    Register(Rule),
-    Unregister(RuleKey),
-    Replace(HashMap<RuleKey, Rule>),
-    Resolve {
-        domains: Vec<String>,
-        family: FamilySupport,
-        reply: SyncSender<Result<Vec<IpNet>, Error>>,
-    },
-    Shutdown,
-}
-
 struct DomainSetManagerInner {
-    command_tx: Sender<DomainCommand>,
+    refresh_interval: Duration,
+    state: Weak<Mutex<FirewallState>>,
+    active_lookups: Arc<AtomicUsize>,
     bookkeeping: SharedBookkeeping,
     refresh_errors: RefreshErrors,
     stopped: Arc<AtomicBool>,
@@ -107,58 +99,55 @@ pub struct DomainSetManager {
     inner: Arc<DomainSetManagerInner>,
 }
 
-pub(crate) struct DomainCheckpoint {
-    registrations: HashMap<RuleKey, Rule>,
-    resolutions: HashMap<RuleKey, ResolvedNetworks>,
-}
-
 impl DomainSetManager {
-    /// Creates and starts the resolver thread.
-    ///
-    /// The thread retains the last valid address set when a periodic refresh fails.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the refresh worker cannot be started.
-    pub fn new(
-        refresh_interval: Duration,
-        state: Weak<Mutex<FirewallState>>,
-    ) -> Result<Self, Error> {
-        let bookkeeping = Arc::new(Mutex::new(DomainBookkeeping::default()));
-        let refresh_errors = Arc::new(Mutex::new(VecDeque::new()));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let (command_tx, command_rx) = mpsc::channel();
-        let bookkeeping_clone = bookkeeping.clone();
-        let error_clone = refresh_errors.clone();
-        let stopped_clone = stopped.clone();
-        let worker = thread::Builder::new()
-            .name("firew-rs-domain-resolver".to_owned())
-            .spawn(move || {
-                run_resolver(
-                    &command_rx,
-                    &bookkeeping_clone,
-                    &error_clone,
-                    &stopped_clone,
-                    &state,
-                    refresh_interval,
-                );
-            })
-            .map_err(|source| {
-                Error::new(
-                    ErrorKind::DnsResolutionFailed,
-                    "failed to start domain refresh worker",
-                )
-                .with_source(source)
-            })?;
-        Ok(Self {
+    pub(crate) fn new(refresh_interval: Duration, state: Weak<Mutex<FirewallState>>) -> Self {
+        Self {
             inner: Arc::new(DomainSetManagerInner {
-                command_tx,
-                bookkeeping,
-                refresh_errors,
-                stopped,
-                worker: Mutex::new(Some(worker)),
+                refresh_interval,
+                state,
+                active_lookups: Arc::default(),
+                bookkeeping: Arc::default(),
+                refresh_errors: Arc::default(),
+                stopped: Arc::default(),
+                worker: Mutex::new(None),
             }),
-        })
+        }
+    }
+
+    // Owners without domain rules need no DNS thread. Start it during
+    // preparation so a spawn error is reported before native mutation.
+    fn ensure_worker(&self, key: &RuleKey) -> Result<(), Error> {
+        let mut worker = self.inner.worker.lock();
+        if self.inner.stopped.load(Ordering::Acquire)
+            || worker.as_ref().is_some_and(JoinHandle::is_finished)
+        {
+            return Err(Error::new(
+                ErrorKind::DnsResolutionFailed,
+                "domain refresh worker is unavailable",
+            )
+            .with_logical_key(key));
+        }
+        if worker.is_none() {
+            let bookkeeping = self.inner.bookkeeping.clone();
+            let errors = self.inner.refresh_errors.clone();
+            let stopped = self.inner.stopped.clone();
+            let state = self.inner.state.clone();
+            let interval = self.inner.refresh_interval;
+            *worker = Some(
+                thread::Builder::new()
+                    .name("firew-rs-domain-resolver".to_owned())
+                    .spawn(move || run_resolver(&bookkeeping, &errors, &stopped, &state, interval))
+                    .map_err(|source| {
+                        Error::new(
+                            ErrorKind::DnsResolutionFailed,
+                            "failed to start domain refresh worker",
+                        )
+                        .with_logical_key(key)
+                        .with_source(source)
+                    })?,
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn resolve_initial_for_family(
@@ -171,14 +160,7 @@ impl DomainSetManager {
         if rule.remote_domains().is_empty() {
             return Ok(Arc::from([]));
         }
-        if self.inner.stopped.load(Ordering::Acquire) {
-            return Err(Error::new(
-                ErrorKind::DnsResolutionFailed,
-                "domain resolver worker is stopped",
-            )
-            .with_logical_key(rule.logical_key()));
-        }
-
+        self.ensure_worker(rule.logical_key())?;
         let networks = if let Some(resolver) = override_resolver {
             resolve_with_custom(rule.remote_domains(), family, resolver)
                 .map_err(|e| e.with_logical_key(rule.logical_key()))?
@@ -195,30 +177,35 @@ impl DomainSetManager {
         Ok(networks.into())
     }
 
-    /// Resolves through the worker, which runs each lookup on its own thread so
-    /// a slow resolver costs this caller its timeout and nothing more.
+    /// A timed-out lookup keeps its slot until the OS resolver actually returns.
     fn resolve_on_worker(
         &self,
         rule: &Rule,
         timeout: Duration,
         family: FamilySupport,
     ) -> Result<Vec<IpNet>, Error> {
+        let active = &self.inner.active_lookups;
+        let slot = LookupSlot(active.clone());
+        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_LOOKUPS {
+            return Err(Error::new(
+                ErrorKind::LimitExceeded,
+                "too many concurrent DNS resolution requests",
+            )
+            .with_logical_key(rule.logical_key()));
+        }
         let domains = rule.remote_domains().to_vec();
         let (tx, rx) = mpsc::sync_channel(1);
-        self.inner
-            .command_tx
-            .send(DomainCommand::Resolve {
-                domains,
-                family,
-                reply: tx,
+        thread::Builder::new()
+            .name("firew-rs-dns-lookup".to_owned())
+            .spawn(move || {
+                let result = resolve_domains(&domains, family);
+                drop(slot);
+                let _ = tx.try_send(result);
             })
             .map_err(|source| {
-                Error::new(
-                    ErrorKind::DnsResolutionFailed,
-                    "domain resolver worker is unavailable",
-                )
-                .with_logical_key(rule.logical_key())
-                .with_source(source)
+                Error::new(ErrorKind::DnsResolutionFailed, "failed to start DNS lookup")
+                    .with_logical_key(rule.logical_key())
+                    .with_source(source)
             })?;
 
         rx.recv_timeout(timeout).map_err(|error| match error {
@@ -240,113 +227,59 @@ impl DomainSetManager {
         rule: &Rule,
         networks: ResolvedNetworks,
     ) -> Result<(), Error> {
-        let key = rule.logical_key().clone();
-        let (previous_resolution, previous_registration) = {
-            let mut bookkeeping = self.inner.bookkeeping.lock();
-            let previous_resolution = bookkeeping.resolutions.insert(key.clone(), networks);
-            let previous_registration = bookkeeping.registrations.insert(key.clone(), rule.clone());
-            (previous_resolution, previous_registration)
-        };
-        if let Err(source) = self
-            .inner
-            .command_tx
-            .send(DomainCommand::Register(rule.clone()))
-        {
-            let mut bookkeeping = self.inner.bookkeeping.lock();
-            restore_entry(
-                &mut bookkeeping.resolutions,
-                key.clone(),
-                previous_resolution,
-            );
-            restore_entry(&mut bookkeeping.registrations, key, previous_registration);
-            return Err(Error::new(
-                ErrorKind::DnsResolutionFailed,
-                "domain refresh worker is unavailable",
-            )
-            .with_logical_key(rule.logical_key())
-            .with_source(source));
-        }
+        self.ensure_worker(rule.logical_key())?;
+        self.inner.bookkeeping.lock().insert(
+            rule.logical_key().clone(),
+            Registration {
+                rule: rule.clone(),
+                networks,
+            },
+        );
         Ok(())
     }
 
-    /// Unregisters a domain-backed rule.
-    pub fn unregister(&self, logical_key: &RuleKey) {
-        let mut bookkeeping = self.inner.bookkeeping.lock();
-        bookkeeping.registrations.remove(logical_key);
-        bookkeeping.resolutions.remove(logical_key);
-        drop(bookkeeping);
-        let _ = self
-            .inner
-            .command_tx
-            .send(DomainCommand::Unregister(logical_key.clone()));
+    pub fn unregister(&self, key: &RuleKey) {
+        self.inner.bookkeeping.lock().remove(key);
     }
 
-    /// Replaces all registered domain rules and prunes any absent keys.
-    pub(crate) fn retain_only(&self, keep_keys: &std::collections::HashSet<RuleKey>) {
-        let replacement = {
-            let mut bookkeeping = self.inner.bookkeeping.lock();
-            bookkeeping
-                .registrations
-                .retain(|k, _| keep_keys.contains(k));
-            bookkeeping.resolutions.retain(|k, _| keep_keys.contains(k));
-            bookkeeping.registrations.clone()
-        };
-        let _ = self
-            .inner
-            .command_tx
-            .send(DomainCommand::Replace(replacement));
+    pub(crate) fn retain_only(&self, keep: &std::collections::HashSet<RuleKey>) {
+        self.inner
+            .bookkeeping
+            .lock()
+            .retain(|key, _| keep.contains(key));
     }
 
     pub(crate) fn resolved_for(&self, key: &RuleKey) -> Option<ResolvedNetworks> {
-        self.inner.bookkeeping.lock().resolutions.get(key).cloned()
+        self.inner
+            .bookkeeping
+            .lock()
+            .get(key)
+            .map(|entry| entry.networks.clone())
     }
 
     pub(crate) fn registered_rule(&self, key: &RuleKey) -> Option<Rule> {
         self.inner
             .bookkeeping
             .lock()
-            .registrations
             .get(key)
-            .cloned()
+            .map(|entry| entry.rule.clone())
     }
 
     pub(crate) fn checkpoint(&self) -> DomainCheckpoint {
-        let bookkeeping = self.inner.bookkeeping.lock();
-        DomainCheckpoint {
-            registrations: bookkeeping.registrations.clone(),
-            resolutions: bookkeeping.resolutions.clone(),
-        }
+        self.inner.bookkeeping.lock().clone()
     }
 
-    pub(crate) fn restore(&self, checkpoint: &DomainCheckpoint) {
-        let mut bookkeeping = self.inner.bookkeeping.lock();
-        bookkeeping
-            .registrations
-            .clone_from(&checkpoint.registrations);
-        bookkeeping.resolutions.clone_from(&checkpoint.resolutions);
-        drop(bookkeeping);
-        let _ = self
-            .inner
-            .command_tx
-            .send(DomainCommand::Replace(checkpoint.registrations.clone()));
+    pub(crate) fn restore(&self, checkpoint: DomainCheckpoint) {
+        *self.inner.bookkeeping.lock() = checkpoint;
     }
 
-    /// Signals the background resolver worker to stop and joins it within a bounded deadline.
     pub(crate) fn shutdown(&self) {
-        self.inner.stopped.store(true, Ordering::Release);
-        let _ = self.inner.command_tx.send(DomainCommand::Shutdown);
-        if let Some(worker) = self.inner.worker.lock().take() {
-            let _ = worker.join();
-        }
+        self.inner.shutdown();
     }
 
     #[cfg(test)]
-    pub(crate) fn is_registered(&self, logical_key: &RuleKey) -> bool {
-        self.inner
-            .bookkeeping
-            .lock()
-            .registrations
-            .contains_key(logical_key)
+    pub(crate) fn is_registered(&self, key: &RuleKey) -> bool {
+        self.inner.bookkeeping.lock().contains_key(key)
     }
 
     pub(crate) fn expand_resolved(
@@ -417,12 +350,27 @@ pub(crate) fn expand_with_networks(
     builder.build()
 }
 
-impl Drop for DomainSetManagerInner {
+/// Released on completion, panic, or failure to spawn the lookup.
+struct LookupSlot(Arc<AtomicUsize>);
+
+impl Drop for LookupSlot {
     fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl DomainSetManagerInner {
+    fn shutdown(&self) {
         self.stopped.store(true, Ordering::Release);
-        let _ = self.command_tx.send(DomainCommand::Shutdown);
         if let Some(worker) = self.worker.lock().take() {
+            worker.thread().unpark();
             let _ = worker.join();
         }
+    }
+}
+
+impl Drop for DomainSetManagerInner {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

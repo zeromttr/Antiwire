@@ -3,7 +3,7 @@
 use std::net::IpAddr;
 
 use firew_core::{Action, Direction, Error, ErrorKind, PortRange, Protocol, Rule, RuleKey};
-use windows::core::{Interface, BSTR};
+use windows::core::Interface;
 use windows::Win32::Foundation::VARIANT_TRUE;
 use windows::Win32::NetworkManagement::WindowsFirewall::{
     INetFwRule, INetFwRule3, NET_FW_ACTION_ALLOW, NET_FW_ACTION_BLOCK, NET_FW_IP_PROTOCOL_ANY,
@@ -17,97 +17,82 @@ pub(super) fn decode_rule(
     description: &str,
     key: &RuleKey,
 ) -> Result<Rule, Error> {
-    // SAFETY: `native` came from this worker's COM enumerator and all returned
-    // values are copied into owned Rust values before this function returns.
-    unsafe {
-        reject_external_restrictions(native, key)?;
-        let (direction, action, protocol) = decode_verdict(native, key)?;
-        let remote_addresses = parse_addresses(&bstr_text(native.RemoteAddresses())?, key)?;
-        let local_addresses = parse_addresses(&bstr_text(native.LocalAddresses())?, key)?;
-        let remote_ports = parse_ports(&bstr_text(native.RemotePorts())?, key)?;
-        let local_ports = parse_ports(&bstr_text(native.LocalPorts())?, key)?;
+    reject_external_restrictions(native, key)?;
+    let (direction, action, protocol) = decode_verdict(native, key)?;
+    let remote_addresses = parse_addresses(&property!(native, RemoteAddresses)?.to_string(), key)?;
+    let local_addresses = parse_addresses(&property!(native, LocalAddresses)?.to_string(), key)?;
+    let remote_ports = parse_ports(&property!(native, RemotePorts)?.to_string(), key)?;
+    let local_ports = parse_ports(&property!(native, LocalPorts)?.to_string(), key)?;
 
-        let mut builder = Rule::builder(key.as_str(), action, direction).protocol(protocol);
-        // Select set mode when the rule was written with `[set]` or when its
-        // single-direction or bidirectional Cartesian product would exceed caps.
-        let use_set = needs_set_mode(
-            description_has_set_token(description),
-            Direction::Both,
-            remote_addresses.len(),
-            local_addresses.len(),
-            remote_ports.len(),
-            local_ports.len(),
-        );
-        if use_set {
-            builder = builder.remote_address_set(remote_addresses);
-        } else {
-            for address in remote_addresses {
-                builder = builder.remote_address(address);
-            }
+    let mut builder = Rule::builder(key.as_str(), action, direction).protocol(protocol);
+    // Select set mode when the rule was written with `[set]` or when its
+    // single-direction or bidirectional Cartesian product would exceed caps.
+    let use_set = needs_set_mode(
+        description_has_set_token(description),
+        Direction::Both,
+        remote_addresses.len(),
+        local_addresses.len(),
+        remote_ports.len(),
+        local_ports.len(),
+    );
+    if use_set {
+        builder = builder.remote_address_set(remote_addresses);
+    } else {
+        for address in remote_addresses {
+            builder = builder.remote_address(address);
         }
-        for address in local_addresses {
-            builder = builder.local_address(address);
-        }
-        for port in remote_ports {
-            builder = builder.remote_port(port);
-        }
-        for port in local_ports {
-            builder = builder.local_port(port);
-        }
-
-        let application = bstr_text(native.ApplicationName())?;
-        if !application.is_empty() {
-            builder = builder.application_path(application);
-        }
-        if let Ok(rule3) = native.cast::<INetFwRule3>() {
-            let package = bstr_text(rule3.LocalAppPackageId())?;
-            if !package.is_empty() {
-                builder = builder.package_sid(package);
-            }
-        }
-        builder.build().map_err(|error| {
-            Error::new(
-                ErrorKind::CorruptNativeState,
-                format!("invalid managed INetFw rule: {error}"),
-            )
-            .with_logical_key(key)
-        })
     }
-}
+    for address in local_addresses {
+        builder = builder.local_address(address);
+    }
+    for port in remote_ports {
+        builder = builder.remote_port(port);
+    }
+    for port in local_ports {
+        builder = builder.local_port(port);
+    }
 
-/// A COM string property, copied out.
-fn bstr_text(value: windows_core::Result<BSTR>) -> Result<String, Error> {
-    Ok(value.map_err(com_enumeration_error)?.to_string())
+    let application = property!(native, ApplicationName)?.to_string();
+    if !application.is_empty() {
+        builder = builder.application_path(application);
+    }
+    if let Ok(rule3) = native.cast::<INetFwRule3>() {
+        let package = property!(rule3, LocalAppPackageId)?.to_string();
+        if !package.is_empty() {
+            builder = builder.package_sid(package);
+        }
+    }
+    builder.build().map_err(|error| {
+        Error::new(
+            ErrorKind::CorruptNativeState,
+            format!("invalid managed INetFw rule: {error}"),
+        )
+        .with_logical_key(key)
+    })
 }
 
 /// Refuses a rule that is disabled, or restricted by a setting the portable
 /// rule cannot express: it would not match the traffic the rule describes.
 fn reject_external_restrictions(native: &INetFwRule, key: &RuleKey) -> Result<(), Error> {
-    // SAFETY: `native` came from this worker's COM enumerator and is used only
-    // on this thread; every value read is copied out before returning.
-    unsafe {
-        if native.Enabled().map_err(com_enumeration_error)? != VARIANT_TRUE {
-            return corrupt(key, "INetFw rule is disabled");
-        }
-        // Managed rows apply on every network profile. One limited to some
-        // profiles stops matching when the active network changes.
-        if native.Profiles().map_err(com_enumeration_error)? & NET_FW_PROFILE2_ALL.0
-            != NET_FW_PROFILE2_ALL.0
-        {
-            return corrupt(key, "INetFw rule has an external profile restriction");
-        }
-        if !bstr_text(native.ServiceName())?.is_empty() {
-            return corrupt(key, "INetFw rule has an external service restriction");
-        }
-        let interface_types = bstr_text(native.InterfaceTypes())?;
-        if !interface_types.is_empty() && !interface_types.eq_ignore_ascii_case("All") {
-            return corrupt(
-                key,
-                "INetFw rule has an external interface-type restriction",
-            );
-        }
-        Ok(())
+    if property!(native, Enabled)? != VARIANT_TRUE {
+        return corrupt(key, "INetFw rule is disabled");
     }
+    // Managed rows apply on every network profile. One limited to some
+    // profiles stops matching when the active network changes.
+    if property!(native, Profiles)? & NET_FW_PROFILE2_ALL.0 != NET_FW_PROFILE2_ALL.0 {
+        return corrupt(key, "INetFw rule has an external profile restriction");
+    }
+    if !property!(native, ServiceName)?.to_string().is_empty() {
+        return corrupt(key, "INetFw rule has an external service restriction");
+    }
+    let interface_types = property!(native, InterfaceTypes)?.to_string();
+    if !interface_types.is_empty() && !interface_types.eq_ignore_ascii_case("All") {
+        return corrupt(
+            key,
+            "INetFw rule has an external interface-type restriction",
+        );
+    }
+    Ok(())
 }
 
 /// Reads the rule's direction, action, and protocol.
@@ -115,36 +100,32 @@ fn decode_verdict(
     native: &INetFwRule,
     key: &RuleKey,
 ) -> Result<(Direction, Action, Protocol), Error> {
-    // SAFETY: `native` came from this worker's COM enumerator and is used only
-    // on this thread; every value read is copied out before returning.
-    unsafe {
-        let direction = match native.Direction().map_err(com_enumeration_error)? {
-            value if value == NET_FW_RULE_DIR_IN => Direction::Inbound,
-            value if value == NET_FW_RULE_DIR_OUT => Direction::Outbound,
-            _ => return corrupt(key, "INetFw rule has an invalid direction"),
-        };
-        let action = match native.Action().map_err(com_enumeration_error)? {
-            value if value == NET_FW_ACTION_ALLOW => Action::Allow,
-            value if value == NET_FW_ACTION_BLOCK => Action::Block,
-            _ => return corrupt(key, "INetFw rule has an invalid action"),
-        };
-        let protocol = match native.Protocol().map_err(com_enumeration_error)? {
-            value if value == NET_FW_IP_PROTOCOL_ANY.0 => Protocol::Any,
-            6 => Protocol::Tcp,
-            17 => Protocol::Udp,
-            1 => Protocol::IcmpV4,
-            58 => Protocol::IcmpV6,
-            value => match u8::try_from(value) {
-                Ok(number) if number != 0 => Protocol::Other(number).canonicalize(),
-                _ => return corrupt(key, "INetFw rule has an invalid protocol"),
-            },
-        };
-        Ok((direction, action, protocol))
-    }
+    let direction = match property!(native, Direction)? {
+        value if value == NET_FW_RULE_DIR_IN => Direction::Inbound,
+        value if value == NET_FW_RULE_DIR_OUT => Direction::Outbound,
+        _ => return corrupt(key, "INetFw rule has an invalid direction"),
+    };
+    let action = match property!(native, Action)? {
+        value if value == NET_FW_ACTION_ALLOW => Action::Allow,
+        value if value == NET_FW_ACTION_BLOCK => Action::Block,
+        _ => return corrupt(key, "INetFw rule has an invalid action"),
+    };
+    let protocol = match property!(native, Protocol)? {
+        value if value == NET_FW_IP_PROTOCOL_ANY.0 => Protocol::Any,
+        6 => Protocol::Tcp,
+        17 => Protocol::Udp,
+        1 => Protocol::IcmpV4,
+        58 => Protocol::IcmpV6,
+        value => match u8::try_from(value) {
+            Ok(number) if number != 0 => Protocol::Other(number).canonicalize(),
+            _ => return corrupt(key, "INetFw rule has an invalid protocol"),
+        },
+    };
+    Ok((direction, action, protocol))
 }
 
 fn parse_addresses(value: &str, key: &RuleKey) -> Result<Vec<ipnet::IpNet>, Error> {
-    if value.is_empty() || value == "*" {
+    if super::is_wildcard(value) {
         return Ok(Vec::new());
     }
     value
@@ -209,7 +190,7 @@ fn invalid_native_address(key: &RuleKey, value: &str, detail: &str) -> Error {
 }
 
 fn parse_ports(value: &str, key: &RuleKey) -> Result<Vec<PortRange>, Error> {
-    if value.is_empty() || value == "*" {
+    if super::is_wildcard(value) {
         return Ok(Vec::new());
     }
     value

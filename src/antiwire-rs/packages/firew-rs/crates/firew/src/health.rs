@@ -99,16 +99,9 @@ impl LatestReportChannel {
 
     fn recv_timeout(&self, timeout: Duration) -> Result<Option<HealthReport>, Error> {
         let mut guard = self.state.lock();
-        if let Some(report) = guard.latest.take() {
-            return Ok(Some(report));
+        if guard.latest.is_none() && !guard.closed {
+            let _ = self.ready.wait_for(&mut guard, timeout);
         }
-        if guard.closed {
-            return Err(Error::new(
-                ErrorKind::Internal,
-                "health monitor report channel disconnected",
-            ));
-        }
-        let _ = self.ready.wait_for(&mut guard, timeout);
         if let Some(report) = guard.latest.take() {
             return Ok(Some(report));
         }

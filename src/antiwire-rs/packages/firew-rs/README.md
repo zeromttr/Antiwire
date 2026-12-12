@@ -25,7 +25,7 @@ The current 1.0 backend capability boundary is intentionally conservative:
 | Backend | Exact portable coverage | Preflight exclusions |
 |---|---|---|
 | nftables | local/remote addresses and ports, alternatives, both directions, numeric protocols, allow/drop/reject | application path, package SID |
-| iptables | IPv4 local/remote addresses and ports, alternatives, both directions, numeric protocols, allow/drop/reject | IPv6, application path, package SID |
+| iptables | IPv4 local/remote addresses and ports, alternatives, both directions, numeric protocols, allow/drop/reject | IPv6, zero-prefix ipset entries, application path, package SID |
 | INetFw | local/remote alternatives, both directions, numeric protocols, application path, package SID | reject |
 | WFP | remote addresses, one remote port or port range, both directions, numeric protocols, application path | local endpoints, multiple remote ports, package SID, reject |
 | PF | local/remote addresses and ports, alternatives, both directions, allow/drop/return-style reject | application path, package SID, custom protocol numbers |
@@ -40,6 +40,18 @@ has nothing in the packet path. They come back with the next rule. The `firew_rs
 table is shared by every manager on the host and stays.
 
 ## Quick start
+
+Use Rust 1.90 or newer. From a neighboring project, point Cargo at the
+facade crate and adjust the relative path to your checkout.
+
+```toml
+[dependencies]
+firew-rs = { path = "../firew-rs/crates/firew" }
+```
+
+The default features select the native backend for your build target.
+Async adapters are opt-in. A firewall starts its DNS refresh thread only
+when you first use a domain rule.
 
 ```rust
 use firew_rs::{Action, Direction, Firewall, Rule};
@@ -129,11 +141,16 @@ from a persistent owner, as extras.
 operation/item index. Evaluation order is delete, update, create, then read;
 results are returned in caller order.
 
-When a native transaction fails and its rollback fails too, the request returns
-`ErrorKind::RollbackFailed`. Desired state returns to where it was before the
-request, and the native-reference cache is rebuilt from a fresh listing, so a
-rule the failed rollback left installed is still known and is not installed a
-second time.
+If a commit applies only part of a batch, the request returns
+`ErrorKind::PartialMutation`. A failed rollback returns `ErrorKind::RollbackFailed`.
+In either case, the library restores the previous desired state and tries to
+rebuild its native references from a fresh listing. If that read also fails,
+the cached references may be stale. Check the live rules before retrying.
+
+Read-only PF transactions leave both anchors untouched. On Linux, iptables
+stages replacement address sets separately. Address-only updates swap set
+contents in place to preserve rule order. Changes spanning multiple iptables
+rows remain sequential.
 
 ## Async adapters
 
@@ -159,9 +176,22 @@ runtime's blocking facility and exposes ordinary method names such as `add_rule`
 |---|---|---|
 | Linux | nftables, with iptables fallback | `CAP_NET_ADMIN` or root |
 | Windows | INetFw, with WFP fallback | Administrator |
-| macOS | PF anchor | root |
+| macOS | PF anchor | root, PF already enabled and `/sbin/pfctl` available |
 
-From the repository root:
+From the firew-rs workspace, build the example without touching the firewall.
+Running it with a manager and application name lists that namespace's rules.
+Opening the backend can create native chains or anchors.
+
+```bash
+cargo build --release --example list_rules
+```
+
+The workspace release profile uses a single codegen unit and optimizes
+backends for size. Applications using firew as a dependency control these
+settings in their own workspace. Measure the linked executable for your
+target before adopting this profile.
+
+Run the offline checks from the same directory.
 
 ```bash
 ./scripts/run-offline-tests.sh
@@ -170,8 +200,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 ```
 
-See [testing](docs/testing.md) for privileged tiers and
-[architecture](docs/architecture.md) for ownership markers and lifecycle details.
+Live tests are ignored by default. They require the privileges listed above
+and modify native rules in test namespaces.
 
 ## License
 

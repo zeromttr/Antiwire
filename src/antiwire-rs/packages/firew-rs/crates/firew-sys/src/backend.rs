@@ -288,35 +288,75 @@ pub trait Backend: Send {
     }
 }
 
+/// Attempts every cleanup step and preserves the original error if all succeed.
+/// A failed cleanup means some native changes may still be active.
+#[must_use]
+pub fn rollback_error(
+    key: &RuleKey,
+    original: Error,
+    cleanup: impl IntoIterator<Item = Result<(), Error>>,
+) -> Error {
+    let mut first = None;
+    for result in cleanup {
+        if let Err(error) = result {
+            first.get_or_insert(error);
+        }
+    }
+    match first {
+        None => original.with_logical_key(key),
+        Some(error) => Error::new(
+            ErrorKind::RollbackFailed,
+            format!("operation failed ({original}); native cleanup failed"),
+        )
+        .with_logical_key(key)
+        .with_source(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::validate_address_set;
     use firew_core::{Action, Direction, ErrorKind, Rule};
     use ipnet::IpNet;
 
-    fn nets(count: usize) -> Vec<IpNet> {
-        (0..count)
-            .map(|index| {
-                let octets = u32::try_from(index).expect("index").to_be_bytes();
-                IpNet::new(
-                    std::net::Ipv4Addr::new(10, octets[1], octets[2], octets[3]).into(),
-                    32,
-                )
-                .expect("net")
-            })
-            .collect()
+    #[test]
+    fn failed_cleanup_reports_rollback_failure_and_attempts_every_part() {
+        use super::{rollback_error, Error, RuleKey};
+        let key = RuleKey::try_from("multipart").unwrap();
+        let mut attempted = Vec::new();
+        let error = rollback_error(
+            &key,
+            Error::new(ErrorKind::PermissionDenied, "write failed"),
+            ["second", "first"].into_iter().map(|part| {
+                attempted.push(part);
+                if part == "second" {
+                    Err(Error::new(ErrorKind::Internal, "remove failed"))
+                } else {
+                    Ok(())
+                }
+            }),
+        );
+        assert_eq!(attempted, ["second", "first"]);
+        assert_eq!(error.kind(), ErrorKind::RollbackFailed);
     }
 
     fn set_rule(count: usize) -> Rule {
         Rule::builder("k", Action::Block, Direction::Outbound)
-            .remote_address_set(nets(count))
+            .remote_address_set(
+                "192.0.2.0/24"
+                    .parse::<IpNet>()
+                    .unwrap()
+                    .subnets(32)
+                    .unwrap()
+                    .take(count),
+            )
             .build()
             .expect("rule")
     }
 
     fn cartesian_rule() -> Rule {
         Rule::builder("k", Action::Block, Direction::Outbound)
-            .remote_address(nets(1)[0])
+            .remote_address("192.0.2.1/32".parse().unwrap())
             .build()
             .expect("rule")
     }

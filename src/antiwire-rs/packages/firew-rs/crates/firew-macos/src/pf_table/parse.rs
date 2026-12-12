@@ -126,8 +126,8 @@ fn parse_inline_table_line(line: &str) -> Option<(String, Vec<IpNet>)> {
     let nets: Vec<IpNet> = entries_str
         .split(|c: char| c == ',' || c.is_whitespace())
         .filter(|s| !s.is_empty())
-        .filter_map(parse_native_net)
-        .collect();
+        .map(parse_native_net)
+        .collect::<Option<_>>()?;
     Some((name.to_owned(), nets))
 }
 
@@ -158,7 +158,13 @@ fn parse_pf_rule_line(
     let (body, label) = split_label(line).ok_or(None)?;
     let marker = ManagedMarker::parse(label, namespace).map_err(|_| None)?;
     let key = marker.key.clone();
-    parse_pf_rule_body(body, marker).ok_or(Some(key))
+    parse_pf_rule_body(body, marker)
+        .filter(|row| {
+            row.remote_table
+                .as_ref()
+                .is_none_or(|name| *name == super::table_name_for(namespace, &key))
+        })
+        .ok_or(Some(key))
 }
 
 /// Splits a rule line into its body and the value of its `label "..."`.

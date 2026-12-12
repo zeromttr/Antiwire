@@ -19,9 +19,7 @@ firew-sys.workspace = true
 ipnet = "2.11"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-ipnetwork = "0.21"
 pfctl = "0.7"
 
 [dev-dependencies]
 firew-rs.workspace = true
-ipnet = "2.11"

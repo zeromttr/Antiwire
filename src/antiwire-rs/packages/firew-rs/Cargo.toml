@@ -42,3 +42,13 @@ firew-macos = { version = "1.0.0", path = "crates/firew-macos" }
 firew-rs = { version = "1.0.0", path = "crates/firew" }
 data-encoding = "2.6"
 sha2 = "0.10"
+
+# One codegen unit avoids duplicate code in release archives. Optimize
+# native backends for linked size, keeping the shared facade at level 2
+# which also produces a smaller .rlib for its generic code.
+[profile.release]
+codegen-units = 1
+opt-level = "s"
+
+[profile.release.package.firew-rs]
+opt-level = 2

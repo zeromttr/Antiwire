@@ -52,19 +52,38 @@ fn sub_cap_set_rule_crossing_cartesian_expansion_selects_set_mode() {
 #[test]
 fn maps_hresults_to_accurate_error_kinds() {
     let k = key();
-    let denied = windows_core::Error::from_hresult(E_ACCESSDENIED);
+    let denied = windows::core::Error::from_hresult(E_ACCESSDENIED);
     assert_eq!(
         map_com_mutation_err(&denied, "Rules.Add", &k).kind(),
         ErrorKind::PermissionDenied
     );
-    let bound = windows_core::Error::from_hresult(HRESULT_RPC_S_INVALID_BOUND);
+    let bound = windows::core::Error::from_hresult(HRESULT_RPC_S_INVALID_BOUND);
     assert_eq!(
         map_com_mutation_err(&bound, "Rules.Add", &k).kind(),
         ErrorKind::LimitExceeded
     );
-    let invalid = windows_core::Error::from_hresult(E_INVALIDARG);
+    let invalid = windows::core::Error::from_hresult(E_INVALIDARG);
     assert_eq!(
         map_com_mutation_err(&invalid, "Rules.Add", &k).kind(),
         ErrorKind::InvalidRule
     );
+}
+
+#[test]
+fn wildcard_properties_need_no_reset() {
+    assert!(is_wildcard(""));
+    assert!(is_wildcard("*"));
+    assert!(!is_wildcard("80,443"));
+    assert!(!is_wildcard("1000-2000"));
+}
+
+#[test]
+fn item_lookup_distinguishes_absence_from_denied_access() {
+    let lookup = |code| item_result::<()>(Err(windows::core::Error::from_hresult(code)), &key());
+    assert!(lookup(ERROR_FILE_NOT_FOUND.to_hresult()).unwrap().is_none());
+    assert_eq!(
+        lookup(E_ACCESSDENIED).unwrap_err().kind(),
+        ErrorKind::PermissionDenied
+    );
+    assert!(lookup(E_INVALIDARG).is_err());
 }

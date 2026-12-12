@@ -7,5 +7,5 @@ async_facade! {
     pub struct SmolFirewall;
     runtime = "smol",
     into = into_smol,
-    run = smol::unblock,
+    run = blocking::unblock,
 }

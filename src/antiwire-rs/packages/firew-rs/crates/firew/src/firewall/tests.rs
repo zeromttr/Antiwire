@@ -7,6 +7,22 @@ use ipnet::IpNet;
 use super::*;
 use crate::test_support::{BackendCall, ScriptedBackend};
 
+fn repair_monitor(firewall: &Firewall, interval_ms: u64) -> HealthMonitorHandle {
+    firewall
+        .spawn_health_monitor(&HealthMonitorConfig {
+            interval: Duration::from_millis(interval_ms),
+            auto_repair: true,
+        })
+        .expect("spawn monitor")
+}
+
+fn next_report(monitor: &HealthMonitorHandle) -> crate::health::HealthReport {
+    monitor
+        .recv_report_timeout(Duration::from_secs(1))
+        .expect("recv")
+        .expect("report")
+}
+
 fn rule(key: &str, host: u8, action: Action) -> Rule {
     Rule::builder(key, action, Direction::Outbound)
         .remote_address(
@@ -19,34 +35,13 @@ fn rule(key: &str, host: u8, action: Action) -> Rule {
 fn firewall(backend: ScriptedBackend, memory_mode: bool) -> Firewall {
     let mut config = BackendConfig::new("facade-test");
     config.memory_mode = memory_mode;
-    let mut state = FirewallState {
-        backend: Box::new(backend),
+    Firewall::with_backend(
+        Box::new(backend),
         config,
-        registry: RuleRegistry::new(),
-        native_rules: HashMap::new(),
-        desired_initialized: false,
-        desired_generation: 0,
-        closed: false,
-        monitors: Vec::new(),
-        dns_resolver: None,
-    };
-    for (native, _) in state
-        .backend
-        .list_rules(&RuleFilter::new())
-        .expect("initial enumeration")
-    {
-        state
-            .native_rules
-            .insert(native.logical_key().clone(), native);
-    }
-    let state = Arc::new(Mutex::new(state));
-    Firewall {
-        domain_manager: DomainSetManager::new(Duration::from_secs(60), Arc::downgrade(&state))
-            .expect("domain manager"),
-        state,
-        dns_timeout: Duration::from_secs(1),
-        closed: false,
-    }
+        Duration::from_secs(1),
+        Duration::from_secs(60),
+    )
+    .expect("test firewall")
 }
 
 fn status<'a>(report: &'a ReconcileReport, key: &str) -> &'a ReconcileStatus {
@@ -111,8 +106,8 @@ fn duplicate_reconcile_input_fails_before_native_enumeration_or_mutation() {
         .expect_err("duplicate desired key");
 
     assert_eq!(error.kind(), ErrorKind::InvalidRule);
-    assert!(control.calls().is_empty());
-    assert!(control.rules().is_empty());
+    assert_eq!(control.calls(), []);
+    assert_eq!(control.rules(), []);
 }
 
 #[test]
@@ -125,7 +120,7 @@ fn close_obeys_persistent_memory_and_idempotent_lifecycle_contracts() {
 
     persistent.close().expect("persistent close");
     assert_eq!(persistent_control.rules(), vec![persistent_rule]);
-    assert!(persistent_control.calls().is_empty());
+    assert_eq!(persistent_control.calls(), []);
     assert_eq!(
         persistent
             .list_rules(&RuleFilter::new())
@@ -142,7 +137,7 @@ fn close_obeys_persistent_memory_and_idempotent_lifecycle_contracts() {
 
     memory.close().expect("memory close");
     memory.close().expect("idempotent close");
-    assert!(memory_control.rules().is_empty());
+    assert_eq!(memory_control.rules(), []);
     assert_eq!(memory_control.calls(), vec![BackendCall::RemoveAll]);
 }
 
@@ -244,18 +239,10 @@ fn health_monitor_preserves_recovered_persistent_rules_before_desired_initializa
     control.seed(recovered.clone());
     let mut firewall = firewall(backend, false);
 
-    let mut monitor = firewall
-        .spawn_health_monitor(&HealthMonitorConfig {
-            interval: Duration::from_millis(20),
-            auto_repair: true,
-        })
-        .expect("spawn monitor");
+    let mut monitor = repair_monitor(&firewall, 20);
 
-    let report = monitor
-        .recv_report_timeout(Duration::from_secs(1))
-        .expect("recv")
-        .expect("report");
-    assert!(report.extra_keys.is_empty());
+    let report = next_report(&monitor);
+    assert_eq!(report.extra_keys, Vec::<RuleKey>::new());
     assert_eq!(control.rules(), vec![recovered]);
     monitor.stop();
     firewall.close().expect("close");
@@ -271,19 +258,11 @@ fn health_monitor_detects_and_repairs_content_drift_and_merges_unread_reports() 
     // Externally alter the rule's action from Block to Allow!
     control.seed(rule("guarded", 15, Action::Allow));
 
-    let mut monitor = firewall
-        .spawn_health_monitor(&HealthMonitorConfig {
-            interval: Duration::from_millis(25),
-            auto_repair: true,
-        })
-        .expect("spawn monitor");
+    let mut monitor = repair_monitor(&firewall, 25);
 
     // Wait across multiple intervals without reading so report merging is exercised.
     std::thread::sleep(Duration::from_millis(80));
-    let report = monitor
-        .recv_report_timeout(Duration::from_secs(1))
-        .expect("recv")
-        .expect("report");
+    let report = next_report(&monitor);
     assert_eq!(
         report.repaired_keys,
         vec![RuleKey::try_from("guarded").expect("key")]
@@ -399,18 +378,10 @@ fn single_add_does_not_let_health_delete_recovered_rules() {
         )]))
         .expect("bulk read");
 
-    let mut monitor = firewall
-        .spawn_health_monitor(&HealthMonitorConfig {
-            interval: Duration::from_millis(20),
-            auto_repair: true,
-        })
-        .expect("spawn monitor");
-    let report = monitor
-        .recv_report_timeout(Duration::from_secs(1))
-        .expect("recv")
-        .expect("report");
+    let mut monitor = repair_monitor(&firewall, 20);
+    let report = next_report(&monitor);
 
-    assert!(report.extra_keys.is_empty());
+    assert_eq!(report.extra_keys, Vec::<RuleKey>::new());
     let mut rules = control.rules();
     rules.sort_by(|a, b| a.logical_key().cmp(b.logical_key()));
     assert_eq!(rules, vec![added, recovered]);
@@ -430,17 +401,9 @@ fn removing_an_already_deleted_rule_drops_it_from_desired_state() {
     assert_eq!(error.kind(), ErrorKind::RuleNotFound);
     assert!(firewall.state.lock().registry.get(id.key()).is_none());
 
-    let mut monitor = firewall
-        .spawn_health_monitor(&HealthMonitorConfig {
-            interval: Duration::from_millis(20),
-            auto_repair: true,
-        })
-        .expect("spawn monitor");
-    let report = monitor
-        .recv_report_timeout(Duration::from_secs(1))
-        .expect("recv")
-        .expect("report");
-    assert!(report.repaired_keys.is_empty());
+    let mut monitor = repair_monitor(&firewall, 20);
+    let report = next_report(&monitor);
+    assert_eq!(report.repaired_keys, Vec::<RuleKey>::new());
     assert!(control.rules().is_empty(), "health must not re-add it");
     monitor.stop();
     firewall.close().expect("close");
@@ -457,19 +420,11 @@ fn health_repair_keeps_a_live_rule_when_its_update_fails() {
     control.seed(drifted.clone());
     control.fail_update("live");
 
-    let mut monitor = firewall
-        .spawn_health_monitor(&HealthMonitorConfig {
-            interval: Duration::from_millis(20),
-            auto_repair: true,
-        })
-        .expect("spawn monitor");
-    let report = monitor
-        .recv_report_timeout(Duration::from_secs(1))
-        .expect("recv")
-        .expect("report");
+    let mut monitor = repair_monitor(&firewall, 20);
+    let report = next_report(&monitor);
 
     assert!(!report.errors.is_empty());
-    assert!(report.repaired_keys.is_empty());
+    assert_eq!(report.repaired_keys, Vec::<RuleKey>::new());
     assert_eq!(
         control.rules(),
         vec![drifted],
@@ -522,7 +477,7 @@ fn drop_falls_back_to_removing_rules_one_at_a_time() {
 
     drop(firewall);
 
-    assert!(control.rules().is_empty());
+    assert_eq!(control.rules(), []);
 }
 
 #[test]
@@ -574,7 +529,7 @@ fn removing_a_damaged_rule_deletes_its_remaining_rows() {
     firewall
         .remove_rule(&id)
         .expect("the remaining rows are removed, not reported missing");
-    assert!(control.fragments().is_empty());
+    assert_eq!(control.fragments(), Vec::<RuleKey>::new());
     let error = firewall.remove_rule(&id).expect_err("nothing is left");
     assert_eq!(error.kind(), ErrorKind::RuleNotFound);
 }
@@ -601,6 +556,6 @@ fn reconcile_removes_damaged_undesired_rules_and_reinstalls_desired_ones() {
         status(&report, "dropped"),
         ReconcileStatus::Removed
     ));
-    assert!(control.fragments().is_empty());
+    assert_eq!(control.fragments(), Vec::<RuleKey>::new());
     assert_eq!(control.rules(), vec![kept]);
 }

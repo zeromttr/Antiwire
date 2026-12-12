@@ -47,7 +47,7 @@ impl Checkpoint {
     fn restore(self, state: &mut FirewallState, domains: &DomainSetManager) {
         state.registry = self.registry;
         state.native_rules = self.native_rules;
-        domains.restore(&self.domains);
+        domains.restore(self.domains);
     }
 
     /// Recovers after a native rollback failed, leaving native state unknown.
@@ -60,7 +60,7 @@ impl Checkpoint {
     /// cache keeps the post-transaction references, the closer guess.
     fn restore_after_failed_rollback(self, state: &mut FirewallState, domains: &DomainSetManager) {
         state.registry = self.registry;
-        domains.restore(&self.domains);
+        domains.restore(self.domains);
         let _ = Engine::list_native_rules(state, &RuleFilter::new());
     }
 }
@@ -309,6 +309,15 @@ impl BulkExecutor {
             )
             .with_source(rollback_source));
         }
+        // A backend may have committed part of the change before failing.
+        // Ending its staging transaction cannot undo those native writes.
+        if matches!(
+            source.kind(),
+            ErrorKind::PartialMutation | ErrorKind::RollbackFailed
+        ) {
+            checkpoint.restore_after_failed_rollback(state, domains);
+            return Err(source);
+        }
         checkpoint.restore(state, domains);
         Err(Error::new(
             ErrorKind::TransactionFailed,
@@ -345,11 +354,10 @@ fn bulk_priority(operation: &BulkOperation) -> u8 {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::net::{IpAddr, Ipv4Addr};
     use std::sync::{Arc, Weak};
 
-    use firew_core::{Action, BulkUpdate, Direction, Rule, RuleRegistry};
+    use firew_core::{Action, BulkUpdate, Direction, Rule};
     use firew_sys::BackendConfig;
     use ipnet::IpNet;
 
@@ -367,19 +375,8 @@ mod tests {
 
     fn harness(supports_transactions: bool) -> (FirewallState, DomainSetManager, ScriptControl) {
         let (backend, control) = ScriptedBackend::new(supports_transactions);
-        let state = FirewallState {
-            backend: Box::new(backend),
-            config: BackendConfig::new("bulk-test"),
-            registry: RuleRegistry::new(),
-            native_rules: HashMap::new(),
-            desired_initialized: false,
-            desired_generation: 0,
-            closed: false,
-            monitors: Vec::new(),
-            dns_resolver: None,
-        };
-        let domains =
-            DomainSetManager::new(Duration::from_secs(60), Weak::new()).expect("domain manager");
+        let state = FirewallState::new(Box::new(backend), BackendConfig::new("bulk-test"));
+        let domains = DomainSetManager::new(Duration::from_secs(60), Weak::new());
         (state, domains, control)
     }
 
@@ -393,8 +390,8 @@ mod tests {
             .expect_err("native transaction must be required");
 
         assert_eq!(error.kind(), ErrorKind::UnsupportedOperation);
-        assert!(control.calls().is_empty());
-        assert!(control.rules().is_empty());
+        assert_eq!(control.calls(), []);
+        assert_eq!(control.rules(), []);
         assert!(state.registry.is_empty());
     }
 
@@ -438,7 +435,7 @@ mod tests {
                 BackendCall::Abort,
             ]
         );
-        assert!(control.rules().is_empty());
+        assert_eq!(control.rules(), []);
         assert!(state.registry.is_empty());
         assert!(state.native_rules.is_empty());
     }
@@ -532,9 +529,25 @@ mod tests {
     }
 
     #[test]
+    fn partial_commit_reloads_native_rules_even_when_abort_succeeds() {
+        let (mut state, domains, control) = harness(true);
+        control.fail_commit(ErrorKind::PartialMutation);
+        let created = rule("created", 6);
+        let request =
+            BulkRequest::prefer_native(vec![BulkOperation::Create(vec![created.clone()])]);
+        let error = BulkExecutor::execute(&mut state, &domains, Duration::from_secs(1), &request)
+            .expect_err("partial commit");
+        assert_eq!(error.kind(), ErrorKind::PartialMutation);
+        assert!(state.registry.is_empty());
+        assert!(state.native_rules.contains_key(created.logical_key()));
+        assert_eq!(control.calls().last(), Some(&BackendCall::List));
+        assert_eq!(control.rules(), vec![created]);
+    }
+
+    #[test]
     fn commit_and_abort_failure_reports_rollback_failure() {
         let (mut state, domains, control) = harness(true);
-        control.fail_commit();
+        control.fail_commit(ErrorKind::TransactionFailed);
         control.fail_abort();
         let request =
             BulkRequest::prefer_native(vec![BulkOperation::Create(vec![rule("created", 6)])]);

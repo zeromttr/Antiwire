@@ -1,4 +1,4 @@
-use firew_core::{Action, Direction};
+use firew_core::{Action, Direction, PortRange};
 
 use super::parse::parse_address;
 use super::*;
@@ -6,6 +6,8 @@ use std::cell::RefCell;
 
 #[derive(Default)]
 struct MockIptables {
+    fail_append: Option<String>,
+    fail_delete: bool,
     chains: RefCell<HashMap<String, Vec<String>>>,
 }
 
@@ -49,6 +51,9 @@ impl IptablesOps for MockIptables {
     }
 
     fn append(&self, _table: &str, chain: &str, rule: &str) -> Result<(), Error> {
+        if self.fail_append.as_deref() == Some(chain) {
+            return Err(Error::new(ErrorKind::PermissionDenied, "append denied"));
+        }
         self.chains
             .borrow_mut()
             .entry(chain.to_owned())
@@ -58,6 +63,9 @@ impl IptablesOps for MockIptables {
     }
 
     fn delete(&self, _table: &str, chain: &str, rule: &str) -> Result<(), Error> {
+        if self.fail_delete {
+            return Err(Error::new(ErrorKind::Internal, "delete failed"));
+        }
         let target = format!("-A {chain} {rule}");
         if let Some(lines) = self.chains.borrow_mut().get_mut(chain) {
             if let Some(pos) = lines.iter().position(|l| l == &target) {
@@ -192,7 +200,9 @@ fn set_rule_rows_expand_local_addresses_and_all_ports_and_round_trip() {
 
     let set_name =
         crate::ipset::set_name_for(&backend.config.managed_namespace(), rule.logical_key());
-    let rows = backend.build_set_rule_rows(&rule, &set_name).expect("rows");
+    let rows = backend
+        .build_rule_rows(&rule, Some(&set_name))
+        .expect("rows");
     // 2 directions * 2 local addresses * 2 remote ports * 1 local port = 8 rows.
     assert_eq!(rows.len(), 8);
     for (chain, spec) in &rows {
@@ -244,7 +254,7 @@ fn parses_named_protocols_bare_host_ips_and_isolates_foreign_or_missing_ipset_ro
         .remote_address("192.0.2.10/32".parse().expect("ip"))
         .build()
         .expect("healthy");
-    for (chain, spec) in backend.build_rule_rows(&healthy).expect("rows") {
+    for (chain, spec) in backend.build_rule_rows(&healthy, None).expect("rows") {
         // Simulate `iptables -S` rendering `-p 47` as `-p gre` and omitting `/32`!
         let rendered = spec
             .replace("-p 47", "-p gre")
@@ -257,7 +267,13 @@ fn parses_named_protocols_bare_host_ips_and_isolates_foreign_or_missing_ipset_ro
         .build()
         .expect("set rule");
     for (chain, spec) in backend
-        .build_set_rule_rows(&missing_set_rule, "fw_missing")
+        .build_rule_rows(
+            &missing_set_rule,
+            Some(&crate::ipset::set_name_for(
+                &backend.config.managed_namespace(),
+                missing_set_rule.logical_key(),
+            )),
+        )
         .expect("rows")
     {
         mock.append("filter", &chain, &spec).expect("append");
@@ -294,7 +310,16 @@ fn failing_to_read_an_ipset_fails_enumeration_instead_of_quarantining() {
         .remote_address_set(["198.51.100.1/32".parse().expect("ip")])
         .build()
         .expect("set rule");
-    for (chain, spec) in backend.build_set_rule_rows(&rule, "fw_live").expect("rows") {
+    for (chain, spec) in backend
+        .build_rule_rows(
+            &rule,
+            Some(&crate::ipset::set_name_for(
+                &backend.config.managed_namespace(),
+                rule.logical_key(),
+            )),
+        )
+        .expect("rows")
+    {
         mock.append("filter", &chain, &spec).expect("append");
     }
 
@@ -316,7 +341,7 @@ fn a_broken_row_that_cannot_be_deleted_blocks_reinstalling_the_key() {
         key.clone(),
         BrokenIptablesRecord {
             rows: vec![(backend.out_chain.clone(), "-j ACCEPT".to_owned())],
-            set_name: None,
+            sets: BTreeSet::new(),
         },
     );
 
@@ -336,7 +361,9 @@ fn a_set_match_against_the_local_end_is_not_read_as_the_rule() {
         .expect("rule");
     let set_name =
         crate::ipset::set_name_for(&backend.config.managed_namespace(), rule.logical_key());
-    let rows = backend.build_set_rule_rows(&rule, &set_name).expect("rows");
+    let rows = backend
+        .build_rule_rows(&rule, Some(&set_name))
+        .expect("rows");
     assert_eq!(rows.len(), 1);
     let (chain, spec) = &rows[0];
     assert!(
@@ -352,4 +379,174 @@ fn a_set_match_against_the_local_end_is_not_read_as_the_rule() {
         .expect("enumerate");
     assert!(!enumerated.rules.contains_key(rule.logical_key()));
     assert!(enumerated.broken_records.contains_key(rule.logical_key()));
+}
+
+#[test]
+fn foreign_set_is_never_read_or_scheduled_for_deletion() {
+    let backend = test_backend();
+    let mock = MockIptables::new_with_parents();
+    let rule = Rule::builder("foreign", Action::Block, Direction::Outbound)
+        .remote_address_set(["192.0.2.1/32".parse().unwrap()])
+        .build()
+        .unwrap();
+    for (chain, spec) in backend.build_rule_rows(&rule, Some("unrelated")).unwrap() {
+        mock.append("filter", &chain, &spec).unwrap();
+    }
+    let listed = backend
+        .enumerate_with(&mock, |_| panic!("foreign set read"))
+        .unwrap();
+    assert!(listed.broken_records[rule.logical_key()].sets.is_empty());
+}
+
+#[test]
+fn ipset_rejects_zero_prefix_before_writing() {
+    let rule = Rule::builder("all", Action::Block, Direction::Outbound)
+        .remote_address_set(["0.0.0.0/0".parse().unwrap()])
+        .build()
+        .unwrap();
+    assert_eq!(
+        test_backend().validate_rule(&rule).unwrap_err().kind(),
+        ErrorKind::UnsupportedMatcher
+    );
+}
+
+#[test]
+fn failed_set_replacement_only_unwinds_the_staged_generation() {
+    let backend = test_backend();
+    let make = |action, address: &str| {
+        Rule::builder("replace", action, Direction::Both)
+            .remote_address_set([address.parse().unwrap()])
+            .build()
+            .unwrap()
+    };
+    let old = backend
+        .plan_record(&make(Action::Allow, "192.0.2.1/32"), None, || {
+            Ok(String::new())
+        })
+        .unwrap();
+    let new = backend
+        .plan_record(
+            &make(Action::Block, "192.0.2.2/32"),
+            old.set_name.as_deref(),
+            || Ok(String::new()),
+        )
+        .unwrap();
+    let staged = new.set_name.as_deref().unwrap();
+    assert_ne!(old.set_name, new.set_name);
+    assert_eq!(
+        backend
+            .plan_record(&old.rule, Some(staged), || Ok(String::new()))
+            .unwrap()
+            .set_name,
+        old.set_name
+    );
+    for fail_delete in [false, true] {
+        let mut mock = MockIptables::new_with_parents();
+        for (chain, spec) in &old.rows {
+            mock.append("filter", chain, spec).unwrap();
+        }
+        let before = mock.chains.borrow().clone();
+        mock.fail_append = Some(new.rows[1].0.clone());
+        mock.fail_delete = fail_delete;
+        let mut destroyed = false;
+        let error = new
+            .install(
+                &mock,
+                &old.rows,
+                |_, name, nets| {
+                    assert_eq!(name, staged);
+                    assert_eq!(nets, new.rule.remote_addresses());
+                    Ok(())
+                },
+                |name| {
+                    assert_eq!(name, staged);
+                    destroyed = true;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(destroyed);
+        if fail_delete {
+            assert_eq!(error.kind(), ErrorKind::RollbackFailed);
+            let listed = backend.enumerate_with(&mock, |_| Ok(None)).unwrap();
+            assert_eq!(listed.broken_records[old.rule.logical_key()].sets.len(), 2);
+        } else {
+            assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            assert_eq!(*mock.chains.borrow(), before);
+        }
+    }
+    let mock = MockIptables::new_with_parents();
+    new.install(
+        &mock,
+        &[],
+        |_, _, _| Ok(()),
+        |_| panic!("unexpected cleanup"),
+    )
+    .unwrap();
+    let listed = backend
+        .enumerate_with(&mock, |name| {
+            assert_eq!(name, staged);
+            Ok(Some(new.rule.remote_addresses().to_vec()))
+        })
+        .unwrap();
+    assert_eq!(listed.rules[new.rule.logical_key()].rule, new.rule);
+}
+
+#[test]
+fn retry_after_interrupted_stage_skips_occupied_sets_and_round_trips() {
+    let backend = test_backend();
+    let rule = Rule::builder("retry", Action::Block, Direction::Outbound)
+        .remote_address_set(["192.0.2.1/32".parse().unwrap()])
+        .build()
+        .unwrap();
+    let base = crate::ipset::set_name_for(&backend.config.managed_namespace(), rule.logical_key());
+    let occupied = format!("{base}\n{base}_b\n");
+    for active in [None, Some(base.as_str())] {
+        let retry = backend
+            .plan_record(&rule, active, || Ok(occupied.clone()))
+            .unwrap();
+        let mock = MockIptables::new_with_parents();
+        retry
+            .install(
+                &mock,
+                &[],
+                |_, name, _| {
+                    assert!(!occupied.lines().any(|existing| existing == name));
+                    Ok(())
+                },
+                |_| panic!("unexpected cleanup"),
+            )
+            .unwrap();
+        let listed = backend
+            .enumerate_with(&mock, |name| {
+                assert_eq!(Some(name), retry.set_name.as_deref());
+                Ok(Some(rule.remote_addresses().to_vec()))
+            })
+            .unwrap();
+        assert_eq!(listed.rules[rule.logical_key()].rule, rule);
+    }
+}
+
+#[test]
+fn mixed_generations_are_quarantined_before_loading_either_set() {
+    let backend = test_backend();
+    let rule = Rule::builder("mixed", Action::Block, Direction::Both)
+        .remote_address_set(["192.0.2.1/32".parse().unwrap()])
+        .local_address("192.0.2.2/32".parse().unwrap())
+        .build()
+        .unwrap();
+    let first = backend
+        .plan_record(&rule, None, || Ok(String::new()))
+        .unwrap();
+    let second = backend
+        .plan_record(&rule, first.set_name.as_deref(), || Ok(String::new()))
+        .unwrap();
+    let mock = MockIptables::new_with_parents();
+    for (chain, spec) in [&first.rows[0], &second.rows[1]] {
+        mock.append("filter", chain, spec).unwrap();
+    }
+    let listed = backend
+        .enumerate_with(&mock, |_| panic!("mixed set read"))
+        .unwrap();
+    assert_eq!(listed.broken_records[rule.logical_key()].sets.len(), 2);
 }

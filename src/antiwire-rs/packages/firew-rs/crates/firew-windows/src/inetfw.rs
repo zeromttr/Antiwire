@@ -11,7 +11,7 @@ use firew_sys::{
 use crate::naming::{native_display_name, native_group_name};
 use crate::sys::{needs_set_mode, ComInetFwSession, InetFwNativeRow};
 use crate::validation::{refuse_reject, validate_application_path};
-use crate::worker::{forward_to_worker, NativeWorker, WorkerClient};
+use crate::worker::{forward_to_worker, WorkerClient};
 
 struct InetFwWorker {
     config: BackendConfig,
@@ -95,19 +95,24 @@ impl InetFwWorker {
         let native_group = self.native_group();
         let mut names: Vec<String> = Vec::new();
         for part in self.parts_for(rule)? {
-            let fw_rule = ComInetFwSession::build_rule(
+            if let Err(error) = self.session.write_rule(
                 rule,
                 part.direction,
                 &part.name,
                 &part.marker,
                 &native_group,
-            )?;
-            if let Err(error) = self.session.add_rule(&fw_rule, key) {
-                for added_name in &names {
-                    let _ = self.session.remove_rule(added_name, &native_group, key);
-                }
+                false,
+            ) {
+                let failure = firew_sys::rollback_error(
+                    key,
+                    error,
+                    names
+                        .iter()
+                        .rev()
+                        .map(|name| self.session.remove_rule(name, &native_group, key)),
+                );
                 let _ = self.refresh_from_native();
-                return Err(error);
+                return Err(failure);
             }
             names.push(part.name);
         }
@@ -139,12 +144,13 @@ impl InetFwWorker {
         }
         if touched_in_place {
             for part in self.parts_for(previous_rule)? {
-                if let Err(error) = self.session.upsert_rule(
+                if let Err(error) = self.session.write_rule(
                     previous_rule,
                     part.direction,
                     &part.name,
                     &part.marker,
                     &native_group,
+                    true,
                 ) {
                     first_failure.get_or_insert(error);
                 }
@@ -198,7 +204,7 @@ struct RulePart {
     name: String,
 }
 
-impl NativeWorker for InetFwWorker {
+impl InetFwWorker {
     fn add_rule(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error> {
         self.refresh_from_native()?;
         let key = rule.logical_key().clone();
@@ -247,12 +253,13 @@ impl NativeWorker for InetFwWorker {
             // Mark the part before writing it: a rewrite that fails partway has
             // still changed the live rule.
             touched_in_place |= previous_names.contains(&part.name);
-            if let Err(error) = self.session.upsert_rule(
+            if let Err(error) = self.session.write_rule(
                 rule,
                 part.direction,
                 &part.name,
                 &part.marker,
                 &native_group,
+                true,
             ) {
                 if let Err(rollback) = self.roll_back_update(
                     &previous_rule,
@@ -319,77 +326,32 @@ impl NativeWorker for InetFwWorker {
         Ok(())
     }
 
-    fn get_rule(&mut self, id: &NativeRuleRef) -> Result<Rule, Error> {
-        self.refresh_from_native()?;
-        self.cache
-            .get(id.logical_key())
-            .cloned()
-            .ok_or_else(|| firew_sys::rule_not_found(id.logical_key()))
-    }
-
-    fn list_rules(&mut self, filter: &RuleFilter) -> Result<Vec<(NativeRuleRef, Rule)>, Error> {
-        self.refresh_from_native()?;
-        let mut out = Vec::new();
-        for (key, rule) in &self.cache {
-            if !filter.matches(key, rule) {
-                continue;
-            }
-            let names = self.native_names.get(key).cloned().unwrap_or_default();
-            out.push((
-                NativeRuleRef::from_handles("inetfw", names, key.clone()),
-                rule.clone(),
-            ));
-        }
-        Ok(out)
-    }
-
-    fn health_probe(&mut self, expected_keys: &[RuleKey]) -> Result<HealthSnapshot, Error> {
-        self.refresh_from_native()?;
-        Ok(HealthSnapshot::from_present(
-            self.cache.keys(),
-            expected_keys,
-        ))
+    fn native_ref_for(&self, key: &RuleKey) -> NativeRuleRef {
+        let names = self.native_names.get(key).cloned().unwrap_or_default();
+        NativeRuleRef::from_handles("inetfw", names, key.clone())
     }
 
     fn remove_all_managed(&mut self) -> Result<(), Error> {
         self.refresh_from_native()?;
         let fallback_key = RuleKey::try_from("cleanup").expect("valid cleanup key");
 
-        let mut all_names = BTreeSet::new();
-        for names in self.native_names.values() {
-            for name in names {
-                all_names.insert(name.clone());
-            }
-        }
-        for names in self.drifted_by_key.values() {
-            for name in names {
-                all_names.insert(name.clone());
-            }
-        }
-        for name in self.drift.active() {
-            all_names.insert(name.to_owned());
-        }
+        let all_names: BTreeSet<_> = self
+            .native_names
+            .values()
+            .chain(self.drifted_by_key.values())
+            .flatten()
+            .map(String::as_str)
+            .chain(self.drift.active())
+            .collect();
 
         for name in all_names {
-            self.session.remove_verified_rule(&name, &fallback_key)?;
+            self.session.remove_verified_rule(name, &fallback_key)?;
         }
 
         self.cache.clear();
         self.native_names.clear();
         self.drift.clear();
         self.drifted_by_key.clear();
-        Ok(())
-    }
-
-    fn begin_transaction(&mut self) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn commit_transaction(&mut self) -> Result<(), Error> {
-        Ok(())
-    }
-
-    fn abort_transaction(&mut self) -> Result<(), Error> {
         Ok(())
     }
 
@@ -414,46 +376,14 @@ fn reconstruct_rows(rows: Vec<InetFwNativeRow>) -> ReconstructedRules {
     let mut incomplete_by_key: HashMap<RuleKey, Vec<String>> = HashMap::new();
 
     for (key, mut parts) in grouped {
-        let total = complete_parts(&mut parts, |row| &row.marker);
-        // INetFw splits a rule into at most an inbound and an outbound row.
-        let Some(total) = total.filter(|&total| total <= 2) else {
-            incomplete_by_key.insert(key, parts.into_iter().map(|row| row.name).collect());
-            continue;
-        };
-
-        let first = &parts[0].rule;
-        if parts
-            .iter()
-            .skip(1)
-            .any(|row| !equivalent_except_direction(first, &row.rule))
-        {
-            incomplete_by_key.insert(key, parts.into_iter().map(|row| row.name).collect());
-            continue;
-        }
-        let direction = if total == 1 {
-            first.direction()
-        } else {
-            let inbound = parts
-                .iter()
-                .filter(|row| row.rule.direction() == Direction::Inbound)
-                .count();
-            let outbound = parts
-                .iter()
-                .filter(|row| row.rule.direction() == Direction::Outbound)
-                .count();
-            if inbound != 1 || outbound != 1 {
-                incomplete_by_key.insert(key, parts.into_iter().map(|row| row.name).collect());
-                continue;
-            }
-            Direction::Both
-        };
-        let Ok(logical_rule) = copy_with_direction(first, direction) else {
-            incomplete_by_key.insert(key, parts.into_iter().map(|row| row.name).collect());
-            continue;
-        };
+        let rule = complete_parts(&mut parts, |row| &row.marker).and_then(|_| merge_parts(&parts));
         let native_names = parts.into_iter().map(|row| row.name).collect();
-        names.insert(key.clone(), native_names);
-        rules.insert(key, logical_rule);
+        if let Some(rule) = rule {
+            names.insert(key.clone(), native_names);
+            rules.insert(key, rule);
+        } else {
+            incomplete_by_key.insert(key, native_names);
+        }
     }
     ReconstructedRules {
         rules,
@@ -462,24 +392,21 @@ fn reconstruct_rows(rows: Vec<InetFwNativeRow>) -> ReconstructedRules {
     }
 }
 
-fn equivalent_except_direction(left: &Rule, right: &Rule) -> bool {
-    left.logical_key() == right.logical_key()
-        && left.action() == right.action()
-        && left.protocol() == right.protocol()
-        && left.remote_addresses() == right.remote_addresses()
-        && left.local_addresses() == right.local_addresses()
-        && left.remote_ports() == right.remote_ports()
-        && left.local_ports() == right.local_ports()
-        && left.application_path() == right.application_path()
-        && left.package_sid() == right.package_sid()
-        && left.remote_domains() == right.remote_domains()
-}
-
-fn copy_with_direction(rule: &Rule, direction: Direction) -> Result<Rule, Error> {
-    let mut builder = rule
-        .to_builder()
-        .direction(direction)
-        .without_remote_addresses();
+fn merge_parts(parts: &[InetFwNativeRow]) -> Option<Rule> {
+    let direction = match parts {
+        [one] => one.rule.direction(),
+        [a, b]
+            if matches!(
+                (a.rule.direction(), b.rule.direction()),
+                (Direction::Inbound, Direction::Outbound)
+                    | (Direction::Outbound, Direction::Inbound)
+            ) && a.rule.same_matchers_except_direction(&b.rule) =>
+        {
+            Direction::Both
+        }
+        _ => return None,
+    };
+    let rule = &parts[0].rule;
     let use_set = needs_set_mode(
         rule.address_set_mode() == AddressSetMode::Set,
         direction,
@@ -488,25 +415,17 @@ fn copy_with_direction(rule: &Rule, direction: Direction) -> Result<Rule, Error>
         rule.remote_ports().len(),
         rule.local_ports().len(),
     );
+    let mut builder = rule.to_builder().direction(direction);
     if use_set {
-        builder = builder.remote_address_set(rule.remote_addresses().iter().copied());
-    } else {
-        for address in rule.remote_addresses() {
-            builder = builder.remote_address(*address);
-        }
+        // to_builder already copied the addresses. Only switch their representation.
+        builder = builder.remote_address_set([]);
     }
-    builder.build().map_err(|error| {
-        Error::new(
-            ErrorKind::CorruptNativeState,
-            format!("failed to reconstruct managed INetFw rule: {error}"),
-        )
-        .with_logical_key(rule.logical_key())
-    })
+    builder.build().ok()
 }
 
 /// `INetFw` firewall backend via COM on a dedicated worker thread.
 pub struct InetFwBackend {
-    worker: WorkerClient,
+    worker: WorkerClient<InetFwWorker>,
     /// Resolved at open time; the worker owns the `BackendConfig` itself.
     max_address_set_entries: usize,
 }
@@ -547,6 +466,18 @@ impl Backend for InetFwBackend {
         firew_sys::validate_native_rule(self, "INetFw", rule)?;
         refuse_reject("INetFw", "inetfw", rule)?;
         validate_application_path("INetFw", rule)
+    }
+
+    fn begin_transaction(&mut self) -> Result<(), Error> {
+        self.worker.call(|_| Ok(()))
+    }
+
+    fn commit_transaction(&mut self) -> Result<(), Error> {
+        self.worker.call(|_| Ok(()))
+    }
+
+    fn abort_transaction(&mut self) -> Result<(), Error> {
+        self.worker.call(|_| Ok(()))
     }
 
     forward_to_worker!(worker);

@@ -16,7 +16,7 @@ fn no_app_id(_: &std::path::Path) -> Option<Vec<u8>> {
 
 /// The shape `rule` installs as `part`.
 fn shape_of(rule: &Rule, part: usize) -> FilterShape {
-    expected_filter_shape(rule, part, Vec::new()).expect("part exists")
+    expected_filter_shape(rule, &filter_slots(rule)[part], Vec::new())
 }
 
 fn marker_name(namespace: &ManagedNamespace, key: &str, part: u16, total: u16) -> String {
@@ -56,11 +56,20 @@ fn grouping_keeps_complete_rules_and_quarantines_the_rest() {
         named("whole", 1, 2, 11),
         named("whole", 0, 2, 10),
         named("half", 0, 2, 20),
+        named("short", 0, 1, 21),
+        ListedFilter {
+            rule: Some(rule("other")),
+            ..named("mismatch", 0, 2, 22)
+        },
+        ListedFilter {
+            rule: Some(rule("other")),
+            ..named("mismatch", 1, 2, 23)
+        },
         ListedFilter {
             filter_id: 30,
             name: "renamed by hand".to_owned(),
             rule: None,
-            shape: FilterShape::new(windows_core::GUID::zeroed(), FWP_ACTION_BLOCK, Vec::new()),
+            shape: FilterShape::new(windows::core::GUID::zeroed(), FWP_ACTION_BLOCK, Vec::new()),
         },
     ];
 
@@ -72,6 +81,11 @@ fn grouping_keeps_complete_rules_and_quarantines_the_rest() {
     assert_eq!(state.filter_ids.get(&whole), Some(&vec![10, 11]));
     assert_eq!(state.orphan_ids.get(&half), Some(&vec![20]));
     assert_eq!(state.unkeyed_orphan_ids, vec![30]);
+    assert_eq!(state.orphan_ids[&RuleKey::try_from("short").unwrap()], [21]);
+    assert_eq!(
+        state.orphan_ids[&RuleKey::try_from("mismatch").unwrap()],
+        [22, 23]
+    );
     assert!(!state.rules.contains_key(&half));
 }
 
@@ -183,6 +197,58 @@ fn an_application_id_that_cannot_be_computed_matches_any_id_bytes() {
         .application_path(r"C:\missing\app.exe")
         .build()
         .expect("rule");
-    let installed = expected_filter_shape(&rule, 0, b"\\device\\x".to_vec()).expect("shape");
+    let installed = expected_filter_shape(&rule, &filter_slots(&rule)[0], b"\\device\\x".to_vec());
     assert!(group_with_edited_part(&rule, 0, &installed));
+}
+
+#[test]
+fn only_an_existing_object_allows_registration_to_continue() {
+    use windows::Win32::Foundation::{FWP_E_IN_USE, FWP_E_ZERO_LENGTH_ARRAY};
+    assert!(status_is_exists(FWP_E_ALREADY_EXISTS.0.cast_unsigned()));
+    assert!(check_status(FWP_E_ALREADY_EXISTS.0.cast_unsigned(), "FwpmFilterAdd0").is_err());
+    assert!(!status_is_exists(FWP_E_IN_USE.0.cast_unsigned()));
+    assert!(!is_access_denied(FWP_E_ZERO_LENGTH_ARRAY.0.cast_unsigned()));
+    assert!(is_access_denied(ERROR_ACCESS_DENIED.0));
+    assert!(check_deleted(FWP_E_FILTER_NOT_FOUND.0.cast_unsigned(), "delete").is_ok());
+    assert!(check_deleted(FWP_E_IN_USE.0.cast_unsigned(), "delete").is_err());
+}
+
+#[test]
+fn native_conditions_round_trip_for_both_families_and_port_kinds() {
+    for (address, end) in [("192.0.2.0/24", 443), ("2001:db8::/64", 445)] {
+        let rule = Rule::builder("roundtrip", Action::Block, Direction::Outbound)
+            .protocol(Protocol::Tcp)
+            .remote_address(address.parse().unwrap())
+            .remote_port(firew_core::PortRange::range(443, end).unwrap())
+            .build()
+            .unwrap();
+        let expected = shape_of(&rule, 0);
+        let id = AppIdBlob::from_rule(&rule).unwrap();
+        let mut storage = ConditionStorage::default();
+        let mut conditions = storage.build_for_rule(&rule, rule.remote_addresses().first(), &id);
+        let filter = FWPM_FILTER0 {
+            layerKey: expected.layer,
+            action: FWPM_ACTION0 {
+                r#type: expected.action,
+                ..Default::default()
+            },
+            numFilterConditions: u32::try_from(conditions.len()).unwrap(),
+            filterCondition: conditions.as_mut_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: The exact array, storage and ID used to build this filter are all live.
+        let listed = unsafe { FilterShape::of_listed(&filter) };
+        assert_eq!(listed, expected);
+    }
+}
+
+#[test]
+fn missing_condition_array_is_drift_instead_of_an_unrestricted_filter() {
+    let filter = FWPM_FILTER0 {
+        numFilterConditions: 1,
+        ..Default::default()
+    };
+    // SAFETY: The condition pointer is null, with no nested allocations.
+    let listed = unsafe { FilterShape::of_listed(&filter) };
+    assert_eq!(listed.conditions, [ListedCondition::Foreign]);
 }

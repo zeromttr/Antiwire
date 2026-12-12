@@ -12,13 +12,14 @@ readme.workspace = true
 workspace = true
 
 [dependencies]
-data-encoding.workspace = true
 firew-core.workspace = true
 firew-sys.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+data-encoding.workspace = true
 serde_json = "1.0"
 sha2.workspace = true
 
-[target.'cfg(windows)'.dependencies]
 ipnet = "2.11"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -30,7 +31,6 @@ windows = { version = "0.62", features = [
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Security",
 ] }
-windows-core = "0.62"
 
 [dev-dependencies]
 firew-rs.workspace = true
