@@ -215,7 +215,7 @@ async fn serve_connection<F, M, R, A>(
                 // across connections where a task per query used to put it.
                 tokio::task::yield_now().await;
             }
-            Answer::Ignored => {}
+            Answer::Ignored => tokio::task::yield_now().await,
             Answer::Miss(miss) => {
                 // Reading pauses here while the connection's misses are all in
                 // flight; their replies are queued, not lost, meanwhile.

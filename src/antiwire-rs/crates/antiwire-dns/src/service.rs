@@ -89,8 +89,16 @@ impl EmitAndCount for Questions<'_> {
     }
 }
 
+const QR: u8 = 0x80;
+
+fn query_header(wire: &[u8]) -> Option<&[u8; Header::LEN]> {
+    let header = wire.first_chunk::<{ Header::LEN }>()?;
+    (header[2] & QR == 0).then_some(header)
+}
+
 /// Parses a query, and finds its question section in `wire`.
 pub(crate) fn parse(wire: &[u8]) -> Option<(Message, Questions<'_>)> {
+    query_header(wire)?;
     let request = Message::from_vec(wire).ok()?;
     let count = request.queries.len();
     let section = question_section(wire, count)?;
@@ -101,14 +109,18 @@ pub(crate) fn parse(wire: &[u8]) -> Option<(Message, Questions<'_>)> {
 /// a name, ended by a zero-length label or a compression pointer, then its
 /// type and class.
 fn question_section(wire: &[u8], count: usize) -> Option<&[u8]> {
-    const HEADER: usize = 12;
     const POINTER: u8 = 0xC0;
     const TYPE_AND_CLASS: usize = 4;
-    let mut end = HEADER;
+    let mut end = Header::LEN;
     for _ in 0..count {
         loop {
             let length = *wire.get(end)?;
             if length & POINTER == POINTER {
+                // The reply copies these bytes but rewrites the header.
+                let target = u16::from_be_bytes([length & !POINTER, *wire.get(end + 1)?]);
+                if usize::from(target) < Header::LEN {
+                    return None;
+                }
                 end += 2;
                 break;
             }
@@ -119,7 +131,7 @@ fn question_section(wire: &[u8], count: usize) -> Option<&[u8]> {
         }
         end += TYPE_AND_CLASS;
     }
-    wire.get(HEADER..end)
+    wire.get(Header::LEN..end)
 }
 
 /// An encoded reply and the work owed once a transport accepts it.
@@ -220,9 +232,6 @@ where
             })
         });
     };
-    if request.metadata.message_type == MessageType::Response {
-        return Answer::Ignored;
-    }
     let context = DnsQueryContext {
         client_addr: query.src.ip(),
         client_port: query.src.port(),
@@ -355,14 +364,10 @@ where
 /// question could not be read. A message marked as a response gets nothing,
 /// and so does one shorter than a header.
 fn formerr(wire: &[u8]) -> Option<Vec<u8>> {
-    const QR: u8 = 0x80;
     const OPCODE_AND_RD: u8 = 0x79;
     const RA: u8 = 0x80;
-    let header = <&[u8; 12]>::try_from(wire.get(..12)?).ok()?;
-    if header[2] & QR != 0 {
-        return None;
-    }
-    let mut reply = vec![0; 12];
+    let header = query_header(wire)?;
+    let mut reply = vec![0; Header::LEN];
     reply[..2].copy_from_slice(&header[..2]);
     reply[2] = QR | (header[2] & OPCODE_AND_RD);
     reply[3] = RA | ResponseCode::FormErr.low();
@@ -1039,9 +1044,19 @@ mod tests {
         response.metadata.message_type = MessageType::Response;
         let wire = encode_message(&response).expect("encode");
         for wire in [&wire[..], &wire[..5]] {
+            assert!(parse(wire).is_none());
             let answer = resolve.resolve(client_query(wire, Instant::now()));
             assert!(matches!(answer, Answer::Ignored));
         }
+    }
+
+    #[test]
+    fn a_question_cannot_point_into_the_header() {
+        let mut wire = encode_message(&query_message(0, "example.")).expect("encode");
+        wire.truncate(Header::LEN);
+        wire.extend_from_slice(&[0xc0, 0, 0, 1, 0, 1]);
+        assert!(question_section(&wire, 1).is_none());
+        assert!(parse(&wire).is_none());
     }
 
     /// The question section ends after each question's type and class,
