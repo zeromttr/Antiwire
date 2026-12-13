@@ -153,7 +153,9 @@ async fn oversized_answers_are_served_but_not_retained() {
         oversized.add_answer(Record::from_rdata(
             Name::from_ascii("example.test.").expect("name"),
             300,
-            RData::TXT(rdata::TXT::new(vec!["x".repeat(250)])),
+            RData::TXT(
+                rdata::TXT::try_new(["x".repeat(250).into_bytes()].into_iter()).expect("txt rdata"),
+            ),
         ));
     }
     let encoded_len = encode_message(&oversized).expect("encode").len();

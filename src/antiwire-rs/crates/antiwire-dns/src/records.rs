@@ -577,10 +577,16 @@ mod tests {
         message.answers.push(Record::from_rdata(
             name.clone(),
             60,
-            RData::TXT(TXT::new(vec![
-                "v=spf1 include:_spf.example.com".to_owned(),
-                " -all".to_owned(),
-            ])),
+            RData::TXT(
+                TXT::try_new(
+                    [
+                        b"v=spf1 include:_spf.example.com".as_slice(),
+                        b" -all".as_slice(),
+                    ]
+                    .into_iter(),
+                )
+                .expect("txt rdata"),
+            ),
         ));
         message
             .answers

@@ -121,7 +121,7 @@ tonic-prost-build = "0.14"
 protoc-bin-vendored = "3.1"
 tokio-stream = "0.1"
 rusqlite = { version = "0.43", features = ["bundled"] }
-hickory-resolver = { version = "0.26.3", default-features = false, features = [
+hickory-resolver = { version = "0.26.4", default-features = false, features = [
     "tokio",
     "system-config",
     "tls-ring",
@@ -131,9 +131,9 @@ hickory-resolver = { version = "0.26.3", default-features = false, features = [
     "rustls-platform-verifier",
     "webpki-roots",
 ] }
-hickory-proto = { version = "0.26.3", default-features = false, features = ["std"] }
+hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 ipnet = "2.11"
-prefix-trie = { version = "0.9.4", default-features = false, features = ["ipnet"] }
+prefix-trie = { version = "0.10.2", default-features = false, features = ["ipnet"] }
 psl = "2"
 aes-gcm = "0.10"
 atomic-write-file = "0.3"
