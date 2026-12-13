@@ -52,8 +52,6 @@ pub(super) enum Reach {
     Reached,
     /// No server could be reached.
     Unreachable,
-    /// Never sent, so it says nothing about the tier.
-    NotSent,
 }
 
 impl Tier {
@@ -95,33 +93,35 @@ impl Tier {
     }
 
     /// Sends `request` through this tier's pool once it is `turn`'s turn.
-    /// `recovering` says the attempt owns the recovery of a tier that is down.
+    /// An unsent attempt releases its recovery claim without recording a failure.
     pub(super) async fn send(
         &self,
         request: &Message,
         turn: &Turn,
-        recovering: bool,
-    ) -> (Result<UpstreamAnswer, NetError>, Reach) {
+        recovery: Option<RecoveryClaim>,
+    ) -> Result<UpstreamAnswer, NetError> {
         // The outer admission budget bounds exchanges across all tiers, not
         // requests on one pooled connection. Queue excess work here, and
         // refuse it locally once its wait runs out, before Hickory turns its
         // Busy into an ambiguous NoConnections failure.
         let Some(_turn) = self.wait_for(turn).await else {
-            return (
-                Err(resolve_error_msg(crate::upstream::TIER_BUSY)),
-                Reach::NotSent,
-            );
+            return Err(resolve_error_msg(crate::upstream::TIER_BUSY));
         };
         // The tier may have gone down during the wait. A down tier is asked
         // by its recovery attempt alone: anything else sent to it would be a
         // second, unspaced recovery attempt.
-        if !recovering && self.health.is_down() {
-            return (
-                Err(resolve_error_msg(crate::upstream::TIER_WENT_DOWN)),
-                Reach::NotSent,
-            );
+        if recovery.is_none() && self.health.is_down() {
+            return Err(resolve_error_msg(crate::upstream::TIER_WENT_DOWN));
         }
 
+        let (result, reach) = self.send_request(request).await;
+        // Publish readiness before releasing the cold-start permit. Otherwise
+        // the next waiter can take the gate for another full round trip.
+        self.record(reach, recovery);
+        result
+    }
+
+    async fn send_request(&self, request: &Message) -> (Result<UpstreamAnswer, NetError>, Reach) {
         let started = Instant::now();
         let mut query = request.clone();
         query.metadata.message_type = MessageType::Query;
@@ -262,7 +262,6 @@ impl Tier {
                     );
                 }
             }
-            Reach::NotSent => {}
         }
     }
 }

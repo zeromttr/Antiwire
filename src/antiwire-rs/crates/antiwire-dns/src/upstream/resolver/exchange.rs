@@ -228,9 +228,7 @@ fn start(
     let turn = turn.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        let (result, reach) = tier.send(&request, &turn, recovery.is_some()).await;
-        tier.record(reach, recovery);
-        result
+        tier.send(&request, &turn, recovery).await
     })
 }
 
