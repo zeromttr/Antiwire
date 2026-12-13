@@ -23,7 +23,7 @@ impl HostsParserMode {
 impl HostsParser {
     /// Visits normalized domains from one raw hosts/blocklist line without an
     /// intermediate collection.
-    pub fn for_each_line_domain(line: &str, mode: HostsParserMode, mut visit: impl FnMut(String)) {
+    pub fn for_each_line_domain(line: &str, mode: HostsParserMode, mut visit: impl FnMut(&str)) {
         let trimmed = line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with('#')
@@ -35,12 +35,12 @@ impl HostsParser {
 
         let allow_single_label = mode.allows_single_label();
         if let Some(domain) = parse_dnsmasq_line_allowing(trimmed, allow_single_label) {
-            visit(domain);
+            visit(&domain);
             return;
         }
 
         if let Some(domain) = parse_adblock_line_allowing(trimmed, allow_single_label) {
-            visit(domain);
+            visit(&domain);
             return;
         }
 
@@ -53,7 +53,8 @@ impl HostsParser {
 
     /// Visits normalized domains from a complete hosts file without retaining
     /// the complete parsed list.
-    pub fn for_each_domain(content: &str, mode: HostsParserMode, mut visit: impl FnMut(String)) {
+    #[cfg(test)]
+    fn for_each_domain(content: &str, mode: HostsParserMode, mut visit: impl FnMut(&str)) {
         for line in content.lines() {
             Self::for_each_line_domain(line, mode, &mut visit);
         }
@@ -86,7 +87,7 @@ fn split_hosts_prefix(trimmed: &str, mode: HostsParserMode) -> Option<&str> {
     }
 }
 
-fn for_each_hostname(mut rest: &str, allow_single_label: bool, mut visit: impl FnMut(String)) {
+fn for_each_hostname(mut rest: &str, allow_single_label: bool, mut visit: impl FnMut(&str)) {
     rest = rest.trim();
 
     while !rest.is_empty() {
@@ -100,9 +101,9 @@ fn for_each_hostname(mut rest: &str, allow_single_label: bool, mut visit: impl F
         };
 
         if let Some(domain) = normalize_listed_domain(host, allow_single_label) {
-            visit(domain);
+            visit(&domain);
         } else if let Some(domain) = parse_adblock_line_allowing(host, allow_single_label) {
-            visit(domain);
+            visit(&domain);
         }
 
         if remainder.is_empty() {
@@ -124,7 +125,7 @@ mod tests {
 
     fn parse_line(line: &str, mode: HostsParserMode) -> Vec<String> {
         let mut domains = Vec::new();
-        HostsParser::for_each_line_domain(line, mode, |domain| domains.push(domain));
+        HostsParser::for_each_line_domain(line, mode, |domain| domains.push(domain.to_owned()));
         domains
     }
 
@@ -135,7 +136,7 @@ mod tests {
         } else {
             HostsParserMode::AllowBareDomains
         };
-        HostsParser::for_each_domain(content, mode, |domain| domains.push(domain));
+        HostsParser::for_each_domain(content, mode, |domain| domains.push(domain.to_owned()));
         domains
     }
 
@@ -250,7 +251,7 @@ mod tests {
         let mut streamed = Vec::new();
 
         HostsParser::for_each_domain(content, HostsParserMode::AllowBareDomains, |domain| {
-            streamed.push(domain);
+            streamed.push(domain.to_owned());
         });
 
         assert_eq!(streamed, expected);

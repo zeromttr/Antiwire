@@ -14,7 +14,6 @@ use crate::response::{limited_body, send};
 use crate::writer::AtomicWriter;
 use crate::{DownloadConfig, HostsDownloadItem};
 
-const MAX_LINE_BYTES: usize = 64 * 1024;
 const WRITE_FLUSH_BYTES: usize = 64 * 1024;
 
 pub(crate) async fn download_hosts_list(
@@ -255,7 +254,9 @@ async fn download_hosts_list_from_url(
                 }
                 if skipping_oversized {
                     line_reader.consume(chunk_len);
-                } else if line_buf.len().saturating_add(chunk_len) > MAX_LINE_BYTES {
+                } else if line_buf.len().saturating_add(chunk_len)
+                    > antiwire_tuning::HOSTS_MAX_LINE_BYTES
+                {
                     skipping_oversized = true;
                     line_buf.clear();
                     line_reader.consume(chunk_len);
