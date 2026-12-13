@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/antiwire-system-program",
     "crates/antiwire-tuning",
     "crates/antiwire-runtime",
     "crates/antiwire-daemon",
@@ -42,6 +43,7 @@ repository = "https://github.com/zeromttr/antiwire"
 publish = false
 
 [workspace.dependencies]
+antiwire-system-program = { path = "crates/antiwire-system-program" }
 antiwire-tuning = { path = "crates/antiwire-tuning" }
 antiwire-runtime = { path = "crates/antiwire-runtime" }
 antiwire-proto = { path = "crates/antiwire-proto" }

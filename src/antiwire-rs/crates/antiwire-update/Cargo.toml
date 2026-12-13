@@ -12,6 +12,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+antiwire-system-program = { workspace = true }
 antiwire-downloader = { workspace = true }
 antiwire-platform = { workspace = true }
 antiwire-secrets = { workspace = true }

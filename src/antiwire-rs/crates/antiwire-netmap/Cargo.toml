@@ -11,6 +11,7 @@ description = "Local network device discovery and monitoring"
 workspace = true
 
 [dependencies]
+antiwire-system-program = { workspace = true }
 hickory-proto = { workspace = true, features = ["mdns"] }
 hickory-resolver = { version = "0.26.3", default-features = false, features = [
     "system-config",
@@ -22,4 +23,3 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 futures-util = { workspace = true }
-tempfile = { workspace = true }

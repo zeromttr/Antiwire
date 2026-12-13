@@ -12,6 +12,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+antiwire-system-program = { workspace = true }
 antiwire-secrets = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

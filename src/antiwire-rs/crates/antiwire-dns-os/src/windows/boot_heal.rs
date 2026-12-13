@@ -18,6 +18,14 @@ const TASK_NAME: &str = "AntiwireDnsHeal";
 /// The daemon flag the boot task runs it with.
 pub const HEAL_HOST_STATE_FLAG: &str = "--heal-host-state";
 
+/// Microsoft Learn, schtasks create and schtasks delete.
+fn run_task(
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> std::io::Result<std::process::ExitStatus> {
+    let path = antiwire_system_program::require_system_program("schtasks")?;
+    super::command::status(Command::new(path).args(args))
+}
+
 /// Registers a one-shot ONSTART task, run as SYSTEM, that heals host DNS from
 /// `data_dir` at the next boot.
 ///
@@ -53,7 +61,7 @@ pub fn register(data_dir: &Path) {
         &tr,
         "/F".as_ref(),
     ];
-    match super::command::status(Command::new("schtasks").args(args)) {
+    match run_task(args) {
         Ok(s) if s.success() => info!(task = TASK_NAME, "registered boot DNS heal task"),
         Ok(s) => warn!(task = TASK_NAME, %s, "schtasks create failed"),
         Err(error) => warn!(task = TASK_NAME, %error, "schtasks create could not start"),
@@ -62,8 +70,7 @@ pub fn register(data_dir: &Path) {
 
 /// Remove the boot heal task after a successful restore.
 pub fn unregister() {
-    match super::command::status(Command::new("schtasks").args(["/Delete", "/TN", TASK_NAME, "/F"]))
-    {
+    match run_task(["/Delete", "/TN", TASK_NAME, "/F"]) {
         Ok(s) if s.success() => info!(task = TASK_NAME, "unregistered boot DNS heal task"),
         Ok(_) => {}
         Err(error) => warn!(task = TASK_NAME, %error, "schtasks delete could not start"),
