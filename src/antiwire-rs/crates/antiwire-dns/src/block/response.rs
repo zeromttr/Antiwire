@@ -1,6 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use hickory_proto::op::{Edns, Message, Metadata, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Edns, Message, Metadata, Query, ResponseCode};
 use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
 
 use crate::ede::blocked_by_policy_option;
@@ -39,7 +39,7 @@ impl BlockResponseMode {
 }
 
 /// Builds a policy block response echoing the request's transaction id,
-/// first question, and EDNS.
+/// first question, RD and DO bits.
 ///
 /// Takes the pieces rather than the request `Message`, so the block path
 /// clones only the one question it echoes.
@@ -52,11 +52,10 @@ pub(crate) fn build_block_response(
 ) -> Result<Message> {
     let qtype = question.query_type();
 
-    let mut response = Message::response(metadata.id, OpCode::Query);
+    let mut response = crate::messages::empty_response(metadata, [], ResponseCode::NoError);
     response.metadata.authoritative = true;
-    response.metadata.recursion_available = true;
 
-    let mut edns = request_edns.cloned().unwrap_or_default();
+    let mut edns = crate::messages::synthetic_edns(request_edns);
     edns.options_mut().insert(blocked_by_policy_option());
     response.set_edns(edns);
 
@@ -149,7 +148,7 @@ fn append_custom_answer(response: &mut Message, name: Name, qtype: RecordType, i
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::op::MessageType;
+    use hickory_proto::op::{MessageType, OpCode};
     use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
     use hickory_proto::rr::RecordType;
 
@@ -258,10 +257,14 @@ mod tests {
     }
 
     #[test]
-    fn echoes_request_edns_and_adds_ede() {
-        let metadata = Metadata::new(1, MessageType::Query, OpCode::Query);
+    fn echoes_rd_and_do_but_returns_only_the_block_ede() {
+        let mut metadata = Metadata::new(1, MessageType::Query, OpCode::Query);
+        metadata.recursion_desired = true;
         let mut request_edns = Edns::new();
-        request_edns.set_max_payload(1232);
+        request_edns.set_dnssec_ok(true);
+        request_edns
+            .options_mut()
+            .insert(EdnsOption::Unknown(10, vec![1; 8]));
         let response = build_block_response(
             &metadata,
             sample_question(RecordType::A),
@@ -271,8 +274,10 @@ mod tests {
         )
         .expect("sinkhole");
 
+        assert!(response.metadata.recursion_desired);
         let edns = response.edns.as_ref().expect("edns");
-        assert_eq!(edns.max_payload(), 1232);
+        assert!(edns.flags().dnssec_ok);
+        assert_eq!(edns.options().options.len(), 1);
         let Some(EdnsOption::Unknown(15, data)) = edns.option(EdnsCode::Unknown(15)) else {
             panic!("expected EDE option");
         };

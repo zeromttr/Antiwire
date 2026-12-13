@@ -137,6 +137,9 @@ impl AiCoordinator {
     ) {
         let _persist_gate = self.persist_gate.lock();
         let mut config = self.config.write();
+        if self.shutdown.is_cancelled() {
+            return;
+        }
         config.policy = AiPolicySnapshot {
             generation: config.policy.generation + 1,
             ..*policy
@@ -205,7 +208,7 @@ impl AiCoordinator {
             // Retroactive mode never waits on a classification, but a saved
             // verdict is enforced in both modes, including one that has left
             // the in-memory cache. Proactive jobs read it before classifying.
-            _ if !policy.mode.enforces() => self
+            ResidentDecision::Unknown if !policy.mode.enforces() => self
                 .saved_decision_within(&canonical, budget)
                 .await
                 .as_ref()
@@ -363,6 +366,17 @@ impl AiCoordinator {
     /// held for background AI work, so this only stops AI tasks.
     pub(crate) fn shutdown_cancel(&self) {
         self.shutdown.cancel();
+        self.active.close();
+        // Fence queued writes without blocking this runtime thread on a
+        // database operation that already holds the persistence gate.
+        {
+            let mut config = self.config.write();
+            if config.policy.enabled {
+                config.policy.enabled = false;
+                config.policy.generation += 1;
+            }
+            config.classifier = None;
+        }
         self.tasks.close();
         for entry in &self.inflight {
             *entry.result.lock() =

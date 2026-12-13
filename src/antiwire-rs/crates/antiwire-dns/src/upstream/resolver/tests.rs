@@ -212,6 +212,36 @@ async fn a_tier_goes_down_after_the_failure_threshold() {
 }
 
 #[tokio::test]
+async fn late_success_does_not_release_another_attempts_recovery_claim() {
+    use super::tier::{Admission, Reach, TierHealth};
+
+    let upstream = tiered(&[&["127.0.0.1:5353".parse().expect("address")]]);
+    let tier = &upstream.tiers[0];
+    tier.health.force_down();
+    let Admission::Recovery(claim) = TierHealth::admit(tier) else {
+        panic!("first recovery due");
+    };
+
+    // An older attempt answers before the recovery probe fails.
+    tier.record(Reach::Reached, None);
+    assert!(matches!(TierHealth::admit(tier), Admission::Up));
+    assert!(tier.health.is_recovering());
+    tier.record(Reach::Unreachable, Some(claim));
+    assert!(!tier.health.is_recovering());
+    assert_eq!(tier.health.consecutive_failures(), 1);
+
+    for _ in 1..antiwire_tuning::DOH_ENDPOINT_FAILURE_THRESHOLD {
+        tier.record(Reach::Unreachable, None);
+    }
+    let Admission::Recovery(next) = TierHealth::admit(tier) else {
+        panic!("next outage must admit a probe");
+    };
+    assert!(matches!(TierHealth::admit(tier), Admission::Skip));
+    drop(next);
+    assert!(matches!(TierHealth::admit(tier), Admission::Recovery(_)));
+}
+
+#[tokio::test]
 async fn one_recovery_attempt_runs_while_every_tier_is_down() {
     let (_silent, silent_addr) = silent_udp().await;
     let upstream = Arc::new(tiered(&[&[silent_addr]]));

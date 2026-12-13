@@ -143,40 +143,28 @@ impl super::ResponseCache {
     /// Builds a cached entry from an upstream `Message`.
     pub(crate) fn entry_from_message(message: &Message, negative: bool) -> Result<CachedAnswer> {
         let encoded_len = encode_message(message)?.len();
-        let mut message = message.clone();
-        cap_record_ttls(&mut message);
-        Ok(Self::entry(
-            encoded_len,
-            Self::message_ttl_seconds(&message),
-            negative,
-            message,
-        ))
+        Ok(Self::entry(encoded_len, negative, message.clone()))
     }
 
     /// Moves a normal upstream answer into the cache without cloning its parse
     /// tree or re-encoding it when the transport supplied its encoded size.
-    /// NXDOMAIN and empty answers are cached as negative.
+    /// NXDOMAIN and NODATA are cached as negative, including after aliases.
     pub(crate) fn entry_from_upstream(answer: UpstreamAnswer) -> Result<CachedAnswer> {
         let UpstreamAnswer {
-            mut message,
+            message,
             encoded_len,
         } = answer;
-        cap_record_ttls(&mut message);
-        let negative = is_negative(&message);
-        let ttl_seconds = Self::message_ttl_seconds(&message);
         let encoded_len = match encoded_len {
             Some(encoded_len) => encoded_len,
             None => encode_message(&message)?.len(),
         };
-        Ok(Self::entry(encoded_len, ttl_seconds, negative, message))
+        Ok(Self::entry(encoded_len, false, message))
     }
 
-    fn entry(
-        encoded_len: usize,
-        ttl_seconds: u32,
-        negative: bool,
-        message: Message,
-    ) -> CachedAnswer {
+    fn entry(encoded_len: usize, force_negative: bool, mut message: Message) -> CachedAnswer {
+        let negative = force_negative || is_negative(&message);
+        let ttl_seconds = Self::ttl_seconds(&message, negative);
+        cap_record_ttls(&mut message, negative);
         let cacheable = encoded_len <= DNS_RESPONSE_CACHE_MAX_ENTRY_BYTES as usize;
 
         let now = Instant::now();

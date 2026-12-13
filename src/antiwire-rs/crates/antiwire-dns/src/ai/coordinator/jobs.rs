@@ -281,7 +281,9 @@ impl AiCoordinator {
         let stored = stored.clone();
         let config = Arc::clone(&self.config);
         let persist_gate = Arc::clone(&self.persist_gate);
-        let mut handle = tokio::task::spawn_blocking(move || {
+        // Cancelling the owner cannot stop a write already running on a
+        // blocking thread. Keep it in the bounded shutdown drain.
+        let mut handle = self.tasks.spawn_blocking(move || {
             let _gate = persist_gate.lock();
             if config.read().policy.generation != generation {
                 return Err(PersistError::StaleProvider);
