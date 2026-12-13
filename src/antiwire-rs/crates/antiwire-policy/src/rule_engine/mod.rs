@@ -18,7 +18,7 @@ use ahash::{AHashMap, AHashSet};
 
 use crate::blocklist::BlocklistEngine;
 use crate::rule::{CountrySnapshot, RuleSnapshot};
-use crate::rule_index::IpRuleIndex;
+use crate::rule_index::{AppRules, IpRules};
 
 use boot_gate::BlocklistBootGate;
 use dns_index::DnsIndex;
@@ -33,16 +33,16 @@ pub use domain::{
 /// Authoritative policy evaluator shared by DNS and connection enforcement paths.
 pub struct RuleEngine {
     rules_by_id: AHashMap<i32, RuleSnapshot>,
-    app_rules: AHashMap<u64, Vec<RuleSnapshot>>,
+    app_rules: AppRules<u64>,
     /// App rules keyed by version family, so a rule created for one install
     /// version keeps matching after an in-place update.
-    app_rules_normalized: AHashMap<String, Vec<RuleSnapshot>>,
+    app_rules_normalized: AppRules<String>,
     /// Application rules that block. Only a block carries over to another
     /// version, so with none the version-family lookup is skipped.
     app_block_rules: usize,
     dns_rules: DnsIndex,
-    ip_rules: IpRuleIndex,
-    country_ip_rules: IpRuleIndex,
+    ip_rules: IpRules,
+    country_ip_rules: IpRules,
     country_rules: AHashMap<i32, CountrySnapshot>,
     blocklist: BlocklistEngine,
     blocklist_boot_gate: BlocklistBootGate,
@@ -64,8 +64,8 @@ impl RuleEngine {
             app_rules_normalized: AHashMap::new(),
             app_block_rules: 0,
             dns_rules: DnsIndex::default(),
-            ip_rules: IpRuleIndex::new(),
-            country_ip_rules: IpRuleIndex::new(),
+            ip_rules: IpRules::new(),
+            country_ip_rules: IpRules::new(),
             country_rules: AHashMap::new(),
             blocklist: BlocklistEngine::new(),
             blocklist_boot_gate: BlocklistBootGate::new(),
@@ -101,14 +101,14 @@ impl RuleEngine {
     }
 
     fn clear_user_indexes(&mut self) {
-        self.rules_by_id.clear();
-        self.app_rules.clear();
-        self.app_rules_normalized.clear();
+        self.rules_by_id = AHashMap::new();
+        self.app_rules = AHashMap::new();
+        self.app_rules_normalized = AHashMap::new();
         self.app_block_rules = 0;
         self.dns_rules = DnsIndex::default();
-        self.ip_rules.clear();
-        self.country_ip_rules.clear();
-        self.country_rules.clear();
+        self.ip_rules = IpRules::new();
+        self.country_ip_rules = IpRules::new();
+        self.country_rules = AHashMap::new();
     }
 
     /// Number of logical rules.

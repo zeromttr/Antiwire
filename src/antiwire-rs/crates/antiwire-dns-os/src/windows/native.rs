@@ -1134,13 +1134,22 @@ fn read_registry_string(
         if code == ERROR_MORE_DATA {
             // Always grow, even when the reported size would not.
             let needed = (size as usize).div_ceil(2);
-            buffer = vec![0u16; needed.max(buffer.len() * 2)];
+            // RegGetValueW (Microsoft Learn) reports bytes. Never allocate
+            // more than 1 MiB for a DNS server string.
+            let capacity = needed.max(buffer.len() * 2);
+            if capacity > 512 * 1024 {
+                return Err(ERROR_MORE_DATA);
+            }
+            buffer = vec![0u16; capacity];
             continue;
         }
         if code != ERROR_SUCCESS {
             return Err(code);
         }
-        let units = (size as usize / 2).min(buffer.len());
+        if size % 2 != 0 || size as usize > buffer.len() * 2 {
+            return Err(ERROR_MORE_DATA);
+        }
+        let units = size as usize / 2;
         let text = String::from_utf16_lossy(&buffer[..units]);
         return Ok(text.trim_end_matches('\0').to_owned());
     }
@@ -1151,7 +1160,12 @@ fn netsh_restore(alias: &str, ipv6: bool, name_server: Option<&str>) -> bool {
     let family = if ipv6 { "ipv6" } else { "ipv4" };
     let name_arg = format!("name={alias}");
     let servers = name_server.map(raw_tokens).unwrap_or_default();
-    let mut cmd = Command::new("netsh");
+    // Microsoft Learn, netsh interface (IPv4 and IPv6 DNS servers).
+    let Ok(netsh) = antiwire_system_program::require_system_program("netsh") else {
+        warn!("system netsh unavailable");
+        return false;
+    };
+    let mut cmd = Command::new(&netsh);
     cmd.args(["interface", family, "set", "dnsservers"]);
     cmd.arg(&name_arg);
     match servers.first() {
@@ -1167,7 +1181,7 @@ fn netsh_restore(alias: &str, ipv6: bool, name_server: Option<&str>) -> bool {
     }
     // `set` takes one server; the rest are added in order after it.
     for (index, server) in servers.iter().enumerate().skip(1) {
-        let mut add = Command::new("netsh");
+        let mut add = Command::new(&netsh);
         add.args(["interface", family, "add", "dnsservers"])
             .arg(&name_arg)
             .arg(format!("address={server}"))
@@ -1264,6 +1278,19 @@ mod tests {
         });
         assert_eq!(read, Err(ERROR_MORE_DATA));
         assert_eq!(reads, REGISTRY_STRING_READ_ATTEMPTS);
+    }
+
+    #[test]
+    fn impossible_registry_sizes_are_refused() {
+        for code in [ERROR_MORE_DATA, ERROR_SUCCESS] {
+            assert_eq!(
+                read_registry_string(|_, size| {
+                    *size = u32::MAX;
+                    code
+                }),
+                Err(ERROR_MORE_DATA)
+            );
+        }
     }
 
     #[test]

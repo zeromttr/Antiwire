@@ -10,8 +10,8 @@ use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use super::{DaemonService, POLL_INTERVAL};
-use crate::system_program::require_system_program;
 use crate::UpdateError;
+use antiwire_system_program::require_system_program;
 
 /// The unit in `packaging/linux/antiwire-daemon.service`.
 pub const UNIT: &str = "antiwire-daemon.service";

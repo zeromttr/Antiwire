@@ -24,7 +24,11 @@ pub fn normalize_rule(
             if trimmed.len() > antiwire_tuning::MAX_APP_RULE_TARGET_LENGTH as usize {
                 return None;
             }
-            trimmed.to_ascii_lowercase()
+            if cfg!(windows) {
+                trimmed.to_ascii_lowercase()
+            } else {
+                trimmed.to_owned()
+            }
         }
         TargetType::Ip => parse_ip_net(trimmed)?.trunc().to_string(),
     };

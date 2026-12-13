@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import {
+  nodeIconFs,
   IconThemes,
   LinuxAppIcons,
   dataDirs,
@@ -571,4 +572,9 @@ describe('fakeFs', () => {
     expect(await fs.realpath('/x')).toBe('/a/d.txt');
     expect(await fs.realpath('/missing')).toBeNull();
   });
+});
+
+it('reads only regular icon metadata files', async () => {
+  expect(await nodeIconFs.read(import.meta.dir)).toBeNull();
+  expect(await nodeIconFs.read(import.meta.path)).toContain('nodeIconFs');
 });

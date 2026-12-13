@@ -10,6 +10,8 @@ import {
   TOKEN_RECHECK_INTERVAL_MS,
   type CredentialHost,
 } from './credentials';
+import { transportFor } from './client';
+import { loadGrpcRuntime } from './runtime';
 
 let root: string;
 
@@ -54,7 +56,13 @@ describe('candidateTokenPaths', () => {
       // Newer, and writable by anything running as the user.
       write(path.join(root, 'local', 'Antiwire', 'ipc.token'), 'b', 3_000);
       write(path.join(root, 'local', 'Antiwire', 'Antiwire', 'data', 'ipc.token'), 'c', 2_000);
-      expect(candidateTokenPaths({ ...windowsHost(), packaged: true })).toEqual([service]);
+      expect(
+        candidateTokenPaths({
+          ...windowsHost(),
+          machineData: path.join(root, 'programdata'),
+          packaged: true,
+        }),
+      ).toEqual([service]);
     },
   );
 
@@ -138,4 +146,29 @@ describe('IpcCredentialResolver', () => {
     });
     expect(resolver.currentBestToken()).toBe('fresh');
   });
+});
+
+it('ignores packaged IPC overrides and refuses an empty Windows pin', async () => {
+  const { grpc } = await loadGrpcRuntime();
+  const host: CredentialHost = {
+    ...windowsHost(),
+    packaged: true,
+    env: {
+      PROGRAMDATA: root,
+      ANTIWIRE_IPC_TOKEN: 'other',
+      ANTIWIRE_IPC_CERT: 'other',
+      ANTIWIRE_IPC_SOCKET: '/tmp/other',
+    },
+  };
+  write(path.join(root, 'Antiwire', 'ipc.token'), 'untrusted', 1000);
+  const candidates = candidateTokenPaths(host);
+  expect(candidates).not.toContain('other');
+  expect(candidates).not.toContain(path.join(root, 'Antiwire', 'ipc.token'));
+  expect(certPathFor('C:/service/ipc.token', host)).toBe(path.win32.join('C:/service', 'ipc.crt'));
+  expect(() => transportFor(grpc, host, Buffer.alloc(0))).toThrow();
+  const unix = { ...host, platform: 'linux' as const };
+  expect(transportFor(grpc, unix, Buffer.alloc(0)).target).toBe('unix:/var/run/antiwire.sock');
+  expect(transportFor(grpc, { ...unix, packaged: false }, Buffer.alloc(0)).target).toBe(
+    'unix:/tmp/other',
+  );
 });

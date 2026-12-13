@@ -47,7 +47,7 @@ pub struct AppFilter {
     pub hold: Duration,
     /// How often the owned flows are read from [`Self::source`].
     pub refresh: Duration,
-    /// Captured bytes the hold queue may keep before it decides early.
+    /// Frame memory the hold queue may keep before it decides early.
     pub hold_budget_bytes: usize,
 }
 
@@ -216,7 +216,9 @@ impl HoldQueue {
         let Some(endpoints) = frame_endpoints(&frame) else {
             return Some(Released::Filtered);
         };
-        self.held_bytes = self.held_bytes.saturating_add(frame.payload.len());
+        self.held_bytes = self
+            .held_bytes
+            .saturating_add(size_of::<Held>() + frame.heap_bytes());
         self.held.push_back(Held {
             arrived: now,
             frame,
@@ -245,7 +247,9 @@ impl HoldQueue {
             let Some(held) = self.held.pop_front() else {
                 break;
             };
-            self.held_bytes = self.held_bytes.saturating_sub(held.frame.payload.len());
+            self.held_bytes = self
+                .held_bytes
+                .saturating_sub(size_of::<Held>() + held.frame.heap_bytes());
             out.push(if owned {
                 Released::Keep(held.frame)
             } else {
@@ -493,8 +497,8 @@ mod tests {
         source.set(Some(Vec::new()));
         let start = Instant::now();
         let mut queue = HoldQueue::new(&filter(&source), start);
-        // 300 frames of 4 bytes exceed the 1024-byte budget.
-        for _ in 0..300 {
+        // Even tiny frames need room for endpoints, strings and queue metadata.
+        for _ in 0..12 {
             queue.push(frame("TCP", OTHER, PEER), start);
         }
 

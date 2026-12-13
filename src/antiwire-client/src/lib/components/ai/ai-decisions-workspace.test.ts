@@ -107,38 +107,34 @@ describe('AiDecisionsWorkspace', () => {
     expect(ws.hasMore).toBe(false);
   });
 
-  test('loadMore appends the next page without duplicating shifted rows', async () => {
-    const { ws, client } = workspace(async ({ offset }) =>
-      offset === 0 ? page(['a.example', 'b.example'], 3) : page(['b.example', 'c.example'], 3),
-    );
-    await ws.reload();
-    expect(ws.hasMore).toBe(true);
-    await ws.loadMore();
-    expect(client.getAiDecisions.mock.calls[1][0].offset).toBe(2);
-    expect(ws.decisions.map((row) => row.domain)).toEqual(['a.example', 'b.example', 'c.example']);
-    expect(ws.hasMore).toBe(false);
-  });
-
-  test('showing the tab again refreshes every loaded row, not just the first page', async () => {
-    const rows = Array.from({ length: AI_DECISIONS_PAGE_SIZE + 20 }, (_, i) => `${i}.example`);
+  test('paging and remount keep one bounded page and allow returning', async () => {
+    const rows = Array.from({ length: AI_DECISIONS_PAGE_SIZE + 20 }, (_, i) => i + '.example');
     const { ws, client } = workspace(async ({ offset = 0, limit = AI_DECISIONS_PAGE_SIZE }) =>
       page(rows.slice(offset, offset + limit), rows.length),
     );
     await ws.reload();
-    await ws.loadMore();
-    expect(ws.decisions).toHaveLength(rows.length);
-
+    expect(ws.hasMore).toBe(true);
+    await ws.nextPage();
+    expect(ws.decisions).toHaveLength(20);
+    expect(ws.hasMore).toBe(false);
+    expect(ws.selectedDomain).toBe(rows[AI_DECISIONS_PAGE_SIZE]);
     ws.unmount();
     ws.mount();
     ws.onConnectionChange();
     await new Promise((resolve) => setTimeout(resolve, 0));
-
     expect(client.getAiDecisions.mock.calls.at(-1)?.[0]).toMatchObject({
-      offset: 0,
-      limit: rows.length,
+      offset: AI_DECISIONS_PAGE_SIZE,
+      limit: AI_DECISIONS_PAGE_SIZE,
     });
-    expect(ws.decisions).toHaveLength(rows.length);
-    expect(ws.loading).toBe(false);
+    await ws.previousPage();
+    expect(ws.decisions).toHaveLength(AI_DECISIONS_PAGE_SIZE);
+    expect(ws.selectedDomain).toBe(rows[0]);
+    await ws.nextPage();
+    rows.splice(AI_DECISIONS_PAGE_SIZE);
+    ws.onConnectionChange();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(ws.pageOffset).toBe(0);
+    expect(ws.selectedDomain).toBe(rows[0]);
   });
 
   test('a superseded response is discarded', async () => {

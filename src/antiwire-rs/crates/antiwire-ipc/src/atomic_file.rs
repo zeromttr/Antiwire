@@ -48,11 +48,11 @@ fn write_restricted_token(path: &Path, token: &[u8]) -> io::Result<TokenAccess> 
 }
 
 #[cfg(windows)]
-fn restrict_token_file(staging: &Path, _file: &fs::File) -> io::Result<TokenAccess> {
+fn restrict_token_file(file: &fs::File) -> io::Result<TokenAccess> {
     use antiwire_secrets::GroupAccess;
 
     Ok(
-        match antiwire_secrets::restrict_to_admins_and_group(staging, IPC_CLIENT_GROUP)? {
+        match antiwire_secrets::restrict_to_admins_and_group(file, IPC_CLIENT_GROUP)? {
             GroupAccess::Granted => TokenAccess::ClientGroup,
             GroupAccess::GroupMissing => TokenAccess::AdminsOnly,
         },
@@ -61,7 +61,7 @@ fn restrict_token_file(staging: &Path, _file: &fs::File) -> io::Result<TokenAcce
 
 /// The file is created `0600`; with the group present it becomes `0640` and group-owned.
 #[cfg(unix)]
-fn restrict_token_file(_staging: &Path, file: &fs::File) -> io::Result<TokenAccess> {
+fn restrict_token_file(file: &fs::File) -> io::Result<TokenAccess> {
     use std::os::unix::fs::PermissionsExt as _;
 
     let Some(gid) = antiwire_secrets::group_id(IPC_CLIENT_GROUP)? else {

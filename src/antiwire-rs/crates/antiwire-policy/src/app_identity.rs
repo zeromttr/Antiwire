@@ -164,15 +164,14 @@ pub fn stable_identity(app_name: &str, app_path: &str, authoritative: bool) -> S
     stable_identity_with(app_name, app_path, authoritative, current_platform())
 }
 
-/// Key used to match an APPLICATION rule target against a live executable path.
-///
-/// ASCII case-folded on every platform so the key matches
-/// [`crate::normalize_rule`], which lowercases app targets before indexing.
+/// Compare exact rule paths with the platform's case convention.
 #[must_use]
-pub fn app_rule_identity(path: &str) -> String {
-    let mut identity = normalize_versioned_path(path);
-    identity.make_ascii_lowercase();
-    identity
+pub fn same_app_path(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
 }
 
 /// Normalizes an executable path by erasing version-shaped segments.
@@ -182,7 +181,7 @@ pub fn app_rule_identity(path: &str) -> String {
 /// replaced with `{v}`. A rule only runs on the platform whose layouts it
 /// describes. Windows paths additionally fold case and separators.
 #[must_use]
-pub fn normalize_versioned_path(path: &str) -> String {
+pub fn app_rule_identity(path: &str) -> String {
     normalize_versioned_path_with(path, current_platform())
 }
 
@@ -1080,10 +1079,11 @@ mod tests {
     }
 
     #[test]
-    fn rule_identity_is_ascii_case_folded() {
+    fn rule_identity_follows_platform_case() {
         assert_eq!(
-            app_rule_identity(r"C:\PROGRAM FILES\Vendor\App-3.6.5\App.exe"),
-            app_rule_identity(r"C:\Program Files\Vendor\App-3.6.6\App.exe")
+            cfg!(windows),
+            app_rule_identity(r"C:\PROGRAM FILES\Vendor\App-3.6.5\App.exe")
+                == app_rule_identity(r"C:\Program Files\Vendor\App-3.6.6\App.exe")
         );
     }
 }

@@ -5,14 +5,13 @@ use ipnet::IpNet;
 use crate::hash::reverse_hash_pair;
 use crate::normalize::with_normalized_domain;
 use crate::rule::{RuleDirection, Verdict};
-use crate::rule_index::{IpRuleEntry, IpRuleIndex};
 
 fn applies(rule: RuleDirection, flow: Option<RuleDirection>) -> bool {
     rule == RuleDirection::Both || Some(rule) == flow
 }
 
 fn longest_match(
-    index: &IpRuleIndex,
+    index: &IpRules,
     mut net: IpNet,
     direction: Option<RuleDirection>,
 ) -> Option<(u8, IpRuleEntry)> {
@@ -32,6 +31,7 @@ fn longest_match(
         net = prefix.supernet()?;
     }
 }
+use crate::rule_index::{IpRuleEntry, IpRules};
 
 use super::dns_index::decide_normalized_domain;
 use super::domain::{DomainDecision, PolicyEngine};
@@ -209,9 +209,14 @@ impl RuleEngine {
         self.app_rules
             .get(&reverse_hash_pair(app_path))
             .and_then(|rules| {
-                rules.iter().rev().find(|rule| {
-                    applies(rule.direction, direction) && rule.target.eq_ignore_ascii_case(app_path)
-                })
+                rules
+                    .iter()
+                    .rev()
+                    .filter_map(|id| self.rules_by_id.get(id))
+                    .find(|rule| {
+                        applies(rule.direction, direction)
+                            && crate::same_app_path(&rule.target, app_path)
+                    })
             })
             .map(|rule| rule.verdict)
     }
@@ -241,6 +246,7 @@ impl RuleEngine {
             rules
                 .iter()
                 .rev()
+                .filter_map(|id| self.rules_by_id.get(id))
                 .find(|rule| applies(rule.direction, direction))
         })
         .map(|rule| rule.verdict)

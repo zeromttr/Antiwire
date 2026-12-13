@@ -83,11 +83,6 @@ impl SyncTarget {
     }
 
     #[must_use]
-    pub(crate) const fn built_in_ip_prefix(&self) -> bool {
-        matches!(self.parser_mode, HostsParserMode::RequireHostsAddress)
-    }
-
-    #[must_use]
     pub const fn parser_mode(&self) -> HostsParserMode {
         self.parser_mode
     }
@@ -381,20 +376,6 @@ fn custom_cache_filename(url: &str) -> String {
     format!("custom_{prefix}.txt")
 }
 
-/// Rough domain-count estimate for Binary Fuse builder sizing.
-#[must_use]
-pub fn estimate_blocklist_size(targets: &[SyncTarget]) -> usize {
-    let mut estimate = 8192;
-    for target in targets {
-        estimate += if target.built_in_ip_prefix() {
-            antiwire_tuning::HOSTS_PER_LIST_SIZE_ESTIMATE as usize
-        } else {
-            antiwire_tuning::HOSTS_PER_CUSTOM_LIST_SIZE_ESTIMATE as usize
-        };
-    }
-    estimate.clamp(8192, 5_000_000)
-}
-
 /// Hostnames that must resolve while the blocklist boot gate is armed (every
 /// catalog mirror host plus hosts from saved custom list URLs).
 #[must_use]
@@ -569,7 +550,6 @@ mod tests {
             targets[0].parser_mode(),
             HostsParserMode::AllowSingleLabelNames
         );
-        assert!(!targets[0].built_in_ip_prefix());
         assert_eq!(targets[0].urls().len(), 3);
         assert!(targets[0]
             .urls()

@@ -15,8 +15,8 @@ use antiwire_downloader::{hashed_cache_needs_revalidation, HostsDownloadItem};
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_platform::DataPaths;
 use antiwire_policy::{
-    blocklist_sync_allow_hosts, blocklist_sync_interval_hours, estimate_blocklist_size,
-    is_builtin_list_id, resolve_sync_targets, BlocklistBuilder, SyncTarget,
+    blocklist_sync_allow_hosts, blocklist_sync_interval_hours, is_builtin_list_id,
+    resolve_sync_targets, BlocklistBuilder, SyncTarget,
 };
 use antiwire_store::DaemonSetting;
 use time::OffsetDateTime;
@@ -428,7 +428,6 @@ impl Inner {
         };
         let prune_orphans = prune_orphans && enabled;
         let blocklists_dir = self.data_paths.blocklists_dir();
-        let estimate = estimate_blocklist_size(&targets);
         let caches: Vec<(SyncTarget, PathBuf)> = targets
             .into_iter()
             .map(|target| {
@@ -442,7 +441,7 @@ impl Inner {
                 let keep: Vec<PathBuf> = caches.iter().map(|(_, path)| path.clone()).collect();
                 prune_orphan_cache_files(&blocklists_dir, &keep);
             }
-            let mut builder = BlocklistBuilder::new(estimate);
+            let mut builder = BlocklistBuilder::new(0);
             parse_system_hosts(&mut builder);
             let mut needs_sync = false;
             let mut unusable = HashSet::new();

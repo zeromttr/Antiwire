@@ -53,7 +53,8 @@ impl HostsParser {
 
     /// Visits normalized domains from a complete hosts file without retaining
     /// the complete parsed list.
-    pub fn for_each_domain(content: &str, mode: HostsParserMode, mut visit: impl FnMut(&str)) {
+    #[cfg(test)]
+    fn for_each_domain(content: &str, mode: HostsParserMode, mut visit: impl FnMut(&str)) {
         for line in content.lines() {
             Self::for_each_line_domain(line, mode, &mut visit);
         }
