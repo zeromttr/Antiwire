@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use antiwire_store::{ResidentDecision, Store};
+use antiwire_store::{normalize_domain_key, ResidentDecision, Store};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use tokio::sync::Semaphore;
@@ -182,7 +182,7 @@ impl AiCoordinator {
         domain: &str,
         remaining: Duration,
     ) -> ProactiveOutcome {
-        let Some(canonical) = canonical_ai_key(domain) else {
+        let Ok(canonical) = normalize_domain_key(domain) else {
             return ProactiveOutcome::Proceed;
         };
         let policy = self.policy_snapshot();
@@ -196,21 +196,28 @@ impl AiCoordinator {
         let budget = self
             .foreground_budget
             .min(remaining.saturating_sub(reserve));
-        let saved = match self.store.cached_domain_decision(&canonical) {
-            Some(stored) => Some(stored),
+        let saved = match self
+            .store
+            .project_normalized_decision(&canonical, CategoryScores::from_stored)
+            .decision
+        {
+            ResidentDecision::Saved(scores) => Some(scores),
             // Retroactive mode never waits on a classification, but a saved
             // verdict is enforced in both modes, including one that has left
             // the in-memory cache. Proactive jobs read it before classifying.
-            None if !policy.mode.enforces() => self.saved_decision_within(&canonical, budget).await,
-            None => None,
+            _ if !policy.mode.enforces() => self
+                .saved_decision_within(&canonical, budget)
+                .await
+                .as_ref()
+                .map(CategoryScores::from_stored),
+            _ => None,
         };
-        if let Some(stored) = saved {
+        if let Some(scores) = saved {
             let current = self.policy_snapshot();
             if !current.enabled {
                 return ProactiveOutcome::Proceed;
             }
-            let evaluation =
-                AiEvaluation::evaluate(&CategoryScores::from_stored(&stored), &current);
+            let evaluation = AiEvaluation::evaluate(&scores, &current);
             return if evaluation.should_block() {
                 ProactiveOutcome::Block(evaluation)
             } else {
@@ -273,7 +280,7 @@ impl AiCoordinator {
     /// wait on the store again.
     pub(crate) fn resident_gate(self: &Arc<Self>, domain: &str) -> ResidentOutcome {
         const UNDECIDED: ResidentOutcome = ResidentOutcome::Proceed { saved: false };
-        let Some(canonical) = canonical_ai_key(domain) else {
+        let Ok(canonical) = normalize_domain_key(domain) else {
             return UNDECIDED;
         };
         let (policy, can_classify) = {
@@ -283,14 +290,15 @@ impl AiCoordinator {
             }
             (config.policy, config.classifier.is_some())
         };
-        let resident = self.store.resident_domain_decision(&canonical);
+        let resident = self
+            .store
+            .project_normalized_decision(&canonical, CategoryScores::from_stored);
         if resident.refresh_due {
-            self.refresh_resident(canonical);
+            self.refresh_resident(canonical.into_owned());
         }
         match resident.decision {
-            ResidentDecision::Saved(stored) => {
-                let evaluation =
-                    AiEvaluation::evaluate(&CategoryScores::from_stored(&stored), &policy);
+            ResidentDecision::Saved(scores) => {
+                let evaluation = AiEvaluation::evaluate(&scores, &policy);
                 if evaluation.should_block() {
                     ResidentOutcome::Block(evaluation)
                 } else {
@@ -309,7 +317,7 @@ impl AiCoordinator {
 
     /// Submits post-response work; only call after the send succeeded.
     pub(crate) fn submit_post_response(self: &Arc<Self>, work: &PostResponseWork) {
-        let Some(canonical) = canonical_ai_key(&work.domain) else {
+        let Ok(canonical) = normalize_domain_key(&work.domain) else {
             return;
         };
         debug!(domain = %canonical, "ai post-response work submitted");
@@ -320,7 +328,12 @@ impl AiCoordinator {
         {
             return;
         }
-        if self.store.cached_domain_decision(&canonical).is_some() {
+        if matches!(
+            self.store
+                .project_normalized_decision(&canonical, |_| ())
+                .decision,
+            ResidentDecision::Saved(())
+        ) {
             return;
         }
         // With no classifier a job could only read the store and fail, once

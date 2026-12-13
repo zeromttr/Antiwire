@@ -1,5 +1,6 @@
 //! Persisted `TypeSafe` ratings and the applied decision, one row per domain.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
@@ -132,13 +133,9 @@ struct CacheEntry {
 
 /// What memory alone knows about a domain's saved decision.
 #[derive(Debug, Clone, PartialEq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "read once per DNS query; boxing the decision would add an allocation to each read"
-)]
-pub enum ResidentDecision {
+pub enum ResidentDecision<T = DomainDecision> {
     /// The saved decision.
-    Saved(DomainDecision),
+    Saved(T),
     /// SQLite was read within [`antiwire_tuning::DNS_AI_DECISION_CACHE_TTL`]
     /// and has no decision for the domain.
     NotSaved,
@@ -148,15 +145,15 @@ pub enum ResidentDecision {
 
 /// A [`ResidentDecision`], and whether it is about to leave memory.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Resident {
-    pub decision: ResidentDecision,
+pub struct Resident<T = DomainDecision> {
+    pub decision: ResidentDecision<T>,
     /// The entry is within [`antiwire_tuning::DNS_AI_DECISION_REFRESH_LEAD`]
     /// of expiring. A caller that keeps deciding from memory should have
     /// [`crate::Store::reload_domain_decision`] run off its own path.
     pub refresh_due: bool,
 }
 
-impl Resident {
+impl<T> Resident<T> {
     const UNKNOWN: Self = Self {
         decision: ResidentDecision::Unknown,
         refresh_due: false,
@@ -164,7 +161,7 @@ impl Resident {
 
     /// `decision` as read at `read_at`, or [`Self::UNKNOWN`] once that is
     /// too long ago to rely on.
-    fn aged(read_at: Instant, decision: impl FnOnce() -> ResidentDecision) -> Self {
+    fn aged(read_at: Instant, decision: impl FnOnce() -> ResidentDecision<T>) -> Self {
         let ttl = antiwire_tuning::DNS_AI_DECISION_CACHE_TTL;
         let age = read_at.elapsed();
         if age >= ttl {
@@ -235,17 +232,21 @@ impl DecisionCache {
     }
 
     fn resident(&self, domain: &str) -> Resident {
+        self.project(domain, Clone::clone)
+    }
+
+    fn project<T>(&self, domain: &str, read: impl FnOnce(&DomainDecision) -> T) -> Resident<T> {
         let mut entries = self.entries.lock();
         let resident = if let Some(entry) = entries.saved.get(domain) {
             Resident::aged(entry.cached_at, || {
-                ResidentDecision::Saved(entry.decision.clone())
+                ResidentDecision::Saved(read(&entry.decision))
             })
         } else if let Some(read_at) = entries.not_saved.get(domain) {
             Resident::aged(*read_at, || ResidentDecision::NotSaved)
         } else {
             return Resident::UNKNOWN;
         };
-        if resident.decision == ResidentDecision::Unknown {
+        if matches!(resident.decision, ResidentDecision::Unknown) {
             entries.saved.pop(domain);
             entries.not_saved.pop(domain);
         }
@@ -425,6 +426,18 @@ impl crate::store::Store {
     pub fn cached_domain_decision(&self, domain: &str) -> Option<DomainDecision> {
         let domain = normalize_domain_key(domain).ok()?;
         self.decision_cache.get(&domain)
+    }
+
+    /// Copy selected fields for an already normalized key without cloning the row.
+    /// The projection runs under the cache lock and must not block or call back
+    /// into the store.
+    #[must_use]
+    pub fn project_normalized_decision<T>(
+        &self,
+        domain: &str,
+        read: impl FnOnce(&DomainDecision) -> T,
+    ) -> Resident<T> {
+        self.decision_cache.project(domain, read)
     }
 
     /// What memory alone knows about `domain`'s saved decision, without
@@ -868,12 +881,17 @@ fn like_contains_pattern(value: &str) -> String {
 /// lookup, classification, persistence, and concurrent-request coordination
 /// share one key. Equivalent names (`Example.COM.`, `example.com`) map to the
 /// same row, and saved negative classifications suppress new AI calls.
-pub fn normalize_domain_key(domain: &str) -> Result<String> {
-    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+/// Already lowercase keys borrow the input, even when trimming is needed.
+pub fn normalize_domain_key(domain: &str) -> Result<Cow<'_, str>> {
+    let domain = domain.trim().trim_end_matches('.');
     if domain.is_empty() {
         return Err(StoreError::InvalidInput("domain is empty".to_owned()));
     }
-    Ok(domain)
+    Ok(if domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        Cow::Owned(domain.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(domain)
+    })
 }
 
 /// The decisions page knows this category as `fraud`. Rows written before that
@@ -1198,6 +1216,21 @@ mod cache_tests {
     }
 
     #[test]
+    fn canonical_decision_keys_borrow_lowercase_input() {
+        for name in ["example.com", " example.com. "] {
+            assert!(matches!(
+                normalize_domain_key(name).unwrap(),
+                Cow::Borrowed("example.com")
+            ));
+        }
+        assert_eq!(
+            normalize_domain_key(" ExAmple.COM. ").unwrap(),
+            "example.com"
+        );
+        assert!(normalize_domain_key(" . ").is_err());
+    }
+
+    #[test]
     fn saved_decision_is_resident_and_write_through() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
@@ -1213,6 +1246,12 @@ mod cache_tests {
         let updated = store.cached_domain_decision("EXAMPLE.com.").unwrap();
         assert!((updated.rating_malicious - 0.2).abs() < f64::EPSILON);
         assert_eq!(updated.first_seen, first.first_seen);
+        let projected =
+            store.project_normalized_decision("example.com", |row| row.rating_malicious);
+        assert_eq!(
+            projected.decision,
+            ResidentDecision::Saved(updated.rating_malicious)
+        );
     }
 
     #[test]
