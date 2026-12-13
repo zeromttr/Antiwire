@@ -9,9 +9,9 @@ use super::{app, harness, is_add, Harness};
 use crate::rule_service::classify::snapshots;
 use crate::rule_service::RetargetOutcome;
 
-const V1: &str = r"C:\Users\me\app-1.0\app.exe";
-const V2: &str = r"C:\Users\me\app-2.0\app.exe";
-const V3: &str = r"C:\Users\me\app-3.0\app.exe";
+const V1: &str = r"c:\users\me\app-1.0\app.exe";
+const V2: &str = r"c:\users\me\app-2.0\app.exe";
+const V3: &str = r"c:\users\me\app-3.0\app.exe";
 
 fn saved_targets(h: &Harness) -> Vec<String> {
     h.store
@@ -63,7 +63,7 @@ fn rules_left_on_older_versions_are_caught() {
         .add_rule(&app(V1, Verdict::Block))
         .expect("old block");
     h.service
-        .add_rule(&app(r"C:\Users\me\Desktop\app.exe", Verdict::Block))
+        .add_rule(&app(r"c:\users\me\desktop\app.exe", Verdict::Block))
         .expect("unrelated block");
 
     let outcome = h
@@ -106,7 +106,7 @@ fn precedence_matches_a_restart_after_the_move() {
     let (simple, countries) = snapshots(&rules, &networks);
     let restarted = Arc::new(RwLock::new(RuleEngine::new()));
     restarted.write().replace_user_rules(simple, countries);
-    for path in [V1, V2, V3, r"C:\Users\me\app-4.0\app.exe"] {
+    for path in [V1, V2, V3, r"c:\users\me\app-4.0\app.exe"] {
         assert_eq!(
             h.engine.read().evaluate(path, "", ""),
             restarted.read().evaluate(path, "", ""),
@@ -130,7 +130,7 @@ fn an_unverified_move_does_not_carry_allow_rules() {
 
     let outcome = h
         .service
-        .retarget_app_rules(V1, r"C:\Users\me\app-9.9\app.exe", false)
+        .retarget_app_rules(V1, r"c:\users\me\app-9.9\app.exe", false)
         .expect("retarget");
 
     assert_eq!(
@@ -144,7 +144,7 @@ fn an_unverified_move_does_not_carry_allow_rules() {
     assert_eq!(
         h.engine
             .read()
-            .evaluate(r"C:\Users\me\app-9.9\app.exe", "", ""),
+            .evaluate(r"c:\users\me\app-9.9\app.exe", "", ""),
         None,
         "the unverified executable inherits nothing"
     );
@@ -230,7 +230,7 @@ fn moving_a_rejected_app_restores_only_the_rule_that_was_installed() {
     let moved = h.service.add_rule(&app(V1, Verdict::Block)).unwrap();
     let other = h
         .service
-        .add_rule(&app(r"C:\other.exe", Verdict::Block))
+        .add_rule(&app(r"c:\other.exe", Verdict::Block))
         .unwrap();
     h.firewall.fail(2, is_add);
     h.service.install_saved_rules().unwrap();

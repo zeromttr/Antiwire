@@ -23,6 +23,7 @@ lru = { workspace = true }
 rpds = { workspace = true }
 prefix-trie = { workspace = true }
 serde = { workspace = true }
+smallvec = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]

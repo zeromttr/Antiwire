@@ -4,7 +4,11 @@ use ahash::AHashMap;
 use ipnet::IpNet;
 use prefix_trie::joint::JointPrefixMap;
 
-use crate::rule::{RuleDirection, RuleSnapshot, Verdict};
+use crate::rule::{RuleDirection, Verdict};
+use smallvec::{smallvec, SmallVec};
+
+pub(crate) type IpRules = JointPrefixMap<IpNet, SmallVec<[IpRuleEntry; 1]>>;
+pub(crate) type AppRules<K> = AHashMap<K, SmallVec<[i32; 1]>>;
 
 /// Compact value stored per network in the IP trie.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,22 +19,21 @@ pub(crate) struct IpRuleEntry {
 }
 
 pub(crate) fn upsert_keyed_rule<K: Eq + Hash>(
-    rules_by_target: &mut AHashMap<K, Vec<RuleSnapshot>>,
+    rules_by_target: &mut AppRules<K>,
     target: K,
-    rule: RuleSnapshot,
+    id: i32,
 ) {
     let rules = rules_by_target.entry(target).or_default();
-    rules.retain(|existing| existing.id != rule.id);
-    rules.push(rule);
+    rules.push(id);
 }
 
 pub(crate) fn remove_keyed_rule<K: Eq + Hash>(
-    rules_by_target: &mut AHashMap<K, Vec<RuleSnapshot>>,
+    rules_by_target: &mut AppRules<K>,
     target: &K,
     rule_id: i32,
 ) {
     let should_remove_target = rules_by_target.get_mut(target).is_some_and(|rules| {
-        rules.retain(|rule| rule.id != rule_id);
+        rules.retain(|id| *id != rule_id);
         rules.is_empty()
     });
     if should_remove_target {
@@ -38,24 +41,16 @@ pub(crate) fn remove_keyed_rule<K: Eq + Hash>(
     }
 }
 
-pub(crate) fn upsert_ip_entry(
-    rules: &mut JointPrefixMap<IpNet, Vec<IpRuleEntry>>,
-    network: IpNet,
-    entry: IpRuleEntry,
-) {
+pub(crate) fn upsert_ip_entry(rules: &mut IpRules, network: IpNet, entry: IpRuleEntry) {
     if let Some(entries) = rules.get_mut(&network) {
         entries.retain(|existing| existing.id != entry.id);
         entries.push(entry);
     } else {
-        rules.insert(network, vec![entry]);
+        rules.insert(network, smallvec![entry]);
     }
 }
 
-pub(crate) fn remove_ip_entry(
-    rules: &mut JointPrefixMap<IpNet, Vec<IpRuleEntry>>,
-    network: &IpNet,
-    rule_id: i32,
-) {
+pub(crate) fn remove_ip_entry(rules: &mut IpRules, network: &IpNet, rule_id: i32) {
     let Some(entries) = rules.get_mut(network) else {
         return;
     };
