@@ -527,7 +527,7 @@ mod tests {
             builder.add_from_list(&name, "example.com");
             builder.add_from_list(&name, "a.example.com");
         }
-        assert!(builder.untagged.is_empty());
+        assert_eq!(builder.untagged, [] as [u64; 0]);
         let prepared = builder.prepare().unwrap();
         assert_eq!(prepared.unique_count(), 2);
         assert!(prepared
@@ -555,7 +555,10 @@ mod tests {
         assert!(builder.add_domain("plain.example"));
         let prepared = builder.prepare().unwrap();
         assert_eq!(prepared.unique_count(), 2);
-        assert!(prepared.0.matching::<true>("invalid.example").is_empty());
+        assert_eq!(
+            prepared.0.matching::<true>("invalid.example"),
+            [] as [String; 0]
+        );
     }
 
     #[test]
