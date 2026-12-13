@@ -78,7 +78,7 @@ impl Harness {
         self.service.inner.arm_boot_gate(&self.feed.current());
         self.service
             .inner
-            .reload_from_cache(false)
+            .reload_from_cache(super::Reload::Cached)
             .await
             .expect("reload")
     }
@@ -154,7 +154,7 @@ async fn a_cached_list_is_published_and_lifts_the_boot_gate() {
     let needs_sync = h
         .service
         .inner
-        .reload_from_cache(false)
+        .reload_from_cache(super::Reload::Cached)
         .await
         .expect("reload");
 
@@ -174,7 +174,7 @@ async fn a_missing_cache_keeps_dns_fail_closed() {
     let needs_sync = h
         .service
         .inner
-        .reload_from_cache(false)
+        .reload_from_cache(super::Reload::Cached)
         .await
         .expect("reload");
 
@@ -198,7 +198,7 @@ async fn an_unreadable_cache_is_queued_for_repair() {
     assert!(h
         .service
         .inner
-        .reload_from_cache(false)
+        .reload_from_cache(super::Reload::Cached)
         .await
         .expect("reload"));
 
@@ -273,7 +273,7 @@ async fn a_rebuild_publishes_the_saved_lists_not_the_ones_it_started_with() {
     std::fs::write(h.cache("hagezi_light"), "blocked-cache.test\n").expect("cache");
     h.service
         .inner
-        .reload_from_cache(false)
+        .reload_from_cache(super::Reload::Cached)
         .await
         .expect("reload");
     assert!(h.blocks("blocked-cache.test"));
@@ -281,7 +281,7 @@ async fn a_rebuild_publishes_the_saved_lists_not_the_ones_it_started_with() {
     h.select(false, "hagezi_light");
     h.service
         .inner
-        .reload_from_cache(false)
+        .reload_from_cache(super::Reload::Cached)
         .await
         .expect("reload");
 
@@ -357,7 +357,15 @@ async fn snapshot_tracks_content_selection_and_missing_or_unusable_sources() {
 
     // Same length, different bytes. A stale sidecar must not make this a hit.
     std::fs::write(list.with_extension("sha256"), "unchanged").unwrap();
+    let modified = list.metadata().unwrap().modified().unwrap();
     std::fs::write(&list, "two.test\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&list)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    assert_eq!(list.metadata().unwrap().modified().unwrap(), modified);
     assert!(!h.reload().await);
     assert!(!h.blocks("one.test"));
     assert!(h.blocks("two.test"));
@@ -416,7 +424,21 @@ async fn measure_snapshot_startup() {
         .unwrap()
         .snapshot_key
         .take();
-    for run in ["text", "build_and_save", "warm_1", "warm_2", "warm_3"] {
+    for run in [
+        "text",
+        "build_and_save",
+        "warm_1",
+        "warm_2",
+        "warm_3",
+        "stale",
+    ] {
+        if run == "stale" {
+            let mut list = std::fs::File::options()
+                .append(true)
+                .open(h.cache("hagezi_light"))
+                .unwrap();
+            writeln!(list, "changed.test").unwrap();
+        }
         *h.engine.write() = RuleEngine::new();
         if run == "build_and_save" {
             Arc::get_mut(&mut h.service.inner)
@@ -432,6 +454,9 @@ async fn measure_snapshot_startup() {
             h.engine.read().matching_blocklists("d999999.ads.example"),
             ["hagezi_light"]
         );
+        if run == "stale" {
+            assert!(h.blocks("changed.test"));
+        }
         println!("{run} {elapsed:?}");
     }
     println!("snapshot bytes={}", h.snapshot().metadata().unwrap().len());
@@ -457,16 +482,39 @@ async fn a_reopened_store_can_load_only_the_same_hosts_and_ordered_selection() {
     let paths = DataPaths::new(dir.path());
     let key = open_store(&paths).blocklist_snapshot_key().unwrap();
     let hosts = super::cache::system_hosts().unwrap();
-    let cache = |text: &str| SnapshotCache::new(&paths.blocklists_dir(), key.clone(), text);
-    let prepared = cache(&hosts).load(&sources).unwrap().expect("warm hit");
+    let cache = |text: &str, lists: &[_]| {
+        SnapshotCache::new(&paths.blocklists_dir(), key.clone(), text, lists).unwrap()
+    };
+    let prepared = cache(&hosts, &sources)
+        .load(&sources)
+        .unwrap()
+        .expect("warm hit");
     let mut engine = RuleEngine::new();
     engine.publish_blocklist(prepared);
     let expected: Vec<_> = sources.iter().map(|(target, _)| target.name()).collect();
     assert_eq!(engine.matching_blocklists("common.test"), expected);
-    assert!(cache(&format!("{hosts}\n0.0.0.0 changed.test"))
+    assert!(cache(&format!("{hosts}\n0.0.0.0 changed.test"), &sources)
         .load(&sources)
         .unwrap()
         .is_none());
     sources.reverse();
-    assert!(cache(&hosts).load(&sources).unwrap().is_none());
+    assert!(cache(&hosts, &sources).load(&sources).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn dropping_the_waiter_does_not_let_a_second_save_overtake_the_first() {
+    let gate = Arc::new(tokio::sync::Mutex::new(()));
+    let (started, wait_started) = tokio::sync::oneshot::channel();
+    let (finish, wait_finish) = std::sync::mpsc::channel();
+    let save = super::spawn_snapshot_save(Arc::clone(&gate).lock_owned().await, move || {
+        started.send(()).unwrap();
+        wait_finish
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+    });
+    wait_started.await.unwrap();
+    drop(save);
+    assert!(gate.try_lock().is_err());
+    finish.send(()).unwrap();
+    drop(gate.lock().await);
 }

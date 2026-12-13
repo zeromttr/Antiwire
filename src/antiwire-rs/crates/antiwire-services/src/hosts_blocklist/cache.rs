@@ -47,8 +47,7 @@ pub(super) fn load_cache_into_builder(
         }
     };
     if let Some(snapshot) = snapshot {
-        use sha2::{Digest, Sha256};
-        snapshot.record(target, Sha256::digest(&content).into());
+        snapshot.record(&content);
     }
     let mut count = 0;
     for line in content.lines() {

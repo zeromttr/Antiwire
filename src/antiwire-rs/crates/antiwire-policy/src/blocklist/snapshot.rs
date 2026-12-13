@@ -16,12 +16,13 @@ use super::{
 };
 
 // An integer makes a file written with the opposite byte order a cache miss.
-const MAGIC: u64 = u64::from_le_bytes(*b"AWBL0001");
+const MAGIC: u64 = u64::from_le_bytes(*b"AWBL0002");
 
 #[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
 struct Header {
     magic: u64,
+    hint: [u8; 32],
     sources: [u8; 32],
     payload: [u8; 32],
     seed: u64,
@@ -115,12 +116,14 @@ impl PreparedBlocklist {
     pub fn write_snapshot(
         &self,
         mut out: impl Write,
+        hint: [u8; 32],
         sources: [u8; 32],
         key: &hmac::Key,
     ) -> io::Result<()> {
         let state = &self.0;
         let mut header = Header {
             magic: MAGIC,
+            hint,
             sources,
             payload: self.payload_hash()?,
             unique: count(state.unique_count)?,
@@ -143,24 +146,30 @@ impl PreparedBlocklist {
     }
 
     /// Decode directly into the final arrays. A stale source or incompatible
-    /// version returns no snapshot, so the caller can rebuild from text.
+    /// version returns no snapshot. Only compute the full source hash once
+    /// the version, cheap metadata hint, and authenticated header match.
     ///
     /// # Errors
     /// Rejects malformed, unauthenticated, truncated or extended files.
     pub fn read_snapshot(
         mut input: impl Read,
-        sources: [u8; 32],
+        hint: [u8; 32],
+        sources: impl FnOnce() -> io::Result<[u8; 32]>,
         key: &hmac::Key,
     ) -> io::Result<Option<Self>> {
         let mut header = Header::new_zeroed();
         input.read_exact(header.as_mut_bytes())?;
-        if header.magic != MAGIC || header.sources != sources {
+        if header.magic != MAGIC || header.hint != hint {
             return Ok(None);
         }
         let mut tag = [0; 32];
         input.read_exact(&mut tag)?;
         hmac::verify(key, header.as_bytes(), &tag).map_err(|_| invalid())?;
         header.validate()?;
+        // Metadata can reject a snapshot early, never authorize one.
+        if header.sources != sources()? {
+            return Ok(None);
+        }
 
         let filter = if header.unique == 0 {
             None
@@ -237,7 +246,7 @@ mod tests {
         builder
             .prepare()
             .unwrap()
-            .write_snapshot(&mut bytes, [1; 32], &key())
+            .write_snapshot(&mut bytes, [0; 32], [1; 32], &key())
             .unwrap();
         bytes
     }
@@ -251,7 +260,7 @@ mod tests {
         builder.add_from_list("second", "zip");
         builder.add_domain("untagged.example");
         let bytes = encode(builder);
-        let loaded = PreparedBlocklist::read_snapshot(&*bytes, [1; 32], &key())
+        let loaded = PreparedBlocklist::read_snapshot(&*bytes, [0; 32], || Ok([1; 32]), &key())
             .unwrap()
             .unwrap();
         let mut engine = RuleEngine::new();
@@ -276,7 +285,7 @@ mod tests {
                 builder.add_domain(&format!("d{i}.test"));
             }
             let bytes = encode(builder);
-            let loaded = PreparedBlocklist::read_snapshot(&*bytes, [1; 32], &key())
+            let loaded = PreparedBlocklist::read_snapshot(&*bytes, [0; 32], || Ok([1; 32]), &key())
                 .unwrap()
                 .unwrap();
             assert_eq!(loaded.unique_count(), n);
@@ -291,12 +300,17 @@ mod tests {
         let mut builder = BlocklistBuilder::new(1);
         builder.add_from_list("test", "one.example");
         let mut bytes = encode(builder);
-        let decode = |data: &[u8]| PreparedBlocklist::read_snapshot(data, [1; 32], &key());
-        assert!(PreparedBlocklist::read_snapshot(&*bytes, [2; 32], &key())
-            .unwrap()
-            .is_none());
+        let decode =
+            |data: &[u8]| PreparedBlocklist::read_snapshot(data, [0; 32], || Ok([1; 32]), &key());
+        assert!(
+            PreparedBlocklist::read_snapshot(&*bytes, [0; 32], || Ok([2; 32]), &key())
+                .unwrap()
+                .is_none()
+        );
         let wrong = hmac::Key::new(hmac::HMAC_SHA256, &[8; 32]);
-        assert!(PreparedBlocklist::read_snapshot(&*bytes, [1; 32], &wrong).is_err());
+        assert!(
+            PreparedBlocklist::read_snapshot(&*bytes, [0; 32], || Ok([1; 32]), &wrong).is_err()
+        );
         for i in 0..bytes.len() {
             assert!(decode(&bytes[..i]).is_err());
             bytes[i] ^= 1;
@@ -308,6 +322,25 @@ mod tests {
         }
         bytes.push(0);
         assert!(decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn stale_hint_or_invalid_header_skips_source_reads() {
+        let mut bytes = encode(BlocklistBuilder::new(0));
+        let unexpected = || panic!("should not hash source files");
+        assert!(
+            PreparedBlocklist::read_snapshot(&*bytes, [9; 32], unexpected, &key())
+                .unwrap()
+                .is_none()
+        );
+        bytes[size_of::<Header>()] ^= 1;
+        assert!(PreparedBlocklist::read_snapshot(&*bytes, [0; 32], unexpected, &key()).is_err());
+        bytes[0] ^= 1;
+        assert!(
+            PreparedBlocklist::read_snapshot(&*bytes, [0; 32], unexpected, &key())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

@@ -49,22 +49,20 @@ pub fn write_private_stream<T>(
     {
         fs::create_dir_all(parent)?;
     }
-    let staging = target.with_file_name(format!(
-        "{}.{}.tmp",
-        file_name.to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&staging);
-
+    // Only the writer that successfully created a staging file may remove it.
+    // Several blocking tasks in the same process can be writing the same target.
+    let nonce = getrandom::u64().map_err(|error| io::Error::other(error.to_string()))?;
+    let staging =
+        target.with_file_name(format!("{}.{nonce:016x}.tmp", file_name.to_string_lossy()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staging)?;
     let published = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&staging)?;
         let restricted = restrict(&staging, &file)?;
         write(&mut file)?;
         file.sync_all()?;
@@ -137,6 +135,25 @@ mod tests {
 
         assert_eq!(error.to_string(), "denied");
         assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn overlapping_writes_do_not_replace_each_others_staging_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("snapshot");
+        write_private_stream(
+            &target,
+            |_, _| Ok(()),
+            |outer| {
+                outer.write_all(b"first")?;
+                write_private_file(&target, b"inner", |_, _| Ok(()))?;
+                assert_eq!(fs::read(&target)?, b"inner");
+                outer.write_all(b" complete")
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"first complete");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 

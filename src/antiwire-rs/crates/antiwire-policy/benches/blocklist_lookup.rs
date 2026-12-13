@@ -318,10 +318,12 @@ fn measure_snapshot_memory() {
     let (prepared, _, live, peak) = measure_build(|| prepare_named_candidate(1, 1_000_000, false));
     println!("snapshot build live_bytes={live} peak_bytes={peak}");
     let mut bytes = Vec::new();
-    prepared.write_snapshot(&mut bytes, [0; 32], &key).unwrap();
+    prepared
+        .write_snapshot(&mut bytes, [0; 32], [0; 32], &key)
+        .unwrap();
     drop(prepared);
     let (loaded, _, live, peak) = measure_build(|| {
-        PreparedBlocklist::read_snapshot(bytes.as_slice(), [0; 32], &key)
+        PreparedBlocklist::read_snapshot(bytes.as_slice(), [0; 32], || Ok([0; 32]), &key)
             .unwrap()
             .unwrap()
     });

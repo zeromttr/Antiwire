@@ -516,6 +516,7 @@ dependencies = [
 name = "antiwire-secrets"
 version = "0.1.2-beta.3"
 dependencies = [
+ "getrandom 0.4.3",
  "libc",
  "tempfile",
  "thiserror 2.0.21",

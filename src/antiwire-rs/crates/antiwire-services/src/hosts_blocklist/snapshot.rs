@@ -12,38 +12,55 @@ use tracing::warn;
 
 pub(super) const FILE_NAME: &str = "prepared.bin";
 
-#[derive(Clone)]
 pub(super) struct SnapshotCache {
     path: PathBuf,
     key: hmac::Key,
+    hint: [u8; 32],
     sources: Sha256,
 }
 
 impl SnapshotCache {
-    pub(super) fn new(dir: &Path, key: hmac::Key, hosts: &str) -> Self {
+    pub(super) fn new(
+        dir: &Path,
+        key: hmac::Key,
+        hosts: &str,
+        caches: &[(SyncTarget, PathBuf)],
+    ) -> Option<Self> {
         let mut sources = Sha256::new();
         // Invalidate on upgrade, including changes to catalog exclusions and pins.
         sources.update(Sha256::digest(env!("CARGO_PKG_VERSION")));
         sources.update(Sha256::digest(hosts));
-        Self {
+        // A missing source is an ordinary repair case, not a snapshot error.
+        // This hint only avoids a full read on an obvious miss. Never rely on
+        // timestamps or lengths to accept content, even on coarse filesystems.
+        for (target, path) in caches {
+            let meta = path.symlink_metadata().ok()?;
+            for field in [target.name(), target.cache_filename()] {
+                sources.update(field.len().to_le_bytes());
+                sources.update(field);
+            }
+            sources.update(meta.len().to_le_bytes());
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .unwrap_or_default();
+            sources.update(modified.as_nanos().to_le_bytes());
+        }
+        Some(Self {
             path: dir.join(FILE_NAME),
             key,
+            hint: sources.clone().finalize().into(),
             sources,
-        }
+        })
     }
 
-    // Every field is framed. List order matters for attribution, even when two
-    // lists have identical contents or share a custom display name.
-    pub(super) fn record(&mut self, target: &SyncTarget, digest: [u8; 32]) {
-        for field in [target.name(), target.cache_filename()] {
-            self.sources.update(field.len().to_le_bytes());
-            self.sources.update(field);
-        }
-        self.sources.update(digest);
+    pub(super) fn record(&mut self, content: &str) {
+        self.sources.update(Sha256::digest(content));
     }
 
     pub(super) fn load(
-        mut self,
+        &self,
         caches: &[(SyncTarget, PathBuf)],
     ) -> io::Result<Option<PreparedBlocklist>> {
         let file = match open_regular(&self.path) {
@@ -51,18 +68,20 @@ impl SnapshotCache {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        for (target, path) in caches {
-            let mut source = open_regular(path)?;
-            let mut hash = Sha256::new();
-            let len = io::copy(&mut source, &mut hash)?;
-            check_size(len)?;
-            self.record(target, hash.finalize().into());
+        let digest = || {
+            let mut sources = self.sources.clone();
+            for (_, path) in caches {
+                let mut source = open_regular(path)?;
+                let mut hash = Sha256::new();
+                check_size(io::copy(&mut source, &mut hash)?)?;
+                sources.update(hash.finalize());
+            }
+            Ok(sources.finalize().into())
+        };
+        match PreparedBlocklist::read_snapshot(BufReader::new(file), self.hint, digest, &self.key) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result,
         }
-        PreparedBlocklist::read_snapshot(
-            BufReader::new(file),
-            self.sources.finalize().into(),
-            &self.key,
-        )
     }
 
     pub(super) fn save(self, prepared: &PreparedBlocklist) {
@@ -71,7 +90,12 @@ impl SnapshotCache {
             |path, _| antiwire_secrets::restrict_to_owner_and_admins(path),
             |file| {
                 let mut writer = BufWriter::new(file);
-                prepared.write_snapshot(&mut writer, self.sources.finalize().into(), &self.key)?;
+                prepared.write_snapshot(
+                    &mut writer,
+                    self.hint,
+                    self.sources.finalize().into(),
+                    &self.key,
+                )?;
                 writer.flush()
             },
         );
@@ -105,6 +129,19 @@ fn open_regular(path: &Path) -> io::Result<io::Take<File>> {
                 io::ErrorKind::InvalidData,
                 "expected a regular cache file",
             ));
+        }
+        // A non-symlink reparse point can still report itself as a file.
+        // https://learn.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected cache reparse point",
+                ));
+            }
         }
         check_size(meta.len())
     };

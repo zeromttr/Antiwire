@@ -52,13 +52,20 @@ struct Inner {
     fetcher: Arc<dyn HostsFetcher>,
     snapshot_key: Option<ring::hmac::Key>,
     /// Orders rebuilds, so the last one published reflects the last settings.
-    rebuild_gate: Mutex<()>,
+    rebuild_gate: Arc<Mutex<()>>,
     syncs: SyncRunner,
     tasks: BackgroundTasks,
     initial_load_done: AtomicBool,
     /// Selected caches that exist but could not be read on the last rebuild.
     /// Repair syncs treat them as missing.
     unusable_caches: parking_lot::Mutex<HashSet<PathBuf>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reload {
+    Cached,
+    Downloaded,
+    HashedRefresh,
 }
 
 /// Which syncs a scheduler tick should start, worked out off the runtime
@@ -90,7 +97,7 @@ impl HostsBlocklistService {
                 blocklist,
                 fetcher,
                 snapshot_key: context.store.blocklist_snapshot_key(),
-                rebuild_gate: Mutex::new(()),
+                rebuild_gate: Arc::new(Mutex::new(())),
                 syncs: SyncRunner::new(
                     FailurePolicy {
                         kind: AlertKind::HostsSyncFailed,
@@ -262,7 +269,7 @@ impl Inner {
     /// Rebuilds from the cache, and downloads what is missing in the
     /// background. Returns whether a download was needed.
     async fn reload_or_trigger_sync(self: Arc<Self>) -> Result<bool, String> {
-        let needs_sync = match self.reload_from_cache(true).await {
+        let needs_sync = match self.reload_from_cache(Reload::Cached).await {
             Ok(needs_sync) => needs_sync,
             Err(error) => {
                 self.blocklist.clear_boot_gate();
@@ -329,9 +336,15 @@ impl Inner {
             );
         }
         let mut failures = Vec::new();
+        let mut reload = Reload::Cached;
         for outcome in self.fetcher.fetch(&items).await {
             match outcome.result {
-                Ok(_) => info!(name = %outcome.name, "blocklist synced"),
+                Ok(changed) => {
+                    if changed {
+                        reload = Reload::Downloaded;
+                    }
+                    info!(name = %outcome.name, "blocklist synced");
+                }
                 Err(error) => {
                     warn!(name = %outcome.name, %error, "blocklist download failed");
                     failures.push(format!("{} ({error})", outcome.name));
@@ -339,7 +352,7 @@ impl Inner {
             }
         }
 
-        self.reload_from_cache(true).await?;
+        self.reload_from_cache(reload).await?;
         if failures.len() < targets.len() {
             let settings = self.settings.clone();
             tokio::task::spawn_blocking(move || {
@@ -400,7 +413,7 @@ impl Inner {
                     }
                 }
                 if downloaded {
-                    inner.reload_from_cache(false).await?;
+                    inner.reload_from_cache(Reload::HashedRefresh).await?;
                 }
                 Ok(())
             })
@@ -419,10 +432,11 @@ impl Inner {
     /// The settings are read under `rebuild_gate`, never taken from the
     /// caller: a refresh that started before the user disabled or changed
     /// the lists must not republish the lists it started with.
-    async fn reload_from_cache(&self, prune_orphans: bool) -> Result<bool, String> {
-        let _rebuild = self.rebuild_gate.lock().await;
+    async fn reload_from_cache(&self, reload: Reload) -> Result<bool, String> {
+        let rebuild = Arc::clone(&self.rebuild_gate).lock_owned().await;
         let settings = self.settings.current();
         let enabled = settings.hosts_blocklist_enabled;
+        let prune_orphans = reload != Reload::HashedRefresh;
         let targets = if enabled {
             targets(&settings, prune_orphans)
         } else {
@@ -447,11 +461,11 @@ impl Inner {
                 prune_orphan_cache_files(&blocklists_dir, &keep);
             }
             let hosts = system_hosts();
-            let mut pending = key
-                .zip(hosts.as_deref())
-                .map(|(key, hosts)| snapshot::SnapshotCache::new(&blocklists_dir, key, hosts));
-            if let Some(cache) = &pending {
-                match cache.clone().load(&caches) {
+            let mut pending = key.zip(hosts.as_deref()).and_then(|(key, hosts)| {
+                snapshot::SnapshotCache::new(&blocklists_dir, key, hosts, &caches)
+            });
+            if let (Reload::Cached, Some(cache)) = (reload, &pending) {
+                match cache.load(&caches) {
                     Ok(Some(prepared)) => {
                         info!("loaded authenticated blocklist snapshot");
                         return Ok((prepared, false, HashSet::new(), None));
@@ -504,7 +518,8 @@ impl Inner {
             self.blocklist.clear_boot_gate();
             // Publish before disk I/O. The rebuild gate still orders replacements.
             if let Some(cache) = pending {
-                if let Err(error) = tokio::task::spawn_blocking(move || cache.save(&prepared)).await
+                if let Err(error) =
+                    spawn_snapshot_save(rebuild, move || cache.save(&prepared)).await
                 {
                     warn!(%error, "blocklist snapshot write did not finish");
                 }
@@ -532,7 +547,19 @@ impl Inner {
     }
 }
 
-/// The lists `settings` select.
+/// A cancelled caller drops its join handle, but an active blocking write
+/// keeps running. Keep the publication order until the file is in place.
+fn spawn_snapshot_save(
+    rebuild: tokio::sync::OwnedMutexGuard<()>,
+    save: impl FnOnce() + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    tokio::task::spawn_blocking(move || {
+        save();
+        drop(rebuild);
+    })
+}
+
+/// The lists settings select.
 fn targets(settings: &DaemonSetting, warn_unknown: bool) -> Vec<SyncTarget> {
     if warn_unknown {
         for list in settings
