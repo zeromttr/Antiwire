@@ -18,7 +18,8 @@ use antiwire_aibackend::{RetryPolicy, TypeSafeClient};
 
 pub use antiwire_aibackend::Error as BackendError;
 pub use classify::{
-    AdvancedAssessment, DomainAssessment, DomainUse, NoulPrompt, ADVANCED_NOULS, DOMAIN_NOULS,
+    is_valid_classifier_domain, AdvancedAssessment, DomainAssessment, DomainUse, NoulPrompt,
+    ADVANCED_NOULS, DOMAIN_NOULS,
 };
 pub use evidence::RegistrationEvidence;
 

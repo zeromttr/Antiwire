@@ -37,10 +37,9 @@ pub(super) enum Blocked {
 
 /// What the gates decide from memory alone.
 pub(super) enum GatesLocal {
-    /// Every gate lets the query through. `ai_decided` is set when a saved AI
-    /// decision allows the name, so its answer needs no classifying afterwards.
+    /// Whether an eligible cached reply should be classified after sending.
     Pass {
-        ai_decided: bool,
+        learn: bool,
     },
     Block(Blocked),
     /// A gate has to wait for the store, the classifier or a registry: the
@@ -63,8 +62,7 @@ where
             AiLocal::Block(evaluation) => GatesLocal::Block(Blocked::Ai(evaluation)),
             AiLocal::Pending => GatesLocal::Pending,
             _ if new_domain == NewDomainVerdict::Pending => GatesLocal::Pending,
-            AiLocal::Decided => GatesLocal::Pass { ai_decided: true },
-            AiLocal::Clear => GatesLocal::Pass { ai_decided: false },
+            AiLocal::Pass { learn } => GatesLocal::Pass { learn },
         }
     }
 
@@ -102,7 +100,7 @@ where
         if prepared.explicit_allow {
             return None;
         }
-        let ai = self.ai_for(&prepared.cache_key.domain);
+        let ai = self.ai_for(prepared);
         let guard = self.new_domains.as_ref();
         if ai.is_none() && guard.is_none() {
             return None;

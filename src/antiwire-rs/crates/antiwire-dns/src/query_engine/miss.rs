@@ -11,7 +11,6 @@ use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
 use tracing::{debug, info, warn};
 
-use super::ai::answer_is_ai_eligible;
 use super::request::PreparedQuery;
 use super::response::{prepare_cached_message, prepare_uncached_message, PreparedResponse};
 use super::QueryEngine;
@@ -55,13 +54,13 @@ where
         {
             return prepare_uncached_message(block, post_ai);
         }
-        let post_ai = self.post_work_for_domain_key(&prepared.cache_key.domain);
+        let learn = self.ai_for(&prepared).is_some();
         match self
             .resolve_miss_entry(request, context, &prepared, enqueued_at)
             .await
         {
             Some(entry) => {
-                let post_ai = post_ai.filter(|_| answer_is_ai_eligible(&entry));
+                let post_ai = prepared.post_work_for_answer(&entry, learn);
                 // The serve reads the clock here, after the upstream wait.
                 let served = self.serve(
                     context.map(QueryClient::scanned_here),

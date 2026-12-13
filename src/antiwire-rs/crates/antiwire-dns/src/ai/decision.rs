@@ -13,7 +13,9 @@ use time::OffsetDateTime;
 /// [`antiwire_store::normalize_domain_key`], so equivalent names share one row.
 #[must_use]
 pub fn canonical_ai_key(domain: &str) -> Option<String> {
-    antiwire_store::normalize_domain_key(domain).ok()
+    antiwire_store::normalize_domain_key(domain)
+        .ok()
+        .map(std::borrow::Cow::into_owned)
 }
 
 /// Whether a new classification waits on the lookup (`proactive`) or runs

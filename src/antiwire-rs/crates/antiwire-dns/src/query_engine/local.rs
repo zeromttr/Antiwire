@@ -152,8 +152,8 @@ where
         // was enabled, could bypass their block. The sync fast path stays free
         // of DB/network I/O: what memory decides is applied here, and only a
         // query a gate has to wait for moves to the async path.
-        let ai_decided = match self.gates_local(&prepared) {
-            GatesLocal::Pass { ai_decided } => ai_decided,
+        let learn = match self.gates_local(&prepared) {
+            GatesLocal::Pass { learn } => learn,
             GatesLocal::Block(blocked) => {
                 // The gate has just decided about the domain, so its block
                 // carries no post-response work.
@@ -182,11 +182,7 @@ where
             CacheProbe::Miss => return self.miss_outcome(request, prepared, None, client),
         };
         let domain = &prepared.cache_key.domain;
-        let post_ai = if ai_decided {
-            None
-        } else {
-            self.post_work_for_answer(domain, &answer)
-        };
+        let post_ai = prepared.post_work_for_answer(&answer, learn);
         CoreSyncOutcome::Cached(self.serve(client, domain, answer), post_ai)
     }
 
@@ -260,7 +256,8 @@ where
         let key = &prepared.cache_key;
         match stale {
             Some(stale) => {
-                let post_ai = self.post_work_for_answer(&key.domain, &stale);
+                let post_ai =
+                    prepared.post_work_for_answer(&stale, self.ai_for(prepared).is_some());
                 CoreSyncOutcome::Cached(self.serve(client, &key.domain, stale), post_ai)
             }
             None => CoreSyncOutcome::Response(
@@ -378,9 +375,8 @@ where
         prepared: &PreparedQuery,
         source: Option<DomainBlockSource>,
     ) -> Option<PostResponseWork> {
-        (source == Some(DomainBlockSource::Blocklist))
-            .then(|| self.post_work_for_domain_key(&prepared.cache_key.domain))
-            .flatten()
+        (source == Some(DomainBlockSource::Blocklist) && self.ai_for(prepared).is_some())
+            .then(|| prepared.post_work())
     }
 
     /// Settles an asynchronous gate's decision against policy as it stands

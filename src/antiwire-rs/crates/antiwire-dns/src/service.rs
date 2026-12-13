@@ -284,13 +284,9 @@ where
     let client = QueryClient { context, scans };
     let prepared = engine.try_handle_parsed_sync(request, Some(client))?;
     Ok(prepared.map(|prepared| {
-        encode_prepared(
-            request,
-            questions,
-            context.transport,
-            prepared,
-            engine.ai_coordinator(),
-        )
+        encode_prepared(request, questions, context.transport, prepared, || {
+            engine.ai_coordinator()
+        })
     }))
 }
 
@@ -342,13 +338,9 @@ where
         let prepared = engine
             .handle_parsed_miss(&request, Some(context), query, context.received_at)
             .await;
-        encode_prepared(
-            &request,
-            questions,
-            context.transport,
-            prepared,
-            engine.ai_coordinator(),
-        )
+        encode_prepared(&request, questions, context.transport, prepared, || {
+            engine.ai_coordinator()
+        })
     })
     .await;
     answered.unwrap_or_else(|| servfail(&request, questions, context.transport))
@@ -393,9 +385,13 @@ fn encode_prepared(
     questions: Questions<'_>,
     transport: Transport,
     mut prepared: PreparedResponse,
-    ai: Option<Arc<AiCoordinator>>,
+    ai: impl FnOnce() -> Option<Arc<AiCoordinator>>,
 ) -> Reply {
-    let receipt = Receipt(ai.zip(prepared.take_post_ai()));
+    let receipt = Receipt(
+        prepared
+            .take_post_ai()
+            .and_then(|work| ai().map(|ai| (ai, work))),
+    );
 
     // The OPT record is the one small copy left on a cache hit: the advertised
     // payload size must become the client's, and an OPT with no options clones
@@ -704,13 +700,22 @@ mod tests {
     fn reply_for(name: &str, prepared: PreparedResponse, ai: &Arc<AiCoordinator>) -> Reply {
         let wire = encode_message(&query_message(0x1234, name)).expect("encode query");
         let (request, questions) = parse(&wire).expect("parse query");
-        encode_prepared(
-            &request,
-            questions,
-            Transport::Udp,
-            prepared,
-            Some(Arc::clone(ai)),
-        )
+        encode_prepared(&request, questions, Transport::Udp, prepared, || {
+            Some(Arc::clone(ai))
+        })
+    }
+
+    #[test]
+    fn reply_without_learning_skips_coordinator_lookup() {
+        let wire = encode_message(&query_message(7, "plain.example.")).expect("encode query");
+        let (request, questions) = parse(&wire).expect("parse query");
+        let prepared =
+            prepare_uncached_message(crate::messages::build_servfail_response(&request), None);
+        let reply = encode_prepared(&request, questions, Transport::Udp, prepared, || {
+            panic!("no AI work to submit")
+        });
+        let decoded = Message::from_vec(reply.bytes()).expect("decode reply");
+        assert_eq!(decoded.metadata.response_code, ResponseCode::ServFail);
     }
 
     fn response_with_work(name: &str, answer_count: usize) -> PreparedResponse {

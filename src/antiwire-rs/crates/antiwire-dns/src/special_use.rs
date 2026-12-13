@@ -58,7 +58,7 @@ const RESOLVER_NAME: &[u8] = b"Antiwire Resolver";
 
 /// How a special-use name should be answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SpecialUseKind {
+enum SpecialUseKind {
     Localhost,
     /// The reverse name of an address the resolver listens on.
     ResolverAddress,
@@ -69,6 +69,21 @@ pub(crate) enum SpecialUseKind {
     EmptyZoneApex,
     /// Any name in a zone of [`NODATA_ZONES`]: NOERROR with no answer.
     NoData,
+}
+
+/// A reverse lookup already built the zone name needed for the authority SOA.
+pub(crate) struct SpecialUse {
+    kind: SpecialUseKind,
+    reverse_zone: Option<Name>,
+}
+
+impl SpecialUse {
+    fn new(kind: SpecialUseKind) -> Self {
+        Self {
+            kind,
+            reverse_zone: None,
+        }
+    }
 }
 
 /// Classifies `normalized_domain` without touching the client message.
@@ -84,7 +99,7 @@ pub(crate) enum SpecialUseKind {
 pub(crate) fn classify_special_use_with(
     normalized_domain: &str,
     answer_local_names: bool,
-) -> Option<SpecialUseKind> {
+) -> Option<SpecialUse> {
     let domain = normalized_domain
         .strip_suffix('.')
         .unwrap_or(normalized_domain);
@@ -92,36 +107,32 @@ pub(crate) fn classify_special_use_with(
         return None;
     }
     if is_localhost(domain) {
-        return Some(SpecialUseKind::Localhost);
+        return Some(SpecialUse::new(SpecialUseKind::Localhost));
     }
     if RESOLVER_ADDRESS_PTRS
         .iter()
         .any(|ptr| domain.eq_ignore_ascii_case(ptr))
     {
-        return Some(SpecialUseKind::ResolverAddress);
+        return Some(SpecialUse::new(SpecialUseKind::ResolverAddress));
     }
     if is_reverse_loopback(domain) {
-        return Some(SpecialUseKind::ReverseLoopback);
+        return Some(SpecialUse::new(SpecialUseKind::ReverseLoopback));
     }
     if nodata_zone(domain).is_some() {
-        return Some(SpecialUseKind::NoData);
+        return Some(SpecialUse::new(SpecialUseKind::NoData));
     }
     if is_reserved_nxdomain(domain, answer_local_names) {
         // `home.arpa` is a locally-served zone, not a guaranteed-missing name:
         // its apex is NODATA, and only names below it are NXDOMAIN.
-        return Some(if domain.eq_ignore_ascii_case("home.arpa") {
-            SpecialUseKind::EmptyZoneApex
-        } else {
-            SpecialUseKind::NxDomain
-        });
+        return Some(SpecialUse::new(
+            if domain.eq_ignore_ascii_case("home.arpa") {
+                SpecialUseKind::EmptyZoneApex
+            } else {
+                SpecialUseKind::NxDomain
+            },
+        ));
     }
-    if let Some((position, _)) = locally_served_reverse_zone(domain) {
-        return Some(match position {
-            ZonePosition::Apex => SpecialUseKind::EmptyZoneApex,
-            ZonePosition::Below => SpecialUseKind::NxDomain,
-        });
-    }
-    None
+    locally_served_reverse_zone(domain)
 }
 
 /// Builds the local authoritative response for a classified special-use query.
@@ -130,9 +141,10 @@ pub(crate) fn synthesize_special_use(
     metadata: &Metadata,
     question: &Query,
     edns: Option<&Edns>,
-    kind: SpecialUseKind,
+    special: SpecialUse,
     qtype: RecordType,
 ) -> Message {
+    let SpecialUse { kind, reverse_zone } = special;
     let mut response = match kind {
         SpecialUseKind::Localhost => synthesize_localhost_response(metadata, question, edns, qtype),
         SpecialUseKind::ResolverAddress => {
@@ -150,32 +162,29 @@ pub(crate) fn synthesize_special_use(
     // A synthesized negative must carry an SOA so the client can negative-cache
     // it (RFC 2308 §5) instead of retrying the name on every query.
     if response.answers.is_empty() {
-        response.add_authority(negative_soa(question.name(), kind));
+        let zone = reverse_zone.unwrap_or_else(|| negative_soa_zone(question.name(), kind));
+        response.add_authority(crate::messages::synthetic_soa(zone, SUDN_NEGATIVE_TTL));
     }
     response
 }
 
-/// SOA for the zone a synthesized negative belongs to.
-fn negative_soa(name: &Name, kind: SpecialUseKind) -> Record {
-    crate::messages::synthetic_soa(negative_soa_zone(&name.to_utf8(), kind), SUDN_NEGATIVE_TTL)
-}
-
-fn negative_soa_zone(domain: &str, kind: SpecialUseKind) -> Name {
-    let domain = domain.trim_end_matches('.');
+fn negative_soa_zone(name: &Name, kind: SpecialUseKind) -> Name {
     let zone = match kind {
         SpecialUseKind::Localhost => name_from_str("localhost"),
         SpecialUseKind::ResolverAddress | SpecialUseKind::ReverseLoopback => {
-            if is_at_or_below(domain, "ip6.arpa") {
-                name_from_str(domain)
+            if is_at_or_below(name.to_utf8().trim_end_matches('.'), "ip6.arpa") {
+                Some(name.clone())
             } else {
                 name_from_str("127.in-addr.arpa")
             }
         }
-        SpecialUseKind::EmptyZoneApex => name_from_str(domain),
-        SpecialUseKind::NoData => nodata_zone(domain).and_then(name_from_str),
-        SpecialUseKind::NxDomain => reserved_nxdomain_zone(domain)
-            .and_then(name_from_str)
-            .or_else(|| locally_served_reverse_zone(domain).map(|(_, zone)| zone)),
+        SpecialUseKind::EmptyZoneApex => Some(name.clone()),
+        SpecialUseKind::NoData => {
+            nodata_zone(name.to_utf8().trim_end_matches('.')).and_then(name_from_str)
+        }
+        SpecialUseKind::NxDomain => {
+            reserved_nxdomain_zone(name.to_utf8().trim_end_matches('.')).and_then(name_from_str)
+        }
     };
     zone.unwrap_or_else(Name::root)
 }
@@ -191,8 +200,8 @@ fn name_from_str(domain: &str) -> Option<Name> {
 /// [`classify_special_use_with`] with `.local` answered locally, the default.
 #[cfg(test)]
 #[must_use]
-pub(crate) fn classify_special_use(normalized_domain: &str) -> Option<SpecialUseKind> {
-    classify_special_use_with(normalized_domain, true)
+fn classify_special_use(normalized_domain: &str) -> Option<SpecialUseKind> {
+    classify_special_use_with(normalized_domain, true).map(|special| special.kind)
 }
 
 /// Matches and locally synthesizes responses for RFC 6761 / RFC 8375 special-use names.
@@ -206,7 +215,7 @@ pub(crate) fn match_special_use_domain(
     normalized_domain: &str,
     qtype: RecordType,
 ) -> Option<Message> {
-    let kind = classify_special_use(normalized_domain)?;
+    let kind = classify_special_use_with(normalized_domain, true)?;
     let question = query.queries.first()?;
     Some(synthesize_special_use(
         &query.metadata,
@@ -269,21 +278,11 @@ fn nodata_zone(domain: &str) -> Option<&'static str> {
         .find(|zone| is_at_or_below(domain, zone))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ZonePosition {
-    Apex,
-    Below,
-}
-
 /// RFC 6303 §4 and RFC 7793 reverse zones a recursive resolver serves itself.
 ///
 /// The loopback zones are handled separately by [`is_reverse_loopback`] because
-/// a real PTR name gets a PTR answer; everything here is an empty zone, and the
-/// returned [`ZonePosition`] tells the caller whether the query is the apex.
-///
-/// The zone apex travels with the position so a synthesized negative can carry
-/// an SOA owned by the right zone.
-fn locally_served_reverse_zone(domain: &str) -> Option<(ZonePosition, Name)> {
+/// a real PTR name gets a PTR answer. Everything here is an empty zone.
+fn locally_served_reverse_zone(domain: &str) -> Option<SpecialUse> {
     if let Some(prefix) = labels_below(domain, "in-addr.arpa") {
         // Labels closest to the root first: `1.0.168.192.in-addr.arpa` →
         // [192, 168, 0, 1]. Non-numeric labels never match a served zone.
@@ -314,8 +313,7 @@ fn locally_served_reverse_zone(domain: &str) -> Option<(ZonePosition, Name)> {
         if !served {
             return None;
         }
-        let zone = reverse_zone_name(&labels, zone_labels, "in-addr.arpa", ReverseLabel::Octet)?;
-        return Some((zone_position(labels.len(), zone_labels), zone));
+        return reverse_zone_response(&labels, zone_labels, "in-addr.arpa", ReverseLabel::Octet);
     }
 
     if let Some(prefix) = labels_below(domain, "ip6.arpa") {
@@ -338,19 +336,10 @@ fn locally_served_reverse_zone(domain: &str) -> Option<(ZonePosition, Name)> {
         if !served {
             return None;
         }
-        let zone = reverse_zone_name(&labels, zone_labels, "ip6.arpa", ReverseLabel::Nibble)?;
-        return Some((zone_position(labels.len(), zone_labels), zone));
+        return reverse_zone_response(&labels, zone_labels, "ip6.arpa", ReverseLabel::Nibble);
     }
 
     None
-}
-
-fn zone_position(label_count: usize, zone_labels: usize) -> ZonePosition {
-    if label_count == zone_labels {
-        ZonePosition::Apex
-    } else {
-        ZonePosition::Below
-    }
 }
 
 /// How a reverse-zone label byte is written back into a name.
@@ -366,12 +355,16 @@ enum ReverseLabel {
 ///
 /// The labels are reversed back into DNS order, so octets `[192, 168, 0, 1]`
 /// with two zone labels yields `168.192.in-addr.arpa.`.
-fn reverse_zone_name(
+fn reverse_zone_response(
     labels: &[Option<u8>],
     zone_labels: usize,
     suffix: &str,
     form: ReverseLabel,
-) -> Option<Name> {
+) -> Option<SpecialUse> {
+    if labels.len() == zone_labels {
+        // The question itself owns the SOA, including its original spelling.
+        return Some(SpecialUse::new(SpecialUseKind::EmptyZoneApex));
+    }
     let mut name = String::new();
     for label in labels.get(..zone_labels)?.iter().rev() {
         let label = (*label)?;
@@ -383,7 +376,10 @@ fn reverse_zone_name(
     }
     name.push_str(suffix);
     name.push('.');
-    Name::from_ascii(name).ok()
+    Some(SpecialUse {
+        kind: SpecialUseKind::NxDomain,
+        reverse_zone: Some(Name::from_ascii(name).ok()?),
+    })
 }
 
 /// One lowercase hex digit label of an `ip6.arpa` name, or `None`.
@@ -695,35 +691,53 @@ mod tests {
     #[test]
     fn corp_local_is_special_use_only_while_local_names_are_answered() {
         assert_eq!(
-            classify_special_use_with("foo.corp.local", true),
+            classify_special_use("foo.corp.local"),
             Some(SpecialUseKind::NxDomain)
         );
-        assert_eq!(classify_special_use_with("foo.corp.local", false), None);
-        assert_eq!(classify_special_use_with("local", false), None);
+        assert!(classify_special_use_with("foo.corp.local", false).is_none());
+        assert!(classify_special_use_with("local", false).is_none());
         assert_eq!(
-            classify_special_use_with("x.invalid", false),
+            classify_special_use_with("x.invalid", false).map(|special| special.kind),
             Some(SpecialUseKind::NxDomain),
             "other reserved zones ignore the local-names setting"
         );
         assert_eq!(
-            classify_special_use_with("x.invalid", true),
+            classify_special_use("x.invalid"),
             Some(SpecialUseKind::NxDomain)
         );
     }
 
     #[test]
-    fn empty_zone_apex_is_nodata_and_below_is_nxdomain() {
-        let apex = make_query("168.192.in-addr.arpa.", RecordType::SOA);
-        let resp = match_special_use_domain(&apex, "168.192.in-addr.arpa", RecordType::SOA)
-            .expect("match");
-        assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
-        assert_eq!(resp.answers, []);
-        assert!(resp.metadata.authoritative);
+    fn reverse_apex_soa_preserves_the_question_name() {
+        let name = "D.F.IP6.ARPA.";
+        let query = make_query(name, RecordType::SOA);
+        let resp =
+            match_special_use_domain(&query, "d.f.ip6.arpa", RecordType::SOA).expect("match");
+        assert_eq!(resp.authorities[0].name.to_utf8(), name);
+    }
 
-        let ptr = make_query("1.1.168.192.in-addr.arpa.", RecordType::PTR);
-        let resp = match_special_use_domain(&ptr, "1.1.168.192.in-addr.arpa", RecordType::PTR)
-            .expect("match");
-        assert_eq!(resp.metadata.response_code, ResponseCode::NXDomain);
+    #[test]
+    fn empty_zone_apex_is_nodata_and_below_is_nxdomain() {
+        for (zone, below) in [
+            ("168.192.in-addr.arpa.", "1.1.168.192.in-addr.arpa."),
+            ("d.f.ip6.arpa.", "1.0.D.F.IP6.ARPA."),
+        ] {
+            for (name, qtype, code) in [
+                (zone, RecordType::SOA, ResponseCode::NoError),
+                (below, RecordType::PTR, ResponseCode::NXDomain),
+            ] {
+                let query = make_query(name, qtype);
+                let resp = match_special_use_domain(&query, name, qtype).expect("match");
+                assert_eq!(resp.metadata.response_code, code, "{name}");
+                assert_eq!(resp.answers, []);
+                assert!(resp.metadata.authoritative);
+                assert_eq!(resp.authorities.len(), 1);
+                let soa = &resp.authorities[0];
+                assert_eq!(soa.record_type(), RecordType::SOA);
+                assert_eq!(soa.name.to_utf8(), zone);
+                assert_eq!(soa.ttl, SUDN_NEGATIVE_TTL);
+            }
+        }
     }
 
     #[test]
@@ -875,7 +889,7 @@ mod tests {
             ("deep.below.resolver.arpa", RecordType::AAAA),
         ] {
             assert_eq!(
-                classify_special_use_with(name, false),
+                classify_special_use_with(name, false).map(|special| special.kind),
                 Some(SpecialUseKind::NoData),
                 "{name}"
             );
@@ -932,41 +946,21 @@ mod tests {
 
         let mut q = make_query("localhost.", RecordType::A);
         q.edns = Some(edns);
-        let kind = classify_special_use("localhost").expect("kind");
-        let resp = synthesize_special_use(
-            &q.metadata,
-            &q.queries[0],
-            q.edns.as_ref(),
-            kind,
-            RecordType::A,
-        );
+        let resp = match_special_use_domain(&q, "localhost", RecordType::A).expect("match");
         let echoed = resp.edns.as_ref().expect("client OPT is echoed");
         assert!(echoed.flags().dnssec_ok);
         assert_eq!(echoed.max_payload(), 1232);
 
         // RFC 6891: never hand an OPT to a client that sent none.
         let plain = make_query("localhost.", RecordType::A);
-        let resp = synthesize_special_use(
-            &plain.metadata,
-            &plain.queries[0],
-            plain.edns.as_ref(),
-            kind,
-            RecordType::A,
-        );
+        let resp = match_special_use_domain(&plain, "localhost", RecordType::A).expect("match");
         assert!(resp.edns.is_none());
     }
 
     #[test]
     fn synthesize_echoes_the_original_question() {
         let q = make_query("Foo.Localhost.", RecordType::A);
-        let kind = classify_special_use("foo.localhost").expect("kind");
-        let resp = synthesize_special_use(
-            &q.metadata,
-            &q.queries[0],
-            q.edns.as_ref(),
-            kind,
-            RecordType::A,
-        );
+        let resp = match_special_use_domain(&q, "foo.localhost", RecordType::A).expect("match");
         assert_eq!(resp.metadata.id, 0x1234);
         assert_eq!(resp.queries[0].name(), q.queries[0].name());
     }

@@ -236,13 +236,16 @@ impl DomainAssessment {
 
 pub(crate) fn normalize_domain(raw: &str) -> Result<String, Error> {
     let trimmed = raw.trim().trim_end_matches('.');
-    if trimmed.is_empty()
-        || trimmed.contains([' ', '\t', '/', '\\', ':', '@', '?', '#'])
-        || trimmed.split('.').any(|label| !valid_label(label))
-    {
+    if !is_valid_classifier_domain(trimmed) {
         return Err(Error::InvalidDomain);
     }
     Ok(trimmed.to_ascii_lowercase())
+}
+
+/// Checks a domain without a trailing dot for classification, without allocating.
+#[must_use]
+pub fn is_valid_classifier_domain(domain: &str) -> bool {
+    domain.split('.').all(valid_label)
 }
 
 fn valid_label(label: &str) -> bool {

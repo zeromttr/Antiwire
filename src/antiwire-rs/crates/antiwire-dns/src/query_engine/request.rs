@@ -1,6 +1,8 @@
 //! The engine's view of an incoming query: validation, and the parsed state a
 //! miss carries so it never re-parses or re-evaluates policy.
 
+use std::sync::OnceLock;
+
 use hickory_proto::op::{Edns, Message, OpCode, ResponseCode};
 use hickory_proto::rr::RecordType;
 
@@ -22,6 +24,16 @@ pub(crate) struct PreparedQuery {
     /// Explicit user allow rule matched: automatic AI blocking must not
     /// override it. Retained so AI integration never discards an allow.
     pub(super) explicit_allow: bool,
+    // Only the name's syntax is immutable across gate and upstream waits.
+    ai_domain_valid: OnceLock<bool>,
+}
+
+impl PreparedQuery {
+    pub(super) fn ai_domain_valid(&self) -> bool {
+        *self
+            .ai_domain_valid
+            .get_or_init(|| antiwire_ai::is_valid_classifier_domain(self.cache_key.domain.as_str()))
+    }
 }
 
 /// Rejects queries that are not single-question standard queries: FORMERR for
@@ -63,6 +75,7 @@ pub(super) fn parse_query(request: &Message) -> Result<PreparedQuery> {
         cache_key,
         cache_eligible: request.edns.as_ref().is_none_or(cache_safe_edns),
         explicit_allow: false,
+        ai_domain_valid: OnceLock::new(),
     })
 }
 
