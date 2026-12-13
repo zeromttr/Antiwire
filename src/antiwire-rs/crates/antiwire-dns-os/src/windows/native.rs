@@ -221,7 +221,7 @@ pub fn apply_redirect(redirect_v6: bool, plan_json: &str) -> Option<AppliedRedir
     let mut failed = 0u32;
     if !redirect_v6 && plan.iter().any(|entry| entry.address_family == AF_IPV6) {
         if restore_entries(&plan, RestoreScope::Ipv6Only) {
-            plan.retain(|entry| entry.address_family != AF_IPV6);
+            plan.retain(keep_after_ipv6_restore);
         } else {
             // Keep the originals for another attempt on the next extension.
             failed += 1;
@@ -276,6 +276,12 @@ pub fn apply_redirect(redirect_v6: bool, plan_json: &str) -> Option<AppliedRedir
         snapshot: serialize_sorted(entries),
         coverage,
     })
+}
+
+/// A static `::1` restored from the original snapshot belongs to the user.
+/// Keep its identity so the final residual sweep won't reset it to DHCP.
+fn keep_after_ipv6_restore(entry: &AdapterDnsEntry) -> bool {
+    entry.address_family != AF_IPV6 || points_at_antiwire_loopback(entry)
 }
 
 fn serialize_sorted(entries: impl IntoIterator<Item = AdapterDnsEntry>) -> String {
@@ -1539,6 +1545,22 @@ mod tests {
         assert!(!points_at_antiwire_loopback(&entry(
             AF_IPV4, false, "8.8.8.8"
         )));
+    }
+
+    #[test]
+    fn ipv6_restore_keeps_user_loopback_protected_from_the_final_sweep() {
+        let mut plan = parse_restore_snapshot(r#"[
+            {"InterfaceAlias":"LAN","AddressFamily":2,"Dhcp":true,"Servers":[]},
+            {"InterfaceAlias":"LAN","AddressFamily":23,"Dhcp":false,"Servers":["2001:db8::53","::1"]},
+            {"InterfaceAlias":"Wi-Fi","AddressFamily":23,"Dhcp":true,"Servers":["::1"]},
+            {"InterfaceAlias":"VPN","AddressFamily":23,"Dhcp":false,"Servers":["2001:db8::1"]}
+        ]"#).unwrap();
+        plan.retain(keep_after_ipv6_restore);
+        let recorded = RecordedDns::from_entries(&plan);
+        assert!(recorded.contains("", "LAN", AF_IPV4));
+        assert!(recorded.contains("", "LAN", AF_IPV6));
+        assert!(!recorded.contains("", "Wi-Fi", AF_IPV6));
+        assert!(!recorded.contains("", "VPN", AF_IPV6));
     }
 
     #[test]

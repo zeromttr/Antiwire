@@ -436,21 +436,6 @@ fn encode_prepared(
     }
 }
 
-/// Hickory writes OPT last. Release its reserved bytes after the ordinary
-/// additional records, even when that section was itself truncated.
-struct Additionals<'a> {
-    records: &'a [Record],
-    max_size: u16,
-}
-
-impl EmitAndCount for Additionals<'_> {
-    fn emit(&mut self, encoder: &mut BinEncoder<'_>) -> Result<usize, ProtoError> {
-        let result = encoder.emit_all(self.records.iter());
-        encoder.set_max_size(self.max_size);
-        result
-    }
-}
-
 /// Encodes a reply with `metadata` as its header, capped at what the client
 /// can receive.
 ///
@@ -477,16 +462,15 @@ fn encode(
             .map_or_else(min_udp_payload_size, Edns::max_payload),
         Transport::Tcp => u16::MAX,
     };
-    let mut record_limit = max_size;
     if let (Transport::Udp, Some(opt)) = (transport, edns.as_mut()) {
         // RFC 6891 §7: even a truncated reply needs the OPT. Its root
         // name and fixed fields take 11 bytes, each option adds code and length.
-        record_limit -= 11;
+        let bare_opt_limit = max_size.saturating_sub(11);
         let with_options = opt
             .options()
             .options
             .iter()
-            .fold(record_limit, |limit, (_, option)| {
+            .fold(bare_opt_limit, |limit, (_, option)| {
                 limit.saturating_sub(4).saturating_sub(option.len())
             });
         let required = Header::LEN + questions.section.len();
@@ -495,30 +479,27 @@ fn encode(
             // would crowd out the question.
             opt.options_mut().options.clear();
             metadata.truncation = true;
-            if required > usize::from(record_limit) {
+            if required > usize::from(bare_opt_limit) {
                 questions = Questions {
                     section: &[],
                     count: 0,
                 };
             }
-        } else {
-            record_limit = with_options;
         }
     }
 
     let mut bytes = Vec::with_capacity(512);
     let emitted = {
         let mut encoder = BinEncoder::new(&mut bytes);
-        encoder.set_max_size(record_limit);
+        // Hickory reserves the encoded OPT size after emitting the questions.
+        // Pass the entire budget so the reservation is made exactly once.
+        encoder.set_max_size(max_size);
         let result = emit_message_parts(
             &metadata,
             &mut questions,
             &mut answers.iter(),
             &mut authorities.iter(),
-            &mut Additionals {
-                records: additionals,
-                max_size,
-            },
+            &mut additionals.iter(),
             edns.as_ref(),
             None,
             &mut encoder,
@@ -851,6 +832,76 @@ mod tests {
         // The advertised size is always the client's, so the encoder truncates
         // at exactly what the client said it can receive.
         assert_eq!(response.max_payload(), 1232);
+    }
+
+    #[test]
+    fn udp_reserves_opt_space_only_once() {
+        for (name, count, option_bytes) in
+            [("testing.example.", 28, 0), ("truncated.example.", 1, 230)]
+        {
+            let wire = encode_message(&query_message(7, name)).expect("query");
+            let (request, questions) = parse(&wire).expect("parse");
+            let records = response_with_work(name, count);
+            let mut opt = edns_with(true, 512);
+            if option_bytes > 0 {
+                opt.options_mut()
+                    .insert(hickory_proto::rr::rdata::opt::EdnsOption::Unknown(
+                        65_001,
+                        vec![0; option_bytes],
+                    ));
+            }
+            let bytes = encode(
+                questions,
+                Transport::Udp,
+                Metadata::response_from_request(&request.metadata),
+                records.answers(),
+                &[],
+                &[],
+                Some(opt.clone()),
+            );
+            assert!(bytes.len() <= 512);
+            let reply = Message::from_vec(&bytes).expect("decode");
+            assert!(!reply.metadata.truncation);
+            assert_eq!(reply.answers.len(), count);
+            assert_eq!(reply.edns.expect("OPT").options(), opt.options());
+        }
+    }
+
+    #[test]
+    fn udp_badvers_keeps_opt_when_questions_nearly_fill_the_packet() {
+        let mut request = Message::new(7, MessageType::Query, OpCode::Query);
+        for last in [45, 44] {
+            let name = format!(
+                "{}.{}.{}.{}.",
+                "a".repeat(63),
+                "b".repeat(63),
+                "c".repeat(63),
+                "d".repeat(last)
+            );
+            request.add_query(Question::query(
+                Name::from_ascii(name).expect("name"),
+                RecordType::A,
+            ));
+        }
+        let wire = encode_message(&request).expect("query");
+        let (_, questions) = parse(&wire).expect("parse");
+        assert_eq!(questions.section.len(), 485);
+        let mut metadata = Metadata::response_from_request(&request.metadata);
+        metadata.response_code = ResponseCode::BADVERS;
+        let bytes = encode(
+            questions,
+            Transport::Udp,
+            metadata,
+            &[],
+            &[],
+            &[],
+            Some(edns_with(true, 512)),
+        );
+        let reply = Message::from_vec(&bytes).expect("decode");
+        assert!(!reply.metadata.truncation);
+        assert_eq!(reply.queries, request.queries);
+        assert!(reply.edns.is_some());
+        assert_eq!(u16::from(reply.metadata.response_code), 16);
     }
 
     #[test]
