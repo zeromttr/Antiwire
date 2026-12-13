@@ -7,7 +7,7 @@
 //! first recovery attempt may start as soon as the tier goes down. Server
 //! choice inside a tier is Hickory's.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,6 +15,7 @@ use hickory_proto::op::{DnsRequest, DnsRequestOptions, Message, MessageType};
 use hickory_resolver::net::xfer::{DnsHandle, FirstAnswer};
 use hickory_resolver::net::{NetError, RetryDnsHandle};
 use hickory_resolver::{NameServerPool, PoolContext};
+use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tracing::{debug, info, warn};
 
@@ -88,7 +89,7 @@ impl Tier {
             label: Arc::from(label),
             handle: RetryDnsHandle::new(pool, retry_attempts),
             request_options,
-            health: TierHealth::new(),
+            health: TierHealth::default(),
             in_flight: Semaphore::new(MAX_IN_FLIGHT_PER_TIER),
             cold_start: (protocol != DnsProtocol::Udp).then(ColdStart::new),
             encrypted: matches!(
@@ -229,20 +230,29 @@ impl Tier {
 
     /// Applies one attempt's outcome, settling `recovery` if it held one.
     pub(super) fn record(&self, reach: Reach, recovery: Option<RecoveryClaim>) {
+        let mut state = self.health.state.lock();
+        let recovery_owner = recovery.is_some();
+        if let Some(mut claim) = recovery {
+            state.recovering = false;
+            claim.settled = true;
+        }
         match reach {
             Reach::Reached => {
                 if let Some(gate) = &self.cold_start {
                     gate.mark_ready();
                 }
-                if self.health.note_success() {
+                state.failures = 0;
+                if state.retry_at.take().is_some() {
+                    drop(state);
                     info!(tier = %self.label, "dns upstream tier recovered");
                 }
             }
             Reach::Unreachable => {
-                if self.health.note_failure(recovery.is_some()) {
+                if state.note_failure(recovery_owner) {
                     if let Some(gate) = &self.cold_start {
                         gate.rearm();
                     }
+                    drop(state);
                     warn!(
                         tier = %self.label,
                         "dns upstream tier is down; skipping it until a recovery attempt succeeds"
@@ -251,20 +261,22 @@ impl Tier {
             }
             Reach::NotSent => {}
         }
-        if let Some(mut claim) = recovery {
-            claim.settled = !matches!(reach, Reach::NotSent);
-        }
     }
 }
 
 /// Consecutive-failure tracking for one tier.
+#[derive(Default)]
 pub(super) struct TierHealth {
-    epoch: Instant,
-    failures: AtomicU32,
-    down: AtomicBool,
-    recovering: AtomicBool,
-    /// Earliest recovery attempt, in milliseconds since `epoch`.
-    retry_at_ms: AtomicU64,
+    state: Mutex<HealthState>,
+}
+
+#[derive(Default)]
+struct HealthState {
+    failures: u32,
+    /// None while up, otherwise the earliest recovery attempt.
+    retry_at: Option<Instant>,
+    /// Only the owner releases this, even if another attempt succeeds first.
+    recovering: bool,
 }
 
 /// Whether an exchange may use a tier.
@@ -276,119 +288,87 @@ pub(super) enum Admission {
 }
 
 impl TierHealth {
-    fn new() -> Self {
-        Self {
-            epoch: Instant::now(),
-            failures: AtomicU32::new(0),
-            down: AtomicBool::new(false),
-            recovering: AtomicBool::new(false),
-            retry_at_ms: AtomicU64::new(0),
-        }
-    }
-
     pub(super) fn is_down(&self) -> bool {
-        self.down.load(Ordering::Acquire)
+        self.state.lock().retry_at.is_some()
     }
 
     /// Whether the tier has failed since it last answered.
     pub(super) fn has_failed(&self) -> bool {
-        self.failures.load(Ordering::Acquire) > 0
+        self.state.lock().failures > 0
     }
 
     #[cfg(test)]
     pub(super) fn is_recovering(&self) -> bool {
-        self.recovering.load(Ordering::Acquire)
+        self.state.lock().recovering
     }
 
     #[cfg(test)]
     pub(super) fn consecutive_failures(&self) -> u32 {
-        self.failures.load(Ordering::Acquire)
-    }
-
-    fn now_ms(&self) -> u64 {
-        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+        self.state.lock().failures
     }
 
     /// True when [`Self::admit`] would skip this tier right now: it is down,
     /// and its next recovery attempt is either not due or already running.
     pub(super) fn skips_now(&self) -> bool {
-        self.is_down()
-            && (self.now_ms() < self.retry_at_ms.load(Ordering::Acquire)
-                || self.recovering.load(Ordering::Acquire))
+        self.state.lock().skips_now()
     }
 
     pub(super) fn admit(tier: &Arc<Tier>) -> Admission {
-        let health = &tier.health;
-        if !health.is_down() {
+        let mut state = tier.health.state.lock();
+        if state.retry_at.is_none() {
             return Admission::Up;
         }
-        if health.now_ms() < health.retry_at_ms.load(Ordering::Acquire) {
+        if state.skips_now() {
             return Admission::Skip;
         }
-        if health
-            .recovering
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Admission::Skip;
-        }
+        state.recovering = true;
         Admission::Recovery(RecoveryClaim {
             tier: Arc::clone(tier),
             settled: false,
         })
     }
 
-    /// Returns true when this success brought the tier back up.
-    fn note_success(&self) -> bool {
-        self.failures.store(0, Ordering::Release);
-        self.recovering.store(false, Ordering::Release);
-        self.down.swap(false, Ordering::AcqRel)
+    #[cfg(test)]
+    pub(super) fn force_down(&self) {
+        self.state.lock().retry_at = Some(Instant::now());
+    }
+}
+
+impl HealthState {
+    fn skips_now(&self) -> bool {
+        self.retry_at
+            .is_some_and(|at| self.recovering || Instant::now() < at)
     }
 
     /// Returns true when this failure took the tier down.
     ///
     /// While the tier is down only the recovery owner's failure counts; an
     /// attempt admitted before the tier went down says nothing new.
-    fn note_failure(&self, recovery_owner: bool) -> bool {
+    fn note_failure(&mut self, recovery_owner: bool) -> bool {
         let threshold = u32::try_from(DOH_ENDPOINT_FAILURE_THRESHOLD)
             .unwrap_or(3)
             .max(1);
-        if self.is_down() {
+        if self.retry_at.is_some() {
             if recovery_owner {
                 // Wait out the interval before the next recovery attempt.
-                self.schedule_retry();
-                self.recovering.store(false, Ordering::Release);
+                self.retry_at = Some(Instant::now() + DNS_UPSTREAM_RECOVERY_INTERVAL);
             }
             return false;
         }
-        let failures = self.failures.fetch_add(1, Ordering::AcqRel) + 1;
-        if failures < threshold {
+        self.failures += 1;
+        if self.failures < threshold {
             return false;
         }
         // The first recovery attempt may start at once; the interval only
         // spaces out attempts that keep failing.
-        self.retry_at_ms.store(0, Ordering::Release);
-        !self.down.swap(true, Ordering::AcqRel)
-    }
-
-    fn schedule_retry(&self) {
-        let interval = u64::try_from(DNS_UPSTREAM_RECOVERY_INTERVAL.as_millis()).unwrap_or(1_000);
-        self.retry_at_ms
-            .store(self.now_ms().saturating_add(interval), Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(super) fn force_down(&self) {
-        self.retry_at_ms.store(0, Ordering::Release);
-        self.recovering.store(false, Ordering::Release);
-        self.down.store(true, Ordering::Release);
+        self.retry_at = Some(Instant::now());
+        true
     }
 }
 
 /// Ownership of a down tier's one recovery attempt.
 ///
-/// Settled by [`Tier::record`]. Dropped unsettled — the attempt never sent a
-/// query — it releases the claim without spending the retry interval.
+/// Every exit releases the claim. Only a failed send spends the retry interval.
 pub(super) struct RecoveryClaim {
     tier: Arc<Tier>,
     settled: bool,
@@ -397,7 +377,7 @@ pub(super) struct RecoveryClaim {
 impl Drop for RecoveryClaim {
     fn drop(&mut self) {
         if !self.settled {
-            self.tier.health.recovering.store(false, Ordering::Release);
+            self.tier.health.state.lock().recovering = false;
         }
     }
 }
