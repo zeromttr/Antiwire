@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use ahash::{AHashMap, AHashSet};
 use antiwire_policy::{
-    BlocklistBuilder, RuleDirection, RuleEngine, RuleSnapshot, TargetType, Verdict,
+    BlocklistBuilder, PreparedBlocklist, RuleDirection, RuleEngine, RuleSnapshot, TargetType,
+    Verdict,
 };
 use parking_lot::RwLock;
 
@@ -116,11 +117,11 @@ fn publish_candidate(mut engine: RuleEngine, domains: &[String]) -> RuleEngine {
     engine
 }
 
-fn publish_named_candidate(
+fn prepare_named_candidate(
     list_count: usize,
     domains_per_list: usize,
     overlap: bool,
-) -> RuleEngine {
+) -> PreparedBlocklist {
     let mut builder = BlocklistBuilder::new(list_count * domains_per_list);
     for list_index in 0..list_count {
         let name = format!("source{list_index}");
@@ -129,8 +130,20 @@ fn publish_named_candidate(
             builder.add_from_list(&name, &format!("d{domain_index}.source{source}.example"));
         }
     }
+    builder.prepare().expect("construct named blocklist")
+}
+
+fn publish_named_candidate(
+    list_count: usize,
+    domains_per_list: usize,
+    overlap: bool,
+) -> RuleEngine {
     let mut engine = RuleEngine::new();
-    engine.publish_blocklist(builder.prepare().expect("construct named blocklist"));
+    engine.publish_blocklist(prepare_named_candidate(
+        list_count,
+        domains_per_list,
+        overlap,
+    ));
     engine
 }
 
@@ -295,6 +308,27 @@ fn measure_dns_attribution_flow() {
             );
         }
     }
+}
+
+// Compare incremental heap use. The already-encoded input stands in for the
+// file and is outside the measurement, like the text in the service benchmark.
+fn measure_snapshot_memory() {
+    use ring::hmac;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &[1; 32]);
+    let (prepared, _, live, peak) = measure_build(|| prepare_named_candidate(1, 1_000_000, false));
+    println!("snapshot build live_bytes={live} peak_bytes={peak}");
+    let mut bytes = Vec::new();
+    prepared
+        .write_snapshot(&mut bytes, [0; 32], [0; 32], &key)
+        .unwrap();
+    drop(prepared);
+    let (loaded, _, live, peak) = measure_build(|| {
+        PreparedBlocklist::read_snapshot(bytes.as_slice(), [0; 32], || Ok([0; 32]), &key)
+            .unwrap()
+            .unwrap()
+    });
+    println!("snapshot load live_bytes={live} peak_bytes={peak}");
+    black_box(loaded);
 }
 
 fn measure_named_build() {
@@ -479,6 +513,10 @@ fn measure_policy_paths() {
 
 fn main() {
     const ACCURACY_TRIALS: usize = 10_000_000;
+    if std::env::args().any(|arg| arg == "--snapshot") {
+        measure_snapshot_memory();
+        return;
+    }
     if std::env::args().any(|arg| arg == "--policy") {
         measure_policy_paths();
         return;

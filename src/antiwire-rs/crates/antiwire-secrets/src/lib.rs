@@ -22,7 +22,7 @@ pub use group::group_id;
 pub use group::restrict_to_admins_and_group;
 pub use group::GroupAccess;
 pub use keystore::{KeyStore, DB_KEY_LEN};
-pub use private_file::write_private_file;
+pub use private_file::{write_private_file, write_private_stream};
 pub use secret::SecretBytes;
 pub use unix::UnixSecureFileKeyProvider;
 

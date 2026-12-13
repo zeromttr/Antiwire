@@ -147,6 +147,8 @@ webpki-roots = "1"
 socket2 = "0.6"
 data-encoding = "2.6"
 sha2 = "0.10"
+ring = "0.17"
+zerocopy = { version = "0.8", features = ["derive", "alloc"] }
 semver = { version = "1.0", features = ["serde"] }
 # Verify only in the daemon; signing happens in the release workflow.
 ed25519-dalek = { version = "3.0", default-features = false }

@@ -12,6 +12,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+ring = { workspace = true }
+zerocopy = { workspace = true }
 ahash = { workspace = true }
 antiwire-tuning = { workspace = true }
 arc-swap = { workspace = true }

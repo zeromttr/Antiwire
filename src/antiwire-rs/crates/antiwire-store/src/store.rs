@@ -124,6 +124,20 @@ impl Store {
         }
     }
 
+    /// A domain-separated authentication key for the local blocklist cache.
+    /// Stores opened without a keystore cannot trust persisted snapshots.
+    #[must_use]
+    pub fn blocklist_snapshot_key(&self) -> Option<ring::hmac::Key> {
+        use ring::{hkdf, hmac};
+        let master = self.db_key.as_ref()?;
+        let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, &[]);
+        let prk = salt.extract(master.expose_secret());
+        let key = prk
+            .expand(&[b"antiwire/blocklist-snapshot/v1"], hmac::HMAC_SHA256)
+            .ok()?;
+        Some(key.into())
+    }
+
     /// Returns the filesystem path backing this store.
     #[must_use]
     pub fn path(&self) -> &Path {

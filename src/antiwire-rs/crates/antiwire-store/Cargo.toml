@@ -12,6 +12,7 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+ring = { workspace = true }
 antiwire-policy = { workspace = true }
 antiwire-secrets = { workspace = true }
 antiwire-tuning = { workspace = true }

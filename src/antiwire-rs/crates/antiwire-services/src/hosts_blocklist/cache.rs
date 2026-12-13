@@ -3,10 +3,12 @@
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
+use super::snapshot::{open_regular, SnapshotCache};
 use antiwire_policy::{
     is_builtin_list_id, BlocklistBuilder, HostsParser, HostsParserMode, SyncTarget,
     SYSTEM_HOSTS_LIST_ID,
 };
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 /// Where `target`'s cache lives in `dir`.
@@ -31,15 +33,23 @@ pub(super) fn load_cache_into_builder(
     path: &Path,
     target: &SyncTarget,
     builder: &mut BlocklistBuilder,
+    snapshot: Option<&mut SnapshotCache>,
 ) -> CacheLoad {
     let list_name = target.name();
     match builder.try_add_list(list_name, |add| {
+        let mut hash = snapshot.as_ref().map(|_| Sha256::new());
         read_lines(path, |line| {
+            if let Some(hash) = &mut hash {
+                hash.update(line);
+            }
             let domain = line.trim();
             if !domain.is_empty() && target.accepts(domain) {
                 add(domain);
             }
         })?;
+        if let (Some(snapshot), Some(hash)) = (snapshot, hash) {
+            snapshot.record(hash.finalize().into());
+        }
         for domain in target.pinned_names() {
             add(domain);
         }
@@ -55,7 +65,7 @@ pub(super) fn load_cache_into_builder(
 }
 
 fn read_lines(path: &Path, mut visit: impl FnMut(&str)) -> io::Result<()> {
-    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut reader = BufReader::new(open_regular(path)?);
     let mut remaining = antiwire_tuning::HOSTS_MAX_DOWNLOAD_BYTES.unsigned_abs();
     let mut line = String::new();
     loop {
@@ -126,15 +136,17 @@ pub(super) fn remove_cache_sidecars(path: &Path) {
     }
 }
 
-/// Adds the host's own hosts-file entries to `builder`.
-pub(super) fn parse_system_hosts(builder: &mut BlocklistBuilder) {
+/// Read once so the source digest covers the exact bytes parsed.
+pub(super) fn system_hosts(builder: &mut BlocklistBuilder) -> Option<[u8; 32]> {
     let path = if cfg!(windows) {
         PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
     } else {
         PathBuf::from("/etc/hosts")
     };
+    let mut hash = Sha256::new();
     match builder.try_add_list(SYSTEM_HOSTS_LIST_ID, |add| {
-        read_lines(&path, |line| {
+        read_lines(&path.canonicalize()?, |line| {
+            hash.update(line);
             HostsParser::for_each_line_domain(
                 line,
                 HostsParserMode::RequireHostsAddress,
@@ -142,8 +154,15 @@ pub(super) fn parse_system_hosts(builder: &mut BlocklistBuilder) {
             );
         })
     }) {
-        Ok(count) => info!(count, "parsed system hosts entries into blocklist"),
-        Err(error) => warn!(?path, %error, "failed to read system hosts file"),
+        Ok(count) => {
+            info!(count, "parsed system hosts entries into blocklist");
+            Some(hash.finalize().into())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Sha256::digest([]).into()),
+        Err(error) => {
+            warn!(?path, %error, "failed to read system hosts file");
+            None
+        }
     }
 }
 
@@ -164,7 +183,7 @@ mod tests {
         let mut builder = BlocklistBuilder::new(16);
         // lol from the file, then christmas, mov and zip pinned; com skipped.
         assert_eq!(
-            load_cache_into_builder(&path, &target, &mut builder),
+            load_cache_into_builder(&path, &target, &mut builder, None),
             CacheLoad::Loaded(4)
         );
     }
@@ -179,12 +198,12 @@ mod tests {
         let mut builder = BlocklistBuilder::new(16);
 
         assert_eq!(
-            load_cache_into_builder(&path, &target, &mut builder),
+            load_cache_into_builder(&path, &target, &mut builder, None),
             CacheLoad::Missing
         );
         std::fs::write(&path, b"valid.example\n\xff\xfe\n").expect("write invalid cache");
         assert_eq!(
-            load_cache_into_builder(&path, &target, &mut builder),
+            load_cache_into_builder(&path, &target, &mut builder, None),
             CacheLoad::Unusable
         );
         assert_eq!(

@@ -8,6 +8,8 @@
 //! fallible and separate from atomic publication; a failed build leaves the
 //! currently published snapshot unchanged.
 
+mod snapshot;
+
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -250,18 +252,19 @@ impl BlocklistBuilder {
         } else {
             Some(construct(keys)?)
         };
-        Ok(PreparedBlocklist(BlocklistSnapshot {
+        Ok(PreparedBlocklist(Arc::new(BlocklistSnapshot {
             filter,
             unique_count,
             deep_hashes,
             has_single_label_entries: self.has_single_label_entries,
             named_lists,
-        }))
+        })))
     }
 }
 
 /// Fully constructed immutable state ready for atomic publication.
-pub struct PreparedBlocklist(BlocklistSnapshot);
+#[derive(Clone)]
+pub struct PreparedBlocklist(Arc<BlocklistSnapshot>);
 
 impl PreparedBlocklist {
     #[cfg(test)]
@@ -291,7 +294,7 @@ impl BlocklistEngine {
     }
 
     pub(crate) fn publish(&self, prepared: PreparedBlocklist) {
-        self.live.store(Arc::new(prepared.0));
+        self.live.store(prepared.0);
     }
 
     #[must_use]
