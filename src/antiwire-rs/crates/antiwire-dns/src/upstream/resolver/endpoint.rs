@@ -138,12 +138,12 @@ pub(super) fn parse_upstream_endpoints(
 /// listens on, or the unspecified address with their port, which an operating system
 /// delivers to this host.
 fn reaches_this_resolver(address: SocketAddr) -> bool {
-    let listeners = [dns_listen_addr(), dns_listen_addr_v6()];
-    listeners.contains(&address)
-        || (address.ip().is_unspecified()
-            && listeners
-                .iter()
-                .any(|listener| listener.port() == address.port()))
+    let ip = address.ip().to_canonical();
+    [dns_listen_addr(), dns_listen_addr_v6()]
+        .iter()
+        .any(|listener| {
+            address.port() == listener.port() && (ip.is_unspecified() || ip == listener.ip())
+        })
 }
 
 fn parse_endpoints(input: &str, protocol: DnsProtocol) -> Result<Vec<UpstreamEndpoint>> {

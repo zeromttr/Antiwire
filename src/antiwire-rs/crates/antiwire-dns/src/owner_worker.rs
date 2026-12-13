@@ -40,10 +40,10 @@ impl OwnerWorker {
     /// Queues `job`, or hands it back when the queue is full or the worker
     /// cannot run.
     pub(crate) fn submit(&self, job: OwnerJob) -> Result<(), OwnerJob> {
+        let mut running = self.running.lock();
         if self.stopped.load(Ordering::Acquire) {
             return Err(job);
         }
-        let mut running = self.running.lock();
         if running.tx.is_none() {
             let (tx, rx) = mpsc::sync_channel(QUEUE_CAPACITY);
             let stopped = Arc::clone(&self.stopped);
@@ -80,9 +80,9 @@ impl OwnerWorker {
     /// Stops the worker, abandoning queued jobs, and joins it. Blocks for the
     /// job in progress; call it from a blocking thread.
     pub(crate) fn shutdown(&self) {
-        self.stopped.store(true, Ordering::Release);
         let thread = {
             let mut running = self.running.lock();
+            self.stopped.store(true, Ordering::Release);
             running.tx.take();
             running.thread.take()
         };

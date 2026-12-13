@@ -701,6 +701,8 @@ fn an_upstream_that_is_this_resolver_is_refused() {
         ("127.0.0.1", DnsProtocol::Udp),
         ("127.0.0.1:53", DnsProtocol::Tcp),
         ("[::1]:53", DnsProtocol::Udp),
+        ("[::ffff:127.0.0.1]:53", DnsProtocol::Udp),
+        ("[::ffff:0.0.0.0]:53", DnsProtocol::Tcp),
         ("0.0.0.0:53", DnsProtocol::Udp),
         ("https://127.0.0.1:53/dns-query", DnsProtocol::Https),
     ] {
@@ -709,6 +711,7 @@ fn an_upstream_that_is_this_resolver_is_refused() {
     }
     for (local, protocol) in [
         ("127.0.0.53", DnsProtocol::Udp),
+        ("[::ffff:127.0.0.1]:5353", DnsProtocol::Udp),
         ("127.0.0.1:5353", DnsProtocol::Udp),
         ("https://127.0.0.1/dns-query", DnsProtocol::Https),
         ("https://127.0.0.1:8443/dns-query", DnsProtocol::Https),

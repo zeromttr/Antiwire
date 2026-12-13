@@ -133,12 +133,14 @@ impl DnsInterceptor {
             self.shutdown_stack().await;
         }
 
-        let settings = self.settings().await?;
-        match self.build_engine(&settings).await {
-            Ok(stub) => {
-                self.serve(stub, bypass_in_reach(&settings, can_redirect()))
-                    .await
-            }
+        let prepared = async {
+            let settings = self.settings().await?;
+            let stub = self.build_engine(&settings).await?;
+            Ok((stub, bypass_in_reach(&settings, can_redirect())))
+        }
+        .await;
+        match prepared {
+            Ok((stub, bypass)) => self.serve(stub, bypass).await,
             Err(error) => {
                 self.recover_after_failed_start().await;
                 Err(error)
@@ -411,6 +413,14 @@ impl DnsInterceptor {
         // back is restored again, harmlessly, at the next start.
         if let Err(error) = self.redirect.restore().await {
             if !error.dns_restored() {
+                // A listener still serving loopback needs cache invalidation
+                // across network changes, but must not redirect new adapters.
+                if self.is_running() {
+                    self.network_watcher = self
+                        .stub
+                        .as_ref()
+                        .map(|stub| NetworkWatcher::start(Arc::clone(stub), None));
+                }
                 if !error.is_retryable() {
                     return Err(DnsError::Runtime(format!(
                         "DNS recovery requires attention: {error}"
@@ -1158,8 +1168,8 @@ mod tests {
 
         assert!(interceptor.stop().await.is_err());
         assert!(
-            interceptor.network_watcher.is_none(),
-            "failed restore must not allow further extensions"
+            interceptor.network_watcher.is_some(),
+            "the surviving resolver must still see network changes"
         );
         assert!(
             interceptor.is_running(),
