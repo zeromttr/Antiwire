@@ -238,17 +238,26 @@ impl Port53Divert {
         slot.installed.take()
     }
 
-    /// After removal, let a late install undo its own rules before the host
-    /// sweep. Keep the handle on timeout or cancellation so a new install
-    /// still queues behind it.
-    pub(crate) async fn wait_for_install(&mut self, wait: Duration) {
+    /// Invalidate queued installs first. A timeout means the host is still
+    /// being changed and it is unsafe to sweep its rules yet.
+    pub(crate) async fn remove(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<InstalledDivert>, tokio::time::error::Elapsed> {
+        let installed = self.take();
+        if installed.is_none() {
+            tokio::time::timeout(wait, self.wait_for_install()).await?;
+        }
+        Ok(installed)
+    }
+
+    /// A late install drops its own rules on the blocking thread. Borrow its
+    /// handle so a timeout leaves it available to shutdown or the next install.
+    pub(crate) async fn wait_for_install(&mut self) {
         let Some(task) = self.installing.as_mut() else {
             return;
         };
-        let Ok(result) = tokio::time::timeout(wait, task).await else {
-            warn!("port 53 divert install still running at teardown deadline");
-            return;
-        };
+        let result = task.await;
         self.installing = None;
         if let Err(error) = result {
             warn!(%error, "port 53 divert install task failed during teardown");
@@ -498,15 +507,29 @@ mod tests {
         assert!(!divert.is_installed());
     }
 
+    impl Port53Divert {
+        /// An install that has started on the blocking thread and outlasted
+        /// the caller's wait. Sending on the channel lets it finish.
+        pub(crate) async fn pending_install() -> (Self, Sender<()>, Arc<AtomicBool>) {
+            let (open, gate) = mpsc::channel();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let removed = Arc::new(AtomicBool::new(false));
+            let mut divert = Self::installing_with(held_back(gate, &calls, &removed));
+            assert_eq!(
+                divert.install(true, report(), BRIEF, never).await,
+                DivertInstall::Pending
+            );
+            wait_until("install never started", || {
+                calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            (divert, open, removed)
+        }
+    }
+
     #[tokio::test]
     async fn a_slow_install_is_not_waited_for_and_is_kept_once_it_succeeds() {
-        let (open, gate) = mpsc::channel();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let removed = Arc::new(AtomicBool::new(false));
-        let mut divert = Port53Divert::installing_with(held_back(gate, &calls, &removed));
-
-        let outcome = divert.install(true, report(), BRIEF, never).await;
-        assert_eq!(outcome, DivertInstall::Pending);
+        let (divert, open, removed) = Port53Divert::pending_install().await;
         assert!(!divert.is_installed());
 
         open.send(()).expect("open the gate");
@@ -541,24 +564,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_slow_install_overtaken_by_a_removal_takes_out_what_it_installed() {
-        let (open, gate) = mpsc::channel();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let removed = Arc::new(AtomicBool::new(false));
-        let mut divert = Port53Divert::installing_with(held_back(gate, &calls, &removed));
-
-        assert_eq!(
-            divert.install(true, report(), BRIEF, never).await,
-            DivertInstall::Pending
-        );
-        wait_until("install never started", || {
-            calls.load(Ordering::SeqCst) == 1
-        })
-        .await;
-        drop(divert.take());
-        divert.wait_for_install(BRIEF).await;
+        let (mut divert, open, removed) = Port53Divert::pending_install().await;
+        assert!(divert.remove(BRIEF).await.is_err(), "must defer the sweep");
         assert!(divert.installing.is_some(), "timeout must retain the task");
-        open.send(()).expect("open the gate");
-        divert.wait_for_install(PLENTY).await;
+        {
+            let shutdown = divert.wait_for_install();
+            tokio::pin!(shutdown);
+            assert!(futures_util::poll!(&mut shutdown).is_pending());
+            open.send(()).expect("open the gate");
+            tokio::time::timeout(PLENTY, shutdown)
+                .await
+                .expect("drained");
+        }
         assert!(divert.installing.is_none());
         assert!(removed.load(Ordering::SeqCst));
         assert!(!divert.is_installed());

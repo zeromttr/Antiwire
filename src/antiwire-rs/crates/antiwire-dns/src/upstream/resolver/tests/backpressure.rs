@@ -93,6 +93,60 @@ impl Drop for HeldTcp {
 }
 
 #[tokio::test]
+async fn cold_start_publishes_readiness_before_waking_the_next_sender() {
+    use std::future::Future;
+    use std::sync::OnceLock;
+    use std::task::{Context, Wake, Waker};
+
+    // Observe the semaphore handoff synchronously. Checking after the queued
+    // task resumes would miss a release immediately followed by mark_ready.
+    struct Handoff {
+        tier: Arc<Tier>,
+        still_opening: OnceLock<bool>,
+    }
+    impl Wake for Handoff {
+        fn wake(self: Arc<Self>) {
+            let _ = self.still_opening.set(self.tier.is_opening());
+        }
+    }
+
+    let server = HeldTcp::start().await;
+    server.answering.send(false).expect("hold first reply");
+    let upstream = tiers_of(&[(DnsProtocol::Tcp, &[server.addr])]);
+    let tier = Arc::clone(&upstream.tiers[0]);
+    let first =
+        tokio::spawn(async move { upstream.exchange(&query(1, "first.test."), None).await });
+    assert!(
+        wait_until(Duration::from_secs(1), || server
+            .received
+            .load(Ordering::SeqCst)
+            == 1)
+        .await
+    );
+    assert!(tier.is_opening());
+
+    let handoff = Arc::new(Handoff {
+        tier: Arc::clone(&tier),
+        still_opening: OnceLock::new(),
+    });
+    let waker = Waker::from(Arc::clone(&handoff));
+    let turn = exchange::Turn {
+        slot_deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+        exchange_over: tokio_util::sync::CancellationToken::new(),
+    };
+    let request = query(2, "queued.test.");
+    let mut queued = std::pin::pin!(tier.send(&request, &turn, None));
+    assert!(queued
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending());
+    server.answering.send(true).expect("release first reply");
+    first.await.unwrap().expect("first answer");
+    assert_eq!(handoff.still_opening.get(), Some(&false));
+    queued.await.expect("queued answer");
+}
+
+#[tokio::test]
 async fn saturated_tier_rejects_locally_without_reconnecting_or_going_down() {
     let server = HeldTcp::start().await;
     let upstream = Arc::new(

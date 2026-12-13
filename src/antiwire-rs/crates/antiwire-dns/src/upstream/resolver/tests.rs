@@ -259,6 +259,24 @@ async fn late_success_does_not_release_another_attempts_recovery_claim() {
 }
 
 #[tokio::test]
+async fn a_waiting_fallback_leaves_its_recovery_available_until_the_hedge() {
+    let (_primary, addr) = silent_udp().await;
+    let fallback = SwitchableUdp::start(true).await;
+    let upstream = tiered(&[&[addr], &[fallback.addr]]);
+    let health = &upstream.tiers[1].health;
+    health.force_down();
+
+    let request = query(1, "hedged.test.");
+    let exchange = upstream.exchange(&request, None);
+    tokio::pin!(exchange);
+    assert!(futures_util::poll!(&mut exchange).is_pending());
+    assert!(!health.is_recovering(), "only the primary has started");
+    exchange.await.expect("fallback answers the hedge");
+    assert!(!health.is_down());
+    assert!(!health.is_recovering());
+}
+
+#[tokio::test]
 async fn one_recovery_attempt_runs_while_every_tier_is_down() {
     let (_silent, silent_addr) = silent_udp().await;
     let upstream = Arc::new(tiered(&[&[silent_addr]]));
