@@ -2,7 +2,8 @@ use antiwire_policy::display_text;
 use antiwire_store::DaemonSetting;
 use antiwire_tuning::SIEM_TCP_CONNECT_TIMEOUT;
 use serde::Serialize;
-use std::fs::OpenOptions;
+use std::fs::File;
+use std::io;
 use std::io::{BufWriter, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Component, Path, PathBuf};
@@ -704,15 +705,7 @@ impl WorkerState {
     }
 
     fn write_file(&self, event: &SiemEvent<'_>) -> std::io::Result<()> {
-        if let Some(parent) = self.config.file_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.config.file_path)?;
+        let mut file = open_export(&self.config.file_path)?;
         let line = serde_json::to_string(event)?;
         writeln!(file, "{line}")?;
         Ok(())
@@ -849,11 +842,15 @@ fn local_now() -> OffsetDateTime {
 }
 
 fn resolve_target(host: &str, port: u16) -> std::io::Result<std::net::SocketAddr> {
-    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
-    addrs
-        .into_iter()
-        .next()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no syslog addresses"))
+    (host, port)
+        .to_socket_addrs()?
+        .find(|addr| antiwire_http::Destinations::PublicPrivateAndLoopback.allows(addr.ip()))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "no permitted syslog address",
+            )
+        })
 }
 
 fn hostname() -> String {
@@ -931,34 +928,136 @@ fn confine_to_root(candidate: &Path, root: &Path) -> Result<PathBuf, &'static st
         return Err("has no file name");
     }
 
-    // Lexical containment is not enough on its own: a junction or symlink planted at
-    // an intermediate path would still redirect the write. Resolve the deepest part
-    // that actually exists and re-check it against the resolved root.
-    let Ok(canonical_root) = root.canonicalize() else {
-        // The export directory does not exist yet, so there is no link inside it to
-        // follow; the lexical checks above are what apply.
-        return Ok(candidate.to_path_buf());
-    };
-    let anchor = deepest_existing_ancestor(candidate);
-    let canonical_anchor = anchor.canonicalize().map_err(|_| "could not be resolved")?;
-    if !canonical_anchor.starts_with(&canonical_root) {
-        return Err("resolves outside the export directory through a link");
+    for part in candidate
+        .ancestors()
+        .take_while(|path| path.starts_with(root))
+    {
+        match part.symlink_metadata() {
+            Ok(meta) if is_link(&meta) => return Err("contains a link"),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err("could not inspect export path"),
+        }
     }
-
     Ok(candidate.to_path_buf())
 }
 
-fn deepest_existing_ancestor(path: &Path) -> PathBuf {
-    let mut current = path;
-    loop {
-        if current.exists() {
-            return current.to_path_buf();
-        }
-        match current.parent() {
-            Some(parent) => current = parent,
-            None => return current.to_path_buf(),
-        }
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt as _;
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
     }
+    #[cfg(unix)]
+    {
+        meta.is_symlink()
+    }
+}
+
+// Start in the trusted parent of the export root. Explicit paths supplied
+// directly to SiemConfig use their own parent (settings always use the root).
+fn export_parts(path: &Path) -> io::Result<(PathBuf, &Path)> {
+    let root = siem_export_root();
+    if path.starts_with(&root) {
+        let base = root.parent().ok_or_else(invalid_export)?;
+        let relative = path.strip_prefix(base).map_err(|_| invalid_export())?;
+        return Ok((base.to_owned(), relative));
+    }
+    let parent = path.parent().ok_or_else(invalid_export)?;
+    Ok((
+        if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_owned()
+        },
+        Path::new(path.file_name().ok_or_else(invalid_export)?),
+    ))
+}
+
+fn invalid_export() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, "unsafe SIEM export path")
+}
+
+/// Walk one component per openat(2)/mkdirat(2), holding the parent descriptor.
+#[cfg(unix)]
+fn open_export(path: &Path) -> io::Result<File> {
+    use rustix::fs::{mkdirat, openat, Mode, OFlags};
+    use std::os::unix::fs::MetadataExt as _;
+    let (base, relative) = export_parts(path)?;
+    let mut dir = File::open(base)?;
+    let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    for part in relative.parent().ok_or_else(invalid_export)?.components() {
+        let Component::Normal(name) = part else {
+            return Err(invalid_export());
+        };
+        match mkdirat(&dir, name, Mode::from_raw_mode(0o755)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        dir = openat(
+            &dir,
+            name,
+            flags | OFlags::DIRECTORY | OFlags::RDONLY,
+            Mode::empty(),
+        )?
+        .into();
+    }
+    let file = File::from(openat(
+        &dir,
+        relative.file_name().ok_or_else(invalid_export)?,
+        flags | OFlags::WRONLY | OFlags::APPEND | OFlags::CREATE | OFlags::NONBLOCK,
+        Mode::from_raw_mode(0o644),
+    )?);
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(invalid_export());
+    }
+    Ok(file)
+}
+
+/// CreateFileW (Microsoft Learn): open reparse points themselves, and keep
+/// ancestor handles without delete sharing until the log file has been opened.
+#[cfg(windows)]
+fn open_export(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+    let (base, relative) = export_parts(path)?;
+    let mut current = base;
+    let mut parents = Vec::new();
+    for part in relative.parent().ok_or_else(invalid_export)?.components() {
+        let Component::Normal(name) = part else {
+            return Err(invalid_export());
+        };
+        current.push(name);
+        match std::fs::create_dir(&current) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let dir = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .open(&current)?;
+        let meta = dir.metadata()?;
+        if !meta.is_dir() || is_link(&meta) {
+            return Err(invalid_export());
+        }
+        parents.push(dir);
+    }
+    let file = File::options()
+        .create(true)
+        .append(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_link(&meta) {
+        return Err(invalid_export());
+    }
+    Ok(file)
 }
 
 fn default_wazuh_file_path() -> PathBuf {
@@ -1135,6 +1234,32 @@ mod tests {
         assert_eq!(config.protocol, SiemProtocol::Tcp);
         assert_eq!(config.manager_port, 5514);
         assert_eq!(config.webhook_url, "https://siem.example/hook");
+    }
+
+    #[test]
+    fn syslog_checks_the_resolved_destination() {
+        for host in ["169.254.169.254", "224.0.0.1", "255.255.255.255", "ff02::1"] {
+            assert!(resolve_target(host, 514).is_err(), "{host}");
+        }
+        assert!(resolve_target("192.168.1.2", 514).is_ok());
+    }
+
+    #[test]
+    fn dangling_log_link_is_refused_at_configuration_and_open() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("export");
+        std::fs::create_dir(&root).unwrap();
+        let outside = dir.path().join("missing");
+        let path = root.join("events");
+        #[cfg(windows)]
+        if std::os::windows::fs::symlink_file(&outside, &path).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        assert!(confine_to_root(&path, &root).is_err());
+        assert!(open_export(&path).is_err());
+        assert!(!outside.exists());
     }
 
     #[test]

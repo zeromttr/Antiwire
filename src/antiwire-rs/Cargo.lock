@@ -437,6 +437,7 @@ dependencies = [
  "antiwire-secrets",
  "antiwire-store",
  "antiwire-tuning",
+ "rustix",
  "rustls",
  "rustls-platform-verifier",
  "serde",
