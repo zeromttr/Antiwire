@@ -8,10 +8,10 @@
 //! together when a transition is detected.
 
 use std::sync::Arc;
-use std::time::Instant;
 
 use antiwire_tuning::{DNS_NETWORK_WATCH_INTERVAL, DNS_SUSPEND_GAP_THRESHOLD};
 use futures_util::future::BoxFuture;
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
@@ -65,6 +65,17 @@ impl NetworkWatcher {
     where
         P: PolicyEngine + Send + Sync + 'static,
     {
+        Self::start_with(stub, on_transition, network_fingerprint)
+    }
+
+    fn start_with<P>(
+        stub: Arc<QueryEngine<P>>,
+        on_transition: Option<TransitionHook>,
+        sample: fn() -> Vec<String>,
+    ) -> Self
+    where
+        P: PolicyEngine + Send + Sync + 'static,
+    {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
 
@@ -72,26 +83,25 @@ impl NetworkWatcher {
             // No fingerprint until one is actually taken. Defaulting a failed
             // first sample to the empty fingerprint would make the first good
             // tick look like a transition and retire the freshly built pool.
-            let mut fingerprint = sample_off_runtime().await;
-            let mut last_tick = Instant::now();
+            let mut fingerprint = sample_off_runtime(sample).await;
 
             loop {
+                // Measure only the sleep. A slow sample, pool rebuild or redirect
+                // hook must not look like a suspend and trigger another rebuild.
+                let sleep_started = Instant::now();
                 tokio::select! {
                     () = task_cancel.cancelled() => break,
                     () = tokio::time::sleep(DNS_NETWORK_WATCH_INTERVAL) => {}
                 }
 
-                // A tick that took far longer than its interval means the
-                // machine was asleep, not that the loop was starved.
-                let elapsed = last_tick.elapsed();
-                last_tick = Instant::now();
+                let elapsed = sleep_started.elapsed();
                 let resumed =
                     elapsed.saturating_sub(DNS_NETWORK_WATCH_INTERVAL) >= DNS_SUSPEND_GAP_THRESHOLD;
 
                 // A sample that could not be taken is not a transition: keep the
                 // last fingerprint so the next tick compares against real state
                 // rather than reading the gap as a network change.
-                let changed = match sample_off_runtime().await {
+                let changed = match sample_off_runtime(sample).await {
                     Some(current) => {
                         // Only compare against a real previous sample. After a
                         // failed sample the stored fingerprint is stale but
@@ -185,13 +195,7 @@ impl Drop for NetworkWatcher {
 ///
 /// `None` means the sample could not be taken at all — the runtime is shutting
 /// down, or the sweep panicked.
-async fn sample_off_runtime() -> Option<Vec<String>> {
-    sample_with(network_fingerprint).await
-}
-
-/// The dispatch half of [`sample_off_runtime`], over an arbitrary sampler so a
-/// test can observe which thread the sample actually lands on.
-async fn sample_with<F>(sample: F) -> Option<Vec<String>>
+async fn sample_off_runtime<F>(sample: F) -> Option<Vec<String>>
 where
     F: FnOnce() -> Vec<String> + Send + 'static,
 {
@@ -288,7 +292,7 @@ mod tests {
 
         let sampled_on = Arc::new(std::sync::Mutex::new(None));
         let recorder = Arc::clone(&sampled_on);
-        let sample = sample_with(move || {
+        let sample = sample_off_runtime(move || {
             *recorder.lock().expect("lock") = Some(std::thread::current().id());
             Vec::new()
         })
@@ -305,6 +309,30 @@ mod tests {
         let mut watcher = NetworkWatcher::start(Arc::clone(&stub), None);
         watcher.stop().await;
         assert_eq!(stub.response_cache().current_generation(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_transition_hook_does_not_trigger_another_resume() {
+        let stub = Arc::new(QueryEngine::new(AllowAll, DnsConfig::default()));
+        let (events, mut observed) = tokio::sync::mpsc::unbounded_channel();
+        let hook: TransitionHook = Arc::new(move |event| {
+            events.send(event).expect("watcher event");
+            Box::pin(async move {
+                if event == NetworkEvent::Transition {
+                    tokio::time::sleep(DNS_SUSPEND_GAP_THRESHOLD).await;
+                }
+            })
+        });
+        let mut watcher = NetworkWatcher::start_with(Arc::clone(&stub), Some(hook), Vec::new);
+
+        // Delay one wake by the threshold, then let the hook consume the
+        // same amount of time before the next ordinary sleep.
+        assert_eq!(observed.recv().await, Some(NetworkEvent::Unchanged));
+        tokio::time::advance(DNS_NETWORK_WATCH_INTERVAL + DNS_SUSPEND_GAP_THRESHOLD).await;
+        assert_eq!(observed.recv().await, Some(NetworkEvent::Transition));
+        assert_eq!(observed.recv().await, Some(NetworkEvent::Unchanged));
+        watcher.stop().await;
+        assert_eq!(stub.response_cache().current_generation(), 1);
     }
 
     #[tokio::test]
