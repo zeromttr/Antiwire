@@ -73,6 +73,7 @@ export function transportFor(
     'grpc.max_receive_message_length': MAX_MESSAGE_BYTES,
   };
   if (host.platform === 'win32') {
+    if (!certPem.length) throw noCredentials();
     return {
       target: '127.0.0.1:50051',
       credentials: credentials.createSsl(certPem),
@@ -84,7 +85,7 @@ export function transportFor(
     };
   }
   // An empty value counts as unset, as it does in the daemon.
-  const socket = host.env.ANTIWIRE_IPC_SOCKET || '/var/run/antiwire.sock';
+  const socket = (!host.packaged && host.env.ANTIWIRE_IPC_SOCKET) || '/var/run/antiwire.sock';
   return { target: `unix:${socket}`, credentials: credentials.createInsecure(), options };
 }
 
