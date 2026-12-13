@@ -378,6 +378,11 @@ impl DnsInterceptor {
     async fn disable_dns_divert(&mut self) {
         self.dns_bypass = DnsBypass::Open;
         let divert = self.dns_divert.take();
+        if divert.is_none() {
+            self.dns_divert
+                .wait_for_install(antiwire_tuning::DNS_DIVERT_INSTALL_WAIT)
+                .await;
+        }
         let data_dir = self.dependencies.data_dir.clone();
         if let Err(error) = blocking("port 53 divert release", move || {
             release_divert(divert, &data_dir);

@@ -237,6 +237,23 @@ impl Port53Divert {
         slot.installed.take()
     }
 
+    /// After removal, let a late install undo its own rules before the host
+    /// sweep. Keep the handle on timeout or cancellation so a new install
+    /// still queues behind it.
+    pub(crate) async fn wait_for_install(&mut self, wait: Duration) {
+        let Some(task) = self.installing.as_mut() else {
+            return;
+        };
+        let Ok(result) = tokio::time::timeout(wait, task).await else {
+            warn!("port 53 divert install still running at teardown deadline");
+            return;
+        };
+        self.installing = None;
+        if let Err(error) = result {
+            warn!(%error, "port 53 divert install task failed during teardown");
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_installed(&self) -> bool {
         self.slot.lock().installed.is_some()
@@ -531,13 +548,17 @@ mod tests {
             divert.install(report(), BRIEF, never).await,
             DivertInstall::Pending
         );
-        drop(divert.take());
-        open.send(()).expect("open the gate");
-
-        wait_until("the overtaken install left its divert in place", || {
-            removed.load(Ordering::SeqCst)
+        wait_until("install never started", || {
+            calls.load(Ordering::SeqCst) == 1
         })
         .await;
+        drop(divert.take());
+        divert.wait_for_install(BRIEF).await;
+        assert!(divert.installing.is_some(), "timeout must retain the task");
+        open.send(()).expect("open the gate");
+        divert.wait_for_install(PLENTY).await;
+        assert!(divert.installing.is_none());
+        assert!(removed.load(Ordering::SeqCst));
         assert!(!divert.is_installed());
     }
 
