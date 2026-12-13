@@ -66,6 +66,23 @@ impl Harness {
         self.engine.read().evaluate_domain(domain) == Some(Verdict::Block)
     }
 
+    fn snapshot(&self) -> std::path::PathBuf {
+        self.service
+            .inner
+            .data_paths
+            .blocklists_dir()
+            .join(super::snapshot::FILE_NAME)
+    }
+
+    async fn reload(&self) -> bool {
+        self.service.inner.arm_boot_gate(&self.feed.current());
+        self.service
+            .inner
+            .reload_from_cache(false)
+            .await
+            .expect("reload")
+    }
+
     fn cache(&self, name: &str) -> std::path::PathBuf {
         DataPaths::new(self.dir.path())
             .blocklists_dir()
@@ -86,12 +103,17 @@ impl Harness {
     }
 }
 
+fn open_store(data_paths: &DataPaths) -> Store {
+    let keys = antiwire_secrets::UnixSecureFileKeyProvider::new(data_paths.db_key());
+    Store::open_with_keystore(data_paths.database(), &keys).expect("open")
+}
+
 /// A service selecting `lists`, with the boot gate armed for them.
 fn harness(lists: &str) -> Harness {
     let dir = tempfile::tempdir().expect("tempdir");
     let data_paths = DataPaths::new(dir.path());
     data_paths.ensure_blocklists_dir().expect("blocklists dir");
-    let store = Arc::new(Store::open(data_paths.database()).expect("open"));
+    let store = Arc::new(open_store(&data_paths));
     let feed = SettingsFeed::load(Arc::clone(&store)).expect("feed");
     let publisher = AlertPublisher::unsaved(NotificationHub::with_capacity(16), None);
     let alerts = publisher.subscribe();
@@ -315,4 +337,136 @@ fn the_selection_changes_only_with_its_own_settings() {
     assert!(!super::blocklist_selection_changed(&previous, &next));
     next.hosts_blocklist_selected_lists = "hagezi_multi".to_owned();
     assert!(super::blocklist_selection_changed(&previous, &next));
+}
+
+#[tokio::test]
+async fn snapshot_tracks_content_selection_and_missing_or_unusable_sources() {
+    let h = harness("hagezi_light");
+    let list = h.cache("hagezi_light");
+    std::fs::write(&list, "one.test\n").unwrap();
+    assert!(!h.reload().await);
+    let original = std::fs::read(h.snapshot()).unwrap();
+
+    *h.engine.write() = RuleEngine::new();
+    assert!(!h.reload().await);
+    assert!(!h.gate_armed());
+    assert_eq!(
+        h.engine.read().matching_blocklists("one.test"),
+        ["hagezi_light"]
+    );
+
+    // Same length, different bytes. A stale sidecar must not make this a hit.
+    std::fs::write(list.with_extension("sha256"), "unchanged").unwrap();
+    std::fs::write(&list, "two.test\n").unwrap();
+    assert!(!h.reload().await);
+    assert!(!h.blocks("one.test"));
+    assert!(h.blocks("two.test"));
+    assert_ne!(std::fs::read(h.snapshot()).unwrap(), original);
+
+    h.select(true, "hagezi_pro");
+    let other = h.cache("hagezi_pro");
+    std::fs::write(&other, "two.test\n").unwrap();
+    assert!(!h.reload().await);
+    assert_eq!(
+        h.engine.read().matching_blocklists("two.test"),
+        ["hagezi_pro"]
+    );
+    let complete = std::fs::read(h.snapshot()).unwrap();
+    std::fs::remove_file(&other).unwrap();
+    assert!(h.reload().await);
+    assert!(h.gate_armed());
+    std::fs::write(&other, [0xff]).unwrap();
+    assert!(h.reload().await);
+    assert!(h.gate_armed());
+    assert!(h.service.inner.cache_needs_repair(&other));
+    assert_eq!(std::fs::read(h.snapshot()).unwrap(), complete);
+}
+
+#[tokio::test]
+async fn corrupt_snapshot_is_replaced_and_write_failure_does_not_block_dns() {
+    let h = harness("hagezi_light");
+    std::fs::write(h.cache("hagezi_light"), "cached.test\n").unwrap();
+    assert!(!h.reload().await);
+    let mut bytes = std::fs::read(h.snapshot()).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(h.snapshot(), &bytes).unwrap();
+    assert!(!h.reload().await);
+    assert!(h.blocks("cached.test"));
+    assert_ne!(std::fs::read(h.snapshot()).unwrap(), bytes);
+    std::fs::remove_file(h.snapshot()).unwrap();
+    std::fs::create_dir(h.snapshot()).unwrap();
+    assert!(!h.reload().await);
+    assert!(h.blocks("cached.test"));
+    assert!(!h.gate_armed());
+}
+
+#[tokio::test]
+#[ignore = "manual release-mode comparison with a million cached domains"]
+async fn measure_snapshot_startup() {
+    use std::io::Write;
+    use std::time::Instant;
+    let mut h = harness("hagezi_light");
+    let mut text = std::io::BufWriter::new(std::fs::File::create(h.cache("hagezi_light")).unwrap());
+    for index in 0..1_000_000 {
+        writeln!(text, "d{index}.ads.example").unwrap();
+    }
+    text.flush().unwrap();
+    drop(text);
+    let key = Arc::get_mut(&mut h.service.inner)
+        .unwrap()
+        .snapshot_key
+        .take();
+    for run in ["text", "build_and_save", "warm_1", "warm_2", "warm_3"] {
+        *h.engine.write() = RuleEngine::new();
+        if run == "build_and_save" {
+            Arc::get_mut(&mut h.service.inner)
+                .unwrap()
+                .snapshot_key
+                .clone_from(&key);
+        }
+        let start = Instant::now();
+        assert!(!h.reload().await);
+        let elapsed = start.elapsed();
+        assert!(!h.gate_armed());
+        assert_eq!(
+            h.engine.read().matching_blocklists("d999999.ads.example"),
+            ["hagezi_light"]
+        );
+        println!("{run} {elapsed:?}");
+    }
+    println!("snapshot bytes={}", h.snapshot().metadata().unwrap().len());
+}
+
+#[tokio::test]
+async fn a_reopened_store_can_load_only_the_same_hosts_and_ordered_selection() {
+    use super::snapshot::SnapshotCache;
+    let (dir, mut sources) = {
+        let h = harness("hagezi_light,hagezi_pro");
+        let sources: Vec<_> = super::targets(&h.feed.current(), false)
+            .into_iter()
+            .map(|target| {
+                let path = h.service.inner.cache_path(&target);
+                std::fs::write(&path, "common.test\n").unwrap();
+                (target, path)
+            })
+            .collect();
+        assert_eq!(sources.len(), 2);
+        assert!(!h.reload().await);
+        (h.dir, sources)
+    };
+    let paths = DataPaths::new(dir.path());
+    let key = open_store(&paths).blocklist_snapshot_key().unwrap();
+    let hosts = super::cache::system_hosts().unwrap();
+    let cache = |text: &str| SnapshotCache::new(&paths.blocklists_dir(), key.clone(), text);
+    let prepared = cache(&hosts).load(&sources).unwrap().expect("warm hit");
+    let mut engine = RuleEngine::new();
+    engine.publish_blocklist(prepared);
+    let expected: Vec<_> = sources.iter().map(|(target, _)| target.name()).collect();
+    assert_eq!(engine.matching_blocklists("common.test"), expected);
+    assert!(cache(&format!("{hosts}\n0.0.0.0 changed.test"))
+        .load(&sources)
+        .unwrap()
+        .is_none());
+    sources.reverse();
+    assert!(cache(&hosts).load(&sources).unwrap().is_none());
 }

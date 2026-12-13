@@ -3,6 +3,7 @@
 
 mod cache;
 mod fetcher;
+mod snapshot;
 #[cfg(test)]
 mod tests;
 
@@ -31,7 +32,7 @@ use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
 use cache::{
     cache_path, load_cache_into_builder, parse_system_hosts, prune_orphan_cache_files,
-    remove_cache_sidecars, CacheLoad,
+    remove_cache_sidecars, system_hosts, CacheLoad,
 };
 pub use fetcher::{HostsFetcher, HttpHostsFetcher};
 
@@ -49,6 +50,7 @@ struct Inner {
     data_paths: DataPaths,
     blocklist: Arc<dyn BlocklistTarget>,
     fetcher: Arc<dyn HostsFetcher>,
+    snapshot_key: Option<ring::hmac::Key>,
     /// Orders rebuilds, so the last one published reflects the last settings.
     rebuild_gate: Mutex<()>,
     syncs: SyncRunner,
@@ -87,6 +89,7 @@ impl HostsBlocklistService {
                 data_paths: context.data_paths.clone(),
                 blocklist,
                 fetcher,
+                snapshot_key: context.store.blocklist_snapshot_key(),
                 rebuild_gate: Mutex::new(()),
                 syncs: SyncRunner::new(
                     FailurePolicy {
@@ -437,17 +440,36 @@ impl Inner {
             })
             .collect();
 
-        let (prepared, needs_sync, unusable) = tokio::task::spawn_blocking(move || {
+        let key = self.snapshot_key.clone().filter(|_| !caches.is_empty());
+        let (prepared, needs_sync, unusable, pending) = tokio::task::spawn_blocking(move || {
             if prune_orphans {
                 let keep: Vec<PathBuf> = caches.iter().map(|(_, path)| path.clone()).collect();
                 prune_orphan_cache_files(&blocklists_dir, &keep);
             }
+            let hosts = system_hosts();
+            let mut pending = key
+                .zip(hosts.as_deref())
+                .map(|(key, hosts)| snapshot::SnapshotCache::new(&blocklists_dir, key, hosts));
+            if let Some(cache) = &pending {
+                match cache.clone().load(&caches) {
+                    Ok(Some(prepared)) => {
+                        info!("loaded authenticated blocklist snapshot");
+                        return Ok((prepared, false, HashSet::new(), None));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        warn!(%error, "blocklist snapshot unavailable; rebuilding from text");
+                    }
+                }
+            }
             let mut builder = BlocklistBuilder::new(estimate);
-            parse_system_hosts(&mut builder);
+            if let Some(hosts) = hosts {
+                parse_system_hosts(&hosts, &mut builder);
+            }
             let mut needs_sync = false;
             let mut unusable = HashSet::new();
             for (target, path) in caches {
-                match load_cache_into_builder(&path, &target, &mut builder) {
+                match load_cache_into_builder(&path, &target, &mut builder, pending.as_mut()) {
                     CacheLoad::Loaded(count) => {
                         info!(name = %target.name(), count, "loaded blocklist into engine");
                     }
@@ -464,14 +486,14 @@ impl Inner {
             }
             builder
                 .prepare()
-                .map(|prepared| (prepared, needs_sync, unusable))
+                .map(|prepared| (prepared, needs_sync, unusable, pending))
                 .map_err(str::to_owned)
         })
         .await
         .map_err(|error| format!("blocklist build did not finish: {error}"))??;
 
         *self.unusable_caches.lock() = unusable;
-        self.blocklist.publish(prepared);
+        self.blocklist.publish(prepared.clone());
         info!(
             total_domains = self.blocklist.domain_count(),
             "blocklist engine updated"
@@ -480,6 +502,13 @@ impl Inner {
         // fetches them finishes before anything resolves unfiltered.
         if !needs_sync {
             self.blocklist.clear_boot_gate();
+            // Publish before disk I/O. The rebuild gate still orders replacements.
+            if let Some(cache) = pending {
+                if let Err(error) = tokio::task::spawn_blocking(move || cache.save(&prepared)).await
+                {
+                    warn!(%error, "blocklist snapshot write did not finish");
+                }
+            }
         }
         Ok(needs_sync)
     }

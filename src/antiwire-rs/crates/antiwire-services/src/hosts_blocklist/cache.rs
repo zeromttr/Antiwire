@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::snapshot::{read_text, SnapshotCache};
 use antiwire_policy::{
     is_builtin_list_id, BlocklistBuilder, HostsParser, HostsParserMode, SyncTarget,
     SYSTEM_HOSTS_LIST_ID,
@@ -30,13 +31,12 @@ pub(super) fn load_cache_into_builder(
     path: &Path,
     target: &SyncTarget,
     builder: &mut BlocklistBuilder,
+    snapshot: Option<&mut SnapshotCache>,
 ) -> CacheLoad {
     let list_name = target.name();
-    if !path.exists() {
-        return CacheLoad::Missing;
-    }
-    let content = match std::fs::read_to_string(path) {
+    let content = match read_text(path) {
         Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return CacheLoad::Missing,
         Err(error) => {
             warn!(
                 path = ?path,
@@ -46,6 +46,10 @@ pub(super) fn load_cache_into_builder(
             return CacheLoad::Unusable;
         }
     };
+    if let Some(snapshot) = snapshot {
+        use sha2::{Digest, Sha256};
+        snapshot.record(target, Sha256::digest(&content).into());
+    }
     let mut count = 0;
     for line in content.lines() {
         let domain = line.trim();
@@ -109,23 +113,30 @@ pub(super) fn remove_cache_sidecars(path: &Path) {
     }
 }
 
-/// Adds the host's own hosts-file entries to `builder`.
-pub(super) fn parse_system_hosts(builder: &mut BlocklistBuilder) {
+/// Read once so the source digest covers the exact bytes parsed.
+pub(super) fn system_hosts() -> Option<String> {
     let path = if cfg!(windows) {
         PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
     } else {
         PathBuf::from("/etc/hosts")
     };
-    let content = match std::fs::read_to_string(&path) {
-        Ok(content) => content,
+    // System-managed hosts files may be links (for example on NixOS).
+    match path
+        .canonicalize()
+        .and_then(|resolved| read_text(&resolved))
+    {
+        Ok(content) => Some(content),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
         Err(error) => {
             warn!(path = ?path, error = %error, "failed to read system hosts file");
-            return;
+            None
         }
-    };
+    }
+}
 
+pub(super) fn parse_system_hosts(content: &str, builder: &mut BlocklistBuilder) {
     let mut count = 0;
-    HostsParser::for_each_domain(&content, HostsParserMode::RequireHostsAddress, |domain| {
+    HostsParser::for_each_domain(content, HostsParserMode::RequireHostsAddress, |domain| {
         count += usize::from(builder.add_from_list(SYSTEM_HOSTS_LIST_ID, domain));
     });
     info!(count, "parsed system hosts entries into blocklist");
@@ -148,7 +159,7 @@ mod tests {
         let mut builder = BlocklistBuilder::new(16);
         // lol from the file, then christmas, mov and zip pinned; com skipped.
         assert_eq!(
-            load_cache_into_builder(&path, &target, &mut builder),
+            load_cache_into_builder(&path, &target, &mut builder, None),
             CacheLoad::Loaded(4)
         );
     }
@@ -163,12 +174,12 @@ mod tests {
         let mut builder = BlocklistBuilder::new(16);
 
         assert_eq!(
-            load_cache_into_builder(&path, &target, &mut builder),
+            load_cache_into_builder(&path, &target, &mut builder, None),
             CacheLoad::Missing
         );
         std::fs::write(&path, [0xff, 0xfe, b'\n']).expect("write invalid cache");
         assert_eq!(
-            load_cache_into_builder(&path, &target, &mut builder),
+            load_cache_into_builder(&path, &target, &mut builder, None),
             CacheLoad::Unusable
         );
     }

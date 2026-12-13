@@ -12,6 +12,9 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+antiwire-secrets = { workspace = true }
+sha2 = { workspace = true }
+ring = { workspace = true }
 async-trait = { workspace = true }
 antiwire-ai = { workspace = true }
 antiwire-dns = { workspace = true }
@@ -36,6 +39,12 @@ time = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 antiwire-store = { workspace = true, features = ["test-support"] }

@@ -25,6 +25,18 @@ pub fn write_private_file<T>(
     contents: &[u8],
     restrict: impl FnOnce(&Path, &File) -> io::Result<T>,
 ) -> io::Result<T> {
+    write_private_stream(target, restrict, |file| file.write_all(contents))
+}
+
+/// Streams a file with the same restrictions and atomic replacement as [`write_private_file`].
+///
+/// # Errors
+/// Returns staging, restriction, write, synchronization or rename failures.
+pub fn write_private_stream<T>(
+    target: &Path,
+    restrict: impl FnOnce(&Path, &File) -> io::Result<T>,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<T> {
     let Some(file_name) = target.file_name() else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -54,7 +66,7 @@ pub fn write_private_file<T>(
         }
         let mut file = options.open(&staging)?;
         let restricted = restrict(&staging, &file)?;
-        file.write_all(contents)?;
+        write(&mut file)?;
         file.sync_all()?;
         drop(file);
         rename_into_place(&staging, target)?;
@@ -125,6 +137,24 @@ mod tests {
 
         assert_eq!(error.to_string(), "denied");
         assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_interrupted_stream_preserves_the_previous_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("snapshot");
+        fs::write(&target, "complete").unwrap();
+        let result = write_private_stream(
+            &target,
+            |_, _| Ok(()),
+            |file| {
+                file.write_all(b"partial")?;
+                Err(io::Error::other("interrupted"))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"complete");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
