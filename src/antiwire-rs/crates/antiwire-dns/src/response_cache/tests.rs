@@ -626,17 +626,48 @@ fn a_negative_answer_is_held_and_handed_out_for_no_longer_than_the_negative_limi
 }
 
 #[test]
-fn nxdomain_cname_chain_is_bounded_by_negative_ttl() {
-    let mut response = negative_response(10, 10);
+fn cname_chains_ending_in_nxdomain_or_nodata_use_negative_cache_rules() {
+    let mut response = negative_response(300, 10);
     response.add_answer(Record::from_rdata(
-        Name::from_ascii("alias.example.test.").expect("alias"),
+        response.queries[0].name().clone(),
         300,
         RData::CNAME(rdata::CNAME(
             Name::from_ascii("missing.example.test.").expect("target"),
         )),
     ));
 
-    assert_eq!(ResponseCache::message_ttl_seconds(&response), 10);
+    for code in [ResponseCode::NXDomain, ResponseCode::NoError] {
+        response.metadata.response_code = code;
+        let entry = ResponseCache::entry_from_upstream(crate::upstream::UpstreamAnswer {
+            message: response.clone(),
+            encoded_len: None,
+        })
+        .expect("negative entry");
+        assert_eq!(entry.fresh_until - entry.cached_at, Duration::from_secs(10));
+        assert_eq!(entry.fresh_until, entry.stale_until);
+        assert!(!entry.serve_stale);
+        assert_eq!(
+            entry.message().answers[0].ttl,
+            DNS_NEGATIVE_ANSWER_TTL_SECONDS
+        );
+        assert_eq!(
+            entry.message().authorities[0].ttl,
+            DNS_NEGATIVE_ANSWER_TTL_SECONDS
+        );
+    }
+
+    // The cache floor can outlast the authority records.
+    response.authorities[0].ttl = 1;
+    let entry = ResponseCache::entry_from_message(&response, false).expect("entry");
+    assert!(!entry.serve_stale);
+    let now = entry.cached_at + Duration::from_secs(2);
+    let aged = entry.serve_at(now).sections.expect("aged");
+    assert_eq!(aged.authorities[0].ttl, 1);
+
+    for qtype in [RecordType::CNAME, RecordType::ANY] {
+        response.queries[0].set_query_type(qtype);
+        assert_eq!(ResponseCache::message_ttl_seconds(&response), 300);
+    }
 }
 
 #[test]

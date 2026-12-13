@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use hickory_proto::op::{Message, ResponseCode};
-use hickory_proto::rr::{RData, Record};
+use hickory_proto::rr::{RData, Record, RecordType};
 
 use antiwire_tuning::{
     DNS_MAX_UPSTREAM_TTL_SECONDS, DNS_MIN_UPSTREAM_TTL_SECONDS, DNS_NEGATIVE_ANSWER_TTL_SECONDS,
@@ -81,8 +81,6 @@ impl CachedAnswer {
             }
         }
         let message = self.message();
-        let negative =
-            message.metadata.response_code == ResponseCode::NXDomain || message.answers.is_empty();
         let mut sections = AgedSections {
             answers: message.answers.clone(),
             authorities: message.authorities.clone(),
@@ -97,7 +95,7 @@ impl CachedAnswer {
         // RFC 8767 stale TTL.
         let (answers, authorities, additionals) = if serving_stale {
             (Expired::Stale, Expired::Stale, Expired::Stale)
-        } else if negative {
+        } else if is_negative(message) {
             (Expired::Floor, Expired::Floor, Expired::Drop)
         } else {
             (Expired::Floor, Expired::Drop, Expired::Drop)
@@ -144,41 +142,55 @@ impl ServedAnswer {
 }
 
 impl super::ResponseCache {
+    #[cfg(test)]
+    pub(crate) fn message_ttl_seconds(message: &Message) -> u32 {
+        Self::ttl_seconds(message, is_negative(message))
+    }
+
     /// Cache lifetime for `message`, in seconds.
     ///
-    /// A positive answer is held for its shortest answer TTL. An answerless one —
-    /// NXDOMAIN or NODATA — is held for the RFC 2308 §5 negative TTL instead: the
+    /// A positive answer is held for its shortest answer TTL. NXDOMAIN and
+    /// NODATA are also bounded by the RFC 2308 §5 negative TTL, the
     /// lesser of the authority SOA's own TTL and its MINIMUM field, so a zone
     /// that publishes a shorter negative TTL than the limit here is not
     /// over-cached. Either kind is held no longer than [`ttl_ceiling`] allows,
     /// which is also how long an answer that names no lifetime is held.
     #[must_use]
-    pub(crate) fn message_ttl_seconds(message: &Message) -> u32 {
-        let answer_ttl = message.answers.iter().map(|record| record.ttl).min();
-        let negative_ttl = negative_ttl_seconds(message);
-        let ttl = if message.metadata.response_code == ResponseCode::NXDomain {
-            match (answer_ttl, negative_ttl) {
-                (Some(answer), Some(negative)) => Some(answer.min(negative)),
-                (answer, negative) => answer.or(negative),
-            }
-        } else {
-            answer_ttl.or(negative_ttl)
-        };
-        let ceiling = ttl_ceiling(message);
-        ttl.unwrap_or(ceiling)
+    pub(super) fn ttl_seconds(message: &Message, negative: bool) -> u32 {
+        let ceiling = ttl_ceiling(negative);
+        let negative_ttl = negative.then(|| negative_ttl_seconds(message)).flatten();
+        message
+            .answers
+            .iter()
+            .map(|record| record.ttl)
+            .chain(negative_ttl)
+            .min()
+            .unwrap_or(ceiling)
             .clamp(DNS_MIN_UPSTREAM_TTL_SECONDS as u32, ceiling)
     }
 }
 
 /// Whether `message` says the name, or a record of the asked type, does not exist.
 pub(super) fn is_negative(message: &Message) -> bool {
-    message.metadata.response_code == ResponseCode::NXDomain || message.answers.is_empty()
+    if message.metadata.response_code == ResponseCode::NXDomain || message.answers.is_empty() {
+        return true;
+    }
+    // A CNAME chain can end in NODATA even with a nonempty answer section.
+    message.metadata.response_code == ResponseCode::NoError
+        && message.queries.first().is_some_and(|question| {
+            let qtype = question.query_type();
+            !matches!(qtype, RecordType::CNAME | RecordType::ANY)
+                && !message
+                    .answers
+                    .iter()
+                    .any(|record| record.record_type() == qtype)
+        })
 }
 
 /// The longest `message` is held, in seconds: far less for a negative answer than for
 /// records. See `DNS_NEGATIVE_ANSWER_TTL_SECONDS` for why.
-fn ttl_ceiling(message: &Message) -> u32 {
-    if is_negative(message) {
+fn ttl_ceiling(negative: bool) -> u32 {
+    if negative {
         DNS_NEGATIVE_ANSWER_TTL_SECONDS
     } else {
         DNS_MAX_UPSTREAM_TTL_SECONDS as u32
@@ -192,8 +204,8 @@ fn ttl_ceiling(message: &Message) -> u32 {
 /// day after this resolver refreshed it or a block took effect, and a zone's
 /// half-hour negative TTL would keep "does not exist" there as long. TTL is a
 /// fixed-width field, so the encoded size does not change.
-pub(super) fn cap_record_ttls(message: &mut Message) {
-    let max = ttl_ceiling(message);
+pub(super) fn cap_record_ttls(message: &mut Message, negative: bool) {
+    let max = ttl_ceiling(negative);
     for record in message
         .answers
         .iter_mut()
