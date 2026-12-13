@@ -45,6 +45,13 @@ pub(crate) fn empty_response(
     response
 }
 
+/// Local responses copy only DO. The service sets the payload size per client.
+pub(crate) fn synthetic_edns(request_edns: Option<&Edns>) -> Edns {
+    let mut edns = Edns::new();
+    edns.set_dnssec_ok(request_edns.is_some_and(|edns| edns.flags().dnssec_ok));
+    edns
+}
+
 /// SERVFAIL for a name whose last resolution failed and is still held
 /// (RFC 9520 §3.2), marked EDE 13 so a client can tell it was not re-asked.
 ///
@@ -56,8 +63,7 @@ pub(crate) fn build_cached_failure_response(
     request_edns: Option<&Edns>,
 ) -> Message {
     let mut response = empty_response(request, question, ResponseCode::ServFail);
-    let mut edns = Edns::new();
-    edns.set_dnssec_ok(request_edns.is_some_and(|edns| edns.flags().dnssec_ok));
+    let mut edns = synthetic_edns(request_edns);
     edns.options_mut().insert(crate::ede::build_ede_option(
         crate::ede::EDE_CACHED_ERROR,
         None,

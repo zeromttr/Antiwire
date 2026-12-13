@@ -499,11 +499,9 @@ pub(crate) fn response_edns(
     response_edns: Option<&Edns>,
 ) -> Option<Edns> {
     let request_edns = request_edns?;
-    let mut edns = response_edns.cloned().unwrap_or_else(|| {
-        let mut synthesized = Edns::default();
-        synthesized.set_dnssec_ok(request_edns.flags().dnssec_ok);
-        synthesized
-    });
+    let mut edns = response_edns
+        .cloned()
+        .unwrap_or_else(|| crate::messages::synthetic_edns(Some(request_edns)));
     edns.set_max_payload(
         request_edns
             .max_payload()
@@ -768,7 +766,7 @@ mod tests {
         assert!(response_edns(None, Some(&edns_with(true, 4096))).is_none());
     }
 
-    /// Block and synthetic-error responses carry no OPT of their own, so the DO
+    /// Synthetic errors can carry no OPT of their own, so the DO
     /// bit has to come from the request or it is silently dropped.
     #[test]
     fn synthetic_responses_echo_the_requested_do_bit() {
