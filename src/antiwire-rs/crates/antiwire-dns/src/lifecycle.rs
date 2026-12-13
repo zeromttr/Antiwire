@@ -257,10 +257,12 @@ pub async fn bootstrap_dns_interceptor(
     arm_boot_recovery: bool,
     shutdown: CancellationToken,
 ) -> Result<()> {
-    clear_leftover_divert(dependencies.data_dir.clone()).await;
     let store = Arc::clone(&dependencies.store);
     let alerts = dependencies.alerts.clone();
     let mut slot = interceptor.interceptor.lock().await;
+    if slot.is_none() {
+        clear_leftover_divert(dependencies.data_dir.clone()).await;
+    }
     if interceptor.is_closed() {
         warn!("dns interceptor not started: shutdown has already begun");
         return Ok(());
@@ -401,17 +403,15 @@ pub fn shutdown_dns_interceptor(
 async fn stop_closed_slot(slot: Arc<DnsInterceptorSlot>, data_dir: PathBuf) -> Result<()> {
     // Waits for a settings change still holding the lock. The slot is
     // closed, so whatever it leaves here is the last interceptor there is.
-    let taken = slot.interceptor.lock().await.take();
-    let stopped = match taken {
-        Some(mut dns) => match dns.stop().await {
-            Ok(()) => Ok(()),
-            // One more restore, awaited so its outcome is what this returns.
-            Err(_) if dns.finish_failed_stop().await => Ok(()),
-            Err(error) => Err(error),
-        },
+    // A second shutdown must not see an empty slot and start a sweep
+    // while the first is still waiting for a late install.
+    let mut interceptor = slot.interceptor.lock().await;
+    let stopped = match interceptor.take() {
+        Some(mut dns) => dns.shutdown().await,
         None => Ok(()),
     };
     clear_leftover_divert(data_dir).await;
+    drop(interceptor);
     if let Err(error) = &stopped {
         warn!(error = %error, "dns interceptor stop failed");
     }

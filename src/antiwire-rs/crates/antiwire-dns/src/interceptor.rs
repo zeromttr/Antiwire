@@ -380,12 +380,14 @@ impl DnsInterceptor {
     /// on a blocking thread: see [`release_divert`].
     async fn disable_dns_divert(&mut self) {
         self.dns_bypass = DnsBypass::Open;
-        let divert = self.dns_divert.take();
-        if divert.is_none() {
-            self.dns_divert
-                .wait_for_install(antiwire_tuning::DNS_DIVERT_INSTALL_WAIT)
-                .await;
-        }
+        let Ok(divert) = self
+            .dns_divert
+            .remove(antiwire_tuning::DNS_DIVERT_INSTALL_WAIT)
+            .await
+        else {
+            warn!("port 53 divert install still running; deferring cleanup");
+            return;
+        };
         let data_dir = self.dependencies.data_dir.clone();
         if let Err(error) = blocking("port 53 divert release", move || {
             release_divert(divert, &data_dir);
@@ -445,6 +447,20 @@ impl DnsInterceptor {
         Ok(())
     }
 
+    /// Final stop, including any install that outlasted the settings-change
+    /// wait. The daemon bounds the whole host revert. Only Unix leaves
+    /// persistent rules, so a Windows driver download need not delay exit.
+    pub(crate) async fn shutdown(&mut self) -> Result<()> {
+        let stopped = match self.stop().await {
+            Err(_) if self.finish_failed_stop().await => Ok(()),
+            result => result,
+        };
+        if cfg!(unix) {
+            self.dns_divert.wait_for_install().await;
+        }
+        stopped
+    }
+
     /// Makes the last restore attempt after a [`Self::stop`] that failed, and
     /// returns whether adapter DNS is now restored. On success it also stops
     /// the listener and engine that `stop` left serving the adapters.
@@ -453,7 +469,7 @@ impl DnsInterceptor {
     /// caller would report the stop as failed even when that restore landed.
     /// Once the restore job has started, `Drop` does not repeat it: the job
     /// finishes and settles even if this future is cancelled.
-    pub(crate) async fn finish_failed_stop(&mut self) -> bool {
+    async fn finish_failed_stop(&mut self) -> bool {
         let restored = match self.redirect.finish_failed_restore().await {
             Ok(()) => true,
             Err(error) => error.dns_restored(),
@@ -674,7 +690,11 @@ impl Drop for DnsInterceptor {
         let listener = self.listener.take();
         let stub = self.stub.take();
         off_runtime(move || {
-            release_divert(divert, &data_dir);
+            // A pending install owns its cleanup. A detached sweep here
+            // could race it or the final sweep of the closed slot.
+            if divert.is_some() {
+                release_divert(divert, &data_dir);
+            }
             drop(listener);
             drop(stub);
         });

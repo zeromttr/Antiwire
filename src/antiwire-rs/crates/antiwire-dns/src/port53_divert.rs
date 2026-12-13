@@ -238,17 +238,26 @@ impl Port53Divert {
         slot.installed.take()
     }
 
-    /// After removal, let a late install undo its own rules before the host
-    /// sweep. Keep the handle on timeout or cancellation so a new install
-    /// still queues behind it.
-    pub(crate) async fn wait_for_install(&mut self, wait: Duration) {
+    /// Invalidate queued installs first. A timeout means the host is still
+    /// being changed and it is unsafe to sweep its rules yet.
+    pub(crate) async fn remove(
+        &mut self,
+        wait: Duration,
+    ) -> Result<Option<InstalledDivert>, tokio::time::error::Elapsed> {
+        let installed = self.take();
+        if installed.is_none() {
+            tokio::time::timeout(wait, self.wait_for_install()).await?;
+        }
+        Ok(installed)
+    }
+
+    /// A late install drops its own rules on the blocking thread. Borrow its
+    /// handle so a timeout leaves it available to shutdown or the next install.
+    pub(crate) async fn wait_for_install(&mut self) {
         let Some(task) = self.installing.as_mut() else {
             return;
         };
-        let Ok(result) = tokio::time::timeout(wait, task).await else {
-            warn!("port 53 divert install still running at teardown deadline");
-            return;
-        };
+        let result = task.await;
         self.installing = None;
         if let Err(error) = result {
             warn!(%error, "port 53 divert install task failed during teardown");
@@ -554,11 +563,17 @@ mod tests {
             calls.load(Ordering::SeqCst) == 1
         })
         .await;
-        drop(divert.take());
-        divert.wait_for_install(BRIEF).await;
+        assert!(divert.remove(BRIEF).await.is_err(), "must defer the sweep");
         assert!(divert.installing.is_some(), "timeout must retain the task");
-        open.send(()).expect("open the gate");
-        divert.wait_for_install(PLENTY).await;
+        {
+            let shutdown = divert.wait_for_install();
+            tokio::pin!(shutdown);
+            assert!(futures_util::poll!(&mut shutdown).is_pending());
+            open.send(()).expect("open the gate");
+            tokio::time::timeout(PLENTY, shutdown)
+                .await
+                .expect("drained");
+        }
         assert!(divert.installing.is_none());
         assert!(removed.load(Ordering::SeqCst));
         assert!(!divert.is_installed());
