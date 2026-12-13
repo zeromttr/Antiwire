@@ -116,14 +116,14 @@ fn run_command_with_timeout(command: &mut Command, timeout: Duration) -> io::Res
             stop_command(&mut child);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "system command command timed out",
+                "system command timed out",
             ));
         }
         std::thread::sleep(Duration::from_millis(10));
     };
     if !status.success() {
         return Err(io::Error::other(format!(
-            "system command command exited with {status}"
+            "system command exited with {status}"
         )));
     }
     if output.metadata()?.len() > MAX_COMMAND_OUTPUT {
