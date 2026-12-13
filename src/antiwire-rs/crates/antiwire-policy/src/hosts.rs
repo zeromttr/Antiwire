@@ -23,7 +23,7 @@ impl HostsParserMode {
 impl HostsParser {
     /// Visits normalized domains from one raw hosts/blocklist line without an
     /// intermediate collection.
-    pub fn for_each_line_domain(line: &str, mode: HostsParserMode, mut visit: impl FnMut(String)) {
+    pub fn for_each_line_domain(line: &str, mode: HostsParserMode, mut visit: impl FnMut(&str)) {
         let trimmed = line.trim();
         if trimmed.is_empty()
             || trimmed.starts_with('#')
@@ -35,12 +35,12 @@ impl HostsParser {
 
         let allow_single_label = mode.allows_single_label();
         if let Some(domain) = parse_dnsmasq_line_allowing(trimmed, allow_single_label) {
-            visit(domain);
+            visit_lowercase(&domain, &mut visit);
             return;
         }
 
         if let Some(domain) = parse_adblock_line_allowing(trimmed, allow_single_label) {
-            visit(domain);
+            visit_lowercase(&domain, &mut visit);
             return;
         }
 
@@ -53,11 +53,16 @@ impl HostsParser {
 
     /// Visits normalized domains from a complete hosts file without retaining
     /// the complete parsed list.
-    pub fn for_each_domain(content: &str, mode: HostsParserMode, mut visit: impl FnMut(String)) {
+    pub fn for_each_domain(content: &str, mode: HostsParserMode, mut visit: impl FnMut(&str)) {
         for line in content.lines() {
             Self::for_each_line_domain(line, mode, &mut visit);
         }
     }
+}
+
+fn visit_lowercase(domain: &str, visit: &mut impl FnMut(&str)) {
+    let mut buf = [0; 256];
+    visit(crate::hash::ascii_lower_into(domain, &mut buf).expect("validated ASCII hostname fits"));
 }
 
 fn is_filter_list_header(trimmed: &str) -> bool {
@@ -86,7 +91,7 @@ fn split_hosts_prefix(trimmed: &str, mode: HostsParserMode) -> Option<&str> {
     }
 }
 
-fn for_each_hostname(mut rest: &str, allow_single_label: bool, mut visit: impl FnMut(String)) {
+fn for_each_hostname(mut rest: &str, allow_single_label: bool, mut visit: impl FnMut(&str)) {
     rest = rest.trim();
 
     while !rest.is_empty() {
@@ -100,9 +105,9 @@ fn for_each_hostname(mut rest: &str, allow_single_label: bool, mut visit: impl F
         };
 
         if let Some(domain) = normalize_listed_domain(host, allow_single_label) {
-            visit(domain);
+            visit_lowercase(&domain, &mut visit);
         } else if let Some(domain) = parse_adblock_line_allowing(host, allow_single_label) {
-            visit(domain);
+            visit_lowercase(&domain, &mut visit);
         }
 
         if remainder.is_empty() {
@@ -124,7 +129,7 @@ mod tests {
 
     fn parse_line(line: &str, mode: HostsParserMode) -> Vec<String> {
         let mut domains = Vec::new();
-        HostsParser::for_each_line_domain(line, mode, |domain| domains.push(domain));
+        HostsParser::for_each_line_domain(line, mode, |domain| domains.push(domain.to_owned()));
         domains
     }
 
@@ -135,8 +140,24 @@ mod tests {
         } else {
             HostsParserMode::AllowBareDomains
         };
-        HostsParser::for_each_domain(content, mode, |domain| domains.push(domain));
+        HostsParser::for_each_domain(content, mode, |domain| domains.push(domain.to_owned()));
         domains
+    }
+
+    #[test]
+    fn visits_lowercase_names_across_formats() {
+        assert_eq!(
+            parse_hosts_content(
+                "0.0.0.0 Ads.EXAMPLE *.OTHER.Example.\n||CDN.EXAMPLE^\naddress=/HOST.example/#",
+                true
+            ),
+            [
+                "ads.example",
+                "other.example",
+                "cdn.example",
+                "host.example"
+            ]
+        );
     }
 
     #[test]
@@ -250,7 +271,7 @@ mod tests {
         let mut streamed = Vec::new();
 
         HostsParser::for_each_domain(content, HostsParserMode::AllowBareDomains, |domain| {
-            streamed.push(domain);
+            streamed.push(domain.to_owned());
         });
 
         assert_eq!(streamed, expected);

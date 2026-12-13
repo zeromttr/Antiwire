@@ -17,7 +17,6 @@ use super::RuleEngine;
 pub struct DnsPolicyView {
     generation: u64,
     dns_rules: DnsRuleMap,
-    dns_wildcards: DnsRuleMap,
     blocklist: Arc<BlocklistSnapshot>,
     boot_gate: Arc<BlocklistBootGateSnapshot>,
 }
@@ -26,8 +25,7 @@ impl DnsPolicyView {
     fn from_engine(engine: &RuleEngine, generation: u64) -> Self {
         Self {
             generation,
-            dns_rules: engine.dns_rules.clone(),
-            dns_wildcards: engine.dns_wildcards.clone(),
+            dns_rules: Arc::clone(&engine.dns_rules.verdicts),
             blocklist: engine.blocklist.load_full(),
             boot_gate: engine.blocklist_boot_gate.load_full(),
         }
@@ -44,7 +42,6 @@ impl DnsPolicyView {
     pub fn evaluate_normalized_domain_with_source(&self, domain: &str) -> Option<DomainDecision> {
         decide_normalized_domain(
             &self.dns_rules,
-            &self.dns_wildcards,
             domain,
             |domain| self.boot_gate.blocks_normalized(domain),
             |domain| self.blocklist.lookup::<true>(domain),
@@ -69,7 +66,6 @@ impl DnsPolicyHandle {
         let empty = DnsPolicyView {
             generation: 0,
             dns_rules: DnsRuleMap::default(),
-            dns_wildcards: DnsRuleMap::default(),
             blocklist: Arc::new(BlocklistSnapshot::empty()),
             boot_gate: Arc::new(BlocklistBootGateSnapshot {
                 active: false,
@@ -115,7 +111,6 @@ impl DnsPolicyHandle {
         self.install(&Arc::new(DnsPolicyView {
             generation,
             dns_rules: DnsRuleMap::default(),
-            dns_wildcards: DnsRuleMap::default(),
             blocklist: Arc::new(BlocklistSnapshot::empty()),
             boot_gate: Arc::new(BlocklistBootGateSnapshot {
                 active: false,
@@ -155,8 +150,8 @@ mod tests {
         }
         let handle = engine.dns_policy_handle();
         let old = handle.load();
-        assert!(old.dns_rules.ptr_eq(&engine.dns_rules));
-        let unchanged = Arc::clone(old.dns_rules.get("2.test").unwrap());
+        assert!(Arc::ptr_eq(&old.dns_rules, &engine.dns_rules.verdicts));
+        let unchanged = Arc::clone(&old.dns_rules.get("2.test").unwrap().suffix);
         let replacement = RuleSnapshot::new(
             1,
             TargetType::Dns,
@@ -168,7 +163,7 @@ mod tests {
         let updated = handle.load();
         assert!(Arc::ptr_eq(
             &unchanged,
-            updated.dns_rules.get("2.test").unwrap()
+            &updated.dns_rules.get("2.test").unwrap().suffix
         ));
         assert_eq!(
             old.evaluate_normalized_domain_with_source("1.test")

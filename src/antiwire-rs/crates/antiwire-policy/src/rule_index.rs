@@ -38,29 +38,25 @@ pub(crate) fn remove_keyed_rule<K: Eq + Hash>(
     }
 }
 
-pub(crate) fn upsert_ip_entry(
-    rules: &mut JointPrefixMap<IpNet, Vec<IpRuleEntry>>,
-    network: IpNet,
-    entry: IpRuleEntry,
-) {
+pub(crate) type IpRuleIndex = JointPrefixMap<IpNet, smallvec::SmallVec<[IpRuleEntry; 1]>>;
+
+pub(crate) fn upsert_ip_entry(rules: &mut IpRuleIndex, network: IpNet, entry: IpRuleEntry) {
     if let Some(entries) = rules.get_mut(&network) {
         entries.retain(|existing| existing.id != entry.id);
         entries.push(entry);
     } else {
-        rules.insert(network, vec![entry]);
+        rules.insert(network, smallvec::smallvec![entry]);
     }
 }
 
-pub(crate) fn remove_ip_entry(
-    rules: &mut JointPrefixMap<IpNet, Vec<IpRuleEntry>>,
-    network: &IpNet,
-    rule_id: i32,
-) {
+pub(crate) fn remove_ip_entry(rules: &mut IpRuleIndex, network: &IpNet, rule_id: i32) {
     let Some(entries) = rules.get_mut(network) else {
         return;
     };
     entries.retain(|entry| entry.id != rule_id);
     if entries.is_empty() {
         rules.remove(network);
+    } else if entries.len() == 1 {
+        entries.shrink_to_fit();
     }
 }

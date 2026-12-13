@@ -17,6 +17,8 @@
 
 use std::borrow::Cow;
 
+use smallvec::SmallVec;
+
 /// Placeholder path used when a process name is known but its location is not.
 ///
 /// Unlike the unknown placeholders (each its own identity) and `System` (a
@@ -197,10 +199,31 @@ fn stable_identity_with(
     format!("n:{}", app_name.trim().to_lowercase())
 }
 
-/// Runs for every flow an application rule could match, so a component is
-/// borrowed from `path` unless a layout rule rewrites it, and the result is
-/// the only string built.
+/// Keep ordinary lookup keys on the stack. Windows Unicode folding still
+/// needs the full string mapping used for persisted identities.
+pub(crate) fn with_app_rule_identity<T>(path: &str, lookup: impl FnOnce(&str) -> T) -> T {
+    if cfg!(windows) && !path.is_ascii() {
+        return lookup(&app_rule_identity(path));
+    }
+    let mut bytes = SmallVec::<[u8; 512]>::new();
+    write_versioned_path(path, current_platform(), |part| {
+        bytes.extend_from_slice(part.as_bytes());
+    });
+    bytes.make_ascii_lowercase();
+    lookup(std::str::from_utf8(&bytes).expect("path parts are UTF-8"))
+}
+
 fn normalize_versioned_path_with(path: &str, platform: Platform) -> String {
+    let mut normalized = String::with_capacity(path.len() + 8);
+    write_versioned_path(path, platform, |part| normalized.push_str(part));
+    if platform == Platform::Windows {
+        fold_case(normalized)
+    } else {
+        normalized
+    }
+}
+
+fn write_versioned_path(path: &str, platform: Platform, mut out: impl FnMut(&str)) {
     let windows = platform == Platform::Windows;
     let mut path = path.trim();
     if windows {
@@ -210,8 +233,7 @@ fn normalize_versioned_path_with(path: &str, platform: Platform) -> String {
     let is_separator = |c: char| c == '/' || (windows && c == '\\');
 
     let (root, body) = split_root(path, is_separator, windows);
-    let mut components: Vec<Cow<'_, str>> =
-        Vec::with_capacity(body.matches(is_separator).count() + 1);
+    let mut components = SmallVec::<[Cow<'_, str>; 16]>::new();
     components.extend(
         body.split(is_separator)
             .filter(|component| !component.is_empty() && *component != ".")
@@ -219,20 +241,12 @@ fn normalize_versioned_path_with(path: &str, platform: Platform) -> String {
     );
     apply_platform_sequence_rules(&mut components, platform);
 
-    // A version token is never shorter than `{v}`; the spare room covers the
-    // layout rules that lengthen a short component (`Office16`, snap's `1`).
-    let mut normalized = String::with_capacity(path.len() + 8);
-    root.write(&mut normalized);
+    root.write(&mut out);
     for (index, component) in components.iter().enumerate() {
         if index > 0 {
-            normalized.push('/');
+            out("/");
         }
-        push_without_versions(&mut normalized, component);
-    }
-    if windows {
-        fold_case(normalized)
-    } else {
-        normalized
+        push_without_versions(&mut out, component);
     }
 }
 
@@ -248,14 +262,14 @@ enum Root<'a> {
 }
 
 impl Root<'_> {
-    fn write(&self, out: &mut String) {
+    fn write(&self, out: &mut impl FnMut(&str)) {
         match self {
             Self::Relative => {}
-            Self::Unc => out.push_str("//"),
-            Self::Absolute => out.push('/'),
+            Self::Unc => out("//"),
+            Self::Absolute => out("/"),
             Self::Drive(drive) => {
-                out.push_str(drive);
-                out.push('/');
+                out(drive);
+                out("/");
             }
         }
     }
@@ -525,10 +539,10 @@ fn is_office_version_dir(value: &str) -> bool {
 
 /// Appends one path component to `out` with every version token replaced by
 /// [`VERSION_TOKEN`].
-fn push_without_versions(out: &mut String, component: &str) {
+fn push_without_versions(out: &mut impl FnMut(&str), component: &str) {
     let bytes = component.as_bytes();
     if !bytes.iter().any(u8::is_ascii_digit) {
-        out.push_str(component);
+        out(component);
         return;
     }
 
@@ -539,8 +553,8 @@ fn push_without_versions(out: &mut String, component: &str) {
             && starts_version_token(bytes, index);
         if starts_token {
             if let Some(end) = version_token_end(bytes, index) {
-                out.push_str(&component[copied_to..index]);
-                out.push_str(VERSION_TOKEN);
+                out(&component[copied_to..index]);
+                out(VERSION_TOKEN);
                 copied_to = end;
                 index = end;
                 continue;
@@ -548,7 +562,7 @@ fn push_without_versions(out: &mut String, component: &str) {
         }
         index += utf8_char_len(bytes[index]);
     }
-    out.push_str(&component[copied_to..]);
+    out(&component[copied_to..]);
 }
 
 /// Returns true when a version token may start at `index`.
@@ -632,6 +646,18 @@ fn utf8_char_len(byte: u8) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_keys_match_stored_keys_even_when_buffers_spill() {
+        for path in [
+            "C:/Apps/Office16/TOOL.exe::Service".to_owned(),
+            "/opt/?diteur/app-1.2.3/TOOL".to_owned(),
+            format!("/{}app-1.2.3/tool", "dir/".repeat(32)),
+            format!("/opt/{}/app-1.2.3/tool", "long".repeat(150)),
+        ] {
+            with_app_rule_identity(&path, |key| assert_eq!(key, app_rule_identity(&path)));
+        }
+    }
 
     fn win(path: &str) -> String {
         normalize_versioned_path_with(path, Platform::Windows)

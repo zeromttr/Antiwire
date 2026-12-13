@@ -15,15 +15,13 @@ mod policy_trait_tests;
 mod tests;
 
 use ahash::{AHashMap, AHashSet};
-use ipnet::IpNet;
-use prefix_trie::joint::JointPrefixMap;
 
 use crate::blocklist::BlocklistEngine;
 use crate::rule::{CountrySnapshot, RuleSnapshot};
-use crate::rule_index::IpRuleEntry;
+use crate::rule_index::IpRuleIndex;
 
 use boot_gate::BlocklistBootGate;
-use dns_index::DnsRuleMap;
+use dns_index::DnsIndex;
 use dns_view::DnsPolicyHandle;
 
 pub use dns_view::{DnsPolicyHandle as PublishedDnsPolicyHandle, DnsPolicyView};
@@ -42,13 +40,9 @@ pub struct RuleEngine {
     /// Application rules that block. Only a block carries over to another
     /// version, so with none the version-family lookup is skipped.
     app_block_rules: usize,
-    /// Bare user domain rules (`example.com`): this host and all subdomains.
-    /// Name-only: never emitted as [`crate::EnforcementOp`].
-    dns_rules: DnsRuleMap,
-    /// `*.suffix` user rules: children only, keyed by the suffix (`com`, `example.com`).
-    dns_wildcards: DnsRuleMap,
-    ip_rules: JointPrefixMap<IpNet, Vec<IpRuleEntry>>,
-    country_ip_rules: JointPrefixMap<IpNet, Vec<IpRuleEntry>>,
+    dns_rules: DnsIndex,
+    ip_rules: IpRuleIndex,
+    country_ip_rules: IpRuleIndex,
     country_rules: AHashMap<i32, CountrySnapshot>,
     blocklist: BlocklistEngine,
     blocklist_boot_gate: BlocklistBootGate,
@@ -69,10 +63,9 @@ impl RuleEngine {
             app_rules: AHashMap::new(),
             app_rules_normalized: AHashMap::new(),
             app_block_rules: 0,
-            dns_rules: DnsRuleMap::default(),
-            dns_wildcards: DnsRuleMap::default(),
-            ip_rules: JointPrefixMap::new(),
-            country_ip_rules: JointPrefixMap::new(),
+            dns_rules: DnsIndex::default(),
+            ip_rules: IpRuleIndex::new(),
+            country_ip_rules: IpRuleIndex::new(),
             country_rules: AHashMap::new(),
             blocklist: BlocklistEngine::new(),
             blocklist_boot_gate: BlocklistBootGate::new(),
@@ -112,8 +105,7 @@ impl RuleEngine {
         self.app_rules.clear();
         self.app_rules_normalized.clear();
         self.app_block_rules = 0;
-        self.dns_rules = DnsRuleMap::default();
-        self.dns_wildcards = DnsRuleMap::default();
+        self.dns_rules = DnsIndex::default();
         self.ip_rules.clear();
         self.country_ip_rules.clear();
         self.country_rules.clear();

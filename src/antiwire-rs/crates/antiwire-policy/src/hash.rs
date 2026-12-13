@@ -24,19 +24,21 @@ pub(crate) fn suffix_hash_at_boundary(h1: u32, h2: u32) -> u64 {
     (u64::from(h1) << 32) | u64::from(h2)
 }
 
-/// Lowercase ASCII domain into `out`, returning the slice of written bytes.
-pub(crate) fn ascii_lower_into<'a>(domain: &str, out: &'a mut [u8; 256]) -> Option<&'a str> {
-    if domain.len() > out.len() {
+/// Borrow lowercase ASCII directly, or fold into scratch space. Other names need the owned path.
+pub(crate) fn ascii_lower_into<'a>(domain: &'a str, out: &'a mut [u8; 256]) -> Option<&'a str> {
+    if domain
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        return Some(domain);
+    }
+    if domain.len() > out.len() || !domain.is_ascii() {
         return None;
     }
-    for (idx, byte) in domain.as_bytes().iter().enumerate() {
-        out[idx] = if byte.is_ascii_uppercase() {
-            byte.to_ascii_lowercase()
-        } else {
-            *byte
-        };
-    }
-    std::str::from_utf8(&out[..domain.len()]).ok()
+    let lower = &mut out[..domain.len()];
+    lower.copy_from_slice(domain.as_bytes());
+    lower.make_ascii_lowercase();
+    std::str::from_utf8(lower).ok()
 }
 
 #[cfg(test)]

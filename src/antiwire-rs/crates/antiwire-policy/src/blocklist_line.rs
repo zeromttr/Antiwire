@@ -23,32 +23,21 @@ pub(crate) fn normalized_blocklist_domain(raw: &str) -> Option<Cow<'_, str>> {
     is_valid_hostname(&domain).then_some(domain)
 }
 
-/// Normalizes a raw domain token from any supported blocklist format.
-#[cfg(test)]
+/// Validate the token before the visitor folds ASCII case.
 #[must_use]
-pub(crate) fn normalize_domain(raw: &str) -> Option<String> {
-    normalize_listed_domain(raw, false)
-}
-
-/// Like [`normalize_domain`], optionally keeping single-label names (TLDs).
-#[must_use]
-pub(crate) fn normalize_listed_domain(raw: &str, allow_single_label: bool) -> Option<String> {
+pub(crate) fn normalize_listed_domain(raw: &str, allow_single_label: bool) -> Option<Cow<'_, str>> {
     let domain = normalized_blocklist_domain(raw)?;
     if !allow_single_label && !domain.contains('.') {
         return None;
     }
-    Some(domain.to_ascii_lowercase())
-}
-
-/// Extracts a blocked domain from an Adblock-style DNS rule line.
-#[cfg(test)]
-#[must_use]
-pub(crate) fn parse_adblock_line(line: &str) -> Option<String> {
-    parse_adblock_line_allowing(line, false)
+    Some(domain)
 }
 
 #[must_use]
-pub(crate) fn parse_adblock_line_allowing(line: &str, allow_single_label: bool) -> Option<String> {
+pub(crate) fn parse_adblock_line_allowing(
+    line: &str,
+    allow_single_label: bool,
+) -> Option<Cow<'_, str>> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with("@@") {
         return None;
@@ -74,15 +63,11 @@ pub(crate) fn parse_adblock_line_allowing(line: &str, allow_single_label: bool) 
     None
 }
 
-/// Extracts a blocked domain from a dnsmasq `local=/` or `address=/` directive.
-#[cfg(test)]
 #[must_use]
-pub(crate) fn parse_dnsmasq_line(line: &str) -> Option<String> {
-    parse_dnsmasq_line_allowing(line, false)
-}
-
-#[must_use]
-pub(crate) fn parse_dnsmasq_line_allowing(line: &str, allow_single_label: bool) -> Option<String> {
+pub(crate) fn parse_dnsmasq_line_allowing(
+    line: &str,
+    allow_single_label: bool,
+) -> Option<Cow<'_, str>> {
     let trimmed = line.trim();
     if trimmed.starts_with("server=/") {
         return None;
@@ -112,102 +97,113 @@ fn is_adblock_cosmetic_rule(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        normalize_domain, normalize_listed_domain, parse_adblock_line, parse_adblock_line_allowing,
-        parse_dnsmasq_line,
+        normalize_listed_domain, parse_adblock_line_allowing, parse_dnsmasq_line_allowing,
     };
     use crate::normalize::is_valid_hostname;
 
     #[test]
     fn adblock_extracts_domain_anchor_rules() {
         assert_eq!(
-            parse_adblock_line("||ad.xyz.com^"),
-            Some("ad.xyz.com".to_owned())
+            parse_adblock_line_allowing("||ad.xyz.com^", false),
+            Some("ad.xyz.com".into())
         );
         assert_eq!(
-            parse_adblock_line("||ad.xyz.com^$important,client=127.0.0.1"),
-            Some("ad.xyz.com".to_owned())
+            parse_adblock_line_allowing("||ad.xyz.com^$important,client=127.0.0.1", false),
+            Some("ad.xyz.com".into())
         );
         assert_eq!(
-            parse_adblock_line("||ad.xyz.com"),
-            Some("ad.xyz.com".to_owned())
+            parse_adblock_line_allowing("||ad.xyz.com", false),
+            Some("ad.xyz.com".into())
         );
         assert_eq!(
-            parse_adblock_line("||AD.XYZ.COM^"),
-            Some("ad.xyz.com".to_owned())
+            parse_adblock_line_allowing("||AD.XYZ.COM^", false),
+            Some("AD.XYZ.COM".into())
         );
     }
 
     #[test]
     fn adblock_skips_exceptions_and_non_dns_rules() {
-        assert_eq!(parse_adblock_line("@@||ad.xyz.com^"), None);
-        assert_eq!(parse_adblock_line("/ads/"), None);
-        assert_eq!(parse_adblock_line("example.com##.ad"), None);
-        assert_eq!(parse_adblock_line("127.0.0.1 ||ad.xyz.com^"), None);
+        assert_eq!(parse_adblock_line_allowing("@@||ad.xyz.com^", false), None);
+        assert_eq!(parse_adblock_line_allowing("/ads/", false), None);
+        assert_eq!(parse_adblock_line_allowing("example.com##.ad", false), None);
+        assert_eq!(
+            parse_adblock_line_allowing("127.0.0.1 ||ad.xyz.com^", false),
+            None
+        );
     }
 
     #[test]
     fn adblock_accepts_domains_only_syntax() {
         assert_eq!(
-            parse_adblock_line("bare.example.com"),
-            Some("bare.example.com".to_owned())
+            parse_adblock_line_allowing("bare.example.com", false),
+            Some("bare.example.com".into())
         );
     }
 
     #[test]
     fn dnsmasq_extracts_local_and_address_directives() {
         assert_eq!(
-            parse_dnsmasq_line("local=/ad.xyz.com/"),
-            Some("ad.xyz.com".to_owned())
+            parse_dnsmasq_line_allowing("local=/ad.xyz.com/", false),
+            Some("ad.xyz.com".into())
         );
         assert_eq!(
-            parse_dnsmasq_line("local=/ad.xyz.com"),
-            Some("ad.xyz.com".to_owned())
+            parse_dnsmasq_line_allowing("local=/ad.xyz.com", false),
+            Some("ad.xyz.com".into())
         );
         assert_eq!(
-            parse_dnsmasq_line("address=/ad.xyz.com/0.0.0.0"),
-            Some("ad.xyz.com".to_owned())
+            parse_dnsmasq_line_allowing("address=/ad.xyz.com/0.0.0.0", false),
+            Some("ad.xyz.com".into())
         );
         assert_eq!(
-            parse_dnsmasq_line("address=/ad.xyz.com/#"),
-            Some("ad.xyz.com".to_owned())
+            parse_dnsmasq_line_allowing("address=/ad.xyz.com/#", false),
+            Some("ad.xyz.com".into())
         );
         assert_eq!(
-            parse_dnsmasq_line("address=/*.google.com/"),
-            Some("google.com".to_owned())
+            parse_dnsmasq_line_allowing("address=/*.google.com/", false),
+            Some("google.com".into())
         );
     }
 
     #[test]
     fn dnsmasq_skips_server_directives() {
-        assert_eq!(parse_dnsmasq_line("server=/ad.xyz.com/#"), None);
-        assert_eq!(parse_dnsmasq_line("server=/ad.xyz.com/1.2.3.4"), None);
+        assert_eq!(
+            parse_dnsmasq_line_allowing("server=/ad.xyz.com/#", false),
+            None
+        );
+        assert_eq!(
+            parse_dnsmasq_line_allowing("server=/ad.xyz.com/1.2.3.4", false),
+            None
+        );
     }
 
     #[test]
     fn normalize_domain_strips_wildcard_and_dots() {
         assert_eq!(
-            normalize_domain("*.ab.xyz.com"),
-            Some("ab.xyz.com".to_owned())
+            normalize_listed_domain("*.ab.xyz.com", false),
+            Some("ab.xyz.com".into())
         );
         assert_eq!(
-            normalize_domain("tracker.example.com."),
-            Some("tracker.example.com".to_owned())
+            normalize_listed_domain("tracker.example.com.", false),
+            Some("tracker.example.com".into())
         );
-        assert_eq!(normalize_domain("christmas"), None);
+        assert_eq!(normalize_listed_domain("christmas", false), None);
         assert_eq!(
             normalize_listed_domain("christmas", true),
-            Some("christmas".to_owned())
+            Some("christmas".into())
         );
-        assert_eq!(parse_adblock_line("||christmas^"), None);
+        assert_eq!(parse_adblock_line_allowing("||christmas^", false), None);
         assert_eq!(
             parse_adblock_line_allowing("||christmas^", true),
-            Some("christmas".to_owned())
+            Some("christmas".into())
         );
     }
 
     #[test]
     fn blocklist_domain_validation_rejects_ips_and_bad_labels() {
         assert!(!is_valid_hostname("127.0.0.1"));
+        assert!(!is_valid_hostname("::ffff:127.0.0.1"));
+        assert!(is_valid_hostname("256.0.0.1"));
+        assert!(is_valid_hostname("123.example"));
         assert!(!is_valid_hostname("bad..example"));
         assert!(!is_valid_hostname("-bad.example"));
         assert!(is_valid_hostname("localhost"));
@@ -216,12 +212,18 @@ mod tests {
 
     #[test]
     fn internationalized_entries_become_a_labels_in_every_format() {
-        let a_label = Some("xn--e1afmkfd.xn--p1ai".to_owned());
-        assert_eq!(normalize_domain("пример.рф"), a_label);
-        assert_eq!(normalize_domain("ПРИМЕР.РФ."), a_label);
-        assert_eq!(normalize_domain("xn--e1afmkfd.xn--p1ai"), a_label);
-        assert_eq!(parse_adblock_line("||пример.рф^"), a_label);
-        assert_eq!(parse_dnsmasq_line("address=/пример.рф/0.0.0.0"), a_label);
-        assert_eq!(normalize_domain("bad..пример.рф"), None);
+        let a_label = Some("xn--e1afmkfd.xn--p1ai".into());
+        assert_eq!(normalize_listed_domain("пример.рф", false), a_label);
+        assert_eq!(normalize_listed_domain("ПРИМЕР.РФ.", false), a_label);
+        assert_eq!(
+            normalize_listed_domain("xn--e1afmkfd.xn--p1ai", false),
+            a_label
+        );
+        assert_eq!(parse_adblock_line_allowing("||пример.рф^", false), a_label);
+        assert_eq!(
+            parse_dnsmasq_line_allowing("address=/пример.рф/0.0.0.0", false),
+            a_label
+        );
+        assert_eq!(normalize_listed_domain("bad..пример.рф", false), None);
     }
 }

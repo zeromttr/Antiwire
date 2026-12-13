@@ -126,7 +126,7 @@ pub(super) fn parse_system_hosts(builder: &mut BlocklistBuilder) {
 
     let mut count = 0;
     HostsParser::for_each_domain(&content, HostsParserMode::RequireHostsAddress, |domain| {
-        count += usize::from(builder.add_from_list(SYSTEM_HOSTS_LIST_ID, &domain));
+        count += usize::from(builder.add_from_list(SYSTEM_HOSTS_LIST_ID, domain));
     });
     info!(count, "parsed system hosts entries into blocklist");
 }

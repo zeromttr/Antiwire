@@ -116,15 +116,17 @@ fn publish_candidate(mut engine: RuleEngine, domains: &[String]) -> RuleEngine {
     engine
 }
 
-fn publish_named_candidate(list_count: usize, domains_per_list: usize) -> RuleEngine {
+fn publish_named_candidate(
+    list_count: usize,
+    domains_per_list: usize,
+    overlap: bool,
+) -> RuleEngine {
     let mut builder = BlocklistBuilder::new(list_count * domains_per_list);
     for list_index in 0..list_count {
         let name = format!("source{list_index}");
+        let source = if overlap { 0 } else { list_index };
         for domain_index in 0..domains_per_list {
-            builder.add_from_list(
-                &name,
-                &format!("d{domain_index}.source{list_index}.example"),
-            );
+            builder.add_from_list(&name, &format!("d{domain_index}.source{source}.example"));
         }
     }
     let mut engine = RuleEngine::new();
@@ -180,6 +182,8 @@ fn measure_false_positives(engine: &RuleEngine, trials: usize) -> usize {
         .count()
 }
 
+const SERVICE_PATH: &str = "C:/Windows/System32/svchost.exe::Dnscache";
+
 fn measure_app_path_lookup() {
     let mut engine = RuleEngine::new();
     let _ = engine.upsert_rule(RuleSnapshot {
@@ -192,6 +196,7 @@ fn measure_app_path_lookup() {
     // An exact hit, and the usual case: a flow from another application, which
     // the block rule sends through the version-family lookup.
     for (case, path) in [
+        ("service_miss", SERVICE_PATH),
         ("exact_hit", r"C:\Program Files\Antiwire\Browser.exe"),
         (
             "family_miss",
@@ -228,7 +233,7 @@ fn measure_typed_ip_lookup() {
 fn measure_attribution_lookup() {
     const LOOKUPS: u32 = 200_000;
     for list_count in [8, 32, 128] {
-        let engine = publish_named_candidate(list_count, 100);
+        let engine = publish_named_candidate(list_count, 100, false);
         let before = ALLOCATION_COUNT.load(Ordering::Relaxed);
         let started = Instant::now();
         let mut names_found = 0;
@@ -247,7 +252,7 @@ fn measure_attribution_lookup() {
 
 fn measure_dns_attribution_flow() {
     const LOOKUPS: u32 = 200_000;
-    let engine = publish_named_candidate(32, 100);
+    let engine = publish_named_candidate(32, 100, false);
 
     // Eager models the old query path plus its admitted-event queue clone.
     // Lazy models resolving normalized names only after throttle admission and
@@ -294,12 +299,12 @@ fn measure_dns_attribution_flow() {
 
 fn measure_named_build() {
     const RELATIONSHIPS: usize = 1_000_000;
-    for list_count in [8, 32, 128] {
+    for (list_count, overlap) in [(8, false), (32, false), (128, false), (32, true)] {
         let domains_per_list = RELATIONSHIPS / list_count;
         let (engine, elapsed, live, peak) =
-            measure_build(|| publish_named_candidate(list_count, domains_per_list));
+            measure_build(|| publish_named_candidate(list_count, domains_per_list, overlap));
         println!(
-            "named_build lists={list_count} relationships={} build_ms={:.2} live_bytes={live} peak_bytes={peak}",
+            "named_build overlap={overlap} lists={list_count} relationships={} build_ms={:.2} live_bytes={live} peak_bytes={peak}",
             list_count * domains_per_list,
             elapsed.as_secs_f64() * 1_000.0
         );
@@ -400,8 +405,84 @@ fn measure_concurrent_rebuild() {
     );
 }
 
+fn measure_policy_paths() {
+    use antiwire_policy::{CountrySnapshot, HostsParser, HostsParserMode, RecentLru};
+    fn sample(label: &str, mut run: impl FnMut()) {
+        const SAMPLES: u32 = 1_000_000;
+        let before = ALLOCATION_COUNT.load(Ordering::Relaxed);
+        let start = Instant::now();
+        for _ in 0..SAMPLES {
+            run();
+        }
+        let ns = start.elapsed().as_secs_f64() * 1e9 / f64::from(SAMPLES);
+        let allocations = ALLOCATION_COUNT.load(Ordering::Relaxed) - before;
+        println!("{label} ns={ns:.2} allocations={allocations}");
+    }
+    let mut engine = RuleEngine::new();
+    let ip = "203.0.113.42".parse().unwrap();
+    sample("empty_flow", || {
+        black_box(engine.evaluate_with_ip(black_box(SERVICE_PATH), ip, ""));
+    });
+    let domain = "cdn.a.b.c.example.org";
+    sample("empty_dns", || {
+        black_box(engine.evaluate_domain(black_box(domain)));
+    });
+    let dns_rule = |id, verdict| RuleSnapshot {
+        id,
+        target_type: TargetType::Dns,
+        target: if id == 1024 {
+            "*.example.org".to_owned()
+        } else {
+            format!("{id}.example.org")
+        },
+        verdict,
+        direction: RuleDirection::Both,
+    };
+    engine.replace_user_rules((0..=1024).map(|id| dns_rule(id, Verdict::Block)), []);
+    sample("suffix_dns", || {
+        black_box(engine.evaluate_domain(black_box(domain)));
+    });
+    let started = Instant::now();
+    for id in 0..1024 {
+        let _ = engine.upsert_rule(dns_rule(id, Verdict::Allow));
+    }
+    println!("dns_edits_1024 elapsed={:?}", started.elapsed());
+    sample("hosts", || {
+        HostsParser::for_each_line_domain(
+            black_box("0.0.0.0 ads.example.org CDN.EXAMPLE.ORG"),
+            HostsParserMode::RequireHostsAddress,
+            |name| {
+                black_box(name);
+            },
+        );
+    });
+    let mut recent = RecentLru::<String>::new(128);
+    let now = Instant::now();
+    assert!(recent.should_admit_borrowed(domain, now, Duration::ZERO));
+    for (label, window) in [
+        ("expired", Duration::ZERO),
+        ("fresh", Duration::from_secs(1)),
+    ] {
+        sample(label, || {
+            black_box(recent.should_admit_borrowed(black_box(domain), now, window));
+        });
+    }
+    let nets = (0_u32..50_000)
+        .map(|i| ipnet::IpNet::new(std::net::Ipv4Addr::from(i << 8).into(), 24).unwrap())
+        .collect();
+    let country = CountrySnapshot::new(1, "US", nets, Verdict::Block, RuleDirection::Both);
+    let before = ALLOCATION_COUNT.load(Ordering::Relaxed);
+    let (_, elapsed, live, _) = measure_build(|| engine.upsert_country_rule(&country));
+    let allocations = ALLOCATION_COUNT.load(Ordering::Relaxed) - before;
+    println!("country elapsed={elapsed:?} live={live} allocations={allocations}");
+}
+
 fn main() {
     const ACCURACY_TRIALS: usize = 10_000_000;
+    if std::env::args().any(|arg| arg == "--policy") {
+        measure_policy_paths();
+        return;
+    }
 
     if std::env::args().any(|argument| argument == "--app-path") {
         measure_app_path_lookup();
