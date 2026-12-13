@@ -52,7 +52,7 @@ pub fn require_system_program(name: &str) -> std::io::Result<PathBuf> {
     })
 }
 
-/// Microsoft Learn: GetSystemDirectoryW returns the length excluding NUL
+/// Microsoft Learn: `GetSystemDirectoryW` returns the length excluding NUL
 /// on success, or the required capacity including NUL if it does not fit.
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "Read the trusted system directory from Windows")]
