@@ -79,7 +79,7 @@ struct InflightWaiter<'map, 'key> {
 
 impl Drop for InflightWaiter<'_, '_> {
     fn drop(&mut self) {
-        if self.cell.waiters.fetch_sub(1, Ordering::AcqRel) != 1 {
+        if self.cell.waiters.fetch_sub(1, Ordering::AcqRel) != 1 || self.cell.result.initialized() {
             return;
         }
 
@@ -162,9 +162,8 @@ impl super::ResponseCache {
             cell: Arc::clone(&cell),
         };
 
-        let outcome = cell
-            .result
-            .get_or_init(|| async move {
+        cell.result
+            .get_or_init(|| async {
                 if self.generation.load(Ordering::Acquire) != generation_at_start {
                     return SharedOutcome::GenerationRetired;
                 }
@@ -178,7 +177,7 @@ impl super::ResponseCache {
                     // adopt, cache or share it, so the waiters retry.
                     return SharedOutcome::GenerationRetired;
                 }
-                match fetched {
+                let outcome = match fetched {
                     Fetched::Done(Ok(entry)) => {
                         if entry.cacheable {
                             self.inner.insert(key.clone(), entry.clone());
@@ -188,16 +187,14 @@ impl super::ResponseCache {
                     }
                     Fetched::Done(Err(error)) => SharedOutcome::Ready(Err(Arc::new(error))),
                     Fetched::Withdrawn => SharedOutcome::Withdrawn,
-                }
+                };
+                // Existing waiters own the cell. A later miss must not inherit a
+                // completed error, withdrawal or uncacheable answer.
+                self.inflight
+                    .remove_if(key, |_, current| Arc::ptr_eq(current, &cell));
+                outcome
             })
             .await
-            .clone();
-        if matches!(outcome, SharedOutcome::Withdrawn) {
-            // A caller arriving next must start a fetch of its own, not join
-            // this one and be told it was withdrawn.
-            self.inflight
-                .remove_if(key, |_, current| Arc::ptr_eq(current, &cell));
-        }
-        outcome
+            .clone()
     }
 }

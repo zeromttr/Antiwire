@@ -91,10 +91,14 @@ async fn an_error_from_a_retired_generation_is_retried_not_shared() {
     assert!(matches!(outcome, SharedOutcome::GenerationRetired));
 }
 
-/// A fetch that withdraws hands every waiter `Withdrawn` and leaves the map,
-/// so the next caller fetches for itself instead of joining it again.
 #[tokio::test]
-async fn a_withdrawn_fetch_leaves_the_next_caller_to_fetch_for_itself() {
+async fn a_completed_fetch_cannot_be_joined_while_an_earlier_waiter_is_asleep() {
+    for withdrawn in [true, false] {
+        check_completed_fetch(withdrawn).await;
+    }
+}
+
+async fn check_completed_fetch(withdrawn: bool) {
     let cache = ResponseCache::new();
     let key = CacheKey::from_query("withdrawn.test", RecordType::A, 1);
     let generation = cache.current_generation();
@@ -105,7 +109,11 @@ async fn a_withdrawn_fetch_leaves_the_next_caller_to_fetch_for_itself() {
             let release = Arc::clone(&release);
             async move {
                 release.notified().await;
-                Fetched::Withdrawn
+                if withdrawn {
+                    Fetched::Withdrawn
+                } else {
+                    Fetched::Done(Err(DnsError::Upstream("transient failure".to_owned())))
+                }
             }
         }
     };
@@ -128,18 +136,21 @@ async fn a_withdrawn_fetch_leaves_the_next_caller_to_fetch_for_itself() {
         "a miss joins the refresh rather than fetching"
     );
     release.notify_one();
-    assert!(matches!(refresh.await, SharedOutcome::Withdrawn));
-    assert!(matches!(joined.await, SharedOutcome::Withdrawn));
-    assert!(
-        !cache.inflight.contains_key(&key),
-        "the withdrawn cell is gone"
-    );
+    let expected = |result| {
+        matches!(
+            (withdrawn, result),
+            (true, SharedOutcome::Withdrawn) | (false, SharedOutcome::Ready(Err(_)))
+        )
+    };
+    assert!(expected(refresh.await));
 
     let refetched = cache.resolve_once(&key, generation, &foreground).await;
     assert!(
         matches!(refetched, SharedOutcome::Ready(Ok(_))),
         "the next caller's own fetch runs"
     );
+    assert!(expected(joined.await));
+    assert!(cache.inflight.is_empty());
 }
 
 #[tokio::test]
