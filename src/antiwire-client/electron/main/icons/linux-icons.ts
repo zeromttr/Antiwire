@@ -10,6 +10,7 @@
  * So: find the desktop entry that starts the executable, then find the file its `Icon` names.
  */
 import { execFile } from 'node:child_process';
+import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -34,8 +35,23 @@ export const nodeIconFs: IconFs = {
   list: (dir) => fs.readdir(dir).catch(() => []),
   read: async (file) => {
     try {
-      if ((await fs.stat(file)).size > MAX_TEXT_BYTES) return null;
-      return await fs.readFile(file, 'utf8');
+      // open(2) with O_NONBLOCK cannot wait for a FIFO writer. Check and
+      // read the same descriptor, even if the directory entry changes.
+      const handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+      try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.size > MAX_TEXT_BYTES) return null;
+        const bytes = Buffer.alloc(stat.size + 1);
+        let used = 0;
+        while (used < bytes.length) {
+          const { bytesRead } = await handle.read(bytes, used, bytes.length - used, null);
+          if (bytesRead === 0) return bytes.toString('utf8', 0, used);
+          used += bytesRead;
+        }
+        return null;
+      } finally {
+        await handle.close();
+      }
     } catch {
       return null;
     }
