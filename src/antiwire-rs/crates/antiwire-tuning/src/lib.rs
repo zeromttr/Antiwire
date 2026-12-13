@@ -265,10 +265,9 @@ mod hosts_parser {
     use super::Duration;
 
     pub const HOSTS_MAX_DOWNLOAD_BYTES: i64 = 128 * 1024 * 1024;
+    pub const HOSTS_MAX_LINE_BYTES: usize = 64 * 1024;
     /// Aggregate UTF-8 budget for list display names in a prepared snapshot.
     pub const HOSTS_SNAPSHOT_NAME_BYTES: usize = 1024 * 1024;
-    pub const HOSTS_PER_LIST_SIZE_ESTIMATE: i32 = 300_000;
-    pub const HOSTS_PER_CUSTOM_LIST_SIZE_ESTIMATE: i32 = 100_000;
     pub const HOSTS_DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
     pub const HOSTS_MAX_PARALLEL_DOWNLOADS: usize = 3;
     pub const HOSTS_SCHEDULER_INTERVAL: Duration = Duration::from_secs(30 * 60);

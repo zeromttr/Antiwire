@@ -51,17 +51,24 @@ impl Drop for ChildJob {
 }
 
 pub(super) fn status(command: &mut Command) -> io::Result<std::process::ExitStatus> {
-    run(command, COMMAND_TIMEOUT, false).map(|output| output.status)
+    run(command, COMMAND_TIMEOUT, None).map(|output| output.status)
 }
 
 pub(super) fn powershell(script: &str) -> io::Result<Output> {
-    powershell_with_timeout(script, COMMAND_TIMEOUT)
+    powershell_with_input(script, Vec::new(), COMMAND_TIMEOUT)
 }
 
-fn powershell_with_timeout(script: &str, timeout: Duration) -> io::Result<Output> {
-    let gated = format!("$null = [Console]::ReadLine(); & {{ {script} }}");
+pub(super) fn powershell_with_input(
+    script: &str,
+    input: Vec<u8>,
+    timeout: Duration,
+) -> io::Result<Output> {
+    let gated = format!("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $payload = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd(); & {{ {script} }}");
     run(
-        Command::new("powershell").args([
+        Command::new(antiwire_system_program::require_system_program(
+            "powershell",
+        )?)
+        .args([
             "-NoProfile",
             "-NonInteractive",
             "-WindowStyle",
@@ -70,18 +77,22 @@ fn powershell_with_timeout(script: &str, timeout: Duration) -> io::Result<Output
             &gated,
         ]),
         timeout,
-        true,
+        Some(input),
     )
 }
 
-fn run(command: &mut Command, timeout: Duration, gated: bool) -> io::Result<Output> {
+fn run(command: &mut Command, timeout: Duration, input: Option<Vec<u8>>) -> io::Result<Output> {
     let deadline = Instant::now() + timeout;
     let job = ChildJob::new()?;
     // A file avoids pipe deadlocks and descendants retaining a pipe's write end.
     let mut stdout = tempfile::tempfile()?;
     let mut child = command
         .creation_flags(CREATE_NO_WINDOW.0)
-        .stdin(if gated { Stdio::piped() } else { Stdio::null() })
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(stdout.try_clone()?)
         .stderr(Stdio::null())
         .spawn()?;
@@ -94,13 +105,17 @@ fn run(command: &mut Command, timeout: Duration, gated: bool) -> io::Result<Outp
             return Err(io::Error::other(error));
         }
     }
-    if gated {
-        child
+    // Send the snapshot only after assignment. A full pipe must not prevent
+    // the waiting thread from enforcing the job deadline.
+    let writer = if let Some(bytes) = input {
+        let mut stdin = child
             .stdin
             .take()
-            .ok_or_else(|| io::Error::other("missing PowerShell stdin gate"))?
-            .write_all(b"\n")?;
-    }
+            .ok_or_else(|| io::Error::other("missing PowerShell stdin"))?;
+        Some(std::thread::Builder::new().spawn(move || stdin.write_all(&bytes))?)
+    } else {
+        None
+    };
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
@@ -115,6 +130,11 @@ fn run(command: &mut Command, timeout: Duration, gated: bool) -> io::Result<Outp
         std::thread::sleep(Duration::from_millis(10));
     };
     drop(job);
+    if let Some(writer) = writer {
+        writer
+            .join()
+            .map_err(|_| io::Error::other("PowerShell input failed"))??;
+    }
     if stdout.metadata()?.len() > MAX_OUTPUT_BYTES {
         return Err(io::Error::other("DNS command output exceeds size limit"));
     }
@@ -151,14 +171,17 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
-        let escaped = pid_file.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "$child = Start-Process -FilePath powershell.exe -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
-             [System.IO.File]::WriteAllText('{escaped}', [string]$child.Id); Start-Sleep -Seconds 60"
-        );
+        let script =
+            "$child = Start-Process -FilePath ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
+             [System.IO.File]::WriteAllText($payload, [string]$child.Id); Start-Sleep -Seconds 60";
         // Long enough for a loaded CI runner to start both PowerShells and record
         // the child before the timeout fires; 4 s was not.
-        let error = powershell_with_timeout(&script, Duration::from_secs(15)).unwrap_err();
+        let error = powershell_with_input(
+            script,
+            pid_file.to_string_lossy().as_bytes().to_vec(),
+            Duration::from_secs(15),
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let pid = std::fs::read_to_string(pid_file)
             .expect("child started")
@@ -184,14 +207,15 @@ mod tests {
     fn hung_child_is_bounded() {
         let started = Instant::now();
         let error = run(
-            Command::new("powershell").args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 30",
-            ]),
+            Command::new(antiwire_system_program::require_system_program("powershell").unwrap())
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Start-Sleep -Seconds 30",
+                ]),
             Duration::from_millis(100),
-            false,
+            None,
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);

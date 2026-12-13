@@ -11,12 +11,10 @@ use sha2::{Digest, Sha256};
 use xorf::{BinaryFuse16, Descriptor};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
-use super::{
-    BlocklistSnapshot, NamedAttributionSnapshot, PreparedBlocklist, MAX_BLOCKLIST_ENTRIES,
-};
+use super::{BlocklistSnapshot, NamedList, PreparedBlocklist, MAX_BLOCKLIST_ENTRIES};
 
 // An integer makes a file written with the opposite byte order a cache miss.
-const MAGIC: u64 = u64::from_le_bytes(*b"AWBL0002");
+const MAGIC: u64 = u64::from_le_bytes(*b"AWBL0003");
 
 #[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
@@ -88,11 +86,10 @@ impl PreparedBlocklist {
             emit(filter.fingerprints.as_bytes())?;
         }
         emit(state.deep_hashes.as_bytes())?;
-        let lists = &state.named_attribution;
-        emit(lists.hashes.as_bytes())?;
-        emit(lists.name_indices.as_bytes())?;
         let mut remaining = MAX_NAME_BYTES;
-        for name in &lists.names {
+        for NamedList { name, hashes } in &state.named_lists {
+            emit(&count(hashes.len())?.to_le_bytes())?;
+            emit(hashes.as_bytes())?;
             remaining = remaining.checked_sub(name.len()).ok_or_else(invalid)?;
             emit(&count(name.len())?.to_le_bytes())?;
             emit(name.as_bytes())?;
@@ -129,8 +126,8 @@ impl PreparedBlocklist {
             unique: count(state.unique_count)?,
             single_label: u32::from(state.has_single_label_entries),
             deep: count(state.deep_hashes.len())?,
-            relationships: count(state.named_attribution.hashes.len())?,
-            names: count(state.named_attribution.names.len())?,
+            relationships: count(state.named_lists.iter().map(|list| list.hashes.len()).sum())?,
+            names: count(state.named_lists.len())?,
             ..Header::new_zeroed()
         };
         if let Some(filter) = &state.filter {
@@ -185,12 +182,21 @@ impl PreparedBlocklist {
             })
         };
         let deep_hashes = read_array(&mut input, header.deep)?;
-        let hashes = read_array(&mut input, header.relationships)?;
-        let name_indices = read_array(&mut input, header.relationships)?;
-        let mut names = Vec::new();
+        let mut named_lists = Vec::new();
+        let mut relationships = header.relationships;
         let mut remaining = MAX_NAME_BYTES;
         for _ in 0..header.names {
             let mut len = [0; 4];
+            input.read_exact(&mut len)?;
+            let entries = u32::from_le_bytes(len);
+            relationships = relationships.checked_sub(entries).ok_or_else(invalid)?;
+            if entries == 0 || entries > header.unique {
+                return Err(invalid());
+            }
+            let hashes = read_array(&mut input, entries)?;
+            if !hashes.is_sorted() {
+                return Err(invalid());
+            }
             input.read_exact(&mut len)?;
             let len = u32::from_le_bytes(len) as usize;
             remaining = remaining.checked_sub(len).ok_or_else(invalid)?;
@@ -199,13 +205,12 @@ impl PreparedBlocklist {
             }
             let mut name = vec![0; len];
             input.read_exact(&mut name)?;
-            names.push(String::from_utf8(name).map_err(|_| invalid())?);
+            named_lists.push(NamedList {
+                name: String::from_utf8(name).map_err(|_| invalid())?,
+                hashes,
+            });
         }
-        if input.read(&mut [0])? != 0
-            || !deep_hashes.is_sorted()
-            || !hashes.is_sorted()
-            || name_indices.iter().any(|&index| index >= header.names)
-        {
+        if input.read(&mut [0])? != 0 || !deep_hashes.is_sorted() || relationships != 0 {
             return Err(invalid());
         }
         let prepared = Self(Arc::new(BlocklistSnapshot {
@@ -213,11 +218,7 @@ impl PreparedBlocklist {
             unique_count: header.unique as usize,
             deep_hashes,
             has_single_label_entries: header.single_label != 0,
-            named_attribution: NamedAttributionSnapshot {
-                names: names.into_boxed_slice(),
-                hashes,
-                name_indices,
-            },
+            named_lists: named_lists.into_boxed_slice(),
         }));
         if prepared.payload_hash()? != header.payload {
             return Err(invalid());

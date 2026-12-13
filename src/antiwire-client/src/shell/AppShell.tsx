@@ -117,6 +117,11 @@ class FatalBoundary extends ErrorBoundary {
   }
 }
 
+function VisibleToasts() {
+  const visible = useSelector(windowActivity, (activity) => activity.visible);
+  return visible ? <ToastHost /> : null;
+}
+
 /** The main window: title bar with tabs, the routed page, status bar, toasts, onboarding. */
 export function AppShell() {
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -158,7 +163,7 @@ export function AppShell() {
       // One toast per batch, for the newest alert: a burst of blocked connections would
       // otherwise replace toasts faster than anyone can read them. The Alerts page lists all.
       const newest = daemon.addNotifications(batch as NotificationEvent[]).at(-1);
-      if (!newest) return;
+      if (!newest || !windowActivity.visible) return;
       daemon.addToast(
         newest.title,
         newest.body,
@@ -232,7 +237,7 @@ export function AppShell() {
           <KeepAliveOutlet />
         </main>
         <StatusBar onShowSetup={() => queueMicrotask(() => setShowOnboarding(true))} />
-        <ToastHost />
+        <VisibleToasts />
         {showOnboarding && (
           <OnboardingErrorGuard onFail={() => setShowOnboarding(false)}>
             <Suspense fallback={null}>

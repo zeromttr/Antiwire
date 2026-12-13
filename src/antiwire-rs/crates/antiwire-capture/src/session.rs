@@ -47,6 +47,20 @@ pub struct CaptureFrame {
     pub payload: Vec<u8>,
 }
 
+impl CaptureFrame {
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.payload.capacity()
+            + self.protocol.capacity()
+            + self.source.capacity()
+            + self.destination.capacity()
+            + self.info.capacity()
+    }
+
+    fn live_bytes(&self) -> usize {
+        size_of::<Self>() + self.heap_bytes()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CaptureOptions {
     pub device_name: String,
@@ -244,14 +258,17 @@ impl SessionState {
 
         frame.sequence = self.next_sequence;
         frame.payload.truncate(self.live_max_payload);
-        let live_length = frame.payload.len();
+        if frame.payload.capacity() > self.live_max_payload {
+            frame.payload = frame.payload.into_boxed_slice().into_vec();
+        }
+        let live_length = frame.live_bytes();
         while self.live_frames.len() >= self.live_max_frames
             || self.live_bytes.saturating_add(live_length) > CAPTURE_LIVE_QUEUE_MEMORY_BUDGET
         {
             let Some(removed) = self.live_frames.pop_front() else {
                 break;
             };
-            self.live_bytes = self.live_bytes.saturating_sub(removed.payload.len());
+            self.live_bytes = self.live_bytes.saturating_sub(removed.live_bytes());
         }
 
         // The reader takes the whole queue each time it wakes, so only the
@@ -269,7 +286,7 @@ impl SessionState {
     /// oldest end as [`Self::push_frame`] does.
     fn requeue_frames(&mut self, frames: Vec<CaptureFrame>) {
         for frame in frames.into_iter().rev() {
-            self.live_bytes = self.live_bytes.saturating_add(frame.payload.len());
+            self.live_bytes = self.live_bytes.saturating_add(frame.live_bytes());
             self.live_frames.push_front(frame);
         }
         while self.live_frames.len() > self.live_max_frames
@@ -278,7 +295,7 @@ impl SessionState {
             let Some(removed) = self.live_frames.pop_front() else {
                 break;
             };
-            self.live_bytes = self.live_bytes.saturating_sub(removed.payload.len());
+            self.live_bytes = self.live_bytes.saturating_sub(removed.live_bytes());
         }
         self.readers.notify_waiters();
     }
@@ -1271,13 +1288,20 @@ mod tests {
             state.push_frame(frame, stored_bytes);
         }
         let taken: Vec<_> = state.live_frames.drain(..2).collect();
-        state.live_bytes = state.live_frames.iter().map(|f| f.payload.len()).sum();
+        state.live_bytes = state.live_frames.iter().map(CaptureFrame::live_bytes).sum();
 
         state.requeue_frames(taken);
 
         let order: Vec<_> = state.live_frames.iter().map(|f| f.sequence).collect();
         assert_eq!(order, vec![1, 2, 3, 4]);
-        assert_eq!(state.live_bytes, 12);
+        assert_eq!(
+            state.live_bytes,
+            state
+                .live_frames
+                .iter()
+                .map(CaptureFrame::live_bytes)
+                .sum::<usize>()
+        );
 
         state.live_max_frames = 3;
         state.requeue_frames(vec![test_frame(0, vec![9])]);
@@ -1297,6 +1321,7 @@ mod tests {
         let stored_bytes = pcap_record_size(&frame);
         state.push_frame(frame, stored_bytes);
         assert_eq!(state.live_frames[0].payload.len(), 4);
+        assert_eq!(state.live_frames[0].payload.capacity(), 4);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use antiwire_policy::UNKNOWN_APP_NAME;
 use antiwire_tuning::{DEFAULT_LOG_PAGE_SIZE, LOG_RETENTION_PURGE_BATCH_SIZE, MAX_LOG_PAGE_SIZE};
-use rusqlite::Row;
+use rusqlite::{params_from_iter, types::Value, Row};
 use time::OffsetDateTime;
 
 use crate::domain_evidence::prefer_dst_domain;
@@ -301,7 +301,8 @@ impl Store {
     pub fn query_connection_logs(&self, query: &ConnectionLogQuery) -> Result<ConnectionLogPage> {
         let limit = clamp_log_limit(query.limit);
         let offset = clamp_log_offset(query.offset);
-        let where_clause = build_log_where_clause(query);
+        let mut params = Vec::new();
+        let where_clause = build_log_where_clause(query, &mut params);
         let order_clause = build_log_order_clause(query);
 
         let stats_sql = format!(
@@ -314,7 +315,7 @@ impl Store {
         let page_sql = format!(
             "WITH page AS MATERIALIZED (
                 SELECT id FROM connection_logs WHERE {where_clause}
-                ORDER BY {order_clause} LIMIT ?1 OFFSET ?2
+                ORDER BY {order_clause} LIMIT ? OFFSET ?
              )
              SELECT id, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port,
                     dst_domain, bytes_sent, bytes_received, action_taken, last_seen, country_code, isp,
@@ -325,16 +326,19 @@ impl Store {
         );
         let ((total_count, blocked_count, unique_domain_count), mut logs) =
             self.db.read_snapshot(|tx| {
-                let counts = tx.prepare_cached(&stats_sql)?.query_row([], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                })?;
+                let counts =
+                    tx.prepare_cached(&stats_sql)?
+                        .query_row(params_from_iter(&params), |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        })?;
                 let mut statement = tx.prepare_cached(&page_sql)?;
+                params.extend([Value::from(limit), Value::from(offset)]);
                 let logs = statement
-                    .query_map(rusqlite::params![limit, offset], map_connection_log)?
+                    .query_map(params_from_iter(&params), map_connection_log)?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok((counts, logs))
             })?;
@@ -343,17 +347,19 @@ impl Store {
         // carries a real triple, and that triple saw a non-close write in this
         // process lifetime. Closed rows are never active even while their
         // triple lingers for a reopened successor; legacy `conn_id == 0` rows
-        // never match and stay inactive. Snapshot the set so per-row
-        // formatting does not hold the lock across the page.
-        if !logs.is_empty() {
-            let active = self.active_conns.lock().clone();
-            if !active.is_empty() {
-                for log in &mut logs {
-                    if log.closed_at.is_none() && log.conn_id != 0 {
-                        let triple = (log.conn_id, log.conn_pid, format_timestamp(log.timestamp));
-                        log.is_active = active.contains(&triple);
-                    }
-                }
+        // never match and stay inactive. Format only the page's candidates before locking.
+        let candidates: Vec<_> = logs
+            .iter_mut()
+            .filter(|log| log.closed_at.is_none() && log.conn_id != 0)
+            .map(|log| {
+                let key = (log.conn_id, log.conn_pid, format_timestamp(log.timestamp));
+                (log, key)
+            })
+            .collect();
+        if !candidates.is_empty() {
+            let active = self.active_conns.lock();
+            for (log, key) in candidates {
+                log.is_active = active.contains(&key);
             }
         }
 
@@ -368,12 +374,22 @@ impl Store {
     /// Counts blocked connection logs within a rolling time window.
     pub fn count_blocked_connections(&self, time_filter_seconds: u32) -> Result<u64> {
         let mut clauses = vec!["1 = 1".to_owned()];
-        append_log_time_filters(&mut clauses, time_filter_seconds, None, None, "");
+        let mut params = Vec::new();
+        append_log_time_filters(
+            &mut params,
+            &mut clauses,
+            time_filter_seconds,
+            None,
+            None,
+            "",
+        );
         clauses
             .push("(LOWER(action_taken) = 'blocked' OR LOWER(action_taken) = 'block')".to_owned());
         let where_clause = clauses.join(" AND ");
         let sql = format!("SELECT COUNT(*) FROM connection_logs WHERE {where_clause}");
-        let count: i64 = self.db.query_row(&sql, [], |row| row.get(0))?;
+        let count: i64 = self
+            .db
+            .query_row(&sql, params_from_iter(params), |row| row.get(0))?;
         Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
@@ -383,7 +399,9 @@ impl Store {
         query: &ApplicationLogSummaryQuery,
     ) -> Result<Vec<ApplicationLogSummary>> {
         let mut where_clauses = vec!["1 = 1".to_owned()];
+        let mut params = Vec::new();
         append_log_time_filters(
+            &mut params,
             &mut where_clauses,
             query.time_filter_seconds,
             query.time_window_start,
@@ -425,7 +443,8 @@ impl Store {
              ORDER BY (COALESCE(SUM(cl.bytes_sent), 0) + COALESCE(SUM(cl.bytes_received), 0)) DESC, app_name ASC"
         );
 
-        self.db.query_map(&sql, [], map_application_log_summary)
+        self.db
+            .query_map(&sql, params_from_iter(params), map_application_log_summary)
     }
 }
 
@@ -654,22 +673,15 @@ fn clamp_log_offset(offset: u32) -> i32 {
     i32::try_from(offset).unwrap_or(i32::MAX)
 }
 
-fn sql_string_literal(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
-}
-
-fn sql_like_pattern(value: &str) -> String {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    sql_string_literal(&format!("%{escaped}%"))
+fn bind(params: &mut Vec<Value>, value: impl Into<Value>) -> String {
+    params.push(value.into());
+    format!("?{}", params.len())
 }
 
 /// ISO alpha-2 codes rolled into United States totals (matches client analytics).
 const US_TERRITORY_COUNTRY_CODES: [&str; 8] = ["US", "USA", "PR", "VI", "GU", "AS", "MP", "UM"];
 
-fn country_filter_sql_clauses(raw: &str) -> Vec<String> {
+fn country_filter_sql_clauses(raw: &str, params: &mut Vec<Value>) -> Vec<String> {
     let upper = raw.trim().to_ascii_uppercase();
     if upper.is_empty() {
         return vec![];
@@ -686,15 +698,16 @@ fn country_filter_sql_clauses(raw: &str) -> Vec<String> {
 
     let literals = codes
         .iter()
-        .map(|code| sql_string_literal(code))
+        .map(|code| bind(params, (*code).to_owned()))
         .collect::<Vec<_>>()
         .join(", ");
     vec![format!("UPPER(country_code) IN ({literals})")]
 }
 
-fn build_log_where_clause(query: &ConnectionLogQuery) -> String {
+fn build_log_where_clause(query: &ConnectionLogQuery, params: &mut Vec<Value>) -> String {
     let mut clauses = vec!["1 = 1".to_owned()];
     append_log_time_filters(
+        params,
         &mut clauses,
         query.time_filter_seconds,
         query.time_window_start,
@@ -717,7 +730,7 @@ fn build_log_where_clause(query: &ConnectionLogQuery) -> String {
     if let Some(app_name) = query.app_name.as_deref().filter(|name| !name.is_empty()) {
         clauses.push(format!(
             "app_id IN (SELECT id FROM applications WHERE LOWER(app_name) = LOWER({}))",
-            sql_string_literal(app_name)
+            bind(params, app_name.to_owned())
         ));
     }
 
@@ -725,7 +738,7 @@ fn build_log_where_clause(query: &ConnectionLogQuery) -> String {
     // several sharing a name. Positive ids only; 0/negative means unset and
     // preserves the legacy name-only match for older clients.
     if let Some(app_id) = query.app_id.filter(|id| *id > 0) {
-        clauses.push(format!("app_id = {app_id}"));
+        clauses.push(format!("app_id = {}", bind(params, app_id)));
     }
 
     if let Some(search_query) = query
@@ -734,7 +747,7 @@ fn build_log_where_clause(query: &ConnectionLogQuery) -> String {
         .map(str::trim)
         .filter(|query| !query.is_empty())
     {
-        let pattern = sql_like_pattern(search_query);
+        let pattern = bind(params, super::like_contains_pattern(search_query));
         clauses.push(format!(
             "(dst_domain LIKE {pattern} ESCAPE '\\'
               OR dst_ip LIKE {pattern} ESCAPE '\\'
@@ -758,16 +771,16 @@ fn build_log_where_clause(query: &ConnectionLogQuery) -> String {
     {
         clauses.push(format!(
             "UPPER(protocol) = {}",
-            sql_string_literal(&protocol.to_ascii_uppercase())
+            bind(params, protocol.to_ascii_uppercase())
         ));
     }
 
     if let Some(country) = query.country_code.as_deref() {
-        clauses.extend(country_filter_sql_clauses(country));
+        clauses.extend(country_filter_sql_clauses(country, params));
     }
 
     if let Some(port) = query.port {
-        clauses.push(format!("dst_port = {port}"));
+        clauses.push(format!("dst_port = {}", bind(params, port)));
     }
 
     if let Some(host) = query
@@ -776,7 +789,7 @@ fn build_log_where_clause(query: &ConnectionLogQuery) -> String {
         .map(str::trim)
         .filter(|host| !host.is_empty())
     {
-        let literal = sql_string_literal(host);
+        let literal = bind(params, host.to_owned());
         clauses.push(format!(
             "(LOWER(dst_domain) = LOWER({literal}) OR dst_ip = {literal})"
         ));
@@ -791,6 +804,7 @@ fn is_blocked_action(action: &str) -> bool {
 }
 
 fn append_log_time_filters(
+    params: &mut Vec<Value>,
     clauses: &mut Vec<String>,
     time_filter_seconds: u32,
     time_window_start: Option<OffsetDateTime>,
@@ -809,14 +823,14 @@ fn append_log_time_filters(
     // would silently widen a start-only or end-only request to all time.
     if time_window_start.is_some() || time_window_end.is_some() {
         if let Some(start) = time_window_start {
-            let start = format_timestamp(start);
+            let start = bind(params, format_timestamp(start));
             clauses.push(format!(
-                "({last_seen} >= '{start}' OR {timestamp} >= '{start}')"
+                "({last_seen} >= {start} OR {timestamp} >= {start})"
             ));
         }
         if let Some(end) = time_window_end {
-            let end = format_timestamp(end);
-            clauses.push(format!("({last_seen} < '{end}' OR {timestamp} < '{end}')"));
+            let end = bind(params, format_timestamp(end));
+            clauses.push(format!("({last_seen} < {end} OR {timestamp} < {end})"));
         }
         return;
     }
@@ -824,9 +838,9 @@ fn append_log_time_filters(
     if time_filter_seconds > 0 {
         let cutoff =
             OffsetDateTime::now_utc() - time::Duration::seconds(i64::from(time_filter_seconds));
-        let cutoff = format_timestamp(cutoff);
+        let cutoff = bind(params, format_timestamp(cutoff));
         clauses.push(format!(
-            "({last_seen} >= '{cutoff}' OR {timestamp} >= '{cutoff}')"
+            "({last_seen} >= {cutoff} OR {timestamp} >= {cutoff})"
         ));
     }
 }
@@ -905,4 +919,33 @@ fn map_application_log_summary(
         bytes_received: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(u64::MAX),
         last_seen: get_timestamp(row, 7)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_values_do_not_change_the_cached_statement() {
+        let build = |text: &str| {
+            let mut values = Vec::new();
+            let sql = build_log_where_clause(
+                &ConnectionLogQuery {
+                    search_query: Some(text.to_owned()),
+                    host: Some(text.to_owned()),
+                    app_name: Some(text.to_owned()),
+                    country_code: Some("US".into()),
+                    protocol_filter: Some("tcp".into()),
+                    port: Some(443),
+                    ..ConnectionLogQuery::default()
+                },
+                &mut values,
+            );
+            (sql, values)
+        };
+        let (sql, values) = build("O'Brien_%");
+        assert!(!sql.contains("O'Brien"));
+        assert_eq!(sql, build("other").0);
+        assert!(values.contains(&Value::from(r"%O'Brien\_\%%".to_owned())));
+    }
 }

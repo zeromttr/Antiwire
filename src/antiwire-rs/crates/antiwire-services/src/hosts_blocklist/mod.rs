@@ -16,8 +16,8 @@ use antiwire_downloader::{hashed_cache_needs_revalidation, HostsDownloadItem};
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_platform::DataPaths;
 use antiwire_policy::{
-    blocklist_sync_allow_hosts, blocklist_sync_interval_hours, estimate_blocklist_size,
-    is_builtin_list_id, resolve_sync_targets, BlocklistBuilder, SyncTarget,
+    blocklist_sync_allow_hosts, blocklist_sync_interval_hours, is_builtin_list_id,
+    resolve_sync_targets, BlocklistBuilder, SyncTarget,
 };
 use antiwire_store::DaemonSetting;
 use time::OffsetDateTime;
@@ -31,8 +31,8 @@ use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
 use cache::{
-    cache_path, load_cache_into_builder, parse_system_hosts, prune_orphan_cache_files,
-    remove_cache_sidecars, system_hosts, CacheLoad,
+    cache_path, load_cache_into_builder, prune_orphan_cache_files, remove_cache_sidecars,
+    system_hosts, CacheLoad,
 };
 pub use fetcher::{HostsFetcher, HttpHostsFetcher};
 
@@ -445,7 +445,6 @@ impl Inner {
         };
         let prune_orphans = prune_orphans && enabled;
         let blocklists_dir = self.data_paths.blocklists_dir();
-        let estimate = estimate_blocklist_size(&targets);
         let caches: Vec<(SyncTarget, PathBuf)> = targets
             .into_iter()
             .map(|target| {
@@ -460,8 +459,9 @@ impl Inner {
                 let keep: Vec<PathBuf> = caches.iter().map(|(_, path)| path.clone()).collect();
                 prune_orphan_cache_files(&blocklists_dir, &keep);
             }
-            let hosts = system_hosts();
-            let mut pending = key.zip(hosts.as_deref()).and_then(|(key, hosts)| {
+            let mut builder = BlocklistBuilder::new(0);
+            let hosts = system_hosts(&mut builder);
+            let mut pending = key.zip(hosts).and_then(|(key, hosts)| {
                 snapshot::SnapshotCache::new(&blocklists_dir, key, hosts, &caches)
             });
             if let (Reload::Cached, Some(cache)) = (reload, &pending) {
@@ -475,10 +475,6 @@ impl Inner {
                         warn!(%error, "blocklist snapshot unavailable; rebuilding from text");
                     }
                 }
-            }
-            let mut builder = BlocklistBuilder::new(estimate);
-            if let Some(hosts) = hosts {
-                parse_system_hosts(&hosts, &mut builder);
             }
             let mut needs_sync = false;
             let mut unusable = HashSet::new();

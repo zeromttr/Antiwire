@@ -434,7 +434,7 @@ fn an_app_rule_covers_later_versions_of_the_same_install() {
     ));
     assert_eq!(
         engine.evaluate(
-            r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.6\GitHubDesktop.exe",
+            r"c:\users\me\appdata\local\githubdesktop\app-3.6.6\githubdesktop.exe",
             "",
             "",
         ),
@@ -442,7 +442,7 @@ fn an_app_rule_covers_later_versions_of_the_same_install() {
     );
     // A copy outside the install root is still a different application.
     assert_eq!(
-        engine.evaluate(r"C:\Users\me\Desktop\GitHubDesktop.exe", "", ""),
+        engine.evaluate(r"c:\users\me\desktop\githubdesktop.exe", "", ""),
         None
     );
 }
@@ -459,7 +459,7 @@ fn a_family_allow_is_not_inherited_by_a_new_version() {
     ));
     assert_eq!(
         engine.evaluate(
-            r"C:\Users\me\AppData\Local\Discord\app-9.9.9\Discord.exe",
+            r"c:\users\me\appdata\local\discord\app-9.9.9\discord.exe",
             "",
             "",
         ),
@@ -467,7 +467,7 @@ fn a_family_allow_is_not_inherited_by_a_new_version() {
     );
     assert_eq!(
         engine.evaluate(
-            r"C:\Users\me\AppData\Local\Discord\app-1.0.9\Discord.exe",
+            r"c:\users\me\appdata\local\discord\app-1.0.9\discord.exe",
             "",
             "",
         ),
@@ -484,12 +484,12 @@ fn an_exact_app_rule_beats_the_family_rule_for_the_same_path() {
 
     // Exactly on 2.0, the most recently added exact rule wins.
     assert_eq!(
-        engine.evaluate(r"C:\apps\app-2.0\app.exe", "", ""),
+        engine.evaluate(r"c:\apps\app-2.0\app.exe", "", ""),
         Some(Verdict::Allow)
     );
     // On an unruled 3.0, the family's latest rule is an allow, which a sibling
     // executable does not inherit: its publisher has not been checked.
-    assert_eq!(engine.evaluate(r"C:\apps\app-3.0\app.exe", "", ""), None);
+    assert_eq!(engine.evaluate(r"c:\apps\app-3.0\app.exe", "", ""), None);
 
     // Removing the latest family rule restores the earlier one.
     let removed = RuleSnapshot::new(
@@ -501,7 +501,7 @@ fn an_exact_app_rule_beats_the_family_rule_for_the_same_path() {
     );
     let _ = engine.remove_rule(&removed);
     assert_eq!(
-        engine.evaluate(r"C:\apps\app-3.0\app.exe", "", ""),
+        engine.evaluate(r"c:\apps\app-3.0\app.exe", "", ""),
         Some(Verdict::Block)
     );
 }
@@ -511,7 +511,7 @@ fn an_exact_app_rule_beats_the_family_rule_for_the_same_path() {
 #[test]
 fn a_family_block_is_inherited_exactly_while_a_block_rule_exists() {
     let target = r"c:\apps\app-1.0\app.exe";
-    let newer = r"C:\apps\app-3.0\app.exe";
+    let newer = r"c:\apps\app-3.0\app.exe";
     let mut engine = RuleEngine::new();
     let _ = engine.upsert_rule(app_rule(1, target, Verdict::Allow));
     assert_eq!(engine.evaluate(newer, "", ""), None);
@@ -593,6 +593,40 @@ fn a_directional_rule_does_not_mask_broader_matches_for_other_flows() {
             expected
         );
     }
+}
+
+#[test]
+fn app_indexes_respect_case_and_only_dns_changes_publish() {
+    let mut engine = RuleEngine::new();
+    let handle = engine.dns_policy_handle();
+    let generation = handle.generation();
+    let app = normalize_rule(
+        TargetType::App,
+        "/opt/App",
+        Verdict::Allow,
+        RuleDirection::Both,
+    )
+    .unwrap();
+    let _ = engine.upsert_rule(app.clone());
+    assert_eq!(engine.evaluate("/opt/App", "", ""), Some(Verdict::Allow));
+    assert_eq!(
+        engine.evaluate("/opt/app", "", ""),
+        cfg!(windows).then_some(Verdict::Allow)
+    );
+    let _ = engine.remove_rule(&app);
+    assert_eq!(handle.generation(), generation);
+    let dns = normalize_rule(
+        TargetType::Dns,
+        "test.example",
+        Verdict::Block,
+        RuleDirection::Both,
+    )
+    .unwrap();
+    let _ = engine.upsert_rule(dns);
+    assert!(view_blocks(&handle, "test.example"));
+    let _ = engine.upsert_rule(app);
+    assert!(!view_blocks(&handle, "test.example"));
+    assert_eq!(handle.generation(), generation + 2);
 }
 
 #[test]

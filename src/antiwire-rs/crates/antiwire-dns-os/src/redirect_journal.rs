@@ -74,7 +74,7 @@ pub fn write(data_dir: &Path, snapshot: &str) -> io::Result<()> {
     antiwire_secrets::write_private_file(
         &journal_path(data_dir),
         snapshot.as_bytes(),
-        |staging, _| antiwire_secrets::restrict_to_owner_and_admins(staging),
+        antiwire_secrets::restrict_private_file,
     )?;
     #[cfg(unix)]
     File::open(data_dir)?.sync_all()?;

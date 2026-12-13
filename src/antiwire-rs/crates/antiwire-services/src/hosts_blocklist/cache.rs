@@ -1,12 +1,14 @@
 //! The blocklist cache files on disk, and building a blocklist from them.
 
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use super::snapshot::{read_text, SnapshotCache};
+use super::snapshot::{open_regular, SnapshotCache};
 use antiwire_policy::{
     is_builtin_list_id, BlocklistBuilder, HostsParser, HostsParserMode, SyncTarget,
     SYSTEM_HOSTS_LIST_ID,
 };
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 /// Where `target`'s cache lives in `dir`.
@@ -34,32 +36,54 @@ pub(super) fn load_cache_into_builder(
     snapshot: Option<&mut SnapshotCache>,
 ) -> CacheLoad {
     let list_name = target.name();
-    let content = match read_text(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return CacheLoad::Missing,
+    match builder.try_add_list(list_name, |add| {
+        let mut hash = snapshot.as_ref().map(|_| Sha256::new());
+        read_lines(path, |line| {
+            if let Some(hash) = &mut hash {
+                hash.update(line);
+            }
+            let domain = line.trim();
+            if !domain.is_empty() && target.accepts(domain) {
+                add(domain);
+            }
+        })?;
+        if let (Some(snapshot), Some(hash)) = (snapshot, hash) {
+            snapshot.record(hash.finalize().into());
+        }
+        for domain in target.pinned_names() {
+            add(domain);
+        }
+        Ok::<_, io::Error>(())
+    }) {
+        Ok(count) => CacheLoad::Loaded(count),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => CacheLoad::Missing,
         Err(error) => {
-            warn!(
-                path = ?path,
-                error = %error,
-                "failed to read blocklist cache; it will be downloaded again"
-            );
-            return CacheLoad::Unusable;
-        }
-    };
-    if let Some(snapshot) = snapshot {
-        snapshot.record(&content);
-    }
-    let mut count = 0;
-    for line in content.lines() {
-        let domain = line.trim();
-        if !domain.is_empty() && target.accepts(domain) {
-            count += usize::from(builder.add_from_list(list_name, domain));
+            warn!(?path, %error, "failed to read blocklist cache; it will be downloaded again");
+            CacheLoad::Unusable
         }
     }
-    for domain in target.pinned_names() {
-        count += usize::from(builder.add_from_list(list_name, domain));
+}
+
+fn read_lines(path: &Path, mut visit: impl FnMut(&str)) -> io::Result<()> {
+    let mut reader = BufReader::new(open_regular(path)?);
+    let mut remaining = antiwire_tuning::HOSTS_MAX_DOWNLOAD_BYTES.unsigned_abs();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let limit = antiwire_tuning::HOSTS_MAX_LINE_BYTES as u64;
+        let bytes = reader.by_ref().take(limit + 1).read_line(&mut line)? as u64;
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > limit || bytes > remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "hosts file or line exceeds size limit",
+            ));
+        }
+        remaining -= bytes;
+        visit(&line);
     }
-    CacheLoad::Loaded(count)
 }
 
 /// Deletes managed cache files in `dir` that are not in `keep`.
@@ -113,32 +137,33 @@ pub(super) fn remove_cache_sidecars(path: &Path) {
 }
 
 /// Read once so the source digest covers the exact bytes parsed.
-pub(super) fn system_hosts() -> Option<String> {
+pub(super) fn system_hosts(builder: &mut BlocklistBuilder) -> Option<[u8; 32]> {
     let path = if cfg!(windows) {
         PathBuf::from(r"C:\Windows\System32\drivers\etc\hosts")
     } else {
         PathBuf::from("/etc/hosts")
     };
-    // System-managed hosts files may be links (for example on NixOS).
-    match path
-        .canonicalize()
-        .and_then(|resolved| read_text(&resolved))
-    {
-        Ok(content) => Some(content),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+    let mut hash = Sha256::new();
+    match builder.try_add_list(SYSTEM_HOSTS_LIST_ID, |add| {
+        read_lines(&path.canonicalize()?, |line| {
+            hash.update(line);
+            HostsParser::for_each_line_domain(
+                line,
+                HostsParserMode::RequireHostsAddress,
+                &mut *add,
+            );
+        })
+    }) {
+        Ok(count) => {
+            info!(count, "parsed system hosts entries into blocklist");
+            Some(hash.finalize().into())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Sha256::digest([]).into()),
         Err(error) => {
-            warn!(path = ?path, error = %error, "failed to read system hosts file");
+            warn!(?path, %error, "failed to read system hosts file");
             None
         }
     }
-}
-
-pub(super) fn parse_system_hosts(content: &str, builder: &mut BlocklistBuilder) {
-    let mut count = 0;
-    HostsParser::for_each_domain(content, HostsParserMode::RequireHostsAddress, |domain| {
-        count += usize::from(builder.add_from_list(SYSTEM_HOSTS_LIST_ID, domain));
-    });
-    info!(count, "parsed system hosts entries into blocklist");
 }
 
 #[cfg(test)]
@@ -176,11 +201,23 @@ mod tests {
             load_cache_into_builder(&path, &target, &mut builder, None),
             CacheLoad::Missing
         );
-        std::fs::write(&path, [0xff, 0xfe, b'\n']).expect("write invalid cache");
+        std::fs::write(&path, b"valid.example\n\xff\xfe\n").expect("write invalid cache");
         assert_eq!(
             load_cache_into_builder(&path, &target, &mut builder, None),
             CacheLoad::Unusable
         );
+        assert_eq!(
+            builder.try_add_list(target.name(), |add| {
+                add("other.example");
+                Ok::<_, ()>(())
+            }),
+            Ok(1)
+        );
+        let mut engine = antiwire_policy::RuleEngine::new();
+        engine.publish_blocklist(builder.prepare().unwrap());
+        assert_eq!(engine.blocklist_domain_count(), 1);
+        std::fs::write(&path, vec![b'x'; antiwire_tuning::HOSTS_MAX_LINE_BYTES + 1]).unwrap();
+        assert!(read_lines(&path, |_| panic!("partial line")).is_err());
     }
 
     #[test]

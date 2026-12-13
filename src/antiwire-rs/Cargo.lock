@@ -234,6 +234,7 @@ name = "antiwire-dns-os"
 version = "0.1.2-beta.3"
 dependencies = [
  "antiwire-secrets",
+ "antiwire-system-program",
  "ipconfig",
  "libc",
  "serde",
@@ -417,12 +418,12 @@ dependencies = [
 name = "antiwire-netmap"
 version = "0.1.2-beta.3"
 dependencies = [
+ "antiwire-system-program",
  "futures-util",
  "hickory-proto",
  "hickory-resolver",
  "ipnet",
  "serde",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -437,6 +438,7 @@ dependencies = [
  "antiwire-secrets",
  "antiwire-store",
  "antiwire-tuning",
+ "rustix",
  "rustls",
  "rustls-platform-verifier",
  "serde",
@@ -445,6 +447,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "winapi-util",
  "windows 0.62.2",
 ]
 
@@ -516,7 +519,6 @@ dependencies = [
 name = "antiwire-secrets"
 version = "0.1.2-beta.3"
 dependencies = [
- "getrandom 0.4.3",
  "libc",
  "tempfile",
  "thiserror 2.0.21",
@@ -587,6 +589,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "antiwire-system-program"
+version = "0.1.2-beta.3"
+dependencies = [
+ "tempfile",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "antiwire-tuning"
 version = "0.1.2-beta.3"
 
@@ -597,6 +607,7 @@ dependencies = [
  "antiwire-downloader",
  "antiwire-platform",
  "antiwire-secrets",
+ "antiwire-system-program",
  "atomic-write-file",
  "data-encoding",
  "ed25519-dalek",

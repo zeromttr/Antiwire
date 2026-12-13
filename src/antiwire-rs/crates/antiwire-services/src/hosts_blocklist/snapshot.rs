@@ -23,13 +23,13 @@ impl SnapshotCache {
     pub(super) fn new(
         dir: &Path,
         key: hmac::Key,
-        hosts: &str,
+        hosts: [u8; 32],
         caches: &[(SyncTarget, PathBuf)],
     ) -> Option<Self> {
         let mut sources = Sha256::new();
         // Invalidate on upgrade, including changes to catalog exclusions and pins.
         sources.update(Sha256::digest(env!("CARGO_PKG_VERSION")));
-        sources.update(Sha256::digest(hosts));
+        sources.update(hosts);
         // A missing source is an ordinary repair case, not a snapshot error.
         // This hint only avoids a full read on an obvious miss. Never rely on
         // timestamps or lengths to accept content, even on coarse filesystems.
@@ -55,8 +55,8 @@ impl SnapshotCache {
         })
     }
 
-    pub(super) fn record(&mut self, content: &str) {
-        self.sources.update(Sha256::digest(content));
+    pub(super) fn record(&mut self, content: [u8; 32]) {
+        self.sources.update(content);
     }
 
     pub(super) fn load(
@@ -87,7 +87,7 @@ impl SnapshotCache {
     pub(super) fn save(self, prepared: &PreparedBlocklist) {
         let result = antiwire_secrets::write_private_stream(
             &self.path,
-            |path, _| antiwire_secrets::restrict_to_owner_and_admins(path),
+            antiwire_secrets::restrict_private_file,
             |file| {
                 let mut writer = BufWriter::new(file);
                 prepared.write_snapshot(
@@ -122,7 +122,7 @@ fn check_size(size: u64) -> io::Result<()> {
 /// See open(2) on [Linux](https://man7.org/linux/man-pages/man2/open.2.html)
 /// and [macOS](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/open.2.html),
 /// and [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew).
-fn open_regular(path: &Path) -> io::Result<io::Take<File>> {
+pub(super) fn open_regular(path: &Path) -> io::Result<io::Take<File>> {
     let check = |meta: std::fs::Metadata| {
         if !meta.is_file() {
             return Err(io::Error::new(
@@ -162,12 +162,4 @@ fn open_regular(path: &Path) -> io::Result<io::Take<File>> {
     let file = options.open(path)?;
     check(file.metadata()?)?;
     Ok(file.take(LIMIT + 1))
-}
-
-pub(super) fn read_text(path: &Path) -> io::Result<String> {
-    let mut content = String::new();
-    let mut file = open_regular(path)?;
-    let len = file.read_to_string(&mut content)?;
-    check_size(len as u64)?;
-    Ok(content)
 }

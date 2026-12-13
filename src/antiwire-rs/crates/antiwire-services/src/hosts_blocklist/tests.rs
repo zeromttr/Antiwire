@@ -481,11 +481,11 @@ async fn a_reopened_store_can_load_only_the_same_hosts_and_ordered_selection() {
     };
     let paths = DataPaths::new(dir.path());
     let key = open_store(&paths).blocklist_snapshot_key().unwrap();
-    let hosts = super::cache::system_hosts().unwrap();
-    let cache = |text: &str, lists: &[_]| {
+    let hosts = super::cache::system_hosts(&mut antiwire_policy::BlocklistBuilder::new(0)).unwrap();
+    let cache = |text: [u8; 32], lists: &[_]| {
         SnapshotCache::new(&paths.blocklists_dir(), key.clone(), text, lists).unwrap()
     };
-    let prepared = cache(&hosts, &sources)
+    let prepared = cache(hosts, &sources)
         .load(&sources)
         .unwrap()
         .expect("warm hit");
@@ -493,12 +493,9 @@ async fn a_reopened_store_can_load_only_the_same_hosts_and_ordered_selection() {
     engine.publish_blocklist(prepared);
     let expected: Vec<_> = sources.iter().map(|(target, _)| target.name()).collect();
     assert_eq!(engine.matching_blocklists("common.test"), expected);
-    assert!(cache(&format!("{hosts}\n0.0.0.0 changed.test"), &sources)
-        .load(&sources)
-        .unwrap()
-        .is_none());
+    assert!(cache([42; 32], &sources).load(&sources).unwrap().is_none());
     sources.reverse();
-    assert!(cache(&hosts, &sources).load(&sources).unwrap().is_none());
+    assert!(cache(hosts, &sources).load(&sources).unwrap().is_none());
 }
 
 #[tokio::test]

@@ -1,9 +1,9 @@
+use antiwire_system_program::run_command;
 use futures_util::stream::{self, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType};
@@ -20,8 +20,6 @@ const PROBE_PORT: u16 = 9;
 const CACHE_SETTLE_TIME: Duration = Duration::from_millis(750);
 const HOSTNAME_LOOKUP_TIMEOUT: Duration = Duration::from_millis(900);
 const MAX_HOSTNAME_LOOKUPS: usize = 32;
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_COMMAND_OUTPUT: u64 = 1024 * 1024;
 const MDNS_PORT: u16 = 5_353;
 const MDNS_MULTICAST_ADDRESS: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 
@@ -495,77 +493,6 @@ fn normalize_mac(token: &str) -> Option<String> {
     )
 }
 
-fn run_command(program: &str, arguments: &[&str]) -> io::Result<String> {
-    run_command_with_timeout(Command::new(program).args(arguments), COMMAND_TIMEOUT)
-}
-
-fn run_command_with_timeout(command: &mut Command, timeout: Duration) -> io::Result<String> {
-    let mut output = tempfile::tempfile()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(output.try_clone()?)
-        .stderr(Stdio::null())
-        .spawn()?;
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        let status = match child.try_wait() {
-            Ok(status) => status,
-            Err(error) => {
-                stop_command(&mut child);
-                return Err(error);
-            }
-        };
-        if let Some(status) = status {
-            break status;
-        }
-        if output.metadata()?.len() > MAX_COMMAND_OUTPUT {
-            stop_command(&mut child);
-            return Err(io::Error::other("network inspection output too large"));
-        }
-        if Instant::now() >= deadline {
-            stop_command(&mut child);
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "network inspection command timed out",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    };
-    if !status.success() {
-        return Err(io::Error::other(format!(
-            "network inspection command exited with {status}"
-        )));
-    }
-    if output.metadata()?.len() > MAX_COMMAND_OUTPUT {
-        return Err(io::Error::other("network inspection output too large"));
-    }
-    output.seek(SeekFrom::Start(0))?;
-    let mut bytes = Vec::new();
-    output
-        .take(MAX_COMMAND_OUTPUT + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_COMMAND_OUTPUT {
-        return Err(io::Error::other("network inspection output too large"));
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-fn stop_command(child: &mut std::process::Child) {
-    let _ = child.kill();
-    // Reap killed children on Unix instead of leaving zombies. Poll with a
-    // bounded grace so even an unresponsive kernel cannot extend the deadline
-    // into another unbounded wait.
-    let deadline = Instant::now() + Duration::from_millis(250);
-    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 #[cfg(windows)]
 fn read_neighbor_table() -> io::Result<String> {
     run_command("arp", &["-a"])
@@ -756,37 +683,6 @@ fn insert_private_interface_range(
 mod tests {
     use super::*;
     use hickory_proto::rr::rdata::PTR;
-
-    #[test]
-    fn timeout_test_child() {
-        if std::env::var_os("ANTIWIRE_NETMAP_TIMEOUT_CHILD").is_some() {
-            std::thread::sleep(Duration::from_secs(30));
-        }
-    }
-
-    #[test]
-    fn inspection_command_has_a_deadline() {
-        let mut command = Command::new(std::env::current_exe().unwrap());
-        command
-            .args(["--exact", "scan::tests::timeout_test_child", "--nocapture"])
-            .env("ANTIWIRE_NETMAP_TIMEOUT_CHILD", "1");
-        let started = Instant::now();
-        let error = run_command_with_timeout(&mut command, Duration::from_millis(100)).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(3));
-    }
-
-    #[test]
-    fn stopped_inspection_command_is_reaped() {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "scan::tests::timeout_test_child"])
-            .env("ANTIWIRE_NETMAP_TIMEOUT_CHILD", "1")
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        stop_command(&mut child);
-        assert!(child.try_wait().unwrap().is_some());
-    }
 
     #[test]
     fn parses_windows_linux_and_macos_neighbor_tables() {

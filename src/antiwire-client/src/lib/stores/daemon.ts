@@ -85,7 +85,7 @@ export interface DaemonState {
   alertCount: number;
 }
 
-const MAX_VISIBLE_TOASTS = 5;
+export const MAX_VISIBLE_TOASTS = 5;
 const TOAST_DURATION_MS = 4000;
 const ACTIVE_POLL_MS = 1000;
 /** Visible but unfocused: the rates stay live without redrawing every second. */

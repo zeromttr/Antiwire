@@ -30,19 +30,12 @@ pub(crate) struct BlocklistSnapshot {
     /// lookups skip the bare-TLD suffix probe that could never match.
     has_single_label_entries: bool,
     /// Exact hash-to-source relationships used only after a combined hit.
-    named_attribution: NamedAttributionSnapshot,
+    named_lists: Box<[NamedList]>,
 }
 
-struct NamedAttributionSnapshot {
-    names: Box<[String]>,
+struct NamedList {
+    name: String,
     hashes: Box<[u64]>,
-    name_indices: Box<[u32]>,
-}
-
-#[derive(Default)]
-struct MatchedNameIndices {
-    inline: u128,
-    overflow: Vec<u32>,
 }
 
 impl BlocklistSnapshot {
@@ -52,69 +45,13 @@ impl BlocklistSnapshot {
             unique_count: 0,
             deep_hashes: Box::new([]),
             has_single_label_entries: false,
-            named_attribution: NamedAttributionSnapshot::empty(),
+            named_lists: Box::new([]),
         }
     }
 
     #[inline]
     fn contains_suffix(&self, filter: &BinaryFuse16, hash: u64, label_count: usize) -> bool {
         contains_suffix(filter, &self.deep_hashes, hash, label_count)
-    }
-}
-
-impl NamedAttributionSnapshot {
-    fn empty() -> Self {
-        Self {
-            names: Box::new([]),
-            hashes: Box::new([]),
-            name_indices: Box::new([]),
-        }
-    }
-
-    fn append_name_indices(&self, hash: u64, matches: &mut MatchedNameIndices) {
-        let Ok(mut start) = self.hashes.binary_search(&hash) else {
-            return;
-        };
-        while start > 0 && self.hashes[start - 1] == hash {
-            start -= 1;
-        }
-        let mut end = start + 1;
-        while end < self.hashes.len() && self.hashes[end] == hash {
-            end += 1;
-        }
-        matches.extend_from_slice(&self.name_indices[start..end]);
-    }
-}
-
-impl MatchedNameIndices {
-    fn extend_from_slice(&mut self, indices: &[u32]) {
-        for &index in indices {
-            if index < u128::BITS {
-                self.inline |= 1_u128 << index;
-            } else {
-                self.overflow.push(index);
-            }
-        }
-    }
-
-    fn into_names(mut self, names: &[String]) -> Vec<String> {
-        self.overflow.sort_unstable();
-        self.overflow.dedup();
-        let inline_count =
-            usize::try_from(self.inline.count_ones()).expect("u128 population count fits in usize");
-        let mut matched_names = Vec::with_capacity(inline_count + self.overflow.len());
-
-        while self.inline != 0 {
-            let index = self.inline.trailing_zeros();
-            self.inline &= self.inline - 1;
-            matched_names.push(
-                names[usize::try_from(index).expect("inline source index fits in usize")].clone(),
-            );
-        }
-        matched_names.extend(self.overflow.into_iter().map(|index| {
-            names[usize::try_from(index).expect("source index fits in usize")].clone()
-        }));
-        matched_names
     }
 }
 
@@ -140,7 +77,8 @@ struct NamedListAccum {
 
 /// Mutable, single-owner input for a blocklist snapshot.
 pub struct BlocklistBuilder {
-    hashes: Vec<u64>,
+    untagged: Vec<u64>,
+    entries: usize,
     deep_hashes: Vec<u64>,
     has_single_label_entries: bool,
     named_lists: Vec<NamedListAccum>,
@@ -156,11 +94,9 @@ impl BlocklistBuilder {
     }
 
     fn with_entry_limit(expected_count: usize, max_entries: usize) -> Self {
-        // Match the caller's bounded catalog estimate so a normal large list
-        // does not cross a Vec growth boundary during construction.
-        let capacity = expected_count.max(1024).min(max_entries);
         Self {
-            hashes: Vec::with_capacity(capacity),
+            untagged: Vec::with_capacity(expected_count.min(max_entries)),
+            entries: 0,
             deep_hashes: Vec::new(),
             has_single_label_entries: false,
             named_lists: Vec::new(),
@@ -185,24 +121,61 @@ impl BlocklistBuilder {
         let Some(trimmed) = normalized_blocklist_domain(domain) else {
             return false;
         };
-        if self.hashes.len() >= self.max_entries {
+        if self.entries >= self.max_entries {
             self.limit_exceeded = true;
             return false;
         }
 
         let label_count = trimmed.bytes().filter(|byte| *byte == b'.').count() + 1;
         let hash = reverse_hash_pair(&trimmed);
-        push_hash(
-            &mut self.hashes,
-            &mut self.deep_hashes,
-            &mut self.has_single_label_entries,
-            hash,
-            label_count,
-        );
-        if !list_name.is_empty() {
+        self.entries += 1;
+        if label_count > 6 {
+            self.deep_hashes.push(hash);
+        }
+        self.has_single_label_entries |= label_count == 1;
+        if list_name.is_empty() {
+            self.untagged.push(hash);
+        } else {
             self.named_list_mut(list_name).hashes.push(hash);
         }
         true
+    }
+
+    /// Stream one source, rolling back even a late read or decoding failure.
+    ///
+    /// # Errors
+    /// Returns the reader's error without publishing any part of this source.
+    pub fn try_add_list<E>(
+        &mut self,
+        name: &str,
+        read: impl FnOnce(&mut dyn FnMut(&str)) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let start = self.entries;
+        let deep = self.deep_hashes.len();
+        let single = self.has_single_label_entries;
+        let exceeded = self.limit_exceeded;
+        let untagged = self.untagged.len();
+        let lists = self.named_lists.len();
+        let previous = self
+            .named_lists
+            .iter()
+            .position(|list| list.name == name)
+            .map(|i| (i, self.named_lists[i].hashes.len()));
+        if let Err(error) = read(&mut |domain| {
+            self.add_from_list(name, domain);
+        }) {
+            self.entries = start;
+            self.deep_hashes.truncate(deep);
+            self.has_single_label_entries = single;
+            self.limit_exceeded = exceeded;
+            self.untagged.truncate(untagged);
+            self.named_lists.truncate(lists);
+            if let Some((index, len)) = previous {
+                self.named_lists[index].hashes.truncate(len);
+            }
+            return Err(error);
+        }
+        Ok(self.entries - start)
     }
 
     fn named_list_mut(&mut self, name: &str) -> &mut NamedListAccum {
@@ -243,68 +216,49 @@ impl BlocklistBuilder {
         if self.limit_exceeded {
             return Err(BLOCKLIST_TOO_LARGE);
         }
-        self.hashes.sort_unstable();
-        self.hashes.dedup();
         self.deep_hashes.sort_unstable();
         self.deep_hashes.dedup();
-
-        let unique_count = self.hashes.len();
-        let filter = if self.hashes.is_empty() {
+        let deep_hashes = self.deep_hashes.into_boxed_slice();
+        // Keep each sorted source directly. No padded relationship tuples or
+        // per-entry source indices, and only one copy for a single named list.
+        let named_lists: Box<[_]> = self
+            .named_lists
+            .into_iter()
+            .map(|mut list| {
+                list.hashes.sort_unstable();
+                list.hashes.dedup();
+                NamedList {
+                    name: list.name,
+                    hashes: list.hashes.into_boxed_slice(),
+                }
+            })
+            .collect();
+        let mut union = self.untagged;
+        let keys = if named_lists.len() == 1 && union.is_empty() {
+            &*named_lists[0].hashes
+        } else {
+            union.reserve_exact(named_lists.iter().map(|list| list.hashes.len()).sum());
+            for list in &named_lists {
+                union.extend_from_slice(&list.hashes);
+            }
+            union.sort_unstable();
+            union.dedup();
+            union.shrink_to_fit();
+            union.as_slice()
+        };
+        let unique_count = keys.len();
+        let filter = if keys.is_empty() {
             None
         } else {
-            Some(construct(self.hashes.as_slice())?)
+            Some(construct(keys)?)
         };
-
-        drop(self.hashes);
-
-        let relationship_count = self.named_lists.iter().map(|list| list.hashes.len()).sum();
-        let mut names = Vec::with_capacity(self.named_lists.len());
-        let mut relationships = Vec::with_capacity(relationship_count);
-        for mut list in self.named_lists {
-            list.hashes.sort_unstable();
-            list.hashes.dedup();
-            if list.hashes.is_empty() {
-                continue;
-            }
-            let name_index = u32::try_from(names.len()).map_err(|_| "too many named lists")?;
-            names.push(list.name);
-            relationships.extend(list.hashes.into_iter().map(|hash| (hash, name_index)));
-        }
-        relationships.sort_unstable();
-        let mut named_hashes = Vec::with_capacity(relationships.len());
-        let mut name_indices = Vec::with_capacity(relationships.len());
-        for (hash, name_index) in relationships {
-            named_hashes.push(hash);
-            name_indices.push(name_index);
-        }
-
         Ok(PreparedBlocklist(Arc::new(BlocklistSnapshot {
             filter,
             unique_count,
-            deep_hashes: self.deep_hashes.into_boxed_slice(),
+            deep_hashes,
             has_single_label_entries: self.has_single_label_entries,
-            named_attribution: NamedAttributionSnapshot {
-                names: names.into_boxed_slice(),
-                hashes: named_hashes.into_boxed_slice(),
-                name_indices: name_indices.into_boxed_slice(),
-            },
+            named_lists,
         })))
-    }
-}
-
-fn push_hash(
-    hashes: &mut Vec<u64>,
-    deep_hashes: &mut Vec<u64>,
-    has_single_label_entries: &mut bool,
-    hash: u64,
-    label_count: usize,
-) {
-    hashes.push(hash);
-    if label_count > 6 {
-        deep_hashes.push(hash);
-    }
-    if label_count == 1 {
-        *has_single_label_entries = true;
     }
 }
 
@@ -447,17 +401,31 @@ impl BlocklistSnapshot {
             return Vec::new();
         }
 
-        if self.named_attribution.names.is_empty() {
+        let Some(filter) = &self.filter else {
             return Vec::new();
-        }
-
-        let mut matched = MatchedNameIndices::default();
-        for_each_suffix_hash::<NORMALIZED>(domain, |hash, _, _| {
-            self.named_attribution
-                .append_name_indices(hash, &mut matched);
+        };
+        // Only probe individual lists for suffixes that passed the union filter.
+        let mut candidates = Vec::new();
+        for_each_suffix_hash::<NORMALIZED>(domain, |hash, labels, is_tld| {
+            if no_deeper_entries(!self.deep_hashes.is_empty(), labels) {
+                return false;
+            }
+            if (!is_tld || self.has_single_label_entries)
+                && self.contains_suffix(filter, hash, labels)
+            {
+                candidates.push(hash);
+            }
             true
         });
-        matched.into_names(&self.named_attribution.names)
+        self.named_lists
+            .iter()
+            .filter(|list| {
+                candidates
+                    .iter()
+                    .any(|hash| list.hashes.binary_search(hash).is_ok())
+            })
+            .map(|list| list.name.clone())
+            .collect()
     }
 }
 
@@ -501,7 +469,7 @@ fn for_each_suffix_hash<const NORMALIZED: bool>(
 mod tests {
     use super::{
         for_each_suffix_hash, no_deeper_entries, BlocklistBuilder, BlocklistEngine,
-        MatchedNameIndices, BLOCKLIST_TOO_LARGE,
+        BLOCKLIST_TOO_LARGE,
     };
     use crate::hash::reverse_hash_pair;
     use xorf::Filter;
@@ -535,7 +503,7 @@ mod tests {
     fn builder_reserves_the_bounded_large_list_estimate() {
         let builder = BlocklistBuilder::new(1_048_577);
 
-        assert!(builder.hashes.capacity() >= 1_048_577);
+        assert!(builder.untagged.capacity() >= 1_048_577);
     }
 
     #[test]
@@ -565,18 +533,45 @@ mod tests {
     }
 
     #[test]
-    fn matched_name_indices_spill_without_losing_order_or_deduplication() {
-        let names: Vec<String> = (0..130).map(|index| format!("source{index}")).collect();
-        let mut matched = MatchedNameIndices::default();
-        matched.extend_from_slice(&[129, 2, 129, 1]);
-
+    fn many_sources_preserve_order_and_deduplicate_suffixes() {
+        let mut builder = BlocklistBuilder::new(0);
+        for i in 0..130 {
+            let name = format!("source{i}");
+            builder.add_from_list(&name, "example.com");
+            builder.add_from_list(&name, "example.com");
+            builder.add_from_list(&name, "a.example.com");
+        }
+        assert_eq!(builder.untagged, [] as [u64; 0]);
+        let prepared = builder.prepare().unwrap();
+        assert_eq!(prepared.unique_count(), 2);
+        assert!(prepared
+            .0
+            .named_lists
+            .iter()
+            .all(|list| list.hashes.len() == 2));
         assert_eq!(
-            matched.into_names(&names),
-            vec![
-                "source1".to_owned(),
-                "source2".to_owned(),
-                "source129".to_owned()
-            ]
+            prepared.0.matching::<true>("a.example.com"),
+            (0..130).map(|i| format!("source{i}")).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn failed_source_rolls_back_existing_name_and_limit() {
+        let mut builder = BlocklistBuilder::with_max_entries(0, 2);
+        builder.add_from_list("a", "good.example");
+        assert!(builder
+            .try_add_list("a", |add| {
+                add("invalid.example");
+                add("overflow.example");
+                Err(())
+            })
+            .is_err());
+        assert!(builder.add_domain("plain.example"));
+        let prepared = builder.prepare().unwrap();
+        assert_eq!(prepared.unique_count(), 2);
+        assert_eq!(
+            prepared.0.matching::<true>("invalid.example"),
+            [] as [String; 0]
         );
     }
 

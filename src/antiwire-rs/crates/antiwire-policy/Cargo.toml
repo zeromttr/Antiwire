@@ -23,9 +23,9 @@ data-encoding = { workspace = true }
 ipnet = { workspace = true }
 lru = { workspace = true }
 hashbrown = { workspace = true }
-smallvec = { workspace = true }
 prefix-trie = { workspace = true }
 serde = { workspace = true }
+smallvec = { workspace = true }
 sha2 = { workspace = true }
 
 [dev-dependencies]

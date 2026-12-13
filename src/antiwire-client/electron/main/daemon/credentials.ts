@@ -17,6 +17,8 @@ export interface CredentialHost {
    * stand in for it with a token and certificate of its own.
    */
   packaged?: boolean;
+  /** Supplied by the host for tests, never read from the packaged process environment. */
+  machineData?: string;
 }
 
 export function defaultHost(packaged = false): CredentialHost {
@@ -36,12 +38,12 @@ function modifiedTime(file: string): number | null {
 }
 
 /**
- * Token files to try, newest first. `ANTIWIRE_IPC_TOKEN` replaces the search, as it
- * does in the daemon. Only files that exist are returned; one this account cannot
+ * Token files to try, newest first. `ANTIWIRE_IPC_TOKEN` replaces the search in development.
+ * Only files that exist are returned. One this account cannot
  * read still counts, so `connect` can tell "not in the group" from "no daemon".
  */
 export function candidateTokenPaths(host: CredentialHost = defaultHost()): string[] {
-  const override = host.env.ANTIWIRE_IPC_TOKEN;
+  const override = !host.packaged && host.env.ANTIWIRE_IPC_TOKEN;
   if (override) return [override];
 
   const p = pathsFor(host.platform);
@@ -52,8 +54,9 @@ export function candidateTokenPaths(host: CredentialHost = defaultHost()): strin
       paths.push(p.join(local, 'Antiwire', 'Antiwire', 'data', 'ipc.token'));
       paths.push(p.join(local, 'Antiwire', 'ipc.token'));
     }
-    // The daemon falls back to the same directory when the variable is not set.
-    paths.push(p.join(host.env.PROGRAMDATA || 'C:\\ProgramData', 'Antiwire', 'ipc.token'));
+    // An inherited PROGRAMDATA override would redirect both the pin and the token.
+    const machine = host.packaged ? host.machineData : host.env.PROGRAMDATA;
+    paths.push(p.join(machine || 'C:\\ProgramData', 'Antiwire', 'ipc.token'));
   } else {
     if (!host.packaged) paths.push(p.join(host.homedir, '.antiwire', 'ipc.token'));
     paths.push('/var/lib/antiwire/ipc.token');
@@ -66,9 +69,9 @@ export function candidateTokenPaths(host: CredentialHost = defaultHost()): strin
     .map((entry) => entry.file);
 }
 
-/** The pinned TLS certificate beside `tokenPath`, or `ANTIWIRE_IPC_CERT`. */
+/** The pinned TLS certificate beside `tokenPath`, or the development override. */
 export function certPathFor(tokenPath: string, host: CredentialHost = defaultHost()): string {
-  const override = host.env.ANTIWIRE_IPC_CERT;
+  const override = !host.packaged && host.env.ANTIWIRE_IPC_CERT;
   if (override) return override;
   return pathsFor(host.platform).join(pathsFor(host.platform).dirname(tokenPath), 'ipc.crt');
 }

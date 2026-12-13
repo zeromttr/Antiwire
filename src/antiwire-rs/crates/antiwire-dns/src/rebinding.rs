@@ -137,7 +137,9 @@ const REBINDING_V4: [Ipv4Net; 9] = [
 /// IPv6 networks a public name must not resolve into: unspecified,
 /// loopback, link-local, legacy site-local, unique local, and multicast
 /// (RFC 4291).
-const REBINDING_V6: [Ipv6Net; 6] = [
+const REBINDING_V6: [Ipv6Net; 7] = [
+    // RFC 8215 local-use NAT64 can embed IPv4 at several offsets (RFC 6052).
+    Ipv6Net::new_assert(Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
     Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 128),
     Ipv6Net::new_assert(Ipv6Addr::LOCALHOST, 128),
     Ipv6Net::new_assert(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10),
@@ -149,14 +151,12 @@ const REBINDING_V6: [Ipv6Net; 6] = [
 /// IPv6 prefixes that carry an IPv4 address in their low 32 bits, which is
 /// judged as that address: IPv4-mapped, IPv4-compatible (deprecated),
 /// IPv4-translated (RFC 2765, `::ffff:0:a.b.c.d`), the NAT64 well-known
-/// prefix (RFC 6052), and the local-use NAT64 prefix (RFC 8215) in its usual
-/// /96 layout.
-const EMBEDDED_V4: [Ipv6Net; 5] = [
+/// prefix (RFC 6052).
+const EMBEDDED_V4: [Ipv6Net; 4] = [
     Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0), 96),
     Ipv6Net::new_assert(Ipv6Addr::UNSPECIFIED, 96),
     Ipv6Net::new_assert(Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0), 96),
     Ipv6Net::new_assert(Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0), 96),
-    Ipv6Net::new_assert(Ipv6Addr::new(0x64, 0xff9b, 1, 0, 0, 0, 0, 0), 48),
 ];
 
 /// 6to4 (RFC 3056 §2): `2002:V4ADDR::/48`, the site's IPv4 address in bits
@@ -251,15 +251,15 @@ mod tests {
         assert!(!is_rebinding_target(IpAddr::V6(nat64(0x0808, 0x0808))));
     }
 
-    /// RFC 8215's local-use NAT64 prefix `64:ff9b:1::/48` translates the same
-    /// way as the well-known one; with the usual /96 layout the IPv4 address
-    /// is the low 32 bits.
     #[test]
-    fn rebinding_target_detects_local_use_nat64_embedded_private_ipv4() {
-        let nat64 = |a, b| Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, a, b);
-        assert!(is_rebinding_target(IpAddr::V6(nat64(0x7f00, 0x0001))));
-        assert!(is_rebinding_target(IpAddr::V6(nat64(0x0a00, 0x0005))));
-        assert!(!is_rebinding_target(IpAddr::V6(nat64(0x0808, 0x0808))));
+    fn local_nat64_is_local_regardless_of_embedded_address_position() {
+        for address in [
+            "64:ff9b:1::808:808",
+            "64:ff9b:1:a9fe:a9:fe00:808:808",
+            "64:ff9b:1::7f00:1",
+        ] {
+            assert!(is_rebinding_target(address.parse().unwrap()));
+        }
     }
 
     /// The regression this guards: an IPv4-compatible address (`::a.b.c.d`)

@@ -609,6 +609,7 @@ export class RecordsWorkspace extends TrackedReactive {
 
   /** Runs when the page mounts, and again each time the kept page is shown. */
   startClock = () => {
+    if (this.clockTimer !== null) return;
     if (this.suspended) {
       this.suspended = false;
       // What the page holds went stale while it was hidden, or was deleted. Same page
@@ -647,7 +648,7 @@ export class RecordsWorkspace extends TrackedReactive {
       // The search typed just before leaving applies with the load on return.
       this.pageOffset = 0;
     }
-    if (this.clockTimer) {
+    if (this.clockTimer !== null) {
       clearInterval(this.clockTimer);
       this.clockTimer = null;
     }

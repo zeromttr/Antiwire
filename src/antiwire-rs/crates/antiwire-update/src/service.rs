@@ -1343,17 +1343,12 @@ fn unpack_app_directory(
     let target = destination
         .parent()
         .ok_or_else(|| UpdateError::BadManifest("the client has no install directory".into()))?;
+    let tar = antiwire_system_program::require_system_program("tar")
+        .map_err(|error| UpdateError::io("locate system tar for", archive, error))?;
     let staging = target.with_extension("unpacking");
     remove_path_if_exists(&staging);
     std::fs::create_dir_all(&staging)
         .map_err(|error| UpdateError::io("create", &staging, error))?;
-    let tar = std::env::var_os("SystemRoot")
-        .map_or_else(
-            || std::path::PathBuf::from(r"C:\Windows"),
-            std::path::PathBuf::from,
-        )
-        .join("System32")
-        .join("tar.exe");
     let status = std::process::Command::new(&tar)
         .arg("-x")
         .arg("-f")

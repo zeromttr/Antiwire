@@ -63,7 +63,7 @@ impl RuleService {
         let new_path = new_path.trim();
         if previous_path.is_empty()
             || new_path.is_empty()
-            || previous_path.eq_ignore_ascii_case(new_path)
+            || antiwire_policy::same_app_path(previous_path, new_path)
         {
             return Ok(RetargetOutcome::default());
         }
@@ -94,7 +94,7 @@ impl RuleService {
             let follows = same_publisher || (family_blocks && rule.action == Verdict::Block);
             if !follows {
                 if rule.action == Verdict::Allow
-                    && !rule.target_value.eq_ignore_ascii_case(new_path)
+                    && !antiwire_policy::same_app_path(&rule.target_value, new_path)
                 {
                     outcome.held_allows += 1;
                 }
@@ -142,7 +142,7 @@ fn move_app_rule(
     new_path: &str,
     in_effect: bool,
 ) -> Result<bool> {
-    if rule.target_value.eq_ignore_ascii_case(new_path) {
+    if antiwire_policy::same_app_path(&rule.target_value, new_path) {
         return Ok(false);
     }
     let mut moved = rule.clone();
