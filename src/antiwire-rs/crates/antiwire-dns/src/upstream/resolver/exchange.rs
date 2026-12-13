@@ -27,8 +27,6 @@ pub(crate) struct UpstreamAnswer {
     pub(crate) encoded_len: Option<usize>,
 }
 
-type Admitted = (Arc<Tier>, Option<RecoveryClaim>);
-
 /// What an attempt that has not been sent yet waits within.
 #[derive(Clone)]
 pub(super) struct Turn {
@@ -65,23 +63,6 @@ impl UpstreamDns {
         guard: Option<AttemptGuard>,
     ) -> Result<UpstreamAnswer, NetError> {
         let exchange_id = self.next_exchange_id.fetch_add(1, Ordering::Relaxed);
-        let admitted: Vec<Admitted> = self
-            .tiers
-            .iter()
-            .filter_map(|tier| match TierHealth::admit(tier) {
-                Admission::Up => Some((Arc::clone(tier), None)),
-                Admission::Recovery(claim) => Some((Arc::clone(tier), Some(claim))),
-                Admission::Skip => None,
-            })
-            .collect();
-        if admitted.is_empty() {
-            debug!(
-                protocol = self.protocol,
-                exchange_id, "every dns upstream tier is down and already recovering"
-            );
-            return Err(resolve_error_msg(crate::upstream::EVERY_TIER_DOWN));
-        }
-
         let limit = budget
             .unwrap_or(DOH_FORWARD_TIMEOUT)
             .min(DOH_FORWARD_TIMEOUT);
@@ -92,7 +73,7 @@ impl UpstreamDns {
         // However this exchange ends, its attempts still waiting to be sent
         // stop waiting.
         let _over = turn.exchange_over.clone().drop_guard();
-        let attempts = race(admitted, request, guard.as_ref(), &turn);
+        let attempts = race(&self.tiers, request, guard.as_ref(), &turn);
         let Ok(result) = tokio::time::timeout(limit, attempts).await else {
             debug!(
                 protocol = self.protocol,
@@ -145,13 +126,13 @@ fn slot_wait(budget: Option<Duration>) -> Duration {
 /// tier, and stops when the exchange ends: see [`Turn`]. Each attempt holds
 /// `guard`, so whatever admitted the exchange keeps counting it.
 async fn race(
-    admitted: Vec<Admitted>,
+    candidates: &[Arc<Tier>],
     request: &Message,
     guard: Option<&AttemptGuard>,
     turn: &Turn,
 ) -> Result<UpstreamAnswer, NetError> {
     let mut tiers = Tiers {
-        waiting: admitted.into_iter(),
+        waiting: candidates.iter(),
         running: FuturesUnordered::new(),
         request,
         guard,
@@ -160,26 +141,25 @@ async fn race(
     let hedge = tokio::time::sleep(DOH_HEDGE_DELAY);
     tokio::pin!(hedge);
     tiers.start_next(hedge.as_mut());
-    let mut last_error;
+    if tiers.running.is_empty() {
+        return Err(resolve_error_msg(crate::upstream::EVERY_TIER_DOWN));
+    }
 
     loop {
         tokio::select! {
             Some(joined) = tiers.running.next() => {
-                match joined {
+                let last_error = match joined {
                     Ok(Ok(answer)) => return Ok(answer),
-                    Ok(Err(error)) => last_error = error,
-                    Err(error) => {
-                        last_error =
-                            resolve_error_msg(format!("upstream attempt task failed: {error}"));
-                    }
-                }
+                    Ok(Err(error)) => error,
+                    Err(error) => resolve_error_msg(format!("upstream attempt task failed: {error}")),
+                };
                 if tiers.running.is_empty() {
                     // Nothing left in flight: try the next tier now rather
                     // than wait out the hedge delay.
-                    if tiers.waiting.len() == 0 {
+                    tiers.start_next(hedge.as_mut());
+                    if tiers.running.is_empty() {
                         return Err(last_error);
                     }
-                    tiers.start_next(hedge.as_mut());
                 }
             }
             () = &mut hedge, if tiers.waiting.len() > 0 => tiers.start_next(hedge.as_mut()),
@@ -191,7 +171,7 @@ type Attempt = JoinHandle<Result<UpstreamAnswer, NetError>>;
 
 /// One exchange's tiers: those still to be asked, and the attempts running.
 struct Tiers<'a> {
-    waiting: std::vec::IntoIter<Admitted>,
+    waiting: std::slice::Iter<'a, Arc<Tier>>,
     running: FuturesUnordered<Attempt>,
     request: &'a Message,
     guard: Option<&'a AttemptGuard>,
@@ -203,10 +183,22 @@ impl Tiers<'_> {
     /// before gets no [`head_start`]. Sets `hedge` to when the tier after the
     /// last one started is due.
     fn start_next(&mut self, mut hedge: Pin<&mut Sleep>) {
-        for (tier, recovery) in self.waiting.by_ref() {
-            let head_start = head_start(&tier);
-            self.running
-                .push(start(tier, recovery, self.request, self.guard, self.turn));
+        for tier in self.waiting.by_ref() {
+            // A fallback that may never be asked must not monopolize a
+            // recovery attempt while the primary is still answering.
+            let recovery = match TierHealth::admit(tier) {
+                Admission::Up => None,
+                Admission::Recovery(claim) => Some(claim),
+                Admission::Skip => continue,
+            };
+            let head_start = head_start(tier);
+            self.running.push(start(
+                Arc::clone(tier),
+                recovery,
+                self.request,
+                self.guard,
+                self.turn,
+            ));
             if !head_start.is_zero() {
                 hedge.as_mut().reset(Instant::now() + head_start);
                 return;
