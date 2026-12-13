@@ -23,7 +23,7 @@ use hickory_proto::op::{
     OpCode, ResponseCode,
 };
 use hickory_proto::rr::Record;
-use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
+use hickory_proto::serialize::binary::{BinEncodable, BinEncoder, EncodedSize};
 use hickory_proto::ProtoError;
 use tracing::warn;
 
@@ -374,7 +374,15 @@ pub(crate) fn servfail(request: &Message, questions: Questions<'_>, transport: T
     let mut metadata = Metadata::response_from_request(&request.metadata);
     metadata.response_code = ResponseCode::ServFail;
     Reply {
-        bytes: encode(questions, transport, &metadata, &[], &[], &[], None),
+        bytes: encode(
+            questions,
+            transport,
+            metadata,
+            &[],
+            &[],
+            &[],
+            response_edns(request.edns.as_ref(), None),
+        ),
         receipt: Receipt(None),
         lookups: None,
     }
@@ -412,14 +420,29 @@ fn encode_prepared(
         bytes: encode(
             questions,
             transport,
-            &prepared.metadata,
+            prepared.metadata,
             prepared.answers(),
             prepared.authorities(),
             prepared.additionals(),
-            edns.as_ref(),
+            edns,
         ),
         receipt,
         lookups: None,
+    }
+}
+
+/// Hickory writes OPT last. Release its reserved bytes after the ordinary
+/// additional records, even when that section was itself truncated.
+struct Additionals<'a> {
+    records: &'a [Record],
+    max_size: u16,
+}
+
+impl EmitAndCount for Additionals<'_> {
+    fn emit(&mut self, encoder: &mut BinEncoder<'_>) -> Result<usize, ProtoError> {
+        let result = encoder.emit_all(self.records.iter());
+        encoder.set_max_size(self.max_size);
+        result
     }
 }
 
@@ -437,31 +460,69 @@ fn encode_prepared(
 fn encode(
     mut questions: Questions<'_>,
     transport: Transport,
-    metadata: &Metadata,
+    mut metadata: Metadata,
     answers: &[Record],
     authorities: &[Record],
     additionals: &[Record],
-    edns: Option<&Edns>,
+    mut edns: Option<Edns>,
 ) -> Vec<u8> {
     let max_size = match transport {
-        Transport::Udp => edns.map_or_else(min_udp_payload_size, Edns::max_payload),
+        Transport::Udp => edns
+            .as_ref()
+            .map_or_else(min_udp_payload_size, Edns::max_payload),
         Transport::Tcp => u16::MAX,
     };
+    let mut record_limit = max_size;
+    if let (Transport::Udp, Some(opt)) = (transport, edns.as_mut()) {
+        // RFC 6891 §7: even a truncated reply needs the OPT. Its root
+        // name and fixed fields take 11 bytes, each option adds code and length.
+        record_limit -= 11;
+        let with_options = opt
+            .options()
+            .options
+            .iter()
+            .fold(record_limit, |limit, (_, option)| {
+                limit.saturating_sub(4).saturating_sub(option.len())
+            });
+        let required = Header::LEN + questions.section.len();
+        if required > usize::from(with_options) {
+            // Keep the extended RCODE and flags even if the options alone
+            // would crowd out the question.
+            opt.options_mut().options.clear();
+            metadata.truncation = true;
+            if required > usize::from(record_limit) {
+                questions = Questions {
+                    section: &[],
+                    count: 0,
+                };
+            }
+        } else {
+            record_limit = with_options;
+        }
+    }
 
     let mut bytes = Vec::with_capacity(512);
     let emitted = {
         let mut encoder = BinEncoder::new(&mut bytes);
-        encoder.set_max_size(max_size);
-        emit_message_parts(
-            metadata,
+        encoder.set_max_size(record_limit);
+        let result = emit_message_parts(
+            &metadata,
             &mut questions,
             &mut answers.iter(),
             &mut authorities.iter(),
-            &mut additionals.iter(),
-            edns,
+            &mut Additionals {
+                records: additionals,
+                max_size,
+            },
+            edns.as_ref(),
             None,
             &mut encoder,
-        )
+        );
+        // A partial record rolls back the encoder offset, not the Vec length.
+        if encoder.len() > encoder.offset() {
+            encoder.trim();
+        }
+        result
     };
     let Err(error) = emitted else {
         return bytes;
@@ -785,6 +846,60 @@ mod tests {
         // The advertised size is always the client's, so the encoder truncates
         // at exactly what the client said it can receive.
         assert_eq!(response.max_payload(), 1232);
+    }
+
+    #[test]
+    fn truncated_udp_keeps_opt_flags_options_and_extended_rcode() {
+        let name = "truncated.example.";
+        let wire = encode_message(&query_message(7, name)).expect("query");
+        let (request, questions) = parse(&wire).expect("parse");
+        let mut metadata = Metadata::response_from_request(&request.metadata);
+        metadata.response_code = ResponseCode::BADVERS;
+        let records = response_with_work(name, 40);
+        let mut edns = edns_with(true, 512);
+        edns.options_mut()
+            .insert(crate::ede::blocked_by_policy_option());
+        for (answers, additionals) in [(records.answers(), &[][..]), (&[][..], records.answers())] {
+            let bytes = encode(
+                questions,
+                Transport::Udp,
+                metadata,
+                answers,
+                &[],
+                additionals,
+                Some(edns.clone()),
+            );
+            assert!(bytes.len() <= 512);
+            let reply = Message::from_vec(&bytes).expect("truncated reply");
+            assert!(reply.metadata.truncation);
+            assert_eq!(u16::from(reply.metadata.response_code), 16);
+            assert_eq!(reply.queries, request.queries);
+            assert!(!reply.answers.is_empty() || !reply.additionals.is_empty());
+            let opt = reply.edns.expect("OPT");
+            assert!(opt.flags().dnssec_ok);
+            assert_eq!(opt.options(), edns.options());
+        }
+
+        edns.options_mut()
+            .insert(hickory_proto::rr::rdata::opt::EdnsOption::Unknown(
+                65_001,
+                vec![0; 512],
+            ));
+        let bytes = encode(
+            questions,
+            Transport::Udp,
+            metadata,
+            &[],
+            &[],
+            &[],
+            Some(edns),
+        );
+        assert!(bytes.len() <= 512);
+        let reply = Message::from_vec(&bytes).expect("minimal reply");
+        assert!(reply.metadata.truncation);
+        assert_eq!(u16::from(reply.metadata.response_code), 16);
+        assert_eq!(reply.queries, request.queries);
+        assert!(reply.edns.expect("OPT").flags().dnssec_ok);
     }
 
     #[test]
