@@ -26,37 +26,40 @@ impl<K: Eq + Hash> RecentLru<K> {
     /// is only borrowed, prefer [`RecentLru::should_admit_borrowed`], which
     /// defers the owned copy until the entry is actually inserted.
     pub fn should_admit(&mut self, key: K, now: Instant, window: Duration) -> bool {
-        if self.is_fresh(&key, now, window) {
-            return false;
+        if let Some(admit) = self.refresh_existing(&key, now, window) {
+            return admit;
         }
         self.entries.put(key, now);
         true
     }
 
     /// Borrowing form of [`RecentLru::should_admit`]: probes with `key` as-is
-    /// and allocates an owned key only when it is admitted. A throttled repeat
+    /// and allocates an owned key only on a cache miss. A throttled repeat
     /// (the common case on a hot path) allocates nothing.
     pub fn should_admit_borrowed<Q>(&mut self, key: &Q, now: Instant, window: Duration) -> bool
     where
         K: Borrow<Q>,
         Q: ?Sized + Hash + Eq + ToOwned<Owned = K>,
     {
-        if self.is_fresh(key, now, window) {
-            return false;
+        if let Some(admit) = self.refresh_existing(key, now, window) {
+            return admit;
         }
         self.entries.put(key.to_owned(), now);
         true
     }
 
-    /// Touches `key` and reports whether its entry is still inside `window`.
-    fn is_fresh<Q>(&mut self, key: &Q, now: Instant, window: Duration) -> bool
+    /// Refresh an expired timestamp without replacing the stored key.
+    fn refresh_existing<Q>(&mut self, key: &Q, now: Instant, window: Duration) -> Option<bool>
     where
         K: Borrow<Q>,
         Q: ?Sized + Hash + Eq,
     {
-        self.entries
-            .get(key)
-            .is_some_and(|recorded| now.saturating_duration_since(*recorded) < window)
+        let recorded = self.entries.get_mut(key)?;
+        let expired = now.saturating_duration_since(*recorded) >= window;
+        if expired {
+            *recorded = now;
+        }
+        Some(expired)
     }
 }
 

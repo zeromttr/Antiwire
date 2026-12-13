@@ -15,6 +15,9 @@ fn longest_match(
     mut net: IpNet,
     direction: Option<RuleDirection>,
 ) -> Option<(u8, IpRuleEntry)> {
+    if index.is_empty() {
+        return None;
+    }
     loop {
         let (prefix, entries) = index.get_lpm(&net)?;
         if let Some(entry) = entries
@@ -55,8 +58,7 @@ impl RuleEngine {
     #[must_use]
     pub fn evaluate_normalized_domain_with_source(&self, domain: &str) -> Option<DomainDecision> {
         decide_normalized_domain(
-            &self.dns_rules,
-            &self.dns_wildcards,
+            &self.dns_rules.verdicts,
             domain,
             |domain| self.blocklist_boot_gate.blocks_normalized(domain),
             |domain| self.blocklist.is_normalized_domain_blocked(domain),
@@ -146,6 +148,9 @@ impl RuleEngine {
         if named == Some(Verdict::Block) {
             return named;
         }
+        if self.ip_rules.is_empty() && self.country_ip_rules.is_empty() {
+            return named;
+        }
         let address = dest_ip.and_then(|address| {
             self.lookup_ip_rule(IpNet::from(address), direction)
                 .map(|entry| entry.verdict)
@@ -162,7 +167,7 @@ impl RuleEngine {
         dest_domain: &str,
         direction: Option<RuleDirection>,
     ) -> Option<Verdict> {
-        if !app_path.is_empty() {
+        if !self.app_rules.is_empty() && !app_path.is_empty() {
             // The exact identity wins first, so a per-service / per-module
             // rule overrides a rule on the whole host below. A rundll32 module
             // label is read from the process's own command line, which the
@@ -234,17 +239,18 @@ impl RuleEngine {
         if self.app_block_rules == 0 {
             return None;
         }
-        self.app_rules_normalized
-            .get(&crate::app_rule_identity(app_path))
-            .and_then(|rules| {
-                rules
-                    .iter()
-                    .rev()
-                    .filter_map(|id| self.rules_by_id.get(id))
-                    .find(|rule| applies(rule.direction, direction))
-            })
-            .map(|rule| rule.verdict)
-            .filter(|verdict| *verdict == Verdict::Block)
+        crate::app_identity::with_app_rule_identity(app_path, |identity| {
+            self.app_rules_normalized.get(identity)
+        })
+        .and_then(|rules| {
+            rules
+                .iter()
+                .rev()
+                .filter_map(|id| self.rules_by_id.get(id))
+                .find(|rule| applies(rule.direction, direction))
+        })
+        .map(|rule| rule.verdict)
+        .filter(|verdict| *verdict == Verdict::Block)
     }
 
     fn lookup_ip_rule(

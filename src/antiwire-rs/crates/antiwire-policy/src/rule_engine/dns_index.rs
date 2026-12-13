@@ -1,59 +1,110 @@
 use std::sync::Arc;
 
-use crate::rule::{RuleSnapshot, Verdict};
+use ahash::AHashMap;
+use hashbrown::HashTable;
+use smallvec::SmallVec;
 
 use super::domain::{DomainBlockSource, DomainDecision};
-// Persistent hash tries share untouched branches with published snapshots.
-// Values share each domain's rule stack, so path copying never clones unrelated rules.
-pub(super) type DnsRuleMap =
-    rpds::HashTrieMapSync<String, Arc<Vec<RuleSnapshot>>, ahash::RandomState>;
+use crate::rule::{RuleSnapshot, Verdict};
 
-pub(super) fn upsert_dns_rule(
-    exact: &mut DnsRuleMap,
-    wildcards: &mut DnsRuleMap,
-    rule: RuleSnapshot,
-) {
-    let (index, key) = match dns_rule_index_key(&rule.target) {
-        DnsRuleKey::Exact(key) => (exact, key),
-        DnsRuleKey::Wildcard(key) => (wildcards, key),
-    };
-    if let Some(rules) = index.get_mut(&key) {
-        let rules = Arc::make_mut(rules);
-        rules.retain(|existing| existing.id != rule.id);
-        rules.push(rule);
-    } else {
-        index.insert_mut(key, Arc::new(vec![rule]));
+#[derive(Clone)]
+pub(super) struct DnsVerdicts {
+    pub(super) suffix: Arc<str>,
+    exact: Option<Verdict>,
+    wildcard: Option<Verdict>,
+}
+
+// A publication shares the entire table. A rule edit copies only one shard
+// and shares its suffix strings with readers still using the old snapshot.
+#[derive(Clone, Default)]
+pub(super) struct DnsTable {
+    shards: Vec<Arc<HashTable<DnsVerdicts>>>,
+    hash: ahash::RandomState,
+}
+
+impl DnsTable {
+    const SHARDS: usize = 32;
+
+    // Use the middle bits so the table still gets the low bits for its bucket
+    // and the high bits for its control byte. Each suffix is hashed once.
+    fn locate(&self, suffix: &str) -> (usize, u64) {
+        let hash = self.hash.hash_one(suffix);
+        let index = usize::from(hash.to_le_bytes()[4]) % Self::SHARDS;
+        (index, hash)
+    }
+
+    pub(super) fn get(&self, suffix: &str) -> Option<&DnsVerdicts> {
+        let (index, hash) = self.locate(suffix);
+        self.shards.get(index)?.find(hash, |e| &*e.suffix == suffix)
     }
 }
 
-pub(super) fn remove_dns_rule(
-    exact: &mut DnsRuleMap,
-    wildcards: &mut DnsRuleMap,
-    rule: &RuleSnapshot,
-) {
-    let (index, key) = match dns_rule_index_key(&rule.target) {
-        DnsRuleKey::Exact(key) => (exact, key),
-        DnsRuleKey::Wildcard(key) => (wildcards, key),
-    };
-    if let Some(rules) = index.get_mut(&key) {
-        let rules = Arc::make_mut(rules);
-        rules.retain(|existing| existing.id != rule.id);
-        if rules.is_empty() {
-            index.remove_mut(&key);
+pub(super) type DnsRuleMap = Arc<DnsTable>;
+
+// Only the writer needs previous rules to restore the winner on removal.
+#[derive(Default)]
+pub(super) struct DnsIndex {
+    stacks: AHashMap<String, SmallVec<[(i32, Verdict); 1]>>,
+    pub(super) verdicts: DnsRuleMap,
+}
+
+impl DnsIndex {
+    pub(super) fn upsert(&mut self, rule: &RuleSnapshot) {
+        let target = rule.target.to_ascii_lowercase();
+        // RuleEngine removes any previous target for this ID before inserting.
+        self.stacks
+            .entry(target.clone())
+            .or_default()
+            .push((rule.id, rule.verdict));
+        self.update(&target, Some(rule.verdict));
+    }
+
+    pub(super) fn remove(&mut self, rule: &RuleSnapshot) {
+        let target = rule.target.to_ascii_lowercase();
+        let Some(stack) = self.stacks.get_mut(&target) else {
+            return;
+        };
+        stack.retain(|(id, _)| *id != rule.id);
+        let verdict = stack.last().map(|entry| entry.1);
+        if verdict.is_none() {
+            self.stacks.remove(&target);
         }
+        self.update(&target, verdict);
     }
-}
 
-enum DnsRuleKey {
-    Exact(String),
-    Wildcard(String),
-}
-
-fn dns_rule_index_key(target: &str) -> DnsRuleKey {
-    let lower = target.to_ascii_lowercase();
-    match lower.strip_prefix("*.") {
-        Some(suffix) => DnsRuleKey::Wildcard(suffix.to_owned()),
-        None => DnsRuleKey::Exact(lower),
+    fn update(&mut self, target: &str, verdict: Option<Verdict>) {
+        let wildcard = target.strip_prefix("*.");
+        let suffix = wildcard.unwrap_or(target);
+        let table = Arc::make_mut(&mut self.verdicts);
+        if self.stacks.is_empty() {
+            table.shards.clear();
+            return;
+        }
+        if table.shards.is_empty() {
+            table.shards.resize(DnsTable::SHARDS, Arc::default());
+        }
+        let (index, hash) = table.locate(suffix);
+        let shard = Arc::make_mut(&mut table.shards[index]);
+        let mut slot = shard
+            .entry(
+                hash,
+                |e| &*e.suffix == suffix,
+                |e| table.hash.hash_one(e.suffix.as_ref()),
+            )
+            .or_insert_with(|| DnsVerdicts {
+                suffix: Arc::from(suffix),
+                exact: None,
+                wildcard: None,
+            });
+        let entry = slot.get_mut();
+        if wildcard.is_some() {
+            entry.wildcard = verdict;
+        } else {
+            entry.exact = verdict;
+        }
+        if entry.exact.is_none() && entry.wildcard.is_none() {
+            slot.remove();
+        }
     }
 }
 
@@ -63,8 +114,7 @@ fn dns_rule_index_key(target: &str) -> DnsRuleKey {
 /// The gate and blocklist are closures so a caller holding them behind an
 /// `ArcSwap` only loads what the earlier steps did not already decide.
 pub(super) fn decide_normalized_domain(
-    exact: &DnsRuleMap,
-    wildcards: &DnsRuleMap,
+    rules: &DnsRuleMap,
     domain: &str,
     boot_gate_blocks: impl FnOnce(&str) -> bool,
     blocklist_blocks: impl FnOnce(&str) -> bool,
@@ -72,10 +122,10 @@ pub(super) fn decide_normalized_domain(
     if domain.is_empty() {
         return None;
     }
-    if let Some(rule) = lookup_user_dns_rule(exact, wildcards, domain) {
+    if let Some(verdict) = lookup_user_dns_rule(rules, domain) {
         return Some(DomainDecision {
-            verdict: rule.verdict,
-            source: (rule.verdict == Verdict::Block).then_some(DomainBlockSource::DnsRule),
+            verdict,
+            source: (verdict == Verdict::Block).then_some(DomainBlockSource::DnsRule),
         });
     }
     let source = if boot_gate_blocks(domain) {
@@ -91,32 +141,22 @@ pub(super) fn decide_normalized_domain(
     })
 }
 
-pub(super) fn lookup_user_dns_rule<'a>(
-    exact: &'a DnsRuleMap,
-    wildcards: &'a DnsRuleMap,
-    domain: &str,
-) -> Option<&'a RuleSnapshot> {
-    if let Some(rule) = exact.get(domain).and_then(|rules| rules.last()) {
-        return Some(rule);
+fn lookup_user_dns_rule(rules: &DnsRuleMap, mut domain: &str) -> Option<Verdict> {
+    if rules.shards.is_empty() {
+        return None;
     }
-
-    let bytes = domain.as_bytes();
-    let mut start = 0;
-    while let Some(dot) = bytes[start..].iter().position(|&byte| byte == b'.') {
-        start += dot + 1;
-        if start >= bytes.len() {
+    if let Some(verdict) = rules.get(domain).and_then(|entry| entry.exact) {
+        return Some(verdict);
+    }
+    while let Some((_, suffix)) = domain.split_once('.') {
+        if suffix.is_empty() {
             break;
         }
-        let suffix = &domain[start..];
-        // Children-only `*.suffix` is narrower than a bare parent rule at the
-        // same label, so it wins for subdomain queries.
-        if let Some(rule) = wildcards.get(suffix).and_then(|rules| rules.last()) {
-            return Some(rule);
+        // Children-only rules take precedence over bare rules at the same suffix.
+        if let Some(entry) = rules.get(suffix) {
+            return entry.wildcard.or(entry.exact);
         }
-        if let Some(rule) = exact.get(suffix).and_then(|rules| rules.last()) {
-            return Some(rule);
-        }
+        domain = suffix;
     }
-
     None
 }

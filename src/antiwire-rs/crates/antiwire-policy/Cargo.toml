@@ -20,7 +20,7 @@ url = { workspace = true }
 data-encoding = { workspace = true }
 ipnet = { workspace = true }
 lru = { workspace = true }
-rpds = { workspace = true }
+hashbrown = { workspace = true }
 prefix-trie = { workspace = true }
 serde = { workspace = true }
 smallvec = { workspace = true }

@@ -9,7 +9,6 @@ use crate::rule_index::{
     remove_ip_entry, remove_keyed_rule, upsert_ip_entry, upsert_keyed_rule, IpRuleEntry,
 };
 
-use super::dns_index::{remove_dns_rule, upsert_dns_rule};
 use super::RuleEngine;
 
 impl RuleEngine {
@@ -76,7 +75,7 @@ impl RuleEngine {
                 self.app_block_rules += usize::from(rule.verdict == Verdict::Block);
             }
             TargetType::Dns => {
-                upsert_dns_rule(&mut self.dns_rules, &mut self.dns_wildcards, rule.clone());
+                self.dns_rules.upsert(&rule);
             }
             TargetType::Ip => {
                 let network = parse_ip_net(&rule.target)
@@ -126,7 +125,7 @@ impl RuleEngine {
                 self.app_block_rules -= usize::from(rule.verdict == Verdict::Block);
             }
             TargetType::Dns => {
-                remove_dns_rule(&mut self.dns_rules, &mut self.dns_wildcards, rule);
+                self.dns_rules.remove(rule);
             }
             TargetType::Ip => {
                 if let Some(network) = parse_ip_net(&rule.target) {

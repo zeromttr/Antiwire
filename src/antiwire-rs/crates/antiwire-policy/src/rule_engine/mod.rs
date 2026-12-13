@@ -21,7 +21,7 @@ use crate::rule::{CountrySnapshot, RuleSnapshot};
 use crate::rule_index::{AppRules, IpRules};
 
 use boot_gate::BlocklistBootGate;
-use dns_index::DnsRuleMap;
+use dns_index::DnsIndex;
 use dns_view::DnsPolicyHandle;
 
 pub use dns_view::{DnsPolicyHandle as PublishedDnsPolicyHandle, DnsPolicyView};
@@ -40,11 +40,7 @@ pub struct RuleEngine {
     /// Application rules that block. Only a block carries over to another
     /// version, so with none the version-family lookup is skipped.
     app_block_rules: usize,
-    /// Bare user domain rules (`example.com`): this host and all subdomains.
-    /// Name-only: never emitted as [`crate::EnforcementOp`].
-    dns_rules: DnsRuleMap,
-    /// `*.suffix` user rules: children only, keyed by the suffix (`com`, `example.com`).
-    dns_wildcards: DnsRuleMap,
+    dns_rules: DnsIndex,
     ip_rules: IpRules,
     country_ip_rules: IpRules,
     country_rules: AHashMap<i32, CountrySnapshot>,
@@ -67,8 +63,7 @@ impl RuleEngine {
             app_rules: AHashMap::new(),
             app_rules_normalized: AHashMap::new(),
             app_block_rules: 0,
-            dns_rules: DnsRuleMap::default(),
-            dns_wildcards: DnsRuleMap::default(),
+            dns_rules: DnsIndex::default(),
             ip_rules: IpRules::new(),
             country_ip_rules: IpRules::new(),
             country_rules: AHashMap::new(),
@@ -110,8 +105,7 @@ impl RuleEngine {
         self.app_rules = AHashMap::new();
         self.app_rules_normalized = AHashMap::new();
         self.app_block_rules = 0;
-        self.dns_rules = DnsRuleMap::default();
-        self.dns_wildcards = DnsRuleMap::default();
+        self.dns_rules = DnsIndex::default();
         self.ip_rules = IpRules::new();
         self.country_ip_rules = IpRules::new();
         self.country_rules = AHashMap::new();

@@ -80,6 +80,7 @@ pub struct BlocklistBuilder {
     deep_hashes: Vec<u64>,
     has_single_label_entries: bool,
     named_lists: Vec<NamedListAccum>,
+    last_list: usize,
     max_entries: usize,
     limit_exceeded: bool,
 }
@@ -97,6 +98,7 @@ impl BlocklistBuilder {
             deep_hashes: Vec::new(),
             has_single_label_entries: false,
             named_lists: Vec::new(),
+            last_list: 0,
             max_entries,
             limit_exceeded: false,
         }
@@ -132,9 +134,7 @@ impl BlocklistBuilder {
         if list_name.is_empty() {
             self.untagged.push(hash);
         } else {
-            named_list_mut(&mut self.named_lists, list_name)
-                .hashes
-                .push(hash);
+            self.named_list_mut(list_name).hashes.push(hash);
         }
         true
     }
@@ -174,6 +174,28 @@ impl BlocklistBuilder {
             return Err(error);
         }
         Ok(self.entries - start)
+    }
+
+    fn named_list_mut(&mut self, name: &str) -> &mut NamedListAccum {
+        // Sequential imports pay for a search only when changing files.
+        if self
+            .named_lists
+            .get(self.last_list)
+            .is_none_or(|list| list.name != name)
+        {
+            self.last_list = self
+                .named_lists
+                .iter()
+                .position(|list| list.name == name)
+                .unwrap_or_else(|| {
+                    self.named_lists.push(NamedListAccum {
+                        name: name.to_owned(),
+                        hashes: Vec::new(),
+                    });
+                    self.named_lists.len() - 1
+                });
+        }
+        &mut self.named_lists[self.last_list]
     }
 
     /// Deduplicates the accumulated hashes and constructs an immutable filter.
@@ -236,17 +258,6 @@ impl BlocklistBuilder {
             named_lists,
         }))
     }
-}
-
-fn named_list_mut<'a>(lists: &'a mut Vec<NamedListAccum>, name: &str) -> &'a mut NamedListAccum {
-    if let Some(index) = lists.iter().position(|list| list.name == name) {
-        return &mut lists[index];
-    }
-    lists.push(NamedListAccum {
-        name: name.to_owned(),
-        hashes: Vec::new(),
-    });
-    lists.last_mut().expect("named list just inserted")
 }
 
 /// Fully constructed immutable state ready for atomic publication.
@@ -738,6 +749,7 @@ mod tests {
         builder.add_from_list("hagezi_tif", "malware.example");
         builder.add_from_list("hagezi_tif", "ads.example");
         builder.add_from_list("system_hosts", "local.test");
+        builder.add_from_list("hagezi_light", "ads.example");
         let engine = BlocklistEngine::new();
         engine.publish(builder.prepare().expect("prepare named lists"));
 

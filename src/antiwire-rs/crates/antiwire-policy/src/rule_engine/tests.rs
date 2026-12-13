@@ -628,3 +628,68 @@ fn app_indexes_respect_case_and_only_dns_changes_publish() {
     assert!(!view_blocks(&handle, "test.example"));
     assert_eq!(handle.generation(), generation + 2);
 }
+
+#[test]
+fn exact_and_wildcard_stacks_at_the_same_suffix_are_independent() {
+    let mut engine = RuleEngine::new();
+    let bare = dns_block_rule(1, "example.org");
+    let wildcard = RuleSnapshot {
+        verdict: Verdict::Allow,
+        ..dns_block_rule(2, "*.example.org")
+    };
+    let override_rule = dns_block_rule(3, "*.example.org");
+    engine.replace_user_rules([bare.clone(), wildcard.clone(), override_rule.clone()], []);
+    assert_eq!(
+        engine.evaluate_domain("a.example.org"),
+        Some(Verdict::Block)
+    );
+    let _ = engine.remove_rule(&override_rule);
+    assert_eq!(
+        engine.evaluate_domain("a.example.org"),
+        Some(Verdict::Allow)
+    );
+    assert_eq!(engine.evaluate_domain("example.org"), Some(Verdict::Block));
+    let _ = engine.remove_rule(&bare);
+    assert_eq!(engine.evaluate_domain("example.org"), None);
+    assert_eq!(
+        engine.evaluate_domain("a.example.org"),
+        Some(Verdict::Allow)
+    );
+    let _ = engine.remove_rule(&wildcard);
+    assert_eq!(engine.evaluate_domain("a.example.org"), None);
+}
+
+#[test]
+fn overlapping_directions_at_one_prefix_restore_the_previous_rule() {
+    let mut engine = RuleEngine::new();
+    let network = "192.0.2.0/24";
+    let base = RuleSnapshot::new(
+        1,
+        TargetType::Ip,
+        network,
+        Verdict::Block,
+        RuleDirection::Both,
+    );
+    let outbound = RuleSnapshot::new(
+        2,
+        TargetType::Ip,
+        network,
+        Verdict::Allow,
+        RuleDirection::Outbound,
+    );
+    engine.replace_user_rules([base, outbound.clone()], []);
+    let ip = Some("192.0.2.1".parse().unwrap());
+    assert_eq!(
+        engine.evaluate_connection("", ip, "", None),
+        Some(Verdict::Block)
+    );
+    assert_eq!(
+        engine.evaluate_connection("", ip, "", Some(RuleDirection::Outbound)),
+        Some(Verdict::Allow)
+    );
+    let _ = engine.remove_rule(&outbound);
+    assert_eq!(
+        engine.evaluate_connection("", ip, "", Some(RuleDirection::Outbound)),
+        Some(Verdict::Block)
+    );
+}

@@ -35,12 +35,12 @@ impl HostsParser {
 
         let allow_single_label = mode.allows_single_label();
         if let Some(domain) = parse_dnsmasq_line_allowing(trimmed, allow_single_label) {
-            visit(&domain);
+            visit_lowercase(&domain, &mut visit);
             return;
         }
 
         if let Some(domain) = parse_adblock_line_allowing(trimmed, allow_single_label) {
-            visit(&domain);
+            visit_lowercase(&domain, &mut visit);
             return;
         }
 
@@ -59,6 +59,11 @@ impl HostsParser {
             Self::for_each_line_domain(line, mode, &mut visit);
         }
     }
+}
+
+fn visit_lowercase(domain: &str, visit: &mut impl FnMut(&str)) {
+    let mut buf = [0; 256];
+    visit(crate::hash::ascii_lower_into(domain, &mut buf).expect("validated ASCII hostname fits"));
 }
 
 fn is_filter_list_header(trimmed: &str) -> bool {
@@ -101,9 +106,9 @@ fn for_each_hostname(mut rest: &str, allow_single_label: bool, mut visit: impl F
         };
 
         if let Some(domain) = normalize_listed_domain(host, allow_single_label) {
-            visit(&domain);
+            visit_lowercase(&domain, &mut visit);
         } else if let Some(domain) = parse_adblock_line_allowing(host, allow_single_label) {
-            visit(&domain);
+            visit_lowercase(&domain, &mut visit);
         }
 
         if remainder.is_empty() {
@@ -138,6 +143,22 @@ mod tests {
         };
         HostsParser::for_each_domain(content, mode, |domain| domains.push(domain.to_owned()));
         domains
+    }
+
+    #[test]
+    fn visits_lowercase_names_across_formats() {
+        assert_eq!(
+            parse_hosts_content(
+                "0.0.0.0 Ads.EXAMPLE *.OTHER.Example.\n||CDN.EXAMPLE^\naddress=/HOST.example/#",
+                true
+            ),
+            [
+                "ads.example",
+                "other.example",
+                "cdn.example",
+                "host.example"
+            ]
+        );
     }
 
     #[test]

@@ -96,14 +96,11 @@ pub(crate) fn with_normalized_domain<T>(
     if domain.is_empty() {
         return None;
     }
-    if !domain.is_ascii() {
-        return evaluate(&hostname_to_ascii(domain)?);
-    }
     let mut buf = [0u8; 256];
     if let Some(lower) = crate::hash::ascii_lower_into(domain, &mut buf) {
         return evaluate(lower);
     }
-    evaluate(&domain.to_ascii_lowercase())
+    evaluate(&hostname_to_ascii(domain)?)
 }
 
 pub(crate) fn hostname_to_ascii(host: &str) -> Option<String> {
@@ -121,7 +118,10 @@ pub(crate) fn is_valid_hostname(domain: &str) -> bool {
     if domain.is_empty() || domain.len() > 253 {
         return false;
     }
-    if domain.parse::<IpAddr>().is_ok() {
+    // IPv6 colons already fail the label checks below.
+    if domain.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && domain.parse::<std::net::Ipv4Addr>().is_ok()
+    {
         return false;
     }
 
