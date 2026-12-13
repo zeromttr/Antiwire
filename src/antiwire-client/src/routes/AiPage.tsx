@@ -233,7 +233,7 @@ export default function AiPage() {
           <div className={styles.empty} data-motion-stage="2">
             <DaemonOffline text={m.ai_decisions_empty_disconnected()} />
           </div>
-        ) : !ai.ready ? (
+        ) : !ai.ready || (ai.loading && ai.decisions.length === 0) ? (
           <div className={styles.empty} data-motion-stage="2">
             <EmptyState text={m.ai_decisions_loading()} panel />
           </div>

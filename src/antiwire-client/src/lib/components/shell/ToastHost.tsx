@@ -37,9 +37,10 @@ function iconFor(color: string) {
  * Keeps removed toasts in the list, marked `leaving`, until their exit
  * animation ends; new toasts take their store position.
  */
-function mergeEntries(previous: Entry[], toasts: readonly Toast[]): Entry[] {
+export function mergeEntries(previous: Entry[], toasts: readonly Toast[]): Entry[] {
   const live = new Map(toasts.map((toast) => [toast.id, toast]));
   const next: Entry[] = [];
+  const retiring: Entry[] = [];
   const seen = new Set<string>();
   for (const entry of previous) {
     const toast = live.get(entry.toast.id);
@@ -47,15 +48,20 @@ function mergeEntries(previous: Entry[], toasts: readonly Toast[]): Entry[] {
       next.push({ toast, leaving: false });
       seen.add(toast.id);
     } else {
-      next.push(entry.leaving ? entry : { ...entry, leaving: true });
+      const exit = entry.leaving ? entry : { ...entry, leaving: true };
+      next.push(exit);
+      if (entry.leaving) retiring.push(entry);
     }
   }
   for (const toast of toasts) {
     if (!seen.has(toast.id)) next.push({ toast, leaving: false });
   }
-  // Bound retiring nodes even if the browser suspends animation callbacks.
-  let exits = 0;
-  return next.filter((entry) => !entry.leaving || ++exits <= MAX_VISIBLE_TOASTS);
+  // Only evict earlier exits. A manually dismissed toast can be older in
+  // display order than one whose exit animation is already stalled.
+  const excess = next.length - toasts.length - MAX_VISIBLE_TOASTS;
+  if (excess <= 0) return next;
+  const expired = new Set(retiring.slice(0, excess));
+  return next.filter((entry) => !expired.has(entry));
 }
 
 export function ToastHost() {
