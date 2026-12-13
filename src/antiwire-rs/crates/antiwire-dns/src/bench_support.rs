@@ -189,7 +189,10 @@ fn measure_cold_hint_extraction() {
                 Record::from_rdata(
                     Name::from_ascii(&host).expect("txt owner"),
                     300,
-                    RData::TXT(rdata::TXT::new(vec!["v=spf1 -all".to_owned()])),
+                    RData::TXT(
+                        rdata::TXT::try_new([b"v=spf1 -all".as_slice()].into_iter())
+                            .expect("txt rdata"),
+                    ),
                 ),
                 a_record(&host, index),
             ]
