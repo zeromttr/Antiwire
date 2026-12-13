@@ -116,11 +116,13 @@ impl AiCoordinator {
                     };
                     let mut admission = Admission::new(queued, Some(inflight));
                     let deadline = Instant::now() + this.background_timeout;
-                    let result = this
-                        .run_owned_job(&domain, deadline, &mut admission, fence)
-                        .await;
+                    let result = tokio::select! {
+                        biased;
+                        () = this.shutdown.cancelled() => return,
+                        result = this.run_owned_job(&domain, deadline, &mut admission, fence) => result,
+                    };
                     let retryable = result.as_ref().is_err_and(ClassifierError::is_retryable);
-                    owned.finish(result.clone());
+                    owned.finish(result);
                     if retryable {
                         this.schedule_retry(&domain);
                     } else {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::ai::classifier::test_helpers::{assessment_for, MockClassifier};
 use crate::ai::decision::{AiCategorySetting, AiDecisionMode};
+use futures_util::FutureExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct ControlledClassifier {
@@ -62,6 +63,17 @@ fn test_policy(mode: AiDecisionMode, block_malicious: bool) -> AiPolicySnapshot 
 
 use crate::test_support::leaked_store as test_store;
 
+fn malicious_decision(domain: &str, policy: &AiPolicySnapshot) -> antiwire_store::DomainDecision {
+    let scores = CategoryScores::from_assessment(&assessment_for(domain, 0.95));
+    AiEvaluation::evaluate(&scores, policy).to_stored(
+        domain,
+        "test",
+        &scores,
+        time::OffsetDateTime::now_utc(),
+        None,
+    )
+}
+
 struct PanickingClassifier;
 
 #[async_trait::async_trait]
@@ -115,6 +127,79 @@ async fn concurrent_queries_share_one_classification() {
     assert!(second.is_ok());
     assert_eq!(classifier.call_count(), 1);
     coordinator.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_cancels_a_running_classifier_and_releases_its_waiters() {
+    let classifier = ControlledClassifier::new();
+    let policy = test_policy(AiDecisionMode::Proactive, true);
+    let coordinator = AiCoordinator::new(test_store(), Some(classifier.clone()), &policy, None);
+    let shared = coordinator
+        .start_or_join("shutdown.example")
+        .expect("owner");
+    classifier
+        .entered
+        .acquire()
+        .await
+        .expect("entered")
+        .forget();
+
+    // The classifier never receives a release permit.
+    tokio::time::timeout(Duration::from_secs(1), coordinator.shutdown())
+        .await
+        .expect("shutdown must not wait for the classification deadline");
+    assert!(coordinator.tasks.is_empty());
+    assert!(coordinator.active.is_closed());
+    assert!(coordinator.inflight.is_empty());
+    assert!(coordinator
+        .wait_shared(shared, Instant::now())
+        .await
+        .is_err());
+    assert!(coordinator.start_or_join("late.example").is_err());
+    assert!(!coordinator.policy_snapshot().enabled);
+    assert_ne!(coordinator.policy_snapshot().generation, policy.generation);
+    assert!(coordinator
+        .store
+        .get_domain_decision("shutdown.example")
+        .expect("read")
+        .is_none());
+}
+
+#[tokio::test]
+async fn shutdown_fences_a_queued_write_even_after_its_owner_is_dropped() {
+    let policy = test_policy(AiDecisionMode::Retroactive, true);
+    let coordinator = AiCoordinator::new(test_store(), None, &policy, None);
+    let stored = malicious_decision("queued.example", &policy);
+    let queued = coordinator
+        .queued
+        .clone()
+        .try_acquire_owned()
+        .expect("slot");
+    let mut admission = jobs::Admission::new(queued, None);
+    {
+        // Poll through spawn_blocking, then drop the future while its write
+        // is still waiting to check the generation.
+        let _gate = coordinator.persist_gate.lock();
+        assert!(coordinator
+            .persist_stored_until(
+                &stored,
+                policy.generation,
+                Instant::now() + coordinator.background_timeout,
+                &mut admission,
+                antiwire_store::DeletionFence::now(),
+            )
+            .now_or_never()
+            .is_none());
+        assert!(!coordinator.tasks.is_empty());
+        coordinator.shutdown_cancel();
+    }
+    coordinator.shutdown().await;
+    assert!(coordinator.tasks.is_empty());
+    assert!(coordinator
+        .store
+        .get_domain_decision(&stored.domain)
+        .expect("read")
+        .is_none());
 }
 
 #[tokio::test]
@@ -361,16 +446,8 @@ async fn retroactive_blocks_the_next_query_from_a_saved_score() {
     assert!(matches!(first, ProactiveOutcome::Proceed));
     assert_eq!(classifier.call_count(), 0);
 
-    let scores = CategoryScores::new([0.0, 0.0, 0.0, 0.0, 0.95, 0.0, 0.0, 0.0]);
-    let now = time::OffsetDateTime::now_utc();
     store
-        .upsert_domain_decision(&AiEvaluation::evaluate(&scores, &policy).to_stored(
-            "later.example",
-            "test",
-            &scores,
-            now,
-            None,
-        ))
+        .upsert_domain_decision(&malicious_decision("later.example", &policy))
         .expect("saved decision");
     let second = coordinator
         .proactive_gate("later.example", Duration::from_secs(2))
@@ -390,15 +467,8 @@ async fn retroactive_enforces_a_saved_block_missing_from_the_decision_cache() {
     // coordinator's own store has never cached it.
     let writer = Store::open_with_keystore(&path, &keystore).expect("writer");
     let policy = test_policy(AiDecisionMode::Retroactive, true);
-    let scores = CategoryScores::new([0.0, 0.0, 0.0, 0.0, 0.95, 0.0, 0.0, 0.0]);
     writer
-        .upsert_domain_decision(&AiEvaluation::evaluate(&scores, &policy).to_stored(
-            "cold.example",
-            "test",
-            &scores,
-            time::OffsetDateTime::now_utc(),
-            None,
-        ))
+        .upsert_domain_decision(&malicious_decision("cold.example", &policy))
         .expect("saved decision");
     assert!(store.cached_domain_decision("cold.example").is_none());
 
