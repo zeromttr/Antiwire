@@ -208,7 +208,7 @@ impl AiCoordinator {
             // Retroactive mode never waits on a classification, but a saved
             // verdict is enforced in both modes, including one that has left
             // the in-memory cache. Proactive jobs read it before classifying.
-            _ if !policy.mode.enforces() => self
+            ResidentDecision::Unknown if !policy.mode.enforces() => self
                 .saved_decision_within(&canonical, budget)
                 .await
                 .as_ref()

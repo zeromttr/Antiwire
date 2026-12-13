@@ -446,6 +446,19 @@ async fn retroactive_blocks_the_next_query_from_a_saved_score() {
     assert!(matches!(first, ProactiveOutcome::Proceed));
     assert_eq!(classifier.call_count(), 0);
 
+    // A second miss should complete from the remembered absence without
+    // starting a blocking SQLite lookup.
+    assert_eq!(
+        store.resident_domain_decision("later.example").decision,
+        ResidentDecision::NotSaved
+    );
+    assert!(matches!(
+        coordinator
+            .proactive_gate("later.example", Duration::from_secs(2))
+            .now_or_never(),
+        Some(ProactiveOutcome::Proceed)
+    ));
+
     store
         .upsert_domain_decision(&malicious_decision("later.example", &policy))
         .expect("saved decision");
