@@ -94,9 +94,27 @@ pub fn restore(saved_state_json: &str) -> bool {
 fn build_redirect_script(redirect_v6: bool, plan: &str) -> Option<String> {
     let entries = parse_restore_snapshot(plan)?;
     let mut script = String::from("$ok = 0; $fail = 0; ");
+    // A saved adapter may be unplugged or have IPv6 disabled. Enumerate
+    // present families once so a missing row is distinct from a read error.
+    // https://learn.microsoft.com/powershell/module/dnsclient/get-dnsclientserveraddress
+    if !redirect_v6 && entries.iter().any(|entry| entry.address_family == AF_IPV6) {
+        let _ = write!(
+            script,
+            "$v6Loopback = @(); try {{ \
+             $v6Loopback = @(Get-DnsClientServerAddress -ErrorAction Stop | \
+             Where-Object {{ [int]$_.AddressFamily -eq {AF_IPV6} -and @($_.ServerAddresses) -contains '::1' }} | \
+             Select-Object -ExpandProperty InterfaceAlias) }} catch {{ $fail++ }}; "
+        );
+    }
     for entry in &entries {
         if !redirect_v6 && entry.address_family == AF_IPV6 {
-            append_restore_if_redirected(&mut script, entry);
+            let alias = alias_expr(entry);
+            let _ = write!(
+                script,
+                "try {{ $n = {alias}; if ($n -and $v6Loopback -contains $n) {{ "
+            );
+            append_restore_entry(&mut script, entry);
+            script.push_str(" } } catch { $fail++ }; ");
         } else {
             append_redirect_entry(&mut script, entry);
         }
@@ -124,10 +142,10 @@ fn append_redirect_entry(script: &mut String, entry: &AdapterDnsEntry) {
     let adapter = alias_expr(entry);
     let _ = write!(
         script,
-        "$n = {adapter}; \
+        "try {{ $n = {adapter}; \
          if ($n -and (Get-NetIPInterface -InterfaceAlias $n -AddressFamily {family} -ErrorAction SilentlyContinue).ConnectionState -eq 'Connected') {{ \
-           try {{ Set-DnsClientServerAddress -InterfaceAlias $n -ServerAddresses @('{loopback}') -ErrorAction Stop; $ok++ }} catch {{ $fail++ }} \
-         }}; "
+           Set-DnsClientServerAddress -InterfaceAlias $n -ServerAddresses @('{loopback}') -ErrorAction Stop; $ok++ \
+         }} }} catch {{ $fail++ }}; "
     );
 }
 
@@ -247,7 +265,7 @@ fn alias_expr(entry: &AdapterDnsEntry) -> String {
 fn adapter_name_by_guid(guid: &str) -> String {
     let escaped = escape_ps_single_quoted(guid);
     format!(
-        "(Get-NetAdapter | Where-Object {{ $_.InterfaceGuid -eq '{escaped}' }} | Select-Object -First 1 -ExpandProperty Name)"
+        "(Get-NetAdapter -ErrorAction Stop | Where-Object {{ $_.InterfaceGuid -eq '{escaped}' }} | Select-Object -First 1 -ExpandProperty Name)"
     )
 }
 
@@ -565,10 +583,43 @@ mod tests {
         let script = build_redirect_script(false, &dual_stack_plan()).expect("valid plan");
         assert_eq!(script.matches("Set-DnsClientServerAddress").count(), 2);
         assert!(!script.contains("-ServerAddresses @('::1')"));
-        assert!(script.contains("-AddressFamily IPv6"));
+        assert!(script.contains(&format!("AddressFamily -eq {AF_IPV6}")));
         assert!(script.contains("-contains '::1'"));
         assert!(script.contains("ipv6 set dnsservers"));
         assert!(!script.contains("ipv4 set dnsservers"));
+    }
+
+    #[test]
+    fn ipv4_only_redirect_skips_absent_families_but_reports_failed_restores() {
+        let plan = dual_stack_plan();
+        let entries = parse_restore_snapshot(&plan).unwrap();
+        let guid = &entries[0].interface_guid;
+        let script = build_redirect_script(false, &plan).unwrap();
+        let mocks = r"
+            function Get-NetAdapter {
+                if ($adapterError) { throw 'adapter lookup failed' }
+                if ($present) { [pscustomobject]@{Name='Wi-Fi'; InterfaceGuid=$guid} }
+            }
+            function Get-NetIPInterface { [pscustomobject]@{ConnectionState='Connected'} }
+            function Get-DnsClientServerAddress {
+                if ($readError) { throw 'read failed' }
+                [pscustomobject]@{InterfaceAlias='Wi-Fi'; AddressFamily=$family; ServerAddresses=@('::1')}
+            }
+            function Set-DnsClientServerAddress {}
+            function Clear-DnsClientCache {}
+            function netsh { $global:LASTEXITCODE = 1 }
+        ";
+        for (case, expected) in [
+            ("$present = $false; $family = 23", 0),
+            ("$present = $true; $family = 2", 0),
+            ("$present = $true; $family = 23", PARTIAL_REDIRECT_EXIT),
+            ("$readError = $true", PARTIAL_REDIRECT_EXIT),
+            ("$adapterError = $true", PARTIAL_REDIRECT_EXIT),
+        ] {
+            let command = format!("{mocks} $guid = '{guid}'; {case}; {script}");
+            let output = super::super::command::powershell(&command).unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{case}: {output:?}");
+        }
     }
 
     #[test]
