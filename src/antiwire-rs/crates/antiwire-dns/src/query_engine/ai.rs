@@ -13,17 +13,13 @@ use super::QueryEngine;
 use crate::ai::coordinator::ResidentOutcome;
 use crate::ai::decision::AiEvaluation;
 use crate::ai::{AiCoordinator, PostResponseWork};
-use crate::domain_key::DomainKey;
 use crate::port_mapper::QueryClient;
 use crate::response_cache::CachedAnswer;
 
 /// What the AI gate decides on the synchronous path.
 pub(super) enum AiLocal {
-    /// AI has nothing against this query. An answer served now is classified
-    /// afterwards if AI applies to the name.
-    Clear,
-    /// A saved decision allows the name, so there is nothing to classify.
-    Decided,
+    /// A cached reply needs learning only for an eligible name without a saved decision.
+    Pass { learn: bool },
     /// A saved decision blocks the name.
     Block(AiEvaluation),
     /// Deciding needs the store or the classifier: the miss path runs the
@@ -35,14 +31,14 @@ impl<P> QueryEngine<P>
 where
     P: PolicyEngine + Send + Sync,
 {
-    /// The coordinator, when AI applies to `domain`: one is attached, AI is
+    /// The coordinator, when AI applies to the query: one is attached, AI is
     /// enabled, the classifier accepts the name, and it is not the AI
     /// endpoint's own host, whose resolution must never wait on AI.
-    pub(super) fn ai_for(&self, domain: &DomainKey) -> Option<Arc<AiCoordinator>> {
+    pub(super) fn ai_for(&self, prepared: &PreparedQuery) -> Option<Arc<AiCoordinator>> {
         let ai = self.ai.read().clone()?;
         (ai.policy_snapshot().enabled
-            && ai_domain_eligible(domain)
-            && !ai.is_bootstrap_domain(domain.as_str()))
+            && prepared.ai_domain_valid()
+            && !ai.is_bootstrap_domain(prepared.cache_key.domain.as_str()))
         .then_some(ai)
     }
 
@@ -53,19 +49,18 @@ where
     /// decision that needs the store or the classifier defers to the async
     /// gate: proactive mode may classify before answering, and retroactive
     /// mode must look for a saved score it does not have in memory.
-    /// Explicitly allowed names skip AI, and special-use names never reach
+    /// Explicitly allowed names skip AI enforcement, and special-use names never reach
     /// here.
     pub(super) fn ai_local(&self, prepared: &PreparedQuery) -> AiLocal {
-        if prepared.explicit_allow {
-            return AiLocal::Clear;
-        }
-        let domain = &prepared.cache_key.domain;
-        let Some(ai) = self.ai_for(domain) else {
-            return AiLocal::Clear;
+        let Some(ai) = self.ai_for(prepared) else {
+            return AiLocal::Pass { learn: false };
         };
-        match ai.resident_gate(domain.as_str()) {
-            ResidentOutcome::Proceed { saved: true } => AiLocal::Decided,
-            ResidentOutcome::Proceed { saved: false } => AiLocal::Clear,
+        // An explicit allow skips enforcement but still permits background learning.
+        if prepared.explicit_allow {
+            return AiLocal::Pass { learn: true };
+        }
+        match ai.resident_gate(prepared.cache_key.domain.as_str()) {
+            ResidentOutcome::Proceed { saved } => AiLocal::Pass { learn: !saved },
             ResidentOutcome::Block(evaluation) => AiLocal::Block(evaluation),
             ResidentOutcome::Deferred => AiLocal::Pending,
         }
@@ -90,63 +85,26 @@ where
             vec![AI_BLOCK_LABEL.to_owned()]
         })
     }
+}
 
-    /// Post-response work for a served cache answer.
-    ///
-    /// Retroactive answers learn in the background; disabled AI and the
-    /// bootstrap host never produce work. Provider answers, cached answers,
-    /// and NXDOMAIN are eligible; malformed, special-use, SERVFAIL, and
-    /// prefetch are never attached by callers.
-    pub(super) fn post_work_for_domain_key(
-        &self,
-        domain_key: &DomainKey,
-    ) -> Option<PostResponseWork> {
-        self.ai_for(domain_key)?;
-        Some(PostResponseWork {
-            domain: domain_key.as_str().to_owned(),
-        })
+impl PreparedQuery {
+    pub(super) fn post_work(&self) -> PostResponseWork {
+        PostResponseWork {
+            domain: self.cache_key.domain.as_str().to_owned(),
+        }
     }
 
-    /// An upstream/cache response is learnable only if DNS actually answered
-    /// the question. Error RCODEs may still be sent to the client, but never
-    /// create AI work. Policy blocks attach their work directly.
+    /// Only copy the name once both the gate and the DNS result permit learning.
     pub(super) fn post_work_for_answer(
         &self,
-        domain_key: &DomainKey,
         answer: &CachedAnswer,
+        learn: bool,
     ) -> Option<PostResponseWork> {
-        self.post_work_for_domain_key(domain_key)
-            .filter(|_| answer_is_ai_eligible(answer))
+        (learn
+            && matches!(
+                answer.message().metadata.response_code,
+                ResponseCode::NoError | ResponseCode::NXDomain
+            ))
+        .then(|| self.post_work())
     }
-}
-
-/// Whether the normalized DNS name can be sent to the AI classifier.
-///
-/// Keep this allocation-free and in sync with the classifier's input
-/// validation. DNS permits names such as `_dmarc.example`, while the AI
-/// classifier accepts conventional host labels only.
-pub(super) fn ai_domain_eligible(domain: &DomainKey) -> bool {
-    let raw = domain.as_str();
-    if raw.is_empty() || raw.contains([' ', '\t', '/', '\\', ':', '@', '?', '#']) {
-        return false;
-    }
-
-    raw.split('.').all(|label| {
-        let bytes = label.as_bytes();
-        let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
-            return false;
-        };
-        first.is_ascii_alphanumeric()
-            && last.is_ascii_alphanumeric()
-            && bytes
-                .iter()
-                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
-    })
-}
-
-pub(super) fn answer_is_ai_eligible(answer: &CachedAnswer) -> bool {
-    matches!(
-        answer.message().metadata.response_code,
-        ResponseCode::NoError | ResponseCode::NXDomain
-    )
 }

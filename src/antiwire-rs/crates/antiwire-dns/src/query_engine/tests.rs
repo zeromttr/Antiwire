@@ -54,14 +54,12 @@ async fn network_reset_replaces_and_releases_the_upstream_pool() {
 
 use parking_lot::Mutex;
 
-use super::ai::*;
 use super::local::*;
 use super::prefetch::*;
 use super::request::*;
 use super::response::prepare_cached_message;
 use super::*;
 use crate::block::DnsQueryContext;
-use crate::domain_key;
 use crate::port_mapper::QueryClient;
 use crate::response_cache::{CacheKey, QueryFlags};
 use crate::service::testing::{respond, respond_locally};
@@ -101,9 +99,9 @@ fn fail_fast_drops_are_counted_for_the_engine_lifetime() {
 #[test]
 fn ai_eligibility_accepts_single_character_labels() {
     let eligible = |name: &str| {
-        ai_domain_eligible(&domain_key::from_name(
-            &Name::from_ascii(name).expect("name"),
-        ))
+        parse_query(&a_query(7, name))
+            .expect("query")
+            .ai_domain_valid()
     };
     assert!(eligible("x.com."));
     assert!(eligible("t.co."));
@@ -803,16 +801,36 @@ mod ai_gate {
     }
 
     #[tokio::test]
+    async fn explicit_allow_learns_only_while_the_name_is_eligible() {
+        use super::super::gates::GatesLocal;
+
+        let engine = spy_engine();
+        let policy = proactive_block_policy();
+        let ai = AiCoordinator::new(test_store(), None, &policy, None);
+        engine.set_ai(Some(Arc::clone(&ai)));
+        let mut prepared = parse_query(&query_for("allowed.example.")).expect("query");
+        prepared.explicit_allow = true;
+
+        let learns = || match engine.gates_local(&prepared) {
+            GatesLocal::Pass { learn } => learn,
+            _ => panic!("an explicit allow must pass synchronously"),
+        };
+        assert!(learns());
+        ai.update_config(&policy, None, Some("allowed.example".to_owned()));
+        assert!(!learns());
+        ai.update_config(&policy, None, None);
+        assert!(learns());
+        ai.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn retroactive_learning_excludes_failed_dns_rcodes() {
         let engine = spy_engine();
         let mut policy = proactive_block_policy();
         policy.mode = AiDecisionMode::Retroactive;
         let ai = AiCoordinator::new(test_store(), None, &policy, None);
         engine.set_ai(Some(ai));
-        let domain = parse_query(&query_for("rcode.example."))
-            .expect("query")
-            .cache_key
-            .domain;
+        let prepared = parse_query(&query_for("rcode.example.")).expect("query");
         for (rcode, expected) in [
             (ResponseCode::NoError, true),
             (ResponseCode::NXDomain, true),
@@ -824,7 +842,9 @@ mod ai_gate {
             response.metadata.response_code = rcode;
             let answer = ResponseCache::entry_from_message(&response, true).expect("answer");
             assert_eq!(
-                engine.post_work_for_answer(&domain, &answer).is_some(),
+                prepared
+                    .post_work_for_answer(&answer, engine.ai_for(&prepared).is_some())
+                    .is_some(),
                 expected,
                 "{rcode:?} eligibility"
             );
@@ -1369,9 +1389,6 @@ mod ai_gate {
             }
         }
 
-        assert!(!ai_domain_eligible(&domain_key::from_name(
-            &Name::from_ascii("_dmarc.example.").expect("name"),
-        )));
         let _ = respond(&engine, &query_for("_dmarc.example."), Instant::now()).await;
         assert_eq!(classifier.call_count(), 0);
         ai.shutdown().await;
