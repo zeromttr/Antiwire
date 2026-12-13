@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use moka::sync::Cache;
@@ -153,6 +153,11 @@ struct Pending {
     started: tokio::time::Instant,
 }
 
+enum Lookup {
+    Known(RegistrationAnswer),
+    Pending(Pending),
+}
+
 /// Registration dates by registered domain, with the lookups still running.
 pub(crate) struct RegistrationCache {
     source: Arc<dyn RegistrationSource>,
@@ -178,12 +183,17 @@ impl RegistrationCache {
         self.known.get(domain)
     }
 
-    /// Joins the running lookup for `domain` or starts one. `None` when too
-    /// many are already running.
-    fn start_or_join(self: &Arc<Self>, domain: &str) -> Option<Pending> {
+    /// Returns a cached answer, joins a running lookup or starts one.
+    /// `None` when too many are already running.
+    fn start_or_join(self: &Arc<Self>, domain: &str) -> Option<Lookup> {
         let mut in_flight = self.in_flight.lock();
+        // The fast-path miss may precede another lookup's publication and
+        // removal. Check again under the same lock that removes its entry.
+        if let Some(answer) = self.cached(domain) {
+            return Some(Lookup::Known(answer));
+        }
         if let Some(pending) = in_flight.get(domain) {
-            return Some(pending.clone());
+            return Some(Lookup::Pending(pending.clone()));
         }
         if in_flight.len() >= MAX_IN_FLIGHT {
             return None;
@@ -196,26 +206,36 @@ impl RegistrationCache {
         in_flight.insert(domain.into(), pending.clone());
         drop(in_flight);
 
-        let cache = Arc::clone(self);
-        let domain: Box<str> = domain.into();
+        let entry = InFlightEntry {
+            cache: Arc::downgrade(self),
+            domain: domain.into(),
+        };
+        let permits = Arc::clone(&self.permits);
+        let source = Arc::clone(&self.source);
         tokio::spawn(async move {
-            let entry = InFlightEntry {
-                cache: Arc::clone(&cache),
-                domain: domain.clone(),
-            };
-            let answer = match Arc::clone(&cache.permits).acquire_owned().await {
-                Ok(_permit) => tokio::time::timeout(LOOKUP_TIMEOUT, cache.source.lookup(&domain))
-                    .await
-                    .unwrap_or(RegistrationAnswer::Failed),
-                Err(_) => RegistrationAnswer::Failed,
+            // The shared cache owns a receiver even after a query times out.
+            // Losing that last receiver cancels both queued and active work.
+            let answer = tokio::select! {
+                biased;
+                () = sender.closed() => return,
+                answer = async {
+                    let Ok(_permit) = permits.acquire().await else {
+                        return RegistrationAnswer::Failed;
+                    };
+                    tokio::time::timeout(LOOKUP_TIMEOUT, source.lookup(&entry.domain))
+                        .await
+                        .unwrap_or(RegistrationAnswer::Failed)
+                } => answer,
             };
             // Cached before the entry goes, so no query starts another lookup.
-            cache.known.insert(domain, answer);
+            if let Some(cache) = entry.cache.upgrade() {
+                cache.known.insert(entry.domain.clone(), answer);
+            }
             drop(entry);
             // Nobody may be waiting any more; the cache already has the answer.
             let _ = sender.send(Some(answer));
         });
-        Some(pending)
+        Some(Lookup::Pending(pending))
     }
 
     /// The answer for `domain`, waiting at most `budget` and never past
@@ -225,13 +245,13 @@ impl RegistrationCache {
         domain: &str,
         budget: Duration,
     ) -> Option<RegistrationAnswer> {
-        if let Some(answer) = self.cached(domain) {
-            return Some(answer);
-        }
         let Pending {
             answer: mut pending,
             started,
-        } = self.start_or_join(domain)?;
+        } = match self.start_or_join(domain)? {
+            Lookup::Known(answer) => return Some(answer),
+            Lookup::Pending(pending) => pending,
+        };
         let budget = budget.min(FOREGROUND_BUDGET.saturating_sub(started.elapsed()));
         if budget.is_zero() {
             return None;
@@ -272,13 +292,15 @@ impl RegistrationDates {
 /// would join a lookup that never answers, so its date would never be learned.
 /// Waiters see the dropped sender and fail open.
 struct InFlightEntry {
-    cache: Arc<RegistrationCache>,
+    cache: Weak<RegistrationCache>,
     domain: Box<str>,
 }
 
 impl Drop for InFlightEntry {
     fn drop(&mut self) {
-        self.cache.in_flight.lock().remove(&self.domain);
+        if let Some(cache) = self.cache.upgrade() {
+            cache.in_flight.lock().remove(&self.domain);
+        }
     }
 }
 
@@ -315,8 +337,10 @@ impl NewDomainGuard {
             None if waits_for_lookup(name) => NewDomainVerdict::Pending,
             None => {
                 // Answered without waiting, but looked up for the next query.
-                let _ = self.registrations.start_or_join(domain);
-                NewDomainVerdict::Allow
+                match self.registrations.start_or_join(domain) {
+                    Some(Lookup::Known(answer)) => self.verdict(answer),
+                    Some(Lookup::Pending(_)) | None => NewDomainVerdict::Allow,
+                }
             }
         }
     }
@@ -663,6 +687,39 @@ mod tests {
             started.elapsed(),
             FOREGROUND_BUDGET.saturating_sub(Duration::from_millis(600))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_miss_racing_completion_does_not_start_a_second_lookup() {
+        let source = FixedSource::new([], Duration::ZERO);
+        let dates = RegistrationCache::new(source.clone());
+        assert_eq!(dates.cached("race.com"), None);
+        // Another query completes between the fast path and start_or_join.
+        let answer = dates.answer_within("race.com", FOREGROUND_BUDGET).await;
+        assert_eq!(answer, Some(RegistrationAnswer::Unknown));
+        let _ = dates.start_or_join("race.com");
+        tokio::task::yield_now().await;
+        assert_eq!(source.calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_the_shared_cache_cancels_active_and_queued_lookups() {
+        let source = FixedSource::new([], LOOKUP_TIMEOUT);
+        let dates = RegistrationCache::new(source.clone());
+        let permits = Arc::clone(&dates.permits);
+        let held = permits
+            .try_acquire_many(u32::try_from(MAX_CONCURRENT_LOOKUPS - 1).expect("permit count"))
+            .expect("idle cache");
+        let _ = dates.start_or_join("active.com");
+        let _ = dates.start_or_join("queued.com");
+        tokio::task::yield_now().await;
+        assert_eq!(source.calls(), 1);
+        drop(dates);
+        tokio::task::yield_now().await;
+        drop(held);
+        tokio::task::yield_now().await;
+        assert_eq!(permits.available_permits(), MAX_CONCURRENT_LOOKUPS);
+        assert_eq!(source.calls(), 1);
     }
 
     struct PanickingSource;
