@@ -21,7 +21,7 @@ use crate::error::KeyStoreError;
 use crate::keystore::{ensure_parent_dir, validate_key_length, KeyStore};
 use crate::secret::SecretBytes;
 
-/// Owns a successful CryptProtectData or CryptUnprotectData output (Microsoft Learn).
+/// Owns a successful `CryptProtectData` or `CryptUnprotectData` output (Microsoft Learn).
 struct DpapiOutput(CRYPT_INTEGER_BLOB);
 
 impl DpapiOutput {

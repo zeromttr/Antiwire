@@ -165,9 +165,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_missing_group_leaves_the_file_to_administrators() {
-        let file = tempfile::NamedTempFile::new().expect("temp file");
         use std::os::windows::fs::OpenOptionsExt as _;
         use windows::Win32::Storage::FileSystem::WRITE_DAC;
+
+        let file = tempfile::NamedTempFile::new().expect("temp file");
         let handle = std::fs::OpenOptions::new()
             .access_mode((WRITE_DAC | windows::Win32::Storage::FileSystem::FILE_GENERIC_READ).0)
             .open(file.path())

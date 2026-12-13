@@ -94,7 +94,7 @@ pub fn restrict_dir_to_owner_and_admins(path: &Path) -> io::Result<()> {
     apply_sddl(path, DIR_OWNER_AND_ADMINS_ONLY)
 }
 
-/// Open the object itself for ACL changes (Microsoft Learn, CreateFileW).
+/// Open the object itself for ACL changes (Microsoft Learn, `CreateFileW`).
 #[cfg(windows)]
 fn apply_sddl(path: &Path, sddl: &str) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt as _;
@@ -133,6 +133,16 @@ pub(crate) fn apply_file_sddl(file: &std::fs::File, sddl: &str) -> io::Result<()
     };
     use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            // SAFETY: ConvertStringSecurityDescriptorToSecurityDescriptorW
+            // (Microsoft Learn) transfers a LocalFree allocation on success.
+            let result = unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
+            debug_assert!(result.0.is_null());
+        }
+    }
+
     let sddl = wide(sddl);
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
 
@@ -149,15 +159,6 @@ pub(crate) fn apply_file_sddl(file: &std::fs::File, sddl: &str) -> io::Result<()
         .map_err(io::Error::other)?;
     }
 
-    struct Descriptor(PSECURITY_DESCRIPTOR);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            // SAFETY: ConvertStringSecurityDescriptorToSecurityDescriptorW
-            // (Microsoft Learn) transfers a LocalFree allocation on success.
-            let result = unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
-            debug_assert!(result.0.is_null());
-        }
-    }
     let owned = Descriptor(descriptor);
     apply_dacl(file, owned.0)
 }
