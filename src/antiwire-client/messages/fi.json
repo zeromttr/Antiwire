@@ -1200,7 +1200,6 @@
   "ai_decisions_list_aria": "Luokitellut verkkotunnukset",
   "ai_decisions_signals_label": "Rekisteröintisignaalit",
   "ai_decisions_refresh": "Päivitä",
-  "ai_decisions_load_more": "Lataa lisää",
   "ai_decisions_loading": "Ladataan…",
   "ai_decisions_col_domain": "Verkkotunnus",
   "ai_decisions_col_verdict": "Tulos",

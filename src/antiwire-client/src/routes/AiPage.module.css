@@ -192,6 +192,8 @@
 
 .more {
   display: flex;
+  align-items: center;
+  gap: 8px;
   justify-content: center;
   padding: 12px 0;
 }

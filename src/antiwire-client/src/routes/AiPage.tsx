@@ -17,6 +17,7 @@ import { api } from '#lib/api/daemon.ts';
 import { AdvancedCheckDialog } from '#lib/components/ai/AdvancedCheckDialog.tsx';
 import { AiDecisionsWorkspace } from '#lib/components/ai/ai-decisions-workspace.ts';
 import { DeleteDecisionDialog } from '#lib/components/ai/DeleteDecisionDialog.tsx';
+import { PageControls } from '#lib/components/ui/PageControls.tsx';
 import { Button } from '#lib/components/ui/Button.tsx';
 import { EmptyState } from '#lib/components/ui/EmptyState.tsx';
 import DaemonOffline from '#lib/components/shell/DaemonOffline.tsx';
@@ -128,6 +129,9 @@ export default function AiPage() {
     ai.checkingDomain !== null || ai.refreshingDomain !== null || ai.deletingDomain !== null;
   const [direction, setDirection] = useState(1);
   const listEl = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (listEl.current) listEl.current.scrollTop = 0;
+  }, [ai.pageOffset]);
   const detailEl = useRef<HTMLDivElement | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
   const [pendingAdvanced, setPendingAdvanced] = useState<string | null>(null);
@@ -229,7 +233,7 @@ export default function AiPage() {
           <div className={styles.empty} data-motion-stage="2">
             <DaemonOffline text={m.ai_decisions_empty_disconnected()} />
           </div>
-        ) : !ai.ready ? (
+        ) : !ai.ready || (ai.loading && ai.decisions.length === 0) ? (
           <div className={styles.empty} data-motion-stage="2">
             <EmptyState text={m.ai_decisions_loading()} panel />
           </div>
@@ -273,19 +277,23 @@ export default function AiPage() {
                     onSelect={select}
                   />
                 ))}
-                {ai.hasMore && (
-                  <div className={styles.more}>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={ai.loadingMore}
-                      onClick={() => void ai.loadMore()}
-                    >
-                      {ai.loadingMore ? m.ai_decisions_loading() : m.ai_decisions_load_more()}
-                    </Button>
-                  </div>
-                )}
               </div>
+              {(ai.pageOffset > 0 || ai.hasMore) && (
+                <div className={styles.more}>
+                  <span>
+                    {m.records_page_of({
+                      visible: ai.pageOffset + 1 + '–' + (ai.pageOffset + ai.decisions.length),
+                      total: String(ai.totalCount),
+                    })}
+                  </span>
+                  <PageControls
+                    back={ai.pageOffset > 0 && !ai.loading}
+                    forward={ai.hasMore && !ai.loading}
+                    onPrevious={() => void ai.previousPage()}
+                    onNext={() => void ai.nextPage()}
+                  />
+                </div>
+              )}
             </div>
 
             <aside className={clsx(styles.detail, 'panel')}>
