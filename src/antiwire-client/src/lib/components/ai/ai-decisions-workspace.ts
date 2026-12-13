@@ -1,4 +1,4 @@
-import type { AiDecisionsPage, AiVerdictFilter, api } from '#lib/api/daemon.ts';
+import type { AiVerdictFilter, api } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
 import type { AiDecision } from '#lib/types/index.ts';
 import { formatErrorMessage } from '#lib/utils/error.ts';
@@ -32,7 +32,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
   /** The decision shown in the detail panel. */
   selectedDomain: string | null = null;
   loading = false;
-  loadingMore = false;
+  pageOffset = 0;
   ready = false;
   deletingDomain: string | null = null;
   refreshingDomain: string | null = null;
@@ -57,7 +57,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
       'searchQuery',
       'selectedDomain',
       'loading',
-      'loadingMore',
+      'pageOffset',
       'ready',
       'deletingDomain',
       'refreshingDomain',
@@ -70,7 +70,7 @@ export class AiDecisionsWorkspace extends TrackedReactive {
   }
 
   get hasMore() {
-    return this.decisions.length < this.totalCount;
+    return this.pageOffset + this.decisions.length < this.totalCount;
   }
 
   /** True when the daemon has classified nothing at all, as opposed to nothing matching. */
@@ -87,7 +87,6 @@ export class AiDecisionsWorkspace extends TrackedReactive {
     // The request under way is dropped, so nothing else would end its busy state.
     this.generation++;
     this.loading = false;
-    this.loadingMore = false;
     this.clearSearchTimer();
   };
 
@@ -100,11 +99,10 @@ export class AiDecisionsWorkspace extends TrackedReactive {
     if (!this.connected) {
       this.generation++;
       this.loading = false;
-      this.loadingMore = false;
       return;
     }
     queueMicrotask(() => {
-      if (this.mounted) void this.refresh();
+      if (this.mounted) void this.loadPage(this.pageOffset, this.decisions.length > 0);
     });
   };
 
@@ -156,7 +154,6 @@ export class AiDecisionsWorkspace extends TrackedReactive {
       if (!this.mounted) return false;
       this.generation++;
       this.loading = false;
-      this.loadingMore = false;
       this.replace(domain, updated);
       return true;
     } catch (error) {
@@ -189,7 +186,6 @@ export class AiDecisionsWorkspace extends TrackedReactive {
       if (!this.mounted) return false;
       this.generation++;
       this.loading = false;
-      this.loadingMore = false;
       this.replace(domain, updated);
       return true;
     } catch (error) {
@@ -222,7 +218,6 @@ export class AiDecisionsWorkspace extends TrackedReactive {
       if (!this.mounted) return false;
       this.generation++;
       this.loading = false;
-      this.loadingMore = false;
       this.forget(domain);
       return true;
     } catch (error) {
@@ -241,73 +236,56 @@ export class AiDecisionsWorkspace extends TrackedReactive {
 
   reload = async () => {
     this.clearSearchTimer();
-    const page = await this.fetch(0, () => (this.loading = true));
-    if (page) this.showFromStart(page);
+    await this.loadPage(0);
   };
 
-  /** Shows `page` as the list from its first row, keeping the selection when it survived. */
-  private showFromStart(page: AiDecisionsPage) {
-    this.decisions = page.decisions;
-    if (!page.decisions.some((row) => row.domain === this.selectedDomain)) {
-      this.selectedDomain = page.decisions[0]?.domain ?? null;
+  previousPage = async () => {
+    if (!this.loading && this.pageOffset > 0) {
+      await this.loadPage(Math.max(0, this.pageOffset - AI_DECISIONS_PAGE_SIZE));
     }
-  }
-
-  /**
-   * Fetches again as many rows as are loaded, for a (re)connect or the tab being shown
-   * again (kept pages rerun their effects). A plain `reload` would drop every page "Load
-   * more" fetched, and the list would jump back to the first hundred.
-   */
-  private refresh = async () => {
-    const shown = this.decisions.length;
-    // With rows on screen, refresh them quietly instead of showing the loading state.
-    const markBusy = shown > 0 ? () => {} : () => (this.loading = true);
-    const page = await this.fetch(0, markBusy, Math.max(AI_DECISIONS_PAGE_SIZE, shown));
-    if (page) this.showFromStart(page);
   };
 
-  loadMore = async () => {
-    if (this.loading || this.loadingMore || !this.hasMore) return;
-    const page = await this.fetch(this.decisions.length, () => (this.loadingMore = true));
-    if (!page) return;
-    // Rows can shift between pages when new classifications land; keep the first copy.
-    const seen = new Set(this.decisions.map((row) => row.domain));
-    this.decisions = [...this.decisions, ...page.decisions.filter((row) => !seen.has(row.domain))];
+  nextPage = async () => {
+    if (!this.loading && this.hasMore) {
+      await this.loadPage(this.pageOffset + AI_DECISIONS_PAGE_SIZE);
+    }
   };
 
-  /** Resolves `null` when the request failed or a newer request superseded it. */
-  private async fetch(
-    offset: number,
-    markBusy: () => void,
-    limit = AI_DECISIONS_PAGE_SIZE,
-  ): Promise<AiDecisionsPage | null> {
-    if (!this.mounted || !this.connected) return null;
+  /** Keep one page, including across reconnects and kept-tab remounts. */
+  private async loadPage(offset: number, quiet = false): Promise<void> {
+    if (!this.mounted || !this.connected) return;
     const generation = ++this.generation;
-    markBusy();
+    this.loading = !quiet;
     const current = () => this.mounted && this.connected && generation === this.generation;
     try {
       const page = await this.client.getAiDecisions({
-        limit,
+        limit: AI_DECISIONS_PAGE_SIZE,
         offset,
         verdictFilter: this.verdictFilter,
         searchQuery: this.searchQuery.trim(),
       });
-      if (!current()) return null;
+      if (!current()) return;
+      if (offset > 0 && page.decisions.length === 0) {
+        // Deletions may have removed the page since it was last visible.
+        return this.loadPage(0);
+      }
+      this.pageOffset = offset;
+      this.decisions = page.decisions;
+      if (!page.decisions.some((row) => row.domain === this.selectedDomain)) {
+        this.selectedDomain = page.decisions[0]?.domain ?? null;
+      }
       this.totalCount = page.totalCount;
       this.blockCount = page.blockCount;
       this.recordCount = page.recordCount;
       this.cleanCount = page.cleanCount;
       this.ready = true;
-      return page;
     } catch (error) {
-      if (!current()) return null;
+      if (!current()) return;
       this.ready = true;
       this.host.toast(m.ai_decisions_load_failed_title(), formatErrorMessage(error), 'var(--bad)');
-      return null;
     } finally {
       if (generation === this.generation) {
         this.loading = false;
-        this.loadingMore = false;
       }
     }
   }
@@ -341,6 +319,12 @@ export class AiDecisionsWorkspace extends TrackedReactive {
     const index = this.decisions.findIndex((item) => item.domain === domain);
     if (index < 0) return;
     this.decisions = this.decisions.filter((item) => item.domain !== domain);
+    // A removal shifts later offsets. Refill before the next page can skip a row.
+    if (this.pageOffset + this.decisions.length < this.totalCount - 1) {
+      void this.loadPage(this.pageOffset);
+    } else if (!this.decisions.length && this.pageOffset > 0) {
+      void this.previousPage();
+    }
     if (this.selectedDomain === domain) {
       const neighbour = this.decisions[index] ?? this.decisions[index - 1] ?? null;
       this.selectedDomain = neighbour?.domain ?? null;

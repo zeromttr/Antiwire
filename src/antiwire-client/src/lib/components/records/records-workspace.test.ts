@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, mock, test } from 'bun:test';
+import { beforeAll, describe, expect, mock, spyOn, test } from 'bun:test';
 import type { AppSummary, ConnectionLog } from '#lib/types/index.ts';
 import type { ActivityBucket } from '#lib/models/activity-heatmap.ts';
 import { loadMessages, m } from '#lib/i18n/messages.ts';
@@ -411,7 +411,14 @@ describe('RecordsWorkspace paging across reveals and reselection', () => {
 
     rec.dispose();
     rec.onUrlChange('');
-    rec.startClock();
+    const intervals = spyOn(globalThis, 'setInterval');
+    try {
+      rec.startClock();
+      rec.startClock();
+      expect(intervals).toHaveBeenCalledTimes(1);
+    } finally {
+      intervals.mockRestore();
+    }
     await flush();
     expect(refreshRecords).toHaveBeenCalledTimes(3);
     expect(refreshRecords).toHaveBeenLastCalledWith(

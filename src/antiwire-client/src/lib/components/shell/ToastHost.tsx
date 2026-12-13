@@ -10,7 +10,7 @@ import {
   toastOut,
 } from '#lib/motion.ts';
 import { useSelector } from '#lib/state/reactive.ts';
-import { daemon } from '#lib/stores/daemon.ts';
+import { daemon, MAX_VISIBLE_TOASTS } from '#lib/stores/daemon.ts';
 import { displayText } from '#lib/utils/index.ts';
 import { tryMessage } from '#lib/utils/error.ts';
 import type { Toast } from '#lib/types/index.ts';
@@ -53,7 +53,9 @@ function mergeEntries(previous: Entry[], toasts: readonly Toast[]): Entry[] {
   for (const toast of toasts) {
     if (!seen.has(toast.id)) next.push({ toast, leaving: false });
   }
-  return next;
+  // Bound retiring nodes even if the browser suspends animation callbacks.
+  let exits = 0;
+  return next.filter((entry) => !entry.leaving || ++exits <= MAX_VISIBLE_TOASTS);
 }
 
 export function ToastHost() {
@@ -141,6 +143,7 @@ const ToastItem = memo(function ToastItem({ toast, leaving, onExited }: ItemProp
     animation.onfinish = () => onExited(toast.id);
     return () => {
       animation.onfinish = null;
+      animation.cancel();
     };
   }, [leaving, onExited, toast.id]);
 

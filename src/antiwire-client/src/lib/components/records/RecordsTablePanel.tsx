@@ -1,7 +1,8 @@
 import clsx from 'clsx';
-import { ArrowDown, ArrowUp, Ban, ChevronLeft, ChevronRight, Radio, RefreshCw } from 'lucide-react';
+import { ArrowDown, ArrowUp, Ban, Radio, RefreshCw } from 'lucide-react';
 import { memo, useCallback, useMemo, type CSSProperties } from 'react';
 import AppAvatar from '#lib/components/ui/AppAvatar.tsx';
+import { PageControls } from '#lib/components/ui/PageControls.tsx';
 import Button from '#lib/components/ui/Button.tsx';
 import SegmentedControl from '#lib/components/ui/SegmentedControl.tsx';
 import Tooltip from '#lib/components/ui/Tooltip.tsx';
@@ -400,26 +401,12 @@ export const RecordsTablePanel = memo(function RecordsTablePanel({
           </Tooltip>
         </div>
         <div className={styles.pageControls}>
-          <Button
-            variant="ghost"
-            size="sm"
-            iconOnly
-            aria-label={m.records_page_previous_aria()}
-            disabled={!canGoBack || recordsLoading}
-            onClick={onPreviousPage}
-          >
-            <ChevronLeft size={14} strokeWidth={2} />
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            iconOnly
-            aria-label={m.records_page_next_aria()}
-            disabled={!canGoForward || recordsLoading}
-            onClick={onNextPage}
-          >
-            <ChevronRight size={14} strokeWidth={2} />
-          </Button>
+          <PageControls
+            back={canGoBack && !recordsLoading}
+            forward={canGoForward && !recordsLoading}
+            onPrevious={onPreviousPage}
+            onNext={onNextPage}
+          />
         </div>
       </div>
     </div>
