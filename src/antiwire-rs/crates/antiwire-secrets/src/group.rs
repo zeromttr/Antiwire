@@ -7,8 +7,6 @@
 #![allow(unsafe_code)]
 
 use std::io;
-#[cfg(windows)]
-use std::path::Path;
 
 /// Whether a file was opened up to the client group or left to administrators alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,7 +17,7 @@ pub enum GroupAccess {
     GroupMissing,
 }
 
-/// Restricts `path` to `SYSTEM`, Administrators and its owner, plus read access for `group`.
+/// Restricts `file` to `SYSTEM`, Administrators and its owner, plus read access for `group`.
 ///
 /// The DACL is protected, so nothing inherited from the parent directory survives:
 /// in particular not the `BUILTIN\Users` read the data directory grants. The owner ACE
@@ -33,14 +31,14 @@ pub enum GroupAccess {
 /// Returns the underlying OS error when the group cannot be looked up for a reason other
 /// than not existing, or when the DACL cannot be applied.
 #[cfg(windows)]
-pub fn restrict_to_admins_and_group(path: &Path, group: &str) -> io::Result<GroupAccess> {
-    const ADMINS_ONLY: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-3-4)";
+pub fn restrict_to_admins_and_group(file: &std::fs::File, group: &str) -> io::Result<GroupAccess> {
+    use crate::acl::OWNER_AND_ADMINS_ONLY as ADMINS_ONLY;
 
     if let Some(sid) = local_group_sid(group)? {
-        crate::acl::apply_sddl(path, &format!("{ADMINS_ONLY}(A;;FR;;;{sid})"))?;
+        crate::acl::apply_file_sddl(file, &format!("{ADMINS_ONLY}(A;;FR;;;{sid})"))?;
         Ok(GroupAccess::Granted)
     } else {
-        crate::acl::apply_sddl(path, ADMINS_ONLY)?;
+        crate::acl::apply_file_sddl(file, ADMINS_ONLY)?;
         Ok(GroupAccess::GroupMissing)
     }
 }
@@ -168,8 +166,14 @@ mod tests {
     #[test]
     fn a_missing_group_leaves_the_file_to_administrators() {
         let file = tempfile::NamedTempFile::new().expect("temp file");
-        let access = restrict_to_admins_and_group(file.path(), "antiwire-no-such-group-7f3a")
-            .expect("restrict");
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows::Win32::Storage::FileSystem::WRITE_DAC;
+        let handle = std::fs::OpenOptions::new()
+            .access_mode((WRITE_DAC | windows::Win32::Storage::FileSystem::FILE_GENERIC_READ).0)
+            .open(file.path())
+            .unwrap();
+        let access =
+            restrict_to_admins_and_group(&handle, "antiwire-no-such-group-7f3a").expect("restrict");
         assert_eq!(access, GroupAccess::GroupMissing);
         let sddl = crate::acl::dacl_sddl(file.path()).expect("read back");
         assert!(

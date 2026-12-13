@@ -1,19 +1,52 @@
 #![allow(unsafe_code)]
 
 use std::fs;
+use std::io::Read;
+use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
 use std::path::PathBuf;
+use windows::Win32::Storage::FileSystem::{
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, WRITE_DAC,
+};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
+use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Cryptography::{
     CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPT_INTEGER_BLOB,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::acl::restrict_to_owner_and_admins;
+use crate::acl::restrict_private_file;
 use crate::error::KeyStoreError;
 use crate::keystore::{ensure_parent_dir, validate_key_length, KeyStore};
 use crate::secret::SecretBytes;
+
+/// Owns a successful CryptProtectData or CryptUnprotectData output (Microsoft Learn).
+struct DpapiOutput(CRYPT_INTEGER_BLOB);
+
+impl DpapiOutput {
+    fn bytes(&mut self) -> Result<&mut [u8], KeyStoreError> {
+        let len = self.0.cbData as usize;
+        if self.0.pbData.is_null() || len == 0 || len > isize::MAX as usize {
+            return Err(KeyStoreError::Dpapi("invalid DPAPI output".to_owned()));
+        }
+        // SAFETY: DPAPI returned this owned allocation of cbData initialized bytes.
+        // The exclusive borrow ends before LocalFree and cannot outlive this owner.
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.0.pbData, len) })
+    }
+}
+
+impl Drop for DpapiOutput {
+    fn drop(&mut self) {
+        if let Ok(bytes) = self.bytes() {
+            bytes.zeroize();
+        }
+        // SAFETY: DPAPI transfers ownership on success. LocalFree accepts null
+        // and this is the only release of its output allocation.
+        let result = unsafe { LocalFree(Some(HLOCAL(self.0.pbData.cast()))) };
+        debug_assert!(result.0.is_null());
+    }
+}
 
 /// Stores the database key encrypted with DPAPI (`LocalMachine` scope).
 pub struct WindowsDpapiKeyProvider {
@@ -25,14 +58,6 @@ impl WindowsDpapiKeyProvider {
         Self {
             key_path: key_path.into(),
         }
-    }
-
-    /// Cuts the key file's inherited ACL down to `SYSTEM`, Administrators, and its owner.
-    fn restrict(&self) -> Result<(), KeyStoreError> {
-        restrict_to_owner_and_admins(&self.key_path).map_err(|source| KeyStoreError::Acl {
-            path: self.key_path.display().to_string(),
-            source,
-        })
     }
 
     fn read_error(&self, source: std::io::Error) -> KeyStoreError {
@@ -82,12 +107,8 @@ impl WindowsDpapiKeyProvider {
                 &raw mut output,
             )
             .map_err(|err| KeyStoreError::Dpapi(err.to_string()))?;
-
-            let protected =
-                std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
-            Ok(protected)
         }
+        Ok(DpapiOutput(output).bytes()?.to_vec())
     }
 
     fn unprotect(encrypted: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeyStoreError> {
@@ -104,31 +125,48 @@ impl WindowsDpapiKeyProvider {
         unsafe {
             CryptUnprotectData(&raw const input, None, None, None, None, 0, &raw mut output)
                 .map_err(|err| KeyStoreError::Dpapi(err.to_string()))?;
-
-            let mut decrypted = Zeroizing::new(
-                std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec(),
-            );
-            std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
-            let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
-            Ok(std::mem::take(&mut decrypted))
         }
+        Ok(Zeroizing::new(DpapiOutput(output).bytes()?.to_vec()))
     }
 }
 
+// A protected 32-byte key is normally only a few hundred bytes.
+const MAX_BLOB: u64 = 64 * 1024;
+
 impl KeyStore for WindowsDpapiKeyProvider {
     fn load_key(&self) -> Result<Option<SecretBytes>, KeyStoreError> {
-        if !self.key_path.exists() {
-            return Ok(None);
+        // CreateFileW (Microsoft Learn): open the leaf itself. Repair the legacy
+        // DACL and read ciphertext on the very same exclusive handle.
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .access_mode((FILE_GENERIC_READ | WRITE_DAC).0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(0)
+            .open(&self.key_path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(self.read_error(error)),
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: GetFileInformationByHandle (Microsoft Learn) borrows the live
+        // file handle and writes to a full-sized, exclusive output structure.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &raw mut info) }
+            .map_err(|error| self.read_error(error.into()))?;
+        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || info.nNumberOfLinks != 1 {
+            return Err(KeyStoreError::InsecurePermissions);
         }
-
-        // Re-applied on every load, which is what repairs a key file written by a build
-        // that predates this — every existing install has one, sitting in a directory
-        // whose inherited ACL grants BUILTIN\Users read. Failing rather than warning
-        // matches the unix provider, which refuses a key file that is not 0600 instead of
-        // using it anyway.
-        self.restrict()?;
-
-        let encrypted = fs::read(&self.key_path).map_err(|source| self.read_error(source))?;
+        restrict_private_file(&file).map_err(|source| KeyStoreError::Acl {
+            path: self.key_path.display().to_string(),
+            source,
+        })?;
+        let mut encrypted = Vec::new();
+        file.take(MAX_BLOB + 1)
+            .read_to_end(&mut encrypted)
+            .map_err(|source| self.read_error(source))?;
+        if encrypted.len() as u64 > MAX_BLOB {
+            return Err(KeyStoreError::InvalidKeyLength);
+        }
 
         let mut key = Self::unprotect(&encrypted)?;
         validate_key_length(&key)?;
@@ -136,23 +174,41 @@ impl KeyStore for WindowsDpapiKeyProvider {
     }
 
     fn save_key(&self, key: &[u8]) -> Result<(), KeyStoreError> {
-        use std::io::Write as _;
-
         validate_key_length(key)?;
         ensure_parent_dir(&self.key_path)?;
-
         let encrypted = Self::protect(key)?;
+        crate::write_private_file(&self.key_path, &encrypted, restrict_private_file)
+            .map_err(|source| self.write_error(source))
+    }
+}
 
-        // Created empty, restricted, and only then written: the protected key never
-        // exists in a file carrying the data directory's inherited ACL. That ordering
-        // matters more here than it looks, because `CryptProtectData` is called with
-        // CRYPTPROTECT_LOCAL_MACHINE — any process that can read this file can decrypt
-        // it, so the ACL is the whole of the protection.
-        let mut file =
-            fs::File::create(&self.key_path).map_err(|source| self.write_error(source))?;
-        self.restrict()?;
-        file.write_all(&encrypted)
-            .map_err(|source| self.write_error(source))?;
-        file.sync_all().map_err(|source| self.write_error(source))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn invalid_outputs_are_rejected_without_creating_a_slice() {
+        assert!(DpapiOutput(CRYPT_INTEGER_BLOB::default()).bytes().is_err());
+        assert!(WindowsDpapiKeyProvider::unprotect(b"invalid").is_err());
+    }
+
+    #[test]
+    fn keys_round_trip_and_saving_replaces_a_link_without_writing_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        let provider = WindowsDpapiKeyProvider::new(&path);
+        assert!(provider.load_key().unwrap().is_none());
+        let key = [3; crate::DB_KEY_LEN];
+        provider.save_key(&key).unwrap();
+        assert_eq!(provider.load_key().unwrap().unwrap().expose_secret(), key);
+        let alias = dir.path().join("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        let original = fs::read(&alias).unwrap();
+        assert!(matches!(
+            provider.load_key(),
+            Err(KeyStoreError::InsecurePermissions)
+        ));
+        provider.save_key(&key).unwrap();
+        assert_eq!(fs::read(&alias).unwrap(), original);
+        assert_eq!(provider.load_key().unwrap().unwrap().expose_secret(), key);
     }
 }

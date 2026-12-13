@@ -21,7 +21,7 @@ use std::path::Path;
 /// `cargo test` the file belongs to whoever ran the tests and stays reachable without
 /// elevation.
 #[cfg(windows)]
-const OWNER_AND_ADMINS_ONLY: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-3-4)";
+pub(crate) const OWNER_AND_ADMINS_ONLY: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-3-4)";
 
 /// [`OWNER_AND_ADMINS_ONLY`] for a directory, passed on to everything created in it.
 ///
@@ -94,9 +94,38 @@ pub fn restrict_dir_to_owner_and_admins(path: &Path) -> io::Result<()> {
     apply_sddl(path, DIR_OWNER_AND_ADMINS_ONLY)
 }
 
-/// Replaces `path`'s DACL with the one in `sddl`.
+/// Open the object itself for ACL changes (Microsoft Learn, CreateFileW).
 #[cfg(windows)]
-pub(crate) fn apply_sddl(path: &Path, sddl: &str) -> io::Result<()> {
+fn apply_sddl(path: &Path, sddl: &str) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, WRITE_DAC,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode((WRITE_DAC | windows::Win32::Storage::FileSystem::FILE_GENERIC_READ).0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)?;
+    apply_file_sddl(&file, sddl)
+}
+
+/// Restrict the open file before publishing it.
+///
+/// # Errors
+/// Returns an error when the operating system cannot protect the file.
+pub fn restrict_private_file(file: &std::fs::File) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        apply_file_sddl(file, OWNER_AND_ADMINS_ONLY)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn apply_file_sddl(file: &std::fs::File, sddl: &str) -> io::Result<()> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Authorization::{
@@ -120,12 +149,17 @@ pub(crate) fn apply_sddl(path: &Path, sddl: &str) -> io::Result<()> {
         .map_err(io::Error::other)?;
     }
 
-    let applied = apply_dacl(path, descriptor);
-
-    // SAFETY: `descriptor` came from the conversion above and is freed exactly once.
-    let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
-
-    applied
+    struct Descriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for Descriptor {
+        fn drop(&mut self) {
+            // SAFETY: ConvertStringSecurityDescriptorToSecurityDescriptorW
+            // (Microsoft Learn) transfers a LocalFree allocation on success.
+            let result = unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
+            debug_assert!(result.0.is_null());
+        }
+    }
+    let owned = Descriptor(descriptor);
+    apply_dacl(file, owned.0)
 }
 
 /// Whether `file` belongs to an account an unprivileged user cannot act as.
@@ -202,14 +236,16 @@ pub fn is_privileged_owner(file: &std::fs::File) -> io::Result<bool> {
     Ok(metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0)
 }
 
-/// Writes `descriptor`'s DACL onto `path`, replacing whatever was inherited.
+/// Writes `descriptor`'s DACL onto `file`, replacing whatever was inherited.
 #[cfg(windows)]
 fn apply_dacl(
-    path: &Path,
+    file: &std::fs::File,
     descriptor: windows::Win32::Security::PSECURITY_DESCRIPTOR,
 ) -> io::Result<()> {
-    use windows::core::{BOOL, PCWSTR};
-    use windows::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
     use windows::Win32::Security::{
         GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
         PROTECTED_DACL_SECURITY_INFORMATION,
@@ -237,17 +273,16 @@ fn apply_dacl(
         ));
     }
 
-    let wide_path = wide_os(path);
-
     // PROTECTED_DACL_SECURITY_INFORMATION is what makes `D:P` take effect: without it the
     // ACEs inherited from the data directory — which grant BUILTIN\Users read — survive
     // alongside the ones being set here.
     //
-    // SAFETY: `wide_path` is NUL-terminated, and `dacl` points into `descriptor`, which
+    // SAFETY: SetSecurityInfo (Microsoft Learn) borrows the open WRITE_DAC handle.
+    // The DACL points into the valid descriptor, which
     // the caller keeps alive across this call.
     let status = unsafe {
-        SetNamedSecurityInfoW(
-            PCWSTR(wide_path.as_ptr()),
+        SetSecurityInfo(
+            HANDLE(file.as_raw_handle()),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             None,
@@ -269,7 +304,7 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 fn wide_os(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt as _;
     path.as_os_str()
