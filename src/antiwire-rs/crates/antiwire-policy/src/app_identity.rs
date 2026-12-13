@@ -201,14 +201,20 @@ fn stable_identity_with(
 /// Keep ordinary lookup keys on the stack. Windows Unicode folding still
 /// needs the full string mapping used for persisted identities.
 pub(crate) fn with_app_rule_identity<T>(path: &str, lookup: impl FnOnce(&str) -> T) -> T {
-    if cfg!(windows) && !path.is_ascii() {
-        return lookup(&app_rule_identity(path));
+    lookup_versioned_path(path, current_platform(), lookup)
+}
+
+fn lookup_versioned_path<T>(path: &str, platform: Platform, lookup: impl FnOnce(&str) -> T) -> T {
+    if platform == Platform::Windows && !path.is_ascii() {
+        return lookup(&normalize_versioned_path_with(path, platform));
     }
     let mut bytes = SmallVec::<[u8; 512]>::new();
-    write_versioned_path(path, current_platform(), |part| {
+    write_versioned_path(path, platform, |part| {
         bytes.extend_from_slice(part.as_bytes());
     });
-    bytes.make_ascii_lowercase();
+    if platform == Platform::Windows {
+        bytes.make_ascii_lowercase();
+    }
     lookup(std::str::from_utf8(&bytes).expect("path parts are UTF-8"))
 }
 
@@ -654,7 +660,11 @@ mod tests {
             format!("/{}app-1.2.3/tool", "dir/".repeat(32)),
             format!("/opt/{}/app-1.2.3/tool", "long".repeat(150)),
         ] {
-            with_app_rule_identity(&path, |key| assert_eq!(key, app_rule_identity(&path)));
+            for platform in [Platform::Windows, Platform::Linux, Platform::MacOs] {
+                lookup_versioned_path(&path, platform, |key| {
+                    assert_eq!(key, normalize_versioned_path_with(&path, platform));
+                });
+            }
         }
     }
 
