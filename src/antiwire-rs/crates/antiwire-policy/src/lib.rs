@@ -18,7 +18,8 @@ mod rule_index;
 
 pub use app_identity::{
     app_rule_identity, is_no_owner_placeholder, is_synthetic_placeholder, is_unknown_placeholder,
-    stable_identity, unowned_protocol_path, BASENAME_FALLBACK_PATH, UNKNOWN_APP_NAME,
+    same_app_path, stable_identity, unowned_protocol_path, BASENAME_FALLBACK_PATH,
+    UNKNOWN_APP_NAME,
 };
 pub use blocklist::{BlocklistBuilder, PreparedBlocklist};
 pub use blocklist_catalog::{

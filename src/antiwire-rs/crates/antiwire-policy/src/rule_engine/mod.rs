@@ -15,12 +15,10 @@ mod policy_trait_tests;
 mod tests;
 
 use ahash::{AHashMap, AHashSet};
-use ipnet::IpNet;
-use prefix_trie::joint::JointPrefixMap;
 
 use crate::blocklist::BlocklistEngine;
 use crate::rule::{CountrySnapshot, RuleSnapshot};
-use crate::rule_index::IpRuleEntry;
+use crate::rule_index::{AppRules, IpRules};
 
 use boot_gate::BlocklistBootGate;
 use dns_index::DnsRuleMap;
@@ -35,10 +33,10 @@ pub use domain::{
 /// Authoritative policy evaluator shared by DNS and connection enforcement paths.
 pub struct RuleEngine {
     rules_by_id: AHashMap<i32, RuleSnapshot>,
-    app_rules: AHashMap<u64, Vec<RuleSnapshot>>,
+    app_rules: AppRules<u64>,
     /// App rules keyed by version family, so a rule created for one install
     /// version keeps matching after an in-place update.
-    app_rules_normalized: AHashMap<String, Vec<RuleSnapshot>>,
+    app_rules_normalized: AppRules<String>,
     /// Application rules that block. Only a block carries over to another
     /// version, so with none the version-family lookup is skipped.
     app_block_rules: usize,
@@ -47,8 +45,8 @@ pub struct RuleEngine {
     dns_rules: DnsRuleMap,
     /// `*.suffix` user rules: children only, keyed by the suffix (`com`, `example.com`).
     dns_wildcards: DnsRuleMap,
-    ip_rules: JointPrefixMap<IpNet, Vec<IpRuleEntry>>,
-    country_ip_rules: JointPrefixMap<IpNet, Vec<IpRuleEntry>>,
+    ip_rules: IpRules,
+    country_ip_rules: IpRules,
     country_rules: AHashMap<i32, CountrySnapshot>,
     blocklist: BlocklistEngine,
     blocklist_boot_gate: BlocklistBootGate,
@@ -71,8 +69,8 @@ impl RuleEngine {
             app_block_rules: 0,
             dns_rules: DnsRuleMap::default(),
             dns_wildcards: DnsRuleMap::default(),
-            ip_rules: JointPrefixMap::new(),
-            country_ip_rules: JointPrefixMap::new(),
+            ip_rules: IpRules::new(),
+            country_ip_rules: IpRules::new(),
             country_rules: AHashMap::new(),
             blocklist: BlocklistEngine::new(),
             blocklist_boot_gate: BlocklistBootGate::new(),
@@ -108,15 +106,15 @@ impl RuleEngine {
     }
 
     fn clear_user_indexes(&mut self) {
-        self.rules_by_id.clear();
-        self.app_rules.clear();
-        self.app_rules_normalized.clear();
+        self.rules_by_id = AHashMap::new();
+        self.app_rules = AHashMap::new();
+        self.app_rules_normalized = AHashMap::new();
         self.app_block_rules = 0;
         self.dns_rules = DnsRuleMap::default();
         self.dns_wildcards = DnsRuleMap::default();
-        self.ip_rules.clear();
-        self.country_ip_rules.clear();
-        self.country_rules.clear();
+        self.ip_rules = IpRules::new();
+        self.country_ip_rules = IpRules::new();
+        self.country_rules = AHashMap::new();
     }
 
     /// Number of logical rules.

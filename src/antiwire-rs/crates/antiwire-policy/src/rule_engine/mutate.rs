@@ -22,8 +22,14 @@ impl RuleEngine {
     /// Panics when an IP snapshot bypasses validation and contains an invalid network.
     #[must_use]
     pub fn upsert_rule(&mut self, rule: RuleSnapshot) -> Vec<EnforcementOp> {
+        let changes_dns = rule.target_type == TargetType::Dns
+            || self
+                .rule(rule.id)
+                .is_some_and(|previous| previous.target_type == TargetType::Dns);
         let ops = self.upsert_rule_inner(rule);
-        self.republish_dns_view();
+        if changes_dns {
+            self.republish_dns_view();
+        }
         ops
     }
 
@@ -60,12 +66,12 @@ impl RuleEngine {
                 upsert_keyed_rule(
                     &mut self.app_rules,
                     reverse_hash_pair(&rule.target),
-                    rule.clone(),
+                    rule.id,
                 );
                 upsert_keyed_rule(
                     &mut self.app_rules_normalized,
                     crate::app_rule_identity(&rule.target),
-                    rule.clone(),
+                    rule.id,
                 );
                 self.app_block_rules += usize::from(rule.verdict == Verdict::Block);
             }
@@ -98,7 +104,9 @@ impl RuleEngine {
             return Vec::new();
         };
         self.remove_rule_from_index(&stored);
-        self.republish_dns_view();
+        if stored.target_type == TargetType::Dns {
+            self.republish_dns_view();
+        }
         EnforcementOp::native_remove(&stored).into_iter().collect()
     }
 
@@ -162,6 +170,9 @@ impl RuleEngine {
         let Some(country) = self.country_rules.remove(&id) else {
             return Vec::new();
         };
+        if self.country_rules.is_empty() {
+            self.country_ip_rules = crate::rule_index::IpRules::new();
+        }
         vec![EnforcementOp::RemoveCountryBlock {
             rule_id: id,
             code: country.code,
