@@ -23,47 +23,47 @@ use std::time::Duration;
 pub fn write_private_file<T>(
     target: &Path,
     contents: &[u8],
-    restrict: impl FnOnce(&Path, &File) -> io::Result<T>,
+    restrict: impl FnOnce(&File) -> io::Result<T>,
 ) -> io::Result<T> {
-    let Some(file_name) = target.file_name() else {
+    if target.file_name().is_none() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "a private file needs a file name",
         ));
-    };
-    if let Some(parent) = target
+    }
+    let parent = target
         .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        fs::create_dir_all(parent)?;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
     }
-    let staging = target.with_file_name(format!(
-        "{}.{}.tmp",
-        file_name.to_string_lossy(),
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&staging);
-
-    let published = (|| {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&staging)?;
-        let restricted = restrict(&staging, &file)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        rename_into_place(&staging, target)?;
-        Ok(restricted)
-    })();
-    if published.is_err() {
-        let _ = fs::remove_file(&staging);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows::Win32::Storage::FileSystem::{FILE_GENERIC_WRITE, WRITE_DAC};
+        // CreateFileW: deny other data handles until the protected DACL is in place.
+        options
+            .access_mode((FILE_GENERIC_WRITE | WRITE_DAC).0)
+            .share_mode(0);
     }
-    published
+    let staging = tempfile::Builder::new()
+        .rand_bytes(16)
+        .make_in(parent, |path| options.open(path))?;
+    // Drop the exclusive handle before TempPath removes the file on error.
+    let (file, path) = staging.into_parts();
+    let mut file = file;
+    let restricted = restrict(&file)?;
+    file.write_all(contents)?;
+    file.sync_all()?;
+    drop(file);
+    rename_into_place(&path, target)?;
+    Ok(restricted)
 }
 
 /// Replaces `target` with `staging`.
@@ -96,8 +96,7 @@ mod tests {
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         fs::write(&target, "old").unwrap();
 
-        let seen = write_private_file(&target, b"new", |staging, file| {
-            assert_ne!(staging, target.as_path());
+        let seen = write_private_file(&target, b"new", |file| {
             assert_eq!(file.metadata()?.len(), 0, "restricted before writing");
             Ok(7)
         })
@@ -118,7 +117,7 @@ mod tests {
         let target = dir.path().join("secret.json");
         fs::write(&target, "old").unwrap();
 
-        let error = write_private_file(&target, b"new", |_, _| -> io::Result<()> {
+        let error = write_private_file(&target, b"new", |_| -> io::Result<()> {
             Err(io::Error::other("denied"))
         })
         .expect_err("restriction failed");
@@ -132,7 +131,7 @@ mod tests {
     fn creates_a_missing_parent_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
         let target = dir.path().join("a").join("b").join("secret");
-        write_private_file(&target, b"x", |_, _| Ok(())).expect("write");
+        write_private_file(&target, b"x", |_| Ok(())).expect("write");
         assert_eq!(fs::read(&target).unwrap(), b"x");
     }
 }
