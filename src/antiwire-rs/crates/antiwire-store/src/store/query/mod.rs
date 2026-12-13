@@ -21,3 +21,12 @@ mod subdomains;
 
 pub use domain_decisions::{DeletionFence, OutcomeRevision, Resident, ResidentDecision};
 pub use subdomains::SeenSubdomain;
+
+/// `%value%` with LIKE metacharacters escaped for `ESCAPE '\'`.
+fn like_contains_pattern(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
+}

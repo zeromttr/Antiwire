@@ -815,7 +815,7 @@ impl crate::store::Store {
             .as_deref()
             .map(str::trim)
             .filter(|search| !search.is_empty())
-            .map(like_contains_pattern);
+            .map(super::like_contains_pattern);
 
         let (block_count, record_count, clean_count) = self.db.query_row(
             &format!(
@@ -864,15 +864,6 @@ impl crate::store::Store {
             clean_count,
         })
     }
-}
-
-/// `%value%` with LIKE metacharacters escaped for `ESCAPE '\'`.
-fn like_contains_pattern(value: &str) -> String {
-    let escaped = value
-        .replace('\\', "\\\\")
-        .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
 }
 
 /// Canonical decision key: lowercase ASCII without a trailing dot.
