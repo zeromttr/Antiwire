@@ -1147,11 +1147,6 @@ async fn a_miss_joined_to_a_refresh_that_was_never_sent_fetches_for_itself() {
     ));
     let name = "refreshing.example";
     let key = CacheKey::from_query(name, RecordType::A, 1);
-    // An answer due for its refresh now, and stale soon after.
-    let mut entry = positive_cache_entry(name, CACHED_ANSWER, 300);
-    entry.prefetch_at = Instant::now();
-    entry.fresh_until = Instant::now() + Duration::from_millis(50);
-    engine.response_cache().insert(key.clone(), entry);
 
     // Misses the upstream holds for `BUSY` take every slot of its tier.
     let slots = crate::upstream::MAX_IN_FLIGHT_PER_TIER;
@@ -1166,14 +1161,25 @@ async fn a_miss_joined_to_a_refresh_that_was_never_sent_fetches_for_itself() {
     .await;
 
     // A hit starts the refresh, which waits for a slot that does not come.
+    let mut entry = positive_cache_entry(name, CACHED_ANSWER, 300);
+    entry.prefetch_at = Instant::now();
+    engine.response_cache().insert(key.clone(), entry.clone());
     let query = build_query(name, RecordType::A, 1);
     assert!(serves_cached_answer(
         &respond(&engine, &query, Instant::now()).await
     ));
     assert!(engine.response_cache().prefetch_in_flight(&key));
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    super::support::wait_until(
+        Duration::from_secs(2),
+        "the refresh starts fetching",
+        || engine.response_cache().fetch_in_flight(&key),
+    )
+    .await;
 
-    // The entry is stale now, so this query misses and joins the refresh.
+    // Expire the entry only once the refresh is joinable. Filling the tier
+    // can take longer than a short TTL when other tests run concurrently.
+    entry.fresh_until = Instant::now();
+    engine.response_cache().insert(key, entry);
     let bytes = respond(&engine, &query, Instant::now()).await;
     let response = Message::from_vec(&bytes).expect("decode");
     let answered = response
