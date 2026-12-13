@@ -1016,7 +1016,7 @@ fn open_export(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// CreateFileW (Microsoft Learn): open reparse points themselves, and keep
+/// `CreateFileW` (Microsoft Learn): open reparse points themselves, and keep
 /// ancestor handles without delete sharing until the log file has been opened.
 #[cfg(windows)]
 fn open_export(path: &Path) -> io::Result<File> {
