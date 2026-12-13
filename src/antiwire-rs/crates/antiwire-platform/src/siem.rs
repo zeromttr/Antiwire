@@ -955,24 +955,30 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
     }
 }
 
-// Start in the trusted parent of the export root. Explicit paths supplied
-// directly to SiemConfig use their own parent (settings always use the root).
-fn export_parts(path: &Path) -> io::Result<(PathBuf, &Path)> {
+fn open_export(path: &Path) -> io::Result<File> {
     let root = siem_export_root();
     if path.starts_with(&root) {
         let base = root.parent().ok_or_else(invalid_export)?;
+        // Include the application directory itself in the protected walk.
+        #[cfg(windows)]
+        let base = base.parent().ok_or_else(invalid_export)?;
         let relative = path.strip_prefix(base).map_err(|_| invalid_export())?;
-        return Ok((base.to_owned(), relative));
+        std::fs::create_dir_all(base)?;
+        return open_export_at(base, relative);
     }
+    // Direct SiemConfig users supply their own trusted base. IPC settings
+    // always go through the confined root above.
     let parent = path.parent().ok_or_else(invalid_export)?;
-    Ok((
-        if parent.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            parent.to_owned()
-        },
+    let base = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    std::fs::create_dir_all(base)?;
+    open_export_at(
+        base,
         Path::new(path.file_name().ok_or_else(invalid_export)?),
-    ))
+    )
 }
 
 fn invalid_export() -> io::Error {
@@ -981,10 +987,9 @@ fn invalid_export() -> io::Error {
 
 /// Walk one component per openat(2)/mkdirat(2), holding the parent descriptor.
 #[cfg(unix)]
-fn open_export(path: &Path) -> io::Result<File> {
+fn open_export_at(base: &Path, relative: &Path) -> io::Result<File> {
     use rustix::fs::{mkdirat, openat, Mode, OFlags};
     use std::os::unix::fs::MetadataExt as _;
-    let (base, relative) = export_parts(path)?;
     let mut dir = File::open(base)?;
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
     for part in relative.parent().ok_or_else(invalid_export)?.components() {
@@ -1019,13 +1024,12 @@ fn open_export(path: &Path) -> io::Result<File> {
 /// `CreateFileW` (Microsoft Learn): open reparse points themselves, and keep
 /// ancestor handles without delete sharing until the log file has been opened.
 #[cfg(windows)]
-fn open_export(path: &Path) -> io::Result<File> {
+fn open_export_at(base: &Path, relative: &Path) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
-    let (base, relative) = export_parts(path)?;
-    let mut current = base;
+    let mut current = base.to_owned();
     let mut parents = Vec::new();
     for part in relative.parent().ok_or_else(invalid_export)?.components() {
         let Component::Normal(name) = part else {
@@ -1039,7 +1043,7 @@ fn open_export(path: &Path) -> io::Result<File> {
         }
         let dir = File::options()
             .read(true)
-            .share_mode(FILE_SHARE_READ.0)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
             .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
             .open(&current)?;
         let meta = dir.metadata()?;
@@ -1052,9 +1056,12 @@ fn open_export(path: &Path) -> io::Result<File> {
         .create(true)
         .append(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(path)?;
+        .open(current.join(relative.file_name().ok_or_else(invalid_export)?))?;
     let meta = file.metadata()?;
-    if !meta.is_file() || is_link(&meta) {
+    if !meta.is_file()
+        || is_link(&meta)
+        || winapi_util::file::information(&file)?.number_of_links() != 1
+    {
         return Err(invalid_export());
     }
     Ok(file)
@@ -1105,7 +1112,7 @@ mod tests {
     #[test]
     fn file_export_appends_json_line() {
         let dir = tempdir().unwrap();
-        let path = dir.path().join("events.json");
+        let path = dir.path().join("nested").join("export").join("events.json");
         let exporter = SiemExporter::new(SiemConfig {
             enabled: true,
             file_enabled: true,
@@ -1242,6 +1249,37 @@ mod tests {
             assert!(resolve_target(host, 514).is_err(), "{host}");
         }
         assert!(resolve_target("192.168.1.2", 514).is_ok());
+    }
+
+    #[test]
+    fn a_log_with_a_second_name_is_refused() {
+        let dir = tempdir().unwrap();
+        let original = dir.path().join("original");
+        std::fs::write(&original, "unchanged").unwrap();
+        let path = dir.path().join("events");
+        std::fs::hard_link(&original, &path).unwrap();
+        assert_eq!(
+            open_export(&path).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_open_directory_writer_does_not_block_export() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let dir = tempdir().unwrap();
+        let parent = dir.path().join("export");
+        std::fs::create_dir(&parent).unwrap();
+        let writer = File::options()
+            .write(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(&parent)
+            .unwrap();
+        let path = Path::new("export").join("events");
+        open_export_at(dir.path(), &path).unwrap();
+        drop(writer);
     }
 
     #[test]
