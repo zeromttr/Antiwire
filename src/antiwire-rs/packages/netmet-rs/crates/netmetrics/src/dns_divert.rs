@@ -67,6 +67,9 @@ impl std::fmt::Debug for DnsDivert {
 /// `state_directory` is where the divert keeps its state: see [the module](self). Give
 /// [`clear_leftover`] the same directory.
 ///
+/// Pass `redirect_v6` only if the stub also serves `[::1]:53`. This controls
+/// port 53 redirects. Explicit blocking rules still cover both families.
+///
 /// `report` hears, on a thread the divert owns, each time the divert stops
 /// working after a successful start ([`DivertEvent::Lost`]), each time it works
 /// again ([`DivertEvent::Restored`]), and when putting it back failed
@@ -96,14 +99,15 @@ impl std::fmt::Debug for DnsDivert {
 /// a missing divert is not fatal.
 pub fn start(
     state_directory: &Path,
+    redirect_v6: bool,
     report: impl Fn(DivertEvent) + Send + 'static,
 ) -> Result<DnsDivert, String> {
     clear_leftover(state_directory)?;
     let report: netmetrics_core::DivertReport = Box::new(report);
     #[cfg(windows)]
-    let inner = platform::install_dns_divert(report)?;
+    let inner = platform::install_dns_divert(redirect_v6, report)?;
     #[cfg(unix)]
-    let inner = platform::install_dns_divert(state_directory, report)?;
+    let inner = platform::install_dns_divert(state_directory, redirect_v6, report)?;
     Ok(DnsDivert { _inner: inner })
 }
 
@@ -150,7 +154,7 @@ mod tests {
         for path in ["", "state", r"..\state", "C:state", r"\state"] {
             let refused = clear_leftover(Path::new(path)).expect_err(path);
             assert!(refused.contains("divert state directory"), "{refused}");
-            let refused = start(Path::new(path), |_| ()).expect_err(path);
+            let refused = start(Path::new(path), true, |_| ()).expect_err(path);
             assert!(refused.contains("divert state directory"), "{refused}");
         }
     }

@@ -442,6 +442,13 @@ fn redirect_alias_does_not_claim_an_existing_wildcard_client_port() {
     );
 }
 
+#[test]
+fn ipv4_only_filter_limits_both_legs_of_nat_but_not_the_853_block() {
+    let v4 = filter(false);
+    assert!(v4.contains("853)) or (ip and ((!loopback"));
+    assert_eq!(v4.replace("ip and ", ""), filter(true));
+}
+
 /// Opening the handle can take minutes, when the package has to be downloaded first, and
 /// the DNS listener asks for the origin of every query it receives meanwhile.
 #[test]
@@ -665,9 +672,9 @@ fn live_bypassed_udp_query_reaches_stub_and_reply_keeps_original_resolver() {
     let stub = UdpSocket::bind("127.0.0.1:53").expect("bind test DNS stub");
     stub.set_read_timeout(Some(Duration::from_secs(5)))
         .expect("set stub timeout");
-    let mut divert = install(Box::new(|_| {})).expect("install DNS divert");
+    let mut divert = install(false, Box::new(|_| {})).expect("install DNS divert");
     assert!(
-        install(Box::new(|_| {})).is_err(),
+        install(true, Box::new(|_| {})).is_err(),
         "a second redirect cannot replace the live attribution table"
     );
 
@@ -721,7 +728,7 @@ fn live_bypassed_udp_query_reaches_stub_and_reply_keeps_original_resolver() {
     divert.disable();
     assert!(active_nat().is_none());
     let replacement =
-        install(Box::new(|_| {})).expect("reinstall while disabled handle is retained");
+        install(true, Box::new(|_| {})).expect("reinstall while disabled handle is retained");
     drop(divert);
     assert!(active_nat().is_some());
     drop(replacement);
@@ -739,7 +746,7 @@ fn live_bypassed_tcp_query_reaches_stub_and_reply_keeps_original_resolver() {
     let _windivert = crate::windivert_opt_in::testing::allowed();
     let stub = TcpListener::bind("127.0.0.1:53").expect("bind test DNS stub");
     stub.set_nonblocking(true).expect("set accept timeout");
-    let _divert = install(Box::new(|_| {})).expect("install DNS divert");
+    let _divert = install(true, Box::new(|_| {})).expect("install DNS divert");
     let script = "$ErrorActionPreference='Stop'; $c=[Net.Sockets.TcpClient]::new(); \
         $c.Connect('8.8.8.8',53); $s=$c.GetStream(); $s.ReadTimeout=5000; \
         $q=[byte[]](0,12,52,86,0,0,0,0,0,0,0,0,0,0); $s.Write($q,0,$q.Length); \

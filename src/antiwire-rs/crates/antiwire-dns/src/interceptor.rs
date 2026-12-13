@@ -320,6 +320,7 @@ impl DnsInterceptor {
         let installed = self
             .dns_divert
             .install(
+                self.listener.as_ref().is_some_and(DnsListener::v6_active),
                 Box::new(self.divert_report()),
                 antiwire_tuning::DNS_DIVERT_INSTALL_WAIT,
                 late_failure,
@@ -732,7 +733,7 @@ mod tests {
         let mut interceptor = DnsInterceptor::new(dependencies(store, None), false);
         interceptor.redirect.set_backend(RedirectBackend::INERT);
         interceptor.dns_divert =
-            Port53Divert::installing_with(Arc::new(|_| Err("no divert in tests".to_owned())));
+            Port53Divert::installing_with(Arc::new(|_, _| Err("no divert in tests".to_owned())));
         interceptor
     }
 
@@ -957,7 +958,8 @@ mod tests {
     ) -> Arc<AtomicBool> {
         let removed = Arc::new(AtomicBool::new(false));
         let fake = Arc::clone(&removed);
-        interceptor.dns_divert = Port53Divert::installing_with(Arc::new(move |_| {
+        interceptor.dns_divert = Port53Divert::installing_with(Arc::new(move |redirect_v6, _| {
+            assert!(!redirect_v6, "the test listener only bound IPv4");
             Ok(Box::new(FakeDivert(Arc::clone(&fake))) as InstalledDivert)
         }));
         assert!(interceptor.install_dns_divert(bypass).await);
@@ -1029,7 +1031,7 @@ mod tests {
         let installed = Arc::new(AtomicBool::new(false));
         let install = Arc::clone(&installed);
         let mut interceptor = interceptor(store);
-        interceptor.dns_divert = Port53Divert::installing_with(Arc::new(move |_| {
+        interceptor.dns_divert = Port53Divert::installing_with(Arc::new(move |_, _| {
             install.store(true, Ordering::SeqCst);
             Ok(Box::new(()) as InstalledDivert)
         }));
@@ -1069,7 +1071,7 @@ mod tests {
         let mut interceptor = DnsInterceptor::new(dependencies, false);
         interceptor.redirect.set_backend(RedirectBackend::INERT);
         interceptor.dns_divert =
-            Port53Divert::installing_with(Arc::new(|_| Err("no divert in tests".to_owned())));
+            Port53Divert::installing_with(Arc::new(|_, _| Err("no divert in tests".to_owned())));
         interceptor.bind_listener =
             |stub| DnsListener::start_on(stub, "127.0.0.1:0".parse().expect("addr"));
 
@@ -1122,7 +1124,7 @@ mod tests {
         let (_dir, store) = crate::test_support::temp_store();
         let mut interceptor = interceptor(&store);
         interceptor.dns_divert =
-            Port53Divert::installing_with(Arc::new(|_| Err("no permission".to_owned())));
+            Port53Divert::installing_with(Arc::new(|_, _| Err("no permission".to_owned())));
 
         assert!(!interceptor.install_dns_divert(DnsBypass::Redirected).await);
         assert!(!interceptor.dns_divert.is_installed());

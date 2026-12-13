@@ -47,25 +47,32 @@ pub const LINUX_DNS_DIVERT_EXEMPT_MARK: u32 = 0x0000_2035;
 /// not matched. `nft(8)`, META EXPRESSIONS: `mark` is the packet mark, which a packet takes
 /// from its socket.
 #[must_use]
-pub fn linux_dns_divert_ruleset() -> &'static str {
-    "table inet antiwire_dns\n\
+pub fn linux_dns_divert_ruleset(redirect_v6: bool) -> String {
+    [
+        "table inet antiwire_dns\n\
      delete table inet antiwire_dns\n\
      table inet antiwire_dns {\n\
      \tchain output {\n\
      \t\ttype nat hook output priority dstnat; policy accept;\n\
      \t\tmeta mark 0x00002035 return\n\
      \t\tudp dport 53 ip daddr != 127.0.0.1 redirect to :53\n\
-     \t\ttcp dport 53 ip daddr != 127.0.0.1 redirect to :53\n\
-     \t\tudp dport 53 ip6 daddr != ::1 redirect to :53\n\
-     \t\ttcp dport 53 ip6 daddr != ::1 redirect to :53\n\
-     \t}\n\
+     \t\ttcp dport 53 ip daddr != 127.0.0.1 redirect to :53\n",
+        if redirect_v6 {
+            "\t\tudp dport 53 ip6 daddr != ::1 redirect to :53\n\
+     \t\ttcp dport 53 ip6 daddr != ::1 redirect to :53\n"
+        } else {
+            ""
+        },
+        "\t}\n\
      \tchain output_filter {\n\
      \t\ttype filter hook output priority filter; policy accept;\n\
      \t\tmeta mark 0x00002035 return\n\
      \t\ttcp dport 853 drop\n\
      \t\tudp dport 853 drop\n\
      \t}\n\
-     }\n"
+     }\n",
+    ]
+    .concat()
 }
 
 /// The `inet` table [`linux_dns_divert_ruleset`] loads.
@@ -194,7 +201,7 @@ pub const LINUX_IPTABLES_DIVERT_TABLES: [&str; 2] = ["nat", "filter"];
 /// The caller removes what was loaded before it reports the failure. The script only adds:
 /// it is loaded with `--noflush`, after the chains it names have been removed.
 #[must_use]
-pub fn linux_iptables_divert_script(family: LinuxIptablesFamily) -> String {
+pub fn linux_iptables_divert_script(family: LinuxIptablesFamily, redirect_v6: bool) -> String {
     let chain = LINUX_IPTABLES_DIVERT_CHAIN;
     // The address the stub listens on in this family, as a network.
     let stub = match family {
@@ -202,15 +209,21 @@ pub fn linux_iptables_divert_script(family: LinuxIptablesFamily) -> String {
         LinuxIptablesFamily::V6 => "::1/128",
     };
     let exempt = LINUX_DNS_DIVERT_EXEMPT_MARK;
-    format!(
-        "*nat\n\
+    let nat = if redirect_v6 || matches!(family, LinuxIptablesFamily::V4) {
+        format!(
+            "*nat\n\
          :{chain} - [0:0]\n\
          -A {chain} -m mark --mark {exempt:#x} -j RETURN\n\
          -A {chain} ! -d {stub} -p udp -m udp --dport 53 -j REDIRECT --to-ports 53\n\
          -A {chain} ! -d {stub} -p tcp -m tcp --dport 53 -j REDIRECT --to-ports 53\n\
          -I OUTPUT 1 -j {chain}\n\
-         COMMIT\n\
-         *filter\n\
+         COMMIT\n"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "{nat}*filter\n\
          :{chain} - [0:0]\n\
          -A {chain} -m mark --mark {exempt:#x} -j RETURN\n\
          -A {chain} -p tcp -m tcp --dport 853 -j DROP\n\
@@ -331,13 +344,13 @@ pub fn linux_iptables_divert_listed(listing: &str) -> bool {
 /// Translation rules come first because pfctl enforces that order by default (`pf.conf(5)`,
 /// `set require-order`).
 #[must_use]
-pub fn macos_dns_divert_rules() -> &'static str {
-    "rdr pass on lo0 inet proto { tcp, udp } from ! 127.0.0.0/8 to ! 127.0.0.0/8 port 53 -> 127.0.0.1 port 53\n\
-     rdr pass on lo0 inet6 proto { tcp, udp } from ! ::1 to ! ::1 port 53 -> ::1 port 53\n\
-     pass out quick on ! lo0 route-to (lo0 127.0.0.1) inet proto { tcp, udp } from any to any port 53 user != root\n\
-     pass out quick on ! lo0 route-to (lo0 ::1) inet6 proto { tcp, udp } from any to any port 53 user != root\n\
-     block drop out inet proto { tcp, udp } from any to any port 853 user != root\n\
-     block drop out inet6 proto { tcp, udp } from any to any port 853 user != root\n"
+pub fn macos_dns_divert_rules(redirect_v6: bool) -> String {
+    ["rdr pass on lo0 inet proto { tcp, udp } from ! 127.0.0.0/8 to ! 127.0.0.0/8 port 53 -> 127.0.0.1 port 53\n",
+    if redirect_v6 { "rdr pass on lo0 inet6 proto { tcp, udp } from ! ::1 to ! ::1 port 53 -> ::1 port 53\n" } else { "" },
+    "pass out quick on ! lo0 route-to (lo0 127.0.0.1) inet proto { tcp, udp } from any to any port 53 user != root\n",
+    if redirect_v6 { "pass out quick on ! lo0 route-to (lo0 ::1) inet6 proto { tcp, udp } from any to any port 53 user != root\n" } else { "" },
+    "block drop out inet proto { tcp, udp } from any to any port 853 user != root\n\
+     block drop out inet6 proto { tcp, udp } from any to any port 853 user != root\n"].concat()
 }
 
 /// macOS's main PF ruleset evaluates `com.apple/*` for both rdr and filter rules.
@@ -398,8 +411,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ipv4_only_stubs_keep_ipv4_redirects_and_both_port_853_blocks() {
+        let nft = linux_dns_divert_ruleset(false);
+        assert_eq!(nft.matches("redirect to :53").count(), 2);
+        assert!(!nft.contains("ip6 daddr"));
+        assert_eq!(nft.matches("853 drop").count(), 2);
+
+        let v4 = linux_iptables_divert_script(LinuxIptablesFamily::V4, false);
+        let v6 = linux_iptables_divert_script(LinuxIptablesFamily::V6, false);
+        assert_eq!(v4.matches("-j REDIRECT").count(), 2);
+        assert!(!v6.contains("*nat"));
+        assert_eq!(v6.matches("853 -j DROP").count(), 2);
+
+        let pf = macos_dns_divert_rules(false);
+        assert!(!pf.contains("::1"));
+        assert!(pf.contains("route-to (lo0 127.0.0.1)"));
+        assert!(pf.contains("-> 127.0.0.1 port 53"));
+        assert_eq!(pf.matches("port 853").count(), 2);
+    }
+
+    #[test]
     fn linux_rules_skip_the_stub_and_its_marked_sockets() {
-        let rules = linux_dns_divert_ruleset();
+        let rules = linux_dns_divert_ruleset(true);
         // Once in each chain, ahead of its rules, and the only exemption there is: no
         // rule lets a user through, root included.
         let exempt = format!("meta mark {LINUX_DNS_DIVERT_EXEMPT_MARK:#010x} return");
@@ -427,7 +460,7 @@ mod tests {
             ["list", "table", "inet", "antiwire_dns"]
         );
         assert!(
-            linux_dns_divert_ruleset()
+            linux_dns_divert_ruleset(true)
                 .lines()
                 .any(|line| line == format!("{} {{", table.join(" ")))
         );
@@ -441,7 +474,7 @@ mod tests {
             (LinuxIptablesFamily::V4, "! -d 127.0.0.1/32"),
             (LinuxIptablesFamily::V6, "! -d ::1/128"),
         ] {
-            let script = linux_iptables_divert_script(family);
+            let script = linux_iptables_divert_script(family, true);
             let lines: Vec<&str> = script.lines().collect();
             assert_eq!(lines[0], "*nat");
             assert_eq!(lines.iter().filter(|line| **line == "COMMIT").count(), 2);
@@ -608,8 +641,8 @@ mod tests {
     }
 
     /// The macOS rules, each split into its words.
-    fn macos_rules() -> Vec<Vec<&'static str>> {
-        macos_dns_divert_rules()
+    fn macos_rules(rules: &str) -> Vec<Vec<&str>> {
+        rules
             .lines()
             .map(|line| line.split_whitespace().collect())
             .collect()
@@ -630,7 +663,8 @@ mod tests {
     /// whole anchor, and none of its rules load, the port 853 blocks included.
     #[test]
     fn macos_translation_rules_do_not_match_the_user() {
-        let rules = macos_rules();
+        let text = macos_dns_divert_rules(true);
+        let rules = macos_rules(&text);
         let translations: Vec<_> = rules.iter().filter(|rule| is_translation(rule)).collect();
         assert!(!translations.is_empty());
         for rule in translations {
@@ -643,7 +677,8 @@ mod tests {
 
     #[test]
     fn macos_translation_rules_come_before_filter_rules() {
-        let rules = macos_rules();
+        let text = macos_dns_divert_rules(true);
+        let rules = macos_rules(&text);
         let filters_from = rules
             .iter()
             .position(|rule| !is_translation(rule))
@@ -662,7 +697,8 @@ mod tests {
     /// comes from loopback.
     #[test]
     fn macos_rules_route_bypassing_dns_to_loopback_and_redirect_it_there() {
-        let rules = macos_rules();
+        let text = macos_dns_divert_rules(true);
+        let rules = macos_rules(&text);
         for (family, stub, loopback) in [
             ("inet", "127.0.0.1", "127.0.0.0/8"),
             ("inet6", "::1", "::1"),
@@ -699,7 +735,7 @@ mod tests {
     /// rule every diverted query was routed to `lo0` and dropped there.
     #[test]
     fn macos_rules_do_not_depend_on_a_tag() {
-        for rule in macos_rules() {
+        for rule in macos_rules(&macos_dns_divert_rules(true)) {
             assert!(
                 !rule.contains(&"tag") && !rule.contains(&"tagged"),
                 "{rule:?}"
@@ -709,7 +745,8 @@ mod tests {
 
     #[test]
     fn macos_rules_drop_port_853_for_everyone_but_root() {
-        let rules = macos_rules();
+        let text = macos_dns_divert_rules(true);
+        let rules = macos_rules(&text);
         for family in ["inet", "inet6"] {
             assert!(
                 rules.iter().any(|rule| rule.contains(&family)

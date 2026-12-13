@@ -31,8 +31,8 @@ use windows::Win32::System::Registry::{
 use windows::Win32::System::SystemInformation::OSVERSIONINFOEXW;
 
 use super::state::{
-    canonicalize_dns_server, deserialize_entries, fallback_servers, parse_restore_snapshot,
-    serialize_entries, AdapterDnsEntry, AF_IPV4, AF_IPV6,
+    canonicalize_dns_server, fallback_servers, parse_restore_snapshot, serialize_entries,
+    AdapterDnsEntry, AF_IPV4, AF_IPV6,
 };
 use crate::{AppliedRedirect, RedirectCoverage};
 
@@ -212,13 +212,23 @@ pub fn plan_redirect(redirect_v6: bool, prior_saved_json: &str) -> Option<String
 /// the original. `None` when no adapter was redirected, and a partial
 /// redirect when some planned adapter that is up could not be.
 pub fn apply_redirect(redirect_v6: bool, plan_json: &str) -> Option<AppliedRedirect> {
-    let Some(plan) = deserialize_entries(plan_json) else {
+    let Some(mut plan) = parse_restore_snapshot(plan_json) else {
         warn!("DNS redirect plan is not valid; no adapter was redirected");
         return None;
     };
+    // A prior dual-stack redirect can survive a restart without an IPv6
+    // listener. Restore just those recorded families, leaving IPv4 live.
+    let mut failed = 0u32;
+    if !redirect_v6 && plan.iter().any(|entry| entry.address_family == AF_IPV6) {
+        if restore_entries(&plan, RestoreScope::Ipv6Only) {
+            plan.retain(|entry| entry.address_family != AF_IPV6);
+        } else {
+            // Keep the originals for another attempt on the next extension.
+            failed += 1;
+        }
+    }
     let planned = RecordedDns::from_entries(&plan);
     let mut redirected = 0u32;
-    let mut failed = 0u32;
     let mut unplanned = 0u32;
     for adapter in adapters(/* require_up */ true) {
         let guid = format_guid(adapter.guid);
@@ -322,6 +332,16 @@ pub fn restore(saved_state_json: &str) -> bool {
         return false;
     };
 
+    restore_entries(&entries, RestoreScope::All)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RestoreScope {
+    All,
+    Ipv6Only,
+}
+
+fn restore_entries(entries: &[AdapterDnsEntry], scope: RestoreScope) -> bool {
     // Down adapters are included: shutdown often marks NICs down first.
     let listed = try_adapters(/* require_up */ false);
     let enumerated = listed.is_some();
@@ -340,7 +360,10 @@ pub fn restore(saved_state_json: &str) -> bool {
     let mut fail = 0u32;
     let mut checks = Vec::new();
 
-    for entry in &entries {
+    for entry in entries {
+        if scope == RestoreScope::Ipv6Only && entry.address_family != AF_IPV6 {
+            continue;
+        }
         let guid = parse_adapter_guid(entry.interface_guid.trim())
             .or_else(|| by_alias.get(&entry.interface_alias.to_lowercase()).copied());
         let Some(guid) = guid else {
@@ -399,8 +422,12 @@ pub fn restore(saved_state_json: &str) -> bool {
     // forced back to DHCP so reboot never leaves residual 127.0.0.1 / ::1. A
     // loopback server recorded in the snapshot is the user's own configuration
     // (e.g. a local resolver), so it is left alone.
-    let recorded = RecordedDns::from_entries(&entries);
-    let residual = clear_residual_loopback_dns(&recorded, &adapters, &mut checks);
+    let residual = if scope == RestoreScope::All {
+        let recorded = RecordedDns::from_entries(entries);
+        clear_residual_loopback_dns(&recorded, &adapters, &mut checks)
+    } else {
+        ResidualSweep::default()
+    };
 
     flush_dns_cache();
     let still_loopback = confirm_effective_dns(checks);
@@ -413,7 +440,8 @@ pub fn restore(saved_state_json: &str) -> bool {
         info!(
             ok,
             residual = residual.cleared,
-            "restored DNS for every recorded device (plus residual loopback sweep)"
+            ipv6_only = scope == RestoreScope::Ipv6Only,
+            "restored recorded adapter DNS"
         );
     } else {
         warn!(
@@ -1403,7 +1431,7 @@ mod tests {
             servers: vec!["8.8.8.8'; calc; '".to_owned()],
         }]);
         assert!(
-            deserialize_entries(&json).is_some(),
+            super::super::state::deserialize_entries(&json).is_some(),
             "JSON is well-formed; the restore gate must still reject it"
         );
         assert_eq!(saved_restore_entries(&json), None);

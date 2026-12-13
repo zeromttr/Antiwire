@@ -90,15 +90,16 @@ pub fn restore(saved_state_json: &str) -> bool {
 ///
 /// Each entry names its adapter, and an adapter that appeared after the plan
 /// was captured is not in it: it has no original on disk yet and waits for a
-/// later plan. IPv6 entries are skipped unless `redirect_v6`.
+/// later plan. Without an IPv6 listener, undo any previous IPv6 redirect.
 fn build_redirect_script(redirect_v6: bool, plan: &str) -> Option<String> {
     let entries = parse_restore_snapshot(plan)?;
     let mut script = String::from("$ok = 0; $fail = 0; ");
-    for entry in entries
-        .iter()
-        .filter(|entry| redirect_v6 || entry.address_family != AF_IPV6)
-    {
-        append_redirect_entry(&mut script, entry);
+    for entry in &entries {
+        if !redirect_v6 && entry.address_family == AF_IPV6 {
+            append_restore_if_redirected(&mut script, entry);
+        } else {
+            append_redirect_entry(&mut script, entry);
+        }
     }
     // Total failure ($ok -eq 0) exits 1. Partial success ($ok > 0, $fail > 0)
     // has an exit code of its own: the redirect is in place, and the plan,
@@ -143,22 +144,26 @@ fn build_restore_script(saved_state_json: &str) -> Option<String> {
 
     let mut script = String::from("$fail = 0; ");
     for entry in &entries {
-        let alias = alias_expr(entry);
-        let (family, local) = family_and_loopback(entry);
-        let _ = write!(
-            script,
-            "try {{ $n = {alias}; if (-not $n) {{ $fail++ }} else {{ \
-             $dns = Get-DnsClientServerAddress -InterfaceAlias $n -AddressFamily {family} -ErrorAction Stop; \
-             if (@($dns.ServerAddresses) -contains '{local}') {{ "
-        );
-        append_restore_entry(&mut script, entry);
-        script.push_str(" } } } catch { $fail++ }; ");
+        append_restore_if_redirected(&mut script, entry);
     }
     append_residual_sweep(&mut script, &entries);
     script.push_str(
         "Clear-DnsClientCache -ErrorAction SilentlyContinue; if ($fail -ne 0) { exit 1 }",
     );
     Some(script)
+}
+
+fn append_restore_if_redirected(script: &mut String, entry: &AdapterDnsEntry) {
+    let alias = alias_expr(entry);
+    let (family, local) = family_and_loopback(entry);
+    let _ = write!(
+        script,
+        "try {{ $n = {alias}; if (-not $n) {{ $fail++ }} else {{ \
+         $dns = Get-DnsClientServerAddress -InterfaceAlias $n -AddressFamily {family} -ErrorAction Stop; \
+         if (@($dns.ServerAddresses) -contains '{local}') {{ "
+    );
+    append_restore_entry(script, entry);
+    script.push_str(" } } } catch { $fail++ }; ");
 }
 
 fn append_restore_entry(script: &mut String, entry: &AdapterDnsEntry) {
@@ -556,11 +561,14 @@ mod tests {
     }
 
     #[test]
-    fn redirect_script_leaves_ipv6_alone_unless_it_is_served() {
+    fn ipv4_only_restart_restores_ipv6_only_if_still_redirected() {
         let script = build_redirect_script(false, &dual_stack_plan()).expect("valid plan");
         assert_eq!(script.matches("Set-DnsClientServerAddress").count(), 2);
-        assert!(!script.contains("::1"));
-        assert!(!script.contains("IPv6"));
+        assert!(!script.contains("-ServerAddresses @('::1')"));
+        assert!(script.contains("-AddressFamily IPv6"));
+        assert!(script.contains("-contains '::1'"));
+        assert!(script.contains("ipv6 set dnsservers"));
+        assert!(!script.contains("ipv4 set dnsservers"));
     }
 
     #[test]

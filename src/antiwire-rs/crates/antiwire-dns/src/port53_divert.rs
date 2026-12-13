@@ -95,7 +95,7 @@ pub(crate) type InstalledDivert = Box<dyn Send>;
 
 /// Installs the divert on the host. May block for as long as a download takes.
 pub(crate) type InstallDivert =
-    Arc<dyn Fn(DivertReport) -> Result<InstalledDivert, String> + Send + Sync>;
+    Arc<dyn Fn(bool, DivertReport) -> Result<InstalledDivert, String> + Send + Sync>;
 
 /// How an install had ended when the wait for it was over.
 #[derive(Debug, PartialEq, Eq)]
@@ -160,8 +160,8 @@ impl Port53Divert {
     /// The divert of this host, through `netmetrics`, which keeps its state in `data_dir`.
     pub(crate) fn on_host(data_dir: &Path) -> Self {
         let state_dir = state_dir(data_dir);
-        Self::installing_with(Arc::new(move |report| {
-            let divert = netmetrics::dns_divert::start(&state_dir, report)?;
+        Self::installing_with(Arc::new(move |redirect_v6, report| {
+            let divert = netmetrics::dns_divert::start(&state_dir, redirect_v6, report)?;
             Ok(Box::new(divert) as InstalledDivert)
         }))
     }
@@ -182,6 +182,7 @@ impl Port53Divert {
     /// end of, nor of one that [`take`](Self::take) overtook.
     pub(crate) async fn install(
         &mut self,
+        redirect_v6: bool,
         report: DivertReport,
         wait: Duration,
         late_failure: impl FnOnce(String) + Send + 'static,
@@ -196,7 +197,7 @@ impl Port53Divert {
                 let _ = previous.await;
             }
             let installing = tokio::task::spawn_blocking(move || {
-                install_if_wanted(&install, &slot, wanted, report)
+                install_if_wanted(&install, &slot, wanted, redirect_v6, report)
             });
             let result = match installing.await {
                 Ok(Some(result)) => result,
@@ -266,12 +267,13 @@ fn install_if_wanted(
     install: &InstallDivert,
     slot: &Mutex<Slot>,
     wanted: u64,
+    redirect_v6: bool,
     report: DivertReport,
 ) -> Option<Result<(), String>> {
     if slot.lock().removals != wanted {
         return None;
     }
-    let installed = install(report);
+    let installed = install(redirect_v6, report);
     let mut held = slot.lock();
     if held.removals != wanted {
         drop(held);
@@ -315,7 +317,7 @@ mod tests {
         removed: &Arc<AtomicBool>,
     ) -> InstallDivert {
         let (gate, calls, removed) = (Mutex::new(gate), Arc::clone(calls), Arc::clone(removed));
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             gate.lock().recv().expect("gate");
             Ok(Box::new(Fake(Arc::clone(&removed))) as InstalledDivert)
@@ -470,11 +472,11 @@ mod tests {
     async fn an_install_that_ends_in_time_is_held_until_it_is_removed() {
         let removed = Arc::new(AtomicBool::new(false));
         let fake = Arc::clone(&removed);
-        let mut divert = Port53Divert::installing_with(Arc::new(move |_| {
+        let mut divert = Port53Divert::installing_with(Arc::new(move |_, _| {
             Ok(Box::new(Fake(Arc::clone(&fake))) as InstalledDivert)
         }));
 
-        let outcome = divert.install(report(), PLENTY, never).await;
+        let outcome = divert.install(true, report(), PLENTY, never).await;
 
         assert_eq!(outcome, DivertInstall::Installed);
         assert!(divert.is_installed());
@@ -488,9 +490,9 @@ mod tests {
     #[tokio::test]
     async fn an_install_that_fails_in_time_tells_only_the_one_waiting() {
         let mut divert =
-            Port53Divert::installing_with(Arc::new(|_| Err("no permission".to_owned())));
+            Port53Divert::installing_with(Arc::new(|_, _| Err("no permission".to_owned())));
 
-        let outcome = divert.install(report(), PLENTY, never).await;
+        let outcome = divert.install(true, report(), PLENTY, never).await;
 
         assert_eq!(outcome, DivertInstall::Failed("no permission".to_owned()));
         assert!(!divert.is_installed());
@@ -503,7 +505,7 @@ mod tests {
         let removed = Arc::new(AtomicBool::new(false));
         let mut divert = Port53Divert::installing_with(held_back(gate, &calls, &removed));
 
-        let outcome = divert.install(report(), BRIEF, never).await;
+        let outcome = divert.install(true, report(), BRIEF, never).await;
         assert_eq!(outcome, DivertInstall::Pending);
         assert!(!divert.is_installed());
 
@@ -516,14 +518,14 @@ mod tests {
     async fn a_slow_install_that_fails_says_so_itself() {
         let (open, gate): (Sender<()>, Receiver<()>) = mpsc::channel();
         let gate = Mutex::new(gate);
-        let mut divert = Port53Divert::installing_with(Arc::new(move |_| {
+        let mut divert = Port53Divert::installing_with(Arc::new(move |_, _| {
             gate.lock().recv().expect("gate");
             Err("the download failed".to_owned())
         }));
         let (told, failures) = mpsc::channel();
 
         let outcome = divert
-            .install(report(), BRIEF, move |detail| {
+            .install(true, report(), BRIEF, move |detail| {
                 told.send(detail).expect("tell");
             })
             .await;
@@ -545,7 +547,7 @@ mod tests {
         let mut divert = Port53Divert::installing_with(held_back(gate, &calls, &removed));
 
         assert_eq!(
-            divert.install(report(), BRIEF, never).await,
+            divert.install(true, report(), BRIEF, never).await,
             DivertInstall::Pending
         );
         wait_until("install never started", || {
@@ -572,12 +574,12 @@ mod tests {
         let mut divert = Port53Divert::installing_with(held_back(gate, &calls, &removed));
 
         assert_eq!(
-            divert.install(report(), BRIEF, never).await,
+            divert.install(true, report(), BRIEF, never).await,
             DivertInstall::Pending
         );
         drop(divert.take());
         assert_eq!(
-            divert.install(report(), BRIEF, never).await,
+            divert.install(true, report(), BRIEF, never).await,
             DivertInstall::Pending
         );
         assert_eq!(

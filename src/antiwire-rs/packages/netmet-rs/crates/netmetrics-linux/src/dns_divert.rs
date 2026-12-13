@@ -58,8 +58,12 @@ pub struct ActiveDivert {
 ///
 /// Returns an error when neither `nft` nor the iptables programs are installed, or when the
 /// one that is rejects the rules.
-pub fn install(state_directory: &Path, report: DivertReport) -> Result<ActiveDivert, String> {
-    let mut rules = LinuxDivert::find()?;
+pub fn install(
+    state_directory: &Path,
+    redirect_v6: bool,
+    report: DivertReport,
+) -> Result<ActiveDivert, String> {
+    let mut rules = LinuxDivert::find(redirect_v6)?;
     let (backend, record) = match &mut rules {
         LinuxDivert::Nft(rules) => (NFT, &mut rules.record),
         LinuxDivert::Iptables(rules) => (IPTABLES, &mut rules.record),
@@ -185,12 +189,12 @@ enum LinuxDivert {
 
 impl LinuxDivert {
     /// The nftables form where `nft` is installed, and otherwise the iptables one.
-    fn find() -> Result<Self, String> {
+    fn find(redirect_v6: bool) -> Result<Self, String> {
         let no_nft = match nft() {
-            Ok(nft) => return Ok(Self::Nft(NftDivert::new(nft))),
+            Ok(nft) => return Ok(Self::Nft(NftDivert::new(nft, redirect_v6))),
             Err(no_nft) => no_nft,
         };
-        IptablesDivert::find()
+        IptablesDivert::find(redirect_v6)
             .map(Self::Iptables)
             .map_err(|no_iptables| format!("{no_nft}; {no_iptables}"))
     }
@@ -215,15 +219,17 @@ impl DivertRules for LinuxDivert {
 /// The installed table, and how `nft` listed it then.
 struct NftDivert {
     nft: &'static Path,
+    redirect_v6: bool,
     installed: String,
     record: Option<PathBuf>,
 }
 
 impl NftDivert {
     /// The table `nft` installs, not installed yet.
-    fn new(nft: &'static Path) -> Self {
+    fn new(nft: &'static Path, redirect_v6: bool) -> Self {
         Self {
             nft,
+            redirect_v6,
             installed: String::new(),
             record: None,
         }
@@ -243,7 +249,7 @@ impl DivertRules for NftDivert {
         run_command(
             self.nft,
             &linux_dns_divert_install_args(),
-            Some(linux_dns_divert_ruleset()),
+            Some(&linux_dns_divert_ruleset(self.redirect_v6)),
         )?;
         self.installed = list_table(self.nft)?;
         Ok(())
@@ -297,6 +303,7 @@ fn nft() -> Result<&'static Path, String> {
 /// when it was installed.
 struct IptablesDivert {
     families: [IptablesFamily; 2],
+    redirect_v6: bool,
     installed: String,
     record: Option<PathBuf>,
 }
@@ -313,10 +320,11 @@ impl IptablesDivert {
     /// The programs of both families. With one family missing there is no divert: the DNS a
     /// program sends over that family would bypass the stub while the divert reported itself
     /// installed.
-    fn find() -> Result<Self, String> {
+    fn find(redirect_v6: bool) -> Result<Self, String> {
         let [v4, v6] = LinuxIptablesFamily::ALL;
         Ok(Self {
             families: [IptablesFamily::find(v4)?, IptablesFamily::find(v6)?],
+            redirect_v6,
             installed: String::new(),
             record: None,
         })
@@ -371,7 +379,7 @@ impl DivertRules for IptablesDivert {
     fn install(&mut self) -> Result<(), String> {
         self.remove(Instant::now() + REMOVAL_TIME);
         for family in &self.families {
-            let script = linux_iptables_divert_script(family.family);
+            let script = linux_iptables_divert_script(family.family, self.redirect_v6);
             if let Err(error) = run_command(
                 &family.restore,
                 &linux_iptables_divert_install_args(),
@@ -527,7 +535,7 @@ mod tests {
     #[test]
     #[ignore = "requires root; installs and removes iptables chains named ANTIWIRE_DNS"]
     fn live_iptables_divert_installs_is_watched_and_is_removed() {
-        let mut divert = IptablesDivert::find().expect("the iptables programs");
+        let mut divert = IptablesDivert::find(true).expect("the iptables programs");
         divert.install().expect("install");
         divert.check().expect("installed rules are in place");
         assert_eq!(divert.left(), Some(true));
@@ -554,7 +562,7 @@ mod tests {
         divert.check().expect("the rules are back");
         assert_eq!(divert.installed.lines().count(), 16, "{}", divert.installed);
 
-        let families = IptablesDivert::find().expect("the iptables programs");
+        let families = IptablesDivert::find(true).expect("the iptables programs");
         drop(divert);
         assert_eq!(families.left(), Some(false));
         assert_eq!(
@@ -577,12 +585,12 @@ mod tests {
     #[test]
     #[ignore = "requires root; installs and removes iptables chains named ANTIWIRE_DNS"]
     fn live_a_leftover_iptables_divert_is_cleared() {
-        let mut divert = IptablesDivert::find().expect("the iptables programs");
+        let mut divert = IptablesDivert::find(true).expect("the iptables programs");
         divert.install().expect("install");
         std::mem::forget(divert);
 
         disable(None).expect("remove divert");
-        let families = IptablesDivert::find().expect("the iptables programs");
+        let families = IptablesDivert::find(true).expect("the iptables programs");
         assert_eq!(families.left(), Some(false));
         assert_eq!(
             families.rules().expect("list"),
