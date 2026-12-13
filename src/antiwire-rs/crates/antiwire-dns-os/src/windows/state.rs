@@ -104,7 +104,7 @@ pub fn add_new_entries(prior: &str, current: &str) -> String {
     }
 }
 
-/// Parse an IP for restore (PowerShell interpolation and native IP Helper).
+/// Parse an IP for restore (PowerShell JSON and native IP Helper).
 ///
 /// Canonical form (`IpAddr::to_string`) is the only string later written, so
 /// quote-breaking payloads cannot survive this step.
@@ -185,11 +185,6 @@ fn canonicalize_restorable_entry(mut entry: AdapterDnsEntry) -> Option<AdapterDn
     Some(entry)
 }
 
-/// Escape adapter alias for PowerShell single-quoted strings.
-pub fn escape_ps_single_quoted(alias: &str) -> String {
-    alias.replace('"', "").replace('\'', "''")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,40 +257,6 @@ mod tests {
         assert_eq!(parsed[0].servers, ["8.8.8.8"]);
         let restored = parse_restore_snapshot(json).expect("restorable");
         assert_eq!(restored[0].servers, ["8.8.8.8"]);
-    }
-
-    #[test]
-    fn escape_ps_alias() {
-        assert_eq!(escape_ps_single_quoted("Wi-Fi"), "Wi-Fi");
-        assert_eq!(escape_ps_single_quoted("O'Reilly"), "O''Reilly");
-        assert_eq!(escape_ps_single_quoted("bad\""), "bad");
-    }
-
-    /// The escaped value is only ever embedded inside `'...'`, where PowerShell
-    /// performs no expansion. These characters are therefore literal — the test
-    /// pins that so a future embedding site that drops the quotes is a visible
-    /// behaviour change rather than a silent injection.
-    #[test]
-    fn escape_ps_alias_leaves_non_quote_metacharacters_literal() {
-        for alias in [
-            "$(Get-Process)",
-            "a`b",
-            "a;b",
-            "a|b",
-            "a&b",
-            "a$env:PATH",
-            "a\nb",
-        ] {
-            assert_eq!(escape_ps_single_quoted(alias), alias, "{alias:?}");
-        }
-    }
-
-    #[test]
-    fn escape_ps_alias_terminates_every_embedded_quote() {
-        // An odd number of quotes would end the literal early; every one doubles.
-        let escaped = escape_ps_single_quoted("'; Stop-Computer; '");
-        assert_eq!(escaped, "''; Stop-Computer; ''");
-        assert_eq!(escaped.matches('\'').count() % 2, 0);
     }
 
     #[test]

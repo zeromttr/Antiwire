@@ -14,8 +14,8 @@ use std::process::Command;
 use semver::Version;
 
 use crate::package::PackageFormat;
-use crate::system_program::{require_system_program, system_program};
 use crate::UpdateError;
+use antiwire_system_program::{require_system_program, system_program};
 
 /// The package name in `packaging/linux/nfpm.yaml`.
 pub const PACKAGE_NAME: &str = "antiwire";

@@ -3,7 +3,6 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -141,7 +140,12 @@ fn restore_file(path: &Path, saved_state_json: &str) -> bool {
 }
 
 pub fn flush_cache() {
-    let _ = Command::new("resolvectl").arg("flush-caches").status();
+    // resolvectl(1): optional when systemd-resolved is absent.
+    if let Err(error) = antiwire_system_program::run_command("resolvectl", &["flush-caches"]) {
+        if error.kind() != io::ErrorKind::NotFound {
+            warn!(%error,"resolver cache flush failed");
+        }
+    }
 }
 
 fn write_resolver(path: &Path, contents: &str) -> bool {
