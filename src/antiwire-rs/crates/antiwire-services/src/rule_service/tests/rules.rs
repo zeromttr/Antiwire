@@ -139,8 +139,7 @@ fn the_domain_rule_hook_runs_for_each_domain_rule_added_or_removed_and_nothing_e
 
 #[test]
 fn removal_by_target_matches_the_normalized_target() {
-    // Removal by value used to compare the raw input, so a mixed-case path
-    // or an alias reported a rule that exists as not found.
+    // A change of case identifies another executable on Unix.
     let h = harness();
     h.service
         .add_rule(&rule(TargetType::App, r"C:\Apps\App.exe", Verdict::Block))
@@ -154,7 +153,18 @@ fn removal_by_target_matches_the_normalized_target() {
         })
         .expect("remove");
 
-    assert!(removed);
+    assert_eq!(removed, cfg!(windows));
+    #[cfg(unix)]
+    {
+        assert_eq!(h.store.list_rules().expect("rules").len(), 1);
+        assert!(h
+            .service
+            .remove_rule(&RuleSelector::Target {
+                target_type: TargetType::App,
+                target: r"C:\Apps\App.exe".to_owned(),
+            })
+            .expect("remove exact path"));
+    }
     assert_eq!(h.store.list_rules().expect("rules"), []);
 }
 

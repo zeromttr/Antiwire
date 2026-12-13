@@ -188,7 +188,11 @@ fn an_application_rule_follows_its_executable_and_is_installed_there_later() {
     assert_eq!(outcome.moved, 1);
     assert_eq!(
         h.store.list_rules().expect("rules")[0].target_value,
-        r"c:\users\me\app-2.0\app.exe"
+        if cfg!(windows) {
+            APP_MOVED.to_ascii_lowercase()
+        } else {
+            APP_MOVED.to_owned()
+        }
     );
     assert_eq!(h.firewall.events(), NO_EVENTS);
     assert_eq!(h.engine.read().rule_count(), 0);
