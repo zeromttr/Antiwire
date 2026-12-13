@@ -351,6 +351,25 @@ fn parsed_flags_follow_the_client_query() {
 }
 
 #[test]
+fn records_outside_the_question_bypass_the_shared_cache() {
+    use hickory_proto::rr::rdata::tsig::{TsigAlgorithm, TSIG};
+
+    let mut query = hint_answer(std::net::Ipv4Addr::LOCALHOST, 60);
+    query.metadata.message_type = MessageType::Query;
+    let eligible = |request: &Message| parse_query(request).expect("parse").cache_eligible;
+    assert!(!eligible(&query));
+    query.authorities = std::mem::take(&mut query.answers);
+    assert!(!eligible(&query));
+    query.additionals = std::mem::take(&mut query.authorities);
+    assert!(!eligible(&query));
+    query.additionals.clear();
+    assert!(eligible(&query));
+    let tsig = TSIG::new(TsigAlgorithm::HmacSha256, 0, 300, vec![], 1, None, vec![]);
+    query.signature = Some(Box::new(Record::from_rdata(Name::root(), 0, tsig)));
+    assert!(!eligible(&query));
+}
+
+#[test]
 fn edns_options_and_nonstandard_fields_bypass_the_cache() {
     let request_with = |edns: Edns| {
         let mut request = Message::new(0, MessageType::Query, OpCode::Query);

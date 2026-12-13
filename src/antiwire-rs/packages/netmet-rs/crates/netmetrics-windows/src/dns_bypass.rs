@@ -39,14 +39,16 @@ enum Form {
 ///
 /// When the form chosen cannot be installed. A redirect that fails is not replaced by a
 /// block.
-pub fn install(report: DivertReport) -> Result<DnsDivert, String> {
+pub fn install(redirect_v6: bool, report: DivertReport) -> Result<DnsDivert, String> {
     #[cfg(target_arch = "x86_64")]
     if crate::windivert_opt_in::windivert_enabled() {
         let form = Form::Redirect {
-            _divert: crate::dns_divert::install(report)?,
+            _divert: crate::dns_divert::install(redirect_v6, report)?,
         };
         return Ok(DnsDivert { _form: form });
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = redirect_v6;
     let form = Form::Block {
         _block: dns_block::install(report)?,
     };

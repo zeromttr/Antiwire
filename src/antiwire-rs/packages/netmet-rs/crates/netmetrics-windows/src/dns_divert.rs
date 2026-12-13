@@ -44,7 +44,16 @@ const LONGEST_REOPEN: Duration = Duration::from_secs(60);
 // Queries already on loopback are left alone by `redirect_packet`, so they
 // are not captured. Loopback replies from the stub are, to undo the NAT for
 // redirected queries.
-const FILTER: &str = "(outbound and !loopback and (udp.DstPort == 53 or tcp.DstPort == 53 or udp.DstPort == 853 or tcp.DstPort == 853)) or (outbound and loopback and (udp.SrcPort == 53 or tcp.SrcPort == 53))";
+// WinDivert filter language, section 7 (https://reqrypt.org/windivert-doc.html):
+// "ip" matches IPv4. Apply it to both directions of port 53 NAT only.
+fn filter(redirect_v6: bool) -> String {
+    let family = if redirect_v6 { "" } else { "ip and " };
+    format!(
+        "outbound and ((!loopback and (udp.DstPort == 853 or tcp.DstPort == 853)) or \
+        ({family}((!loopback and (udp.DstPort == 53 or tcp.DstPort == 53)) or \
+        (loopback and (udp.SrcPort == 53 or tcp.SrcPort == 53)))))"
+    )
+}
 
 /// Stops capturing port 53 when disabled or dropped.
 pub(crate) struct ActiveDivert {
@@ -139,13 +148,14 @@ impl Supervisor {
 ///
 /// Returns an error when `WinDivert` is turned off ([`crate::enable_windivert`]),
 /// the official package cannot be loaded, or `WinDivertOpen` fails.
-pub(crate) fn install(report: DivertReport) -> Result<ActiveDivert, String> {
-    install_with(|| Divert::open(FILTER, LAYER_NETWORK, 0), report)
+pub(crate) fn install(redirect_v6: bool, report: DivertReport) -> Result<ActiveDivert, String> {
+    let filter = filter(redirect_v6);
+    install_with(move || Divert::open(&filter, LAYER_NETWORK, 0), report)
 }
 
 /// [`install`], opening the handle with `open`.
 fn install_with(
-    open: impl FnOnce() -> Result<Divert, DivertError>,
+    open: impl Fn() -> Result<Divert, DivertError> + Send + 'static,
     report: DivertReport,
 ) -> Result<ActiveDivert, String> {
     /// Held by the one install that is starting, so a competing one cannot replace the
@@ -168,7 +178,7 @@ fn install_with(
         let supervisor = Arc::clone(&supervisor);
         std::thread::Builder::new()
             .name("windivert-dns".to_owned())
-            .spawn(move || supervise(&supervisor, divert, &*report))
+            .spawn(move || supervise(&supervisor, divert, &open, &*report))
             .map_err(|error| {
                 *active_nat() = None;
                 error.to_string()
@@ -208,7 +218,12 @@ pub(crate) fn original_endpoint(
 
 /// Runs the reader, closing its handle whenever it stops and reopening it
 /// until disabled.
-fn supervise(supervisor: &Supervisor, mut divert: Arc<Divert>, report: &dyn Fn(DivertEvent)) {
+fn supervise(
+    supervisor: &Supervisor,
+    mut divert: Arc<Divert>,
+    open: &impl Fn() -> Result<Divert, DivertError>,
+    report: &dyn Fn(DivertEvent),
+) {
     let mut retry = reopen_schedule();
     loop {
         let started = Instant::now();
@@ -236,7 +251,6 @@ fn supervise(supervisor: &Supervisor, mut divert: Arc<Divert>, report: &dyn Fn(D
         report(DivertEvent::Lost(format!(
             "the packet reader stopped: {ended}"
         )));
-        let open = || Divert::open(FILTER, LAYER_NETWORK, 0);
         let Some(reopened) = reopen(supervisor, &mut retry, open, report)
             .and_then(|reopened| supervisor.publish(reopened))
         else {

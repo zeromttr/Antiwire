@@ -174,6 +174,23 @@ fn transport_options_race_two_servers_per_tier() {
 }
 
 #[tokio::test]
+async fn udp_randomizes_upstream_ids_and_restores_the_callers_id() {
+    let live = SwitchableUdp::start(true).await;
+    let upstream = tiered(&[&[live.addr]]);
+    for id in [0, 0x1234] {
+        let request = query(id, "id.test.");
+        let mut ids = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let answer = upstream.exchange(&request, None).await.expect("answer");
+            assert_eq!(answer.message.metadata.id, id);
+            ids.insert(live.last_query.lock().as_ref().expect("sent").metadata.id);
+        }
+        // An individual random ID may legitimately match the client's.
+        assert!(ids.len() > 1);
+    }
+}
+
+#[tokio::test]
 async fn a_silent_server_does_not_delay_its_tier_partner() {
     let (_silent, silent_addr) = silent_udp().await;
     let live = SwitchableUdp::start(true).await;
@@ -684,6 +701,8 @@ fn an_upstream_that_is_this_resolver_is_refused() {
         ("127.0.0.1", DnsProtocol::Udp),
         ("127.0.0.1:53", DnsProtocol::Tcp),
         ("[::1]:53", DnsProtocol::Udp),
+        ("[::ffff:127.0.0.1]:53", DnsProtocol::Udp),
+        ("[::ffff:0.0.0.0]:53", DnsProtocol::Tcp),
         ("0.0.0.0:53", DnsProtocol::Udp),
         ("https://127.0.0.1:53/dns-query", DnsProtocol::Https),
     ] {
@@ -692,6 +711,7 @@ fn an_upstream_that_is_this_resolver_is_refused() {
     }
     for (local, protocol) in [
         ("127.0.0.53", DnsProtocol::Udp),
+        ("[::ffff:127.0.0.1]:5353", DnsProtocol::Udp),
         ("127.0.0.1:5353", DnsProtocol::Udp),
         ("https://127.0.0.1/dns-query", DnsProtocol::Https),
         ("https://127.0.0.1:8443/dns-query", DnsProtocol::Https),

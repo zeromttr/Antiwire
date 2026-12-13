@@ -42,9 +42,7 @@ pub(super) struct Tier {
     in_flight: Semaphore,
     /// `None` for UDP, which has no connection to stampede.
     cold_start: Option<ColdStart>,
-    /// Whether answers arrive over an encrypted, authenticated transport,
-    /// the only kind whose AD bit can be trusted (RFC 4035 §4.9.3).
-    encrypted: bool,
+    protocol: DnsProtocol,
 }
 
 /// Whether an attempt reached a server, for tier health.
@@ -92,10 +90,7 @@ impl Tier {
             health: TierHealth::default(),
             in_flight: Semaphore::new(MAX_IN_FLIGHT_PER_TIER),
             cold_start: (protocol != DnsProtocol::Udp).then(ColdStart::new),
-            encrypted: matches!(
-                protocol,
-                DnsProtocol::Tls | DnsProtocol::Quic | DnsProtocol::Https | DnsProtocol::H3
-            ),
+            protocol,
         }
     }
 
@@ -130,6 +125,11 @@ impl Tier {
         let started = Instant::now();
         let mut query = request.clone();
         query.metadata.message_type = MessageType::Query;
+        if self.protocol == DnsProtocol::Udp {
+            // DnsRequest::new preserves the supplied ID. Use Hickory's random
+            // ID for each upstream attempt, including zero-ID prefetches.
+            query.metadata.id = Message::query().metadata.id;
+        }
         // RFC 6840 §5.7: AD asks the upstream to report validation. Whether a
         // client sees it is decided per client when the answer is served, so
         // the cached answer keeps it for every client that asks.
@@ -150,7 +150,10 @@ impl Tier {
                 let (mut message, wire) = response.into_parts();
                 message.metadata.id = request.metadata.id;
                 // Over plain UDP or TCP anyone on the path can set AD.
-                message.metadata.authentic_data &= self.encrypted;
+                message.metadata.authentic_data &= matches!(
+                    self.protocol,
+                    DnsProtocol::Tls | DnsProtocol::Quic | DnsProtocol::Https | DnsProtocol::H3
+                );
                 if let Some(edns) = message.edns.as_mut() {
                     edns.options_mut()
                         .options

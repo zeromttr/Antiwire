@@ -73,7 +73,11 @@ pub(super) fn parse_query(request: &Message) -> Result<PreparedQuery> {
     Ok(PreparedQuery {
         qtype,
         cache_key,
-        cache_eligible: request.edns.as_ref().is_none_or(cache_safe_edns),
+        cache_eligible: request.signature.is_none()
+            && request.answers.is_empty()
+            && request.authorities.is_empty()
+            && request.additionals.is_empty()
+            && request.edns.as_ref().is_none_or(cache_safe_edns),
         explicit_allow: false,
         ai_domain_valid: OnceLock::new(),
     })

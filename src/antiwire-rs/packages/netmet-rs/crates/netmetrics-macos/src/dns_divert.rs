@@ -45,9 +45,14 @@ pub struct ActiveDivert {
 ///
 /// Returns an error when `pfctl` is missing, when the main ruleset would not run
 /// the anchor's rules, or when `pfctl` rejects them.
-pub fn install(state_directory: &Path, report: DivertReport) -> Result<ActiveDivert, String> {
+pub fn install(
+    state_directory: &Path,
+    redirect_v6: bool,
+    report: DivertReport,
+) -> Result<ActiveDivert, String> {
     check_main_ruleset()?;
     let mut rules = PfDivert {
+        redirect_v6,
         token: None,
         token_file: token_file(state_directory),
         installed: String::new(),
@@ -64,6 +69,7 @@ pub fn install(state_directory: &Path, report: DivertReport) -> Result<ActiveDiv
 /// The loaded anchor, the reference that keeps pf enabled for it, where that reference's
 /// token is recorded, and how pfctl listed the anchor when it was loaded.
 struct PfDivert {
+    redirect_v6: bool,
     token: Option<String>,
     token_file: PathBuf,
     installed: String,
@@ -95,7 +101,7 @@ impl PfDivert {
     fn load(&mut self) -> Result<(), String> {
         pfctl(
             MacosPfctlCommand::LoadAnchor,
-            Some(netmetrics_core::macos_dns_divert_rules()),
+            Some(&netmetrics_core::macos_dns_divert_rules(self.redirect_v6)),
         )?;
         let installed = anchor_rules()?;
         if installed.trim().is_empty() {

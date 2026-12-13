@@ -59,9 +59,8 @@ fn elevated_capture_redirect_and_restore() {
     assert_adapters_match(&saved);
 }
 
-/// The dual-stack redirect the interceptor performs when `[::1]:53` is served.
-/// Restore has to put both address families back, or IPv6 DNS stays on `::1`
-/// after shutdown with nothing listening there.
+/// A restart that loses `[::1]:53` must undo just the IPv6 redirect. The
+/// remaining IPv4 redirect must still be reversible at shutdown.
 #[test]
 #[ignore = "requires elevated Windows shell and modifies adapter DNS settings"]
 fn elevated_dual_stack_redirect_and_restore() {
@@ -77,9 +76,15 @@ fn elevated_dual_stack_redirect_and_restore() {
         restored: false,
     };
 
-    assert!(redirect_capturing(true, "").is_some());
-    assert!(recovery.restore());
+    let v4 = redirect_capturing(false, "").expect("IPv4 redirect");
+    let only_v4 = capture_state().expect("IPv4-only state");
+    let dual = redirect_capturing(true, &v4.snapshot).expect("dual-stack redirect");
+    assert_ne!(capture_state().expect("dual-stack state"), only_v4);
+    let restarted = redirect_capturing(false, &dual.snapshot).expect("restart without IPv6");
+    assert_eq!(capture_state().expect("restarted state"), only_v4);
+    assert!(restore(&restarted.snapshot));
     assert_adapters_match(&saved);
+    recovery.restored = true;
 }
 
 /// The daemon's order: plan, persist, apply. Applying the plan's snapshot

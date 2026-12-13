@@ -133,12 +133,14 @@ impl DnsInterceptor {
             self.shutdown_stack().await;
         }
 
-        let settings = self.settings().await?;
-        match self.build_engine(&settings).await {
-            Ok(stub) => {
-                self.serve(stub, bypass_in_reach(&settings, can_redirect()))
-                    .await
-            }
+        let prepared = async {
+            let settings = self.settings().await?;
+            let stub = self.build_engine(&settings).await?;
+            Ok((stub, bypass_in_reach(&settings, can_redirect())))
+        }
+        .await;
+        match prepared {
+            Ok((stub, bypass)) => self.serve(stub, bypass).await,
             Err(error) => {
                 self.recover_after_failed_start().await;
                 Err(error)
@@ -318,6 +320,7 @@ impl DnsInterceptor {
         let installed = self
             .dns_divert
             .install(
+                self.listener.as_ref().is_some_and(DnsListener::v6_active),
                 Box::new(self.divert_report()),
                 antiwire_tuning::DNS_DIVERT_INSTALL_WAIT,
                 late_failure,
@@ -378,6 +381,11 @@ impl DnsInterceptor {
     async fn disable_dns_divert(&mut self) {
         self.dns_bypass = DnsBypass::Open;
         let divert = self.dns_divert.take();
+        if divert.is_none() {
+            self.dns_divert
+                .wait_for_install(antiwire_tuning::DNS_DIVERT_INSTALL_WAIT)
+                .await;
+        }
         let data_dir = self.dependencies.data_dir.clone();
         if let Err(error) = blocking("port 53 divert release", move || {
             release_divert(divert, &data_dir);
@@ -406,6 +414,14 @@ impl DnsInterceptor {
         // back is restored again, harmlessly, at the next start.
         if let Err(error) = self.redirect.restore().await {
             if !error.dns_restored() {
+                // A listener still serving loopback needs cache invalidation
+                // across network changes, but must not redirect new adapters.
+                if self.is_running() {
+                    self.network_watcher = self
+                        .stub
+                        .as_ref()
+                        .map(|stub| NetworkWatcher::start(Arc::clone(stub), None));
+                }
                 if !error.is_retryable() {
                     return Err(DnsError::Runtime(format!(
                         "DNS recovery requires attention: {error}"
@@ -717,7 +733,7 @@ mod tests {
         let mut interceptor = DnsInterceptor::new(dependencies(store, None), false);
         interceptor.redirect.set_backend(RedirectBackend::INERT);
         interceptor.dns_divert =
-            Port53Divert::installing_with(Arc::new(|_| Err("no divert in tests".to_owned())));
+            Port53Divert::installing_with(Arc::new(|_, _| Err("no divert in tests".to_owned())));
         interceptor
     }
 
@@ -942,7 +958,8 @@ mod tests {
     ) -> Arc<AtomicBool> {
         let removed = Arc::new(AtomicBool::new(false));
         let fake = Arc::clone(&removed);
-        interceptor.dns_divert = Port53Divert::installing_with(Arc::new(move |_| {
+        interceptor.dns_divert = Port53Divert::installing_with(Arc::new(move |redirect_v6, _| {
+            assert!(!redirect_v6, "the test listener only bound IPv4");
             Ok(Box::new(FakeDivert(Arc::clone(&fake))) as InstalledDivert)
         }));
         assert!(interceptor.install_dns_divert(bypass).await);
@@ -1014,7 +1031,7 @@ mod tests {
         let installed = Arc::new(AtomicBool::new(false));
         let install = Arc::clone(&installed);
         let mut interceptor = interceptor(store);
-        interceptor.dns_divert = Port53Divert::installing_with(Arc::new(move |_| {
+        interceptor.dns_divert = Port53Divert::installing_with(Arc::new(move |_, _| {
             install.store(true, Ordering::SeqCst);
             Ok(Box::new(()) as InstalledDivert)
         }));
@@ -1054,7 +1071,7 @@ mod tests {
         let mut interceptor = DnsInterceptor::new(dependencies, false);
         interceptor.redirect.set_backend(RedirectBackend::INERT);
         interceptor.dns_divert =
-            Port53Divert::installing_with(Arc::new(|_| Err("no divert in tests".to_owned())));
+            Port53Divert::installing_with(Arc::new(|_, _| Err("no divert in tests".to_owned())));
         interceptor.bind_listener =
             |stub| DnsListener::start_on(stub, "127.0.0.1:0".parse().expect("addr"));
 
@@ -1107,7 +1124,7 @@ mod tests {
         let (_dir, store) = crate::test_support::temp_store();
         let mut interceptor = interceptor(&store);
         interceptor.dns_divert =
-            Port53Divert::installing_with(Arc::new(|_| Err("no permission".to_owned())));
+            Port53Divert::installing_with(Arc::new(|_, _| Err("no permission".to_owned())));
 
         assert!(!interceptor.install_dns_divert(DnsBypass::Redirected).await);
         assert!(!interceptor.dns_divert.is_installed());
@@ -1153,8 +1170,8 @@ mod tests {
 
         assert!(interceptor.stop().await.is_err());
         assert!(
-            interceptor.network_watcher.is_none(),
-            "failed restore must not allow further extensions"
+            interceptor.network_watcher.is_some(),
+            "the surviving resolver must still see network changes"
         );
         assert!(
             interceptor.is_running(),

@@ -155,7 +155,7 @@ struct RunningDivert {
 impl RunningDivert {
     fn start(report: impl Fn(DivertEvent) + Send + 'static) -> Self {
         let state = StateDirectory::prepare();
-        let divert = dns_divert::start(&state.0, report).expect("start the divert");
+        let divert = dns_divert::start(&state.0, true, report).expect("start the divert");
         Self {
             _divert: divert,
             _state: state,
