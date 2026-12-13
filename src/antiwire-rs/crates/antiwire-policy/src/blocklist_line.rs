@@ -27,28 +27,35 @@ pub(crate) fn normalized_blocklist_domain(raw: &str) -> Option<Cow<'_, str>> {
 #[cfg(test)]
 #[must_use]
 pub(crate) fn normalize_domain(raw: &str) -> Option<String> {
-    normalize_listed_domain(raw, false)
+    normalize_listed_domain(raw, false).map(Cow::into_owned)
 }
 
 /// Like [`normalize_domain`], optionally keeping single-label names (TLDs).
 #[must_use]
-pub(crate) fn normalize_listed_domain(raw: &str, allow_single_label: bool) -> Option<String> {
+pub(crate) fn normalize_listed_domain(raw: &str, allow_single_label: bool) -> Option<Cow<'_, str>> {
     let domain = normalized_blocklist_domain(raw)?;
     if !allow_single_label && !domain.contains('.') {
         return None;
     }
-    Some(domain.to_ascii_lowercase())
+    let mut domain = domain;
+    if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+        domain.to_mut().make_ascii_lowercase();
+    }
+    Some(domain)
 }
 
 /// Extracts a blocked domain from an Adblock-style DNS rule line.
 #[cfg(test)]
 #[must_use]
 pub(crate) fn parse_adblock_line(line: &str) -> Option<String> {
-    parse_adblock_line_allowing(line, false)
+    parse_adblock_line_allowing(line, false).map(Cow::into_owned)
 }
 
 #[must_use]
-pub(crate) fn parse_adblock_line_allowing(line: &str, allow_single_label: bool) -> Option<String> {
+pub(crate) fn parse_adblock_line_allowing(
+    line: &str,
+    allow_single_label: bool,
+) -> Option<Cow<'_, str>> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with("@@") {
         return None;
@@ -78,11 +85,14 @@ pub(crate) fn parse_adblock_line_allowing(line: &str, allow_single_label: bool) 
 #[cfg(test)]
 #[must_use]
 pub(crate) fn parse_dnsmasq_line(line: &str) -> Option<String> {
-    parse_dnsmasq_line_allowing(line, false)
+    parse_dnsmasq_line_allowing(line, false).map(Cow::into_owned)
 }
 
 #[must_use]
-pub(crate) fn parse_dnsmasq_line_allowing(line: &str, allow_single_label: bool) -> Option<String> {
+pub(crate) fn parse_dnsmasq_line_allowing(
+    line: &str,
+    allow_single_label: bool,
+) -> Option<Cow<'_, str>> {
     let trimmed = line.trim();
     if trimmed.starts_with("server=/") {
         return None;
@@ -196,12 +206,12 @@ mod tests {
         assert_eq!(normalize_domain("christmas"), None);
         assert_eq!(
             normalize_listed_domain("christmas", true),
-            Some("christmas".to_owned())
+            Some("christmas".into())
         );
         assert_eq!(parse_adblock_line("||christmas^"), None);
         assert_eq!(
             parse_adblock_line_allowing("||christmas^", true),
-            Some("christmas".to_owned())
+            Some("christmas".into())
         );
     }
 
