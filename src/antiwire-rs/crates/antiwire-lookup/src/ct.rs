@@ -122,7 +122,7 @@ impl CertificateSearch {
         }
         let (body, cut) = read_capped(response).await?;
         let entries = if cut {
-            parse_partial(&body)
+            parse_partial(body)
         } else {
             serde_json::from_slice::<Vec<Entry>>(&body).map_err(|_| Error::Malformed)?
         };
@@ -146,12 +146,13 @@ async fn read_capped(mut response: antiwire_http::HttpResponse) -> Result<(Vec<u
 }
 
 /// The complete entries at the start of a cut-off JSON array.
-fn parse_partial(body: &[u8]) -> Vec<Entry> {
-    let text = String::from_utf8_lossy(body);
-    let Some(end) = text.rfind("},") else {
+fn parse_partial(mut body: Vec<u8>) -> Vec<Entry> {
+    let Some(end) = body.windows(2).rposition(|pair| pair == b"},") else {
         return Vec::new();
     };
-    serde_json::from_str(&format!("{}}}]", &text[..end])).unwrap_or_default()
+    body.truncate(end + 2);
+    body[end + 1] = b']';
+    serde_json::from_slice(&body).unwrap_or_default()
 }
 
 fn issuer_common_name(issuer: &str) -> Option<String> {
@@ -275,7 +276,7 @@ mod tests {
     #[test]
     fn keeps_the_complete_entries_of_a_cut_off_response() {
         let cut = &SAMPLE[..SAMPLE.find("old.example.com").unwrap()];
-        let entries = parse_partial(cut.as_bytes());
+        let entries = parse_partial(cut.as_bytes().to_vec());
         assert_eq!(entries.len(), 2);
     }
 

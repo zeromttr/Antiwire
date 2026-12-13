@@ -1,5 +1,6 @@
 //! Asks IANA where a TLD's registry is, then reads that registry.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use antiwire_http::{read_text_limited, HttpClient};
@@ -21,7 +22,7 @@ const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
 
 struct CachedBootstrap {
     loaded_at: Option<Instant>,
-    services: Services,
+    services: Arc<Services>,
 }
 
 /// Client for one process. The IANA bootstrap is cached in memory.
@@ -51,7 +52,7 @@ impl Lookup {
             client,
             bootstrap: Mutex::new(CachedBootstrap {
                 loaded_at: None,
-                services: Services::new(),
+                services: Arc::default(),
             }),
         })
     }
@@ -118,18 +119,18 @@ impl Lookup {
         }
     }
 
-    async fn services(&self) -> Result<Services, Error> {
+    async fn services(&self) -> Result<Arc<Services>, Error> {
         {
             let cached = self.bootstrap.lock().await;
             let fresh = cached
                 .loaded_at
                 .is_some_and(|loaded| loaded.elapsed() < BOOTSTRAP_TTL);
             if fresh {
-                return Ok(cached.services.clone());
+                return Ok(Arc::clone(&cached.services));
             }
         }
         let body = self.fetch_text(IANA_RDAP_BOOTSTRAP).await?;
-        let services = bootstrap::parse_bootstrap(&body)?;
+        let services = Arc::new(bootstrap::parse_bootstrap(&body)?);
         let mut cached = self.bootstrap.lock().await;
         cached.loaded_at = Some(Instant::now());
         cached.services.clone_from(&services);
