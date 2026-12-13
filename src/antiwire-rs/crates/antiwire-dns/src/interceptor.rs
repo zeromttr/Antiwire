@@ -848,6 +848,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_bounds_the_wait_but_retains_the_late_install_for_shutdown() {
+        let (_dir, store) = crate::test_support::temp_store();
+        let mut interceptor = interceptor(&store);
+        let (divert, open, removed) = Port53Divert::pending_install().await;
+        interceptor.dns_divert = divert;
+
+        {
+            tokio::time::pause();
+            let mut stop = std::pin::pin!(interceptor.stop());
+            assert!(futures_util::poll!(&mut stop).is_pending());
+            tokio::time::advance(antiwire_tuning::DNS_DIVERT_INSTALL_WAIT).await;
+            tokio::time::resume();
+            tokio::time::timeout(Duration::from_secs(2), stop)
+                .await
+                .expect("stop must not wait indefinitely for the install")
+                .expect("stop");
+        }
+        let mut drain = std::pin::pin!(interceptor.dns_divert.wait_for_install());
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        open.send(()).expect("let the install finish");
+        drain.await;
+        assert!(removed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
     async fn shutdown_joins_the_watcher_and_settles_a_single_restore() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         static WATCHER_STOPPED: AtomicBool = AtomicBool::new(false);
@@ -875,19 +900,29 @@ mod tests {
             .expect("redirect");
         let journal = dir.path().join("dns-redirect-state.json");
         assert!(journal.exists(), "the recovery journal is armed");
+        let (started, stopping) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
         interceptor.network_watcher = Some(
-            crate::network_watch::NetworkWatcher::with_pending_transition(async {
+            crate::network_watch::NetworkWatcher::with_pending_transition(async move {
+                started.send(()).unwrap();
+                resume.await.unwrap();
                 WATCHER_STOPPED.store(true, Ordering::SeqCst);
             }),
         );
         let shared = Arc::new(crate::DnsInterceptorSlot::holding(interceptor));
-
-        crate::shutdown_dns_interceptor(&shared, crate::test_support::data_dir(&store))
-            .await
-            .expect("stop");
-        crate::shutdown_dns_interceptor(&shared, crate::test_support::data_dir(&store))
-            .await
-            .expect("already stopped");
+        let data_dir = crate::test_support::data_dir(&store);
+        let first = crate::shutdown_dns_interceptor(&shared, data_dir);
+        stopping.await.expect("first shutdown reached the watcher");
+        assert!(
+            futures_util::poll!(std::pin::pin!(shared.hold())).is_pending(),
+            "the first shutdown must still own the slot"
+        );
+        let mut second = std::pin::pin!(crate::shutdown_dns_interceptor(&shared, data_dir));
+        tokio::task::yield_now().await;
+        assert!(futures_util::poll!(&mut second).is_pending());
+        release.send(()).unwrap();
+        first.await.expect("stop");
+        second.await.expect("already stopped");
 
         assert_eq!(
             RESTORES.load(Ordering::SeqCst),

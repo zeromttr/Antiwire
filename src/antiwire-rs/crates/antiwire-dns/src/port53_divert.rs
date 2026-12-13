@@ -507,15 +507,29 @@ mod tests {
         assert!(!divert.is_installed());
     }
 
+    impl Port53Divert {
+        /// An install that has started on the blocking thread and outlasted
+        /// the caller's wait. Sending on the channel lets it finish.
+        pub(crate) async fn pending_install() -> (Self, Sender<()>, Arc<AtomicBool>) {
+            let (open, gate) = mpsc::channel();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let removed = Arc::new(AtomicBool::new(false));
+            let mut divert = Self::installing_with(held_back(gate, &calls, &removed));
+            assert_eq!(
+                divert.install(true, report(), BRIEF, never).await,
+                DivertInstall::Pending
+            );
+            wait_until("install never started", || {
+                calls.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            (divert, open, removed)
+        }
+    }
+
     #[tokio::test]
     async fn a_slow_install_is_not_waited_for_and_is_kept_once_it_succeeds() {
-        let (open, gate) = mpsc::channel();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let removed = Arc::new(AtomicBool::new(false));
-        let mut divert = Port53Divert::installing_with(held_back(gate, &calls, &removed));
-
-        let outcome = divert.install(true, report(), BRIEF, never).await;
-        assert_eq!(outcome, DivertInstall::Pending);
+        let (divert, open, removed) = Port53Divert::pending_install().await;
         assert!(!divert.is_installed());
 
         open.send(()).expect("open the gate");
@@ -550,19 +564,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_slow_install_overtaken_by_a_removal_takes_out_what_it_installed() {
-        let (open, gate) = mpsc::channel();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let removed = Arc::new(AtomicBool::new(false));
-        let mut divert = Port53Divert::installing_with(held_back(gate, &calls, &removed));
-
-        assert_eq!(
-            divert.install(true, report(), BRIEF, never).await,
-            DivertInstall::Pending
-        );
-        wait_until("install never started", || {
-            calls.load(Ordering::SeqCst) == 1
-        })
-        .await;
+        let (mut divert, open, removed) = Port53Divert::pending_install().await;
         assert!(divert.remove(BRIEF).await.is_err(), "must defer the sweep");
         assert!(divert.installing.is_some(), "timeout must retain the task");
         {
