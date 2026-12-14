@@ -63,6 +63,7 @@ pub use native::{apply_redirect, flush_dns_cache as flush_cache, plan_redirect, 
 
 /// Current adapter DNS as a JSON snapshot. Always captured on Windows; the
 /// `Option` matches the other platforms, where a capture can fail.
+#[cfg(feature = "live-tests")]
 pub fn capture_state() -> Option<String> {
     Some(native::capture_state())
 }

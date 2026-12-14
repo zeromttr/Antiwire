@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use crate::RedirectError;
-use antiwire_dns_os::redirect_journal::{self, Entry};
+use crate::os::redirect_journal::{self, Entry};
 use antiwire_store::{Store, StoreError};
 
 type Snapshot = (i64, String);

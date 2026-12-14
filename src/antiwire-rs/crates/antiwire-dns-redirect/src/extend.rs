@@ -19,7 +19,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use antiwire_dns_os::{AppliedRedirect, RedirectCoverage};
+use crate::os::{AppliedRedirect, RedirectCoverage};
 use antiwire_store::StoreError;
 use tracing::{debug, info, warn};
 
@@ -63,19 +63,32 @@ impl RedirectExtender {
     /// records: the OS calls and the record of what they changed run as one
     /// blocking job.
     pub fn extend(&self) -> impl Future<Output = ()> + Send + 'static {
-        let backend = self.host.backend;
-        let ipv6 = self.ipv6;
         extend_to_new_adapters(
             Arc::clone(&self.shared),
             self.host.clone(),
-            move |prior| (backend.plan)(ipv6, prior),
-            move |plan| (backend.apply)(ipv6, plan),
+            self.host.planner(self.ipv6),
+            self.host.applier(self.ipv6),
         )
     }
 }
 
-/// Extends an applied redirect to adapters added since it was applied, after a
-/// network transition, and records their originals in the persisted snapshot.
+/// [`redirect_through`] for an extension, which reports nothing back: a record
+/// it cannot read is logged, and the extension retried or given up.
+async fn extend_to_new_adapters<P, A>(redirect: Arc<SharedRedirect>, host: Host, plan: P, apply: A)
+where
+    P: FnOnce(Option<&str>) -> Option<String> + Send + 'static,
+    A: FnOnce(&str) -> Option<AppliedRedirect> + Send + 'static,
+{
+    let _changes = redirect.lock_changes().await;
+    if let Err(error) = redirect_through(Arc::clone(&redirect), host, plan, apply).await {
+        warn!(%error, "cannot recover previous DNS before redirect");
+    }
+}
+
+/// Makes a redirect, or extends one in place to adapters added since it was
+/// applied, and records their originals in the persisted snapshot. A start
+/// and an extension both come through here: a start is a wanted redirect
+/// whose record must be committed again.
 ///
 /// The OS calls are `plan`, which returns the prior snapshot extended with
 /// the originals of new adapters and changes nothing, and `apply`, which
@@ -92,14 +105,27 @@ impl RedirectExtender {
 /// adapters is deferred the same way, for the rest.
 ///
 /// With no redirect in place but one wanted, this makes the first one
-/// instead, from a fresh capture. `host` restores it if it fails, and arms
-/// boot recovery before any adapter changes.
-async fn extend_to_new_adapters<P, A>(redirect: Arc<SharedRedirect>, host: Host, plan: P, apply: A)
+/// instead: from the snapshot an earlier run left recorded, or from a fresh
+/// capture. `host` restores it if it fails, and arms boot recovery before any
+/// adapter changes.
+///
+/// Returns how far the redirect reached, or `None` when it did not apply.
+/// The caller holds [`SharedRedirect::lock_changes`].
+///
+/// # Errors
+///
+/// The record of an earlier redirect could not be read. Nothing changed; a
+/// retryable error defers the redirect, and any other cancels it.
+pub(crate) async fn redirect_through<P, A>(
+    redirect: Arc<SharedRedirect>,
+    host: Host,
+    plan: P,
+    apply: A,
+) -> Result<Option<RedirectCoverage>, RedirectError>
 where
     P: FnOnce(Option<&str>) -> Option<String> + Send + 'static,
     A: FnOnce(&str) -> Option<AppliedRedirect> + Send + 'static,
 {
-    let _changes = redirect.lock_changes().await;
     let job = Arc::clone(&redirect);
     let undo_redirect = Arc::clone(&redirect);
     let undo_host = host.clone();
@@ -124,30 +150,38 @@ where
             match reader.load_record() {
                 Ok(Some(prior)) => {
                     if !job.claim_snapshot(&prior, true) {
-                        return;
+                        return Ok(None);
                     }
+                    warn!("recovered saved DNS state from previous unclean shutdown");
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    warn!(%error,"cannot recover previous DNS before redirect");
                     if error.is_retryable() {
                         job.defer_extension();
                     } else {
                         job.cancel_pending();
                     }
-                    return;
+                    return Err(error);
                 }
             }
         }
-        extend_now(&job, persist, plan, apply, undo);
+        Ok(extend_now(&job, persist, plan, apply, undo))
     })
-    .await;
+    .await
+    .unwrap_or(Ok(None))
 }
 
-/// The blocking half of [`extend_to_new_adapters`]. `persist` makes a
-/// snapshot durable, and `undo` restores and settles a failed first redirect;
-/// it runs under the OS gate this already holds.
-fn extend_now<S, P, A, U>(redirect: &SharedRedirect, mut persist: S, plan: P, apply: A, undo: U)
+/// The blocking half of [`redirect_through`]. `persist` makes a snapshot
+/// durable, and `undo` restores and settles a failed first redirect; it runs
+/// under the OS gate this already holds. Returns how far the redirect
+/// reached, or `None` when it did not apply.
+fn extend_now<S, P, A, U>(
+    redirect: &SharedRedirect,
+    mut persist: S,
+    plan: P,
+    apply: A,
+    undo: U,
+) -> Option<RedirectCoverage>
 where
     S: FnMut(&str) -> Result<(), StoreError>,
     P: FnOnce(Option<&str>) -> Option<String>,
@@ -158,16 +192,16 @@ where
     let prior = redirect.snapshot();
     let first = prior.is_none();
     if first && !redirect.wanted() {
-        return;
+        return None;
     }
     let Some(planned) = plan(prior.as_deref()) else {
         defer_extension(redirect, "adapter DNS could not be captured");
-        return;
+        return None;
     };
     // Claim before persisting so a concurrent stop either prevents the write
     // or waits for this job and restores what it changed.
     if first && !redirect.claim(&planned) {
-        return;
+        return None;
     }
     let changed = prior.as_deref() != Some(&planned);
     if changed || redirect.needs_commit() {
@@ -177,7 +211,7 @@ where
                 redirect.release();
             }
             defer_extension(redirect, "adapter DNS could not be persisted");
-            return;
+            return None;
         }
         if !first {
             redirect.record(planned.clone());
@@ -192,7 +226,7 @@ where
             );
         }
         defer_extension(redirect, "the redirect could not be applied");
-        return;
+        return None;
     };
     redirect.settle(applied.coverage);
     if applied.coverage == RedirectCoverage::Partial {
@@ -210,6 +244,7 @@ where
     } else if changed {
         info!("dns redirect extended to adapters added since it was applied");
     }
+    Some(applied.coverage)
 }
 
 /// Defers an extension that did not finish, logging the first failure in a

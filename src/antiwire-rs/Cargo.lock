@@ -217,34 +217,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "antiwire-dns-os"
-version = "0.1.2-beta.4"
-dependencies = [
- "antiwire-secrets",
- "antiwire-system-program",
- "ipconfig",
- "libc",
- "serde",
- "serde_json",
- "tempfile",
- "tracing",
- "windows 0.62.2",
-]
-
-[[package]]
 name = "antiwire-dns-redirect"
 version = "0.1.2-beta.4"
 dependencies = [
- "antiwire-dns-os",
  "antiwire-secrets",
  "antiwire-store",
+ "antiwire-system-program",
  "antiwire-tuning",
+ "ipconfig",
+ "libc",
  "parking_lot",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
+ "windows 0.62.2",
 ]
 
 [[package]]

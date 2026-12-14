@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use antiwire_dns_os::RedirectCoverage;
+use crate::os::RedirectCoverage;
 use antiwire_tuning::DNS_REDIRECT_EXTENSION_RETRY;
 use parking_lot::Mutex;
 
@@ -76,12 +76,14 @@ impl SharedRedirect {
         self.state.lock().record(snapshot, false);
     }
 
-    pub(crate) fn inherit(&self, snapshot: String) {
-        self.state.lock().record(snapshot, true);
-    }
-
     pub(crate) fn needs_commit(&self) -> bool {
         self.state.lock().needs_commit
+    }
+
+    /// Makes the next plan be persisted even when it is unchanged, as a start
+    /// does: it commits the redirect it is about to make.
+    pub(crate) fn require_commit(&self) {
+        self.state.lock().needs_commit = true;
     }
 
     /// Records that no redirect is left in place.

@@ -7,7 +7,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::{AppliedRedirect, RedirectCoverage};
+#[cfg(target_os = "macos")]
+use crate::os::AppliedRedirect;
+use crate::os::RedirectCoverage;
 
 /// How long a resolver tool may run before it is stopped.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -20,6 +22,7 @@ struct NetworkServiceDns {
     servers: Vec<String>,
 }
 
+#[cfg(target_os = "macos")]
 pub fn capture_state() -> Option<String> {
     capture_services(network_services()?, dns_servers)
 }
@@ -46,6 +49,7 @@ fn capture_services(
 
 /// Points each enabled service `plan` records, and no other, at loopback.
 /// Returns whether every one it tried changed, or `None` when none did.
+#[cfg(target_os = "macos")]
 fn redirect_planned(redirect_v6: bool, plan: &str) -> Option<RedirectCoverage> {
     redirect_services(redirect_v6, plan, network_services, set_dns_servers)
 }
@@ -96,15 +100,17 @@ fn redirect_services(
 }
 
 /// The snapshot to persist before [`apply_redirect`] changes anything.
+#[cfg(target_os = "macos")]
 pub fn plan_redirect(_redirect_v6: bool, prior_saved_json: &str) -> Option<String> {
-    crate::common::plan_redirect(prior_saved_json, capture_state, add_new_services)
+    crate::os::common::plan_redirect(prior_saved_json, capture_state, add_new_services)
 }
 
 /// Redirects the services `plan` records, and only those, to loopback.
 /// Returns the snapshot restore must reverse, which is `plan`, and whether
 /// every service it tried changed.
+#[cfg(target_os = "macos")]
 pub fn apply_redirect(redirect_v6: bool, plan: &str) -> Option<AppliedRedirect> {
-    crate::common::apply_redirect(redirect_v6, plan, redirect_planned, flush_cache)
+    crate::os::common::apply_redirect(redirect_v6, plan, redirect_planned, flush_cache)
 }
 
 /// `prior` with the services in `current` it does not describe, for a
@@ -143,6 +149,7 @@ fn add_new_services(prior: &str, current: &str) -> String {
     serde_json::to_string(&merged).unwrap_or_else(|_| prior.to_owned())
 }
 
+#[cfg(target_os = "macos")]
 pub fn valid_snapshot(snapshot: &str) -> bool {
     serde_json::from_str::<Vec<NetworkServiceDns>>(snapshot).is_ok_and(|entries| {
         entries.iter().all(|e| {
@@ -238,6 +245,7 @@ fn run(program: &str, args: &[&str]) -> io::Result<Output> {
 
 /// dscacheutil(1) drops the directory service cache, and `SIGHUP` makes
 /// mDNSResponder(8) drop its own. A failed flush leaves entries to expire.
+#[cfg(target_os = "macos")]
 pub fn flush_cache() {
     for (program, args) in [
         ("dscacheutil", &["-flushcache"][..]),
@@ -251,6 +259,7 @@ pub fn flush_cache() {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn network_services() -> Option<Vec<String>> {
     list_network_services(false)
 }

@@ -15,7 +15,6 @@ members = [
     "crates/antiwire-policy",
     "crates/antiwire-enforce",
     "crates/antiwire-dns",
-    "crates/antiwire-dns-os",
     "crates/antiwire-dns-redirect",
     "crates/antiwire-flow",
     "crates/antiwire-platform",
@@ -55,7 +54,6 @@ antiwire-lookup = { path = "crates/antiwire-lookup" }
 antiwire-policy = { path = "crates/antiwire-policy" }
 antiwire-enforce = { path = "crates/antiwire-enforce" }
 antiwire-dns = { path = "crates/antiwire-dns" }
-antiwire-dns-os = { path = "crates/antiwire-dns-os" }
 antiwire-dns-redirect = { path = "crates/antiwire-dns-redirect" }
 antiwire-flow = { path = "crates/antiwire-flow" }
 antiwire-platform = { path = "crates/antiwire-platform" }

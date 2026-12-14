@@ -14,16 +14,45 @@ workspace = true
 [features]
 # Lets other crates' tests set up a redirect without changing the host's DNS.
 test-support = []
+# Exposes the raw OS calls to this crate's elevated tests, which change the host's DNS.
+live-tests = []
+
+[[test]]
+name = "live_redirect"
+required-features = ["live-tests"]
+
+[[test]]
+name = "windows_dns_redirect"
+required-features = ["live-tests"]
 
 [dependencies]
-antiwire-dns-os = { workspace = true }
+antiwire-secrets = { workspace = true }
 antiwire-store = { workspace = true }
+antiwire-system-program = { workspace = true }
 antiwire-tuning = { workspace = true }
 parking_lot = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+ipconfig = "0.3"
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [dev-dependencies]
 antiwire-secrets = { workspace = true, features = ["test-support"] }

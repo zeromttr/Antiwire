@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use antiwire_dns_os::AppliedRedirect;
-use antiwire_dns_os::backend as os;
+use crate::os::AppliedRedirect;
+use crate::os::backend as os;
 
 /// Drops answers the OS resolver cached, as when they may have been filtered
 /// under a policy that has since changed.

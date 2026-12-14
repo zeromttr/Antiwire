@@ -1,7 +1,7 @@
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use antiwire_dns_os::{AppliedRedirect, RedirectCoverage};
+use crate::os::{AppliedRedirect, RedirectCoverage};
 use antiwire_store::StoreError;
 use antiwire_tuning::DNS_REDIRECT_EXTENSION_RETRY;
 

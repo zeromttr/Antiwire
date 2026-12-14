@@ -34,7 +34,7 @@ use super::state::{
     AF_IPV4, AF_IPV6, AdapterDnsEntry, canonicalize_dns_server, fallback_servers,
     parse_restore_snapshot, serialize_entries,
 };
-use crate::{AppliedRedirect, RedirectCoverage};
+use crate::os::{AppliedRedirect, RedirectCoverage};
 
 const LOOPBACK_V4: &str = "127.0.0.1";
 const LOOPBACK_V6: &str = "::1";
@@ -68,6 +68,7 @@ type EntryKey = (String, i32);
 
 /// Every up adapter's DNS, for both families. A family whose static or
 /// automatic mode cannot be read is left out: there is no original to record.
+#[cfg(feature = "live-tests")]
 pub fn capture_state() -> String {
     let mut entries = Vec::new();
     for adapter in adapters(/* require_up */ true) {
@@ -611,6 +612,7 @@ impl Restorable {
     }
 }
 
+#[cfg(feature = "live-tests")]
 fn snapshot_adapter(adapter: &AdapterInfo) -> Vec<AdapterDnsEntry> {
     [AF_IPV4, AF_IPV6]
         .into_iter()

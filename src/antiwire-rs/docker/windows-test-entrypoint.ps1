@@ -128,10 +128,12 @@ function Invoke-LiveDaemon {
     Invoke-Checked "antiwire-flow live byte pipeline" (@(
         "test", "-p", "antiwire-flow", "--test", "live_byte_pipeline", "--") + $LiveFlags)
     # Rewrites adapter DNS, which in a container is the container's own adapter.
-    Invoke-Checked "antiwire-dns-os windows redirect" (@(
-        "test", "-p", "antiwire-dns-os", "--test", "windows_dns_redirect", "--") + $LiveFlags)
+    Invoke-Checked "antiwire-dns-redirect windows redirect" (@(
+        "test", "-p", "antiwire-dns-redirect", "--test", "windows_dns_redirect",
+        "--features", "live-tests", "--") + $LiveFlags)
     Invoke-Checked "antiwire-dns-redirect live redirect" (@(
-        "test", "-p", "antiwire-dns-redirect", "--test", "live_redirect", "--") + $LiveFlags)
+        "test", "-p", "antiwire-dns-redirect", "--test", "live_redirect",
+        "--features", "live-tests", "--") + $LiveFlags)
 }
 
 function Invoke-LiveNetmet {

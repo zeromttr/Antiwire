@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
-use crate::{AppliedRedirect, RedirectCoverage};
+use crate::os::{AppliedRedirect, RedirectCoverage};
 
 const RESOLV_CONF: &str = "/etc/resolv.conf";
 
@@ -30,6 +30,7 @@ struct ResolverState {
 /// Returns `None` on any read failure instead of an empty-contents snapshot:
 /// restoring that would truncate `/etc/resolv.conf`, and a snapshot must never
 /// claim to be valid when it was not actually captured.
+#[cfg(all(target_os = "linux", feature = "live-tests"))]
 pub fn capture_state() -> Option<String> {
     capture_file(Path::new(RESOLV_CONF))
 }
@@ -65,6 +66,7 @@ fn write_redirect(redirect_v6: bool) -> bool {
 /// A file that no longer holds the redirect was rewritten since, as `NetworkManager` and
 /// `dhclient` do when the host joins another network. What it holds now is the original
 /// to put back, and the prior snapshot names resolvers of a network the host has left.
+#[cfg(target_os = "linux")]
 pub fn plan_redirect(_redirect_v6: bool, prior_saved_json: &str) -> Option<String> {
     plan_file(Path::new(RESOLV_CONF), prior_saved_json)
 }
@@ -90,7 +92,7 @@ pub fn apply_redirect(redirect_v6: bool, plan: &str) -> Option<AppliedRedirect> 
         warn!("Linux resolver redirect plan is invalid; resolv.conf left unchanged");
         return None;
     }
-    crate::common::apply_redirect(
+    crate::os::common::apply_redirect(
         redirect_v6,
         plan,
         |redirect_v6, _plan| write_redirect(redirect_v6).then_some(RedirectCoverage::Complete),
@@ -103,6 +105,7 @@ pub fn valid_snapshot(snapshot: &str) -> bool {
         .is_ok_and(|state| !holds_redirect(&state.contents))
 }
 
+#[cfg(target_os = "linux")]
 pub fn restore(saved_state_json: &str) -> bool {
     restore_file(Path::new(RESOLV_CONF), saved_state_json)
 }

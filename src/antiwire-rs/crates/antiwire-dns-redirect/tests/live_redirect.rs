@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use antiwire_dns_os::backend::{capture_state, is_elevated, restore};
+use antiwire_dns_redirect::live_tests::{capture_state, is_elevated, restore};
 use antiwire_dns_redirect::{DnsRedirect, RedirectOutcome};
 use antiwire_secrets::UnixSecureFileKeyProvider;
 use antiwire_store::Store;

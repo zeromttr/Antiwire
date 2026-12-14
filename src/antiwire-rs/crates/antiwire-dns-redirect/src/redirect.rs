@@ -4,16 +4,16 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use antiwire_dns_os::RedirectCoverage;
+use crate::os::RedirectCoverage;
 use antiwire_store::Store;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::RedirectError;
 use crate::backend::RedirectBackend;
 use crate::blocking::{blocking_os, run_off_runtime};
-use crate::extend::RedirectExtender;
+use crate::extend::{RedirectExtender, redirect_through};
 use crate::host::Host;
-use crate::restore::{load_outstanding, restore_redirect};
+use crate::restore::{load_outstanding_off_runtime, restore_redirect};
 use crate::restore_retry::RestoreRetry;
 use crate::state::SharedRedirect;
 
@@ -125,51 +125,40 @@ impl DnsRedirect {
     /// redirect could not be read. A transient failure schedules another read before any capture.
     pub async fn redirect(&mut self, ipv6: bool) -> Result<RedirectOutcome, RedirectError> {
         self.stop_restoring().await;
-        let recovered = self.host.load_record();
-        self.unread_record = recovered.is_err();
-        let recovered = recovered.inspect_err(|error| {
-            if self.can_redirect() && error.is_retryable() {
-                self.shared.want();
-                self.shared.defer_extension();
-            }
-        })?;
-        if recovered.is_some() && !self.shared.applied() {
-            warn!("recovered saved DNS state from previous unclean shutdown");
-        }
-        let outcome = if self.can_redirect() {
-            match self.redirect_os_dns(ipv6, recovered.as_deref()).await {
-                Some(RedirectCoverage::Complete) => RedirectOutcome::Complete,
-                Some(RedirectCoverage::Partial) => RedirectOutcome::Partial,
-                None => RedirectOutcome::Failed,
-            }
-        } else {
-            warn!("DNS resolver started but OS DNS not redirected — run elevated");
-            RedirectOutcome::NotPermitted
-        };
-        if let Some(recovered) = recovered
-            && !self.shared.applied()
-        {
+        if !self.can_redirect() {
             // A prior run may still have adapters pointing at loopback.
-            self.shared.inherit(recovered);
+            let recovered = load_outstanding_off_runtime(&self.shared, &self.host).await;
+            self.unread_record = recovered.is_err();
+            recovered?;
+            warn!("DNS resolver started but OS DNS not redirected — run elevated");
+            return Ok(RedirectOutcome::NotPermitted);
         }
-        Ok(outcome)
+        let coverage = self.redirect_os_dns(ipv6).await;
+        self.unread_record = coverage.is_err();
+        Ok(match coverage? {
+            Some(RedirectCoverage::Complete) => RedirectOutcome::Complete,
+            Some(RedirectCoverage::Partial) => RedirectOutcome::Partial,
+            None => RedirectOutcome::Failed,
+        })
     }
 
     /// Points adapter DNS at the loopback listener, returning how much of it
     /// was, or `None` when none was.
     ///
-    /// `recovered` is a snapshot an earlier run left recorded, to reuse.
-    async fn redirect_os_dns(
-        &mut self,
-        ipv6: bool,
-        recovered: Option<&str>,
-    ) -> Option<RedirectCoverage> {
-        let recovering = recovered.is_some();
+    /// A start is a redirect that is wanted and must be committed: it goes
+    /// through the same blocking job as an extension
+    /// ([`redirect_through`]), which reuses a snapshot an earlier run left
+    /// recorded, persists the plan before any adapter changes, and undoes a
+    /// first redirect that fails. What it could not do is left wanted or
+    /// deferred, for the [`RedirectExtender`] to retry.
+    async fn redirect_os_dns(&self, ipv6: bool) -> Result<Option<RedirectCoverage>, RedirectError> {
         let redirect = Arc::clone(&self.shared);
         let _changes = redirect.lock_changes().await;
         // A redirect the previous stack was still waiting to make is this
         // start's to make now.
         redirect.cancel_pending();
+        redirect.want();
+        redirect.require_commit();
         // IPv6 is redirected only when [::1]:53 is actually being served.
         // Pointing adapters at a socket nothing is listening on would turn
         // an IPv6 DNS leak into an IPv6 DNS outage.
@@ -179,82 +168,13 @@ impl DnsRedirect {
                  and will not be filtered"
             );
         }
-
-        // The originals of every adapter this start may change must be on disk
-        // before any of them changes: a crash in between would otherwise
-        // leave adapters on loopback with nothing to restore. So the plan is
-        // captured, persisted, and then applied as it stands; an adapter
-        // that appears after the plan is left for the extender.
-        let durable = self.persist_redirect_plan(ipv6, recovered).await;
-
-        // Redirect what the plan records. The plan is recorded first, in the
-        // same job, so a stop reverses whatever the write changes even if it
-        // fails partway or never reports back, and a start cancelled mid-call
-        // still leaves the redirect for `Drop` to find and restore.
-        let redirected = if let Some(plan) = durable.clone() {
-            let job = Arc::clone(&redirect);
-            let host = self.host.clone();
-            blocking_os(move || {
-                let _os = job.lock_os();
-                // Boot recovery restores the recorded plan after an unclean
-                // shutdown, so it is armed before the adapters it covers
-                // change.
-                host.arm_boot_recovery();
-                job.record(plan.clone());
-                let applied = (host.backend.apply)(ipv6, &plan)?;
-                if applied.snapshot != plan {
-                    job.record(applied.snapshot.clone());
-                }
-                Some(applied)
-            })
-            .await
-            .flatten()
-        } else {
-            None
-        };
-
-        let coverage = redirected.as_ref().map(|applied| applied.coverage);
-        if let Some(applied) = &redirected {
-            // What was redirected is the plan, less only legacy entries whose
-            // adapter went away, so the plan on disk already covers it if this
-            // write fails.
-            if durable.as_ref() != Some(&applied.snapshot)
-                && let Err(error) = self.host.save_record(&applied.snapshot)
-            {
-                warn!(%error, "failed to persist the final dns redirect state");
-            }
-        }
-
-        if coverage.is_none() && durable.is_some() && !recovering {
-            // The write failed, but it may have changed some adapters first,
-            // as a script stopped at its timeout can. Restoring the plan puts
-            // back whatever it changed, then settles the redirect and clears
-            // the snapshot on disk. A restore that cannot be confirmed leaves
-            // the redirect owed to the stop, like any other.
-            if let Err(error) = self.restore_off_runtime().await
-                && error.is_retryable()
-            {
-                warn!(
-                    "a failed DNS redirect could not be confirmed undone; adapter DNS will be restored when the resolver stops"
-                );
-            }
-        }
-
-        if !self.shared.applied() {
-            // Nothing is redirected, as when the resolver starts at boot
-            // before any adapter is up. The extender makes the redirect once
-            // there is an adapter to redirect: on the transition that brings
-            // one, or on a retry.
-            self.shared.want();
-            self.shared.defer_extension();
-        } else if coverage != Some(RedirectCoverage::Complete) {
-            // Adapters the plan could not cover, adapters the redirect did not
-            // reach, and a redirect that is owed but did not apply, are
-            // retried by the extender without waiting for the network to
-            // change.
-            self.shared.defer_extension();
-        }
-
+        let coverage = redirect_through(
+            Arc::clone(&redirect),
+            self.host.clone(),
+            self.host.planner(ipv6),
+            self.host.applier(ipv6),
+        )
+        .await?;
         match coverage {
             Some(RedirectCoverage::Complete) if ipv6 => {
                 info!("OS DNS redirected to 127.0.0.1 and ::1 on all changed devices");
@@ -272,27 +192,7 @@ impl DnsRedirect {
                 warn!("failed to redirect OS DNS to loopback stub; retrying in the background");
             }
         }
-        coverage
-    }
-
-    /// Captures the redirect plan, `recovered` plus the originals of any
-    /// adapter it does not cover, and persists it. Returns the plan now on
-    /// disk.
-    ///
-    /// If the plan cannot be captured or committed, the old record is still
-    /// owed a restore. Applying it could overwrite a newer VPN setting.
-    async fn persist_redirect_plan(&self, ipv6: bool, recovered: Option<&str>) -> Option<String> {
-        let prior = recovered.map(str::to_owned);
-        let plan_redirect = self.host.backend.plan;
-        let planned = blocking_os(move || plan_redirect(ipv6, prior.as_deref()))
-            .await
-            .flatten();
-        let plan = planned?;
-        if let Err(error) = self.host.save_record(&plan) {
-            error!(%error, "could not persist adapter DNS before redirecting");
-            return None;
-        }
-        Some(plan)
+        Ok(coverage)
     }
 
     /// What extends this redirect to adapters that come up later, and retries
@@ -332,7 +232,7 @@ impl DnsRedirect {
         let redirect = Arc::clone(&self.shared);
         let _changes = redirect.lock_changes().await;
         if self.unread_record {
-            load_outstanding(&redirect, &self.host)?;
+            load_outstanding_off_runtime(&redirect, &self.host).await?;
             self.unread_record = false;
         }
         if !redirect.applied() {

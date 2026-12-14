@@ -1,8 +1,8 @@
 //! Elevated Windows integration test for DNS redirect lifecycle.
 #![cfg(windows)]
 
-use antiwire_dns_os::AppliedRedirect;
-use antiwire_dns_os::windows::{
+use antiwire_dns_redirect::AppliedRedirect;
+use antiwire_dns_redirect::live_tests::{
     apply_redirect, capture_state, is_elevated, plan_redirect, restore,
 };
 

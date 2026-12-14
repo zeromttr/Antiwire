@@ -45,7 +45,8 @@ case "$SUITE:$platform" in
     run "antiwire-enforce live firewall" -p antiwire-enforce --test live_firewall -- "${FLAGS[@]}"
     run "antiwire-enforce shutdown" -p antiwire-enforce --lib -- firew::shutdown_tests "${FLAGS[@]}"
     run "antiwire-capture live capture" -p antiwire-capture --test live_capture -- "${FLAGS[@]}"
-    run "antiwire-dns-redirect live redirect" -p antiwire-dns-redirect --test live_redirect -- "${FLAGS[@]}"
+    run "antiwire-dns-redirect live redirect" -p antiwire-dns-redirect --test live_redirect \
+      --features live-tests -- "${FLAGS[@]}"
     ;;
   netmet:Linux)
     bash ./scripts/ci-install-ebpf-deps.sh

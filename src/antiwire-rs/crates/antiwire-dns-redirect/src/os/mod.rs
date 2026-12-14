@@ -1,27 +1,27 @@
-//! OS DNS resolver backends — Linux, macOS and Windows capture/redirect/restore.
+//! The per-OS calls a redirect is made of: per-adapter settings on Windows,
+//! network services on macOS, `/etc/resolv.conf` on Linux.
 //!
-//! Prefer [`backend`] for the active platform. Named platform modules are
-//! cfg-gated to their OS (plus `cfg(test)` so unit tests still compile
-//! cross-platform). Windows-only boot-heal callers use [`windows`] directly.
+//! [`backend`] is the active platform's. Named platform modules are cfg-gated
+//! to their OS, plus `cfg(test)` so their unit tests run everywhere.
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-compile_error!("antiwire-dns-os only supports Windows, Linux, and macOS");
+compile_error!("antiwire-dns-redirect only supports Windows, Linux, and macOS");
 
 #[cfg(any(unix, test))]
 mod common;
-pub mod redirect_journal;
+pub(crate) mod redirect_journal;
 
 #[cfg(any(target_os = "linux", test))]
-pub mod linux;
+pub(crate) mod linux;
 
 #[cfg(any(target_os = "macos", test))]
-pub mod macos;
+pub(crate) mod macos;
 
 #[cfg(windows)]
-pub mod windows;
+pub(crate) mod windows;
 
 #[cfg(windows)]
-pub use windows as backend;
+pub(crate) use windows as backend;
 
 /// Only Windows registers a boot task to restore DNS. Linux and macOS have
 /// nothing to arm or disarm, so their backends offer these as no-ops and
@@ -36,28 +36,32 @@ mod no_boot_heal {
 }
 
 #[cfg(target_os = "linux")]
-pub mod backend {
-    pub use crate::linux::{
-        apply_redirect, capture_state, flush_cache, plan_redirect, restore, valid_snapshot,
+pub(crate) mod backend {
+    #[cfg(feature = "live-tests")]
+    pub use crate::os::linux::capture_state;
+    pub use crate::os::linux::{
+        apply_redirect, flush_cache, plan_redirect, restore, valid_snapshot,
     };
-    pub use crate::no_boot_heal::{register_boot_heal, unregister_boot_heal};
+    pub use crate::os::no_boot_heal::{register_boot_heal, unregister_boot_heal};
 
     #[must_use]
     pub fn is_elevated() -> bool {
-        crate::is_elevated()
+        crate::os::is_elevated()
     }
 }
 
 #[cfg(target_os = "macos")]
-pub mod backend {
-    pub use crate::macos::{
-        apply_redirect, capture_state, flush_cache, plan_redirect, restore, valid_snapshot,
+pub(crate) mod backend {
+    #[cfg(feature = "live-tests")]
+    pub use crate::os::macos::capture_state;
+    pub use crate::os::macos::{
+        apply_redirect, flush_cache, plan_redirect, restore, valid_snapshot,
     };
-    pub use crate::no_boot_heal::{register_boot_heal, unregister_boot_heal};
+    pub use crate::os::no_boot_heal::{register_boot_heal, unregister_boot_heal};
 
     #[must_use]
     pub fn is_elevated() -> bool {
-        crate::is_elevated()
+        crate::os::is_elevated()
     }
 }
 
@@ -85,18 +89,13 @@ pub enum RedirectCoverage {
 
 impl AppliedRedirect {
     /// A redirect that reached every adapter it tried.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn complete(snapshot: impl Into<String>) -> Self {
         Self {
             snapshot: snapshot.into(),
             coverage: RedirectCoverage::Complete,
         }
-    }
-
-    /// Whether the redirect reached every adapter it tried.
-    #[must_use]
-    pub fn is_complete(&self) -> bool {
-        self.coverage == RedirectCoverage::Complete
     }
 }
 

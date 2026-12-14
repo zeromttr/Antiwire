@@ -4,7 +4,7 @@
 //! pattern macOS uses. Linux plans its single resolver file itself and shares
 //! only [`apply_redirect`]; Windows keeps its own per-adapter merge logic.
 
-use crate::{AppliedRedirect, RedirectCoverage};
+use crate::os::{AppliedRedirect, RedirectCoverage};
 
 /// The snapshot a redirect must be able to reverse, captured before anything
 /// changes. The caller persists it, then calls [`apply_redirect`].
@@ -54,7 +54,7 @@ pub(crate) fn apply_redirect(
 #[cfg(test)]
 mod tests {
     use super::{apply_redirect, plan_redirect};
-    use crate::{AppliedRedirect, RedirectCoverage};
+    use crate::os::{AppliedRedirect, RedirectCoverage};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[expect(
@@ -97,14 +97,13 @@ mod tests {
         .expect("some adapters were redirected");
         assert_eq!(applied.snapshot, "plan");
         assert_eq!(applied.coverage, RedirectCoverage::Partial);
-        assert!(!applied.is_complete());
         assert!(
             flushed.load(Ordering::SeqCst),
             "the adapters that did change are flushed"
         );
 
         let applied = apply_redirect(false, "plan", all, || {}).expect("redirected");
-        assert!(applied.is_complete());
+        assert_eq!(applied.coverage, RedirectCoverage::Complete);
     }
 
     fn keep_prior(prior: &str, _current: &str) -> String {
