@@ -119,6 +119,7 @@ pub(crate) fn synthetic_soa(zone: Name, negative_ttl: u32) -> Record {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::BLOCK_EXAMPLE;
     use hickory_proto::op::{MessageType, OpCode, Query};
     use hickory_proto::rr::RecordType;
 
@@ -130,7 +131,7 @@ mod tests {
     use crate::service::testing::respond;
     use crate::settings::DnsConfig;
     use crate::{DnsError, Result};
-    use antiwire_policy::{DomainBlockSource, DomainDecision, PolicyEngine, RuleEngine, Verdict};
+    use antiwire_policy::{PolicyEngine, RuleEngine};
 
     fn build_query_message(name: &str, qtype: RecordType) -> Result<Message> {
         let fqdn = hickory_proto::rr::Name::from_ascii(format!("{name}."))
@@ -154,17 +155,6 @@ mod tests {
     {
         let query = build_query_message(name, qtype)?;
         forward(stub, &query).await
-    }
-
-    struct BlockPolicy;
-
-    impl PolicyEngine for BlockPolicy {
-        fn evaluate_domain_with_source(&self, domain: &str) -> Option<DomainDecision> {
-            (domain == "blocked.example").then_some(DomainDecision {
-                verdict: Verdict::Block,
-                source: Some(DomainBlockSource::DnsRule),
-            })
-        }
     }
 
     #[derive(Default)]
@@ -196,7 +186,7 @@ mod tests {
     #[tokio::test]
     async fn blocked_domain_records_its_sinkhole_without_a_process_hint() {
         let stub = QueryEngine::new(
-            BlockPolicy,
+            BLOCK_EXAMPLE,
             DnsConfig {
                 block_mode: crate::block::BlockResponseMode::Sinkhole,
                 upstreams: vec!["127.0.0.1:1".to_owned()],
@@ -223,7 +213,7 @@ mod tests {
     #[tokio::test]
     async fn blocked_domain_returns_sinkhole_without_upstream() {
         let stub = QueryEngine::new(
-            BlockPolicy,
+            BLOCK_EXAMPLE,
             DnsConfig {
                 block_mode: crate::block::BlockResponseMode::Sinkhole,
                 upstreams: vec!["127.0.0.1:1".to_owned()],

@@ -154,11 +154,7 @@ mod tests {
     }
 
     fn a_record(name: &str, ip: Ipv4Addr) -> Record {
-        Record::from_rdata(
-            Name::from_ascii(name).expect("name"),
-            60,
-            RData::A(rdata::A(ip)),
-        )
+        crate::test_support::a_record(name, 60, ip)
     }
 
     fn cname_record(name: &str, target: &str) -> Record {

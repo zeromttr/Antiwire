@@ -493,26 +493,11 @@ mod tests {
         let first_seen = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_100).unwrap();
         let existing = StoredDecision {
-            domain: "ads.example".to_owned(),
             model: "old".to_owned(),
-            rating_advertising: 0.1,
-            rating_tracking: 0.1,
-            rating_telemetry: 0.1,
-            rating_analytics: 0.1,
-            rating_malicious: 0.1,
-            rating_fraud: 0.1,
-            rating_cryptomining: 0.1,
-            rating_tunnel: 0.1,
-            verdict: String::new(),
             top_category: String::new(),
-            top_score: 0.1,
-            rating_newly_registered: 0.0,
-            rating_registry_hold: 0.0,
-            rating_hidden_registrant: 0.0,
-            rating_abusive_registrar: 0.0,
-            scan_tier: "basic".to_owned(),
             first_seen,
             updated_at: first_seen,
+            ..classified("ads.example", 0.1, "")
         };
         let assessment = antiwire_ai::DomainAssessment {
             domain: "ADS.EXAMPLE.".to_owned(),
@@ -583,33 +568,19 @@ mod tests {
     }
 
     #[test]
-    fn proactive_block_category_blocks() {
-        let policy = policy_with(AiDecisionMode::Proactive, true);
+    fn malicious_scores_follow_mode_and_action() {
         let scores = CategoryScores::new([0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.1, 0.1]);
-        let eval = AiEvaluation::evaluate(&scores, &policy);
-        assert_eq!(eval.outcome, AiOutcome::Block);
-        assert_eq!(eval.top_category, "malicious");
-        assert!(eval.should_block());
+        for (mode, block, outcome) in [
+            (AiDecisionMode::Proactive, true, AiOutcome::Block),
+            (AiDecisionMode::Proactive, false, AiOutcome::Record),
+            (AiDecisionMode::Retroactive, true, AiOutcome::Block),
+        ] {
+            let eval = AiEvaluation::evaluate(&scores, &policy_with(mode, block));
+            assert_eq!(eval.outcome, outcome);
+            assert_eq!(eval.top_category, "malicious");
+            assert_eq!(eval.should_block(), block);
+        }
     }
-
-    #[test]
-    fn record_only_category_never_blocks() {
-        let policy = policy_with(AiDecisionMode::Proactive, false);
-        let scores = CategoryScores::new([0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.1, 0.1]);
-        let eval = AiEvaluation::evaluate(&scores, &policy);
-        assert_eq!(eval.outcome, AiOutcome::Record);
-        assert!(!eval.should_block());
-    }
-
-    #[test]
-    fn retroactive_block_category_blocks_on_the_saved_score() {
-        let policy = policy_with(AiDecisionMode::Retroactive, true);
-        let scores = CategoryScores::new([0.1, 0.1, 0.1, 0.1, 0.95, 0.1, 0.1, 0.1]);
-        let eval = AiEvaluation::evaluate(&scores, &policy);
-        assert_eq!(eval.outcome, AiOutcome::Block);
-        assert!(eval.should_block());
-    }
-
     #[test]
     fn negative_classification_is_allow_but_counts_as_decision() {
         let policy = policy_with(AiDecisionMode::Proactive, true);
@@ -642,26 +613,10 @@ mod tests {
         // the stored scores must be re-evaluated, not trusted.
         let policy = policy_with(AiDecisionMode::Proactive, false);
         let stored = StoredDecision {
-            domain: "evil.example".to_owned(),
             model: "jev-latest".to_owned(),
-            rating_advertising: 0.1,
-            rating_tracking: 0.1,
-            rating_telemetry: 0.1,
-            rating_analytics: 0.1,
-            rating_malicious: 0.95,
-            rating_fraud: 0.1,
-            rating_cryptomining: 0.1,
-            rating_tunnel: 0.1,
-            verdict: "block".to_owned(),
-            top_category: "malicious".to_owned(),
-            top_score: 0.95,
-            rating_newly_registered: 0.0,
-            rating_registry_hold: 0.0,
-            rating_hidden_registrant: 0.0,
-            rating_abusive_registrar: 0.0,
-            scan_tier: "basic".to_owned(),
             first_seen: OffsetDateTime::now_utc(),
             updated_at: OffsetDateTime::now_utc(),
+            ..classified("evil.example", 0.95, "block")
         };
         let scores = CategoryScores::from_stored(&stored);
         let eval = AiEvaluation::evaluate(&scores, &policy);
@@ -669,31 +624,7 @@ mod tests {
         assert!(!eval.should_block());
     }
 
-    fn classified(domain: &str, malicious: f64, verdict: &str) -> StoredDecision {
-        let seen = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("timestamp");
-        StoredDecision {
-            domain: domain.to_owned(),
-            model: "test".to_owned(),
-            rating_advertising: 0.1,
-            rating_tracking: 0.1,
-            rating_telemetry: 0.1,
-            rating_analytics: 0.1,
-            rating_malicious: malicious,
-            rating_fraud: 0.1,
-            rating_cryptomining: 0.1,
-            rating_tunnel: 0.1,
-            verdict: verdict.to_owned(),
-            top_category: "malicious".to_owned(),
-            top_score: malicious,
-            rating_newly_registered: 0.0,
-            rating_registry_hold: 0.0,
-            rating_hidden_registrant: 0.0,
-            rating_abusive_registrar: 0.0,
-            scan_tier: "basic".to_owned(),
-            first_seen: seen,
-            updated_at: seen,
-        }
-    }
+    use crate::test_support::classified;
 
     fn blocking_malicious(threshold: i32) -> AiPolicySnapshot {
         let settings = antiwire_store::DaemonSetting {

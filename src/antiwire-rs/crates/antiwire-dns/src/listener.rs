@@ -575,18 +575,10 @@ impl Drop for DnsListener {
 
 #[cfg(test)]
 mod tests {
-    use antiwire_policy::{DomainDecision, PolicyEngine};
+    use crate::test_support::AllowAll;
 
     use super::*;
     use crate::settings::DnsConfig;
-
-    struct AllowAll;
-
-    impl PolicyEngine for AllowAll {
-        fn evaluate_domain_with_source(&self, _: &str) -> Option<DomainDecision> {
-            None
-        }
-    }
 
     /// The server side closes first, so its end of the connection sits in
     /// `TIME_WAIT` on the listening port when the listener is rebound.

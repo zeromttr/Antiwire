@@ -5,11 +5,12 @@
 //! attributed to the client socket. Each query here comes from a freshly bound
 //! UDP socket, as a stub resolver's would, and only the handler call is timed.
 
+use crate::test_support::BlockAll;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use antiwire_policy::{DomainBlockSource, DomainDecision, PolicyEngine, RuleEngine, Verdict};
+use antiwire_policy::{PolicyEngine, RuleEngine};
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
@@ -42,17 +43,6 @@ impl DnsBlockSink for NoopSink {
         _: &[String],
         _: time::OffsetDateTime,
     ) {
-    }
-}
-
-struct BlockAll;
-
-impl PolicyEngine for BlockAll {
-    fn evaluate_domain_with_source(&self, _: &str) -> Option<DomainDecision> {
-        Some(DomainDecision {
-            verdict: Verdict::Block,
-            source: Some(DomainBlockSource::DnsRule),
-        })
     }
 }
 

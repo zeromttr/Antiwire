@@ -24,13 +24,9 @@ use crate::settings::DnsProtocol;
 use crate::upstream::providers;
 
 fn query(id: u16, name: &str) -> Message {
-    let mut query = Message::new(id, MessageType::Query, OpCode::Query);
-    query.metadata.recursion_desired = true;
-    query.add_query(Query::query(
-        Name::from_ascii(name).expect("query name"),
-        RecordType::A,
-    ));
-    query
+    let mut message = crate::test_support::a_query(id, name);
+    message.metadata.recursion_desired = true;
+    message
 }
 
 /// Builds a handle whose tiers are the given UDP servers, in order.
@@ -61,13 +57,7 @@ fn tiers_of(groups: &[(DnsProtocol, &[SocketAddr])]) -> UpstreamDns {
 }
 
 /// A UDP socket that is bound but never answers.
-async fn silent_udp() -> (tokio::net::UdpSocket, SocketAddr) {
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("silent bind");
-    let addr = socket.local_addr().expect("silent address");
-    (socket, addr)
-}
+use crate::test_support::udp_socket as silent_udp;
 
 /// A UDP server that answers only while `responding` is set, and remembers
 /// the last query it received.
@@ -80,10 +70,7 @@ struct SwitchableUdp {
 
 impl SwitchableUdp {
     async fn start(responding: bool) -> Self {
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("switchable bind");
-        let addr = socket.local_addr().expect("switchable address");
+        let (socket, addr) = crate::test_support::udp_socket().await;
         let flag = Arc::new(AtomicBool::new(responding));
         let last_query = Arc::new(parking_lot::Mutex::new(None));
         let task = {
@@ -130,14 +117,7 @@ impl SwitchableUdp {
 }
 
 async fn wait_until(limit: Duration, condition: impl Fn() -> bool) -> bool {
-    let started = Instant::now();
-    while started.elapsed() < limit {
-        if condition() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    condition()
+    crate::test_support::wait_until(limit, Duration::from_millis(20), condition).await
 }
 
 #[test]
@@ -818,17 +798,10 @@ fn endpoint_labels_do_not_expose_custom_paths() {
 async fn single_endpoint_exchange_has_the_forward_deadline() {
     // Keep a real UDP port open but never read or answer. This avoids an
     // immediate ICMP refusal and exercises the single-candidate branch.
-    let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("blackhole bind");
-    let endpoint = blackhole.local_addr().expect("blackhole address");
+    let (blackhole, endpoint) = crate::test_support::udp_socket().await;
     let upstream =
         build_upstream_dns(DnsProtocol::Udp, &[endpoint.to_string()]).expect("single upstream");
-    let mut query = Message::new(1, MessageType::Query, OpCode::Query);
-    query.add_query(Query::query(
-        hickory_proto::rr::Name::from_ascii("timeout.test.").expect("query name"),
-        hickory_proto::rr::RecordType::A,
-    ));
+    let query = crate::test_support::a_query(1, "timeout.test.");
 
     let result = tokio::time::timeout(
         DOH_FORWARD_TIMEOUT + Duration::from_secs(1),
@@ -836,22 +809,16 @@ async fn single_endpoint_exchange_has_the_forward_deadline() {
     )
     .await
     .expect("upstream's own deadline must fire");
+    drop(blackhole);
     assert!(result.is_err());
 }
 
 #[tokio::test]
 async fn exchange_honors_a_shorter_caller_budget() {
-    let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("blackhole bind");
-    let endpoint = blackhole.local_addr().expect("blackhole address");
+    let (blackhole, endpoint) = crate::test_support::udp_socket().await;
     let upstream =
         build_upstream_dns(DnsProtocol::Udp, &[endpoint.to_string()]).expect("single upstream");
-    let mut query = Message::new(1, MessageType::Query, OpCode::Query);
-    query.add_query(Query::query(
-        hickory_proto::rr::Name::from_ascii("short-budget.test.").expect("query name"),
-        hickory_proto::rr::RecordType::A,
-    ));
+    let query = crate::test_support::a_query(1, "short-budget.test.");
 
     let started = Instant::now();
     let result = tokio::time::timeout(
@@ -860,6 +827,7 @@ async fn exchange_honors_a_shorter_caller_budget() {
     )
     .await
     .expect("caller budget must fire before the outer wait");
+    drop(blackhole);
     assert!(result.is_err());
     assert!(
         started.elapsed() < Duration::from_millis(400),
@@ -873,10 +841,7 @@ async fn exchange_honors_a_shorter_caller_budget() {
 
 #[tokio::test]
 async fn first_packet_loss_recovers_inside_the_client_deadline() {
-    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let endpoint = socket.local_addr().expect("addr");
+    let (socket, endpoint) = crate::test_support::udp_socket().await;
     let upstream = build_upstream_dns(DnsProtocol::Udp, &[endpoint.to_string()]).expect("upstream");
     let mut query = Message::new(7, MessageType::Query, OpCode::Query);
     query.add_query(Query::query(

@@ -497,7 +497,6 @@ fn synthesize_nxdomain_response(
 
 #[cfg(test)]
 mod tests {
-    use hickory_proto::op::{MessageType, Query};
 
     use super::*;
 
@@ -533,10 +532,8 @@ mod tests {
     }
 
     fn make_query(domain: &str, qtype: RecordType) -> Message {
-        let mut msg = Message::new(0x1234, MessageType::Query, OpCode::Query);
+        let mut msg = crate::test_support::query(0x1234, domain, qtype);
         msg.metadata.recursion_desired = true;
-        let name = Name::from_ascii(domain).expect("valid name");
-        msg.add_query(Query::query(name, qtype));
         msg
     }
 
@@ -794,25 +791,20 @@ mod tests {
 
     #[test]
     fn localhost_resolves_ipv4_and_ipv6() {
-        let q_a = make_query("localhost.", RecordType::A);
-        let resp_a = match_special_use_domain(&q_a, "localhost", RecordType::A).expect("match");
-        assert_eq!(resp_a.metadata.response_code, ResponseCode::NoError);
-        assert!(resp_a.metadata.recursion_desired);
-        assert_eq!(resp_a.answers.len(), 1);
-        assert_eq!(
-            resp_a.answers[0].data,
-            RData::A(rdata::A(Ipv4Addr::LOCALHOST))
-        );
-
-        let q_aaaa = make_query("localhost.", RecordType::AAAA);
-        let resp_aaaa =
-            match_special_use_domain(&q_aaaa, "localhost", RecordType::AAAA).expect("match");
-        assert_eq!(resp_aaaa.metadata.response_code, ResponseCode::NoError);
-        assert_eq!(resp_aaaa.answers.len(), 1);
-        assert_eq!(
-            resp_aaaa.answers[0].data,
-            RData::AAAA(rdata::AAAA(Ipv6Addr::LOCALHOST))
-        );
+        for (kind, expected) in [
+            (RecordType::A, RData::A(rdata::A(Ipv4Addr::LOCALHOST))),
+            (
+                RecordType::AAAA,
+                RData::AAAA(rdata::AAAA(Ipv6Addr::LOCALHOST)),
+            ),
+        ] {
+            let query = make_query("localhost.", kind);
+            let response = match_special_use_domain(&query, "localhost", kind).expect("match");
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.metadata.recursion_desired);
+            assert_eq!(response.answers.len(), 1);
+            assert_eq!(response.answers[0].data, expected);
+        }
     }
 
     #[test]
