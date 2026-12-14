@@ -5,7 +5,9 @@
 use libloading::Library;
 use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr, CString};
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 use std::time::Duration;
 
 const PCAP_ERROR_BUFFER_SIZE: usize = 256;
@@ -170,7 +172,9 @@ pub enum NextPacketResult {
     Timeout,
 }
 
-static PCAP_API: OnceLock<Result<Arc<PcapApi>, String>> = OnceLock::new();
+/// The loaded library, once a load has succeeded. A failure is not kept, so installing
+/// Npcap or libpcap while the daemon runs takes effect at the next capture request.
+static PCAP_API: Mutex<Option<Arc<PcapApi>>> = Mutex::new(None);
 
 fn library_candidates() -> Vec<String> {
     #[cfg(windows)]
@@ -310,7 +314,13 @@ fn load_dependency_libraries(_candidate: &str) -> Result<Vec<Library>, String> {
 }
 
 fn api() -> Result<Arc<PcapApi>, String> {
-    PCAP_API.get_or_init(load_api).clone()
+    let mut api = PCAP_API.lock();
+    if let Some(api) = api.as_ref() {
+        return Ok(Arc::clone(api));
+    }
+    let loaded = load_api()?;
+    *api = Some(Arc::clone(&loaded));
+    Ok(loaded)
 }
 
 fn error_buffer_message(buffer: &[c_char]) -> String {
