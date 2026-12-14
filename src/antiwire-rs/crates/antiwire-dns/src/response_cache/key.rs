@@ -2,7 +2,7 @@
 
 use hickory_proto::op::Message;
 
-use crate::domain_key::DomainKey;
+use smol_str::SmolStr;
 
 /// Query properties that change what a correct answer looks like, and so
 /// must not be shared between cache entries.
@@ -38,11 +38,10 @@ impl QueryFlags {
 
 /// Cache lookup key for a DNS question.
 ///
-/// The domain is stored inline (see [`DomainKey`]), so building, hashing, and
-/// cloning a key never touches the heap for any valid unescaped name.
+/// The domain is normalized by [`crate::domain_key`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CacheKey {
-    pub(crate) domain: DomainKey,
+    pub(crate) domain: SmolStr,
     pub(crate) qtype: hickory_proto::rr::RecordType,
     pub(crate) qclass: u16,
     pub(crate) flags: QueryFlags,
@@ -66,7 +65,7 @@ impl CacheKey {
 
     /// Builds a key from a domain that has already been normalized.
     pub(crate) fn from_normalized_query(
-        domain: DomainKey,
+        domain: SmolStr,
         qtype: hickory_proto::rr::RecordType,
         qclass: u16,
     ) -> Self {

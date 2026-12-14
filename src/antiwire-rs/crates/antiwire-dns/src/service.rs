@@ -246,10 +246,6 @@ where
         Transport::Udp => Scans::HandedOff(&lookups),
         Transport::Tcp => Scans::Here,
     };
-    #[expect(
-        clippy::result_large_err,
-        reason = "the miss keeps its PreparedQuery so upstream never re-parses"
-    )]
     let local = catch_sync_query_panic(query.transport, || {
         answer_locally(engine, &request, questions, context, scans)
     });
@@ -276,10 +272,6 @@ where
 /// `try_handle_parsed_sync` evaluates policy *before* probing the cache, which is what
 /// makes a newly added block rule take effect immediately without any cache
 /// invalidation. That ordering must stay inside the engine.
-#[expect(
-    clippy::result_large_err,
-    reason = "forwards PreparedQuery so a miss keeps the inline cache key without a second parse"
-)]
 pub(crate) fn answer_locally<P>(
     engine: &QueryEngine<P>,
     request: &Message,

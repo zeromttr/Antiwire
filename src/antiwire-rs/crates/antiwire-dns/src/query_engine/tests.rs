@@ -421,14 +421,13 @@ fn edns_options_and_nonstandard_fields_bypass_the_cache() {
 }
 
 #[test]
-fn cache_key_domain_is_built_inline() {
+fn cache_key_domain_is_normalized() {
     let mut request = Message::new(0, MessageType::Query, OpCode::Query);
     request.add_query(Query::query(
         Name::from_ascii("Long-Ish.SubDomain.ExAmPlE.example.").expect("name"),
         RecordType::A,
     ));
     let key = parse_query(&request).expect("parse").cache_key;
-    assert!(!key.domain.spilled(), "no heap for the key");
     assert_eq!(key.domain, "long-ish.subdomain.example.example");
 }
 

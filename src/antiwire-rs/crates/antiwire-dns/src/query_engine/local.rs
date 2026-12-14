@@ -316,10 +316,6 @@ where
     /// A miss hands back the parsed query so [`Self::handle_parsed_miss`] can
     /// finish it without parsing or evaluating policy a second time. `None`
     /// means the query is owed no reply (see `FailFastBudget`).
-    #[expect(
-        clippy::result_large_err,
-        reason = "PreparedQuery carries the inline cache-key domain so a miss can finish without re-parsing; boxing it would heap-allocate on every miss"
-    )]
     pub(crate) fn try_handle_parsed_sync(
         &self,
         request: &Message,

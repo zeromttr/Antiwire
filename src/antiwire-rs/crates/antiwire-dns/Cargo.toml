@@ -36,7 +36,7 @@ parking_lot = { workspace = true }
 psl = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
-smallvec = { workspace = true }
+smol_str = { workspace = true }
 socket2 = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
