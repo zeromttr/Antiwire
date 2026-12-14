@@ -3518,6 +3518,62 @@ fn connection_log_conn_lookup_uses_the_identity_index() {
     );
 }
 
+fn query_plan(store: &Store, sql: &str) -> Vec<String> {
+    store
+        .db
+        .query_map(&format!("EXPLAIN QUERY PLAN {sql}"), [], |row| {
+            row.get::<_, String>(3)
+        })
+        .expect("query plan")
+}
+
+#[test]
+fn dropped_indexes_leave_every_filter_on_an_index() {
+    let (_file, store) = temp_store();
+    let indexes: Vec<String> = store
+        .db
+        .query_map(
+            "SELECT name FROM sqlite_master WHERE type = 'index'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("indexes");
+    for dropped in [
+        "idx_connection_logs_bytes_sent",
+        "idx_connection_logs_bytes_received",
+        "idx_connection_logs_protocol",
+        "idx_connection_logs_action_taken",
+        "idx_activity_buckets_start",
+    ] {
+        assert!(!indexes.iter().any(|name| name == dropped), "{dropped}");
+    }
+
+    for (sql, index) in [
+        (
+            "SELECT COUNT(*) FROM connection_logs
+              WHERE (LOWER(action_taken) = 'blocked' OR LOWER(action_taken) = 'block')",
+            "idx_connection_logs_action_taken_lower",
+        ),
+        (
+            "SELECT id FROM connection_logs WHERE timestamp >= '2030-01-01'
+              ORDER BY bytes_sent DESC LIMIT 50",
+            "idx_connection_logs_timestamp",
+        ),
+        (
+            "SELECT bucket_start FROM activity_buckets
+              WHERE bucket_start >= '2030-01-01' AND bucket_start < '2030-02-01'
+              ORDER BY bucket_start DESC",
+            "sqlite_autoindex_activity_buckets_1",
+        ),
+    ] {
+        let plan = query_plan(&store, sql);
+        assert!(
+            plan.iter().any(|detail| detail.contains(index)),
+            "{sql} must use {index}: {plan:?}"
+        );
+    }
+}
+
 #[test]
 fn concurrent_dns_reads_and_writes_stay_coherent() {
     use std::sync::{Arc, Barrier};

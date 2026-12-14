@@ -53,25 +53,28 @@ impl Store {
         //
         // The in-memory liveness set (`active_conns`) is updated only after the
         // transaction commits: a rolled-back batch must not mark triples active.
+        // Each connection start is formatted once, for the lookup, the row and liveness.
+        let starts: Vec<String> = logs
+            .iter()
+            .map(|log| format_timestamp(log.timestamp))
+            .collect();
         let pending_liveness = self.db.transaction_with(|tx| {
             // Rows already persisted, plus rows inserted earlier in this batch:
             // two flushes for one connection may arrive in a single call, and
             // the second must advance the first rather than fork a duplicate.
             let mut known = find_connection_logs_by_conn_triples(
                 tx,
-                logs.iter().filter(|log| log.conn_id != 0).map(|log| {
-                    (
-                        log.conn_id,
-                        log.conn_pid,
-                        format_timestamp(log.timestamp),
-                    )
-                }),
+                logs.iter()
+                    .zip(&starts)
+                    .filter(|(log, _)| log.conn_id != 0)
+                    .map(|(log, start)| (log.conn_id, log.conn_pid, start.clone())),
             )?;
 
-            // Three statements prepared once for the batch: a periodic flush carries
-            // one entry per active connection, which runs to thousands. Closes
-            // are one row-lifetime event each, so the extra statement is noise.
-            let mut update = tx.prepare(
+            // Three statements prepared once for the batch, and kept in the
+            // connection's cache across batches: a periodic flush carries one entry
+            // per active connection, which runs to thousands. Closes are one
+            // row-lifetime event each, so the extra statement is noise.
+            let update = tx.prepare_cached(
                 "UPDATE connection_logs SET
                     bytes_sent = bytes_sent + ?1,
                     bytes_received = bytes_received + ?2,
@@ -83,25 +86,30 @@ impl Store {
                     blocklist_names = CASE WHEN ?8 = '' THEN blocklist_names ELSE ?8 END
                  WHERE id = ?9",
             )?;
-            let mut insert = tx.prepare(
+            let insert = tx.prepare_cached(
                 "INSERT INTO connection_logs (
                     timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain,
                     bytes_sent, bytes_received, action_taken, last_seen, country_code, isp,
                     blocklist_names, conn_id, conn_pid, app_path
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             )?;
-            let mut close = tx.prepare(
+            let close = tx.prepare_cached(
                 "UPDATE connection_logs SET
                     closed_at = CASE WHEN closed_at = '' THEN ?1 ELSE closed_at END
                  WHERE id = ?2",
             )?;
+            let mut statements = ConnectionLogStatements {
+                update,
+                insert,
+                close,
+            };
             let mut activity = HashMap::<OffsetDateTime, ActivityDelta>::new();
             // Ordered liveness intents for `active_conns`, applied after commit
             // in log order so a `[open, close]` batch ends inactive and a
             // `[close, reopen]` batch ends active.
             let mut pending_liveness: Vec<((i64, i32, String), bool)> = Vec::new();
 
-            for log in logs {
+            for (log, start) in logs.iter().zip(&starts) {
                 let bucket = activity_bucket_start(log.last_seen);
                 let delta = activity.entry(bucket).or_default();
                 delta.event_count += 1;
@@ -110,30 +118,21 @@ impl Store {
 
                 upsert_connection_log(
                     tx,
-                    &mut update,
-                    &mut insert,
-                    &mut close,
+                    &mut statements,
                     &mut known,
                     delta,
                     log,
+                    start,
+                    &format_timestamp(log.last_seen),
                 )?;
-                // Legacy rows (`conn_id == 0`) never match another row and are
-                // never liveness evidence.
+                // Legacy rows (`conn_id == 0`) are never liveness evidence.
                 if log.conn_id != 0 {
-                    pending_liveness.push((
-                        (
-                            log.conn_id,
-                            log.conn_pid,
-                            format_timestamp(log.timestamp),
-                        ),
-                        log.is_close,
-                    ));
+                    pending_liveness
+                        .push(((log.conn_id, log.conn_pid, start.clone()), log.is_close));
                 }
             }
 
-            drop(update);
-            drop(insert);
-            drop(close);
+            drop(statements);
             apply_activity_deltas(tx, &activity)?;
             Ok(pending_liveness)
         })?;
@@ -456,28 +455,36 @@ impl Store {
 /// cannot rewrite a finished connection. A flush marked as a close records its
 /// time (first close wins) and releases the triple, so any later flush for it
 /// also starts fresh.
+/// The statements [`Store::insert_connection_logs`] prepares once per batch.
+struct ConnectionLogStatements<'a> {
+    update: rusqlite::CachedStatement<'a>,
+    insert: rusqlite::CachedStatement<'a>,
+    close: rusqlite::CachedStatement<'a>,
+}
+
+/// `start` and `last_seen` are `log.timestamp` and `log.last_seen`, formatted.
 fn upsert_connection_log(
     tx: &rusqlite::Transaction<'_>,
-    update: &mut rusqlite::Statement<'_>,
-    insert: &mut rusqlite::Statement<'_>,
-    close: &mut rusqlite::Statement<'_>,
+    statements: &mut ConnectionLogStatements<'_>,
     known: &mut HashMap<ConnTriple, ExistingConnection>,
     delta: &mut ActivityDelta,
     log: &NewConnectionLog,
+    start: &str,
+    last_seen: &str,
 ) -> Result<()> {
-    if log.conn_id != 0 {
-        let triple = (log.conn_id, log.conn_pid, format_timestamp(log.timestamp));
-        match known.get(&triple).cloned() {
+    let triple = (log.conn_id != 0).then(|| (log.conn_id, log.conn_pid, start.to_owned()));
+    if let Some(triple) = &triple {
+        match known.get_mut(triple) {
             Some(row) if !row.closed => {
                 let dst_domain = if log.replace_domain {
                     log.dst_domain.clone()
                 } else {
                     prefer_dst_domain(&row.dst_domain, &log.dst_domain)
                 };
-                update.execute(rusqlite::params![
+                statements.update.execute(rusqlite::params![
                     log.bytes_sent,
                     log.bytes_received,
-                    format_timestamp(log.last_seen),
+                    last_seen,
                     log.action_taken,
                     dst_domain,
                     log.country_code,
@@ -486,66 +493,33 @@ fn upsert_connection_log(
                     row.id,
                 ])?;
                 if log.is_close {
-                    close.execute(rusqlite::params![format_timestamp(log.last_seen), row.id])?;
+                    statements
+                        .close
+                        .execute(rusqlite::params![last_seen, row.id])?;
                 }
-                if let Some(entry) = known.get_mut(&triple) {
-                    entry.dst_domain = dst_domain;
-                    entry.closed = log.is_close;
-                }
+                row.dst_domain = dst_domain;
+                row.closed = log.is_close;
                 return Ok(());
             }
             Some(row) if log.is_close => {
                 // Duplicate close for an already-closed row: idempotent. The
                 // first-wins `CASE` keeps the original close time.
-                close.execute(rusqlite::params![format_timestamp(log.last_seen), row.id])?;
+                statements
+                    .close
+                    .execute(rusqlite::params![last_seen, row.id])?;
                 return Ok(());
             }
             // A live flush for a closed triple, or a wholly new triple, starts
             // a fresh row below: finished connections never absorb new traffic.
             _ => {}
         }
-        if is_blocked_action(&log.action_taken) {
-            delta.blocked_count += 1;
-        }
-        insert.execute(rusqlite::params![
-            format_timestamp(log.timestamp),
-            log.app_id,
-            log.protocol,
-            log.src_ip,
-            log.src_port,
-            log.dst_ip,
-            log.dst_port,
-            log.dst_domain,
-            log.bytes_sent,
-            log.bytes_received,
-            log.action_taken,
-            format_timestamp(log.last_seen),
-            log.country_code,
-            log.isp,
-            log.blocklist_names,
-            log.conn_id,
-            log.conn_pid,
-            log.app_path,
-        ])?;
-        let row_id = row_id_to_i32(tx.last_insert_rowid())?;
-        if log.is_close {
-            close.execute(rusqlite::params![format_timestamp(log.last_seen), row_id])?;
-        }
-        known.insert(
-            triple,
-            ExistingConnection {
-                id: row_id,
-                dst_domain: log.dst_domain.clone(),
-                closed: log.is_close,
-            },
-        );
-        return Ok(());
     }
+
     if is_blocked_action(&log.action_taken) {
         delta.blocked_count += 1;
     }
-    insert.execute(rusqlite::params![
-        format_timestamp(log.timestamp),
+    statements.insert.execute(rusqlite::params![
+        start,
         log.app_id,
         log.protocol,
         log.src_ip,
@@ -556,7 +530,7 @@ fn upsert_connection_log(
         log.bytes_sent,
         log.bytes_received,
         log.action_taken,
-        format_timestamp(log.last_seen),
+        last_seen,
         log.country_code,
         log.isp,
         log.blocklist_names,
@@ -564,6 +538,24 @@ fn upsert_connection_log(
         log.conn_pid,
         log.app_path,
     ])?;
+    // Legacy rows (`conn_id == 0`) never match another row.
+    let Some(triple) = triple else {
+        return Ok(());
+    };
+    let row_id = row_id_to_i32(tx.last_insert_rowid())?;
+    if log.is_close {
+        statements
+            .close
+            .execute(rusqlite::params![last_seen, row_id])?;
+    }
+    known.insert(
+        triple,
+        ExistingConnection {
+            id: row_id,
+            dst_domain: log.dst_domain.clone(),
+            closed: log.is_close,
+        },
+    );
     Ok(())
 }
 
@@ -799,8 +791,7 @@ fn build_log_where_clause(query: &ConnectionLogQuery, params: &mut Vec<Value>) -
 }
 
 fn is_blocked_action(action: &str) -> bool {
-    let action = action.to_ascii_lowercase();
-    action == "blocked" || action == "block"
+    action.eq_ignore_ascii_case("blocked") || action.eq_ignore_ascii_case("block")
 }
 
 fn append_log_time_filters(
