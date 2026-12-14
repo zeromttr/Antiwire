@@ -559,11 +559,16 @@ struct WorkerState {
     /// The open TCP or TLS connection to the syslog collector, reused across
     /// events.
     syslog_stream: Option<Box<dyn Write + Send>>,
+    /// Cached UDP socket and resolved collector address, refreshed on config
+    /// change, send error, or after `SIEM_UDP_RESOLVE_TTL`.
+    syslog_udp: Option<(UdpSocket, std::net::SocketAddr, Instant)>,
     /// Drives webhook requests on the worker's own thread, which blocks on
     /// each one in turn as it does on the file and syslog sinks.
     runtime: tokio::runtime::Runtime,
     http: antiwire_http::HttpClient,
 }
+
+const SIEM_UDP_RESOLVE_TTL: Duration = Duration::from_secs(60);
 
 impl WorkerState {
     fn new(config: SiemConfig) -> Self {
@@ -590,6 +595,7 @@ impl WorkerState {
         Self {
             config,
             syslog_stream: None,
+            syslog_udp: None,
             runtime,
             http,
         }
@@ -598,6 +604,7 @@ impl WorkerState {
     pub fn update_config(&mut self, config: SiemConfig) {
         self.config = config;
         self.syslog_stream = None;
+        self.syslog_udp = None;
     }
 
     pub fn queue_connection_event(
@@ -775,14 +782,29 @@ impl WorkerState {
         }
     }
 
-    fn send_udp(&self, message: &str) -> std::io::Result<()> {
-        let target = resolve_target(&self.config.manager_host, self.config.manager_port)?;
-        let local: std::net::SocketAddr = if target.is_ipv6() {
-            "[::]:0".parse().expect("valid IPv6 wildcard")
-        } else {
-            "0.0.0.0:0".parse().expect("valid IPv4 wildcard")
-        };
-        UdpSocket::bind(local)?.send_to(message.as_bytes(), target)?;
+    fn send_udp(&mut self, message: &str) -> std::io::Result<()> {
+        let needs_refresh = self
+            .syslog_udp
+            .as_ref()
+            .is_none_or(|(_, _, resolved_at)| resolved_at.elapsed() >= SIEM_UDP_RESOLVE_TTL);
+        if needs_refresh {
+            let target = resolve_target(&self.config.manager_host, self.config.manager_port)?;
+            let local: std::net::SocketAddr = if target.is_ipv6() {
+                "[::]:0".parse().expect("valid IPv6 wildcard")
+            } else {
+                "0.0.0.0:0".parse().expect("valid IPv4 wildcard")
+            };
+            let socket = UdpSocket::bind(local)?;
+            self.syslog_udp = Some((socket, target, Instant::now()));
+        }
+        let (socket, target, _) = self
+            .syslog_udp
+            .as_ref()
+            .expect("syslog UDP socket initialized");
+        if let Err(error) = socket.send_to(message.as_bytes(), *target) {
+            self.syslog_udp = None;
+            return Err(error);
+        }
         Ok(())
     }
 
