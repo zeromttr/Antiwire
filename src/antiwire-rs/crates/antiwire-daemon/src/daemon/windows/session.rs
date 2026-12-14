@@ -15,8 +15,10 @@
 //! - HWND values are stored as plain integers (`isize`) so sharing them across
 //!   threads needs no `unsafe impl Send`/`Sync`.
 //! - The window procedure only runs on the thread that created the window.
-//! - `class_storage` outlives `RegisterClassExW` / `CreateWindowExW`.
-//! - Block-reason create/destroy always use the HWND we created.
+//! - [`RegisteredClass`] owns the class name for as long as the class is
+//!   registered, and is dropped only after its window is destroyed.
+//! - Block-reason create/destroy always use the HWND we created, on the
+//!   thread that created it, as both functions require.
 
 #![allow(unsafe_code)]
 
@@ -37,9 +39,9 @@ use windows::Win32::System::Threading::SetProcessShutdownParameters;
 use windows::Win32::System::WindowsProgramming::SHUTDOWN_NORETRY;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, TranslateMessage, CW_USEDEFAULT, HCURSOR, HICON, MSG,
-    WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSEXW,
-    WNDCLASS_STYLES, WS_OVERLAPPED,
+    PostQuitMessage, RegisterClassExW, TranslateMessage, UnregisterClassW, CW_USEDEFAULT, HCURSOR,
+    HICON, MSG, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION,
+    WNDCLASSEXW, WNDCLASS_STYLES, WS_OVERLAPPED,
 };
 
 /// Shown in the Windows shutdown UI while adapter DNS and firewall rules revert.
@@ -149,8 +151,9 @@ impl SessionEndWatcher {
 }
 
 impl Drop for SessionEndWatcher {
+    /// Closes the window. Its thread releases the shutdown block reason as
+    /// the window is destroyed: only the thread that created a window can.
     fn drop(&mut self) {
-        release_block(&self.shared);
         let bits = self
             .shared
             .hwnd
@@ -180,19 +183,20 @@ fn post_close(bits: HwndBits) {
 /// Returning `None` alone would leave it running: once its window exists it
 /// pumps messages, and `WM_QUERYENDSESSION` would take a shutdown block
 /// reason that nobody clears, delaying logoff, while the daemon, which never
-/// subscribed, is not listening. So the thread is told to stop, its window
-/// closed if it has one, and the thread waited for again. However that ends,
-/// the shared state is withdrawn from the window procedure, so no window of
-/// this thread can block shutdown afterwards.
+/// subscribed, is not listening. So the thread is told to stop, which keeps
+/// it from taking a block reason, its window closed if it has one, which
+/// releases one it already took, and the thread waited for again. However
+/// that ends, the shared state is then withdrawn from the window procedure,
+/// so no window of this thread can block shutdown afterwards.
 fn abandon_window_thread(
     shared: &Arc<Shared>,
     thread: JoinHandle<()>,
     finished: &std::sync::mpsc::Receiver<()>,
 ) {
     // The thread checks this under the `ACTIVE` lock before publishing, so
-    // once `withdraw` has run it cannot install itself again.
+    // once set it cannot install itself, and the window procedure checks it
+    // before taking a block reason.
     shared.cancelled.store(true, Ordering::SeqCst);
-    withdraw(shared);
     let published = shared.hwnd.lock().ok().and_then(|guard| *guard);
     if let Some(bits) = published {
         post_close(bits);
@@ -207,7 +211,7 @@ fn abandon_window_thread(
             error!("abandoned session-end window thread did not stop; detaching it");
         }
     }
-    release_block(shared);
+    withdraw(shared);
 }
 
 /// Removes `shared` from the window procedure's view, if it is installed.
@@ -223,15 +227,20 @@ fn withdraw(shared: &Arc<Shared>) {
     }
 }
 
-fn release_block(shared: &Shared) {
+/// Releases the shutdown block reason `begin_block` took for `hwnd`, if it
+/// took one.
+///
+/// Called only from the window procedure: [`ShutdownBlockReasonDestroy`]
+/// fails with `ERROR_ACCESS_DENIED` on any thread but the one that created
+/// the window
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-shutdownblockreasondestroy>).
+fn release_block(shared: &Shared, hwnd: HWND) {
     if !shared.blocking.swap(false, Ordering::SeqCst) {
         return;
     }
-    let Some(bits) = shared.hwnd.lock().ok().and_then(|guard| *guard) else {
-        return;
-    };
-    let hwnd = hwnd_from_bits(bits);
-    // SAFETY: `hwnd` is the window we passed to `ShutdownBlockReasonCreate`.
+    // SAFETY: `hwnd` is the live window the window procedure was called
+    // for, on the thread that created it and passed it to
+    // `ShutdownBlockReasonCreate`.
     match unsafe { ShutdownBlockReasonDestroy(hwnd) } {
         Ok(()) => info!("released Windows shutdown block reason"),
         Err(error) => warn!(%error, "ShutdownBlockReasonDestroy failed"),
@@ -247,6 +256,8 @@ fn signal_session_end(shared: &Shared) {
     shared.end_tx.send_replace(true);
 }
 
+/// Takes the shutdown block reason for `hwnd`. Called only from the window
+/// procedure, for the same reason as [`release_block`].
 fn begin_block(shared: &Shared, hwnd: HWND) {
     if shared.blocking.swap(true, Ordering::SeqCst) {
         return;
@@ -290,49 +301,20 @@ fn run_window_thread(
             warn!(%error, "SetProcessShutdownParameters failed");
         }
 
-        // SAFETY: `None` means the calling process's executable module; the
-        // returned handle is a pseudo-handle and must not be closed.
-        let module = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW")?;
-        let hinstance = HINSTANCE::from(module);
-
-        // Kept alive for both RegisterClassExW and CreateWindowExW below.
-        let class_storage: Vec<u16> = format!("AntiwireDaemonSession.{}", std::process::id())
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let class_name = PCWSTR(class_storage.as_ptr());
-
-        let cb_size = u32::try_from(std::mem::size_of::<WNDCLASSEXW>()).unwrap_or(u32::MAX);
-        let wnd_class = WNDCLASSEXW {
-            cbSize: cb_size,
-            style: WNDCLASS_STYLES::default(),
-            lpfnWndProc: Some(session_wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: HICON::default(),
-            hCursor: HCURSOR::default(),
-            hbrBackground: HBRUSH::default(),
-            lpszMenuName: PCWSTR::null(),
-            lpszClassName: class_name,
-            hIconSm: HICON::default(),
-        };
-
-        // SAFETY: `wnd_class` and `class_storage` are valid for this call;
-        // `session_wnd_proc` matches `WNDPROC`.
-        let atom = unsafe { RegisterClassExW(&raw const wnd_class) };
-        if atom == 0 {
-            return Err(std::io::Error::last_os_error()).context("RegisterClassExW");
-        }
+        let hinstance = module_instance()?;
+        // Unregistered as this closure returns. Every path out of it destroys
+        // the window first, as `UnregisterClassW` requires.
+        let class = RegisteredClass::register(hinstance)?;
 
         // Top-level hidden window (not HWND_MESSAGE): message-only windows do
         // not receive broadcast session notifications. Avoid WS_EX_TOOLWINDOW —
         // some Windows builds under-notify tool windows during system shutdown.
-        // SAFETY: class is registered; `class_storage` still live; no parent/menu.
+        // SAFETY: the class is registered and `class` keeps its name alive
+        // for the call; no parent or menu.
         let hwnd = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
-                class_name,
+                class.name(),
                 w!("Antiwire Daemon"),
                 WS_OVERLAPPED,
                 CW_USEDEFAULT,
@@ -367,7 +349,12 @@ fn run_window_thread(
             match status.0 {
                 0 => break,
                 -1 => {
-                    return Err(std::io::Error::last_os_error()).context("GetMessageW");
+                    let error = std::io::Error::last_os_error();
+                    // SAFETY: destroys only the window this thread created,
+                    // which the pump has not yet seen destroyed, so `class`
+                    // can be unregistered.
+                    let _ = unsafe { DestroyWindow(hwnd) };
+                    return Err(error).context("GetMessageW");
                 }
                 _ => {
                     // SAFETY: pump only dispatches messages for windows on this thread.
@@ -401,14 +388,99 @@ fn run_window_thread(
 
 static ACTIVE: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
 
+/// The executable module, whose instance owns the window class.
+fn module_instance() -> anyhow::Result<HINSTANCE> {
+    // SAFETY: `None` means the calling process's executable module; the
+    // returned handle is a pseudo-handle and must not be closed.
+    let module = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW")?;
+    Ok(HINSTANCE::from(module))
+}
+
+/// The session window's class, registered by the window thread and
+/// unregistered when dropped.
+///
+/// A process's classes are unregistered when it exits, but the window thread
+/// can end while the daemon runs on, and a class left registered would make
+/// the next `RegisterClassExW` of the same name fail. Dropped only after its
+/// window is destroyed: `UnregisterClassW` fails while one exists
+/// (<https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-unregisterclassw>).
+struct RegisteredClass {
+    /// The class name, NUL-terminated, with no interior NUL.
+    name: Vec<u16>,
+    hinstance: HINSTANCE,
+}
+
+impl RegisteredClass {
+    fn register(hinstance: HINSTANCE) -> anyhow::Result<Self> {
+        let name: Vec<u16> = format!("AntiwireDaemonSession.{}", std::process::id())
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let wnd_class = WNDCLASSEXW {
+            cbSize: u32::try_from(std::mem::size_of::<WNDCLASSEXW>())
+                .context("WNDCLASSEXW size")?,
+            style: WNDCLASS_STYLES::default(),
+            lpfnWndProc: Some(session_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: HICON::default(),
+            hCursor: HCURSOR::default(),
+            hbrBackground: HBRUSH::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR(name.as_ptr()),
+            hIconSm: HICON::default(),
+        };
+
+        // SAFETY: `wnd_class` has its `cbSize` set and lives for the call;
+        // its class name points into `name`, which is NUL-terminated and
+        // outlives the call; `session_wnd_proc` matches `WNDPROC`.
+        let atom = unsafe { RegisterClassExW(&raw const wnd_class) };
+        if atom == 0 {
+            return Err(std::io::Error::last_os_error()).context("RegisterClassExW");
+        }
+        Ok(Self { name, hinstance })
+    }
+
+    /// The class name, valid while `self` is.
+    fn name(&self) -> PCWSTR {
+        PCWSTR(self.name.as_ptr())
+    }
+}
+
+impl Drop for RegisteredClass {
+    fn drop(&mut self) {
+        // SAFETY: `self.name` is the NUL-terminated name this class was
+        // registered under with `self.hinstance`, and it outlives the call.
+        // The class is unregistered once, here.
+        if let Err(error) = unsafe { UnregisterClassW(self.name(), Some(self.hinstance)) } {
+            warn!(%error, "UnregisterClassW failed for the session-end window class");
+        }
+    }
+}
+
 /// The session is ending: take the shutdown block reason and tell the
 /// daemon. The shutdown future restores on a blocking worker, so the
 /// message pump stays responsive while the block reason is held.
 fn note_session_ending(hwnd: HWND) {
     if let Ok(guard) = ACTIVE.lock() {
-        if let Some(shared) = guard.as_ref() {
+        // A cancelled thread's daemon never subscribed, and nobody would
+        // release a block it took.
+        if let Some(shared) = guard
+            .as_ref()
+            .filter(|shared| !shared.cancelled.load(Ordering::SeqCst))
+        {
             begin_block(shared, hwnd);
             signal_session_end(shared);
+        }
+    }
+}
+
+/// Releases a block reason taken for `hwnd`, on the window's own thread.
+fn note_block_over(hwnd: HWND) {
+    if let Ok(guard) = ACTIVE.lock() {
+        if let Some(shared) = guard.as_ref() {
+            release_block(shared, hwnd);
         }
     }
 }
@@ -439,11 +511,9 @@ unsafe extern "system" fn session_wnd_proc(
                 // Also when QUERYENDSESSION was skipped. Restoration is owned
                 // by the shutdown future, so repeated messages cannot race it.
                 note_session_ending(hwnd);
-            } else if let Ok(guard) = ACTIVE.lock() {
+            } else {
                 // Shutdown cancelled after QUERYENDSESSION.
-                if let Some(shared) = guard.as_ref() {
-                    release_block(shared);
-                }
+                note_block_over(hwnd);
             }
             LRESULT(0)
         }
@@ -453,6 +523,10 @@ unsafe extern "system" fn session_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // The window is about to go, and with it the only thread that
+            // can release its block reason; the daemon has finished
+            // restoring the host by the time it closes the window.
+            note_block_over(hwnd);
             // SAFETY: ends the GetMessage loop on this thread only.
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -563,6 +637,20 @@ mod tests {
 
         assert!(started.elapsed() < STARTUP_TIMEOUT * 5);
         assert!(!active_is(&shared));
+    }
+
+    /// The regression this guards: the class was never unregistered, so a
+    /// second window thread in the same process could not register it.
+    #[test]
+    fn a_window_class_is_unregistered_when_dropped() {
+        let hinstance = module_instance().expect("module instance");
+        let class = RegisteredClass::register(hinstance).expect("first registration");
+        assert!(
+            RegisteredClass::register(hinstance).is_err(),
+            "a class registered twice is refused"
+        );
+        drop(class);
+        RegisteredClass::register(hinstance).expect("registered again once dropped");
     }
 
     /// A thread that starts after `start` gave up must not install itself.
