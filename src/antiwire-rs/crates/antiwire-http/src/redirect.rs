@@ -20,7 +20,6 @@ use reqwest::{Method, StatusCode, Url};
 
 use crate::destination::{classify, AddressClass, Destinations};
 use crate::error::HttpError;
-use crate::resolver::is_refused_hostname;
 
 /// Headers allowed to survive a cross-origin redirect. Everything else
 /// (including `Authorization`, `Cookie`, `Referer`, and any custom API-key or
@@ -67,7 +66,7 @@ impl UrlRules {
             if !self.destinations.allows(ip) {
                 return Err(format!("{ip} is not an address this client may reach"));
             }
-        } else if is_refused_hostname(host, self.destinations) {
+        } else if !self.destinations.allows_hostname(host) {
             return Err(format!("{host} is not a host this client may reach"));
         }
         Ok(())

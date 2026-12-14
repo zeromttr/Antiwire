@@ -45,6 +45,26 @@ impl Destinations {
         }
     }
 
+    /// Whether this policy allows resolving `host`, a name rather than an address.
+    ///
+    /// `localhost` and `*.localhost` (RFC 6761) are refused unless loopback is
+    /// allowed. Under [`Self::Public`], single-label names and `*.local` (RFC 6762
+    /// mDNS) are refused too, so a public request or redirect cannot trigger LLMNR,
+    /// mDNS, `NetBIOS` or corporate DNS search-suffix lookups. Check this before
+    /// asking the OS resolver.
+    #[must_use]
+    pub fn allows_hostname(self, host: &str) -> bool {
+        let trimmed = host.trim_end_matches('.');
+        if trimmed.is_empty() {
+            return false;
+        }
+        let last_label = trimmed.rsplit('.').next().unwrap_or("");
+        if last_label.eq_ignore_ascii_case("localhost") && self != Self::PublicPrivateAndLoopback {
+            return false;
+        }
+        self != Self::Public || (trimmed.contains('.') && !last_label.eq_ignore_ascii_case("local"))
+    }
+
     /// Narrows this policy after a request reaches an address in `reached`, so
     /// a redirect cannot pivot from a wider zone into a more local one
     /// (`Public` -> `Private`, or `Private` -> `Loopback`).
@@ -269,6 +289,30 @@ mod tests {
         ] {
             assert_eq!(classify(ip(address)), class, "{address}");
         }
+    }
+
+    #[test]
+    fn refuses_local_only_hostnames_according_to_policy() {
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "api.localhost",
+            "wpad",
+            "nas.local",
+            "local.",
+            "",
+        ] {
+            assert!(!Destinations::Public.allows_hostname(host), "{host}");
+        }
+        assert!(Destinations::Public.allows_hostname("example.com"));
+
+        assert!(!Destinations::PublicAndPrivate.allows_hostname("localhost"));
+        assert!(!Destinations::PublicAndPrivate.allows_hostname("sub.localhost"));
+        assert!(Destinations::PublicAndPrivate.allows_hostname("nas.local"));
+        assert!(Destinations::PublicAndPrivate.allows_hostname("pihole"));
+
+        assert!(Destinations::PublicPrivateAndLoopback.allows_hostname("localhost"));
+        assert!(Destinations::PublicPrivateAndLoopback.allows_hostname("sub.localhost"));
     }
 
     #[test]

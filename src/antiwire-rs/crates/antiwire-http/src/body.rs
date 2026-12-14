@@ -42,7 +42,12 @@ async fn read_limited_vec(mut response: HttpResponse, limit: u64) -> Result<Vec<
     {
         return Err(HttpError::BodyTooLarge { limit });
     }
-    let mut body = Vec::new();
+    // The declared length is at most `limit` here; a server that sends less
+    // only wastes the capacity the caller already accepted.
+    let declared = response
+        .content_length()
+        .and_then(|length| usize::try_from(length).ok());
+    let mut body = Vec::with_capacity(declared.unwrap_or(0));
     while let Some(chunk) = response.chunk().await? {
         let total = u64::try_from(body.len().saturating_add(chunk.len())).unwrap_or(u64::MAX);
         if total > limit {

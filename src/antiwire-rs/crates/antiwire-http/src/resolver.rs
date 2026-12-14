@@ -20,30 +20,6 @@ impl fmt::Display for PolicyRefused {
 
 impl std::error::Error for PolicyRefused {}
 
-/// Whether `host` is a local-only name that `destinations` must refuse before
-/// invoking the OS resolver.
-///
-/// Refusing `localhost` / `*.localhost` (RFC 6761) unless loopback is allowed,
-/// and refusing single-label names and `*.local` (RFC 6762 mDNS) under
-/// [`Destinations::Public`], prevents a public request or redirect from
-/// triggering LLMNR, mDNS, `NetBIOS`, or corporate DNS search-suffix lookups.
-pub(crate) fn is_refused_hostname(host: &str, destinations: Destinations) -> bool {
-    let trimmed = host.trim_end_matches('.');
-    if trimmed.is_empty() {
-        return true;
-    }
-    let last_label = trimmed.rsplit('.').next().unwrap_or("");
-    if last_label.eq_ignore_ascii_case("localhost")
-        && destinations != Destinations::PublicPrivateAndLoopback
-    {
-        return true;
-    }
-    if destinations == Destinations::Public {
-        return !trimmed.contains('.') || last_label.eq_ignore_ascii_case("local");
-    }
-    false
-}
-
 /// Resolves through the system resolver, then drops every address the policy
 /// refuses.
 ///
@@ -66,7 +42,7 @@ impl Resolve for PolicyResolver {
         let host = name.as_str().to_owned();
         let destinations = self.destinations;
         Box::pin(async move {
-            if is_refused_hostname(&host, destinations) {
+            if !destinations.allows_hostname(&host) {
                 return Err(Box::new(PolicyRefused(format!(
                     "{host} is not a host this client may resolve"
                 ))) as _);
@@ -114,47 +90,6 @@ mod tests {
             allowed_addresses(answers.into_iter(), Destinations::PublicAndPrivate),
             addresses(&["10.0.0.7", "93.184.216.34"])
         );
-    }
-
-    #[test]
-    fn refuses_local_only_hostnames_according_to_policy() {
-        for host in [
-            "localhost",
-            "LOCALHOST.",
-            "api.localhost",
-            "wpad",
-            "nas.local",
-            "local.",
-        ] {
-            assert!(is_refused_hostname(host, Destinations::Public), "{host}");
-        }
-        assert!(!is_refused_hostname("example.com", Destinations::Public));
-
-        assert!(is_refused_hostname(
-            "localhost",
-            Destinations::PublicAndPrivate
-        ));
-        assert!(is_refused_hostname(
-            "sub.localhost",
-            Destinations::PublicAndPrivate
-        ));
-        assert!(!is_refused_hostname(
-            "nas.local",
-            Destinations::PublicAndPrivate
-        ));
-        assert!(!is_refused_hostname(
-            "pihole",
-            Destinations::PublicAndPrivate
-        ));
-
-        assert!(!is_refused_hostname(
-            "localhost",
-            Destinations::PublicPrivateAndLoopback
-        ));
-        assert!(!is_refused_hostname(
-            "sub.localhost",
-            Destinations::PublicPrivateAndLoopback
-        ));
     }
 
     #[tokio::test]
