@@ -15,7 +15,9 @@ use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use tracing::{error, info, warn};
 
-use crate::context::{assemble_daemon_context, build_update_service, DaemonContext};
+use crate::context::{
+    adopt_build_update_channel, assemble_daemon_context, build_update_service, DaemonContext,
+};
 use crate::host_revert::OrphanedPending;
 use crate::keystore::platform_keystore;
 
@@ -107,6 +109,7 @@ impl AntiwireRuntime {
             Store::open_with_keystore(data_paths.database(), &keystore).context("open store")?,
         );
         data_paths.secure_database();
+        adopt_build_update_channel(&store, &antiwire_update::version::product_version());
 
         let settings = SettingsFeed::load(Arc::clone(&store)).context("load settings")?;
         let enforce = if let Host::Embedded(enforce) = host {

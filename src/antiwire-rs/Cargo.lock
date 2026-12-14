@@ -508,6 +508,8 @@ dependencies = [
  "anyhow",
  "arc-swap",
  "parking_lot",
+ "rusqlite",
+ "semver",
  "tempfile",
  "time",
  "tokio",

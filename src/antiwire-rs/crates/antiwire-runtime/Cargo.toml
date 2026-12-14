@@ -28,6 +28,7 @@ antiwire-update = { workspace = true }
 anyhow = { workspace = true }
 arc-swap = { workspace = true }
 parking_lot = { workspace = true }
+semver = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
@@ -36,6 +37,7 @@ antiwire-geo = { workspace = true, features = ["embedded-oui"] }
 
 [dev-dependencies]
 antiwire-enforce = { workspace = true, features = ["test-support"] }
+rusqlite = { workspace = true }
 tokio = { workspace = true }
 tempfile = { workspace = true }
 time = { workspace = true }

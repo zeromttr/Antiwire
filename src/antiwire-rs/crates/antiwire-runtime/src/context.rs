@@ -22,7 +22,7 @@ use antiwire_update::{Channel, UpdateService, UpdateSupport};
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::rule_retarget::RuleRetargeter;
 
@@ -163,6 +163,25 @@ pub(crate) fn assemble_daemon_context(
     })
 }
 
+/// On the first start of this build, moves the saved update channel to the
+/// build's own channel when that is less stable, so a beta or nightly that was
+/// installed by hand, fresh or over a stable install, keeps updating from its
+/// channel. Runs before the settings are loaded. A failure only leaves the
+/// saved channel as it was.
+pub(crate) fn adopt_build_update_channel(store: &Store, running: &semver::Version) {
+    let recorded = store.record_running_version(&running.to_string(), |saved| {
+        Channel::parse_or_stable(saved)
+            .on_first_start(running)
+            .name()
+            .to_owned()
+    });
+    match recorded {
+        Ok(Some(channel)) => info!(version = %running, channel, "first start of this version"),
+        Ok(None) => {}
+        Err(error) => warn!(error = %error, "cannot record the running version"),
+    }
+}
+
 /// Builds the updater. Only a service install on a release build with the
 /// versioned layout can install; everything else reports why it cannot. The
 /// update channel is read from the saved settings at each check, so a change
@@ -187,4 +206,68 @@ pub(crate) fn build_update_service(
         Arc::new(DetachedLauncher),
         Arc::new(move || Channel::parse_or_stable(&settings.current().update_channel)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(text: &str) -> semver::Version {
+        semver::Version::parse(text).expect("version")
+    }
+
+    fn saved_channel(store: &Store) -> String {
+        store.get_settings().expect("settings").update_channel
+    }
+
+    /// A database written by a daemon from before the running version was
+    /// recorded: schema 2, on the stable channel.
+    fn schema_2_database(path: &std::path::Path) {
+        drop(Store::open(path).expect("create"));
+        let db = rusqlite::Connection::open(path).expect("open raw");
+        db.execute_batch(
+            "ALTER TABLE daemon_settings DROP COLUMN update_channel_version;
+             DELETE FROM schema_migrations WHERE version > 2;",
+        )
+        .expect("downgrade to schema 2");
+    }
+
+    #[test]
+    fn a_beta_installed_over_stable_adopts_beta_and_keeps_a_later_opt_out() {
+        let file = tempfile::NamedTempFile::with_suffix(".libsql").expect("temp file");
+        schema_2_database(file.path());
+        let beta = version("0.1.2-beta.5");
+
+        // The first start of the beta upgrades the schema and moves to beta.
+        let store = Store::open(file.path()).expect("migrate");
+        assert_eq!(saved_channel(&store), "stable");
+        adopt_build_update_channel(&store, &beta);
+        assert_eq!(saved_channel(&store), "beta");
+
+        // The user goes back to stable, then the daemon restarts.
+        store
+            .modify_settings(|current| {
+                let mut next = current.clone();
+                next.update_channel = "stable".to_owned();
+                Ok(next)
+            })
+            .expect("opt out");
+        drop(store);
+        let store = Store::open(file.path()).expect("reopen");
+        adopt_build_update_channel(&store, &beta);
+        assert_eq!(saved_channel(&store), "stable");
+
+        // The stable release that follows starts on stable too.
+        adopt_build_update_channel(&store, &version("0.1.2"));
+        assert_eq!(saved_channel(&store), "stable");
+    }
+
+    #[test]
+    fn a_nightly_moves_a_beta_user_to_nightly() {
+        let file = tempfile::NamedTempFile::with_suffix(".libsql").expect("temp file");
+        let store = Store::open(file.path()).expect("open");
+        adopt_build_update_channel(&store, &version("0.1.2-beta.5"));
+        adopt_build_update_channel(&store, &version("0.1.3-nightly.20261214.7"));
+        assert_eq!(saved_channel(&store), "nightly");
+    }
 }
