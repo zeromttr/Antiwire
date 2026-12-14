@@ -4,16 +4,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use antiwire_ai::{AdvancedAssessment, DomainAssessment, RegistrationEvidence};
-use antiwire_lookup::{CertificateSearchResult, Registration, Source};
+use antiwire_lookup::{Registration, Source};
 use antiwire_platform::DataPaths;
 use antiwire_store::{DaemonSetting, SecretBytes, Store};
 use time::macros::datetime;
 use tokio_util::sync::CancellationToken;
 
 use crate::context::ServiceContext;
-use crate::lookup_clients::{
-    CertificateLog, ClassifierSource, DomainClassifier, LookupClients, RegistryClient,
-};
+use crate::lookup_clients::{CertificateLog, ClassifierSource, LookupClients, RegistryClient};
 use crate::settings_feed::SettingsFeed;
 
 /// A registry that knows one record, for whatever name is asked.
@@ -21,9 +19,8 @@ pub(crate) struct FakeRegistry {
     pub(crate) calls: AtomicUsize,
 }
 
-#[async_trait::async_trait]
-impl RegistryClient for FakeRegistry {
-    async fn lookup(&self, domain: &str) -> Result<Registration, antiwire_lookup::Error> {
+impl FakeRegistry {
+    pub(crate) fn lookup(&self, domain: &str) -> Result<Registration, antiwire_lookup::Error> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         if domain == "unregistered.example" {
             return Err(antiwire_lookup::Error::NotFound(domain.to_owned()));
@@ -32,45 +29,23 @@ impl RegistryClient for FakeRegistry {
     }
 }
 
-/// An index with no certificates on record.
-pub(crate) struct NoCertificates;
-
-#[async_trait::async_trait]
-impl CertificateLog for NoCertificates {
-    async fn search(
-        &self,
-        _domain: &str,
-    ) -> Result<CertificateSearchResult, antiwire_lookup::Error> {
-        Err(antiwire_lookup::Error::RateLimited)
-    }
-}
-
 /// Scores every domain as advertising, with the given probability.
+#[derive(Clone, Copy)]
 pub(crate) struct FakeClassifier(pub(crate) f64);
 
-#[async_trait::async_trait]
-impl DomainClassifier for FakeClassifier {
-    async fn classify(&self, domain: &str) -> Result<DomainAssessment, antiwire_ai::Error> {
-        Ok(assessment(domain, self.0))
+impl FakeClassifier {
+    pub(crate) fn classify(self, domain: &str) -> DomainAssessment {
+        assessment(domain, self.0)
     }
 
-    async fn classify_advanced(
-        &self,
-        evidence: &RegistrationEvidence,
-    ) -> Result<AdvancedAssessment, antiwire_ai::Error> {
-        Ok(AdvancedAssessment {
+    pub(crate) fn classify_advanced(self, evidence: &RegistrationEvidence) -> AdvancedAssessment {
+        AdvancedAssessment {
             assessment: assessment(&evidence.domain, self.0),
             newly_registered: 0.9,
             registry_hold: 0.0,
             hidden_registrant: f64::from(u8::from(evidence.redacted)),
             abusive_registrar: 0.0,
-        })
-    }
-}
-
-impl ClassifierSource for FakeClassifier {
-    fn connect(&self, _api_key: &str) -> Result<Box<dyn DomainClassifier>, antiwire_ai::Error> {
-        Ok(Box::new(Self(self.0)))
+        }
     }
 }
 
@@ -153,9 +128,9 @@ impl LookupHarness {
             calls: AtomicUsize::new(0),
         });
         let clients = LookupClients {
-            registry: Arc::clone(&registry) as Arc<dyn RegistryClient>,
-            certificates: Arc::new(NoCertificates),
-            classifiers: Arc::new(FakeClassifier(advertising)),
+            registry: RegistryClient::Fake(Arc::clone(&registry)),
+            certificates: CertificateLog::Unavailable,
+            classifiers: ClassifierSource::Fake(FakeClassifier(advertising)),
             registration_dates: antiwire_dns::RegistrationDates::official(Arc::new(
                 antiwire_lookup::Lookup::new().expect("lookup client"),
             )),

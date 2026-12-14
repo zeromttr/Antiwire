@@ -18,14 +18,13 @@ use crate::sync_runner::Trigger;
 /// Writes `blocked-<name>.test` into each requested cache, or fails the
 /// lists a test names.
 #[derive(Default)]
-struct FakeFetcher {
+pub(super) struct FakeFetcher {
     failing: Mutex<Vec<String>>,
     requested: Mutex<Vec<String>>,
 }
 
-#[async_trait::async_trait]
-impl HostsFetcher for FakeFetcher {
-    async fn fetch(&self, items: &[HostsDownloadItem]) -> Vec<HostsDownloadOutcome> {
+impl FakeFetcher {
+    pub(super) fn fetch(&self, items: &[HostsDownloadItem]) -> Vec<HostsDownloadOutcome> {
         items
             .iter()
             .map(|item| {
@@ -128,7 +127,7 @@ fn harness(lists: &str) -> Harness {
     let service = HostsBlocklistService::with_fetcher(
         &context,
         Arc::clone(&engine),
-        Arc::clone(&fetcher) as Arc<dyn HostsFetcher>,
+        HostsFetcher::Fake(Arc::clone(&fetcher)),
     );
     let harness = Harness {
         dir,

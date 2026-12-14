@@ -949,13 +949,9 @@ async fn ad_reaches_only_clients_that_ask_for_it() {
 /// A classifier that never answers, so the proactive gate runs out its budget.
 struct HungClassifier;
 
-#[async_trait::async_trait]
 impl crate::ai::Classifier for HungClassifier {
-    async fn classify(
-        &self,
-        _domain: &str,
-    ) -> Result<antiwire_ai::DomainAssessment, crate::ai::classifier::ClassifierError> {
-        std::future::pending().await
+    fn classify<'a>(&'a self, _domain: &'a str) -> crate::ai::classifier::ClassifyFuture<'a> {
+        Box::pin(async move { std::future::pending().await })
     }
 }
 

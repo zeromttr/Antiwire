@@ -4,6 +4,8 @@
 //! saved API key with [`antiwire_ai::AiBackend::with_api_key`] rather than the
 //! environment-based `connect()`.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,13 +38,14 @@ impl std::fmt::Display for ClassifierError {
     }
 }
 
+/// What [`Classifier::classify`] returns.
+pub(crate) type ClassifyFuture<'a> = Pin<
+    Box<dyn Future<Output = Result<antiwire_ai::DomainAssessment, ClassifierError>> + Send + 'a>,
+>;
+
 /// Narrow classifier interface shared by proactive and retroactive paths.
-#[async_trait::async_trait]
 pub(crate) trait Classifier: Send + Sync {
-    async fn classify(
-        &self,
-        domain: &str,
-    ) -> Result<antiwire_ai::DomainAssessment, ClassifierError>;
+    fn classify<'a>(&'a self, domain: &'a str) -> ClassifyFuture<'a>;
 }
 
 /// Production classifier backed by [`antiwire_ai::AiBackend`].
@@ -67,20 +70,20 @@ impl AiBackendClassifier {
     }
 }
 
-#[async_trait::async_trait]
 impl Classifier for AiBackendClassifier {
-    async fn classify(
-        &self,
-        domain: &str,
-    ) -> Result<antiwire_ai::DomainAssessment, ClassifierError> {
-        self.backend.classify_domain(domain).await.map_err(|error| {
-            // Timeouts, transport failures, and incomplete answers are all
-            // transient for DNS purposes: fail open now, retry in background.
-            // Only invalid input is permanent.
-            match &error {
-                antiwire_ai::Error::InvalidDomain => ClassifierError::Permanent(error.to_string()),
-                _ => ClassifierError::Transient(error.to_string()),
-            }
+    fn classify<'a>(&'a self, domain: &'a str) -> ClassifyFuture<'a> {
+        Box::pin(async move {
+            self.backend.classify_domain(domain).await.map_err(|error| {
+                // Timeouts, transport failures, and incomplete answers are all
+                // transient for DNS purposes: fail open now, retry in background.
+                // Only invalid input is permanent.
+                match &error {
+                    antiwire_ai::Error::InvalidDomain => {
+                        ClassifierError::Permanent(error.to_string())
+                    }
+                    _ => ClassifierError::Transient(error.to_string()),
+                }
+            })
         })
     }
 }
@@ -147,14 +150,12 @@ pub(crate) mod test_helpers {
         pub malicious: f64,
     }
 
-    #[async_trait::async_trait]
     impl Classifier for SlowClassifier {
-        async fn classify(
-            &self,
-            domain: &str,
-        ) -> Result<antiwire_ai::DomainAssessment, ClassifierError> {
-            tokio::time::sleep(self.delay).await;
-            Ok(assessment_for(domain, self.malicious))
+        fn classify<'a>(&'a self, domain: &'a str) -> ClassifyFuture<'a> {
+            Box::pin(async move {
+                tokio::time::sleep(self.delay).await;
+                Ok(assessment_for(domain, self.malicious))
+            })
         }
     }
 
@@ -173,24 +174,22 @@ pub(crate) mod test_helpers {
         }
     }
 
-    #[async_trait::async_trait]
     impl Classifier for MockClassifier {
-        async fn classify(
-            &self,
-            domain: &str,
-        ) -> Result<antiwire_ai::DomainAssessment, ClassifierError> {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            let key = crate::ai::decision::canonical_ai_key(domain).unwrap_or_default();
-            let behavior = self
-                .handler
-                .lock()
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| self.default.clone());
-            match behavior {
-                MockBehavior::Assess(assessment) => Ok(assessment),
-                MockBehavior::Transient(message) => Err(ClassifierError::Transient(message)),
-            }
+        fn classify<'a>(&'a self, domain: &'a str) -> ClassifyFuture<'a> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let key = crate::ai::decision::canonical_ai_key(domain).unwrap_or_default();
+                let behavior = self
+                    .handler
+                    .lock()
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_else(|| self.default.clone());
+                match behavior {
+                    MockBehavior::Assess(assessment) => Ok(assessment),
+                    MockBehavior::Transient(message) => Err(ClassifierError::Transient(message)),
+                }
+            })
         }
     }
 }

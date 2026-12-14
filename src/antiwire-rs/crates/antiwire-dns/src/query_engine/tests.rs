@@ -961,19 +961,14 @@ mod ai_gate {
     }
 
     struct Hang;
-    #[async_trait::async_trait]
     impl crate::ai::Classifier for Hang {
-        async fn classify(
-            &self,
-            _: &str,
-        ) -> std::result::Result<
-            antiwire_ai::DomainAssessment,
-            crate::ai::classifier::ClassifierError,
-        > {
-            futures_util::future::pending::<()>().await;
-            Err(crate::ai::classifier::ClassifierError::Transient(
-                "hung".to_owned(),
-            ))
+        fn classify<'a>(&'a self, _domain: &'a str) -> crate::ai::classifier::ClassifyFuture<'a> {
+            Box::pin(async move {
+                futures_util::future::pending::<()>().await;
+                Err(crate::ai::classifier::ClassifierError::Transient(
+                    "hung".to_owned(),
+                ))
+            })
         }
     }
 
@@ -1205,18 +1200,13 @@ mod ai_gate {
         release: Arc<tokio::sync::Notify>,
     }
 
-    #[async_trait::async_trait]
     impl crate::ai::Classifier for PendingClassifier {
-        async fn classify(
-            &self,
-            domain: &str,
-        ) -> std::result::Result<
-            antiwire_ai::DomainAssessment,
-            crate::ai::classifier::ClassifierError,
-        > {
-            self.started.notify_one();
-            self.release.notified().await;
-            Ok(assessment_for(domain, 0.97))
+        fn classify<'a>(&'a self, domain: &'a str) -> crate::ai::classifier::ClassifyFuture<'a> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(assessment_for(domain, 0.97))
+            })
         }
     }
 

@@ -33,7 +33,7 @@ use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 use cache::{
     CacheLoad, cache_path, load_cache_into_builder, prune_orphan_cache_files, system_hosts,
 };
-pub use fetcher::{HostsFetcher, HttpHostsFetcher};
+use fetcher::HostsFetcher;
 
 /// Keeps the published hosts blocklist matching the selected lists.
 ///
@@ -48,7 +48,7 @@ struct Inner {
     alerts: AlertPublisher,
     data_paths: DataPaths,
     blocklist: Arc<RwLock<RuleEngine>>,
-    fetcher: Arc<dyn HostsFetcher>,
+    fetcher: HostsFetcher,
     snapshot_key: Option<ring::hmac::Key>,
     /// Orders rebuilds, so the last one published reflects the last settings.
     rebuild_gate: Arc<Mutex<()>>,
@@ -77,14 +77,13 @@ impl HostsBlocklistService {
     /// A service that downloads over HTTP.
     #[must_use]
     pub fn new(context: &ServiceContext, blocklist: Arc<RwLock<RuleEngine>>) -> Self {
-        Self::with_fetcher(context, blocklist, Arc::new(HttpHostsFetcher::new()))
+        Self::with_fetcher(context, blocklist, HostsFetcher::http())
     }
 
-    #[must_use]
-    pub fn with_fetcher(
+    fn with_fetcher(
         context: &ServiceContext,
         blocklist: Arc<RwLock<RuleEngine>>,
-        fetcher: Arc<dyn HostsFetcher>,
+        fetcher: HostsFetcher,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {

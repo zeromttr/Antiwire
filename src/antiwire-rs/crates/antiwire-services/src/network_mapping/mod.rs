@@ -28,7 +28,7 @@ use crate::background::BackgroundTasks;
 use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
 
-pub use scanner::{NetworkScanner, SystemScanner};
+use scanner::NetworkScanner;
 
 /// How often scheduled scans and due presence checks are looked for.
 const MONITOR_TICK: Duration = Duration::from_secs(5);
@@ -103,7 +103,7 @@ struct Inner {
     settings: SettingsFeed,
     alerts: AlertPublisher,
     oui: Option<OuiResolver>,
-    scanner: Arc<dyn NetworkScanner>,
+    scanner: NetworkScanner,
     state: RwLock<NetworkMappingState>,
     /// The saved watches, refreshed on every change, so the monitor does not
     /// read the store on each tick.
@@ -120,14 +120,13 @@ impl NetworkMappingWorker {
     /// A worker that scans through the operating system.
     #[must_use]
     pub fn new(context: &ServiceContext, oui: Option<OuiResolver>) -> Self {
-        Self::with_scanner(context, oui, Arc::new(SystemScanner))
+        Self::with_scanner(context, oui, NetworkScanner::System)
     }
 
-    #[must_use]
-    pub fn with_scanner(
+    fn with_scanner(
         context: &ServiceContext,
         oui: Option<OuiResolver>,
-        scanner: Arc<dyn NetworkScanner>,
+        scanner: NetworkScanner,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {

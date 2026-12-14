@@ -691,16 +691,14 @@ mod tests {
         called: Arc<AtomicBool>,
     }
 
-    #[async_trait::async_trait]
     impl crate::ai::Classifier for CallFlagClassifier {
-        async fn classify(
-            &self,
-            domain: &str,
-        ) -> Result<antiwire_ai::DomainAssessment, crate::ai::classifier::ClassifierError> {
-            self.called.store(true, Ordering::Release);
-            Ok(crate::ai::classifier::test_helpers::assessment_for(
-                domain, 0.95,
-            ))
+        fn classify<'a>(&'a self, domain: &'a str) -> crate::ai::classifier::ClassifyFuture<'a> {
+            Box::pin(async move {
+                self.called.store(true, Ordering::Release);
+                Ok(crate::ai::classifier::test_helpers::assessment_for(
+                    domain, 0.95,
+                ))
+            })
         }
     }
 

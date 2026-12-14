@@ -1,6 +1,8 @@
 //! Where the GeoLite2-City database comes from.
 
 use std::path::Path;
+#[cfg(test)]
+use std::sync::Arc;
 
 use antiwire_downloader::{DownloadClient, DownloadConfig};
 use serde::Deserialize;
@@ -9,59 +11,50 @@ use tracing::info;
 /// The gzip archive name the publisher uses.
 pub(super) const CITY_GZ_FILENAME: &str = "GeoLite2-City.mmdb.gz";
 
-/// Downloads the latest GeoLite2-City database.
-#[async_trait::async_trait]
-pub trait GeoDatabaseSource: Send + Sync {
+/// Where the latest GeoLite2-City database is downloaded from.
+pub(super) enum GeoSource {
+    /// jsDelivr's mirror of the `geolite2-city` npm package, pinned to the
+    /// version it reports as latest.
+    JsDelivr(DownloadClient),
+    #[cfg(test)]
+    Fake(Arc<super::tests::FakeSource>),
+}
+
+impl GeoSource {
+    /// Panics if the TLS backend cannot be initialized.
+    pub(super) fn js_delivr() -> Self {
+        Self::JsDelivr(DownloadClient::public_only())
+    }
+
     /// Writes the latest gzip-compressed database to `dest`, verified
     /// against the digest its publisher lists. Returns the version.
-    async fn download_latest(&self, dest: &Path) -> Result<String, String>;
-}
-
-/// Downloads from jsDelivr's mirror of the `geolite2-city` npm package,
-/// pinned to the version it reports as latest.
-pub struct JsDelivrGeoSource {
-    client: DownloadClient,
-}
-
-impl JsDelivrGeoSource {
-    /// # Panics
-    ///
-    /// Panics if the TLS backend cannot be initialized.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            client: DownloadClient::public_only(),
+    pub(super) async fn download_latest(&self, dest: &Path) -> Result<String, String> {
+        match self {
+            Self::JsDelivr(client) => download_from_js_delivr(client, dest).await,
+            #[cfg(test)]
+            Self::Fake(source) => source.download_latest(dest),
         }
     }
 }
 
-impl Default for JsDelivrGeoSource {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[async_trait::async_trait]
-impl GeoDatabaseSource for JsDelivrGeoSource {
-    async fn download_latest(&self, dest: &Path) -> Result<String, String> {
-        let release = resolve_release(&self.client).await?;
-        let url = format!(
-            "{}@{}/{CITY_GZ_FILENAME}",
-            antiwire_tuning::GEOLITE2_CITY_CDN,
-            release.version
-        );
-        info!(%url, version = %release.version, "downloading GeoLite2-City database");
-        let config = DownloadConfig {
-            // The published size is exact, so nothing larger is accepted.
-            max_bytes: release.size,
-            idle_timeout: antiwire_tuning::GEOIP_DOWNLOAD_IDLE_TIMEOUT,
-        };
-        self.client
-            .download_verified_file(&url, dest, &config, &release.sha256)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(release.version)
-    }
+async fn download_from_js_delivr(client: &DownloadClient, dest: &Path) -> Result<String, String> {
+    let release = resolve_release(client).await?;
+    let url = format!(
+        "{}@{}/{CITY_GZ_FILENAME}",
+        antiwire_tuning::GEOLITE2_CITY_CDN,
+        release.version
+    );
+    info!(%url, version = %release.version, "downloading GeoLite2-City database");
+    let config = DownloadConfig {
+        // The published size is exact, so nothing larger is accepted.
+        max_bytes: release.size,
+        idle_timeout: antiwire_tuning::GEOIP_DOWNLOAD_IDLE_TIMEOUT,
+    };
+    client
+        .download_verified_file(&url, dest, &config, &release.sha256)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(release.version)
 }
 
 /// One published release of the database, as jsDelivr describes it.

@@ -1,5 +1,8 @@
 //! The outside services the domain inspector and the AI review ask: the
 //! registries, the Certificate Transparency index, and the classifier.
+//!
+//! Each is an enum rather than a trait object: production has one service of
+//! each kind, and tests add a variant that answers from memory.
 
 use std::sync::{Arc, OnceLock};
 
@@ -9,109 +12,122 @@ use antiwire_ai::{
 use antiwire_dns::RegistrationDates;
 use antiwire_lookup::{CertificateSearch, CertificateSearchResult, Lookup, Registration};
 
+#[cfg(test)]
+use crate::lookup_fakes::{FakeClassifier, FakeRegistry};
+
 /// Reads a domain's official registration record.
-#[async_trait::async_trait]
-pub trait RegistryClient: Send + Sync {
-    /// # Errors
-    ///
-    /// Why no record came back: not found, rate limited, no authority for the
-    /// TLD, or the registry could not be reached or read.
-    async fn lookup(&self, domain: &str) -> Result<Registration, antiwire_lookup::Error>;
+#[derive(Clone)]
+pub(crate) enum RegistryClient {
+    Online(Arc<Lookup>),
+    #[cfg(test)]
+    Fake(Arc<FakeRegistry>),
 }
 
-#[async_trait::async_trait]
-impl RegistryClient for Lookup {
-    async fn lookup(&self, domain: &str) -> Result<Registration, antiwire_lookup::Error> {
-        Lookup::lookup(self, domain).await
+impl RegistryClient {
+    /// Why no record came back: not found, rate limited, no authority for
+    /// the TLD, or the registry could not be reached or read.
+    pub(crate) async fn lookup(
+        &self,
+        domain: &str,
+    ) -> Result<Registration, antiwire_lookup::Error> {
+        match self {
+            Self::Online(lookup) => lookup.lookup(domain).await,
+            #[cfg(test)]
+            Self::Fake(registry) => registry.lookup(domain),
+        }
     }
 }
 
 /// Lists the hostnames on a domain's logged TLS certificates.
-#[async_trait::async_trait]
-pub trait CertificateLog: Send + Sync {
-    /// # Errors
-    ///
-    /// As [`CertificateSearch::search`].
-    async fn search(&self, domain: &str)
-    -> Result<CertificateSearchResult, antiwire_lookup::Error>;
+#[derive(Clone)]
+pub(crate) enum CertificateLog {
+    Online(Arc<CertificateSearch>),
+    /// An index that answers nothing.
+    #[cfg(test)]
+    Unavailable,
 }
 
-#[async_trait::async_trait]
-impl CertificateLog for CertificateSearch {
-    async fn search(
+impl CertificateLog {
+    /// Fails as [`CertificateSearch::search`] does.
+    pub(crate) async fn search(
         &self,
         domain: &str,
     ) -> Result<CertificateSearchResult, antiwire_lookup::Error> {
-        CertificateSearch::search(self, domain).await
+        match self {
+            Self::Online(search) => search.search(domain).await,
+            #[cfg(test)]
+            Self::Unavailable => Err(antiwire_lookup::Error::RateLimited),
+        }
     }
 }
 
 /// Scores a domain against the AI categories.
-#[async_trait::async_trait]
-pub trait DomainClassifier: Send + Sync {
-    /// # Errors
-    ///
-    /// As [`AiBackend::classify_domain`].
-    async fn classify(&self, domain: &str) -> Result<DomainAssessment, antiwire_ai::Error>;
-
-    /// The category scores plus the registration signals.
-    ///
-    /// # Errors
-    ///
-    /// As [`AiBackend::classify_domain_advanced`].
-    async fn classify_advanced(
-        &self,
-        evidence: &RegistrationEvidence,
-    ) -> Result<AdvancedAssessment, antiwire_ai::Error>;
+pub(crate) enum DomainClassifier {
+    Online(AiBackend),
+    #[cfg(test)]
+    Fake(FakeClassifier),
 }
 
-#[async_trait::async_trait]
-impl DomainClassifier for AiBackend {
-    async fn classify(&self, domain: &str) -> Result<DomainAssessment, antiwire_ai::Error> {
-        self.classify_domain(domain).await
+impl DomainClassifier {
+    /// Fails as [`AiBackend::classify_domain`] does.
+    pub(crate) async fn classify(
+        &self,
+        domain: &str,
+    ) -> Result<DomainAssessment, antiwire_ai::Error> {
+        match self {
+            Self::Online(backend) => backend.classify_domain(domain).await,
+            #[cfg(test)]
+            Self::Fake(fake) => Ok(fake.classify(domain)),
+        }
     }
 
-    async fn classify_advanced(
+    /// The category scores plus the registration signals. Fails as
+    /// [`AiBackend::classify_domain_advanced`] does.
+    pub(crate) async fn classify_advanced(
         &self,
         evidence: &RegistrationEvidence,
     ) -> Result<AdvancedAssessment, antiwire_ai::Error> {
-        self.classify_domain_advanced(evidence).await
+        match self {
+            Self::Online(backend) => backend.classify_domain_advanced(evidence).await,
+            #[cfg(test)]
+            Self::Fake(fake) => Ok(fake.classify_advanced(evidence)),
+        }
     }
 }
 
 /// Builds a classifier for the saved API key, which the user can change at
 /// any time.
-pub trait ClassifierSource: Send + Sync {
-    /// # Errors
-    ///
-    /// When no client can be built for `api_key`.
-    fn connect(&self, api_key: &str) -> Result<Box<dyn DomainClassifier>, antiwire_ai::Error>;
+#[derive(Clone)]
+pub(crate) enum ClassifierSource {
+    /// The `TypeSafe` backend, bounded like background classification and
+    /// never retried. The connection pool is built on first use and kept, so
+    /// a classifier for a new key does not set up TLS again.
+    TypeSafe(Arc<OnceLock<Connection>>),
+    #[cfg(test)]
+    Fake(FakeClassifier),
 }
 
-/// Classifies with the `TypeSafe` backend, bounded like background
-/// classification and never retried.
-///
-/// The connection pool is built on first use and kept, so a classifier for a
-/// new key does not set up TLS again.
-#[derive(Default)]
-pub struct TypeSafeClassifiers {
-    connection: OnceLock<Connection>,
-}
-
-impl ClassifierSource for TypeSafeClassifiers {
-    fn connect(&self, api_key: &str) -> Result<Box<dyn DomainClassifier>, antiwire_ai::Error> {
-        let connection = if let Some(connection) = self.connection.get() {
-            connection
-        } else {
-            let built = Connection::new()?;
-            self.connection.get_or_init(|| built)
-        };
-        let backend = AiBackend::connect(
-            connection,
-            api_key,
-            antiwire_tuning::DNS_AI_BACKGROUND_TIMEOUT,
-        )?;
-        Ok(Box::new(backend))
+impl ClassifierSource {
+    /// Fails when no client can be built for `api_key`.
+    pub(crate) fn connect(&self, api_key: &str) -> Result<DomainClassifier, antiwire_ai::Error> {
+        match self {
+            Self::TypeSafe(connection) => {
+                let connection = if let Some(connection) = connection.get() {
+                    connection
+                } else {
+                    let built = Connection::new()?;
+                    connection.get_or_init(|| built)
+                };
+                let backend = AiBackend::connect(
+                    connection,
+                    api_key,
+                    antiwire_tuning::DNS_AI_BACKGROUND_TIMEOUT,
+                )?;
+                Ok(DomainClassifier::Online(backend))
+            }
+            #[cfg(test)]
+            Self::Fake(fake) => Ok(DomainClassifier::Fake(*fake)),
+        }
     }
 }
 
@@ -119,11 +135,11 @@ impl ClassifierSource for TypeSafeClassifiers {
 /// among them) last for the daemon's lifetime.
 #[derive(Clone)]
 pub struct LookupClients {
-    pub registry: Arc<dyn RegistryClient>,
-    pub certificates: Arc<dyn CertificateLog>,
-    pub classifiers: Arc<dyn ClassifierSource>,
+    pub(crate) registry: RegistryClient,
+    pub(crate) certificates: CertificateLog,
+    pub(crate) classifiers: ClassifierSource,
     /// Registration dates for the resolver's new-domain block.
-    pub registration_dates: RegistrationDates,
+    pub(crate) registration_dates: RegistrationDates,
 }
 
 impl LookupClients {
@@ -138,9 +154,9 @@ impl LookupClients {
         let registry = Arc::new(Lookup::new()?);
         Ok(Self {
             registration_dates: RegistrationDates::official(Arc::clone(&registry)),
-            registry,
-            certificates: Arc::new(CertificateSearch::new()?),
-            classifiers: Arc::new(TypeSafeClassifiers::default()),
+            registry: RegistryClient::Online(registry),
+            certificates: CertificateLog::Online(Arc::new(CertificateSearch::new()?)),
+            classifiers: ClassifierSource::TypeSafe(Arc::default()),
         })
     }
 }

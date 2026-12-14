@@ -20,20 +20,18 @@ impl ControlledClassifier {
     }
 }
 
-#[async_trait::async_trait]
 impl crate::ai::classifier::Classifier for ControlledClassifier {
-    async fn classify(
-        &self,
-        domain: &str,
-    ) -> Result<antiwire_ai::DomainAssessment, ClassifierError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.entered.add_permits(1);
-        self.release
-            .acquire()
-            .await
-            .expect("release permit")
-            .forget();
-        Ok(assessment_for(domain, 0.99))
+    fn classify<'a>(&'a self, domain: &'a str) -> crate::ai::classifier::ClassifyFuture<'a> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.entered.add_permits(1);
+            self.release
+                .acquire()
+                .await
+                .expect("release permit")
+                .forget();
+            Ok(assessment_for(domain, 0.99))
+        })
     }
 }
 
@@ -76,13 +74,11 @@ fn malicious_decision(domain: &str, policy: &AiPolicySnapshot) -> antiwire_store
 
 struct PanickingClassifier;
 
-#[async_trait::async_trait]
 impl crate::ai::classifier::Classifier for PanickingClassifier {
-    async fn classify(
-        &self,
-        _domain: &str,
-    ) -> Result<antiwire_ai::DomainAssessment, ClassifierError> {
-        panic!("classifier bug");
+    fn classify<'a>(&'a self, _domain: &'a str) -> crate::ai::classifier::ClassifyFuture<'a> {
+        Box::pin(async move {
+            panic!("classifier bug");
+        })
     }
 }
 

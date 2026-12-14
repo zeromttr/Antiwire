@@ -55,8 +55,8 @@ pub enum AiDecisionError {
 pub struct AiDecisionService {
     store: Arc<Store>,
     settings: SettingsFeed,
-    registry: Arc<dyn RegistryClient>,
-    classifiers: Arc<dyn ClassifierSource>,
+    registry: RegistryClient,
+    classifiers: ClassifierSource,
 }
 
 impl AiDecisionService {
@@ -65,8 +65,8 @@ impl AiDecisionService {
         Self {
             store: Arc::clone(&context.store),
             settings: context.settings.clone(),
-            registry: Arc::clone(&clients.registry),
-            classifiers: Arc::clone(&clients.classifiers),
+            registry: clients.registry.clone(),
+            classifiers: clients.classifiers.clone(),
         }
     }
 

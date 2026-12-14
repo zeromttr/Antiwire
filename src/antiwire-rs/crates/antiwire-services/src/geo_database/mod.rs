@@ -22,8 +22,7 @@ use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
-use source::CITY_GZ_FILENAME;
-pub use source::{GeoDatabaseSource, JsDelivrGeoSource};
+use source::{CITY_GZ_FILENAME, GeoSource};
 
 const CITY_MMDB_FILENAME: &str = "GeoLite2-City.mmdb";
 /// A decompressed download waiting to be opened. `GeoIpLookup` only opens
@@ -41,7 +40,7 @@ struct Inner {
     alerts: AlertPublisher,
     data_paths: DataPaths,
     geo: Arc<ArcSwap<GeoIpLookup>>,
-    source: Arc<dyn GeoDatabaseSource>,
+    source: GeoSource,
     syncs: SyncRunner,
     tasks: BackgroundTasks,
     /// Orders installing a loaded database against disabling enrichment. A
@@ -56,14 +55,13 @@ impl GeoDatabaseService {
     /// are enriched from.
     #[must_use]
     pub fn new(context: &ServiceContext, geo: Arc<ArcSwap<GeoIpLookup>>) -> Self {
-        Self::with_source(context, geo, Arc::new(JsDelivrGeoSource::new()))
+        Self::with_source(context, geo, GeoSource::js_delivr())
     }
 
-    #[must_use]
-    pub fn with_source(
+    fn with_source(
         context: &ServiceContext,
         geo: Arc<ArcSwap<GeoIpLookup>>,
-        source: Arc<dyn GeoDatabaseSource>,
+        source: GeoSource,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {

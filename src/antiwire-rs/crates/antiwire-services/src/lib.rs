@@ -32,15 +32,12 @@ pub use domain_lookup::{
     CertificateLookup, DomainLookupError, DomainLookupService, RegistrationLookup,
     SEEN_SUBDOMAIN_LIMIT, SeenSubdomains,
 };
-pub use geo_database::{GeoDatabaseService, GeoDatabaseSource, JsDelivrGeoSource};
-pub use hosts_blocklist::{HostsBlocklistService, HostsFetcher, HttpHostsFetcher};
-pub use lookup_clients::{
-    CertificateLog, ClassifierSource, DomainClassifier, LookupClients, RegistryClient,
-    TypeSafeClassifiers,
-};
+pub use geo_database::GeoDatabaseService;
+pub use hosts_blocklist::HostsBlocklistService;
+pub use lookup_clients::LookupClients;
 pub use network_mapping::{
     DeviceWatchRequest, NetworkMappingWorker, NetworkMappingWorkerError, NetworkOverview,
-    NetworkScanner, SystemScanner, watch_matches_addr,
+    watch_matches_addr,
 };
 pub use rule_service::{
     CountryRuleSummary, CountrySelector, DomainBlock, NewCountryBlock, NewRule, RetargetOutcome,
