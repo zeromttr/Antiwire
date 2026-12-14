@@ -15,6 +15,7 @@ workspace = true
 bench-internals = []
 
 [dependencies]
+arc-swap = { workspace = true }
 antiwire-events = { workspace = true }
 antiwire-policy = { workspace = true }
 antiwire-store = { workspace = true }

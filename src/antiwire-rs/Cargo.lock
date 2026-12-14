@@ -187,6 +187,7 @@ dependencies = [
  "antiwire-secrets",
  "antiwire-store",
  "antiwire-tuning",
+ "arc-swap",
  "async-trait",
  "bytes",
  "dashmap",

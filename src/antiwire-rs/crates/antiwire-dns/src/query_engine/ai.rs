@@ -35,11 +35,10 @@ where
     /// enabled, the classifier accepts the name, and it is not the AI
     /// endpoint's own host, whose resolution must never wait on AI.
     pub(super) fn ai_for(&self, prepared: &PreparedQuery) -> Option<Arc<AiCoordinator>> {
-        let ai = self.ai.read().clone()?;
-        (ai.policy_snapshot().enabled
-            && prepared.ai_domain_valid()
-            && !ai.is_bootstrap_domain(prepared.cache_key.domain.as_str()))
-        .then_some(ai)
+        let ai = self.ai.load();
+        let ai = ai.as_ref()?;
+        (prepared.ai_domain_valid() && ai.applies_to(prepared.cache_key.domain.as_str()))
+            .then(|| Arc::clone(ai))
     }
 
     /// The AI gate's decision from memory alone, for the sync fast path.

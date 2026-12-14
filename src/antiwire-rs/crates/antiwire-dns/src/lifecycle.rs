@@ -327,6 +327,18 @@ fn retry_failed_start(
                 () = shutdown.cancelled() => return,
                 () = tokio::time::sleep(delay) => {}
             }
+            // SQLite is read on the blocking pool, and before the slot is
+            // locked, so a slow read holds up neither a runtime worker nor a
+            // settings change waiting for the slot.
+            let read = Arc::clone(&store);
+            match crate::interceptor::blocking("settings read", move || read.get_settings()).await {
+                Ok(Ok(settings)) if !settings.dns_resolver_enabled => return,
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    warn!(%error, "could not read settings before retrying the resolver");
+                }
+                Err(error) => warn!(%error, "could not read settings before retrying the resolver"),
+            }
             let mut slot = tokio::select! {
                 () = shutdown.cancelled() => return,
                 slot = interceptor.interceptor.lock() => slot,
@@ -339,11 +351,6 @@ fn retry_failed_start(
             };
             if dns.is_running() {
                 return;
-            }
-            match store.get_settings() {
-                Ok(settings) if !settings.dns_resolver_enabled => return,
-                Ok(_) => {}
-                Err(error) => warn!(%error, "could not read settings before retrying the resolver"),
             }
             match dns.start().await {
                 Ok(()) => {

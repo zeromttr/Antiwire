@@ -1,6 +1,7 @@
 //! Addresses a DNS answer gives for the name that was asked about.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -70,37 +71,55 @@ fn owned_addresses(
     // visited set. Rescanning all records on every hop would make a response
     // whose CNAMEs are ordered reverse to the chain cost O(n^3) on an
     // attacker-controlled message. Identity is case- and FQDN-insensitive.
-    let mut cname_targets: HashMap<Vec<Vec<u8>>, Vec<Vec<u8>>> = HashMap::new();
+    let mut cname_targets = HashMap::new();
     for record in records() {
         if let RData::CNAME(target) = &record.data {
             cname_targets
-                .entry(name_identity(&record.name))
-                .or_insert_with(|| name_identity(&target.0));
+                .entry(CaseInsensitiveName(&record.name))
+                .or_insert(CaseInsensitiveName(&target.0));
         }
     }
 
-    let mut owners: HashSet<Vec<Vec<u8>>> = HashSet::new();
-    let mut current = name_identity(&query.name);
-    while owners.insert(current.clone()) {
+    let mut owners = HashSet::new();
+    let mut current = CaseInsensitiveName(&query.name);
+    while owners.insert(current) {
         let Some(target) = cname_targets.get(&current) else {
             break;
         };
-        current = target.clone();
+        current = *target;
     }
 
     addresses()
-        .filter(|(record, _)| owners.contains(&name_identity(&record.name)))
+        .filter(|(record, _)| owners.contains(&CaseInsensitiveName(&record.name)))
         .map(|(record, ip)| (ip, record.ttl))
         .collect()
 }
 
-/// Case-insensitive label identity that ignores FQDN-ness, which `Name`'s own
-/// `Hash`/`PartialEq` do not.
-fn name_identity(name: &Name) -> Vec<Vec<u8>> {
-    name.iter().map(<[u8]>::to_ascii_lowercase).collect()
+/// A name as a map key: labels compared ignoring ASCII case and FQDN-ness,
+/// which `Name`'s own `Hash`/`PartialEq` do not, without copying any label.
+#[derive(Clone, Copy)]
+struct CaseInsensitiveName<'a>(&'a Name);
+
+impl PartialEq for CaseInsensitiveName<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        same_name(self.0, other.0)
+    }
 }
 
-/// [`name_identity`] equality without building either identity.
+impl Eq for CaseInsensitiveName<'_> {}
+
+impl Hash for CaseInsensitiveName<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for label in self.0 {
+            state.write_usize(label.len());
+            for byte in label {
+                state.write_u8(byte.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+/// [`CaseInsensitiveName`] equality.
 fn same_name(left: &Name, right: &Name) -> bool {
     left.num_labels() == right.num_labels()
         && left

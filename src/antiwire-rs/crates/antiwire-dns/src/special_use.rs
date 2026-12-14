@@ -42,6 +42,19 @@ const RESERVED_NXDOMAIN_ZONES: &[&str] = &["invalid", "test", "home.arpa", "onio
 /// advertise, §4 asks for NODATA throughout the zone.
 const NODATA_ZONES: &[&str] = &["resolver.arpa"];
 
+/// The top-level labels every special-use name ends in. A name under none of
+/// them, almost every name asked about, is turned away by one look at its
+/// last label instead of a walk over each zone.
+const SPECIAL_USE_TLDS: [&str; 7] = [
+    "localhost",
+    "arpa",
+    "invalid",
+    "test",
+    "onion",
+    "alt",
+    "local",
+];
+
 const IPV6_LOOPBACK_PTR: &str =
     "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa";
 
@@ -104,6 +117,13 @@ pub(crate) fn classify_special_use_with(
         .strip_suffix('.')
         .unwrap_or(normalized_domain);
     if domain.is_empty() {
+        return None;
+    }
+    let tld = domain.rsplit('.').next().unwrap_or(domain);
+    if !SPECIAL_USE_TLDS
+        .iter()
+        .any(|special| tld.eq_ignore_ascii_case(special))
+    {
         return None;
     }
     if is_localhost(domain) {
@@ -235,8 +255,9 @@ fn is_localhost(domain: &str) -> bool {
 /// the names below it get addresses.
 #[must_use]
 pub(crate) fn answers_with_loopback(name: &Name) -> bool {
-    let ascii = name.to_ascii();
-    is_localhost(ascii.strip_suffix('.').unwrap_or(&ascii))
+    name.iter()
+        .next_back()
+        .is_some_and(|label| label.eq_ignore_ascii_case(b"localhost"))
 }
 
 /// True only for an actual loopback PTR name, never the zone apex or a
@@ -479,6 +500,37 @@ mod tests {
     use hickory_proto::op::{MessageType, Query};
 
     use super::*;
+
+    /// The fast path turns away anything outside these TLDs, so a zone added
+    /// under a new one would never be matched.
+    #[test]
+    fn every_special_use_zone_is_under_a_listed_tld() {
+        let zones = RESERVED_NXDOMAIN_ZONES
+            .iter()
+            .chain(NODATA_ZONES)
+            .chain(&RESOLVER_ADDRESS_PTRS)
+            .chain(&["localhost", "in-addr.arpa", "ip6.arpa", IPV6_LOOPBACK_PTR]);
+        for zone in zones {
+            let tld = zone.rsplit('.').next().unwrap();
+            assert!(SPECIAL_USE_TLDS.contains(&tld), "{zone}");
+        }
+    }
+
+    #[test]
+    fn only_localhost_names_are_answered_with_loopback() {
+        for name in ["localhost.", "LOCALHOST", "api.localhost."] {
+            assert!(
+                answers_with_loopback(&Name::from_ascii(name).unwrap()),
+                "{name}"
+            );
+        }
+        for name in ["localhost.example.", "example.", "."] {
+            assert!(
+                !answers_with_loopback(&Name::from_ascii(name).unwrap()),
+                "{name}"
+            );
+        }
+    }
 
     fn make_query(domain: &str, qtype: RecordType) -> Message {
         let mut msg = Message::new(0x1234, MessageType::Query, OpCode::Query);

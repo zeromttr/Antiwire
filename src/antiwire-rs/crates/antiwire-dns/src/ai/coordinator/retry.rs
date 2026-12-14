@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use antiwire_store::{DeletionFence, DomainDecision as StoredDecision};
+use dashmap::DashMap;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::jobs::{Admission, PersistError};
@@ -31,11 +32,10 @@ impl AiCoordinator {
             self.retries.remove(canonical);
             return;
         }
-        if self.retry_tasks.insert(canonical.to_owned(), ()).is_some() {
+        let Some(claim) = TaskClaim::take(self, |ai| &ai.retry_tasks, canonical) else {
             return;
-        }
+        };
         let Some(slot) = slot.or_else(|| self.retry_slots.clone().try_acquire_owned().ok()) else {
-            self.retry_tasks.remove(canonical);
             self.retries.remove(canonical);
             return;
         };
@@ -46,7 +46,6 @@ impl AiCoordinator {
             .or_insert(1)
             .to_owned();
         if attempts > antiwire_tuning::DNS_AI_RETRY_MAX_ATTEMPTS {
-            self.retry_tasks.remove(canonical);
             self.retries.remove(canonical);
             return;
         }
@@ -56,7 +55,7 @@ impl AiCoordinator {
             let delay = antiwire_tuning::DNS_AI_RETRY_BACKOFF.delay(attempts);
             tokio::select! {
                 () = this.shutdown.cancelled() => {},
-                () = tokio::time::sleep(delay) => this.retry_now(&domain, slot),
+                () = tokio::time::sleep(delay) => this.retry_now(claim, &domain, slot),
             }
         });
     }
@@ -65,8 +64,9 @@ impl AiCoordinator {
     /// starts settles the attempt count when it ends. One that cannot start
     /// yet is retried in the same `slot`: the slot is free to take, and asking
     /// for another while holding it fails whenever the others are taken.
-    fn retry_now(self: &Arc<Self>, domain: &str, slot: OwnedSemaphorePermit) {
-        self.retry_tasks.remove(domain);
+    fn retry_now(self: &Arc<Self>, claim: TaskClaim, domain: &str, slot: OwnedSemaphorePermit) {
+        // Released first: the retry scheduled below claims the domain again.
+        drop(claim);
         if !self.can_classify() {
             self.retries.remove(domain);
             return;
@@ -94,15 +94,13 @@ impl AiCoordinator {
         generation: u64,
         fence: DeletionFence,
     ) {
-        let domain = stored.domain.clone();
-        if self.shutdown.is_cancelled()
-            || self.tasks.is_closed()
-            || self.persist_tasks.insert(domain.clone(), ()).is_some()
-        {
+        if self.shutdown.is_cancelled() || self.tasks.is_closed() {
             return;
         }
+        let Some(claim) = TaskClaim::take(self, |ai| &ai.persist_tasks, &stored.domain) else {
+            return;
+        };
         let Ok(slot) = self.retry_slots.clone().try_acquire_owned() else {
-            self.persist_tasks.remove(&domain);
             return;
         };
         let this = Arc::clone(self);
@@ -130,8 +128,40 @@ impl AiCoordinator {
                     }
                 }
             }
-            this.persist_tasks.remove(&domain);
-            drop(slot);
+            drop((claim, slot));
         });
+    }
+}
+
+/// A domain's entry in `retry_tasks` or `persist_tasks`, removed when this is
+/// dropped: when its task finishes, is cancelled, or panics, so no domain is
+/// left claimed with no task behind it.
+struct TaskClaim {
+    coordinator: Arc<AiCoordinator>,
+    tasks: fn(&AiCoordinator) -> &DashMap<String, ()>,
+    domain: String,
+}
+
+impl TaskClaim {
+    /// Claims `domain` in `tasks`, or `None` when a task already has it.
+    fn take(
+        coordinator: &Arc<AiCoordinator>,
+        tasks: fn(&AiCoordinator) -> &DashMap<String, ()>,
+        domain: &str,
+    ) -> Option<Self> {
+        tasks(coordinator)
+            .insert(domain.to_owned(), ())
+            .is_none()
+            .then(|| Self {
+                coordinator: Arc::clone(coordinator),
+                tasks,
+                domain: domain.to_owned(),
+            })
+    }
+}
+
+impl Drop for TaskClaim {
+    fn drop(&mut self) {
+        (self.tasks)(&self.coordinator).remove(&self.domain);
     }
 }

@@ -301,7 +301,7 @@ where
         // Decided before rebinding protection looks at the answer: a filtering
         // resolver's `0.0.0.0` is also an address that protection withholds,
         // and it must be reported as the provider's block, not as an attack.
-        let provider_block = self.provider_filter.read().is_block(message);
+        let provider_block = self.provider_filter().is_block(message);
         if let Some(withheld) = self.withhold_rebinding(miss, message, provider_block) {
             return ResponseCache::entry_from_message(&withheld, true);
         }

@@ -22,7 +22,8 @@ where
     /// Served answers reach the flow tracker as hints; block answers do not,
     /// because their sinkhole addresses must not name a process's traffic.
     pub(super) fn record_block_resolution(&self, domain: &str, message: &Message) {
-        let Some(sink) = self.hint_sink.read().clone() else {
+        let sink = self.hint_sink.load();
+        let Some(sink) = sink.as_deref() else {
             return;
         };
         if let Some(hint) = answered_addresses(message, &message.answers, &message.additionals) {
@@ -37,18 +38,15 @@ where
         domain: &str,
         answer: &ServedAnswer,
     ) {
-        let Some(sink) = self.hint_sink.read().clone() else {
+        let sink = self.hint_sink.load();
+        let Some(sink) = sink.as_deref() else {
             return;
         };
         let Some(client) = client else {
             return;
         };
         let context = client.context;
-        if self
-            .provider_filter
-            .read()
-            .is_block(answer.cached.message())
-        {
+        if self.provider_filter().is_block(answer.cached.message()) {
             return;
         }
         let Some(AnswerHint { addresses, ttl_ms }) = answer.hint() else {
@@ -64,7 +62,7 @@ where
         // scan the reply path may not run now would stall it, a scan handed
         // off the receive loop is still running, and a hint recorded under an
         // owner has that process looked up by the sink.
-        let deferred_sink = Arc::clone(&sink);
+        let deferred_sink = Arc::clone(sink);
         let deferred_domain = domain.to_owned();
         let deferred_answers = Arc::clone(&addresses);
         let submitted = self.owner_worker.submit(Box::new(move || {
