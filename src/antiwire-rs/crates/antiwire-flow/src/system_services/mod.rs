@@ -29,7 +29,6 @@ use std::time::Duration;
 
 use moka::sync::Cache;
 use netmetrics_core::{FlowKey, Protocol};
-use parking_lot::Mutex;
 
 use antiwire_tuning::{IMPERSONATION_ALERT_CACHE_CAP, IMPERSONATION_ALERT_TTL_SECS};
 
@@ -603,10 +602,6 @@ impl AttributionCounters {
 
 /// Rate-limited impersonation alert gate, owned by the flow processor.
 pub(crate) struct SystemAttributor {
-    /// Serializes claim check-and-set: `Cache::get` plus `insert` is not
-    /// atomic on its own, and a duplicate HIGH notification is worse than a
-    /// few microseconds of contention on an already-rare path.
-    claim_gate: Mutex<()>,
     impersonation_seen: Cache<(String, String, SystemService), ()>,
     counters: AttributionCounters,
 }
@@ -614,7 +609,6 @@ pub(crate) struct SystemAttributor {
 impl SystemAttributor {
     pub(crate) fn new() -> Self {
         Self {
-            claim_gate: Mutex::new(()),
             impersonation_seen: Cache::builder()
                 .max_capacity(
                     u64::try_from(IMPERSONATION_ALERT_CACHE_CAP)
@@ -657,13 +651,12 @@ impl SystemAttributor {
         app_name: &str,
         service: SystemService,
     ) -> bool {
-        let _guard = self.claim_gate.lock();
         let key = (app_path.to_owned(), app_name.to_owned(), service);
-        if self.impersonation_seen.get(&key).is_some() {
-            return false;
-        }
-        self.impersonation_seen.insert(key, ());
-        true
+        // Only or_insert_with coalesces concurrent misses for the same key.
+        self.impersonation_seen
+            .entry(key)
+            .or_insert_with(|| ())
+            .is_fresh()
     }
 }
 
@@ -1421,6 +1414,34 @@ mod tests {
             assert_eq!(matched(profile, &local_zero), None);
             assert_eq!(matched(profile, &remote_zero), None);
         }
+    }
+
+    #[test]
+    fn concurrent_claims_have_one_winner() {
+        let attributor = SystemAttributor::new();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let claims: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        attributor.claim_impersonation_alert(
+                            "app",
+                            "name",
+                            SystemService::SystemDns,
+                        )
+                    })
+                })
+                .collect();
+            assert_eq!(
+                claims
+                    .into_iter()
+                    .map(|claim| claim.join().unwrap())
+                    .filter(|won| *won)
+                    .count(),
+                1
+            );
+        });
     }
 
     #[test]

@@ -26,12 +26,10 @@ pub(crate) async fn lookup_whois(domain: &str) -> Result<Registration, Error> {
     let referral = query(IANA_WHOIS, tld, deadline).await?;
     let server = referred_server(&referral).ok_or_else(|| Error::NoAuthority(tld.to_owned()))?;
     let registry_text = query(&server, domain, deadline).await?;
-    if not_found(&registry_text) {
-        return Err(Error::NotFound(domain.to_owned()));
-    }
-    let mut registry = parse_whois(&registry_text, domain)?;
+    let fields = Fields::parse(&registry_text);
+    let mut registry = fields.registration(domain)?;
     registry.registry_source = Some(server.clone());
-    let Some(registrar_host) = registrar_server(&registry_text) else {
+    let Some(registrar_host) = fields.server("registrar whois server") else {
         return Ok(registry);
     };
     if registrar_host.eq_ignore_ascii_case(&server) {
@@ -40,20 +38,18 @@ pub(crate) async fn lookup_whois(domain: &str) -> Result<Registration, Error> {
     let Ok(registrar_text) = query(&registrar_host, domain, deadline).await else {
         return Ok(registry);
     };
-    if not_found(&registrar_text) {
-        return Ok(registry);
-    }
-    let Some(referred_domain) = published_domain(&registrar_text) else {
+    let referred = Fields::parse(&registrar_text);
+    let Some(referred_domain) = referred.domain() else {
         return Ok(registry);
     };
     if !referred_domain.eq_ignore_ascii_case(domain) {
         return Ok(registry);
     }
-    let Ok(mut registrar) = parse_whois(&registrar_text, domain) else {
+    let Ok(mut registrar) = referred.registration(domain) else {
         return Ok(registry);
     };
     registrar.registry_source = Some(registrar_host);
-    Ok(merge(registry, registrar))
+    Ok(registry.merge_registrar(registrar))
 }
 
 /// One WHOIS exchange. Each step gets [`WHOIS_TIMEOUT`], and none runs past `deadline`.
@@ -116,16 +112,7 @@ fn valid_host(host: &str) -> bool {
 
 /// `whois:` line from an IANA TLD referral.
 pub(crate) fn referred_server(text: &str) -> Option<String> {
-    field(text, "whois")
-        .into_iter()
-        .find_map(|value| host_only(&value))
-}
-
-/// `Registrar WHOIS Server` from a registry response.
-pub(crate) fn registrar_server(text: &str) -> Option<String> {
-    field(text, "registrar whois server")
-        .into_iter()
-        .find_map(|value| host_only(&value))
+    Fields::parse(text).server("whois")
 }
 
 fn host_only(value: &str) -> Option<String> {
@@ -140,185 +127,149 @@ fn host_only(value: &str) -> Option<String> {
     valid_host(&host).then_some(host)
 }
 
-pub(crate) fn parse_whois(text: &str, queried: &str) -> Result<Registration, Error> {
-    if not_found(text) {
-        return Err(Error::NotFound(queried.to_owned()));
+#[derive(Default)]
+struct Fields<'a> {
+    values: std::collections::HashMap<String, Vec<&'a str>>,
+    negative: bool,
+    updated: Option<time::OffsetDateTime>,
+}
+
+impl<'a> Fields<'a> {
+    fn parse(text: &'a str) -> Self {
+        let mut fields = Self::default();
+        for line in text.lines() {
+            if !fields.negative {
+                let lower = line.to_ascii_lowercase();
+                fields.negative = ["no match", "not found", "no data found", "no entries found"]
+                    .iter()
+                    .any(|needle| lower.contains(needle));
+            }
+            let Some((label, value)) = line.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            let label = label
+                .trim()
+                .trim_start_matches('>')
+                .trim()
+                .to_ascii_lowercase();
+            if label == "last update of whois database" && fields.updated.is_none() {
+                fields.updated = parse_time(value.trim_end_matches('<').trim());
+            }
+            fields.values.entry(label).or_default().push(value);
+        }
+        fields
     }
-    let domain = published_domain(text).unwrap_or_else(|| queried.to_owned());
-    let registrant_name = published(first_field(text, &["registrant name"]));
-    let registrant_organization = published(
-        first_field(text, &["registrant organization", "registrant org"])
-            .or_else(|| first_field(text, &["organisation", "organization"])),
-    );
-    // Some registrars publish a contact form URL where the email would be.
-    let registrant_contact_url = first_field(text, &["registrant email", "registrant contact"])
-        .filter(|value| value.to_ascii_lowercase().starts_with("http"))
-        .and_then(|url| web_url(&url));
-    let dnssec = first_field(text, &["dnssec"]).map(|value| {
-        let value = value.to_ascii_lowercase();
-        value.contains("signed") && !value.contains("unsigned")
-    });
-    Ok(Registration {
-        domain,
-        queried: queried.to_owned(),
-        source: Source::Whois,
-        registrar: first_field(text, &["registrar"]),
-        registrar_id: first_field(text, &["registrar iana id"]),
-        statuses: field(text, "domain status")
-            .into_iter()
-            .filter_map(|status| {
-                let code = status.split_whitespace().next()?.to_ascii_lowercase();
-                (!code.is_empty()).then_some(code)
-            })
-            .collect(),
-        nameservers: field(text, "name server")
-            .into_iter()
-            .chain(field(text, "nserver"))
-            .filter_map(|server| {
-                let host = server
-                    .split_whitespace()
-                    .next()?
-                    .trim_end_matches('.')
-                    .to_ascii_lowercase();
-                (!host.is_empty()).then_some(host)
-            })
-            .collect(),
-        registered_at: first_time(text, &["creation date", "created", "registered"]),
-        expires_at: first_time(
-            text,
-            &[
+
+    fn all(&self, key: &str) -> impl Iterator<Item = &'a str> {
+        self.values.get(key).into_iter().flatten().copied()
+    }
+    fn first(&self, keys: &[&str]) -> Option<String> {
+        keys.iter()
+            .find_map(|key| self.all(key).next())
+            .map(str::to_owned)
+    }
+    fn time(&self, keys: &[&str]) -> Option<time::OffsetDateTime> {
+        keys.iter()
+            .find_map(|key| self.all(key).find_map(parse_time))
+    }
+    fn domain(&self) -> Option<String> {
+        self.first(&["domain name", "domain"])
+            .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+    }
+    fn server(&self, key: &str) -> Option<String> {
+        self.all(key).find_map(host_only)
+    }
+
+    fn registration(&self, queried: &str) -> Result<Registration, Error> {
+        if self.negative && !self.values.contains_key("domain name") {
+            return Err(Error::NotFound(queried.to_owned()));
+        }
+        let domain = self.domain().unwrap_or_else(|| queried.to_owned());
+        let registrant_name = published(self.first(&["registrant name"]));
+        let registrant_organization = published(
+            self.first(&["registrant organization", "registrant org"])
+                .or_else(|| self.first(&["organisation", "organization"])),
+        );
+        // Some registrars publish a contact form URL where the email would be.
+        let registrant_contact_url = self
+            .first(&["registrant email", "registrant contact"])
+            .filter(|value| value.to_ascii_lowercase().starts_with("http"))
+            .and_then(|url| web_url(&url));
+        let dnssec = self.first(&["dnssec"]).map(|value| {
+            let value = value.to_ascii_lowercase();
+            value.contains("signed") && !value.contains("unsigned")
+        });
+        Ok(Registration {
+            domain,
+            queried: queried.to_owned(),
+            source: Source::Whois,
+            registrar: self.first(&["registrar"]),
+            registrar_id: self.first(&["registrar iana id"]),
+            statuses: self
+                .all("domain status")
+                .filter_map(|status| {
+                    let code = status.split_whitespace().next()?.to_ascii_lowercase();
+                    (!code.is_empty()).then_some(code)
+                })
+                .collect(),
+            nameservers: self
+                .all("name server")
+                .chain(self.all("nserver"))
+                .filter_map(|server| {
+                    let host = server
+                        .split_whitespace()
+                        .next()?
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase();
+                    (!host.is_empty()).then_some(host)
+                })
+                .collect(),
+            registered_at: self.time(&["creation date", "created", "registered"]),
+            expires_at: self.time(&[
                 "registry expiry date",
                 "registrar registration expiration date",
                 "expiry date",
                 "expiration date",
-            ],
-        ),
-        updated_at: first_time(text, &["updated date", "last updated", "changed"]),
-        registrant_name,
-        registrant_organization,
-        redacted: text_is_redacted(text),
-        dnssec,
-        ds_records: Vec::new(),
-        nameserver_addresses: Vec::new(),
-        handle: first_field(text, &["registry domain id"]),
-        unicode_name: None,
-        registrar_url: first_field(text, &["registrar url"]).and_then(|url| web_url(&url)),
-        registrar_country: None,
-        whois_server: first_field(text, &["registrar whois server"]),
-        abuse_email: published(first_field(text, &["registrar abuse contact email"])),
-        abuse_phone: published(first_field(text, &["registrar abuse contact phone"])),
-        abuse_url: None,
-        registrant_country: published(first_field(text, &["registrant country"])),
-        registrant_region: published(first_field(
-            text,
-            &["registrant state/province", "registrant state"],
-        )),
-        registrant_contact_url,
-        registrar_expires_at: first_time(text, &["registrar registration expiration date"]),
-        transferred_at: None,
-        database_updated_at: database_updated_at(text),
-        registry_source: None,
-        registrar_source: None,
-    })
-}
-
-/// `>>> Last update of whois database: 2026-09-28T21:45:43Z <<<`
-fn database_updated_at(text: &str) -> Option<time::OffsetDateTime> {
-    text.lines().find_map(|line| {
-        let rest = line
-            .trim()
-            .trim_start_matches('>')
-            .trim()
-            .strip_prefix("Last update of whois database:")?;
-        parse_time(rest.trim().trim_end_matches('<').trim())
-    })
-}
-
-fn text_is_redacted(text: &str) -> bool {
-    [
-        "registrant name",
-        "registrant organization",
-        "organisation",
-        "organization",
-    ]
-    .iter()
-    .any(|key| {
-        field(text, key)
+            ]),
+            updated_at: self.time(&["updated date", "last updated", "changed"]),
+            registrant_name,
+            registrant_organization,
+            redacted: [
+                "registrant name",
+                "registrant organization",
+                "organisation",
+                "organization",
+            ]
             .iter()
-            .any(|value| is_redacted(Some(value)))
-    })
-}
-
-fn first_field(text: &str, keys: &[&str]) -> Option<String> {
-    keys.iter()
-        .find_map(|key| field(text, key).into_iter().next())
-}
-
-fn first_time(text: &str, keys: &[&str]) -> Option<time::OffsetDateTime> {
-    keys.iter().find_map(|key| {
-        field(text, key)
-            .into_iter()
-            .find_map(|value| parse_time(&value))
-    })
-}
-
-/// Values for one WHOIS label. Matching ignores case and a trailing colon.
-pub(crate) fn field(text: &str, key: &str) -> Vec<String> {
-    text.lines()
-        .filter_map(|line| {
-            let (label, value) = line.split_once(':')?;
-            let label = label.trim();
-            if !label.eq_ignore_ascii_case(key) {
-                return None;
-            }
-            let value = value.trim();
-            (!value.is_empty()).then(|| value.to_owned())
+            .any(|key| self.all(key).any(|value| is_redacted(Some(value)))),
+            dnssec,
+            ds_records: Vec::new(),
+            nameserver_addresses: Vec::new(),
+            handle: self.first(&["registry domain id"]),
+            unicode_name: None,
+            registrar_url: self.first(&["registrar url"]).and_then(|url| web_url(&url)),
+            registrar_country: None,
+            whois_server: self.first(&["registrar whois server"]),
+            abuse_email: published(self.first(&["registrar abuse contact email"])),
+            abuse_phone: published(self.first(&["registrar abuse contact phone"])),
+            abuse_url: None,
+            registrant_country: published(self.first(&["registrant country"])),
+            registrant_region: published(
+                self.first(&["registrant state/province", "registrant state"]),
+            ),
+            registrant_contact_url,
+            registrar_expires_at: self.time(&["registrar registration expiration date"]),
+            transferred_at: None,
+            database_updated_at: self.updated,
+            registry_source: None,
+            registrar_source: None,
         })
-        .collect()
-}
-
-fn not_found(text: &str) -> bool {
-    if !field(text, "domain name").is_empty() {
-        return false;
     }
-    let lower = text.to_ascii_lowercase();
-    ["no match", "not found", "no data found", "no entries found"]
-        .iter()
-        .any(|needle| lower.contains(needle))
-}
-
-/// The registry record stays authoritative. A registrar referral only adds the
-/// registrant fields a thin registry leaves out.
-fn merge(registry: Registration, registrar: Registration) -> Registration {
-    Registration {
-        registrant_name: registrar.registrant_name.or(registry.registrant_name),
-        registrant_organization: registrar
-            .registrant_organization
-            .or(registry.registrant_organization),
-        registrant_country: registrar.registrant_country.or(registry.registrant_country),
-        registrant_region: registrar.registrant_region.or(registry.registrant_region),
-        registrant_contact_url: registrar
-            .registrant_contact_url
-            .or(registry.registrant_contact_url),
-        redacted: registrar.redacted || registry.redacted,
-        registrar_url: registry.registrar_url.or(registrar.registrar_url),
-        abuse_email: registry.abuse_email.or(registrar.abuse_email),
-        abuse_phone: registry.abuse_phone.or(registrar.abuse_phone),
-        registrar_expires_at: registrar
-            .registrar_expires_at
-            .or(registry.registrar_expires_at),
-        registrar_source: registrar.registry_source,
-        ..registry
-    }
-}
-
-fn published_domain(text: &str) -> Option<String> {
-    field(text, "domain name")
-        .into_iter()
-        .chain(field(text, "domain"))
-        .next()
-        .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
-        .filter(|name| !name.is_empty())
 }
 
 #[cfg(test)]
@@ -353,7 +304,7 @@ status:       ACTIVE\n";
             referred_server(IANA).as_deref(),
             Some("whois.verisign-grs.com")
         );
-        let record = parse_whois(REGISTRY, "example.com").unwrap();
+        let record = Fields::parse(REGISTRY).registration("example.com").unwrap();
         assert_eq!(record.domain, "example.com");
         assert_eq!(record.source, Source::Whois);
         assert_eq!(record.registrar_id.as_deref(), Some("376"));
@@ -365,7 +316,9 @@ status:       ACTIVE\n";
         );
         assert_eq!(record.dnssec, Some(true));
         assert_eq!(
-            registrar_server(REGISTRY).as_deref(),
+            Fields::parse(REGISTRY)
+                .server("registrar whois server")
+                .as_deref(),
             Some("whois.iana.org")
         );
         assert_eq!(record.handle.as_deref(), Some("2336799_DOMAIN_COM-VRSN"));
@@ -391,7 +344,7 @@ Registrant Organization: Example Org LLC\n\
 Registrant State/Province: CA\n\
 Registrant Country: US\n\
 Registrant Email: https://domains.registrar.example/contact/example.com\n";
-        let record = parse_whois(text, "example.com").unwrap();
+        let record = Fields::parse(text).registration("example.com").unwrap();
         assert_eq!(record.registrant_name, None);
         assert!(record.redacted);
         assert_eq!(
@@ -426,10 +379,10 @@ domain:       EXAMPLE.COM\n\
 organisation: Internet Assigned Numbers Authority\n\
 created:      1992-01-01\n\
 source:       IANA\n";
-        let merged = merge(
-            parse_whois(REGISTRY, "example.com").unwrap(),
-            parse_whois(referral, "example.com").unwrap(),
-        );
+        let merged = Fields::parse(REGISTRY)
+            .registration("example.com")
+            .unwrap()
+            .merge_registrar(Fields::parse(referral).registration("example.com").unwrap());
         assert_eq!(
             merged.registered_at.unwrap().date().to_string(),
             "1995-08-14"
@@ -444,7 +397,7 @@ source:       IANA\n";
     #[test]
     fn a_negative_reply_is_not_a_registration() {
         assert!(matches!(
-            parse_whois("No match for MISSING.EXAMPLE.\n", "missing.example"),
+            Fields::parse("No match for MISSING.EXAMPLE.\n").registration("missing.example"),
             Err(Error::NotFound(_))
         ));
     }

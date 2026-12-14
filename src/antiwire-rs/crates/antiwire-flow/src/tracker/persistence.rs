@@ -250,7 +250,7 @@ impl<S: FlowStore> FlowTracker<S> {
             .lock()
             .iter()
             .filter_map(|(key, flow)| {
-                attribution_update(flow).map(|attribution| (*key, attribution))
+                attribution_update(key, flow).map(|attribution| (*key, attribution))
             })
             .collect();
         let mut reattribute_error: Option<crate::FlowError> = None;
@@ -316,7 +316,7 @@ impl<S: FlowStore> FlowTracker<S> {
             if defer_unknown && should_defer_unknown_persist(&flow) {
                 continue;
             }
-            let mut log = Self::build_connection_log(&flow);
+            let mut log = Self::build_connection_log(&key, &flow);
             let request = flow
                 .name_lookup
                 .request(flow.pid, flow.app_id, opening(&flow));
@@ -422,12 +422,12 @@ impl<S: FlowStore> FlowTracker<S> {
     /// flushed connection still has to record its end, even when the final
     /// delta is empty.
     pub(super) fn queue_closing_log(&self, key: FlowKey, flow: &ActiveFlow) {
-        if let Some(attribution) = attribution_update(flow) {
+        if let Some(attribution) = attribution_update(&key, flow) {
             self.queue_attribution(attribution);
         }
         let delta_sent = flow.bytes_sent.saturating_sub(flow.persisted_sent);
         let delta_received = flow.bytes_received.saturating_sub(flow.persisted_received);
-        let mut log = Self::build_connection_log(flow);
+        let mut log = Self::build_connection_log(&key, flow);
         log.is_close = true;
 
         if let Some(processor) = &self.processor {
@@ -582,16 +582,16 @@ impl<S: FlowStore> FlowTracker<S> {
 
     /// Builds a lifetime-total log for enrichment and close publication.
     /// Convert bytes to persistence deltas only after those steps.
-    pub(super) fn build_connection_log(flow: &ActiveFlow) -> NewConnectionLog {
+    pub(super) fn build_connection_log(key: &FlowKey, flow: &ActiveFlow) -> NewConnectionLog {
         NewConnectionLog {
             timestamp: flow.opened_at,
             app_id: flow.app_id,
             app_path: flow.app_path.clone(),
-            protocol: flow.protocol.clone(),
-            src_ip: flow.src_ip.clone(),
-            src_port: flow.src_port,
-            dst_ip: flow.dst_ip.clone(),
-            dst_port: flow.dst_port,
+            protocol: crate::processor::protocol_label(key.protocol).to_owned(),
+            src_ip: key.local_addr.to_string(),
+            src_port: i32::from(key.local_port),
+            dst_ip: key.remote_addr.to_string(),
+            dst_port: i32::from(key.remote_port),
             // Seed the stored value, which enrichment weighs a newly judged
             // name against.
             dst_domain: flow.persisted_domain.clone(),
@@ -611,7 +611,7 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 }
 
-fn attribution_update(flow: &ActiveFlow) -> Option<ConnectionLogAttribution> {
+fn attribution_update(key: &FlowKey, flow: &ActiveFlow) -> Option<ConnectionLogAttribution> {
     (flow.db_row_created
         && flow.persisted_app_id != flow.app_id
         && flow.persisted_app_id > 0
@@ -619,10 +619,10 @@ fn attribution_update(flow: &ActiveFlow) -> Option<ConnectionLogAttribution> {
         .then(|| ConnectionLogAttribution {
             from_app_id: flow.persisted_app_id,
             to_app_id: flow.app_id,
-            protocol: flow.protocol.clone(),
-            src_ip: flow.src_ip.clone(),
-            dst_ip: flow.dst_ip.clone(),
-            dst_port: flow.dst_port,
+            protocol: crate::processor::protocol_label(key.protocol).to_owned(),
+            src_ip: key.local_addr.to_string(),
+            dst_ip: key.remote_addr.to_string(),
+            dst_port: i32::from(key.remote_port),
             conn_id: conn_id_to_i64(flow.conn_id),
             conn_pid: pid_to_i32(flow.open_pid),
             conn_start: flow.opened_at,

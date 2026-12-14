@@ -9,7 +9,6 @@ use super::{ActiveFlow, CLOSED_APP_BYTES_CAP, NameLookup, RECEIVE_BATCH_LIMIT};
 use crate::Result;
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
-use crate::processor::protocol_label;
 use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
 use crate::timestamps::{from_unix_ms, unix_ms};
@@ -219,11 +218,6 @@ impl<S: FlowStore> FlowTracker<S> {
             app_path,
             app_name,
             pid: owner_pid,
-            protocol: protocol_label(resolved_key.protocol).to_owned(),
-            src_ip: resolved_key.local_addr.to_string(),
-            src_port: i32::from(resolved_key.local_port),
-            dst_ip: resolved_key.remote_addr.to_string(),
-            dst_port: i32::from(resolved_key.remote_port),
             bytes_sent: 0,
             bytes_received: 0,
             persisted_sent: 0,

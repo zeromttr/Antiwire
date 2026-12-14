@@ -16,6 +16,6 @@ antiwire-http = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-time = { workspace = true }
+time = { workspace = true, features = ["macros"] }
 tokio = { workspace = true }
 url = { workspace = true }

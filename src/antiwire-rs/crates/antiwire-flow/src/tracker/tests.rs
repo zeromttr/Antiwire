@@ -64,11 +64,6 @@ fn the_row_of_an_unowned_flow_is_put_off_for_the_write_delay() {
         app_path: "Unknown (Exited)".to_owned(),
         app_name: crate::process_resolver::UNKNOWN_APP_NAME.to_owned(),
         pid: 0,
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.2".to_owned(),
-        src_port: 50_000,
-        dst_ip: "93.184.216.34".to_owned(),
-        dst_port: 443,
         bytes_sent: 100,
         bytes_received: 0,
         persisted_sent: 0,
@@ -265,11 +260,6 @@ fn a_system_identity_without_a_store_id_has_its_owner() {
         app_path: "System".to_owned(),
         app_name: "system".to_owned(),
         pid: 0,
-        protocol: "UDP".to_owned(),
-        src_ip: "192.168.68.50".to_owned(),
-        src_port: 68,
-        dst_ip: "192.168.68.1".to_owned(),
-        dst_port: 67,
         bytes_sent: 100,
         bytes_received: 0,
         persisted_sent: 0,
@@ -3503,11 +3493,6 @@ fn a_rejected_reattribution_does_not_block_byte_persistence() {
             app_path: r"C:\apps\browser.exe".to_owned(),
             app_name: "browser.exe".to_owned(),
             pid: 100,
-            protocol: "TCP".to_owned(),
-            src_ip: "192.168.1.10".to_owned(),
-            src_port: 50_000,
-            dst_ip: "203.0.113.5".to_owned(),
-            dst_port: 443,
             bytes_sent: 100,
             bytes_received: 200,
             persisted_sent: 0,
@@ -3583,6 +3568,7 @@ fn failed_chunk_retries_do_not_repeat_successful_byte_writes() {
         },
     );
     let log = FlowTracker::<StoreFlowAdapter>::build_connection_log(
+        &key,
         tracker.active.lock().get(&key).unwrap(),
     );
     for id in 1..=300 {
