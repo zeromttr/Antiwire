@@ -1,10 +1,11 @@
 //! Connection log queries: per-connection upserts, attribution, filtering, paging.
 
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use antiwire_policy::UNKNOWN_APP_NAME;
 use antiwire_tuning::{DEFAULT_LOG_PAGE_SIZE, LOG_RETENTION_PURGE_BATCH_SIZE, MAX_LOG_PAGE_SIZE};
-use rusqlite::{Row, params_from_iter, types::Value};
+use rusqlite::{OptionalExtension, Row, params_from_iter, types::Value};
 use time::OffsetDateTime;
 
 use crate::domain_evidence::prefer_dst_domain;
@@ -248,11 +249,7 @@ impl Store {
                         ],
                         |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
                     )
-                    .map(Some)
-                    .or_else(|error| match error {
-                        rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                        error => Err(error),
-                    })?;
+                    .optional()?;
                 let Some((id, existing)) = row else {
                     found.push(false);
                     continue;
@@ -382,8 +379,7 @@ impl Store {
             None,
             "",
         );
-        clauses
-            .push("(LOWER(action_taken) = 'blocked' OR LOWER(action_taken) = 'block')".to_owned());
+        clauses.extend(action_filter_clause("blocked", ""));
         let where_clause = clauses.join(" AND ");
         let sql = format!("SELECT COUNT(*) FROM connection_logs WHERE {where_clause}");
         let count: i64 = self
@@ -408,19 +404,12 @@ impl Store {
             "cl",
         );
 
-        if let Some(action_filter) = query.action_filter.as_deref() {
-            match action_filter.to_ascii_lowercase().as_str() {
-                "allowed" => where_clauses.push(
-                    "(LOWER(cl.action_taken) != 'blocked' AND LOWER(cl.action_taken) != 'block')"
-                        .to_owned(),
-                ),
-                "blocked" => where_clauses.push(
-                    "(LOWER(cl.action_taken) = 'blocked' OR LOWER(cl.action_taken) = 'block')"
-                        .to_owned(),
-                ),
-                _ => {}
-            }
-        }
+        where_clauses.extend(
+            query
+                .action_filter
+                .as_deref()
+                .and_then(|filter| action_filter_clause(filter, "cl.")),
+        );
 
         let where_sql = where_clauses.join(" AND ");
         let sql = format!(
@@ -589,29 +578,27 @@ where
 {
     const CHUNK_SIZE: usize = 200;
 
+    // Row-value `IN` keeps one statement shape for every chunk — short tail
+    // chunks are padded with an unmatchable `conn_id = -1` triple — so
+    // `prepare_cached` reuses a single plan instead of recompiling per chunk
+    // length. Live session ids start at one, so the padding never matches.
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        let placeholders = vec!["(?, ?, ?)"; CHUNK_SIZE].join(", ");
+        format!(
+            "SELECT id, dst_domain, conn_id, conn_pid, timestamp, closed_at
+              FROM connection_logs
+              WHERE (conn_id, conn_pid, timestamp) IN ({placeholders})
+              ORDER BY (closed_at = '') ASC, id ASC"
+        )
+    });
+
     let triples: Vec<ConnTriple> = triples.into_iter().collect();
     if triples.is_empty() {
         return Ok(HashMap::new());
     }
 
-    // Row-value `IN` keeps one statement shape for every chunk — short tail
-    // chunks are padded with an unmatchable `conn_id = -1` triple — so
-    // `prepare_cached` reuses a single plan instead of recompiling per chunk
-    // length. Live session ids start at one, so the padding never matches.
-    let placeholders = (0..CHUNK_SIZE)
-        .map(|_| "(?, ?, ?)".to_owned())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let sql = format!(
-        "SELECT id, dst_domain, conn_id, conn_pid, timestamp, closed_at
-          FROM connection_logs
-          WHERE (conn_id, conn_pid, timestamp) IN ({placeholders})
-          ORDER BY (closed_at = '') ASC, id ASC"
-    );
-
     let mut found = HashMap::new();
     for chunk in triples.chunks(CHUNK_SIZE) {
-        use rusqlite::types::Value;
         let mut params: Vec<Value> = Vec::with_capacity(CHUNK_SIZE * 3);
         for triple in chunk {
             params.push(Value::Integer(triple.0));
@@ -624,7 +611,7 @@ where
             params.push(Value::Integer(-1));
             params.push(Value::Text(String::new()));
         }
-        let mut statement = conn.prepare_cached(&sql)?;
+        let mut statement = conn.prepare_cached(&SQL)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(params.iter()), |row| {
                 Ok((
@@ -707,17 +694,12 @@ fn build_log_where_clause(query: &ConnectionLogQuery, params: &mut Vec<Value>) -
         "",
     );
 
-    if let Some(action_filter) = query.action_filter.as_deref() {
-        match action_filter.to_ascii_lowercase().as_str() {
-            "allowed" => clauses.push(
-                "(LOWER(action_taken) != 'blocked' AND LOWER(action_taken) != 'block')".to_owned(),
-            ),
-            "blocked" => clauses.push(
-                "(LOWER(action_taken) = 'blocked' OR LOWER(action_taken) = 'block')".to_owned(),
-            ),
-            _ => {}
-        }
-    }
+    clauses.extend(
+        query
+            .action_filter
+            .as_deref()
+            .and_then(|filter| action_filter_clause(filter, "")),
+    );
 
     if let Some(app_name) = query.app_name.as_deref().filter(|name| !name.is_empty()) {
         clauses.push(format!(
@@ -792,6 +774,19 @@ fn build_log_where_clause(query: &ConnectionLogQuery, params: &mut Vec<Value>) -
 
 fn is_blocked_action(action: &str) -> bool {
     action.eq_ignore_ascii_case("blocked") || action.eq_ignore_ascii_case("block")
+}
+
+/// The clause for an `allowed` or `blocked` filter on `{prefix}action_taken`;
+/// `None` for any other filter, which matches every row.
+fn action_filter_clause(filter: &str, prefix: &str) -> Option<String> {
+    let blocked = format!("LOWER({prefix}action_taken) IN ('blocked', 'block')");
+    if filter.eq_ignore_ascii_case("blocked") {
+        Some(format!("({blocked})"))
+    } else if filter.eq_ignore_ascii_case("allowed") {
+        Some(format!("(NOT {blocked})"))
+    } else {
+        None
+    }
 }
 
 fn append_log_time_filters(

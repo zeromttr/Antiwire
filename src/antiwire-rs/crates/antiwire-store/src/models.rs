@@ -860,14 +860,6 @@ pub(crate) fn format_dns_timestamp(value: OffsetDateTime) -> String {
         .unwrap_or_else(|_| "1970-01-01T00:00:00.000000000Z".to_owned())
 }
 
-pub(crate) fn bool_to_i64(value: bool) -> i64 {
-    i64::from(value)
-}
-
-pub(crate) fn i64_to_bool(value: i64) -> bool {
-    value != 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::{

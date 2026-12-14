@@ -373,6 +373,21 @@ impl crate::store::Store {
     pub fn find_applications_by_ids(&self, ids: &[i32]) -> Result<Vec<Application>> {
         const CHUNK_SIZE: usize = 500;
 
+        // `SQLite` caps bound parameters (32,766 by default) and a
+        // 50,000-row page can reference more distinct applications than that,
+        // so the lookup is chunked instead of expanding one `IN` list to the
+        // page size. One statement shape shared by every chunk — short
+        // tail chunks are padded with an unmatchable `id = -1` — keeps a
+        // single cached plan.
+        static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let placeholders = vec!["?"; CHUNK_SIZE].join(", ");
+            format!(
+                "SELECT id, app_path, app_name, signature_fingerprint, first_seen
+             FROM applications
+             WHERE id IN ({placeholders})"
+            )
+        });
+
         let unique: Vec<i32> = {
             let mut seen = std::collections::BTreeSet::from_iter(ids.iter().copied());
             seen.retain(|id| *id > 0);
@@ -382,29 +397,13 @@ impl crate::store::Store {
             return Ok(Vec::new());
         }
 
-        // `SQLite` caps bound parameters (32,766 by default) and a
-        // 50,000-row page can reference more distinct applications than that,
-        // so the lookup is chunked instead of expanding one `IN` list to the
-        // page size. One statement shape shared by every chunk — short
-        // tail chunks are padded with an unmatchable `id = -1` — keeps a
-        // single cached plan.
-        let placeholders = (1..=CHUNK_SIZE)
-            .map(|index| format!("?{index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT id, app_path, app_name, signature_fingerprint, first_seen
-             FROM applications
-             WHERE id IN ({placeholders})"
-        );
-
         let mut found = Vec::new();
         for chunk in unique.chunks(CHUNK_SIZE) {
             let mut params = chunk.to_vec();
             // Autoincrement ids are never negative, so padding never matches.
             params.resize(CHUNK_SIZE, -1);
             found.extend(self.db.query_map(
-                &sql,
+                &SQL,
                 rusqlite::params_from_iter(params.iter()),
                 map_application,
             )?);

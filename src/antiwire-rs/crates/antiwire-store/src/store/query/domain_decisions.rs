@@ -7,13 +7,13 @@ use std::time::{Duration, Instant};
 
 use lru::LruCache;
 use parking_lot::Mutex;
-use rusqlite::{OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
 use crate::models::{
     DomainDecision, DomainDecisionPage, DomainDecisionQuery, DomainDecisionVerdictFilter,
-    DomainLookup, bool_to_i64, format_timestamp, i64_to_bool, normalize_scan_tier, parse_timestamp,
+    DomainLookup, format_timestamp, normalize_scan_tier, parse_timestamp,
 };
 
 use crate::store::get_timestamp;
@@ -57,26 +57,100 @@ fn map_domain_lookup(row: &Row<'_>) -> rusqlite::Result<DomainLookup> {
         registry_updated_at: optional_time(row.get(8)?)?,
         registrant_name: row.get(9)?,
         registrant_organization: row.get(10)?,
-        redacted: i64_to_bool(row.get(11)?),
-        dnssec: row.get::<_, Option<i64>>(12)?.map(i64_to_bool),
+        redacted: row.get(11)?,
+        dnssec: row.get(12)?,
         fetched_at: optional_time(Some(row.get(13)?))?.expect("fetched_at"),
     })
 }
 
-const DOMAIN_DECISION_COLUMNS: &str = "
-    domain, model, rating_advertising, rating_tracking, rating_telemetry, rating_analytics,
-    rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel, verdict, top_category,
-    top_score, scan_tier, first_seen, updated_at,
-    rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
-    rating_abusive_registrar";
+/// The `domain_decisions` columns in the order [`map_domain_decision`] reads
+/// them and [`write_decision`] binds them.
+macro_rules! decision_columns {
+    () => {
+        "domain, model, rating_advertising, rating_tracking, rating_telemetry, rating_analytics,
+         rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel, verdict, top_category,
+         top_score, scan_tier, first_seen, updated_at,
+         rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
+         rating_abusive_registrar"
+    };
+}
 
-const SELECT_DOMAIN_DECISION: &str = "SELECT
-    domain, model, rating_advertising, rating_tracking, rating_telemetry, rating_analytics,
-    rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel, verdict, top_category,
-    top_score, scan_tier, first_seen, updated_at,
-    rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
-    rating_abusive_registrar
-  FROM domain_decisions WHERE domain = ?1";
+const DOMAIN_DECISION_COLUMNS: &str = decision_columns!();
+
+const SELECT_DOMAIN_DECISION: &str = concat!(
+    "SELECT ",
+    decision_columns!(),
+    " FROM domain_decisions WHERE domain = ?1"
+);
+
+macro_rules! decision_write {
+    ($conflict:literal) => {
+        concat!("INSERT INTO domain_decisions (", decision_columns!(),
+            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+             ON CONFLICT(domain) DO ", $conflict, " RETURNING ", decision_columns!())
+    };
+}
+const INSERT_DOMAIN_DECISION: &str = decision_write!("NOTHING");
+const UPSERT_DOMAIN_DECISION: &str = decision_write!(
+    "UPDATE SET
+        model = excluded.model,
+        rating_advertising = excluded.rating_advertising,
+        rating_tracking = excluded.rating_tracking,
+        rating_telemetry = excluded.rating_telemetry,
+        rating_analytics = excluded.rating_analytics,
+        rating_malicious = excluded.rating_malicious,
+        rating_fraud = excluded.rating_fraud,
+        rating_cryptomining = excluded.rating_cryptomining,
+        rating_tunnel = excluded.rating_tunnel,
+        verdict = excluded.verdict,
+        top_category = excluded.top_category,
+        top_score = excluded.top_score,
+        scan_tier = excluded.scan_tier,
+        updated_at = excluded.updated_at,
+        rating_newly_registered = excluded.rating_newly_registered,
+        rating_registry_hold = excluded.rating_registry_hold,
+        rating_hidden_registrant = excluded.rating_hidden_registrant,
+        rating_abusive_registrar = excluded.rating_abusive_registrar"
+);
+
+/// Writes `decision` under the normalized `domain` with `sql`, one of
+/// [`INSERT_DOMAIN_DECISION`] and [`UPSERT_DOMAIN_DECISION`], and returns the
+/// row as SQLite saved it: `scan_tier` normalized and an existing
+/// `first_seen` kept. `None` when the statement saved nothing.
+fn write_decision(
+    conn: &Connection,
+    sql: &str,
+    domain: &str,
+    decision: &DomainDecision,
+) -> rusqlite::Result<Option<DomainDecision>> {
+    conn.prepare_cached(sql)?
+        .query_row(
+            rusqlite::params![
+                domain,
+                decision.model,
+                decision.rating_advertising,
+                decision.rating_tracking,
+                decision.rating_telemetry,
+                decision.rating_analytics,
+                decision.rating_malicious,
+                decision.rating_fraud,
+                decision.rating_cryptomining,
+                decision.rating_tunnel,
+                decision.verdict,
+                decision.top_category,
+                decision.top_score,
+                normalize_scan_tier(&decision.scan_tier),
+                format_timestamp(decision.first_seen),
+                format_timestamp(decision.updated_at),
+                decision.rating_newly_registered,
+                decision.rating_registry_hold,
+                decision.rating_hidden_registrant,
+                decision.rating_abusive_registrar,
+            ],
+            map_domain_decision,
+        )
+        .optional()
+}
 
 const DEFAULT_DECISION_PAGE_SIZE: usize = 100;
 const MAX_DECISION_PAGE_SIZE: usize = 500;
@@ -320,22 +394,18 @@ impl crate::store::Store {
         if self.decision_cache.deleted_after(&domain, fence) {
             return Ok(false);
         }
-        let inserted = self.write_domain_decision(
-            "INSERT INTO domain_decisions (
-                domain, model, rating_advertising, rating_tracking, rating_telemetry,
-                rating_analytics, rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel,
-                verdict, top_category, top_score, scan_tier, first_seen, updated_at,
-                rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
-                rating_abusive_registrar
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-             ON CONFLICT(domain) DO NOTHING",
-            &domain,
-            decision,
-        )?;
-        if inserted == 0 {
+        let inserted = self.db.transaction_with(|tx| {
+            Ok(write_decision(
+                tx,
+                INSERT_DOMAIN_DECISION,
+                &domain,
+                decision,
+            )?)
+        })?;
+        let Some(inserted) = inserted else {
             return Ok(false);
-        }
-        self.remember_decision(&domain);
+        };
+        self.decision_cache.insert(inserted);
         Ok(true)
     }
 
@@ -351,39 +421,15 @@ impl crate::store::Store {
         if fence.is_some_and(|fence| self.decision_cache.deleted_after(&domain, fence)) {
             return Ok(false);
         }
-        self.write_domain_decision(
-            "INSERT INTO domain_decisions (
-                domain, model, rating_advertising, rating_tracking, rating_telemetry,
-                rating_analytics, rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel,
-                verdict, top_category, top_score, scan_tier, first_seen, updated_at,
-                rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
-                rating_abusive_registrar
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-             ON CONFLICT(domain) DO UPDATE SET
-                model = excluded.model,
-                rating_advertising = excluded.rating_advertising,
-                rating_tracking = excluded.rating_tracking,
-                rating_telemetry = excluded.rating_telemetry,
-                rating_analytics = excluded.rating_analytics,
-                rating_malicious = excluded.rating_malicious,
-                rating_fraud = excluded.rating_fraud,
-                rating_cryptomining = excluded.rating_cryptomining,
-                rating_tunnel = excluded.rating_tunnel,
-                verdict = excluded.verdict,
-                top_category = excluded.top_category,
-                top_score = excluded.top_score,
-                scan_tier = excluded.scan_tier,
-                updated_at = excluded.updated_at,
-                rating_newly_registered = excluded.rating_newly_registered,
-                rating_registry_hold = excluded.rating_registry_hold,
-                rating_hidden_registrant = excluded.rating_hidden_registrant,
-                rating_abusive_registrar = excluded.rating_abusive_registrar",
-            &domain,
-            decision,
-        )?;
-        // Read back the committed row: ON CONFLICT preserves first_seen and
-        // normalizes scan_tier, so the caller's value is not always identical.
-        self.remember_decision(&domain);
+        let saved = self.db.transaction_with(|tx| {
+            Ok(write_decision(
+                tx,
+                UPSERT_DOMAIN_DECISION,
+                &domain,
+                decision,
+            )?)
+        })?;
+        self.remember_saved(&domain, saved);
         Ok(true)
     }
 
@@ -412,19 +458,29 @@ impl crate::store::Store {
         }
         let lookup_domain = lookup_domain
             .filter(|lookup_domain| !self.decision_cache.deleted_after(lookup_domain, fence));
-        self.db.transaction_with(|tx| {
-            Self::write_domain_decision_tx(tx, &domain, decision)?;
+        let saved = self.db.transaction_with(|tx| {
+            let saved = write_decision(tx, UPSERT_DOMAIN_DECISION, &domain, decision)?;
             if let Some((lookup, lookup_domain)) = lookup.zip(lookup_domain.as_ref()) {
                 Self::write_domain_lookup_tx(tx, lookup_domain, lookup)?;
             }
-            Ok(())
+            Ok(saved)
         })?;
-        self.remember_decision(&domain);
+        self.remember_saved(&domain, saved);
         Ok(true)
+    }
+
+    /// Remembers the row a write returned for the normalized `domain`, or
+    /// forgets the domain when the write returned none.
+    fn remember_saved(&self, domain: &str, saved: Option<DomainDecision>) {
+        match saved {
+            Some(saved) => self.decision_cache.insert(saved),
+            None => self.decision_cache.remove(domain),
+        }
     }
 
     /// Returns a resident saved decision without touching SQLite. A missing
     /// entry means only that the caller must use `get_domain_decision`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn cached_domain_decision(&self, domain: &str) -> Option<DomainDecision> {
         let domain = normalize_domain_key(domain).ok()?;
         self.decision_cache.resident(&domain).decision.saved()
@@ -447,6 +503,7 @@ impl crate::store::Store {
     /// nothing. Every write in this process replaces what is remembered, so
     /// only another process's write can be missed, and for no longer than
     /// [`antiwire_tuning::DNS_AI_DECISION_CACHE_TTL`].
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn resident_domain_decision(&self, domain: &str) -> Resident {
         normalize_domain_key(domain).map_or(Resident::UNKNOWN, |domain| {
@@ -651,101 +708,6 @@ impl crate::store::Store {
         )
     }
 
-    fn write_domain_decision(
-        &self,
-        sql: &str,
-        domain: &str,
-        decision: &DomainDecision,
-    ) -> Result<u64> {
-        let scan_tier = normalize_scan_tier(&decision.scan_tier);
-        let first_seen = format_timestamp(decision.first_seen);
-        let updated_at = format_timestamp(decision.updated_at);
-        self.db.execute(
-            sql,
-            rusqlite::params![
-                domain,
-                decision.model,
-                decision.rating_advertising,
-                decision.rating_tracking,
-                decision.rating_telemetry,
-                decision.rating_analytics,
-                decision.rating_malicious,
-                decision.rating_fraud,
-                decision.rating_cryptomining,
-                decision.rating_tunnel,
-                decision.verdict,
-                decision.top_category,
-                decision.top_score,
-                scan_tier,
-                first_seen,
-                updated_at,
-                decision.rating_newly_registered,
-                decision.rating_registry_hold,
-                decision.rating_hidden_registrant,
-                decision.rating_abusive_registrar,
-            ],
-        )
-    }
-
-    fn write_domain_decision_tx(
-        tx: &rusqlite::Transaction<'_>,
-        domain: &str,
-        decision: &DomainDecision,
-    ) -> Result<usize> {
-        let scan_tier = normalize_scan_tier(&decision.scan_tier);
-        tx.execute(
-            "INSERT INTO domain_decisions (
-                domain, model, rating_advertising, rating_tracking, rating_telemetry,
-                rating_analytics, rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel,
-                verdict, top_category, top_score, scan_tier, first_seen, updated_at,
-                rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
-                rating_abusive_registrar
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-             ON CONFLICT(domain) DO UPDATE SET
-                model = excluded.model,
-                rating_advertising = excluded.rating_advertising,
-                rating_tracking = excluded.rating_tracking,
-                rating_telemetry = excluded.rating_telemetry,
-                rating_analytics = excluded.rating_analytics,
-                rating_malicious = excluded.rating_malicious,
-                rating_fraud = excluded.rating_fraud,
-                rating_cryptomining = excluded.rating_cryptomining,
-                rating_tunnel = excluded.rating_tunnel,
-                verdict = excluded.verdict,
-                top_category = excluded.top_category,
-                top_score = excluded.top_score,
-                scan_tier = excluded.scan_tier,
-                updated_at = excluded.updated_at,
-                rating_newly_registered = excluded.rating_newly_registered,
-                rating_registry_hold = excluded.rating_registry_hold,
-                rating_hidden_registrant = excluded.rating_hidden_registrant,
-                rating_abusive_registrar = excluded.rating_abusive_registrar",
-            rusqlite::params![
-                domain,
-                decision.model,
-                decision.rating_advertising,
-                decision.rating_tracking,
-                decision.rating_telemetry,
-                decision.rating_analytics,
-                decision.rating_malicious,
-                decision.rating_fraud,
-                decision.rating_cryptomining,
-                decision.rating_tunnel,
-                decision.verdict,
-                decision.top_category,
-                decision.top_score,
-                scan_tier,
-                format_timestamp(decision.first_seen),
-                format_timestamp(decision.updated_at),
-                decision.rating_newly_registered,
-                decision.rating_registry_hold,
-                decision.rating_hidden_registrant,
-                decision.rating_abusive_registrar,
-            ],
-        )
-        .map_err(Into::into)
-    }
-
     fn write_domain_lookup_tx(
         tx: &rusqlite::Transaction<'_>,
         domain: &str,
@@ -783,23 +745,12 @@ impl crate::store::Store {
                 lookup.registry_updated_at.map(format_timestamp),
                 lookup.registrant_name,
                 lookup.registrant_organization,
-                bool_to_i64(lookup.redacted),
-                lookup.dnssec.map(bool_to_i64),
+                lookup.redacted,
+                lookup.dnssec,
                 format_timestamp(lookup.fetched_at),
             ],
         )
         .map_err(Into::into)
-    }
-
-    fn remember_decision(&self, domain: &str) {
-        match self.db.query_optional(
-            SELECT_DOMAIN_DECISION,
-            rusqlite::params![domain],
-            map_domain_decision,
-        ) {
-            Ok(Some(stored)) => self.decision_cache.insert(stored),
-            _ => self.decision_cache.remove(domain),
-        }
     }
 
     /// Returns one page of saved decisions, most recently updated first.

@@ -1,8 +1,11 @@
 //! Application-level encryption for sensitive settings fields.
 
-use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes256Gcm, Nonce};
 use antiwire_secrets::SecretBytes;
+use data_encoding::BASE64;
+use ring::{
+    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
+    rand::{SecureRandom, SystemRandom},
+};
 use zeroize::Zeroizing;
 
 use crate::error::{Result, StoreError};
@@ -17,17 +20,21 @@ pub(crate) fn encrypt_field(plaintext: &str, key: &SecretBytes) -> Result<String
         return Ok(String::new());
     }
 
-    let cipher_key = field_key(key.expose_secret());
-    let cipher = Aes256Gcm::new_from_slice(cipher_key.as_ref())
-        .map_err(|_| StoreError::Crypto("invalid cipher key".to_owned()))?;
-    let nonce = random_bytes::<GCM_NONCE_LEN>()?;
-    let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
-        .map_err(|_| StoreError::Crypto("encrypt failed".to_owned()))?;
-
+    let mut nonce = [0; GCM_NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| StoreError::Crypto("secure random source failed".into()))?;
+    let mut ciphertext = Zeroizing::new(plaintext.as_bytes().to_vec());
+    gcm_key(key)?
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::empty(),
+            &mut *ciphertext,
+        )
+        .map_err(|_| StoreError::Crypto("encrypt failed".into()))?;
     let mut payload = nonce.to_vec();
     payload.extend_from_slice(&ciphertext);
-    Ok(format!("{V2_PREFIX}{}", base64_encode(&payload)))
+    Ok(format!("{V2_PREFIX}{}", BASE64.encode(&payload)))
 }
 
 /// Decrypts a field; returns plaintext for legacy unencrypted values.
@@ -46,21 +53,27 @@ pub(crate) fn decrypt_field(value: &str, key: &SecretBytes) -> Result<String> {
 }
 
 fn decrypt_v2(encoded: &str, key: &SecretBytes) -> Result<String> {
-    let payload = base64_decode(encoded)?;
-    if payload.len() <= GCM_NONCE_LEN {
-        return Err(StoreError::Crypto("encrypted payload too short".to_owned()));
-    }
+    let mut payload = Zeroizing::new(base64_decode(encoded)?);
+    let (nonce, ciphertext) = payload
+        .split_at_mut_checked(GCM_NONCE_LEN)
+        .ok_or_else(|| StoreError::Crypto("encrypted payload too short".into()))?;
+    let plain = gcm_key(key)?
+        .open_in_place(
+            Nonce::try_assume_unique_for_key(nonce)
+                .map_err(|_| StoreError::Crypto("invalid nonce".into()))?,
+            Aad::empty(),
+            ciphertext,
+        )
+        .map_err(|_| StoreError::Crypto("authentication failed".into()))?;
+    std::str::from_utf8(plain)
+        .map(str::to_owned)
+        .map_err(|_| StoreError::Crypto("invalid utf8".into()))
+}
 
-    let (nonce, ciphertext) = payload.split_at(GCM_NONCE_LEN);
-    let cipher_key = field_key(key.expose_secret());
-    let cipher = Aes256Gcm::new_from_slice(cipher_key.as_ref())
-        .map_err(|_| StoreError::Crypto("invalid cipher key".to_owned()))?;
-    let plain = Zeroizing::new(
-        cipher
-            .decrypt(Nonce::from_slice(nonce), ciphertext)
-            .map_err(|_| StoreError::Crypto("authentication failed".to_owned()))?,
-    );
-    String::from_utf8(plain.to_vec()).map_err(|_| StoreError::Crypto("invalid utf8".to_owned()))
+fn gcm_key(key: &SecretBytes) -> Result<LessSafeKey> {
+    UnboundKey::new(&AES_256_GCM, field_key(key.expose_secret()).as_ref())
+        .map(LessSafeKey::new)
+        .map_err(|_| StoreError::Crypto("invalid cipher key".into()))
 }
 
 fn decrypt_v1(encoded: &str, key: &SecretBytes) -> Result<String> {
@@ -80,13 +93,6 @@ fn field_key(master: &[u8]) -> Zeroizing<[u8; 32]> {
     let len = master.len().min(32);
     out[..len].copy_from_slice(&master[..len]);
     Zeroizing::new(out)
-}
-
-fn random_bytes<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0_u8; N];
-    getrandom::fill(&mut bytes)
-        .map_err(|error| StoreError::Crypto(format!("secure random source failed: {error}")))?;
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -117,15 +123,9 @@ fn aes256_cbc_decrypt(key: &[u8; 32], iv: &[u8], data: &[u8]) -> Result<Vec<u8>>
     Ok(plain.to_vec())
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD.encode(bytes)
-}
-
 fn base64_decode(text: &str) -> Result<Vec<u8>> {
-    use base64::Engine;
-    base64::engine::general_purpose::STANDARD
-        .decode(text)
+    BASE64
+        .decode(text.as_bytes())
         .map_err(|error| StoreError::Crypto(error.to_string()))
 }
 
@@ -137,7 +137,7 @@ pub(crate) fn encrypt_v1_for_test(plaintext: &str, key: &SecretBytes) -> String 
         aes256_cbc_encrypt(&cipher_key, &iv, plaintext.as_bytes()).expect("legacy encrypt");
     let mut payload = iv.to_vec();
     payload.extend_from_slice(&ciphertext);
-    format!("{V1_PREFIX}{}", base64_encode(&payload))
+    format!("{V1_PREFIX}{}", BASE64.encode(&payload))
 }
 
 #[cfg(test)]
@@ -146,6 +146,13 @@ mod tests {
 
     fn key(byte: u8) -> SecretBytes {
         SecretBytes::new(vec![byte; 32])
+    }
+
+    #[test]
+    fn reads_existing_v2_record() {
+        // Independent AES-256-GCM vector with a 12-byte nonce of 0x03.
+        let record = "enc:v2:AwMDAwMDAwMDAwMDUZHTIylNPTAfNFHcL9C8VAIvgew9jrCFUXM=";
+        assert_eq!(decrypt_field(record, &key(7)).unwrap(), "top secret");
     }
 
     #[test]
@@ -165,7 +172,7 @@ mod tests {
 
         let mut payload = base64_decode(encrypted.strip_prefix(V2_PREFIX).unwrap()).unwrap();
         *payload.last_mut().unwrap() ^= 1;
-        let tampered = format!("{V2_PREFIX}{}", base64_encode(&payload));
+        let tampered = format!("{V2_PREFIX}{}", BASE64.encode(&payload));
         assert!(decrypt_field(&tampered, &key(7)).is_err());
     }
 

@@ -14,6 +14,7 @@ use time::OffsetDateTime;
 use crate::dns_front::FrontLookup;
 use crate::error::Result;
 use crate::models::{DnsCacheEntry, format_dns_timestamp, format_timestamp};
+use std::ops::ControlFlow;
 
 use crate::store::Store;
 use crate::store::get_timestamp;
@@ -257,21 +258,20 @@ impl Store {
                 map_dns_cache_entry,
             );
         };
-        if let CachedLookup::Ready(hit) =
+        if let ControlFlow::Break(hit) =
             front_hit(&ip, self.dns_front.lookup(&ip, OffsetDateTime::now_utc()))
         {
             return Ok(hit);
         }
-        // Hits stay lock-free. The publication lock is only for the fill, and
+        // Hits skip the publication lock. The publication lock is only for the fill, and
         // it is acquired before the SQLite read so commit order and the
         // snapshot a miss observes cannot diverge.
         let _publish = self.dns_write_lock.lock();
-        if let CachedLookup::Ready(hit) =
+        if let ControlFlow::Break(hit) =
             front_hit(&ip, self.dns_front.lookup(&ip, OffsetDateTime::now_utc()))
         {
             return Ok(hit);
         }
-        let version = self.dns_front.begin_read();
         let canonical = ip.to_string();
         let mut row: Option<DnsCacheEntry> = self.db.query_optional(
             SELECT_DNS_CACHE_ENTRY,
@@ -291,7 +291,6 @@ impl Store {
             &ip,
             row.as_ref()
                 .map(|entry| (entry.domain.as_str(), entry.last_seen)),
-            version,
         );
         Ok(row)
     }
@@ -345,24 +344,18 @@ impl Store {
     }
 }
 
-enum CachedLookup {
-    /// A resident positive or a cached absence. The miss arm is the SQLite path.
-    Ready(Option<DnsCacheEntry>),
-    Miss,
-}
-
-fn front_hit(ip: &IpAddr, lookup: FrontLookup) -> CachedLookup {
+fn front_hit(ip: &IpAddr, lookup: FrontLookup) -> ControlFlow<Option<DnsCacheEntry>> {
     match lookup {
         FrontLookup::Positive {
             domain,
             observed_at,
-        } => CachedLookup::Ready(Some(DnsCacheEntry {
+        } => ControlFlow::Break(Some(DnsCacheEntry {
             id: ip.to_string(),
             domain,
             last_seen: observed_at,
         })),
-        FrontLookup::Negative => CachedLookup::Ready(None),
-        FrontLookup::Miss => CachedLookup::Miss,
+        FrontLookup::Negative => ControlFlow::Break(None),
+        FrontLookup::Miss => ControlFlow::Continue(()),
     }
 }
 

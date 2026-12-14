@@ -136,7 +136,6 @@ ipnet = "2.11"
 junction = { version = "2.1", default-features = false }
 prefix-trie = { version = "0.10.2", default-features = false, features = ["ipnet"] }
 psl = "2"
-aes-gcm = "0.10"
 atomic-write-file = "0.3"
 lru = "0.19"
 rustls-native-certs = "0.8"

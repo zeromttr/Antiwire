@@ -17,8 +17,7 @@ antiwire-policy = { workspace = true }
 antiwire-secrets = { workspace = true }
 antiwire-tuning = { workspace = true }
 aes = "0.8"
-aes-gcm = { workspace = true }
-base64 = "0.23"
+data-encoding = { workspace = true }
 cbc = "0.1"
 getrandom = "0.4"
 parking_lot = { workspace = true }

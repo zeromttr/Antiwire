@@ -31,11 +31,7 @@ impl Store {
         if domain.is_empty() {
             return Ok(Vec::new());
         }
-        let escaped = domain
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let under = format!("%.{escaped}");
+        let under = format!("%.{}", super::escape_like(&domain));
         let inferred = INFERRED_SUFFIX;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let sql = "
