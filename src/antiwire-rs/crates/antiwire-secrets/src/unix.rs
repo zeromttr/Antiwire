@@ -5,9 +5,13 @@ use zeroize::Zeroizing;
 
 use crate::error::KeyStoreError;
 use crate::keystore::{ensure_parent_dir, validate_key_length, KeyStore, DB_KEY_LEN};
+use crate::private_file::write_private_file;
 use crate::secret::SecretBytes;
 
 /// Stores the database key as a plaintext file with `0600` permissions.
+///
+/// On other platforms it exists only for tests, which need a key store
+/// without DPAPI; the file there has no protection.
 pub struct UnixSecureFileKeyProvider {
     key_path: PathBuf,
 }
@@ -87,84 +91,91 @@ impl KeyStore for UnixSecureFileKeyProvider {
         Ok(Some(SecretBytes::new(std::mem::take(&mut *key))))
     }
 
+    /// Writes the key through [`write_private_file`], so it is never readable
+    /// under looser permissions and a reader never sees a partial key. A
+    /// symbolic link at the key path is refused rather than replaced.
     fn save_key(&self, key: &[u8]) -> Result<(), KeyStoreError> {
         validate_key_length(key)?;
         ensure_parent_dir(&self.key_path)?;
-
-        #[cfg(unix)]
-        {
-            use std::io::Write;
-            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
-
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&self.key_path)
-                .map_err(|source| {
-                    if source.kind() == ErrorKind::PermissionDenied {
-                        KeyStoreError::AccessDenied {
-                            path: self.key_path.display().to_string(),
-                        }
-                    } else {
-                        KeyStoreError::Write {
-                            path: self.key_path.display().to_string(),
-                            source,
-                        }
-                    }
-                })?;
-
-            let metadata = file.metadata().map_err(|source| KeyStoreError::Write {
-                path: self.key_path.display().to_string(),
-                source,
-            })?;
-            if !metadata.is_file() {
-                return Err(KeyStoreError::Write {
+        let write_error = |source: std::io::Error| {
+            if source.kind() == ErrorKind::PermissionDenied {
+                KeyStoreError::AccessDenied {
                     path: self.key_path.display().to_string(),
-                    source: std::io::Error::new(
-                        ErrorKind::InvalidData,
-                        "key path is not a regular file",
-                    ),
-                });
-            }
-
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|source| KeyStoreError::Write {
+                }
+            } else {
+                KeyStoreError::Write {
                     path: self.key_path.display().to_string(),
                     source,
-                })?;
-            file.set_len(0).map_err(|source| KeyStoreError::Write {
-                path: self.key_path.display().to_string(),
-                source,
-            })?;
-            file.write_all(key).map_err(|source| KeyStoreError::Write {
-                path: self.key_path.display().to_string(),
-                source,
-            })?;
-            file.sync_all().map_err(|source| KeyStoreError::Write {
-                path: self.key_path.display().to_string(),
-                source,
-            })?;
+                }
+            }
+        };
+
+        match fs::symlink_metadata(&self.key_path) {
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(write_error(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "key path is not a regular file",
+                )));
+            }
+            Ok(_) => {}
+            Err(source) if source.kind() == ErrorKind::NotFound => {}
+            Err(source) => return Err(write_error(source)),
         }
 
+        #[cfg(unix)]
+        let restrict = restrict_key_file;
         #[cfg(not(unix))]
-        {
-            fs::write(&self.key_path, key).map_err(|source| KeyStoreError::Write {
-                path: self.key_path.display().to_string(),
-                source,
-            })?;
-        }
-
-        Ok(())
+        let restrict = |_: &fs::File| Ok(());
+        write_private_file(&self.key_path, key, restrict).map_err(write_error)
     }
 }
 
-#[cfg(all(test, unix))]
+/// Sets the key file to `0600`: it is created so, but the umask can clear bits
+/// [`UnixSecureFileKeyProvider::load_key`] requires.
+#[cfg(unix)]
+fn restrict_key_file(file: &fs::File) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
+    #[test]
+    fn saving_replaces_the_key_and_leaves_no_staging_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("dbkey.bin");
+        let provider = UnixSecureFileKeyProvider::new(&key_path);
+
+        provider.save_key(&[1; DB_KEY_LEN]).expect("first save");
+        provider.save_key(&[2; DB_KEY_LEN]).expect("second save");
+
+        assert_eq!(fs::read(&key_path).expect("key"), [2; DB_KEY_LEN]);
+        assert_eq!(fs::read_dir(dir.path()).expect("dir").count(), 1);
+        assert!(matches!(
+            provider.save_key(&[3; DB_KEY_LEN - 1]),
+            Err(KeyStoreError::InvalidKeyLength)
+        ));
+    }
+
+    #[test]
+    fn refuses_a_directory_at_the_key_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key_path = dir.path().join("dbkey.bin");
+        fs::create_dir(&key_path).expect("directory");
+
+        let provider = UnixSecureFileKeyProvider::new(&key_path);
+        assert!(matches!(
+            provider.save_key(&[7; DB_KEY_LEN]),
+            Err(KeyStoreError::Write { .. })
+        ));
+        assert!(key_path.is_dir());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn unix_secure_file_roundtrip() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -186,6 +197,7 @@ mod tests {
         assert_eq!(loaded.expose_secret(), &key);
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_trailing_key_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -200,6 +212,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn refuses_symlink_key_paths() {
         use std::os::unix::fs::symlink;

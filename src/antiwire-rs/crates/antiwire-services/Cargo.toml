@@ -47,6 +47,7 @@ libc = { workspace = true }
 windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
+antiwire-secrets = { workspace = true, features = ["test-support"] }
 antiwire-store = { workspace = true, features = ["test-support"] }
 flate2 = { workspace = true }
 antiwire-enforce = { workspace = true, features = ["test-support"] }

@@ -127,28 +127,17 @@ pub fn restrict_private_file(file: &std::fs::File) -> io::Result<()> {
 #[cfg(windows)]
 pub(crate) fn apply_file_sddl(file: &std::fs::File, sddl: &str) -> io::Result<()> {
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::PSECURITY_DESCRIPTOR;
-
-    struct Descriptor(PSECURITY_DESCRIPTOR);
-    impl Drop for Descriptor {
-        fn drop(&mut self) {
-            // SAFETY: ConvertStringSecurityDescriptorToSecurityDescriptorW
-            // (Microsoft Learn) transfers a LocalFree allocation on success.
-            let result = unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
-            debug_assert!(result.0.is_null());
-        }
-    }
 
     let sddl = wide(sddl);
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
 
     // SAFETY: `sddl` is NUL-terminated and outlives the call, and `descriptor` is a valid
     // out-pointer. On success the callee hands back a `LocalAlloc`ed descriptor, released
-    // below on both the success and failure paths.
+    // by the guard below.
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             PCWSTR(sddl.as_ptr()),
@@ -159,8 +148,10 @@ pub(crate) fn apply_file_sddl(file: &std::fs::File, sddl: &str) -> io::Result<()
     }
     .map_err(io::Error::other)?;
 
-    let owned = Descriptor(descriptor);
-    apply_dacl(file, owned.0)
+    // SAFETY: the call succeeded, so `descriptor` is a `LocalAlloc`ed buffer this function
+    // owns and frees nowhere else.
+    let _descriptor = unsafe { LocalAllocGuard::new(descriptor.0) };
+    apply_dacl(file, descriptor)
 }
 
 /// Whether `file` belongs to an account an unprivileged user cannot act as.
@@ -180,7 +171,7 @@ pub(crate) fn apply_file_sddl(file: &std::fs::File, sddl: &str) -> io::Result<()
 #[cfg(windows)]
 pub fn is_privileged_owner(file: &std::fs::File) -> io::Result<bool> {
     use std::os::windows::io::AsRawHandle as _;
-    use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows::Win32::Security::{
         IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
@@ -209,14 +200,15 @@ pub fn is_privileged_owner(file: &std::fs::File) -> io::Result<bool> {
         return Err(io::Error::from_raw_os_error(status.0.cast_signed()));
     }
 
+    // SAFETY: the call succeeded, so `descriptor` is a `LocalAlloc`ed buffer this function
+    // owns and frees nowhere else.
+    let _descriptor = unsafe { LocalAllocGuard::new(descriptor.0) };
+
     // SAFETY: `owner` points into `descriptor`, which is still alive here.
     let privileged = unsafe {
         IsWellKnownSid(owner, WinLocalSystemSid).as_bool()
             || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool()
     };
-
-    // SAFETY: `descriptor` came from `GetSecurityInfo` and is freed exactly once.
-    let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
 
     Ok(privileged)
 }
@@ -305,6 +297,42 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// A buffer the system allocated with `LocalAlloc` and handed to the caller, freed with
+/// `LocalFree` exactly once, when the guard drops.
+///
+/// `LocalFree` (<https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-localfree>)
+/// returns NULL on success. A null pointer owns nothing and is not passed to it.
+#[cfg(windows)]
+pub(crate) struct LocalAllocGuard(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl LocalAllocGuard {
+    /// Takes ownership of `pointer`.
+    ///
+    /// # Safety
+    ///
+    /// `pointer` must be null or an allocation the caller owns that is to be released
+    /// with `LocalFree`, and nothing else may free it.
+    pub(crate) unsafe fn new(pointer: *mut std::ffi::c_void) -> Self {
+        Self(pointer)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for LocalAllocGuard {
+    fn drop(&mut self) {
+        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+
+        if self.0.is_null() {
+            return;
+        }
+        // SAFETY: `new`'s contract makes this guard the allocation's only owner, and
+        // `drop` runs once, so it is freed exactly once.
+        let result = unsafe { LocalFree(Some(HLOCAL(self.0))) };
+        debug_assert!(result.0.is_null());
+    }
+}
+
 #[cfg(all(test, windows))]
 fn wide_os(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt as _;
@@ -320,7 +348,6 @@ fn wide_os(path: &Path) -> Vec<u16> {
 #[cfg(all(test, windows))]
 pub(crate) fn dacl_sddl(path: &Path) -> io::Result<String> {
     use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{LocalFree, HLOCAL};
     use windows::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
         SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -350,6 +377,10 @@ pub(crate) fn dacl_sddl(path: &Path) -> io::Result<String> {
         return Err(io::Error::from_raw_os_error(status.0.cast_signed()));
     }
 
+    // SAFETY: the call succeeded, so `descriptor` is a `LocalAlloc`ed buffer this function
+    // owns and frees nowhere else.
+    let _descriptor = unsafe { LocalAllocGuard::new(descriptor.0) };
+
     let mut text = PWSTR(std::ptr::null_mut());
     // SAFETY: `descriptor` is the descriptor just returned, and `text` is a valid
     // out-pointer for another `LocalAlloc`ed buffer.
@@ -363,21 +394,13 @@ pub(crate) fn dacl_sddl(path: &Path) -> io::Result<String> {
         )
     };
 
-    let sddl = match converted {
-        Ok(()) => {
-            // SAFETY: `text` points at a NUL-terminated string owned by the call above.
-            let value = unsafe { text.to_string() }.map_err(io::Error::other);
-            // SAFETY: freed exactly once, after the copy.
-            let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
-            value
-        }
-        Err(error) => Err(io::Error::other(error)),
-    };
-
-    // SAFETY: `descriptor` came from `GetNamedSecurityInfoW` and is freed exactly once.
-    let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
-
-    sddl
+    converted.map_err(io::Error::other)?;
+    // SAFETY: the call succeeded, so `text` is a `LocalAlloc`ed string this function owns
+    // and frees nowhere else.
+    let _text = unsafe { LocalAllocGuard::new(text.0.cast()) };
+    // SAFETY: `text` is the NUL-terminated string the call returned, alive until `_text`
+    // drops.
+    unsafe { text.to_string() }.map_err(io::Error::other)
 }
 
 #[cfg(all(test, windows))]

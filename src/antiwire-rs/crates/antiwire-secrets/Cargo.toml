@@ -11,8 +11,13 @@ description = "Secure key storage and zeroized secret types for Antiwire"
 [lints]
 workspace = true
 
+[features]
+# The file key store on Windows, for other crates' tests.
+test-support = []
+
 [dependencies]
 tempfile = { workspace = true }
+subtle = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
 

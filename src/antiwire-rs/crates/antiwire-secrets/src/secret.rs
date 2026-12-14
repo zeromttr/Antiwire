@@ -1,8 +1,10 @@
 use std::fmt;
-use zeroize::Zeroize;
+
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// In-memory secret byte buffer that zeroizes on drop.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Zeroize, ZeroizeOnDrop)]
 pub struct SecretBytes {
     inner: Vec<u8>,
 }
@@ -32,22 +34,10 @@ impl SecretBytes {
     }
 }
 
-impl Drop for SecretBytes {
-    fn drop(&mut self) {
-        self.inner.zeroize();
-    }
-}
-
+/// Compares in time that depends only on the lengths, which are not secret.
 impl PartialEq for SecretBytes {
     fn eq(&self, other: &Self) -> bool {
-        if self.inner.len() != other.inner.len() {
-            return false;
-        }
-        let mut difference = 0_u8;
-        for (left, right) in self.inner.iter().zip(&other.inner) {
-            difference |= left ^ right;
-        }
-        difference == 0
+        self.inner.ct_eq(&other.inner).into()
     }
 }
 
@@ -56,5 +46,26 @@ impl Eq for SecretBytes {}
 impl fmt::Debug for SecretBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("SecretBytes([redacted])")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SecretBytes;
+
+    #[test]
+    fn equal_only_with_the_same_bytes_and_length() {
+        let secret = SecretBytes::new(b"token".to_vec());
+        assert_eq!(secret, SecretBytes::from_string("token".to_owned()));
+        assert_ne!(secret, SecretBytes::new(b"tokeN".to_vec()));
+        assert_ne!(secret, SecretBytes::new(b"token!".to_vec()));
+        assert_ne!(secret, SecretBytes::default());
+        assert_eq!(SecretBytes::default(), SecretBytes::default());
+    }
+
+    #[test]
+    fn debug_output_hides_the_bytes() {
+        let secret = SecretBytes::new(b"token".to_vec());
+        assert_eq!(format!("{secret:?}"), "SecretBytes([redacted])");
     }
 }

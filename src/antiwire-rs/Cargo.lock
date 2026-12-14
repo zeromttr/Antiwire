@@ -506,6 +506,7 @@ name = "antiwire-secrets"
 version = "0.1.2-beta.4"
 dependencies = [
  "libc",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "windows 0.62.2",

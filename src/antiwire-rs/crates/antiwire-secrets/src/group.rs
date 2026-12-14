@@ -50,11 +50,11 @@ pub fn restrict_to_admins_and_group(file: &std::fs::File, group: &str) -> io::Re
 #[cfg(windows)]
 fn local_group_sid(name: &str) -> io::Result<Option<String>> {
     use windows::core::{PCWSTR, PWSTR};
-    use windows::Win32::Foundation::{
-        LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED, HLOCAL,
-    };
+    use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED};
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows::Win32::Security::{LookupAccountNameW, SidTypeAlias, PSID, SID_NAME_USE};
+
+    use crate::acl::LocalAllocGuard;
 
     let wide_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
     let mut sid_len = 0_u32;
@@ -109,13 +109,16 @@ fn local_group_sid(name: &str) -> io::Result<Option<String>> {
 
     let mut text = PWSTR::null();
     // SAFETY: `sid_ptr` points at the SID written above, and `text` is a valid
-    // out-pointer for a `LocalAlloc`ed string freed below.
+    // out-pointer for a `LocalAlloc`ed string.
     unsafe { ConvertSidToStringSidW(sid_ptr, &raw mut text) }.map_err(io::Error::other)?;
-    // SAFETY: `text` is the NUL-terminated string the call above returned.
-    let converted = unsafe { text.to_string() }.map_err(io::Error::other);
-    // SAFETY: freed exactly once, after the copy.
-    let _ = unsafe { LocalFree(Some(HLOCAL(text.0.cast()))) };
-    converted.map(Some)
+    // SAFETY: the call succeeded, so `text` is a `LocalAlloc`ed string this function owns
+    // and frees nowhere else.
+    let _text = unsafe { LocalAllocGuard::new(text.0.cast()) };
+    // SAFETY: `text` is the NUL-terminated string the call returned, alive until `_text`
+    // drops.
+    unsafe { text.to_string() }
+        .map(Some)
+        .map_err(io::Error::other)
 }
 
 /// The id of the group `name`, or `None` when it does not exist.
