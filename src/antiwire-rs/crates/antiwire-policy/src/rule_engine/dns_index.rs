@@ -1,45 +1,22 @@
 use std::sync::Arc;
 
 use ahash::AHashMap;
-use hashbrown::HashTable;
 use smallvec::SmallVec;
 
 use super::domain::{DomainBlockSource, DomainDecision};
 use crate::rule::{RuleSnapshot, Verdict};
 
-#[derive(Clone)]
+/// The rules for one suffix: on the name itself, and on the names below it.
+#[derive(Clone, Copy)]
 pub(super) struct DnsVerdicts {
-    pub(super) suffix: Arc<str>,
     exact: Option<Verdict>,
     wildcard: Option<Verdict>,
 }
 
-// A publication shares the entire table. A rule edit copies only one shard
-// and shares its suffix strings with readers still using the old snapshot.
-#[derive(Clone, Default)]
-pub(super) struct DnsTable {
-    shards: Vec<Arc<HashTable<DnsVerdicts>>>,
-    hash: ahash::RandomState,
-}
-
-impl DnsTable {
-    const SHARDS: usize = 32;
-
-    // Use the middle bits so the table still gets the low bits for its bucket
-    // and the high bits for its control byte. Each suffix is hashed once.
-    fn locate(&self, suffix: &str) -> (usize, u64) {
-        let hash = self.hash.hash_one(suffix);
-        let index = usize::from(hash.to_le_bytes()[4]) % Self::SHARDS;
-        (index, hash)
-    }
-
-    pub(super) fn get(&self, suffix: &str) -> Option<&DnsVerdicts> {
-        let (index, hash) = self.locate(suffix);
-        self.shards.get(index)?.find(hash, |e| &*e.suffix == suffix)
-    }
-}
-
-pub(super) type DnsRuleMap = Arc<DnsTable>;
+/// User DNS rule verdicts by suffix. A publication shares the whole map. A
+/// rule edit copies it, sharing its suffix strings with readers still using
+/// the old snapshot; user rules are few, so the copy is small.
+pub(super) type DnsRuleMap = Arc<AHashMap<Arc<str>, DnsVerdicts>>;
 
 // Only the writer needs previous rules to restore the winner on removal.
 #[derive(Default)]
@@ -76,34 +53,21 @@ impl DnsIndex {
         let wildcard = target.strip_prefix("*.");
         let suffix = wildcard.unwrap_or(target);
         let table = Arc::make_mut(&mut self.verdicts);
-        if self.stacks.is_empty() {
-            table.shards.clear();
-            return;
-        }
-        if table.shards.is_empty() {
-            table.shards.resize(DnsTable::SHARDS, Arc::default());
-        }
-        let (index, hash) = table.locate(suffix);
-        let shard = Arc::make_mut(&mut table.shards[index]);
-        let mut slot = shard
-            .entry(
-                hash,
-                |e| &*e.suffix == suffix,
-                |e| table.hash.hash_one(e.suffix.as_ref()),
-            )
-            .or_insert_with(|| DnsVerdicts {
-                suffix: Arc::from(suffix),
-                exact: None,
-                wildcard: None,
-            });
-        let entry = slot.get_mut();
+        let mut entry = table.get(suffix).copied().unwrap_or(DnsVerdicts {
+            exact: None,
+            wildcard: None,
+        });
         if wildcard.is_some() {
             entry.wildcard = verdict;
         } else {
             entry.exact = verdict;
         }
         if entry.exact.is_none() && entry.wildcard.is_none() {
-            slot.remove();
+            table.remove(suffix);
+        } else if let Some(stored) = table.get_mut(suffix) {
+            *stored = entry;
+        } else {
+            table.insert(Arc::from(suffix), entry);
         }
     }
 }
@@ -142,7 +106,7 @@ pub(super) fn decide_normalized_domain(
 }
 
 fn lookup_user_dns_rule(rules: &DnsRuleMap, mut domain: &str) -> Option<Verdict> {
-    if rules.shards.is_empty() {
+    if rules.is_empty() {
         return None;
     }
     if let Some(verdict) = rules.get(domain).and_then(|entry| entry.exact) {

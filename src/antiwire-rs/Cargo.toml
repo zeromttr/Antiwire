@@ -88,7 +88,6 @@ parking_lot = "0.12"
 ahash = "0.8"
 arc-swap = "1.7"
 xorf = "0.13.0"
-hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 dashmap = "6.1"
 bytes = "1.9"
 smallvec = { version = "1.15", features = ["const_generics"] }

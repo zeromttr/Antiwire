@@ -442,7 +442,6 @@ dependencies = [
  "antiwire-tuning",
  "arc-swap",
  "data-encoding",
- "hashbrown 0.17.1",
  "ipnet",
  "lru",
  "parking_lot",

@@ -110,7 +110,7 @@ mod tests {
         let handle = engine.dns_policy_handle();
         let old = handle.load();
         assert!(Arc::ptr_eq(&old.dns_rules, &engine.dns_rules.verdicts));
-        let unchanged = Arc::clone(&old.dns_rules.get("2.test").unwrap().suffix);
+        let unchanged = Arc::clone(old.dns_rules.get_key_value("2.test").unwrap().0);
         let replacement = RuleSnapshot::new(
             1,
             TargetType::Dns,
@@ -122,7 +122,7 @@ mod tests {
         let updated = handle.load();
         assert!(Arc::ptr_eq(
             &unchanged,
-            &updated.dns_rules.get("2.test").unwrap().suffix
+            updated.dns_rules.get_key_value("2.test").unwrap().0
         ));
         assert_eq!(
             old.evaluate_normalized_domain_with_source("1.test")
