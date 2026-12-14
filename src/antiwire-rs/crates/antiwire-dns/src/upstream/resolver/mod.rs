@@ -182,7 +182,11 @@ fn build_from_tiers(
     // Nothing in the context is mutated at runtime — opportunistic encryption
     // stays disabled — so one context backs every tier. That also shares one
     // rustls `ClientConfig`, and with it one session-resumption cache.
-    let pool_context = Arc::new(PoolContext::new(opts, tls::upstream_tls_config()?));
+    let encrypted = groups
+        .iter()
+        .flat_map(|endpoints| endpoints.iter())
+        .any(|endpoint| endpoint.protocol.is_encrypted());
+    let pool_context = Arc::new(PoolContext::new(opts, tls::upstream_tls_config(encrypted)?));
     let provider = UpstreamRuntime::new();
     let tiers: Vec<Arc<Tier>> = groups
         .iter()

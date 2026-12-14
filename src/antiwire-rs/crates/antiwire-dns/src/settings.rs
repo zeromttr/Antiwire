@@ -28,6 +28,12 @@ impl DnsProtocol {
         })
     }
 
+    /// Whether the transport is encrypted, and so needs a TLS client.
+    #[must_use]
+    pub(crate) fn is_encrypted(self) -> bool {
+        !matches!(self, Self::Udp | Self::Tcp)
+    }
+
     /// The protocol a settings string selects.
     ///
     /// Plaintext is used only when asked for by name. An empty or unknown value
