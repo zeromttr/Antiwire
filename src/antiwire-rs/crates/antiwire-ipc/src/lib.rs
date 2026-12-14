@@ -12,12 +12,12 @@ mod reply;
 mod server;
 mod service;
 mod stream;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 mod test_support;
 
 pub use endpoint::{IpcEndpoint, IpcPaths};
 pub use error::IpcError;
 pub use server::GrpcServer;
 pub use service::ServiceParts;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub use test_support::TestService;
