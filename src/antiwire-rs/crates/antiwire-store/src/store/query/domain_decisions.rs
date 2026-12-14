@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use antiwire_tuning::{DNS_AI_DECISION_CACHE_CAP, DNS_AI_DECISION_CACHE_TTL};
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension};
 use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
@@ -44,24 +44,16 @@ fn optional_time(value: Option<String>) -> rusqlite::Result<Option<OffsetDateTim
         .transpose()
 }
 
-fn map_domain_lookup(row: &Row<'_>) -> rusqlite::Result<DomainLookup> {
-    Ok(DomainLookup {
-        domain: row.get(0)?,
-        source: row.get(1)?,
-        registrar: row.get(2)?,
-        registrar_id: row.get(3)?,
-        statuses: split_list(&row.get::<_, String>(4)?),
-        nameservers: split_list(&row.get::<_, String>(5)?),
-        registered_at: optional_time(row.get(6)?)?,
-        expires_at: optional_time(row.get(7)?)?,
-        registry_updated_at: optional_time(row.get(8)?)?,
-        registrant_name: row.get(9)?,
-        registrant_organization: row.get(10)?,
-        redacted: row.get(11)?,
-        dnssec: row.get(12)?,
-        fetched_at: optional_time(Some(row.get(13)?))?.expect("fetched_at"),
-    })
-}
+row_mapper!(map_domain_lookup(row) -> DomainLookup {
+    domain: 0, source: 1, registrar: 2, registrar_id: 3,
+    statuses: (split_list(&row.get::<_, String>(4)?)),
+    nameservers: (split_list(&row.get::<_, String>(5)?)),
+    registered_at: (optional_time(row.get(6)?)?),
+    expires_at: (optional_time(row.get(7)?)?),
+    registry_updated_at: (optional_time(row.get(8)?)?),
+    registrant_name: 9, registrant_organization: 10, redacted: 11, dnssec: 12,
+    fetched_at: (optional_time(Some(row.get(13)?))?.expect("fetched_at")),
+});
 
 /// The `domain_decisions` columns in the order [`map_domain_decision`] reads
 /// them and [`write_decision`] binds them.
@@ -839,30 +831,18 @@ fn canonical_top_category(category: String) -> String {
     }
 }
 
-fn map_domain_decision(row: &Row) -> std::result::Result<DomainDecision, rusqlite::Error> {
-    Ok(DomainDecision {
-        domain: row.get(0)?,
-        model: row.get(1)?,
-        rating_advertising: row.get(2)?,
-        rating_tracking: row.get(3)?,
-        rating_telemetry: row.get(4)?,
-        rating_analytics: row.get(5)?,
-        rating_malicious: row.get(6)?,
-        rating_fraud: row.get(7)?,
-        rating_cryptomining: row.get(8)?,
-        rating_tunnel: row.get(9)?,
-        verdict: row.get(10)?,
-        top_category: canonical_top_category(row.get(11)?),
-        top_score: row.get(12)?,
-        scan_tier: normalize_scan_tier(&row.get::<_, String>(13)?),
-        first_seen: get_timestamp(row, 14)?,
-        updated_at: get_timestamp(row, 15)?,
-        rating_newly_registered: row.get(16)?,
-        rating_registry_hold: row.get(17)?,
-        rating_hidden_registrant: row.get(18)?,
-        rating_abusive_registrar: row.get(19)?,
-    })
-}
+row_mapper!(map_domain_decision(row) -> DomainDecision {
+    domain: 0, model: 1, rating_advertising: 2, rating_tracking: 3, rating_telemetry: 4,
+    rating_analytics: 5, rating_malicious: 6, rating_fraud: 7, rating_cryptomining: 8,
+    rating_tunnel: 9, verdict: 10,
+    top_category: (canonical_top_category(row.get(11)?)),
+    top_score: 12,
+    scan_tier: (normalize_scan_tier(&row.get::<_, String>(13)?)),
+    first_seen: (get_timestamp(row, 14)?),
+    updated_at: (get_timestamp(row, 15)?),
+    rating_newly_registered: 16, rating_registry_hold: 17, rating_hidden_registrant: 18,
+    rating_abusive_registrar: 19,
+});
 
 #[cfg(test)]
 mod cache_tests {

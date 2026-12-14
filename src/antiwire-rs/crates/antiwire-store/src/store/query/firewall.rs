@@ -11,6 +11,12 @@ use crate::models::{FirewallRule, format_timestamp};
 
 use crate::store::{get_timestamp, row_id_to_i32};
 
+macro_rules! select_rules {
+    ($clause:literal) => {
+        concat!("SELECT id, target_type, target_value, action, direction, created_at FROM firewall_rules ", $clause)
+    };
+}
+
 impl crate::store::Store {
     /// Returns every readable firewall rule ordered by creation time.
     ///
@@ -19,9 +25,7 @@ impl crate::store::Store {
     pub fn list_rules(&self) -> Result<Vec<FirewallRule>> {
         self.db
             .query_map(
-                "SELECT id, target_type, target_value, action, direction, created_at
-                 FROM firewall_rules
-                 ORDER BY created_at ASC, id ASC",
+                select_rules!("ORDER BY created_at ASC, id ASC"),
                 [],
                 read_firewall_rule,
             )
@@ -36,13 +40,7 @@ impl crate::store::Store {
     /// [`StoreError::UnreadableRule`] when the row cannot be read.
     pub fn get_rule(&self, id: i32) -> Result<FirewallRule> {
         self.db
-            .query_optional(
-                "SELECT id, target_type, target_value, action, direction, created_at
-                 FROM firewall_rules
-                 WHERE id = ?1",
-                rusqlite::params![id],
-                read_firewall_rule,
-            )?
+            .query_optional(select_rules!("WHERE id = ?1"), [id], read_firewall_rule)?
             .ok_or(StoreError::RuleNotFound(id))?
     }
 
@@ -55,10 +53,10 @@ impl crate::store::Store {
     pub fn list_application_rules(&self) -> Result<Vec<FirewallRule>> {
         self.db
             .query_map(
-                "SELECT id, target_type, target_value, action, direction, created_at
-                 FROM firewall_rules
-                 WHERE UPPER(target_type) IN ('APPLICATION', 'APP')
-                 ORDER BY created_at ASC, id ASC",
+                select_rules!(
+                    "WHERE UPPER(target_type) IN ('APPLICATION', 'APP')
+                 ORDER BY created_at ASC, id ASC"
+                ),
                 [],
                 read_firewall_rule,
             )
@@ -177,10 +175,9 @@ impl crate::store::Store {
 
     /// Deletes a firewall rule by id.
     pub fn delete_rule(&self, id: i32) -> Result<()> {
-        let deleted = self.db.execute(
-            "DELETE FROM firewall_rules WHERE id = ?1",
-            rusqlite::params![id],
-        )?;
+        let deleted = self
+            .db
+            .execute("DELETE FROM firewall_rules WHERE id = ?1", [id])?;
         if deleted == 0 {
             return Err(StoreError::RuleNotFound(id));
         }

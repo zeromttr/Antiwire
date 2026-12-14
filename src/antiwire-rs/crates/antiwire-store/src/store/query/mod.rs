@@ -4,6 +4,18 @@
 //! purely organizational. Every module here is a child of `store`, so they
 //! all share its private database handle without any visibility changes.
 
+// Keep fields in SELECT order. A column number uses FromSql directly, while
+// a parenthesized expression handles conversions at the call site.
+macro_rules! row_mapper {
+    ($name:ident($row:ident) -> $model:ident { $($field:ident: $value:tt),+ $(,)? }) => {
+        fn $name($row: &rusqlite::Row<'_>) -> rusqlite::Result<$model> {
+            Ok($model { $($field: row_mapper!(@value $row, $value)),+ })
+        }
+    };
+    (@value $row:ident, ($expr:expr)) => { $expr };
+    (@value $row:ident, $column:literal) => { $row.get($column)? };
+}
+
 mod activity;
 mod alerts;
 mod applications;
