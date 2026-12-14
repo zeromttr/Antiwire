@@ -60,8 +60,8 @@ impl ResponseCache {
             inner: cache,
             generation: AtomicU64::new(0),
             generation_gate: RwLock::new(()),
-            inflight: DashMap::new(),
-            prefetching: Arc::new(DashMap::new()),
+            inflight: DashMap::with_shard_amount(16),
+            prefetching: Arc::new(DashMap::with_shard_amount(16)),
             prefetch_backoff: Arc::new(new_backoff_cache()),
             failures: new_failure_cache(),
         }
