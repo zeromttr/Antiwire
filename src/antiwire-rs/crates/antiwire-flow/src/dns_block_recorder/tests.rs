@@ -39,10 +39,10 @@ fn dropping_the_recorder_stops_its_worker_without_waiting() {
     release.send(()).unwrap();
 }
 
+use crate::test_support;
 use antiwire_platform::{SiemConfig, SiemExporter};
-use antiwire_secrets::UnixSecureFileKeyProvider;
 use antiwire_store::ConnectionLogQuery;
-use netmetrics_core::{DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent};
+use netmetrics_core::{DnsCorrelationId, DnsQueryEvent};
 use serde_json::Value;
 use tempfile::tempdir;
 
@@ -53,25 +53,19 @@ enum DeliveryOrder {
 }
 
 fn assert_reconciles_delivery_order(order: DeliveryOrder, caller_pid: u32) {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
     seed_system_resolver(&app_resolver);
     let now = OffsetDateTime::now_utc();
-    let query = DnsQueryEvent {
-        name: "race.test".to_owned(),
-        caller: DnsCallerIdentity {
-            logging_pid: None,
-            requesting_pid: Some(caller_pid),
-            resolver_pid: Some(NO_SUCH_PID),
-        },
-        correlation: DnsCorrelationId::default(),
-        timestamp: unix_ms(now),
-        requester: crate::test_support::owner(caller_pid, None),
-    };
+    let query = test_support::query_event(
+        "race.test",
+        None,
+        Some(caller_pid),
+        Some(NO_SUCH_PID),
+        DnsCorrelationId::default(),
+        unix_ms(now),
+    );
     app_resolver.processes().started(
         caller_pid,
         &format!(r"C:\apps\caller-{caller_pid}.exe"),
@@ -173,17 +167,14 @@ fn query_event(
     requesting_pid: u32,
     timestamp_ms: u64,
 ) -> DnsQueryEvent {
-    DnsQueryEvent {
-        name: domain.to_owned(),
-        caller: DnsCallerIdentity {
-            logging_pid,
-            requesting_pid: Some(requesting_pid),
-            resolver_pid: None,
-        },
-        correlation: DnsCorrelationId::default(),
-        timestamp: timestamp_ms,
-        requester: crate::test_support::owner(requesting_pid, None),
-    }
+    test_support::query_event(
+        domain,
+        logging_pid,
+        Some(requesting_pid),
+        None,
+        DnsCorrelationId::default(),
+        timestamp_ms,
+    )
 }
 
 fn now_ms() -> u64 {
@@ -195,10 +186,7 @@ fn now_ms() -> u64 {
 /// must still attribute the block.
 #[test]
 fn resolver_owned_block_falls_back_to_the_recorded_caller() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
     seed_system_resolver(&app_resolver);
@@ -218,10 +206,7 @@ fn resolver_owned_block_falls_back_to_the_recorded_caller() {
 /// resolved to the nearest one, which is the request that caused the block.
 #[test]
 fn scoped_ambiguity_falls_back_to_the_nearest_caller() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
     seed_system_resolver(&app_resolver);
@@ -258,10 +243,7 @@ fn scoped_ambiguity_falls_back_to_the_nearest_caller() {
 /// truthful: it is the process that actually sent the query.
 #[test]
 fn near_simultaneous_callers_fall_back_to_the_socket_owner() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
     let resolver = seed_system_resolver(&app_resolver);
@@ -287,10 +269,7 @@ fn near_simultaneous_callers_fall_back_to_the_socket_owner() {
 /// process that sent it; the socket owner is the record's identity.
 #[test]
 fn socket_owner_attributes_a_block_without_any_caller_evidence() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
     let direct = 71_707;
@@ -313,10 +292,7 @@ fn socket_owner_attributes_a_block_without_any_caller_evidence() {
 /// process is the sender.
 #[test]
 fn a_direct_block_by_a_process_that_is_no_resolver_is_written_at_once() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, WAIT);
     seed_own_process(&app_resolver);
@@ -344,10 +320,7 @@ fn running_test_binary() -> String {
 /// take a block its own sender sent directly (#32).
 #[test]
 fn a_direct_block_is_not_given_to_another_caller_of_the_name() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, WAIT);
     let other = 71_722;
@@ -369,10 +342,7 @@ fn a_direct_block_is_not_given_to_another_caller_of_the_name() {
 /// until it has, rather than go to another process that asked the same name.
 #[test]
 fn a_block_whose_sender_is_heard_of_late_is_still_its_own() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) =
         block_recorder_fixture(&store, &correlator, Duration::from_millis(500));
@@ -399,10 +369,7 @@ fn a_block_whose_sender_is_heard_of_late_is_still_its_own() {
 /// may have come from a resolver, so it waits for its caller's evidence.
 #[test]
 fn a_block_from_a_sender_that_cannot_be_named_waits() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, _app_resolver) = block_recorder_fixture(&store, &correlator, WAIT);
     let exited = Ownership::Resolved(NO_SUCH_PID);
@@ -422,10 +389,7 @@ fn a_block_from_a_sender_that_cannot_be_named_waits() {
 /// PID, which says nothing about who sent it, so the block waits.
 #[test]
 fn a_block_whose_owner_started_after_the_query_waits() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, app_resolver) = block_recorder_fixture(&store, &correlator, WAIT);
     let sent_at = OffsetDateTime::now_utc();
@@ -509,10 +473,7 @@ fn only_a_known_resolver_is_held_for_its_callers() {
 /// honestly unattributed.
 #[test]
 fn block_without_any_owner_stays_unknown_no_owner() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, _app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
 
@@ -534,10 +495,7 @@ fn block_without_any_owner_stays_unknown_no_owner() {
 /// application called "Unknown" with no path, not under the exited process.
 #[test]
 fn block_whose_owner_has_exited_unnamed_says_so() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let correlator = Arc::new(DnsQueryCorrelator::default());
     let (recorder, _app_resolver) = block_recorder_fixture(&store, &correlator, RECONCILE);
 
@@ -779,9 +737,7 @@ fn retry_worker_fixture(
     Arc<ShedReporter>,
     PathBuf,
 ) {
-    let keystore = UnixSecureFileKeyProvider::new(dir.join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.join("db.sqlite"), &keystore).expect("open"));
+    let store = test_support::open_store(dir);
     let publisher = AlertPublisher::saved(NotificationHub::new(), Arc::clone(&store), None);
     let siem_path = dir.join("events.json");
     let siem = SiemExporter::new(SiemConfig {
@@ -1408,10 +1364,7 @@ fn saturated_queue_drains_and_sustained_load_preserves_every_admitted_event() {
 
 #[tokio::test]
 async fn records_blocked_dns_query_in_connection_logs() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
 
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
     let app_resolver = Arc::new(AppIdResolver::new(
@@ -1466,17 +1419,14 @@ fn correlates_blocked_dns_to_etw_caller() {
     let now_ms = unix_ms(now);
 
     // ETW event: ClientPID = 5555, Dnscache PID = 1000
-    correlator.record_query(&DnsQueryEvent {
-        name: "malware.test".to_owned(),
-        caller: DnsCallerIdentity {
-            logging_pid: None,
-            requesting_pid: Some(5555),
-            resolver_pid: Some(1000),
-        },
-        correlation: DnsCorrelationId::default(),
-        timestamp: now_ms,
-        requester: crate::test_support::owner(5555, None),
-    });
+    correlator.record_query(&test_support::query_event(
+        "malware.test",
+        None,
+        Some(5555),
+        Some(1000),
+        DnsCorrelationId::default(),
+        now_ms,
+    ));
 
     let correlation = correlator.correlate("malware.test", 1000, Some(now));
     assert_eq!(correlation.requesting_pid, Some(5555));
@@ -1490,29 +1440,23 @@ fn distinct_callers_for_same_domain_dedup_separately() {
     let now = OffsetDateTime::now_utc();
     let now_ms = unix_ms(now);
 
-    correlator.record_query(&DnsQueryEvent {
-        name: "blocked.test".to_owned(),
-        caller: DnsCallerIdentity {
-            logging_pid: None,
-            requesting_pid: Some(1111),
-            resolver_pid: Some(1000),
-        },
-        correlation: DnsCorrelationId::default(),
-        timestamp: now_ms,
-        requester: crate::test_support::owner(1111, None),
-    });
+    correlator.record_query(&test_support::query_event(
+        "blocked.test",
+        None,
+        Some(1111),
+        Some(1000),
+        DnsCorrelationId::default(),
+        now_ms,
+    ));
 
-    correlator.record_query(&DnsQueryEvent {
-        name: "blocked.test".to_owned(),
-        caller: DnsCallerIdentity {
-            logging_pid: None,
-            requesting_pid: Some(2222),
-            resolver_pid: Some(1000),
-        },
-        correlation: DnsCorrelationId::default(),
-        timestamp: now_ms + 2500,
-        requester: crate::test_support::owner(2222, None),
-    });
+    correlator.record_query(&test_support::query_event(
+        "blocked.test",
+        None,
+        Some(2222),
+        Some(1000),
+        DnsCorrelationId::default(),
+        now_ms + 2500,
+    ));
 
     let corr1 = correlator.correlate("blocked.test", 1000, Some(now));
     let corr2 = correlator.correlate(
@@ -1716,13 +1660,13 @@ fn ambiguous_or_unattributed_results_never_use_the_resolver_as_caller() {
 }
 
 #[test]
-fn persists_caller_when_etw_query_arrives_before_block() {
-    assert_reconciles_delivery_order(DeliveryOrder::QueryFirst, 51_001);
-}
-
-#[test]
-fn reconciles_caller_when_block_arrives_before_etw_query() {
-    assert_reconciles_delivery_order(DeliveryOrder::BlockFirst, 51_002);
+fn reconciles_caller_in_both_delivery_orders() {
+    for (order, pid) in [
+        (DeliveryOrder::QueryFirst, 51_001),
+        (DeliveryOrder::BlockFirst, 51_002),
+    ] {
+        assert_reconciles_delivery_order(order, pid);
+    }
 }
 
 #[test]
@@ -1752,9 +1696,7 @@ fn recorder_fixture(
     Arc<AppIdResolver>,
     Arc<DnsQueryCorrelator>,
 ) {
-    let keystore = UnixSecureFileKeyProvider::new(dir.join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.join("db.sqlite"), &keystore).expect("open"));
+    let store = test_support::open_store(dir);
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
     let app_resolver = Arc::new(AppIdResolver::new(
         Arc::clone(&store),

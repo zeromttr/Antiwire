@@ -1,7 +1,7 @@
 use super::attribution::closed_owner_kind;
 use super::*;
 use crate::test_support::owner;
-use crate::test_support::{allocations, fixture, processor};
+use crate::test_support::{allocations, processor, saved_fixture};
 use antiwire_events::TrafficStreamingHub;
 
 fn key(port: u16) -> FlowKey {
@@ -33,7 +33,7 @@ fn metadata(pid: u32, path: &str, name: &str, start_ts: u64) -> FlowMeta {
 
 #[test]
 fn byte_deltas_without_subscribers_allocate_no_identity_strings() {
-    let f = fixture();
+    let f = saved_fixture();
     let traffic = TrafficStreamingHub::with_capacity(4);
     let p = processor(&f, traffic.clone());
     let tracker = FlowTracker::with_processor(|_logs: &[NewConnectionLog]| Ok(()), Some(p));

@@ -4,6 +4,8 @@
 //! what actually lands in the store, so a byte loss can be pinned to a specific layer.
 #![cfg(windows)]
 
+#[path = "../src/test_support/database.rs"]
+mod test_support;
 use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};
 use antiwire_flow::{AppIdResolver, FlowProcessor, FlowTracker, NetmetBridge};
 use antiwire_store::NewConnectionLog;
@@ -19,12 +21,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
 
     // A production processor (not the bare tracker) so the System-service
     // attribution path runs exactly as the daemon runs it.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let keystore = antiwire_secrets::UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store = Arc::new(
-        antiwire_store::Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore)
-            .expect("open"),
-    );
+    let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(16);
     let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(16), None);
     let processor = Arc::new(FlowProcessor::with_correlator(
