@@ -84,35 +84,10 @@ mod tests {
     use crate::client::DownloadClient;
     use crate::{DownloadConfig, HostsDownloadItem};
 
-    async fn spawn_http_server(body: Vec<u8>) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0_u8; 1024];
-                loop {
-                    let read = socket.read(&mut buf).await.expect("read request");
-                    if read == 0 || buf[..read].windows(4).any(|window| window == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
-            }
-        });
-        format!("http://{addr}/")
-    }
-
+    use antiwire_http::test_support::spawn_http_server;
     #[tokio::test]
     async fn batch_download_partial_failure() {
-        let good_url = spawn_http_server(b"0.0.0.0 good.example.com\n".to_vec()).await;
+        let good_url = spawn_http_server(|| b"0.0.0.0 good.example.com\n".to_vec()).await;
         let dir = tempfile::tempdir().expect("tempdir");
         let client = DownloadClient::for_local_tests();
         let items = vec![

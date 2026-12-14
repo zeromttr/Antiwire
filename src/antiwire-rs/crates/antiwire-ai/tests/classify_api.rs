@@ -1,26 +1,21 @@
 //! The classifier sends Jev's noul questions and reads the probabilities back.
 
+use antiwire_http::test_support::Server;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use antiwire_ai::{
     AiBackend, BackendError, Connection, DomainUse, Error, RegistrationEvidence, YES_THRESHOLD,
 };
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
 async fn classifies_a_domain_with_jev_nouls() {
-    let request = Arc::new(Mutex::new((String::new(), Vec::new())));
-    let recorded = Arc::clone(&request);
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("addr");
+    let listener = Server::bind().await;
+    let address = listener.addr();
     let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept");
-        let request = read_http(&mut socket).await.expect("request");
-        *recorded.lock().expect("body") = request;
+        let (mut socket, head, body) = listener.accept().await;
         let response = json!({
             "model": "jev-1.13.0",
             "usage": {"input_tokens": 40, "output_tokens": 7},
@@ -36,13 +31,14 @@ async fn classifies_a_domain_with_jev_nouls() {
             }
         });
         write_json(&mut socket, &response).await.expect("write");
+        (head, body)
     });
 
     let assessment = local_backend(address)
         .classify_domain("Ads.Example.COM.")
         .await
         .expect("assessment");
-    server.await.expect("server");
+    let request = server.await.expect("server");
 
     assert_eq!(assessment.domain, "ads.example.com");
     assert_eq!(assessment.model, "jev-1.13.0");
@@ -53,7 +49,7 @@ async fn classifies_a_domain_with_jev_nouls() {
     assert_eq!(flagged, vec![DomainUse::Advertising, DomainUse::Tracking]);
     assert!((assessment.score(DomainUse::Malicious) - 0.01).abs() < 1e-9);
 
-    let (head, body) = request.lock().expect("request").clone();
+    let (head, body) = request;
     let sent: Value = serde_json::from_slice(&body).expect("json");
     assert!(head.starts_with("POST /v1/systemone "), "{head}");
     assert!(
@@ -87,14 +83,10 @@ async fn classifies_a_domain_with_jev_nouls() {
 
 #[tokio::test]
 async fn advanced_check_sends_registration_state_and_twelve_nouls() {
-    let request = Arc::new(Mutex::new((String::new(), Vec::new())));
-    let recorded = Arc::clone(&request);
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("addr");
+    let listener = Server::bind().await;
+    let address = listener.addr();
     let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept");
-        let request = read_http(&mut socket).await.expect("request");
-        *recorded.lock().expect("body") = request;
+        let (mut socket, head, body) = listener.accept().await;
         let mut answers = serde_json::Map::new();
         for id in [
             "advertising",
@@ -118,6 +110,7 @@ async fn advanced_check_sends_registration_state_and_twelve_nouls() {
         )
         .await
         .expect("write");
+        (head, body)
     });
     let evidence = RegistrationEvidence {
         domain: "Example.COM".to_owned(),
@@ -134,10 +127,10 @@ async fn advanced_check_sends_registration_state_and_twelve_nouls() {
         .classify_domain_advanced(&evidence)
         .await
         .expect("advanced");
-    server.await.expect("server");
+    let request = server.await.expect("server");
     assert_eq!(advanced.assessment.domain, "example.com");
     assert!((advanced.hidden_registrant - 0.1).abs() < 1e-9);
-    let body = request.lock().expect("request").1.clone();
+    let body = request.1;
     let sent: Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(sent["state"]["registration_age"], "unknown");
     assert_eq!(sent["state"]["redacted"], true);
@@ -147,11 +140,10 @@ async fn advanced_check_sends_registration_state_and_twelve_nouls() {
 
 #[tokio::test]
 async fn missing_noul_is_incomplete_and_urls_are_rejected() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("addr");
+    let listener = Server::bind().await;
+    let address = listener.addr();
     let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept");
-        let _ = read_http(&mut socket).await;
+        let (mut socket, head, body) = listener.accept().await;
         write_json(
             &mut socket,
             &json!({
@@ -162,6 +154,7 @@ async fn missing_noul_is_incomplete_and_urls_are_rejected() {
         )
         .await
         .expect("write");
+        (head, body)
     });
     let backend = local_backend(address);
     let error = backend
@@ -184,11 +177,10 @@ async fn missing_noul_is_incomplete_and_urls_are_rejected() {
 
 #[tokio::test]
 async fn an_error_status_carries_the_server_message() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let address = listener.local_addr().expect("addr");
+    let listener = Server::bind().await;
+    let address = listener.addr();
     let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.expect("accept");
-        let _ = read_http(&mut socket).await;
+        let (mut socket, head, body) = listener.accept().await;
         write_response(
             &mut socket,
             "401 Unauthorized",
@@ -196,6 +188,7 @@ async fn an_error_status_carries_the_server_message() {
         )
         .await
         .expect("write");
+        (head, body)
     });
     let error = local_backend(address)
         .classify_domain("ads.example")
@@ -231,48 +224,6 @@ fn a_remote_plain_http_endpoint_is_refused() {
 fn local_backend(address: SocketAddr) -> AiBackend {
     let connection = Connection::with_base_url(&format!("http://{address}")).expect("connection");
     AiBackend::connect(&connection, "test-key", Duration::from_secs(5)).expect("backend")
-}
-
-/// The request head (request line and headers) and its body.
-async fn read_http(socket: &mut tokio::net::TcpStream) -> std::io::Result<(String, Vec<u8>)> {
-    let mut buf = Vec::new();
-    let mut tmp = [0_u8; 4096];
-    let header_end = loop {
-        let read = socket.read(&mut tmp).await?;
-        if read == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "eof",
-            ));
-        }
-        buf.extend_from_slice(&tmp[..read]);
-        if let Some(position) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
-            break position;
-        }
-    };
-    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-    let length = head
-        .lines()
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok())
-                .flatten()
-        })
-        .unwrap_or(0);
-    let body_at = header_end + 4;
-    while buf.len() < body_at + length {
-        let read = socket.read(&mut tmp).await?;
-        if read == 0 {
-            break;
-        }
-        buf.extend_from_slice(&tmp[..read]);
-    }
-    let body = buf
-        .get(body_at..body_at + length)
-        .unwrap_or_default()
-        .to_vec();
-    Ok((head, body))
 }
 
 async fn write_json(socket: &mut tokio::net::TcpStream, body: &Value) -> std::io::Result<()> {

@@ -59,41 +59,8 @@ mod tests {
     use super::download_file;
     use crate::DownloadConfig;
     use crate::client::DownloadClient;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn drain_http_request(socket: &mut tokio::net::TcpStream) {
-        let mut buf = [0_u8; 1024];
-        loop {
-            let read = socket.read(&mut buf).await.expect("read request chunk");
-            if read == 0 || buf[..read].windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
-            }
-        }
-    }
-
-    async fn spawn_http_server<F>(handler: F) -> String
-    where
-        F: Fn() -> Vec<u8> + Send + Sync + 'static,
-    {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                drain_http_request(&mut socket).await;
-                let body = handler();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
-            }
-        });
-        format!("http://{addr}/")
-    }
-
+    use antiwire_http::test_support::{serve_once, spawn_http_server};
+    use tokio::io::AsyncWriteExt;
     #[tokio::test]
     async fn download_file_writes_raw_bytes() {
         let binary = Arc::new((0..=255_u8).cycle().take(5000).collect::<Vec<u8>>());
@@ -135,18 +102,11 @@ mod tests {
 
     #[tokio::test]
     async fn download_file_idle_timeout_fails_on_stall() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                drain_http_request(&mut socket).await;
+        let addr=serve_once(|mut socket| async move {
                 let partial = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello";
                 let _ = socket.write_all(partial.as_bytes()).await;
                 tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-        });
+}).await;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let client = DownloadClient::for_local_tests();

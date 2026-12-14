@@ -29,6 +29,8 @@ mod destination;
 mod error;
 mod redirect;
 mod resolver;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 pub use body::{read_limited, read_text_limited};
 pub use client::{HttpClient, HttpClientBuilder, HttpRequestBuilder, HttpResponse};
