@@ -1,34 +1,24 @@
 //! Traffic statistics, streaming, and connection-log queries.
 
+use super::ServerStream;
 use crate::proto_bridge::{
     activity_bucket_to_proto, activity_bucket_window, app_summary_request_to_query,
     app_summary_to_proto, history_deletion_start, log_page_to_response, log_request_to_query,
     traffic_event_to_proto,
 };
 use crate::reply::{blocking, query};
+use crate::service::ServiceParts;
 use crate::stream::spawn_stream;
-use antiwire_events::{ActiveConnectionCounter, CollectorHealth, TrafficStreamingHub};
-use antiwire_store::Store;
 use antiwire_tuning::IPC_EVENT_STREAM_CAPACITY;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
-use tonic::{Request, Response, Status};
+use tonic::Status;
 
-/// Traffic statistics, history, and the live stream.
-pub(crate) struct TrafficApi {
-    pub(crate) store: Arc<Store>,
-    pub(crate) traffic_hub: TrafficStreamingHub,
-    pub(crate) active_connections: Arc<dyn ActiveConnectionCounter>,
-    pub(crate) collector_health: Arc<CollectorHealth>,
-    pub(crate) shutdown: CancellationToken,
-}
-
-impl TrafficApi {
-    pub(super) async fn handle_get_stats(
+impl ServiceParts {
+    pub(super) async fn get_stats(
         &self,
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Result<Response<antiwire_proto::StatsResponse>, Status> {
+        _request: antiwire_proto::Empty,
+    ) -> Result<antiwire_proto::StatsResponse, Status> {
         const SECONDS_PER_DAY: u32 = 86_400;
         let active_connections = Arc::clone(&self.active_connections);
         let store = Arc::clone(&self.store);
@@ -53,7 +43,7 @@ impl TrafficApi {
         })
         .await?;
         let collector = self.collector_health.snapshot();
-        Ok(Response::new(antiwire_proto::StatsResponse {
+        Ok(antiwire_proto::StatsResponse {
             total_bytes_sent: self.traffic_hub.total_bytes_sent(),
             total_bytes_received: self.traffic_hub.total_bytes_received(),
             active_connections_count: active_connections.count.unwrap_or(0),
@@ -65,13 +55,13 @@ impl TrafficApi {
             active_applications_count,
             daemon_version: antiwire_update::PRODUCT_VERSION.to_owned(),
             database_size_bytes,
-        }))
+        })
     }
 
-    pub(super) async fn handle_get_active_applications(
+    pub(super) async fn get_active_applications(
         &self,
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Result<Response<antiwire_proto::ActiveApplicationsResponse>, Status> {
+        _request: antiwire_proto::Empty,
+    ) -> Result<antiwire_proto::ActiveApplicationsResponse, Status> {
         let active_connections = Arc::clone(&self.active_connections);
         let applications = blocking("active applications query", move || {
             active_connections.active_applications()
@@ -86,7 +76,7 @@ impl TrafficApi {
                 .then_with(|| b.connection_count.cmp(&a.connection_count))
                 .then_with(|| a.app_name.cmp(&b.app_name))
         });
-        Ok(Response::new(antiwire_proto::ActiveApplicationsResponse {
+        Ok(antiwire_proto::ActiveApplicationsResponse {
             applications: applications
                 .into_iter()
                 .map(|app| antiwire_proto::ActiveApplication {
@@ -101,15 +91,15 @@ impl TrafficApi {
                 })
                 .collect(),
             available,
-        }))
+        })
     }
 
-    pub(super) fn handle_stream_realtime_traffic(
+    pub(super) fn stream_realtime_traffic(
         &self,
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Response<super::StreamRealtimeTrafficStream> {
+        _request: antiwire_proto::Empty,
+    ) -> ServerStream<antiwire_proto::TrafficEvent> {
         let mut subscription = self.traffic_hub.subscribe();
-        Response::new(spawn_stream(
+        spawn_stream(
             IPC_EVENT_STREAM_CAPACITY,
             &self.shutdown,
             |sink| async move {
@@ -119,14 +109,14 @@ impl TrafficApi {
                     }
                 }
             },
-        ))
+        )
     }
 
-    pub(super) async fn handle_get_connection_logs(
+    pub(super) async fn get_connection_logs(
         &self,
-        request: Request<antiwire_proto::LogRequest>,
-    ) -> Result<Response<antiwire_proto::LogResponse>, Status> {
-        let log_query = log_request_to_query(request.into_inner());
+        request: antiwire_proto::LogRequest,
+    ) -> Result<antiwire_proto::LogResponse, Status> {
+        let log_query = log_request_to_query(request);
         // SQLite is synchronous; a slow or locked database must not stall the
         // runtime that serves traffic streaming.
         let store = Arc::clone(&self.store);
@@ -144,14 +134,14 @@ impl TrafficApi {
             Ok::<_, antiwire_store::StoreError>((page, apps))
         })
         .await?;
-        Ok(Response::new(log_page_to_response(&page, &apps)))
+        Ok(log_page_to_response(&page, &apps))
     }
 
-    pub(super) async fn handle_get_application_log_summaries(
+    pub(super) async fn get_application_log_summaries(
         &self,
-        request: Request<antiwire_proto::ApplicationLogSummaryRequest>,
-    ) -> Result<Response<antiwire_proto::ApplicationLogSummaryResponse>, Status> {
-        let summary_query = app_summary_request_to_query(request.into_inner());
+        request: antiwire_proto::ApplicationLogSummaryRequest,
+    ) -> Result<antiwire_proto::ApplicationLogSummaryResponse, Status> {
+        let summary_query = app_summary_request_to_query(request);
         let store = Arc::clone(&self.store);
         let summaries = query("summary query", move || {
             store.query_application_log_summaries(&summary_query)
@@ -168,20 +158,17 @@ impl TrafficApi {
             .map(|summary| u64::from(summary.blocked_count))
             .sum::<u64>();
 
-        Ok(Response::new(
-            antiwire_proto::ApplicationLogSummaryResponse {
-                applications,
-                total_count: u32::try_from(total_count).unwrap_or(u32::MAX),
-                blocked_count: u32::try_from(blocked_count).unwrap_or(u32::MAX),
-            },
-        ))
+        Ok(antiwire_proto::ApplicationLogSummaryResponse {
+            applications,
+            total_count: u32::try_from(total_count).unwrap_or(u32::MAX),
+            blocked_count: u32::try_from(blocked_count).unwrap_or(u32::MAX),
+        })
     }
 
-    pub(super) async fn handle_get_activity_buckets(
+    pub(super) async fn get_activity_buckets(
         &self,
-        request: Request<antiwire_proto::ActivityBucketsRequest>,
-    ) -> Result<Response<antiwire_proto::ActivityBucketsResponse>, Status> {
-        let request = request.into_inner();
+        request: antiwire_proto::ActivityBucketsRequest,
+    ) -> Result<antiwire_proto::ActivityBucketsResponse, Status> {
         let (since, until) = activity_bucket_window(request.days, request.since, request.until)
             .map_err(Status::invalid_argument)?;
         let store = Arc::clone(&self.store);
@@ -189,37 +176,36 @@ impl TrafficApi {
             store.query_activity_buckets(since, until)
         })
         .await?;
-        Ok(Response::new(antiwire_proto::ActivityBucketsResponse {
+        Ok(antiwire_proto::ActivityBucketsResponse {
             buckets: buckets.iter().map(activity_bucket_to_proto).collect(),
-        }))
+        })
     }
 
-    pub(super) async fn handle_delete_history(
+    pub(super) async fn delete_history(
         &self,
-        request: Request<antiwire_proto::DeleteHistoryRequest>,
-    ) -> Result<Response<antiwire_proto::DeleteHistoryResponse>, Status> {
-        let since =
-            history_deletion_start(&request.into_inner()).map_err(Status::invalid_argument)?;
+        request: antiwire_proto::DeleteHistoryRequest,
+    ) -> Result<antiwire_proto::DeleteHistoryResponse, Status> {
+        let since = history_deletion_start(&request).map_err(Status::invalid_argument)?;
         let store = Arc::clone(&self.store);
         let deleted = query("history delete", move || store.delete_history(since)).await?;
         tracing::info!(deleted, ?since, "history deleted on request");
-        Ok(Response::new(antiwire_proto::DeleteHistoryResponse {
+        Ok(antiwire_proto::DeleteHistoryResponse {
             success: true,
             message: "History deleted".to_owned(),
             deleted_count: deleted,
-        }))
+        })
     }
 
-    pub(super) async fn handle_get_country_statistics(
+    pub(super) async fn get_country_statistics(
         &self,
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Result<Response<antiwire_proto::CountryStatisticsResponse>, Status> {
+        _request: antiwire_proto::Empty,
+    ) -> Result<antiwire_proto::CountryStatisticsResponse, Status> {
         let store = Arc::clone(&self.store);
         let statistics = query("country query", move || store.query_country_statistics()).await?;
-        Ok(Response::new(antiwire_proto::CountryStatisticsResponse {
+        Ok(antiwire_proto::CountryStatisticsResponse {
             country_counts: statistics.country_counts.into_iter().collect(),
             total_count: statistics.total_count,
             unknown_count: statistics.unknown_count,
-        }))
+        })
     }
 }

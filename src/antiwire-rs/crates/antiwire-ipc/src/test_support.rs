@@ -87,7 +87,7 @@ impl TestService {
             alerts: parts.service.alerts.clone(),
             services: parts.service.services.clone(),
             shutdown: parts.service.shutdown.clone(),
-            service: ServiceImpl::new(parts.service),
+            service: ServiceImpl(parts.service),
             _dir: parts.dir,
         }
     }

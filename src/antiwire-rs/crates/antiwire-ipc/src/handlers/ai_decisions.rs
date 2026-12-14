@@ -4,65 +4,62 @@ use crate::proto_bridge::{
     ai_decision_page_to_response, ai_decisions_query_from_proto, domain_decision_to_proto,
 };
 use crate::reply::{done, internal, refused};
-use antiwire_services::{AiDecisionError, AiDecisionService, Scan};
-use std::sync::Arc;
-use tonic::{Request, Response, Status};
+use crate::service::ServiceParts;
+use antiwire_services::{AiDecisionError, Scan};
+use tonic::Status;
 
-/// The saved AI decisions.
-pub(crate) struct AiDecisionsApi {
-    pub(crate) decisions: Arc<AiDecisionService>,
-}
-
-impl AiDecisionsApi {
-    pub(super) async fn handle_get_ai_decisions(
+impl ServiceParts {
+    pub(super) async fn get_ai_decisions(
         &self,
-        request: Request<antiwire_proto::AiDecisionsRequest>,
-    ) -> Result<Response<antiwire_proto::AiDecisionsResponse>, Status> {
-        let query = ai_decisions_query_from_proto(&request.into_inner())
-            .map_err(Status::invalid_argument)?;
-        let page = self.decisions.page(query).await.map_err(decision_status)?;
-        Ok(Response::new(ai_decision_page_to_response(&page)))
+        request: antiwire_proto::AiDecisionsRequest,
+    ) -> Result<antiwire_proto::AiDecisionsResponse, Status> {
+        let query = ai_decisions_query_from_proto(&request).map_err(Status::invalid_argument)?;
+        let page = self
+            .services
+            .ai_decisions
+            .page(query)
+            .await
+            .map_err(decision_status)?;
+        Ok(ai_decision_page_to_response(&page))
     }
 
-    pub(super) async fn handle_delete_ai_decision(
+    pub(super) async fn delete_ai_decision(
         &self,
-        request: Request<antiwire_proto::DeleteAiDecisionRequest>,
-    ) -> Result<Response<antiwire_proto::ActionResponse>, Status> {
-        let domain = request.into_inner().domain;
-        Ok(Response::new(match self.decisions.delete(&domain).await {
+        request: antiwire_proto::DeleteAiDecisionRequest,
+    ) -> antiwire_proto::ActionResponse {
+        match self.services.ai_decisions.delete(&request.domain).await {
             Ok(true) => done("Decision deleted"),
             Ok(false) => refused("Decision not found"),
             Err(error) => refused(error),
-        }))
+        }
     }
 
-    pub(super) async fn handle_refresh_ai_decision(
+    pub(super) async fn refresh_ai_decision(
         &self,
-        request: Request<antiwire_proto::RefreshAiDecisionRequest>,
-    ) -> Result<Response<antiwire_proto::AiDecision>, Status> {
-        self.reclassify(&request.into_inner().domain, Scan::Basic)
-            .await
+        request: antiwire_proto::RefreshAiDecisionRequest,
+    ) -> Result<antiwire_proto::AiDecision, Status> {
+        self.reclassify(&request.domain, Scan::Basic).await
     }
 
-    pub(super) async fn handle_advanced_ai_decision(
+    pub(super) async fn advanced_ai_decision(
         &self,
-        request: Request<antiwire_proto::AdvancedAiDecisionRequest>,
-    ) -> Result<Response<antiwire_proto::AiDecision>, Status> {
-        self.reclassify(&request.into_inner().domain, Scan::Advanced)
-            .await
+        request: antiwire_proto::AdvancedAiDecisionRequest,
+    ) -> Result<antiwire_proto::AiDecision, Status> {
+        self.reclassify(&request.domain, Scan::Advanced).await
     }
 
     async fn reclassify(
         &self,
         domain: &str,
         scan: Scan,
-    ) -> Result<Response<antiwire_proto::AiDecision>, Status> {
+    ) -> Result<antiwire_proto::AiDecision, Status> {
         let decision = self
-            .decisions
+            .services
+            .ai_decisions
             .reclassify(domain, scan)
             .await
             .map_err(decision_status)?;
-        Ok(Response::new(domain_decision_to_proto(&decision)))
+        Ok(domain_decision_to_proto(&decision))
     }
 }
 

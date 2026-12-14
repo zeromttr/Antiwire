@@ -41,7 +41,7 @@ impl GrpcServer {
         Self {
             endpoint,
             paths,
-            service: ServiceImpl::new(parts),
+            service: ServiceImpl(parts),
             shutdown,
         }
     }

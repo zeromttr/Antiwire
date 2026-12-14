@@ -2,38 +2,32 @@
 
 use crate::proto_bridge::update_status_to_proto;
 use crate::reply::{done, refused};
-use antiwire_update::{UpdateError, UpdateService};
-use std::sync::Arc;
-use tonic::{Request, Response};
+use crate::service::ServiceParts;
+use antiwire_update::UpdateError;
 
-/// Update status and installs.
-pub(crate) struct UpdatesApi {
-    pub(crate) updates: Arc<UpdateService>,
-}
-
-impl UpdatesApi {
-    pub(super) fn handle_get_update_status(
+impl ServiceParts {
+    pub(super) fn get_update_status(
         &self,
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Response<antiwire_proto::UpdateStatus> {
-        Response::new(update_status_to_proto(&self.updates.status()))
+        _request: antiwire_proto::Empty,
+    ) -> antiwire_proto::UpdateStatus {
+        update_status_to_proto(&self.updates.status())
     }
 
     /// Reads the release feeds now and returns the resulting status.
-    pub(super) async fn handle_check_for_updates(
+    pub(super) async fn check_for_updates(
         &self,
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Response<antiwire_proto::UpdateStatus> {
-        Response::new(update_status_to_proto(&self.updates.check_now().await))
+        _request: antiwire_proto::Empty,
+    ) -> antiwire_proto::UpdateStatus {
+        update_status_to_proto(&self.updates.check_now().await)
     }
 
-    pub(super) fn handle_install_update(
+    pub(super) fn install_update(
         &self,
-        request: Request<antiwire_proto::InstallUpdateRequest>,
-    ) -> Response<antiwire_proto::ActionResponse> {
-        let version = request.into_inner().version;
+        request: antiwire_proto::InstallUpdateRequest,
+    ) -> antiwire_proto::ActionResponse {
+        let version = request.version;
         let outcome = self.updates.request_install(&version);
-        Response::new(install_action_response(&version, outcome))
+        install_action_response(&version, outcome)
     }
 }
 

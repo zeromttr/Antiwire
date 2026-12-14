@@ -1,123 +1,122 @@
 //! Network discovery, scan ranges, and device watches.
 
-use std::sync::Arc;
-
-use tonic::{Request, Response, Status};
+use crate::service::ServiceParts;
+use tonic::Status;
 
 use crate::proto_bridge::{device_watch_request, netmap_overview_to_proto, scan_range_to_store};
-use crate::reply::{done, internal, refused};
-use antiwire_services::{NetworkMappingWorker, NetworkMappingWorkerError};
+use crate::reply::{action, done, internal, refused};
+use antiwire_services::NetworkMappingWorkerError;
 
-/// Network discovery.
-pub(crate) struct NetworkMappingApi {
-    pub(crate) worker: Arc<NetworkMappingWorker>,
-}
-
-impl NetworkMappingApi {
-    pub(super) async fn handle_get_network_mapping_state(
+impl ServiceParts {
+    pub(super) async fn get_network_mapping_state(
         &self,
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Result<Response<antiwire_proto::NetworkMappingState>, Status> {
-        let overview = self.worker.overview().await.map_err(internal)?;
-        Ok(Response::new(netmap_overview_to_proto(&overview)))
+        _request: antiwire_proto::Empty,
+    ) -> Result<antiwire_proto::NetworkMappingState, Status> {
+        let overview = self
+            .services
+            .network_mapping
+            .overview()
+            .await
+            .map_err(internal)?;
+        Ok(netmap_overview_to_proto(&overview))
     }
 
-    pub(super) async fn handle_scan_network(
+    pub(super) async fn scan_network(
         &self,
-        request: Request<antiwire_proto::NetworkMapRequest>,
-    ) -> Result<Response<antiwire_proto::NetworkMapResponse>, Status> {
-        self.worker
-            .start_scan(request.into_inner().cidr_ranges)
+        request: antiwire_proto::NetworkMapRequest,
+    ) -> Result<antiwire_proto::NetworkMapResponse, Status> {
+        self.services
+            .network_mapping
+            .start_scan(request.cidr_ranges)
             .await
             .map_err(|error| scan_status(&error))?;
-        Ok(Response::new(antiwire_proto::NetworkMapResponse {
+        Ok(antiwire_proto::NetworkMapResponse {
             success: true,
             message: "Network scan started".to_owned(),
             devices: Vec::new(),
             scanned_at: String::new(),
-        }))
+        })
     }
 
-    pub(super) async fn handle_stop_network_scan(
+    pub(super) async fn stop_network_scan(
         &self,
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Result<Response<antiwire_proto::ActionResponse>, Status> {
-        Ok(Response::new(if self.worker.stop_scan().await {
+        _request: antiwire_proto::Empty,
+    ) -> antiwire_proto::ActionResponse {
+        if self.services.network_mapping.stop_scan().await {
             done("Network scan stop requested")
         } else {
             refused("No network scan is running")
-        }))
+        }
     }
 
-    pub(super) async fn handle_clear_network_devices(
+    pub(super) async fn clear_network_devices(
         &self,
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Result<Response<antiwire_proto::ActionResponse>, Status> {
-        Ok(Response::new(match self.worker.clear_devices().await {
+        _request: antiwire_proto::Empty,
+    ) -> antiwire_proto::ActionResponse {
+        match self.services.network_mapping.clear_devices().await {
             Ok(true) => done("Network devices cleared"),
             Ok(false) => refused("Stop the active scan before clearing devices"),
             Err(error) => refused(error),
-        }))
+        }
     }
 
-    pub(super) async fn handle_save_network_scan_range(
+    pub(super) async fn save_network_scan_range(
         &self,
-        request: Request<antiwire_proto::NetworkScanRange>,
-    ) -> Result<Response<antiwire_proto::ActionResponse>, Status> {
-        let range = scan_range_to_store(&request.into_inner());
-        Ok(Response::new(
-            match self.worker.save_scan_range(range).await {
-                Ok(id) => done(format!("Scan range saved with id {id}")),
-                Err(error) => refused(error),
-            },
-        ))
+        request: antiwire_proto::NetworkScanRange,
+    ) -> antiwire_proto::ActionResponse {
+        let range = scan_range_to_store(&request);
+        action(
+            self.services.network_mapping.save_scan_range(range).await,
+            |id| format!("Scan range saved with id {id}"),
+        )
     }
 
-    pub(super) async fn handle_remove_network_scan_range(
+    pub(super) async fn remove_network_scan_range(
         &self,
-        request: Request<antiwire_proto::NetworkScanRange>,
-    ) -> Result<Response<antiwire_proto::ActionResponse>, Status> {
-        let id = request.into_inner().id;
-        Ok(Response::new(
-            match self.worker.remove_scan_range(id).await {
-                Ok(()) => done("Scan range removed"),
-                Err(error) => refused(error),
-            },
-        ))
+        request: antiwire_proto::NetworkScanRange,
+    ) -> antiwire_proto::ActionResponse {
+        action(
+            self.services
+                .network_mapping
+                .remove_scan_range(request.id)
+                .await,
+            |()| "Scan range removed",
+        )
     }
 
-    pub(super) async fn handle_save_network_device_watch(
+    pub(super) async fn save_network_device_watch(
         &self,
-        request: Request<antiwire_proto::NetworkDeviceWatch>,
-    ) -> Result<Response<antiwire_proto::ActionResponse>, Status> {
-        let watch = device_watch_request(request.into_inner());
-        Ok(Response::new(
-            match self.worker.save_device_watch(watch).await {
-                Ok(id) => done(format!("Device watch saved with id {id}")),
-                Err(error) => refused(error),
-            },
-        ))
+        request: antiwire_proto::NetworkDeviceWatch,
+    ) -> antiwire_proto::ActionResponse {
+        let watch = device_watch_request(request);
+        action(
+            self.services.network_mapping.save_device_watch(watch).await,
+            |id| format!("Device watch saved with id {id}"),
+        )
     }
 
-    pub(super) async fn handle_remove_network_device_watch(
+    pub(super) async fn remove_network_device_watch(
         &self,
-        request: Request<antiwire_proto::NetworkDeviceWatch>,
-    ) -> Result<Response<antiwire_proto::ActionResponse>, Status> {
-        let id = request.into_inner().id;
-        Ok(Response::new(
-            match self.worker.remove_device_watch(id).await {
-                Ok(()) => done("Device watch removed"),
-                Err(error) => refused(error),
-            },
-        ))
+        request: antiwire_proto::NetworkDeviceWatch,
+    ) -> antiwire_proto::ActionResponse {
+        action(
+            self.services
+                .network_mapping
+                .remove_device_watch(request.id)
+                .await,
+            |()| "Device watch removed",
+        )
     }
 
-    pub(super) fn handle_update_oui_database(
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Response<antiwire_proto::ActionResponse> {
-        Response::new(done(
-            "OUI vendor data is embedded in antiwire-geo; no manual update required.",
-        ))
+    #[expect(
+        clippy::unused_self,
+        reason = "a handler is a method, so delegate_rpcs! can call it"
+    )]
+    pub(super) fn update_oui_database(
+        &self,
+        _request: antiwire_proto::Empty,
+    ) -> antiwire_proto::ActionResponse {
+        done("OUI vendor data is embedded in antiwire-geo; no manual update required.")
     }
 }
 

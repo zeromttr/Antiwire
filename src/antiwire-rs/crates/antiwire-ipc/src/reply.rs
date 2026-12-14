@@ -36,6 +36,18 @@ pub(crate) fn refused(reason: impl Display) -> ActionResponse {
     }
 }
 
+/// The reply to an action that `outcome` reports: done with the message
+/// `message` makes of its value, or refused for its error.
+pub(crate) fn action<T, E: Display, M: Into<String>>(
+    outcome: Result<T, E>,
+    message: impl FnOnce(T) -> M,
+) -> ActionResponse {
+    match outcome {
+        Ok(value) => done(message(value)),
+        Err(error) => refused(error),
+    }
+}
+
 /// `Internal`, for a failure an RPC that returns data cannot recover from.
 pub(crate) fn internal(error: impl Display) -> Status {
     Status::internal(error.to_string())
