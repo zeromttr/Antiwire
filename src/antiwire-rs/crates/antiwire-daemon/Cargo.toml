@@ -37,8 +37,6 @@ directories = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# Only Windows locks through it; see src/process_lock.rs.
-single-instance = "0.3.3"
 antiwire-system-program = { workspace = true }
 antiwire-dns-redirect = { workspace = true }
 antiwire-store = { workspace = true }

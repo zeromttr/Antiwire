@@ -6,17 +6,16 @@
 //! a process the holder starts never inherits it: the daemon starts its
 //! reaper while it holds the daemon lock.
 //!
-//! Windows uses a named mutex, through `single_instance`. Linux and macOS
-//! take a `flock` on a file in a directory only root can write, `/run` and
-//! `/var/run`, and the file itself is readable by root only.
+//! Windows holds a handle to a named mutex: the lock is held while the mutex
+//! exists. Linux and macOS take a `flock` on a file in a directory only root
+//! can write, `/run` and `/var/run`, and the file itself is readable by root
+//! only.
 //!
-//! Not `single_instance` on Unix. On Linux it binds an abstract socket, which
-//! has no permissions, so any local user could bind the name first: the
-//! reaper and the heal would then take the daemon for running and revert
-//! nothing. Its socket is not close-on-exec either, so the reaper inherited
-//! it and found the lock still held once the daemon died. On macOS it names
-//! the file relative to the working directory, which under launchd is the
-//! read-only root volume.
+//! Not an abstract socket on Linux, as the `single_instance` crate once used
+//! here did: it has no permissions, so any local user could bind the name
+//! first, and the reaper and the heal would then take the daemon for running
+//! and revert nothing. That socket was not close-on-exec either, so the
+//! reaper inherited it and found the lock still held once the daemon died.
 //!
 //! A `flock` needs only an open file, read-only or not, so the file must not
 //! be readable by other users: they could otherwise hold the lock too.
@@ -95,7 +94,7 @@ pub(crate) fn while_no_daemon<R>(f: impl FnOnce() -> R) -> Result<Option<R>> {
 /// A held lock. Dropping it releases the lock.
 pub(crate) struct ProcessLock {
     #[cfg(windows)]
-    _held: single_instance::SingleInstance,
+    _held: std::os::windows::io::OwnedHandle,
     #[cfg(unix)]
     _held: std::fs::File,
 }
@@ -114,14 +113,53 @@ impl ProcessLock {
 }
 
 #[cfg(windows)]
+#[expect(
+    unsafe_code,
+    reason = "creates the named mutex and takes ownership of its handle"
+)]
 mod imp {
-    use anyhow::{Context, Result};
-    use single_instance::SingleInstance;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
 
-    /// The mutex handle is not inheritable, so a child never holds it.
-    pub(super) fn try_acquire(name: &str) -> Result<Option<SingleInstance>> {
-        let lock = SingleInstance::new(name).with_context(|| format!("create lock {name}"))?;
-        Ok(lock.is_single().then_some(lock))
+    use anyhow::{Context, Result};
+    use windows::Win32::Foundation::{
+        ERROR_ALREADY_EXISTS, GetLastError, SetLastError, WIN32_ERROR,
+    };
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::HSTRING;
+
+    /// Creates the mutex named `name`, or returns `None` when it already
+    /// exists, which means another process holds a handle to it.
+    ///
+    /// The mutex is never owned: its existence is the lock, and it goes away
+    /// when the last handle closes, however the holder exits. The handle has
+    /// no security attributes, so it is not inheritable and a child never
+    /// holds it.
+    ///
+    /// See <https://learn.microsoft.com/windows/win32/api/synchapi/nf-synchapi-createmutexw>.
+    pub(super) fn try_acquire(name: &str) -> Result<Option<OwnedHandle>> {
+        // A NUL would end the name early, and the lock would be another one.
+        anyhow::ensure!(!name.contains('\0'), "lock name {name:?} contains a NUL");
+        let wide = HSTRING::from(name);
+        // SAFETY: `SetLastError` only writes this thread's last-error value.
+        // `CreateMutexW` is documented to set `ERROR_ALREADY_EXISTS` when the
+        // mutex existed, but not to clear the value when it did not, so it is
+        // cleared first.
+        unsafe { SetLastError(WIN32_ERROR(0)) };
+        // SAFETY: no security attributes is documented as a default
+        // descriptor and a handle that cannot be inherited. `wide` is a
+        // NUL-terminated UTF-16 name with no interior NUL (checked above), and
+        // it outlives the call. A failure returns an invalid handle, which the
+        // binding turns into `Err`.
+        let handle = unsafe { CreateMutexW(None, false, &wide) }
+            .with_context(|| format!("create lock {name}"))?;
+        // SAFETY: read on the same thread, straight after the call, with no
+        // other call in between that could change it.
+        let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        // SAFETY: `handle` is a valid handle that `CreateMutexW` just
+        // returned, and nothing else owns or closes it, so `OwnedHandle`
+        // closes it exactly once, on drop.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        Ok((!existed).then_some(handle))
     }
 }
 
@@ -323,6 +361,14 @@ mod tests {
             );
             assert!(held.is_some(), "attempt {attempt} found the lock busy");
         }
+    }
+
+    /// A name the OS would cut short at a NUL is refused, not taken as the
+    /// shorter name.
+    #[test]
+    fn a_name_with_a_nul_is_refused() {
+        let name = format!("{}\0suffix", unique_name("nul"));
+        assert!(ProcessLock::try_acquire(&name).is_err());
     }
 
     /// The regression this guards: a lock file other users could open let
