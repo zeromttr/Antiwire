@@ -56,12 +56,9 @@ jobs:
           set -euo pipefail
           node scripts/check-versions.mjs
           BASE="$(node -p "require('./src/antiwire-client/package.json').version")"
-          RELEASED=()
-          if git rev-parse --verify --quiet "refs/tags/v$BASE" >/dev/null; then
-            RELEASED=(--released)
-          fi
-          VERSION="$(node scripts/release-channel.mjs nightly-version \
-            --base "$BASE" "${RELEASED[@]}" --date "$(date -u +%Y%m%d)" --run "$GITHUB_RUN_NUMBER")"
+          # The release tags decide whether the nightly moves to the next patch.
+          VERSION="$(git tag --list 'v*' | node scripts/release-channel.mjs nightly-version \
+            --base "$BASE" --date "$(date -u +%Y%m%d)" --run "$GITHUB_RUN_NUMBER")"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
           echo "Nightly version: $VERSION"

@@ -30,6 +30,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         2,
         include_str!("../migrations/002_windivert_and_dns_bypass_blocking.sql"),
     ),
+    (
+        3,
+        include_str!("../migrations/003_update_channel_version.sql"),
+    ),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.

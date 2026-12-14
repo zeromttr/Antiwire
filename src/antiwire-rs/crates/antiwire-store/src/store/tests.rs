@@ -961,11 +961,15 @@ fn dns_bypass_blocking_starts_off_and_saves() {
     assert_eq!(saved.dns_bypass(), DnsBypass::Open);
 }
 
-/// A database from before the two settings existed gains them, switched off.
+/// A database from before the newer settings existed gains them, switched off.
 #[test]
 fn a_database_without_the_newer_settings_gains_them_switched_off() {
     let (_file, store) = temp_store();
-    for column in ["windivert_enabled", "dns_bypass_blocking_enabled"] {
+    for column in [
+        "windivert_enabled",
+        "dns_bypass_blocking_enabled",
+        "update_channel_version",
+    ] {
         store
             .db
             .execute(
@@ -976,7 +980,7 @@ fn a_database_without_the_newer_settings_gains_them_switched_off() {
     }
     store
         .db
-        .execute("DELETE FROM schema_migrations WHERE version = 2", [])
+        .execute("DELETE FROM schema_migrations WHERE version > 1", [])
         .expect("forget the migration");
 
     store.migrate().expect("migrate");
@@ -3607,6 +3611,44 @@ fn update_channel_defaults_to_stable_and_round_trips() {
     assert_eq!(
         store.get_settings().expect("reload").update_channel,
         "stable"
+    );
+}
+
+#[test]
+fn the_channel_is_chosen_once_per_running_version() {
+    let (_file, store) = temp_store();
+    let choose = |version: &str, expect_saved: &'static str, to: &'static str| {
+        store
+            .record_running_version(version, |saved| {
+                assert_eq!(saved, expect_saved);
+                to.to_owned()
+            })
+            .expect("record")
+    };
+
+    // The first start of a version picks the channel.
+    assert_eq!(
+        choose("0.4.0-beta.1", "stable", "beta"),
+        Some("beta".to_owned())
+    );
+    // A later start of the same version leaves alone what the user picks.
+    let mut settings = store.get_settings().expect("settings");
+    settings.update_channel = "stable".to_owned();
+    store.update_settings(&settings).expect("update");
+    assert_eq!(choose("0.4.0-beta.1", "stable", "nightly"), None);
+    assert_eq!(
+        store.get_settings().expect("reload").update_channel,
+        "stable"
+    );
+    // A new version is offered the saved channel again.
+    assert_eq!(
+        choose("0.4.0", "stable", "stable"),
+        Some("stable".to_owned())
+    );
+    // An unknown name is stored as stable.
+    assert_eq!(
+        choose("0.4.1", "stable", "canary"),
+        Some("stable".to_owned())
     );
 }
 

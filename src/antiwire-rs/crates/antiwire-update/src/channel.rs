@@ -72,6 +72,16 @@ impl Channel {
         }
     }
 
+    /// The channel to keep when `running` starts for the first time and this
+    /// channel is saved: the build's own channel when it is less stable, so a
+    /// beta or nightly installed by hand keeps receiving that channel. A more
+    /// stable channel chosen afterwards is honoured, because this applies only
+    /// to a version's first start.
+    #[must_use]
+    pub fn on_first_start(self, running: &Version) -> Self {
+        Self::of_version(running).map_or(self, |own| own.max(self))
+    }
+
     /// Whether a daemon on this channel may be offered `version`.
     #[must_use]
     pub fn accepts(self, version: &Version) -> bool {
@@ -131,6 +141,22 @@ mod tests {
             Some(Channel::Nightly)
         );
         assert_eq!(Channel::of_version(&version("0.3.0-alpha.1")), None);
+    }
+
+    #[test]
+    fn a_first_start_moves_to_a_less_stable_build_channel_only() {
+        let nightly = version("0.3.1-nightly.20261102.4");
+        let beta = version("0.3.0-rc.1");
+        let stable = version("0.3.0");
+        assert_eq!(Channel::Stable.on_first_start(&beta), Channel::Beta);
+        assert_eq!(Channel::Stable.on_first_start(&nightly), Channel::Nightly);
+        assert_eq!(Channel::Beta.on_first_start(&nightly), Channel::Nightly);
+        assert_eq!(Channel::Nightly.on_first_start(&beta), Channel::Nightly);
+        assert_eq!(Channel::Beta.on_first_start(&stable), Channel::Beta);
+        assert_eq!(
+            Channel::Stable.on_first_start(&version("0.3.0-alpha.1")),
+            Channel::Stable
+        );
     }
 
     #[test]

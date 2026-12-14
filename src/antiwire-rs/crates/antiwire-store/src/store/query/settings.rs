@@ -104,6 +104,54 @@ impl crate::store::Store {
         Ok((previous, updated))
     }
 
+    /// Records that `version` is the product version now running. On the
+    /// first start of a version, `choose` gets the saved update channel and
+    /// returns the one to keep, and both are saved with no other settings
+    /// write in between. Later starts of the same version change nothing, so
+    /// a channel the user picks while that version runs stays as picked.
+    ///
+    /// Returns the channel `choose` returned, or `None` when `version` had
+    /// already started.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the settings row cannot be read or written.
+    pub fn record_running_version<F>(&self, version: &str, choose: F) -> Result<Option<String>>
+    where
+        F: FnOnce(&str) -> String,
+    {
+        let _guard = self.settings_write_lock.lock();
+        self.db.transaction_with(|tx| {
+            let (seen, saved): (String, String) = tx
+                .query_row(
+                    "SELECT update_channel_version, update_channel
+                     FROM daemon_settings WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .map_err(|error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => StoreError::SettingsMissing,
+                    other => other.into(),
+                })?;
+            if seen == version {
+                return Ok(None);
+            }
+            let saved = crate::models::normalize_update_channel(&saved);
+            let channel = crate::models::normalize_update_channel(&choose(&saved));
+            tx.execute(
+                "UPDATE daemon_settings
+                 SET update_channel_version = ?1, update_channel = ?2, updated_at = ?3
+                 WHERE id = 1",
+                rusqlite::params![
+                    version,
+                    channel,
+                    format_timestamp(OffsetDateTime::now_utc())
+                ],
+            )?;
+            Ok(Some(channel))
+        })
+    }
+
     /// Records when the hosts blocklists last synced, leaving every other column alone.
     pub fn set_hosts_blocklist_last_updated(&self, at: OffsetDateTime) -> Result<()> {
         self.set_settings_timestamp(

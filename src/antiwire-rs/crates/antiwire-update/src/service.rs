@@ -977,9 +977,9 @@ fn manifest_download_error(error: DownloadError) -> UpdateError {
 }
 
 /// A feed with nothing published yet offers no release; it is not a failed
-/// check. Before the first beta or nightly the `channel-*` release does not
-/// exist, and a user who picked that channel should see "up to date", not an
-/// error.
+/// check. Until the first beta or nightly is published, its `feed-*` release
+/// holds no manifest, and a user who picked that channel should see "up to
+/// date", not an error.
 fn empty_until_published(
     feed: Channel,
     result: Result<Option<Release>, UpdateError>,
