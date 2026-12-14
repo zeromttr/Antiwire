@@ -18,8 +18,7 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_REDIRECTS: usize = 5;
 
-/// Policy and transport defaults shared by an [`HttpClient`] or
-/// [`BlockingHttpClient`] across clones.
+/// Policy and transport defaults an [`HttpClient`] shares across clones.
 #[derive(Debug)]
 struct ClientConfig {
     destinations: Destinations,
@@ -203,7 +202,7 @@ fn remaining_timeout(
     Ok(remaining)
 }
 
-/// Builder for [`HttpClient`] and [`BlockingHttpClient`].
+/// Builder for [`HttpClient`].
 ///
 /// Every client it builds refuses link-local and cloud metadata addresses, uses
 /// TLS 1.2 or later, ignores proxy settings (a proxy would resolve names where
@@ -325,35 +324,6 @@ impl HttpClientBuilder {
             config,
         })
     }
-
-    /// Builds a blocking client, for code that runs on its own thread.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the TLS backend or the headers cannot be set up.
-    #[cfg(feature = "blocking")]
-    pub fn build_blocking(self) -> Result<BlockingHttpClient, HttpError> {
-        let config = self.build_config();
-        let clients =
-            ZoneClients::new(self.destinations, self.into_settings(), |settings, zone| {
-                reqwest::blocking::Client::builder()
-                    .user_agent(settings.user_agent.as_str())
-                    .redirect(reqwest::redirect::Policy::none())
-                    .referer(false)
-                    .dns_resolver(Arc::new(PolicyResolver::new(zone)))
-                    .https_only(settings.https_only)
-                    .min_tls_version(reqwest::tls::Version::TLS_1_2)
-                    .no_proxy()
-                    .connect_timeout(settings.connect_timeout)
-                    .timeout(settings.timeout)
-                    .build()
-                    .map_err(|error| HttpError::from_reqwest(error, None))
-            })?;
-        Ok(BlockingHttpClient {
-            clients: Arc::new(clients),
-            config,
-        })
-    }
 }
 
 /// An async HTTP client that only reaches the destinations it was built for.
@@ -380,6 +350,15 @@ impl HttpClient {
     /// Returns [`HttpError::Refused`] when the URL is invalid or not allowed.
     pub fn get(&self, url: &str) -> Result<HttpRequestBuilder, HttpError> {
         self.request(Method::GET, parse(url)?)
+    }
+
+    /// Starts a POST request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HttpError::Refused`] when the URL is invalid or not allowed.
+    pub fn post(&self, url: &str) -> Result<HttpRequestBuilder, HttpError> {
+        self.request(Method::POST, parse(url)?)
     }
 
     /// Starts a request with any method.
@@ -542,113 +521,6 @@ impl HttpResponse {
         self.inner
             .bytes_stream()
             .map(move |chunk| chunk.map_err(|error| HttpError::from_reqwest(error, Some(&url))))
-    }
-}
-
-/// A blocking HTTP client that only reaches the destinations it was built for.
-///
-/// The blocking counterpart of [`HttpClient`], with the same checks. It must not
-/// be used from inside an async runtime.
-#[cfg(feature = "blocking")]
-#[derive(Debug, Clone)]
-pub struct BlockingHttpClient {
-    clients: Arc<ZoneClients<reqwest::blocking::Client>>,
-    config: Arc<ClientConfig>,
-}
-
-#[cfg(feature = "blocking")]
-impl BlockingHttpClient {
-    /// Starts a POST request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HttpError::Refused`] when the URL is invalid or not allowed.
-    pub fn post(&self, url: &str) -> Result<BlockingRequestBuilder, HttpError> {
-        let url = parse(url)?;
-        self.config
-            .rules()
-            .check(&url)
-            .map_err(|reason| HttpError::refused(&url, reason))?;
-        Ok(BlockingRequestBuilder {
-            client: self.clone(),
-            parts: RequestParts::new(Method::POST, url),
-        })
-    }
-}
-
-/// Builder for a single blocking request created by [`BlockingHttpClient`].
-#[cfg(feature = "blocking")]
-#[derive(Debug)]
-#[must_use]
-pub struct BlockingRequestBuilder {
-    client: BlockingHttpClient,
-    parts: RequestParts,
-}
-
-#[cfg(feature = "blocking")]
-impl BlockingRequestBuilder {
-    /// Adds a header to the request.
-    pub fn header<K, V>(mut self, key: K, value: V) -> Self
-    where
-        K: TryInto<HeaderName>,
-        K::Error: Display,
-        V: TryInto<HeaderValue>,
-        V::Error: Display,
-    {
-        self.parts.push_header(key, value);
-        self
-    }
-
-    /// Sets the request body.
-    pub fn body(mut self, body: impl Into<Bytes>) -> Self {
-        self.parts.body = Some(body.into());
-        self
-    }
-
-    /// Sends the request, following allowed redirects within the deadline.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HttpError::Refused`] when a header, resolved address, or
-    /// redirect violates policy, [`HttpError::Timeout`] when the deadline
-    /// expires, or [`HttpError::Request`] on transport failure.
-    pub fn send(self) -> Result<BlockingResponse, HttpError> {
-        let (mut state, timeout) = self.parts.into_redirect_state(&self.client.config)?;
-        let deadline = Instant::now().checked_add(timeout);
-        loop {
-            let remaining = remaining_timeout(deadline, timeout, &state.url)?;
-            let inner = self.client.clients.for_destinations(state.destinations)?;
-            let mut req = inner
-                .request(state.method.clone(), state.url.clone())
-                .headers(state.headers.clone())
-                .timeout(remaining);
-            if let Some(body) = &state.body {
-                req = req.body(body.clone());
-            }
-            let response = req
-                .send()
-                .map_err(|error| HttpError::from_reqwest(error, Some(&state.url)))?;
-            let remote_ip = response.remote_addr().map(|address| address.ip());
-            if !state.advance(response.status(), response.headers(), remote_ip)? {
-                return Ok(BlockingResponse { inner: response });
-            }
-        }
-    }
-}
-
-/// A blocking HTTP response returned by [`BlockingRequestBuilder::send`].
-#[cfg(feature = "blocking")]
-#[derive(Debug)]
-pub struct BlockingResponse {
-    inner: reqwest::blocking::Response,
-}
-
-#[cfg(feature = "blocking")]
-impl BlockingResponse {
-    /// The HTTP status code.
-    #[must_use]
-    pub fn status(&self) -> StatusCode {
-        self.inner.status()
     }
 }
 

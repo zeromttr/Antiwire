@@ -31,8 +31,6 @@ mod redirect;
 mod resolver;
 
 pub use body::{read_limited, read_text_limited};
-#[cfg(feature = "blocking")]
-pub use client::{BlockingHttpClient, BlockingRequestBuilder, BlockingResponse};
 pub use client::{HttpClient, HttpClientBuilder, HttpRequestBuilder, HttpResponse};
 pub use destination::Destinations;
 pub use error::HttpError;

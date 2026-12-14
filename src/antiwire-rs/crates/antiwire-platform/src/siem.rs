@@ -559,26 +559,38 @@ struct WorkerState {
     /// The open TCP or TLS connection to the syslog collector, reused across
     /// events.
     syslog_stream: Option<Box<dyn Write + Send>>,
-    http: antiwire_http::BlockingHttpClient,
+    /// Drives webhook requests on the worker's own thread, which blocks on
+    /// each one in turn as it does on the file and syslog sinks.
+    runtime: tokio::runtime::Runtime,
+    http: antiwire_http::HttpClient,
 }
 
 impl WorkerState {
     fn new(config: SiemConfig) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("siem runtime");
         // A SIEM collector usually runs on the local network or on this
         // machine, so both are reachable; link-local and metadata addresses
         // never are. Redirects are not followed: a custom auth header would be
         // sent on to wherever a redirect points.
-        let http = antiwire_http::HttpClientBuilder::new("antiwire-siem")
-            .destinations(antiwire_http::Destinations::PublicPrivateAndLoopback)
-            .https_only(false)
-            .max_redirects(0)
-            .timeout(WEBHOOK_TIMEOUT)
-            .connect_timeout(WEBHOOK_TIMEOUT)
-            .build_blocking()
-            .expect("siem http client");
+        let http = {
+            let _runtime = runtime.enter();
+            antiwire_http::HttpClientBuilder::new("antiwire-siem")
+                .destinations(antiwire_http::Destinations::PublicPrivateAndLoopback)
+                .https_only(false)
+                .max_redirects(0)
+                .timeout(WEBHOOK_TIMEOUT)
+                .connect_timeout(WEBHOOK_TIMEOUT)
+                .build()
+                .expect("siem http client")
+        };
         Self {
             config,
             syslog_stream: None,
+            runtime,
             http,
         }
     }
@@ -842,7 +854,10 @@ impl WorkerState {
             request = request.header(header_name, &self.config.webhook_auth_token);
         }
 
-        let response = request.send().map_err(std::io::Error::other)?;
+        let response = self
+            .runtime
+            .block_on(request.send())
+            .map_err(std::io::Error::other)?;
         if !response.status().is_success() {
             return Err(std::io::Error::other(format!(
                 "webhook returned HTTP {}",

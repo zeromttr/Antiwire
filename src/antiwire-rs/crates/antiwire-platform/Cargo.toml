@@ -11,7 +11,7 @@ description = "SIEM export (file, syslog, webhook), log retention, and platform 
 workspace = true
 
 [dependencies]
-antiwire-http = { workspace = true, features = ["blocking"] }
+antiwire-http = { workspace = true }
 antiwire-policy = { workspace = true }
 antiwire-secrets = { workspace = true }
 antiwire-store = { workspace = true }
