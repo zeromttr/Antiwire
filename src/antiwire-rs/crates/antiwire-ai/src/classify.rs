@@ -1,10 +1,6 @@
 //! Jev noul questions for domain use, and the assessment built from the answers.
 
-use antiwire_aibackend::{
-    Answer, CallOverrides, JsonContent, Noul, NoulCriteria, Questions, TypeSafeClient,
-    DEFAULT_MODEL,
-};
-
+use crate::client::{Client, SystemOneResponse};
 use crate::Error;
 
 /// One yes/no question sent to Jev.
@@ -263,10 +259,6 @@ fn valid_label(label: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
 }
 
-pub(crate) fn domain_questions() -> Questions<'static> {
-    questions_for(DOMAIN_NOULS)
-}
-
 /// Malicious question used only on an advanced check, where registration fields exist.
 ///
 /// A basic check has no registration state, so it keeps the name-only question in
@@ -278,91 +270,54 @@ const ADVANCED_MALICIOUS: NoulPrompt = NoulPrompt {
     no: "No for an ordinary name. Age, redaction, or a delete lock by itself is no. When `registration_age` is absent, judge the name only.",
 };
 
-pub(crate) fn advanced_questions() -> Questions<'static> {
-    let mut questions = Questions::new();
-    for prompt in DOMAIN_NOULS {
-        let prompt = if prompt.id == "malicious" {
-            &ADVANCED_MALICIOUS
-        } else {
-            prompt
-        };
-        questions = questions.ask(prompt.id, noul_question(prompt));
-    }
-    for prompt in ADVANCED_NOULS {
-        questions = questions.ask(prompt.id, noul_question(prompt));
-    }
-    questions
+/// [`DOMAIN_NOULS`] with [`ADVANCED_MALICIOUS`] in place of the name-only
+/// question, then [`ADVANCED_NOULS`].
+fn advanced_questions() -> impl Iterator<Item = &'static NoulPrompt> + Clone {
+    DOMAIN_NOULS
+        .iter()
+        .map(|prompt| {
+            if prompt.id == ADVANCED_MALICIOUS.id {
+                &ADVANCED_MALICIOUS
+            } else {
+                prompt
+            }
+        })
+        .chain(ADVANCED_NOULS)
 }
 
-fn noul_question(prompt: &NoulPrompt) -> Noul<'static> {
-    Noul::new()
-        .instructions(JsonContent::text(prompt.instructions))
-        .criteria(NoulCriteria::new().yes_text(prompt.yes).no_text(prompt.no))
-}
-
-fn questions_for(prompts: &[NoulPrompt]) -> Questions<'static> {
-    let mut questions = Questions::new();
-    for prompt in prompts {
-        questions = questions.ask(prompt.id, noul_question(prompt));
-    }
-    questions
-}
-
-pub(crate) async fn classify(
-    client: &TypeSafeClient,
-    domain: &str,
-) -> Result<DomainAssessment, Error> {
+pub(crate) async fn classify(client: &Client, domain: &str) -> Result<DomainAssessment, Error> {
     let domain = normalize_domain(domain)?;
-    let state = JsonContent::json(serde_json::json!({ "domain": domain }));
-    let questions = domain_questions();
-    let overrides = CallOverrides {
-        model: Some(DEFAULT_MODEL),
-        ..CallOverrides::default()
-    };
-    let response = client
-        .system_one_with(&state, &questions, &overrides)
-        .await?;
-    assessment_from(&domain, &response)
+    let state = serde_json::json!({ "domain": domain });
+    let response = client.system_one(&state, DOMAIN_NOULS.iter()).await?;
+    assessment_from(domain, &response)
 }
 
 pub(crate) async fn classify_advanced(
-    client: &TypeSafeClient,
+    client: &Client,
     evidence: &crate::RegistrationEvidence,
 ) -> Result<AdvancedAssessment, Error> {
     let domain = normalize_domain(&evidence.domain)?;
-    let mut evidence = evidence.clone();
-    evidence.domain = domain;
-    let state = JsonContent::json(evidence.state(time::OffsetDateTime::now_utc()));
-    let response = client
-        .system_one_with(
-            &state,
-            &advanced_questions(),
-            &CallOverrides {
-                model: Some(DEFAULT_MODEL),
-                ..CallOverrides::default()
-            },
-        )
-        .await?;
-    let assessment = assessment_from(&evidence.domain, &response)?;
+    let state = evidence.state(&domain, time::OffsetDateTime::now_utc());
+    let response = client.system_one(&state, advanced_questions()).await?;
     Ok(AdvancedAssessment {
         newly_registered: noul_score(&response, "newly_registered")?,
         registry_hold: noul_score(&response, "registry_hold")?,
         hidden_registrant: noul_score(&response, "hidden_registrant")?,
         abusive_registrar: noul_score(&response, "abusive_registrar")?,
-        assessment,
+        assessment: assessment_from(domain, &response)?,
     })
 }
 
 fn assessment_from(
-    domain: &str,
-    response: &antiwire_aibackend::SystemOneResponse,
+    domain: String,
+    response: &SystemOneResponse,
 ) -> Result<DomainAssessment, Error> {
     let mut scores = [0.0_f64; DomainUse::ALL.len()];
     for use_ in DomainUse::ALL {
         scores[use_.index()] = noul_score(response, use_.id())?;
     }
     Ok(DomainAssessment {
-        domain: domain.to_owned(),
+        domain,
         model: response.model.clone(),
         advertising: scores[DomainUse::Advertising.index()],
         tracking: scores[DomainUse::Tracking.index()],
@@ -375,19 +330,13 @@ fn assessment_from(
     })
 }
 
-fn noul_score(
-    response: &antiwire_aibackend::SystemOneResponse,
-    id: &'static str,
-) -> Result<f64, Error> {
-    match response.get(id) {
-        Some(Answer::Noul(answer)) => Ok(answer.noul),
-        Some(_) | None => Err(Error::Incomplete { category: id }),
-    }
+fn noul_score(response: &SystemOneResponse, id: &'static str) -> Result<f64, Error> {
+    response.noul(id).ok_or(Error::Incomplete { category: id })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{domain_questions, normalize_domain, DomainAssessment, DomainUse, DOMAIN_NOULS};
+    use super::{normalize_domain, DomainAssessment, DomainUse, DOMAIN_NOULS};
     use crate::YES_THRESHOLD;
 
     #[test]
@@ -399,14 +348,13 @@ mod tests {
             assert_ne!(prompt.yes, "");
             assert_ne!(prompt.no, "");
         }
-        assert_eq!(domain_questions().len(), DomainUse::ALL.len());
     }
 
     #[test]
     fn advanced_questions_add_four_registration_prompts() {
         use super::{advanced_questions, ADVANCED_MALICIOUS, ADVANCED_NOULS};
         assert_eq!(
-            advanced_questions().len(),
+            advanced_questions().count(),
             DOMAIN_NOULS.len() + ADVANCED_NOULS.len()
         );
         assert!(ADVANCED_MALICIOUS
@@ -414,6 +362,8 @@ mod tests {
             .contains("`registration_age`"));
         assert!(ADVANCED_MALICIOUS.instructions.contains("`statuses`"));
         assert!(ADVANCED_MALICIOUS.no.contains("by itself is no"));
+        assert!(advanced_questions().any(|prompt| prompt == &ADVANCED_MALICIOUS));
+        assert!(!advanced_questions().any(|prompt| prompt == &DOMAIN_NOULS[4]));
         for prompt in ADVANCED_NOULS {
             assert!(prompt.instructions.contains("`domain`"));
             assert!(

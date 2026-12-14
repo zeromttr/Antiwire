@@ -125,26 +125,12 @@ dependencies = [
 name = "antiwire-ai"
 version = "0.1.2-beta.4"
 dependencies = [
- "antiwire-aibackend",
- "serde_json",
- "thiserror 2.0.21",
- "time",
- "tokio",
-]
-
-[[package]]
-name = "antiwire-aibackend"
-version = "0.1.2-beta.4"
-dependencies = [
  "antiwire-http",
- "bytes",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "thiserror 2.0.21",
  "time",
  "tokio",
- "tracing",
 ]
 
 [[package]]
