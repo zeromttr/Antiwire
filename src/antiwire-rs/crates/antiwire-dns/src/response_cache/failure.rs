@@ -6,13 +6,12 @@
 //! is cached, and SERVFAIL otherwise. A successful fetch clears the hold.
 
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use moka::sync::Cache;
 
 use antiwire_tuning::{
-    DNS_RESOLUTION_FAILURE_HOLD, DNS_RESOLUTION_FAILURE_MAX_HOLD, DNS_RESPONSE_CACHE_HARD_CAP,
-    DNS_STALE_FAILURE_RECHECK,
+    DNS_RESOLUTION_FAILURE_HOLD, DNS_RESPONSE_CACHE_HARD_CAP, DNS_STALE_FAILURE_RECHECK,
 };
 
 use super::key::CacheKey;
@@ -30,17 +29,13 @@ pub(super) struct ResolutionFailure {
 pub(super) fn new_failure_cache() -> Cache<CacheKey, ResolutionFailure> {
     Cache::builder()
         .max_capacity(u64::try_from(DNS_RESPONSE_CACHE_HARD_CAP).unwrap_or(1))
-        .time_to_live(DNS_RESOLUTION_FAILURE_MAX_HOLD.max(DNS_STALE_FAILURE_RECHECK) * 4)
+        .time_to_live(
+            DNS_RESOLUTION_FAILURE_HOLD
+                .cap
+                .max(DNS_STALE_FAILURE_RECHECK)
+                * 4,
+        )
         .build()
-}
-
-/// Hold after the `failures`th consecutive failure of a name with no stale
-/// answer: doubling from the RFC 9520 starting hold up to the ceiling.
-pub(super) fn failure_hold(failures: u32) -> Duration {
-    let shift = failures.saturating_sub(1).min(16);
-    DNS_RESOLUTION_FAILURE_HOLD
-        .saturating_mul(1 << shift)
-        .min(DNS_RESOLUTION_FAILURE_MAX_HOLD)
 }
 
 impl super::ResponseCache {
@@ -65,7 +60,7 @@ impl super::ResponseCache {
         let hold = if self.stale_after_failure(key).is_some() {
             DNS_STALE_FAILURE_RECHECK
         } else {
-            failure_hold(failures)
+            DNS_RESOLUTION_FAILURE_HOLD.delay(failures)
         };
         self.failures.insert(
             key.clone(),

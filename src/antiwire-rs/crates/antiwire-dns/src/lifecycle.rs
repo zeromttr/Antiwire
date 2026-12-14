@@ -7,7 +7,7 @@ use std::sync::Arc;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_policy::RuleEngine;
 use antiwire_store::{DaemonSetting, Store};
-use antiwire_tuning::{DNS_START_RETRY_INITIAL_DELAY, DNS_START_RETRY_MAX_DELAY};
+use antiwire_tuning::DNS_START_RETRY;
 use parking_lot::RwLock;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -321,7 +321,7 @@ fn retry_failed_start(
     shutdown: CancellationToken,
 ) {
     tokio::spawn(async move {
-        let mut delay = DNS_START_RETRY_INITIAL_DELAY;
+        let mut delay = DNS_START_RETRY.base;
         loop {
             tokio::select! {
                 () = shutdown.cancelled() => return,
@@ -362,7 +362,7 @@ fn retry_failed_start(
                 }
             }
             drop(slot);
-            delay = delay.saturating_mul(2).min(DNS_START_RETRY_MAX_DELAY);
+            delay = DNS_START_RETRY.after(delay);
         }
     });
 }

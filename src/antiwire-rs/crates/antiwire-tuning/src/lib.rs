@@ -193,14 +193,13 @@ mod dns_interceptor {
     /// stale answer fails, the stale answer is served without asking
     /// upstream again for this long. The RFC recommends 30 s.
     pub const DNS_STALE_FAILURE_RECHECK: Duration = Duration::from_secs(30);
-    /// RFC 9520 §3.2: how long the first failed resolution of a name with no
-    /// stale answer is answered SERVFAIL without asking upstream. The RFC's
-    /// floor is 1 s.
-    pub const DNS_RESOLUTION_FAILURE_HOLD: Duration = Duration::from_secs(5);
-    /// Ceiling for the doubling hold on repeated failures of one name. The
-    /// RFC 9520 limit is 5 minutes; a desktop resolver keeps it short so a
-    /// name recovers soon after its upstream does.
-    pub const DNS_RESOLUTION_FAILURE_MAX_HOLD: Duration = Duration::from_secs(30);
+    /// RFC 9520 §3.2: how long a name with no stale answer whose resolution
+    /// failed is answered SERVFAIL without asking upstream, doubling with each
+    /// failure in a row. The RFC's floor for the first hold is 1 s and its
+    /// ceiling 5 minutes; a desktop resolver keeps the ceiling short so a name
+    /// recovers soon after its upstream does.
+    pub const DNS_RESOLUTION_FAILURE_HOLD: super::Backoff =
+        super::Backoff::new(Duration::from_secs(5), Duration::from_secs(30));
     /// Per-transport Hickory timeout. Bounds UDP wait, TCP/TLS connect, and
     /// multiplexed request wait. One attempt plus one `RetryDnsHandle` retry
     /// (see `DNS_TRANSPORT_RETRY_ATTEMPTS`) fits inside `DNS_QUERY_DEADLINE`.
@@ -213,8 +212,9 @@ mod dns_interceptor {
     pub const DNS_UPSTREAM_RECOVERY_INTERVAL: Duration = Duration::from_secs(1);
     pub const DNS_MAX_CONCURRENT_UPSTREAM: i32 = 256;
     pub const DNS_MAX_CONCURRENT_BACKGROUND_UPSTREAM: i32 = 16;
-    pub const DNS_REFRESH_RETRY_BASE_DELAY_MS: i32 = 1_000;
-    pub const DNS_REFRESH_RETRY_MAX_DELAY_MS: i32 = 30_000;
+    /// Backoff for a background refresh that failed.
+    pub const DNS_REFRESH_RETRY: super::Backoff =
+        super::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
     pub const DNS_UPSTREAM_ADMISSION_TIMEOUT: Duration = Duration::from_millis(150);
     /// Foreground AI budget for proactive classification before DNS resolution.
     /// Must leave time for DNS within [`DNS_QUERY_DEADLINE`]; 500 ms is the
@@ -408,18 +408,17 @@ mod dns_server {
     pub const DNS_UDP_HELD_REPLIES: usize = 16;
     pub const DNS_TCP_LISTEN_BACKLOG: i32 = 100;
     pub const DNS_SERVER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-    /// Retry a failed adapter DNS restore after a listener could not start.
-    pub const DNS_RESTORE_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(1);
-    /// Cap on the doubling restore delay while adapters still need recovery.
-    pub const DNS_RESTORE_RETRY_MAX_DELAY: Duration = Duration::from_secs(5);
-    /// First wait before retrying a resolver that failed to start at boot.
-    pub const DNS_START_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(2);
-    /// Cap on the doubling delay between those retries.
-    pub const DNS_START_RETRY_MAX_DELAY: Duration = Duration::from_secs(60);
-    /// Wait before rebinding a listener socket that stopped unexpectedly.
-    pub const DNS_LISTENER_REBIND_INITIAL_DELAY: Duration = Duration::from_millis(50);
-    /// Cap on the doubling rebind delay for a listener that keeps failing.
-    pub const DNS_LISTENER_REBIND_MAX_DELAY: Duration = Duration::from_secs(5);
+    /// Backoff for retrying a failed adapter DNS restore after a listener
+    /// could not start, while adapters still need recovery.
+    pub const DNS_RESTORE_RETRY: super::Backoff =
+        super::Backoff::new(Duration::from_secs(1), Duration::from_secs(5));
+    /// Backoff for retrying a resolver that failed to start at boot.
+    pub const DNS_START_RETRY: super::Backoff =
+        super::Backoff::new(Duration::from_secs(2), Duration::from_secs(60));
+    /// Backoff for rebinding a listener socket that stopped unexpectedly and
+    /// keeps failing.
+    pub const DNS_LISTENER_REBIND: super::Backoff =
+        super::Backoff::new(Duration::from_millis(50), Duration::from_secs(5));
     /// Uptime after which a rebound listener counts as healthy again.
     pub const DNS_LISTENER_STABLE_UPTIME: Duration = Duration::from_secs(30);
 }

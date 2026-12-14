@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use antiwire_policy::PolicyEngine;
 use antiwire_tuning::{
-    DNS_LISTENER_REBIND_INITIAL_DELAY, DNS_LISTENER_REBIND_MAX_DELAY, DNS_LISTENER_STABLE_UPTIME,
-    DNS_SERVER_SHUTDOWN_TIMEOUT, DNS_TCP_LISTEN_BACKLOG,
+    DNS_LISTENER_REBIND, DNS_LISTENER_STABLE_UPTIME, DNS_SERVER_SHUTDOWN_TIMEOUT,
+    DNS_TCP_LISTEN_BACKLOG,
 };
 use futures_util::future::{BoxFuture, FutureExt};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -285,7 +285,7 @@ where
     F: Future<Output = Result<()>> + Send + 'static,
 {
     let transport = socket.transport();
-    let mut delay = DNS_LISTENER_REBIND_INITIAL_DELAY;
+    let mut delay = DNS_LISTENER_REBIND.base;
     loop {
         let started = Instant::now();
         let mut serving = JoinSet::new();
@@ -317,7 +317,7 @@ where
         );
 
         if started.elapsed() >= DNS_LISTENER_STABLE_UPTIME {
-            delay = DNS_LISTENER_REBIND_INITIAL_DELAY;
+            delay = DNS_LISTENER_REBIND.base;
         }
         let Some(rebound) = rebind_listener(transport, addr, &mut delay, &shutdown).await else {
             return Ok(());
@@ -352,7 +352,7 @@ async fn rebind_listener(
             () = tokio::time::sleep(*delay) => {}
         }
         let attempt = transport.bind(addr);
-        *delay = delay.saturating_mul(2).min(DNS_LISTENER_REBIND_MAX_DELAY);
+        *delay = DNS_LISTENER_REBIND.after(*delay);
         match attempt {
             Ok(socket) => return Some(socket),
             Err(error) => {
@@ -853,13 +853,13 @@ mod tests {
         // An unbiased select picks either ready branch at random, so repeat.
         for _ in 0..32 {
             let shutdown = CancellationToken::new();
-            let mut delay = DNS_LISTENER_REBIND_INITIAL_DELAY;
+            let mut delay = DNS_LISTENER_REBIND.base;
             let mut rebind =
                 std::pin::pin!(rebind_listener(Transport::Udp, addr, &mut delay, &shutdown));
             // Start the backoff, then let it expire and request shutdown
             // before the rebind is polled again.
             assert!(rebind.as_mut().now_or_never().is_none());
-            tokio::time::advance(DNS_LISTENER_REBIND_INITIAL_DELAY * 2).await;
+            tokio::time::advance(DNS_LISTENER_REBIND.base * 2).await;
             shutdown.cancel();
             assert!(
                 rebind.await.is_none(),

@@ -1016,24 +1016,15 @@ fn old_prefetch_reservation_cannot_release_a_new_generation() {
 }
 
 #[test]
-fn failure_hold_doubles_up_to_its_ceiling() {
-    use antiwire_tuning::{DNS_RESOLUTION_FAILURE_HOLD, DNS_RESOLUTION_FAILURE_MAX_HOLD};
+fn failure_hold_stays_within_rfc_9520() {
+    use antiwire_tuning::DNS_RESOLUTION_FAILURE_HOLD;
     assert!(
-        DNS_RESOLUTION_FAILURE_HOLD >= Duration::from_secs(1),
+        DNS_RESOLUTION_FAILURE_HOLD.base >= Duration::from_secs(1),
         "RFC 9520 floor"
     );
     assert!(
-        DNS_RESOLUTION_FAILURE_MAX_HOLD <= Duration::from_secs(300),
+        DNS_RESOLUTION_FAILURE_HOLD.cap <= Duration::from_secs(300),
         "RFC 9520 ceiling"
-    );
-    assert_eq!(super::failure::failure_hold(1), DNS_RESOLUTION_FAILURE_HOLD);
-    assert_eq!(
-        super::failure::failure_hold(2),
-        DNS_RESOLUTION_FAILURE_HOLD * 2
-    );
-    assert_eq!(
-        super::failure::failure_hold(40),
-        DNS_RESOLUTION_FAILURE_MAX_HOLD
     );
 }
 
@@ -1097,7 +1088,7 @@ fn a_failure_with_a_stale_answer_holds_for_the_recheck_timer() {
         .held_until
         .saturating_duration_since(Instant::now());
     assert!(
-        hold > antiwire_tuning::DNS_RESOLUTION_FAILURE_HOLD
+        hold > antiwire_tuning::DNS_RESOLUTION_FAILURE_HOLD.base
             && hold <= antiwire_tuning::DNS_STALE_FAILURE_RECHECK,
         "expected the RFC 8767 recheck timer, got {hold:?}"
     );
