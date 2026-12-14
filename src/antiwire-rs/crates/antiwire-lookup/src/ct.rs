@@ -87,6 +87,12 @@ impl CertificateSearch {
         Ok(Self { client })
     }
 
+    /// Reuses an existing public [`HttpClient`] so callers share one TLS root
+    /// store and connection pool.
+    pub fn with_client(client: HttpClient) -> Self {
+        Self { client }
+    }
+
     /// Hostnames at or under `domain` on logged certificates, expired ones included.
     ///
     /// Pass the registered domain (`example.co.uk`), not a guess at it: the
@@ -107,6 +113,7 @@ impl CertificateSearch {
             .client
             .get(CRT_SH)
             .map_err(|error| Error::Transport(error.to_string()))?
+            .timeout(SEARCH_TIMEOUT)
             .query(&[
                 ("q", format!("%.{domain}").as_str()),
                 ("output", "json"),
