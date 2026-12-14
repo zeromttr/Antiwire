@@ -3,8 +3,9 @@
 
 use std::net::IpAddr;
 
+use super::hint_scopes::executable_key;
 use super::FlowProcessor;
-use crate::domain_stats::{executable_key, HintOwner, HintProcess, HintSource};
+use crate::domain_stats::{HintOwner, HintSource};
 use crate::sanitize;
 #[cfg(windows)]
 use crate::system_services::hosts_dns_client;
@@ -70,22 +71,7 @@ impl FlowProcessor {
         if source == HintSource::Stub && process.owner == HintOwner::DnsClient {
             netmetrics::request_dns_event_flush();
         }
-        self.domain_stats.record_hint(
-            source,
-            process,
-            addresses.iter().copied(),
-            observed_at,
-            observed_at.saturating_add(ttl_ms),
-        );
-        // How long the hint took to get here says how long a connection's
-        // name has to stay correctable.
-        if observed_at > 0 {
-            self.domain_stats.record_hint_delay(
-                source,
-                observed_at,
-                netmetrics_core::unix_now_ms(),
-            );
-        }
+        self.domain_stats.record_hint(source, process.owner);
         // A hint from a process that asks on others' behalf, such as the DNS
         // Client service, is not evidence about that process's application.
         let shared_with = if process.owner == HintOwner::Application {
@@ -145,6 +131,17 @@ impl FlowProcessor {
             executable: executable_key(&identity.path),
         }
     }
+}
+
+/// The process a DNS hint is recorded under.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct HintProcess {
+    /// What kind of process it is.
+    pub(super) owner: HintOwner,
+    /// Its PID, zero for a shared hint.
+    pub(super) pid: u32,
+    /// [`executable_key`] of its image, zero when unknown.
+    pub(super) executable: u64,
 }
 
 /// What a hinting process's image path says about it.

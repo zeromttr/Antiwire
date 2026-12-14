@@ -22,9 +22,9 @@ use netmetrics_core::canonicalize_ip;
 use time::OffsetDateTime;
 use tracing::warn;
 
+use super::hint_scopes::executable_key;
 use super::hint_scopes::Opening;
 use super::{FlowProcessor, Naming, NewlyNamed};
-use crate::domain_stats::executable_key;
 
 /// How long a closed connection whose name is not final is held.
 const LATE_NAME_WINDOW: Duration = Duration::from_secs(10);
@@ -50,14 +50,6 @@ impl FlowProcessor {
         naming: Option<Naming>,
         log: &NewConnectionLog,
     ) {
-        let executable = executable_key(&log.app_path);
-        self.domain_stats.record_closed_row(
-            antiwire_store::domain_evidence(&log.dst_domain),
-            pid,
-            executable,
-            remote,
-            opening.at_ms,
-        );
         let now_ms = netmetrics_core::unix_now_ms();
         let Some(naming) = naming.filter(|naming| naming.open_at(now_ms)) else {
             return;
@@ -78,7 +70,7 @@ impl FlowProcessor {
             canonicalize_ip(remote),
             ClosedName {
                 pid,
-                executable,
+                executable: executable_key(&log.app_path),
                 opening,
                 conn_id: log.conn_id,
                 conn_pid: log.conn_pid,
@@ -143,10 +135,6 @@ impl FlowProcessor {
             let chosen = judged.over(&row.written, replaces);
             if chosen != row.written {
                 let replace = chosen != antiwire_store::prefer_dst_domain(&row.written, &chosen);
-                if replace {
-                    self.domain_stats
-                        .record_correction(true, antiwire_store::domain_evidence(&chosen));
-                }
                 ready.push(ReadyUpgrade {
                     upgrade: ConnectionDomainUpgrade {
                         conn_id: row.conn_id,

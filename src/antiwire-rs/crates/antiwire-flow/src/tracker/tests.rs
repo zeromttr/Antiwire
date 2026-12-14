@@ -1075,11 +1075,6 @@ fn a_hint_from_before_the_opening_that_arrives_late_corrects_a_confirmed_name() 
     hint_at(&processor, &key, pid, "just-asked.example", opened_at - 100);
     tracker.flush_active_flows().expect("flush");
     assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
-    let stats = processor.domain_lookup_stats();
-    assert_eq!(
-        (stats.corrected_open, stats.corrected_closed),
-        ([0, 1, 0], [0, 0, 0])
-    );
 
     // A name asked for after the flow opened says nothing about it.
     let lookups = processor.domain_lookup_stats().nearest_hint;
@@ -1187,12 +1182,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
 
     tracker.flush_active_flows().expect("flush");
     assert_eq!(domain_of(&store, &key), "just-asked.example (inferred)");
-    let stats = processor.domain_lookup_stats();
-    assert_eq!(stats.late_upgrades, 1);
-    assert_eq!(
-        (stats.corrected_open, stats.corrected_closed),
-        ([0, 0, 0], [0, 1, 0])
-    );
+    assert_eq!(processor.domain_lookup_stats().late_upgrades, 1);
 }
 
 /// A flow opened ten seconds ago whose only name, `opened-with.example`, is
@@ -2615,12 +2605,7 @@ async fn the_event_loop_names_closed_and_open_flows_from_hints_that_arrive_late(
     send(hint(&open, "just-asked.example", opened_at - 100)).await;
     domain_soon(closed, "late.example").await;
     domain_soon(open, "just-asked.example (inferred)").await;
-    let stats = processor.domain_lookup_stats();
-    assert_eq!(stats.late_upgrades, 1);
-    assert_eq!(
-        (stats.corrected_open, stats.corrected_closed),
-        ([0, 1, 0], [0, 0, 0])
-    );
+    assert_eq!(processor.domain_lookup_stats().late_upgrades, 1);
 
     drop(tx);
     running.await.expect("join").expect("tracker run");
