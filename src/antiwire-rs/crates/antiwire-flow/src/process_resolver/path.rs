@@ -38,9 +38,24 @@ pub fn is_system_host_binary(path: &str, file: &str) -> bool {
 
 #[cfg(any(windows, test))]
 fn is_system_host_binary_under(path: &str, file: &str, root: &str) -> bool {
-    ["System32", "SysWOW64"]
-        .iter()
-        .any(|dir| path.eq_ignore_ascii_case(&format!(r"{root}\{dir}\{file}")))
+    // `{root}\{System32|SysWOW64}\{file}`, compared in pieces rather than built.
+    let Some(rest) = strip_prefix_ignore_case(path, root).and_then(|rest| rest.strip_prefix('\\'))
+    else {
+        return false;
+    };
+    ["System32", "SysWOW64"].iter().any(|dir| {
+        strip_prefix_ignore_case(rest, dir)
+            .and_then(|rest| rest.strip_prefix('\\'))
+            .is_some_and(|name| name.eq_ignore_ascii_case(file))
+    })
+}
+
+/// `text` after `prefix`, compared ignoring ASCII case.
+#[cfg(any(windows, test))]
+fn strip_prefix_ignore_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
 }
 
 /// Windows system root, read once. Trailing separators are removed and forward

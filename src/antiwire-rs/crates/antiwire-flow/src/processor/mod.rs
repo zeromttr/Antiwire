@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -212,7 +213,20 @@ impl FlowProcessor {
                 observed_at,
             } => {
                 let pid = ReportedOwner::of(attribution).pid;
-                self.record_hint(HintSource::Etw, pid, query, answers, *ttl_ms, *observed_at);
+                // Parsed once, which also canonicalizes IPv6 spellings and drops
+                // what is not an address.
+                let addresses: Vec<IpAddr> = answers
+                    .iter()
+                    .filter_map(|answer| answer.parse().ok())
+                    .collect();
+                self.record_hint(
+                    HintSource::Etw,
+                    pid,
+                    query,
+                    &addresses,
+                    *ttl_ms,
+                    *observed_at,
+                );
             }
             FlowEvent::DnsQuery(query) => {
                 if needs_dns_sanitization(&query.name) {

@@ -18,7 +18,7 @@ use netmetrics_core::FlowEvent;
 use netmetrics_core::{ByteDelta, DegradeReason, FlowMeta, ProcessIdentity, Protocol};
 use netmetrics_core::{FlowKey, SocketCookie};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -231,7 +231,7 @@ pub struct FlowTracker<S: FlowStore> {
     /// Bytes of finished flows per application identity, so an application's
     /// running total survives its connections closing.
     closed_app_bytes: Mutex<HashMap<String, (u64, u64)>>,
-    pending_attributions: Mutex<Vec<ConnectionLogAttribution>>,
+    pending_attributions: Mutex<VecDeque<ConnectionLogAttribution>>,
     pending: Mutex<Vec<NewConnectionLog>>,
     /// Degradation reasons already reported, so a backend restart loop cannot spam the log.
     reported_degradations: Mutex<HashSet<String>>,
@@ -311,7 +311,7 @@ impl<S: FlowStore> FlowTracker<S> {
             processor,
             active: Mutex::new(HashMap::new()),
             closed_app_bytes: Mutex::new(HashMap::new()),
-            pending_attributions: Mutex::new(Vec::new()),
+            pending_attributions: Mutex::new(VecDeque::new()),
             pending: Mutex::new(Vec::new()),
             reported_degradations: Mutex::new(HashSet::new()),
             attribution_report: Mutex::default(),

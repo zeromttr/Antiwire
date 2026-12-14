@@ -247,25 +247,24 @@ impl FlowProcessor {
         }
     }
 
-    pub(super) fn record_dns_resolution(&self, query: &str, answers: &[String]) {
+    pub(super) fn record_dns_resolution(&self, query: &str, addresses: &[IpAddr]) {
         // DNS names are attacker-influenced: a crafted name must not be able to
         // inject log lines or bloat the cache row.
         let query = sanitize::trimmed(query, sanitize::MAX_DOMAIN_CHARS);
-        if query.is_empty() {
-            return;
-        }
-
-        // Canonicalize for consistent keys (notably IPv6 spellings) and drop
-        // non-addresses. The buffer's own thread saves them: this runs on the
-        // DNS reply path, which must not wait on a transaction.
-        let addresses = answers
-            .iter()
-            .filter_map(|answer| answer.parse::<IpAddr>().ok());
-        let named = self
-            .dns_answers
-            .record(&query, addresses, OffsetDateTime::now_utc());
+        let named = self.record_answers(&query, addresses);
         // Buffered, the answers are now where a lookup reads them.
         self.note_named(named);
+    }
+
+    /// Buffers `addresses` as answers for `query`, already sanitized, and
+    /// returns those it newly names. The buffer's own thread saves them: this
+    /// runs on the DNS reply path, which must not wait on a transaction.
+    pub(super) fn record_answers(&self, query: &str, addresses: &[IpAddr]) -> Vec<IpAddr> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.dns_answers
+            .record(query, addresses.iter().copied(), OffsetDateTime::now_utc())
     }
 }
 

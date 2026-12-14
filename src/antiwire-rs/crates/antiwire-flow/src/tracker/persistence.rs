@@ -479,7 +479,7 @@ impl<S: FlowStore> FlowTracker<S> {
             self.note_shed_record("re-attribution");
             return false;
         }
-        pending.push(attribution);
+        pending.push_back(attribution);
         true
     }
 
@@ -543,8 +543,9 @@ impl<S: FlowStore> FlowTracker<S> {
 
     fn remove_pending_attribution(&self, attribution: &ConnectionLogAttribution) {
         let mut pending = self.pending_attributions.lock();
-        if pending.first() == Some(attribution) {
-            pending.remove(0);
+        // Almost always the front: the queue is flushed in order.
+        if pending.front() == Some(attribution) {
+            pending.pop_front();
         } else if let Some(index) = pending.iter().position(|item| item == attribution) {
             pending.remove(index);
         }

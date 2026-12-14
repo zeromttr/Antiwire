@@ -1645,7 +1645,7 @@ const EDITOR: &str = "/apps/editor/editor.exe";
 /// the executable themselves.
 fn hint_from(processor: &FlowProcessor, pid: u32, executable: &str, query: &str, ip: IpAddr) {
     let now_ms = netmetrics_core::unix_now_ms();
-    processor.record_dns_resolution(query, &[ip.to_string()]);
+    processor.record_dns_resolution(query, &[ip]);
     processor.dns_hints.write().insert(
         pid,
         executable_key(executable),
@@ -2115,7 +2115,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
     };
 
     // Only the address-only tables name the address.
-    processor.record_dns_resolution("table.example", &[key.remote_addr.to_string()]);
+    processor.record_dns_resolution("table.example", &[key.remote_addr]);
     assert_eq!(
         judge(1234, "", NameRequest::replacing),
         ("table.example (inferred)".to_owned(), false),
