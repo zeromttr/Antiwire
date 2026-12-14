@@ -21,8 +21,6 @@ pub enum DownloadError {
     },
     #[error("downloaded file did not match its published SHA-256")]
     HashMismatch,
-    #[error("remote hash file was missing or malformed")]
-    InvalidHashFile,
     #[error("downloaded list contained no usable names")]
     EmptyList,
 }

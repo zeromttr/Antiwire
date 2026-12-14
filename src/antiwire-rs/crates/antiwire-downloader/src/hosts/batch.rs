@@ -119,14 +119,12 @@ mod tests {
             HostsDownloadItem {
                 name: "good".to_owned(),
                 urls: vec![good_url],
-                hash_urls: Vec::new(),
                 dest_path: dir.path().join("good.txt"),
                 parser_mode: antiwire_policy::HostsParserMode::RequireHostsAddress,
             },
             HostsDownloadItem {
                 name: "bad".to_owned(),
                 urls: vec!["http://127.0.0.1:1/".to_owned()],
-                hash_urls: Vec::new(),
                 dest_path: dir.path().join("bad.txt"),
                 parser_mode: antiwire_policy::HostsParserMode::RequireHostsAddress,
             },

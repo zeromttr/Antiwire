@@ -192,8 +192,6 @@ async fn an_unreadable_cache_is_queued_for_repair() {
     let h = harness("hagezi_light");
     let cache = h.cache("hagezi_light");
     std::fs::write(&cache, [0xff, 0xfe, b'\n']).expect("invalid cache");
-    let sidecar = cache.with_extension("sha256");
-    std::fs::write(&sidecar, "abc  hagezi_light.txt\n").expect("sidecar");
 
     assert!(h
         .service
@@ -204,10 +202,6 @@ async fn an_unreadable_cache_is_queued_for_repair() {
 
     assert!(h.gate_armed());
     assert!(h.service.inner.cache_needs_repair(&cache));
-    assert!(
-        !sidecar.exists(),
-        "a stale hash sidecar would let the repair skip the download"
-    );
     Arc::clone(&h.service.inner)
         .sync(Trigger::Automatic, true)
         .await

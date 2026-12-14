@@ -254,7 +254,6 @@ dependencies = [
  "antiwire-policy",
  "antiwire-tuning",
  "atomic-write-file",
- "data-encoding",
  "flate2",
  "futures-util",
  "sha2 0.10.9",
