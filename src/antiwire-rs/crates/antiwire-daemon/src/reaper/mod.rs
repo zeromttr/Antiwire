@@ -9,13 +9,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use antiwire_tuning::{REAPER_RETRY_INITIAL_DELAY, REAPER_RETRY_MAX_DELAY};
+use antiwire_tuning::REAPER_RETRY;
 use anyhow::{Context, Result};
 
 use crate::process_lock::try_daemon_lock;
 
 /// The flag that starts a process as the reaper of the pid that follows it.
-pub(crate) const REAP_PARENT_FLAG: &str = "--reap-parent";
+const REAP_PARENT_FLAG: &str = "--reap-parent";
 
 /// Spawns the reaper for this process.
 ///
@@ -37,7 +37,7 @@ pub fn spawn(data_dir: &Path) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    detach(&mut command);
+    antiwire_update::launcher::detach_breakaway(&mut command);
     command.spawn().context("spawn host-state reaper")?;
     Ok(())
 }
@@ -67,7 +67,7 @@ pub fn reap(pid: u32, data_dir: &Path) -> Result<()> {
     // A replacement daemon may already be running. Reverting now would remove
     // the rules and DNS redirect it just installed. Holding the same lock the
     // daemon uses makes a restart wait until this revert finishes.
-    let mut backoff = Backoff::new();
+    let mut backoff = REAPER_RETRY.base;
     let instance = loop {
         match try_daemon_lock() {
             Ok(Some(instance)) => break instance,
@@ -84,20 +84,20 @@ pub fn reap(pid: u32, data_dir: &Path) -> Result<()> {
     drop(instance);
 
     let mut pending = reverted.pending;
-    let mut backoff = Backoff::new();
+    let mut backoff = REAPER_RETRY.base;
     while pending.any() {
         anyhow::ensure!(
             pending.retryable(),
             "automatic DNS recovery blocked, check the database and redirect journal"
         );
         tracing::warn!(
-            retry_in = ?backoff.next(),
+            retry_in = ?backoff,
             divert = pending.divert,
             dns = ?pending.dns,
             firewall = pending.firewall,
             "host state is not fully reverted yet; the reaper will retry"
         );
-        backoff.wait();
+        wait_to_retry(&mut backoff);
         // Released between attempts so a starting daemon is not kept waiting.
         // Only a held lock hands recovery over; a lock that could not be
         // created says nothing about a daemon, and the host is still dirty.
@@ -120,36 +120,20 @@ pub fn reap(pid: u32, data_dir: &Path) -> Result<()> {
     reverted.result
 }
 
-/// The reaper's pause between attempts, doubling from
-/// [`REAPER_RETRY_INITIAL_DELAY`] up to [`REAPER_RETRY_MAX_DELAY`].
-struct Backoff(Duration);
-
-impl Backoff {
-    const fn new() -> Self {
-        Self(REAPER_RETRY_INITIAL_DELAY)
-    }
-
-    /// The pause the next [`Self::wait`] takes.
-    const fn next(&self) -> Duration {
-        self.0
-    }
-
-    /// Waits out the pause, then doubles the next one.
-    fn wait(&mut self) {
-        std::thread::sleep(self.0);
-        self.0 = self.0.saturating_mul(2).min(REAPER_RETRY_MAX_DELAY);
-    }
+fn wait_to_retry(delay: &mut Duration) {
+    std::thread::sleep(*delay);
+    *delay = REAPER_RETRY.after(*delay);
 }
 
 /// Logs a lock that could not be created and waits out the next pause
 /// before the caller tries again.
-fn lock_unavailable(error: &anyhow::Error, backoff: &mut Backoff) {
+fn lock_unavailable(error: &anyhow::Error, backoff: &mut Duration) {
     tracing::warn!(
         error = %format!("{error:#}"),
-        retry_in = ?backoff.next(),
+        retry_in = ?backoff,
         "could not take the daemon lock; retrying"
     );
-    backoff.wait();
+    wait_to_retry(backoff);
 }
 
 /// File name Task Manager and `ps` show for the reaper.
@@ -262,18 +246,6 @@ fn reaper_name_buffer() -> [u8; 16] {
     let mut name = [0u8; 16];
     name[..REAPER_NAME.len()].copy_from_slice(REAPER_NAME.as_bytes());
     name
-}
-
-#[cfg(unix)]
-fn detach(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-    // A new process group survives `kill` of the daemon's group.
-    command.process_group(0);
-}
-
-#[cfg(windows)]
-fn detach(command: &mut Command) {
-    antiwire_update::launcher::detach_breakaway(command);
 }
 
 #[cfg(test)]

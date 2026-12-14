@@ -37,10 +37,8 @@ directories = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-antiwire-system-program = { workspace = true }
 antiwire-dns-redirect = { workspace = true }
-antiwire-store = { workspace = true }
-windows-service = "0.8"
+windows-service = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

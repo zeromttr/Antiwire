@@ -1,6 +1,7 @@
 //! Where the daemon's log goes: the console, or, for a process that has
 //! none, a file in the data directory.
 
+use crate::cli::Cli;
 use std::path::Path;
 
 use antiwire_platform::crash;
@@ -9,14 +10,14 @@ use tracing_subscriber::EnvFilter;
 
 /// Sends tracing to the console, or, for a process with none, to its log
 /// file in `data_dir`.
-pub(crate) fn init_tracing(data_dir: &Path) {
+pub(crate) fn init_tracing(data_dir: &Path, cli: &Cli) {
     use tracing_subscriber::fmt::writer::BoxMakeWriter;
 
     let filter = EnvFilter::builder()
         .with_default_directive(Level::INFO.into())
         .from_env_lossy();
     // Detached children have no console — log to the data directory instead.
-    let (writer, to_terminal) = match detached_log(data_dir) {
+    let (writer, to_terminal) = match detached_log(data_dir, cli) {
         Some(file) => (BoxMakeWriter::new(std::sync::Mutex::new(file)), false),
         None => (
             BoxMakeWriter::new(std::io::stdout),
@@ -41,8 +42,8 @@ pub(crate) fn init_tracing(data_dir: &Path) {
 /// a file their warnings, such as an adapter whose DNS would not restore, are
 /// lost. A log that cannot be opened is noted in the crash log, which is all
 /// such a process has, and does not stop it.
-fn detached_log(data_dir: &Path) -> Option<std::fs::File> {
-    let name = detached_log_name()?;
+fn detached_log(data_dir: &Path, cli: &Cli) -> Option<std::fs::File> {
+    let name = detached_log_name(cli)?;
     match open_log(data_dir, name) {
         Ok(file) => Some(file),
         Err(error) => {
@@ -56,34 +57,28 @@ fn detached_log(data_dir: &Path) -> Option<std::fs::File> {
     }
 }
 
-/// Which log a process without a console writes, chosen from the raw
-/// arguments: tracing starts before clap has parsed them.
-fn detached_log_name() -> Option<&'static str> {
-    if crate::update_helper::is_helper_invocation() {
+fn detached_log_name(cli: &Cli) -> Option<&'static str> {
+    if cli.apply_update.is_some() || cli.recover_update {
         return Some(crate::update_helper::LOG_FILE);
     }
     // The reaper's standard streams are the null device.
-    if has_arg(crate::reaper::REAP_PARENT_FLAG) {
+    if cli.reap_parent.is_some() {
         return Some("reaper.log");
     }
     #[cfg(windows)]
-    if has_arg(crate::daemon::windows::detach::DETACHED_CHILD_FLAG) {
+    if cli.detached_child {
         return Some("daemon.log");
     }
     // A service started by the SCM, and the boot heal task, have no console.
     #[cfg(windows)]
     if !has_console_output() {
-        return Some(if has_arg(antiwire_dns_redirect::HEAL_HOST_STATE_FLAG) {
+        return Some(if cli.heal_host_state {
             "heal.log"
         } else {
             "daemon.log"
         });
     }
     None
-}
-
-fn has_arg(flag: &str) -> bool {
-    std::env::args_os().any(|arg| arg == flag)
 }
 
 /// Size past which a log is moved aside to `<name>.old` when it is opened.
@@ -136,6 +131,36 @@ fn has_console_output() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parsed_helper_flags_select_the_log() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["daemon", "--reap-parent=42", "--data-dir=/srv/antiwire"])
+            .unwrap();
+        assert_eq!(cli.data_dir.as_deref(), Some(Path::new("/srv/antiwire")));
+        assert_eq!(detached_log_name(&cli), Some("reaper.log"));
+        let cli = Cli::try_parse_from(["daemon", antiwire_update::launcher::RECOVER_FLAG]).unwrap();
+        assert_eq!(
+            detached_log_name(&cli),
+            Some(crate::update_helper::LOG_FILE)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn boot_heal_accepts_the_scheduled_task_arguments() {
+        use clap::Parser;
+        let path = r"D:\aw data\";
+        let cli = Cli::try_parse_from([
+            "daemon",
+            antiwire_dns_redirect::HEAL_HOST_STATE_FLAG,
+            "--data-dir",
+            path,
+        ])
+        .unwrap();
+        assert!(cli.heal_host_state);
+        assert_eq!(cli.data_dir.as_deref(), Some(Path::new(path)));
+    }
 
     #[test]
     fn a_large_log_is_moved_aside_when_opened() {

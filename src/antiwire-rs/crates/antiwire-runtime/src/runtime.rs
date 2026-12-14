@@ -20,7 +20,6 @@ use crate::context::{
     DaemonContext, adopt_build_update_channel, assemble_daemon_context, build_update_service,
 };
 use crate::host_revert::OrphanedPending;
-use crate::keystore::platform_keystore;
 
 /// How a runtime is hosted, which decides how it is built.
 enum Host {
@@ -99,7 +98,10 @@ impl AntiwireRuntime {
         let is_service = matches!(host, Host::Service);
         let data_paths = DataPaths::new(data_dir);
         data_paths.ensure_root().context("data dir")?;
-        let keystore = platform_keystore(&data_paths);
+        #[cfg(windows)]
+        let keystore = antiwire_secrets::WindowsDpapiKeyProvider::new(data_paths.db_key());
+        #[cfg(not(windows))]
+        let keystore = antiwire_secrets::UnixSecureFileKeyProvider::new(data_paths.db_key());
 
         // Once before the store opens, to restrict files left by an earlier run before
         // anything reads them, and once after, to cover the WAL sidecars SQLite creates while

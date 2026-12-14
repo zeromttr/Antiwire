@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use anyhow::{Context, anyhow};
+use anyhow::Context;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -185,17 +185,12 @@ fn post_close(bits: HwndBits) {
 /// reason that nobody clears, delaying logoff, while the daemon, which never
 /// subscribed, is not listening. So the thread is told to stop, which keeps
 /// it from taking a block reason, its window closed if it has one, which
-/// releases one it already took, and the thread waited for again. However
-/// that ends, the shared state is then withdrawn from the window procedure,
-/// so no window of this thread can block shutdown afterwards.
+/// releases one it already took, and the thread waited for again.
 fn abandon_window_thread(
-    shared: &Arc<Shared>,
+    shared: &Shared,
     thread: JoinHandle<()>,
     finished: &std::sync::mpsc::Receiver<()>,
 ) {
-    // The thread checks this under the `ACTIVE` lock before publishing, so
-    // once set it cannot install itself, and the window procedure checks it
-    // before taking a block reason.
     shared.cancelled.store(true, Ordering::SeqCst);
     let published = shared.hwnd.lock().ok().and_then(|guard| *guard);
     if let Some(bits) = published {
@@ -210,20 +205,6 @@ fn abandon_window_thread(
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
             error!("abandoned session-end window thread did not stop; detaching it");
         }
-    }
-    withdraw(shared);
-}
-
-/// Removes `shared` from the window procedure's view, if it is installed.
-fn withdraw(shared: &Arc<Shared>) {
-    let mut slot = ACTIVE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if slot
-        .as_ref()
-        .is_some_and(|active| Arc::ptr_eq(active, shared))
-    {
-        *slot = None;
     }
 }
 
@@ -281,16 +262,10 @@ fn run_window_thread(
 ) -> anyhow::Result<()> {
     // Install the shared state before creating the window so the wndproc can
     // observe it on the first session-end message.
-    {
-        let mut slot = ACTIVE
-            .lock()
-            .map_err(|_| anyhow!("session-end state lock poisoned"))?;
-        // Checked under the lock `abandon_window_thread` withdraws under.
-        if shared.cancelled.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        *slot = Some(Arc::clone(shared));
+    if shared.cancelled.load(Ordering::SeqCst) {
+        return Ok(());
     }
+    ACTIVE.set(Some(Arc::clone(shared)));
 
     let result = (|| {
         // Ask to be notified early in the process shutdown pass (high level =
@@ -369,9 +344,7 @@ fn run_window_thread(
         Ok(())
     })();
 
-    if let Ok(mut slot) = ACTIVE.lock() {
-        *slot = None;
-    }
+    ACTIVE.set(None);
     if let Ok(mut guard) = shared.hwnd.lock() {
         *guard = None;
     }
@@ -386,7 +359,11 @@ fn run_window_thread(
     })
 }
 
-static ACTIVE: Mutex<Option<Arc<Shared>>> = Mutex::new(None);
+// Windows dispatches the procedure on the thread that owns the window.
+// https://learn.microsoft.com/en-us/windows/win32/winmsg/about-messages-and-message-queues
+thread_local! {
+    static ACTIVE: std::cell::RefCell<Option<Arc<Shared>>> = const { std::cell::RefCell::new(None) };
+}
 
 /// The executable module, whose instance owns the window class.
 fn module_instance() -> anyhow::Result<HINSTANCE> {
@@ -463,26 +440,24 @@ impl Drop for RegisteredClass {
 /// daemon. The shutdown future restores on a blocking worker, so the
 /// message pump stays responsive while the block reason is held.
 fn note_session_ending(hwnd: HWND) {
-    if let Ok(guard) = ACTIVE.lock() {
-        // A cancelled thread's daemon never subscribed, and nobody would
-        // release a block it took.
-        if let Some(shared) = guard
+    ACTIVE.with_borrow(|active| {
+        if let Some(shared) = active
             .as_ref()
             .filter(|shared| !shared.cancelled.load(Ordering::SeqCst))
         {
             begin_block(shared, hwnd);
             signal_session_end(shared);
         }
-    }
+    });
 }
 
-/// Releases a block reason taken for `hwnd`, on the window's own thread.
+/// Release a block even if startup was cancelled while the window was open.
 fn note_block_over(hwnd: HWND) {
-    if let Ok(guard) = ACTIVE.lock()
-        && let Some(shared) = guard.as_ref()
-    {
-        release_block(shared, hwnd);
-    }
+    ACTIVE.with_borrow(|active| {
+        if let Some(shared) = active {
+            release_block(shared, hwnd);
+        }
+    });
 }
 
 /// Window procedure for the hidden session-end window.
@@ -542,9 +517,6 @@ unsafe extern "system" fn session_wnd_proc(
 mod tests {
     use super::*;
 
-    /// `ACTIVE` is process-wide; these tests take turns with it.
-    static SERIAL: Mutex<()> = Mutex::new(());
-
     fn shared() -> Arc<Shared> {
         Arc::new(Shared {
             end_tx: watch::channel(false).0,
@@ -554,21 +526,12 @@ mod tests {
         })
     }
 
-    fn active_is(shared: &Arc<Shared>) -> bool {
-        ACTIVE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, shared))
-    }
-
     /// Stands in for a window thread that published itself and stops once
     /// it sees the cancellation.
     fn published_thread(
         shared: &Arc<Shared>,
         honours_cancel: bool,
     ) -> (JoinHandle<()>, std::sync::mpsc::Receiver<()>) {
-        *ACTIVE.lock().expect("active") = Some(Arc::clone(shared));
         let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
         let worker = Arc::clone(shared);
         let thread = thread::spawn(move || {
@@ -604,17 +567,13 @@ mod tests {
     /// The regression this guards: a startup timeout dropped the handle and
     /// left the thread installed, free to take a shutdown block reason.
     #[test]
-    fn abandoning_a_late_thread_withdraws_it_and_waits_for_it() {
-        let _serial = SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn abandoning_a_late_thread_cancels_it_and_waits_for_it() {
         let shared = shared();
         let (thread, finished) = published_thread(&shared, true);
 
         abandon_window_thread(&shared, thread, &finished);
 
         assert!(shared.cancelled.load(Ordering::SeqCst));
-        assert!(!active_is(&shared));
         assert!(
             matches!(
                 finished.try_recv(),
@@ -625,18 +584,15 @@ mod tests {
     }
 
     #[test]
-    fn a_thread_that_never_stops_is_still_withdrawn_within_the_bound() {
-        let _serial = SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn a_thread_that_never_stops_is_still_cancelled_within_the_bound() {
         let shared = shared();
         let (thread, finished) = published_thread(&shared, false);
 
         let started = std::time::Instant::now();
         abandon_window_thread(&shared, thread, &finished);
 
+        assert!(shared.cancelled.load(Ordering::SeqCst));
         assert!(started.elapsed() < STARTUP_TIMEOUT * 5);
-        assert!(!active_is(&shared));
     }
 
     /// The regression this guards: the class was never unregistered, so a
@@ -656,16 +612,13 @@ mod tests {
     /// A thread that starts after `start` gave up must not install itself.
     #[test]
     fn a_cancelled_thread_does_not_publish_itself() {
-        let _serial = SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let shared = shared();
         shared.cancelled.store(true, Ordering::SeqCst);
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
         assert!(run_window_thread(&shared, &ready_tx).is_ok());
 
-        assert!(!active_is(&shared));
+        assert!(ACTIVE.with_borrow(Option::is_none));
         assert!(shared.hwnd.lock().expect("hwnd").is_none());
         assert!(ready_rx.try_recv().is_err(), "no window was reported ready");
     }

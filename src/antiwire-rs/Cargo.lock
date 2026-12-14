@@ -134,8 +134,6 @@ dependencies = [
  "antiwire-platform",
  "antiwire-runtime",
  "antiwire-secrets",
- "antiwire-store",
- "antiwire-system-program",
  "antiwire-tuning",
  "antiwire-update",
  "anyhow",

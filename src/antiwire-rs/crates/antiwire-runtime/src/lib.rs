@@ -8,7 +8,6 @@
 
 mod context;
 mod host_revert;
-mod keystore;
 mod rule_retarget;
 mod runtime;
 

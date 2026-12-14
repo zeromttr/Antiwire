@@ -491,11 +491,9 @@ mod misc_shutdown {
     /// host-state reaper, which starts once this process is gone.
     pub const PROCESS_EXIT_BLOCKING_TIMEOUT: Duration = Duration::from_secs(5);
 
-    /// First wait before the host-state reaper retries a DNS restore that
-    /// was not confirmed.
-    pub const REAPER_RETRY_INITIAL_DELAY: Duration = Duration::from_secs(5);
-    /// Cap on the reaper's doubling retry delay.
-    pub const REAPER_RETRY_MAX_DELAY: Duration = Duration::from_secs(300);
+    /// Retry delays for unconfirmed host-state recovery.
+    pub const REAPER_RETRY: super::Backoff =
+        super::Backoff::new(Duration::from_secs(5), Duration::from_secs(300));
 
     /// How long a settings update waits before replying: for an earlier
     /// update that is still being applied, then for its own changes to take

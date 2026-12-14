@@ -27,31 +27,31 @@ use tracing::{info, warn};
 use crate::rule_retarget::RuleRetargeter;
 
 /// Live handles shared between gRPC, collectors, and schedulers.
-pub struct DaemonContext {
-    pub store: Arc<Store>,
-    pub enforce: EnforcementClient,
-    pub services: DomainServices,
-    pub flow_tracker: Arc<FlowTracker<antiwire_flow::StoreFlowAdapter>>,
+pub(crate) struct DaemonContext {
+    pub(crate) store: Arc<Store>,
+    pub(crate) enforce: EnforcementClient,
+    pub(crate) services: DomainServices,
+    pub(crate) flow_tracker: Arc<FlowTracker<antiwire_flow::StoreFlowAdapter>>,
     /// The tracker's processor, held to stop its DNS answer writer at shutdown.
-    pub flow_processor: Arc<FlowProcessor>,
+    pub(crate) flow_processor: Arc<FlowProcessor>,
     /// Collector capability status, written by the flow tracker and read by gRPC stats.
-    pub collector_health: Arc<CollectorHealth>,
-    pub capture: Arc<CaptureSession>,
-    pub siem: SiemExporter,
-    pub traffic_hub: TrafficStreamingHub,
-    pub alerts: AlertPublisher,
-    pub dns_interceptor: Arc<DnsInterceptorSlot>,
-    pub dns_block_recorder: Arc<DnsBlockRecorder>,
-    pub updates: Arc<UpdateService>,
-    pub settings: SettingsFeed,
+    pub(crate) collector_health: Arc<CollectorHealth>,
+    pub(crate) capture: Arc<CaptureSession>,
+    pub(crate) siem: SiemExporter,
+    pub(crate) traffic_hub: TrafficStreamingHub,
+    pub(crate) alerts: AlertPublisher,
+    pub(crate) dns_interceptor: Arc<DnsInterceptorSlot>,
+    pub(crate) dns_block_recorder: Arc<DnsBlockRecorder>,
+    pub(crate) updates: Arc<UpdateService>,
+    pub(crate) settings: SettingsFeed,
     /// Cancelled once, at shutdown; every background service stops on it.
-    pub shutdown: CancellationToken,
+    pub(crate) shutdown: CancellationToken,
     /// Joined at shutdown.
     pub(crate) rule_retargeter: Arc<RuleRetargeter>,
 }
 
 impl DaemonContext {
-    pub fn request_shutdown(&self) {
+    pub(crate) fn request_shutdown(&self) {
         self.shutdown.cancel();
         self.traffic_hub.cancel_all();
     }
