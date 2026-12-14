@@ -4,14 +4,14 @@ use std::ops::Deref;
 use std::sync::Arc;
 
 use antiwire_capture::CaptureSession;
-use antiwire_enforce::{EnforcementClient, FirewallFilter};
+use antiwire_enforce::{EnforcementClient, test_support::FakeFirewall};
 use antiwire_events::{
     ActiveConnectionCounter, AlertPublisher, CollectorHealth, NotificationHub, TrafficStreamingHub,
     ZeroActiveConnectionCounter,
 };
 use antiwire_geo::GeoIpLookup;
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
-use antiwire_policy::{EnforcementOp, RuleEngine};
+use antiwire_policy::RuleEngine;
 use antiwire_services::{
     DomainServices, DomainServicesParts, LookupClients, RuleService, ServiceContext, SettingsFeed,
 };
@@ -23,31 +23,6 @@ use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 
 use crate::service::{ServiceImpl, ServiceParts};
-
-/// A firewall that accepts every change and installs nothing.
-struct AcceptingFirewall {
-    started: bool,
-}
-
-impl FirewallFilter for AcceptingFirewall {
-    fn start(&mut self) -> antiwire_enforce::Result<()> {
-        self.started = true;
-        Ok(())
-    }
-
-    fn stop(&mut self) -> antiwire_enforce::Result<()> {
-        self.started = false;
-        Ok(())
-    }
-
-    fn is_enforcing(&self) -> bool {
-        self.started
-    }
-
-    fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
-        Ok(())
-    }
-}
 
 /// A [`ServiceImpl`] over a temporary store, wired the way the daemon wires
 /// its own, with no flow tracker and a firewall that installs nothing.
@@ -116,8 +91,8 @@ impl TestParts {
             Arc::clone(&store),
             Some(siem.clone()),
         );
-        let enforce = EnforcementClient::with_filter(AcceptingFirewall { started: false })
-            .expect("firewall worker");
+        let enforce =
+            EnforcementClient::with_filter(FakeFirewall::default()).expect("firewall worker");
         enforce.start().expect("start the firewall worker");
         let engine = Arc::new(RwLock::new(RuleEngine::new()));
         let rules = Arc::new(RuleService::new(

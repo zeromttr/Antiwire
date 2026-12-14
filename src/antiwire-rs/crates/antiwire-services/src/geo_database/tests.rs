@@ -3,17 +3,16 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use antiwire_events::{AlertKind, AlertPublisher, NotificationHub, NotificationSubscription};
+use antiwire_events::{AlertKind, NotificationSubscription};
 use antiwire_geo::GeoIpLookup;
-use antiwire_platform::DataPaths;
-use antiwire_store::{DaemonSetting, Store};
+
+use antiwire_store::DaemonSetting;
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use time::OffsetDateTime;
-use tokio_util::sync::CancellationToken;
 
 use super::{CITY_MMDB_FILENAME, GeoDatabaseService, GeoSource, refresh_due};
-use crate::context::ServiceContext;
+
 use crate::settings_feed::SettingsFeed;
 
 /// Writes `body` as the download, or fails with `error`.
@@ -63,18 +62,9 @@ impl Harness {
 
 fn harness() -> Harness {
     let dir = tempfile::tempdir().expect("temp dir");
-    let data_paths = DataPaths::new(dir.path());
-    let store = Arc::new(Store::open(data_paths.database()).expect("open store"));
-    let feed = SettingsFeed::load(Arc::clone(&store)).expect("feed");
-    let publisher = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
-    let alerts = publisher.subscribe();
-    let context = ServiceContext {
-        store,
-        settings: feed.clone(),
-        alerts: publisher,
-        data_paths,
-        shutdown: CancellationToken::new(),
-    };
+    let context = crate::test_support::temp_context(dir.path(), 8);
+    let alerts = context.alerts.subscribe();
+    let feed = context.settings.clone();
     let geo = Arc::new(ArcSwap::from_pointee(GeoIpLookup::new()));
     let source = Arc::new(FakeSource {
         // A valid archive of something that is not an MMDB, so the install

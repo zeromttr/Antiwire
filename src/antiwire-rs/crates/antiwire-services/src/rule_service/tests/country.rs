@@ -179,7 +179,7 @@ fn a_failed_removal_that_cannot_reinstall_says_so() {
 #[test]
 fn ipv4_backend_preserves_saved_ipv6_without_evaluating_it() {
     let h = harness();
-    h.firewall.state.lock().ipv4_only = true;
+    h.firewall.set_ipv4_only(true);
     let saved = h
         .service
         .add_country_rule(&country("US", &["192.0.2.0/24", "2001:db8::/32"]))
@@ -199,7 +199,7 @@ fn ipv4_backend_preserves_saved_ipv6_without_evaluating_it() {
         Some(Verdict::Block)
     );
     assert_eq!(h.engine.read().evaluate("", "2001:db8::1", ""), None);
-    h.firewall.state.lock().ipv4_only = false;
+    h.firewall.set_ipv4_only(false);
     h.service.install_saved_rules().unwrap();
     assert_eq!(
         h.engine.read().evaluate("", "2001:db8::1", ""),

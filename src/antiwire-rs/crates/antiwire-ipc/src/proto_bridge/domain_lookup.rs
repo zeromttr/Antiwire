@@ -189,48 +189,23 @@ fn registration_to_proto(record: Registration, fetched_at: OffsetDateTime) -> Do
 #[cfg(test)]
 mod tests {
     use super::*;
-    use antiwire_lookup::Source;
+
     use time::macros::datetime;
 
     fn record() -> Registration {
         Registration {
-            domain: "example.com".to_owned(),
             queried: "www.example.com".to_owned(),
-            source: Source::Rdap,
-            registrar: Some("Example Registrar".to_owned()),
-            registrar_id: None,
-            statuses: vec!["client transfer prohibited".to_owned()],
-            nameservers: vec!["a.iana-servers.net".to_owned()],
-            registered_at: Some(datetime!(1995-08-14 04:00 UTC)),
-            expires_at: None,
-            updated_at: None,
-            registrant_name: None,
-            registrant_organization: None,
-            redacted: true,
-            dnssec: Some(true),
             ds_records: vec![antiwire_lookup::DsRecord {
                 key_tag: 370,
                 algorithm: 13,
                 digest_type: 2,
                 digest: "BE74".to_owned(),
             }],
-            nameserver_addresses: Vec::new(),
             handle: Some("2336799_DOMAIN_COM-VRSN".to_owned()),
-            unicode_name: None,
-            registrar_url: None,
-            registrar_country: None,
-            whois_server: None,
             abuse_email: Some("abuse@registrar.example".to_owned()),
-            abuse_phone: None,
-            abuse_url: None,
             registrant_country: Some("US".to_owned()),
-            registrant_region: None,
-            registrant_contact_url: None,
-            registrar_expires_at: None,
-            transferred_at: None,
-            database_updated_at: None,
             registry_source: Some("https://rdap.example/domain/example.com".to_owned()),
-            registrar_source: None,
+            ..antiwire_lookup::test_support::registration("example.com")
         }
     }
 

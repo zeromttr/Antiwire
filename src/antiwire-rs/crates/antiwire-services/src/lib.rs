@@ -55,3 +55,6 @@ where
 {
     tokio::task::spawn_blocking(work).await?.map_err(Into::into)
 }
+
+#[cfg(test)]
+mod test_support;

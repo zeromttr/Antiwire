@@ -39,6 +39,22 @@ mod tests {
     // methods, so the trait must be in scope.
     use antiwire_proto::antiwire_service_server::AntiwireService as _;
 
+    fn unclassified_ads(updated_at: time::OffsetDateTime) -> antiwire_store::DomainDecision {
+        antiwire_store::DomainDecision {
+            rating_advertising: 0.1,
+            rating_tracking: 0.1,
+            rating_telemetry: 0.1,
+            rating_analytics: 0.1,
+            rating_fraud: 0.1,
+            rating_cryptomining: 0.1,
+            rating_tunnel: 0.1,
+            verdict: String::new(),
+            top_category: String::new(),
+            first_seen: updated_at,
+            updated_at,
+            ..antiwire_store::test_support::test_decision("ads.example", 0.1)
+        }
+    }
     #[tokio::test]
     async fn alerts_round_trip_via_service() {
         let service = TestService::new();
@@ -171,26 +187,14 @@ mod tests {
             service
                 .store
                 .upsert_domain_decision(&antiwire_store::DomainDecision {
-                    domain: domain.to_owned(),
-                    model: "test".to_owned(),
                     rating_advertising: 0.97,
                     rating_tracking: 0.1,
-                    rating_telemetry: 0.0,
-                    rating_analytics: 0.0,
-                    rating_malicious: 0.0,
-                    rating_fraud: 0.0,
-                    rating_cryptomining: 0.0,
-                    rating_tunnel: 0.0,
                     verdict: verdict.to_owned(),
                     top_category: "advertising".to_owned(),
                     top_score: 0.97,
-                    rating_newly_registered: 0.0,
-                    rating_registry_hold: 0.0,
-                    rating_hidden_registrant: 0.0,
-                    rating_abusive_registrar: 0.0,
-                    scan_tier: "basic".to_owned(),
                     first_seen: updated_at,
                     updated_at,
+                    ..antiwire_store::test_support::test_decision(domain, 0.0)
                 })
                 .expect("save decision");
         }
@@ -274,28 +278,7 @@ mod tests {
         let updated_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         service
             .store
-            .upsert_domain_decision(&antiwire_store::DomainDecision {
-                domain: "ads.example".to_owned(),
-                model: "test".to_owned(),
-                rating_advertising: 0.1,
-                rating_tracking: 0.1,
-                rating_telemetry: 0.1,
-                rating_analytics: 0.1,
-                rating_malicious: 0.1,
-                rating_fraud: 0.1,
-                rating_cryptomining: 0.1,
-                rating_tunnel: 0.1,
-                verdict: String::new(),
-                top_category: String::new(),
-                top_score: 0.1,
-                rating_newly_registered: 0.0,
-                rating_registry_hold: 0.0,
-                rating_hidden_registrant: 0.0,
-                rating_abusive_registrar: 0.0,
-                scan_tier: "basic".to_owned(),
-                first_seen: updated_at,
-                updated_at,
-            })
+            .upsert_domain_decision(&unclassified_ads(updated_at))
             .expect("save decision");
         let unconfigured = service
             .refresh_ai_decision(Request::new(antiwire_proto::RefreshAiDecisionRequest {
@@ -327,28 +310,7 @@ mod tests {
         let updated_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         service
             .store
-            .upsert_domain_decision(&antiwire_store::DomainDecision {
-                domain: "ads.example".to_owned(),
-                model: "test".to_owned(),
-                rating_advertising: 0.1,
-                rating_tracking: 0.1,
-                rating_telemetry: 0.1,
-                rating_analytics: 0.1,
-                rating_malicious: 0.1,
-                rating_fraud: 0.1,
-                rating_cryptomining: 0.1,
-                rating_tunnel: 0.1,
-                verdict: String::new(),
-                top_category: String::new(),
-                top_score: 0.1,
-                rating_newly_registered: 0.0,
-                rating_registry_hold: 0.0,
-                rating_hidden_registrant: 0.0,
-                rating_abusive_registrar: 0.0,
-                scan_tier: "basic".to_owned(),
-                first_seen: updated_at,
-                updated_at,
-            })
+            .upsert_domain_decision(&unclassified_ads(updated_at))
             .expect("save decision");
         let unconfigured = service
             .advanced_ai_decision(Request::new(antiwire_proto::AdvancedAiDecisionRequest {

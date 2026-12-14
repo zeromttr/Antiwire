@@ -1,4 +1,6 @@
-use crate::{DomainDecision, DomainLookup};
+use crate::DomainDecision;
+#[cfg(test)]
+use crate::DomainLookup;
 use time::OffsetDateTime;
 
 pub fn test_decision(domain: &str, score: f64) -> DomainDecision {
@@ -27,7 +29,8 @@ pub fn test_decision(domain: &str, score: f64) -> DomainDecision {
     }
 }
 
-pub fn test_lookup(domain: &str) -> DomainLookup {
+#[cfg(test)]
+pub(crate) fn test_lookup(domain: &str) -> DomainLookup {
     DomainLookup {
         domain: domain.to_owned(),
         source: "rdap".to_owned(),
