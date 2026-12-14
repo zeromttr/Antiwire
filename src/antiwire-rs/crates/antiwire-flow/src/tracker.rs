@@ -86,6 +86,12 @@ pub struct ActiveApplication {
     pub newest_opened_at: OffsetDateTime,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(super) struct CachedGeo {
+    pub(super) country_code: String,
+    pub(super) isp: String,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveFlow {
     /// Tracker-assigned session id. One `ActiveFlow` owns exactly one value,
@@ -112,6 +118,9 @@ struct ActiveFlow {
     persisted_app_id: i32,
     /// Last `dst_domain` written for this active session.
     persisted_domain: String,
+    /// Cached `GeoIP` result for this flow's remote address so periodic flushes
+    /// do not repeat `MaxMind` lookups.
+    geo: Option<CachedGeo>,
     name_lookup: NameLookup,
     traffic_template: Option<Arc<antiwire_events::TrafficEvent>>,
     /// Per-socket identity, when a backend resolved one for this flow.

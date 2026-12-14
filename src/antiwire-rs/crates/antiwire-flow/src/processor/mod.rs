@@ -143,6 +143,16 @@ pub struct FlowProcessor {
     system_attributor: SystemAttributor,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct EnrichContext<'a> {
+    pub(crate) key: &'a FlowKey,
+    pub(crate) flow_pid: u32,
+    pub(crate) app_path: &'a str,
+    pub(crate) app_name: &'a str,
+    pub(crate) request: NameRequest,
+    pub(crate) geo_resolved: bool,
+}
+
 impl FlowProcessor {
     #[expect(
         clippy::too_many_arguments,
@@ -281,6 +291,7 @@ impl FlowProcessor {
     ///
     /// Returns what the lookup said of its answer, or `None` when the name
     /// was kept as written.
+    #[cfg(test)]
     pub(crate) fn enrich_connection_log(
         &self,
         key: &FlowKey,
@@ -290,6 +301,32 @@ impl FlowProcessor {
         request: NameRequest,
         log: &mut NewConnectionLog,
     ) -> Option<Naming> {
+        self.enrich_connection_log_with_geo(
+            EnrichContext {
+                key,
+                flow_pid,
+                app_path,
+                app_name,
+                request,
+                geo_resolved: false,
+            },
+            log,
+        )
+    }
+
+    pub(crate) fn enrich_connection_log_with_geo(
+        &self,
+        ctx: EnrichContext<'_>,
+        log: &mut NewConnectionLog,
+    ) -> Option<Naming> {
+        let EnrichContext {
+            key,
+            flow_pid,
+            app_path,
+            app_name,
+            request,
+            geo_resolved,
+        } = ctx;
         if log.app_id <= 0 {
             if app_path.is_empty() {
                 log.app_id = self.app_resolver.unknown_no_owner().0;
@@ -305,7 +342,8 @@ impl FlowProcessor {
             }
         };
 
-        if (log.country_code.is_empty() || log.isp.is_empty())
+        if !geo_resolved
+            && (log.country_code.is_empty() || log.isp.is_empty())
             && let Some(geo) = &self.geo
             && let Ok(result) = geo.load().lookup(key.remote_addr)
         {

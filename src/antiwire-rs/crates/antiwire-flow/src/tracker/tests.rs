@@ -4180,6 +4180,7 @@ fn active_flow() -> ActiveFlow {
         cookie: None,
         persisted_app_id: 0,
         persisted_domain: String::new(),
+        geo: None,
         name_lookup: NameLookup::default(),
         traffic_template: None,
         process_start_ts: None,
