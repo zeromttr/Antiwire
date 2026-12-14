@@ -143,7 +143,6 @@ mod tests {
         is_loopback_base, normalize_base_url, process_env, resolve_settings, API_KEY_ENV,
         BASE_URL_ENV, DEFAULT_BASE_URL, DEFAULT_MODEL, DEFAULT_MODEL_ENV, DEFAULT_TIMEOUT,
     };
-    use std::sync::Mutex;
     use std::time::Duration;
 
     #[test]
@@ -213,47 +212,36 @@ mod tests {
         assert!(error.to_string().contains("positive, finite"));
     }
 
+    /// Reads the variables in a child process started with them set, so no
+    /// test changes the environment the other tests in this process read.
     #[test]
-    #[allow(unsafe_code)]
     fn builder_reads_process_environment() {
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK.lock().expect("env lock");
-        let previous = [
-            (API_KEY_ENV, std::env::var(API_KEY_ENV).ok()),
-            (BASE_URL_ENV, std::env::var(BASE_URL_ENV).ok()),
-            (DEFAULT_MODEL_ENV, std::env::var(DEFAULT_MODEL_ENV).ok()),
-        ];
-        set_env(API_KEY_ENV, Some("env-key"));
-        set_env(BASE_URL_ENV, Some("https://env.example/root/"));
-        set_env(DEFAULT_MODEL_ENV, Some("env-model"));
-        let settings = resolve_settings(None, None, None, None, &process_env).expect("env");
-        for (key, value) in previous {
-            set_env(key, value.as_deref());
+        const CHILD: &str = "ANTIWIRE_TEST_AIBACKEND_ENV_CHILD";
+        // Distinct from a harness exit, so a filter that matched no test fails.
+        const CHILD_PASSED: i32 = 33;
+        if std::env::var_os(CHILD).is_some() {
+            let settings = resolve_settings(None, None, None, None, &process_env).expect("env");
+            assert_eq!(settings.api_key, "env-key");
+            assert_eq!(settings.base_url, "https://env.example/root");
+            assert_eq!(settings.model, "env-model");
+            std::process::exit(CHILD_PASSED);
         }
-        assert_eq!(settings.api_key, "env-key");
-        assert_eq!(settings.base_url, "https://env.example/root");
-        assert_eq!(settings.model, "env-model");
-    }
-
-    fn set_env(key: &str, value: Option<&str>) {
-        match value {
-            Some(value) => {
-                // SAFETY: `ENV_LOCK` is held, and these tests are the only
-                // writers of the TypeSafe variables in this process.
-                #[allow(unsafe_code)]
-                unsafe {
-                    std::env::set_var(key, value);
-                }
-            }
-            None => {
-                // SAFETY: `ENV_LOCK` is held, and these tests are the only
-                // writers of the TypeSafe variables in this process.
-                #[allow(unsafe_code)]
-                unsafe {
-                    std::env::remove_var(key);
-                }
-            }
-        }
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "config::tests::builder_reads_process_environment",
+            ])
+            .env(CHILD, "1")
+            .env(API_KEY_ENV, "env-key")
+            .env(BASE_URL_ENV, "https://env.example/root/")
+            .env(DEFAULT_MODEL_ENV, "env-model")
+            .status()
+            .expect("run the child test");
+        assert_eq!(
+            status.code(),
+            Some(CHILD_PASSED),
+            "child test failed: {status}"
+        );
     }
 
     /// The API key travels with every request, so plain HTTP is refused unless

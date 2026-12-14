@@ -18,11 +18,9 @@ pub(super) fn hosted_services(pid: u32) -> Option<String> {
     // SAFETY: no pointer arguments; the request is enumeration-only, and a failed or
     // invalid handle is rejected by the `ok()` and `is_invalid()` filters before use.
     // A valid handle is closed by `ServiceHandleGuard` on every return path.
-    let manager = unsafe {
-        OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE)
-            .ok()
-            .filter(|handle| !handle.is_invalid())
-    }?;
+    let manager = unsafe { OpenSCManagerW(None, None, SC_MANAGER_ENUMERATE_SERVICE) }
+        .ok()
+        .filter(|handle| !handle.is_invalid())?;
     let _manager = ServiceHandleGuard(manager);
 
     let mut bytes_needed = 0u32;
