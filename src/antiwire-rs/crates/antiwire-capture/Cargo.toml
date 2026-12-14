@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 antiwire-tuning = { workspace = true }
+etherparse = { workspace = true }
 thiserror = { workspace = true }
 libc = { workspace = true }
 libloading = { workspace = true }

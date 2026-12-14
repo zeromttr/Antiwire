@@ -10,6 +10,8 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use std::time::Duration;
 
+use crate::session::CaptureDevice;
+
 const PCAP_ERROR_BUFFER_SIZE: usize = 256;
 const PCAP_IF_LOOPBACK: u32 = 0x0000_0001;
 const PCAP_NETMASK_UNKNOWN: u32 = 0xffff_ffff;
@@ -120,14 +122,6 @@ struct PcapApi {
     capture_event: CaptureEvent,
 }
 
-#[derive(Debug, Clone)]
-pub struct NativeDevice {
-    pub name: String,
-    pub description: String,
-    pub addresses: Vec<String>,
-    pub loopback: bool,
-}
-
 #[derive(Debug)]
 pub struct NativePacket {
     pub timestamp_us: u64,
@@ -215,12 +209,32 @@ fn library_candidates() -> Vec<String> {
     }
 }
 
+/// # Safety
+///
+/// `T` must be the function pointer type of the C declaration of `name`, and the pointer
+/// must not be called after `library` is unloaded.
 unsafe fn load_symbol<T: Copy>(library: &Library, name: &[u8]) -> Result<T, String> {
-    // SAFETY: Every requested symbol uses the C ABI and signature published by libpcap.
-    // The owning Library is retained inside PcapApi for at least as long as these pointers.
+    // SAFETY: the caller guarantees that `T` matches the symbol and that the pointer does not
+    // outlive the library.
     unsafe { library.get::<T>(name) }
         .map(|symbol| *symbol)
         .map_err(|error| error.to_string())
+}
+
+/// Builds a [`PcapApi`] that owns `$library` and `$dependencies`, loading each field from the
+/// libpcap symbol named beside it. Must be expanded where `unsafe` calls are allowed, and
+/// returns early with the first symbol that fails to load.
+macro_rules! pcap_api {
+    ($library:ident, $dependencies:ident; $($(#[$attribute:meta])* $field:ident: $symbol:literal,)*) => {
+        PcapApi {
+            $(
+                $(#[$attribute])*
+                $field: load_symbol(&$library, concat!($symbol, "\0").as_bytes())?,
+            )*
+            _library: $library,
+            _dependency_libraries: $dependencies,
+        }
+    };
 }
 
 fn load_api() -> Result<Arc<PcapApi>, String> {
@@ -242,39 +256,35 @@ fn load_api() -> Result<Arc<PcapApi>, String> {
             }
         };
 
-        // SAFETY: The symbol types below mirror the corresponding libpcap declarations.
+        // SAFETY: each field's type mirrors the libpcap declaration of the symbol it loads,
+        // and PcapApi keeps the library loaded for as long as it holds the pointers.
         let loaded = unsafe {
             (|| -> Result<PcapApi, String> {
-                Ok(PcapApi {
-                    find_all_devices: load_symbol(&library, b"pcap_findalldevs\0")?,
-                    free_all_devices: load_symbol(&library, b"pcap_freealldevs\0")?,
-                    create_capture: load_symbol(&library, b"pcap_create\0")?,
-                    set_snap_length: load_symbol(&library, b"pcap_set_snaplen\0")?,
-                    set_promiscuous: load_symbol(&library, b"pcap_set_promisc\0")?,
-                    set_timeout: load_symbol(&library, b"pcap_set_timeout\0")?,
-                    set_buffer_size: load_symbol(&library, b"pcap_set_buffer_size\0")?,
-                    activate_capture: load_symbol(&library, b"pcap_activate\0")?,
-                    compile_filter: load_symbol(&library, b"pcap_compile\0")?,
-                    set_filter: load_symbol(&library, b"pcap_setfilter\0")?,
-                    free_filter: load_symbol(&library, b"pcap_freecode\0")?,
-                    next_packet: load_symbol(&library, b"pcap_next_ex\0")?,
-                    data_link: load_symbol(&library, b"pcap_datalink\0")?,
-                    capture_stats: load_symbol(&library, b"pcap_stats\0")?,
-                    capture_error: load_symbol(&library, b"pcap_geterr\0")?,
-                    close_capture: load_symbol(&library, b"pcap_close\0")?,
-                    set_nonblocking: load_symbol(&library, b"pcap_setnonblock\0")?,
+                Ok(pcap_api!(library, dependency_libraries;
+                    find_all_devices: "pcap_findalldevs",
+                    free_all_devices: "pcap_freealldevs",
+                    create_capture: "pcap_create",
+                    set_snap_length: "pcap_set_snaplen",
+                    set_promiscuous: "pcap_set_promisc",
+                    set_timeout: "pcap_set_timeout",
+                    set_buffer_size: "pcap_set_buffer_size",
+                    activate_capture: "pcap_activate",
+                    compile_filter: "pcap_compile",
+                    set_filter: "pcap_setfilter",
+                    free_filter: "pcap_freecode",
+                    next_packet: "pcap_next_ex",
+                    data_link: "pcap_datalink",
+                    capture_stats: "pcap_stats",
+                    capture_error: "pcap_geterr",
+                    close_capture: "pcap_close",
+                    set_nonblocking: "pcap_setnonblock",
                     #[cfg(not(windows))]
-                    selectable_descriptor: load_symbol(&library, b"pcap_get_selectable_fd\0")?,
+                    selectable_descriptor: "pcap_get_selectable_fd",
                     #[cfg(not(windows))]
-                    required_select_timeout: load_symbol(
-                        &library,
-                        b"pcap_get_required_select_timeout\0",
-                    )?,
+                    required_select_timeout: "pcap_get_required_select_timeout",
                     #[cfg(windows)]
-                    capture_event: load_symbol(&library, b"pcap_getevent\0")?,
-                    _library: library,
-                    _dependency_libraries: dependency_libraries,
-                })
+                    capture_event: "pcap_getevent",
+                ))
             })()
         };
         match loaded {
@@ -332,7 +342,8 @@ fn error_buffer_message(buffer: &[c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-pub fn discover_devices() -> Result<Vec<NativeDevice>, String> {
+/// The capture interfaces, or why libpcap or Npcap could not list them.
+pub fn discover_devices() -> Result<Vec<CaptureDevice>, String> {
     let api = api()?;
     let mut devices = ptr::null_mut();
     let mut error_buffer = [0 as c_char; PCAP_ERROR_BUFFER_SIZE];
@@ -360,7 +371,7 @@ pub fn discover_devices() -> Result<Vec<NativeDevice>, String> {
                     .to_string_lossy()
                     .into_owned()
             };
-            output.push(NativeDevice {
+            output.push(CaptureDevice {
                 name,
                 description,
                 // SAFETY: the address list belongs to this pcap device and remains live until
@@ -418,9 +429,42 @@ unsafe fn interface_addresses(mut address: *mut PcapAddress) -> Vec<String> {
     output
 }
 
-pub struct NativeCapture {
+/// A handle from `pcap_create`, closed with `pcap_close` exactly once, when dropped.
+struct RawCapture {
     api: Arc<PcapApi>,
     handle: NonNull<c_void>,
+}
+
+impl RawCapture {
+    fn as_ptr(&self) -> *mut c_void {
+        self.handle.as_ptr()
+    }
+
+    /// The handle's last error, from `pcap_geterr`.
+    fn error(&self) -> String {
+        // SAFETY: the handle is open, and pcap_geterr(3PCAP) returns a string the handle owns.
+        let error = unsafe { (self.api.capture_error)(self.as_ptr()) };
+        if error.is_null() {
+            "unknown libpcap error".to_owned()
+        } else {
+            // SAFETY: a non-null pcap_geterr result is NUL-terminated and lives as long as the
+            // handle; it is copied before any other call on the handle.
+            unsafe { CStr::from_ptr(error) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+}
+
+impl Drop for RawCapture {
+    fn drop(&mut self) {
+        // SAFETY: the guard owns the handle pcap_create returned, and nothing else closes it.
+        unsafe { (self.api.close_capture)(self.as_ptr()) };
+    }
+}
+
+pub struct NativeCapture {
+    capture: RawCapture,
     link_layer: u32,
     wait: PacketWait,
 }
@@ -444,13 +488,14 @@ struct PacketWait {
 }
 
 impl PacketWait {
-    /// Puts the active `handle` in nonblocking mode and finds what to wait on.
-    fn prepare(api: &PcapApi, handle: NonNull<c_void>, timeout_ms: u32) -> Result<Self, String> {
+    /// Puts the active `capture` in nonblocking mode and finds what to wait on.
+    fn prepare(capture: &RawCapture, timeout_ms: u32) -> Result<Self, String> {
         let mut error_buffer = [0 as c_char; PCAP_ERROR_BUFFER_SIZE];
         // SAFETY: handle is active, and the error buffer is PCAP_ERRBUF_SIZE (256) bytes, as
         // pcap_setnonblock(3PCAP) requires.
-        let result =
-            unsafe { (api.set_nonblocking)(handle.as_ptr(), 1, error_buffer.as_mut_ptr()) };
+        let result = unsafe {
+            (capture.api.set_nonblocking)(capture.as_ptr(), 1, error_buffer.as_mut_ptr())
+        };
         if result != 0 {
             return Err(format!(
                 "could not make the capture nonblocking: {}",
@@ -458,14 +503,14 @@ impl PacketWait {
             ));
         }
         let longest = Duration::from_millis(u64::from(timeout_ms.max(1)));
-        Self::platform(api, handle, longest)
+        Self::platform(capture, longest)
     }
 
     #[cfg(not(windows))]
-    fn platform(api: &PcapApi, handle: NonNull<c_void>, longest: Duration) -> Result<Self, String> {
+    fn platform(capture: &RawCapture, longest: Duration) -> Result<Self, String> {
         // SAFETY: handle is active; pcap_get_selectable_fd(3PCAP) returns a descriptor the
         // handle owns, or -1 when there is none.
-        let descriptor = unsafe { (api.selectable_descriptor)(handle.as_ptr()) };
+        let descriptor = unsafe { (capture.api.selectable_descriptor)(capture.as_ptr()) };
         if descriptor < 0 {
             return Err("the capture device has no descriptor to wait on".to_owned());
         }
@@ -474,7 +519,7 @@ impl PacketWait {
         // readable on its own.
         // SAFETY: handle is active; the result is null or points to a timeval the handle
         // owns, read here before any other call on the handle.
-        let required = unsafe { (api.required_select_timeout)(handle.as_ptr()).as_ref() };
+        let required = unsafe { (capture.api.required_select_timeout)(capture.as_ptr()).as_ref() };
         let longest = required.map_or(longest, |required| {
             let required = Duration::from_secs(u64::try_from(required.tv_sec).unwrap_or(0))
                 + Duration::from_micros(u64::try_from(required.tv_usec).unwrap_or(0));
@@ -487,9 +532,9 @@ impl PacketWait {
     }
 
     #[cfg(windows)]
-    fn platform(api: &PcapApi, handle: NonNull<c_void>, longest: Duration) -> Result<Self, String> {
+    fn platform(capture: &RawCapture, longest: Duration) -> Result<Self, String> {
         // SAFETY: handle is an active live capture; pcap_getevent returns the event it owns.
-        let event = unsafe { (api.capture_event)(handle.as_ptr()) };
+        let event = unsafe { (capture.api.capture_event)(capture.as_ptr()) };
         if event.is_null() {
             return Err("the capture device has no event to wait on".to_owned());
         }
@@ -558,59 +603,40 @@ impl NativeCapture {
         let handle =
             unsafe { (api.create_capture)(device_name.as_ptr(), error_buffer.as_mut_ptr()) };
         let handle = NonNull::new(handle).ok_or_else(|| error_buffer_message(&error_buffer))?;
+        let capture = RawCapture { api, handle };
 
         let configure = |function: SetInteger, value: c_int, setting: &str| {
-            // SAFETY: handle is an inactive pcap handle owned by this function.
-            let result = unsafe { function(handle.as_ptr(), value) };
+            // SAFETY: the handle is open and not yet activated, as the setters require.
+            let result = unsafe { function(capture.as_ptr(), value) };
             if result == 0 {
                 Ok(())
             } else {
                 Err(format!("failed to configure {setting}: error {result}"))
             }
         };
-
-        let configuration_result = configure(
+        let api = &capture.api;
+        configure(
             api.set_snap_length,
             c_int::try_from(snap_length).unwrap_or(c_int::MAX),
             "snapshot length",
-        )
-        .and_then(|()| {
-            configure(
-                api.set_promiscuous,
-                i32::from(promiscuous),
-                "promiscuous mode",
-            )
-        })
-        .and_then(|()| {
-            configure(
-                api.set_timeout,
-                c_int::try_from(timeout_ms).unwrap_or(c_int::MAX),
-                "read timeout",
-            )
-        })
-        .and_then(|()| configure(api.set_buffer_size, 4 * 1024 * 1024, "capture buffer"));
-        if let Err(error) = configuration_result {
-            // SAFETY: handle is owned here and has not yet been activated.
-            unsafe { (api.close_capture)(handle.as_ptr()) };
-            return Err(error.into());
-        }
+        )?;
+        configure(
+            api.set_promiscuous,
+            i32::from(promiscuous),
+            "promiscuous mode",
+        )?;
+        configure(
+            api.set_timeout,
+            c_int::try_from(timeout_ms).unwrap_or(c_int::MAX),
+            "read timeout",
+        )?;
+        configure(api.set_buffer_size, 4 * 1024 * 1024, "capture buffer")?;
 
-        // SAFETY: handle is fully configured and owned by this function.
-        let activation = unsafe { (api.activate_capture)(handle.as_ptr()) };
-        if activation < 0 {
-            let error = capture_error(&api, handle);
-            // SAFETY: handle is owned here and closed exactly once on failure.
-            unsafe { (api.close_capture)(handle.as_ptr()) };
-            return Err(error.into());
+        // SAFETY: the handle is open and fully configured.
+        if unsafe { (api.activate_capture)(capture.as_ptr()) } < 0 {
+            return Err(capture.error().into());
         }
-        let wait = match PacketWait::prepare(&api, handle, timeout_ms) {
-            Ok(wait) => wait,
-            Err(error) => {
-                // SAFETY: handle is owned here and closed exactly once on failure.
-                unsafe { (api.close_capture)(handle.as_ptr()) };
-                return Err(error.into());
-            }
-        };
+        let wait = PacketWait::prepare(&capture, timeout_ms)?;
 
         if let Some(filter) = filter.as_ref() {
             let mut program = BpfProgram {
@@ -620,7 +646,7 @@ impl NativeCapture {
             // SAFETY: handle is active; program points to writable storage; filter is valid C text.
             let compile_result = unsafe {
                 (api.compile_filter)(
-                    handle.as_ptr(),
+                    capture.as_ptr(),
                     &raw mut program,
                     filter.as_ptr(),
                     1,
@@ -628,34 +654,24 @@ impl NativeCapture {
                 )
             };
             if compile_result != 0 {
-                let error = capture_error(&api, handle);
-                // SAFETY: handle is owned here and no compiled program was produced.
-                unsafe { (api.close_capture)(handle.as_ptr()) };
-                return Err(OpenError::InvalidFilter(error));
+                return Err(OpenError::InvalidFilter(capture.error()));
             }
             // SAFETY: program was initialized by pcap_compile for this active handle.
-            let set_result = unsafe { (api.set_filter)(handle.as_ptr(), &raw mut program) };
+            let set_result = unsafe { (api.set_filter)(capture.as_ptr(), &raw mut program) };
             // SAFETY: pcap_compile succeeded, so the program must be released exactly once.
             unsafe { (api.free_filter)(&raw mut program) };
             if set_result != 0 {
-                let error = capture_error(&api, handle);
-                // SAFETY: handle is owned here and closed exactly once on failure.
-                unsafe { (api.close_capture)(handle.as_ptr()) };
-                return Err(format!("could not apply capture filter: {error}").into());
+                return Err(format!("could not apply capture filter: {}", capture.error()).into());
             }
         }
 
         // SAFETY: handle is active and valid for pcap_datalink.
-        let link_layer = unsafe { (api.data_link)(handle.as_ptr()) };
+        let link_layer = unsafe { (api.data_link)(capture.as_ptr()) };
         if link_layer < 0 {
-            let error = capture_error(&api, handle);
-            // SAFETY: handle is owned here and closed exactly once on failure.
-            unsafe { (api.close_capture)(handle.as_ptr()) };
-            return Err(format!("could not read capture link type: {error}").into());
+            return Err(format!("could not read capture link type: {}", capture.error()).into());
         }
         Ok(Self {
-            api,
-            handle,
+            capture,
             link_layer: u32::try_from(link_layer).unwrap_or_default(),
             wait,
         })
@@ -670,8 +686,9 @@ impl NativeCapture {
         let mut header = ptr::null_mut();
         let mut data = ptr::null();
         // SAFETY: handle is active and header/data point to writable pointer storage.
-        let result =
-            unsafe { (self.api.next_packet)(self.handle.as_ptr(), &raw mut header, &raw mut data) };
+        let result = unsafe {
+            (self.capture.api.next_packet)(self.capture.as_ptr(), &raw mut header, &raw mut data)
+        };
         match result {
             result if result > 0 => {
                 let header = NonNull::new(header)
@@ -698,42 +715,23 @@ impl NativeCapture {
                 Ok(NextPacketResult::Timeout)
             }
             -2 => Ok(NextPacketResult::Timeout),
-            _ => Err(capture_error(&self.api, self.handle)),
+            _ => Err(self.capture.error()),
         }
     }
 
     pub fn statistics(&self) -> Result<NativeStatistics, String> {
         let mut statistics = PcapStatistics::default();
         // SAFETY: handle is active and statistics points to writable storage of sufficient size.
-        let result = unsafe { (self.api.capture_stats)(self.handle.as_ptr(), &raw mut statistics) };
+        let result =
+            unsafe { (self.capture.api.capture_stats)(self.capture.as_ptr(), &raw mut statistics) };
         if result == 0 {
             Ok(NativeStatistics {
                 dropped: u64::from(statistics.dropped),
                 interface_dropped: u64::from(statistics.interface_dropped),
             })
         } else {
-            Err(capture_error(&self.api, self.handle))
+            Err(self.capture.error())
         }
-    }
-}
-
-impl Drop for NativeCapture {
-    fn drop(&mut self) {
-        // SAFETY: NativeCapture exclusively owns this active handle and closes it once.
-        unsafe { (self.api.close_capture)(self.handle.as_ptr()) };
-    }
-}
-
-fn capture_error(api: &PcapApi, handle: NonNull<c_void>) -> String {
-    // SAFETY: handle is a live pcap handle and pcap_geterr returns an internal C string.
-    let error = unsafe { (api.capture_error)(handle.as_ptr()) };
-    if error.is_null() {
-        "unknown libpcap error".to_owned()
-    } else {
-        // SAFETY: non-null pcap_geterr results are NUL-terminated for the handle lifetime.
-        unsafe { CStr::from_ptr(error) }
-            .to_string_lossy()
-            .into_owned()
     }
 }
 
