@@ -1,22 +1,28 @@
 //! Embedded `SQLite` connection wrapper (libSQL/Turso-compatible file format).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 #[cfg(test)]
 use rusqlite::StatementStatus;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction};
 
 use crate::error::{Result, StoreError};
 
+/// Number of read-only WAL connections kept open for concurrent readers.
+const READER_POOL_SIZE: usize = 4;
+
 /// Embedded `SQLite` database handle using the libSQL-compatible on-disk format.
 pub(crate) struct Db {
     conn: Mutex<Connection>,
-    // WAL readers see committed data without waiting for the writer's batch.
-    // Private in-memory databases must continue using their single connection.
-    reader: Option<Mutex<Connection>>,
+    // WAL readers see committed data without waiting for the writer's batch or
+    // serializing short lookups behind a slow UI pagination query. Private
+    // in-memory databases continue using their single connection.
+    readers: Vec<Mutex<Connection>>,
+    next_reader: AtomicUsize,
 }
 
 impl Db {
@@ -41,18 +47,23 @@ impl Db {
              PRAGMA synchronous = NORMAL;",
         )?;
 
-        let reader = if path == Path::new(":memory:") || path.as_os_str().is_empty() {
-            None
+        let readers = if path == Path::new(":memory:") || path.as_os_str().is_empty() {
+            Vec::new()
         } else {
-            let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            reader.execute_batch("PRAGMA query_only = ON;")?;
-            reader.set_prepared_statement_cache_capacity(128);
-            Some(Mutex::new(reader))
+            let mut pool = Vec::with_capacity(READER_POOL_SIZE);
+            for _ in 0..READER_POOL_SIZE {
+                let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                reader.execute_batch("PRAGMA query_only = ON;")?;
+                reader.set_prepared_statement_cache_capacity(128);
+                pool.push(Mutex::new(reader));
+            }
+            pool
         };
         conn.set_prepared_statement_cache_capacity(128);
         Ok(Self {
             conn: Mutex::new(conn),
-            reader,
+            readers,
+            next_reader: AtomicUsize::new(0),
         })
     }
 
@@ -61,8 +72,23 @@ impl Db {
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         Ok(Self {
             conn: Mutex::new(conn),
-            reader: None,
+            readers: Vec::new(),
+            next_reader: AtomicUsize::new(0),
         })
+    }
+
+    fn lock_reader(&self) -> MutexGuard<'_, Connection> {
+        if self.readers.is_empty() {
+            return self.conn.lock();
+        }
+        let start = self.next_reader.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        for offset in 0..self.readers.len() {
+            let index = (start + offset) % self.readers.len();
+            if let Some(guard) = self.readers[index].try_lock() {
+                return guard;
+            }
+        }
+        self.readers[start].lock()
     }
 
     pub(crate) fn execute_batch(&self, sql: &str) -> Result<()> {
@@ -137,7 +163,7 @@ impl Db {
         P: rusqlite::Params,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let conn = self.reader.as_ref().unwrap_or(&self.conn).lock();
+        let conn = self.lock_reader();
         let mut statement = conn.prepare_cached(sql)?;
         statement.query_row(params, map).map_err(StoreError::from)
     }
@@ -147,7 +173,7 @@ impl Db {
         P: rusqlite::Params,
         F: FnOnce(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let conn = self.reader.as_ref().unwrap_or(&self.conn).lock();
+        let conn = self.lock_reader();
         let mut statement = conn.prepare_cached(sql)?;
         statement
             .query_row(params, map)
@@ -160,7 +186,7 @@ impl Db {
         P: rusqlite::Params,
         F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
     {
-        let conn = self.reader.as_ref().unwrap_or(&self.conn).lock();
+        let conn = self.lock_reader();
         let mut stmt = conn.prepare_cached(sql)?;
         let rows = stmt.query_map(params, map)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -179,7 +205,7 @@ impl Db {
     where
         F: FnOnce(&Transaction<'_>) -> Result<T>,
     {
-        let conn = self.reader.as_ref().unwrap_or(&self.conn).lock();
+        let conn = self.lock_reader();
         let tx = conn.unchecked_transaction()?;
         let value = read(&tx)?;
         tx.commit()?;
