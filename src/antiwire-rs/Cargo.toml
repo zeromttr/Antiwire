@@ -131,6 +131,7 @@ hickory-resolver = { version = "0.26.4", default-features = false, features = [
 ] }
 hickory-proto = { version = "0.26.4", default-features = false, features = ["std"] }
 ipnet = "2.11"
+junction = { version = "2.1", default-features = false }
 prefix-trie = { version = "0.10.2", default-features = false, features = ["ipnet"] }
 psl = "2"
 aes-gcm = "0.10"
