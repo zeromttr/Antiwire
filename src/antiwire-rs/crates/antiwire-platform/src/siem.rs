@@ -1102,10 +1102,7 @@ fn open_export_at(base: &Path, relative: &Path) -> io::Result<File> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(current.join(relative.file_name().ok_or_else(invalid_export)?))?;
     let meta = file.metadata()?;
-    if !meta.is_file()
-        || is_link(&meta)
-        || winapi_util::file::information(&file)?.number_of_links() != 1
-    {
+    if !meta.is_file() || !antiwire_secrets::is_single_link_file(&file)? {
         return Err(invalid_export());
     }
     Ok(file)

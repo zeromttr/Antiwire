@@ -429,7 +429,6 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
- "winapi-util",
  "windows 0.62.2",
 ]
 

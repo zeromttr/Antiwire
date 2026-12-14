@@ -29,4 +29,4 @@ pub use secret::SecretBytes;
 pub use unix::UnixSecureFileKeyProvider;
 
 #[cfg(windows)]
-pub use windows::WindowsDpapiKeyProvider;
+pub use windows::{WindowsDpapiKeyProvider, is_single_link_file};
