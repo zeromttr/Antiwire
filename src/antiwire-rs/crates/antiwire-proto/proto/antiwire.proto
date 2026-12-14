@@ -2,8 +2,6 @@ syntax = "proto3";
 
 package antiwire;
 
-option csharp_namespace = "Antiwire.Shared.Protos";
-
 service AntiwireService {
   // Query general system statistics
   rpc GetStats (Empty) returns (StatsResponse);
@@ -72,7 +70,7 @@ service AntiwireService {
   rpc ClearAlerts (Empty) returns (ActionResponse);
 
   // Packet capture is entirely on-demand. Listing devices does not open them;
-  // StartCapture is the only call that starts SharpPcap.
+  // StartCapture is the only call that opens one.
   rpc ListCaptureDevices (Empty) returns (CaptureDevicesResponse);
   rpc StartCapture (StartCaptureRequest) returns (CaptureSessionResponse);
   rpc StopCapture (CaptureControl) returns (ActionResponse);
