@@ -20,18 +20,16 @@ use antiwire_policy::PolicyEngine;
 use crate::query_engine::QueryEngine;
 
 /// Reason a flush was triggered, for logging.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 enum FlushReason {
     NetworkChanged,
     ResumedFromSuspend,
 }
 
 impl FlushReason {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::NetworkChanged => "network_changed",
-            Self::ResumedFromSuspend => "resumed_from_suspend",
-        }
+    fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 

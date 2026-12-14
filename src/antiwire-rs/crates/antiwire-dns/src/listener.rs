@@ -119,18 +119,16 @@ struct BoundStack {
 }
 
 /// The transport a listener serves, and so the one a query arrived over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
 pub(crate) enum Transport {
     Udp,
     Tcp,
 }
 
 impl Transport {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Udp => "udp",
-            Self::Tcp => "tcp",
-        }
+    pub(crate) fn as_str(self) -> &'static str {
+        self.into()
     }
 
     fn bind(self, addr: SocketAddr) -> Result<BoundSocket> {

@@ -94,6 +94,8 @@ bytes = "1.9"
 smallvec = { version = "1.15", features = ["const_generics"] }
 smol_str = "0.3"
 bitflags = "2"
+# Pinned to the version nftables already brings in, so the lock keeps one.
+strum = { version = "=0.27.2", features = ["derive"] }
 moka = { version = "0.12" }
 time = { version = "0.3.47", features = ["serde", "formatting", "parsing"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "stream"] }

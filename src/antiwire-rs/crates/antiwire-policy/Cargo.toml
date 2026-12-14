@@ -21,6 +21,7 @@ xorf = { workspace = true }
 url = { workspace = true }
 data-encoding = { workspace = true }
 ipnet = { workspace = true }
+strum = { workspace = true }
 lru = { workspace = true }
 hashbrown = { workspace = true }
 prefix-trie = { workspace = true }
