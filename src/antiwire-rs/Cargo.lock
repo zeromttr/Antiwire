@@ -526,7 +526,7 @@ dependencies = [
  "cbc",
  "data-encoding",
  "getrandom 0.4.3",
- "lru",
+ "moka",
  "parking_lot",
  "ring",
  "rusqlite",

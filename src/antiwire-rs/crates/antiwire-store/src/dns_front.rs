@@ -15,17 +15,17 @@
 //!
 //! Store serializes SQLite fills, writes and purges with `dns_write_lock`.
 
-use lru::LruCache;
 use std::net::IpAddr;
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use antiwire_tuning::{
     DNS_INFERENCE_CLOCK_SKEW_TOLERANCE, DNS_INFERENCE_FRONT_CACHE_CAP,
     DNS_INFERENCE_FRONT_NEGATIVE_TTL, DNS_INFERENCE_FRONT_POSITIVE_TTL, DNS_INFERENCE_MAX_AGE,
 };
-use parking_lot::Mutex;
+use moka::ops::compute::Op;
+use moka::policy::{EvictionPolicy, Expiry};
+use moka::sync::Cache;
 use time::OffsetDateTime;
 
 /// Whether a persistent IP→domain mapping may back flow inference: its age
@@ -74,21 +74,49 @@ struct FrontEntry {
     domain: Option<String>,
     /// Original observation timestamp (positive) or miss time (negative).
     observed_at: OffsetDateTime,
-    cached_at: Instant,
+}
+
+struct FrontExpiry;
+
+impl Expiry<IpAddr, FrontEntry> for FrontExpiry {
+    fn expire_after_create(&self, _: &IpAddr, entry: &FrontEntry, _: Instant) -> Option<Duration> {
+        Some(if entry.domain.is_some() {
+            DNS_INFERENCE_FRONT_POSITIVE_TTL
+        } else {
+            DNS_INFERENCE_FRONT_NEGATIVE_TTL
+        })
+    }
+
+    fn expire_after_update(
+        &self,
+        ip: &IpAddr,
+        entry: &FrontEntry,
+        updated_at: Instant,
+        _: Option<Duration>,
+    ) -> Option<Duration> {
+        self.expire_after_create(ip, entry, updated_at)
+    }
 }
 
 pub(crate) struct DnsFrontCache {
-    state: Mutex<LruCache<IpAddr, FrontEntry>>,
+    cache: Cache<IpAddr, FrontEntry>,
     hits: AtomicU64,
     sqlite_reads: AtomicU64,
 }
 
 impl DnsFrontCache {
     pub(crate) fn new() -> Self {
+        Self::with_capacity(u64::try_from(DNS_INFERENCE_FRONT_CACHE_CAP).unwrap())
+    }
+
+    fn with_capacity(capacity: u64) -> Self {
         Self {
-            state: Mutex::new(LruCache::new(
-                NonZeroUsize::new(usize::try_from(DNS_INFERENCE_FRONT_CACHE_CAP).unwrap()).unwrap(),
-            )),
+            cache: Cache::builder()
+                .max_capacity(capacity)
+                .eviction_policy(EvictionPolicy::lru())
+                .expire_after(FrontExpiry)
+                .support_invalidation_closures()
+                .build(),
             hits: AtomicU64::new(0),
             sqlite_reads: AtomicU64::new(0),
         }
@@ -97,22 +125,19 @@ impl DnsFrontCache {
     /// Probes the cache. Hits count both served positives and served negatives;
     /// anything else is a miss and the caller must read SQLite.
     pub(crate) fn lookup(&self, ip: &IpAddr, now: OffsetDateTime) -> FrontLookup {
-        let mut state = self.state.lock();
-        let Some(entry) = state.get(ip) else {
+        let Some(entry) = self.cache.get(ip) else {
             return FrontLookup::Miss;
         };
-        let resident = entry.cached_at.elapsed() <= residency_ttl(entry.domain.is_some());
-        let eligible = entry.domain.as_ref().is_none_or(|domain| {
-            !domain.is_empty() && dns_inference_eligible(entry.observed_at, now)
-        });
-        if !resident || !eligible {
-            state.pop(ip);
+        if entry.domain.as_ref().is_some_and(String::is_empty)
+            || !dns_inference_eligible(entry.observed_at, now)
+        {
+            self.cache.invalidate(ip);
             return FrontLookup::Miss;
         }
         self.hits.fetch_add(1, Ordering::Relaxed);
-        match &entry.domain {
+        match entry.domain {
             Some(domain) => FrontLookup::Positive {
-                domain: domain.clone(),
+                domain,
                 observed_at: entry.observed_at,
             },
             None => FrontLookup::Negative,
@@ -133,12 +158,11 @@ impl DnsFrontCache {
             }
             Some(_) => {}
             None => {
-                self.state.lock().put(
+                self.cache.insert(
                     *ip,
                     FrontEntry {
                         domain: None,
                         observed_at: now,
-                        cached_at: Instant::now(),
                     },
                 );
             }
@@ -146,28 +170,26 @@ impl DnsFrontCache {
     }
 
     pub(crate) fn apply_write(&self, ip: &IpAddr, domain: &str, observed_at: OffsetDateTime) {
-        let mut entries = self.state.lock();
-        if entries
-            .peek(ip)
-            .is_some_and(|entry| entry.domain.is_some() && entry.observed_at > observed_at)
-        {
-            return;
-        }
-        entries.put(
-            *ip,
-            FrontEntry {
+        self.cache.entry(*ip).and_compute_with(|current| {
+            if current.is_some_and(|entry| {
+                let previous = entry.value();
+                previous.domain.is_some() && previous.observed_at > observed_at
+            }) {
+                return Op::Nop;
+            }
+            Op::Put(FrontEntry {
                 domain: Some(domain.to_owned()),
                 observed_at,
-                cached_at: Instant::now(),
-            },
-        );
+            })
+        });
     }
 
     /// Removes resident entries whose mapping predates `cutoff`, keeping the
     /// front cache consistent with retention purges of the underlying table.
     pub(crate) fn purge_older_than(&self, cutoff: OffsetDateTime) {
-        let mut state = self.state.lock();
-        state.retain(|_, entry| entry.observed_at >= cutoff);
+        self.cache
+            .invalidate_entries_if(move |_, entry| entry.observed_at < cutoff)
+            .expect("invalidation closures are enabled");
     }
 
     #[cfg(test)]
@@ -181,16 +203,9 @@ impl DnsFrontCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.state.lock().len()
-    }
-}
-
-fn residency_ttl(positive: bool) -> std::time::Duration {
-    if positive {
-        DNS_INFERENCE_FRONT_POSITIVE_TTL
-    } else {
-        DNS_INFERENCE_FRONT_NEGATIVE_TTL
+    pub(crate) fn len(&self) -> u64 {
+        self.cache.run_pending_tasks();
+        self.cache.entry_count()
     }
 }
 
@@ -285,17 +300,20 @@ mod tests {
 
     #[test]
     fn evicts_least_recently_used_mapping() {
-        let cache = DnsFrontCache::new();
-        cache.state.lock().resize(NonZeroUsize::new(2).unwrap());
+        let cache = DnsFrontCache::with_capacity(2);
         let now = OffsetDateTime::now_utc();
         for i in 1..=2 {
             cache.apply_write(&ip(i), "recent.test", now);
         }
+        cache.cache.run_pending_tasks();
         cache.lookup(&ip(1), now);
+        cache.cache.run_pending_tasks();
         cache.apply_write(&ip(3), "third.test", now);
+        cache.cache.run_pending_tasks();
         assert_eq!(cache.lookup(&ip(2), now), FrontLookup::Miss);
         assert_ne!(cache.lookup(&ip(1), now), FrontLookup::Miss);
         cache.purge_older_than(now + time::Duration::SECOND);
+        assert_eq!(cache.lookup(&ip(1), now), FrontLookup::Miss);
         assert_eq!(cache.len(), 0);
     }
 

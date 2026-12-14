@@ -1,12 +1,12 @@
 //! Persisted `TypeSafe` ratings and the applied decision, one row per domain.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lru::LruCache;
-use parking_lot::Mutex;
+use antiwire_tuning::{DNS_AI_DECISION_CACHE_CAP, DNS_AI_DECISION_CACHE_TTL};
+use moka::policy::EvictionPolicy;
+use moka::sync::Cache;
 use rusqlite::{Connection, OptionalExtension, Row};
 use time::OffsetDateTime;
 
@@ -199,6 +199,7 @@ impl DomainDecisionVerdictFilter {
     }
 }
 
+#[derive(Clone)]
 struct CacheEntry {
     decision: DomainDecision,
     cached_at: Instant,
@@ -209,7 +210,7 @@ struct CacheEntry {
 pub enum ResidentDecision<T = DomainDecision> {
     /// The saved decision.
     Saved(T),
-    /// SQLite was read within [`antiwire_tuning::DNS_AI_DECISION_CACHE_TTL`]
+    /// SQLite was read within [`DNS_AI_DECISION_CACHE_TTL`]
     /// and has no decision for the domain.
     NotSaved,
     /// Not in memory. Only [`crate::Store::get_domain_decision`] can tell.
@@ -245,7 +246,7 @@ impl<T> Resident<T> {
     /// `decision` as read at `read_at`, or [`Self::UNKNOWN`] once that is
     /// too long ago to rely on.
     fn aged(read_at: Instant, decision: impl FnOnce() -> ResidentDecision<T>) -> Self {
-        let ttl = antiwire_tuning::DNS_AI_DECISION_CACHE_TTL;
+        let ttl = DNS_AI_DECISION_CACHE_TTL;
         let age = read_at.elapsed();
         if age >= ttl {
             return Self::UNKNOWN;
@@ -257,54 +258,40 @@ impl<T> Resident<T> {
     }
 }
 
-/// Saved decisions, and the domains a read found none for. The write lock in
-/// Store serializes fills with commits; the cache lock itself is never held
-/// during SQLite I/O.
+/// Store serializes fills with commits. Readers check saved decisions first.
 pub(crate) struct DecisionCache {
-    entries: Mutex<Residents>,
-    /// Domains deleted in this process, so an older in-flight save cannot recreate them.
-    deleted_at: Mutex<HashMap<String, Instant>>,
-}
-
-/// Both halves under one lock, so a domain is never in both at once.
-struct Residents {
-    saved: LruCache<String, CacheEntry>,
-    /// Domains SQLite had no decision for, by when it was read. Kept apart
-    /// from `saved` so a run of never-classified names cannot evict the
-    /// decisions that are enforced from memory.
-    not_saved: LruCache<String, Instant>,
+    saved: Cache<String, Arc<CacheEntry>>,
+    /// A burst of never-classified names must not evict saved decisions.
+    not_saved: Cache<String, Instant>,
+    /// Recent deletions suppress older in-flight saves.
+    deleted_at: Cache<String, Instant>,
 }
 
 impl DecisionCache {
     pub(crate) fn new() -> Self {
-        let capacity = NonZeroUsize::new(antiwire_tuning::DNS_AI_DECISION_CACHE_CAP)
-            .expect("AI decision cache capacity must be nonzero");
+        fn bounded<V: Clone + Send + Sync + 'static>(ttl: Duration) -> Cache<String, V> {
+            Cache::builder()
+                .max_capacity(DNS_AI_DECISION_CACHE_CAP as u64)
+                .eviction_policy(EvictionPolicy::lru())
+                .time_to_live(ttl)
+                .build()
+        }
+
         Self {
-            entries: Mutex::new(Residents {
-                saved: LruCache::new(capacity),
-                not_saved: LruCache::new(capacity),
-            }),
-            deleted_at: Mutex::new(HashMap::new()),
+            saved: bounded(DNS_AI_DECISION_CACHE_TTL),
+            not_saved: bounded(DNS_AI_DECISION_CACHE_TTL),
+            deleted_at: bounded(DECISION_DELETE_GUARD),
         }
     }
 
     fn mark_deleted(&self, domain: &str) {
-        let mut deleted = self.deleted_at.lock();
-        let now = Instant::now();
-        deleted.retain(|_, at| now.saturating_duration_since(*at) < DECISION_DELETE_GUARD);
-        deleted.insert(domain.to_owned(), now);
+        self.deleted_at.insert(domain.to_owned(), Instant::now());
     }
 
     fn deleted_after(&self, domain: &str, fence: DeletionFence) -> bool {
-        let mut deleted = self.deleted_at.lock();
-        let Some(at) = deleted.get(domain).copied() else {
-            return false;
-        };
-        if at.elapsed() >= DECISION_DELETE_GUARD {
-            deleted.remove(domain);
-            return false;
-        }
-        at > fence.0
+        self.deleted_at
+            .get(domain)
+            .is_some_and(|at| at > fence.0 && at.elapsed() < DECISION_DELETE_GUARD)
     }
 
     fn resident(&self, domain: &str) -> Resident {
@@ -312,61 +299,57 @@ impl DecisionCache {
     }
 
     fn project<T>(&self, domain: &str, read: impl FnOnce(&DomainDecision) -> T) -> Resident<T> {
-        let mut entries = self.entries.lock();
-        let resident = if let Some(entry) = entries.saved.get(domain) {
+        if let Some(entry) = self.saved.get(domain) {
             Resident::aged(entry.cached_at, || {
                 ResidentDecision::Saved(read(&entry.decision))
             })
-        } else if let Some(read_at) = entries.not_saved.get(domain) {
-            Resident::aged(*read_at, || ResidentDecision::NotSaved)
+        } else if let Some(read_at) = self.not_saved.get(domain) {
+            Resident::aged(read_at, || ResidentDecision::NotSaved)
         } else {
-            return Resident::UNKNOWN;
-        };
-        if matches!(resident.decision, ResidentDecision::Unknown) {
-            entries.saved.pop(domain);
-            entries.not_saved.pop(domain);
+            Resident::UNKNOWN
         }
-        resident
     }
 
     fn insert(&self, decision: DomainDecision) {
-        let mut entries = self.entries.lock();
-        entries.not_saved.pop(&decision.domain);
-        entries.saved.put(
-            decision.domain.clone(),
-            CacheEntry {
-                decision,
-                cached_at: Instant::now(),
-            },
-        );
+        let entry = Arc::new(CacheEntry {
+            decision,
+            cached_at: Instant::now(),
+        });
+        let domain = &entry.decision.domain;
+        self.saved.insert(domain.clone(), Arc::clone(&entry));
+        self.not_saved.invalidate(domain);
     }
 
     /// Records that SQLite, read just now, has no decision for `domain`.
     fn insert_not_saved(&self, domain: &str) {
-        let mut entries = self.entries.lock();
-        entries.saved.pop(domain);
-        entries.not_saved.put(domain.to_owned(), Instant::now());
+        self.saved.invalidate(domain);
+        self.not_saved.insert(domain.to_owned(), Instant::now());
     }
 
     /// Forgets everything about `domain`, so the next read asks SQLite.
     fn remove(&self, domain: &str) {
-        let mut entries = self.entries.lock();
-        entries.saved.pop(domain);
-        entries.not_saved.pop(domain);
+        self.saved.invalidate(domain);
+        self.not_saved.invalidate(domain);
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        self.saved.invalidate_all();
+        self.not_saved.invalidate_all();
     }
 
     /// Updates the verdict fields of a resident entry. A miss leaves the cache
     /// empty so the next read fills it from the row just written.
     fn revise_outcome(&self, domain: &str, verdict: &str, top_category: &str, top_score: f64) {
-        let mut entries = self.entries.lock();
-        // The row exists: it was just updated.
-        entries.not_saved.pop(domain);
-        let Some(entry) = entries.saved.get_mut(domain) else {
+        self.not_saved.invalidate(domain);
+        let Some(mut entry) = self.saved.get(domain) else {
             return;
         };
-        verdict.clone_into(&mut entry.decision.verdict);
-        top_category.clone_into(&mut entry.decision.top_category);
-        entry.decision.top_score = top_score;
+        let decision = &mut Arc::make_mut(&mut entry).decision;
+        verdict.clone_into(&mut decision.verdict);
+        top_category.clone_into(&mut decision.top_category);
+        decision.top_score = top_score;
+        self.saved.insert(domain.to_owned(), entry);
     }
 }
 
@@ -487,8 +470,6 @@ impl crate::store::Store {
     }
 
     /// Copy selected fields for an already normalized key without cloning the row.
-    /// The projection runs under the cache lock and must not block or call back
-    /// into the store.
     #[must_use]
     pub fn project_normalized_decision<T>(
         &self,
@@ -502,7 +483,7 @@ impl crate::store::Store {
     /// touching SQLite: the decision, that a recent read found none, or
     /// nothing. Every write in this process replaces what is remembered, so
     /// only another process's write can be missed, and for no longer than
-    /// [`antiwire_tuning::DNS_AI_DECISION_CACHE_TTL`].
+    /// [`DNS_AI_DECISION_CACHE_TTL`].
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn resident_domain_decision(&self, domain: &str) -> Resident {
@@ -525,12 +506,12 @@ impl crate::store::Store {
         let Some(read_at) = Instant::now().checked_sub(age) else {
             return;
         };
-        let mut entries = self.decision_cache.entries.lock();
-        if let Some(entry) = entries.saved.get_mut(domain) {
-            entry.cached_at = read_at;
-        }
-        if let Some(entry) = entries.not_saved.get_mut(domain) {
-            *entry = read_at;
+        let cache = &self.decision_cache;
+        if let Some(mut entry) = cache.saved.get(domain) {
+            Arc::make_mut(&mut entry).cached_at = read_at;
+            cache.saved.insert(domain.to_owned(), entry);
+        } else if cache.not_saved.contains_key(domain) {
+            cache.not_saved.insert(domain.to_owned(), read_at);
         }
     }
 
@@ -1382,7 +1363,7 @@ mod cache_tests {
             "another process's write is not seen before the entry expires"
         );
 
-        first.age_resident_decision("late.example", antiwire_tuning::DNS_AI_DECISION_CACHE_TTL);
+        first.age_resident_decision("late.example", DNS_AI_DECISION_CACHE_TTL);
         assert_eq!(
             first.resident_domain_decision("late.example").decision,
             ResidentDecision::Unknown
@@ -1396,7 +1377,7 @@ mod cache_tests {
 
     #[test]
     fn an_entry_near_the_end_of_its_residency_is_due_a_refresh() {
-        let ttl = antiwire_tuning::DNS_AI_DECISION_CACHE_TTL;
+        let ttl = DNS_AI_DECISION_CACHE_TTL;
         let lead = antiwire_tuning::DNS_AI_DECISION_REFRESH_LEAD;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
@@ -1431,7 +1412,7 @@ mod cache_tests {
 
     #[test]
     fn a_reload_reads_sqlite_again_and_restarts_the_residency() {
-        let ttl = antiwire_tuning::DNS_AI_DECISION_CACHE_TTL;
+        let ttl = DNS_AI_DECISION_CACHE_TTL;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("decisions.db");
         let first = Store::open(&path).unwrap();
@@ -1478,12 +1459,25 @@ mod cache_tests {
     }
 
     #[test]
+    fn clearing_residents_preserves_deletion_guards() {
+        let cache = DecisionCache::new();
+        cache.insert(decision("saved.example", 0.5));
+        cache.insert_not_saved("absent.example");
+        cache.mark_deleted("deleted.example");
+        cache.clear();
+        assert_eq!(cache.resident("saved.example"), Resident::UNKNOWN);
+        assert_eq!(cache.resident("absent.example"), Resident::UNKNOWN);
+        assert!(cache.deleted_at.contains_key("deleted.example"));
+    }
+
+    #[test]
     fn never_classified_names_do_not_evict_saved_decisions() {
         let cache = DecisionCache::new();
         cache.insert(decision("kept.example", 0.5));
-        for index in 0..=antiwire_tuning::DNS_AI_DECISION_CACHE_CAP {
+        for index in 0..=DNS_AI_DECISION_CACHE_CAP {
             cache.insert_not_saved(&format!("absent-{index}.example"));
         }
+        cache.not_saved.run_pending_tasks();
         assert!(cache.resident("kept.example").decision.saved().is_some());
         assert_eq!(
             cache.resident("absent-0.example").decision,
@@ -1517,16 +1511,7 @@ mod cache_tests {
                 .abs()
                 < f64::EPSILON
         );
-        first
-            .decision_cache
-            .entries
-            .lock()
-            .saved
-            .get_mut("shared.example")
-            .unwrap()
-            .cached_at = Instant::now()
-            .checked_sub(antiwire_tuning::DNS_AI_DECISION_CACHE_TTL)
-            .unwrap();
+        first.age_resident_decision("shared.example", DNS_AI_DECISION_CACHE_TTL);
         assert!(first.cached_domain_decision("shared.example").is_none());
         assert!(
             (first
@@ -1543,9 +1528,10 @@ mod cache_tests {
     #[test]
     fn cache_evicts_least_recently_used_decision() {
         let cache = DecisionCache::new();
-        for index in 0..antiwire_tuning::DNS_AI_DECISION_CACHE_CAP {
+        for index in 0..DNS_AI_DECISION_CACHE_CAP {
             cache.insert(decision(&format!("domain-{index}.example"), 0.5));
         }
+        cache.saved.run_pending_tasks();
         assert!(
             cache
                 .resident("domain-0.example")
@@ -1553,7 +1539,9 @@ mod cache_tests {
                 .saved()
                 .is_some()
         );
+        cache.saved.run_pending_tasks();
         cache.insert(decision("extra.example", 0.5));
+        cache.saved.run_pending_tasks();
         assert!(
             cache
                 .resident("domain-1.example")
