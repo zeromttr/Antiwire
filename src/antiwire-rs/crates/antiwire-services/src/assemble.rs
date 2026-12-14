@@ -11,7 +11,6 @@ use arc_swap::ArcSwap;
 use parking_lot::RwLock;
 
 use crate::ai_decisions::AiDecisionService;
-use crate::blocklist_target::BlocklistTarget;
 use crate::context::ServiceContext;
 use crate::doh::DohBlocker;
 use crate::domain_lookup::DomainLookupService;
@@ -103,10 +102,7 @@ impl DomainServices {
             lookups,
         } = parts;
         let doh = Arc::new(DohBlocker::new(Arc::clone(&context.store), enforce));
-        let hosts_blocklist = Arc::new(HostsBlocklistService::new(
-            &context,
-            Arc::clone(&engine) as Arc<dyn BlocklistTarget>,
-        ));
+        let hosts_blocklist = Arc::new(HostsBlocklistService::new(&context, Arc::clone(&engine)));
         let geo_database = Arc::new(GeoDatabaseService::new(&context, geo));
         let network_mapping = Arc::new(NetworkMappingWorker::new(&context, oui));
         let ai_decisions = Arc::new(AiDecisionService::new(&context, &lookups));

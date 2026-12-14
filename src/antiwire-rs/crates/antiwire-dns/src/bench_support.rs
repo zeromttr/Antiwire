@@ -18,7 +18,6 @@ use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
 
 use crate::block::DnsQueryContext;
 use crate::listener::Transport;
-use crate::messages::encode_message;
 use crate::port_mapper::Scans;
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
@@ -282,7 +281,7 @@ fn time_cache_hits(
     ));
     query.edns = Some(edns_with(false, 4096));
     // Parsed from the wire, as the listener would.
-    let wire = encode_message(&query).expect("encode query");
+    let wire = query.to_vec().expect("encode query");
     let (request, questions) = parse(&wire).expect("parse request");
     let mut response = Message::response(0, OpCode::Query);
     response.metadata.recursion_available = true;

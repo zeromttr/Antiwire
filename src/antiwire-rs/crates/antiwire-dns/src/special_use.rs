@@ -820,7 +820,7 @@ mod tests {
             let resp = match_special_use_domain(&q, ptr, RecordType::PTR).expect("match");
             assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
 
-            let wire = crate::messages::encode_message(&resp).expect("encode");
+            let wire = resp.to_vec().expect("encode");
             let decoded = Message::from_vec(&wire).expect("decode");
             let [answer] = decoded.answers.as_slice() else {
                 panic!("{ptr}: one answer");

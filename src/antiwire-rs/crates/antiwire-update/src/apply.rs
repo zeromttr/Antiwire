@@ -680,10 +680,6 @@ mod tests {
             Ok(())
         }
 
-        fn image(&self) -> Result<PathBuf, UpdateError> {
-            Ok(self.image.borrow().clone())
-        }
-
         fn set_image(&self, daemon_exe: &Path, _data_dir: &Path) -> Result<(), UpdateError> {
             *self.image.borrow_mut() = daemon_exe.to_path_buf();
             self.calls
@@ -821,10 +817,6 @@ mod tests {
         impl DaemonService for RecordBlocked<'_> {
             fn stop(&self, timeout: Duration) -> Result<(), UpdateError> {
                 self.inner.stop(timeout)
-            }
-
-            fn image(&self) -> Result<PathBuf, UpdateError> {
-                self.inner.image()
             }
 
             fn set_image(&self, daemon_exe: &Path, data_dir: &Path) -> Result<(), UpdateError> {

@@ -2,8 +2,15 @@
 #![cfg(windows)]
 
 use antiwire_dns_os::windows::{
-    apply_redirect, capture_state, is_elevated, plan_redirect, redirect_capturing, restore,
+    apply_redirect, capture_state, is_elevated, plan_redirect, restore,
 };
+use antiwire_dns_os::AppliedRedirect;
+
+/// Plan, then apply, as the daemon does with the plan persisted in between.
+fn redirect_capturing(redirect_v6: bool, prior_saved_json: &str) -> Option<AppliedRedirect> {
+    let plan = plan_redirect(redirect_v6, prior_saved_json)?;
+    apply_redirect(redirect_v6, &plan)
+}
 
 /// Always attempt recovery even if redirect or a later assertion fails.
 struct RestoreOnDrop {

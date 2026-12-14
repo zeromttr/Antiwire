@@ -3,8 +3,6 @@
 use hickory_proto::op::{Edns, Message, Metadata, Query, ResponseCode};
 use hickory_proto::rr::{rdata, Name, RData, Record};
 
-use crate::{DnsError, Result};
-
 /// NOERROR with the original question and no answers.
 ///
 /// Used where the resolver itself suppresses an answer (rebinding protection),
@@ -119,18 +117,6 @@ pub(crate) fn synthetic_soa(zone: Name, negative_ttl: u32) -> Record {
     )
 }
 
-/// Encodes a DNS message to wire format.
-pub(crate) fn encode_message(message: &Message) -> Result<Vec<u8>> {
-    use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
-
-    let mut bytes = Vec::with_capacity(512);
-    let mut encoder = BinEncoder::new(&mut bytes);
-    message
-        .emit(&mut encoder)
-        .map_err(|error| DnsError::Encode(error.to_string()))?;
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use hickory_proto::op::{MessageType, OpCode, Query};
@@ -143,6 +129,7 @@ mod tests {
     use crate::query_engine::{EngineServices, QueryEngine};
     use crate::service::testing::respond;
     use crate::settings::DnsConfig;
+    use crate::{DnsError, Result};
     use antiwire_policy::{DomainBlockSource, DomainDecision, PolicyEngine, RuleEngine, Verdict};
 
     fn build_query_message(name: &str, qtype: RecordType) -> Result<Message> {

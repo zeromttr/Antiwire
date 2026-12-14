@@ -17,15 +17,15 @@ use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_platform::DataPaths;
 use antiwire_policy::{
     blocklist_sync_allow_hosts, blocklist_sync_interval_hours, is_builtin_list_id,
-    resolve_sync_targets, BlocklistBuilder, SyncTarget,
+    resolve_sync_targets, BlocklistBuilder, RuleEngine, SyncTarget,
 };
 use antiwire_store::DaemonSetting;
+use parking_lot::RwLock;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::background::BackgroundTasks;
-use crate::blocklist_target::BlocklistTarget;
 use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
@@ -47,7 +47,7 @@ struct Inner {
     settings: SettingsFeed,
     alerts: AlertPublisher,
     data_paths: DataPaths,
-    blocklist: Arc<dyn BlocklistTarget>,
+    blocklist: Arc<RwLock<RuleEngine>>,
     fetcher: Arc<dyn HostsFetcher>,
     snapshot_key: Option<ring::hmac::Key>,
     /// Orders rebuilds, so the last one published reflects the last settings.
@@ -76,14 +76,14 @@ struct Due {
 impl HostsBlocklistService {
     /// A service that downloads over HTTP.
     #[must_use]
-    pub fn new(context: &ServiceContext, blocklist: Arc<dyn BlocklistTarget>) -> Self {
+    pub fn new(context: &ServiceContext, blocklist: Arc<RwLock<RuleEngine>>) -> Self {
         Self::with_fetcher(context, blocklist, Arc::new(HttpHostsFetcher::new()))
     }
 
     #[must_use]
     pub fn with_fetcher(
         context: &ServiceContext,
-        blocklist: Arc<dyn BlocklistTarget>,
+        blocklist: Arc<RwLock<RuleEngine>>,
         fetcher: Arc<dyn HostsFetcher>,
     ) -> Self {
         Self {
@@ -171,10 +171,22 @@ impl Inner {
     fn arm_boot_gate(&self, settings: &DaemonSetting) {
         if settings.hosts_blocklist_enabled {
             let hosts = blocklist_sync_allow_hosts(true, &settings.hosts_blocklist_custom_urls);
-            self.blocklist.arm_boot_gate(hosts.into_iter().collect());
+            tracing::debug!(
+                "hosts blocklist boot gate armed; DNS answers are blocked until blocklists load"
+            );
+            self.blocklist.read().arm_blocklist_boot_gate(hosts);
         } else {
-            self.blocklist.clear_boot_gate();
+            self.clear_boot_gate();
         }
+    }
+
+    /// Lifts the boot gate, so DNS answers follow the published blocklist.
+    fn clear_boot_gate(&self) {
+        let engine = self.blocklist.read();
+        if engine.blocklist_boot_gate_active() {
+            tracing::debug!("hosts blocklist boot gate cleared");
+        }
+        engine.clear_blocklist_boot_gate();
     }
 
     async fn tick(self: Arc<Self>) {
@@ -254,7 +266,7 @@ impl Inner {
         let needs_sync = match self.reload_from_cache(Reload::Cached).await {
             Ok(needs_sync) => needs_sync,
             Err(error) => {
-                self.blocklist.clear_boot_gate();
+                self.clear_boot_gate();
                 return Err(error);
             }
         };
@@ -277,13 +289,13 @@ impl Inner {
             Ok(SyncOutcome::Coalesced) => {}
             Ok(SyncOutcome::Deferred(resume)) => {
                 info!(%resume, "automatic blocklist sync deferred due to failure backoff");
-                self.blocklist.clear_boot_gate();
+                self.clear_boot_gate();
             }
             // Every other end lifts it: success, failure, or shutdown. An
             // armed gate must never outlive the last attempt and leave DNS
             // fail-closed until restart.
             Ok(SyncOutcome::Ran | SyncOutcome::Cancelled) | Err(_) => {
-                self.blocklist.clear_boot_gate();
+                self.clear_boot_gate();
             }
         }
         outcome.map(|_| ())
@@ -369,7 +381,7 @@ impl Inner {
         let targets = if enabled {
             targets(&settings, true)
         } else {
-            self.blocklist.clear_boot_gate();
+            self.clear_boot_gate();
             Vec::new()
         };
         let prune_orphans = enabled;
@@ -428,15 +440,16 @@ impl Inner {
         .map_err(|error| format!("blocklist build did not finish: {error}"))??;
 
         *self.unusable_caches.lock() = unusable;
-        self.blocklist.publish(prepared.clone());
-        info!(
-            total_domains = self.blocklist.domain_count(),
-            "blocklist engine updated"
-        );
+        let total_domains = {
+            let mut engine = self.blocklist.write();
+            engine.publish_blocklist(prepared.clone());
+            engine.blocklist_domain_count()
+        };
+        info!(total_domains, "blocklist engine updated");
         // Selected caches still missing keep DNS fail-closed, so the sync that
         // fetches them finishes before anything resolves unfiltered.
         if !needs_sync {
-            self.blocklist.clear_boot_gate();
+            self.clear_boot_gate();
             // Publish before disk I/O. The rebuild gate still orders replacements.
             if let Some(cache) = pending {
                 if let Err(error) =

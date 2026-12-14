@@ -577,7 +577,6 @@ pub(crate) mod testing {
     use tokio::sync::Semaphore;
 
     use super::*;
-    use crate::messages::encode_message;
 
     pub(crate) fn query_wire(id: u16, name: &str) -> Vec<u8> {
         let mut query = Message::new(id, MessageType::Query, OpCode::Query);
@@ -585,13 +584,13 @@ pub(crate) mod testing {
             Name::from_ascii(name).expect("query name"),
             RecordType::A,
         ));
-        encode_message(&query).expect("encode query")
+        query.to_vec().expect("encode query")
     }
 
     pub(crate) fn reply_to(query: &Message) -> Reply {
         let mut response = Message::response(query.metadata.id, OpCode::Query);
         response.queries.clone_from(&query.queries);
-        Reply::new(encode_message(&response).expect("encode reply"))
+        Reply::new(response.to_vec().expect("encode reply"))
     }
 
     /// Answers `cached.test.` locally and sends every other name upstream.
@@ -661,7 +660,7 @@ pub(crate) mod testing {
     where
         P: PolicyEngine + Send + Sync + Unpin + 'static,
     {
-        let wire = encode_message(request).expect("encode query");
+        let wire = request.to_vec().expect("encode query");
         match resolve_query(engine, client_query(&wire, received_at)) {
             Answer::Local(reply) => sent(reply),
             Answer::Miss(miss) => sent(answer_miss(engine, miss).await),
@@ -675,7 +674,7 @@ pub(crate) mod testing {
     where
         P: PolicyEngine + Send + Sync + Unpin + 'static,
     {
-        let wire = encode_message(request).expect("encode query");
+        let wire = request.to_vec().expect("encode query");
         match resolve_query(engine, client_query(&wire, Instant::now())) {
             Answer::Local(reply) => Some(sent(reply)),
             Answer::Miss(_) | Answer::Ignored => None,
@@ -693,7 +692,6 @@ mod tests {
     use hickory_proto::rr::{rdata, Name, RData, RecordType};
 
     use super::*;
-    use crate::messages::encode_message;
     use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
     use crate::settings::DnsConfig;
 
@@ -743,7 +741,7 @@ mod tests {
 
     /// A UDP reply to an A query for `name`, carrying `prepared`.
     fn reply_for(name: &str, prepared: PreparedResponse, ai: &Arc<AiCoordinator>) -> Reply {
-        let wire = encode_message(&query_message(0x1234, name)).expect("encode query");
+        let wire = query_message(0x1234, name).to_vec().expect("encode query");
         let (request, questions) = parse(&wire).expect("parse query");
         encode_prepared(&request, questions, Transport::Udp, prepared, || {
             Some(Arc::clone(ai))
@@ -752,7 +750,9 @@ mod tests {
 
     #[test]
     fn reply_without_learning_skips_coordinator_lookup() {
-        let wire = encode_message(&query_message(7, "plain.example.")).expect("encode query");
+        let wire = query_message(7, "plain.example.")
+            .to_vec()
+            .expect("encode query");
         let (request, questions) = parse(&wire).expect("parse query");
         let prepared =
             prepare_uncached_message(crate::messages::build_servfail_response(&request), None);
@@ -839,7 +839,7 @@ mod tests {
         for (name, count, option_bytes) in
             [("testing.example.", 28, 0), ("truncated.example.", 1, 230)]
         {
-            let wire = encode_message(&query_message(7, name)).expect("query");
+            let wire = query_message(7, name).to_vec().expect("query");
             let (request, questions) = parse(&wire).expect("parse");
             let records = response_with_work(name, count);
             let mut opt = edns_with(true, 512);
@@ -883,7 +883,7 @@ mod tests {
                 RecordType::A,
             ));
         }
-        let wire = encode_message(&request).expect("query");
+        let wire = request.to_vec().expect("query");
         let (_, questions) = parse(&wire).expect("parse");
         assert_eq!(questions.section.len(), 485);
         let mut metadata = Metadata::response_from_request(&request.metadata);
@@ -907,7 +907,7 @@ mod tests {
     #[test]
     fn truncated_udp_keeps_opt_flags_options_and_extended_rcode() {
         let name = "truncated.example.";
-        let wire = encode_message(&query_message(7, name)).expect("query");
+        let wire = query_message(7, name).to_vec().expect("query");
         let (request, questions) = parse(&wire).expect("parse");
         let mut metadata = Metadata::response_from_request(&request.metadata);
         metadata.response_code = ResponseCode::BADVERS;
@@ -1004,7 +1004,7 @@ mod tests {
             cached,
         );
 
-        let wire = encode_message(&query).expect("encode query");
+        let wire = query.to_vec().expect("encode query");
         let answer = Resolve::new(stub).resolve(client_query(&wire, Instant::now()));
         let Answer::Local(reply) = answer else {
             panic!("cached response completes on the local fast path");
@@ -1037,7 +1037,9 @@ mod tests {
         let received_at = Instant::now()
             .checked_sub(antiwire_tuning::DNS_QUERY_DEADLINE)
             .expect("instant supports subtraction");
-        let wire = encode_message(&query_message(0xD1E, "deadline.example.")).expect("encode");
+        let wire = query_message(0xD1E, "deadline.example.")
+            .to_vec()
+            .expect("encode");
         let answer = Resolve::new(Arc::clone(&stub)).resolve(client_query(&wire, received_at));
         let Answer::Miss(miss) = answer else {
             panic!("an uncached name needs upstream");
@@ -1070,7 +1072,9 @@ mod tests {
                 ..DnsConfig::default()
             },
         ));
-        let wire = encode_message(&query_message(0xBAD, "panic.example.")).expect("encode");
+        let wire = query_message(0xBAD, "panic.example.")
+            .to_vec()
+            .expect("encode");
         let answer = Resolve::new(stub).resolve(client_query(&wire, Instant::now()));
         let Answer::Local(reply) = answer else {
             panic!("a panic is answered locally");
@@ -1093,7 +1097,7 @@ mod tests {
 
         let mut response = query_message(1, "response.example.");
         response.metadata.message_type = MessageType::Response;
-        let wire = encode_message(&response).expect("encode");
+        let wire = response.to_vec().expect("encode");
         for wire in [&wire[..], &wire[..5]] {
             assert!(parse(wire).is_none());
             let answer = resolve.resolve(client_query(wire, Instant::now()));
@@ -1103,7 +1107,7 @@ mod tests {
 
     #[test]
     fn a_question_cannot_point_into_the_header() {
-        let mut wire = encode_message(&query_message(0, "example.")).expect("encode");
+        let mut wire = query_message(0, "example.").to_vec().expect("encode");
         wire.truncate(Header::LEN);
         wire.extend_from_slice(&[0xc0, 0, 0, 1, 0, 1]);
         assert!(question_section(&wire, 1).is_none());
@@ -1120,7 +1124,7 @@ mod tests {
         const QUESTION: usize = 8 + 8 + 1 + 4;
         let mut query = query_message(1, "ExAmPlE.example.");
         query.set_edns(Edns::new());
-        let wire = encode_message(&query).expect("encode");
+        let wire = query.to_vec().expect("encode");
         let (_, questions) = parse(&wire).expect("parse");
         assert_eq!(questions.section, &wire[HEADER..HEADER + QUESTION]);
         assert_eq!(questions.count, 1);
@@ -1168,7 +1172,7 @@ mod tests {
         let mut query = query_message(0x5151, "formerr.example.");
         query.metadata.recursion_desired = true;
         query.set_edns(Edns::new());
-        let wire = encode_message(&query).expect("encode query");
+        let wire = query.to_vec().expect("encode query");
 
         // The question is cut off mid-name.
         let reply = local_reply(&resolve, &wire[..16]);
@@ -1196,7 +1200,7 @@ mod tests {
         let mut edns = Edns::new();
         edns.set_version(1);
         query.set_edns(edns);
-        let reply = local_reply(&resolve, &encode_message(&query).expect("encode"));
+        let reply = local_reply(&resolve, &query.to_vec().expect("encode"));
         // RCODE 16 is BADVERS with an OPT and BADSIG with a TSIG, and hickory
         // decodes it as the latter, so compare the number.
         assert_eq!(u16::from(reply.metadata.response_code), 16);

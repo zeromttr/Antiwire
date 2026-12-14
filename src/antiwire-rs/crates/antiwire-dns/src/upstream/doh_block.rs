@@ -9,7 +9,7 @@
 //! filter does not leave its unfiltered resolver open to other applications.
 //!
 //! The dialled addresses come from the same endpoint parsing the resolver
-//! starts with, and the families' addresses from the resolver services in
+//! starts with, and the blocked addresses from the resolver services in
 //! `providers`, so neither can drift from what the resolver uses.
 
 use std::collections::BTreeSet;
@@ -17,60 +17,19 @@ use std::net::IpAddr;
 
 use antiwire_store::DaemonSetting;
 
-use crate::dns_name::is_at_or_below;
-
 use super::dialled_addresses;
 use super::providers::{upstreams_for_settings, ResolverService, RESOLVER_SERVICES};
 
 /// Port `DoH` runs on. HTTP/3 `DoH` uses the same port over UDP.
 pub const DOH_PORT: u16 = 443;
 
-/// One provider's `DoH` services, named by the domains they are published
-/// under. Every resolver service under one of them contributes its addresses.
-struct ResolverFamily {
-    domains: &'static [&'static str],
-}
-
-const RESOLVER_FAMILIES: &[ResolverFamily] = &[
-    ResolverFamily {
-        domains: &["cloudflare-dns.com", "one.one.one.one"],
-    },
-    ResolverFamily {
-        domains: &["dns.google", "dns.google.com"],
-    },
-    ResolverFamily {
-        domains: &["quad9.net"],
-    },
-    ResolverFamily {
-        domains: &["adguard-dns.com", "adguard.com"],
-    },
-    ResolverFamily {
-        domains: &["opendns.com"],
-    },
-    ResolverFamily {
-        domains: &["cleanbrowsing.org"],
-    },
-];
-
-impl ResolverFamily {
-    fn contains(&self, host: &str) -> bool {
-        self.domains
-            .iter()
-            .any(|domain| is_at_or_below(host, domain))
-    }
-
-    /// Every address this family is blocked on, without duplicates, sorted.
-    fn addresses(&self) -> Vec<String> {
-        RESOLVER_SERVICES
-            .iter()
-            .copied()
-            .filter(|service| self.contains(service.host))
-            .flat_map(ResolverService::addresses)
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect()
-    }
+/// Every resolver service address, without duplicates, sorted.
+fn resolver_addresses() -> BTreeSet<&'static str> {
+    RESOLVER_SERVICES
+        .iter()
+        .copied()
+        .flat_map(ResolverService::addresses)
+        .collect()
 }
 
 /// Resolver addresses to block on [`DOH_PORT`], sparing the ones the upstreams
@@ -87,14 +46,14 @@ pub fn doh_block_targets(in_use: &[&DaemonSetting]) -> Vec<String> {
             dialled_addresses(protocol, &upstreams)
         })
         .collect();
-    RESOLVER_FAMILIES
-        .iter()
-        .flat_map(ResolverFamily::addresses)
+    resolver_addresses()
+        .into_iter()
         .filter(|address| {
             !address
                 .parse::<IpAddr>()
                 .is_ok_and(|address| dialled.contains(&address))
         })
+        .map(str::to_owned)
         .collect()
 }
 
@@ -103,6 +62,7 @@ mod tests {
     use super::super::providers::bootstrap_ipv4_for_host;
     use super::super::upstream_host;
     use super::*;
+    use crate::dns_name::is_at_or_below;
 
     fn settings(protocol: &str, provider: &str, custom_url: &str) -> DaemonSetting {
         DaemonSetting {
@@ -118,30 +78,9 @@ mod tests {
     }
 
     #[test]
-    fn every_family_address_parses() {
-        for family in RESOLVER_FAMILIES {
-            for address in family.addresses() {
-                assert!(address.parse::<IpAddr>().is_ok(), "{address}");
-            }
-        }
-    }
-
-    #[test]
-    fn every_resolver_service_belongs_to_a_family() {
-        // A resolver service added without a family would have its
-        // addresses left unblocked.
-        for service in RESOLVER_SERVICES {
-            let family = RESOLVER_FAMILIES
-                .iter()
-                .find(|family| family.contains(service.host))
-                .unwrap_or_else(|| panic!("{} is in no family", service.host));
-            for address in service.addresses() {
-                assert!(
-                    family.addresses().iter().any(|listed| listed == address),
-                    "{} {address}",
-                    service.host
-                );
-            }
+    fn every_resolver_address_parses() {
+        for address in resolver_addresses() {
+            assert!(address.parse::<IpAddr>().is_ok(), "{address}");
         }
     }
 
@@ -253,8 +192,7 @@ mod tests {
     fn an_unrelated_custom_upstream_spares_nothing() {
         let targets =
             doh_block_targets(&[&settings("doh", "custom", "https://dns.example.test/q")]);
-        let total: usize = RESOLVER_FAMILIES.iter().map(|f| f.addresses().len()).sum();
-        assert_eq!(targets.len(), total);
+        assert_eq!(targets.len(), resolver_addresses().len());
     }
 
     #[test]

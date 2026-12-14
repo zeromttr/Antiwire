@@ -1,6 +1,6 @@
 //! Controls the platform service that runs the daemon.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use crate::UpdateError;
@@ -40,13 +40,6 @@ pub trait DaemonService {
     fn verify_stopped(&self) -> Result<(), UpdateError> {
         Ok(())
     }
-
-    /// The executable the service is configured to run.
-    ///
-    /// # Errors
-    ///
-    /// [`UpdateError::Service`] when the configuration cannot be read.
-    fn image(&self) -> Result<PathBuf, UpdateError>;
 
     /// Points the service at `daemon_exe --data-dir {data_dir}`. Called only
     /// while the service is stopped.
@@ -129,17 +122,6 @@ impl DaemonService for WindowsDaemonService {
             ),
             None => Ok(()),
         }
-    }
-
-    fn image(&self) -> Result<PathBuf, UpdateError> {
-        use windows_service::service::ServiceAccess;
-
-        let service = open_service(ServiceAccess::QUERY_CONFIG)?;
-        let config = service
-            .query_config()
-            .map_err(|error| service_error("read the service configuration", &error))?;
-        // The SCM stores the whole command line, arguments included.
-        Ok(executable_of(&config.executable_path.to_string_lossy()))
     }
 
     fn set_image(&self, daemon_exe: &Path, data_dir: &Path) -> Result<(), UpdateError> {
@@ -285,20 +267,6 @@ fn service_error(action: &str, error: &windows_service::Error) -> UpdateError {
     UpdateError::Service(format!("could not {action}: {error}"))
 }
 
-/// The executable from a service command line such as
-/// `"C:\...\antiwire-daemon.exe" --data-dir "C:\...\Antiwire"`.
-///
-/// A quoted path ends at its closing quote. An unquoted one ends at the first
-/// space, so a path with spaces must be quoted, as the installer writes it.
-#[cfg(any(windows, test))]
-fn executable_of(command_line: &str) -> PathBuf {
-    let trimmed = command_line.trim_start();
-    if let Some(quoted) = trimmed.strip_prefix('"') {
-        return PathBuf::from(quoted.split('"').next().unwrap_or_default());
-    }
-    PathBuf::from(trimmed.split_whitespace().next().unwrap_or_default())
-}
-
 /// Waits until the process `pid` exits, or `timeout` passes.
 ///
 /// # Errors
@@ -323,23 +291,6 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), UpdateError>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn quoted_command_line_yields_only_the_executable() {
-        let line = r#""C:\Program Files\Antiwire\versions\1.2.0\daemon\antiwire-daemon.exe" --data-dir "C:\ProgramData\Antiwire""#;
-        assert_eq!(
-            executable_of(line),
-            PathBuf::from(r"C:\Program Files\Antiwire\versions\1.2.0\daemon\antiwire-daemon.exe")
-        );
-    }
-
-    #[test]
-    fn unquoted_command_line_yields_the_first_token() {
-        assert_eq!(
-            executable_of(r"C:\aw\antiwire-daemon.exe --data-dir C:\data"),
-            PathBuf::from(r"C:\aw\antiwire-daemon.exe")
-        );
-    }
 
     /// The Remote Procedure Call service runs on every Windows machine, and
     /// any account can read its status.

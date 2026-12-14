@@ -11,7 +11,6 @@ use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use super::{HostsBlocklistService, HostsFetcher};
-use crate::blocklist_target::BlocklistTarget;
 use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::Trigger;
@@ -59,7 +58,7 @@ struct Harness {
 
 impl Harness {
     fn gate_armed(&self) -> bool {
-        self.engine.boot_gate_armed()
+        self.engine.read().blocklist_boot_gate_active()
     }
 
     fn blocks(&self, domain: &str) -> bool {
@@ -128,7 +127,7 @@ fn harness(lists: &str) -> Harness {
     let fetcher = Arc::new(FakeFetcher::default());
     let service = HostsBlocklistService::with_fetcher(
         &context,
-        Arc::clone(&engine) as Arc<dyn BlocklistTarget>,
+        Arc::clone(&engine),
         Arc::clone(&fetcher) as Arc<dyn HostsFetcher>,
     );
     let harness = Harness {
@@ -285,7 +284,7 @@ async fn a_rebuild_publishes_the_saved_lists_not_the_ones_it_started_with() {
 #[tokio::test]
 async fn settings_changes_arm_and_lift_the_gate() {
     let h = harness("hagezi_light");
-    h.service.inner.blocklist.clear_boot_gate();
+    h.service.inner.clear_boot_gate();
 
     let (previous, updated) = h.select(false, "hagezi_light");
     h.service
