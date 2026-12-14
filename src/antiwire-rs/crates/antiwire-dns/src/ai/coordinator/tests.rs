@@ -152,8 +152,7 @@ async fn shutdown_cancels_a_running_classifier_and_releases_its_waiters() {
     assert!(coordinator.active.is_closed());
     assert!(coordinator.inflight.is_empty());
     assert!(
-        coordinator
-            .wait_shared(shared, Instant::now())
+        AiCoordinator::wait_shared(shared, Instant::now())
             .await
             .is_err()
     );
