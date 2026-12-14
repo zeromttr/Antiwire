@@ -12,7 +12,8 @@ use super::miss::{Withheld, withheld_answer};
 use crate::provider_block::ProviderFilter;
 use crate::rebinding::message_find_rebinding_address;
 use crate::response_cache::{
-    CacheKey, FETCH_GENERATION_ATTEMPTS, Fetched, PrefetchReservation, ResponseCache, SharedOutcome,
+    CacheKey, FETCH_GENERATION_ATTEMPTS, Fetched, PrefetchReservation, QueryFlags, ResponseCache,
+    SharedOutcome,
 };
 use crate::upstream::AdmissionClass;
 use crate::{DnsError, Result};
@@ -38,7 +39,11 @@ fn withheld_refresh(
 ) -> Option<Fetched> {
     let ip = message_find_rebinding_address(message)?;
     if provider_filter.is_block(message) {
-        let withheld = withheld_answer(request, cache_key.flags.dnssec_ok, Withheld::ProviderBlock);
+        let withheld = withheld_answer(
+            request,
+            cache_key.flags.contains(QueryFlags::DNSSEC_OK),
+            Withheld::ProviderBlock,
+        );
         return Some(ResponseCache::entry_from_message(&withheld, true).into());
     }
     warn!(%ip, "prefetch discarded rebinding answer; keeping cached entry");
@@ -146,13 +151,13 @@ pub(super) fn build_query_from_key(key: &CacheKey) -> Result<Message> {
     let fqdn = Name::from_ascii(format!("{}.", key.domain))
         .map_err(|error| DnsError::InvalidQuery(error.to_string()))?;
     let mut query = Message::new(0, MessageType::Query, OpCode::Query);
-    query.metadata.recursion_desired = key.flags.recursion_desired;
-    query.metadata.checking_disabled = key.flags.checking_disabled;
+    query.metadata.recursion_desired = key.flags.contains(QueryFlags::RECURSION_DESIRED);
+    query.metadata.checking_disabled = key.flags.contains(QueryFlags::CHECKING_DISABLED);
     // Refresh under the same EDNS terms the entry was cached under, so the
     // prefetched answer stays valid for the key it replaces.
-    if key.flags.edns {
+    if key.flags.contains(QueryFlags::EDNS) {
         let mut edns = Edns::new();
-        edns.set_dnssec_ok(key.flags.dnssec_ok);
+        edns.set_dnssec_ok(key.flags.contains(QueryFlags::DNSSEC_OK));
         edns.set_max_payload(DNS_EDNS_MAX_PAYLOAD);
         query.set_edns(edns);
     }

@@ -190,6 +190,7 @@ dependencies = [
  "antiwire-tuning",
  "arc-swap",
  "async-trait",
+ "bitflags 2.13.1",
  "bytes",
  "dashmap",
  "futures-util",

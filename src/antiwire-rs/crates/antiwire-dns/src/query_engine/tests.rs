@@ -293,23 +293,10 @@ fn rejects_multi_question_and_non_query_messages_and_ignores_responses() {
 fn cache_key_separates_edns_dnssec_and_checking_disabled_variants() {
     let plain = CacheKey::from_query("example.example", RecordType::A, 1);
     let variants = [
-        QueryFlags {
-            recursion_desired: true,
-            ..QueryFlags::default()
-        },
-        QueryFlags {
-            edns: true,
-            ..QueryFlags::default()
-        },
-        QueryFlags {
-            edns: true,
-            dnssec_ok: true,
-            ..QueryFlags::default()
-        },
-        QueryFlags {
-            checking_disabled: true,
-            ..QueryFlags::default()
-        },
+        QueryFlags::RECURSION_DESIRED,
+        QueryFlags::EDNS,
+        QueryFlags::EDNS | QueryFlags::DNSSEC_OK,
+        QueryFlags::CHECKING_DISABLED,
     ];
     for flags in variants {
         assert_ne!(plain, plain.clone().with_flags(flags), "{flags:?}");
@@ -336,12 +323,7 @@ fn parsed_flags_follow_the_client_query() {
     assert_eq!(key.domain, "example.example");
     assert_eq!(
         key.flags,
-        QueryFlags {
-            recursion_desired: false,
-            edns: true,
-            dnssec_ok: true,
-            checking_disabled: true,
-        }
+        QueryFlags::EDNS | QueryFlags::DNSSEC_OK | QueryFlags::CHECKING_DISABLED
     );
 
     // A reconstructed prefetch query must carry the same terms.

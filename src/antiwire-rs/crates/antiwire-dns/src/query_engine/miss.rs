@@ -19,7 +19,8 @@ use crate::messages::{build_nodata_response, build_servfail_response};
 use crate::port_mapper::QueryClient;
 use crate::rebinding::message_find_rebinding_address;
 use crate::response_cache::{
-    CacheKey, CacheProbe, CachedAnswer, FETCH_GENERATION_ATTEMPTS, ResponseCache, SharedOutcome,
+    CacheKey, CacheProbe, CachedAnswer, FETCH_GENERATION_ATTEMPTS, QueryFlags, ResponseCache,
+    SharedOutcome,
 };
 use crate::upstream::{AdmissionClass, SharedUpstreamAdmission};
 use crate::{DnsError, Result};
@@ -361,7 +362,7 @@ where
         };
         Some(withheld_answer(
             miss.request,
-            miss.cache_key.flags.dnssec_ok,
+            miss.cache_key.flags.contains(QueryFlags::DNSSEC_OK),
             reason,
         ))
     }
