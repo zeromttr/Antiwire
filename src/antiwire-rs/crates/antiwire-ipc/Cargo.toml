@@ -53,6 +53,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 antiwire-events = { workspace = true, features = ["test-support"] }
+antiwire-proto = { workspace = true, features = ["client"] }
 antiwire-ipc = { workspace = true, features = ["test-support"] }
 antiwire-enforce = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true }
