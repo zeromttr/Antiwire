@@ -13,10 +13,7 @@ workspace = true
 [dependencies]
 antiwire-system-program = { workspace = true }
 hickory-proto = { workspace = true, features = ["mdns"] }
-hickory-resolver = { version = "0.26.3", default-features = false, features = [
-    "system-config",
-    "tokio",
-] }
+hickory-resolver = { workspace = true }
 ipnet = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }

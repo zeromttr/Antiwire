@@ -1,8 +1,10 @@
 use antiwire_system_program::run_command;
 use futures_util::stream::{self, StreamExt};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
@@ -85,7 +87,7 @@ impl SystemNetworkScanner {
         cidr_ranges: &[String],
         cancellation: &CancellationToken,
     ) -> Result<Vec<NetworkDeviceSnapshot>, ScanError> {
-        let (networks, targets) = scan_targets(cidr_ranges)?;
+        let plan = plan_scan(cidr_ranges)?;
         if cancellation.is_cancelled() {
             return Err(ScanError::Cancelled);
         }
@@ -93,7 +95,7 @@ impl SystemNetworkScanner {
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
             .await
             .map_err(ScanError::Socket)?;
-        for (index, target) in targets.into_iter().enumerate() {
+        for (index, target) in plan.targets().enumerate() {
             if cancellation.is_cancelled() {
                 return Err(ScanError::Cancelled);
             }
@@ -127,19 +129,14 @@ impl SystemNetworkScanner {
                 device
                     .ip_address
                     .parse::<Ipv4Addr>()
-                    .is_ok_and(|ip| networks.iter().any(|network| network.contains(&ip)))
+                    .is_ok_and(|ip| plan.networks.iter().any(|network| network.contains(&ip)))
             })
             .collect();
         enrich_hostnames(&mut devices, cancellation).await;
         if cancellation.is_cancelled() {
             return Err(ScanError::Cancelled);
         }
-        devices.sort_by_key(|device| {
-            device
-                .ip_address
-                .parse::<Ipv4Addr>()
-                .map_or(u32::MAX, u32::from)
-        });
+        // Already in address order: the neighbor table is read into a map keyed by it.
         Ok(devices)
     }
 }
@@ -295,8 +292,9 @@ async fn resolve_mdns_hostnames(
 
     let deadline = tokio::time::Instant::now() + HOSTNAME_LOOKUP_TIMEOUT;
     let mut buffer = [0_u8; 4_096];
+    let mut pending: BTreeSet<Ipv4Addr> = addresses.iter().copied().collect();
     let mut names = BTreeMap::new();
-    while names.len() < addresses.len() {
+    while !pending.is_empty() {
         let received = tokio::select! {
             () = cancellation.cancelled() => break,
             received = tokio::time::timeout_at(deadline, socket.recv_from(&mut buffer)) => received,
@@ -308,12 +306,13 @@ async fn resolve_mdns_hostnames(
             continue;
         };
         // A device names only itself: any LAN host can send a reply, and one
-        // naming other addresses would relabel devices it is not.
-        names.extend(
-            hostnames_from_message(&message)
-                .into_iter()
-                .filter(|(address, _)| IpAddr::V4(*address) == source.ip()),
-        );
+        // naming other addresses would relabel devices it is not. Only the
+        // addresses asked about count, so unsolicited replies cannot end the wait.
+        for (address, hostname) in hostnames_from_message(&message) {
+            if IpAddr::V4(address) == source.ip() && pending.remove(&address) {
+                names.insert(address, hostname);
+            }
+        }
     }
     names
 }
@@ -383,7 +382,7 @@ fn apply_resolved_hostnames(
 ///
 /// Returns the same range validation errors as [`SystemNetworkScanner::scan`].
 pub fn validate_scan_ranges(cidr_ranges: &[String]) -> Result<(), ScanError> {
-    scan_targets(cidr_ranges).map(|_| ())
+    plan_scan(cidr_ranges).map(|_| ())
 }
 
 /// Returns a normalized colon-separated MAC address when `value` is valid.
@@ -391,13 +390,31 @@ pub fn canonical_mac(value: &str) -> Option<String> {
     normalize_mac(value)
 }
 
-fn scan_targets(cidr_ranges: &[String]) -> Result<(Vec<Ipv4Net>, Vec<Ipv4Addr>), ScanError> {
+/// What a scan covers: the requested networks, and their host addresses as sorted,
+/// non-overlapping ranges.
+struct ScanPlan {
+    networks: Vec<Ipv4Net>,
+    hosts: Vec<RangeInclusive<u32>>,
+}
+
+impl ScanPlan {
+    /// Every host address once, in order.
+    fn targets(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
+        self.hosts
+            .iter()
+            .flat_map(|range| range.clone().map(Ipv4Addr::from))
+    }
+}
+
+/// Validates `cidr_ranges` and sizes the scan from the prefixes alone: a request for
+/// `0.0.0.0/0` must be refused, not materialized as four billion addresses.
+fn plan_scan(cidr_ranges: &[String]) -> Result<ScanPlan, ScanError> {
     if cidr_ranges.is_empty() {
         return Err(ScanError::NoRanges);
     }
 
     let mut networks = Vec::with_capacity(cidr_ranges.len());
-    let mut targets = BTreeSet::new();
+    let mut hosts = Vec::with_capacity(cidr_ranges.len());
     for cidr in cidr_ranges {
         let network = match cidr.parse::<IpNet>() {
             Ok(IpNet::V4(network)) => network,
@@ -409,23 +426,43 @@ fn scan_targets(cidr_ranges: &[String]) -> Result<(Vec<Ipv4Net>, Vec<Ipv4Addr>),
         if !is_local_range(network) {
             return Err(ScanError::NotLocal(cidr.clone()));
         }
-        // Sized from the prefix before anything is collected: a request for
-        // `0.0.0.0/0` must be refused, not materialized as four billion addresses.
-        let hosts = usize::try_from(host_count(network)).unwrap_or(usize::MAX);
-        if hosts > MAX_HOSTS_PER_RANGE {
+        let range = host_range(network);
+        let count = range_len(&range);
+        if count > MAX_HOSTS_PER_RANGE {
             return Err(ScanError::RangeTooLarge {
                 cidr: cidr.clone(),
-                hosts,
+                hosts: count,
             });
         }
-        targets.extend(network.hosts());
-        if targets.len() > MAX_HOSTS_PER_SCAN {
-            return Err(ScanError::ScanTooLarge);
-        }
+        hosts.push(range);
         networks.push(network);
     }
 
-    Ok((networks, targets.into_iter().collect()))
+    // Overlapping ranges share their hosts, so they are merged before counting.
+    hosts.sort_unstable_by_key(|range| *range.start());
+    let mut merged: Vec<RangeInclusive<u32>> = Vec::with_capacity(hosts.len());
+    for range in hosts {
+        match merged.last_mut() {
+            Some(last) if *range.start() <= last.end().saturating_add(1) => {
+                if range.end() > last.end() {
+                    *last = *last.start()..=*range.end();
+                }
+            }
+            _ => merged.push(range),
+        }
+    }
+    let total = merged
+        .iter()
+        .map(range_len)
+        .fold(0_usize, usize::saturating_add);
+    if total > MAX_HOSTS_PER_SCAN {
+        return Err(ScanError::ScanTooLarge);
+    }
+
+    Ok(ScanPlan {
+        networks,
+        hosts: merged,
+    })
 }
 
 /// Whether all of `network` lies in a private (RFC 1918), carrier-grade NAT
@@ -443,17 +480,22 @@ fn is_local_range(network: Ipv4Net) -> bool {
     })
 }
 
-/// Number of addresses [`Ipv4Net::hosts`] yields, without iterating it.
+/// The addresses [`Ipv4Net::hosts`] yields, without iterating it.
 ///
 /// Below `/31` the network and broadcast addresses are excluded; `/31` and `/32`
 /// yield every address.
-fn host_count(network: Ipv4Net) -> u64 {
-    let size = 1_u64 << (32 - u32::from(network.prefix_len()));
+fn host_range(network: Ipv4Net) -> RangeInclusive<u32> {
+    let first = u32::from(network.network());
+    let last = u32::from(network.broadcast());
     if network.prefix_len() >= 31 {
-        size
+        first..=last
     } else {
-        size - 2
+        first + 1..=last - 1
     }
+}
+
+fn range_len(range: &RangeInclusive<u32>) -> usize {
+    usize::try_from(range.end() - range.start()).map_or(usize::MAX, |span| span.saturating_add(1))
 }
 
 fn parse_ipv4_token(token: &str) -> Option<Ipv4Addr> {
@@ -463,34 +505,36 @@ fn parse_ipv4_token(token: &str) -> Option<Ipv4Addr> {
         .ok()
 }
 
+/// A MAC address as six `:` or `-` separated octets, written `00:1B:63:AA:BB:CC`.
+///
+/// Octets may be unpadded, as macOS `arp` prints them (`0:1b:63:a:b:c`). A bare run of
+/// hex digits is refused: in a neighbor table it is more likely another field.
+/// Broadcast, multicast and all-zero addresses name no device and are refused too.
 fn normalize_mac(token: &str) -> Option<String> {
-    let compact: String = token
-        .trim_matches(|character| matches!(character, '(' | ')' | ','))
-        .chars()
-        .filter(|character| *character != ':' && *character != '-')
-        .collect();
-    if compact.len() != 12 || !compact.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+    let token = token.trim_matches(|character| matches!(character, '(' | ')' | ','));
+    let separator = if token.contains(':') { ':' } else { '-' };
+    let mut octets = token.split(separator);
+    let mut bytes = [0_u8; 6];
+    for byte in &mut bytes {
+        let octet = octets.next()?;
+        if !(1..=2).contains(&octet.len()) || !octet.bytes().all(|digit| digit.is_ascii_hexdigit())
+        {
+            return None;
+        }
+        *byte = u8::from_str_radix(octet, 16).ok()?;
+    }
+    if octets.next().is_some() || bytes == [0; 6] || bytes == [u8::MAX; 6] || bytes[0] & 1 != 0 {
         return None;
     }
 
-    let bytes: Vec<_> = (0..6)
-        .map(|index| u8::from_str_radix(&compact[index * 2..index * 2 + 2], 16))
-        .collect::<Result<_, _>>()
-        .ok()?;
-    if bytes.iter().all(|byte| *byte == 0)
-        || bytes.iter().all(|byte| *byte == u8::MAX)
-        || bytes[0] & 1 != 0
-    {
-        return None;
+    let mut mac = String::with_capacity(17);
+    for (index, byte) in bytes.iter().enumerate() {
+        if index > 0 {
+            mac.push(':');
+        }
+        let _ = write!(mac, "{byte:02X}");
     }
-
-    Some(
-        bytes
-            .iter()
-            .map(|byte| format!("{byte:02X}"))
-            .collect::<Vec<_>>()
-            .join(":"),
-    )
+    Some(mac)
 }
 
 #[cfg(windows)]
@@ -774,17 +818,23 @@ printer.local (192.168.1.9) at 10:9a:dd:aa:bb:cc on en0 ifscope [ethernet]
 
     #[test]
     fn validates_and_deduplicates_scan_ranges() {
-        let (_, targets) =
-            scan_targets(&["192.168.1.0/30".to_owned(), "192.168.1.0/31".to_owned()])
-                .expect("valid ranges");
-        assert_eq!(targets.len(), 3);
+        let plan = plan_scan(&["192.168.1.0/30".to_owned(), "192.168.1.0/31".to_owned()])
+            .expect("valid ranges");
+        assert_eq!(
+            plan.targets().collect::<Vec<_>>(),
+            [
+                Ipv4Addr::new(192, 168, 1, 0),
+                Ipv4Addr::new(192, 168, 1, 1),
+                Ipv4Addr::new(192, 168, 1, 2),
+            ]
+        );
 
         assert!(matches!(
-            scan_targets(&["192.168.0.0/16".to_owned()]),
+            plan_scan(&["192.168.0.0/16".to_owned()]),
             Err(ScanError::RangeTooLarge { .. })
         ));
         assert!(matches!(
-            scan_targets(&["not-a-range".to_owned()]),
+            plan_scan(&["not-a-range".to_owned()]),
             Err(ScanError::InvalidRange(_))
         ));
     }
@@ -794,15 +844,15 @@ printer.local (192.168.1.9) at 10:9a:dd:aa:bb:cc on en0 ifscope [ethernet]
         // Enumerating 10.0.0.0/8 would allocate before the size check.
         let all_hosts = usize::try_from((1_u64 << 24) - 2).unwrap_or(usize::MAX);
         assert!(matches!(
-            scan_targets(&["10.0.0.0/8".to_owned()]),
+            plan_scan(&["10.0.0.0/8".to_owned()]),
             Err(ScanError::RangeTooLarge { hosts, .. }) if hosts == all_hosts
         ));
         assert!(matches!(
-            scan_targets(&["0.0.0.0/0".to_owned()]),
+            plan_scan(&["0.0.0.0/0".to_owned()]),
             Err(ScanError::NotLocal(_))
         ));
         // 1,022 hosts: just under the per-range limit.
-        assert!(scan_targets(&["10.0.0.0/22".to_owned()]).is_ok());
+        assert!(plan_scan(&["10.0.0.0/22".to_owned()]).is_ok());
     }
 
     /// The regression this guards: a scan range on the internet sent probes to
@@ -816,25 +866,64 @@ printer.local (192.168.1.9) at 10:9a:dd:aa:bb:cc on en0 ifscope [ethernet]
             "169.254.1.0/24",
             "100.64.0.0/24",
         ] {
-            assert!(scan_targets(&[local.to_owned()]).is_ok(), "{local}");
+            assert!(plan_scan(&[local.to_owned()]).is_ok(), "{local}");
         }
         for remote in ["8.8.8.0/24", "172.32.0.0/24", "11.0.0.0/24"] {
             assert!(
-                matches!(
-                    scan_targets(&[remote.to_owned()]),
-                    Err(ScanError::NotLocal(_))
-                ),
+                matches!(plan_scan(&[remote.to_owned()]), Err(ScanError::NotLocal(_))),
                 "{remote}"
             );
         }
     }
 
     #[test]
-    fn host_count_matches_the_hosts_iterator() {
+    fn host_range_matches_the_hosts_iterator() {
         for prefix in 20..=32_u8 {
             let network = Ipv4Net::new(Ipv4Addr::new(10, 0, 0, 0), prefix).expect("prefix");
-            let counted = u64::try_from(network.hosts().count()).expect("fits");
-            assert_eq!(host_count(network), counted, "/{prefix}");
+            let range = host_range(network);
+            assert_eq!(range_len(&range), network.hosts().count(), "/{prefix}");
+            assert!(range.map(Ipv4Addr::from).eq(network.hosts()), "/{prefix}");
+        }
+    }
+
+    #[test]
+    fn the_scan_limit_counts_each_host_once() {
+        let quarter = |third: u8| format!("10.0.{third}.0/22");
+        let four: Vec<_> = [0, 4, 8, 12].into_iter().map(quarter).collect();
+        assert!(plan_scan(&four).is_ok(), "4,088 hosts");
+
+        let mut five = four.clone();
+        five.push(quarter(16));
+        assert!(matches!(plan_scan(&five), Err(ScanError::ScanTooLarge)));
+
+        let repeated = vec![quarter(0); 8];
+        assert_eq!(
+            plan_scan(&repeated).expect("one range").targets().count(),
+            1_022
+        );
+    }
+
+    #[test]
+    fn macs_need_separators_and_accept_unpadded_octets() {
+        assert_eq!(
+            normalize_mac("0:1b:63:a:b:c").as_deref(),
+            Some("00:1B:63:0A:0B:0C")
+        );
+        assert_eq!(
+            normalize_mac("(00-1b-63-aa-bb-cc),").as_deref(),
+            Some("00:1B:63:AA:BB:CC")
+        );
+        for invalid in [
+            "001B63AABBCC",
+            "00:1b:63:aa:bb",
+            "00:1b:63:aa:bb:cc:dd",
+            "00:1b:63:aa:bb:ccc",
+            "00:1b-63:aa:bb:cc",
+            "+0:1b:63:aa:bb:cc",
+            "00:1b:63:aa:bb:\u{e9}",
+            "00:1b:63::bb:cc",
+        ] {
+            assert_eq!(normalize_mac(invalid), None, "{invalid}");
         }
     }
 
