@@ -1,13 +1,12 @@
 //! Sending a download request and reading its body within the configured limits.
 
+use std::time::Duration;
+
 use antiwire_http::{HttpRequestBuilder, HttpResponse};
-use futures_util::StreamExt;
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
-use tokio_util::io::StreamReader;
+use bytes::Bytes;
 
 use crate::DownloadConfig;
-use crate::error::{DownloadError, map_stream_io_error};
-use crate::limited_reader::ByteLimitedReader;
+use crate::error::DownloadError;
 
 /// Sends `request` and returns a successful response.
 ///
@@ -25,16 +24,39 @@ pub(crate) async fn send(
     }
 }
 
-/// The body of `response` as a reader that fails once more than `max_bytes`
-/// have been read. Callers still time each read against the idle timeout.
-pub(crate) fn limited_body(
+/// A response body read chunk by chunk, each chunk timed against the idle
+/// timeout, failing once more than `max_bytes` have arrived.
+pub(crate) struct LimitedBody {
     response: HttpResponse,
+    idle_timeout: Duration,
     max_bytes: u64,
-) -> ByteLimitedReader<impl AsyncRead + Unpin> {
-    let byte_stream = response
-        .bytes_stream()
-        .map(|result| result.map_err(std::io::Error::other));
-    ByteLimitedReader::new(StreamReader::new(byte_stream), max_bytes)
+    read: u64,
+}
+
+impl LimitedBody {
+    pub(crate) fn new(response: HttpResponse, config: &DownloadConfig, max_bytes: u64) -> Self {
+        Self {
+            response,
+            idle_timeout: config.idle_timeout,
+            max_bytes,
+            read: 0,
+        }
+    }
+
+    /// The next chunk, or `None` at the end of the body.
+    pub(crate) async fn next(&mut self) -> Result<Option<Bytes>, DownloadError> {
+        let Ok(chunk) = tokio::time::timeout(self.idle_timeout, self.response.chunk()).await else {
+            return Err(DownloadError::IdleTimeout);
+        };
+        let chunk = chunk?;
+        if let Some(chunk) = &chunk {
+            self.read = self.read.saturating_add(chunk.len() as u64);
+            if self.read > self.max_bytes {
+                return Err(DownloadError::SizeLimitExceeded(self.max_bytes));
+            }
+        }
+        Ok(chunk)
+    }
 }
 
 /// Reads the body at `url` into memory, refusing more than `max_bytes`.
@@ -45,23 +67,10 @@ pub(crate) async fn fetch_limited_bytes(
     max_bytes: u64,
 ) -> Result<Vec<u8>, DownloadError> {
     let response = send(client.get(url)?, config).await?;
-    let mut reader = BufReader::new(limited_body(response, max_bytes));
+    let mut body = LimitedBody::new(response, config, max_bytes);
     let mut out = Vec::new();
-    loop {
-        let available = match tokio::time::timeout(config.idle_timeout, reader.fill_buf()).await {
-            Ok(Ok(buf)) => buf,
-            Ok(Err(error)) => {
-                let limit_exceeded = reader.get_ref().limit_exceeded();
-                return Err(map_stream_io_error(error, limit_exceeded, max_bytes));
-            }
-            Err(_) => return Err(DownloadError::IdleTimeout),
-        };
-        if available.is_empty() {
-            break;
-        }
-        let consume = available.len();
-        out.extend_from_slice(available);
-        reader.consume(consume);
+    while let Some(chunk) = body.next().await? {
+        out.extend_from_slice(&chunk);
     }
     Ok(out)
 }

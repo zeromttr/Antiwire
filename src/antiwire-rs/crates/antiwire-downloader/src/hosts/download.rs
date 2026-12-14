@@ -1,11 +1,11 @@
 use std::path::Path;
 
 use antiwire_policy::{HostsParser, HostsParserMode};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use bytes::Bytes;
 use tracing::{info, warn};
 
-use crate::error::{DownloadError, aggregate_mirror_errors, map_stream_io_error};
-use crate::response::{limited_body, send};
+use crate::error::{DownloadError, aggregate_mirror_errors};
+use crate::response::{LimitedBody, send};
 use crate::writer::AtomicWriter;
 use crate::{DownloadConfig, HostsDownloadItem};
 
@@ -62,7 +62,8 @@ async fn download_hosts_list_from_url(
     let writer = AtomicWriter::new(dest_path.to_path_buf());
 
     let result = async {
-        let mut line_reader = BufReader::new(limited_body(response, config.max_bytes));
+        let mut body = LimitedBody::new(response, config, config.max_bytes);
+        // The part of a line that ran past the end of the last chunk.
         let mut line_buf = Vec::new();
         let mut write_buf = Vec::with_capacity(WRITE_FLUSH_BYTES);
         let mut skipping_oversized = false;
@@ -70,69 +71,44 @@ async fn download_hosts_list_from_url(
         // Committing that would replace a good list with an empty one.
         let mut wrote_domain = false;
 
-        loop {
-            let available =
-                match tokio::time::timeout(config.idle_timeout, line_reader.fill_buf()).await {
-                    Ok(Ok(buf)) => buf,
-                    Ok(Err(error)) => {
-                        let limit_exceeded = line_reader.get_ref().limit_exceeded();
-                        return Err(map_stream_io_error(error, limit_exceeded, config.max_bytes));
-                    }
-                    Err(_) => return Err(DownloadError::IdleTimeout),
-                };
-
-            if available.is_empty() {
-                if !line_buf.is_empty() && !skipping_oversized {
-                    let line = String::from_utf8_lossy(&line_buf);
-                    let cleaned = cleaned_line(&line, parser_mode);
-                    if !cleaned.is_empty() {
-                        wrote_domain = true;
-                        write_buf.extend_from_slice(&cleaned);
-                    }
+        while let Some(chunk) = body.next().await? {
+            let mut rest: &[u8] = &chunk;
+            while let Some(newline) = rest.iter().position(|&byte| byte == b'\n') {
+                let line = &rest[..newline];
+                rest = &rest[newline + 1..];
+                let fits = line_buf.len().saturating_add(line.len())
+                    <= antiwire_tuning::HOSTS_MAX_LINE_BYTES;
+                if !skipping_oversized && fits {
+                    wrote_domain |= if line_buf.is_empty() {
+                        write_cleaned(line, parser_mode, &mut write_buf)
+                    } else {
+                        line_buf.extend_from_slice(line);
+                        write_cleaned(&line_buf, parser_mode, &mut write_buf)
+                    };
                 }
-                break;
+                skipping_oversized = false;
+                line_buf.clear();
+                if write_buf.len() >= WRITE_FLUSH_BYTES {
+                    let full =
+                        std::mem::replace(&mut write_buf, Vec::with_capacity(WRITE_FLUSH_BYTES));
+                    writer
+                        .write(Bytes::from(full))
+                        .await
+                        .map_err(DownloadError::from)?;
+                }
             }
-
-            if let Some(newline_pos) = available.iter().position(|&b| b == b'\n') {
-                let chunk = &available[..newline_pos];
-                let consume_len = newline_pos + 1;
-                if skipping_oversized {
-                    skipping_oversized = false;
-                    line_buf.clear();
-                } else {
-                    line_buf.extend_from_slice(chunk);
-                    let line = String::from_utf8_lossy(&line_buf);
-                    let cleaned = cleaned_line(&line, parser_mode);
-                    if !cleaned.is_empty() {
-                        wrote_domain = true;
-                        write_buf.extend_from_slice(&cleaned);
-                        if write_buf.len() >= WRITE_FLUSH_BYTES {
-                            writer
-                                .write(std::mem::take(&mut write_buf))
-                                .await
-                                .map_err(DownloadError::from)?;
-                        }
-                    }
-                    line_buf.clear();
-                }
-                // Only this line is consumed; the rest of the buffer is
-                // returned again by the next `fill_buf`.
-                line_reader.consume(consume_len);
+            if skipping_oversized {
+                continue;
+            }
+            if line_buf.len().saturating_add(rest.len()) > antiwire_tuning::HOSTS_MAX_LINE_BYTES {
+                skipping_oversized = true;
+                line_buf.clear();
             } else {
-                let chunk_len = available.len();
-                if skipping_oversized {
-                    line_reader.consume(chunk_len);
-                } else if line_buf.len().saturating_add(chunk_len)
-                    > antiwire_tuning::HOSTS_MAX_LINE_BYTES
-                {
-                    skipping_oversized = true;
-                    line_buf.clear();
-                    line_reader.consume(chunk_len);
-                } else {
-                    line_buf.extend_from_slice(available);
-                    line_reader.consume(chunk_len);
-                }
+                line_buf.extend_from_slice(rest);
             }
+        }
+        if !line_buf.is_empty() && !skipping_oversized {
+            wrote_domain |= write_cleaned(&line_buf, parser_mode, &mut write_buf);
         }
 
         // Returning before the commit drops the staged file; the existing
@@ -141,7 +117,10 @@ async fn download_hosts_list_from_url(
             return Err(DownloadError::EmptyList);
         }
         if !write_buf.is_empty() {
-            writer.write(write_buf).await.map_err(DownloadError::from)?;
+            writer
+                .write(Bytes::from(write_buf))
+                .await
+                .map_err(DownloadError::from)?;
         }
 
         writer.commit().await.map_err(DownloadError::from)?;
@@ -152,13 +131,15 @@ async fn download_hosts_list_from_url(
     writer.complete(result).await
 }
 
-fn cleaned_line(line: &str, mode: HostsParserMode) -> Vec<u8> {
-    let mut output = Vec::new();
-    HostsParser::for_each_line_domain(line, mode, |domain| {
-        output.extend_from_slice(domain.as_bytes());
-        output.push(b'\n');
+/// Appends the domains `line` names to `out`, one per line, and returns
+/// whether there were any.
+fn write_cleaned(line: &[u8], mode: HostsParserMode, out: &mut Vec<u8>) -> bool {
+    let before = out.len();
+    HostsParser::for_each_line_domain(&String::from_utf8_lossy(line), mode, |domain| {
+        out.extend_from_slice(domain.as_bytes());
+        out.push(b'\n');
     });
-    output
+    out.len() > before
 }
 
 #[cfg(test)]

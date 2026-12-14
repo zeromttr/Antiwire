@@ -5,7 +5,6 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use futures_util::{Stream, StreamExt};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, StatusCode, Url};
 
@@ -462,8 +461,8 @@ impl HttpRequestBuilder {
 /// An async HTTP response returned by [`HttpRequestBuilder::send`].
 ///
 /// Unbounded `bytes()` / `text()` / `json()` helpers are deliberately omitted:
-/// read bodies via [`crate::read_limited`], [`crate::read_text_limited`],
-/// [`Self::chunk`], or [`Self::bytes_stream`].
+/// read bodies via [`crate::read_limited`], [`crate::read_text_limited`], or
+/// [`Self::chunk`].
 #[derive(Debug)]
 pub struct HttpResponse {
     inner: reqwest::Response,
@@ -513,14 +512,6 @@ impl HttpResponse {
             Ok(chunk) => Ok(chunk),
             Err(error) => Err(HttpError::from_reqwest(error, Some(self.inner.url()))),
         }
-    }
-
-    /// Converts the response body into a stream of chunks with redacted errors.
-    pub fn bytes_stream(self) -> impl Stream<Item = Result<Bytes, HttpError>> + Send + 'static {
-        let url = self.inner.url().clone();
-        self.inner
-            .bytes_stream()
-            .map(move |chunk| chunk.map_err(|error| HttpError::from_reqwest(error, Some(&url))))
     }
 }
 
