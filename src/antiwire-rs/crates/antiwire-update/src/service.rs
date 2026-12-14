@@ -23,10 +23,8 @@ use tracing::{info, warn};
 use crate::apply::{remove_dir_if_present, remove_file_if_present};
 use crate::channel::Channel;
 use crate::launcher::HelperLauncher;
-use crate::manifest::{self, Manifest, ManifestFile};
-use crate::package::{
-    self, InstalledPackage, PackageFile, PackageFormat, PackageManifest, PackagePlan,
-};
+use crate::manifest::{self, Manifest, ManifestFile, SignedManifest, verify_signed};
+use crate::package::{InstalledPackage, PackageFile, PackageFormat, PackageManifest, PackagePlan};
 use crate::package_install;
 use crate::state::{ApplyPhase, InstallState, PendingInstall, new_request_id};
 use crate::status::{AvailableRelease, UpdateState, UpdateStatus};
@@ -119,6 +117,16 @@ impl UpdateSupport {
     }
 }
 
+impl Environment {
+    /// The requirements every platform shares, checked first.
+    fn checks(&self) -> [(bool, &'static str); 2] {
+        [
+            (self.release_build, "this is a development build"),
+            (self.is_service, "Antiwire is not running as a service"),
+        ]
+    }
+}
+
 /// Picks the first failing requirement, or [`UpdateSupport::Supported`] when
 /// none fails. Pure, so each reason can be tested without touching the build.
 fn decide(
@@ -127,17 +135,12 @@ fn decide(
     layout: Option<UpdatePaths>,
     recorded: bool,
 ) -> UpdateSupport {
-    let checks = [
-        (environment.release_build, "this is a development build"),
-        (
-            environment.is_service,
-            "Antiwire is not running as a service",
-        ),
+    let checks = environment.checks().into_iter().chain([
         (
             environment.platform_supported,
             "updates are only installed on Windows, macOS, and Linux",
         ),
-        (trust.is_some(), "this build has no release signing key"),
+        (trust.is_some(), NO_SIGNING_KEY),
         (
             layout.is_some(),
             "Antiwire was not installed in the versioned layout",
@@ -146,19 +149,10 @@ fn decide(
             recorded,
             "the install state does not record this version as installed",
         ),
-    ];
-    let blocker = checks
-        .iter()
-        .find_map(|&(passed, reason)| (!passed).then_some(reason));
-    match (blocker, trust, layout) {
-        (None, Some(trust), Some(paths)) => UpdateSupport::Supported { paths, trust },
-        (blocker, trust, _) => UpdateSupport::Unsupported {
-            reason: blocker
-                .unwrap_or("Antiwire cannot update itself")
-                .to_owned(),
-            trust,
-        },
-    }
+    ]);
+    supported_unless(checks, trust, layout, |trust, paths| {
+        UpdateSupport::Supported { paths, trust }
+    })
 }
 
 /// [`decide`] for a Linux install, where the package manager owns the files.
@@ -168,28 +162,36 @@ fn decide_package(
     data_dir: &Path,
     format: Option<PackageFormat>,
 ) -> UpdateSupport {
-    let checks = [
-        (environment.release_build, "this is a development build"),
-        (
-            environment.is_service,
-            "Antiwire is not running as a service",
-        ),
-        (trust.is_some(), "this build has no release signing key"),
+    let checks = environment.checks().into_iter().chain([
+        (trust.is_some(), NO_SIGNING_KEY),
         (
             format.is_some(),
             "Antiwire was not installed from its .deb or .rpm package; \
              update it the way it was installed",
         ),
-    ];
-    let blocker = checks
-        .iter()
-        .find_map(|&(passed, reason)| (!passed).then_some(reason));
-    match (blocker, trust, format) {
-        (None, Some(trust), Some(format)) => UpdateSupport::Package {
+    ]);
+    supported_unless(checks, trust, format, |trust, format| {
+        UpdateSupport::Package {
             paths: UpdatePaths::for_package(data_dir),
             trust,
             format,
-        },
+        }
+    })
+}
+
+const NO_SIGNING_KEY: &str = "this build has no release signing key";
+
+/// `supported` when every check passes, otherwise
+/// [`UpdateSupport::Unsupported`] with the first failing check's reason.
+fn supported_unless<T>(
+    mut checks: impl Iterator<Item = (bool, &'static str)>,
+    trust: Option<Trust>,
+    install: Option<T>,
+    supported: impl FnOnce(Trust, T) -> UpdateSupport,
+) -> UpdateSupport {
+    let blocker = checks.find_map(|(passed, reason)| (!passed).then_some(reason));
+    match (blocker, trust, install) {
+        (None, Some(trust), Some(install)) => supported(trust, install),
         (blocker, trust, _) => UpdateSupport::Unsupported {
             reason: blocker
                 .unwrap_or("Antiwire cannot update itself")
@@ -644,11 +646,14 @@ impl UpdateService {
     ) -> Result<Option<Release>, UpdateError> {
         let result = match self.manifest_kind() {
             ManifestKind::Tree => self
-                .fetch_manifest(trust, &trust.feed_url(feed, MANIFEST_ASSET))
+                .fetch_signed::<Manifest>(trust, &trust.feed_url(feed, MANIFEST_ASSET))
                 .await
                 .map(|manifest| offered_release(manifest, platform, running).map(Release::Tree)),
             ManifestKind::Packages(format) => self
-                .fetch_package_manifest(trust, &trust.feed_url(feed, PACKAGE_MANIFEST_ASSET))
+                .fetch_signed::<PackageManifest>(
+                    trust,
+                    &trust.feed_url(feed, PACKAGE_MANIFEST_ASSET),
+                )
                 .await
                 .map(|manifest| {
                     offered_package(manifest, platform, format, running).map(Release::Package)
@@ -657,34 +662,23 @@ impl UpdateService {
         empty_until_published(feed, result)
     }
 
-    /// The manifest at `url`, checked against its signature.
-    async fn fetch_manifest(&self, trust: &Trust, url: &str) -> Result<Manifest, UpdateError> {
-        let (bytes, signature) = self.fetch_signed(url).await?;
-        manifest::verify(&bytes, &signature, &trust.public_key)
-    }
-
-    /// The Linux package manifest at `url`, checked against its signature.
-    async fn fetch_package_manifest(
+    /// The manifest at `url`, fetched with its signature and checked against it.
+    async fn fetch_signed<T: SignedManifest>(
         &self,
         trust: &Trust,
         url: &str,
-    ) -> Result<PackageManifest, UpdateError> {
-        let (bytes, signature) = self.fetch_signed(url).await?;
-        package::verify(&bytes, &signature, &trust.public_key)
-    }
-
-    /// The file at `url` and its signature, fetched together.
-    async fn fetch_signed(&self, url: &str) -> Result<(Vec<u8>, Vec<u8>), UpdateError> {
+    ) -> Result<T, UpdateError> {
         let config = DownloadConfig {
             max_bytes: MANIFEST_MAX_BYTES,
             ..DownloadConfig::default()
         };
         let signature_url = Trust::signature_url(url);
-        tokio::try_join!(
+        let (bytes, signature) = tokio::try_join!(
             self.download.fetch_bytes(url, &config),
             self.download.fetch_bytes(&signature_url, &config),
         )
-        .map_err(manifest_download_error)
+        .map_err(manifest_download_error)?;
+        verify_signed(&bytes, &signature, &trust.public_key)
     }
 
     /// Installs `release` and waits for the helper to take over. Stops, leaving
@@ -878,8 +872,8 @@ impl UpdateService {
         }
         // A package kept before records were kept is still checked against
         // the release, if that is still published.
-        let manifest = self
-            .fetch_package_manifest(trust, &trust.package_manifest_url(&running))
+        let manifest: PackageManifest = self
+            .fetch_signed(trust, &trust.package_manifest_url(&running))
             .await?;
         if manifest.version != running {
             return Err(UpdateError::BadManifest(format!(
@@ -1270,24 +1264,7 @@ pub(crate) fn stage_and_launch(
         return Err(error);
     }
 
-    let request_id = new_request_id();
-    update_install_state(&paths.install_state(), |state| {
-        state.pending = Some(PendingInstall {
-            version: version.clone(),
-            request_id: request_id.clone(),
-            phase: ApplyPhase::Requested,
-        });
-    })?;
-
-    if let Err(error) = launcher.launch_apply(&daemon_exe, paths.data_dir(), version, &request_id) {
-        if let Err(clear) = update_install_state(&paths.install_state(), |state| {
-            state.pending = None;
-        }) {
-            warn!(error = %clear, "pending install could not be cleared");
-        }
-        return Err(UpdateError::io("start", &daemon_exe, error));
-    }
-    Ok(())
+    request_and_launch(paths, version, &daemon_exe, launcher, |_| {})
 }
 
 /// Records the request for the verified package and starts the helper from
@@ -1309,11 +1286,26 @@ fn stage_package_request(
     daemon_exe: &Path,
     launcher: &dyn HelperLauncher,
 ) -> Result<(), UpdateError> {
+    // A package install writes no install state of its own, so the running
+    // version is what a rollback returns to.
+    request_and_launch(paths, version, daemon_exe, launcher, |state| {
+        state.current = Some(product_version());
+    })
+}
+
+/// Records the request for `version`, with `also` applied to the install
+/// state in the same write, and starts the helper from `daemon_exe`. A helper
+/// that cannot be started leaves no request behind.
+fn request_and_launch(
+    paths: &UpdatePaths,
+    version: &Version,
+    daemon_exe: &Path,
+    launcher: &dyn HelperLauncher,
+    also: impl FnOnce(&mut InstallState),
+) -> Result<(), UpdateError> {
     let request_id = new_request_id();
     update_install_state(&paths.install_state(), |state| {
-        // A package install writes no install state of its own, so the running
-        // version is what a rollback returns to.
-        state.current = Some(product_version());
+        also(state);
         state.pending = Some(PendingInstall {
             version: version.clone(),
             request_id: request_id.clone(),
