@@ -24,7 +24,6 @@ ipnet = { workspace = true }
 lru = { workspace = true }
 hashbrown = { workspace = true }
 prefix-trie = { workspace = true }
-serde = { workspace = true }
 smallvec = { workspace = true }
 sha2 = { workspace = true }
 

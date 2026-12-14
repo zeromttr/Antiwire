@@ -4,8 +4,7 @@ use std::sync::Arc;
 use ipnet::IpNet;
 
 /// Firewall action for a matched rule or blocklist entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Verdict {
     Allow,
     Block,
@@ -46,10 +45,7 @@ impl fmt::Display for Verdict {
 }
 
 /// Traffic direction a rule applies to.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "UPPERCASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RuleDirection {
     /// Traffic arriving at this host.
     Inbound,
@@ -191,8 +187,7 @@ impl CountrySnapshot {
 }
 
 /// What a stored firewall rule targets: one of the [`TargetType`]s, or a country.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RuleTargetKind {
     Application,
     Dns,
