@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use antiwire_policy::{CountrySnapshot, RuleTargetKind};
-use antiwire_store::{FirewallRule, Store, StoreError};
+use antiwire_store::{FirewallRule, Store};
 use ipnet::IpNet;
 use time::OffsetDateTime;
 
@@ -102,7 +102,10 @@ impl RuleService {
         self.require_packet_rules()?;
         let code = normalize_country_code(&block.code)?;
         let networks = normalize_country_networks(&block.networks)?;
-        if self.find_country(&code)?.is_some() {
+        if self
+            .rule_by_target(RuleTargetKind::Country, &code)?
+            .is_some()
+        {
             return Err(RuleServiceError::Conflict(format!(
                 "{code} is already blocked"
             )));
@@ -148,18 +151,13 @@ impl RuleService {
     /// failure; the change is then undone.
     pub fn remove_country_rule(&self, selector: &CountrySelector) -> Result<bool> {
         let guard = self.begin_change();
-        let stored = match selector {
-            CountrySelector::Id(id) => match self.store.get_rule(*id) {
-                Ok(rule) => rule,
-                Err(StoreError::RuleNotFound(_)) => return Ok(false),
-                Err(error) => return Err(error.into()),
-            },
+        let Some(stored) = (match selector {
+            CountrySelector::Id(id) => self.rule_by_id(*id)?,
             CountrySelector::Code(code) => {
-                match self.find_country(&normalize_country_code(code)?)? {
-                    Some(rule) => rule,
-                    None => return Ok(false),
-                }
+                self.rule_by_target(RuleTargetKind::Country, &normalize_country_code(code)?)?
             }
+        }) else {
+            return Ok(false);
         };
         if stored.target_type != RuleTargetKind::Country {
             return Err(RuleServiceError::invalid(format!(
@@ -172,13 +170,5 @@ impl RuleService {
             change.delete_row(stored.id)?;
             Ok(true)
         })
-    }
-
-    fn find_country(&self, code: &str) -> Result<Option<FirewallRule>> {
-        Ok(self
-            .store
-            .list_rules()?
-            .into_iter()
-            .find(|rule| rule.target_type == RuleTargetKind::Country && rule.target_value == code))
     }
 }

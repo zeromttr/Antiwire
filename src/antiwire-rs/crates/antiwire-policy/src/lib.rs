@@ -30,7 +30,7 @@ pub use blocklist_sync_frequency::blocklist_sync_interval_hours;
 pub use display::display_text;
 pub use eviction::EnforcementOp;
 pub use hosts::{HostsParser, HostsParserMode};
-pub use normalize::normalize_rule;
+pub use normalize::{normalize_rule, parse_ip_net};
 pub use recent::RecentLru;
 pub use rule::{CountrySnapshot, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType, Verdict};
 pub use rule_engine::{

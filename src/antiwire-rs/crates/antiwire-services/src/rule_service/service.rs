@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use antiwire_enforce::EnforcementClient;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
-use antiwire_policy::RuleEngine;
-use antiwire_store::Store;
+use antiwire_policy::{RuleEngine, RuleTargetKind};
+use antiwire_store::{FirewallRule, Store, StoreError};
 use parking_lot::{Mutex, MutexGuard, RwLock};
 
 use super::error::{Result, RuleServiceError};
@@ -29,6 +29,26 @@ pub struct RuleService {
 }
 
 impl RuleService {
+    pub(super) fn rule_by_id(&self, id: i32) -> Result<Option<FirewallRule>> {
+        match self.store.get_rule(id) {
+            Ok(rule) => Ok(Some(rule)),
+            Err(StoreError::RuleNotFound(_)) => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub(super) fn rule_by_target(
+        &self,
+        kind: RuleTargetKind,
+        target: &str,
+    ) -> Result<Option<FirewallRule>> {
+        Ok(self
+            .store
+            .list_rules()?
+            .into_iter()
+            .find(|rule| rule.target_type == kind && rule.target_value == target))
+    }
+
     #[must_use]
     pub fn new(
         store: Arc<Store>,

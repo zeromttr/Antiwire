@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use antiwire_policy::EnforcementOp;
 use firew_rs::{
@@ -9,7 +9,7 @@ use firew_rs::{
 use crate::country::BackendCaps;
 use crate::filter::FirewallFilter;
 use crate::mapping::DOH_KEY_PREFIX;
-use crate::mapping::{apply_country_op, apply_op, op_rule_keys};
+use crate::mapping::{apply_country_op, apply_op, removal_key};
 use crate::{EnforceError, MANAGER_PREFIX, Result};
 
 /// [`FirewallFilter`] backed by [`firew_rs::Firewall`] on all supported platforms.
@@ -84,11 +84,12 @@ impl FirewFilter {
 
         // Another rule id holding these keys is a second block for the same
         // country. Updating them would silently take over its rules.
+        let proposed: HashSet<&str> = rules.iter().map(|(key, _)| key.as_str()).collect();
         let owned_elsewhere = self
             .country_rule_keys
             .iter()
             .filter(|(id, _)| **id != rule_id)
-            .any(|(_, keys)| rules.iter().any(|(key, _)| keys.contains(key)));
+            .any(|(_, keys)| keys.iter().any(|key| proposed.contains(key.as_str())));
         if owned_elsewhere {
             return Err(EnforceError::InvalidOp(format!(
                 "country {code} already has a firewall block"
@@ -139,9 +140,10 @@ impl FirewFilter {
             }
         }
         let keys: Vec<_> = rules.iter().map(|(key, _)| key.clone()).collect();
+        let retained: HashSet<&str> = keys.iter().map(String::as_str).collect();
         let delete: Vec<_> = old
             .iter()
-            .filter(|key| !keys.contains(key))
+            .filter(|key| !retained.contains(key.as_str()))
             .filter_map(|key| self.installed.get(key))
             .map(|rule| rule.logical_key().clone())
             .collect();
@@ -389,19 +391,17 @@ impl FirewallFilter for FirewFilter {
         self.firewall.is_some()
     }
 
-    fn apply(&mut self, op: EnforcementOp) -> Result<()> {
+    fn apply(&mut self, op: &EnforcementOp) -> Result<()> {
         if self.needs_repair {
             self.repair()?;
         }
-        match &op {
-            EnforcementOp::RemoveIpRule { .. }
-            | EnforcementOp::RemoveAppRule { .. }
-            | EnforcementOp::RemoveDnsRule { .. } => {
-                if self.is_enforcing() {
-                    self.replace(&op_rule_keys(&op)?, Vec::new())?;
-                }
-                return Ok(());
+        if let Some(key) = removal_key(op)? {
+            if self.is_enforcing() {
+                self.replace(&[key], Vec::new())?;
             }
+            return Ok(());
+        }
+        match op {
             EnforcementOp::RemoveDohBlocks => {
                 if !self.doh_rule_keys.is_empty() {
                     self.replace(&self.doh_rule_keys.clone(), Vec::new())?;
@@ -422,7 +422,7 @@ impl FirewallFilter for FirewFilter {
             return Err(EnforceError::NotStarted);
         }
 
-        if let EnforcementOp::AddDohBlock { doh_ips, port } = &op {
+        if let EnforcementOp::AddDohBlock { doh_ips, port } = op {
             let op = EnforcementOp::AddDohBlock {
                 doh_ips: self
                     .caps
@@ -439,11 +439,11 @@ impl FirewallFilter for FirewFilter {
             networks,
             verdict,
             direction,
-        } = &op
+        } = op
         {
             return self.install_country_block(*rule_id, code, networks, *verdict, *direction);
         }
-        self.replace(&[], apply_op(&op, self.caps)?)?;
+        self.replace(&[], apply_op(op, self.caps)?)?;
         Ok(())
     }
 
@@ -494,46 +494,17 @@ fn is_installed_as(installed: &Rule, wanted: &Rule) -> bool {
         && installed.address_set_mode() == wanted.address_set_mode()
 }
 
-/// Deletes every rule in the Antiwire firewall namespace.
-///
-/// A fresh backend has no in-memory copy of rules installed by a dead process,
-/// so each one rebuilds Antiwire's rules from native state before removing
-/// them: Windows `INetFw` from the system store, macOS by rewriting the managed
-/// anchors empty, and Linux nftables and iptables from the kernel listing.
-///
-/// Only Antiwire's namespace is removed. The nftables `firew_rs` table is
-/// shared with any other firew manager on the host, so it is never deleted.
-///
-/// # Errors
-///
-/// Fails when the firewall cannot be opened, the native rules cannot be read,
-/// or any of them could not be removed.
-pub(crate) fn purge_ephemeral_rules() -> Result<()> {
+/// Clean up after a stopped daemon and close the backend even on failure.
+pub(crate) fn purge_rules(keep_offline: bool) -> Result<()> {
     let mut firewall = Firewall::builder()
         .name_prefix(MANAGER_PREFIX)
         .memory_mode(false)
         .build()?;
-    let removed = firewall.remove_all_rules();
-    let closed = firewall.close();
-    removed?;
-    closed?;
-    Ok(())
-}
-
-/// Deletes the rules a dead daemon left that must not outlive its resolver,
-/// keeping the rest. For "persist rules offline"; see
-/// [`remove_resolver_dependent_rules`].
-///
-/// # Errors
-///
-/// Fails when the firewall cannot be opened, the native rules cannot be read,
-/// or any of them could not be removed.
-pub(crate) fn purge_resolver_dependent_rules() -> Result<()> {
-    let mut firewall = Firewall::builder()
-        .name_prefix(MANAGER_PREFIX)
-        .memory_mode(false)
-        .build()?;
-    let removed = remove_resolver_dependent_rules(&mut firewall);
+    let removed = if keep_offline {
+        remove_resolver_dependent_rules(&mut firewall)
+    } else {
+        firewall.remove_all_rules().map_err(Into::into)
+    };
     let closed = firewall.close();
     removed?;
     closed?;
@@ -653,16 +624,16 @@ mod tests {
         let (rules, mut filter) = NativeRules::seed();
         let seeded = rules.keys();
 
-        filter.apply(doh(&["192.0.2.2"])).expect("same block");
+        filter.apply(&doh(&["192.0.2.2"])).expect("same block");
         assert_eq!(rules.keys(), seeded);
 
         filter
-            .apply(doh(&["192.0.2.2", "192.0.2.3"]))
+            .apply(&doh(&["192.0.2.2", "192.0.2.3"]))
             .expect("wider block");
         assert_eq!(rules.keys().len(), seeded.len() + 2);
         assert_eq!(filter.doh_rule_keys.len(), 4);
 
-        filter.apply(doh(&["192.0.2.3"])).expect("moved block");
+        filter.apply(&doh(&["192.0.2.3"])).expect("moved block");
         assert_eq!(rules.keys().len(), seeded.len());
         assert_ne!(rules.keys(), seeded);
         assert!(
@@ -673,7 +644,7 @@ mod tests {
         );
 
         filter
-            .apply(EnforcementOp::RemoveDohBlocks)
+            .apply(&EnforcementOp::RemoveDohBlocks)
             .expect("remove");
         assert_eq!(rules.keys().len(), seeded.len() - 2);
 
@@ -685,10 +656,10 @@ mod tests {
             port: 443,
         };
         let started = std::time::Instant::now();
-        filter.apply(hundred.clone()).expect("first apply");
+        filter.apply(&hundred).expect("first apply");
         let first = started.elapsed();
         let started = std::time::Instant::now();
-        filter.apply(hundred).expect("second apply");
+        filter.apply(&hundred).expect("second apply");
         let second = started.elapsed();
         println!("100 DoH rules: first apply {first:?}, same again {second:?}");
         assert_eq!(rules.keys().len(), seeded.len() - 2 + 100);
@@ -722,12 +693,12 @@ mod tests {
             EnforcementOp::RemoveDohBlocks,
         ] {
             filter
-                .apply(op.clone())
+                .apply(&op)
                 .unwrap_or_else(|error| panic!("{op:?}: {error}"));
         }
         // Installing still needs the firewall.
         assert!(matches!(
-            filter.apply(EnforcementOp::AddIpRule {
+            filter.apply(&EnforcementOp::AddIpRule {
                 rule_id: 5,
                 ip: "203.0.113.5".to_owned(),
                 verdict: Verdict::Block,
@@ -764,7 +735,7 @@ mod tests {
         }
 
         if filter
-            .apply(EnforcementOp::AddAppRule {
+            .apply(&EnforcementOp::AddAppRule {
                 rule_id: 5,
                 app_path: r"C:\Windows\System32\notepad.exe".to_owned(),
                 verdict: Verdict::Block,

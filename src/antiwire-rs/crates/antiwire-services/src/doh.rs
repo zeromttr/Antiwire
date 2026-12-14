@@ -114,11 +114,11 @@ mod tests {
             self.started
         }
 
-        fn apply(&mut self, op: EnforcementOp) -> antiwire_enforce::Result<()> {
+        fn apply(&mut self, op: &EnforcementOp) -> antiwire_enforce::Result<()> {
             if !self.started {
                 return Err(EnforceError::NotStarted);
             }
-            self.applied.lock().push(op);
+            self.applied.lock().push(op.clone());
             Ok(())
         }
     }

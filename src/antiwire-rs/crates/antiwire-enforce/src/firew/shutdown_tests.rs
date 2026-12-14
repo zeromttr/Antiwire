@@ -33,7 +33,7 @@ impl NativeRules {
             .remove_all_managed()
             .expect("initialize isolated namespace");
         filter
-            .apply(EnforcementOp::AddIpRule {
+            .apply(&EnforcementOp::AddIpRule {
                 rule_id: 1,
                 ip: "192.0.2.1".to_owned(),
                 verdict: Verdict::Block,
@@ -41,7 +41,7 @@ impl NativeRules {
             })
             .expect("install persistent IP block");
         filter
-            .apply(EnforcementOp::AddDohBlock {
+            .apply(&EnforcementOp::AddDohBlock {
                 doh_ips: vec!["192.0.2.2".to_owned()],
                 port: 443,
             })
@@ -157,7 +157,7 @@ impl FirewallFilter for FailingCleanupFilter {
         self.0.is_enforcing()
     }
 
-    fn apply(&mut self, op: EnforcementOp) -> Result<()> {
+    fn apply(&mut self, op: &EnforcementOp) -> Result<()> {
         self.0.apply(op)
     }
 }

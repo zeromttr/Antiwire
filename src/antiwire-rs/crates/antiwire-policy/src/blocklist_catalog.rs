@@ -1,8 +1,7 @@
 //! Built-in community blocklist IDs and download URLs (C# `HostsParser.ListUrls` parity).
 
 use ahash::AHashSet;
-use data_encoding::HEXLOWER;
-use sha2::{Digest, Sha256};
+use ring::digest;
 use url::{Host, Url};
 
 use crate::blocklist_display::custom_blocklist_display_name;
@@ -89,106 +88,61 @@ const NEVER_BLOCK_ZONES: &[&str] = &["com", "net", "org", "edu", "gov", "mil", "
 
 const HOSTS_MODE: HostsParserMode = HostsParserMode::RequireHostsAddress;
 
+macro_rules! hagezi_mirrors {
+    ($file:literal) => {
+        &[
+            concat!(
+                "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/",
+                $file
+            ),
+            concat!(
+                "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/",
+                $file
+            ),
+            concat!(
+                "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/",
+                $file
+            ),
+        ]
+    };
+}
+
 const BUILTIN_LIST_URLS: &[(&str, &[&str], HostsParserMode)] = &[
-    (
-        "hagezi_light",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/light.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/light.txt",
-        ],
-        HOSTS_MODE,
-    ),
-    (
-        "hagezi_multi",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/multi.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/multi.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/multi.txt",
-        ],
-        HOSTS_MODE,
-    ),
-    (
-        "hagezi_pro",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/pro.txt",
-        ],
-        HOSTS_MODE,
-    ),
+    ("hagezi_light", hagezi_mirrors!("light.txt"), HOSTS_MODE),
+    ("hagezi_multi", hagezi_mirrors!("multi.txt"), HOSTS_MODE),
+    ("hagezi_pro", hagezi_mirrors!("pro.txt"), HOSTS_MODE),
     (
         "hagezi_pro_mini",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.mini.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.mini.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/pro.mini.txt",
-        ],
+        hagezi_mirrors!("pro.mini.txt"),
         HOSTS_MODE,
     ),
     (
         "hagezi_pro_plus_plus",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.plus.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.plus.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/pro.plus.txt",
-        ],
+        hagezi_mirrors!("pro.plus.txt"),
         HOSTS_MODE,
     ),
     (
         "hagezi_pro_plus_plus_mini",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/pro.plus.mini.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.plus.mini.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/pro.plus.mini.txt",
-        ],
+        hagezi_mirrors!("pro.plus.mini.txt"),
         HOSTS_MODE,
     ),
     (
         "hagezi_ultimate",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/ultimate.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/ultimate.txt",
-        ],
+        hagezi_mirrors!("ultimate.txt"),
         HOSTS_MODE,
     ),
     (
         "hagezi_ultimate_mini",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/ultimate.mini.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/ultimate.mini.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/ultimate.mini.txt",
-        ],
+        hagezi_mirrors!("ultimate.mini.txt"),
         HOSTS_MODE,
     ),
-    (
-        "hagezi_tif",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/tif.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/tif.txt",
-        ],
-        HOSTS_MODE,
-    ),
+    ("hagezi_tif", hagezi_mirrors!("tif.txt"), HOSTS_MODE),
     (
         "hagezi_bypass",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/doh-vpn-proxy-bypass.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/doh-vpn-proxy-bypass.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/doh-vpn-proxy-bypass.txt",
-        ],
+        hagezi_mirrors!("doh-vpn-proxy-bypass.txt"),
         HOSTS_MODE,
     ),
-    (
-        "hagezi_dyn",
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/dyndns.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/dyndns.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/dyndns.txt",
-        ],
-        HOSTS_MODE,
-    ),
+    ("hagezi_dyn", hagezi_mirrors!("dyndns.txt"), HOSTS_MODE),
     // URLhaus (abuse.ch) malware hosts, with popular domains filtered out by
     // the malware-filter project to keep false positives down.
     (
@@ -223,11 +177,7 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], HostsParserMode)] = &[
     // HaGeZi; ABUSED_TLDS_PINNED is added and NEVER_BLOCK_ZONES dropped on load.
     (
         HAGEZI_ABUSED_TLDS_ID,
-        &[
-            "https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/adblock/spam-tlds-adblock.txt",
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/spam-tlds-adblock.txt",
-            "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/spam-tlds-adblock.txt",
-        ],
+        hagezi_mirrors!("spam-tlds-adblock.txt"),
         HostsParserMode::AllowSingleLabelNames,
     ),
     (
@@ -332,9 +282,9 @@ pub fn resolve_sync_targets(
 /// Cache filename for a user-supplied URL (`custom_{first-16-sha256-hex-chars}.txt`).
 #[must_use]
 fn custom_cache_filename(url: &str) -> String {
-    let digest = Sha256::digest(url.as_bytes());
-    let prefix = HEXLOWER.encode(&digest[..8]);
-    format!("custom_{prefix}.txt")
+    let digest = digest::digest(&digest::SHA256, url.as_bytes());
+    let prefix = u64::from_be_bytes(digest.as_ref()[..8].try_into().expect("SHA-256 prefix"));
+    format!("custom_{prefix:016x}.txt")
 }
 
 /// Hostnames that must resolve while the blocklist boot gate is armed (every

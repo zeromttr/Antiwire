@@ -82,34 +82,8 @@ pub fn is_no_owner_placeholder(path: &str) -> bool {
 /// Replacement written in place of a version token.
 const VERSION_TOKEN: &str = "{v}";
 
-/// Mask for the digits, dots, and `v` prefix a version token may contain.
-const VERSION_MASK: u8 = 0b0000_0001;
-/// Mask for ASCII alphanumerics and dots, which end a version token.
-const IDENTITY_MASK: u8 = 0b0000_0010;
-
-/// Per-byte membership used by the token scanner.
-///
-/// A table lookup keeps the scan branch-light on a function that runs for every
-/// sighting and every rule-match fallback.
-const BYTE_FLAGS: [u8; 256] = build_byte_flags();
-
-const fn build_byte_flags() -> [u8; 256] {
-    let mut flags = [0_u8; 256];
-    let mut value = 0_u8;
-    loop {
-        let index = value as usize;
-        if value.is_ascii_digit() || value == b'v' || value == b'V' {
-            flags[index] |= VERSION_MASK;
-        }
-        if value.is_ascii_alphanumeric() || value == b'.' {
-            flags[index] |= IDENTITY_MASK;
-        }
-        if value == u8::MAX {
-            break;
-        }
-        value += 1;
-    }
-    flags
+fn token_boundary(byte: u8) -> bool {
+    !byte.is_ascii_alphanumeric() && byte != b'.'
 }
 
 /// The path conventions a normalization run follows.
@@ -554,8 +528,8 @@ fn push_without_versions(out: &mut impl FnMut(&str), component: &str) {
     let mut copied_to = 0;
     let mut index = 0;
     while index < bytes.len() {
-        let starts_token = BYTE_FLAGS[bytes[index] as usize] & VERSION_MASK != 0
-            && starts_version_token(bytes, index);
+        let starts_token =
+            matches!(bytes[index], b'0'..=b'9' | b'v' | b'V') && starts_version_token(bytes, index);
         if starts_token && let Some(end) = version_token_end(bytes, index) {
             out(&component[copied_to..index]);
             out(VERSION_TOKEN);
@@ -578,7 +552,7 @@ fn starts_version_token(bytes: &[u8], index: usize) -> bool {
     let Some(previous) = index.checked_sub(1).map(|position| bytes[position]) else {
         return true;
     };
-    if BYTE_FLAGS[previous as usize] & IDENTITY_MASK == 0 {
+    if token_boundary(previous) {
         return true;
     }
     if !previous.is_ascii_alphabetic() {
@@ -593,7 +567,7 @@ fn starts_version_token(bytes: &[u8], index: usize) -> bool {
         // The run reached the component start.
         true
     } else {
-        BYTE_FLAGS[bytes[cursor] as usize] & IDENTITY_MASK == 0
+        token_boundary(bytes[cursor])
     }
 }
 
@@ -631,9 +605,7 @@ fn version_token_end(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
 
-    let delimited = index == bytes.len()
-        || bytes[index] == b'.'
-        || BYTE_FLAGS[bytes[index] as usize] & IDENTITY_MASK == 0;
+    let delimited = index == bytes.len() || !bytes[index].is_ascii_alphanumeric();
     delimited.then_some(index)
 }
 

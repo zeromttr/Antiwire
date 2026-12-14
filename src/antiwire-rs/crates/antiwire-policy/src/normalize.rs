@@ -30,7 +30,7 @@ pub fn normalize_rule(
                 trimmed.to_owned()
             }
         }
-        TargetType::Ip => parse_ip_net(trimmed)?.trunc().to_string(),
+        TargetType::Ip => parse_ip_net(trimmed)?.to_string(),
     };
     if normalized.is_empty() {
         return None;
@@ -142,7 +142,8 @@ pub(crate) fn is_valid_hostname(domain: &str) -> bool {
     })
 }
 
-pub(crate) fn parse_ip_net(value: &str) -> Option<IpNet> {
+#[must_use]
+pub fn parse_ip_net(value: &str) -> Option<IpNet> {
     if let Ok(network) = value.parse::<IpNet>() {
         return Some(network.trunc());
     }

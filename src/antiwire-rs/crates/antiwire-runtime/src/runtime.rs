@@ -620,7 +620,7 @@ mod tests {
             false
         }
 
-        fn apply(&mut self, _op: EnforcementOp) -> antiwire_enforce::Result<()> {
+        fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
             Err(EnforceError::NotStarted)
         }
     }
@@ -648,7 +648,7 @@ mod tests {
             self.started
         }
 
-        fn apply(&mut self, _op: EnforcementOp) -> antiwire_enforce::Result<()> {
+        fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
             if self.started {
                 Ok(())
             } else {

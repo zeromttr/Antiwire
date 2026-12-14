@@ -117,31 +117,10 @@ fn host_is_forging_platform(host: &str) -> bool {
 
 fn host_is_unreliable(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
-    matches!(
-        parsed_host_kind(&host),
-        HostKind::Reserved | HostKind::Address
-    )
-}
-
-fn parsed_host_kind(host: &str) -> HostKind {
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return HostKind::Address;
-    }
-    let tld = host.rsplit('.').next().unwrap_or(host);
-    if host == "localhost"
-        || host == "example"
+    let tld = host.rsplit('.').next().unwrap_or(&host);
+    host.parse::<std::net::IpAddr>().is_ok()
         || host.starts_with("example.")
         || matches!(tld, "example" | "test" | "invalid" | "localhost")
-    {
-        return HostKind::Reserved;
-    }
-    HostKind::Named
-}
-
-enum HostKind {
-    Named,
-    Reserved,
-    Address,
 }
 
 fn is_generic_host_label(label: &str) -> bool {

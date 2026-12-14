@@ -97,21 +97,21 @@ impl FirewallFilter for FakeFilter {
         self.0.state.lock().started
     }
 
-    fn apply(&mut self, op: EnforcementOp) -> antiwire_enforce::Result<()> {
+    fn apply(&mut self, op: &EnforcementOp) -> antiwire_enforce::Result<()> {
         let mut state = self.0.state.lock();
-        if !state.started && is_add(&op) {
+        if !state.started && is_add(op) {
             return Err(EnforceError::NotStarted);
         }
         state.events.push("apply");
         if let Some(failure) = state
             .failures
             .iter_mut()
-            .find(|failure| failure.remaining > 0 && (failure.matches)(&op))
+            .find(|failure| failure.remaining > 0 && (failure.matches)(op))
         {
             failure.remaining -= 1;
             return Err(EnforceError::InvalidOp("scripted failure".to_owned()));
         }
-        state.applied.push(op);
+        state.applied.push(op.clone());
         Ok(())
     }
 

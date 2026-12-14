@@ -26,7 +26,7 @@ impl FirewallFilter for TestFirewall {
         self.started
     }
 
-    fn apply(&mut self, _op: EnforcementOp) -> antiwire_enforce::Result<()> {
+    fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
         if self.started {
             Ok(())
         } else {
@@ -52,7 +52,7 @@ impl FirewallFilter for FailingStartFirewall {
         false
     }
 
-    fn apply(&mut self, _op: EnforcementOp) -> antiwire_enforce::Result<()> {
+    fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
         Err(EnforceError::NotStarted)
     }
 }

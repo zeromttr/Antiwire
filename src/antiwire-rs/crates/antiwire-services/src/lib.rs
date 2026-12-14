@@ -9,7 +9,6 @@
 mod ai_decisions;
 mod assemble;
 mod background;
-mod backoff;
 mod context;
 mod doh;
 mod domain_lookup;
@@ -45,3 +44,14 @@ pub use rule_service::{
 };
 pub use settings_feed::SettingsFeed;
 pub use settings_service::{SettingsError, SettingsService, SettingsServiceParts, SettingsUpdate};
+
+/// Run synchronous store work outside the async runtime.
+async fn blocking<E, T>(
+    work: impl FnOnce() -> Result<T, antiwire_store::StoreError> + Send + 'static,
+) -> Result<T, E>
+where
+    E: From<antiwire_store::StoreError> + From<tokio::task::JoinError>,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work).await?.map_err(Into::into)
+}

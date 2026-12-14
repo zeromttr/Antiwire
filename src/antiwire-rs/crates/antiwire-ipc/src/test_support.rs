@@ -44,7 +44,7 @@ impl FirewallFilter for AcceptingFirewall {
         self.started
     }
 
-    fn apply(&mut self, _op: EnforcementOp) -> antiwire_enforce::Result<()> {
+    fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
         Ok(())
     }
 }

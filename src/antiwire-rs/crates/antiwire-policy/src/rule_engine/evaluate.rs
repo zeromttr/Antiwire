@@ -12,24 +12,20 @@ fn applies(rule: RuleDirection, flow: Option<RuleDirection>) -> bool {
 
 fn longest_match(
     index: &IpRules,
-    mut net: IpNet,
+    net: IpNet,
     direction: Option<RuleDirection>,
 ) -> Option<(u8, IpRuleEntry)> {
-    if index.is_empty() {
-        return None;
-    }
-    loop {
-        let (prefix, entries) = index.get_lpm(&net)?;
-        if let Some(entry) = entries
-            .iter()
-            .rev()
-            .find(|entry| applies(entry.direction, direction))
-        {
-            return Some((prefix.prefix_len(), *entry));
-        }
-        // A narrower rule for the opposite direction must not mask a wider match.
-        net = prefix.supernet()?;
-    }
+    // Cover visits broad prefixes first. Keep the narrowest applicable rule.
+    index
+        .cover(&net)
+        .filter_map(|(prefix, entries)| {
+            entries
+                .iter()
+                .rev()
+                .find(|entry| applies(entry.direction, direction))
+                .map(|entry| (prefix.prefix_len(), *entry))
+        })
+        .last()
 }
 use crate::rule_index::{IpRuleEntry, IpRules};
 
