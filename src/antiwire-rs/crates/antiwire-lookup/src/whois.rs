@@ -5,22 +5,27 @@ use std::time::Duration;
 use antiwire_http::Destinations;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 
 use crate::error::Error;
 use crate::rdap::{is_redacted, parse_time, published, web_url};
 use crate::record::{Registration, Source};
 
 const IANA_WHOIS: &str = "whois.iana.org";
+/// Each connect, write and read.
 const WHOIS_TIMEOUT: Duration = Duration::from_secs(10);
+/// The whole chain: IANA, the registry and the registrar.
+const WHOIS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_WHOIS_BYTES: u64 = 64 * 1024;
 
 /// Reads a registration from WHOIS when the TLD has no HTTPS RDAP service,
 /// and when an RDAP request fails before the registry answers.
 pub(crate) async fn lookup_whois(domain: &str) -> Result<Registration, Error> {
+    let deadline = Instant::now() + WHOIS_LOOKUP_TIMEOUT;
     let tld = domain.rsplit('.').next().ok_or(Error::InvalidDomain)?;
-    let referral = query(IANA_WHOIS, tld).await?;
+    let referral = query(IANA_WHOIS, tld, deadline).await?;
     let server = referred_server(&referral).ok_or_else(|| Error::NoAuthority(tld.to_owned()))?;
-    let registry_text = query(&server, domain).await?;
+    let registry_text = query(&server, domain, deadline).await?;
     if not_found(&registry_text) {
         return Err(Error::NotFound(domain.to_owned()));
     }
@@ -32,7 +37,7 @@ pub(crate) async fn lookup_whois(domain: &str) -> Result<Registration, Error> {
     if registrar_host.eq_ignore_ascii_case(&server) {
         return Ok(registry);
     }
-    let Ok(registrar_text) = query(&registrar_host, domain).await else {
+    let Ok(registrar_text) = query(&registrar_host, domain, deadline).await else {
         return Ok(registry);
     };
     if not_found(&registrar_text) {
@@ -51,22 +56,24 @@ pub(crate) async fn lookup_whois(domain: &str) -> Result<Registration, Error> {
     Ok(merge(registry, registrar))
 }
 
-async fn query(host: &str, question: &str) -> Result<String, Error> {
+/// One WHOIS exchange. Each step gets [`WHOIS_TIMEOUT`], and none runs past `deadline`.
+async fn query(host: &str, question: &str, deadline: Instant) -> Result<String, Error> {
     if !valid_host(host) {
         return Err(Error::Transport(format!("refused WHOIS host {host}")));
     }
+    let step = || deadline.min(Instant::now() + WHOIS_TIMEOUT);
     let connect = connect_public(host);
-    let mut stream = tokio::time::timeout(WHOIS_TIMEOUT, connect)
+    let mut stream = tokio::time::timeout_at(step(), connect)
         .await
         .map_err(|_| Error::Transport(format!("{host} timed out")))??;
     let payload = format!("{question}\r\n");
-    tokio::time::timeout(WHOIS_TIMEOUT, stream.write_all(payload.as_bytes()))
+    tokio::time::timeout_at(step(), stream.write_all(payload.as_bytes()))
         .await
         .map_err(|_| Error::Transport(format!("{host} timed out")))?
         .map_err(|error| Error::Transport(error.to_string()))?;
     let mut limited = stream.take(MAX_WHOIS_BYTES);
     let mut body = Vec::new();
-    tokio::time::timeout(WHOIS_TIMEOUT, limited.read_to_end(&mut body))
+    tokio::time::timeout_at(step(), limited.read_to_end(&mut body))
         .await
         .map_err(|_| Error::Transport(format!("{host} timed out")))?
         .map_err(|error| Error::Transport(error.to_string()))?;
@@ -94,8 +101,10 @@ async fn connect_public(host: &str) -> Result<TcpStream, Error> {
     )))
 }
 
+/// A public WHOIS server name. Local-only names (`localhost`, `*.local`, single
+/// labels) are refused before the OS resolver could send them to LLMNR or mDNS.
 fn valid_host(host: &str) -> bool {
-    !host.is_empty()
+    Destinations::Public.allows_hostname(host)
         && !host.contains(['/', '\\', ':', '@', ' '])
         && host.split('.').all(|label| {
             !label.is_empty()
@@ -438,6 +447,22 @@ source:       IANA\n";
             parse_whois("No match for MISSING.EXAMPLE.\n", "missing.example"),
             Err(Error::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn local_only_whois_names_are_refused() {
+        for host in [
+            "localhost",
+            "whois",
+            "printer.local",
+            "api.localhost",
+            "a..b",
+            "",
+        ] {
+            assert!(!valid_host(host), "{host}");
+        }
+        assert!(valid_host("whois.verisign-grs.com"));
+        assert_eq!(host_only("https://whois.local/"), None);
     }
 
     /// The regression this guards: a registrar referral naming a local host made

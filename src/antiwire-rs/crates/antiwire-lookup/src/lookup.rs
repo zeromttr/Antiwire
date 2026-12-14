@@ -120,18 +120,16 @@ impl Lookup {
     }
 
     async fn services(&self) -> Result<Arc<Services>, Error> {
-        {
-            let cached = self.bootstrap.lock().await;
-            let fresh = cached
-                .loaded_at
-                .is_some_and(|loaded| loaded.elapsed() < BOOTSTRAP_TTL);
-            if fresh {
-                return Ok(Arc::clone(&cached.services));
-            }
+        // Held across the fetch so concurrent lookups share one download.
+        let mut cached = self.bootstrap.lock().await;
+        let fresh = cached
+            .loaded_at
+            .is_some_and(|loaded| loaded.elapsed() < BOOTSTRAP_TTL);
+        if fresh {
+            return Ok(Arc::clone(&cached.services));
         }
         let body = self.fetch_text(IANA_RDAP_BOOTSTRAP).await?;
         let services = Arc::new(bootstrap::parse_bootstrap(&body)?);
-        let mut cached = self.bootstrap.lock().await;
         cached.loaded_at = Some(Instant::now());
         cached.services.clone_from(&services);
         Ok(services)

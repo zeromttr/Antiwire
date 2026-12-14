@@ -41,11 +41,13 @@ pub(crate) fn parse_bootstrap(body: &str) -> Result<Services, Error> {
 
 /// Longest published suffix of `domain`, and its RDAP base URL.
 pub(crate) fn match_service<'a>(services: &'a Services, domain: &str) -> Option<&'a str> {
-    let labels: Vec<&str> = domain.split('.').collect();
-    (0..labels.len()).find_map(|start| {
-        let suffix = labels[start..].join(".");
-        services.get(&suffix).map(String::as_str)
-    })
+    let mut suffix = domain;
+    loop {
+        if let Some(base) = services.get(suffix) {
+            return Some(base);
+        }
+        suffix = suffix.split_once('.')?.1;
+    }
 }
 
 #[cfg(test)]

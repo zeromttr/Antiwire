@@ -8,10 +8,12 @@
 //! an explicit request.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use antiwire_http::HttpClient;
-use serde::Deserialize;
+use serde::de::{DeserializeSeed, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use time::OffsetDateTime;
 
 use crate::error::Error;
@@ -121,12 +123,18 @@ impl CertificateSearch {
             return Err(Error::Transport(format!("crt.sh answered {status}")));
         }
         let (body, cut) = read_capped(response).await?;
-        let entries = if cut {
-            parse_partial(body)
-        } else {
-            serde_json::from_slice::<Vec<Entry>>(&body).map_err(|_| Error::Malformed)?
-        };
-        Ok(aggregate(&domain, &entries, cut, OffsetDateTime::now_utc()))
+        // Tens of megabytes of JSON: parse off the async workers.
+        tokio::task::spawn_blocking(move || {
+            let mut names = CertificateNames::new(&domain);
+            let parsed = names.read(&body);
+            // A cut-off body ends mid-entry; the complete entries before it count.
+            if parsed.is_err() && !cut {
+                return Err(Error::Malformed);
+            }
+            Ok(names.finish(cut, OffsetDateTime::now_utc()))
+        })
+        .await
+        .map_err(|error| Error::Transport(error.to_string()))?
     }
 }
 
@@ -143,16 +151,6 @@ async fn read_capped(mut response: antiwire_http::HttpResponse) -> Result<(Vec<u
         body.extend_from_slice(&chunk);
     }
     Ok((body, false))
-}
-
-/// The complete entries at the start of a cut-off JSON array.
-fn parse_partial(mut body: Vec<u8>) -> Vec<Entry> {
-    let Some(end) = body.windows(2).rposition(|pair| pair == b"},") else {
-        return Vec::new();
-    };
-    body.truncate(end + 2);
-    body[end + 1] = b']';
-    serde_json::from_slice(&body).unwrap_or_default()
 }
 
 fn issuer_common_name(issuer: &str) -> Option<String> {
@@ -172,15 +170,37 @@ fn crt_time(text: &str) -> Option<OffsetDateTime> {
     parse_time(&format!("{text}Z")).or_else(|| parse_time(text))
 }
 
-fn aggregate(
-    domain: &str,
-    entries: &[Entry],
-    truncated: bool,
-    now: OffsetDateTime,
-) -> CertificateSearchResult {
-    let suffix = format!(".{domain}");
-    let mut by_name: BTreeMap<String, CertificateName> = BTreeMap::new();
-    for entry in entries {
+/// Names under one domain, gathered from crt.sh entries as they are read, so the
+/// response is never held as a list of entries.
+struct CertificateNames<'a> {
+    domain: &'a str,
+    suffix: String,
+    by_name: BTreeMap<String, CertificateName>,
+    certificates: u32,
+}
+
+impl<'a> CertificateNames<'a> {
+    fn new(domain: &'a str) -> Self {
+        Self {
+            domain,
+            suffix: format!(".{domain}"),
+            by_name: BTreeMap::new(),
+            certificates: 0,
+        }
+    }
+
+    /// Adds every entry of the JSON array in `body`. Entries read before an error
+    /// are kept.
+    fn read(&mut self, body: &[u8]) -> serde_json::Result<()> {
+        let mut deserializer = serde_json::Deserializer::from_slice(body);
+        EntryStream(self).deserialize(&mut deserializer)?;
+        deserializer.end()
+    }
+
+    fn add(&mut self, entry: &Entry) {
+        let (domain, suffix) = (self.domain, self.suffix.as_str());
+        let by_name = &mut self.by_name;
+        self.certificates = self.certificates.saturating_add(1);
         let valid_from = crt_time(&entry.not_before);
         let expires = crt_time(&entry.not_after);
         let ca = issuer_common_name(&entry.issuer_name);
@@ -208,21 +228,50 @@ fn aggregate(
             }
         }
     }
-    let mut names: Vec<CertificateName> = by_name.into_values().collect();
-    names.sort_by(|a, b| {
-        let valid = |item: &CertificateName| item.latest_expiry.is_some_and(|at| at > now);
-        valid(b)
-            .cmp(&valid(a))
-            .then(b.latest_expiry.cmp(&a.latest_expiry))
-            .then(a.name.cmp(&b.name))
-    });
-    let cut = names.len() > MAX_NAMES;
-    names.truncate(MAX_NAMES);
-    CertificateSearchResult {
-        domain: domain.to_owned(),
-        certificates: u32::try_from(entries.len()).unwrap_or(u32::MAX),
-        names,
-        truncated: truncated || cut,
+
+    fn finish(self, truncated: bool, now: OffsetDateTime) -> CertificateSearchResult {
+        let mut names: Vec<CertificateName> = self.by_name.into_values().collect();
+        names.sort_by(|a, b| {
+            let valid = |item: &CertificateName| item.latest_expiry.is_some_and(|at| at > now);
+            valid(b)
+                .cmp(&valid(a))
+                .then(b.latest_expiry.cmp(&a.latest_expiry))
+                .then(a.name.cmp(&b.name))
+        });
+        let cut = names.len() > MAX_NAMES;
+        names.truncate(MAX_NAMES);
+        CertificateSearchResult {
+            domain: self.domain.to_owned(),
+            certificates: self.certificates,
+            names,
+            truncated: truncated || cut,
+        }
+    }
+}
+
+/// Feeds each array element to [`CertificateNames::add`] as it is deserialized.
+struct EntryStream<'s, 'a>(&'s mut CertificateNames<'a>);
+
+impl<'de> DeserializeSeed<'de> for EntryStream<'_, '_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_seq(self)
+    }
+}
+
+impl<'de> Visitor<'de> for EntryStream<'_, '_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an array of crt.sh entries")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
+        while let Some(entry) = entries.next_element::<Entry>()? {
+            self.0.add(&entry);
+        }
+        Ok(())
     }
 }
 
@@ -250,9 +299,9 @@ mod tests {
 
     #[test]
     fn aggregates_names_under_the_domain() {
-        let entries: Vec<Entry> = serde_json::from_str(SAMPLE).unwrap();
-        let now = utc(2026, Month::September, 28);
-        let result = aggregate("example.com", &entries, false, now);
+        let mut names = CertificateNames::new("example.com");
+        names.read(SAMPLE.as_bytes()).unwrap();
+        let result = names.finish(false, utc(2026, Month::September, 28));
         let names: Vec<&str> = result.names.iter().map(|item| item.name.as_str()).collect();
         // Still-valid names first, then by latest expiry.
         assert_eq!(
@@ -276,8 +325,15 @@ mod tests {
     #[test]
     fn keeps_the_complete_entries_of_a_cut_off_response() {
         let cut = &SAMPLE[..SAMPLE.find("old.example.com").unwrap()];
-        let entries = parse_partial(cut.as_bytes().to_vec());
-        assert_eq!(entries.len(), 2);
+        let mut names = CertificateNames::new("example.com");
+        assert!(names.read(cut.as_bytes()).is_err());
+        let result = names.finish(true, utc(2026, Month::September, 28));
+        assert_eq!(result.certificates, 2);
+        assert!(result.truncated);
+        assert!(!result
+            .names
+            .iter()
+            .any(|item| item.name == "old.example.com"));
     }
 
     #[tokio::test]
