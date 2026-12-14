@@ -4,16 +4,16 @@
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 
-use antiwire_store::{DomainEvidence, NewConnectionLog, INFERRED_SUFFIX};
+use antiwire_store::{DomainEvidence, INFERRED_SUFFIX, NewConnectionLog};
 use netmetrics_core::FlowKey;
 
 use time::OffsetDateTime;
 use tracing::warn;
 
-use super::hint_scopes::executable_key;
-use super::hint_scopes::{HintedName, Opening};
 use super::FlowProcessor;
 use super::Naming;
+use super::hint_scopes::executable_key;
+use super::hint_scopes::{HintedName, Opening};
 use crate::domain_stats::LookupOutcome;
 use crate::sanitize;
 

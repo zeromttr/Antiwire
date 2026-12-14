@@ -4,8 +4,7 @@ mod scan;
 mod state;
 
 pub use scan::{
-    canonical_mac, discover_from_neighbor_table, discover_local_ipv4_interfaces,
-    validate_scan_ranges, NetworkDeviceSnapshot, NetworkInterfaceRange, ScanError,
-    SystemNetworkScanner,
+    NetworkDeviceSnapshot, NetworkInterfaceRange, ScanError, SystemNetworkScanner, canonical_mac,
+    discover_from_neighbor_table, discover_local_ipv4_interfaces, validate_scan_ranges,
 };
 pub use state::NetworkMappingState;

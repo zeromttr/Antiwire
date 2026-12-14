@@ -52,12 +52,11 @@ fn select(
         }
         Err(error) => return Err(RedirectError::Journal(error)),
     };
-    if let Ok(Some((generation, _))) = &database {
-        if *generation > entry.generation()
-            || (*generation == entry.generation() && matches!(entry, Entry::Pending { .. }))
-        {
-            return database;
-        }
+    if let Ok(Some((generation, _))) = &database
+        && (*generation > entry.generation()
+            || (*generation == entry.generation() && matches!(entry, Entry::Pending { .. })))
+    {
+        return database;
     }
     match entry {
         Entry::Restored { .. } => Ok(None),

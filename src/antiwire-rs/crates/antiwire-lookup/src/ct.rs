@@ -330,10 +330,12 @@ mod tests {
         let result = names.finish(true, utc(2026, Month::September, 28));
         assert_eq!(result.certificates, 2);
         assert!(result.truncated);
-        assert!(!result
-            .names
-            .iter()
-            .any(|item| item.name == "old.example.com"));
+        assert!(
+            !result
+                .names
+                .iter()
+                .any(|item| item.name == "old.example.com")
+        );
     }
 
     #[tokio::test]

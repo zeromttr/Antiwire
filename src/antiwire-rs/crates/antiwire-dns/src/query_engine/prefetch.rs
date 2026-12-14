@@ -7,12 +7,12 @@ use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
 use hickory_proto::rr::DNSClass;
 use tracing::warn;
 
-use super::miss::{withheld_answer, Withheld};
 use super::QueryEngine;
+use super::miss::{Withheld, withheld_answer};
 use crate::provider_block::ProviderFilter;
 use crate::rebinding::message_find_rebinding_address;
 use crate::response_cache::{
-    CacheKey, Fetched, PrefetchReservation, ResponseCache, SharedOutcome, FETCH_GENERATION_ATTEMPTS,
+    CacheKey, FETCH_GENERATION_ATTEMPTS, Fetched, PrefetchReservation, ResponseCache, SharedOutcome,
 };
 use crate::upstream::AdmissionClass;
 use crate::{DnsError, Result};

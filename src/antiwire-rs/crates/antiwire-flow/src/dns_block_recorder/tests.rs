@@ -1,7 +1,7 @@
 use super::attribution::attributed_requesting_pid;
 use super::*;
 use crate::correlator::DnsAttributionStatus;
-use crate::test_support::{app_path, seed_own_process, seed_system_resolver, NO_SUCH_PID};
+use crate::test_support::{NO_SUCH_PID, app_path, seed_own_process, seed_system_resolver};
 use crate::timestamps::unix_ms;
 use crate::worker_join::WORKER_JOIN_TIMEOUT;
 use antiwire_events::{AlertKind, NotificationHub};
@@ -666,10 +666,11 @@ fn shutdown_sheds_many_unresolved_records_without_delaying_known_record() {
         .expect("query logs");
     assert_eq!(page.total_count, 1, "only the known record should persist");
     assert_eq!(page.logs[0].dst_domain, "shutdown-budget-known.example");
-    assert!(page
-        .logs
-        .iter()
-        .all(|log| { !log.dst_domain.starts_with("shutdown-budget-bad-") }));
+    assert!(
+        page.logs
+            .iter()
+            .all(|log| { !log.dst_domain.starts_with("shutdown-budget-bad-") })
+    );
     assert!(shed.reported.load(Ordering::Relaxed));
     drop(publisher);
 }
@@ -703,14 +704,18 @@ fn update_settings_stores_both_flags() {
 
     recorder.update_settings(true, false);
 
-    assert!(recorder
-        .settings
-        .log_daemon_connections
-        .load(Ordering::Relaxed));
-    assert!(!recorder
-        .settings
-        .notify_threat_detected
-        .load(Ordering::Relaxed));
+    assert!(
+        recorder
+            .settings
+            .log_daemon_connections
+            .load(Ordering::Relaxed)
+    );
+    assert!(
+        !recorder
+            .settings
+            .notify_threat_detected
+            .load(Ordering::Relaxed)
+    );
 }
 
 #[test]
@@ -1192,10 +1197,11 @@ fn assert_mixed_shutdown_results(store: &Store, siem_path: &Path, shed: &ShedRep
             .collect::<Vec<_>>(),
         expected_domains
     );
-    assert!(page
-        .logs
-        .iter()
-        .all(|log| log.dst_domain != "mixed-unresolved.example"));
+    assert!(
+        page.logs
+            .iter()
+            .all(|log| log.dst_domain != "mixed-unresolved.example")
+    );
 
     let alerts = store.list_alerts().expect("alerts");
     for index in 0..10 {
@@ -1209,9 +1215,11 @@ fn assert_mixed_shutdown_results(store: &Store, siem_path: &Path, shed: &ShedRep
             "notification fan-out must happen once for {domain}"
         );
     }
-    assert!(!alerts
-        .iter()
-        .any(|alert| alert.message.contains("mixed-unresolved.example")));
+    assert!(
+        !alerts
+            .iter()
+            .any(|alert| alert.message.contains("mixed-unresolved.example"))
+    );
     let siem = std::fs::read_to_string(siem_path).expect("SIEM output");
     for index in 0..10 {
         let domain = format!("mixed-known-{index}.example");
@@ -1372,11 +1380,12 @@ fn saturated_queue_drains_and_sustained_load_preserves_every_admitted_event() {
         .query_connection_logs(&ConnectionLogQuery::default())
         .unwrap();
     assert_eq!(page.total_count, (WRITE_QUEUE_CAPACITY * 2) as u64);
-    assert!(page
-        .logs
-        .iter()
-        .all(|log| log.closed_at == Some(log.last_seen)
-            && log.last_seen.unix_timestamp() == now.unix_timestamp()));
+    assert!(
+        page.logs
+            .iter()
+            .all(|log| log.closed_at == Some(log.last_seen)
+                && log.last_seen.unix_timestamp() == now.unix_timestamp())
+    );
     let buckets = store
         .query_activity_buckets(
             now - time::Duration::hours(1),

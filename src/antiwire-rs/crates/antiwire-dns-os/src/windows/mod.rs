@@ -11,7 +11,7 @@ mod state;
 use std::mem::size_of;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::AppliedRedirect;
@@ -20,7 +20,7 @@ use crate::AppliedRedirect;
 // A hard-killed process is recovered from the durable snapshot by the reaper
 // or this boot task, rather than an independent process-local restore path.
 pub use boot_heal::{
-    register as register_boot_heal, unregister as unregister_boot_heal, HEAL_HOST_STATE_FLAG,
+    HEAL_HOST_STATE_FLAG, register as register_boot_heal, unregister as unregister_boot_heal,
 };
 
 /// Returns whether this process token is elevated (Administrator).

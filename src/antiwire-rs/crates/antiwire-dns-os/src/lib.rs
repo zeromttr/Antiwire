@@ -102,7 +102,7 @@ impl AppliedRedirect {
 /// Unix elevation check (`geteuid() == 0`). Windows uses [`windows::is_elevated`].
 #[cfg(unix)]
 #[must_use]
-#[allow(unsafe_code)]
+#[expect(unsafe_code, reason = "geteuid has no safe std API")]
 pub(crate) fn is_elevated() -> bool {
     // SAFETY: `geteuid` takes no arguments and has no safety preconditions.
     unsafe { libc::geteuid() == 0 }

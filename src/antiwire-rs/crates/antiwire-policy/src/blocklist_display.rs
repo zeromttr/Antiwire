@@ -29,14 +29,14 @@ fn extract_custom_blocklist_name(url: &str) -> Option<String> {
     tokens.retain(|token| !is_generic_token(token));
     drop_leading_username(&mut tokens);
 
-    if tokens.is_empty() {
-        if let Some(host) = parsed.host_str() {
-            if !host_is_forging_platform(host) && !host_is_unreliable(host) {
-                for label in host.split('.') {
-                    if !is_generic_token(label) && !is_generic_host_label(label) {
-                        tokens.push(label.to_owned());
-                    }
-                }
+    if tokens.is_empty()
+        && let Some(host) = parsed.host_str()
+        && !host_is_forging_platform(host)
+        && !host_is_unreliable(host)
+    {
+        for label in host.split('.') {
+            if !is_generic_token(label) && !is_generic_host_label(label) {
+                tokens.push(label.to_owned());
             }
         }
     }

@@ -7,20 +7,20 @@ mod tests;
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_geo::OuiResolver;
 use antiwire_netmap::{
-    canonical_mac, validate_scan_ranges, NetworkDeviceSnapshot, NetworkMappingState, ScanError,
+    NetworkDeviceSnapshot, NetworkMappingState, ScanError, canonical_mac, validate_scan_ranges,
 };
 use antiwire_store::{NetworkDevice, NetworkDeviceWatch, NetworkScanRange, Store, StoreError};
 use parking_lot::RwLock;
 use thiserror::Error;
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -319,21 +319,21 @@ impl NetworkMappingWorker {
     }
 
     async fn tick(&self) {
-        if let Err(error) = self.check_due_watches().await {
-            if !matches!(
+        if let Err(error) = self.check_due_watches().await
+            && !matches!(
                 error,
                 NetworkMappingWorkerError::Busy | NetworkMappingWorkerError::ShuttingDown
-            ) {
-                tracing::warn!(%error, "network presence check could not start");
-            }
+            )
+        {
+            tracing::warn!(%error, "network presence check could not start");
         }
-        if let Err(error) = self.start_automatic_scan_if_due().await {
-            if !matches!(
+        if let Err(error) = self.start_automatic_scan_if_due().await
+            && !matches!(
                 error,
                 NetworkMappingWorkerError::Busy | NetworkMappingWorkerError::ShuttingDown
-            ) {
-                tracing::warn!(%error, "automatic network scan could not start");
-            }
+            )
+        {
+            tracing::warn!(%error, "automatic network scan could not start");
         }
     }
 

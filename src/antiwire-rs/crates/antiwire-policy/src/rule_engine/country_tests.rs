@@ -5,7 +5,7 @@ use ipnet::IpNet;
 
 use super::*;
 use crate::rule::{CountrySnapshot, RuleSnapshot, TargetType, Verdict};
-use crate::{normalize_rule, EnforcementOp, RuleDirection};
+use crate::{EnforcementOp, RuleDirection, normalize_rule};
 
 fn nets(list: &[&str]) -> Arc<[IpNet]> {
     list.iter()
@@ -96,9 +96,10 @@ fn removing_a_country_leaves_an_overlapping_user_rule_intact() {
     let _ = engine.upsert_rule(RuleSnapshot { id: 2, ..user });
 
     let ops = engine.remove_country_rule(1);
-    assert!(ops
-        .iter()
-        .any(|op| matches!(op, EnforcementOp::RemoveCountryBlock { rule_id: 1, .. })));
+    assert!(
+        ops.iter()
+            .any(|op| matches!(op, EnforcementOp::RemoveCountryBlock { rule_id: 1, .. }))
+    );
 
     // The user rule took ownership of that network, so it must survive.
     assert_eq!(

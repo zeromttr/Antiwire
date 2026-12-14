@@ -1,7 +1,7 @@
 //! Jev noul questions for domain use, and the assessment built from the answers.
 
-use crate::client::{Client, SystemOneResponse};
 use crate::Error;
+use crate::client::{Client, SystemOneResponse};
 
 /// One yes/no question sent to Jev.
 ///
@@ -336,7 +336,7 @@ fn noul_score(response: &SystemOneResponse, id: &'static str) -> Result<f64, Err
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_domain, DomainAssessment, DomainUse, DOMAIN_NOULS};
+    use super::{DOMAIN_NOULS, DomainAssessment, DomainUse, normalize_domain};
     use crate::YES_THRESHOLD;
 
     #[test]
@@ -352,14 +352,16 @@ mod tests {
 
     #[test]
     fn advanced_questions_add_four_registration_prompts() {
-        use super::{advanced_questions, ADVANCED_MALICIOUS, ADVANCED_NOULS};
+        use super::{ADVANCED_MALICIOUS, ADVANCED_NOULS, advanced_questions};
         assert_eq!(
             advanced_questions().count(),
             DOMAIN_NOULS.len() + ADVANCED_NOULS.len()
         );
-        assert!(ADVANCED_MALICIOUS
-            .instructions
-            .contains("`registration_age`"));
+        assert!(
+            ADVANCED_MALICIOUS
+                .instructions
+                .contains("`registration_age`")
+        );
         assert!(ADVANCED_MALICIOUS.instructions.contains("`statuses`"));
         assert!(ADVANCED_MALICIOUS.no.contains("by itself is no"));
         assert!(advanced_questions().any(|prompt| prompt == &ADVANCED_MALICIOUS));

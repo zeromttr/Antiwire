@@ -2,10 +2,10 @@
 
 use time::OffsetDateTime;
 
+use crate::INFERRED_SUFFIX;
 use crate::error::Result;
 use crate::models::parse_timestamp;
 use crate::store::Store;
-use crate::INFERRED_SUFFIX;
 
 /// One hostname under a domain, from local connection and DNS history.
 #[derive(Debug, Clone, PartialEq, Eq)]

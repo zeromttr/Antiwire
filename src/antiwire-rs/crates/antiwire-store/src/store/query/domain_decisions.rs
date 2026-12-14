@@ -12,9 +12,8 @@ use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
 use crate::models::{
-    bool_to_i64, format_timestamp, i64_to_bool, normalize_scan_tier, parse_timestamp,
     DomainDecision, DomainDecisionPage, DomainDecisionQuery, DomainDecisionVerdictFilter,
-    DomainLookup,
+    DomainLookup, bool_to_i64, format_timestamp, i64_to_bool, normalize_scan_tier, parse_timestamp,
 };
 
 use crate::store::get_timestamp;
@@ -997,9 +996,11 @@ mod cache_tests {
             }
             let started =
                 DeletionFence(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
-            assert!(store
-                .upsert_domain_lookup(&row, DeletionFence::now())
-                .unwrap());
+            assert!(
+                store
+                    .upsert_domain_lookup(&row, DeletionFence::now())
+                    .unwrap()
+            );
             assert_eq!(
                 store
                     .delete_domain_decision("EXAMPLE.COM.")
@@ -1009,9 +1010,11 @@ mod cache_tests {
             );
             assert!(!store.upsert_domain_lookup(&row, started).unwrap());
             assert!(store.get_domain_lookup("example.com").unwrap().is_none());
-            assert!(store
-                .upsert_domain_lookup(&row, DeletionFence::now())
-                .unwrap());
+            assert!(
+                store
+                    .upsert_domain_lookup(&row, DeletionFence::now())
+                    .unwrap()
+            );
             assert!(store.get_domain_lookup("example.com").unwrap().is_some());
         }
     }
@@ -1021,27 +1024,33 @@ mod cache_tests {
         let store = Store::open(":memory:").unwrap();
         let started = DeletionFence(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
         store.delete_domain_decision("example.com").unwrap();
-        assert!(store
-            .save_advanced_check(
-                &decision("sub.example.com", 0.9),
-                started,
-                Some(&lookup("Example.COM."))
-            )
-            .unwrap());
-        assert!(store
-            .get_domain_decision("sub.example.com")
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .save_advanced_check(
+                    &decision("sub.example.com", 0.9),
+                    started,
+                    Some(&lookup("Example.COM."))
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_domain_decision("sub.example.com")
+                .unwrap()
+                .is_some()
+        );
         assert!(store.get_domain_lookup("example.com").unwrap().is_none());
 
         // A check that starts after the deletion saves the registration row.
-        assert!(store
-            .save_advanced_check(
-                &decision("sub.example.com", 0.9),
-                DeletionFence::now(),
-                Some(&lookup("example.com"))
-            )
-            .unwrap());
+        assert!(
+            store
+                .save_advanced_check(
+                    &decision("sub.example.com", 0.9),
+                    DeletionFence::now(),
+                    Some(&lookup("example.com"))
+                )
+                .unwrap()
+        );
         assert!(store.get_domain_lookup("example.com").unwrap().is_some());
     }
 
@@ -1050,17 +1059,21 @@ mod cache_tests {
         let store = Store::open(":memory:").unwrap();
         let started = DeletionFence(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
         store.delete_domain_decision("sub.example.com").unwrap();
-        assert!(!store
-            .save_advanced_check(
-                &decision("sub.example.com", 0.9),
-                started,
-                Some(&lookup("example.com"))
-            )
-            .unwrap());
-        assert!(store
-            .get_domain_decision("sub.example.com")
-            .unwrap()
-            .is_none());
+        assert!(
+            !store
+                .save_advanced_check(
+                    &decision("sub.example.com", 0.9),
+                    started,
+                    Some(&lookup("example.com"))
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_domain_decision("sub.example.com")
+                .unwrap()
+                .is_none()
+        );
         assert!(store.get_domain_lookup("example.com").unwrap().is_none());
     }
 
@@ -1088,24 +1101,32 @@ mod cache_tests {
         store
             .upsert_domain_decision(&decision("ads.example", 0.9))
             .unwrap();
-        assert!(store
-            .delete_domain_decision("ads.example")
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .delete_domain_decision("ads.example")
+                .unwrap()
+                .is_some()
+        );
 
         let stale = decision("ads.example", 0.9);
-        assert!(!store
-            .insert_domain_decision_if_absent(&stale, started)
-            .unwrap());
-        assert!(!store
-            .upsert_domain_decision_unless_deleted(&stale, Some(started))
-            .unwrap());
+        assert!(
+            !store
+                .insert_domain_decision_if_absent(&stale, started)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .upsert_domain_decision_unless_deleted(&stale, Some(started))
+                .unwrap()
+        );
         assert!(store.get_domain_decision("ads.example").unwrap().is_none());
 
         let later = DeletionFence::now();
-        assert!(store
-            .insert_domain_decision_if_absent(&stale, later)
-            .unwrap());
+        assert!(
+            store
+                .insert_domain_decision_if_absent(&stale, later)
+                .unwrap()
+        );
         assert!(store.get_domain_decision("ads.example").unwrap().is_some());
     }
 
@@ -1119,9 +1140,11 @@ mod cache_tests {
             .unwrap();
         let mut newer_score = decision("ads.example", 0.9);
         newer_score.verdict = "block".to_owned();
-        assert!(!store
-            .insert_domain_decision_if_absent(&newer_score, started)
-            .unwrap());
+        assert!(
+            !store
+                .insert_domain_decision_if_absent(&newer_score, started)
+                .unwrap()
+        );
         let kept = store
             .get_domain_decision("ads.example")
             .unwrap()
@@ -1160,9 +1183,11 @@ mod cache_tests {
             dnssec: None,
             fetched_at: now,
         };
-        assert!(store
-            .save_advanced_check(&advanced, DeletionFence::now(), Some(&lookup))
-            .is_err());
+        assert!(
+            store
+                .save_advanced_check(&advanced, DeletionFence::now(), Some(&lookup))
+                .is_err()
+        );
         let tier: String = store
             .db
             .query_row(
@@ -1200,14 +1225,18 @@ mod cache_tests {
             fetched_at: OffsetDateTime::now_utc(),
         };
 
-        assert!(store
-            .save_advanced_check(&advanced, DeletionFence::now(), None)
-            .unwrap());
+        assert!(
+            store
+                .save_advanced_check(&advanced, DeletionFence::now(), None)
+                .unwrap()
+        );
         assert!(store.get_domain_lookup("example.com").unwrap().is_none());
 
-        assert!(store
-            .save_advanced_check(&advanced, DeletionFence::now(), Some(&lookup))
-            .unwrap());
+        assert!(
+            store
+                .save_advanced_check(&advanced, DeletionFence::now(), Some(&lookup))
+                .unwrap()
+        );
         assert_eq!(
             store
                 .get_domain_lookup("example.com")
@@ -1288,20 +1317,24 @@ mod cache_tests {
     fn a_remembered_absence_is_answered_without_reading_sqlite() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
-        assert!(store
-            .get_domain_decision("absent.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_domain_decision("absent.example")
+                .unwrap()
+                .is_none()
+        );
 
         // A read would now fail, so only memory can answer.
         store
             .db
             .execute_batch("ALTER TABLE domain_decisions RENAME TO hidden_decisions;")
             .unwrap();
-        assert!(store
-            .get_domain_decision("Absent.Example.")
-            .expect("answered from memory")
-            .is_none());
+        assert!(
+            store
+                .get_domain_decision("Absent.Example.")
+                .expect("answered from memory")
+                .is_none()
+        );
         assert!(store.get_domain_decision("other.example").is_err());
     }
 
@@ -1333,22 +1366,26 @@ mod cache_tests {
         saved("upsert.example");
 
         absent("insert.example");
-        assert!(store
-            .insert_domain_decision_if_absent(
-                &decision("insert.example", 0.4),
-                DeletionFence::now()
-            )
-            .unwrap());
+        assert!(
+            store
+                .insert_domain_decision_if_absent(
+                    &decision("insert.example", 0.4),
+                    DeletionFence::now()
+                )
+                .unwrap()
+        );
         saved("insert.example");
 
         absent("advanced.example");
-        assert!(store
-            .save_advanced_check(
-                &decision("advanced.example", 0.4),
-                DeletionFence::now(),
-                None
-            )
-            .unwrap());
+        assert!(
+            store
+                .save_advanced_check(
+                    &decision("advanced.example", 0.4),
+                    DeletionFence::now(),
+                    None
+                )
+                .unwrap()
+        );
         saved("advanced.example");
     }
 
@@ -1365,10 +1402,12 @@ mod cache_tests {
             ResidentDecision::Unknown
         );
 
-        assert!(store
-            .get_domain_decision("never.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_domain_decision("never.example")
+                .unwrap()
+                .is_none()
+        );
         store.delete_domain_decision("never.example").unwrap();
         assert_eq!(
             store.resident_domain_decision("never.example").decision,
@@ -1413,10 +1452,12 @@ mod cache_tests {
         store
             .upsert_domain_decision(&decision("saved.example", 0.4))
             .unwrap();
-        assert!(store
-            .get_domain_decision("absent.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_domain_decision("absent.example")
+                .unwrap()
+                .is_none()
+        );
 
         for domain in ["saved.example", "absent.example"] {
             assert!(
@@ -1461,20 +1502,24 @@ mod cache_tests {
 
         let reloaded = first.reload_domain_decision("Changed.Example.").unwrap();
         assert!((reloaded.unwrap().rating_malicious - 0.2).abs() < f64::EPSILON);
-        assert!(first
-            .reload_domain_decision("new.example")
-            .unwrap()
-            .is_some());
+        assert!(
+            first
+                .reload_domain_decision("new.example")
+                .unwrap()
+                .is_some()
+        );
         for domain in ["changed.example", "new.example"] {
             let resident = first.resident_domain_decision(domain);
             assert!(matches!(resident.decision, ResidentDecision::Saved(_)));
             assert!(!resident.refresh_due, "{domain} starts a new residency");
         }
 
-        assert!(first
-            .reload_domain_decision("none.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            first
+                .reload_domain_decision("none.example")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             first.resident_domain_decision("none.example").decision,
             ResidentDecision::NotSaved
@@ -1550,22 +1595,28 @@ mod cache_tests {
         for index in 0..antiwire_tuning::DNS_AI_DECISION_CACHE_CAP {
             cache.insert(decision(&format!("domain-{index}.example"), 0.5));
         }
-        assert!(cache
-            .resident("domain-0.example")
-            .decision
-            .saved()
-            .is_some());
+        assert!(
+            cache
+                .resident("domain-0.example")
+                .decision
+                .saved()
+                .is_some()
+        );
         cache.insert(decision("extra.example", 0.5));
-        assert!(cache
-            .resident("domain-1.example")
-            .decision
-            .saved()
-            .is_none());
-        assert!(cache
-            .resident("domain-0.example")
-            .decision
-            .saved()
-            .is_some());
+        assert!(
+            cache
+                .resident("domain-1.example")
+                .decision
+                .saved()
+                .is_none()
+        );
+        assert!(
+            cache
+                .resident("domain-0.example")
+                .decision
+                .saved()
+                .is_some()
+        );
     }
 }
 
@@ -1798,10 +1849,12 @@ mod page_tests {
         assert!(store.get_domain_decision("ads.example").unwrap().is_some());
         assert!(store.cached_domain_decision("ads.example").is_some());
 
-        assert!(store
-            .delete_domain_decision("ADS.EXAMPLE.")
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .delete_domain_decision("ADS.EXAMPLE.")
+                .unwrap()
+                .is_some()
+        );
 
         assert!(store.cached_domain_decision("ads.example").is_none());
         assert!(store.get_domain_decision("ads.example").unwrap().is_none());
@@ -1812,14 +1865,18 @@ mod page_tests {
         assert_eq!(page.total_count, 3);
         assert_eq!(page.block_count, 0);
 
-        assert!(store
-            .delete_domain_decision("ads.example")
-            .unwrap()
-            .is_none());
-        assert!(store
-            .delete_domain_decision("missing.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .delete_domain_decision("ads.example")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .delete_domain_decision("missing.example")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1895,14 +1952,18 @@ mod page_tests {
                 DeletionFence::now(),
             )
             .unwrap();
-        assert!(store
-            .delete_domain_decision("missing.example")
-            .unwrap()
-            .is_none());
-        assert!(store
-            .get_domain_lookup("missing.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .delete_domain_decision("missing.example")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_domain_lookup("missing.example")
+                .unwrap()
+                .is_none()
+        );
         assert!(store.get_domain_lookup("example.com").unwrap().is_some());
     }
 }

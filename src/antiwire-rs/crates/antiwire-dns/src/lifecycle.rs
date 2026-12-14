@@ -13,12 +13,12 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
+use crate::Result;
 use crate::block::{DnsBlockSink, DnsHintSink};
 use crate::interceptor::DnsInterceptor;
 use crate::new_domain::RegistrationDates;
 use crate::port53_divert::{can_redirect, divert_differs};
 use crate::settings::dns_config_changed;
-use crate::Result;
 
 /// Where the daemon keeps its DNS interceptor.
 ///

@@ -302,9 +302,9 @@ fn refresh_due(path: &Path, loaded: bool, settings: &DaemonSetting, now: OffsetD
 }
 
 fn remove_intermediate(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            warn!(path = ?path, %error, "failed to remove intermediate geoip file");
-        }
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(path = ?path, %error, "failed to remove intermediate geoip file");
     }
 }

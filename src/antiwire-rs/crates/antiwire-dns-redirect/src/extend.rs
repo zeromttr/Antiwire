@@ -23,11 +23,11 @@ use antiwire_dns_os::{AppliedRedirect, RedirectCoverage};
 use antiwire_store::StoreError;
 use tracing::{debug, info, warn};
 
+use crate::RedirectError;
 use crate::blocking::blocking_os;
 use crate::host::Host;
 use crate::restore::restore_locked;
 use crate::state::SharedRedirect;
-use crate::RedirectError;
 
 /// Extends a [`DnsRedirect`](crate::DnsRedirect) to adapters that come up
 /// after it was made, and retries what it could not do: adapters it did not
@@ -187,7 +187,9 @@ where
         // An extension must leave the existing redirect in place. A failed
         // first write may have changed adapters, so undo it under the OS gate.
         if first && !undo() {
-            warn!("a failed DNS redirect could not be confirmed undone; adapter DNS will be restored when the resolver stops");
+            warn!(
+                "a failed DNS redirect could not be confirmed undone; adapter DNS will be restored when the resolver stops"
+            );
         }
         defer_extension(redirect, "the redirect could not be applied");
         return;

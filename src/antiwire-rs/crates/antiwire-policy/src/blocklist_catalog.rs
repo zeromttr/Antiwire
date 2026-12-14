@@ -442,11 +442,13 @@ mod tests {
         let targets = resolve_sync_targets(true, "hagezi_light", "");
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].name, "hagezi_light");
-        assert!(targets[0]
-            .urls()
-            .first()
-            .expect("built-in mirror")
-            .contains("hagezi"));
+        assert!(
+            targets[0]
+                .urls()
+                .first()
+                .expect("built-in mirror")
+                .contains("hagezi")
+        );
         assert_eq!(targets[0].urls.len(), 3);
         assert_eq!(
             targets[0].parser_mode(),
@@ -480,13 +482,15 @@ mod tests {
 
     #[test]
     fn sync_target_rejects_an_empty_mirror_list() {
-        assert!(SyncTarget::new(
-            "empty".to_owned(),
-            Vec::new(),
-            "empty.txt".to_owned(),
-            HostsParserMode::AllowBareDomains,
-        )
-        .is_none());
+        assert!(
+            SyncTarget::new(
+                "empty".to_owned(),
+                Vec::new(),
+                "empty.txt".to_owned(),
+                HostsParserMode::AllowBareDomains,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -511,10 +515,12 @@ mod tests {
             HostsParserMode::AllowSingleLabelNames
         );
         assert_eq!(targets[0].urls().len(), 3);
-        assert!(targets[0]
-            .urls()
-            .iter()
-            .all(|url| url.contains("hagezi") && url.ends_with("/spam-tlds-adblock.txt")));
+        assert!(
+            targets[0]
+                .urls()
+                .iter()
+                .all(|url| url.contains("hagezi") && url.ends_with("/spam-tlds-adblock.txt"))
+        );
         assert_eq!(targets[0].pinned_names(), ["christmas", "mov", "zip"]);
     }
 

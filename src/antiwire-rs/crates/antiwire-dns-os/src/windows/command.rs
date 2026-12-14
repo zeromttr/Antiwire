@@ -7,14 +7,14 @@ use std::os::windows::process::CommandExt;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows::core::PCWSTR;
 
 pub(super) const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
@@ -63,7 +63,9 @@ pub(super) fn powershell_with_input(
     input: Vec<u8>,
     timeout: Duration,
 ) -> io::Result<Output> {
-    let gated = format!("[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $payload = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd(); & {{ {script} }}");
+    let gated = format!(
+        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $payload = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8).ReadToEnd(); & {{ {script} }}"
+    );
     run(
         Command::new(antiwire_system_program::require_system_program(
             "powershell",
@@ -166,13 +168,12 @@ mod tests {
     fn timeout_terminates_powershell_descendants_too() {
         use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0};
         use windows::Win32::System::Threading::{
-            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+            OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
         };
 
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
-        let script =
-            "$child = Start-Process -FilePath ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
+        let script = "$child = Start-Process -FilePath ([Diagnostics.Process]::GetCurrentProcess().MainModule.FileName) -ArgumentList '-NoProfile -NonInteractive -Command Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
              [System.IO.File]::WriteAllText($payload, [string]$child.Id); Start-Sleep -Seconds 60";
         // Long enough for a loaded CI runner to start both PowerShells and record
         // the child before the timeout fires; 4 s was not.

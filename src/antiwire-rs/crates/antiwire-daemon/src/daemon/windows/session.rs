@@ -27,10 +27,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -38,11 +37,12 @@ use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockR
 use windows::Win32::System::Threading::SetProcessShutdownParameters;
 use windows::Win32::System::WindowsProgramming::SHUTDOWN_NORETRY;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassExW, TranslateMessage, UnregisterClassW, CW_USEDEFAULT, HCURSOR,
-    HICON, MSG, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION,
-    WNDCLASSEXW, WNDCLASS_STYLES, WS_OVERLAPPED,
+    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    HCURSOR, HICON, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, TranslateMessage,
+    UnregisterClassW, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION,
+    WNDCLASS_STYLES, WNDCLASSEXW, WS_OVERLAPPED,
 };
+use windows::core::{PCWSTR, w};
 
 /// Shown in the Windows shutdown UI while adapter DNS and firewall rules revert.
 const SHUTDOWN_BLOCK_REASON: PCWSTR = w!("Antiwire is restoring network and firewall settings");
@@ -478,10 +478,10 @@ fn note_session_ending(hwnd: HWND) {
 
 /// Releases a block reason taken for `hwnd`, on the window's own thread.
 fn note_block_over(hwnd: HWND) {
-    if let Ok(guard) = ACTIVE.lock() {
-        if let Some(shared) = guard.as_ref() {
-            release_block(shared, hwnd);
-        }
+    if let Ok(guard) = ACTIVE.lock()
+        && let Some(shared) = guard.as_ref()
+    {
+        release_block(shared, hwnd);
     }
 }
 

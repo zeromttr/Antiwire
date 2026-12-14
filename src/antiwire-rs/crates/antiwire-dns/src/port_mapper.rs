@@ -665,8 +665,8 @@ mod refine_tests {
     /// job. A query is owed that wait once, counted from when it arrived.
     #[test]
     fn a_stalled_event_source_delays_queued_lookups_once_not_once_each() {
-        use std::sync::atomic::AtomicUsize;
         use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
         const JOBS: usize = 10;
         // Each waits out what it is given, as a source that never catches up does.
         fn stalled(
@@ -693,13 +693,16 @@ mod refine_tests {
         let started = std::time::Instant::now();
         for _ in 0..JOBS {
             let done = Arc::clone(&done);
-            assert!(worker
-                .submit(Box::new(move || {
-                    let owner = deferred_query_owner_from(&context, Purpose::BlockedQuery, stalled);
-                    assert_eq!(owner, Ownership::NotFound);
-                    done.fetch_add(1, Ordering::Relaxed);
-                }))
-                .is_ok());
+            assert!(
+                worker
+                    .submit(Box::new(move || {
+                        let owner =
+                            deferred_query_owner_from(&context, Purpose::BlockedQuery, stalled);
+                        assert_eq!(owner, Ownership::NotFound);
+                        done.fetch_add(1, Ordering::Relaxed);
+                    }))
+                    .is_ok()
+            );
         }
         while done.load(Ordering::Relaxed) < JOBS {
             assert!(
@@ -789,8 +792,8 @@ mod reply_path_tests {
     use netmetrics::owner_cache::{Pending, Wait};
     use netmetrics::{LocalEndpoint, Protocol, SocketOwnerCache, SocketOwnerSnapshot};
 
-    use super::socket_table::{fresh_socket_owner, lookup_without_scan, reported, WithoutScan};
     use super::Ownership;
+    use super::socket_table::{WithoutScan, fresh_socket_owner, lookup_without_scan, reported};
 
     /// The refresh interval of the caches under test, which is the shared cache's.
     const REFRESH: Duration = Duration::from_millis(250);

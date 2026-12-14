@@ -17,8 +17,8 @@ use std::path::Path;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{is_bare_name, is_sha256_hex, verify_signature, MAX_NOTES_CHARS};
 use crate::UpdateError;
+use crate::manifest::{MAX_NOTES_CHARS, is_bare_name, is_sha256_hex, verify_signature};
 
 /// The two package formats a release publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -264,7 +264,7 @@ fn store_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), Upd
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -322,9 +322,11 @@ mod tests {
             .package_for("linux-x86_64", PackageFormat::Rpm)
             .expect("rpm");
         assert_eq!(rpm.name, "antiwire-0.3.0-1.x86_64.rpm");
-        assert!(manifest
-            .package_for("linux-aarch64", PackageFormat::Rpm)
-            .is_err());
+        assert!(
+            manifest
+                .package_for("linux-aarch64", PackageFormat::Rpm)
+                .is_err()
+        );
         assert!(manifest.has_platform("linux-aarch64"));
         assert!(!manifest.has_platform("linux-riscv64"));
     }

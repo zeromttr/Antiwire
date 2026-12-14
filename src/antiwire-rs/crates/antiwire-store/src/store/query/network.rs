@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
 use crate::models::{
-    bool_to_i64, format_timestamp, i64_to_bool, NetworkDevice, NetworkDeviceWatch, NetworkScanRange,
+    NetworkDevice, NetworkDeviceWatch, NetworkScanRange, bool_to_i64, format_timestamp, i64_to_bool,
 };
 
 use crate::store::Store;

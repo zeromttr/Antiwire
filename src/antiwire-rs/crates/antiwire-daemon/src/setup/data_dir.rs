@@ -45,7 +45,7 @@ fn data_dir_arg(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Pa
             .strip_prefix(FLAG.as_bytes())
             .and_then(|rest| rest.strip_prefix(b"="))
         {
-            #[allow(unsafe_code)]
+            #[expect(unsafe_code, reason = "slicing OsStr bytes after an ASCII prefix")]
             // SAFETY: `value` is `arg`'s encoded bytes after an ASCII prefix,
             // so it starts on a boundary and runs to the end of `arg`.
             let value = unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(value) };

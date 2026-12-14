@@ -8,8 +8,8 @@ use antiwire_store::{DeletionFence, DomainDecision as StoredDecision};
 use dashmap::DashMap;
 use tokio::sync::OwnedSemaphorePermit;
 
-use super::jobs::{Admission, PersistError};
 use super::AiCoordinator;
+use super::jobs::{Admission, PersistError};
 
 impl AiCoordinator {
     /// Bounded background retry with backoff for failed classifications.

@@ -14,11 +14,11 @@
 //! for a block and for a name that does not exist.
 
 use hickory_proto::op::{Message, ResponseCode};
-use hickory_proto::rr::rdata::opt::EdnsOption;
 use hickory_proto::rr::RData;
+use hickory_proto::rr::rdata::opt::EdnsOption;
 
 use crate::ede::{EDE_BLOCKED, EDE_FILTERED, EDNS_OPTION_CODE_EDE};
-use crate::upstream::{upstream_host, withhold_shape, WithholdShape};
+use crate::upstream::{WithholdShape, upstream_host, withhold_shape};
 
 /// Stored blocked-by value when the configured resolver withheld the name.
 pub(crate) const DNS_PROVIDER_BLOCK_LABEL: &str = "DNS Provider";
@@ -113,7 +113,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use hickory_proto::op::{MessageType, OpCode};
-    use hickory_proto::rr::{rdata, Name, RData, Record};
+    use hickory_proto::rr::{Name, RData, Record, rdata};
 
     use super::*;
     use crate::ede::build_ede_option;

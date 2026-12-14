@@ -69,8 +69,8 @@ use antiwire_policy::{DomainBlockSource, Verdict};
 use antiwire_tuning::{DNS_FAIL_FAST_REPLY_BUDGET, DNS_FAIL_FAST_REPLY_WINDOW, DNS_QUERY_DEADLINE};
 use hickory_proto::op::{Edns, Message, ResponseCode};
 use hickory_proto::op::{MessageType, OpCode, Query};
-use hickory_proto::rr::{rdata::opt::EdnsOption, Name};
 use hickory_proto::rr::{DNSClass, Record, RecordType};
+use hickory_proto::rr::{Name, rdata::opt::EdnsOption};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -352,7 +352,7 @@ fn parsed_flags_follow_the_client_query() {
 
 #[test]
 fn records_outside_the_question_bypass_the_shared_cache() {
-    use hickory_proto::rr::rdata::tsig::{TsigAlgorithm, TSIG};
+    use hickory_proto::rr::rdata::tsig::{TSIG, TsigAlgorithm};
 
     let mut query = hint_answer(std::net::Ipv4Addr::LOCALHOST, 60);
     query.metadata.message_type = MessageType::Query;
@@ -496,7 +496,7 @@ fn hint_context() -> DnsQueryContext {
 }
 
 fn hint_answer(address: std::net::Ipv4Addr, ttl: u32) -> Message {
-    use hickory_proto::rr::{rdata, RData};
+    use hickory_proto::rr::{RData, rdata};
 
     let name = Name::from_ascii("hint.example.").expect("name");
     let mut message = Message::new(1, MessageType::Response, OpCode::Query);
@@ -652,7 +652,7 @@ fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
 fn cached_provider_block_does_not_create_a_hint() {
     let engine = spy_engine();
     engine.set_upstream_endpoints_for_test(vec![
-        "https://security.cloudflare-dns.com/dns-query".to_owned()
+        "https://security.cloudflare-dns.com/dns-query".to_owned(),
     ]);
     let hints = Arc::new(RecordingHints::default());
     engine.set_hint_sink(hints.clone());
@@ -785,7 +785,7 @@ async fn expired_query_deadline_records_a_timeout() {
 
 mod ai_gate {
     use super::*;
-    use crate::ai::classifier::test_helpers::{assessment_for, MockClassifier};
+    use crate::ai::classifier::test_helpers::{MockClassifier, assessment_for};
     use crate::ai::decision::{AiCategorySetting, AiDecisionMode, AiEvaluation, CategoryScores};
     use crate::ai::{AiCoordinator, AiPolicySnapshot};
 
@@ -917,10 +917,12 @@ mod ai_gate {
         // Sinkhole block: NOERROR with one answer, no upstream needed.
         assert_eq!(response.answers.len(), 1);
         assert_eq!(classifier.call_count(), 1);
-        assert!(store
-            .get_domain_decision("EVIL.EXAMPLE.")
-            .expect("read")
-            .is_some());
+        assert!(
+            store
+                .get_domain_decision("EVIL.EXAMPLE.")
+                .expect("read")
+                .is_some()
+        );
         let names = wait_for_recorded(&recorded);
         assert_eq!(names, vec![antiwire_policy::AI_BLOCK_LABEL.to_owned()]);
         ai.shutdown().await;
@@ -1010,7 +1012,6 @@ mod ai_gate {
         }
     }
 
-    #[allow(clippy::items_after_statements)]
     #[tokio::test]
     async fn ai_timeout_fails_open_within_foreground_budget() {
         let store = test_store();
@@ -1145,7 +1146,7 @@ mod ai_gate {
     /// with NODATA as sinkhole gives, not resolved upstream.
     #[tokio::test]
     async fn custom_mode_ai_block_does_not_fall_through_to_upstream() {
-        use crate::integration_tests::support::{stub_config_with_upstream, MockUpstream};
+        use crate::integration_tests::support::{MockUpstream, stub_config_with_upstream};
         let upstream = MockUpstream::start().await;
         let assessment = assessment_for("evil.example", 0.97);
         let classifier = MockClassifier::with_assessment("evil.example", assessment);
@@ -1442,9 +1443,9 @@ async fn hung_miss_records_a_timeout_instead_of_success() {
 
 mod new_domain_gate {
     use super::*;
-    use crate::new_domain::testing::{days_ago, FixedSource};
+    use crate::new_domain::testing::{FixedSource, days_ago};
     use crate::new_domain::{
-        NewDomainGuard, RegistrationAnswer, RegistrationCache, NEW_DOMAIN_BLOCK_LABEL,
+        NEW_DOMAIN_BLOCK_LABEL, NewDomainGuard, RegistrationAnswer, RegistrationCache,
     };
 
     struct RecordingSink {

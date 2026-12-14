@@ -36,4 +36,4 @@ pub use client::{BlockingHttpClient, BlockingRequestBuilder, BlockingResponse};
 pub use client::{HttpClient, HttpClientBuilder, HttpRequestBuilder, HttpResponse};
 pub use destination::Destinations;
 pub use error::HttpError;
-pub use reqwest::{header, Method, StatusCode, Url};
+pub use reqwest::{Method, StatusCode, Url, header};

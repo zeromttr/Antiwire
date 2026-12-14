@@ -5,9 +5,9 @@ use futures_util::StreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio_util::io::StreamReader;
 
-use crate::error::{map_stream_io_error, DownloadError};
-use crate::limited_reader::ByteLimitedReader;
 use crate::DownloadConfig;
+use crate::error::{DownloadError, map_stream_io_error};
+use crate::limited_reader::ByteLimitedReader;
 
 /// Sends `request` and returns a successful response.
 ///

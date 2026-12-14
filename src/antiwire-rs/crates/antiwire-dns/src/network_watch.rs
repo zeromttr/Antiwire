@@ -167,10 +167,10 @@ impl NetworkWatcher {
     /// `Drop` can abort the task rather than detach it during shutdown.
     pub(crate) async fn stop(&mut self) {
         self.cancel.cancel();
-        if let Some(task) = self.task.as_mut() {
-            if let Err(error) = task.await {
-                warn!(%error, "dns network watcher task failed");
-            }
+        if let Some(task) = self.task.as_mut()
+            && let Err(error) = task.await
+        {
+            warn!(%error, "dns network watcher task failed");
         }
         self.task = None;
     }

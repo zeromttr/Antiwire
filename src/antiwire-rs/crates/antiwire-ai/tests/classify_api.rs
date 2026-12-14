@@ -7,7 +7,7 @@ use std::time::Duration;
 use antiwire_ai::{
     AiBackend, BackendError, Connection, DomainUse, Error, RegistrationEvidence, YES_THRESHOLD,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -75,9 +75,11 @@ async fn classifies_a_domain_with_jev_nouls() {
     ] {
         let question = &sent["questions"][id];
         assert_eq!(question["type"], "noul", "{id}");
-        assert!(question["instructions"]
-            .as_str()
-            .is_some_and(|text| text.contains("`domain`")));
+        assert!(
+            question["instructions"]
+                .as_str()
+                .is_some_and(|text| text.contains("`domain`"))
+        );
         assert!(question["criteria"]["true"].is_string());
         assert!(question["criteria"]["false"].is_string());
     }

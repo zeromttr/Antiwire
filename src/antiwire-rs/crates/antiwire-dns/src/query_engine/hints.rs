@@ -6,10 +6,10 @@ use antiwire_policy::PolicyEngine;
 use hickory_proto::op::Message;
 
 use super::QueryEngine;
-use crate::answers::{answered_addresses, AnswerHint};
+use crate::answers::{AnswerHint, answered_addresses};
 use crate::port_mapper::{
-    deferred_query_owner, recorded_owners_available, reply_path_query_owner, Purpose, QueryClient,
-    ReplyPathOwner,
+    Purpose, QueryClient, ReplyPathOwner, deferred_query_owner, recorded_owners_available,
+    reply_path_query_owner,
 };
 use crate::response_cache::ServedAnswer;
 

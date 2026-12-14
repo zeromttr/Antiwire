@@ -15,10 +15,10 @@ use super::attribution::{
     attributed_owner_pid, attributed_requesting_pid, correlate_block, sent_its_own_query,
 };
 use super::{
-    dns_dedup_window, is_daemon_executable, DnsBlockKey, DnsBlockWorker, DnsWriteBatch,
-    PendingBlock, PreparedBlock, ReceiveResult, RecentLru, RetryState, ShutdownState,
-    SHUTDOWN_WRITE_RETRY_ATTEMPTS, WORKER_STOP_POLL, WRITE_BATCH_SIZE, WRITE_QUEUE_CAPACITY,
-    WRITE_RETRY_BACKOFF,
+    DnsBlockKey, DnsBlockWorker, DnsWriteBatch, PendingBlock, PreparedBlock, ReceiveResult,
+    RecentLru, RetryState, SHUTDOWN_WRITE_RETRY_ATTEMPTS, ShutdownState, WORKER_STOP_POLL,
+    WRITE_BATCH_SIZE, WRITE_QUEUE_CAPACITY, WRITE_RETRY_BACKOFF, dns_dedup_window,
+    is_daemon_executable,
 };
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
 use crate::system_services::ResolverHost;
@@ -243,12 +243,12 @@ impl DnsBlockWorker {
         dedup_window: Duration,
         batch: &mut DnsWriteBatch,
     ) {
-        if pending.len() >= WRITE_QUEUE_CAPACITY {
-            if let Some((_, oldest)) = pending.pop_front() {
-                self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
-                self.note_early_reconciliation();
-                self.persist_item(&oldest, recent, dedup_window, batch);
-            }
+        if pending.len() >= WRITE_QUEUE_CAPACITY
+            && let Some((_, oldest)) = pending.pop_front()
+        {
+            self.pending_reconciliations.fetch_sub(1, Ordering::Relaxed);
+            self.note_early_reconciliation();
+            self.persist_item(&oldest, recent, dedup_window, batch);
         }
         pending.push_back((Instant::now() + self.reconciliation_delay, item));
         self.pending_reconciliations.fetch_add(1, Ordering::Relaxed);

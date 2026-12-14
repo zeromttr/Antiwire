@@ -3,7 +3,7 @@
 #![allow(unsafe_code)]
 
 use libloading::Library;
-use std::ffi::{c_char, c_int, c_uchar, c_uint, c_void, CStr, CString};
+use std::ffi::{CStr, CString, c_char, c_int, c_uchar, c_uint, c_void};
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 
@@ -786,8 +786,10 @@ mod tests {
     fn windows_capture_libraries_use_absolute_system_paths() {
         let candidates = library_candidates();
         assert_ne!(candidates, [] as [String; 0]);
-        assert!(candidates
-            .iter()
-            .all(|candidate| std::path::Path::new(candidate).is_absolute()));
+        assert!(
+            candidates
+                .iter()
+                .all(|candidate| std::path::Path::new(candidate).is_absolute())
+        );
     }
 }

@@ -12,12 +12,12 @@ use hickory_proto::op::{Message, ResponseCode};
 use hickory_proto::rr::RecordType;
 use tracing::warn;
 
-use super::gates::GatesLocal;
-use super::request::{parse_query, validate_request, PreparedQuery};
-use super::response::{prepare_cached_message, prepare_uncached_message, PreparedResponse};
 use super::QueryEngine;
+use super::gates::GatesLocal;
+use super::request::{PreparedQuery, parse_query, validate_request};
+use super::response::{PreparedResponse, prepare_cached_message, prepare_uncached_message};
 use crate::ai::PostResponseWork;
-use crate::block::{build_block_response, BlockResponseMode, DnsQueryContext};
+use crate::block::{BlockResponseMode, DnsQueryContext, build_block_response};
 use crate::messages::{
     build_any_response, build_cached_failure_response, build_error_response,
     build_servfail_response,
@@ -302,12 +302,11 @@ where
         // Do not let a background prefetch take ownership of that miss: it has
         // separate admission limits and could delay the foreground request.
         let probe = self.response_cache.probe(cache_key);
-        if let CacheProbe::Fresh(answer) = &probe {
-            if answer.should_prefetch() {
-                if let Some(reservation) = self.response_cache.try_reserve_prefetch(cache_key) {
-                    self.spawn_prefetch(cache_key.clone(), reservation);
-                }
-            }
+        if let CacheProbe::Fresh(answer) = &probe
+            && answer.should_prefetch()
+            && let Some(reservation) = self.response_cache.try_reserve_prefetch(cache_key)
+        {
+            self.spawn_prefetch(cache_key.clone(), reservation);
         }
         probe
     }

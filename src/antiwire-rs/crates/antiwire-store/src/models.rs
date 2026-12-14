@@ -1,6 +1,6 @@
 use antiwire_policy::{RuleDirection, RuleTargetKind, Verdict};
 use antiwire_secrets::SecretBytes;
-use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::error::{Result, StoreError};
 
@@ -118,7 +118,10 @@ pub struct ConnectionLog {
 }
 
 /// Daemon configuration persisted as a singleton row (`id = 1`).
-#[allow(clippy::struct_excessive_bools)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the settings table, one column per flag"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonSetting {
     pub id: i32,

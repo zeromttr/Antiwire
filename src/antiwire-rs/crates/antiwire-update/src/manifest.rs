@@ -172,7 +172,7 @@ pub(crate) fn is_sha256_hex(hash: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::*;
 

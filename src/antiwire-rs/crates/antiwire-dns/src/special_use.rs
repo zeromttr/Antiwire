@@ -18,7 +18,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use hickory_proto::op::{Edns, Message, Metadata, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
 use crate::dns_name::{is_at_or_below, labels_below};
 
@@ -978,10 +978,11 @@ mod tests {
         let resp = match_special_use_domain(&nodata, "localhost", RecordType::TXT).expect("match");
         assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
         assert_eq!(resp.answers, []);
-        assert!(resp
-            .authorities
-            .iter()
-            .any(|record| record.record_type() == RecordType::SOA));
+        assert!(
+            resp.authorities
+                .iter()
+                .any(|record| record.record_type() == RecordType::SOA)
+        );
 
         // A positive answer must not pretend to be a negative.
         let positive = make_query("localhost.", RecordType::A);

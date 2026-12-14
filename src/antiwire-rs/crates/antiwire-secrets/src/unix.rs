@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 use crate::error::KeyStoreError;
-use crate::keystore::{ensure_parent_dir, validate_key_length, KeyStore, DB_KEY_LEN};
+use crate::keystore::{DB_KEY_LEN, KeyStore, ensure_parent_dir, validate_key_length};
 use crate::private_file::write_private_file;
 use crate::secret::SecretBytes;
 

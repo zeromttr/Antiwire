@@ -602,12 +602,11 @@ fn parse_interface_networks(table: &str) -> Vec<NetworkInterfaceRange> {
                 pending_ip = value
                     .and_then(parse_ipconfig_address)
                     .map(|ip| (ip, current_interface.clone()));
-            } else if lower.contains("subnet mask") {
-                if let (Some((ip, adapter)), Some(prefix)) =
+            } else if lower.contains("subnet mask")
+                && let (Some((ip, adapter)), Some(prefix)) =
                     (pending_ip.take(), value.and_then(parse_subnet_mask))
-                {
-                    insert_private_interface_range(&mut ranges, &adapter, ip, prefix);
-                }
+            {
+                insert_private_interface_range(&mut ranges, &adapter, ip, prefix);
             }
             continue;
         };
@@ -662,11 +661,11 @@ fn parse_interface_header(line: &str) -> Option<String> {
     let trimmed = line.trim();
     let lower = trimmed.to_ascii_lowercase();
 
-    if trimmed.ends_with(':') {
-        if let Some(adapter_index) = lower.find(" adapter ") {
-            let label_start = adapter_index + " adapter ".len();
-            return Some(trimmed[label_start..].trim_end_matches(':').to_owned());
-        }
+    if trimmed.ends_with(':')
+        && let Some(adapter_index) = lower.find(" adapter ")
+    {
+        let label_start = adapter_index + " adapter ".len();
+        return Some(trimmed[label_start..].trim_end_matches(':').to_owned());
     }
 
     if !line.chars().next().is_some_and(char::is_whitespace) && lower.contains(": flags=") {

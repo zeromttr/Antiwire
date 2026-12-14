@@ -27,7 +27,7 @@ fn installed<T>(name: &'static str, result: std::io::Result<T>) -> Option<T> {
 /// since an unhandled signal kills the process with DNS still redirected.
 #[cfg(not(windows))]
 pub(crate) async fn interactive_shutdown_requested() {
-    use signal::unix::{signal as unix_signal, Signal, SignalKind};
+    use signal::unix::{Signal, SignalKind, signal as unix_signal};
 
     /// Awaits one signal, or never resolves when it could not be installed.
     async fn received(handler: &mut Option<Signal>) {
@@ -143,7 +143,7 @@ mod tests {
         assert!(!first_poll, "the handlers were installed");
 
         // SAFETY: raising a signal this process now handles.
-        #[allow(unsafe_code)]
+        #[expect(unsafe_code, reason = "raising a signal has no safe std API")]
         let raised = unsafe { libc::raise(libc::SIGHUP) };
         assert_eq!(raised, 0);
 
@@ -172,8 +172,8 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test(flavor = "current_thread")]
     async fn service_stop_signal_lets_the_daemon_future_keep_running() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
         let started = Arc::new(AtomicBool::new(false));

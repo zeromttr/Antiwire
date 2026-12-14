@@ -33,9 +33,9 @@ fn longest_match(
 }
 use crate::rule_index::{IpRuleEntry, IpRules};
 
+use super::RuleEngine;
 use super::dns_index::decide_normalized_domain;
 use super::domain::{DomainDecision, PolicyEngine};
-use super::RuleEngine;
 
 impl RuleEngine {
     /// Domain-only hot path for DNS resolver and ETW observers.

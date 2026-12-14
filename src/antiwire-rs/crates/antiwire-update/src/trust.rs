@@ -120,9 +120,11 @@ mod tests {
             .expect("a GitHub URL");
         let parts: Vec<&str> = path.split('/').collect();
         assert_eq!(parts.len(), 2, "owner/name, not {REPOSITORY_URL}");
-        assert!(parts
-            .iter()
-            .all(|part| !part.is_empty() && !is_git_suffixed(part)));
+        assert!(
+            parts
+                .iter()
+                .all(|part| !part.is_empty() && !is_git_suffixed(part))
+        );
     }
 
     #[test]

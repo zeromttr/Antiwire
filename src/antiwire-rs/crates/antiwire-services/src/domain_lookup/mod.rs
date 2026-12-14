@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use antiwire_lookup::{CertificateSearchResult, Registration};
 use antiwire_store::{
-    DeletionFence, DomainLookup, SeenSubdomain, Store, StoreError, INFERRED_SUFFIX,
+    DeletionFence, DomainLookup, INFERRED_SUFFIX, SeenSubdomain, Store, StoreError,
 };
 use time::OffsetDateTime;
 

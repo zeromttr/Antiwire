@@ -9,8 +9,8 @@ use std::time::Instant;
 use antiwire_store::DeletionFence;
 use tokio::sync::Notify;
 
-use super::jobs::{Admission, CompletedClassification};
 use super::AiCoordinator;
+use super::jobs::{Admission, CompletedClassification};
 use crate::ai::classifier::ClassifierError;
 
 /// One in-flight classification shared by all waiters for a domain.

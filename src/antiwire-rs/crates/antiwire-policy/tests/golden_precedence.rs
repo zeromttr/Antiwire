@@ -1,6 +1,6 @@
 use antiwire_policy::{
-    normalize_rule, BlocklistBuilder, DomainBlockSource, RuleDirection, RuleEngine, RuleSnapshot,
-    TargetType, Verdict,
+    BlocklistBuilder, DomainBlockSource, RuleDirection, RuleEngine, RuleSnapshot, TargetType,
+    Verdict, normalize_rule,
 };
 
 fn load_blocklist(engine: &mut RuleEngine, domains: &[&str]) {

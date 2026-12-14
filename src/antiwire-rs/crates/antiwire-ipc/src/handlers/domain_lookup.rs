@@ -15,7 +15,6 @@ pub(crate) struct DomainLookupApi {
     pub(crate) lookups: Arc<DomainLookupService>,
 }
 
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 impl DomainLookupApi {
     /// Reads the registration record for one observed hostname. Anything
     /// that is not a record comes back as an outcome, not an error.

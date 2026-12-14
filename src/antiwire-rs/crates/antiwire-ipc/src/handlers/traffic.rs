@@ -24,7 +24,6 @@ pub(crate) struct TrafficApi {
     pub(crate) shutdown: CancellationToken,
 }
 
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 impl TrafficApi {
     pub(super) async fn handle_get_stats(
         &self,

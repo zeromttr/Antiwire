@@ -22,14 +22,14 @@ use std::path::Path;
 use antiwire_dns_os::windows::command_line::command_line;
 use anyhow::Context;
 use tracing::{info, warn};
-use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Console::FreeConsole;
 use windows::Win32::System::Threading::{
-    CreateProcessW, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
+    CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS,
     PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+use windows::core::{PCWSTR, PWSTR};
 
 /// Passed to the breakaway copy, so it runs the daemon instead of detaching
 /// again.

@@ -28,9 +28,9 @@ use crate::package::{
     self, InstalledPackage, PackageFile, PackageFormat, PackageManifest, PackagePlan,
 };
 use crate::package_install;
-use crate::state::{new_request_id, ApplyPhase, InstallState, PendingInstall};
+use crate::state::{ApplyPhase, InstallState, PendingInstall, new_request_id};
 use crate::status::{AvailableRelease, UpdateState, UpdateStatus};
-use crate::trust::{Trust, MANIFEST_ASSET, PACKAGE_MANIFEST_ASSET};
+use crate::trust::{MANIFEST_ASSET, PACKAGE_MANIFEST_ASSET, Trust};
 use crate::version::product_version;
 use crate::{UpdateError, UpdatePaths};
 
@@ -1091,13 +1091,12 @@ fn combine_feeds(
             Ok(release) => {
                 read_any = true;
                 let accepted = release.filter(|release| channel.accepts(release.version()));
-                if let Some(release) = accepted {
-                    if newest
+                if let Some(release) = accepted
+                    && newest
                         .as_ref()
                         .is_none_or(|best| release.version() > best.version())
-                    {
-                        newest = Some(release);
-                    }
+                {
+                    newest = Some(release);
                 }
             }
             Err(error) => {
@@ -2434,16 +2433,20 @@ mod tests {
             ],
         );
         assert!(outcome.read && outcome.offered.is_some());
-        assert!(outcome
-            .error
-            .is_some_and(|error| error.contains("nightly feed")));
+        assert!(
+            outcome
+                .error
+                .is_some_and(|error| error.contains("nightly feed"))
+        );
 
         // Every feed failing keeps the last result and says why.
         let outcome = combine_feeds(Channel::Stable, vec![(Channel::Stable, failed())]);
         assert!(!outcome.read);
-        assert!(outcome
-            .error
-            .is_some_and(|error| error.contains("stable feed")));
+        assert!(
+            outcome
+                .error
+                .is_some_and(|error| error.contains("stable feed"))
+        );
     }
 
     #[test]

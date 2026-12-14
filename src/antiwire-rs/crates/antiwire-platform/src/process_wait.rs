@@ -17,7 +17,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+    INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
 /// First pause before retrying a process that could not be opened or waited on.
@@ -174,7 +174,9 @@ mod tests {
         assert_eq!(pause_before_retry(RETRY_INITIAL, Some(past)), None);
         assert_eq!(pause_before_retry(RETRY_INITIAL, None), Some(RETRY_INITIAL));
         let soon = Instant::now() + Duration::from_millis(50);
-        assert!(pause_before_retry(RETRY_MAX, Some(soon))
-            .is_some_and(|p| p <= Duration::from_millis(50)));
+        assert!(
+            pause_before_retry(RETRY_MAX, Some(soon))
+                .is_some_and(|p| p <= Duration::from_millis(50))
+        );
     }
 }

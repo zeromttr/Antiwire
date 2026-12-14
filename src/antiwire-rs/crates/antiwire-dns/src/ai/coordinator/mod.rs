@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
-use antiwire_store::{normalize_domain_key, ResidentDecision, Store};
+use antiwire_store::{ResidentDecision, Store, normalize_domain_key};
 use dashmap::DashMap;
 use parking_lot::RwLock;
 use tokio::sync::Semaphore;
@@ -17,7 +17,7 @@ use tokio_util::task::TaskTracker;
 use tracing::debug;
 
 use super::classifier::{ClassifierError, SharedClassifier};
-use super::decision::{canonical_ai_key, AiEvaluation, AiPolicySnapshot, CategoryScores};
+use super::decision::{AiEvaluation, AiPolicySnapshot, CategoryScores, canonical_ai_key};
 
 mod inflight;
 mod jobs;
@@ -352,10 +352,10 @@ impl AiCoordinator {
         if self.config.read().classifier.is_none() {
             return;
         }
-        if let Err(error) = self.start_or_join(&canonical) {
-            if error.is_retryable() {
-                self.schedule_retry(&canonical);
-            }
+        if let Err(error) = self.start_or_join(&canonical)
+            && error.is_retryable()
+        {
+            self.schedule_retry(&canonical);
         }
     }
 

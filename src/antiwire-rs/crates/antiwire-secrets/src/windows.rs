@@ -5,20 +5,20 @@ use std::io::Read;
 use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
 use std::path::PathBuf;
 use windows::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_READ, GetFileInformationByHandle, WRITE_DAC,
 };
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPT_INTEGER_BLOB,
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CryptProtectData, CryptUnprotectData,
 };
+use windows::core::PCWSTR;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::acl::restrict_private_file;
 use crate::error::KeyStoreError;
-use crate::keystore::{ensure_parent_dir, validate_key_length, KeyStore};
+use crate::keystore::{KeyStore, ensure_parent_dir, validate_key_length};
 use crate::secret::SecretBytes;
 
 /// Owns a successful `CryptProtectData` or `CryptUnprotectData` output (Microsoft Learn).

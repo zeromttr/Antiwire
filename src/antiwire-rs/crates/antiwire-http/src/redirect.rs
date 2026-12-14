@@ -18,7 +18,7 @@ use bytes::Bytes;
 use reqwest::header::{self, HeaderMap, HeaderName};
 use reqwest::{Method, StatusCode, Url};
 
-use crate::destination::{classify, AddressClass, Destinations};
+use crate::destination::{AddressClass, Destinations, classify};
 use crate::error::HttpError;
 
 /// Headers allowed to survive a cross-origin redirect. Everything else
@@ -338,13 +338,15 @@ mod tests {
             false,
             5,
         );
-        assert!(state
-            .advance(
-                StatusCode::FOUND,
-                &location("https://cdn.example.com/list"),
-                Some(private_ip),
-            )
-            .expect("private -> public allowed"));
+        assert!(
+            state
+                .advance(
+                    StatusCode::FOUND,
+                    &location("https://cdn.example.com/list"),
+                    Some(private_ip),
+                )
+                .expect("private -> public allowed")
+        );
         assert_eq!(state.destinations, Destinations::PublicAndPrivate);
 
         let error = state
@@ -369,13 +371,15 @@ mod tests {
             false,
             5,
         );
-        assert!(state
-            .advance(
-                StatusCode::FOUND,
-                &location("https://example.com/secure"),
-                Some(public_ip),
-            )
-            .expect("http -> https upgrade allowed"));
+        assert!(
+            state
+                .advance(
+                    StatusCode::FOUND,
+                    &location("https://example.com/secure"),
+                    Some(public_ip),
+                )
+                .expect("http -> https upgrade allowed")
+        );
         let error = state
             .advance(
                 StatusCode::FOUND,
@@ -412,13 +416,15 @@ mod tests {
             true,
             5,
         );
-        assert!(state
-            .advance(
-                StatusCode::FOUND,
-                &location("https://b.example.com/next"),
-                Some(public_ip),
-            )
-            .expect("follow"));
+        assert!(
+            state
+                .advance(
+                    StatusCode::FOUND,
+                    &location("https://b.example.com/next"),
+                    Some(public_ip),
+                )
+                .expect("follow")
+        );
         assert!(state.headers.get(header::AUTHORIZATION).is_none());
         assert!(state.headers.get("x-api-key").is_none());
         assert!(state.headers.get(header::COOKIE).is_none());

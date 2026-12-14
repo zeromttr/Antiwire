@@ -17,7 +17,6 @@ pub(crate) struct AlertsApi {
     pub(crate) shutdown: CancellationToken,
 }
 
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 impl AlertsApi {
     pub(super) fn handle_stream_notifications(
         &self,

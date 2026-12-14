@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::Path;
 
-use rcgen::{generate_simple_self_signed, CertifiedKey};
+use rcgen::{CertifiedKey, generate_simple_self_signed};
 use zeroize::Zeroizing;
 
 /// A fresh certificate and its private key, for tonic TLS.

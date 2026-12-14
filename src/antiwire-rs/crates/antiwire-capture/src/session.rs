@@ -10,14 +10,14 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 use thiserror::Error;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{Notify, watch};
 
 const DEFAULT_CAPTURE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const HARD_CAPTURE_MAX_BYTES: u64 = 500 * 1024 * 1024;
@@ -382,10 +382,11 @@ fn remove_orphaned_archives(dir: &std::path::Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(ARCHIVE_PREFIX) && name.ends_with(ARCHIVE_SUFFIX) {
-            if let Err(error) = std::fs::remove_file(entry.path()) {
-                tracing::warn!(%error, file = %name, "could not delete a leftover capture archive");
-            }
+        if name.starts_with(ARCHIVE_PREFIX)
+            && name.ends_with(ARCHIVE_SUFFIX)
+            && let Err(error) = std::fs::remove_file(entry.path())
+        {
+            tracing::warn!(%error, file = %name, "could not delete a leftover capture archive");
         }
     }
 }
@@ -417,10 +418,10 @@ impl CaptureSession {
     /// The capture interfaces, discovered again unless a capture is running.
     /// Blocking.
     pub fn discover_devices(&self) -> Vec<CaptureDevice> {
-        if !self.status().is_active() {
-            if let Err(error) = self.refresh_devices() {
-                tracing::debug!(%error, "capture interfaces unavailable");
-            }
+        if !self.status().is_active()
+            && let Err(error) = self.refresh_devices()
+        {
+            tracing::debug!(%error, "capture interfaces unavailable");
         }
         self.devices.read().clone()
     }

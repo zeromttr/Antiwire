@@ -2,8 +2,8 @@
 //! slow to answer.
 
 use std::pin::Pin;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -19,7 +19,7 @@ use antiwire_tuning::{
 };
 
 use super::tier::{Admission, RecoveryClaim, Tier, TierHealth};
-use super::{resolve_error_msg, UpstreamDns};
+use super::{UpstreamDns, resolve_error_msg};
 
 /// Parsed answer plus its original encoded size.
 pub(crate) struct UpstreamAnswer {

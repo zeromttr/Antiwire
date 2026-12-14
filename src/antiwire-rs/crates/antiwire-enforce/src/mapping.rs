@@ -3,7 +3,7 @@ use std::net::IpAddr;
 use antiwire_policy::{EnforcementOp, RuleDirection, Verdict};
 use firew_rs::AddressSetMode;
 
-use crate::country::{plan_country_chunks, BackendCaps};
+use crate::country::{BackendCaps, plan_country_chunks};
 use firew_rs::{Action, Direction, PortRange, Protocol, Rule};
 use ipnet::IpNet;
 
@@ -148,7 +148,10 @@ pub(crate) fn country_key_prefix(code: &str) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct field of the native rule"
+)]
 fn country_block_rule(
     key: &str,
     code: &str,
@@ -479,10 +482,11 @@ mod tests {
         let rule = ip_rule("::/0", SETS).expect("rule");
         let loopback: IpNet = "::1/128".parse().expect("net");
         assert_eq!(rule.remote_addresses().len(), 128);
-        assert!(rule
-            .remote_addresses()
-            .iter()
-            .all(|net| !net.contains(&loopback)));
+        assert!(
+            rule.remote_addresses()
+                .iter()
+                .all(|net| !net.contains(&loopback))
+        );
         // Every other address is still covered: the parts add up to all but one.
         let covered: u128 = rule
             .remote_addresses()
@@ -762,9 +766,11 @@ mod tests {
                 .sum::<usize>(),
             200
         );
-        assert!(rules
-            .iter()
-            .all(|(_, rule)| rule.address_set_mode() == AddressSetMode::Cartesian));
+        assert!(
+            rules
+                .iter()
+                .all(|(_, rule)| rule.address_set_mode() == AddressSetMode::Cartesian)
+        );
         // Keys must stay distinct or chunks would overwrite one another.
         let keys: std::collections::HashSet<&String> = rules.iter().map(|(k, _)| k).collect();
         assert_eq!(keys.len(), rules.len());

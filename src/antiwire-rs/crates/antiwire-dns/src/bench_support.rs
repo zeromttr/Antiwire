@@ -14,14 +14,14 @@ use std::time::{Duration, Instant};
 
 use antiwire_policy::RuleEngine;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
 use crate::block::DnsQueryContext;
 use crate::listener::Transport;
 use crate::port_mapper::Scans;
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
-use crate::service::{answer_locally, parse, Reply};
+use crate::service::{Reply, answer_locally, parse};
 use crate::settings::DnsConfig;
 
 /// Runs the benchmark groups named on the command line, or every default group.
@@ -337,10 +337,12 @@ fn time_cache_hits(
         assert_eq!(decoded.answers.len(), answer_count);
         let newest_ttl =
             300u32.saturating_sub(u32::try_from(cached_at.elapsed().as_secs()).unwrap_or(u32::MAX));
-        assert!(decoded
-            .answers
-            .iter()
-            .all(|record| (newest_ttl..=oldest_ttl).contains(&record.ttl)));
+        assert!(
+            decoded
+                .answers
+                .iter()
+                .all(|record| (newest_ttl..=oldest_ttl).contains(&record.ttl))
+        );
     }
     samples.sort_unstable();
     println!(

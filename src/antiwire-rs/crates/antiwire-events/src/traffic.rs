@@ -1,7 +1,7 @@
 //! Live traffic events and their fan-out to subscribers.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use antiwire_tuning::TRAFFIC_STREAM_QUEUE_CAPACITY;
 use tokio::sync::broadcast;

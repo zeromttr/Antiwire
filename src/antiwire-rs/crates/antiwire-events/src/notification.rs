@@ -7,9 +7,9 @@
 //! `SQLite`; when the writer falls behind, alerts are counted and reported as
 //! dropped rather than stalling the producer.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use antiwire_platform::SiemExporter;
@@ -309,7 +309,9 @@ fn report_dropped(store: &Store, sinks: &Sinks, dropped: &AtomicU64) {
         AlertKind::AlertsDropped,
         Severity::Warning,
         "Some alerts were not saved",
-        format!("{count} alert(s) were dropped because they were raised faster than they could be saved."),
+        format!(
+            "{count} alert(s) were dropped because they were raised faster than they could be saved."
+        ),
     );
     save_and_deliver(store, sinks, vec![alert]);
 }

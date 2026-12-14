@@ -7,7 +7,7 @@ use rusqlite::Row;
 use antiwire_policy::{RuleDirection, RuleTargetKind, Verdict};
 
 use crate::error::{Result, StoreError};
-use crate::models::{format_timestamp, FirewallRule};
+use crate::models::{FirewallRule, format_timestamp};
 
 use crate::store::{get_timestamp, row_id_to_i32};
 

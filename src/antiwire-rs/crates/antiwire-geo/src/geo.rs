@@ -4,7 +4,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
-use maxminddb::{geoip2, Reader};
+use maxminddb::{Reader, geoip2};
 use thiserror::Error;
 
 // Allows the City database with ample room for growth, while bounding each load.
@@ -99,35 +99,32 @@ impl GeoIpLookup {
         let mut country_code = String::new();
         let mut isp = String::new();
 
-        if let Some(reader) = &self.country {
-            if let Ok(Some(country)) = reader
+        if let Some(reader) = &self.country
+            && let Ok(Some(country)) = reader
                 .lookup(ip)
                 .and_then(|r| r.decode::<geoip2::Country>())
-            {
-                country_code = country.country.iso_code.unwrap_or_default().to_string();
-            }
+        {
+            country_code = country.country.iso_code.unwrap_or_default().to_string();
         }
 
-        if let Some(reader) = &self.asn {
-            if let Ok(Some(asn)) = reader.lookup(ip).and_then(|r| r.decode::<geoip2::Asn>()) {
-                isp = asn
-                    .autonomous_system_organization
-                    .unwrap_or_default()
-                    .to_string();
-            }
+        if let Some(reader) = &self.asn
+            && let Ok(Some(asn)) = reader.lookup(ip).and_then(|r| r.decode::<geoip2::Asn>())
+        {
+            isp = asn
+                .autonomous_system_organization
+                .unwrap_or_default()
+                .to_string();
         }
 
         // The City database carries the country too, for a host that only has it. Its
         // records decode as `Country`, which skips the city fields.
-        if country_code.is_empty() {
-            if let Some(reader) = &self.city {
-                if let Ok(Some(city)) = reader
-                    .lookup(ip)
-                    .and_then(|r| r.decode::<geoip2::Country>())
-                {
-                    country_code = city.country.iso_code.unwrap_or_default().to_string();
-                }
-            }
+        if country_code.is_empty()
+            && let Some(reader) = &self.city
+            && let Ok(Some(city)) = reader
+                .lookup(ip)
+                .and_then(|r| r.decode::<geoip2::Country>())
+        {
+            country_code = city.country.iso_code.unwrap_or_default().to_string();
         }
 
         Ok(GeoResult { country_code, isp })

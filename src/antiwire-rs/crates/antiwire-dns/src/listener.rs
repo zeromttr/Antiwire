@@ -591,7 +591,7 @@ mod tests {
     }
 
     /// The server side closes first, so its end of the connection sits in
-    /// TIME_WAIT on the listening port when the listener is rebound.
+    /// `TIME_WAIT` on the listening port when the listener is rebound.
     #[cfg(not(windows))]
     #[tokio::test]
     async fn tcp_listener_rebinds_while_a_closed_connection_is_in_time_wait() {

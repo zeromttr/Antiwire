@@ -91,10 +91,10 @@ impl SyncRunner {
                 Err(_) => return Ok(SyncOutcome::Coalesced),
             },
         };
-        if trigger == Trigger::Automatic {
-            if let Some(resume) = self.backoff.deferred_until(OffsetDateTime::now_utc()) {
-                return Ok(SyncOutcome::Deferred(resume));
-            }
+        if trigger == Trigger::Automatic
+            && let Some(resume) = self.backoff.deferred_until(OffsetDateTime::now_utc())
+        {
+            return Ok(SyncOutcome::Deferred(resume));
         }
         match self.shutdown.run_until_cancelled(sync()).await {
             None => Ok(SyncOutcome::Cancelled),

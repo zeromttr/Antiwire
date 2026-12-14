@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use xorf::{BinaryFuse16, Descriptor};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
-use super::{BlocklistSnapshot, NamedList, PreparedBlocklist, MAX_BLOCKLIST_ENTRIES};
+use super::{BlocklistSnapshot, MAX_BLOCKLIST_ENTRIES, NamedList, PreparedBlocklist};
 
 // An integer makes a file written with the opposite byte order a cache miss.
 const MAGIC: u64 = u64::from_le_bytes(*b"AWBL0003");

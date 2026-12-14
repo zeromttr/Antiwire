@@ -33,9 +33,9 @@ use parking_lot::Mutex;
 
 use antiwire_tuning::{IMPERSONATION_ALERT_CACHE_CAP, IMPERSONATION_ALERT_TTL_SECS};
 
+use crate::process_resolver::ResolvedIdentity;
 #[cfg(any(test, target_os = "windows"))]
 use crate::process_resolver::is_system_host_binary;
-use crate::process_resolver::ResolvedIdentity;
 
 mod tables;
 
@@ -1491,9 +1491,11 @@ mod tests {
     /// a hardcoded `C:\Windows` never verified the services of any other install (#30).
     #[test]
     fn no_windows_owner_is_bound_to_a_fixed_directory() {
-        assert!(windows()
-            .allowlist
-            .iter()
-            .all(|owner| !matches!(owner.kind, OwnerKind::DirBoundName { .. })));
+        assert!(
+            windows()
+                .allowlist
+                .iter()
+                .all(|owner| !matches!(owner.kind, OwnerKind::DirBoundName { .. }))
+        );
     }
 }

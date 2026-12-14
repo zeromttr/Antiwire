@@ -1,11 +1,10 @@
 //! Native IP Helper API DNS configuration (Windows 10 2004+).
 
-#![allow(
+#![expect(
     clippy::borrow_as_ptr,
     clippy::cast_lossless,
     clippy::cast_possible_truncation,
-    clippy::ptr_as_ptr,
-    clippy::ptr_cast_constness
+    reason = "IP Helper structures are filled through raw pointers and fixed-width fields"
 )]
 
 use std::collections::{HashMap, HashSet};
@@ -13,26 +12,26 @@ use std::net::IpAddr;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use ipconfig::{get_adapters, IfType, OperStatus};
+use ipconfig::{IfType, OperStatus, get_adapters};
 use tracing::{debug, info, warn};
-use windows::core::{w, GUID, PCWSTR};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeInterfaceDnsSettings, GetInterfaceDnsSettings, SetInterfaceDnsSettings,
     DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
-    DNS_SETTING_NAMESERVER,
+    DNS_SETTING_NAMESERVER, FreeInterfaceDnsSettings, GetInterfaceDnsSettings,
+    SetInterfaceDnsSettings,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE,
-    KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey,
+    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::System::SystemInformation::OSVERSIONINFOEXW;
+use windows::core::{GUID, PCWSTR, w};
 
 use super::state::{
-    canonicalize_dns_server, fallback_servers, parse_restore_snapshot, serialize_entries,
-    AdapterDnsEntry, AF_IPV4, AF_IPV6,
+    AF_IPV4, AF_IPV6, AdapterDnsEntry, canonicalize_dns_server, fallback_servers,
+    parse_restore_snapshot, serialize_entries,
 };
 use crate::{AppliedRedirect, RedirectCoverage};
 
@@ -710,11 +709,7 @@ fn contains_loopback(servers: &[String], ipv6: bool) -> bool {
 }
 
 const fn family_label(family: i32) -> &'static str {
-    if family == AF_IPV6 {
-        "IPv6"
-    } else {
-        "IPv4"
-    }
+    if family == AF_IPV6 { "IPv6" } else { "IPv4" }
 }
 
 #[derive(Default)]

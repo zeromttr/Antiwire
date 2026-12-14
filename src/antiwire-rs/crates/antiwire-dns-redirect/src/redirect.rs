@@ -8,6 +8,7 @@ use antiwire_dns_os::RedirectCoverage;
 use antiwire_store::Store;
 use tracing::{error, info, warn};
 
+use crate::RedirectError;
 use crate::backend::RedirectBackend;
 use crate::blocking::{blocking_os, run_off_runtime};
 use crate::extend::RedirectExtender;
@@ -15,7 +16,6 @@ use crate::host::Host;
 use crate::restore::{load_outstanding, restore_redirect};
 use crate::restore_retry::RestoreRetry;
 use crate::state::SharedRedirect;
-use crate::RedirectError;
 
 /// How far [`DnsRedirect::redirect`] pointed system DNS at the resolver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,11 +146,11 @@ impl DnsRedirect {
             warn!("DNS resolver started but OS DNS not redirected — run elevated");
             RedirectOutcome::NotPermitted
         };
-        if let Some(recovered) = recovered {
-            if !self.shared.applied() {
-                // A prior run may still have adapters pointing at loopback.
-                self.shared.inherit(recovered);
-            }
+        if let Some(recovered) = recovered
+            && !self.shared.applied()
+        {
+            // A prior run may still have adapters pointing at loopback.
+            self.shared.inherit(recovered);
         }
         Ok(outcome)
     }
@@ -218,10 +218,10 @@ impl DnsRedirect {
             // What was redirected is the plan, less only legacy entries whose
             // adapter went away, so the plan on disk already covers it if this
             // write fails.
-            if durable.as_ref() != Some(&applied.snapshot) {
-                if let Err(error) = self.host.save_record(&applied.snapshot) {
-                    warn!(%error, "failed to persist the final dns redirect state");
-                }
+            if durable.as_ref() != Some(&applied.snapshot)
+                && let Err(error) = self.host.save_record(&applied.snapshot)
+            {
+                warn!(%error, "failed to persist the final dns redirect state");
             }
         }
 
@@ -231,10 +231,12 @@ impl DnsRedirect {
             // back whatever it changed, then settles the redirect and clears
             // the snapshot on disk. A restore that cannot be confirmed leaves
             // the redirect owed to the stop, like any other.
-            if let Err(error) = self.restore_off_runtime().await {
-                if error.is_retryable() {
-                    warn!("a failed DNS redirect could not be confirmed undone; adapter DNS will be restored when the resolver stops");
-                }
+            if let Err(error) = self.restore_off_runtime().await
+                && error.is_retryable()
+            {
+                warn!(
+                    "a failed DNS redirect could not be confirmed undone; adapter DNS will be restored when the resolver stops"
+                );
             }
         }
 

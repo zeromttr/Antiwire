@@ -141,11 +141,11 @@ impl RateSampler {
 
         let secs = elapsed.as_secs_f64();
         let per_second = |delta: u64| -> u64 {
-            // Rates are display values; whole bytes per second are plenty.
-            #[allow(
+            #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
-                clippy::cast_precision_loss
+                clippy::cast_precision_loss,
+                reason = "rates are display values; whole bytes per second are plenty"
             )]
             let rate = (delta as f64 / secs).round() as u64;
             rate
@@ -176,9 +176,11 @@ mod tests {
     fn first_sample_has_no_rates_then_rates_follow_the_window() {
         let mut sampler = RateSampler::default();
         let start = Instant::now();
-        assert!(sampler
-            .sample(start, [("app", 0, 0)].into_iter())
-            .is_empty());
+        assert!(
+            sampler
+                .sample(start, [("app", 0, 0)].into_iter())
+                .is_empty()
+        );
 
         let rates = sampler.sample(
             start + Duration::from_secs(2),

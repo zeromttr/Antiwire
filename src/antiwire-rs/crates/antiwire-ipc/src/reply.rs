@@ -46,7 +46,6 @@ pub(crate) fn internal(error: impl Display) -> Status {
 /// # Errors
 ///
 /// `Internal` when the read fails or never finishes; `what` names it.
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 pub(crate) async fn query<T, E, F>(what: &'static str, work: F) -> Result<T, Status>
 where
     T: Send + 'static,
@@ -63,7 +62,6 @@ where
 /// # Errors
 ///
 /// `Internal` when the task panics or is cancelled; `what` names the work.
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 pub(crate) async fn blocking<T, F>(what: &'static str, work: F) -> Result<T, Status>
 where
     T: Send + 'static,

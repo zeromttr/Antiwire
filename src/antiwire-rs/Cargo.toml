@@ -32,7 +32,7 @@ exclude = ["packages/firew-rs", "packages/netmet-rs"]
 
 [workspace.package]
 version = "0.1.2-beta.4"
-edition = "2021"
+edition = "2024"
 license = "MIT"
 rust-version = "1.90"
 # The one place the project's GitHub repository is named. The daemon compiles it in as

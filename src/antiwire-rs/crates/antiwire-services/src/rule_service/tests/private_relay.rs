@@ -2,7 +2,7 @@
 
 use antiwire_policy::{EnforcementOp, TargetType, Verdict};
 
-use super::{app, country, harness, is_add, rule, Harness};
+use super::{Harness, app, country, harness, is_add, rule};
 use crate::rule_service::{CountrySelector, RuleSelector, RuleServiceError};
 
 const APP: &str = r"C:\Users\me\app-1.0\app.exe";
@@ -110,10 +110,11 @@ fn domain_rules_are_added_and_removed_as_before() {
         Some(Verdict::Block)
     );
 
-    assert!(h
-        .service
-        .remove_rule(&RuleSelector::Id(saved.id))
-        .expect("remove"));
+    assert!(
+        h.service
+            .remove_rule(&RuleSelector::Id(saved.id))
+            .expect("remove")
+    );
     assert_eq!(h.engine.read().evaluate_domain("blocked.test"), None);
     assert_eq!(h.store.list_rules().expect("rules"), []);
     assert_eq!(
@@ -156,15 +157,21 @@ fn turning_it_off_starts_the_firewall_and_installs_every_saved_rule() {
 
     assert_eq!(h.firewall.events().first(), Some(&"start"));
     let applied = h.firewall.applied();
-    assert!(applied
-        .iter()
-        .any(|op| matches!(op, EnforcementOp::AddIpRule { .. })));
-    assert!(applied
-        .iter()
-        .any(|op| matches!(op, EnforcementOp::AddAppRule { .. })));
-    assert!(applied
-        .iter()
-        .any(|op| matches!(op, EnforcementOp::AddCountryBlock { .. })));
+    assert!(
+        applied
+            .iter()
+            .any(|op| matches!(op, EnforcementOp::AddIpRule { .. }))
+    );
+    assert!(
+        applied
+            .iter()
+            .any(|op| matches!(op, EnforcementOp::AddAppRule { .. }))
+    );
+    assert!(
+        applied
+            .iter()
+            .any(|op| matches!(op, EnforcementOp::AddCountryBlock { .. }))
+    );
     let engine = h.engine.read();
     assert_eq!(engine.rule_count(), 4);
     assert_eq!(engine.evaluate("", "203.0.113.7", ""), Some(Verdict::Block));

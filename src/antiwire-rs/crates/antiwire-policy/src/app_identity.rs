@@ -556,14 +556,12 @@ fn push_without_versions(out: &mut impl FnMut(&str), component: &str) {
     while index < bytes.len() {
         let starts_token = BYTE_FLAGS[bytes[index] as usize] & VERSION_MASK != 0
             && starts_version_token(bytes, index);
-        if starts_token {
-            if let Some(end) = version_token_end(bytes, index) {
-                out(&component[copied_to..index]);
-                out(VERSION_TOKEN);
-                copied_to = end;
-                index = end;
-                continue;
-            }
+        if starts_token && let Some(end) = version_token_end(bytes, index) {
+            out(&component[copied_to..index]);
+            out(VERSION_TOKEN);
+            copied_to = end;
+            index = end;
+            continue;
         }
         index += utf8_char_len(bytes[index]);
     }
@@ -927,8 +925,12 @@ mod tests {
             linux("/home/me/.cache/ms-playwright/firefox-1400/chrome-linux/chrome")
         );
         assert_eq!(
-            linux("/home/me/.cache/ms-playwright/chromium_headless_shell-1091/chrome-linux/headless_shell"),
-            linux("/home/me/.cache/ms-playwright/chromium_headless_shell-1124/chrome-linux/headless_shell")
+            linux(
+                "/home/me/.cache/ms-playwright/chromium_headless_shell-1091/chrome-linux/headless_shell"
+            ),
+            linux(
+                "/home/me/.cache/ms-playwright/chromium_headless_shell-1124/chrome-linux/headless_shell"
+            )
         );
     }
 

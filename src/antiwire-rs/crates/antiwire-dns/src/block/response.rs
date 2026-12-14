@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hickory_proto::op::{Edns, Message, Metadata, Query, ResponseCode};
-use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
 use crate::ede::blocked_by_policy_option;
 use crate::{DnsError, Result};
@@ -149,8 +149,8 @@ fn append_custom_answer(response: &mut Message, name: Name, qtype: RecordType, i
 mod tests {
     use super::*;
     use hickory_proto::op::{MessageType, OpCode};
-    use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
     use hickory_proto::rr::RecordType;
+    use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 
     fn sample_question(qtype: RecordType) -> Query {
         let name = Name::from_ascii("blocked.example.").expect("name");

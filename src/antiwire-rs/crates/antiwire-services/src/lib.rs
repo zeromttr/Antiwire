@@ -29,8 +29,8 @@ pub use assemble::{DomainServices, DomainServicesParts};
 pub use context::ServiceContext;
 pub use doh::{DohBlockError, DohBlocker};
 pub use domain_lookup::{
-    CertificateLookup, DomainLookupError, DomainLookupService, RegistrationLookup, SeenSubdomains,
-    SEEN_SUBDOMAIN_LIMIT,
+    CertificateLookup, DomainLookupError, DomainLookupService, RegistrationLookup,
+    SEEN_SUBDOMAIN_LIMIT, SeenSubdomains,
 };
 pub use geo_database::{GeoDatabaseService, GeoDatabaseSource, JsDelivrGeoSource};
 pub use hosts_blocklist::{HostsBlocklistService, HostsFetcher, HttpHostsFetcher};
@@ -39,8 +39,8 @@ pub use lookup_clients::{
     TypeSafeClassifiers,
 };
 pub use network_mapping::{
-    watch_matches_addr, DeviceWatchRequest, NetworkMappingWorker, NetworkMappingWorkerError,
-    NetworkOverview, NetworkScanner, SystemScanner,
+    DeviceWatchRequest, NetworkMappingWorker, NetworkMappingWorkerError, NetworkOverview,
+    NetworkScanner, SystemScanner, watch_matches_addr,
 };
 pub use rule_service::{
     CountryRuleSummary, CountrySelector, DomainBlock, NewCountryBlock, NewRule, RetargetOutcome,

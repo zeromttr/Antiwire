@@ -2,19 +2,19 @@
 
 use tracing::warn;
 
+use crate::RedirectError;
 use crate::host::Host;
 use crate::state::SharedRedirect;
-use crate::RedirectError;
 
 /// Recover a previous run's record only when no live snapshot supersedes it.
 pub(crate) fn load_outstanding(
     redirect: &SharedRedirect,
     host: &Host,
 ) -> Result<(), RedirectError> {
-    if !redirect.applied() {
-        if let Some(snapshot) = host.load_record()? {
-            redirect.record(snapshot);
-        }
+    if !redirect.applied()
+        && let Some(snapshot) = host.load_record()?
+    {
+        redirect.record(snapshot);
     }
     Ok(())
 }

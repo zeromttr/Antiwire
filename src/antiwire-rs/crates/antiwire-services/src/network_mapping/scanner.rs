@@ -1,8 +1,8 @@
 //! How the local network is scanned.
 
 use antiwire_netmap::{
-    discover_local_ipv4_interfaces, NetworkDeviceSnapshot, NetworkInterfaceRange, ScanError,
-    SystemNetworkScanner,
+    NetworkDeviceSnapshot, NetworkInterfaceRange, ScanError, SystemNetworkScanner,
+    discover_local_ipv4_interfaces,
 };
 use tokio_util::sync::CancellationToken;
 

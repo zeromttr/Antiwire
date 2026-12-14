@@ -301,17 +301,13 @@ fn swap_in(staged: &Path, app: &Path, replaced: &Path) -> Result<(), UpdateError
         fs::rename(app, replaced).map_err(|error| UpdateError::io("move", app, error))?;
     }
     if let Err(error) = fs::rename(staged, app) {
-        if replacing {
-            if let Err(restore) = fs::rename(replaced, app) {
-                tracing::error!(error = %restore, "the previous app bundle could not be put back");
-            }
+        if replacing && let Err(restore) = fs::rename(replaced, app) {
+            tracing::error!(error = %restore, "the previous app bundle could not be put back");
         }
         return Err(UpdateError::io("move", staged, error));
     }
-    if replacing {
-        if let Err(error) = fs::remove_dir_all(replaced) {
-            tracing::warn!(error = %error, "the replaced app bundle was not removed");
-        }
+    if replacing && let Err(error) = fs::remove_dir_all(replaced) {
+        tracing::warn!(error = %error, "the replaced app bundle was not removed");
     }
     Ok(())
 }
@@ -508,10 +504,8 @@ pub(crate) fn restore_backup(paths: &UpdatePaths, version: &Version, failures: &
         "the database could not be restored",
         restore_database(paths.data_dir(), &backup),
     );
-    if restored {
-        if let Err(error) = discard_backup(paths, version) {
-            tracing::warn!(error = %error, "the restored database backup was not removed");
-        }
+    if restored && let Err(error) = discard_backup(paths, version) {
+        tracing::warn!(error = %error, "the restored database backup was not removed");
     }
 }
 
@@ -917,19 +911,23 @@ mod tests {
             *service.calls.borrow(),
             [Call::Stop, Call::Start(paths.daemon_exe(&old()))]
         );
-        assert!(InstallState::load(&paths.install_state())
-            .unwrap()
-            .pending
-            .is_none());
+        assert!(
+            InstallState::load(&paths.install_state())
+                .unwrap()
+                .pending
+                .is_none()
+        );
         state.pending = Some(pending(ApplyPhase::Swapping));
         save(paths, &state);
         backup_database(paths, &new()).unwrap();
         fs::write(paths.data_dir().join(DB), b"live").unwrap();
         assert!(recover(paths, &service).is_err());
-        assert!(InstallState::load(&paths.install_state())
-            .unwrap()
-            .pending
-            .is_some());
+        assert!(
+            InstallState::load(&paths.install_state())
+                .unwrap()
+                .pending
+                .is_some()
+        );
         assert!(paths.db_backup(&new()).exists());
         assert_eq!(fs::read(paths.data_dir().join(DB)).unwrap(), b"live");
     }

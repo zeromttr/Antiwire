@@ -13,7 +13,6 @@ pub(crate) struct NetworkMappingApi {
     pub(crate) worker: Arc<NetworkMappingWorker>,
 }
 
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 impl NetworkMappingApi {
     pub(super) async fn handle_get_network_mapping_state(
         &self,

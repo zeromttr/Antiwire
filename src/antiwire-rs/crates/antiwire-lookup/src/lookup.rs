@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use antiwire_http::{read_text_limited, HttpClient};
+use antiwire_http::{HttpClient, read_text_limited};
 use tokio::sync::Mutex;
 
 use crate::bootstrap::{self, Services};
@@ -150,7 +150,7 @@ impl Lookup {
                 Ok(body) => match rdap::parse_rdap(&body, queried, &url) {
                     Err(Error::NotFound(_)) => {}
                     Ok(record) if follow_registrar => {
-                        return Ok(self.with_registrar(record, &body).await)
+                        return Ok(self.with_registrar(record, &body).await);
                     }
                     Ok(record) => return Ok(record),
                     Err(error) => return Err(error),

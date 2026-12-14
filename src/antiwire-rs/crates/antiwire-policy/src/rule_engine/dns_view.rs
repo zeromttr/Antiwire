@@ -7,10 +7,10 @@ use arc_swap::ArcSwap;
 use crate::blocklist::BlocklistSnapshot;
 use crate::normalize::with_normalized_domain;
 
-use super::boot_gate::BlocklistBootGateSnapshot;
-use super::dns_index::{decide_normalized_domain, DnsRuleMap};
-use super::domain::DomainDecision;
 use super::RuleEngine;
+use super::boot_gate::BlocklistBootGateSnapshot;
+use super::dns_index::{DnsRuleMap, decide_normalized_domain};
+use super::domain::DomainDecision;
 
 /// Published DNS policy: user domain rules, blocklist, and boot-gate together.
 pub struct DnsPolicyView {
@@ -138,10 +138,12 @@ mod tests {
             Verdict::Allow
         );
         let _ = engine.remove_rule(&replacement);
-        assert!(handle
-            .load()
-            .evaluate_normalized_domain_with_source("1.test")
-            .is_none());
+        assert!(
+            handle
+                .load()
+                .evaluate_normalized_domain_with_source("1.test")
+                .is_none()
+        );
         assert_eq!(
             updated
                 .evaluate_normalized_domain_with_source("1.test")

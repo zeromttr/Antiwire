@@ -3,7 +3,7 @@
 use rusqlite::Row;
 
 use crate::error::Result;
-use crate::models::{format_timestamp, Alert, NewAlert};
+use crate::models::{Alert, NewAlert, format_timestamp};
 
 use crate::store::get_timestamp;
 

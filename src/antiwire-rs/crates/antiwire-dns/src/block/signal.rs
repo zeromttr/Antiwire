@@ -1,8 +1,8 @@
 //! Throttled logging when the DNS policy filter blocks a query.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -16,8 +16,8 @@ use super::response::BlockResponseMode;
 use super::sink::DnsBlockSink;
 use crate::listener::Transport;
 use crate::port_mapper::{
-    deferred_query_owner, recorded_owners_available, reply_path_query_owner, Ownership,
-    PromisedOwner, Purpose, QueryClient, ReplyPathOwner,
+    Ownership, PromisedOwner, Purpose, QueryClient, ReplyPathOwner, deferred_query_owner,
+    recorded_owners_available, reply_path_query_owner,
 };
 use std::net::IpAddr;
 
@@ -133,13 +133,13 @@ impl BlockSignalLogger {
         self.worker_stop.store(true, Ordering::Release);
         // The sender stays alive until `Drop`, so wake a worker parked in
         // `recv()`; it discards the command after re-checking the flag.
-        if let Some(tx) = &self.event_tx {
-            if let Err(error) = tx.try_send(BlockSignalCommand::Stop) {
-                // A full queue means the worker is mid-event and will observe
-                // the stop flag next; only a disconnected worker is a fault.
-                if !matches!(error, TrySendError::Full(_)) {
-                    warn!(%error, "dns block attribution worker stopped before shutdown");
-                }
+        if let Some(tx) = &self.event_tx
+            && let Err(error) = tx.try_send(BlockSignalCommand::Stop)
+        {
+            // A full queue means the worker is mid-event and will observe
+            // the stop flag next; only a disconnected worker is a fault.
+            if !matches!(error, TrySendError::Full(_)) {
+                warn!(%error, "dns block attribution worker stopped before shutdown");
             }
         }
         if let Err(error) = worker.join() {

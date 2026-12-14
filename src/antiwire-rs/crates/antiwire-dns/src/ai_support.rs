@@ -245,9 +245,9 @@ mod tests {
 
     #[tokio::test]
     async fn unavailable_replacement_clears_old_client_but_keeps_saved_blocks() {
-        use crate::ai::classifier::test_helpers::{assessment_for, MockClassifier};
-        use crate::ai::decision::{AiCategorySetting, AiDecisionMode};
         use crate::ai::AiCoordinator;
+        use crate::ai::classifier::test_helpers::{MockClassifier, assessment_for};
+        use crate::ai::decision::{AiCategorySetting, AiDecisionMode};
         use antiwire_store::DomainDecision;
         use time::OffsetDateTime;
 

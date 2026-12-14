@@ -5,7 +5,7 @@ use std::process::ExitStatus;
 
 use tracing::warn;
 
-use super::state::{fallback_servers, parse_restore_snapshot, AF_IPV6};
+use super::state::{AF_IPV6, fallback_servers, parse_restore_snapshot};
 use crate::RedirectCoverage;
 
 /// The redirect script's exit code when some adapters changed and others
@@ -156,7 +156,7 @@ fn interpret_powershell_result(result: io::Result<ExitStatus>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::windows::state::{serialize_entries, AdapterDnsEntry};
+    use crate::windows::state::{AdapterDnsEntry, serialize_entries};
     use std::io;
     use std::os::windows::process::ExitStatusExt;
     use std::process::ExitStatus;
@@ -346,7 +346,9 @@ mod tests {
             ("$readError = $true", PARTIAL_REDIRECT_EXIT),
             ("$adapterError = $true", PARTIAL_REDIRECT_EXIT),
         ] {
-            let setup = format!("{case}; $netshExit=1; $rows=[pscustomobject]@{{InterfaceAlias='Wi-Fi'; AddressFamily=$family; ServerAddresses=@('::1')}}");
+            let setup = format!(
+                "{case}; $netshExit=1; $rows=[pscustomobject]@{{InterfaceAlias='Wi-Fi'; AddressFamily=$family; ServerAddresses=@('::1')}}"
+            );
             let output = simulate(&plan, Some(false), &setup);
             assert_eq!(output.status.code(), Some(expected), "{case}: {output:?}");
         }

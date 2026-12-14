@@ -91,11 +91,12 @@ fn a_rule_the_firewall_rejects_is_not_evaluated_as_enforced() {
     let engine = h.engine.read();
     assert_eq!(engine.evaluate("", "203.0.113.1", ""), None);
     assert_eq!(engine.evaluate("", "203.0.113.2", ""), Some(Verdict::Block));
-    assert!(h
-        .firewall
-        .applied()
-        .iter()
-        .any(|op| matches!(op, EnforcementOp::AddIpRule { ip, .. } if ip == "203.0.113.2/32")));
+    assert!(
+        h.firewall
+            .applied()
+            .iter()
+            .any(|op| matches!(op, EnforcementOp::AddIpRule { ip, .. } if ip == "203.0.113.2/32"))
+    );
 }
 
 #[test]

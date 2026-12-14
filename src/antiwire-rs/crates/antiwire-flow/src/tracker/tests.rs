@@ -485,10 +485,12 @@ fn an_ownerless_dhcp_flow_stays_unknown() {
     assert_eq!(page.logs[0].bytes_sent, 317);
     assert_eq!(page.logs[0].bytes_received, 300);
     assert!(page.logs[0].closed_at.is_some());
-    assert!(store
-        .find_application_by_name("system")
-        .expect("application lookup")
-        .is_none());
+    assert!(
+        store
+            .find_application_by_name("system")
+            .expect("application lookup")
+            .is_none()
+    );
     assert_eq!(tracker.inferred_opens(), 1, "the reply found the flow open");
 }
 
@@ -1934,7 +1936,9 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
     assert!(
         summaries.iter().any(|row| {
             row.app_id == unknown.0
-                && row.app_name.eq_ignore_ascii_case(crate::process_resolver::UNKNOWN_APP_NAME)
+                && row
+                    .app_name
+                    .eq_ignore_ascii_case(crate::process_resolver::UNKNOWN_APP_NAME)
                 && row.app_path == "Unknown (No Owner)"
                 && row.connection_count == 1
         }),

@@ -13,7 +13,6 @@ pub(crate) struct AiDecisionsApi {
     pub(crate) decisions: Arc<AiDecisionService>,
 }
 
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 impl AiDecisionsApi {
     pub(super) async fn handle_get_ai_decisions(
         &self,

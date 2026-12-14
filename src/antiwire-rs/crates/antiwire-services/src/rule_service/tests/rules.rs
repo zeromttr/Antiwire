@@ -1,7 +1,7 @@
 //! Rules on one application, address, or domain.
 
 use antiwire_policy::{
-    DomainBlockSource, EnforcementOp, RuleTargetKind, TargetType, Verdict, FIREWALL_RULE_LABEL,
+    DomainBlockSource, EnforcementOp, FIREWALL_RULE_LABEL, RuleTargetKind, TargetType, Verdict,
 };
 use antiwire_store::FirewallRule;
 use time::OffsetDateTime;
@@ -77,10 +77,11 @@ fn a_domain_rule_stays_in_the_engine_but_its_removal_drops_leftover_keys() {
         Some(Verdict::Block)
     );
 
-    assert!(h
-        .service
-        .remove_rule(&RuleSelector::Id(saved.id))
-        .expect("remove"));
+    assert!(
+        h.service
+            .remove_rule(&RuleSelector::Id(saved.id))
+            .expect("remove")
+    );
     assert!(
         matches!(
             h.firewall.applied().as_slice(),
@@ -122,17 +123,19 @@ fn the_domain_rule_hook_runs_for_each_domain_rule_added_or_removed_and_nothing_e
     h.service
         .add_rule(&rule(TargetType::Dns, "not a domain", Verdict::Block))
         .expect_err("an invalid target");
-    assert!(!h
-        .service
-        .remove_rule(&RuleSelector::Id(9_999))
-        .expect("no such rule"));
+    assert!(
+        !h.service
+            .remove_rule(&RuleSelector::Id(9_999))
+            .expect("no such rule")
+    );
     assert_eq!(hook_runs(), 2, "nothing about a domain changed");
 
     for saved in [blocked, allowed] {
-        assert!(h
-            .service
-            .remove_rule(&RuleSelector::Id(saved.id))
-            .expect("remove"));
+        assert!(
+            h.service
+                .remove_rule(&RuleSelector::Id(saved.id))
+                .expect("remove")
+        );
     }
     assert_eq!(hook_runs(), 4, "both domain rules were removed");
 }
@@ -157,13 +160,14 @@ fn removal_by_target_matches_the_normalized_target() {
     #[cfg(unix)]
     {
         assert_eq!(h.store.list_rules().expect("rules").len(), 1);
-        assert!(h
-            .service
-            .remove_rule(&RuleSelector::Target {
-                target_type: TargetType::App,
-                target: r"C:\Apps\App.exe".to_owned(),
-            })
-            .expect("remove exact path"));
+        assert!(
+            h.service
+                .remove_rule(&RuleSelector::Target {
+                    target_type: TargetType::App,
+                    target: r"C:\Apps\App.exe".to_owned(),
+                })
+                .expect("remove exact path")
+        );
     }
     assert_eq!(h.store.list_rules().expect("rules"), []);
 }
@@ -172,10 +176,11 @@ fn removal_by_target_matches_the_normalized_target() {
 fn removing_a_missing_rule_reports_false() {
     let h = harness();
 
-    assert!(!h
-        .service
-        .remove_rule(&RuleSelector::Id(42))
-        .expect("remove"));
+    assert!(
+        !h.service
+            .remove_rule(&RuleSelector::Id(42))
+            .expect("remove")
+    );
 }
 
 #[test]
@@ -214,10 +219,11 @@ fn a_row_that_never_loaded_can_still_be_removed() {
         })
         .expect("bad row");
 
-    assert!(h
-        .service
-        .remove_rule(&RuleSelector::Id(id))
-        .expect("remove"));
+    assert!(
+        h.service
+            .remove_rule(&RuleSelector::Id(id))
+            .expect("remove")
+    );
     assert_eq!(h.store.list_rules().expect("rules"), []);
 }
 

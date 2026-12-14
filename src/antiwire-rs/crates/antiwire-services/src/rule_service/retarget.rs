@@ -119,10 +119,11 @@ impl RuleService {
         // saved order keeps precedence identical to a restart; the engine
         // otherwise promotes every moved rule to the end of its bucket, which
         // could flip a block over a newer allow.
-        if outcome.moved > 0 && in_effect {
-            if let Err(error) = self.rebuild_engine_from_store() {
-                failures.push(error);
-            }
+        if outcome.moved > 0
+            && in_effect
+            && let Err(error) = self.rebuild_engine_from_store()
+        {
+            failures.push(error);
         }
 
         match failures.len() {

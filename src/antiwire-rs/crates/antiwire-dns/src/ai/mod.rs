@@ -12,4 +12,4 @@ pub(crate) use classifier::AiBackendClassifier;
 #[cfg(test)]
 pub(crate) use classifier::Classifier;
 pub(crate) use coordinator::{AiCoordinator, PostResponseWork};
-pub(crate) use decision::{canonical_ai_key, AiPolicySnapshot};
+pub(crate) use decision::{AiPolicySnapshot, canonical_ai_key};

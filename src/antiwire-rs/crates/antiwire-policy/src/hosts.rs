@@ -43,11 +43,11 @@ impl HostsParser {
         // there, only a `||` rule stands without an address.
         let adblock_allowed =
             mode != HostsParserMode::RequireHostsAddress || trimmed.starts_with("||");
-        if adblock_allowed {
-            if let Some(domain) = parse_adblock_line_allowing(trimmed, allow_single_label) {
-                visit_lowercase(&domain, &mut visit);
-                return;
-            }
+        if adblock_allowed
+            && let Some(domain) = parse_adblock_line_allowing(trimmed, allow_single_label)
+        {
+            visit_lowercase(&domain, &mut visit);
+            return;
         }
 
         let Some(rest) = split_hosts_prefix(trimmed, mode) else {

@@ -7,8 +7,8 @@ use antiwire_secrets::UnixSecureFileKeyProvider;
 use antiwire_store::Store;
 use tempfile::TempDir;
 
-use crate::host::Host;
 use crate::RedirectBackend;
+use crate::host::Host;
 
 /// A store in a fresh temporary directory, which is also its data directory.
 /// Keep the directory alive for as long as the store is used.

@@ -11,13 +11,13 @@ use antiwire_platform::{DataPaths, RetentionPolicy, RetentionScheduler, SiemConf
 use antiwire_services::{LookupClients, SettingsFeed};
 use antiwire_store::Store;
 use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, SHUTDOWN_DRAIN_TIMEOUT, SHUTDOWN_REVERT_TIMEOUT};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, warn};
 
 use crate::context::{
-    adopt_build_update_channel, assemble_daemon_context, build_update_service, DaemonContext,
+    DaemonContext, adopt_build_update_channel, assemble_daemon_context, build_update_service,
 };
 use crate::host_revert::OrphanedPending;
 use crate::keystore::platform_keystore;

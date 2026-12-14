@@ -18,8 +18,8 @@ use std::time::Duration;
 use client::Client;
 
 pub use classify::{
-    is_valid_classifier_domain, AdvancedAssessment, DomainAssessment, DomainUse, NoulPrompt,
-    ADVANCED_NOULS, DOMAIN_NOULS,
+    ADVANCED_NOULS, AdvancedAssessment, DOMAIN_NOULS, DomainAssessment, DomainUse, NoulPrompt,
+    is_valid_classifier_domain,
 };
 pub use client::{BackendError, Connection};
 pub use evidence::RegistrationEvidence;

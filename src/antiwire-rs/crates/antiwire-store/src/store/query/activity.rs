@@ -11,10 +11,10 @@ use time::OffsetDateTime;
 use antiwire_tuning::LOG_RETENTION_PURGE_BATCH_SIZE;
 
 use crate::error::Result;
-use crate::models::{format_timestamp, ActivityBucket};
+use crate::models::{ActivityBucket, format_timestamp};
 
-use crate::store::get_timestamp;
 use crate::store::Store;
+use crate::store::get_timestamp;
 
 impl Store {
     /// Deletes one batch of activity buckets that start before `cutoff`.
@@ -141,9 +141,10 @@ mod tests {
             rows.last().unwrap().bucket_start,
             end - time::Duration::minutes(30)
         );
-        assert!(rows
-            .windows(2)
-            .all(|pair| pair[0].bucket_start < pair[1].bucket_start));
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0].bucket_start < pair[1].bucket_start)
+        );
 
         let rows = store
             .query_activity_buckets(end - time::Duration::hours(1), end)

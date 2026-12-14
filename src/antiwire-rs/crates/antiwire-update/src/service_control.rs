@@ -278,7 +278,7 @@ fn service_error(action: &str, error: &windows_service::Error) -> UpdateError {
 /// [`antiwire_platform::process_wait::wait_for_exit`].
 #[cfg(windows)]
 fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), UpdateError> {
-    use antiwire_platform::process_wait::{wait_for_exit, ProcessWait};
+    use antiwire_platform::process_wait::{ProcessWait, wait_for_exit};
 
     match wait_for_exit(pid, Some(std::time::Instant::now() + timeout)) {
         ProcessWait::Exited => Ok(()),
@@ -288,13 +288,12 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), UpdateError>
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
     /// The Remote Procedure Call service runs on every Windows machine, and
     /// any account can read its status.
-    #[cfg(windows)]
     fn rpc_service(
         access: windows_service::service::ServiceAccess,
     ) -> windows_service::service::Service {
@@ -306,7 +305,6 @@ mod tests {
             .expect("open RpcSs")
     }
 
-    #[cfg(windows)]
     #[test]
     fn reads_the_process_of_a_running_service() {
         let service = rpc_service(windows_service::service::ServiceAccess::QUERY_STATUS);
@@ -315,7 +313,6 @@ mod tests {
         assert_eq!(service_process_id(&service).expect("process id"), reported);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_handle_without_status_access_is_refused() {
         let service = rpc_service(windows_service::service::ServiceAccess::QUERY_CONFIG);

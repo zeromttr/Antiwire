@@ -19,7 +19,6 @@ impl CaptureId {
     /// # Errors
     ///
     /// `NotFound` for any id but the session's.
-    #[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
     pub(crate) fn from_proto(id: &str) -> Result<Self, Status> {
         if id == Self::WIRE {
             Ok(Self)

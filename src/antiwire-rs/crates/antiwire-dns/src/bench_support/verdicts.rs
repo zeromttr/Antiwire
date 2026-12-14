@@ -6,15 +6,15 @@
 //! DNS query makes when the decision it needs is not in memory: it takes the
 //! same lock the rewrite does.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use antiwire_store::{DaemonSetting, Store};
 use time::OffsetDateTime;
 
 use crate::ai::decision::{
-    recompute_saved_verdicts, AiEvaluation, AiPolicySnapshot, CategoryScores,
+    AiEvaluation, AiPolicySnapshot, CategoryScores, recompute_saved_verdicts,
 };
 
 const ROWS: usize = 20_000;

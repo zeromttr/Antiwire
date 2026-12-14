@@ -18,7 +18,7 @@ use std::net::IpAddr;
 use antiwire_store::DaemonSetting;
 
 use super::dialled_addresses;
-use super::providers::{upstreams_for_settings, ResolverService, RESOLVER_SERVICES};
+use super::providers::{RESOLVER_SERVICES, ResolverService, upstreams_for_settings};
 
 /// Port `DoH` runs on. HTTP/3 `DoH` uses the same port over UDP.
 pub const DOH_PORT: u16 = 443;

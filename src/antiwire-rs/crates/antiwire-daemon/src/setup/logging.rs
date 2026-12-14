@@ -104,10 +104,10 @@ const LOG_ROTATE_BYTES: u64 = 8 * 1024 * 1024;
 fn open_log(data_dir: &Path, name: &str) -> std::io::Result<std::fs::File> {
     std::fs::create_dir_all(data_dir)?;
     let path = data_dir.join(name);
-    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES) {
-        if let Err(error) = std::fs::rename(&path, data_dir.join(format!("{name}.old"))) {
-            crash::record_error(format_args!("could not rotate {}: {error}", path.display()));
-        }
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LOG_ROTATE_BYTES)
+        && let Err(error) = std::fs::rename(&path, data_dir.join(format!("{name}.old")))
+    {
+        crash::record_error(format_args!("could not rotate {}: {error}", path.display()));
     }
     let file = std::fs::OpenOptions::new()
         .create(true)

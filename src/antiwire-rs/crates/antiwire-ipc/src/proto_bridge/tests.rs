@@ -1,7 +1,7 @@
 //! Unit tests for the protobuf conversions.
 
 use super::activity::{activity_bucket_window, history_deletion_start};
-use super::capture::{capture_frame_to_proto, capture_status_to_proto, CaptureId};
+use super::capture::{CaptureId, capture_frame_to_proto, capture_status_to_proto};
 use super::logs::{connection_log_to_traffic_event, log_request_to_query};
 use super::settings::{settings_merge_request, settings_to_proto};
 use super::timestamps::{parse_timestamp_or_epoch, time_window_from_proto, unix_secs_to_datetime};
@@ -521,11 +521,13 @@ fn history_deletion_needs_all_or_a_start() {
     );
     // An unset start must not silently become "delete everything".
     assert!(history_deletion_start(&DeleteHistoryRequest::default()).is_err());
-    assert!(history_deletion_start(&DeleteHistoryRequest {
-        all: false,
-        since: u64::MAX,
-    })
-    .is_err());
+    assert!(
+        history_deletion_start(&DeleteHistoryRequest {
+            all: false,
+            since: u64::MAX,
+        })
+        .is_err()
+    );
 }
 
 #[test]

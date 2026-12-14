@@ -1,7 +1,7 @@
 //! Conversions between protobuf timestamps and `OffsetDateTime`.
 
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 pub(super) fn datetime_to_unix_secs(value: OffsetDateTime) -> u64 {
     u64::try_from(value.unix_timestamp().max(0)).unwrap_or(0)

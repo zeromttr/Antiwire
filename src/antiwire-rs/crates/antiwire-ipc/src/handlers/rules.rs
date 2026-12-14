@@ -16,7 +16,6 @@ pub(crate) struct RulesApi {
     pub(crate) rules: Arc<RuleService>,
 }
 
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 impl RulesApi {
     pub(super) async fn handle_get_rules(
         &self,

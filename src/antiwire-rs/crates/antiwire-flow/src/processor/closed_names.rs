@@ -22,8 +22,8 @@ use netmetrics_core::canonicalize_ip;
 use time::OffsetDateTime;
 use tracing::warn;
 
-use super::hint_scopes::executable_key;
 use super::hint_scopes::Opening;
+use super::hint_scopes::executable_key;
 use super::{FlowProcessor, Naming, NewlyNamed};
 
 /// How long a closed connection whose name is not final is held.

@@ -43,10 +43,16 @@ pub(crate) fn startup() -> (Cli, PathBuf) {
 /// later. Changing the environment while other threads may read it is not
 /// thread-safe on Unix.
 #[cfg(target_os = "macos")]
+#[expect(
+    unsafe_code,
+    reason = "edition 2024 makes std::env::set_var unsafe; there is no safe way to set it"
+)]
 fn default_packet_capture() {
     const VARIABLE: &str = "NETMETRICS_PKTAP_INTERFACE";
     if std::env::var_os(VARIABLE).is_none() {
-        std::env::set_var(VARIABLE, "pktap0");
+        // SAFETY: called once from `startup` before any other thread exists (see above),
+        // so nothing can read the environment while it changes.
+        unsafe { std::env::set_var(VARIABLE, "pktap0") };
     }
 }
 

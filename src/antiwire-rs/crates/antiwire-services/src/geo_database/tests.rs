@@ -12,7 +12,7 @@ use parking_lot::Mutex;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
-use super::{refresh_due, GeoDatabaseService, GeoDatabaseSource, CITY_MMDB_FILENAME};
+use super::{CITY_MMDB_FILENAME, GeoDatabaseService, GeoDatabaseSource, refresh_due};
 use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
 

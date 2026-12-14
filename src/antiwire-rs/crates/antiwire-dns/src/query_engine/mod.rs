@@ -35,14 +35,14 @@ use crate::new_domain::{NewDomainGuard, RegistrationDates};
 use crate::provider_block::ProviderFilter;
 use crate::response_cache::ResponseCache;
 use crate::settings::{DnsConfig, DnsProtocol};
-use crate::upstream::{build_upstream_dns, SharedUpstreamAdmission, UpstreamAdmission};
+use crate::upstream::{SharedUpstreamAdmission, UpstreamAdmission, build_upstream_dns};
 use crate::{DnsError, Result};
 
 use self::local::FailFastBudget;
 pub(crate) use self::request::PreparedQuery;
+pub(crate) use self::response::PreparedResponse;
 #[cfg(test)]
 pub(crate) use self::response::prepare_uncached_message;
-pub(crate) use self::response::PreparedResponse;
 
 /// Orchestrates DNS query handling with cache fast path and bounded upstream work.
 pub(crate) struct QueryEngine<P> {
@@ -140,10 +140,10 @@ where
             prefetch_cancel: CancellationToken::new(),
             upstream_config_warnings,
         };
-        if let Some(store) = store {
-            if let Some(ai) = crate::ai_support::build_coordinator_from_store(store) {
-                engine.set_ai(Some(ai));
-            }
+        if let Some(store) = store
+            && let Some(ai) = crate::ai_support::build_coordinator_from_store(store)
+        {
+            engine.set_ai(Some(ai));
         }
         Ok(engine)
     }

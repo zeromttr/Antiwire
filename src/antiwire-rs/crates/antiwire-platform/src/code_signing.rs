@@ -32,13 +32,13 @@ pub fn same_verified_publisher(first: &Path, second: &Path) -> bool {
 pub fn verified_publisher(path: &Path) -> Option<String> {
     use std::os::windows::ffi::OsStrExt as _;
 
-    use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HWND, INVALID_HANDLE_VALUE};
     use windows::Win32::Security::WinTrust::{
-        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO,
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_FILE_INFO,
         WTD_CACHE_ONLY_URL_RETRIEVAL, WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE,
-        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE, WinVerifyTrust,
     };
+    use windows::core::PCWSTR;
 
     let wide: Vec<u16> = path
         .as_os_str()
@@ -92,7 +92,7 @@ fn struct_size<T>() -> u32 {
 #[cfg(windows)]
 unsafe fn signer_subject(state: windows::Win32::Foundation::HANDLE) -> Option<String> {
     use windows::Win32::Security::Cryptography::{
-        CertNameToStrW, CERT_X500_NAME_STR, X509_ASN_ENCODING,
+        CERT_X500_NAME_STR, CertNameToStrW, X509_ASN_ENCODING,
     };
     use windows::Win32::Security::WinTrust::{
         WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,

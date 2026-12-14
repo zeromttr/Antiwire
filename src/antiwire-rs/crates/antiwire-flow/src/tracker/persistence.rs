@@ -1,19 +1,19 @@
 //! Batched connection-log persistence: pending queues, flush passes, and attribution writes.
 
-use super::attribution::is_unowned;
-use super::lifecycle::event_or_receipt_ms;
 use super::ActiveFlow;
 use super::FlowTracker;
+use super::attribution::is_unowned;
+use super::lifecycle::event_or_receipt_ms;
+use crate::Result;
 use crate::store::FlowStore;
 use crate::timestamps::unix_ms;
-use crate::Result;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
 use antiwire_tuning::{
     FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, FLOW_ISOLATION_BUDGET, FLOW_ISOLATION_MAX_REJECTIONS,
     UNOWNED_FLOW_WRITE_DELAY,
 };
-use netmetrics::owner_cache::{Pending, Wait};
 use netmetrics::SocketOwnerCache;
+use netmetrics::owner_cache::{Pending, Wait};
 use netmetrics_core::{FlowKey, Protocol};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -259,15 +259,14 @@ impl<S: FlowStore> FlowTracker<S> {
             match self.store.reattribute(&attribution) {
                 Ok(()) => {
                     touched_store = true;
-                    if let Some(flow) = self.active.lock().get_mut(&key) {
-                        if conn_id_to_i64(flow.conn_id) == attribution.conn_id
-                            && pid_to_i32(flow.open_pid) == attribution.conn_pid
-                            && flow.opened_at == attribution.conn_start
-                            && flow.persisted_app_id == attribution.from_app_id
-                            && flow.app_id == attribution.to_app_id
-                        {
-                            flow.persisted_app_id = attribution.to_app_id;
-                        }
+                    if let Some(flow) = self.active.lock().get_mut(&key)
+                        && conn_id_to_i64(flow.conn_id) == attribution.conn_id
+                        && pid_to_i32(flow.open_pid) == attribution.conn_pid
+                        && flow.opened_at == attribution.conn_start
+                        && flow.persisted_app_id == attribution.from_app_id
+                        && flow.app_id == attribution.to_app_id
+                    {
+                        flow.persisted_app_id = attribution.to_app_id;
                     }
                 }
                 Err(error) => {
@@ -572,12 +571,12 @@ impl<S: FlowStore> FlowTracker<S> {
             {
                 continue;
             }
-            // The guard is dropped here: in edition 2021 an if-let temporary
+            // A let-else drops the guard at the end of its statement; an if-let
             // would hold it through finalization in the body.
-            let removed = self.active.lock().remove(&key);
-            if let Some(flow) = removed {
-                self.finalize_and_queue_log(key, flow);
-            }
+            let Some(flow) = self.active.lock().remove(&key) else {
+                continue;
+            };
+            self.finalize_and_queue_log(key, flow);
         }
     }
 

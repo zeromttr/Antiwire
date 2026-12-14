@@ -91,7 +91,7 @@ fn random_bytes<const N: usize>() -> Result<[u8; N]> {
 
 #[cfg(test)]
 fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
-    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
 
     type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
     let cipher = Aes256CbcEnc::new_from_slices(key, iv)
@@ -105,7 +105,7 @@ fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Result<Vec<
 }
 
 fn aes256_cbc_decrypt(key: &[u8; 32], iv: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
+    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
 
     type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
     let cipher = Aes256CbcDec::new_from_slices(key, iv)

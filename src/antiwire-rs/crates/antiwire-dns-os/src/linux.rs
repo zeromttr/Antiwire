@@ -136,10 +136,10 @@ fn restore_file(path: &Path, saved_state_json: &str) -> bool {
 
 pub fn flush_cache() {
     // resolvectl(1): optional when systemd-resolved is absent.
-    if let Err(error) = antiwire_system_program::run_command("resolvectl", &["flush-caches"]) {
-        if error.kind() != io::ErrorKind::NotFound {
-            warn!(%error,"resolver cache flush failed");
-        }
+    if let Err(error) = antiwire_system_program::run_command("resolvectl", &["flush-caches"])
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        warn!(%error,"resolver cache flush failed");
     }
 }
 
@@ -206,7 +206,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn resolver_replacement_follows_symlink_and_preserves_metadata() {
-        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("target");
         let link = dir.path().join("resolv.conf");
@@ -215,10 +215,12 @@ mod tests {
         let original = fs::metadata(&target).unwrap();
         symlink(&target, &link).unwrap();
         assert!(write_resolver(&link, "updated"));
-        assert!(fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), "updated");
         let replaced = fs::metadata(&target).unwrap();
         assert_eq!(replaced.mode(), original.mode());

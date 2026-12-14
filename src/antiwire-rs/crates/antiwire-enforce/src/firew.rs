@@ -10,7 +10,7 @@ use crate::country::BackendCaps;
 use crate::filter::FirewallFilter;
 use crate::mapping::DOH_KEY_PREFIX;
 use crate::mapping::{apply_country_op, apply_op, op_rule_keys};
-use crate::{EnforceError, Result, MANAGER_PREFIX};
+use crate::{EnforceError, MANAGER_PREFIX, Result};
 
 /// [`FirewallFilter`] backed by [`firew_rs::Firewall`] on all supported platforms.
 pub(crate) struct FirewFilter {
@@ -227,10 +227,10 @@ impl FirewFilter {
 /// failure cannot make this remove rules meant to persist.
 impl Drop for FirewFilter {
     fn drop(&mut self) {
-        if self.firewall.is_some() {
-            if let Err(error) = FirewallFilter::stop(self) {
-                tracing::warn!(%error, "firewall rules could not be removed on drop");
-            }
+        if self.firewall.is_some()
+            && let Err(error) = FirewallFilter::stop(self)
+        {
+            tracing::warn!(%error, "firewall rules could not be removed on drop");
         }
     }
 }
@@ -665,10 +665,12 @@ mod tests {
         filter.apply(doh(&["192.0.2.3"])).expect("moved block");
         assert_eq!(rules.keys().len(), seeded.len());
         assert_ne!(rules.keys(), seeded);
-        assert!(filter
-            .doh_rule_keys
-            .iter()
-            .all(|key| filter.installed.contains_key(key)));
+        assert!(
+            filter
+                .doh_rule_keys
+                .iter()
+                .all(|key| filter.installed.contains_key(key))
+        );
 
         filter
             .apply(EnforcementOp::RemoveDohBlocks)

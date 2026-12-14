@@ -15,10 +15,10 @@ use antiwire_tuning::{HOST_LABEL_CACHE_CAP, HOST_LABEL_CACHE_TTL_MS};
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 
+use super::ResolvedIdentity;
 use super::path::{
     has_path_separators, is_synthetic_path, is_system_host_binary, path_ends_with_ignore_ascii_case,
 };
-use super::ResolvedIdentity;
 use netmetrics_core::PROCESS_CLOCK_SKEW_MS;
 
 #[cfg(test)]

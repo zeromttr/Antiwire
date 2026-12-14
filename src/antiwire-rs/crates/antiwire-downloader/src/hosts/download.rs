@@ -4,7 +4,7 @@ use antiwire_policy::{HostsParser, HostsParserMode};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{info, warn};
 
-use crate::error::{aggregate_mirror_errors, map_stream_io_error, DownloadError};
+use crate::error::{DownloadError, aggregate_mirror_errors, map_stream_io_error};
 use crate::response::{limited_body, send};
 use crate::writer::AtomicWriter;
 use crate::{DownloadConfig, HostsDownloadItem};
@@ -163,8 +163,8 @@ fn cleaned_line(line: &str, mode: HostsParserMode) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use super::download_hosts_list;
@@ -637,10 +637,12 @@ mod tests {
             );
         }
         assert!(client.inner.get("http://192.168.1.20/hosts.txt").is_ok());
-        assert!(DownloadClient::public_only()
-            .inner
-            .get("http://192.168.1.20/hosts.txt")
-            .is_err());
+        assert!(
+            DownloadClient::public_only()
+                .inner
+                .get("http://192.168.1.20/hosts.txt")
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -652,8 +654,7 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 drain_http_request(&mut socket).await;
-                let response =
-                    "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nConnection: close\r\n\r\n";
+                let response = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nConnection: close\r\n\r\n";
                 let _ = socket.write_all(response.as_bytes()).await;
             }
         });

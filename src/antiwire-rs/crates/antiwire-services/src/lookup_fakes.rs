@@ -1,7 +1,7 @@
 //! Outside services that answer from memory, for tests.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use antiwire_ai::{AdvancedAssessment, DomainAssessment, RegistrationEvidence};
 use antiwire_lookup::{CertificateSearchResult, Registration, Source};

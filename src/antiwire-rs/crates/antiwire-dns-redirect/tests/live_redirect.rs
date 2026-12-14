@@ -18,10 +18,10 @@ struct RestoreOnDrop(Option<String>);
 
 impl Drop for RestoreOnDrop {
     fn drop(&mut self) {
-        if let Some(saved) = self.0.take() {
-            if !restore(&saved) {
-                eprintln!("DNS test cleanup failed; the settings it found: {saved}");
-            }
+        if let Some(saved) = self.0.take()
+            && !restore(&saved)
+        {
+            eprintln!("DNS test cleanup failed; the settings it found: {saved}");
         }
     }
 }

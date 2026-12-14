@@ -4,18 +4,18 @@ use std::collections::HashMap;
 
 use antiwire_policy::UNKNOWN_APP_NAME;
 use antiwire_tuning::{DEFAULT_LOG_PAGE_SIZE, LOG_RETENTION_PURGE_BATCH_SIZE, MAX_LOG_PAGE_SIZE};
-use rusqlite::{params_from_iter, types::Value, Row};
+use rusqlite::{Row, params_from_iter, types::Value};
 use time::OffsetDateTime;
 
 use crate::domain_evidence::prefer_dst_domain;
 use crate::error::Result;
 use crate::models::{
-    activity_bucket_start, format_timestamp, parse_timestamp, ApplicationLogSummary,
-    ApplicationLogSummaryQuery, ConnectionDomainUpgrade, ConnectionLog, ConnectionLogAttribution,
-    ConnectionLogPage, ConnectionLogQuery, NewConnectionLog,
+    ApplicationLogSummary, ApplicationLogSummaryQuery, ConnectionDomainUpgrade, ConnectionLog,
+    ConnectionLogAttribution, ConnectionLogPage, ConnectionLogQuery, NewConnectionLog,
+    activity_bucket_start, format_timestamp, parse_timestamp,
 };
 
-use super::activity::{apply_activity_deltas, ActivityDelta};
+use super::activity::{ActivityDelta, apply_activity_deltas};
 use crate::store::Store;
 use crate::store::{get_timestamp, row_id_to_i32};
 
@@ -847,7 +847,9 @@ fn build_log_order_clause(query: &ConnectionLogQuery) -> String {
         .to_ascii_lowercase()
         .as_str()
     {
-        "app" | "application" => format!("(SELECT COALESCE(NULLIF(a.app_name, ''), '{UNKNOWN_APP_NAME}') FROM applications a WHERE a.id = connection_logs.app_id)"),
+        "app" | "application" => format!(
+            "(SELECT COALESCE(NULLIF(a.app_name, ''), '{UNKNOWN_APP_NAME}') FROM applications a WHERE a.id = connection_logs.app_id)"
+        ),
         "domain" | "host" => "dst_domain".to_owned(),
         "port" => "dst_port".to_owned(),
         "protocol" | "proto" => "protocol".to_owned(),

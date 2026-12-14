@@ -6,12 +6,12 @@ use rusqlite::Row;
 use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
-use crate::models::{format_timestamp, Application, ApplicationSighting};
+use crate::models::{Application, ApplicationSighting, format_timestamp};
 
 #[cfg(test)]
 use crate::models::ApplicationPathHistoryEntry;
 
-use crate::store::{get_timestamp, row_id_to_i32, APPLICATION_PATH_HISTORY_LIMIT};
+use crate::store::{APPLICATION_PATH_HISTORY_LIMIT, get_timestamp, row_id_to_i32};
 
 impl crate::store::Store {
     /// Records that an executable at `app_path` with display name `app_name` ran.
@@ -36,7 +36,10 @@ impl crate::store::Store {
     // One linear transaction: splitting the branch arms into helpers would
     // thread six parameters through each and hide the lookup order that is the
     // point of two-tier identity.
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the two-tier lookup order reads best in one function"
+    )]
     pub fn record_application_sighting(
         &self,
         app_name: &str,

@@ -1,18 +1,18 @@
 //! Flow lifecycle: event intake, the receive loop, open/byte/close handling, and the supervised task.
 
+use super::FlowTracker;
 use super::attribution::{
     application_identity, attributable_process_start_ts, closed_owner_kind, is_unknown_attribution,
     should_upgrade_cookie, takes_owner,
 };
-use super::FlowTracker;
-use super::{ActiveFlow, NameLookup, CLOSED_APP_BYTES_CAP, RECEIVE_BATCH_LIMIT};
+use super::{ActiveFlow, CLOSED_APP_BYTES_CAP, NameLookup, RECEIVE_BATCH_LIMIT};
+use crate::Result;
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
 use crate::processor::protocol_label;
 use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
 use crate::timestamps::{from_unix_ms, unix_ms};
-use crate::Result;
 use antiwire_events::CollectorHealth;
 use antiwire_tuning::{
     FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_INTERVAL, FLOW_MAINTENANCE_INTERVAL,
@@ -21,8 +21,8 @@ use antiwire_tuning::{
 use futures_util::FutureExt;
 use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, SocketCookie, UnknownCause};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use time::OffsetDateTime;
 use tokio::sync::mpsc;
 use tokio::time::{self as tokio_time, Instant as TokioInstant};
@@ -107,11 +107,10 @@ impl<S: FlowStore> FlowTracker<S> {
                     }
                 }
                 () = tokio_time::sleep_until(flush_deadline) => {
-                    if self.store_is_healthy() {
-                        if let Some(flushed) = self.offload_blocking(FlowTracker::flush).await {
+                    if self.store_is_healthy()
+                        && let Some(flushed) = self.offload_blocking(FlowTracker::flush).await {
                             self.note_flush_outcome("coalesce", flushed);
                         }
-                    }
                     flush_deadline = TokioInstant::now() + self.coalesce;
                 }
                 _ = db_flush.tick() => {
@@ -595,11 +594,7 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
 /// The flow keeps `open_ts` raw too, for its identity checks, which compare it with
 /// process start times on the event clock.
 pub(super) fn event_or_receipt_ms(open_ts: u64, received_ms: u64) -> u64 {
-    if open_ts == 0 {
-        received_ms
-    } else {
-        open_ts
-    }
+    if open_ts == 0 { received_ms } else { open_ts }
 }
 
 /// When a flow's row says it opened ([`event_or_receipt_ms`]). Set once, when the flow is

@@ -16,7 +16,7 @@ use crate::listener::DnsListener;
 use crate::network_watch::{NetworkEvent, NetworkWatcher, TransitionHook};
 use crate::policy_adapter::EnginePolicy;
 use crate::port53_divert::{
-    bypass_in_reach, can_redirect, DivertInstall, InstalledDivert, Port53Divert,
+    DivertInstall, InstalledDivert, Port53Divert, bypass_in_reach, can_redirect,
 };
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::settings::dns_config_from_settings;
@@ -336,7 +336,9 @@ impl DnsInterceptor {
                 false
             }
             DivertInstall::Pending => {
-                info!("port 53 bypass divert is still being installed; the resolver does not wait for it");
+                info!(
+                    "port 53 bypass divert is still being installed; the resolver does not wait for it"
+                );
                 true
             }
         }
@@ -414,33 +416,33 @@ impl DnsInterceptor {
         // listener, so it keeps serving them rather than leaving no DNS at all;
         // the caller can retry the stop. A record left behind once DNS is
         // back is restored again, harmlessly, at the next start.
-        if let Err(error) = self.redirect.restore().await {
-            if !error.dns_restored() {
-                // A listener still serving loopback needs cache invalidation
-                // across network changes, but must not redirect new adapters.
-                if self.is_running() {
-                    self.network_watcher = self
-                        .stub
-                        .as_ref()
-                        .map(|stub| NetworkWatcher::start(Arc::clone(stub), None));
-                }
-                if !error.is_retryable() {
-                    return Err(DnsError::Runtime(format!(
-                        "DNS recovery requires attention: {error}"
-                    )));
-                }
-                if !self.is_running() {
-                    self.redirect.keep_restoring();
-                    return Err(DnsError::Runtime(
+        if let Err(error) = self.redirect.restore().await
+            && !error.dns_restored()
+        {
+            // A listener still serving loopback needs cache invalidation
+            // across network changes, but must not redirect new adapters.
+            if self.is_running() {
+                self.network_watcher = self
+                    .stub
+                    .as_ref()
+                    .map(|stub| NetworkWatcher::start(Arc::clone(stub), None));
+            }
+            if !error.is_retryable() {
+                return Err(DnsError::Runtime(format!(
+                    "DNS recovery requires attention: {error}"
+                )));
+            }
+            if !self.is_running() {
+                self.redirect.keep_restoring();
+                return Err(DnsError::Runtime(
                         "OS DNS restore was not confirmed; no resolver is running, so recovery will retry in the background"
                             .to_owned(),
                     ));
-                }
-                return Err(DnsError::Runtime(
+            }
+            return Err(DnsError::Runtime(
                     "OS DNS restore was not confirmed; the resolver keeps serving the redirected adapters"
                         .to_owned(),
                 ));
-            }
         }
         self.shutdown_stack().await;
         info!("dns interceptor stopped");
@@ -494,10 +496,10 @@ impl DnsInterceptor {
     /// Leaves the OS redirect and the port 53 divert to the caller.
     async fn shutdown_stack(&mut self) {
         self.stop_network_watcher().await;
-        if let Some(mut listener) = self.listener.take() {
-            if let Err(error) = listener.shutdown().await {
-                warn!(%error, "dns server stopped with error");
-            }
+        if let Some(mut listener) = self.listener.take()
+            && let Err(error) = listener.shutdown().await
+        {
+            warn!(%error, "dns server stopped with error");
         }
 
         // Drain the block-signal worker explicitly, then drop the engine. The
@@ -703,9 +705,9 @@ impl Drop for DnsInterceptor {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Sender};
-    use std::sync::Arc;
     use std::thread::ThreadId;
     use std::time::Duration;
 
@@ -715,7 +717,7 @@ mod tests {
 
     use antiwire_dns_redirect::{AppliedRedirect, RedirectBackend};
 
-    use super::{off_runtime, DnsEnforcement, DnsInterceptor, RedirectOutcome, DIVERT_GAP};
+    use super::{DIVERT_GAP, DnsEnforcement, DnsInterceptor, RedirectOutcome, off_runtime};
     use crate::lifecycle::DnsDependencies;
     use crate::listener::DnsListener;
     use crate::policy_adapter::EnginePolicy;

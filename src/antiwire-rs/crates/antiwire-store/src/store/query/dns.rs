@@ -13,10 +13,10 @@ use time::OffsetDateTime;
 
 use crate::dns_front::FrontLookup;
 use crate::error::Result;
-use crate::models::{format_dns_timestamp, format_timestamp, DnsCacheEntry};
+use crate::models::{DnsCacheEntry, format_dns_timestamp, format_timestamp};
 
-use crate::store::get_timestamp;
 use crate::store::Store;
+use crate::store::get_timestamp;
 const SELECT_DNS_CACHE_ENTRY: &str = "SELECT id, domain, last_seen, latest_seen
      FROM dns_cache_entries
      WHERE id = ?1";
@@ -193,13 +193,12 @@ impl Store {
                     };
                     if publish {
                         let mut published = entry.clone();
-                        if let Some(row) = existing.as_ref() {
-                            if row.domain.eq_ignore_ascii_case(&entry.domain)
+                        if let Some(row) = existing.as_ref()
+                            && row.domain.eq_ignore_ascii_case(&entry.domain)
                                 && entry.last_seen - row.last_seen < DNS_PERSISTENT_LAST_SEEN_INTERVAL
                             {
                                 published.domain.clone_from(&row.domain);
                             }
-                        }
                         observations.push(published);
                     }
                 }
@@ -393,7 +392,7 @@ fn map_stored_dns_row(row: &Row) -> std::result::Result<StoredDnsRow, rusqlite::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{mpsc, Arc, Barrier};
+    use std::sync::{Arc, Barrier, mpsc};
 
     #[test]
     fn commit_and_publication_remain_ordered_for_both_write_apis() {

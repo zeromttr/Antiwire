@@ -123,11 +123,7 @@ pub(crate) fn from_presentation(mut name: String) -> DomainKey {
 
 /// Bytes a key holds outside its own `size_of`, for cache weighting.
 pub(crate) fn heap_bytes(key: &DomainKey) -> usize {
-    if key.spilled() {
-        key.len()
-    } else {
-        0
-    }
+    if key.spilled() { key.len() } else { 0 }
 }
 
 /// `label` as text when Hickory's ASCII presentation of it is its own bytes.

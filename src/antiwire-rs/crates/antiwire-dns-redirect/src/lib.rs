@@ -43,7 +43,7 @@ pub use antiwire_dns_os::windows::HEAL_HOST_STATE_FLAG;
 pub use backend::flush_cache;
 pub use error::RedirectError;
 pub use extend::RedirectExtender;
-pub use orphan::{restore_orphaned, OrphanedRedirect};
+pub use orphan::{OrphanedRedirect, restore_orphaned};
 pub use redirect::{DnsRedirect, RedirectOutcome};
 
 #[cfg(any(test, feature = "test-support"))]

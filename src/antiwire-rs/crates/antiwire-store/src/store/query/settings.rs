@@ -7,7 +7,7 @@ use antiwire_secrets::SecretBytes;
 
 use crate::crypto;
 use crate::error::{Result, StoreError};
-use crate::models::{bool_to_i64, format_timestamp, i64_to_bool, DaemonSetting};
+use crate::models::{DaemonSetting, bool_to_i64, format_timestamp, i64_to_bool};
 
 use crate::store::get_timestamp;
 
@@ -185,7 +185,7 @@ impl crate::store::Store {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines, reason = "one parameter per settings column")]
     fn write_settings(&self, settings: &DaemonSetting) -> Result<()> {
         let mut settings = settings.clone();
         settings.id = 1;

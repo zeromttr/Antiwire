@@ -13,8 +13,8 @@ use std::process::Command;
 
 use semver::Version;
 
-use crate::package::PackageFormat;
 use crate::UpdateError;
+use crate::package::PackageFormat;
 use antiwire_system_program::{require_system_program, system_program};
 
 /// The package name in `packaging/linux/nfpm.yaml`.

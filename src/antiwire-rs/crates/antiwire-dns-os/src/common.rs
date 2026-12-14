@@ -58,7 +58,10 @@ mod tests {
     use crate::{AppliedRedirect, RedirectCoverage};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "stands in for a fallible coverage probe"
+    )]
     fn all(_: bool, _: &str) -> Option<RedirectCoverage> {
         Some(RedirectCoverage::Complete)
     }

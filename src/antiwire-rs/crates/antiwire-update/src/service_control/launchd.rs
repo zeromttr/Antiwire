@@ -271,7 +271,10 @@ fn command_error(action: &str, output: &Output) -> UpdateError {
 
 /// Waits until `pid` is gone, or `deadline` passes.
 #[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "probing a pid with kill(pid, 0) has no safe std API"
+)]
 fn wait_for_process_exit(pid: u32, deadline: Instant) -> Result<(), UpdateError> {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
         return Ok(());

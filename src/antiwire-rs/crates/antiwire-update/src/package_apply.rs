@@ -25,7 +25,7 @@ use crate::apply::{
     record_failure, record_reason_before_restart, remove_dir_if_present, restore_backup,
     stop_for_rollback,
 };
-use crate::package::{PackageFormat, PackagePlan, INSTALLED_RECORD_FILE};
+use crate::package::{INSTALLED_RECORD_FILE, PackageFormat, PackagePlan};
 use crate::package_install::PackageInstaller;
 use crate::service_control::{DaemonService, SETTLE_TIME, START_TIMEOUT};
 use crate::state::{ApplyPhase, InstallState};
@@ -401,10 +401,12 @@ mod tests {
         assert_eq!(state.previous, Some(Version::new(0, 2, 0)));
         assert_eq!(state.pending, None);
         assert!(paths.installed_packages().join("new.deb").is_file());
-        assert!(paths
-            .installed_packages()
-            .join(INSTALLED_RECORD_FILE)
-            .is_file());
+        assert!(
+            paths
+                .installed_packages()
+                .join(INSTALLED_RECORD_FILE)
+                .is_file()
+        );
         assert!(!paths.verified(&Version::new(0, 3, 0)).exists());
     }
 
@@ -449,9 +451,11 @@ mod tests {
         let state = state(&paths);
         assert_eq!(state.current, Some(Version::new(0, 2, 0)));
         assert_eq!(state.pending, None);
-        assert!(state
-            .last_error
-            .is_some_and(|error| error.contains("crashed")));
+        assert!(
+            state
+                .last_error
+                .is_some_and(|error| error.contains("crashed"))
+        );
         assert_eq!(std::fs::read(&database).expect("database"), b"before");
         assert!(
             !paths.db_backup(&Version::new(0, 3, 0)).exists(),
@@ -464,9 +468,11 @@ mod tests {
             .read
             .take()
             .expect("the previous package was reinstalled");
-        assert!(restarted
-            .last_error
-            .is_some_and(|error| error.contains("crashed")));
+        assert!(
+            restarted
+                .last_error
+                .is_some_and(|error| error.contains("crashed"))
+        );
         assert_eq!(
             restarted.pending.map(|pending| pending.phase),
             Some(ApplyPhase::Swapping)

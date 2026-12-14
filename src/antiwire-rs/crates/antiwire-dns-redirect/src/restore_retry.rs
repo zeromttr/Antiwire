@@ -72,10 +72,10 @@ impl RestoreRetry {
     /// request does not detach a restore that the next request must still join.
     pub(crate) async fn stop(&mut self) {
         self.cancel.cancel();
-        if let Some(task) = self.task.as_mut() {
-            if let Err(error) = task.await {
-                warn!(%error, "dns restore retry task failed");
-            }
+        if let Some(task) = self.task.as_mut()
+            && let Err(error) = task.await
+        {
+            warn!(%error, "dns restore retry task failed");
         }
         self.task = None;
     }

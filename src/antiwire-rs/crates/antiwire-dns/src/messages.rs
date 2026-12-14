@@ -1,7 +1,7 @@
 //! DNS response message builders shared by the resolver.
 
 use hickory_proto::op::{Edns, Message, Metadata, Query, ResponseCode};
-use hickory_proto::rr::{rdata, Name, RData, Record};
+use hickory_proto::rr::{Name, RData, Record, rdata};
 
 /// NOERROR with the original question and no answers.
 ///

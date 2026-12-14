@@ -677,9 +677,11 @@ mod tests {
         assert!(strict.check(&url("https://example.com/list.txt")).is_ok());
         assert!(strict.check(&url("http://example.com/list.txt")).is_err());
         assert!(strict.check(&url("ftp://example.com/list.txt")).is_err());
-        assert!(rules(Destinations::Public, false)
-            .check(&url("http://example.com/list.txt"))
-            .is_ok());
+        assert!(
+            rules(Destinations::Public, false)
+                .check(&url("http://example.com/list.txt"))
+                .is_ok()
+        );
     }
 
     /// An IP-address host is connected to without a DNS lookup, so the resolver

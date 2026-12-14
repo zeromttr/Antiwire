@@ -475,8 +475,8 @@ fn for_each_suffix_hash<const NORMALIZED: bool>(
 #[cfg(test)]
 mod tests {
     use super::{
-        for_each_suffix_hash, no_deeper_entries, BlocklistBuilder, BlocklistEngine,
-        BLOCKLIST_TOO_LARGE,
+        BLOCKLIST_TOO_LARGE, BlocklistBuilder, BlocklistEngine, for_each_suffix_hash,
+        no_deeper_entries,
     };
     use crate::hash::reverse_hash_pair;
     use xorf::Filter;
@@ -555,11 +555,13 @@ mod tests {
         assert_eq!(builder.untagged, [] as [u64; 0]);
         let prepared = builder.prepare().unwrap();
         assert_eq!(prepared.unique_count(), 2);
-        assert!(prepared
-            .0
-            .named_lists
-            .iter()
-            .all(|list| list.hashes.len() == 2));
+        assert!(
+            prepared
+                .0
+                .named_lists
+                .iter()
+                .all(|list| list.hashes.len() == 2)
+        );
         assert_eq!(
             prepared.0.matching::<true>("a.example.com"),
             (0..130).map(|i| format!("source{i}")).collect::<Vec<_>>()
@@ -570,13 +572,15 @@ mod tests {
     fn failed_source_rolls_back_existing_name_and_limit() {
         let mut builder = BlocklistBuilder::with_max_entries(0, 2);
         builder.add_from_list("a", "good.example");
-        assert!(builder
-            .try_add_list("a", |add| {
-                add("invalid.example");
-                add("overflow.example");
-                Err(())
-            })
-            .is_err());
+        assert!(
+            builder
+                .try_add_list("a", |add| {
+                    add("invalid.example");
+                    add("overflow.example");
+                    Err(())
+                })
+                .is_err()
+        );
         assert!(builder.add_domain("plain.example"));
         let prepared = builder.prepare().unwrap();
         assert_eq!(prepared.unique_count(), 2);

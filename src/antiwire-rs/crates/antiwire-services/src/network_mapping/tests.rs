@@ -14,8 +14,8 @@ use time::macros::datetime;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    valid_watch_interval, watch_is_due, watch_matches, DeviceWatchRequest, NetworkMappingWorker,
-    NetworkMappingWorkerError, NetworkScanner,
+    DeviceWatchRequest, NetworkMappingWorker, NetworkMappingWorkerError, NetworkScanner,
+    valid_watch_interval, watch_is_due, watch_matches,
 };
 use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
@@ -264,15 +264,16 @@ async fn watches_are_validated_before_they_are_saved() {
 async fn scan_ranges_are_validated_and_ids_required() {
     let h = harness(FakeScanner::default());
 
-    assert!(h
-        .worker
-        .save_scan_range(NetworkScanRange {
-            id: 0,
-            adapter_id: String::new(),
-            cidr: "0.0.0.0/0".to_owned(),
-        })
-        .await
-        .is_err());
+    assert!(
+        h.worker
+            .save_scan_range(NetworkScanRange {
+                id: 0,
+                adapter_id: String::new(),
+                cidr: "0.0.0.0/0".to_owned(),
+            })
+            .await
+            .is_err()
+    );
     assert!(matches!(
         h.worker.remove_scan_range(0).await,
         Err(NetworkMappingWorkerError::Invalid(_))

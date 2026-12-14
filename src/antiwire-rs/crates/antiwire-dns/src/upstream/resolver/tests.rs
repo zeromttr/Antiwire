@@ -4,8 +4,8 @@ mod backpressure;
 
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
@@ -220,10 +220,12 @@ async fn a_tier_goes_down_after_the_failure_threshold() {
             !upstream.endpoints_degraded(),
             "not down before the threshold"
         );
-        assert!(upstream
-            .exchange(&query(id, "down.test."), None)
-            .await
-            .is_err());
+        assert!(
+            upstream
+                .exchange(&query(id, "down.test."), None)
+                .await
+                .is_err()
+        );
     }
     assert!(upstream.endpoints_degraded());
 }
@@ -294,10 +296,12 @@ async fn one_recovery_attempt_runs_while_every_tier_is_down() {
     );
 
     let started = Instant::now();
-    assert!(upstream
-        .exchange(&query(2, "bystander.test."), None)
-        .await
-        .is_err());
+    assert!(
+        upstream
+            .exchange(&query(2, "bystander.test."), None)
+            .await
+            .is_err()
+    );
     assert!(
         started.elapsed() < Duration::from_millis(50),
         "others fail fast instead of waiting on a down tier"
@@ -435,17 +439,21 @@ async fn a_clients_tcp_keepalive_option_is_not_forwarded() {
         .lock()
         .clone()
         .expect("query reached the server");
-    assert!(forwarded
-        .edns
-        .as_ref()
-        .and_then(|edns| edns.option(EdnsCode::Keepalive))
-        .is_none());
-    for code in [EdnsCode::Subnet, EdnsCode::Padding] {
-        assert!(forwarded
+    assert!(
+        forwarded
             .edns
             .as_ref()
-            .and_then(|edns| edns.option(code))
-            .is_none());
+            .and_then(|edns| edns.option(EdnsCode::Keepalive))
+            .is_none()
+    );
+    for code in [EdnsCode::Subnet, EdnsCode::Padding] {
+        assert!(
+            forwarded
+                .edns
+                .as_ref()
+                .and_then(|edns| edns.option(code))
+                .is_none()
+        );
     }
 }
 

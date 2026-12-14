@@ -120,8 +120,8 @@ fn set_reparse_point(dir: &Path, buffer: &[u8]) -> io::Result<()> {
     use windows::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
-    use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
     use windows::Win32::System::IO::DeviceIoControl;
+    use windows::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
 
     // A directory opens only with FILE_FLAG_BACKUP_SEMANTICS, and
     // FILE_FLAG_OPEN_REPARSE_POINT opens it rather than what it may lead to.
@@ -183,10 +183,12 @@ mod tests {
             fs::read(link.join("antiwire.exe")).expect("through"),
             b"client"
         );
-        assert!(fs::symlink_metadata(&link)
-            .expect("link")
-            .file_type()
-            .is_symlink());
+        assert!(
+            fs::symlink_metadata(&link)
+                .expect("link")
+                .file_type()
+                .is_symlink()
+        );
         fs::remove_dir(&link).expect("remove the link");
         assert!(target.join("antiwire.exe").is_file(), "only the link goes");
     }

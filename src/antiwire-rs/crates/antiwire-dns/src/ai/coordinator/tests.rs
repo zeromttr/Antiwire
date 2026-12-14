@@ -1,5 +1,5 @@
 use super::*;
-use crate::ai::classifier::test_helpers::{assessment_for, MockClassifier};
+use crate::ai::classifier::test_helpers::{MockClassifier, assessment_for};
 use crate::ai::decision::{AiCategorySetting, AiDecisionMode};
 use futures_util::FutureExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -151,18 +151,22 @@ async fn shutdown_cancels_a_running_classifier_and_releases_its_waiters() {
     assert!(coordinator.tasks.is_empty());
     assert!(coordinator.active.is_closed());
     assert!(coordinator.inflight.is_empty());
-    assert!(coordinator
-        .wait_shared(shared, Instant::now())
-        .await
-        .is_err());
+    assert!(
+        coordinator
+            .wait_shared(shared, Instant::now())
+            .await
+            .is_err()
+    );
     assert!(coordinator.start_or_join("late.example").is_err());
     assert!(!coordinator.policy_snapshot().enabled);
     assert_ne!(coordinator.policy_snapshot().generation, policy.generation);
-    assert!(coordinator
-        .store
-        .get_domain_decision("shutdown.example")
-        .expect("read")
-        .is_none());
+    assert!(
+        coordinator
+            .store
+            .get_domain_decision("shutdown.example")
+            .expect("read")
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -180,26 +184,30 @@ async fn shutdown_fences_a_queued_write_even_after_its_owner_is_dropped() {
         // Poll through spawn_blocking, then drop the future while its write
         // is still waiting to check the generation.
         let _gate = coordinator.persist_gate.lock();
-        assert!(coordinator
-            .persist_stored_until(
-                &stored,
-                policy.generation,
-                Instant::now() + coordinator.background_timeout,
-                &mut admission,
-                antiwire_store::DeletionFence::now(),
-            )
-            .now_or_never()
-            .is_none());
+        assert!(
+            coordinator
+                .persist_stored_until(
+                    &stored,
+                    policy.generation,
+                    Instant::now() + coordinator.background_timeout,
+                    &mut admission,
+                    antiwire_store::DeletionFence::now(),
+                )
+                .now_or_never()
+                .is_none()
+        );
         assert!(!coordinator.tasks.is_empty());
         coordinator.shutdown_cancel();
     }
     coordinator.shutdown().await;
     assert!(coordinator.tasks.is_empty());
-    assert!(coordinator
-        .store
-        .get_domain_decision(&stored.domain)
-        .expect("read")
-        .is_none());
+    assert!(
+        coordinator
+            .store
+            .get_domain_decision(&stored.domain)
+            .expect("read")
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -301,10 +309,12 @@ async fn saved_decision_survives_and_suppresses_new_calls() {
         .await
         .expect("classify");
     let calls_after_first = classifier.call_count();
-    assert!(store
-        .get_domain_decision("saved.example")
-        .expect("read")
-        .is_some());
+    assert!(
+        store
+            .get_domain_decision("saved.example")
+            .expect("read")
+            .is_some()
+    );
 
     // Second lookup hits the saved row; waiter path rechecks the DB.
     coordinator
@@ -593,10 +603,12 @@ async fn the_resident_gate_applies_a_saved_decision_from_memory() {
 #[tokio::test]
 async fn an_unsaved_name_proceeds_unless_a_classification_must_come_first() {
     let store = test_store();
-    assert!(store
-        .get_domain_decision("new.example")
-        .expect("store read")
-        .is_none());
+    assert!(
+        store
+            .get_domain_decision("new.example")
+            .expect("store read")
+            .is_none()
+    );
     for (mode, can_classify, deferred) in [
         (AiDecisionMode::Retroactive, true, false),
         (AiDecisionMode::Retroactive, false, false),
@@ -657,10 +669,12 @@ async fn the_resident_gate_leaves_disabled_ai_and_the_providers_host_alone() {
 async fn a_decision_about_to_leave_memory_is_reread_in_the_background() {
     let ttl = antiwire_tuning::DNS_AI_DECISION_CACHE_TTL;
     let store = test_store();
-    assert!(store
-        .get_domain_decision("steady.example")
-        .expect("store read")
-        .is_none());
+    assert!(
+        store
+            .get_domain_decision("steady.example")
+            .expect("store read")
+            .is_none()
+    );
     let coordinator = AiCoordinator::new(
         Arc::clone(&store),
         None,

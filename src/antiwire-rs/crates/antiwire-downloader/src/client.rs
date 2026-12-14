@@ -21,7 +21,10 @@ impl DownloadClient {
     /// # Panics
     ///
     /// Panics if the TLS backend cannot be initialized.
-    #[allow(clippy::new_without_default)]
+    #[expect(
+        clippy::new_without_default,
+        reason = "building a client loads TLS roots, which a Default impl would hide"
+    )]
     #[must_use]
     pub fn new() -> Self {
         Self::with_destinations(Destinations::PublicAndPrivate)

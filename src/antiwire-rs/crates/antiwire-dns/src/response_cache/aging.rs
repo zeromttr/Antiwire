@@ -12,7 +12,7 @@ use antiwire_tuning::{
 };
 
 use super::entry::CachedAnswer;
-use crate::answers::{answered_addresses, AnswerHint};
+use crate::answers::{AnswerHint, answered_addresses};
 
 #[derive(Debug)]
 pub(super) struct AgedBucket {
@@ -74,10 +74,11 @@ impl CachedAnswer {
     fn aged_sections(&self, elapsed: u32, serving_stale: bool) -> Arc<AgedSections> {
         {
             let guard = self.stored.aged.lock();
-            if let Some(bucket) = guard.as_ref() {
-                if bucket.elapsed_secs == elapsed && bucket.serving_stale == serving_stale {
-                    return Arc::clone(&bucket.sections);
-                }
+            if let Some(bucket) = guard.as_ref()
+                && bucket.elapsed_secs == elapsed
+                && bucket.serving_stale == serving_stale
+            {
+                return Arc::clone(&bucket.sections);
             }
         }
         let message = self.message();

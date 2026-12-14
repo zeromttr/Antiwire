@@ -33,7 +33,7 @@ pub trait CertificateLog: Send + Sync {
     ///
     /// As [`CertificateSearch::search`].
     async fn search(&self, domain: &str)
-        -> Result<CertificateSearchResult, antiwire_lookup::Error>;
+    -> Result<CertificateSearchResult, antiwire_lookup::Error>;
 }
 
 #[async_trait::async_trait]

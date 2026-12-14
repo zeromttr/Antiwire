@@ -1,4 +1,4 @@
-use super::{lookup_name, DomainLookupService};
+use super::{DomainLookupService, lookup_name};
 use crate::lookup_fakes::LookupHarness;
 
 #[test]
@@ -44,10 +44,11 @@ async fn a_lookup_that_finds_nothing_saves_nothing() {
         lookups.registration("unregistered.example").await,
         Err(antiwire_lookup::Error::NotFound(_))
     ));
-    assert!(h
-        .context
-        .store
-        .get_domain_lookup("unregistered.example")
-        .expect("read")
-        .is_none());
+    assert!(
+        h.context
+            .store
+            .get_domain_lookup("unregistered.example")
+            .expect("read")
+            .is_none()
+    );
 }

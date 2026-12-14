@@ -17,7 +17,6 @@ pub(crate) struct SettingsApi {
     pub(crate) geo_database: Arc<GeoDatabaseService>,
 }
 
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 impl SettingsApi {
     pub(super) fn handle_get_settings(
         &self,

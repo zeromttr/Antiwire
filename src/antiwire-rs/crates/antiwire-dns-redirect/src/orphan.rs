@@ -7,7 +7,7 @@ use antiwire_store::Store;
 use tracing::{info, warn};
 
 use crate::backend::RedirectBackend;
-use crate::{record, RedirectError};
+use crate::{RedirectError, record};
 
 /// What [`restore_orphaned`] found and restored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

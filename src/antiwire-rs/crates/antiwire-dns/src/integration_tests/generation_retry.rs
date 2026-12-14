@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::support::{
-    allow_policy, build_query, positive_cache_entry, AllowAllPolicy, MockUpstream,
-    MockUpstreamConfig,
+    AllowAllPolicy, MockUpstream, MockUpstreamConfig, allow_policy, build_query,
+    positive_cache_entry,
 };
 use crate::query_engine::QueryEngine;
 use crate::service::testing::respond;
@@ -201,10 +201,10 @@ async fn prefetch_after_network_reset_uses_the_new_pool() {
 
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let CacheProbe::Fresh(entry) = engine.response_cache().probe(&key) {
-                if answer_ip(entry.message()) == Some(NEW_MARKER) {
-                    return;
-                }
+            if let CacheProbe::Fresh(entry) = engine.response_cache().probe(&key)
+                && answer_ip(entry.message()) == Some(NEW_MARKER)
+            {
+                return;
             }
             tokio::task::yield_now().await;
         }

@@ -296,15 +296,19 @@ mod tests {
             .expect("delete AI decision")
             .into_inner();
         assert!(deleted.success);
-        assert!(service
-            .store
-            .get_domain_decision("ads.example")
-            .expect("lookup")
-            .is_none());
-        assert!(service
-            .store
-            .cached_domain_decision("ads.example")
-            .is_none());
+        assert!(
+            service
+                .store
+                .get_domain_decision("ads.example")
+                .expect("lookup")
+                .is_none()
+        );
+        assert!(
+            service
+                .store
+                .cached_domain_decision("ads.example")
+                .is_none()
+        );
         let missing = service
             .delete_ai_decision(Request::new(antiwire_proto::DeleteAiDecisionRequest {
                 domain: "ads.example".to_owned(),
@@ -368,11 +372,13 @@ mod tests {
             .await
             .expect_err("no api key");
         assert_eq!(unconfigured.code(), tonic::Code::FailedPrecondition);
-        assert!(service
-            .store
-            .get_domain_decision("ads.example")
-            .expect("lookup")
-            .is_some());
+        assert!(
+            service
+                .store
+                .get_domain_decision("ads.example")
+                .expect("lookup")
+                .is_some()
+        );
     }
 
     #[tokio::test]

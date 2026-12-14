@@ -192,12 +192,13 @@ async fn an_unreadable_cache_is_queued_for_repair() {
     let cache = h.cache("hagezi_light");
     std::fs::write(&cache, [0xff, 0xfe, b'\n']).expect("invalid cache");
 
-    assert!(h
-        .service
-        .inner
-        .reload_from_cache(super::Reload::Cached)
-        .await
-        .expect("reload"));
+    assert!(
+        h.service
+            .inner
+            .reload_from_cache(super::Reload::Cached)
+            .await
+            .expect("reload")
+    );
 
     assert!(h.gate_armed());
     assert!(h.service.inner.cache_needs_repair(&cache));

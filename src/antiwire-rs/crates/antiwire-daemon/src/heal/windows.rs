@@ -16,7 +16,7 @@ use antiwire_platform::DataPaths;
 use anyhow::Context;
 use tracing::info;
 
-use super::{retry, Healed, RETRY_DELAYS};
+use super::{Healed, RETRY_DELAYS, retry};
 
 /// Restore dirty DNS from the durable store and clear the dirty flag.
 ///

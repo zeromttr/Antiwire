@@ -9,15 +9,15 @@ mod tests;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use antiwire_downloader::HostsDownloadItem;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_platform::DataPaths;
 use antiwire_policy::{
-    blocklist_sync_allow_hosts, blocklist_sync_interval_hours, is_builtin_list_id,
-    resolve_sync_targets, BlocklistBuilder, RuleEngine, SyncTarget,
+    BlocklistBuilder, RuleEngine, SyncTarget, blocklist_sync_allow_hosts,
+    blocklist_sync_interval_hours, is_builtin_list_id, resolve_sync_targets,
 };
 use antiwire_store::DaemonSetting;
 use parking_lot::RwLock;
@@ -31,7 +31,7 @@ use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
 use cache::{
-    cache_path, load_cache_into_builder, prune_orphan_cache_files, system_hosts, CacheLoad,
+    CacheLoad, cache_path, load_cache_into_builder, prune_orphan_cache_files, system_hosts,
 };
 pub use fetcher::{HostsFetcher, HttpHostsFetcher};
 
@@ -459,12 +459,11 @@ impl Inner {
         if !needs_sync {
             self.clear_boot_gate();
             // Publish before disk I/O. The rebuild gate still orders replacements.
-            if let Some(cache) = pending {
-                if let Err(error) =
+            if let Some(cache) = pending
+                && let Err(error) =
                     spawn_snapshot_save(rebuild, move || cache.save(&prepared)).await
-                {
-                    warn!(%error, "blocklist snapshot write did not finish");
-                }
+            {
+                warn!(%error, "blocklist snapshot write did not finish");
             }
         }
         Ok(needs_sync)

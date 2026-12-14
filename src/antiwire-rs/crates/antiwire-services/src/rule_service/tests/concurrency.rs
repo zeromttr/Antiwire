@@ -4,7 +4,7 @@ use std::sync::{Arc, Barrier};
 
 use antiwire_policy::EnforcementOp;
 
-use super::{country, harness, is_country, Harness};
+use super::{Harness, country, harness, is_country};
 use crate::rule_service::CountrySelector;
 
 /// Runs `work` on `threads` threads released at once, returning each result.

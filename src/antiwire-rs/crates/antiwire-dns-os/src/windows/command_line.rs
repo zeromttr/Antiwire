@@ -81,9 +81,9 @@ mod tests {
 
     /// Splits `line` with the parser child processes use.
     fn parse(line: &[u16]) -> Vec<OsString> {
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
         use windows::Win32::UI::Shell::CommandLineToArgvW;
+        use windows::core::PCWSTR;
 
         let wide: Vec<u16> = line.iter().copied().chain([0]).collect();
         let mut count = 0i32;

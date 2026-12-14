@@ -1,6 +1,9 @@
 //! Maps [`antiwire_policy::EnforcementOp`] intents to host firewall rules via [`firew_rs`].
 
-#![allow(clippy::missing_errors_doc)]
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "errors are documented on the error type"
+)]
 
 /// Manager tag identifying rules this daemon owns.
 ///

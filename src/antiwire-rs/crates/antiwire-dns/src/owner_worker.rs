@@ -5,9 +5,9 @@
 //! runs in order on one thread, started on first use. A full queue refuses
 //! the job and the caller records its hint without an owner.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use parking_lot::Mutex;
@@ -86,10 +86,10 @@ impl OwnerWorker {
             running.tx.take();
             running.thread.take()
         };
-        if let Some(thread) = thread {
-            if let Err(error) = thread.join() {
-                warn!(?error, "dns attribution worker panicked");
-            }
+        if let Some(thread) = thread
+            && let Err(error) = thread.join()
+        {
+            warn!(?error, "dns attribution worker panicked");
         }
     }
 }
@@ -130,12 +130,13 @@ impl OwnerWorker {
     pub(crate) fn queue_gate(&self) -> (Receiver<()>, mpsc::Sender<()>) {
         let (started_tx, started) = mpsc::channel();
         let (release, gate) = mpsc::channel();
-        assert!(self
-            .submit(Box::new(move || {
+        assert!(
+            self.submit(Box::new(move || {
                 let _ = started_tx.send(());
                 let _ = gate.recv();
             }))
-            .is_ok());
+            .is_ok()
+        );
         (started, release)
     }
 }
@@ -175,12 +176,16 @@ mod tests {
     fn a_panicking_job_does_not_stop_the_jobs_after_it() {
         let worker = OwnerWorker::default();
         let (done_tx, done) = mpsc::channel();
-        assert!(worker
-            .submit(Box::new(|| panic!("attribution bug")))
-            .is_ok());
-        assert!(worker
-            .submit(Box::new(move || done_tx.send(()).expect("done")))
-            .is_ok());
+        assert!(
+            worker
+                .submit(Box::new(|| panic!("attribution bug")))
+                .is_ok()
+        );
+        assert!(
+            worker
+                .submit(Box::new(move || done_tx.send(()).expect("done")))
+                .is_ok()
+        );
         done.recv_timeout(Duration::from_secs(5))
             .expect("the next job still runs");
         worker.shutdown();
@@ -220,9 +225,11 @@ mod tests {
             .expect("first job runs");
         let ran = Arc::new(AtomicBool::new(false));
         let queued = Arc::clone(&ran);
-        assert!(worker
-            .submit(Box::new(move || queued.store(true, Ordering::Relaxed)))
-            .is_ok());
+        assert!(
+            worker
+                .submit(Box::new(move || queued.store(true, Ordering::Relaxed)))
+                .is_ok()
+        );
         let shutting_down = std::thread::spawn({
             let release = release.clone();
             move || {

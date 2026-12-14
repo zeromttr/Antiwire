@@ -1,7 +1,7 @@
-use crate::processor::{FlowProcessor, NameRequest, Naming, Opening};
-use crate::store::FlowStore;
 #[cfg(test)]
 use crate::Result;
+use crate::processor::{FlowProcessor, NameRequest, Naming, Opening};
+use crate::store::FlowStore;
 use antiwire_events::CollectorHealth;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
 #[cfg(test)]
@@ -19,8 +19,8 @@ use netmetrics_core::{ByteDelta, DegradeReason, FlowMeta, ProcessIdentity, Proto
 use netmetrics_core::{FlowKey, SocketCookie};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 use time::OffsetDateTime;
 #[cfg(test)]

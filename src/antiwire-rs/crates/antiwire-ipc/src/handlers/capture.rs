@@ -1,10 +1,10 @@
 //! Packet capture control, streaming, and downloads.
 
 use crate::proto_bridge::{
-    capture_device_to_proto, capture_frame_to_proto, capture_status_to_proto, CaptureId,
+    CaptureId, capture_device_to_proto, capture_frame_to_proto, capture_status_to_proto,
 };
 use crate::reply::{blocking, done, refused};
-use crate::stream::{spawn_stream, StreamSink};
+use crate::stream::{StreamSink, spawn_stream};
 use antiwire_capture::{
     AppFilter, AppFlowSource, CaptureError, CaptureOptions, CaptureSession, CaptureStartup,
     FlowTuple,
@@ -28,7 +28,6 @@ pub(crate) struct CaptureApi {
     pub(crate) shutdown: CancellationToken,
 }
 
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 impl CaptureApi {
     pub(super) async fn handle_list_capture_devices(
         &self,

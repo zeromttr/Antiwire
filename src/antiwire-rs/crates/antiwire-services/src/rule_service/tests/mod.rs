@@ -8,8 +8,8 @@ mod private_relay;
 mod retarget;
 mod rules;
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use antiwire_enforce::{EnforceError, EnforcementClient, FirewallFilter};
 use antiwire_events::{AlertPublisher, NotificationHub, NotificationSubscription};

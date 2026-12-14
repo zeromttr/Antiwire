@@ -18,22 +18,22 @@ use std::time::Instant;
 
 use antiwire_policy::PolicyEngine;
 use antiwire_tuning::{DNS_DEFAULT_UDP_PAYLOAD_SIZE, DNS_MAX_UDP_DATAGRAM_SIZE};
+use hickory_proto::ProtoError;
 use hickory_proto::op::{
-    emit_message_parts, Edns, EmitAndCount, Header, HeaderCounts, Message, MessageType, Metadata,
-    OpCode, ResponseCode,
+    Edns, EmitAndCount, Header, HeaderCounts, Message, MessageType, Metadata, OpCode, ResponseCode,
+    emit_message_parts,
 };
 use hickory_proto::rr::Record;
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder, EncodedSize};
-use hickory_proto::ProtoError;
 use tracing::warn;
 
 use crate::ai::{AiCoordinator, PostResponseWork};
 use crate::block::DnsQueryContext;
 use crate::listener::Transport;
 use crate::port_mapper::{HandedOffLookups, QueryClient, Scans};
+use crate::query_engine::QueryEngine;
 #[cfg(test)]
 use crate::query_engine::prepare_uncached_message;
-use crate::query_engine::QueryEngine;
 use crate::query_engine::{PreparedQuery, PreparedResponse};
 use crate::query_guard::{catch_query_panic, catch_sync_query_panic};
 
@@ -322,7 +322,7 @@ where
 {
     /// Finishes `miss` over upstream. The future owns what it needs, so a
     /// listener can run it on a task of its own.
-    pub(crate) fn answer(&self, miss: Miss) -> impl Future<Output = Reply> + Send + 'static {
+    pub(crate) fn answer(&self, miss: Miss) -> impl Future<Output = Reply> + Send + use<P> {
         let engine = Arc::clone(&self.engine);
         async move { answer_miss(&engine, miss).await }
     }
@@ -611,7 +611,7 @@ pub(crate) mod testing {
     pub(crate) fn forward(
         started: &Arc<AtomicUsize>,
         release: &Arc<Semaphore>,
-    ) -> impl Fn(Message) -> BoxFuture<'static, Reply> + Clone + Send {
+    ) -> impl Fn(Message) -> BoxFuture<'static, Reply> + Clone + Send + use<> {
         let started = Arc::clone(started);
         let release = Arc::clone(release);
         move |message: Message| {
@@ -689,7 +689,7 @@ mod tests {
 
     use antiwire_policy::{DomainDecision, RuleEngine};
     use hickory_proto::op::{Message, Query as Question};
-    use hickory_proto::rr::{rdata, Name, RData, RecordType};
+    use hickory_proto::rr::{Name, RData, RecordType, rdata};
 
     use super::*;
     use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};

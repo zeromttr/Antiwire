@@ -5,7 +5,7 @@ use ipnet::IpNet;
 use prefix_trie::joint::JointPrefixMap;
 
 use crate::rule::{RuleDirection, Verdict};
-use smallvec::{smallvec, SmallVec};
+use smallvec::{SmallVec, smallvec};
 
 pub(crate) type IpRules = JointPrefixMap<IpNet, SmallVec<[IpRuleEntry; 1]>>;
 pub(crate) type AppRules<K> = AHashMap<K, SmallVec<[i32; 1]>>;

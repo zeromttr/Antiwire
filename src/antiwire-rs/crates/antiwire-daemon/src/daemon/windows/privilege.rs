@@ -8,15 +8,15 @@
 /// which improves executable-path resolution for those processes.
 pub(crate) fn enable_debug_privilege() {
     use tracing::{info, warn};
-    use windows::core::w;
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID,
+        CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID,
     };
     use windows::Win32::Security::{
-        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
         TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows::core::w;
 
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle owned by the OS; no cleanup required.
     let process = unsafe { GetCurrentProcess() };
