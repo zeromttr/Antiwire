@@ -1329,12 +1329,41 @@ fn copy_verified(
     destination: &Path,
     file: &ManifestFile,
 ) -> Result<(), UpdateError> {
+    use std::io::{Read as _, Write as _};
+
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|error| UpdateError::io("create", parent, error))?;
     }
-    std::fs::copy(source, destination).map_err(|error| UpdateError::io("copy", source, error))?;
-    if sha256_hex(destination)? != file.sha256 {
+    let mut reader = File::open(source).map_err(|error| UpdateError::io("open", source, error))?;
+    let mut writer =
+        File::create(destination).map_err(|error| UpdateError::io("create", destination, error))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    loop {
+        let read = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(error) => {
+                drop(writer);
+                remove_file_if_exists(destination);
+                return Err(UpdateError::io("read", source, error));
+            }
+        };
+        hasher.update(&buf[..read]);
+        if let Err(error) = writer.write_all(&buf[..read]) {
+            drop(writer);
+            remove_file_if_exists(destination);
+            return Err(UpdateError::io("write", destination, error));
+        }
+    }
+    if let Err(error) = writer.flush() {
+        drop(writer);
+        remove_file_if_exists(destination);
+        return Err(UpdateError::io("write", destination, error));
+    }
+    drop(writer);
+    if HEXLOWER.encode(&hasher.finalize()) != file.sha256 {
         remove_file_if_exists(destination);
         return Err(UpdateError::HashMismatch {
             name: file.name.clone(),
