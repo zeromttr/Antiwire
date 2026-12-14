@@ -7,9 +7,9 @@ use std::io;
 use std::io::{BufWriter, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use time::format_description::well_known::Rfc3339;
@@ -159,11 +159,15 @@ const MAX_DISPLAY_SEVERITY_CHARS: usize = 64;
 
 /// Alert / notification types owned by other SIEM category toggles.
 fn is_category_owned_alert(alert_type: &str) -> bool {
-    matches!(
-        alert_type.to_ascii_uppercase().as_str(),
-        // Owned by connection / new-app / new-domain SIEM categories.
-        "NEW_APP" | "APP_PATH_CHANGED" | "NEW_DOMAIN" | "MALICIOUS_FLOW"
-    )
+    // Owned by connection / new-app / new-domain SIEM categories.
+    [
+        "NEW_APP",
+        "APP_PATH_CHANGED",
+        "NEW_DOMAIN",
+        "MALICIOUS_FLOW",
+    ]
+    .iter()
+    .any(|owned| alert_type.eq_ignore_ascii_case(owned))
 }
 
 // Connection is the common event; keep its log inline to avoid an additional
@@ -217,6 +221,9 @@ enum ConfigCompletion {
 struct SiemWorker {
     tx: SyncSender<SiemCommand>,
     control_tx: SyncSender<ConfigUpdate>,
+    /// Whether the applied configuration exports anything. Producers read it
+    /// before building a command, so a disabled exporter costs one load per event.
+    enabled: Arc<AtomicBool>,
     shutdown_deadline: Arc<Mutex<Option<Instant>>>,
     dropped: Arc<AtomicU64>,
     join: Mutex<Option<JoinHandle<()>>>,
@@ -286,14 +293,24 @@ impl SiemExporter {
         let thread_shutdown = Arc::clone(&shutdown_deadline);
         let dropped = Arc::new(AtomicU64::new(0));
         let thread_dropped = Arc::clone(&dropped);
+        let enabled = Arc::new(AtomicBool::new(config.enabled));
+        let thread_enabled = Arc::clone(&enabled);
         let join = std::thread::Builder::new()
             .name("antiwire-siem".to_owned())
             .spawn(move || {
-                run_siem_worker(config, &rx, &control_rx, &thread_shutdown, &thread_dropped);
+                run_siem_worker(
+                    config,
+                    &rx,
+                    &control_rx,
+                    &thread_shutdown,
+                    &thread_dropped,
+                    &thread_enabled,
+                );
             })
             .expect("failed to start SIEM worker");
         Self {
             worker: Arc::new(SiemWorker {
+                enabled,
                 tx,
                 control_tx,
                 shutdown_deadline,
@@ -355,7 +372,7 @@ impl SiemExporter {
         app_name: &str,
         app_path: &str,
     ) {
-        self.try_queue(SiemCommand::Connection {
+        self.try_queue(|| SiemCommand::Connection {
             log: log.clone(),
             app_name: app_name.to_owned(),
             app_path: app_path.to_owned(),
@@ -363,14 +380,14 @@ impl SiemExporter {
     }
 
     pub fn queue_new_app_event(&self, app_name: &str, app_path: &str) {
-        self.try_queue(SiemCommand::NewApp {
+        self.try_queue(|| SiemCommand::NewApp {
             app_name: app_name.to_owned(),
             app_path: app_path.to_owned(),
         });
     }
 
     pub fn queue_new_domain_event(&self, domain: &str, app_name: &str, app_path: &str) {
-        self.try_queue(SiemCommand::NewDomain {
+        self.try_queue(|| SiemCommand::NewDomain {
             domain: domain.to_owned(),
             app_name: app_name.to_owned(),
             app_path: app_path.to_owned(),
@@ -381,7 +398,7 @@ impl SiemExporter {
         if is_category_owned_alert(alert_type) {
             return;
         }
-        self.try_queue(SiemCommand::Threat {
+        self.try_queue(|| SiemCommand::Threat {
             alert_type: alert_type.to_owned(),
             title: title.to_owned(),
             message: message.to_owned(),
@@ -415,8 +432,13 @@ impl SiemExporter {
         self.worker.dropped.load(Ordering::Relaxed)
     }
 
-    fn try_queue(&self, command: SiemCommand) {
-        if let Err(error) = self.worker.tx.try_send(command) {
+    /// Queues what `build` makes, unless the exporter is disabled: then nothing is
+    /// copied and the worker is not woken.
+    fn try_queue(&self, build: impl FnOnce() -> SiemCommand) {
+        if !self.worker.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(error) = self.worker.tx.try_send(build()) {
             if matches!(error, TrySendError::Full(_) | TrySendError::Disconnected(_)) {
                 let dropped = self.worker.dropped.fetch_add(1, Ordering::Relaxed) + 1;
                 // Throttled to powers of two: a sustained overflow logs a
@@ -443,6 +465,7 @@ fn run_siem_worker(
     control_rx: &Receiver<ConfigUpdate>,
     shutdown_deadline: &Mutex<Option<Instant>>,
     dropped: &AtomicU64,
+    enabled: &AtomicBool,
 ) {
     let mut exporter = WorkerState::new(config);
     loop {
@@ -478,6 +501,7 @@ fn run_siem_worker(
                 *completion = ConfigCompletion::Cancelled;
                 let _ = update.reply.send(Err(control_timeout()));
             } else {
+                enabled.store(update.config.enabled, Ordering::Relaxed);
                 exporter.update_config(update.config);
                 *completion = ConfigCompletion::Applied;
                 let _ = update.reply.send(Ok(()));
@@ -723,15 +747,15 @@ impl WorkerState {
         match self.config.protocol {
             SiemProtocol::Udp => self.send_udp(&syslog_message::rfc3164(
                 local_now(),
-                &hostname(),
+                hostname(),
                 pid,
                 &json,
             )),
             SiemProtocol::Tcp => self.send_stream(&syslog_message::lf_framed(
-                &syslog_message::rfc3164(local_now(), &hostname(), pid, &json),
+                &syslog_message::rfc3164(local_now(), hostname(), pid, &json),
             )),
             SiemProtocol::Tls => self.send_stream(&syslog_message::octet_counted(
-                &syslog_message::rfc5424(OffsetDateTime::now_utc(), &hostname(), pid, &json),
+                &syslog_message::rfc5424(OffsetDateTime::now_utc(), hostname(), pid, &json),
             )),
         }
     }
@@ -748,15 +772,22 @@ impl WorkerState {
     }
 
     /// Writes one framed message on the cached TCP or TLS connection, opening
-    /// it first if needed, and retries once on a fresh connection when the
-    /// cached one has gone away.
+    /// it first if needed. Only a cached connection is retried, once, on a fresh
+    /// one: it may have gone away while idle. A connection just opened that fails
+    /// would fail again, and each try can wait out the connect timeout.
     fn send_stream(&mut self, frame: &[u8]) -> std::io::Result<()> {
-        if let Err(error) = self.write_stream(frame) {
+        let reused = self.syslog_stream.is_some();
+        let result = match self.write_stream(frame) {
+            Err(_) if reused => {
+                self.syslog_stream = None;
+                self.write_stream(frame)
+            }
+            result => result,
+        };
+        if result.is_err() {
             self.syslog_stream = None;
-            self.write_stream(frame).map_err(|_| error)
-        } else {
-            Ok(())
         }
+        result
     }
 
     fn write_stream(&mut self, frame: &[u8]) -> std::io::Result<()> {
@@ -823,6 +854,12 @@ impl WorkerState {
 /// against the operating system's trust store, so a collector signed by an
 /// organisation's own CA works once that CA is installed on the machine.
 fn syslog_tls_config() -> std::io::Result<Arc<rustls::ClientConfig>> {
+    // Built once: loading the trust store is slow. A failure is not kept, so
+    // a trust store fixed later is picked up on the next connection.
+    static CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = CONFIG.get() {
+        return Ok(Arc::clone(config));
+    }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
         .map_err(std::io::Error::other)?;
@@ -832,7 +869,7 @@ fn syslog_tls_config() -> std::io::Result<Arc<rustls::ClientConfig>> {
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
         .with_no_client_auth();
-    Ok(Arc::new(config))
+    Ok(Arc::clone(CONFIG.get_or_init(|| Arc::new(config))))
 }
 
 /// Local time for an RFC 3164 timestamp, or UTC when the local offset cannot
@@ -853,10 +890,14 @@ fn resolve_target(host: &str, port: u16) -> std::io::Result<std::net::SocketAddr
         })
 }
 
-fn hostname() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "antiwire".to_owned())
+/// This machine's name for syslog headers, read from the environment once.
+fn hostname() -> &'static str {
+    static HOSTNAME: LazyLock<String> = LazyLock::new(|| {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "antiwire".to_owned())
+    });
+    &HOSTNAME
 }
 
 /// Directory the file transport is confined to.
@@ -1406,9 +1447,10 @@ mod tests {
     fn tls_syslog_starts_a_handshake_and_fails_without_one() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        // Two connections: the sender retries once on a fresh one.
+        // One connection: a connection just opened that fails is not retried, as
+        // a second would fail the same way after another full wait.
         let server = std::thread::spawn(move || {
-            (0..2)
+            (0..1)
                 .map(|_| {
                     let (mut stream, _) = listener.accept().expect("accept");
                     let mut first = [0u8; 1];
@@ -1422,8 +1464,8 @@ mod tests {
         let result = syslog_exporter(SiemProtocol::Tls, port).export(&blocked_event());
         assert_eq!(
             server.join().expect("server"),
-            vec![0x16, 0x16],
-            "each connection opens with a TLS handshake record"
+            vec![0x16],
+            "the connection opens with a TLS handshake record"
         );
         assert!(result.is_err(), "a failed handshake is reported");
     }
@@ -1632,9 +1674,36 @@ mod tests {
         assert!(contents.contains("\"n\":1"));
     }
 
+    /// Enabled, so events are queued, with every sink off, so none leaves the test.
+    fn queuing_config() -> SiemConfig {
+        SiemConfig {
+            enabled: true,
+            file_enabled: false,
+            ..SiemConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_disabled_exporter_queues_nothing() {
+        let exporter = SiemExporter::new(SiemConfig::default());
+        let (ready, blocked) = mpsc::sync_channel(1);
+        let (release, wait) = mpsc::sync_channel(1);
+        exporter
+            .worker
+            .tx
+            .send(SiemCommand::BlockForTest(ready, wait))
+            .unwrap();
+        blocked.recv().unwrap();
+        for _ in 0..(SIEM_QUEUE_CAPACITY + 8) {
+            exporter.queue_new_app_event("app", "path");
+        }
+        assert_eq!(exporter.dropped_events(), 0);
+        release.send(()).unwrap();
+    }
+
     #[test]
     fn config_update_bypasses_a_full_event_queue() {
-        let exporter = SiemExporter::new(SiemConfig::default());
+        let exporter = SiemExporter::new(queuing_config());
         let (ready, blocked) = mpsc::sync_channel(1);
         let (release, wait) = mpsc::sync_channel(1);
         exporter
@@ -1717,7 +1786,7 @@ mod tests {
 
     #[test]
     fn shutdown_does_not_wait_for_a_stuck_sink_or_its_backlog() {
-        let exporter = SiemExporter::new(SiemConfig::default());
+        let exporter = SiemExporter::new(queuing_config());
         let drops = Arc::clone(&exporter.worker.dropped);
         let (ready, blocked) = mpsc::sync_channel(1);
         let (release, wait) = mpsc::sync_channel(1);
@@ -1748,7 +1817,7 @@ mod tests {
 
     #[test]
     fn queue_overflow_increments_visible_drop_counter() {
-        let exporter = SiemExporter::new(SiemConfig::default());
+        let exporter = SiemExporter::new(queuing_config());
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (release_tx, release_rx) = mpsc::sync_channel(1);
         exporter

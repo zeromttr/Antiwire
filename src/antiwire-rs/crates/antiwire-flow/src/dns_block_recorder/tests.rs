@@ -721,14 +721,14 @@ fn shed_reporter_surfaces_and_recovers() {
 
     shed.report();
     assert!(
-        !health.byte_accounting_available(),
+        !health.snapshot().byte_accounting_available,
         "a dropped blocked-DNS record must degrade collector health"
     );
-    assert!(health.detail().contains("blocked DNS"));
+    assert!(health.snapshot().detail.contains("blocked DNS"));
 
     shed.recovered();
-    assert!(health.byte_accounting_available());
-    assert_eq!(health.detail(), "");
+    assert!(health.snapshot().byte_accounting_available);
+    assert_eq!(health.snapshot().detail, "");
 }
 
 #[test]
@@ -760,7 +760,7 @@ fn shed_reporter_serializes_recovery_with_health_updates() {
     shed.report();
     assert!(shed.reported.load(Ordering::Relaxed));
     assert!(
-        !health.byte_accounting_available(),
+        !health.snapshot().byte_accounting_available,
         "a report after recovery must remain visible in collector health"
     );
 }

@@ -491,10 +491,11 @@ fn captured_packet_bridge_preserves_metadata_and_payload() {
         payload: vec![1, 2, 3, 4],
     };
 
-    let proto = capture_frame_to_proto(&frame);
+    let (sequence, timestamp_us) = (frame.sequence, frame.timestamp_us);
+    let proto = capture_frame_to_proto(frame);
 
-    assert_eq!(proto.sequence, frame.sequence);
-    assert_eq!(proto.timestamp_us, frame.timestamp_us);
+    assert_eq!(proto.sequence, sequence);
+    assert_eq!(proto.timestamp_us, timestamp_us);
     assert_eq!(proto.original_length, 64);
     assert_eq!(proto.protocol, "TCP");
     assert_eq!(proto.source_port, 51_234);

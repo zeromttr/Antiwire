@@ -2617,7 +2617,7 @@ fn losing_byte_accounting_is_reported_to_the_ipc_layer() {
     let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()))
         .with_collector_health(Arc::clone(&health));
 
-    assert!(health.byte_accounting_available());
+    assert!(health.snapshot().byte_accounting_available);
 
     // The Windows backend reports the cause first, then the fallback it dropped into.
     tracker.handle_event(&FlowEvent::Degraded {
@@ -2631,11 +2631,11 @@ fn losing_byte_accounting_is_reported_to_the_ipc_layer() {
         },
     });
 
-    assert!(!health.byte_accounting_available());
+    assert!(!health.snapshot().byte_accounting_available);
     assert!(
-        health.detail().contains("Administrator"),
+        health.snapshot().detail.contains("Administrator"),
         "the actionable cause must survive the later fallback report, got {:?}",
-        health.detail()
+        health.snapshot().detail
     );
 }
 
@@ -2662,18 +2662,18 @@ fn a_fallback_is_retracted_when_the_native_source_is_back_and_reported_again_lat
         .with_collector_health(Arc::clone(&health));
 
     tracker.handle_event(&snapshot_only());
-    assert!(!health.byte_accounting_available());
+    assert!(!health.snapshot().byte_accounting_available);
 
     tracker.handle_event(&restored());
     assert!(
-        health.byte_accounting_available(),
+        health.snapshot().byte_accounting_available,
         "still claiming {:?}",
-        health.detail()
+        health.snapshot().detail
     );
 
     tracker.handle_event(&snapshot_only());
     assert!(
-        !health.byte_accounting_available(),
+        !health.snapshot().byte_accounting_available,
         "a second loss must be reported despite the de-duplication of the first"
     );
 }
@@ -2693,8 +2693,8 @@ fn a_restored_source_leaves_a_missing_privilege_reported() {
     tracker.handle_event(&snapshot_only());
     tracker.handle_event(&restored());
 
-    assert!(!health.byte_accounting_available());
-    assert!(health.detail().contains("Administrator"));
+    assert!(!health.snapshot().byte_accounting_available);
+    assert!(health.snapshot().detail.contains("Administrator"));
 }
 
 #[test]
@@ -2707,7 +2707,7 @@ fn unrelated_degradation_leaves_byte_accounting_alone() {
         reason: DegradeReason::BufferOverflow { dropped: 3 },
     });
 
-    assert!(health.byte_accounting_available());
+    assert!(health.snapshot().byte_accounting_available);
 }
 
 #[test]
@@ -2994,11 +2994,11 @@ async fn a_panicking_tracker_is_reported_through_collector_health() {
         .await
         .expect("supervisor task");
 
-    assert!(!health.byte_accounting_available());
+    assert!(!health.snapshot().byte_accounting_available);
     assert!(
-        health.detail().contains("restart the daemon"),
+        health.snapshot().detail.contains("restart the daemon"),
         "unexpected detail: {:?}",
-        health.detail()
+        health.snapshot().detail
     );
 }
 
@@ -3017,8 +3017,8 @@ async fn a_tracker_that_stops_with_shutdown_reports_healthy() {
         .await
         .expect("supervisor task");
 
-    assert!(health.byte_accounting_available());
-    assert_eq!(health.detail(), "");
+    assert!(health.snapshot().byte_accounting_available);
+    assert_eq!(health.snapshot().detail, "");
 }
 
 /// An exit while the daemon is still running is a fault even without a panic:
@@ -3036,7 +3036,7 @@ async fn an_early_tracker_exit_is_reported_without_a_panic() {
         .await
         .expect("supervisor task");
 
-    assert!(!health.byte_accounting_available());
+    assert!(!health.snapshot().byte_accounting_available);
 }
 
 /// Aborting the supervisor must stop the tracker itself, not just detach it, and
@@ -3057,7 +3057,7 @@ async fn an_aborted_supervisor_stops_the_tracker_without_a_fault() {
         .expect_err("an aborted supervisor cannot complete");
     assert!(join_error.is_cancelled());
     assert!(
-        health.byte_accounting_available(),
+        health.snapshot().byte_accounting_available,
         "teardown abort is not a tracker fault"
     );
 }
@@ -3103,14 +3103,14 @@ async fn a_wedged_tracker_is_reported_and_clears_when_progress_resumes() {
     // The first batch flush blocks in the store, so progress stops; the watchdog
     // reports the stall once the threshold passes.
     wait_until(Duration::from_secs(5), || {
-        !health.byte_accounting_available()
+        !health.snapshot().byte_accounting_available
     })
     .await;
-    assert!(health.detail().contains("not making progress"));
+    assert!(health.snapshot().detail.contains("not making progress"));
 
     release_tx.send(()).expect("release the store");
     wait_until(Duration::from_secs(5), || {
-        health.byte_accounting_available()
+        health.snapshot().byte_accounting_available
     })
     .await;
 
@@ -3142,16 +3142,16 @@ fn a_sustained_outage_is_reported_and_retracted_when_writes_recover() {
         tracker.note_flush_outcome("test", Err(store_error("busy")));
     }
     assert!(
-        health.byte_accounting_available(),
+        health.snapshot().byte_accounting_available,
         "a couple of transient failures are not an outage"
     );
 
     tracker.note_flush_outcome("test", Err(store_error("busy")));
-    assert!(!health.byte_accounting_available());
+    assert!(!health.snapshot().byte_accounting_available);
     assert!(
-        health.detail().contains("local database"),
+        health.snapshot().detail.contains("local database"),
         "the reported detail must name the cause: {:?}",
-        health.detail()
+        health.snapshot().detail
     );
 
     // Recovery has to retract the report, or a few seconds of disk trouble leaves
@@ -3159,10 +3159,10 @@ fn a_sustained_outage_is_reported_and_retracted_when_writes_recover() {
     tracker.note_flush_outcome("test", Ok(true));
     assert_eq!(tracker.queue_flush_failures.load(Ordering::Relaxed), 0);
     assert!(
-        health.byte_accounting_available(),
+        health.snapshot().byte_accounting_available,
         "the outage report must clear once writes succeed again"
     );
-    assert_eq!(health.detail(), "");
+    assert_eq!(health.snapshot().detail, "");
 }
 
 /// A store outage must never mask, or be cleared alongside, a collector fault —
@@ -3183,13 +3183,13 @@ fn a_store_recovery_does_not_clear_a_collector_fault() {
     tracker.note_flush_outcome("test", Ok(true));
 
     assert!(
-        !health.byte_accounting_available(),
+        !health.snapshot().byte_accounting_available,
         "the collector still needs elevation"
     );
     assert!(
-        health.detail().contains("Administrator"),
+        health.snapshot().detail.contains("Administrator"),
         "the actionable cause must survive: {:?}",
-        health.detail()
+        health.snapshot().detail
     );
 }
 
@@ -3211,8 +3211,8 @@ async fn a_healthy_store_receives_every_flow_and_stays_healthy() {
     drive_open_close_flows(&tracker, flows).await;
 
     assert_eq!(seen.load(Ordering::SeqCst), usize::from(flows));
-    assert!(health.byte_accounting_available());
-    assert_eq!(health.detail(), "");
+    assert!(health.snapshot().byte_accounting_available);
+    assert_eq!(health.snapshot().detail, "");
 }
 
 /// The backlog is bounded, so an unwritable store cannot grow it without limit.
@@ -3451,7 +3451,7 @@ fn an_empty_flush_does_not_clear_a_lasting_outage() {
     for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED {
         tracker.note_flush_outcome("test", Err(store_error("busy")));
     }
-    assert!(!health.byte_accounting_available());
+    assert!(!health.snapshot().byte_accounting_available);
 
     tracker.note_active_flush_outcome(Ok(false));
     tracker.note_flush_outcome("retry", Ok(false));
@@ -3462,7 +3462,7 @@ fn an_empty_flush_does_not_clear_a_lasting_outage() {
         "a no-op flush must not reset the failure streak"
     );
     assert!(
-        !health.byte_accounting_available(),
+        !health.snapshot().byte_accounting_available,
         "the outage report must survive an empty flush"
     );
 }
@@ -4082,17 +4082,17 @@ fn a_working_active_flush_does_not_hide_a_failing_queue_flush() {
         tracker.note_active_flush_outcome(Ok(true));
         tracker.note_flush_outcome("retry", Err(store_error("rejected")));
     }
-    assert!(!health.byte_accounting_available());
+    assert!(!health.snapshot().byte_accounting_available);
     assert!(!tracker.store_is_healthy());
 
     tracker.note_active_flush_outcome(Ok(true));
     assert!(
-        !health.byte_accounting_available(),
+        !health.snapshot().byte_accounting_available,
         "only the failing path's own success may retract the outage"
     );
 
     tracker.note_flush_outcome("retry", Ok(true));
-    assert!(health.byte_accounting_available());
+    assert!(health.snapshot().byte_accounting_available);
     assert!(tracker.store_is_healthy());
 }
 

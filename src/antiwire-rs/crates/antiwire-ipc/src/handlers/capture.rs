@@ -4,7 +4,7 @@ use crate::proto_bridge::{
     capture_device_to_proto, capture_frame_to_proto, capture_status_to_proto, CaptureId,
 };
 use crate::reply::{blocking, done, refused};
-use crate::stream::spawn_stream;
+use crate::stream::{spawn_stream, StreamSink};
 use antiwire_capture::{
     AppFilter, AppFlowSource, CaptureError, CaptureOptions, CaptureSession, CaptureStartup,
     FlowTuple,
@@ -15,10 +15,9 @@ use antiwire_tuning::{
     CAPTURE_STATS_SAMPLE_MIN_INTERVAL_MS, IPC_DOWNLOAD_STREAM_CAPACITY, IPC_PACKET_STREAM_CAPACITY,
     IPC_STATUS_STREAM_CAPACITY,
 };
-use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use tonic::{Request, Response, Status};
 
@@ -179,12 +178,14 @@ impl CaptureApi {
                 while let Some(frames) = reader.next_frames().await {
                     let mut frames = frames.into_iter();
                     while let Some(frame) = frames.next() {
-                        if sink.send(capture_frame_to_proto(&frame)).await.is_err() {
+                        // Room first, so the frame is moved into the reply, not copied.
+                        let Ok(permit) = sink.reserve().await else {
                             // The client went away, often to reopen the stream.
                             // What it never received goes to the next reader.
                             reader.give_back(std::iter::once(frame).chain(frames).collect());
                             return;
-                        }
+                        };
+                        permit.send(capture_frame_to_proto(frame));
                     }
                 }
             },
@@ -197,48 +198,47 @@ impl CaptureApi {
     ) -> Result<Response<super::DownloadCaptureStream>, Status> {
         CaptureId::from_proto(&request.into_inner().capture_id)?;
         let capture = Arc::clone(&self.capture);
-        let mut reader = blocking("capture reader", move || capture.capture_reader())
+        let reader = blocking("capture reader", move || capture.capture_reader())
             .await?
             .map_err(|error| capture_error_status(&error))?;
-        let (tx, rx) = tokio::sync::mpsc::channel(IPC_DOWNLOAD_STREAM_CAPACITY);
-        tokio::task::spawn_blocking(move || {
-            const CHUNK_SIZE: usize = 64 * 1024;
-            let length = match reader.metadata() {
-                Ok(metadata) => metadata.len(),
-                Err(error) => {
-                    let _ = tx.blocking_send(Err(Status::internal(error.to_string())));
-                    return;
+        let reader = tokio::fs::File::from_std(reader);
+        // Ends with the client or with the server, like every other stream.
+        Ok(Response::new(spawn_stream(
+            IPC_DOWNLOAD_STREAM_CAPACITY,
+            &self.shutdown,
+            |sink| async move {
+                if let Err(status) = send_capture_file(&sink, reader).await {
+                    sink.fail(status).await;
                 }
-            };
-            if length == 0 {
-                let _ = tx.blocking_send(Ok(antiwire_proto::CaptureChunk {
-                    data: Vec::new(),
-                    last: true,
-                }));
-                return;
-            }
-            let mut offset = 0_u64;
-            while offset < length {
-                let requested =
-                    usize::try_from((length - offset).min(CHUNK_SIZE as u64)).unwrap_or(CHUNK_SIZE);
-                let mut data = vec![0_u8; requested];
-                if let Err(error) = reader.read_exact(&mut data) {
-                    let _ = tx.blocking_send(Err(Status::internal(error.to_string())));
-                    break;
-                }
-                offset = offset.saturating_add(requested as u64);
-                if tx
-                    .blocking_send(Ok(antiwire_proto::CaptureChunk {
-                        data,
-                        last: offset >= length,
-                    }))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        });
-        Ok(Response::new(ReceiverStream::new(rx)))
+            },
+        )))
+    }
+}
+
+/// Sends the capture file in chunks, the last one marked. An empty file is one
+/// empty last chunk. Returns once the client is gone.
+async fn send_capture_file(
+    sink: &StreamSink<antiwire_proto::CaptureChunk>,
+    mut reader: tokio::fs::File,
+) -> Result<(), Status> {
+    const CHUNK_SIZE: u64 = 64 * 1024;
+    let internal = |error: std::io::Error| Status::internal(error.to_string());
+    let length = reader.metadata().await.map_err(internal)?.len();
+    let mut offset = 0_u64;
+    loop {
+        let requested = (length - offset).min(CHUNK_SIZE);
+        let mut data = vec![
+            0_u8;
+            usize::try_from(requested)
+                .map_err(|_| Status::internal("chunk too large"))?
+        ];
+        reader.read_exact(&mut data).await.map_err(internal)?;
+        offset += requested;
+        let last = offset >= length;
+        let chunk = antiwire_proto::CaptureChunk { data, last };
+        if sink.send(chunk).await.is_err() || last {
+            return Ok(());
+        }
     }
 }
 

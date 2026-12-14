@@ -11,6 +11,19 @@ use tracing::warn;
 
 use crate::retention::{purge_connection_logs, RetentionPolicy};
 
+/// Runs `work` on the blocking pool: SQLite calls must not hold a runtime
+/// worker. `None` when the blocking task panicked or was cancelled.
+async fn on_store<T: Send + 'static>(
+    store: &Arc<Store>,
+    work: impl FnOnce(&Store) -> T + Send + 'static,
+) -> Option<T> {
+    let store = Arc::clone(store);
+    tokio::task::spawn_blocking(move || work(&store))
+        .await
+        .inspect_err(|err| warn!(error = %err, "retention worker failed"))
+        .ok()
+}
+
 /// Background task that purges old logs and DNS rows on independent intervals.
 pub struct RetentionScheduler {
     stop_tx: watch::Sender<bool>,
@@ -51,12 +64,17 @@ impl RetentionScheduler {
                                         .unwrap_or(i64::MAX),
                                     0,
                                 );
-                            let removed = match store.purge_expired_dns_cache(dns_cutoff, batch) {
-                                Ok(removed) => removed,
-                                Err(err) => {
+                            let purged = on_store(&store, move |store| {
+                                store.purge_expired_dns_cache(dns_cutoff, batch)
+                            })
+                            .await;
+                            let removed = match purged {
+                                Some(Ok(removed)) => removed,
+                                Some(Err(err)) => {
                                     warn!(error = %err, "DNS cache retention purge failed");
                                     break;
                                 }
+                                None => break,
                             };
                             if removed > 0 {
                                 tracing::info!(removed, "purged expired DNS cache rows");
@@ -79,24 +97,26 @@ impl RetentionScheduler {
 
                     }
                     _ = log_ticker.tick() => {
-                        let settings = match store.get_settings() {
-                            Ok(settings) => settings,
-                            Err(err) => {
+                        let settings = match on_store(&store, Store::get_settings).await {
+                            Some(Ok(settings)) => settings,
+                            Some(Err(err)) => {
                                 warn!(error = %err, "retention scheduler could not load settings");
                                 continue;
                             }
+                            None => continue,
                         };
                         let policy = RetentionPolicy::from_settings(&settings);
                         if !policy.enabled {
                             continue;
                         }
                         loop {
-                            let store = Arc::clone(&store);
-                            let result = tokio::task::spawn_blocking(move || purge_connection_logs(&store, &policy)).await;
-                            let removed = match result {
-                                Ok(Ok(removed)) => removed,
-                                Ok(Err(err)) => { warn!(error = %err, "retention purge failed"); break; }
-                                Err(err) => { warn!(error = %err, "retention worker failed"); break; }
+                            let purged =
+                                on_store(&store, move |store| purge_connection_logs(store, &policy))
+                                    .await;
+                            let removed = match purged {
+                                Some(Ok(removed)) => removed,
+                                Some(Err(err)) => { warn!(error = %err, "retention purge failed"); break; }
+                                None => break,
                             };
                             if removed > 0 { tracing::info!(removed, "purged expired history"); }
                             if removed < u64::from(LOG_RETENTION_PURGE_BATCH_SIZE) { break; }

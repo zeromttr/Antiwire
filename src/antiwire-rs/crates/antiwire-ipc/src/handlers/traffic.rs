@@ -53,13 +53,14 @@ impl TrafficApi {
             )
         })
         .await?;
+        let collector = self.collector_health.snapshot();
         Ok(Response::new(antiwire_proto::StatsResponse {
             total_bytes_sent: self.traffic_hub.total_bytes_sent(),
             total_bytes_received: self.traffic_hub.total_bytes_received(),
             active_connections_count: active_connections.count.unwrap_or(0),
             blocked_connections_count,
-            byte_accounting_available: self.collector_health.byte_accounting_available(),
-            collector_status_detail: self.collector_health.detail(),
+            byte_accounting_available: collector.byte_accounting_available,
+            collector_status_detail: collector.detail,
             active_connections_available: Some(active_connections.count.is_some()),
             active_connections_stale: active_connections.stale,
             active_applications_count,

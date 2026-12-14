@@ -17,7 +17,7 @@ pub use active_connections::{
     ActiveApplicationSample, ActiveConnectionCounter, ActiveConnectionSample,
 };
 pub use alert::{Alert, AlertKind, Notification, Severity};
-pub use collector_health::CollectorHealth;
+pub use collector_health::{CollectorHealth, CollectorStatus};
 pub use notification::{AlertPublisher, NotificationHub, NotificationSubscription};
 pub use traffic::{TrafficEvent, TrafficEventKind, TrafficStreamingHub, TrafficSubscription};
 
