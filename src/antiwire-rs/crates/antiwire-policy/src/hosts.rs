@@ -39,9 +39,15 @@ impl HostsParser {
             return;
         }
 
-        if let Some(domain) = parse_adblock_line_allowing(trimmed, allow_single_label) {
-            visit_lowercase(&domain, &mut visit);
-            return;
+        // A bare name is adblock's domains-only syntax, which a hosts list never uses:
+        // there, only a `||` rule stands without an address.
+        let adblock_allowed =
+            mode != HostsParserMode::RequireHostsAddress || trimmed.starts_with("||");
+        if adblock_allowed {
+            if let Some(domain) = parse_adblock_line_allowing(trimmed, allow_single_label) {
+                visit_lowercase(&domain, &mut visit);
+                return;
+            }
         }
 
         let Some(rest) = split_hosts_prefix(trimmed, mode) else {
@@ -185,6 +191,21 @@ mod tests {
                 "valid.example.com".to_owned(),
                 "adblock-syntax.example".to_owned(),
             ]
+        );
+    }
+
+    #[test]
+    fn hosts_lists_ignore_bare_domains() {
+        for line in ["bare-domain.example", "  bare-domain.example  "] {
+            assert_eq!(
+                parse_line(line, HostsParserMode::RequireHostsAddress),
+                [] as [String; 0],
+                "{line}"
+            );
+        }
+        assert_eq!(
+            parse_line("||anchored.example^", HostsParserMode::RequireHostsAddress),
+            vec!["anchored.example".to_owned()]
         );
     }
 

@@ -174,7 +174,7 @@ impl Inner {
             tracing::debug!(
                 "hosts blocklist boot gate armed; DNS answers are blocked until blocklists load"
             );
-            self.blocklist.read().arm_blocklist_boot_gate(hosts);
+            self.blocklist.write().arm_blocklist_boot_gate(hosts);
         } else {
             self.clear_boot_gate();
         }
@@ -182,11 +182,11 @@ impl Inner {
 
     /// Lifts the boot gate, so DNS answers follow the published blocklist.
     fn clear_boot_gate(&self) {
-        let engine = self.blocklist.read();
+        let mut engine = self.blocklist.write();
         if engine.blocklist_boot_gate_active() {
+            engine.clear_blocklist_boot_gate();
             tracing::debug!("hosts blocklist boot gate cleared");
         }
-        engine.clear_blocklist_boot_gate();
     }
 
     async fn tick(self: Arc<Self>) {

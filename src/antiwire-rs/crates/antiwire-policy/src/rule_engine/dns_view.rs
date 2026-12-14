@@ -1,6 +1,5 @@
 //! Immutable DNS evaluation snapshot published independently of the engine lock.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
@@ -15,19 +14,17 @@ use super::RuleEngine;
 
 /// Published DNS policy: user domain rules, blocklist, and boot-gate together.
 pub struct DnsPolicyView {
-    generation: u64,
     dns_rules: DnsRuleMap,
     blocklist: Arc<BlocklistSnapshot>,
     boot_gate: Arc<BlocklistBootGateSnapshot>,
 }
 
 impl DnsPolicyView {
-    fn from_engine(engine: &RuleEngine, generation: u64) -> Self {
+    fn from_engine(engine: &RuleEngine) -> Self {
         Self {
-            generation,
             dns_rules: Arc::clone(&engine.dns_rules.verdicts),
             blocklist: engine.blocklist.load_full(),
-            boot_gate: engine.blocklist_boot_gate.load_full(),
+            boot_gate: engine.blocklist_boot_gate.snapshot(),
         }
     }
 
@@ -55,68 +52,29 @@ impl DnsPolicyView {
 }
 
 /// Handle cloned into DNS adapters so evaluation does not take the engine lock.
+///
+/// Only the engine publishes, and only through `&mut self`, so publications are
+/// already ordered by the engine's lock and each one simply replaces the last.
 #[derive(Clone)]
 pub struct DnsPolicyHandle {
     inner: Arc<ArcSwap<DnsPolicyView>>,
-    generation: Arc<AtomicU64>,
 }
 
 impl DnsPolicyHandle {
     pub(super) fn new() -> Self {
         let empty = DnsPolicyView {
-            generation: 0,
             dns_rules: DnsRuleMap::default(),
             blocklist: Arc::new(BlocklistSnapshot::empty()),
-            boot_gate: Arc::new(BlocklistBootGateSnapshot {
-                active: false,
-                allow_hosts: ahash::AHashSet::new(),
-            }),
+            boot_gate: Arc::new(BlocklistBootGateSnapshot::open()),
         };
         Self {
             inner: Arc::new(ArcSwap::from_pointee(empty)),
-            generation: Arc::new(AtomicU64::new(0)),
         }
-    }
-
-    pub(super) fn publish(&self, engine: &RuleEngine) {
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        let view = Arc::new(DnsPolicyView::from_engine(engine, generation));
-        self.install(&view);
-    }
-
-    fn install(&self, view: &Arc<DnsPolicyView>) {
-        let generation = view.generation;
-        self.inner.rcu(|current| {
-            if current.generation >= generation {
-                Arc::clone(current)
-            } else {
-                Arc::clone(view)
-            }
-        });
     }
 
     #[must_use]
     pub fn load(&self) -> arc_swap::Guard<Arc<DnsPolicyView>> {
         self.inner.load()
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub fn install_stale_empty_for_test(&self, generation: u64) {
-        self.install(&Arc::new(DnsPolicyView {
-            generation,
-            dns_rules: DnsRuleMap::default(),
-            blocklist: Arc::new(BlocklistSnapshot::empty()),
-            boot_gate: Arc::new(BlocklistBootGateSnapshot {
-                active: false,
-                allow_hosts: ahash::AHashSet::new(),
-            }),
-        }));
     }
 }
 
@@ -126,8 +84,9 @@ impl RuleEngine {
         self.dns_view.clone()
     }
 
-    pub(super) fn republish_dns_view(&self) {
-        self.dns_view.publish(self);
+    pub(super) fn republish_dns_view(&mut self) {
+        let view = DnsPolicyView::from_engine(self);
+        self.dns_view.inner.store(Arc::new(view));
     }
 }
 

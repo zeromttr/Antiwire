@@ -77,7 +77,10 @@ struct NamedListAccum {
 
 /// Mutable, single-owner input for a blocklist snapshot.
 pub struct BlocklistBuilder {
+    /// Domains added without a list name. Most builds name every list, so the
+    /// `expected_count` reservation waits for the first untagged domain.
     untagged: Vec<u64>,
+    untagged_reservation: usize,
     entries: usize,
     deep_hashes: Vec<u64>,
     has_single_label_entries: bool,
@@ -95,7 +98,8 @@ impl BlocklistBuilder {
 
     fn with_entry_limit(expected_count: usize, max_entries: usize) -> Self {
         Self {
-            untagged: Vec::with_capacity(expected_count.min(max_entries)),
+            untagged: Vec::new(),
+            untagged_reservation: expected_count.min(max_entries),
             entries: 0,
             deep_hashes: Vec::new(),
             has_single_label_entries: false,
@@ -134,6 +138,9 @@ impl BlocklistBuilder {
         }
         self.has_single_label_entries |= label_count == 1;
         if list_name.is_empty() {
+            if self.untagged.capacity() == 0 {
+                self.untagged.reserve(self.untagged_reservation);
+            }
             self.untagged.push(hash);
         } else {
             self.named_list_mut(list_name).hashes.push(hash);
@@ -500,9 +507,13 @@ mod tests {
     }
 
     #[test]
-    fn builder_reserves_the_bounded_large_list_estimate() {
-        let builder = BlocklistBuilder::new(1_048_577);
+    fn builder_reserves_the_estimate_on_the_first_untagged_domain() {
+        let mut builder = BlocklistBuilder::new(1_048_577);
+        assert_eq!(builder.untagged.capacity(), 0);
+        builder.add_from_list("named", "named.example");
+        assert_eq!(builder.untagged.capacity(), 0);
 
+        builder.add_domain("untagged.example");
         assert!(builder.untagged.capacity() >= 1_048_577);
     }
 

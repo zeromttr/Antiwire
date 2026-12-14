@@ -58,7 +58,7 @@ impl Default for RuleEngine {
 impl RuleEngine {
     #[must_use]
     pub fn new() -> Self {
-        let engine = Self {
+        let mut engine = Self {
             rules_by_id: AHashMap::new(),
             app_rules: AHashMap::new(),
             app_rules_normalized: AHashMap::new(),
@@ -78,13 +78,13 @@ impl RuleEngine {
     /// Arms fail-closed DNS blocking until hosts blocklists finish loading/syncing.
     ///
     /// Domains in `allow_hosts` (blocklist CDN / custom list hosts) remain resolvable.
-    pub fn arm_blocklist_boot_gate(&self, allow_hosts: AHashSet<String>) {
+    pub fn arm_blocklist_boot_gate(&mut self, allow_hosts: AHashSet<String>) {
         self.blocklist_boot_gate.arm(allow_hosts);
         self.republish_dns_view();
     }
 
     /// Clears the fail-closed boot gate after a successful cache load or sync reload.
-    pub fn clear_blocklist_boot_gate(&self) {
+    pub fn clear_blocklist_boot_gate(&mut self) {
         self.blocklist_boot_gate.clear();
         self.republish_dns_view();
     }
