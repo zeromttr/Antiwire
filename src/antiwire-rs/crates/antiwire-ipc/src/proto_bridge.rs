@@ -2,7 +2,6 @@
 
 mod activity;
 mod ai_decisions;
-mod ai_settings;
 mod capture;
 mod domain_lookup;
 mod logs;

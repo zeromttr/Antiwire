@@ -10,7 +10,7 @@ impl ServiceParts {
         &self,
         _request: antiwire_proto::Empty,
     ) -> antiwire_proto::UpdateStatus {
-        update_status_to_proto(&self.updates.status())
+        update_status_to_proto(self.updates.status())
     }
 
     /// Reads the release feeds now and returns the resulting status.
@@ -18,7 +18,7 @@ impl ServiceParts {
         &self,
         _request: antiwire_proto::Empty,
     ) -> antiwire_proto::UpdateStatus {
-        update_status_to_proto(&self.updates.check_now().await)
+        update_status_to_proto(self.updates.check_now().await)
     }
 
     pub(super) fn install_update(

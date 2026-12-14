@@ -36,7 +36,7 @@ impl ServiceParts {
         let store = Arc::clone(&self.store);
         let alerts = query("alert query", move || store.list_recent_alerts(MAX_ALERTS)).await?;
         Ok(antiwire_proto::AlertsResponse {
-            alerts: alerts.iter().map(alert_to_proto).collect(),
+            alerts: alerts.into_iter().map(alert_to_proto).collect(),
         })
     }
 

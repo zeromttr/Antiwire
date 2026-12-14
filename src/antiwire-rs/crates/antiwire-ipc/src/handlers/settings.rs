@@ -1,5 +1,7 @@
 //! Daemon settings and on-demand database syncs.
 
+use std::sync::Arc;
+
 use crate::service::ServiceParts;
 use antiwire_services::SettingsError;
 use tonic::Status;
@@ -12,7 +14,7 @@ impl ServiceParts {
         &self,
         _request: antiwire_proto::Empty,
     ) -> antiwire_proto::SettingsResponse {
-        settings_to_proto(&self.services.settings.current())
+        settings_to_proto(Arc::unwrap_or_clone(self.services.settings.current()))
     }
 
     pub(super) async fn update_settings(

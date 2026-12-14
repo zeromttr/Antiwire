@@ -10,22 +10,22 @@ use antiwire_store::FirewallRule;
 
 use super::scalars::{id_from_proto, id_to_proto};
 
-pub(crate) fn rule_to_proto(rule: &FirewallRule) -> Rule {
+pub(crate) fn rule_to_proto(rule: FirewallRule) -> Rule {
     Rule {
         id: id_to_proto(rule.id),
         target_type: rule.target_type.as_str().to_owned(),
-        target_value: rule.target_value.clone(),
+        target_value: rule.target_value,
         action: rule.action.as_str().to_owned(),
         direction: rule.direction.as_str().to_owned(),
     }
 }
 
 pub(crate) fn country_summary_to_proto(
-    summary: &antiwire_services::CountryRuleSummary,
+    summary: antiwire_services::CountryRuleSummary,
 ) -> CountryRuleSummary {
     CountryRuleSummary {
         id: id_to_proto(summary.id),
-        country_code: summary.code.clone(),
+        country_code: summary.code,
         action: summary.verdict.as_str().to_owned(),
         direction: summary.direction.as_str().to_owned(),
         cidr_count: summary.network_count,

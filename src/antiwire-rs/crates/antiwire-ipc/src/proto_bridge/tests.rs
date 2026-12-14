@@ -100,7 +100,7 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
         ("App.exe".to_owned(), r"C:\Apps\App-2.0\App.exe".to_owned()),
     )]);
 
-    let event = connection_log_to_traffic_event(&log, &apps);
+    let event = connection_log_to_traffic_event(log.clone(), &apps);
     assert_eq!(event.app_path, r"C:\Apps\App-1.0\App.exe");
 
     // A row the migration could not place falls back to the current path.
@@ -108,7 +108,7 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
         app_path: String::new(),
         ..log
     };
-    let event = connection_log_to_traffic_event(&unplaced, &apps);
+    let event = connection_log_to_traffic_event(unplaced, &apps);
     assert_eq!(event.app_path, r"C:\Apps\App-2.0\App.exe");
 }
 
@@ -294,7 +294,7 @@ fn response_round_trip_leaves_settings_unchanged() {
     // Saved as allowed only where the driver can be used.
     previous.windivert_enabled = antiwire_dns::windivert_supported();
     previous.dns_bypass_blocking_enabled = true;
-    let response = settings_to_proto(&previous);
+    let response = settings_to_proto(previous.clone());
     let request = SettingsRequest {
         siem_enabled: response.siem_enabled,
         siem_url: response.siem_url,
@@ -385,13 +385,13 @@ fn response_round_trip_leaves_settings_unchanged() {
 #[test]
 fn settings_response_reports_secrets_without_their_values() {
     let mut settings = DaemonSetting::default();
-    let response = settings_to_proto(&settings);
+    let response = settings_to_proto(settings.clone());
     assert!(!response.ai_api_key_set);
     assert!(!response.siem_auth_token_set);
 
     settings.ai_api_key = SecretBytes::from_string("sk-stored".to_owned());
     settings.siem_auth_token = "Bearer stored".to_owned();
-    let response = settings_to_proto(&settings);
+    let response = settings_to_proto(settings.clone());
     assert!(response.ai_api_key_set);
     assert!(response.siem_auth_token_set);
     assert_eq!(response.ai_api_key, "");
@@ -403,7 +403,7 @@ fn settings_response_reports_secrets_without_their_values() {
 #[test]
 fn windivert_is_offered_and_saved_only_where_it_can_be_used() {
     let supported = cfg!(all(windows, target_arch = "x86_64"));
-    let response = settings_to_proto(&DaemonSetting::default());
+    let response = settings_to_proto(DaemonSetting::default());
     assert_eq!(response.windivert_supported, supported);
 
     let request = SettingsRequest {
@@ -461,7 +461,7 @@ fn capture_snapshot_preserves_daemon_counters_and_state() {
         message: "Capturing".to_owned(),
     };
 
-    let proto = capture_status_to_proto(CaptureId, &snapshot);
+    let proto = capture_status_to_proto(CaptureId, snapshot);
 
     assert_eq!(proto.capture_id, "default");
     assert_eq!(proto.state, "capturing");

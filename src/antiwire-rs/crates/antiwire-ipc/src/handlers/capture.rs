@@ -35,7 +35,7 @@ impl ServiceParts {
             "Npcap is unavailable on Windows, or libpcap is unavailable on macOS/Linux.".to_owned()
         };
         Ok(antiwire_proto::CaptureDevicesResponse {
-            devices: devices.iter().map(capture_device_to_proto).collect(),
+            devices: devices.into_iter().map(capture_device_to_proto).collect(),
             available,
             message,
         })
@@ -106,7 +106,7 @@ impl ServiceParts {
         antiwire_proto::CaptureControl { capture_id }: antiwire_proto::CaptureControl,
     ) -> Result<antiwire_proto::CaptureStatus, Status> {
         let id = CaptureId::from_proto(&capture_id)?;
-        Ok(capture_status_to_proto(id, &self.capture.snapshot()))
+        Ok(capture_status_to_proto(id, self.capture.snapshot()))
     }
 
     /// Sends the status now, again at each change, and at the sampling
@@ -131,7 +131,7 @@ impl ServiceParts {
                     let mut active = false;
                     let sent = sink
                         .send_with(|| {
-                            let status = capture_status_to_proto(id, &capture.snapshot());
+                            let status = capture_status_to_proto(id, capture.snapshot());
                             active = status.active;
                             status
                         })

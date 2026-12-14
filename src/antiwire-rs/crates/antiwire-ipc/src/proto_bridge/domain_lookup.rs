@@ -10,16 +10,16 @@ use antiwire_services::{CertificateLookup, RegistrationLookup, SeenSubdomains};
 use time::OffsetDateTime;
 
 pub(crate) fn registration_lookup_to_proto(
-    found: &Result<RegistrationLookup, LookupError>,
+    found: Result<RegistrationLookup, LookupError>,
 ) -> LookupDomainResponse {
     match found {
         Ok(found) => LookupDomainResponse {
             outcome: LookupOutcome::Found.into(),
-            registration: Some(registration_to_proto(&found.record, found.fetched_at)),
+            registration: Some(registration_to_proto(found.record, found.fetched_at)),
             detail: String::new(),
         },
         Err(error) => LookupDomainResponse {
-            outcome: lookup_outcome(error).into(),
+            outcome: lookup_outcome(&error).into(),
             registration: None,
             detail: error.to_string(),
         },
@@ -128,19 +128,19 @@ fn unix(instant: Option<OffsetDateTime>) -> i64 {
     instant.map_or(0, OffsetDateTime::unix_timestamp)
 }
 
-fn registration_to_proto(record: &Registration, fetched_at: OffsetDateTime) -> DomainRegistration {
+fn registration_to_proto(record: Registration, fetched_at: OffsetDateTime) -> DomainRegistration {
     DomainRegistration {
-        domain: record.domain.clone(),
+        domain: record.domain,
         source: record.source.as_str().to_owned(),
-        registrar: text(record.registrar.as_ref()),
-        registrar_id: text(record.registrar_id.as_ref()),
-        statuses: record.statuses.clone(),
-        nameservers: record.nameservers.clone(),
+        registrar: record.registrar.unwrap_or_default(),
+        registrar_id: record.registrar_id.unwrap_or_default(),
+        statuses: record.statuses,
+        nameservers: record.nameservers,
         registered_at: unix(record.registered_at),
         expires_at: unix(record.expires_at),
         updated_at: unix(record.updated_at),
-        registrant_name: text(record.registrant_name.as_ref()),
-        registrant_organization: text(record.registrant_organization.as_ref()),
+        registrant_name: record.registrant_name.unwrap_or_default(),
+        registrant_organization: record.registrant_organization.unwrap_or_default(),
         redacted: record.redacted,
         dnssec: match record.dnssec {
             Some(true) => "signed",
@@ -151,43 +151,39 @@ fn registration_to_proto(record: &Registration, fetched_at: OffsetDateTime) -> D
         fetched_at: fetched_at.unix_timestamp(),
         ds_records: record
             .ds_records
-            .iter()
+            .into_iter()
             .map(|ds| DelegationSigner {
                 key_tag: ds.key_tag,
                 algorithm: u32::from(ds.algorithm),
                 digest_type: u32::from(ds.digest_type),
-                digest: ds.digest.clone(),
+                digest: ds.digest,
             })
             .collect(),
         nameserver_addresses: record
             .nameserver_addresses
-            .iter()
+            .into_iter()
             .map(|glue| NameserverGlue {
-                name: glue.name.clone(),
-                addresses: glue.addresses.clone(),
+                name: glue.name,
+                addresses: glue.addresses,
             })
             .collect(),
-        handle: text(record.handle.as_ref()),
-        unicode_name: text(record.unicode_name.as_ref()),
-        registrar_url: text(record.registrar_url.as_ref()),
-        registrar_country: text(record.registrar_country.as_ref()),
-        whois_server: text(record.whois_server.as_ref()),
-        abuse_email: text(record.abuse_email.as_ref()),
-        abuse_phone: text(record.abuse_phone.as_ref()),
-        abuse_url: text(record.abuse_url.as_ref()),
-        registrant_country: text(record.registrant_country.as_ref()),
-        registrant_region: text(record.registrant_region.as_ref()),
-        registrant_contact_url: text(record.registrant_contact_url.as_ref()),
+        handle: record.handle.unwrap_or_default(),
+        unicode_name: record.unicode_name.unwrap_or_default(),
+        registrar_url: record.registrar_url.unwrap_or_default(),
+        registrar_country: record.registrar_country.unwrap_or_default(),
+        whois_server: record.whois_server.unwrap_or_default(),
+        abuse_email: record.abuse_email.unwrap_or_default(),
+        abuse_phone: record.abuse_phone.unwrap_or_default(),
+        abuse_url: record.abuse_url.unwrap_or_default(),
+        registrant_country: record.registrant_country.unwrap_or_default(),
+        registrant_region: record.registrant_region.unwrap_or_default(),
+        registrant_contact_url: record.registrant_contact_url.unwrap_or_default(),
         registrar_expires_at: unix(record.registrar_expires_at),
         transferred_at: unix(record.transferred_at),
         database_updated_at: unix(record.database_updated_at),
-        registry_source: text(record.registry_source.as_ref()),
-        registrar_source: text(record.registrar_source.as_ref()),
+        registry_source: record.registry_source.unwrap_or_default(),
+        registrar_source: record.registrar_source.unwrap_or_default(),
     }
-}
-
-fn text(value: Option<&String>) -> String {
-    value.cloned().unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -241,7 +237,7 @@ mod tests {
     #[test]
     fn unpublished_fields_become_empty_and_zero() {
         let fetched = datetime!(2026-09-28 12:00 UTC);
-        let proto = registration_to_proto(&record(), fetched);
+        let proto = registration_to_proto(record(), fetched);
         assert_eq!(proto.domain, "example.com");
         assert_eq!(proto.source, "rdap");
         assert_eq!(proto.registrar_id, "");
@@ -280,7 +276,7 @@ mod tests {
         ];
         for (error, outcome) in cases {
             let detail = error.to_string();
-            let response = registration_lookup_to_proto(&Err(error));
+            let response = registration_lookup_to_proto(Err(error));
             assert_eq!(response.outcome(), outcome);
             assert!(response.registration.is_none());
             assert_eq!(response.detail, detail);

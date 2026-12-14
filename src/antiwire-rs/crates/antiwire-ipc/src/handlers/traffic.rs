@@ -134,7 +134,7 @@ impl ServiceParts {
             Ok::<_, antiwire_store::StoreError>((page, apps))
         })
         .await?;
-        Ok(log_page_to_response(&page, &apps))
+        Ok(log_page_to_response(page, &apps))
     }
 
     pub(super) async fn get_application_log_summaries(
@@ -148,7 +148,7 @@ impl ServiceParts {
         })
         .await?;
 
-        let applications: Vec<_> = summaries.iter().map(app_summary_to_proto).collect();
+        let applications: Vec<_> = summaries.into_iter().map(app_summary_to_proto).collect();
         let total_count = applications
             .iter()
             .map(|summary| u64::from(summary.total_count))

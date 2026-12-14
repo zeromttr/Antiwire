@@ -18,7 +18,7 @@ impl ServiceParts {
             .overview()
             .await
             .map_err(internal)?;
-        Ok(netmap_overview_to_proto(&overview))
+        Ok(netmap_overview_to_proto(overview))
     }
 
     pub(super) async fn scan_network(

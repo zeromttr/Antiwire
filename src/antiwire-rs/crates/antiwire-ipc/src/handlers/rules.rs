@@ -19,10 +19,10 @@ impl ServiceParts {
         let rules = Arc::clone(&self.services.rules);
         let listing = query("rule listing", move || rules.list()).await?;
         Ok(antiwire_proto::RulesResponse {
-            rules: listing.rules.iter().map(rule_to_proto).collect(),
+            rules: listing.rules.into_iter().map(rule_to_proto).collect(),
             country_rules: listing
                 .countries
-                .iter()
+                .into_iter()
                 .map(country_summary_to_proto)
                 .collect(),
             enforcement_warning: listing.enforcement_warning,

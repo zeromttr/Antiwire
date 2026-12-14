@@ -6,13 +6,13 @@ use antiwire_events::Notification;
 use antiwire_proto::NotificationEvent;
 use antiwire_store::Alert;
 
-pub(crate) fn alert_to_proto(alert: &Alert) -> NotificationEvent {
+pub(crate) fn alert_to_proto(alert: Alert) -> NotificationEvent {
     NotificationEvent {
-        r#type: alert.alert_type.clone(),
-        title: alert.title.clone(),
-        message: alert.message.clone(),
+        r#type: alert.alert_type,
+        title: alert.title,
+        message: alert.message,
         timestamp: datetime_to_unix_secs(alert.timestamp),
-        severity: alert.severity.clone(),
+        severity: alert.severity,
         id: u64::try_from(alert.id).unwrap_or(0),
     }
 }

@@ -3,7 +3,7 @@
 use antiwire_update::status::UpdateState;
 
 pub(crate) fn update_status_to_proto(
-    status: &antiwire_update::UpdateStatus,
+    status: antiwire_update::UpdateStatus,
 ) -> antiwire_proto::UpdateStatus {
     let state = match status.state {
         UpdateState::Unknown => antiwire_proto::update_status::State::UpdateStateUnknown,
@@ -15,8 +15,7 @@ pub(crate) fn update_status_to_proto(
     };
     let (available_version, notes) = status
         .available
-        .as_ref()
-        .map(|release| (release.version.to_string(), release.notes.clone()))
+        .map(|release| (release.version.to_string(), release.notes))
         .unwrap_or_default();
     let last_checked_at = status
         .last_checked
@@ -28,10 +27,10 @@ pub(crate) fn update_status_to_proto(
         current_version: status.current_version.to_string(),
         available_version,
         notes,
-        detail: status.detail.clone(),
+        detail: status.detail,
         channel: status.channel.name().to_owned(),
         last_checked_at,
-        check_error: status.check_error.clone(),
+        check_error: status.check_error,
     }
 }
 
@@ -59,7 +58,7 @@ mod tests {
 
     #[test]
     fn carries_the_channel_and_the_last_check() {
-        let proto = update_status_to_proto(&status(UpdateState::UpToDate, None));
+        let proto = update_status_to_proto(status(UpdateState::UpToDate, None));
         assert_eq!(proto.channel, "beta");
         assert_eq!(proto.last_checked_at, 1_700_000_000);
         assert_eq!(proto.check_error, "the beta feed could not be read");
@@ -68,7 +67,7 @@ mod tests {
             last_checked: None,
             ..status(UpdateState::Unknown, None)
         };
-        assert_eq!(update_status_to_proto(&never).last_checked_at, 0);
+        assert_eq!(update_status_to_proto(never).last_checked_at, 0);
     }
 
     fn release() -> AvailableRelease {
@@ -107,7 +106,7 @@ mod tests {
             ),
         ];
         for (state, expected) in cases {
-            let proto = update_status_to_proto(&status(state, None));
+            let proto = update_status_to_proto(status(state, None));
             assert_eq!(proto.state, expected as i32, "state {state:?}");
         }
     }
@@ -122,7 +121,7 @@ mod tests {
             UpdateState::Failed,
             UpdateState::Unsupported,
         ] {
-            let proto = update_status_to_proto(&status(state, Some(release())));
+            let proto = update_status_to_proto(status(state, Some(release())));
             assert_eq!(proto.available_version, "0.3.0", "state {state:?}");
             assert_eq!(proto.notes, "Faster DNS.", "state {state:?}");
         }
@@ -130,7 +129,7 @@ mod tests {
 
     #[test]
     fn no_available_release_leaves_version_and_notes_empty() {
-        let proto = update_status_to_proto(&status(UpdateState::UpToDate, None));
+        let proto = update_status_to_proto(status(UpdateState::UpToDate, None));
         assert_eq!(proto.current_version, "0.2.0");
         assert_eq!(proto.available_version, "");
         assert_eq!(proto.notes, "");

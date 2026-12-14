@@ -22,7 +22,7 @@ impl ServiceParts {
             .domain_lookup
             .registration(&request.domain)
             .await;
-        registration_lookup_to_proto(&found)
+        registration_lookup_to_proto(found)
     }
 
     pub(super) async fn lookup_dns_records(

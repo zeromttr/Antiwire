@@ -20,7 +20,7 @@ impl ServiceParts {
             .page(query)
             .await
             .map_err(decision_status)?;
-        Ok(ai_decision_page_to_response(&page))
+        Ok(ai_decision_page_to_response(page))
     }
 
     pub(super) async fn delete_ai_decision(
@@ -59,7 +59,7 @@ impl ServiceParts {
             .reclassify(domain, scan)
             .await
             .map_err(decision_status)?;
-        Ok(domain_decision_to_proto(&decision))
+        Ok(domain_decision_to_proto(decision))
     }
 }
 
