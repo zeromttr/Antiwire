@@ -81,7 +81,11 @@ impl SyncRunner {
         Fut: Future<Output = Result<(), String>>,
     {
         let _gate = match trigger {
-            Trigger::Manual => self.gate.lock().await,
+            // A manual sync waits its turn, but not past shutdown.
+            Trigger::Manual => tokio::select! {
+                gate = self.gate.lock() => gate,
+                () = self.shutdown.cancelled() => return Ok(SyncOutcome::Cancelled),
+            },
             Trigger::Automatic => match self.gate.try_lock() {
                 Ok(gate) => gate,
                 Err(_) => return Ok(SyncOutcome::Coalesced),

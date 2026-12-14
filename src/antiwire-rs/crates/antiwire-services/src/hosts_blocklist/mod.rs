@@ -302,17 +302,25 @@ impl Inner {
     }
 
     async fn download_and_rebuild(self: Arc<Self>, only_missing: bool) -> Result<(), String> {
-        self.data_paths
-            .ensure_blocklists_dir()
-            .map_err(|error| error.to_string())?;
-        let settings = self.settings.current();
-        if !settings.hosts_blocklist_enabled {
-            return Ok(());
-        }
-        let mut targets = targets(&settings, false);
-        if only_missing {
-            targets.retain(|target| self.cache_needs_repair(&self.cache_path(target)));
-        }
+        // Creating the directory and looking for caches touch the disk.
+        let inner = Arc::clone(&self);
+        let targets = tokio::task::spawn_blocking(move || -> Result<Vec<SyncTarget>, String> {
+            inner
+                .data_paths
+                .ensure_blocklists_dir()
+                .map_err(|error| error.to_string())?;
+            let settings = inner.settings.current();
+            if !settings.hosts_blocklist_enabled {
+                return Ok(Vec::new());
+            }
+            let mut targets = targets(&settings, false);
+            if only_missing {
+                targets.retain(|target| inner.cache_needs_repair(&inner.cache_path(target)));
+            }
+            Ok(targets)
+        })
+        .await
+        .map_err(|error| format!("blocklist cache check did not finish: {error}"))??;
         if targets.is_empty() {
             return Ok(());
         }

@@ -511,6 +511,7 @@ async fn drain(parts: DrainParts) -> Result<()> {
     let services = async {
         tokio::join!(
             context.services.join_firewall_checks(),
+            context.services.settings.shutdown(),
             context.services.hosts_blocklist.shutdown(),
             context.services.geo_database.shutdown(),
             context.services.network_mapping.shutdown(),

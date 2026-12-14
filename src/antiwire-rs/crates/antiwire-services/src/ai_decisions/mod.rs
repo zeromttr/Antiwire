@@ -94,11 +94,15 @@ impl AiDecisionService {
     pub async fn delete(&self, domain: &str) -> Result<bool, AiDecisionError> {
         let key = decision_key(domain)?;
         let store = Arc::clone(&self.store);
-        let deleted = blocking(move || store.delete_domain_decision(&key)).await?;
-        if let Some(previous) = &deleted {
-            antiwire_dns::apply_verdict_change(&previous.verdict, "");
-        }
-        Ok(deleted.is_some())
+        // The flush can start an OS process, so it runs on the blocking thread too.
+        blocking(move || {
+            let deleted = store.delete_domain_decision(&key)?;
+            if let Some(previous) = &deleted {
+                antiwire_dns::apply_verdict_change(&previous.verdict, "");
+            }
+            Ok(deleted.is_some())
+        })
+        .await
     }
 
     /// Classifies one saved domain again and replaces its scores and verdict.
@@ -166,15 +170,21 @@ impl AiDecisionService {
 
         let store = Arc::clone(&self.store);
         let saved = stored.clone();
-        let written = blocking(move || match scan {
-            Scan::Basic => store.upsert_domain_decision_unless_deleted(&saved, Some(fence)),
-            Scan::Advanced => store.save_advanced_check(&saved, fence, lookup.as_ref()),
+        // The flush can start an OS process, so it runs on the blocking thread too.
+        let written = blocking(move || {
+            let written = match scan {
+                Scan::Basic => store.upsert_domain_decision_unless_deleted(&saved, Some(fence)),
+                Scan::Advanced => store.save_advanced_check(&saved, fence, lookup.as_ref()),
+            }?;
+            if written {
+                antiwire_dns::apply_verdict_change(&existing.verdict, &saved.verdict);
+            }
+            Ok(written)
         })
         .await?;
         if !written {
             return Err(AiDecisionError::NotFound);
         }
-        antiwire_dns::apply_verdict_change(&existing.verdict, &stored.verdict);
         Ok(stored)
     }
 }
