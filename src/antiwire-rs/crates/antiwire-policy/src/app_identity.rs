@@ -750,15 +750,19 @@ mod tests {
 
     #[test]
     fn windows_roots_and_mixed_separators_keep_their_shape() {
-        assert_eq!(win(r"C:/Apps\v1.2/Tool.exe"), "c:/apps/{v}/tool.exe");
-        assert_eq!(
-            win(r"\\Server\Share\app-1.2\x.exe"),
-            "//server/share/app-{v}/x.exe"
-        );
-        assert_eq!(win(r"/\Server\x.exe"), "//server/x.exe");
-        assert_eq!(win(r"\Apps\.\\Tool.exe"), "/apps/tool.exe");
-        assert_eq!(win(r"C:Tool.exe"), "c:/tool.exe");
-        assert_eq!(win("C:"), "c:/");
+        for (path, expected) in [
+            (r"C:/Apps\v1.2/Tool.exe", "c:/apps/{v}/tool.exe"),
+            (
+                r"\\Server\Share\app-1.2\x.exe",
+                "//server/share/app-{v}/x.exe",
+            ),
+            (r"/\Server\x.exe", "//server/x.exe"),
+            (r"\Apps\.\\Tool.exe", "/apps/tool.exe"),
+            (r"C:Tool.exe", "c:/tool.exe"),
+            ("C:", "c:/"),
+        ] {
+            assert_eq!(win(path), expected, "{path}");
+        }
         // Only Windows treats a backslash as a separator.
         assert_eq!(linux(r"/opt/a\b/tool"), r"/opt/a\b/tool");
         assert_eq!(linux(r"\\server\x"), r"\\server\x");
@@ -783,15 +787,15 @@ mod tests {
 
     #[test]
     fn macos_framework_generations_normalize() {
-        let a =
-            mac("/Applications/Foo.app/Contents/Frameworks/Foo.framework/Versions/A/Helpers/foo");
-        let b =
-            mac("/Applications/Foo.app/Contents/Frameworks/Foo.framework/Versions/B/Helpers/foo");
-        let current = mac(
-            "/Applications/Foo.app/Contents/Frameworks/Foo.framework/Versions/Current/Helpers/foo",
-        );
-        assert_eq!(a, b);
-        assert_eq!(a, current);
+        let framework = |version: &str| {
+            mac(&format!(
+                "/Applications/Foo.app/Contents/Frameworks/Foo.framework/Versions/{version}/Helpers/foo"
+            ))
+        };
+        let original = framework("A");
+        for version in ["B", "Current"] {
+            assert_eq!(original, framework(version));
+        }
         // A literal directory that merely contains the word is untouched.
         assert_eq!(mac("/opt/Versions/tool"), "/opt/Versions/tool");
     }
@@ -1016,9 +1020,13 @@ mod tests {
 
     #[test]
     fn synthetic_placeholders_are_classified() {
-        assert!(is_synthetic_placeholder("System / Elevated Process"));
-        assert!(is_synthetic_placeholder("  system / elevated process  "));
-        assert!(is_synthetic_placeholder("Unknown (Exited)"));
+        for path in [
+            "System / Elevated Process",
+            "  system / elevated process  ",
+            "Unknown (Exited)",
+        ] {
+            assert!(is_synthetic_placeholder(path), "{path}");
+        }
         assert!(is_unknown_placeholder("Unknown (Exited)"));
         assert!(!is_unknown_placeholder("System / Elevated Process"));
         assert!(!is_unknown_placeholder("System"));

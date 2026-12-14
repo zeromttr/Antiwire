@@ -159,26 +159,21 @@ fn removing_duplicate_dns_rule_restores_previous_rule() {
 #[test]
 fn ip_rules_use_longest_prefix_match() {
     let mut engine = RuleEngine::new();
-    let broad = normalize_rule(
-        TargetType::Ip,
-        "10.0.0.0/8",
-        Verdict::Block,
-        RuleDirection::Both,
-    )
-    .expect("broad rule");
-    let narrow = normalize_rule(
-        TargetType::Ip,
-        "10.1.0.0/16",
-        Verdict::Allow,
-        RuleDirection::Both,
-    )
-    .expect("narrow rule");
-    let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..broad });
-    let _ = engine.upsert_rule(RuleSnapshot { id: 2, ..narrow });
-
-    assert_eq!(engine.evaluate("", "10.1.2.3", ""), Some(Verdict::Allow));
-    assert_eq!(engine.evaluate("", "10.2.2.3", ""), Some(Verdict::Block));
-    assert_eq!(engine.evaluate("", "192.0.2.1", ""), None);
+    for (id, network, verdict) in [
+        (1, "10.0.0.0/8", Verdict::Block),
+        (2, "10.1.0.0/16", Verdict::Allow),
+    ] {
+        let rule =
+            normalize_rule(TargetType::Ip, network, verdict, RuleDirection::Both).expect("IP rule");
+        let _ = engine.upsert_rule(RuleSnapshot { id, ..rule });
+    }
+    for (ip, expected) in [
+        ("10.1.2.3", Some(Verdict::Allow)),
+        ("10.2.2.3", Some(Verdict::Block)),
+        ("192.0.2.1", None),
+    ] {
+        assert_eq!(engine.evaluate("", ip, ""), expected, "{ip}");
+    }
 }
 
 #[test]
@@ -405,55 +400,35 @@ fn disambiguated_identity_rule_beats_the_host_rule() {
 }
 
 #[test]
-fn an_app_rule_covers_later_versions_of_the_same_install() {
-    let mut engine = RuleEngine::new();
-    let _ = engine.upsert_rule(app_rule(
-        1,
-        r"c:\users\me\appdata\local\githubdesktop\app-3.6.5\githubdesktop.exe",
-        Verdict::Block,
-    ));
-    assert_eq!(
-        engine.evaluate(
+fn only_blocks_follow_an_application_to_a_new_version() {
+    for (installed, updated, verdict, inherited) in [
+        (
+            r"c:\users\me\appdata\local\githubdesktop\app-3.6.5\githubdesktop.exe",
             r"c:\users\me\appdata\local\githubdesktop\app-3.6.6\githubdesktop.exe",
-            "",
-            "",
+            Verdict::Block,
+            Some(Verdict::Block),
         ),
-        Some(Verdict::Block)
-    );
-    // A copy outside the install root is still a different application.
-    assert_eq!(
-        engine.evaluate(r"c:\users\me\desktop\githubdesktop.exe", "", ""),
-        None
-    );
-}
-
-/// The regression this guards: an executable dropped into a new version folder
-/// of a user-writable install inherited the app's allow rule.
-#[test]
-fn a_family_allow_is_not_inherited_by_a_new_version() {
-    let mut engine = RuleEngine::new();
-    let _ = engine.upsert_rule(app_rule(
-        1,
-        r"c:\users\me\appdata\local\discord\app-1.0.9\discord.exe",
-        Verdict::Allow,
-    ));
-    assert_eq!(
-        engine.evaluate(
-            r"c:\users\me\appdata\local\discord\app-9.9.9\discord.exe",
-            "",
-            "",
-        ),
-        None
-    );
-    assert_eq!(
-        engine.evaluate(
+        (
             r"c:\users\me\appdata\local\discord\app-1.0.9\discord.exe",
-            "",
-            "",
+            r"c:\users\me\appdata\local\discord\app-9.9.9\discord.exe",
+            Verdict::Allow,
+            None,
         ),
-        Some(Verdict::Allow),
-        "the exact path keeps its rule"
-    );
+    ] {
+        let mut engine = RuleEngine::new();
+        let _ = engine.upsert_rule(app_rule(1, installed, verdict));
+        assert_eq!(
+            engine.evaluate(installed, "", ""),
+            Some(verdict),
+            "the exact path keeps its rule"
+        );
+        assert_eq!(engine.evaluate(updated, "", ""), inherited, "{updated}");
+        assert_eq!(
+            engine.evaluate(r"c:\users\me\desktop\githubdesktop.exe", "", ""),
+            None,
+            "a copy outside the install root is a different application"
+        );
+    }
 }
 
 #[test]
