@@ -469,22 +469,6 @@ impl crate::DnsHintSink for RecordingHints {
     fn record_resolution(&self, _query: &str, _answers: &[std::net::IpAddr]) {}
 }
 
-/// Waits until the attribution worker has recorded the hints queued so far.
-fn settle_hints(engine: &QueryEngine<AllowAll>) {
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let mut job: crate::owner_worker::OwnerJob = Box::new(move || {
-        let _ = done_tx.send(());
-    });
-    // A full queue hands the job back; the worker is draining it.
-    while let Err(refused) = engine.owner_worker.submit(job) {
-        job = refused;
-        std::thread::yield_now();
-    }
-    done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the attribution worker ran");
-}
-
 fn hint_context() -> DnsQueryContext {
     DnsQueryContext {
         client_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -530,7 +514,7 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
         &answer.serve_at(Instant::now()),
     );
     let after = unix_ms();
-    settle_hints(&engine);
+    engine.owner_worker.settle();
 
     assert_eq!(&*hints.0.lock(), &[(0, "hint.example".to_owned(), 1_000)]);
     let answered_at = hints.1.lock()[0];
@@ -619,7 +603,7 @@ fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
         "the hint waits for the attribution worker"
     );
 
-    while engine.owner_worker.submit(Box::new(|| {})).is_ok() {}
+    engine.owner_worker.fill_queue();
     // A refusal only describes that submission. Taking the next job
     // frees exactly one slot, even though that job is still blocked.
     first.send(()).unwrap();
@@ -635,7 +619,7 @@ fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
     );
 
     second.send(()).expect("the worker is waiting");
-    settle_hints(&engine);
+    engine.owner_worker.settle();
     let recorded = hints.0.lock();
     let domains: Vec<_> = recorded
         .iter()
@@ -684,7 +668,7 @@ async fn async_miss_credits_the_client_when_another_request_filled_the_cache() {
     let _ = engine
         .handle_parsed_miss(&request, Some(hint_context()), prepared, Instant::now())
         .await;
-    settle_hints(&engine);
+    engine.owner_worker.settle();
 
     assert_eq!(hints.0.lock().len(), 1);
 }

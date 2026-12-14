@@ -1,9 +1,7 @@
 //! Throttled logging when the DNS policy filter blocks a query.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::thread::JoinHandle;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use antiwire_policy::RecentLru;
@@ -14,11 +12,9 @@ use tracing::{info, warn};
 
 use super::response::BlockResponseMode;
 use super::sink::DnsBlockSink;
+use crate::bounded_worker::BoundedWorker;
 use crate::listener::Transport;
-use crate::port_mapper::{
-    Ownership, PromisedOwner, Purpose, QueryClient, ReplyPathOwner, deferred_query_owner,
-    recorded_owners_available, reply_path_query_owner,
-};
+use crate::port_mapper::{Ownership, PendingOwner, Purpose, QueryClient};
 use std::net::IpAddr;
 
 /// Optional per-query client metadata for block attribution.
@@ -32,118 +28,42 @@ pub(crate) struct DnsQueryContext {
 
 struct BlockSignalEvent {
     domain: String,
-    owner: BlockOwner,
+    owner: PendingOwner,
     timestamp: time::OffsetDateTime,
     blocklist_names: Vec<String>,
 }
 
-/// Owner of a blocked query's client socket.
-enum BlockOwner {
-    /// Resolved from the socket table before the block response was sent. A
-    /// later lookup misses the short-lived UDP socket that a blocked query
-    /// closes as soon as it receives the answer.
-    Resolved(Ownership),
-    /// Resolved from the socket table off the receive loop, before the block
-    /// response was sent, as `Resolved` is; the worker waits for it.
-    Promised(PromisedOwner, DnsQueryContext),
-    /// Resolved on the worker from the owner an event source recorded, which
-    /// outlives the socket (see `port_mapper::deferred_query_owner`), or from
-    /// a socket-table scan the reply path could not run itself.
-    Deferred(DnsQueryContext),
-}
-
-enum BlockSignalCommand {
-    Record(BlockSignalEvent),
-    /// Wake a worker parked in `recv()` so it observes `worker_stop`; unlike an
-    /// empty-domain event, it can never be mistaken for a real record.
-    Stop,
-}
-
 /// Rate-limits block log lines and dispatches persistence off the query hot path.
 pub(crate) struct BlockSignalLogger {
-    recent: Mutex<RecentBlockSignals>,
-    /// `None` without a sink, or when its worker could not be started.
-    event_tx: Option<SyncSender<BlockSignalCommand>>,
-    worker_stop: Arc<AtomicBool>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    recent: Mutex<RecentLru<String>>,
+    /// `None` without a sink.
+    worker: Option<BoundedWorker<BlockSignalEvent>>,
     dropped: AtomicU64,
-}
-
-struct RecentBlockSignals {
-    entries: RecentLru<String>,
-}
-
-impl RecentBlockSignals {
-    fn new(capacity: usize) -> Self {
-        Self {
-            entries: RecentLru::new(capacity),
-        }
-    }
-
-    fn should_signal(&mut self, domain: &str, now: Instant, throttle: Duration) -> bool {
-        // Borrowed probe: a throttled repeat of the same domain allocates
-        // nothing; the owned key is created only when it is admitted.
-        self.entries.should_admit_borrowed(domain, now, throttle)
-    }
 }
 
 impl BlockSignalLogger {
     #[must_use]
     pub(crate) fn new(sink: Option<Arc<dyn DnsBlockSink>>) -> Self {
-        let worker_stop = Arc::new(AtomicBool::new(false));
-        let (event_tx, worker) = sink.map_or((None, None), |worker_sink| {
-            let (event_tx, event_rx) = mpsc::sync_channel(DNS_BLOCK_SIGNAL_QUEUE_CAPACITY as usize);
-            let worker_stop = Arc::clone(&worker_stop);
-            match std::thread::Builder::new()
-                .name("antiwire-dns-block-signal".to_owned())
-                .spawn(move || {
-                    block_signal_worker(&event_rx, worker_sink.as_ref(), &worker_stop);
-                }) {
-                Ok(worker) => (Some(event_tx), Some(worker)),
-                Err(error) => {
-                    warn!(
-                        %error,
-                        "failed to start dns block attribution worker; blocked queries will not be recorded"
-                    );
-                    (None, None)
-                }
-            }
+        let worker = sink.map(|sink| {
+            BoundedWorker::new(
+                "antiwire-dns-block-signal",
+                DNS_BLOCK_SIGNAL_QUEUE_CAPACITY as usize,
+                move |event| record_blocked_query(sink.as_ref(), event),
+            )
         });
-
         Self {
-            recent: Mutex::new(RecentBlockSignals::new(
-                antiwire_tuning::RECENT_BLOCK_SIGNALS_CAP,
-            )),
-            event_tx,
-            worker_stop,
-            worker: Mutex::new(worker),
+            recent: Mutex::new(RecentLru::new(antiwire_tuning::RECENT_BLOCK_SIGNALS_CAP)),
+            worker,
             dropped: AtomicU64::new(0),
         }
     }
 
-    /// Stops the attribution worker and joins it.
-    ///
-    /// The worker checks the stop flag before each event, so this abandons
-    /// anything still queued rather than draining it. Blocks on the in-progress
-    /// event; call it from a blocking thread.
+    /// Stops the attribution worker, abandoning anything still queued, and
+    /// joins it. Blocks on the in-progress event; call it from a blocking
+    /// thread.
     pub(crate) fn shutdown(&self) {
-        let Some(worker) = self.worker.lock().take() else {
-            return;
-        };
-        self.worker_stop.store(true, Ordering::Release);
-        // The sender stays alive until `Drop`, so wake a worker parked in
-        // `recv()`; it discards the command after re-checking the flag.
-        if let Some(tx) = &self.event_tx
-            && let Err(error) = tx.try_send(BlockSignalCommand::Stop)
-        {
-            // A full queue means the worker is mid-event and will observe
-            // the stop flag next; only a disconnected worker is a fault.
-            if !matches!(error, TrySendError::Full(_)) {
-                warn!(%error, "dns block attribution worker stopped before shutdown");
-            }
-        }
-        if let Err(error) = worker.join() {
-            warn!(?error, "dns block attribution worker panicked");
+        if let Some(worker) = &self.worker {
+            worker.shutdown();
         }
     }
 
@@ -166,7 +86,7 @@ impl BlockSignalLogger {
         // Throttling logs by domain before attribution suppressed other applications
         // requests for that same domain. Separate log throttling from per-caller persistence.
         let should_log = self.should_signal(domain);
-        let has_sink = self.event_tx.is_some();
+        let has_sink = self.worker.is_some();
         if !should_log && !has_sink {
             return;
         }
@@ -200,55 +120,31 @@ impl BlockSignalLogger {
             }
         }
 
-        if !has_sink {
+        let Some(worker) = &self.worker else {
             return;
-        }
-
+        };
         // Without recorded owners, resolve while the client is still waiting
         // for this response. The socket is gone once the block answer is
         // delivered, and a lookup on the worker then records Unknown (No Owner).
         // A lookup that has to scan the socket table still runs before the
         // answer goes out, but off the UDP receive loop (see
-        // `port_mapper::Scans`). One whose scan is not due yet is the
-        // exception: the worker scans when it is, racing the client's close,
-        // rather than stall every other query behind it.
-        let owner = match client {
-            Some(client) if recorded_owners_available() => BlockOwner::Deferred(client.context),
-            Some(client) => match reply_path_query_owner(client, Purpose::BlockedQuery) {
-                ReplyPathOwner::Known(owner) => BlockOwner::Resolved(owner),
-                ReplyPathOwner::Promised(owner) => BlockOwner::Promised(owner, client.context),
-                ReplyPathOwner::Busy => BlockOwner::Deferred(client.context),
-            },
-            None => BlockOwner::Resolved(Ownership::NotFound),
+        // `port_mapper::Scans`).
+        let owner = client.map_or(PendingOwner::Resolved(Ownership::NotFound), |client| {
+            PendingOwner::of(client, Purpose::BlockedQuery)
+        });
+        let event = BlockSignalEvent {
+            domain: domain.to_owned(),
+            owner,
+            timestamp: time::OffsetDateTime::now_utc(),
+            blocklist_names,
         };
-        let timestamp = time::OffsetDateTime::now_utc();
-
-        if let Some(tx) = &self.event_tx {
-            match tx.try_send(BlockSignalCommand::Record(BlockSignalEvent {
-                domain: domain.to_owned(),
-                owner,
-                timestamp,
-                blocklist_names,
-            })) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => {
-                    let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                    if dropped.is_power_of_two() {
-                        warn!(
-                            domain,
-                            dropped, "dns block attribution queue full; dropping events"
-                        );
-                    }
-                }
-                Err(TrySendError::Disconnected(_)) => {
-                    let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                    if dropped.is_power_of_two() {
-                        warn!(
-                            domain,
-                            dropped, "dns block attribution worker stopped; dropping events"
-                        );
-                    }
-                }
+        if worker.submit(event).is_err() {
+            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            if dropped.is_power_of_two() {
+                warn!(
+                    domain,
+                    dropped, "dns block attribution queue full; dropping events"
+                );
             }
         }
     }
@@ -256,72 +152,34 @@ impl BlockSignalLogger {
     fn should_signal(&self, domain: &str) -> bool {
         let throttle = Duration::from_millis(BLOCK_SIGNAL_THROTTLE_MS as u64);
         let now = Instant::now();
-        self.recent.lock().should_signal(domain, now, throttle)
+        // Borrowed probe: a throttled repeat of the same domain allocates
+        // nothing; the owned key is created only when it is admitted.
+        self.recent
+            .lock()
+            .should_admit_borrowed(domain, now, throttle)
     }
 }
 
-impl Drop for BlockSignalLogger {
-    fn drop(&mut self) {
-        // Ordered teardown goes through `shutdown`; this only has to make sure
-        // the worker is not leaked. The logger is shared by `Arc` with every
-        // in-flight fetch future, so the last holder may be a cancelled
-        // request dropping on a runtime thread — never park that thread on the
-        // join. Off the runtime, joining inline is the useful behaviour.
-        self.worker_stop.store(true, Ordering::Release);
-        self.event_tx.take();
-        let Some(worker) = self.worker.lock().take() else {
-            return;
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn_blocking(move || {
-                    if let Err(error) = worker.join() {
-                        warn!(?error, "dns block attribution worker panicked");
-                    }
-                });
-            }
-            Err(_) => {
-                if let Err(error) = worker.join() {
-                    warn!(?error, "dns block attribution worker panicked");
-                }
-            }
-        }
-    }
-}
-
-fn block_signal_worker(
-    rx: &mpsc::Receiver<BlockSignalCommand>,
-    sink: &dyn DnsBlockSink,
-    stop: &AtomicBool,
-) {
-    while let Ok(command) = rx.recv() {
-        let BlockSignalCommand::Record(event) = command else {
-            return;
-        };
-        // Re-check after waking: `shutdown` may have parked the stop command
-        // behind records that must not reach the sink.
-        if stop.load(Ordering::Acquire) {
-            return;
-        }
-        let ownership = match event.owner {
-            BlockOwner::Resolved(ownership) => ownership,
-            BlockOwner::Promised(owner, context) => owner
-                .wait(&context)
-                .unwrap_or_else(|| deferred_query_owner(&context, Purpose::BlockedQuery)),
-            BlockOwner::Deferred(context) => deferred_query_owner(&context, Purpose::BlockedQuery),
-        };
-        sink.record_blocked_query(
-            &event.domain,
-            ownership,
-            &event.blocklist_names,
-            event.timestamp,
-        );
-    }
+fn record_blocked_query(sink: &dyn DnsBlockSink, event: BlockSignalEvent) {
+    sink.record_blocked_query(
+        &event.domain,
+        event.owner.resolve(Purpose::BlockedQuery),
+        &event.blocklist_names,
+        event.timestamp,
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn settle(logger: &BlockSignalLogger) {
+        logger
+            .worker
+            .as_ref()
+            .expect("a sink starts a worker")
+            .settle();
+    }
 
     #[derive(Default)]
     struct OwnershipSink {
@@ -348,18 +206,15 @@ mod tests {
     #[test]
     fn worker_keeps_the_owner_captured_before_the_socket_closes() {
         let sink = OwnershipSink::default();
-        let (tx, rx) = mpsc::sync_channel(1);
-        let stop = AtomicBool::new(false);
-        tx.send(BlockSignalCommand::Record(BlockSignalEvent {
-            domain: "blocked.example".to_owned(),
-            owner: BlockOwner::Resolved(Ownership::Resolved(4242)),
-            timestamp: time::OffsetDateTime::now_utc(),
-            blocklist_names: Vec::new(),
-        }))
-        .expect("queue the captured owner");
-        drop(tx);
-
-        block_signal_worker(&rx, &sink, &stop);
+        record_blocked_query(
+            &sink,
+            BlockSignalEvent {
+                domain: "blocked.example".to_owned(),
+                owner: PendingOwner::Resolved(Ownership::Resolved(4242)),
+                timestamp: time::OffsetDateTime::now_utc(),
+                blocklist_names: Vec::new(),
+            },
+        );
 
         assert_eq!(*sink.ownership.lock(), Some(Ownership::Resolved(4242)));
     }
@@ -389,10 +244,7 @@ mod tests {
         drop(socket);
         // `shutdown` discards records the worker has not picked up yet, so
         // wait for delivery first; the owner was captured before the drop.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while sink.ownership.lock().is_none() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        settle(&logger);
         logger.shutdown();
 
         assert_eq!(
@@ -413,31 +265,12 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shutdown_joins_the_worker_and_the_wake_up_never_reaches_the_sink() {
-        let sink = Arc::new(CountingSink::default());
-        let logger = BlockSignalLogger::new(Some(Arc::clone(&sink) as Arc<dyn DnsBlockSink>));
-        assert!(logger.worker.lock().is_some(), "worker starts with a sink");
-
-        // Worker is parked in `recv()` with nothing queued.
-        logger.shutdown();
-        assert!(logger.worker.lock().is_none(), "shutdown joins the worker");
-        assert_eq!(
-            sink.recorded.load(Ordering::Relaxed),
-            0,
-            "the wake-up event is discarded, not recorded"
-        );
-
-        // Idempotent, and the final drop has nothing left to join.
-        logger.shutdown();
-        drop(logger);
-    }
-
     #[tokio::test]
     async fn dropping_on_a_runtime_thread_releases_the_worker() {
         let sink = Arc::new(CountingSink::default());
         let logger = BlockSignalLogger::new(Some(sink as Arc<dyn DnsBlockSink>));
-        // Runs the detached-join branch; must neither panic nor deadlock.
+        settle(&logger);
+        // Must neither panic nor park the runtime thread on a join.
         drop(logger);
         tokio::task::yield_now().await;
     }
@@ -482,22 +315,6 @@ mod tests {
     }
 
     #[test]
-    fn recent_block_signals_remain_hard_bounded() {
-        let mut recent = RecentBlockSignals::new(2);
-        let now = Instant::now();
-        let throttle = Duration::from_secs(30);
-
-        assert!(recent.should_signal("one.example", now, throttle));
-        assert!(recent.should_signal("two.example", now, throttle));
-        assert!(recent.should_signal("three.example", now, throttle));
-
-        // Capacity two evicts the oldest entry, while the newest remains
-        // throttled.
-        assert!(recent.should_signal("one.example", now, throttle));
-        assert!(!recent.should_signal("three.example", now, throttle));
-    }
-
-    #[test]
     fn forwards_to_sink_even_when_log_is_throttled() {
         let sink = Arc::new(CountingSink::default());
         let logger = BlockSignalLogger::new(Some(Arc::clone(&sink) as Arc<dyn DnsBlockSink>));
@@ -519,7 +336,7 @@ mod tests {
             || vec!["catalog-one".to_owned()],
         );
 
-        std::thread::sleep(Duration::from_millis(50));
+        settle(&logger);
         assert_eq!(sink.recorded.load(Ordering::Relaxed), 2);
     }
 }

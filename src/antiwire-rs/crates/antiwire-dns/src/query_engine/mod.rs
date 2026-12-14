@@ -73,7 +73,7 @@ pub(crate) struct QueryEngine<P> {
     /// Doubly wrapped: arc-swap holds only sized values.
     hint_sink: ArcSwapOption<Arc<dyn crate::DnsHintSink>>,
     /// Finishes hint attribution off the reply path; see `note_client_hint`.
-    owner_worker: crate::owner_worker::OwnerWorker,
+    owner_worker: crate::bounded_worker::BoundedWorker<hints::HintJob>,
     prefetch_tasks: TaskTracker,
     prefetch_cancel: CancellationToken,
     fail_fast_replies: FailFastBudget,
@@ -135,7 +135,7 @@ where
             block_signals: Arc::new(BlockSignalLogger::new(block_sink)),
             fail_fast_replies: FailFastBudget::new(),
             hint_sink: ArcSwapOption::empty(),
-            owner_worker: crate::owner_worker::OwnerWorker::default(),
+            owner_worker: hints::HintJob::worker(),
             prefetch_tasks: TaskTracker::new(),
             prefetch_cancel: CancellationToken::new(),
             upstream_config_warnings,

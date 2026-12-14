@@ -232,6 +232,52 @@ impl PromisedOwner {
     }
 }
 
+/// The owner of a query's client socket as far as the reply path found it,
+/// finished off the reply path with [`Self::resolve`].
+pub(crate) enum PendingOwner {
+    /// Resolved from the socket table before the response was sent. A later
+    /// lookup misses the short-lived UDP socket that a client closes as soon
+    /// as it has its answer.
+    Resolved(Ownership),
+    /// Resolved from the socket table off the receive loop, before the
+    /// response was sent, as `Resolved` is; finishing it waits for it.
+    Promised(PromisedOwner, DnsQueryContext),
+    /// Resolved later from the owner an event source recorded, which outlives
+    /// the socket (see [`deferred_query_owner`]), or from a socket-table scan
+    /// the reply path could not run itself.
+    Deferred(DnsQueryContext),
+}
+
+impl PendingOwner {
+    /// Takes what the reply path can learn of `client`'s owner while the
+    /// client still waits for its response. With recorded owners there is
+    /// nothing to take now. A scan that is not due yet is left for later,
+    /// racing the client's close, rather than stall every other query.
+    pub(crate) fn of(client: QueryClient<'_>, purpose: Purpose) -> Self {
+        let context = client.context;
+        if recorded_owners_available() {
+            return Self::Deferred(context);
+        }
+        match reply_path_query_owner(client, purpose) {
+            ReplyPathOwner::Known(owner) => Self::Resolved(owner),
+            ReplyPathOwner::Promised(owner) => Self::Promised(owner, context),
+            ReplyPathOwner::Busy => Self::Deferred(context),
+        }
+    }
+
+    /// Finishes the lookup. May wait for the event source or scan the socket
+    /// table; call it off the reply path.
+    pub(crate) fn resolve(self, purpose: Purpose) -> Ownership {
+        match self {
+            Self::Resolved(owner) => owner,
+            Self::Promised(owner, context) => owner
+                .wait(&context)
+                .unwrap_or_else(|| deferred_query_owner(&context, purpose)),
+            Self::Deferred(context) => deferred_query_owner(&context, purpose),
+        }
+    }
+}
+
 /// Owner lookups a receive loop hands off while it answers one query, to run
 /// before that query's reply is sent, on a thread that may block (see
 /// [`Self::run`]). They have to see the client's socket, and the client closes
@@ -688,7 +734,7 @@ mod refine_tests {
             transport: crate::listener::Transport::Udp,
             received_at,
         };
-        let worker = crate::owner_worker::OwnerWorker::default();
+        let worker = crate::bounded_worker::BoundedWorker::for_closures(JOBS);
         let done = Arc::new(AtomicUsize::new(0));
         let started = std::time::Instant::now();
         for _ in 0..JOBS {
