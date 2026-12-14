@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use antiwire_downloader::{DownloadClient, DownloadConfig, DownloadError};
 use data_encoding::HEXLOWER;
+use futures_util::future::join_all;
 use parking_lot::Mutex;
 use semver::Version;
 use sha2::{Digest, Sha256};
@@ -56,6 +57,11 @@ const SWAP_FINISH_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
 /// Largest manifest or signature the daemon will read.
 const MANIFEST_MAX_BYTES: u64 = 64 * 1024;
+
+/// Held across each read-modify-write of the install state by this daemon, so
+/// two writers cannot both load the old state and the later store drop the
+/// earlier change. Never taken while holding a service's `inner` lock.
+static INSTALL_STATE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Whether this daemon can update itself, decided once at start-up.
 #[derive(Debug, Clone)]
@@ -220,6 +226,9 @@ pub struct UpdateService {
     /// Held for the whole of a check, so a manual check and the timer never
     /// run at once and a second click waits for the first result.
     check_lock: tokio::sync::Mutex<()>,
+    /// Cancelled when the daemon shuts down, which stops an install in
+    /// progress. Follows the token given to [`Self::spawn_checker`].
+    stopping: CancellationToken,
 }
 
 /// A verified release newer than the running version, from whichever
@@ -340,14 +349,22 @@ impl UpdateService {
             channel,
             inner: Mutex::new(inner),
             check_lock: tokio::sync::Mutex::new(()),
+            stopping: CancellationToken::new(),
         })
     }
 
     /// Starts the periodic manifest check. The first check runs shortly after
-    /// start-up; the task ends when `shutdown` is cancelled.
+    /// start-up; the task ends when `shutdown` is cancelled, and stops any
+    /// install in progress.
     pub fn spawn_checker(self: &Arc<Self>, shutdown: CancellationToken) {
         let service = Arc::clone(self);
-        tokio::spawn(async move { service.run_checks(shutdown).await });
+        tokio::spawn(async move {
+            tokio::select! {
+                () = service.run_checks() => shutdown.cancelled().await,
+                () = shutdown.cancelled() => {}
+            }
+            service.stopping.cancel();
+        });
     }
 
     /// The current status. Never blocks on the network.
@@ -470,12 +487,6 @@ impl UpdateService {
             release
         };
 
-        if let Err(error) = update_install_state(&paths.install_state(), |state| {
-            state.last_error = None;
-        }) {
-            self.inner.lock().installing = false;
-            return Err(error);
-        }
         self.inner.lock().last_error = None;
 
         let service = Arc::clone(self);
@@ -534,20 +545,16 @@ impl UpdateService {
         }
     }
 
-    async fn run_checks(&self, shutdown: CancellationToken) {
+    /// Checks the feeds on a timer until dropped. Returns at once when no feed
+    /// is known.
+    async fn run_checks(&self) {
         let Some(trust) = self.trust().cloned() else {
             return;
         };
         let mut delay = FIRST_CHECK_DELAY;
         loop {
-            tokio::select! {
-                () = tokio::time::sleep(delay) => {}
-                () = shutdown.cancelled() => return,
-            }
-            tokio::select! {
-                () = self.check_locked(&trust) => {}
-                () = shutdown.cancelled() => return,
-            }
+            tokio::time::sleep(delay).await;
+            self.check_locked(&trust).await;
             delay = CHECK_INTERVAL;
         }
     }
@@ -563,15 +570,19 @@ impl UpdateService {
         let channel = (self.channel)();
         let platform = manifest::current_platform();
         let running = product_version();
-        let mut results = Vec::new();
-        for feed in channel.feeds() {
-            let result = self.check_feed(trust, feed, &platform, &running).await;
-            if let Err(error) = &result {
-                warn!(%feed, error = %error, "update feed could not be read");
+        let results = join_all(channel.feeds().map(|feed| {
+            let (platform, running) = (&platform, &running);
+            async move {
+                let result = self.check_feed(trust, feed, platform, running).await;
+                if let Err(error) = &result {
+                    warn!(%feed, error = %error, "update feed could not be read");
+                }
+                (feed, result)
             }
-            results.push((feed, result));
-        }
-        self.record_check(channel, combine_feeds(channel, results));
+        }))
+        .await;
+        self.keep_check(channel, combine_feeds(channel, results))
+            .await;
     }
 
     /// Keeps what a check of `channel` found.
@@ -580,35 +591,47 @@ impl UpdateService {
     /// nothing to retry, because the release was withdrawn or the user moved to
     /// a channel with nothing newer, drops the failure, from the install state
     /// too, so it does not come back at the next start.
-    fn record_check(&self, channel: Channel, outcome: FeedOutcome) {
+    async fn keep_check(&self, channel: Channel, outcome: FeedOutcome) {
+        let Some(dropped) = self.record_check(channel, outcome) else {
+            return;
+        };
+        let (UpdateSupport::Supported { paths, .. } | UpdateSupport::Package { paths, .. }) =
+            &self.support
+        else {
+            return;
+        };
+        let path = paths.install_state();
+        let cleared = off_runtime(path.clone(), move || {
+            update_install_state(&path, |state| {
+                // A failure recorded since is a new one, and stays.
+                if state.last_error.as_ref() == Some(&dropped) {
+                    state.last_error = None;
+                }
+            })
+        })
+        .await;
+        if let Err(error) = cleared {
+            warn!(error = %error, "the install failure could not be cleared");
+        }
+    }
+
+    /// Records the check in memory. Returns the failure it dropped, which the
+    /// caller removes from the install state.
+    fn record_check(&self, channel: Channel, outcome: FeedOutcome) -> Option<String> {
         let mut inner = self.inner.lock();
         inner.last_checked = Some(SystemTime::now());
         inner.check_error = outcome.error;
         inner.last_check_channel = Some(channel);
         if !outcome.read {
-            return;
+            return None;
         }
         inner.checked = true;
         inner.checked_channel = Some(channel);
         inner.available = outcome.offered;
-        if inner.available.is_some()
-            || inner.last_error.is_none()
-            || inner.installing
-            || self.swap_in_flight(&mut inner)
-        {
-            return;
+        if inner.available.is_some() || inner.installing || self.swap_in_flight(&mut inner) {
+            return None;
         }
-        inner.last_error = None;
-        if let UpdateSupport::Supported { paths, .. } | UpdateSupport::Package { paths, .. } =
-            &self.support
-        {
-            // Under the lock, so no install request can start until it is written.
-            if let Err(error) = update_install_state(&paths.install_state(), |state| {
-                state.last_error = None;
-            }) {
-                warn!(error = %error, "the install failure could not be cleared");
-            }
-        }
+        inner.last_error.take()
     }
 
     /// The release `feed` offers this daemon, if any.
@@ -636,20 +659,7 @@ impl UpdateService {
 
     /// The manifest at `url`, checked against its signature.
     async fn fetch_manifest(&self, trust: &Trust, url: &str) -> Result<Manifest, UpdateError> {
-        let config = DownloadConfig {
-            max_bytes: MANIFEST_MAX_BYTES,
-            ..DownloadConfig::default()
-        };
-        let bytes = self
-            .download
-            .fetch_bytes(url, &config)
-            .await
-            .map_err(manifest_download_error)?;
-        let signature = self
-            .download
-            .fetch_bytes(&Trust::signature_url(url), &config)
-            .await
-            .map_err(manifest_download_error)?;
+        let (bytes, signature) = self.fetch_signed(url).await?;
         manifest::verify(&bytes, &signature, &trust.public_key)
     }
 
@@ -659,58 +669,102 @@ impl UpdateService {
         trust: &Trust,
         url: &str,
     ) -> Result<PackageManifest, UpdateError> {
+        let (bytes, signature) = self.fetch_signed(url).await?;
+        package::verify(&bytes, &signature, &trust.public_key)
+    }
+
+    /// The file at `url` and its signature, fetched together.
+    async fn fetch_signed(&self, url: &str) -> Result<(Vec<u8>, Vec<u8>), UpdateError> {
         let config = DownloadConfig {
             max_bytes: MANIFEST_MAX_BYTES,
             ..DownloadConfig::default()
         };
-        let bytes = self
-            .download
-            .fetch_bytes(url, &config)
-            .await
-            .map_err(manifest_download_error)?;
-        let signature = self
-            .download
-            .fetch_bytes(&Trust::signature_url(url), &config)
-            .await
-            .map_err(manifest_download_error)?;
-        package::verify(&bytes, &signature, &trust.public_key)
+        let signature_url = Trust::signature_url(url);
+        tokio::try_join!(
+            self.download.fetch_bytes(url, &config),
+            self.download.fetch_bytes(&signature_url, &config),
+        )
+        .map_err(manifest_download_error)
     }
 
+    /// Installs `release` and waits for the helper to take over. Stops, leaving
+    /// what it downloaded for the next attempt to remove, when the daemon
+    /// shuts down.
     async fn run_install(self: Arc<Self>, paths: UpdatePaths, trust: Trust, release: Release) {
         let version = release.version().clone();
-        let installed = match (&release, &self.support) {
-            (Release::Tree(manifest), UpdateSupport::Supported { .. }) => {
-                self.install(&paths, &trust, manifest).await
+        let installed = tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => {
+                info!(version = %version, "update install stopped by shutdown");
+                return;
             }
-            (Release::Package(manifest), UpdateSupport::Package { format, .. }) => {
-                self.install_package(&paths, &trust, manifest, *format)
-                    .await
-            }
-            _ => Err(UpdateError::BadManifest(
-                "the release does not match how Antiwire was installed".to_owned(),
-            )),
+            installed = self.install_release(&paths, &trust, &release) => installed,
         };
         match installed {
             Ok(()) => {
                 info!(version = %version, "update handed to the apply helper");
                 // The helper stops this daemon within its stop budget. Still
                 // being alive well after that means it never took over.
-                tokio::time::sleep(HANDOFF_TIMEOUT).await;
-                self.reconcile_after_handoff(&paths);
+                tokio::select! {
+                    () = tokio::time::sleep(HANDOFF_TIMEOUT) => {}
+                    () = self.stopping.cancelled() => return,
+                }
+                let service = Arc::clone(&self);
+                let reconciled =
+                    tokio::task::spawn_blocking(move || service.reconcile_after_handoff(&paths))
+                        .await;
+                if let Err(error) = reconciled {
+                    warn!(error = %error, "the update handoff could not be checked");
+                    self.inner.lock().installing = false;
+                }
             }
             Err(error) => {
                 warn!(version = %version, error = %error, "update install failed");
                 // The helper did not start, so nothing reads the download. A
                 // verified copy is as large as the release, and only a later
                 // successful update would otherwise remove it.
-                for download in [paths.incoming(&version), paths.verified(&version)] {
-                    if let Err(cleanup) = remove_dir_if_present(&download) {
-                        warn!(error = %cleanup, "the failed update's download could not be removed");
+                let downloads = [paths.incoming(&version), paths.verified(&version)];
+                let removed = off_runtime(paths.incoming(&version), move || {
+                    for download in downloads {
+                        if let Err(cleanup) = remove_dir_if_present(&download) {
+                            warn!(error = %cleanup, "the failed update's download could not be removed");
+                        }
                     }
+                    Ok(())
+                })
+                .await;
+                if let Err(error) = removed {
+                    warn!(error = %error, "the failed update's download cleanup did not finish");
                 }
-                self.record_failure(&paths, &error);
+                self.record_failure(&paths, &error).await;
                 self.inner.lock().installing = false;
             }
+        }
+    }
+
+    /// Clears the last failure from the install state, then downloads,
+    /// verifies and stages `release` and starts the helper.
+    async fn install_release(
+        &self,
+        paths: &UpdatePaths,
+        trust: &Trust,
+        release: &Release,
+    ) -> Result<(), UpdateError> {
+        let path = paths.install_state();
+        off_runtime(path.clone(), move || {
+            update_install_state(&path, |state| state.last_error = None)
+        })
+        .await?;
+        match (release, &self.support) {
+            (Release::Tree(manifest), UpdateSupport::Supported { .. }) => {
+                self.install(paths, trust, manifest).await
+            }
+            (Release::Package(manifest), UpdateSupport::Package { format, .. }) => {
+                self.install_package(paths, trust, manifest, *format).await
+            }
+            _ => Err(UpdateError::BadManifest(
+                "the release does not match how Antiwire was installed".to_owned(),
+            )),
         }
     }
 
@@ -723,7 +777,7 @@ impl UpdateService {
         let version = &manifest.version;
         let files = manifest.files_for(&manifest::current_platform())?;
         let incoming = paths.incoming(version);
-        remove_dir_if_present(&incoming)?;
+        empty_dir(incoming.clone()).await?;
         self.download_asset(trust, version, files.daemon.into(), &incoming)
             .await?;
         self.download_asset(trust, version, files.client.into(), &incoming)
@@ -753,16 +807,9 @@ impl UpdateService {
         let platform = manifest::current_platform();
         let package = manifest.package_for(&platform, format)?;
         let incoming = paths.incoming(version);
-        remove_dir_if_present(&incoming)?;
-        std::fs::create_dir_all(&incoming)
-            .map_err(|error| UpdateError::io("create", &incoming, error))?;
+        empty_dir(incoming.clone()).await?;
         self.download_asset(trust, version, package.into(), &incoming)
             .await?;
-        InstalledPackage {
-            version: version.clone(),
-            file: package.clone(),
-        }
-        .store(&incoming)?;
 
         // Without it a failed install cannot go back, but the user asked for the
         // update and the new package is verified, so the install goes ahead.
@@ -777,18 +824,23 @@ impl UpdateService {
                 None
             }
         };
-        PackagePlan {
+        let installed = InstalledPackage {
+            version: version.clone(),
+            file: package.clone(),
+        };
+        let plan = PackagePlan {
             format,
             package: package.name.clone(),
             rollback,
-        }
-        .store(&incoming)?;
+        };
 
         let verified = paths.verified(version);
         let paths = paths.clone();
         let version = version.clone();
         let launcher = Arc::clone(&self.launcher);
         off_runtime(verified.clone(), move || {
+            installed.store(&incoming)?;
+            plan.store(&incoming)?;
             replace_dir(&incoming, &verified)?;
             stage_package_and_launch(&paths, &version, launcher.as_ref())
         })
@@ -890,7 +942,8 @@ impl UpdateService {
                 other => UpdateError::Download(other.to_string()),
             })?;
 
-        let actual = std::fs::metadata(&destination)
+        let actual = tokio::fs::metadata(&destination)
+            .await
             .map_err(|error| UpdateError::io("read", &destination, error))?
             .len();
         if actual != file.size {
@@ -910,9 +963,27 @@ impl UpdateService {
     /// recovery helper, which leaves it alone while the helper still holds its
     /// lock, and this daemon follows the swap as it would one it started
     /// during.
+    ///
+    /// Reads and writes files and may start a process, so it runs off the
+    /// async workers.
     fn reconcile_after_handoff(&self, paths: &UpdatePaths) {
         let path = paths.install_state();
-        let mut state = match InstallState::load(&path) {
+        let state = {
+            let _writing = INSTALL_STATE_LOCK.lock();
+            InstallState::load(&path).map(|mut state| {
+                if !state.swapping() && state.pending.take().is_some() {
+                    state.last_error = Some(
+                        "the update helper did not start the install; press Install to try again"
+                            .to_owned(),
+                    );
+                    if let Err(error) = state.store(&path) {
+                        warn!(error = %error, "install state could not be cleared");
+                    }
+                }
+                state
+            })
+        };
+        let state = match state {
             Ok(state) => state,
             Err(error) => {
                 warn!(error = %error, "install state could not be read");
@@ -929,26 +1000,20 @@ impl UpdateService {
             inner.installing = false;
             return;
         }
-        if state.pending.take().is_some() {
-            state.last_error = Some(
-                "the update helper did not start the install; press Install to try again"
-                    .to_owned(),
-            );
-            if let Err(error) = state.store(&path) {
-                warn!(error = %error, "install state could not be cleared");
-            }
-        }
         let mut inner = self.inner.lock();
-        inner.last_error.clone_from(&state.last_error);
+        inner.last_error = state.last_error;
         inner.installing = false;
     }
 
-    fn record_failure(&self, paths: &UpdatePaths, error: &UpdateError) {
+    async fn record_failure(&self, paths: &UpdatePaths, error: &UpdateError) {
         let message = error.to_string();
         self.inner.lock().last_error = Some(message.clone());
-        if let Err(write) = update_install_state(&paths.install_state(), |state| {
-            state.last_error = Some(message);
-        }) {
+        let path = paths.install_state();
+        let recorded = off_runtime(path.clone(), move || {
+            update_install_state(&path, |state| state.last_error = Some(message))
+        })
+        .await;
+        if let Err(write) = recorded {
             warn!(error = %write, "install failure could not be recorded");
         }
     }
@@ -1143,6 +1208,7 @@ pub fn recover_interrupted_install(data_dir: &Path, launcher: &dyn HelperLaunche
 /// was handed to the recovery helper by [`recover_interrupted_install`].
 fn recover_install_state(paths: &UpdatePaths, inner: &mut Inner) {
     let path = paths.install_state();
+    let _writing = INSTALL_STATE_LOCK.lock();
     let mut state = match InstallState::load(&path) {
         Ok(state) => state,
         Err(error) => {
@@ -1442,9 +1508,19 @@ fn update_install_state(
     path: &Path,
     change: impl FnOnce(&mut InstallState),
 ) -> Result<(), UpdateError> {
+    let _writing = INSTALL_STATE_LOCK.lock();
     let mut state = InstallState::load(path)?;
     change(&mut state);
     state.store(path)
+}
+
+/// Removes whatever an earlier attempt left in `dir` and creates it empty.
+async fn empty_dir(dir: PathBuf) -> Result<(), UpdateError> {
+    off_runtime(dir.clone(), move || {
+        remove_dir_if_present(&dir)?;
+        std::fs::create_dir_all(&dir).map_err(|error| UpdateError::io("create", &dir, error))
+    })
+    .await
 }
 
 fn replace_dir(from: &Path, to: &Path) -> Result<(), UpdateError> {
@@ -2145,18 +2221,20 @@ mod tests {
 
     /// The release that failed was withdrawn, or the user moved to a channel
     /// with nothing newer: there is nothing left to retry.
-    #[test]
-    fn a_check_with_nothing_to_retry_drops_the_failure() {
+    #[tokio::test]
+    async fn a_check_with_nothing_to_retry_drops_the_failure() {
         let (_dir, paths, service) = after_a_failed_install();
 
-        service.record_check(
-            Channel::Stable,
-            FeedOutcome {
-                read: true,
-                offered: None,
-                error: None,
-            },
-        );
+        service
+            .keep_check(
+                Channel::Stable,
+                FeedOutcome {
+                    read: true,
+                    offered: None,
+                    error: None,
+                },
+            )
+            .await;
 
         assert_eq!(service.status().state, UpdateState::UpToDate);
         let state = InstallState::load(&paths.install_state()).expect("state");
@@ -2166,29 +2244,33 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_failure_stays_while_a_release_can_be_retried_or_the_feed_is_unread() {
+    #[tokio::test]
+    async fn a_failure_stays_while_a_release_can_be_retried_or_the_feed_is_unread() {
         let (_dir, paths, service) = after_a_failed_install();
 
-        service.record_check(
-            Channel::Stable,
-            FeedOutcome {
-                read: false,
-                offered: None,
-                error: Some("offline".to_owned()),
-            },
-        );
+        service
+            .keep_check(
+                Channel::Stable,
+                FeedOutcome {
+                    read: false,
+                    offered: None,
+                    error: Some("offline".to_owned()),
+                },
+            )
+            .await;
         assert_eq!(service.status().state, UpdateState::Failed);
 
         let release = manifest_for(&Version::new(0, 3, 0), b"daemon", b"client");
-        service.record_check(
-            Channel::Stable,
-            FeedOutcome {
-                read: true,
-                offered: Some(Release::Tree(release)),
-                error: None,
-            },
-        );
+        service
+            .keep_check(
+                Channel::Stable,
+                FeedOutcome {
+                    read: true,
+                    offered: Some(Release::Tree(release)),
+                    error: None,
+                },
+            )
+            .await;
         let status = service.status();
         assert_eq!(status.state, UpdateState::Failed);
         assert_eq!(status.detail, "the new daemon exited");
@@ -2451,6 +2533,28 @@ mod tests {
         assert!(!verified.exists());
         assert!(!paths.incoming(&version).exists());
         assert_eq!(service.status().state, UpdateState::Failed);
+    }
+
+    /// An install stopped by shutdown is not recorded as a failure.
+    #[tokio::test]
+    async fn shutdown_stops_an_install_without_a_failure() {
+        let (_dir, paths) = temp_paths();
+        let service = UpdateService::new(supported(&paths), Arc::new(RecordingLauncher::default()));
+        service.inner.lock().installing = true;
+        service.stopping.cancel();
+        let release = Release::Tree(Manifest {
+            version: Version::new(0, 3, 0),
+            notes: String::new(),
+            files: Vec::new(),
+        });
+
+        Arc::clone(&service)
+            .run_install(paths.clone(), test_trust(), release)
+            .await;
+
+        let state = InstallState::load(&paths.install_state()).expect("state");
+        assert_eq!(state.last_error, None);
+        assert_eq!(service.status().state, UpdateState::Installing);
     }
 
     #[tokio::test]
