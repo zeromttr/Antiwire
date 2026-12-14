@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-use super::{DaemonService, POLL_INTERVAL};
+use super::{DaemonService, confirm_settled, poll_until};
 use crate::UpdateError;
 use antiwire_system_program::require_system_program;
 
@@ -74,18 +74,16 @@ impl DaemonService for SystemdDaemonService {
         if !output.status.success() {
             return Err(command_error("stop the daemon unit", &output));
         }
-        loop {
-            if Self::status()?.stopped() {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err(UpdateError::Service(format!(
+        poll_until(
+            deadline,
+            || Ok(Self::status()?.stopped().then_some(())),
+            || {
+                UpdateError::Service(format!(
                     "{UNIT} did not stop within {} seconds",
                     timeout.as_secs()
-                )));
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
+                ))
+            },
+        )
     }
 
     fn set_image(&self, _daemon_exe: &Path, _data_dir: &Path) -> Result<(), UpdateError> {
@@ -131,30 +129,15 @@ impl DaemonService for SystemdDaemonService {
             )));
         }
 
-        let deadline = Instant::now() + start_timeout;
-        let pid = loop {
-            if let Some(pid) = Self::status()?.running() {
-                break pid;
-            }
-            if Instant::now() >= deadline {
-                return Err(UpdateError::Unhealthy(format!(
-                    "the daemon did not start within {} seconds",
-                    start_timeout.as_secs()
-                )));
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        };
-
-        // `Restart=on-failure` brings a crashed daemon back with a new pid, so
-        // health is the same process still running after the settle window.
-        std::thread::sleep(settle);
-        if Self::status()?.running() == Some(pid) {
-            Ok(())
-        } else {
-            Err(UpdateError::Unhealthy(
-                "the daemon stopped or restarted during the settle window".to_owned(),
+        let running = || Ok(Self::status()?.running());
+        let pid = poll_until(Instant::now() + start_timeout, running, || {
+            UpdateError::Unhealthy(format!(
+                "the daemon did not start within {} seconds",
+                start_timeout.as_secs()
             ))
-        }
+        })?;
+        // `Restart=on-failure` brings a crashed daemon back with a new pid.
+        confirm_settled(settle, pid, running)
     }
 }
 

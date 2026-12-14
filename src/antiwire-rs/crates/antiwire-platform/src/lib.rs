@@ -3,7 +3,6 @@
 pub mod code_signing;
 mod config;
 pub mod crash;
-#[cfg(windows)]
 pub mod process_wait;
 mod retention;
 mod retention_scheduler;

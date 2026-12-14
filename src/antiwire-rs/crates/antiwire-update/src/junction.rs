@@ -102,7 +102,11 @@ mod tests {
     fn only_a_path_on_a_local_drive_can_be_a_target() {
         let dir = tempfile::tempdir().expect("temp dir");
         let link = dir.path().join("current");
-        for target in [r"relative\versions", r"\\server\share\versions", r"C:relative"] {
+        for target in [
+            r"relative\versions",
+            r"\\server\share\versions",
+            r"C:relative",
+        ] {
             let error = create(&link, Path::new(target)).expect_err("refused");
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{target}");
         }

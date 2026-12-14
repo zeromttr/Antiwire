@@ -14,8 +14,6 @@ use anyhow::{Context, Result};
 
 use crate::process_lock::try_daemon_lock;
 
-mod process_exit;
-
 /// The flag that starts a process as the reaper of the pid that follows it.
 pub(crate) const REAP_PARENT_FLAG: &str = "--reap-parent";
 
@@ -62,7 +60,9 @@ pub fn reap(pid: u32, data_dir: &Path) -> Result<()> {
         daemon = pid,
         "host-state reaper waiting for the daemon to exit"
     );
-    process_exit::wait_until_dead(pid);
+    // Only a pid that no longer exists counts as exited, so a daemon this
+    // reaper cannot open is waited for rather than reverted under.
+    let _ = antiwire_platform::process_wait::wait_for_exit(pid, None);
     tracing::info!(daemon = pid, "daemon exited; reverting host state");
     // A replacement daemon may already be running. Reverting now would remove
     // the rules and DNS redirect it just installed. Holding the same lock the
@@ -220,6 +220,13 @@ fn is_same_file(daemon: &Path, reaper: &Path) -> bool {
 ///
 /// Cosmetic: a rename that fails is logged, and the reaper still waits and
 /// reverts.
+#[cfg_attr(
+    any(target_os = "linux", target_os = "macos"),
+    expect(
+        unsafe_code,
+        reason = "naming the thread has no safe std API: prctl(2) and pthread_setname_np(3)"
+    )
+)]
 fn set_process_name() {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let name = reaper_name_buffer();
