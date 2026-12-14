@@ -7,12 +7,20 @@ use tokio::{
 
 pub struct Server(TcpListener);
 impl Server {
+    /// # Panics
+    /// Panics if the loopback listener cannot bind to a free port.
     pub async fn bind() -> Self {
         Self(TcpListener::bind("127.0.0.1:0").await.expect("bind"))
     }
+
+    /// # Panics
+    /// Panics if the listener cannot report its local address.
     pub fn addr(&self) -> SocketAddr {
         self.0.local_addr().expect("local addr")
     }
+
+    /// # Panics
+    /// Panics if accepting the connection or reading the request fails.
     pub async fn accept(&self) -> (TcpStream, String, Vec<u8>) {
         let (mut socket, _) = self.0.accept().await.expect("accept");
         let (head, body) = read_http(&mut socket).await.expect("read request");
