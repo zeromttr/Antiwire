@@ -183,7 +183,10 @@ async fn a_scan_that_panics_does_not_leave_the_worker_busy() {
         h.worker.inner.scan.lock().await.is_none(),
         "the panicked scan was released"
     );
-    h.worker.start_scan(Vec::new()).await.expect("a new scan starts");
+    h.worker
+        .start_scan(Vec::new())
+        .await
+        .expect("a new scan starts");
 }
 
 #[tokio::test]
