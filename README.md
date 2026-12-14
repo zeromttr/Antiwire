@@ -42,8 +42,9 @@ Antiwire is at version `0.1.2` (in beta) and under active development.
 
 On Windows, naming the app behind each connection works best on Windows 11 24H2 and
 Windows Server 2025, or later: there Windows reports which process opened each connection.
-Earlier versions are supported, but they more often show a connection without its app, or
-with the wrong one when a process ID was reused, mostly for programs that run only briefly.
+Earlier versions are supported, back to Windows 10 version 2004 (build 19041), but they more
+often show a connection without its app, or with the wrong one when a process ID was reused,
+mostly for programs that run only briefly.
 
 DNS redirection sends DNS queries that try to skip Antiwire's resolver back through it. On Linux
 that covers every program, those running as root included; on macOS programs running as root are

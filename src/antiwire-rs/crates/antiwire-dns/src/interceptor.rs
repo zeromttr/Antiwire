@@ -521,8 +521,8 @@ impl DnsInterceptor {
 
     /// Undoes a redirect left behind by an unclean shutdown.
     ///
-    /// Async because the restore itself is: it sweeps every adapter and, on the
-    /// fallback path, waits on a `powershell.exe` it spawned — the same call
+    /// Async because the restore itself is: it sweeps every adapter and may
+    /// wait on a `netsh` it spawned — the same call
     /// [`Self::stop`] keeps off the runtime, and this runs at daemon startup
     /// alongside every other service coming up.
     pub(crate) async fn restore_if_dirty(&mut self) -> Result<()> {

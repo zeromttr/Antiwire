@@ -7,6 +7,7 @@
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 compile_error!("antiwire-dns-os only supports Windows, Linux, and macOS");
 
+#[cfg(any(unix, test))]
 mod common;
 pub mod redirect_journal;
 

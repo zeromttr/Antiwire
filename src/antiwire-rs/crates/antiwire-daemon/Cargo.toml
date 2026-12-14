@@ -39,7 +39,7 @@ libc = { workspace = true }
 [target.'cfg(windows)'.dependencies]
 # Only Windows locks through it; see src/process_lock.rs.
 single-instance = "0.3.3"
-antiwire-dns-os = { workspace = true }
+antiwire-system-program = { workspace = true }
 antiwire-dns-redirect = { workspace = true }
 antiwire-store = { workspace = true }
 windows-service = "0.8"

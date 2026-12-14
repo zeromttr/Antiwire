@@ -152,13 +152,13 @@ dependencies = [
 name = "antiwire-daemon"
 version = "0.1.2-beta.4"
 dependencies = [
- "antiwire-dns-os",
  "antiwire-dns-redirect",
  "antiwire-ipc",
  "antiwire-platform",
  "antiwire-runtime",
  "antiwire-secrets",
  "antiwire-store",
+ "antiwire-system-program",
  "antiwire-tuning",
  "antiwire-update",
  "anyhow",
@@ -424,6 +424,7 @@ dependencies = [
  "antiwire-policy",
  "antiwire-secrets",
  "antiwire-store",
+ "antiwire-system-program",
  "antiwire-tuning",
  "rustix",
  "rustls",

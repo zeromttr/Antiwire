@@ -19,7 +19,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use antiwire_dns_os::windows::command_line::command_line;
+use antiwire_system_program::command_line::command_line;
 use anyhow::Context;
 use tracing::{info, warn};
 use windows::Win32::Foundation::CloseHandle;

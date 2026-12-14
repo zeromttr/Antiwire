@@ -1,9 +1,11 @@
-//! Native IP Helper API DNS configuration (Windows 10 2004+).
+//! Native IP Helper API DNS configuration.
+//!
+//! `GetInterfaceDnsSettings` and `SetInterfaceDnsSettings` need Windows 10
+//! version 2004 (build 19041), the oldest Windows the installer accepts.
 
 #![expect(
     clippy::borrow_as_ptr,
     clippy::cast_lossless,
-    clippy::cast_possible_truncation,
     reason = "IP Helper structures are filled through raw pointers and fixed-width fields"
 )]
 
@@ -26,7 +28,6 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey,
     RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
-use windows::Win32::System::SystemInformation::OSVERSIONINFOEXW;
 use windows::core::{GUID, PCWSTR, w};
 
 use super::state::{
@@ -64,27 +65,6 @@ impl AdapterInfo {
 }
 
 type EntryKey = (String, i32);
-
-pub fn is_native_supported() -> bool {
-    let mut info = OSVERSIONINFOEXW {
-        dwOSVersionInfoSize: std::mem::size_of::<OSVERSIONINFOEXW>() as u32,
-        ..Default::default()
-    };
-    // `GetVersionExW` is manifest-bound: with no embedded supportedOS manifest it
-    // reports 6.2 even on Windows 10/11, which would wrongly bypass the IP Helper
-    // backend. `RtlGetVersion` reads the true kernel version unconditionally.
-    if rtl_get_version(&mut info) != 0 {
-        return false;
-    }
-    info.dwMajorVersion >= 10 && info.dwBuildNumber >= 19041
-}
-
-fn rtl_get_version(info: &mut OSVERSIONINFOEXW) -> i32 {
-    windows::core::link!("ntdll.dll" "system" fn RtlGetVersion(version_info: *mut OSVERSIONINFOEXW) -> i32);
-    // SAFETY: `info` is an initialized `OSVERSIONINFOEXW` whose
-    // `dwOSVersionInfoSize` matches the layout `RtlGetVersion` expects.
-    unsafe { RtlGetVersion(info) }
-}
 
 /// Every up adapter's DNS, for both families. A family whose static or
 /// automatic mode cannot be read is left out: there is no original to record.
@@ -502,7 +482,7 @@ fn confirm_effective_dns(mut pending: Vec<EffectiveCheck>) -> u32 {
     u32::try_from(pending.len()).unwrap_or(u32::MAX)
 }
 
-/// Fail-closed snapshot gate shared with the PowerShell backend: malformed JSON
+/// Fail-closed snapshot gate: malformed JSON
 /// or invalid servers/identities reject the whole snapshot so recovery state is
 /// kept instead of writing unvalidated strings into IP Helper / the registry.
 fn saved_restore_entries(saved_state_json: &str) -> Option<Vec<AdapterDnsEntry>> {
@@ -1197,10 +1177,10 @@ fn netsh_restore(alias: &str, ipv6: bool, name_server: Option<&str>) -> bool {
 }
 
 fn run_netsh(cmd: &mut Command, alias: &str, ipv6: bool) -> bool {
-    match super::command::status(cmd) {
-        Ok(status) if status.success() => true,
-        Ok(status) => {
-            warn!(alias, ipv6, %status, "netsh DNS restore failed");
+    match antiwire_system_program::run(cmd, super::COMMAND_TIMEOUT) {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            warn!(alias, ipv6, status = %output.status, "netsh DNS restore failed");
             false
         }
         Err(error) => {
@@ -1210,11 +1190,12 @@ fn run_netsh(cmd: &mut Command, alias: &str, ipv6: bool) -> bool {
     }
 }
 
-pub(crate) fn flush_dns_cache() {
+pub fn flush_dns_cache() {
     windows::core::link!("dnsapi.dll" "system" fn DnsFlushResolverCache() -> i32);
-    unsafe {
-        let _ = DnsFlushResolverCache();
-    }
+    // SAFETY: `DnsFlushResolverCache` takes no arguments and only asks the DNS
+    // Client service to drop its cache. Its result is advisory: a failed flush
+    // leaves entries to expire on their own.
+    let _ = unsafe { DnsFlushResolverCache() };
 }
 
 #[cfg(test)]

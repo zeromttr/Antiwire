@@ -158,23 +158,24 @@ unsafe fn signer_subject(state: windows::Win32::Foundation::HANDLE) -> Option<St
 #[cfg(target_os = "macos")]
 #[must_use]
 pub fn verified_publisher(path: &Path) -> Option<String> {
-    use std::process::Command;
+    use std::time::Duration;
 
-    const CODESIGN: &str = "/usr/bin/codesign";
+    // codesign(1) reads the whole signed file to verify it.
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    let codesign = |args: &[&str]| {
+        antiwire_system_program::run(
+            antiwire_system_program::system_command("codesign")
+                .ok()?
+                .args(args)
+                .arg(path),
+            TIMEOUT,
+        )
+        .ok()
+        .filter(|output| output.status.success())
+    };
 
-    let verified = Command::new(CODESIGN)
-        .args(["--verify", "--strict", "--"])
-        .arg(path)
-        .output()
-        .ok()?;
-    if !verified.status.success() {
-        return None;
-    }
-    let details = Command::new(CODESIGN)
-        .args(["--display", "--verbose=2", "--"])
-        .arg(path)
-        .output()
-        .ok()?;
+    codesign(&["--verify", "--strict", "--"])?;
+    let details = codesign(&["--display", "--verbose=2", "--"])?;
     // codesign writes its details to stderr.
     String::from_utf8_lossy(&details.stderr)
         .lines()
