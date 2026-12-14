@@ -535,28 +535,12 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
     let (_dir, store) = test_support::fixture();
 
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
     let mut engine = RuleEngine::new();
     let mut builder = antiwire_policy::BlocklistBuilder::new(10);
     builder.add_from_list("test_list", "evil.example");
     let prepared = builder.prepare().expect("prepare");
     engine.publish_blocklist(prepared);
-    let rule_engine = Arc::new(RwLock::new(engine));
-    let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            Arc::clone(&store),
-            alerts.clone(),
-            SiemExporter::new(SiemConfig::default()),
-        )),
-        None,
-        rule_engine,
-        store,
-        traffic_hub,
-        alerts,
-        siem,
-        Arc::new(crate::DnsQueryCorrelator::default()),
-    );
+    let processor = test_support::test_processor_with_policy(store, traffic_hub, engine);
 
     let key = sample_key();
     let mut log = NewConnectionLog {
@@ -679,23 +663,8 @@ fn system_test_fixture() -> (
 ) {
     let (dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
-    let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
-    let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            Arc::clone(&store),
-            alerts.clone(),
-            SiemExporter::new(SiemConfig::default()),
-        )),
-        None,
-        rule_engine,
-        Arc::clone(&store),
-        traffic_hub.clone(),
-        alerts.clone(),
-        siem,
-        Arc::new(crate::DnsQueryCorrelator::default()),
-    );
+    let (processor, alerts) =
+        test_support::build_processor(store.clone(), traffic_hub.clone(), RuleEngine::new(), 8);
     (dir, store, traffic_hub, alerts, processor)
 }
 

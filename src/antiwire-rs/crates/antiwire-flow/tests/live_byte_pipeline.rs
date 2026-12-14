@@ -4,10 +4,10 @@
 //! what actually lands in the store, so a byte loss can be pinned to a specific layer.
 #![cfg(windows)]
 
-#[path = "../src/test_support/database.rs"]
+#[path = "../src/test_support/fixtures.rs"]
 mod test_support;
-use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};
-use antiwire_flow::{AppIdResolver, FlowProcessor, FlowTracker, NetmetBridge};
+use antiwire_events::TrafficStreamingHub;
+use antiwire_flow::{AppIdResolver, DnsQueryCorrelator, FlowProcessor, FlowTracker, NetmetBridge};
 use antiwire_store::NewConnectionLog;
 use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, UNOWNED_FLOW_WRITE_DELAY};
 use std::sync::{Arc, Mutex};
@@ -23,21 +23,13 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
     // attribution path runs exactly as the daemon runs it.
     let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(16);
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(16), None);
-    let processor = Arc::new(FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            Arc::clone(&store),
-            alerts.clone(),
-            antiwire_platform::SiemExporter::new(antiwire_platform::SiemConfig::default()),
-        )),
-        None,
-        Arc::new(parking_lot::RwLock::new(antiwire_policy::RuleEngine::new())),
-        Arc::clone(&store),
+    let (processor, _) = test_support::build_processor(
+        store.clone(),
         traffic_hub.clone(),
-        alerts,
-        antiwire_platform::SiemExporter::new(antiwire_platform::SiemConfig::default()),
-        Arc::new(antiwire_flow::DnsQueryCorrelator::default()),
-    ));
+        antiwire_policy::RuleEngine::new(),
+        16,
+    );
+    let processor = Arc::new(processor);
 
     let tracker = Arc::new(FlowTracker::with_processor(
         move |logs: &[NewConnectionLog]| {

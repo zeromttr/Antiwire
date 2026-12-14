@@ -6,10 +6,10 @@ use std::sync::Arc;
 use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
-mod database;
+mod fixtures;
 use antiwire_store::NewConnectionLog;
 use antiwire_store::Store;
-pub use database::{fixture, open_store};
+pub use fixtures::{build_processor, fixture, open_store};
 use netmetrics_core::{
     DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowKey, FlowMeta, Protocol,
 };
@@ -214,31 +214,6 @@ pub fn test_processor_with_policy(
     engine: RuleEngine,
 ) -> FlowProcessor {
     build_processor(store, traffic_hub, engine, 4).0
-}
-pub fn build_processor(
-    store: Arc<Store>,
-    traffic_hub: TrafficStreamingHub,
-    engine: RuleEngine,
-    capacity: usize,
-) -> (FlowProcessor, AlertPublisher) {
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(capacity), None);
-    let rule_engine = Arc::new(RwLock::new(engine));
-    let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            Arc::clone(&store),
-            alerts.clone(),
-            SiemExporter::new(SiemConfig::default()),
-        )),
-        None,
-        rule_engine,
-        store,
-        traffic_hub,
-        alerts.clone(),
-        siem,
-        Arc::new(crate::DnsQueryCorrelator::default()),
-    );
-    (processor, alerts)
 }
 
 pub fn sample_key(remote: Ipv4Addr) -> FlowKey {
