@@ -106,8 +106,8 @@ impl WindowsDpapiKeyProvider {
                 CRYPTPROTECT_LOCAL_MACHINE,
                 &raw mut output,
             )
-            .map_err(|err| KeyStoreError::Dpapi(err.to_string()))?;
         }
+        .map_err(|err| KeyStoreError::Dpapi(err.to_string()))?;
         Ok(DpapiOutput(output).bytes()?.to_vec())
     }
 
@@ -122,10 +122,8 @@ impl WindowsDpapiKeyProvider {
 
         // SAFETY: `input` references `encrypted` for the duration of the call. On success, DPAPI
         // returns a valid output allocation that is copied before being released with `LocalFree`.
-        unsafe {
-            CryptUnprotectData(&raw const input, None, None, None, None, 0, &raw mut output)
-                .map_err(|err| KeyStoreError::Dpapi(err.to_string()))?;
-        }
+        unsafe { CryptUnprotectData(&raw const input, None, None, None, None, 0, &raw mut output) }
+            .map_err(|err| KeyStoreError::Dpapi(err.to_string()))?;
         Ok(Zeroizing::new(DpapiOutput(output).bytes()?.to_vec()))
     }
 }

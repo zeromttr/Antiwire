@@ -888,22 +888,28 @@ fn server_tokens(raw: &str) -> Vec<String> {
 /// The adapter family's configured static `NameServer`: empty for automatic
 /// DNS, or the API error when it cannot be read.
 fn static_name_server(guid: GUID, ipv6: bool) -> Result<String, WIN32_ERROR> {
-    // SAFETY: `settings` is initialized for version 1 and freed with
-    // `FreeInterfaceDnsSettings` after its string is copied out.
-    unsafe {
-        let mut settings = DNS_INTERFACE_SETTINGS {
-            Version: DNS_INTERFACE_SETTINGS_VERSION1,
-            Flags: if ipv6 { DNS_SETTING_IPV6 as u64 } else { 0 },
-            ..Default::default()
-        };
-        let result = GetInterfaceDnsSettings(guid, &mut settings);
-        if result != WIN32_ERROR(0) {
-            return Err(result);
-        }
-        let value = pwstr_to_string(settings.NameServer);
-        FreeInterfaceDnsSettings(&mut settings);
-        Ok(value)
+    let mut settings = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1,
+        Flags: if ipv6 { DNS_SETTING_IPV6 as u64 } else { 0 },
+        ..Default::default()
+    };
+    // SAFETY: `settings` is a live, exclusive structure initialized for
+    // version 1, as GetInterfaceDnsSettings (Microsoft Learn) requires.
+    let result = unsafe { GetInterfaceDnsSettings(guid, &mut settings) };
+    if result != WIN32_ERROR(0) {
+        return Err(result);
     }
+    let value = if settings.NameServer.is_null() {
+        String::new()
+    } else {
+        // SAFETY: after a successful call a non-null `NameServer` is a
+        // NUL-terminated wide string that `settings` owns until it is freed below.
+        unsafe { settings.NameServer.to_string() }.unwrap_or_default()
+    };
+    // SAFETY: frees, once, what the successful call above allocated; the string
+    // was copied out first.
+    unsafe { FreeInterfaceDnsSettings(&mut settings) };
+    Ok(value)
 }
 
 /// Writes one adapter family's DNS back and confirms it took.
@@ -1035,33 +1041,38 @@ fn write_registry_name_server(guid: GUID, ipv6: bool, name_server: &str) -> bool
         value_bytes.extend_from_slice(&unit.to_le_bytes());
     }
 
-    // SAFETY: wide/byte buffers live for the duration of the registry calls;
-    // `key` is closed on every path after a successful open.
-    unsafe {
-        let mut key = HKEY::default();
-        let open = RegOpenKeyExW(
+    let mut key = HKEY::default();
+    // SAFETY: `subkey_wide` is NUL-terminated and outlives the call, and `key`
+    // is a live out-pointer.
+    let open = unsafe {
+        RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
             PCWSTR(subkey_wide.as_ptr()),
             Some(0),
             KEY_SET_VALUE,
             &raw mut key,
-        );
-        if open != ERROR_SUCCESS {
-            warn!(code = open.0, ipv6, "RegOpenKeyExW NameServer failed");
-            return false;
-        }
-        let set = RegSetValueExW(
+        )
+    };
+    if open != ERROR_SUCCESS {
+        warn!(code = open.0, ipv6, "RegOpenKeyExW NameServer failed");
+        return false;
+    }
+    // SAFETY: `key` was opened above with KEY_SET_VALUE, and `value_bytes` is a
+    // NUL-terminated REG_SZ that outlives the call.
+    let set = unsafe {
+        RegSetValueExW(
             key,
             w!("NameServer"),
             Some(0),
             REG_SZ,
             Some(value_bytes.as_slice()),
-        );
-        let _ = RegCloseKey(key);
-        if set != ERROR_SUCCESS {
-            warn!(code = set.0, ipv6, "RegSetValueExW NameServer failed");
-            return false;
-        }
+        )
+    };
+    // SAFETY: closes, once, the key opened above.
+    let _ = unsafe { RegCloseKey(key) };
+    if set != ERROR_SUCCESS {
+        warn!(code = set.0, ipv6, "RegSetValueExW NameServer failed");
+        return false;
     }
     true
 }
@@ -1070,25 +1081,28 @@ fn write_registry_name_server(guid: GUID, ipv6: bool, name_server: &str) -> bool
 /// `Ok(None)` when the interface key itself does not exist.
 fn registry_name_server(guid: GUID, ipv6: bool) -> Result<Option<String>, WIN32_ERROR> {
     let subkey_wide = interface_subkey(guid, ipv6);
-    // SAFETY: the subkey buffer outlives every call; `key` is closed on every
-    // path after a successful open, and each read's `buffer`/`size` describe
-    // one allocation in bytes.
-    unsafe {
-        let mut key = HKEY::default();
-        let open = RegOpenKeyExW(
+    let mut key = HKEY::default();
+    // SAFETY: `subkey_wide` is NUL-terminated and outlives the call, and `key`
+    // is a live out-pointer.
+    let open = unsafe {
+        RegOpenKeyExW(
             HKEY_LOCAL_MACHINE,
             PCWSTR(subkey_wide.as_ptr()),
             Some(0),
             KEY_QUERY_VALUE,
             &raw mut key,
-        );
-        if open == ERROR_FILE_NOT_FOUND {
-            return Ok(None);
-        }
-        if open != ERROR_SUCCESS {
-            return Err(open);
-        }
-        let read = read_registry_string(|buffer, size| {
+        )
+    };
+    if open == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    if open != ERROR_SUCCESS {
+        return Err(open);
+    }
+    let read = read_registry_string(|buffer, size| {
+        // SAFETY: `key` is open with KEY_QUERY_VALUE until the close below, and
+        // `size` is the byte length of `buffer`, as `read_registry_string` sets it.
+        unsafe {
             RegGetValueW(
                 key,
                 PCWSTR::null(),
@@ -1098,13 +1112,14 @@ fn registry_name_server(guid: GUID, ipv6: bool) -> Result<Option<String>, WIN32_
                 Some(buffer.as_mut_ptr().cast()),
                 Some(size),
             )
-        });
-        let _ = RegCloseKey(key);
-        match read {
-            Ok(text) => Ok(Some(text)),
-            Err(code) if code == ERROR_FILE_NOT_FOUND => Ok(Some(String::new())),
-            Err(code) => Err(code),
         }
+    });
+    // SAFETY: closes, once, the key opened above.
+    let _ = unsafe { RegCloseKey(key) };
+    match read {
+        Ok(text) => Ok(Some(text)),
+        Err(code) if code == ERROR_FILE_NOT_FOUND => Ok(Some(String::new())),
+        Err(code) => Err(code),
     }
 }
 
@@ -1205,15 +1220,6 @@ fn run_netsh(cmd: &mut Command, alias: &str, ipv6: bool) -> bool {
             false
         }
     }
-}
-
-fn pwstr_to_string(ptr: windows::core::PWSTR) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    // SAFETY: `GetInterfaceDnsSettings` returns a NUL-terminated wide string at
-    // this pointer; `PCWSTR::to_string` reads up to the terminator.
-    unsafe { PCWSTR(ptr.0).to_string().unwrap_or_default() }
 }
 
 pub(crate) fn flush_dns_cache() {

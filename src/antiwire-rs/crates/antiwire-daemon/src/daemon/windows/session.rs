@@ -292,7 +292,7 @@ fn run_window_thread(
 
         // SAFETY: `None` means the calling process's executable module; the
         // returned handle is a pseudo-handle and must not be closed.
-        let module = unsafe { GetModuleHandleW(None).context("GetModuleHandleW")? };
+        let module = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW")?;
         let hinstance = HINSTANCE::from(module);
 
         // Kept alive for both RegisterClassExW and CreateWindowExW below.
@@ -344,8 +344,8 @@ fn run_window_thread(
                 Some(hinstance),
                 None,
             )
-            .context("CreateWindowExW")?
-        };
+        }
+        .context("CreateWindowExW")?;
 
         if let Ok(mut guard) = shared.hwnd.lock() {
             *guard = Some(hwnd_bits(hwnd));

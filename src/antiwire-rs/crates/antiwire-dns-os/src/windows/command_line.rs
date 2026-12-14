@@ -87,17 +87,21 @@ mod tests {
 
         let wide: Vec<u16> = line.iter().copied().chain([0]).collect();
         let mut count = 0i32;
-        // SAFETY: `wide` is NUL-terminated and outlives the call. The returned
-        // array holds `count` NUL-terminated strings and is freed once, below.
-        unsafe {
-            let argv = CommandLineToArgvW(PCWSTR(wide.as_ptr()), &raw mut count);
-            assert!(!argv.is_null(), "CommandLineToArgvW failed");
-            let parsed = (0..usize::try_from(count).expect("count"))
-                .map(|index| OsString::from_wide((*argv.add(index)).as_wide()))
-                .collect();
-            let _ = LocalFree(Some(HLOCAL(argv.cast())));
-            parsed
-        }
+        // SAFETY: `wide` is NUL-terminated and outlives the call, and `count`
+        // is a live out-pointer.
+        let argv = unsafe { CommandLineToArgvW(PCWSTR(wide.as_ptr()), &raw mut count) };
+        assert!(!argv.is_null(), "CommandLineToArgvW failed");
+        let parsed = (0..usize::try_from(count).expect("count"))
+            .map(|index| {
+                // SAFETY: `index` is below `count`, and each of the `count`
+                // entries is a NUL-terminated string that lives until the free below.
+                OsString::from_wide(unsafe { (*argv.add(index)).as_wide() })
+            })
+            .collect();
+        // SAFETY: frees, once, the array the call above allocated; `parsed`
+        // holds owned copies of its strings.
+        let _ = unsafe { LocalFree(Some(HLOCAL(argv.cast()))) };
+        parsed
     }
 
     #[test]

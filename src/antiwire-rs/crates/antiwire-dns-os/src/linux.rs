@@ -176,18 +176,11 @@ fn replace_resolver(path: &Path, contents: &str) -> io::Result<()> {
     temp.write_all(contents.as_bytes())?;
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
         use std::os::unix::fs::MetadataExt;
         let temp_meta = temp.as_file().metadata()?;
         if temp_meta.uid() != metadata.uid() || temp_meta.gid() != metadata.gid() {
-            // SAFETY: the fd belongs to the live temporary file; uid/gid come
-            // from the original resolver file and are preserved on replacement.
-            #[allow(unsafe_code)]
-            if unsafe { libc::fchown(temp.as_file().as_raw_fd(), metadata.uid(), metadata.gid()) }
-                != 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+            // Keep the original resolver file's owner across the replacement.
+            std::os::unix::fs::fchown(temp.as_file(), Some(metadata.uid()), Some(metadata.gid()))?;
         }
     }
     temp.as_file().set_permissions(metadata.permissions())?;

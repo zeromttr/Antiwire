@@ -156,8 +156,8 @@ pub(crate) fn apply_file_sddl(file: &std::fs::File, sddl: &str) -> io::Result<()
             &raw mut descriptor,
             None,
         )
-        .map_err(io::Error::other)?;
     }
+    .map_err(io::Error::other)?;
 
     let owned = Descriptor(descriptor);
     apply_dacl(file, owned.0)
@@ -265,8 +265,8 @@ fn apply_dacl(
             &raw mut dacl,
             &raw mut defaulted,
         )
-        .map_err(io::Error::other)?;
     }
+    .map_err(io::Error::other)?;
 
     if !present.as_bool() || dacl.is_null() {
         return Err(io::Error::other(

@@ -98,39 +98,57 @@ unsafe fn signer_subject(state: windows::Win32::Foundation::HANDLE) -> Option<St
         WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
     };
 
-    // SAFETY: the caller guarantees `state` is open, so the provider data, its
-    // signer, certificate chain and certificate stay valid until it is closed.
-    unsafe {
-        let provider = WTHelperProvDataFromStateData(state);
-        if provider.is_null() {
-            return None;
-        }
-        let signer = WTHelperGetProvSignerFromChain(provider, 0, false, 0);
-        if signer.is_null() || (*signer).csCertChain == 0 || (*signer).pasCertChain.is_null() {
-            return None;
-        }
-        let certificate = (*(*signer).pasCertChain).pCert;
-        if certificate.is_null() || (*certificate).pCertInfo.is_null() {
-            return None;
-        }
-        let subject = &raw const (*(*certificate).pCertInfo).Subject;
+    // The caller guarantees `state` is open, so the provider data, its signer,
+    // certificate chain and certificate below stay valid until it is closed.
 
-        let length = CertNameToStrW(X509_ASN_ENCODING, subject, CERT_X500_NAME_STR, None);
-        if length <= 1 {
-            return None;
-        }
-        let mut buffer = vec![0_u16; length as usize];
-        let written = CertNameToStrW(
+    // SAFETY: `state` is open, as the caller guarantees.
+    let provider = unsafe { WTHelperProvDataFromStateData(state) };
+    if provider.is_null() {
+        return None;
+    }
+    // SAFETY: `provider` is the non-null provider data of the open state.
+    let signer = unsafe { WTHelperGetProvSignerFromChain(provider, 0, false, 0) };
+    if signer.is_null() {
+        return None;
+    }
+    // SAFETY: `signer` is non-null and owned by the open state.
+    let signer = unsafe { &*signer };
+    if signer.csCertChain == 0 || signer.pasCertChain.is_null() {
+        return None;
+    }
+    // SAFETY: the chain is non-null and holds at least one element, the leaf.
+    let certificate = unsafe { (*signer.pasCertChain).pCert };
+    if certificate.is_null() {
+        return None;
+    }
+    // SAFETY: `certificate` is non-null and owned by the open state.
+    let info = unsafe { (*certificate).pCertInfo };
+    if info.is_null() {
+        return None;
+    }
+    // SAFETY: `info` is non-null; this takes the field's address without reading it.
+    let subject = unsafe { &raw const (*info).Subject };
+
+    // SAFETY: `subject` points into the certificate the open state keeps alive;
+    // no buffer asks for the length in characters, terminator included.
+    let length = unsafe { CertNameToStrW(X509_ASN_ENCODING, subject, CERT_X500_NAME_STR, None) };
+    if length <= 1 {
+        return None;
+    }
+    let mut buffer = vec![0_u16; usize::try_from(length).ok()?];
+    // SAFETY: as above; the buffer's length is passed with it.
+    let written = unsafe {
+        CertNameToStrW(
             X509_ASN_ENCODING,
             subject,
             CERT_X500_NAME_STR,
             Some(&mut buffer),
-        );
-        let text = buffer.get(..(written as usize).saturating_sub(1))?;
-        String::from_utf16(text)
-            .ok()
-            .filter(|name| !name.is_empty())
-    }
+        )
+    };
+    let text = buffer.get(..usize::try_from(written).ok()?.saturating_sub(1))?;
+    String::from_utf16(text)
+        .ok()
+        .filter(|name| !name.is_empty())
 }
 
 /// The publisher of a validly signed executable, or `None`.

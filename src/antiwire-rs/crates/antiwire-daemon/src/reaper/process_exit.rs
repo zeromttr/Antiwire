@@ -109,9 +109,14 @@ pub(crate) fn wait_until_dead(pid: u32) {
         udata: std::ptr::null_mut(),
     };
     let exited = loop {
-        // SAFETY: an all-zero `kevent` is a valid value for the kernel to
-        // overwrite.
-        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        let mut event = libc::kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
         // SAFETY: one change and room for one event, both valid for the call;
         // a null timeout blocks until the event arrives. Re-adding the same
         // filter after an interruption is idempotent.
