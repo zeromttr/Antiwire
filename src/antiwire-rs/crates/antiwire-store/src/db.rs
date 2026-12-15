@@ -53,7 +53,12 @@ impl Db {
             let mut pool = Vec::with_capacity(READER_POOL_SIZE);
             for _ in 0..READER_POOL_SIZE {
                 let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-                reader.execute_batch("PRAGMA query_only = ON;")?;
+                reader.execute_batch(
+                    "PRAGMA query_only = ON;
+                     PRAGMA busy_timeout = 5000;",
+                )?;
+                // Attach the WAL/SHM handles eagerly while the path is known live.
+                let _: i64 = reader.query_row("PRAGMA schema_version;", [], |row| row.get(0))?;
                 reader.set_prepared_statement_cache_capacity(128);
                 pool.push(Mutex::new(reader));
             }
