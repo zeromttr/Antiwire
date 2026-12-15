@@ -10,10 +10,11 @@ use netmetrics_core::FlowKey;
 use time::OffsetDateTime;
 use tracing::warn;
 
+use super::hint_scopes::executable_key;
 use super::hint_scopes::{HintedName, Opening};
 use super::FlowProcessor;
 use super::Naming;
-use crate::domain_stats::{executable_key, LookupOutcome};
+use crate::domain_stats::LookupOutcome;
 use crate::sanitize;
 
 /// How long after the tracker heard of a connection a hint recorded before it
@@ -101,17 +102,6 @@ impl FlowProcessor {
         log.replace_domain = chosen != antiwire_store::prefer_dst_domain(&log.dst_domain, &chosen);
         log.dst_domain = chosen;
         let now = antiwire_store::domain_evidence(&log.dst_domain);
-        if log.replace_domain {
-            self.domain_stats.record_correction(false, now);
-        }
-        if prior == DomainEvidence::None && now == DomainEvidence::Inferred {
-            self.domain_stats.record_first_inferred(
-                flow_pid,
-                executable,
-                key.remote_addr,
-                netmetrics_core::unix_now_ms(),
-            );
-        }
         if prior == DomainEvidence::Inferred && now == DomainEvidence::Confirmed {
             self.domain_upgrades.fetch_add(1, Ordering::Relaxed);
         }
@@ -130,8 +120,7 @@ impl FlowProcessor {
     ) -> Judged {
         let (domain, outcome, competing) =
             self.name_connection_at(flow_pid, executable, ip, opening);
-        self.domain_stats
-            .record_lookup(flow_pid, *ip, outcome, netmetrics_core::unix_now_ms());
+        self.domain_stats.record_lookup(outcome);
         // A confirmed name is final once every hint from the opening is in.
         // So are the names that competed then: they are a fact about the
         // past, later evidence cannot add to them, and a hint dropped from
@@ -258,25 +247,24 @@ impl FlowProcessor {
         }
     }
 
-    pub(super) fn record_dns_resolution(&self, query: &str, answers: &[String]) {
+    pub(super) fn record_dns_resolution(&self, query: &str, addresses: &[IpAddr]) {
         // DNS names are attacker-influenced: a crafted name must not be able to
         // inject log lines or bloat the cache row.
         let query = sanitize::trimmed(query, sanitize::MAX_DOMAIN_CHARS);
-        if query.is_empty() {
-            return;
-        }
-
-        // Canonicalize for consistent keys (notably IPv6 spellings) and drop
-        // non-addresses. The buffer's own thread saves them: this runs on the
-        // DNS reply path, which must not wait on a transaction.
-        let addresses = answers
-            .iter()
-            .filter_map(|answer| answer.parse::<IpAddr>().ok());
-        let named = self
-            .dns_answers
-            .record(&query, addresses, OffsetDateTime::now_utc());
+        let named = self.record_answers(&query, addresses);
         // Buffered, the answers are now where a lookup reads them.
         self.note_named(named);
+    }
+
+    /// Buffers `addresses` as answers for `query`, already sanitized, and
+    /// returns those it newly names. The buffer's own thread saves them: this
+    /// runs on the DNS reply path, which must not wait on a transaction.
+    pub(super) fn record_answers(&self, query: &str, addresses: &[IpAddr]) -> Vec<IpAddr> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        self.dns_answers
+            .record(query, addresses.iter().copied(), OffsetDateTime::now_utc())
     }
 }
 

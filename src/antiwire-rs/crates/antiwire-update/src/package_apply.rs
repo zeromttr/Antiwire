@@ -291,10 +291,6 @@ mod tests {
             Ok(())
         }
 
-        fn image(&self) -> Result<PathBuf, UpdateError> {
-            Ok(PathBuf::from("/usr/bin/antiwire-daemon"))
-        }
-
         fn set_image(&self, _daemon_exe: &Path, _data_dir: &Path) -> Result<(), UpdateError> {
             unreachable!("the package flow never repoints the unit")
         }
@@ -572,10 +568,6 @@ mod tests {
     impl DaemonService for WritesDatabase<'_> {
         fn stop(&self, timeout: Duration) -> Result<(), UpdateError> {
             self.inner.stop(timeout)
-        }
-
-        fn image(&self) -> Result<PathBuf, UpdateError> {
-            self.inner.image()
         }
 
         fn set_image(&self, daemon_exe: &Path, data_dir: &Path) -> Result<(), UpdateError> {

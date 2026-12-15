@@ -224,11 +224,17 @@ impl NetworkMappingWorker {
     pub async fn start_scan(&self, ranges: Vec<String>) -> Result<()> {
         let ranges = self.resolve_ranges(ranges).await?;
         validate_scan_ranges(&ranges)?;
-        let (generation, cancellation) = self.reserve_scan("Scanning local network…").await?;
+        let (reservation, cancellation) = self.reserve_scan("Scanning local network…").await?;
         let worker = self.clone();
-        self.inner.tasks.spawn(async move {
-            worker.run_full_scan(ranges, generation, cancellation).await;
+        // A task that never starts drops the reservation with it.
+        let started = self.inner.tasks.spawn(async move {
+            worker
+                .run_full_scan(ranges, reservation, cancellation)
+                .await;
         });
+        if !started {
+            return Err(NetworkMappingWorkerError::ShuttingDown);
+        }
         Ok(())
     }
 
@@ -362,25 +368,29 @@ impl NetworkMappingWorker {
         }
         let ranges = self.watch_ranges(&watches).await?;
         validate_scan_ranges(&ranges)?;
-        let (generation, cancellation) = self
+        let (reservation, cancellation) = self
             .reserve_scan("Checking watched network devices…")
             .await?;
         let worker = self.clone();
-        self.inner.tasks.spawn(async move {
+        // A task that never starts drops the reservation with it.
+        let started = self.inner.tasks.spawn(async move {
             if let Err(error) = worker
-                .run_watch_scan(watches, ranges, generation, cancellation)
+                .run_watch_scan(watches, ranges, reservation, cancellation)
                 .await
             {
                 tracing::warn!(%error, "network presence check failed");
             }
         });
+        if !started {
+            return Err(NetworkMappingWorkerError::ShuttingDown);
+        }
         Ok(())
     }
 
     async fn run_full_scan(
         &self,
         ranges: Vec<String>,
-        generation: u64,
+        reservation: ScanReservation,
         cancellation: CancellationToken,
     ) {
         match self.inner.scanner.scan(&ranges, &cancellation).await {
@@ -412,14 +422,14 @@ impl NetworkMappingWorker {
                 .write()
                 .fail_scan(format!("Network scan failed: {error}")),
         }
-        self.release_scan(generation).await;
+        drop(reservation);
     }
 
     async fn run_watch_scan(
         &self,
         watches: Vec<NetworkDeviceWatch>,
         ranges: Vec<String>,
-        generation: u64,
+        reservation: ScanReservation,
         cancellation: CancellationToken,
     ) -> Result<()> {
         let outcome = self.check_presence(&watches, &ranges, &cancellation).await;
@@ -432,7 +442,7 @@ impl NetworkMappingWorker {
             };
             self.inner.state.write().fail_scan(message);
         }
-        self.release_scan(generation).await;
+        drop(reservation);
         match outcome {
             Err(NetworkMappingWorkerError::Scan(ScanError::Cancelled)) => Ok(()),
             other => other,
@@ -556,7 +566,7 @@ impl NetworkMappingWorker {
 
     /// Marks a scan as running, unless one is or shutdown has begun. Its
     /// cancellation also fires at shutdown.
-    async fn reserve_scan(&self, message: &str) -> Result<(u64, CancellationToken)> {
+    async fn reserve_scan(&self, message: &str) -> Result<(ScanReservation, CancellationToken)> {
         let mut active = self.inner.scan.lock().await;
         let shutdown = self.inner.tasks.shutdown();
         if shutdown.is_cancelled() {
@@ -574,16 +584,41 @@ impl NetworkMappingWorker {
         let mut state = self.inner.state.write();
         state.begin_scan();
         message.clone_into(&mut state.message);
-        Ok((generation, cancellation))
+        let reservation = ScanReservation {
+            inner: Arc::clone(&self.inner),
+            generation,
+        };
+        Ok((reservation, cancellation))
     }
+}
 
-    async fn release_scan(&self, generation: u64) {
-        let mut active = self.inner.scan.lock().await;
-        if active
-            .as_ref()
-            .is_some_and(|scan| scan.generation == generation)
-        {
-            *active = None;
+/// The running scan, released when this is dropped: when the scan ends, is
+/// stopped at shutdown, panics, or its task never starts. A reservation that
+/// outlived its scan could otherwise leave every later scan `Busy`.
+struct ScanReservation {
+    inner: Arc<Inner>,
+    generation: u64,
+}
+
+impl Drop for ScanReservation {
+    fn drop(&mut self) {
+        let generation = self.generation;
+        let release = move |active: &mut Option<ActiveScan>| {
+            if active
+                .as_ref()
+                .is_some_and(|scan| scan.generation == generation)
+            {
+                *active = None;
+            }
+        };
+        if let Ok(mut active) = self.inner.scan.try_lock() {
+            release(&mut active);
+            return;
+        }
+        // Held, briefly, by a reservation or a clear: release once it is free.
+        let inner = Arc::clone(&self.inner);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { release(&mut *inner.scan.lock().await) });
         }
     }
 }

@@ -92,18 +92,6 @@ fn redirect_services(
     Some(RedirectCoverage::Partial)
 }
 
-/// Redirect and return the snapshot that restore must reverse.
-pub fn redirect_capturing(redirect_v6: bool, prior_saved_json: &str) -> Option<AppliedRedirect> {
-    crate::common::redirect_capturing(
-        redirect_v6,
-        prior_saved_json,
-        capture_state,
-        add_new_services,
-        redirect_planned,
-        flush_cache,
-    )
-}
-
 /// The snapshot to persist before [`apply_redirect`] changes anything.
 pub fn plan_redirect(_redirect_v6: bool, prior_saved_json: &str) -> Option<String> {
     crate::common::plan_redirect(prior_saved_json, capture_state, add_new_services)

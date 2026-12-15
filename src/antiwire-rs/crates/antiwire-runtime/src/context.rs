@@ -7,8 +7,8 @@ use antiwire_dns::DnsInterceptorSlot;
 use antiwire_enforce::EnforcementClient;
 use antiwire_events::{AlertPublisher, CollectorHealth, NotificationHub, TrafficStreamingHub};
 use antiwire_flow::{
-    AppIdResolver, DnsBlockRecorder, DnsQueryCorrelator, FlowProcessor, FlowTracker,
-    StoreFlowAdapter,
+    AppIdResolver, AppRuleRetargeter, DnsBlockRecorder, DnsQueryCorrelator, FlowProcessor,
+    FlowTracker, StoreFlowAdapter,
 };
 use antiwire_geo::{GeoIpLookup, OuiResolver};
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
@@ -46,6 +46,8 @@ pub struct DaemonContext {
     pub settings: SettingsFeed,
     /// Cancelled once, at shutdown; every background service stops on it.
     pub shutdown: CancellationToken,
+    /// Joined at shutdown.
+    pub(crate) rule_retargeter: Arc<RuleRetargeter>,
 }
 
 impl DaemonContext {
@@ -87,13 +89,15 @@ pub(crate) fn assemble_daemon_context(
     );
     // Empty until the `GeoIP` service loads the database at start.
     let geo = Arc::new(ArcSwap::from_pointee(GeoIpLookup::new()));
+    let shutdown = CancellationToken::new();
+    let rule_retargeter = Arc::new(RuleRetargeter::spawn(
+        Arc::clone(&rule_service),
+        alerts.clone(),
+        shutdown.clone(),
+    ));
     let app_resolver = Arc::new(
-        AppIdResolver::new(Arc::clone(&store), alerts.clone(), siem.clone()).with_rule_retargeter(
-            Arc::new(RuleRetargeter::spawn(
-                Arc::clone(&rule_service),
-                alerts.clone(),
-            )),
-        ),
+        AppIdResolver::new(Arc::clone(&store), alerts.clone(), siem.clone())
+            .with_rule_retargeter(Arc::clone(&rule_retargeter) as Arc<dyn AppRuleRetargeter>),
     );
     let dns_correlator = Arc::new(DnsQueryCorrelator::default());
     let flow_processor = Arc::new(FlowProcessor::with_correlator(
@@ -123,7 +127,6 @@ pub(crate) fn assemble_daemon_context(
         FlowTracker::with_processor(flow_store, Some(Arc::clone(&flow_processor)))
             .with_collector_health(Arc::clone(&collector_health)),
     );
-    let shutdown = CancellationToken::new();
     let dns_interceptor = Arc::new(antiwire_dns::DnsInterceptorSlot::new());
     let services = DomainServices::assemble(DomainServicesParts {
         context: ServiceContext {
@@ -160,6 +163,7 @@ pub(crate) fn assemble_daemon_context(
         updates,
         settings: settings_feed,
         shutdown,
+        rule_retargeter,
     })
 }
 

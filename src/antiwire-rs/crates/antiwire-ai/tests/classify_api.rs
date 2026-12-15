@@ -1,17 +1,20 @@
-//! The classifier sends Jev's seven nouls and reads the probabilities back.
+//! The classifier sends Jev's noul questions and reads the probabilities back.
 
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use antiwire_ai::{AiBackend, DomainUse, Error, RegistrationEvidence, YES_THRESHOLD};
-use antiwire_aibackend::TypeSafeClient;
+use antiwire_ai::{
+    AiBackend, BackendError, Connection, DomainUse, Error, RegistrationEvidence, YES_THRESHOLD,
+};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 #[tokio::test]
 async fn classifies_a_domain_with_jev_nouls() {
-    let body = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&body);
+    let request = Arc::new(Mutex::new((String::new(), Vec::new())));
+    let recorded = Arc::clone(&request);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("addr");
     let server = tokio::spawn(async move {
@@ -35,13 +38,7 @@ async fn classifies_a_domain_with_jev_nouls() {
         write_json(&mut socket, &response).await.expect("write");
     });
 
-    let client = TypeSafeClient::builder()
-        .api_key("test-key")
-        .base_url(format!("http://{address}"))
-        .model("not-jev")
-        .build()
-        .expect("client");
-    let assessment = AiBackend::from_client(client)
+    let assessment = local_backend(address)
         .classify_domain("Ads.Example.COM.")
         .await
         .expect("assessment");
@@ -56,7 +53,14 @@ async fn classifies_a_domain_with_jev_nouls() {
     assert_eq!(flagged, vec![DomainUse::Advertising, DomainUse::Tracking]);
     assert!((assessment.score(DomainUse::Malicious) - 0.01).abs() < 1e-9);
 
-    let sent: Value = serde_json::from_slice(&body.lock().expect("body")).expect("json");
+    let (head, body) = request.lock().expect("request").clone();
+    let sent: Value = serde_json::from_slice(&body).expect("json");
+    assert!(head.starts_with("POST /v1/systemone "), "{head}");
+    assert!(
+        head.lines()
+            .any(|line| line.eq_ignore_ascii_case("authorization: Bearer test-key")),
+        "{head}"
+    );
     assert_eq!(sent["model"], "jev-latest");
     assert_eq!(sent["state"]["domain"], "ads.example.com");
     for id in [
@@ -81,8 +85,8 @@ async fn classifies_a_domain_with_jev_nouls() {
 
 #[tokio::test]
 async fn advanced_check_sends_registration_state_and_twelve_nouls() {
-    let body = Arc::new(Mutex::new(Vec::new()));
-    let recorded = Arc::clone(&body);
+    let request = Arc::new(Mutex::new((String::new(), Vec::new())));
+    let recorded = Arc::clone(&request);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("addr");
     let server = tokio::spawn(async move {
@@ -124,20 +128,15 @@ async fn advanced_check_sends_registration_state_and_twelve_nouls() {
         redacted: true,
         dnssec: Some(true),
     };
-    let advanced = AiBackend::from_client(
-        TypeSafeClient::builder()
-            .api_key("test-key")
-            .base_url(format!("http://{address}"))
-            .build()
-            .expect("client"),
-    )
-    .classify_domain_advanced(&evidence)
-    .await
-    .expect("advanced");
+    let advanced = local_backend(address)
+        .classify_domain_advanced(&evidence)
+        .await
+        .expect("advanced");
     server.await.expect("server");
     assert_eq!(advanced.assessment.domain, "example.com");
     assert!((advanced.hidden_registrant - 0.1).abs() < 1e-9);
-    let sent: Value = serde_json::from_slice(&body.lock().expect("body")).expect("json");
+    let body = request.lock().expect("request").1.clone();
+    let sent: Value = serde_json::from_slice(&body).expect("json");
     assert_eq!(sent["state"]["registration_age"], "unknown");
     assert_eq!(sent["state"]["redacted"], true);
     assert!(sent["state"].get("registrant_name").is_none());
@@ -162,13 +161,7 @@ async fn missing_noul_is_incomplete_and_urls_are_rejected() {
         .await
         .expect("write");
     });
-    let backend = AiBackend::from_client(
-        TypeSafeClient::builder()
-            .api_key("test-key")
-            .base_url(format!("http://{address}"))
-            .build()
-            .expect("client"),
-    );
+    let backend = local_backend(address);
     let error = backend
         .classify_domain("https://ads.example")
         .await
@@ -187,18 +180,59 @@ async fn missing_noul_is_incomplete_and_urls_are_rejected() {
     server.await.expect("server");
 }
 
+#[tokio::test]
+async fn an_error_status_carries_the_server_message() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let _ = read_http(&mut socket).await;
+        write_response(
+            &mut socket,
+            "401 Unauthorized",
+            &json!({"error": {"message": "invalid API key"}}),
+        )
+        .await
+        .expect("write");
+    });
+    let error = local_backend(address)
+        .classify_domain("ads.example")
+        .await
+        .expect_err("unauthorized");
+    server.await.expect("server");
+    let Error::Backend(BackendError::Status { status, message }) = &error else {
+        panic!("expected a status error, got {error:?}");
+    };
+    assert_eq!(*status, 401);
+    assert_eq!(message, "invalid API key");
+}
+
 #[test]
-fn saved_key_backend_rejects_blank_keys_and_uses_the_backend_endpoint() {
-    let timeout = std::time::Duration::from_secs(1);
+fn saved_key_backend_rejects_blank_keys() {
+    let timeout = Duration::from_secs(1);
     assert!(matches!(
         AiBackend::with_api_key("  ", timeout),
         Err(Error::MissingApiKey)
     ));
-    let backend = AiBackend::with_api_key(" saved-key ", timeout).expect("backend");
-    assert_eq!(backend.client().base_url(), antiwire_ai::endpoint());
+    assert!(AiBackend::with_api_key(" saved-key ", timeout).is_ok());
 }
 
-async fn read_http(socket: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8>> {
+#[test]
+fn a_remote_plain_http_endpoint_is_refused() {
+    assert!(matches!(
+        Connection::with_base_url("http://api.example.com"),
+        Err(BackendError::InvalidBaseUrl(_))
+    ));
+}
+
+/// A backend for a mock listening at `address`, with key `test-key`.
+fn local_backend(address: SocketAddr) -> AiBackend {
+    let connection = Connection::with_base_url(&format!("http://{address}")).expect("connection");
+    AiBackend::connect(&connection, "test-key", Duration::from_secs(5)).expect("backend")
+}
+
+/// The request head (request line and headers) and its body.
+async fn read_http(socket: &mut tokio::net::TcpStream) -> std::io::Result<(String, Vec<u8>)> {
     let mut buf = Vec::new();
     let mut tmp = [0_u8; 4096];
     let header_end = loop {
@@ -214,8 +248,8 @@ async fn read_http(socket: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8
             break position;
         }
     };
-    let headers = String::from_utf8_lossy(&buf[..header_end]);
-    let length = headers
+    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let length = head
         .lines()
         .find_map(|line| {
             let (name, value) = line.split_once(':')?;
@@ -232,16 +266,25 @@ async fn read_http(socket: &mut tokio::net::TcpStream) -> std::io::Result<Vec<u8
         }
         buf.extend_from_slice(&tmp[..read]);
     }
-    Ok(buf
+    let body = buf
         .get(body_at..body_at + length)
         .unwrap_or_default()
-        .to_vec())
+        .to_vec();
+    Ok((head, body))
 }
 
 async fn write_json(socket: &mut tokio::net::TcpStream, body: &Value) -> std::io::Result<()> {
+    write_response(socket, "200 OK", body).await
+}
+
+async fn write_response(
+    socket: &mut tokio::net::TcpStream,
+    status: &str,
+    body: &Value,
+) -> std::io::Result<()> {
     let payload = serde_json::to_vec(body).expect("json");
     let head = format!(
-        "HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+        "HTTP/1.1 {status}\r\nconnection: close\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
         payload.len()
     );
     socket.write_all(head.as_bytes()).await?;

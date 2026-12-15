@@ -30,9 +30,28 @@ impl<T> StreamSink<T> {
     /// Waits for room, then sends what `build` makes. A snapshot built this
     /// way is as fresh as it can be when it is queued.
     pub(crate) async fn send_with(&self, build: impl FnOnce() -> T) -> Result<(), Closed> {
-        let permit = self.tx.reserve().await.map_err(|_| Closed)?;
-        permit.send(Ok(build()));
+        self.reserve().await?.send(build());
         Ok(())
+    }
+
+    /// Waits for room and holds it. An item that must be handed back when the
+    /// client is gone stays with the caller until there is somewhere to put it.
+    pub(crate) async fn reserve(&self) -> Result<SinkPermit<'_, T>, Closed> {
+        self.tx.reserve().await.map(SinkPermit).map_err(|_| Closed)
+    }
+
+    /// Ends the stream with `status`. A client that is already gone misses nothing.
+    pub(crate) async fn fail(&self, status: Status) {
+        let _ = self.tx.send(Err(status)).await;
+    }
+}
+
+/// Room for one item in a stream, from [`StreamSink::reserve`].
+pub(crate) struct SinkPermit<'a, T>(mpsc::Permit<'a, Result<T, Status>>);
+
+impl<T> SinkPermit<'_, T> {
+    pub(crate) fn send(self, item: T) {
+        self.0.send(Ok(item));
     }
 }
 

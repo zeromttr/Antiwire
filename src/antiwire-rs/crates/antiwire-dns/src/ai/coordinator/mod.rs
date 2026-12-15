@@ -159,6 +159,13 @@ impl AiCoordinator {
         }
     }
 
+    /// Whether AI is on and `canonical` is not the AI endpoint's own host,
+    /// from one read of the configuration: the per-query check.
+    pub(crate) fn applies_to(&self, canonical: &str) -> bool {
+        let config = self.config.read();
+        config.policy.enabled && config.bootstrap_host.as_deref() != Some(canonical)
+    }
+
     /// Whether `domain` must skip AI (bootstrap endpoint resolution).
     ///
     /// The AI provider's own hostname resolves through the narrow bootstrap

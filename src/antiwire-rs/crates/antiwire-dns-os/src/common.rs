@@ -7,20 +7,6 @@
 
 use crate::{AppliedRedirect, RedirectCoverage};
 
-/// Plan, then apply, in one call, for callers that hold no durable record.
-#[cfg(any(windows, target_os = "macos", test))]
-pub(crate) fn redirect_capturing(
-    redirect_v6: bool,
-    prior_saved_json: &str,
-    capture_state: impl FnOnce() -> Option<String>,
-    add_new: impl FnOnce(&str, &str) -> String,
-    redirect: impl FnOnce(bool, &str) -> Option<RedirectCoverage>,
-    flush_cache: impl FnOnce(),
-) -> Option<AppliedRedirect> {
-    let plan = plan_redirect(prior_saved_json, capture_state, add_new)?;
-    apply_redirect(redirect_v6, &plan, redirect, flush_cache)
-}
-
 /// The snapshot a redirect must be able to reverse, captured before anything
 /// changes. The caller persists it, then calls [`apply_redirect`].
 ///
@@ -68,7 +54,7 @@ pub(crate) fn apply_redirect(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_redirect, redirect_capturing};
+    use super::{apply_redirect, plan_redirect};
     use crate::{AppliedRedirect, RedirectCoverage};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -79,6 +65,19 @@ mod tests {
 
     fn snapshot(applied: Option<AppliedRedirect>) -> Option<String> {
         applied.map(|applied| applied.snapshot)
+    }
+
+    /// Plan, then apply, as the daemon does with the plan persisted in between.
+    fn redirect_capturing(
+        redirect_v6: bool,
+        prior_saved_json: &str,
+        capture_state: impl FnOnce() -> Option<String>,
+        add_new: impl FnOnce(&str, &str) -> String,
+        redirect: impl FnOnce(bool, &str) -> Option<RedirectCoverage>,
+        flush_cache: impl FnOnce(),
+    ) -> Option<AppliedRedirect> {
+        let plan = plan_redirect(prior_saved_json, capture_state, add_new)?;
+        apply_redirect(redirect_v6, &plan, redirect, flush_cache)
     }
 
     /// The regression this guards: a redirect that changed some adapters and

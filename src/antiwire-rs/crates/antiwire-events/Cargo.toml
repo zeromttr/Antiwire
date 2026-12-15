@@ -24,6 +24,7 @@ antiwire-tuning = { workspace = true }
 parking_lot = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

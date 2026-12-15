@@ -12,11 +12,11 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-antiwire-aibackend = { workspace = true }
+antiwire-http = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tokio = { workspace = true }

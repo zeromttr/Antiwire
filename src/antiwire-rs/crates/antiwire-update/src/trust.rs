@@ -79,25 +79,6 @@ impl Trust {
         }
     }
 
-    /// The newest release's manifest. GitHub redirects `latest` to the newest
-    /// non-prerelease, non-draft release.
-    #[must_use]
-    pub fn latest_manifest_url(&self) -> String {
-        self.feed_url(Channel::Stable, MANIFEST_ASSET)
-    }
-
-    /// The detached ed25519 signature over the latest manifest's bytes.
-    #[must_use]
-    pub fn latest_signature_url(&self) -> String {
-        format!("{}.sig", self.latest_manifest_url())
-    }
-
-    /// The newest release's Linux package manifest.
-    #[must_use]
-    pub fn latest_package_manifest_url(&self) -> String {
-        self.feed_url(Channel::Stable, PACKAGE_MANIFEST_ASSET)
-    }
-
     /// The Linux package manifest of a specific release, used to find the
     /// running version's package for rollback.
     #[must_use]
@@ -158,7 +139,7 @@ mod tests {
     fn builds_github_release_urls() {
         let trust = Trust::new(RELEASES, KEY).expect("valid feed");
         assert_eq!(
-            trust.latest_signature_url(),
+            Trust::signature_url(&trust.feed_url(Channel::Stable, MANIFEST_ASSET)),
             "https://github.com/example/antiwire/releases/latest/download/manifest.json.sig"
         );
         assert_eq!(
@@ -171,7 +152,7 @@ mod tests {
     fn builds_package_manifest_urls() {
         let trust = Trust::new(RELEASES, KEY).expect("valid feed");
         assert_eq!(
-            Trust::signature_url(&trust.latest_package_manifest_url()),
+            Trust::signature_url(&trust.feed_url(Channel::Stable, PACKAGE_MANIFEST_ASSET)),
             "https://github.com/example/antiwire/releases/latest/download/manifest-linux.json.sig"
         );
         assert_eq!(
@@ -185,7 +166,7 @@ mod tests {
         let trust = Trust::new(RELEASES, KEY).expect("valid feed");
         assert_eq!(
             trust.feed_url(Channel::Stable, MANIFEST_ASSET),
-            trust.latest_manifest_url()
+            "https://github.com/example/antiwire/releases/latest/download/manifest.json"
         );
         assert_eq!(
             trust.feed_url(Channel::Beta, MANIFEST_ASSET),

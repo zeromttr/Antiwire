@@ -126,13 +126,6 @@ fn redirect_family(adapter: &AdapterInfo, ipv6: bool) -> bool {
     }
 }
 
-/// Plan, then apply, in one call. The daemon persists the plan in between;
-/// this is for callers that hold no durable record.
-pub fn redirect_capturing(redirect_v6: bool, prior_saved_json: &str) -> Option<AppliedRedirect> {
-    let plan = plan_redirect(redirect_v6, prior_saved_json)?;
-    apply_redirect(redirect_v6, &plan)
-}
-
 /// The originals a redirect of the current adapters must restore, captured
 /// without changing anything.
 ///

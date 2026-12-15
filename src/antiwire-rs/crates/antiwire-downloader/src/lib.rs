@@ -16,7 +16,6 @@ use antiwire_policy::HostsParserMode;
 pub use client::DownloadClient;
 pub use error::DownloadError;
 pub use gunzip::gunzip_file;
-pub use hosts::hashed_cache_needs_revalidation;
 
 /// Limits and timeout for one download.
 #[derive(Debug, Clone)]
@@ -39,7 +38,6 @@ impl Default for DownloadConfig {
 pub struct HostsDownloadItem {
     pub name: String,
     pub urls: Vec<String>,
-    pub hash_urls: Vec<String>,
     pub dest_path: PathBuf,
     pub parser_mode: HostsParserMode,
 }
@@ -93,6 +91,6 @@ impl DownloadClient {
         url: &str,
         config: &DownloadConfig,
     ) -> Result<Vec<u8>, DownloadError> {
-        hosts::fetch_limited_bytes(&self.inner, url, config, config.max_bytes).await
+        response::fetch_limited_bytes(&self.inner, url, config, config.max_bytes).await
     }
 }

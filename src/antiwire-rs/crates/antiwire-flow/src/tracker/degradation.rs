@@ -55,7 +55,8 @@ fn report_event_lag(health: &CollectorHealth, lag: &ClockLag) {
         Some(latest_ms) => {
             tracing::warn!(latest_ms, "network events are arriving late");
             health.mark_events_delayed(
-                "Network events are reaching Antiwire late. Recent connections appear after a                  delay, and some may show no application until it catches up.",
+                "Network events are reaching Antiwire late. Recent connections appear after a \
+                 delay, and some may show no application until it catches up.",
             );
         }
         None => health.clear_events_delayed(),
@@ -234,13 +235,15 @@ mod tests {
 
         report_event_lag(&health, &ClockLag::default());
         report_event_lag(&health, &measured(9_999));
-        assert_eq!(health.detail(), "");
+        assert_eq!(health.snapshot().detail, "");
 
         report_event_lag(&health, &measured(98_000));
-        assert!(health.detail().contains("late"), "{}", health.detail());
+        let detail = health.snapshot().detail;
+        assert!(detail.contains("late"), "{detail}");
+        assert!(!detail.contains("  "), "one space between words: {detail}");
 
         report_event_lag(&health, &measured(4));
-        assert_eq!(health.detail(), "");
+        assert_eq!(health.snapshot().detail, "");
     }
 
     #[test]

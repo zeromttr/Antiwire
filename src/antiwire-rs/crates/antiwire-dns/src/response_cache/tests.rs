@@ -14,7 +14,6 @@ use hickory_proto::op::Message;
 use hickory_proto::rr::{RData, RecordType};
 
 use crate::answers::AnswerHint;
-use crate::messages::encode_message;
 use crate::{DnsError, Result};
 
 use super::coalesce::InflightState;
@@ -169,7 +168,7 @@ async fn oversized_answers_are_served_but_not_retained() {
             ),
         ));
     }
-    let encoded_len = encode_message(&oversized).expect("encode").len();
+    let encoded_len = oversized.to_vec().expect("encode").len();
     assert!(encoded_len > DNS_RESPONSE_CACHE_MAX_ENTRY_BYTES as usize);
 
     let entry = resolve_with_retry(&cache, &key, generation, || async {
@@ -311,9 +310,7 @@ async fn bump_during_fetch_refetches_under_new_generation() {
     );
     assert_eq!(
         entry.encoded_len,
-        encode_message(&sample_response())
-            .expect("encode sample")
-            .len(),
+        sample_response().to_vec().expect("encode sample").len(),
         "served answer comes from the post-bump fetch"
     );
     assert!(

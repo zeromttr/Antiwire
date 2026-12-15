@@ -15,6 +15,7 @@ workspace = true
 bench-internals = []
 
 [dependencies]
+arc-swap = { workspace = true }
 antiwire-events = { workspace = true }
 antiwire-policy = { workspace = true }
 antiwire-store = { workspace = true }
@@ -64,7 +65,7 @@ windows = { workspace = true, features = [
 
 [dev-dependencies]
 antiwire-dns-redirect = { workspace = true, features = ["test-support"] }
-antiwire-secrets = { workspace = true }
+antiwire-secrets = { workspace = true, features = ["test-support"] }
 antiwire-store = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

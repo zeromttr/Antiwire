@@ -6,6 +6,7 @@ mod group;
 mod keystore;
 mod private_file;
 mod secret;
+#[cfg(any(unix, test, feature = "test-support"))]
 mod unix;
 
 #[cfg(windows)]
@@ -24,6 +25,7 @@ pub use group::GroupAccess;
 pub use keystore::{KeyStore, DB_KEY_LEN};
 pub use private_file::{write_private_file, write_private_stream};
 pub use secret::SecretBytes;
+#[cfg(any(unix, test, feature = "test-support"))]
 pub use unix::UnixSecureFileKeyProvider;
 
 #[cfg(windows)]

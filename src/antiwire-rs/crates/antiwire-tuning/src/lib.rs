@@ -363,12 +363,6 @@ mod dns_block_recorder {
 // ---- Flow/FlowEventProcessor ----
 mod flow_event_processor {
     pub const SEEN_DOMAINS_CAP: usize = 100_000;
-    /// The longest a DNS hint is believed to have taken to arrive after the time it is
-    /// stamped with, in milliseconds. A DNS-Client hint waits out its session's one-second
-    /// flush timer, and a stub hint a few milliseconds. A longer gap, or a negative one,
-    /// says the stamp and the system clock disagree (a stepped clock, or a session on
-    /// another time reference), and the hint is counted as unclocked instead of as a delay.
-    pub const DNS_HINT_DELAY_BELIEVED_MS: u64 = 60_000;
 }
 
 // ---- Flow/AppIdResolver ----

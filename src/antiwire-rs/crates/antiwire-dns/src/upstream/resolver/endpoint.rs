@@ -235,52 +235,30 @@ fn expand_host_endpoints(
         )]);
     }
 
-    let bootstrap = bootstrap_ipv4_for_host(host);
-    let ips: Vec<String> = if let Some(ips) = bootstrap {
-        ips
-    } else {
-        vec![host.to_owned()]
-    };
+    // System DNS points at this resolver once it runs, so it cannot look up its
+    // own upstream: only known resolver hosts and IP addresses can be dialled.
+    let ips = bootstrap_ipv4_for_host(host).ok_or_else(|| {
+        DnsError::Config(format!(
+            "upstream host {host} is not a known resolver; use its IP address instead"
+        ))
+    })?;
 
-    let mut endpoints = Vec::new();
-    let mut last_error = None;
-
-    for ip_str in ips {
-        let ip = if let Ok(ip) = IpAddr::from_str(&ip_str) {
-            ip
-        } else if let Ok(addr) = SocketAddr::from_str(&ip_str) {
-            addr.ip()
-        } else {
-            // System DNS points at this resolver once it runs, so it cannot
-            // look up its own upstream: only known resolver hosts and IP
-            // addresses can be dialled.
-            last_error = Some(DnsError::Config(format!(
-                "upstream host {host} is not a known resolver; use its IP address instead"
-            )));
-            continue;
-        };
-
-        // IPv6 endpoints are kept like any other: hickory dials them, and the
-        // health registry sinks unreachable ones instead of this parser
-        // silently discarding reachability.
-        let tls = hostname_tls
-            .clone()
-            .or_else(|| tls_name_for_address(&ip_str).map(std::borrow::ToOwned::to_owned));
-        endpoints.push(endpoint_for_socket(
-            SocketAddr::new(ip, port),
-            protocol,
-            tls,
-            http_endpoint.clone(),
-        ));
-    }
-
-    if endpoints.is_empty() {
-        return Err(last_error.unwrap_or_else(|| {
-            DnsError::Config(format!("no dialable upstream endpoints for host {host}"))
-        }));
-    }
-
-    Ok(endpoints)
+    // The bootstrap table holds only addresses, which its tests parse.
+    Ok(ips
+        .iter()
+        .filter_map(|ip_str| {
+            let ip = IpAddr::from_str(ip_str).ok()?;
+            let tls = hostname_tls
+                .clone()
+                .or_else(|| tls_name_for_address(ip_str).map(std::borrow::ToOwned::to_owned));
+            Some(endpoint_for_socket(
+                SocketAddr::new(ip, port),
+                protocol,
+                tls,
+                http_endpoint.clone(),
+            ))
+        })
+        .collect())
 }
 
 fn tls_dns_name_for_addr(protocol: DnsProtocol, addr: SocketAddr) -> Option<String> {

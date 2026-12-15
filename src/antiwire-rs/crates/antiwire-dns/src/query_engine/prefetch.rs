@@ -53,7 +53,7 @@ where
         let cache = Arc::clone(&self.response_cache);
         let upstream_holder = Arc::clone(&self.upstream);
         let rebinding_protection_enabled = self.rebinding_protection_enabled;
-        let provider_filter = *self.provider_filter.read();
+        let provider_filter = self.provider_filter();
         let cancellation = self.prefetch_cancel.clone();
 
         self.prefetch_tasks.spawn(async move {

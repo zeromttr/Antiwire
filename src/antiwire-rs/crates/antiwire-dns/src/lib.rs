@@ -118,7 +118,6 @@ pub(crate) use block::BlockResponseMode;
 #[cfg(test)]
 pub(crate) use listener::DnsListener;
 #[cfg(test)]
-pub(crate) use messages::encode_message;
 #[cfg(test)]
 pub(crate) use query_engine::QueryEngine;
 #[cfg(test)]

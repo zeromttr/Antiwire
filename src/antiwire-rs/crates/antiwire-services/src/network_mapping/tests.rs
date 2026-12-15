@@ -20,11 +20,13 @@ use super::{
 use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
 
-/// Answers every scan with `devices`, or waits until cancelled when `hold`.
+/// Answers every scan with `devices`, waits until cancelled when `hold`, or
+/// panics when `panic`.
 #[derive(Default)]
 struct FakeScanner {
     devices: Mutex<Vec<NetworkDeviceSnapshot>>,
     hold: bool,
+    panic: bool,
 }
 
 #[async_trait::async_trait]
@@ -34,6 +36,7 @@ impl NetworkScanner for FakeScanner {
         _ranges: &[String],
         cancellation: &CancellationToken,
     ) -> Result<Vec<NetworkDeviceSnapshot>, ScanError> {
+        assert!(!self.panic, "scanner failed");
         if self.hold {
             cancellation.cancelled().await;
             return Err(ScanError::Cancelled);
@@ -161,6 +164,29 @@ async fn a_scan_saves_the_inventory_and_reports_it() {
         overview.scan_ranges[0].id < 0,
         "a detected range is not saved"
     );
+}
+
+#[tokio::test]
+async fn a_scan_that_panics_does_not_leave_the_worker_busy() {
+    let h = harness(FakeScanner {
+        panic: true,
+        ..FakeScanner::default()
+    });
+    h.worker.start_scan(Vec::new()).await.expect("start");
+    for _ in 0..200 {
+        if h.worker.inner.scan.lock().await.is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        h.worker.inner.scan.lock().await.is_none(),
+        "the panicked scan was released"
+    );
+    h.worker
+        .start_scan(Vec::new())
+        .await
+        .expect("a new scan starts");
 }
 
 #[tokio::test]

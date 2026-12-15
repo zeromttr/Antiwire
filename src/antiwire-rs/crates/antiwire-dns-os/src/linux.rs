@@ -44,7 +44,8 @@ fn capture_file(path: &Path) -> Option<String> {
     }
 }
 
-pub fn redirect(redirect_v6: bool) -> bool {
+/// Points `/etc/resolv.conf` at loopback.
+fn write_redirect(redirect_v6: bool) -> bool {
     let mut contents = format!(
         "{REDIRECT_MARKER}; original contents are restored on shutdown.\n\
          nameserver 127.0.0.1\n"
@@ -53,12 +54,6 @@ pub fn redirect(redirect_v6: bool) -> bool {
         contents.push_str("nameserver ::1\n");
     }
     write_resolver(Path::new(RESOLV_CONF), &contents)
-}
-
-/// Redirect and return the snapshot that restore must reverse.
-pub fn redirect_capturing(redirect_v6: bool, prior_saved_json: &str) -> Option<AppliedRedirect> {
-    let plan = plan_redirect(redirect_v6, prior_saved_json)?;
-    apply_redirect(redirect_v6, &plan)
 }
 
 /// The snapshot to persist before [`apply_redirect`] changes anything.
@@ -98,7 +93,7 @@ pub fn apply_redirect(redirect_v6: bool, plan: &str) -> Option<AppliedRedirect> 
     crate::common::apply_redirect(
         redirect_v6,
         plan,
-        |redirect_v6, _plan| redirect(redirect_v6).then_some(RedirectCoverage::Complete),
+        |redirect_v6, _plan| write_redirect(redirect_v6).then_some(RedirectCoverage::Complete),
         flush_cache,
     )
 }

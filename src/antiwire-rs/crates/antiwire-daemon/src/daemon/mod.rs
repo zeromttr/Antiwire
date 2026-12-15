@@ -135,19 +135,27 @@ where
         let _ = listening_tx.send(bound.to_string());
     }));
 
-    // The sender is dropped unsent only when the server ended before binding.
-    let grpc_ended = if let Ok(bound) = listening_rx.await {
-        info!(listen = %bound, "antiwire-daemon running");
-        on_ready();
-        tokio::select! {
-            () = shutdown.as_mut() => {
-                info!("shutdown requested");
-                None
-            }
-            ended = &mut grpc_task => Some(ended),
+    // A stop while the server binds is acted on at once, and the daemon is
+    // then never reported ready.
+    let listening = unless_shutdown(listening_rx, shutdown.as_mut()).await;
+    let grpc_ended = match listening {
+        None => {
+            info!("shutdown requested");
+            None
         }
-    } else {
-        Some((&mut grpc_task).await)
+        Some(Ok(bound)) => {
+            info!(listen = %bound, "antiwire-daemon running");
+            on_ready();
+            tokio::select! {
+                () = shutdown.as_mut() => {
+                    info!("shutdown requested");
+                    None
+                }
+                ended = &mut grpc_task => Some(ended),
+            }
+        }
+        // The sender is dropped unsent only when the server ended before binding.
+        Some(Err(_)) => Some((&mut grpc_task).await),
     };
 
     let stopped = if grpc_ended.is_none() {
@@ -233,18 +241,32 @@ fn log_stop_failure<E: std::fmt::Display>(stopped: std::result::Result<(), E>) {
 /// revert that timed out still has one running. A native call that never
 /// returns would then keep the process alive, and the reaper, which only
 /// starts once the process is gone, from ever taking over.
+///
+/// A panic in `future` is returned as an error, after the same bounded
+/// shutdown, so that a service still reports that it stopped. The panic hook
+/// has already written it to the crash log.
 fn block_on_bounded<F: Future>(future: F) -> Result<F::Output> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let output = runtime.block_on(future);
+    let output =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(future)));
     runtime.shutdown_timeout(PROCESS_EXIT_BLOCKING_TIMEOUT);
-    Ok(output)
+    output.map_err(|_| anyhow::anyhow!("the daemon panicked; the crash log has the details"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A service host still reports that it stopped when the daemon panics.
+    #[test]
+    fn a_panic_in_the_daemon_is_returned_as_an_error() {
+        let result = block_on_bounded(async {
+            panic!("probe");
+        });
+        assert!(result.is_err());
+    }
 
     /// The regression this guards: the daemon only listened for a stop once
     /// it had started, so a stop while it waited up to 30 s for its lock

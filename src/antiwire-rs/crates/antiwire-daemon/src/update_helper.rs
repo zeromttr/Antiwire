@@ -169,9 +169,6 @@ impl antiwire_update::service_control::DaemonService for RecoveryService<'_> {
             antiwire_update::UpdateError::Service(format!("DNS recovery failed: {error:#}"))
         })
     }
-    fn image(&self) -> Result<std::path::PathBuf, antiwire_update::UpdateError> {
-        self.inner.image()
-    }
     fn set_image(&self, exe: &Path, data: &Path) -> Result<(), antiwire_update::UpdateError> {
         self.inner.set_image(exe, data)
     }

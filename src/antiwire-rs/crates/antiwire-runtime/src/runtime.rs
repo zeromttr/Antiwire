@@ -13,6 +13,7 @@ use antiwire_store::Store;
 use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, SHUTDOWN_DRAIN_TIMEOUT, SHUTDOWN_REVERT_TIMEOUT};
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
+use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, warn};
 
 use crate::context::{
@@ -36,7 +37,6 @@ enum Host {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Lifecycle {
     Idle,
-    Starting,
     Started,
     Stopped,
 }
@@ -46,10 +46,12 @@ pub struct AntiwireRuntime {
     context: Arc<DaemonContext>,
     bridge: Arc<Mutex<NetmetBridge>>,
     retention_scheduler: Mutex<Option<RetentionScheduler>>,
-    flow_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Abort handle for the supervised flow tracker, so a drain timeout can stop it.
-    flow_abort: Mutex<Option<tokio::task::AbortHandle>>,
-    lifecycle: Mutex<Lifecycle>,
+    /// The supervised flow tracker. Dropped unjoined, as when a drain timeout
+    /// aborts the drain holding it, it stops the tracker.
+    flow_task: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// Held for the whole of a start or a stop, so a stop that arrives during
+    /// the start waits for it and then tears down what it started.
+    lifecycle: tokio::sync::Mutex<Lifecycle>,
     /// Whether the DNS redirect arms boot recovery: an interactive daemon,
     /// which nothing stops cleanly at shutdown, does; a service does not.
     arm_boot_recovery: bool,
@@ -128,8 +130,7 @@ impl AntiwireRuntime {
             bridge: Arc::new(Mutex::new(bridge)),
             retention_scheduler: Mutex::new(None),
             flow_task: Mutex::new(None),
-            flow_abort: Mutex::new(None),
-            lifecycle: Mutex::new(Lifecycle::Idle),
+            lifecycle: tokio::sync::Mutex::new(Lifecycle::Idle),
             arm_boot_recovery,
         })
     }
@@ -166,24 +167,23 @@ impl AntiwireRuntime {
     /// Returns an error when settings cannot be loaded, firewall rules cannot
     /// be installed, flow collection cannot start, or the runtime is not idle.
     pub async fn start(&self) -> Result<()> {
-        {
-            let mut lifecycle = self.lifecycle.lock();
-            match *lifecycle {
-                Lifecycle::Idle => *lifecycle = Lifecycle::Starting,
-                Lifecycle::Starting => bail!("antiwire runtime start is already in progress"),
-                Lifecycle::Started => bail!("antiwire runtime already started"),
-                Lifecycle::Stopped => bail!("antiwire runtime cannot be restarted"),
-            }
+        let Ok(mut lifecycle) = self.lifecycle.try_lock() else {
+            bail!("antiwire runtime is already starting or stopping");
+        };
+        match *lifecycle {
+            Lifecycle::Idle => {}
+            Lifecycle::Started => bail!("antiwire runtime already started"),
+            Lifecycle::Stopped => bail!("antiwire runtime cannot be restarted"),
         }
 
         match self.start_inner().await {
             Ok(()) => {
-                *self.lifecycle.lock() = Lifecycle::Started;
+                *lifecycle = Lifecycle::Started;
                 info!("antiwire runtime started");
                 Ok(())
             }
             Err(error) => {
-                *self.lifecycle.lock() = Lifecycle::Stopped;
+                *lifecycle = Lifecycle::Stopped;
                 if let Err(stop_error) = self.stop_inner().await {
                     warn!(
                         error = %stop_error,
@@ -214,11 +214,12 @@ impl AntiwireRuntime {
 
         // Before DNS starts: the collector reports the processes already running,
         // which names the senders of the queries the resolver blocks or answers.
-        let rx = self
-            .bridge
-            .lock()
-            .start(FLOW_EVENT_QUEUE_CAPACITY)
-            .context("netmet bridge")?;
+        let bridge = Arc::clone(&self.bridge);
+        let rx = run_blocking("start netmet bridge", move || {
+            bridge.lock().start(FLOW_EVENT_QUEUE_CAPACITY)
+        })
+        .await?
+        .context("netmet bridge")?;
 
         let tracker = Arc::clone(&self.context.flow_tracker);
         let task = tracker.spawn_supervised(
@@ -226,8 +227,7 @@ impl AntiwireRuntime {
             Arc::clone(&self.context.collector_health),
             self.context.shutdown.clone(),
         );
-        *self.flow_abort.lock() = Some(task.abort_handle());
-        *self.flow_task.lock() = Some(task);
+        *self.flow_task.lock() = Some(AbortOnDropHandle::new(task));
 
         bootstrap_dns_interceptor(
             &self.context.dns_interceptor,
@@ -267,10 +267,13 @@ impl AntiwireRuntime {
             .updates
             .spawn_checker(self.context.shutdown.clone());
 
-        if let Err(error) = self
-            .context
-            .siem
-            .update_config(SiemConfig::from_settings(&settings))
+        // Waits for the export worker to take the configuration.
+        let siem = self.context.siem.clone();
+        let config = SiemConfig::from_settings(&settings);
+        if let Err(error) = run_blocking("update SIEM configuration", move || {
+            siem.update_config(config)
+        })
+        .await?
         {
             warn!(error = %error, "failed to update SIEM configuration");
         }
@@ -299,7 +302,9 @@ impl AntiwireRuntime {
     /// the revert and the drain both feed them.
     ///
     /// Stop is idempotent: calling it before start, or twice, succeeds without
-    /// repeating teardown.
+    /// repeating teardown. A stop during the start waits for it to finish,
+    /// then tears down whatever it started; a second stop returns once the
+    /// first has finished.
     ///
     /// # Errors
     ///
@@ -310,18 +315,15 @@ impl AntiwireRuntime {
     /// rules not removed. Recovery state is kept for the reaper or the next
     /// start then, and the error lets a service host report the failed stop.
     pub async fn stop(&self) -> Result<()> {
-        {
-            let mut lifecycle = self.lifecycle.lock();
-            match *lifecycle {
-                // Start owns rollback on `Starting`. Idle/Stopped have nothing to tear down.
-                // `Stopped` is claimed before `stop_inner` so a second stop is a no-op
-                // rather than repeating host revert.
-                Lifecycle::Idle | Lifecycle::Starting | Lifecycle::Stopped => return Ok(()),
-                Lifecycle::Started => *lifecycle = Lifecycle::Stopped,
+        let mut lifecycle = self.lifecycle.lock().await;
+        match *lifecycle {
+            // A failed start rolled back already; an idle runtime changed nothing.
+            Lifecycle::Idle | Lifecycle::Stopped => Ok(()),
+            Lifecycle::Started => {
+                *lifecycle = Lifecycle::Stopped;
+                self.stop_inner().await
             }
         }
-
-        self.stop_inner().await
     }
 
     async fn stop_inner(&self) -> Result<()> {
@@ -330,7 +332,7 @@ impl AntiwireRuntime {
 
         let drain = tokio::spawn(drain(self.drain_parts()));
         let pending = revert_host_state(&self.context).await;
-        let drained = self.join_drain(drain, deadline).await;
+        let drained = join_drain(drain, deadline).await;
         self.save_final_records(deadline).await;
 
         if pending.any() {
@@ -349,32 +351,6 @@ impl AntiwireRuntime {
             bridge: Arc::clone(&self.bridge),
             scheduler: self.retention_scheduler.lock().take(),
             flow_task: self.flow_task.lock().take(),
-        }
-    }
-
-    /// Waits for the drain until `deadline`, then stops what is left of it.
-    async fn join_drain(
-        &self,
-        mut drain: tokio::task::JoinHandle<Result<()>>,
-        deadline: tokio::time::Instant,
-    ) -> Result<()> {
-        match tokio::time::timeout_at(deadline, &mut drain).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(error)) => Err(error).context("shutdown drain task failed"),
-            Err(_) => {
-                warn!(
-                    timeout = ?SHUTDOWN_DRAIN_TIMEOUT,
-                    "shutdown drain did not finish in time; exiting anyway"
-                );
-                // Aborting the drain detaches whatever it was awaiting; abort the
-                // tracker too, so a wedged task cannot keep polling past `stop`
-                // in an embedder that stays alive after this returns.
-                drain.abort();
-                if let Some(abort) = self.flow_abort.lock().take() {
-                    abort.abort();
-                }
-                Ok(())
-            }
         }
     }
 
@@ -405,12 +381,35 @@ impl AntiwireRuntime {
     }
 }
 
+/// Waits for the drain until `deadline`, then stops what is left of it.
+///
+/// Aborting the drain drops the flow tracker's handle it holds, which aborts
+/// the tracker too, so a wedged task cannot keep polling past `stop` in an
+/// embedder that stays alive after this returns.
+async fn join_drain(
+    mut drain: tokio::task::JoinHandle<Result<()>>,
+    deadline: tokio::time::Instant,
+) -> Result<()> {
+    match tokio::time::timeout_at(deadline, &mut drain).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(error)) => Err(error).context("shutdown drain task failed"),
+        Err(_) => {
+            warn!(
+                timeout = ?SHUTDOWN_DRAIN_TIMEOUT,
+                "shutdown drain did not finish in time; exiting anyway"
+            );
+            drain.abort();
+            Ok(())
+        }
+    }
+}
+
 /// What [`drain`] stops and flushes, owned so it can run as a task.
 struct DrainParts {
     context: Arc<DaemonContext>,
     bridge: Arc<Mutex<NetmetBridge>>,
     scheduler: Option<RetentionScheduler>,
-    flow_task: Option<tokio::task::JoinHandle<()>>,
+    flow_task: Option<AbortOnDropHandle<()>>,
 }
 
 /// Undoes every change this daemon made to the host, under a hard deadline,
@@ -511,12 +510,20 @@ async fn drain(parts: DrainParts) -> Result<()> {
     let services = async {
         tokio::join!(
             context.services.join_firewall_checks(),
+            context.services.settings.shutdown(),
             context.services.hosts_blocklist.shutdown(),
             context.services.geo_database.shutdown(),
             context.services.network_mapping.shutdown(),
+            context.rule_retargeter.shutdown(),
         );
     };
-    let flows = drain_flows(Arc::clone(&context.store), bridge, scheduler, flow_task);
+    let flows = drain_flows(
+        Arc::clone(&context.store),
+        bridge,
+        scheduler,
+        flow_task,
+        context.settings.clone(),
+    );
     let (joined, ()) = tokio::join!(flows, services);
     joined
 }
@@ -527,7 +534,8 @@ async fn drain_flows(
     store: Arc<Store>,
     bridge: Arc<Mutex<NetmetBridge>>,
     scheduler: Option<RetentionScheduler>,
-    flow_task: Option<tokio::task::JoinHandle<()>>,
+    flow_task: Option<AbortOnDropHandle<()>>,
+    settings: SettingsFeed,
 ) -> Result<()> {
     if let Some(mut scheduler) = scheduler {
         scheduler.stop();
@@ -547,25 +555,19 @@ async fn drain_flows(
         None => Ok(()),
     };
 
-    purge_connection_logs_best_effort(store).await;
+    purge_connection_logs_best_effort(store, &settings).await;
     joined
 }
 
-/// Purges connection logs past the retention period; a failure is logged.
-async fn purge_connection_logs_best_effort(store: Arc<Store>) {
-    let purged: Result<u64> = async {
-        let reader = Arc::clone(&store);
-        let settings = run_blocking("load retention settings", move || reader.get_settings())
-            .await?
-            .context("load retention settings")?;
-        run_blocking("retention purge", move || {
-            let policy = RetentionPolicy::from_settings(&settings);
-            antiwire_platform::purge_connection_logs(&store, &policy)
-        })
-        .await?
-        .context("retention purge")
-    }
-    .await;
+/// Purges connection logs past the retention period the saved settings give;
+/// a failure is logged.
+async fn purge_connection_logs_best_effort(store: Arc<Store>, settings: &SettingsFeed) {
+    let policy = RetentionPolicy::from_settings(&settings.current());
+    let purged: Result<u64> = run_blocking("retention purge", move || {
+        antiwire_platform::purge_connection_logs(&store, &policy)
+    })
+    .await
+    .and_then(|purged| purged.context("retention purge"));
     if let Err(error) = purged {
         warn!(error = %format!("{error:#}"), "shutdown retention purge failed");
     }
@@ -592,11 +594,16 @@ mod tests {
     struct FailingStartFirewall {
         starts: Arc<AtomicUsize>,
         stops: Arc<AtomicUsize>,
+        /// When set, the start waits until the test drops its sender.
+        gate: Option<std::sync::mpsc::Receiver<()>>,
     }
 
     impl FirewallFilter for FailingStartFirewall {
         fn start(&mut self) -> antiwire_enforce::Result<()> {
             self.starts.fetch_add(1, Ordering::SeqCst);
+            if let Some(gate) = &self.gate {
+                let _ = gate.recv();
+            }
             Err(EnforceError::InvalidOp(
                 "injected firewall start failure".into(),
             ))
@@ -792,6 +799,7 @@ mod tests {
         let enforce = EnforcementClient::with_filter(FailingStartFirewall {
             starts: Arc::clone(&starts),
             stops: Arc::clone(&stops),
+            gate: None,
         })
         .expect("firewall worker");
         let runtime =
@@ -822,6 +830,55 @@ mod tests {
                 .is_enforcing()
                 .expect("enforcing query"),
             "rollback must leave the firewall unenforcing"
+        );
+    }
+
+    /// The regression this guards: a stop that arrived while the runtime was
+    /// starting returned at once, before anything was torn down.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_during_the_start_waits_for_its_rollback() {
+        let dir = tempdir().expect("tempdir");
+        let starts = Arc::new(AtomicUsize::new(0));
+        let stops = Arc::new(AtomicUsize::new(0));
+        let (release, gate) = std::sync::mpsc::channel();
+        let enforce = EnforcementClient::with_filter(FailingStartFirewall {
+            starts: Arc::clone(&starts),
+            stops: Arc::clone(&stops),
+            gate: Some(gate),
+        })
+        .expect("firewall worker");
+        let runtime = Arc::new(
+            AntiwireRuntime::bootstrap_with_enforcement(dir.path(), enforce).expect("bootstrap"),
+        );
+
+        let starting = tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            async move { runtime.start().await }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while starts.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the start never reached the firewall"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let stopping = tokio::spawn({
+            let runtime = Arc::clone(&runtime);
+            async move { runtime.stop().await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!stopping.is_finished(), "the stop waits for the start");
+
+        drop(release);
+        starting
+            .await
+            .expect("start task")
+            .expect_err("start should fail");
+        stopping.await.expect("stop task").expect("stop");
+        assert!(
+            stops.load(Ordering::SeqCst) >= 1,
+            "the rollback ran before the stop returned"
         );
     }
 }

@@ -37,8 +37,7 @@ mod no_boot_heal {
 #[cfg(target_os = "linux")]
 pub mod backend {
     pub use crate::linux::{
-        apply_redirect, capture_state, flush_cache, plan_redirect, redirect, redirect_capturing,
-        restore, valid_snapshot,
+        apply_redirect, capture_state, flush_cache, plan_redirect, restore, valid_snapshot,
     };
     pub use crate::no_boot_heal::{register_boot_heal, unregister_boot_heal};
 
@@ -51,8 +50,7 @@ pub mod backend {
 #[cfg(target_os = "macos")]
 pub mod backend {
     pub use crate::macos::{
-        apply_redirect, capture_state, flush_cache, plan_redirect, redirect_capturing, restore,
-        valid_snapshot,
+        apply_redirect, capture_state, flush_cache, plan_redirect, restore, valid_snapshot,
     };
     pub use crate::no_boot_heal::{register_boot_heal, unregister_boot_heal};
 

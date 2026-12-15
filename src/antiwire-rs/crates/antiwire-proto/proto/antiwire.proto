@@ -110,7 +110,7 @@ message SettingsRequest {
   string siem_auth_token = 3;
   string siem_auth_header = 4;    // webhook auth header name (default Authorization)
   bool ai_enabled = 5;
-  reserved 6;                     // was ai_url; antiwire-aibackend owns the endpoint
+  reserved 6;                     // was ai_url; antiwire-ai owns the endpoint
   reserved "ai_url";
   // Write-only: empty keeps the stored key, and `clear_ai_api_key` removes it.
   string ai_api_key = 7;
@@ -231,7 +231,7 @@ message SettingsResponse {
   string siem_auth_token = 3;     // always empty; see siem_auth_token_set
   string siem_auth_header = 4;
   bool ai_enabled = 5;
-  reserved 6;                     // was ai_url; antiwire-aibackend owns the endpoint
+  reserved 6;                     // was ai_url; antiwire-ai owns the endpoint
   reserved "ai_url";
   string ai_api_key = 7;          // always empty; see ai_api_key_set
   bool log_retention_enabled = 8;

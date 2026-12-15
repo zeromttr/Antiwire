@@ -9,6 +9,7 @@ use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_store::{DaemonSetting, StoreError};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
+use tokio_util::task::TaskTracker;
 
 use crate::doh::{doh_block_wanted, DohBlocker};
 use crate::geo_database::GeoDatabaseService;
@@ -57,6 +58,9 @@ pub struct SettingsService {
     /// Held from saving a change until it is fully applied, so a later
     /// change cannot save after this one and then be overtaken applying.
     gate: Arc<Mutex<()>>,
+    /// Applies that outlived their caller's deadline, waited for at shutdown so
+    /// none is cut off half done.
+    applying: TaskTracker,
 }
 
 impl SettingsService {
@@ -65,7 +69,15 @@ impl SettingsService {
         Self {
             apply: Arc::new(parts),
             gate: Arc::new(Mutex::new(())),
+            applying: TaskTracker::new(),
         }
+    }
+
+    /// Waits for a change still being applied. Call once shutdown has begun;
+    /// later updates are not tracked.
+    pub async fn shutdown(&self) {
+        self.applying.close();
+        self.applying.wait().await;
     }
 
     /// The settings as last saved.
@@ -108,7 +120,7 @@ impl SettingsService {
             other => SettingsError::Store(other),
         })?;
 
-        let mut applying = tokio::spawn(apply(
+        let mut applying = self.applying.spawn(apply(
             Arc::clone(&self.apply),
             previous,
             updated.clone(),

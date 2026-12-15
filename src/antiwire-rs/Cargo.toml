@@ -24,7 +24,6 @@ members = [
     "crates/antiwire-capture",
     "crates/antiwire-downloader",
     "crates/antiwire-http",
-    "crates/antiwire-aibackend",
     "crates/antiwire-ai",
     "crates/antiwire-update",
 ]
@@ -65,7 +64,6 @@ antiwire-netmap = { path = "crates/antiwire-netmap" }
 antiwire-capture = { path = "crates/antiwire-capture" }
 antiwire-downloader = { path = "crates/antiwire-downloader" }
 antiwire-http = { path = "crates/antiwire-http" }
-antiwire-aibackend = { path = "crates/antiwire-aibackend" }
 antiwire-ai = { path = "crates/antiwire-ai" }
 antiwire-update = { path = "crates/antiwire-update" }
 firew-rs = { version = "1.0.0", path = "packages/firew-rs/crates/firew", package = "firew-rs" }
@@ -75,7 +73,6 @@ anyhow = "1.0"
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_path_to_error = "0.1"
 tokio = { version = "1.43", features = [
     "rt-multi-thread",
     "macros",

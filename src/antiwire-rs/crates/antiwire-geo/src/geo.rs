@@ -46,58 +46,23 @@ impl GeoIpLookup {
 
     /// Auto-discovers `GeoLite2` databases from common install paths.
     pub fn with_auto_discovery() -> Self {
-        let mut country_path = None;
-        let mut asn_path = None;
-        let mut city_path = None;
-
-        for base_path in search_paths() {
-            if country_path.is_none() {
-                let path = base_path.join("GeoLite2-Country.mmdb");
-                if path.is_file() {
-                    country_path = Some(path);
-                }
-            }
-
-            if asn_path.is_none() {
-                let path = base_path.join("GeoLite2-ASN.mmdb");
-                if path.is_file() {
-                    asn_path = Some(path);
-                }
-            }
-
-            if city_path.is_none() {
-                let path = base_path.join("GeoLite2-City.mmdb");
-                if path.is_file() {
-                    city_path = Some(path);
-                }
-            }
-
-            if country_path.is_some() && asn_path.is_some() && city_path.is_some() {
-                break;
-            }
-        }
-
-        Self::from_paths(country_path, asn_path, city_path)
+        Self::from_found(discover(search_paths()))
     }
 
     /// Prefers the daemon's managed geoip directory (where `GeoDatabaseService`
     /// writes downloaded databases); falls back to [`Self::with_auto_discovery`]'s
     /// search paths so manually-installed system-wide mmdb files still work.
-    pub fn with_data_dir(data_dir: impl AsRef<std::path::Path>) -> Self {
-        let data_dir = data_dir.as_ref();
-        let country = data_dir.join("GeoLite2-Country.mmdb");
-        let asn = data_dir.join("GeoLite2-ASN.mmdb");
-        let city = data_dir.join("GeoLite2-City.mmdb");
-
-        if country.is_file() || asn.is_file() || city.is_file() {
-            return Self::from_paths(
-                country.is_file().then_some(country),
-                asn.is_file().then_some(asn),
-                city.is_file().then_some(city),
-            );
+    pub fn with_data_dir(data_dir: impl AsRef<Path>) -> Self {
+        let found = discover([data_dir.as_ref().to_path_buf()]);
+        if found.iter().any(Option::is_some) {
+            Self::from_found(found)
+        } else {
+            Self::with_auto_discovery()
         }
+    }
 
-        Self::with_auto_discovery()
+    fn from_found([country, asn, city]: [Option<PathBuf>; 3]) -> Self {
+        Self::from_paths(country, asn, city)
     }
 
     pub fn from_paths(
@@ -127,7 +92,7 @@ impl GeoIpLookup {
             return Err(GeoError::NotLoaded);
         }
 
-        if is_private_or_local(&ip) {
+        if is_private_or_local(ip) {
             return Ok(GeoResult::default());
         }
 
@@ -152,9 +117,14 @@ impl GeoIpLookup {
             }
         }
 
-        if let Some(reader) = &self.city {
-            if let Ok(Some(city)) = reader.lookup(ip).and_then(|r| r.decode::<geoip2::City>()) {
-                if country_code.is_empty() {
+        // The City database carries the country too, for a host that only has it. Its
+        // records decode as `Country`, which skips the city fields.
+        if country_code.is_empty() {
+            if let Some(reader) = &self.city {
+                if let Ok(Some(city)) = reader
+                    .lookup(ip)
+                    .and_then(|r| r.decode::<geoip2::Country>())
+                {
                     country_code = city.country.iso_code.unwrap_or_default().to_string();
                 }
             }
@@ -162,6 +132,32 @@ impl GeoIpLookup {
 
         Ok(GeoResult { country_code, isp })
     }
+}
+
+/// File names of the Country, ASN and City databases, in [`GeoIpLookup::from_paths`] order.
+const DATABASE_FILES: [&str; 3] = [
+    "GeoLite2-Country.mmdb",
+    "GeoLite2-ASN.mmdb",
+    "GeoLite2-City.mmdb",
+];
+
+/// Each database from the first of `directories` that holds it.
+fn discover(directories: impl IntoIterator<Item = PathBuf>) -> [Option<PathBuf>; 3] {
+    let mut found: [Option<PathBuf>; 3] = Default::default();
+    for directory in directories {
+        for (slot, name) in found.iter_mut().zip(DATABASE_FILES) {
+            if slot.is_none() {
+                let path = directory.join(name);
+                if path.is_file() {
+                    *slot = Some(path);
+                }
+            }
+        }
+        if found.iter().all(Option::is_some) {
+            break;
+        }
+    }
+    found
 }
 
 fn open_reader(path: Option<PathBuf>) -> Option<Reader<Vec<u8>>> {
@@ -207,8 +203,9 @@ fn search_paths() -> Vec<PathBuf> {
     paths
 }
 
-fn is_private_or_local(ip: &IpAddr) -> bool {
-    match ip {
+/// IPv4-mapped IPv6 addresses are judged as the IPv4 address they carry.
+fn is_private_or_local(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
         IpAddr::V4(v4) => {
             v4.is_private()
                 || v4.is_loopback()
@@ -244,6 +241,37 @@ mod tests {
         assert_eq!(read_database(&path, 5).unwrap(), b"12345");
         assert!(read_database(&path, 4).is_err());
         assert!(read_database(dir.path(), 100).is_err());
+    }
+
+    #[test]
+    fn mapped_private_addresses_are_private() {
+        for address in [
+            "10.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+            "100.64.0.1",
+        ] {
+            assert!(is_private_or_local(address.parse().unwrap()), "{address}");
+        }
+        for address in ["1.1.1.1", "::ffff:1.1.1.1", "2606:4700::1111"] {
+            assert!(!is_private_or_local(address.parse().unwrap()), "{address}");
+        }
+    }
+
+    #[test]
+    fn discovery_takes_each_database_from_the_first_directory_holding_it() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join("GeoLite2-ASN.mmdb"), b"").unwrap();
+        std::fs::write(second.path().join("GeoLite2-ASN.mmdb"), b"").unwrap();
+        std::fs::write(second.path().join("GeoLite2-City.mmdb"), b"").unwrap();
+
+        let [country, asn, city] =
+            discover([first.path().to_path_buf(), second.path().to_path_buf()]);
+        assert_eq!(country, None);
+        assert_eq!(asn, Some(first.path().join("GeoLite2-ASN.mmdb")));
+        assert_eq!(city, Some(second.path().join("GeoLite2-City.mmdb")));
     }
 
     #[test]

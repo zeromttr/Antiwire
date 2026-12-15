@@ -27,7 +27,6 @@ use tokio::runtime::Runtime;
 use super::edns_with;
 use crate::block::DnsBlockSink;
 use crate::listener::DnsListener;
-use crate::messages::encode_message;
 use crate::port_mapper::Ownership;
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
@@ -183,7 +182,7 @@ fn hit_query() -> Message {
 }
 
 fn hit_wire() -> Vec<u8> {
-    encode_message(&hit_query()).expect("encode hit query")
+    hit_query().to_vec().expect("encode hit query")
 }
 
 fn seed_hit<P: PolicyEngine + Send + Sync>(stub: &QueryEngine<P>) {
@@ -500,7 +499,7 @@ async fn blocked_from_fresh_sockets(server: SocketAddr, stop: Arc<AtomicBool>) -
             Name::from_ascii(format!("q{n}.{BLOCKED_ZONE}.")).expect("blocked name"),
             RecordType::A,
         ));
-        let wire = encode_message(&query).expect("encode blocked query");
+        let wire = query.to_vec().expect("encode blocked query");
         let socket = UdpSocket::bind("127.0.0.1:0").await.expect("fresh socket");
         let sent = Instant::now();
         socket
@@ -545,7 +544,7 @@ async fn udp_hits_under_flood(server: SocketAddr, flooders: usize, hits: usize) 
                     Name::from_ascii(format!("m{n}.flood.listener.bench.")).expect("flood name"),
                     RecordType::A,
                 ));
-                let wire = encode_message(&query).expect("encode flood query");
+                let wire = query.to_vec().expect("encode flood query");
                 // A full socket buffer is part of a flood; keep going.
                 let _ = socket.send(&wire).await;
                 tokio::task::yield_now().await;

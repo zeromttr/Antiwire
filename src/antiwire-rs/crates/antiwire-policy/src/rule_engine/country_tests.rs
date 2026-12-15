@@ -188,7 +188,7 @@ fn removing_an_unknown_country_is_a_no_op() {
 
 #[test]
 fn boot_gate_blocks_until_cleared_except_allow_hosts() {
-    let engine = RuleEngine::new();
+    let mut engine = RuleEngine::new();
     let mut allow = AHashSet::new();
     allow.insert("cdn.jsdelivr.net".to_owned());
     engine.arm_blocklist_boot_gate(allow);

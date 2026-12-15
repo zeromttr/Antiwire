@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use antiwire_policy::PolicyEngine;
 use antiwire_store::Store;
+use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -46,7 +47,8 @@ pub(crate) use self::response::PreparedResponse;
 /// Orchestrates DNS query handling with cache fast path and bounded upstream work.
 pub(crate) struct QueryEngine<P> {
     policy: P,
-    ai: RwLock<Option<Arc<AiCoordinator>>>,
+    /// Read on every query and replaced only by settings changes.
+    ai: ArcSwapOption<AiCoordinator>,
     response_cache: Arc<ResponseCache>,
     block_mode: BlockResponseMode,
     custom_block_ip: Option<std::net::IpAddr>,
@@ -61,10 +63,15 @@ pub(crate) struct QueryEngine<P> {
     upstream: Arc<RwLock<SharedUpstreamAdmission>>,
     upstream_protocol: DnsProtocol,
     upstream_endpoints: RwLock<Vec<String>>,
-    /// Derived from `upstream_endpoints`, and replaced with them.
+    /// Derived from `upstream_endpoints`. Fixed for the engine's life; only
+    /// tests replace the endpoints, and it with them.
+    #[cfg(not(test))]
+    provider_filter: ProviderFilter,
+    #[cfg(test)]
     provider_filter: RwLock<ProviderFilter>,
     block_signals: Arc<BlockSignalLogger>,
-    hint_sink: RwLock<Option<Arc<dyn crate::DnsHintSink>>>,
+    /// Doubly wrapped: arc-swap holds only sized values.
+    hint_sink: ArcSwapOption<Arc<dyn crate::DnsHintSink>>,
     /// Finishes hint attribution off the reply path; see `note_client_hint`.
     owner_worker: crate::owner_worker::OwnerWorker,
     prefetch_tasks: TaskTracker,
@@ -106,7 +113,7 @@ where
 
         let engine = Self {
             policy,
-            ai: RwLock::new(None),
+            ai: ArcSwapOption::empty(),
             response_cache: Arc::new(ResponseCache::new()),
             block_mode: config.block_mode,
             custom_block_ip: config.custom_block_ip,
@@ -121,10 +128,13 @@ where
             upstream: Arc::new(RwLock::new(Arc::new(upstream))),
             upstream_protocol: config.protocol,
             upstream_endpoints: RwLock::new(config.upstreams.clone()),
+            #[cfg(not(test))]
+            provider_filter: ProviderFilter::for_endpoints(&config.upstreams),
+            #[cfg(test)]
             provider_filter: RwLock::new(ProviderFilter::for_endpoints(&config.upstreams)),
             block_signals: Arc::new(BlockSignalLogger::new(block_sink)),
             fail_fast_replies: FailFastBudget::new(),
-            hint_sink: RwLock::new(None),
+            hint_sink: ArcSwapOption::empty(),
             owner_worker: crate::owner_worker::OwnerWorker::default(),
             prefetch_tasks: TaskTracker::new(),
             prefetch_cancel: CancellationToken::new(),
@@ -201,18 +211,30 @@ where
     }
 
     pub(crate) fn set_hint_sink(&self, sink: Arc<dyn crate::DnsHintSink>) {
-        *self.hint_sink.write() = Some(sink);
+        self.hint_sink.store(Some(Arc::new(sink)));
     }
 
     /// Attaches the shared AI coordinator (built from store settings).
     pub(crate) fn set_ai(&self, ai: Option<Arc<AiCoordinator>>) {
-        *self.ai.write() = ai;
+        self.ai.store(ai);
     }
 
     /// Shared AI coordinator, if configured.
     #[must_use]
     pub(crate) fn ai_coordinator(&self) -> Option<Arc<AiCoordinator>> {
-        self.ai.read().clone()
+        self.ai.load_full()
+    }
+
+    /// The block shapes of the configured upstreams.
+    #[cfg(not(test))]
+    fn provider_filter(&self) -> ProviderFilter {
+        self.provider_filter
+    }
+
+    /// The block shapes of the configured upstreams.
+    #[cfg(test)]
+    fn provider_filter(&self) -> ProviderFilter {
+        *self.provider_filter.read()
     }
 
     /// Stops the block-signal and attribution workers and cancels remaining
@@ -227,7 +249,7 @@ where
         self.owner_worker.shutdown();
         // Cancel remaining AI work synchronously; the async drain (with its
         // bounded timeout) runs in `QueryEngine::shutdown_async` before this.
-        if let Some(ai) = self.ai.read().clone() {
+        if let Some(ai) = self.ai.load().as_ref() {
             ai.shutdown_cancel();
         }
     }

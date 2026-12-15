@@ -118,21 +118,6 @@ pub(super) fn prune_orphan_cache_files(dir: &Path, keep: &[PathBuf]) {
         } else {
             info!(path = ?path, "pruned orphaned blocklist cache");
         }
-        remove_cache_sidecars(&path);
-    }
-}
-
-/// Removes the hash sidecars beside the cache at `path`.
-pub(super) fn remove_cache_sidecars(path: &Path) {
-    let Some(stem) = path.file_stem() else {
-        return;
-    };
-    let parent = path.parent().unwrap_or(Path::new("."));
-    for suffix in [".sha256", ".hash-checked"] {
-        let sidecar = parent.join(format!("{}{suffix}", stem.to_string_lossy()));
-        if sidecar.exists() {
-            let _ = std::fs::remove_file(sidecar);
-        }
     }
 }
 
@@ -231,14 +216,12 @@ mod tests {
         ] {
             std::fs::write(dir.path().join(name), "x").expect("write");
         }
-        std::fs::write(dir.path().join("hagezi_pro.sha256"), "x").expect("sidecar");
 
         prune_orphan_cache_files(dir.path(), &[dir.path().join("hagezi_light.txt")]);
 
         assert!(dir.path().join("hagezi_light.txt").exists());
         assert!(dir.path().join("notes.txt").exists(), "not a managed cache");
         assert!(!dir.path().join("hagezi_pro.txt").exists());
-        assert!(!dir.path().join("hagezi_pro.sha256").exists());
         assert!(!dir.path().join("custom_1.txt").exists());
     }
 }

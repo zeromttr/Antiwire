@@ -277,7 +277,6 @@ fn replace_user_rules_publishes_once_and_never_shows_a_partial_view() {
         let _ = engine.upsert_rule(rule);
     }
     let handle = engine.dns_policy_handle();
-    let generation_before = handle.generation();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw_partial = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let saw_new = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -328,27 +327,8 @@ fn replace_user_rules_publishes_once_and_never_shows_a_partial_view() {
         !saw_partial.load(std::sync::atomic::Ordering::Acquire),
         "DNS readers must only observe the previous complete ruleset or the replacement"
     );
-    assert_eq!(handle.generation(), generation_before + 1);
     assert!(view_blocks(&handle, "new0.example"));
     assert!(!view_blocks(&handle, "old0.example"));
-}
-
-#[test]
-fn a_stale_publisher_cannot_overwrite_a_newer_dns_view() {
-    let mut engine = RuleEngine::new();
-    let _ = engine.upsert_rule(dns_block_rule(1, "kept.example"));
-    let handle = engine.dns_policy_handle();
-    let stale_generation = handle.generation();
-    let _ = engine.upsert_rule(dns_block_rule(2, "newer.example"));
-    assert!(view_blocks(&handle, "newer.example"));
-
-    handle.install_stale_empty_for_test(stale_generation);
-
-    assert!(
-        view_blocks(&handle, "newer.example"),
-        "an older generation must not replace a newer published view"
-    );
-    assert!(view_blocks(&handle, "kept.example"));
 }
 
 fn app_rule(id: i32, target: &str, verdict: Verdict) -> RuleSnapshot {
@@ -599,7 +579,7 @@ fn a_directional_rule_does_not_mask_broader_matches_for_other_flows() {
 fn app_indexes_respect_case_and_only_dns_changes_publish() {
     let mut engine = RuleEngine::new();
     let handle = engine.dns_policy_handle();
-    let generation = handle.generation();
+    let published = std::sync::Arc::clone(&*handle.load());
     let app = normalize_rule(
         TargetType::App,
         "/opt/App",
@@ -614,7 +594,10 @@ fn app_indexes_respect_case_and_only_dns_changes_publish() {
         cfg!(windows).then_some(Verdict::Allow)
     );
     let _ = engine.remove_rule(&app);
-    assert_eq!(handle.generation(), generation);
+    assert!(
+        std::sync::Arc::ptr_eq(&published, &*handle.load()),
+        "an application rule must not republish the DNS view"
+    );
     let dns = normalize_rule(
         TargetType::Dns,
         "test.example",
@@ -626,7 +609,6 @@ fn app_indexes_respect_case_and_only_dns_changes_publish() {
     assert!(view_blocks(&handle, "test.example"));
     let _ = engine.upsert_rule(app);
     assert!(!view_blocks(&handle, "test.example"));
-    assert_eq!(handle.generation(), generation + 2);
 }
 
 #[test]

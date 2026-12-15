@@ -15,7 +15,6 @@ workspace = true
 antiwire-http = { workspace = true }
 antiwire-policy = { workspace = true }
 antiwire-tuning = { workspace = true }
-data-encoding = { workspace = true }
 sha2 = { workspace = true }
 atomic-write-file = { workspace = true }
 flate2 = { workspace = true }

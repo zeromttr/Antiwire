@@ -15,7 +15,6 @@ use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
 
 use crate::block::{DnsBlockSink, DnsQueryContext};
 use crate::listener::Transport;
-use crate::messages::encode_message;
 use crate::port_mapper::Scans;
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
@@ -154,7 +153,7 @@ where
     P: PolicyEngine + Send + Sync + Unpin + 'static,
 {
     // Parsed from the wire, as the listener would.
-    let wire = encode_message(&query_message()).expect("encode");
+    let wire = query_message().to_vec().expect("encode");
     let (request, questions) = parse(&wire).expect("parse request");
     let same = UdpSocket::bind("127.0.0.1:0").expect("bind");
     let mut rounds = Vec::with_capacity(ROUNDS);

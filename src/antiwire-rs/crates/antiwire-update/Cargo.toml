@@ -19,6 +19,7 @@ antiwire-secrets = { workspace = true }
 atomic-write-file = { workspace = true }
 data-encoding = { workspace = true }
 ed25519-dalek = { workspace = true }
+futures-util = { workspace = true }
 parking_lot = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }

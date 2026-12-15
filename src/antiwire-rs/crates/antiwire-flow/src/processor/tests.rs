@@ -1,5 +1,5 @@
 use super::*;
-use crate::domain_stats::executable_key;
+use crate::processor::hint_scopes::executable_key;
 use crate::system_services;
 use crate::test_support::owner;
 use crate::timestamps::unix_ms;
@@ -694,90 +694,6 @@ fn global_dns_cache_fallback_labels_as_inferred() {
     assert_eq!(log.dst_domain, "inferred.example (inferred)");
 }
 
-/// A connection named from another process's lookup is counted once when its
-/// name turns inferred and once when it closes unconfirmed, both times under
-/// the process that hinted its address.
-#[test]
-fn an_inferred_connection_is_counted_once_by_the_process_that_hinted_its_address() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
-    let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
-    let key = sample_key();
-
-    processor.record_stub_hint(
-        4321,
-        "other.example",
-        &[key.remote_addr],
-        60_000,
-        netmetrics_core::unix_now_ms(),
-    );
-    let now = OffsetDateTime::now_utc();
-    let mut log = NewConnectionLog {
-        replace_domain: false,
-        is_close: true,
-        conn_pid: 1234,
-        conn_id: 7,
-        timestamp: now,
-        app_id: 1,
-        app_path: "app.exe".to_owned(),
-        protocol: "TCP".to_owned(),
-        src_ip: key.local_addr.to_string(),
-        src_port: i32::from(key.local_port),
-        dst_ip: key.remote_addr.to_string(),
-        dst_port: i32::from(key.remote_port),
-        dst_domain: String::new(),
-        bytes_sent: 0,
-        bytes_received: 0,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: now,
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
-    };
-
-    processor.enrich_connection_log(
-        &key,
-        1234,
-        "app.exe",
-        "app.exe",
-        NameRequest::adding(opening_of(&log)),
-        &mut log,
-    );
-    assert_eq!(log.dst_domain, "other.example (inferred)");
-    // A retry finds the name already inferred and does not count it again.
-    processor.enrich_connection_log(
-        &key,
-        1234,
-        "app.exe",
-        "app.exe",
-        NameRequest::adding(opening_of(&log)),
-        &mut log,
-    );
-    processor.await_final_name(
-        1234,
-        key.remote_addr,
-        "app.exe",
-        opening_of(&log),
-        Some(unconfirmed(&log)),
-        &log,
-    );
-
-    let stats = processor.domain_lookup_stats();
-    assert_eq!(stats.first_inferred_never_hinted, 0);
-    assert_eq!(
-        stats.first_inferred,
-        [[0, 0], [0, 0], [0, 0], [0, 1]],
-        "another process held a live hint when the name turned inferred"
-    );
-    assert_eq!(stats.closed_rows, [0, 1, 0]);
-    assert_eq!(
-        stats.closed_unconfirmed,
-        [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 1, 0]],
-        "and that hint covered the connection's opening"
-    );
-}
 #[test]
 fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
     let dir = tempdir().expect("tempdir");
@@ -1729,7 +1645,7 @@ const EDITOR: &str = "/apps/editor/editor.exe";
 /// the executable themselves.
 fn hint_from(processor: &FlowProcessor, pid: u32, executable: &str, query: &str, ip: IpAddr) {
     let now_ms = netmetrics_core::unix_now_ms();
-    processor.record_dns_resolution(query, &[ip.to_string()]);
+    processor.record_dns_resolution(query, &[ip]);
     processor.dns_hints.write().insert(
         pid,
         executable_key(executable),
@@ -2199,7 +2115,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
     };
 
     // Only the address-only tables name the address.
-    processor.record_dns_resolution("table.example", &[key.remote_addr.to_string()]);
+    processor.record_dns_resolution("table.example", &[key.remote_addr]);
     assert_eq!(
         judge(1234, "", NameRequest::replacing),
         ("table.example (inferred)".to_owned(), false),

@@ -170,26 +170,6 @@ impl DaemonService for LaunchdDaemonService {
         }
     }
 
-    fn image(&self) -> Result<PathBuf, UpdateError> {
-        let output = run(
-            "/usr/bin/plutil",
-            &[
-                OsStr::new("-extract"),
-                OsStr::new("ProgramArguments.0"),
-                OsStr::new("raw"),
-                OsStr::new("-o"),
-                OsStr::new("-"),
-                self.plist.as_os_str(),
-            ],
-        )?;
-        if !output.status.success() {
-            return Err(command_error("read the daemon job", &output));
-        }
-        Ok(PathBuf::from(
-            String::from_utf8_lossy(&output.stdout).trim_end(),
-        ))
-    }
-
     fn set_image(&self, daemon_exe: &Path, data_dir: &Path) -> Result<(), UpdateError> {
         let arguments = program_arguments_json(daemon_exe, data_dir)?;
         // Edit a copy and rename it over the original, so a failure never

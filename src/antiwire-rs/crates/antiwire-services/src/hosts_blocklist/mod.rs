@@ -12,27 +12,26 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use antiwire_downloader::{hashed_cache_needs_revalidation, HostsDownloadItem};
+use antiwire_downloader::HostsDownloadItem;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_platform::DataPaths;
 use antiwire_policy::{
     blocklist_sync_allow_hosts, blocklist_sync_interval_hours, is_builtin_list_id,
-    resolve_sync_targets, BlocklistBuilder, SyncTarget,
+    resolve_sync_targets, BlocklistBuilder, RuleEngine, SyncTarget,
 };
 use antiwire_store::DaemonSetting;
+use parking_lot::RwLock;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use crate::background::BackgroundTasks;
-use crate::blocklist_target::BlocklistTarget;
 use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
 use cache::{
-    cache_path, load_cache_into_builder, prune_orphan_cache_files, remove_cache_sidecars,
-    system_hosts, CacheLoad,
+    cache_path, load_cache_into_builder, prune_orphan_cache_files, system_hosts, CacheLoad,
 };
 pub use fetcher::{HostsFetcher, HttpHostsFetcher};
 
@@ -48,7 +47,7 @@ struct Inner {
     settings: SettingsFeed,
     alerts: AlertPublisher,
     data_paths: DataPaths,
-    blocklist: Arc<dyn BlocklistTarget>,
+    blocklist: Arc<RwLock<RuleEngine>>,
     fetcher: Arc<dyn HostsFetcher>,
     snapshot_key: Option<ring::hmac::Key>,
     /// Orders rebuilds, so the last one published reflects the last settings.
@@ -65,28 +64,26 @@ struct Inner {
 enum Reload {
     Cached,
     Downloaded,
-    HashedRefresh,
 }
 
 /// Which syncs a scheduler tick should start, worked out off the runtime
 /// because it reads cache files.
 struct Due {
     full_sync: bool,
-    hashed_refresh: bool,
     repair: bool,
 }
 
 impl HostsBlocklistService {
     /// A service that downloads over HTTP.
     #[must_use]
-    pub fn new(context: &ServiceContext, blocklist: Arc<dyn BlocklistTarget>) -> Self {
+    pub fn new(context: &ServiceContext, blocklist: Arc<RwLock<RuleEngine>>) -> Self {
         Self::with_fetcher(context, blocklist, Arc::new(HttpHostsFetcher::new()))
     }
 
     #[must_use]
     pub fn with_fetcher(
         context: &ServiceContext,
-        blocklist: Arc<dyn BlocklistTarget>,
+        blocklist: Arc<RwLock<RuleEngine>>,
         fetcher: Arc<dyn HostsFetcher>,
     ) -> Self {
         Self {
@@ -174,9 +171,21 @@ impl Inner {
     fn arm_boot_gate(&self, settings: &DaemonSetting) {
         if settings.hosts_blocklist_enabled {
             let hosts = blocklist_sync_allow_hosts(true, &settings.hosts_blocklist_custom_urls);
-            self.blocklist.arm_boot_gate(hosts.into_iter().collect());
+            tracing::debug!(
+                "hosts blocklist boot gate armed; DNS answers are blocked until blocklists load"
+            );
+            self.blocklist.write().arm_blocklist_boot_gate(hosts);
         } else {
-            self.blocklist.clear_boot_gate();
+            self.clear_boot_gate();
+        }
+    }
+
+    /// Lifts the boot gate, so DNS answers follow the published blocklist.
+    fn clear_boot_gate(&self) {
+        let mut engine = self.blocklist.write();
+        if engine.blocklist_boot_gate_active() {
+            engine.clear_blocklist_boot_gate();
+            tracing::debug!("hosts blocklist boot gate cleared");
         }
     }
 
@@ -220,11 +229,6 @@ impl Inner {
         } else if due.repair {
             self.spawn_sync(true);
         }
-        if due.hashed_refresh {
-            let inner = Arc::clone(&self);
-            self.tasks
-                .spawn(async move { inner.refresh_hashed_lists().await });
-        }
     }
 
     /// Which syncs are due for `settings` at `now`. Blocking: inspects the
@@ -240,21 +244,11 @@ impl Inner {
             && !backed_off
             && now - settings.hosts_blocklist_last_updated
                 >= time::Duration::seconds_f64(interval_hours * 3600.0);
-        let targets = targets(settings, false);
-        let hashed_refresh = scheduled
-            && targets.iter().any(|target| {
-                !target.hash_urls().is_empty()
-                    && hashed_cache_needs_revalidation(&self.cache_path(target), target.hash_urls())
-            });
         let repair = !backed_off
-            && targets
+            && targets(settings, false)
                 .iter()
                 .any(|target| self.cache_needs_repair(&self.cache_path(target)));
-        Due {
-            full_sync,
-            hashed_refresh,
-            repair,
-        }
+        Due { full_sync, repair }
     }
 
     fn spawn_sync(self: &Arc<Self>, only_missing: bool) {
@@ -272,7 +266,7 @@ impl Inner {
         let needs_sync = match self.reload_from_cache(Reload::Cached).await {
             Ok(needs_sync) => needs_sync,
             Err(error) => {
-                self.blocklist.clear_boot_gate();
+                self.clear_boot_gate();
                 return Err(error);
             }
         };
@@ -295,30 +289,38 @@ impl Inner {
             Ok(SyncOutcome::Coalesced) => {}
             Ok(SyncOutcome::Deferred(resume)) => {
                 info!(%resume, "automatic blocklist sync deferred due to failure backoff");
-                self.blocklist.clear_boot_gate();
+                self.clear_boot_gate();
             }
             // Every other end lifts it: success, failure, or shutdown. An
             // armed gate must never outlive the last attempt and leave DNS
             // fail-closed until restart.
             Ok(SyncOutcome::Ran | SyncOutcome::Cancelled) | Err(_) => {
-                self.blocklist.clear_boot_gate();
+                self.clear_boot_gate();
             }
         }
         outcome.map(|_| ())
     }
 
     async fn download_and_rebuild(self: Arc<Self>, only_missing: bool) -> Result<(), String> {
-        self.data_paths
-            .ensure_blocklists_dir()
-            .map_err(|error| error.to_string())?;
-        let settings = self.settings.current();
-        if !settings.hosts_blocklist_enabled {
-            return Ok(());
-        }
-        let mut targets = targets(&settings, false);
-        if only_missing {
-            targets.retain(|target| self.cache_needs_repair(&self.cache_path(target)));
-        }
+        // Creating the directory and looking for caches touch the disk.
+        let inner = Arc::clone(&self);
+        let targets = tokio::task::spawn_blocking(move || -> Result<Vec<SyncTarget>, String> {
+            inner
+                .data_paths
+                .ensure_blocklists_dir()
+                .map_err(|error| error.to_string())?;
+            let settings = inner.settings.current();
+            if !settings.hosts_blocklist_enabled {
+                return Ok(Vec::new());
+            }
+            let mut targets = targets(&settings, false);
+            if only_missing {
+                targets.retain(|target| inner.cache_needs_repair(&inner.cache_path(target)));
+            }
+            Ok(targets)
+        })
+        .await
+        .map_err(|error| format!("blocklist cache check did not finish: {error}"))??;
         if targets.is_empty() {
             return Ok(());
         }
@@ -374,58 +376,6 @@ impl Inner {
         Ok(())
     }
 
-    /// Downloads hashed lists whose published hash changed, then rebuilds.
-    /// A list that fails is logged; the next full sync reports it.
-    async fn refresh_hashed_lists(self: Arc<Self>) {
-        let inner = Arc::clone(&self);
-        let outcome = self
-            .syncs
-            .run(Trigger::Automatic, || async move {
-                let settings = inner.settings.current();
-                if !settings.hosts_blocklist_enabled {
-                    return Ok(());
-                }
-                let items: Vec<HostsDownloadItem> = targets(&settings, false)
-                    .into_iter()
-                    .filter(|target| {
-                        !target.hash_urls().is_empty()
-                            && hashed_cache_needs_revalidation(
-                                &inner.cache_path(target),
-                                target.hash_urls(),
-                            )
-                    })
-                    .map(|target| inner.download_item(&target))
-                    .collect();
-                if items.is_empty() {
-                    return Ok(());
-                }
-                let mut downloaded = false;
-                for outcome in inner.fetcher.fetch(&items).await {
-                    match outcome.result {
-                        Ok(true) => {
-                            info!(name = %outcome.name, "hashed blocklist updated");
-                            downloaded = true;
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            warn!(name = %outcome.name, %error, "hashed blocklist refresh failed");
-                        }
-                    }
-                }
-                if downloaded {
-                    inner.reload_from_cache(Reload::HashedRefresh).await?;
-                }
-                Ok(())
-            })
-            .await;
-        if !matches!(outcome, Ok(SyncOutcome::Coalesced)) {
-            self.blocklist.clear_boot_gate();
-        }
-        if let Err(error) = outcome {
-            warn!(%error, "hashed blocklist refresh failed");
-        }
-    }
-
     /// Rebuilds the blocklist from the caches the current settings select,
     /// and returns whether any selected cache is missing or unreadable.
     ///
@@ -436,14 +386,13 @@ impl Inner {
         let rebuild = Arc::clone(&self.rebuild_gate).lock_owned().await;
         let settings = self.settings.current();
         let enabled = settings.hosts_blocklist_enabled;
-        let prune_orphans = reload != Reload::HashedRefresh;
         let targets = if enabled {
-            targets(&settings, prune_orphans)
+            targets(&settings, true)
         } else {
-            self.blocklist.clear_boot_gate();
+            self.clear_boot_gate();
             Vec::new()
         };
-        let prune_orphans = prune_orphans && enabled;
+        let prune_orphans = enabled;
         let blocklists_dir = self.data_paths.blocklists_dir();
         let caches: Vec<(SyncTarget, PathBuf)> = targets
             .into_iter()
@@ -485,10 +434,6 @@ impl Inner {
                     }
                     CacheLoad::Missing => needs_sync = true,
                     CacheLoad::Unusable => {
-                        // The hash sidecars would let a hashed download skip a
-                        // list whose remote hash still matches; without them
-                        // the repair fetches it again.
-                        remove_cache_sidecars(&path);
                         unusable.insert(path);
                         needs_sync = true;
                     }
@@ -503,15 +448,16 @@ impl Inner {
         .map_err(|error| format!("blocklist build did not finish: {error}"))??;
 
         *self.unusable_caches.lock() = unusable;
-        self.blocklist.publish(prepared.clone());
-        info!(
-            total_domains = self.blocklist.domain_count(),
-            "blocklist engine updated"
-        );
+        let total_domains = {
+            let mut engine = self.blocklist.write();
+            engine.publish_blocklist(prepared.clone());
+            engine.blocklist_domain_count()
+        };
+        info!(total_domains, "blocklist engine updated");
         // Selected caches still missing keep DNS fail-closed, so the sync that
         // fetches them finishes before anything resolves unfiltered.
         if !needs_sync {
-            self.blocklist.clear_boot_gate();
+            self.clear_boot_gate();
             // Publish before disk I/O. The rebuild gate still orders replacements.
             if let Some(cache) = pending {
                 if let Err(error) =
@@ -536,7 +482,6 @@ impl Inner {
         HostsDownloadItem {
             name: target.name().to_owned(),
             urls: target.urls().to_vec(),
-            hash_urls: target.hash_urls().to_vec(),
             dest_path: self.cache_path(target),
             parser_mode: target.parser_mode(),
         }

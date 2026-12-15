@@ -320,9 +320,9 @@ impl SessionState {
     }
 }
 
-fn discover_devices() -> Vec<CaptureDevice> {
-    native::discover_devices()
-        .unwrap_or_default()
+/// The capture interfaces, or why libpcap or Npcap could not list them.
+fn discover_devices() -> Result<Vec<CaptureDevice>, String> {
+    Ok(native::discover_devices()?
         .into_iter()
         .map(|device| CaptureDevice {
             name: device.name,
@@ -330,7 +330,7 @@ fn discover_devices() -> Vec<CaptureDevice> {
             addresses: device.addresses,
             loopback: device.loopback,
         })
-        .collect()
+        .collect())
 }
 
 /// Single active capture with separate bounded archive and live-stream queues.
@@ -340,7 +340,8 @@ fn discover_devices() -> Vec<CaptureDevice> {
 /// wait behind one, nor behind interface discovery.
 pub struct CaptureSession {
     state: Arc<Mutex<SessionState>>,
-    /// Interfaces as last discovered. Discovery runs outside every lock.
+    /// Interfaces as last discovered, empty until first asked for, so starting the
+    /// daemon loads no capture library. Discovery runs outside every lock.
     devices: RwLock<Vec<CaptureDevice>>,
     /// The capture worker. Held for a whole start, including the wait for a
     /// previous worker to exit, so only one start runs at a time.
@@ -395,7 +396,7 @@ impl CaptureSession {
         remove_orphaned_archives(&archive_dir());
         Self {
             state: Arc::new(Mutex::new(SessionState::new())),
-            devices: RwLock::new(discover_devices()),
+            devices: RwLock::new(Vec::new()),
             worker: Mutex::new(None),
         }
     }
@@ -417,14 +418,28 @@ impl CaptureSession {
     /// Blocking.
     pub fn discover_devices(&self) -> Vec<CaptureDevice> {
         if !self.status().is_active() {
-            self.refresh_devices();
+            if let Err(error) = self.refresh_devices() {
+                tracing::debug!(%error, "capture interfaces unavailable");
+            }
         }
         self.devices.read().clone()
     }
 
-    fn refresh_devices(&self) {
+    /// Discovers the interfaces again. When discovery fails the list is emptied, and the
+    /// error says why.
+    fn refresh_devices(&self) -> Result<(), String> {
         let found = discover_devices();
-        *self.devices.write() = found;
+        let mut devices = self.devices.write();
+        match found {
+            Ok(found) => {
+                *devices = found;
+                Ok(())
+            }
+            Err(error) => {
+                devices.clear();
+                Err(error)
+            }
+        }
     }
 
     fn has_device(&self, name: &str) -> bool {
@@ -447,13 +462,11 @@ impl CaptureSession {
             return Err(CaptureError::AlreadyActive);
         }
         if !self.has_device(&options.device_name) {
-            self.refresh_devices();
-        }
-        if !self.has_device(&options.device_name) {
-            if let Err(error) = native::discover_devices() {
-                return Err(CaptureError::PcapUnavailable(error));
+            self.refresh_devices()
+                .map_err(CaptureError::PcapUnavailable)?;
+            if !self.has_device(&options.device_name) {
+                return Err(CaptureError::DeviceNotFound(options.device_name));
             }
-            return Err(CaptureError::DeviceNotFound(options.device_name));
         }
 
         options.snap_length = options.snap_length.clamp(64, 65_535);
@@ -866,6 +879,10 @@ fn store_released(
 ) -> std::io::Result<Stored> {
     let mut filtered = 0_u64;
     let mut outcome = Ok(Stored::Continue);
+    // The worker is the only writer of `bytes` while it runs, so one read covers the
+    // batch, and the kept frames reach the live queue under one lock.
+    let mut bytes = state.lock().bytes;
+    let mut kept = Vec::new();
     for item in released.drain(..) {
         let frame = match item {
             Released::Keep(frame) => frame,
@@ -875,7 +892,7 @@ fn store_released(
             }
         };
         let record_bytes = pcap_record_size(&frame);
-        if state.lock().bytes.saturating_add(record_bytes) > max_bytes {
+        if bytes.saturating_add(record_bytes) > max_bytes {
             outcome = Ok(Stored::SizeLimit);
             break;
         }
@@ -883,11 +900,15 @@ fn store_released(
             outcome = Err(error);
             break;
         }
-        state.lock().push_frame(frame, record_bytes);
+        bytes = bytes.saturating_add(record_bytes);
+        kept.push((frame, record_bytes));
     }
-    if filtered > 0 {
+    if filtered > 0 || !kept.is_empty() {
         let mut state = state.lock();
         state.filtered_packets = state.filtered_packets.saturating_add(filtered);
+        for (frame, record_bytes) in kept {
+            state.push_frame(frame, record_bytes);
+        }
     }
     outcome
 }

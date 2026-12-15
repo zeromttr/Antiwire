@@ -13,7 +13,6 @@ use crate::hosts::HostsParserMode;
 pub struct SyncTarget {
     name: String,
     urls: Vec<String>,
-    hash_urls: Vec<String>,
     cache_filename: String,
     parser_mode: HostsParserMode,
     pinned_names: &'static [&'static str],
@@ -29,7 +28,6 @@ impl SyncTarget {
         (!urls.is_empty()).then_some(Self {
             name,
             urls,
-            hash_urls: Vec::new(),
             cache_filename,
             parser_mode,
             pinned_names: &[],
@@ -57,11 +55,6 @@ impl SyncTarget {
                 .any(|zone| zone.eq_ignore_ascii_case(domain)))
     }
 
-    fn with_hash_urls(mut self, hash_urls: Vec<String>) -> Self {
-        self.hash_urls = hash_urls;
-        self
-    }
-
     #[must_use]
     pub fn name(&self) -> &str {
         &self.name
@@ -70,11 +63,6 @@ impl SyncTarget {
     #[must_use]
     pub fn urls(&self) -> &[String] {
         &self.urls
-    }
-
-    #[must_use]
-    pub fn hash_urls(&self) -> &[String] {
-        &self.hash_urls
     }
 
     #[must_use]
@@ -101,7 +89,7 @@ const NEVER_BLOCK_ZONES: &[&str] = &["com", "net", "org", "edu", "gov", "mil", "
 
 const HOSTS_MODE: HostsParserMode = HostsParserMode::RequireHostsAddress;
 
-const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
+const BUILTIN_LIST_URLS: &[(&str, &[&str], HostsParserMode)] = &[
     (
         "hagezi_light",
         &[
@@ -109,7 +97,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/light.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/light.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -119,7 +106,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/multi.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/multi.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -129,7 +115,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/pro.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -139,7 +124,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.mini.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/pro.mini.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -149,7 +133,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.plus.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/pro.plus.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -159,7 +142,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.plus.mini.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/pro.plus.mini.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -169,7 +151,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/ultimate.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/ultimate.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -179,7 +160,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/ultimate.mini.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/ultimate.mini.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -189,7 +169,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/tif.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/tif.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -199,7 +178,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/doh-vpn-proxy-bypass.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/doh-vpn-proxy-bypass.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -209,7 +187,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/dyndns.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/dyndns.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     // URLhaus (abuse.ch) malware hosts, with popular domains filtered out by
@@ -221,14 +198,12 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://curbengh.github.io/malware-filter/urlhaus-filter-hosts.txt",
             "https://malware-filter.pages.dev/urlhaus-filter-hosts.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     // Phishing Army publishes bare domains, one per line.
     (
         "phishing_army",
         &["https://phishing.army/download/phishing_army_blocklist.txt"],
-        &[],
         HostsParserMode::AllowBareDomains,
     ),
     (
@@ -237,13 +212,11 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
             "https://cdn.jsdelivr.net/gh/StevenBlack/hosts@master/hosts",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
         "someonewhocares",
         &["https://someonewhocares.org/hosts/hosts"],
-        &[],
         HOSTS_MODE,
     ),
     // HaGeZi's Most Abused TLDs (`||zip^` lines), fetched straight from
@@ -255,7 +228,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/spam-tlds-adblock.txt",
             "https://gitlab.com/hagezi/mirror/-/raw/main/dns-blocklists/adblock/spam-tlds-adblock.txt",
         ],
-        &[],
         HostsParserMode::AllowSingleLabelNames,
     ),
     (
@@ -264,7 +236,6 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/badmojr/1Hosts/master/Lite/hosts.txt",
             "https://cdn.jsdelivr.net/gh/badmojr/1Hosts@master/Lite/hosts.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
     (
@@ -274,22 +245,15 @@ const BUILTIN_LIST_URLS: &[(&str, &[&str], &[&str], HostsParserMode)] = &[
             "https://raw.githubusercontent.com/badmojr/1Hosts/master/Xtra/hosts.txt",
             "https://badmojr.github.io/1Hosts/Xtra/hosts.txt",
         ],
-        &[],
         HOSTS_MODE,
     ),
 ];
 
-fn lookup_builtin(
-    id: &str,
-) -> Option<(
-    &'static [&'static str],
-    &'static [&'static str],
-    HostsParserMode,
-)> {
+fn lookup_builtin(id: &str) -> Option<(&'static [&'static str], HostsParserMode)> {
     BUILTIN_LIST_URLS
         .iter()
-        .find(|(key, _, _, _)| key.eq_ignore_ascii_case(id))
-        .map(|(_, urls, hash_urls, mode)| (*urls, *hash_urls, *mode))
+        .find(|(key, _, _)| key.eq_ignore_ascii_case(id))
+        .map(|(_, urls, mode)| (*urls, *mode))
 }
 
 /// Returns true when `id` is a known built-in list name.
@@ -334,7 +298,7 @@ pub fn resolve_sync_targets(
     let mut targets = Vec::new();
 
     for list in split_selected_lists(selected_lists) {
-        let Some((urls, hash_urls, mode)) = lookup_builtin(&list) else {
+        let Some((urls, mode)) = lookup_builtin(&list) else {
             continue;
         };
         let name = list.to_ascii_lowercase();
@@ -346,9 +310,6 @@ pub fn resolve_sync_targets(
         ) else {
             continue;
         };
-        if !hash_urls.is_empty() {
-            target = target.with_hash_urls(hash_urls.iter().map(|url| (*url).to_owned()).collect());
-        }
         if name == HAGEZI_ABUSED_TLDS_ID {
             target = target.with_pinned_names(ABUSED_TLDS_PINNED);
         }
@@ -385,8 +346,8 @@ pub fn blocklist_sync_allow_hosts(enabled: bool, custom_urls: &str) -> AHashSet<
         return hosts;
     }
 
-    for (_, urls, hash_urls, _) in BUILTIN_LIST_URLS {
-        for url in urls.iter().chain(hash_urls.iter()) {
+    for (_, urls, _) in BUILTIN_LIST_URLS {
+        for url in *urls {
             if let Some(host) = host_from_http_url(url) {
                 hosts.insert(host);
             }
@@ -443,9 +404,9 @@ mod tests {
 
         let mut failures = Vec::new();
         let mut checked = 0_usize;
-        for (name, urls, hash_urls, _) in BUILTIN_LIST_URLS {
+        for (name, urls, _) in BUILTIN_LIST_URLS {
             assert!(!urls.is_empty(), "{name} has no download URLs configured");
-            for url in urls.iter().chain(hash_urls.iter()) {
+            for url in *urls {
                 checked += 1;
                 let request = match client.get(url) {
                     Ok(request) => request,
@@ -491,7 +452,6 @@ mod tests {
             targets[0].parser_mode(),
             HostsParserMode::RequireHostsAddress
         );
-        assert_eq!(targets[0].hash_urls(), [] as [String; 0]);
     }
 
     #[test]
@@ -555,7 +515,6 @@ mod tests {
             .urls()
             .iter()
             .all(|url| url.contains("hagezi") && url.ends_with("/spam-tlds-adblock.txt")));
-        assert_eq!(targets[0].hash_urls(), [] as [String; 0]);
         assert_eq!(targets[0].pinned_names(), ["christmas", "mov", "zip"]);
     }
 

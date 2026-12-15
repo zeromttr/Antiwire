@@ -1,7 +1,7 @@
 //! The hardened client, its builder, and wrapped request/response types.
 
 use std::fmt::Display;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -38,61 +38,56 @@ impl ClientConfig {
     }
 }
 
-/// Underlying `reqwest` clients indexed by how wide a destination policy they
-/// permit.
+/// Transport settings every underlying client is built with.
+#[derive(Debug)]
+struct TransportSettings {
+    user_agent: String,
+    https_only: bool,
+    connect_timeout: Duration,
+    timeout: Duration,
+}
+
+/// Underlying `reqwest` clients, one per destination policy, each resolving
+/// names through its own [`PolicyResolver`] and keeping its own connection pool.
 ///
 /// Redirects only ever narrow the active policy (`PublicPrivateAndLoopback` ->
-/// `PublicAndPrivate` -> `Public`), so a redirect-following client keeps
-/// narrower clients ready for post-redirect DNS resolution and isolates their
-/// connection pools. When `max_redirects == 0` or the policy is already
-/// `Public`, only one client is built.
-#[derive(Debug, Clone)]
-enum ZoneClients<C> {
-    Single(C),
-    PublicAndPrivate { public: C, private: C },
-    All { public: C, private: C, loopback: C },
+/// `PublicAndPrivate` -> `Public`). The client for the builder's own policy is
+/// built up front, so a broken TLS setup fails at build time; a narrower one is
+/// built the first time a redirect needs it, and most clients never do.
+#[derive(Debug)]
+struct ZoneClients<C> {
+    zones: [OnceLock<C>; 3],
+    settings: TransportSettings,
+    build: fn(&TransportSettings, Destinations) -> Result<C, HttpError>,
 }
 
 impl<C> ZoneClients<C> {
-    fn build(
+    fn new(
         destinations: Destinations,
-        max_redirects: usize,
-        mut build_one: impl FnMut(Destinations) -> Result<C, HttpError>,
+        settings: TransportSettings,
+        build: fn(&TransportSettings, Destinations) -> Result<C, HttpError>,
     ) -> Result<Self, HttpError> {
-        if max_redirects == 0 || destinations == Destinations::Public {
-            return Ok(Self::Single(build_one(destinations)?));
-        }
-        match destinations {
-            Destinations::Public => unreachable!("handled above"),
-            Destinations::PublicAndPrivate => Ok(Self::PublicAndPrivate {
-                public: build_one(Destinations::Public)?,
-                private: build_one(Destinations::PublicAndPrivate)?,
-            }),
-            Destinations::PublicPrivateAndLoopback => Ok(Self::All {
-                public: build_one(Destinations::Public)?,
-                private: build_one(Destinations::PublicAndPrivate)?,
-                loopback: build_one(Destinations::PublicPrivateAndLoopback)?,
-            }),
-        }
+        let clients = Self {
+            zones: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+            settings,
+            build,
+        };
+        clients.for_destinations(destinations)?;
+        Ok(clients)
     }
 
-    fn for_destinations(&self, destinations: Destinations) -> &C {
-        match self {
-            Self::Single(client) => client,
-            Self::PublicAndPrivate { public, private } => match destinations {
-                Destinations::Public => public,
-                Destinations::PublicAndPrivate | Destinations::PublicPrivateAndLoopback => private,
-            },
-            Self::All {
-                public,
-                private,
-                loopback,
-            } => match destinations {
-                Destinations::Public => public,
-                Destinations::PublicAndPrivate => private,
-                Destinations::PublicPrivateAndLoopback => loopback,
-            },
+    fn for_destinations(&self, destinations: Destinations) -> Result<&C, HttpError> {
+        let slot = &self.zones[match destinations {
+            Destinations::Public => 0,
+            Destinations::PublicAndPrivate => 1,
+            Destinations::PublicPrivateAndLoopback => 2,
+        }];
+        if let Some(client) = slot.get() {
+            return Ok(client);
         }
+        // Two requests racing here both build one; the loser's is dropped unused.
+        let client = (self.build)(&self.settings, destinations)?;
+        Ok(slot.get_or_init(|| client))
     }
 }
 
@@ -294,6 +289,15 @@ impl HttpClientBuilder {
         })
     }
 
+    fn into_settings(self) -> TransportSettings {
+        TransportSettings {
+            user_agent: self.user_agent,
+            https_only: self.https_only,
+            connect_timeout: self.connect_timeout,
+            timeout: self.timeout,
+        }
+    }
+
     /// Builds an async client.
     ///
     /// # Errors
@@ -301,21 +305,25 @@ impl HttpClientBuilder {
     /// Returns an error when the TLS backend or the headers cannot be set up.
     pub fn build(self) -> Result<HttpClient, HttpError> {
         let config = self.build_config();
-        let clients = ZoneClients::build(self.destinations, self.max_redirects, |zone| {
-            reqwest::Client::builder()
-                .user_agent(self.user_agent.clone())
-                .redirect(reqwest::redirect::Policy::none())
-                .referer(false)
-                .dns_resolver(Arc::new(PolicyResolver::new(zone)))
-                .https_only(self.https_only)
-                .min_tls_version(reqwest::tls::Version::TLS_1_2)
-                .no_proxy()
-                .connect_timeout(self.connect_timeout)
-                .timeout(self.timeout)
-                .build()
-                .map_err(|error| HttpError::from_reqwest(error, None))
-        })?;
-        Ok(HttpClient { clients, config })
+        let clients =
+            ZoneClients::new(self.destinations, self.into_settings(), |settings, zone| {
+                reqwest::Client::builder()
+                    .user_agent(settings.user_agent.as_str())
+                    .redirect(reqwest::redirect::Policy::none())
+                    .referer(false)
+                    .dns_resolver(Arc::new(PolicyResolver::new(zone)))
+                    .https_only(settings.https_only)
+                    .min_tls_version(reqwest::tls::Version::TLS_1_2)
+                    .no_proxy()
+                    .connect_timeout(settings.connect_timeout)
+                    .timeout(settings.timeout)
+                    .build()
+                    .map_err(|error| HttpError::from_reqwest(error, None))
+            })?;
+        Ok(HttpClient {
+            clients: Arc::new(clients),
+            config,
+        })
     }
 
     /// Builds a blocking client, for code that runs on its own thread.
@@ -326,21 +334,25 @@ impl HttpClientBuilder {
     #[cfg(feature = "blocking")]
     pub fn build_blocking(self) -> Result<BlockingHttpClient, HttpError> {
         let config = self.build_config();
-        let clients = ZoneClients::build(self.destinations, self.max_redirects, |zone| {
-            reqwest::blocking::Client::builder()
-                .user_agent(self.user_agent.clone())
-                .redirect(reqwest::redirect::Policy::none())
-                .referer(false)
-                .dns_resolver(Arc::new(PolicyResolver::new(zone)))
-                .https_only(self.https_only)
-                .min_tls_version(reqwest::tls::Version::TLS_1_2)
-                .no_proxy()
-                .connect_timeout(self.connect_timeout)
-                .timeout(self.timeout)
-                .build()
-                .map_err(|error| HttpError::from_reqwest(error, None))
-        })?;
-        Ok(BlockingHttpClient { clients, config })
+        let clients =
+            ZoneClients::new(self.destinations, self.into_settings(), |settings, zone| {
+                reqwest::blocking::Client::builder()
+                    .user_agent(settings.user_agent.as_str())
+                    .redirect(reqwest::redirect::Policy::none())
+                    .referer(false)
+                    .dns_resolver(Arc::new(PolicyResolver::new(zone)))
+                    .https_only(settings.https_only)
+                    .min_tls_version(reqwest::tls::Version::TLS_1_2)
+                    .no_proxy()
+                    .connect_timeout(settings.connect_timeout)
+                    .timeout(settings.timeout)
+                    .build()
+                    .map_err(|error| HttpError::from_reqwest(error, None))
+            })?;
+        Ok(BlockingHttpClient {
+            clients: Arc::new(clients),
+            config,
+        })
     }
 }
 
@@ -351,7 +363,7 @@ impl HttpClientBuilder {
 /// Cloning is cheap and shares the connection pool.
 #[derive(Debug, Clone)]
 pub struct HttpClient {
-    clients: ZoneClients<reqwest::Client>,
+    clients: Arc<ZoneClients<reqwest::Client>>,
     config: Arc<ClientConfig>,
 }
 
@@ -448,7 +460,7 @@ impl HttpRequestBuilder {
         let deadline = Instant::now().checked_add(timeout);
         loop {
             let remaining = remaining_timeout(deadline, timeout, &state.url)?;
-            let inner = self.client.clients.for_destinations(state.destinations);
+            let inner = self.client.clients.for_destinations(state.destinations)?;
             let mut req = inner
                 .request(state.method.clone(), state.url.clone())
                 .headers(state.headers.clone())
@@ -518,11 +530,10 @@ impl HttpResponse {
     ///
     /// Returns [`HttpError::Request`] when reading or decoding the body fails.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
-        let url = self.inner.url().clone();
-        self.inner
-            .chunk()
-            .await
-            .map_err(|error| HttpError::from_reqwest(error, Some(&url)))
+        match self.inner.chunk().await {
+            Ok(chunk) => Ok(chunk),
+            Err(error) => Err(HttpError::from_reqwest(error, Some(self.inner.url()))),
+        }
     }
 
     /// Converts the response body into a stream of chunks with redacted errors.
@@ -541,7 +552,7 @@ impl HttpResponse {
 #[cfg(feature = "blocking")]
 #[derive(Debug, Clone)]
 pub struct BlockingHttpClient {
-    clients: ZoneClients<reqwest::blocking::Client>,
+    clients: Arc<ZoneClients<reqwest::blocking::Client>>,
     config: Arc<ClientConfig>,
 }
 
@@ -606,7 +617,7 @@ impl BlockingRequestBuilder {
         let deadline = Instant::now().checked_add(timeout);
         loop {
             let remaining = remaining_timeout(deadline, timeout, &state.url)?;
-            let inner = self.client.clients.for_destinations(state.destinations);
+            let inner = self.client.clients.for_destinations(state.destinations)?;
             let mut req = inner
                 .request(state.method.clone(), state.url.clone())
                 .headers(state.headers.clone())

@@ -10,7 +10,6 @@ mod ai_decisions;
 mod assemble;
 mod background;
 mod backoff;
-mod blocklist_target;
 mod context;
 mod doh;
 mod domain_lookup;
@@ -27,7 +26,6 @@ mod sync_runner;
 
 pub use ai_decisions::{AiDecisionError, AiDecisionService, Scan};
 pub use assemble::{DomainServices, DomainServicesParts};
-pub use blocklist_target::BlocklistTarget;
 pub use context::ServiceContext;
 pub use doh::{DohBlockError, DohBlocker};
 pub use domain_lookup::{

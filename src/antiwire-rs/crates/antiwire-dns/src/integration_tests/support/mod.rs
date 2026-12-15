@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::response_cache::{CachedAnswer, ResponseCache};
 use crate::service::testing::respond;
-use crate::{encode_message, DnsConfig, QueryEngine};
+use crate::{DnsConfig, QueryEngine};
 use antiwire_policy::{DomainBlockSource, DomainDecision, PolicyEngine, Verdict};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
@@ -217,7 +217,7 @@ impl MockUpstream {
                     };
                     queries.lock().expect("received").push(request.clone());
                     let response = mock_response(&config, &request);
-                    if let Ok(wire) = encode_message(&response) {
+                    if let Ok(wire) = response.to_vec() {
                         let _ = socket.send_to(&wire, peer).await;
                     }
                 });
@@ -278,7 +278,7 @@ impl MockUpstream {
                         };
                         queries.lock().expect("received").push(request.clone());
                         let response = mock_response(&config, &request);
-                        let Ok(wire) = encode_message(&response) else {
+                        let Ok(wire) = response.to_vec() else {
                             return;
                         };
                         let Ok(len) = u16::try_from(wire.len()) else {
@@ -385,7 +385,7 @@ impl ControlledUpstream {
                 };
                 let response =
                     build_a_response(&request, 30, std::net::Ipv4Addr::new(93, 184, 216, 34), 1);
-                if let Ok(wire) = encode_message(&response) {
+                if let Ok(wire) = response.to_vec() {
                     let _ = socket.send_to(&wire, peer).await;
                 }
             }
@@ -448,7 +448,7 @@ pub fn build_query(name: &str, qtype: RecordType, id: u16) -> Message {
 }
 
 pub fn encode_query(name: &str, qtype: RecordType, id: u16) -> Vec<u8> {
-    encode_message(&build_query(name, qtype, id)).expect("encode query")
+    build_query(name, qtype, id).to_vec().expect("encode query")
 }
 
 /// SERVFAIL echoing the question.

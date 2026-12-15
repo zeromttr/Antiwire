@@ -13,9 +13,8 @@ use antiwire_tuning::{
 };
 
 use crate::answers::AnswerHint;
-use crate::messages::encode_message;
 use crate::upstream::UpstreamAnswer;
-use crate::Result;
+use crate::{DnsError, Result};
 
 use super::aging::{cap_record_ttls, is_negative, AgedBucket};
 use super::key::CacheKey;
@@ -139,10 +138,18 @@ pub(super) fn cache_entry_weight(key: &CacheKey, value: &CachedAnswer) -> u32 {
     u32::try_from(bytes).unwrap_or(u32::MAX)
 }
 
+/// The size of `message` on the wire.
+fn wire_len(message: &Message) -> Result<usize> {
+    message
+        .to_vec()
+        .map(|wire| wire.len())
+        .map_err(|error| DnsError::Encode(error.to_string()))
+}
+
 impl super::ResponseCache {
     /// Builds a cached entry from an upstream `Message`.
     pub(crate) fn entry_from_message(message: &Message, negative: bool) -> Result<CachedAnswer> {
-        let encoded_len = encode_message(message)?.len();
+        let encoded_len = wire_len(message)?;
         Ok(Self::entry(encoded_len, negative, message.clone()))
     }
 
@@ -156,7 +163,7 @@ impl super::ResponseCache {
         } = answer;
         let encoded_len = match encoded_len {
             Some(encoded_len) => encoded_len,
-            None => encode_message(&message)?.len(),
+            None => wire_len(&message)?,
         };
         Ok(Self::entry(encoded_len, false, message))
     }

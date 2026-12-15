@@ -27,7 +27,6 @@ use tokio::runtime::Runtime;
 use super::edns_with;
 use crate::ede::{EDE_STALE_ANSWER, EDNS_OPTION_CODE_EDE};
 use crate::listener::DnsListener;
-use crate::messages::encode_message;
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
 use crate::settings::{DnsConfig, DnsProtocol};
@@ -201,7 +200,7 @@ fn answer_for(query: &Message) -> Vec<u8> {
             RData::A(rdata::A(std::net::Ipv4Addr::new(192, 0, 2, 7))),
         ));
     }
-    encode_message(&response).expect("encode mock answer")
+    response.to_vec().expect("encode mock answer")
 }
 
 /// A listener in front of the configured upstreams, plus one client socket.
@@ -257,7 +256,7 @@ impl Bench {
     async fn ask(&mut self, name: &str) -> Sample {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1).max(1);
-        let wire = encode_message(&query_for(id, name)).expect("encode query");
+        let wire = query_for(id, name).to_vec().expect("encode query");
         let started = Instant::now();
         self.client
             .send_to(&wire, self.server_addr)
@@ -311,7 +310,7 @@ impl Bench {
                 let id = self.next_id;
                 self.next_id = self.next_id.wrapping_add(1).max(1);
                 let name = self.fresh_name(zone);
-                let wire = encode_message(&query_for(id, &name)).expect("encode query");
+                let wire = query_for(id, &name).to_vec().expect("encode query");
                 pending.insert(id, Instant::now());
                 self.client
                     .send_to(&wire, self.server_addr)

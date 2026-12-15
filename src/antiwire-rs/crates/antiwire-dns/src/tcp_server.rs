@@ -62,6 +62,9 @@ where
     let connection_shutdown = shutdown.child_token();
 
     loop {
+        // At the top, so finished connections are reaped while every new one
+        // is being turned away at the cap too.
+        reap_tasks(&mut tasks);
         let accepted = tokio::select! {
             accepted = listener.accept() => accepted,
             () = shutdown.cancelled() => break,
@@ -111,7 +114,6 @@ where
             let _slot = slot;
             connection.await;
         });
-        reap_tasks(&mut tasks);
     }
 
     // The accept loop has exited, so no new connections can arrive. Cancel every
@@ -165,7 +167,9 @@ async fn serve_connection<F, M, R, A>(
     let (replies, mut outbox) = mpsc::channel(TCP_QUERY_CONCURRENCY);
     let misses = Arc::new(Semaphore::new(TCP_QUERY_CONCURRENCY));
     let mut tasks = JoinSet::new();
-    let close_at = tokio::time::Instant::now() + DNS_TCP_MAX_CONNECTION_LIFETIME;
+    // One timer for the connection's life, not one registered per loop turn.
+    let lifetime = sleep_until(tokio::time::Instant::now() + DNS_TCP_MAX_CONNECTION_LIFETIME);
+    tokio::pin!(lifetime);
 
     loop {
         reap_request_tasks(&mut tasks, src);
@@ -177,7 +181,7 @@ async fn serve_connection<F, M, R, A>(
             // have more replies owed than the limit allows misses.
             biased;
             () = shutdown.cancelled() => break,
-            () = sleep_until(close_at) => {
+            () = &mut lifetime => {
                 debug!(%src, "dns tcp connection reached its lifetime; closing");
                 break;
             }
@@ -222,6 +226,10 @@ async fn serve_connection<F, M, R, A>(
                 let slot = tokio::select! {
                     slot = Arc::clone(&misses).acquire_owned() => slot,
                     () = shutdown.cancelled() => break,
+                    () = &mut lifetime => {
+                        debug!(%src, "dns tcp connection reached its lifetime; closing");
+                        break;
+                    }
                 };
                 // `misses` is never closed.
                 let Ok(slot) = slot else { break };

@@ -71,19 +71,19 @@ pub(crate) fn capture_status_to_proto(
     }
 }
 
-pub(crate) fn capture_frame_to_proto(frame: &CaptureFrame) -> CapturedPacket {
+pub(crate) fn capture_frame_to_proto(frame: CaptureFrame) -> CapturedPacket {
     CapturedPacket {
         sequence: frame.sequence,
         timestamp_us: frame.timestamp_us,
         captured_length: frame.captured_length,
         original_length: frame.original_length,
         link_layer: frame.link_layer,
-        protocol: frame.protocol.clone(),
-        source: frame.source.clone(),
-        destination: frame.destination.clone(),
+        protocol: frame.protocol,
+        source: frame.source,
+        destination: frame.destination,
         source_port: frame.source_port,
         destination_port: frame.destination_port,
-        info: frame.info.clone(),
-        data: frame.payload.clone(),
+        info: frame.info,
+        data: frame.payload,
     }
 }

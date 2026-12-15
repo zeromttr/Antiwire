@@ -68,23 +68,6 @@ pub fn capture_state() -> Option<String> {
     }
 }
 
-/// Redirect adapters and return a JSON snapshot of **every** device/family
-/// successfully changed. `prior_saved_json` preserves originals across unclean
-/// restart recovery so re-redirect never records `127.0.0.1` as "original".
-pub fn redirect_capturing(redirect_v6: bool, prior_saved_json: &str) -> Option<AppliedRedirect> {
-    match dns_backend() {
-        DnsBackend::Native => native::redirect_capturing(redirect_v6, prior_saved_json),
-        DnsBackend::Powershell => crate::common::redirect_capturing(
-            redirect_v6,
-            prior_saved_json,
-            powershell::capture_state,
-            state::add_new_entries,
-            powershell::redirect,
-            powershell::flush_cache,
-        ),
-    }
-}
-
 /// The snapshot a redirect must be able to reverse: `prior_saved_json` plus
 /// the originals of adapters it does not cover yet. Changes nothing.
 ///

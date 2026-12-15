@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use antiwire_tuning::TRAFFIC_STREAM_QUEUE_CAPACITY;
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 /// What a [`TrafficEvent`]'s byte counts mean.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -59,12 +60,15 @@ struct TrafficStreamingHubInner {
     total_bytes_sent: AtomicU64,
     total_bytes_received: AtomicU64,
     sender: broadcast::Sender<TrafficPublication>,
+    /// Cancelled by [`TrafficStreamingHub::cancel_all`]; ends every subscription.
+    cancelled: CancellationToken,
 }
 
+/// What the broadcast queue holds. Both variants are a pointer and a few words, so
+/// the queue stays small whatever the events carry.
 #[derive(Clone)]
-#[allow(clippy::large_enum_variant)]
 enum TrafficPublication {
-    Full(TrafficEvent),
+    Full(Arc<TrafficEvent>),
     Delta {
         template: Arc<TrafficEvent>,
         sent: u64,
@@ -95,6 +99,7 @@ impl TrafficStreamingHub {
                 total_bytes_sent: AtomicU64::new(0),
                 total_bytes_received: AtomicU64::new(0),
                 sender,
+                cancelled: CancellationToken::new(),
             }),
         }
     }
@@ -123,6 +128,7 @@ impl TrafficStreamingHub {
     pub fn subscribe(&self) -> TrafficSubscription {
         TrafficSubscription {
             receiver: self.inner.sender.subscribe(),
+            cancelled: self.inner.cancelled.clone(),
         }
     }
 
@@ -139,7 +145,10 @@ impl TrafficStreamingHub {
     pub fn publish(&self, mut event: TrafficEvent) {
         if self.has_subscribers() {
             event.kind = TrafficEventKind::FlowRecord;
-            let _ = self.inner.sender.send(TrafficPublication::Full(event));
+            let _ = self
+                .inner
+                .sender
+                .send(TrafficPublication::Full(Arc::new(event)));
         }
     }
 
@@ -162,9 +171,11 @@ impl TrafficStreamingHub {
         }
     }
 
-    /// Stops publishing new events during daemon shutdown.
+    /// Stops publishing during daemon shutdown and ends every subscription, so a
+    /// subscriber waiting for the next event returns `None` instead of waiting forever.
     pub fn cancel_all(&self) {
         self.inner.publish_enabled.store(false, Ordering::Relaxed);
+        self.inner.cancelled.cancel();
     }
 }
 
@@ -177,14 +188,21 @@ impl Default for TrafficStreamingHub {
 /// One subscriber's view of the hub; dropping it unsubscribes.
 pub struct TrafficSubscription {
     receiver: broadcast::Receiver<TrafficPublication>,
+    cancelled: CancellationToken,
 }
 
 impl TrafficSubscription {
-    /// The next event, or `None` once the hub is gone. A subscriber that fell
-    /// behind gets one [`TrafficEventKind::Lagged`] event for the gap.
+    /// The next event, or `None` once the hub is gone or cancelled. A subscriber
+    /// that fell behind gets one [`TrafficEventKind::Lagged`] event for the gap.
     pub async fn recv(&mut self) -> Option<TrafficEvent> {
-        match self.receiver.recv().await {
-            Ok(TrafficPublication::Full(event)) => Some(event),
+        let received = tokio::select! {
+            biased;
+            () = self.cancelled.cancelled() => return None,
+            received = self.receiver.recv() => received,
+        };
+        match received {
+            // The last subscriber to take a record gets it without a copy.
+            Ok(TrafficPublication::Full(event)) => Some(Arc::unwrap_or_clone(event)),
             Ok(TrafficPublication::Delta {
                 template,
                 sent,
@@ -304,10 +322,10 @@ mod tests {
             ..Default::default()
         });
 
-        let result = tokio::time::timeout(Duration::from_millis(50), subscription.recv()).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), subscription.recv()).await;
         assert!(
-            result.is_err(),
-            "cancelled hub must not deliver further events"
+            matches!(result, Ok(None)),
+            "a cancelled hub ends its subscriptions instead of leaving them waiting"
         );
     }
 }

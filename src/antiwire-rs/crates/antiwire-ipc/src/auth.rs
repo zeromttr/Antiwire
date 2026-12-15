@@ -1,6 +1,7 @@
 //! IPC token resolution and request authorization.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use data_encoding::HEXUPPER;
 use subtle::ConstantTimeEq;
@@ -51,21 +52,26 @@ pub(crate) fn authorize_request(
 }
 
 /// Tower interceptor that rejects calls without the shared IPC token.
+///
+/// tonic clones the interceptor for every call, so the token is shared rather
+/// than copied and zeroized per request; it is zeroized when the last clone goes.
 #[derive(Clone)]
 pub(crate) struct AuthInterceptor {
-    expected: Zeroizing<String>,
+    expected: Arc<Zeroizing<String>>,
 }
 
 impl AuthInterceptor {
     #[cfg(test)]
     pub(crate) fn new(token: impl Into<String>) -> Self {
         Self {
-            expected: Zeroizing::new(token.into()),
+            expected: Arc::new(Zeroizing::new(token.into())),
         }
     }
 
     pub(crate) fn from_zeroizing(token: Zeroizing<String>) -> Self {
-        Self { expected: token }
+        Self {
+            expected: Arc::new(token),
+        }
     }
 }
 

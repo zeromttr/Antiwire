@@ -30,12 +30,13 @@ impl Store {
                 for table in ["connection_logs", "activity_buckets", "alerts"] {
                     removed += self.db.execute(&format!("DELETE FROM {table}"), [])?;
                 }
+                self.active_conns.lock().clear();
                 removed
             }
             Some(since) => {
                 let since_logs = format_timestamp(since);
                 let since_bucket = format_timestamp(activity_bucket_start(since));
-                [
+                let removed = [
                     (
                         "DELETE FROM connection_logs WHERE id IN (
                             SELECT id FROM connection_logs WHERE last_seen >= ?1 LIMIT ?2)",
@@ -54,7 +55,13 @@ impl Store {
                 ]
                 .into_iter()
                 .map(|(sql, since)| self.delete_in_batches(sql, since))
-                .sum::<Result<u64, StoreError>>()?
+                .sum::<Result<u64, StoreError>>()?;
+                // Every connection that started at or after `since` lost its rows. One
+                // that started earlier may still have a row, so its liveness stays.
+                self.active_conns
+                    .lock()
+                    .retain(|(_, _, start)| *start < since_logs);
+                removed
             }
         };
         if removed > 0 {
@@ -139,6 +146,26 @@ mod tests {
             assert_eq!(count(&store, table), 0, "{table}");
         }
         assert_eq!(count(&store, "seen_domains"), 1);
+    }
+
+    #[test]
+    fn deleting_history_forgets_the_liveness_of_deleted_connections() {
+        let (_dir, store) = seeded();
+        let early = (1, 10, "2000-01-01T00:00:00.000000000Z".to_owned());
+        let late = (2, 20, "2030-01-01T00:05:00.000000000Z".to_owned());
+        store
+            .active_conns
+            .lock()
+            .extend([early.clone(), late.clone()]);
+
+        store
+            .delete_history(Some(time::macros::datetime!(2030-01-01 00:05 UTC)))
+            .unwrap();
+        assert!(store.active_conns.lock().contains(&early));
+        assert!(!store.active_conns.lock().contains(&late));
+
+        store.delete_history(None).unwrap();
+        assert!(store.active_conns.lock().is_empty());
     }
 
     #[test]

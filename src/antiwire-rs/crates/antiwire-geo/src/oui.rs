@@ -80,56 +80,62 @@ impl OuiResolver {
 fn parse_oui_text(oui_text: &str) -> HashMap<[u8; 3], String> {
     let mut vendors = HashMap::new();
     for line in oui_text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-
-        let Some((prefix_str, vendor)) = line.split_once('\t') else {
+        let Some((prefix, vendor)) = line.trim().split_once('\t') else {
             continue;
         };
-        if prefix_str.len() != 6 {
-            continue;
-        }
-
-        let Ok(bytes) = (0..3)
-            .map(|index| u8::from_str_radix(&prefix_str[index * 2..index * 2 + 2], 16))
-            .collect::<Result<Vec<u8>, _>>()
-        else {
+        let Some(prefix) = oui_prefix(prefix.as_bytes()) else {
             continue;
         };
-        vendors
-            .entry([bytes[0], bytes[1], bytes[2]])
-            .or_insert_with(|| vendor.to_owned());
+        vendors.entry(prefix).or_insert_with(|| vendor.to_owned());
     }
     vendors
 }
 
+/// The first three octets of `mac`, written with `:` or `-` separators (octets may be
+/// unpadded, as macOS prints them) or as bare hex digits.
 #[cfg(feature = "embedded-oui")]
 fn parse_mac_prefix(mac: &str) -> Option<[u8; 3]> {
     let mac = mac.trim();
-
-    let parts: Vec<&str> = if mac.contains(':') {
-        mac.split(':').collect()
+    let separator = if mac.contains(':') {
+        ':'
     } else if mac.contains('-') {
-        mac.split('-').collect()
-    } else if mac.len() >= 6 {
-        let a = u8::from_str_radix(&mac[0..2], 16).ok()?;
-        let b = u8::from_str_radix(&mac[2..4], 16).ok()?;
-        let c = u8::from_str_radix(&mac[4..6], 16).ok()?;
-        return Some([a, b, c]);
+        '-'
     } else {
-        return None;
+        return oui_prefix(mac.as_bytes().get(..6)?);
     };
+    let mut octets = mac.split(separator).map(|octet| match octet.as_bytes() {
+        [low] => hex_digit(*low),
+        [high, low] => hex_pair(*high, *low),
+        _ => None,
+    });
+    Some([octets.next()??, octets.next()??, octets.next()??])
+}
 
-    if parts.len() < 3 {
-        return None;
+/// Exactly six hex digits as three bytes.
+#[cfg(feature = "embedded-oui")]
+fn oui_prefix(digits: &[u8]) -> Option<[u8; 3]> {
+    let digits: &[u8; 6] = digits.try_into().ok()?;
+    Some([
+        hex_pair(digits[0], digits[1])?,
+        hex_pair(digits[2], digits[3])?,
+        hex_pair(digits[4], digits[5])?,
+    ])
+}
+
+#[cfg(feature = "embedded-oui")]
+fn hex_pair(high: u8, low: u8) -> Option<u8> {
+    Some(hex_digit(high)? << 4 | hex_digit(low)?)
+}
+
+/// One ASCII hex digit. Bytes of a multi-byte character are never digits.
+#[cfg(feature = "embedded-oui")]
+fn hex_digit(digit: u8) -> Option<u8> {
+    match digit {
+        b'0'..=b'9' => Some(digit - b'0'),
+        b'a'..=b'f' => Some(digit - b'a' + 10),
+        b'A'..=b'F' => Some(digit - b'A' + 10),
+        _ => None,
     }
-
-    let a = u8::from_str_radix(parts[0], 16).ok()?;
-    let b = u8::from_str_radix(parts[1], 16).ok()?;
-    let c = u8::from_str_radix(parts[2], 16).ok()?;
-    Some([a, b, c])
 }
 
 #[cfg(test)]
@@ -155,6 +161,21 @@ mod tests {
         assert_eq!(resolver.vendor("00-1B-63-AA-BB-CC"), Some("Apple, Inc."));
         assert_eq!(resolver.vendor("001B63AABBCC"), Some("Apple, Inc."));
         assert_eq!(resolver.vendor("not-a-mac"), None);
+        assert_eq!(resolver.vendor("0:1b:63:a:b:c"), Some("Apple, Inc."));
+        assert_eq!(resolver.vendor("+0:1b:63:aa:bb:cc"), None);
+        assert_eq!(resolver.vendor("00:1b"), None);
+    }
+
+    #[cfg(feature = "embedded-oui")]
+    #[test]
+    fn non_ascii_input_is_rejected_without_panicking() {
+        let resolver = OuiResolver {
+            vendors: parse_oui_text("0\u{e9}1234\tBroken\n001B63\tApple, Inc.\n"),
+        };
+        assert_eq!(resolver.vendors.len(), 1);
+        assert_eq!(resolver.vendor("0\u{e9}1234"), None);
+        assert_eq!(resolver.vendor("\u{e9}\u{e9}\u{e9}"), None);
+        assert_eq!(resolver.vendor("0\u{e9}:1b:63"), None);
     }
 
     #[cfg(feature = "embedded-oui")]

@@ -5,7 +5,7 @@
 //! paths. [`DaemonService::set_image`] is therefore refused. Stop, start, and
 //! the health check go through `systemctl`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
@@ -57,21 +57,6 @@ pub(crate) fn parse_show(output: &str) -> UnitStatus {
     status
 }
 
-/// The executable in `systemctl show --property=ExecStart --value` output,
-/// which looks like `{ path=/usr/bin/antiwire-daemon ; argv[]=… ; … }`.
-pub(crate) fn parse_exec_start(output: &str) -> Option<PathBuf> {
-    output
-        .split(';')
-        .find_map(|field| {
-            field
-                .trim()
-                .trim_start_matches('{')
-                .trim()
-                .strip_prefix("path=")
-        })
-        .map(|path| PathBuf::from(path.trim()))
-}
-
 impl SystemdDaemonService {
     fn status() -> Result<UnitStatus, UpdateError> {
         let output = systemctl(&["show", UNIT, "--property=ActiveState,SubState,MainPID"])?;
@@ -101,15 +86,6 @@ impl DaemonService for SystemdDaemonService {
             }
             std::thread::sleep(POLL_INTERVAL);
         }
-    }
-
-    fn image(&self) -> Result<PathBuf, UpdateError> {
-        let output = systemctl(&["show", UNIT, "--property=ExecStart", "--value"])?;
-        if !output.status.success() {
-            return Err(command_error("read the daemon unit", &output));
-        }
-        parse_exec_start(&String::from_utf8_lossy(&output.stdout))
-            .ok_or_else(|| UpdateError::Service(format!("{UNIT} has no ExecStart")))
     }
 
     fn set_image(&self, _daemon_exe: &Path, _data_dir: &Path) -> Result<(), UpdateError> {
@@ -221,16 +197,5 @@ mod tests {
     fn inactive_and_failed_are_stopped() {
         assert!(parse_show("ActiveState=inactive\nSubState=dead\nMainPID=0").stopped());
         assert!(parse_show("ActiveState=failed\nSubState=failed\nMainPID=0").stopped());
-    }
-
-    #[test]
-    fn reads_the_exec_start_path() {
-        let output = "{ path=/usr/bin/antiwire-daemon ; argv[]=/usr/bin/antiwire-daemon \
-                      --data-dir /var/lib/antiwire ; ignore_errors=no ; start_time=[n/a] }\n";
-        assert_eq!(
-            parse_exec_start(output),
-            Some(PathBuf::from("/usr/bin/antiwire-daemon"))
-        );
-        assert_eq!(parse_exec_start(""), None);
     }
 }

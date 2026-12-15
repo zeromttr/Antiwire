@@ -44,7 +44,7 @@ windows = { workspace = true, features = [
 
 [dev-dependencies]
 antiwire-store = { workspace = true, features = ["test-support"] }
-antiwire-secrets = { workspace = true }
+antiwire-secrets = { workspace = true, features = ["test-support"] }
 rusqlite = { workspace = true }
 serde_json = { workspace = true }
 sysinfo = { workspace = true }

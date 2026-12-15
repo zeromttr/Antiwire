@@ -15,9 +15,40 @@
 
 use std::net::IpAddr;
 
+use std::hash::Hasher;
+
 use netmetrics_core::{DnsHintAt, DnsHintMap, NearestHint, PROCESS_CLOCK_SKEW_MS};
 
-use crate::domain_stats::OPEN_SLACK_MS;
+use crate::process_resolver;
+
+/// How far after a connection opened a hint may be stamped and still count as
+/// covering its opening. A hint carries the time its answer was given and a
+/// connection the time its open event was logged; the two come from different
+/// clocks and code paths, and can disagree by a little.
+const OPEN_SLACK_MS: u64 = 250;
+
+/// A stable key for the executable at `path`, to tell whether two processes
+/// run the same one. Zero when `path` names no real executable.
+pub(crate) fn executable_key(path: &str) -> u64 {
+    let path = path.trim();
+    if path.is_empty() || process_resolver::is_synthetic_path(path) {
+        return 0;
+    }
+    let mut hasher = std::hash::DefaultHasher::new();
+    // Windows paths are case-insensitive; elsewhere case distinguishes files.
+    if cfg!(windows) {
+        let mut lower = [0_u8; 64];
+        for chunk in path.as_bytes().chunks(lower.len()) {
+            let lower = &mut lower[..chunk.len()];
+            lower.copy_from_slice(chunk);
+            lower.make_ascii_lowercase();
+            hasher.write(lower);
+        }
+    } else {
+        hasher.write(path.as_bytes());
+    }
+    hasher.finish().max(1)
+}
 
 /// Bound on PID/address pairs with hints.
 const PROCESS_HINT_CAP: usize = 10_000;
@@ -216,6 +247,27 @@ fn application_scope(executable: u64) -> Option<u32> {
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn an_executable_key_ignores_placeholders() {
+        assert_eq!(executable_key(""), 0);
+        assert_eq!(executable_key("Unknown (Exited)"), 0);
+        assert_ne!(executable_key(r"C:\apps\browser.exe"), 0);
+        assert_ne!(
+            executable_key(r"C:\apps\browser.exe"),
+            executable_key(r"C:\apps\other.exe")
+        );
+        let long = format!(r"C:\{}\Browser.EXE", "Directory".repeat(20));
+        if cfg!(windows) {
+            assert_eq!(
+                executable_key(r"C:\Apps\Browser.EXE"),
+                executable_key(r"C:\apps\browser.exe")
+            );
+            assert_eq!(executable_key(&long), executable_key(&long.to_lowercase()));
+        } else {
+            assert_ne!(executable_key(&long), executable_key(&long.to_lowercase()));
+        }
+    }
 
     const IP: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
     const BROWSER: u64 = 0x1111_2222_3333_4444;

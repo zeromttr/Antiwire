@@ -24,7 +24,6 @@ getrandom = "0.4"
 parking_lot = { workspace = true }
 lru = { workspace = true }
 rusqlite = { workspace = true, features = ["bundled"] }
-serde = { workspace = true }
 thiserror = { workspace = true }
 time = { workspace = true, features = ["macros"] }
 tracing = { workspace = true }

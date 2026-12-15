@@ -143,6 +143,16 @@ pub enum ResidentDecision<T = DomainDecision> {
     Unknown,
 }
 
+impl<T> ResidentDecision<T> {
+    /// The saved decision, when memory holds one.
+    fn saved(self) -> Option<T> {
+        match self {
+            Self::Saved(decision) => Some(decision),
+            Self::NotSaved | Self::Unknown => None,
+        }
+    }
+}
+
 /// A [`ResidentDecision`], and whether it is about to leave memory.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resident<T = DomainDecision> {
@@ -222,13 +232,6 @@ impl DecisionCache {
             return false;
         }
         at > fence.0
-    }
-
-    fn get(&self, domain: &str) -> Option<DomainDecision> {
-        match self.resident(domain).decision {
-            ResidentDecision::Saved(decision) => Some(decision),
-            ResidentDecision::NotSaved | ResidentDecision::Unknown => None,
-        }
     }
 
     fn resident(&self, domain: &str) -> Resident {
@@ -425,7 +428,7 @@ impl crate::store::Store {
     /// entry means only that the caller must use `get_domain_decision`.
     pub fn cached_domain_decision(&self, domain: &str) -> Option<DomainDecision> {
         let domain = normalize_domain_key(domain).ok()?;
-        self.decision_cache.get(&domain)
+        self.decision_cache.resident(&domain).decision.saved()
     }
 
     /// Copy selected fields for an already normalized key without cloning the row.
@@ -476,16 +479,19 @@ impl crate::store::Store {
     }
 
     /// Returns the decision record for `domain`, if it has been classified.
+    ///
+    /// A domain SQLite was recently found not to have is answered from memory too.
     pub fn get_domain_decision(&self, domain: &str) -> Result<Option<DomainDecision>> {
         let domain = normalize_domain_key(domain)?;
-        if let Some(cached) = self.decision_cache.get(&domain) {
-            return Ok(Some(cached));
+        let mut resident = self.decision_cache.resident(&domain).decision;
+        if resident == ResidentDecision::Unknown {
+            let _write = self.decision_write_lock.lock();
+            resident = self.decision_cache.resident(&domain).decision;
+            if resident == ResidentDecision::Unknown {
+                return self.read_through(&domain);
+            }
         }
-        let _write = self.decision_write_lock.lock();
-        if let Some(cached) = self.decision_cache.get(&domain) {
-            return Ok(Some(cached));
-        }
-        self.read_through(&domain)
+        Ok(resident.saved())
     }
 
     /// Reads the row for the normalized `domain` and remembers what it finds.
@@ -817,23 +823,43 @@ impl crate::store::Store {
             .filter(|search| !search.is_empty())
             .map(super::like_contains_pattern);
 
-        let (block_count, record_count, clean_count) = self.db.query_row(
-            &format!(
-                "SELECT
+        let counts_sql = format!(
+            "SELECT
                     COALESCE(SUM(verdict = 'block'), 0),
                     COALESCE(SUM(verdict = 'record'), 0),
                     COALESCE(SUM(verdict NOT IN ('block', 'record')), 0)
                  FROM domain_decisions WHERE {DECISION_SEARCH_CLAUSE}"
-            ),
-            rusqlite::params![pattern],
-            |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                ))
-            },
-        )?;
+        );
+        let page_sql = format!(
+            "SELECT {DOMAIN_DECISION_COLUMNS}
+             FROM domain_decisions
+             WHERE {DECISION_SEARCH_CLAUSE} AND {}
+             ORDER BY updated_at DESC, domain ASC
+             LIMIT ?2 OFFSET ?3",
+            query.verdict.sql_clause()
+        );
+        // One snapshot, so the counts describe the page they come with.
+        let ((block_count, record_count, clean_count), decisions) =
+            self.db.read_snapshot(|tx| {
+                let counts = tx.prepare_cached(&counts_sql)?.query_row(
+                    rusqlite::params![pattern],
+                    |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    },
+                )?;
+                let decisions = tx
+                    .prepare_cached(&page_sql)?
+                    .query_map(
+                        rusqlite::params![pattern, limit, offset],
+                        map_domain_decision,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((counts, decisions))
+            })?;
         let [block_count, record_count, clean_count] =
             [block_count, record_count, clean_count].map(|count| u64::try_from(count).unwrap_or(0));
         let total_count = match query.verdict {
@@ -842,19 +868,6 @@ impl crate::store::Store {
             DomainDecisionVerdictFilter::Record => record_count,
             DomainDecisionVerdictFilter::Clean => clean_count,
         };
-
-        let decisions = self.db.query_map(
-            &format!(
-                "SELECT {DOMAIN_DECISION_COLUMNS}
-                 FROM domain_decisions
-                 WHERE {DECISION_SEARCH_CLAUSE} AND {}
-                 ORDER BY updated_at DESC, domain ASC
-                 LIMIT ?2 OFFSET ?3",
-                query.verdict.sql_clause()
-            ),
-            rusqlite::params![pattern, limit, offset],
-            map_domain_decision,
-        )?;
 
         Ok(DomainDecisionPage {
             decisions,
@@ -1272,6 +1285,27 @@ mod cache_tests {
     }
 
     #[test]
+    fn a_remembered_absence_is_answered_without_reading_sqlite() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("decisions.db")).unwrap();
+        assert!(store
+            .get_domain_decision("absent.example")
+            .unwrap()
+            .is_none());
+
+        // A read would now fail, so only memory can answer.
+        store
+            .db
+            .execute_batch("ALTER TABLE domain_decisions RENAME TO hidden_decisions;")
+            .unwrap();
+        assert!(store
+            .get_domain_decision("Absent.Example.")
+            .expect("answered from memory")
+            .is_none());
+        assert!(store.get_domain_decision("other.example").is_err());
+    }
+
+    #[test]
     fn every_way_of_saving_replaces_a_remembered_absence() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
@@ -1454,7 +1488,7 @@ mod cache_tests {
         for index in 0..=antiwire_tuning::DNS_AI_DECISION_CACHE_CAP {
             cache.insert_not_saved(&format!("absent-{index}.example"));
         }
-        assert!(cache.get("kept.example").is_some());
+        assert!(cache.resident("kept.example").decision.saved().is_some());
         assert_eq!(
             cache.resident("absent-0.example").decision,
             ResidentDecision::Unknown,
@@ -1516,10 +1550,22 @@ mod cache_tests {
         for index in 0..antiwire_tuning::DNS_AI_DECISION_CACHE_CAP {
             cache.insert(decision(&format!("domain-{index}.example"), 0.5));
         }
-        assert!(cache.get("domain-0.example").is_some());
+        assert!(cache
+            .resident("domain-0.example")
+            .decision
+            .saved()
+            .is_some());
         cache.insert(decision("extra.example", 0.5));
-        assert!(cache.get("domain-1.example").is_none());
-        assert!(cache.get("domain-0.example").is_some());
+        assert!(cache
+            .resident("domain-1.example")
+            .decision
+            .saved()
+            .is_none());
+        assert!(cache
+            .resident("domain-0.example")
+            .decision
+            .saved()
+            .is_some());
     }
 }
 

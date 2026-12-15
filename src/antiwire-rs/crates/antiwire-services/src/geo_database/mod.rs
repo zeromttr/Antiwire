@@ -219,8 +219,10 @@ impl Inner {
 
     async fn download_and_install(self: Arc<Self>) -> Result<(), String> {
         let dir = self.data_paths.geoip_dir();
-        self.data_paths
-            .ensure_geoip_dir()
+        let paths = self.data_paths.clone();
+        tokio::task::spawn_blocking(move || paths.ensure_geoip_dir())
+            .await
+            .map_err(|error| format!("database directory setup did not finish: {error}"))?
             .map_err(|error| error.to_string())?;
         if !self.settings.current().geoip_enabled {
             return Ok(());

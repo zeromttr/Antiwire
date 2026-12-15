@@ -1,9 +1,11 @@
 //! The outside services the domain inspector and the AI review ask: the
 //! registries, the Certificate Transparency index, and the classifier.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use antiwire_ai::{AdvancedAssessment, AiBackend, DomainAssessment, RegistrationEvidence};
+use antiwire_ai::{
+    AdvancedAssessment, AiBackend, Connection, DomainAssessment, RegistrationEvidence,
+};
 use antiwire_dns::RegistrationDates;
 use antiwire_lookup::{CertificateSearch, CertificateSearchResult, Lookup, Registration};
 
@@ -88,11 +90,27 @@ pub trait ClassifierSource: Send + Sync {
 
 /// Classifies with the `TypeSafe` backend, bounded like background
 /// classification and never retried.
-pub struct TypeSafeClassifiers;
+///
+/// The connection pool is built on first use and kept, so a classifier for a
+/// new key does not set up TLS again.
+#[derive(Default)]
+pub struct TypeSafeClassifiers {
+    connection: OnceLock<Connection>,
+}
 
 impl ClassifierSource for TypeSafeClassifiers {
     fn connect(&self, api_key: &str) -> Result<Box<dyn DomainClassifier>, antiwire_ai::Error> {
-        let backend = AiBackend::with_api_key(api_key, antiwire_tuning::DNS_AI_BACKGROUND_TIMEOUT)?;
+        let connection = if let Some(connection) = self.connection.get() {
+            connection
+        } else {
+            let built = Connection::new()?;
+            self.connection.get_or_init(|| built)
+        };
+        let backend = AiBackend::connect(
+            connection,
+            api_key,
+            antiwire_tuning::DNS_AI_BACKGROUND_TIMEOUT,
+        )?;
         Ok(Box::new(backend))
     }
 }
@@ -122,7 +140,7 @@ impl LookupClients {
             registration_dates: RegistrationDates::official(Arc::clone(&registry)),
             registry,
             certificates: Arc::new(CertificateSearch::new()?),
-            classifiers: Arc::new(TypeSafeClassifiers),
+            classifiers: Arc::new(TypeSafeClassifiers::default()),
         })
     }
 }

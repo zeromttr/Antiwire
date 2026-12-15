@@ -114,7 +114,7 @@ impl SwitchableUdp {
                             )),
                         ));
                     }
-                    if let Ok(wire) = crate::messages::encode_message(&response) {
+                    if let Ok(wire) = response.to_vec() {
                         let _ = socket.send_to(&wire, peer).await;
                     }
                 }
@@ -540,7 +540,7 @@ impl TruncatingUdp {
                 ))),
             ));
         }
-        crate::messages::encode_message(&response).expect("encode")
+        response.to_vec().expect("encode")
     }
 
     async fn start(tcp_truncates: bool) -> Self {
@@ -901,7 +901,7 @@ async fn first_packet_loss_recovers_inside_the_client_deadline() {
                     )),
                 ));
             }
-            if let Ok(wire) = crate::messages::encode_message(&response) {
+            if let Ok(wire) = response.to_vec() {
                 let _ = socket.send_to(&wire, peer).await;
             }
             break;
@@ -1231,7 +1231,7 @@ async fn spawn_counting_tcp_upstream() -> (std::net::SocketAddr, Arc<AtomicUsize
                             )),
                         ));
                     }
-                    let bytes = crate::messages::encode_message(&response).expect("encode");
+                    let bytes = response.to_vec().expect("encode");
                     let len = u16::try_from(bytes.len()).expect("frame");
                     if stream.write_all(&len.to_be_bytes()).await.is_err()
                         || stream.write_all(&bytes).await.is_err()

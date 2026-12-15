@@ -636,7 +636,7 @@ impl DivertLoss {
 }
 
 /// Runs `work` on a blocking thread and waits for it.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     what: &str,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T> {

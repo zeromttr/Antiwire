@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
 use ahash::AHashSet;
-use arc_swap::ArcSwap;
 
 /// Fail-closed gate while hosts blocklists are enabled but not yet loaded/synced.
+///
+/// Changed only through `&mut RuleEngine`, so an arm and a clear are ordered by the
+/// engine's lock and a later clear can never be overwritten by an earlier arm.
 pub(super) struct BlocklistBootGate {
-    state: ArcSwap<BlocklistBootGateSnapshot>,
+    state: Arc<BlocklistBootGateSnapshot>,
 }
 
 pub(super) struct BlocklistBootGateSnapshot {
@@ -16,43 +18,43 @@ pub(super) struct BlocklistBootGateSnapshot {
 impl BlocklistBootGate {
     pub(super) fn new() -> Self {
         Self {
-            state: ArcSwap::from_pointee(BlocklistBootGateSnapshot {
-                active: false,
-                allow_hosts: AHashSet::new(),
-            }),
+            state: Arc::new(BlocklistBootGateSnapshot::open()),
         }
     }
 
-    pub(super) fn arm(&self, hosts: AHashSet<String>) {
-        self.state.store(Arc::new(BlocklistBootGateSnapshot {
+    pub(super) fn arm(&mut self, hosts: AHashSet<String>) {
+        self.state = Arc::new(BlocklistBootGateSnapshot {
             active: true,
             allow_hosts: hosts,
-        }));
+        });
     }
 
-    pub(super) fn clear(&self) {
-        self.state.store(Arc::new(BlocklistBootGateSnapshot {
-            active: false,
-            allow_hosts: AHashSet::new(),
-        }));
+    pub(super) fn clear(&mut self) {
+        self.state = Arc::new(BlocklistBootGateSnapshot::open());
     }
 
     pub(super) fn is_active(&self) -> bool {
-        self.state.load().active
+        self.state.active
     }
 
     pub(super) fn blocks_normalized(&self, domain: &str) -> bool {
-        let state = self.state.load();
-        state.blocks_normalized(domain)
+        self.state.blocks_normalized(domain)
     }
 
-    #[must_use]
-    pub(super) fn load_full(&self) -> Arc<BlocklistBootGateSnapshot> {
-        self.state.load_full()
+    /// The current state, for a published DNS view to keep.
+    pub(super) fn snapshot(&self) -> Arc<BlocklistBootGateSnapshot> {
+        Arc::clone(&self.state)
     }
 }
 
 impl BlocklistBootGateSnapshot {
+    pub(super) fn open() -> Self {
+        Self {
+            active: false,
+            allow_hosts: AHashSet::new(),
+        }
+    }
+
     pub(super) fn blocks_normalized(&self, domain: &str) -> bool {
         self.active && !self.allow_hosts.contains(domain)
     }

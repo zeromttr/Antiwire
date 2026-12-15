@@ -3,8 +3,9 @@
 
 use std::net::IpAddr;
 
+use super::hint_scopes::executable_key;
 use super::FlowProcessor;
-use crate::domain_stats::{executable_key, HintOwner, HintProcess, HintSource};
+use crate::domain_stats::{HintOwner, HintSource};
 use crate::sanitize;
 #[cfg(windows)]
 use crate::system_services::hosts_dns_client;
@@ -15,8 +16,7 @@ impl FlowProcessor {
     /// Records `answers` as addresses of `query` for naming connections,
     /// without attributing them to any process.
     pub fn record_stub_resolution(&self, query: &str, answers: &[IpAddr]) {
-        let answers: Vec<String> = answers.iter().map(ToString::to_string).collect();
-        self.record_dns_resolution(query, &answers);
+        self.record_dns_resolution(query, answers);
     }
 
     /// Records a stub answer served to `pid` at `answered_at_ms`, in Unix
@@ -34,12 +34,11 @@ impl FlowProcessor {
         ttl_ms: u64,
         answered_at_ms: u64,
     ) {
-        let answers: Vec<String> = answers.iter().map(ToString::to_string).collect();
         self.record_hint(
             HintSource::Stub,
             pid,
             query,
-            &answers,
+            answers,
             ttl_ms,
             answered_at_ms,
         );
@@ -51,18 +50,16 @@ impl FlowProcessor {
         source: HintSource,
         pid: u32,
         query: &str,
-        answers: &[String],
+        addresses: &[IpAddr],
         ttl_ms: u64,
         observed_at: u64,
     ) {
         // The hint map feeds connection-log domains directly, so the
         // name must be cleaned before it enters either store.
         let query = sanitize::trimmed(query, sanitize::MAX_DOMAIN_CHARS);
-        self.record_dns_resolution(&query, answers);
-        let addresses: Vec<IpAddr> = answers
-            .iter()
-            .filter_map(|answer| answer.parse().ok())
-            .collect();
+        // What this newly names is noted below with every other address, once
+        // the hint is in place too.
+        self.record_answers(&query, addresses);
         let process = self.hint_process(pid, observed_at);
         // The stub saw the DNS Client service ask on an application's behalf.
         // Only that service's own events name the application, and they wait
@@ -70,22 +67,7 @@ impl FlowProcessor {
         if source == HintSource::Stub && process.owner == HintOwner::DnsClient {
             netmetrics::request_dns_event_flush();
         }
-        self.domain_stats.record_hint(
-            source,
-            process,
-            addresses.iter().copied(),
-            observed_at,
-            observed_at.saturating_add(ttl_ms),
-        );
-        // How long the hint took to get here says how long a connection's
-        // name has to stay correctable.
-        if observed_at > 0 {
-            self.domain_stats.record_hint_delay(
-                source,
-                observed_at,
-                netmetrics_core::unix_now_ms(),
-            );
-        }
+        self.domain_stats.record_hint(source, process.owner);
         // A hint from a process that asks on others' behalf, such as the DNS
         // Client service, is not evidence about that process's application.
         let shared_with = if process.owner == HintOwner::Application {
@@ -95,10 +77,10 @@ impl FlowProcessor {
         };
         self.dns_hints
             .write()
-            .insert(pid, shared_with, &query, &addresses, observed_at, ttl_ms);
+            .insert(pid, shared_with, &query, addresses, observed_at, ttl_ms);
         // The hint is now where a lookup reads it. The connections it may
         // name, open or closed, are looked up on the tracker's next flush.
-        self.note_named(addresses);
+        self.note_named(addresses.iter().copied());
     }
 
     /// The kind of process `pid` was at `at_ms`, when it was given an answer,
@@ -145,6 +127,17 @@ impl FlowProcessor {
             executable: executable_key(&identity.path),
         }
     }
+}
+
+/// The process a DNS hint is recorded under.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct HintProcess {
+    /// What kind of process it is.
+    pub(super) owner: HintOwner,
+    /// Its PID, zero for a shared hint.
+    pub(super) pid: u32,
+    /// [`executable_key`] of its image, zero when unknown.
+    pub(super) executable: u64,
 }
 
 /// What a hinting process's image path says about it.
