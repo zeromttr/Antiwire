@@ -23,6 +23,12 @@
   border-top: 1px solid var(--ln);
 }
 
+.step-body .row-field {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
 .step-body .row-copy {
   display: flex;
   flex-direction: column;

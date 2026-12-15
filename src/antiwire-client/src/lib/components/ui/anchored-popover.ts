@@ -106,7 +106,14 @@ function samePlacement(a: PopoverPlacement, b: PopoverPlacement): boolean {
  */
 const UNPLACED: CSSProperties = { top: 0, left: 0, opacity: 0 };
 
-function placementStyle(placement: PopoverPlacement | null): CSSProperties {
+/**
+ * Sits above modal dialogs (`201`) and below floating tips (`220`) when a popover
+ * is opened from inside a dialog. Also restores `pointer-events: auto`, because
+ * Radix modal dialogs set `pointer-events: none` on `document.body`.
+ */
+const DIALOG_POPOVER_Z_INDEX = 210;
+
+function placementStyle(placement: PopoverPlacement | null, inDialog: boolean): CSSProperties {
   if (!placement) return UNPLACED;
   return {
     top: placement.top,
@@ -114,6 +121,7 @@ function placementStyle(placement: PopoverPlacement | null): CSSProperties {
     left: placement.left,
     width: placement.width,
     maxHeight: placement.maxHeight,
+    ...(inDialog ? { zIndex: DIALOG_POPOVER_Z_INDEX, pointerEvents: 'auto' } : {}),
   };
 }
 
@@ -190,6 +198,7 @@ export function useAnchoredPopover<T extends HTMLElement>({
   side: PopoverSide;
 } {
   const [placement, setPlacement] = useState<PopoverPlacement | null>(null);
+  const [inDialog, setInDialog] = useState(false);
   const [placedFor, setPlacedFor] = useState(open);
   // Each opening is measured afresh, without the last one's size limit.
   if (open !== placedFor) {
@@ -227,6 +236,8 @@ export function useAnchoredPopover<T extends HTMLElement>({
       top: document.querySelector('.titlebar')?.getBoundingClientRect().bottom ?? 0,
     });
     const first = placePopover(target.getBoundingClientRect(), size, viewport(), options);
+    const insideDialog = target.closest('[role="dialog"], [role="alertdialog"]') !== null;
+    setInDialog(insideDialog);
     setPlacement(first);
     const entrance = playMotion(
       popup,
@@ -279,11 +290,20 @@ export function useAnchoredPopover<T extends HTMLElement>({
       event.preventDefault();
       firstItem.focus();
     };
+    // Radix modal dialogs lock document scrolling via bubble-phase wheel/touchmove
+    // listeners on `document`, which otherwise block scrolling inside body-portaled popovers.
+    const allowScroll = (event: Event) => {
+      event.stopPropagation();
+    };
     const button = triggerRef.current;
     window.addEventListener('resize', follow);
     window.addEventListener('scroll', follow, true);
     window.addEventListener('pointerdown', pressOutside, true);
     popup.addEventListener('keydown', tabOut);
+    if (insideDialog) {
+      popup.addEventListener('wheel', allowScroll, { passive: true });
+      popup.addEventListener('touchmove', allowScroll, { passive: true });
+    }
     button?.addEventListener('keydown', tabIn);
     return () => {
       entrance?.cancel();
@@ -294,6 +314,10 @@ export function useAnchoredPopover<T extends HTMLElement>({
       window.removeEventListener('scroll', follow, true);
       window.removeEventListener('pointerdown', pressOutside, true);
       popup.removeEventListener('keydown', tabOut);
+      if (insideDialog) {
+        popup.removeEventListener('wheel', allowScroll);
+        popup.removeEventListener('touchmove', allowScroll);
+      }
       button?.removeEventListener('keydown', tabIn);
     };
   }, [open, mounted, popupRef, anchorRef, triggerRef, align, gap, overhang, prefer]);
@@ -302,7 +326,7 @@ export function useAnchoredPopover<T extends HTMLElement>({
     present,
     ref,
     element: popupRef,
-    style: placementStyle(placement),
+    style: placementStyle(placement, inDialog),
     side,
   };
 }
