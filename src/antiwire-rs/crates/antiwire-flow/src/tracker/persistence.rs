@@ -322,12 +322,15 @@ impl<S: FlowStore> FlowTracker<S> {
                 .request(flow.pid, flow.app_id, opening(&flow));
             // What a lookup made on this pass said of its answer, if one was made.
             let looked_up = self.processor.as_ref().and_then(|processor| {
-                processor.enrich_connection_log(
-                    &key,
-                    flow.pid,
-                    &flow.app_path,
-                    &flow.app_name,
-                    request,
+                processor.enrich_connection_log_with_geo(
+                    crate::processor::EnrichContext {
+                        key: &key,
+                        flow_pid: flow.pid,
+                        app_path: &flow.app_path,
+                        app_name: &flow.app_name,
+                        request,
+                        geo_resolved: flow.geo.is_some(),
+                    },
                     &mut log,
                 )
             });
@@ -341,6 +344,12 @@ impl<S: FlowStore> FlowTracker<S> {
                 .get_mut(&key)
                 .filter(|live| live.conn_id == flow.conn_id)
             {
+                if live.geo.is_none() && self.processor.is_some() {
+                    live.geo = Some(super::CachedGeo {
+                        country_code: log.country_code.clone(),
+                        isp: log.isp.clone(),
+                    });
+                }
                 // A name that changed is settled once its row is written, below.
                 if let Some(naming) = looked_up.filter(|_| !domain_changed) {
                     live.name_lookup.made(flow.pid, flow.app_id, naming);
@@ -444,12 +453,15 @@ impl<S: FlowStore> FlowTracker<S> {
                 opening(flow),
                 netmetrics_core::unix_now_ms(),
             );
-            let naming = processor.enrich_connection_log(
-                &key,
-                flow.pid,
-                &flow.app_path,
-                &flow.app_name,
-                request,
+            let naming = processor.enrich_connection_log_with_geo(
+                crate::processor::EnrichContext {
+                    key: &key,
+                    flow_pid: flow.pid,
+                    app_path: &flow.app_path,
+                    app_name: &flow.app_name,
+                    request,
+                    geo_resolved: flow.geo.is_some(),
+                },
                 &mut log,
             );
             processor.publish_closed_flow(&flow.app_path, &flow.app_name, &log);
@@ -599,8 +611,14 @@ impl<S: FlowStore> FlowTracker<S> {
             bytes_received: i64::try_from(flow.bytes_received).unwrap_or(i64::MAX),
             action_taken: "ALLOWED".to_owned(),
             last_seen: flow.last_seen,
-            country_code: String::new(),
-            isp: String::new(),
+            country_code: flow
+                .geo
+                .as_ref()
+                .map_or_else(String::new, |geo| geo.country_code.clone()),
+            isp: flow
+                .geo
+                .as_ref()
+                .map_or_else(String::new, |geo| geo.isp.clone()),
             blocklist_names: String::new(),
             conn_id: conn_id_to_i64(flow.conn_id),
             conn_pid: pid_to_i32(flow.open_pid),

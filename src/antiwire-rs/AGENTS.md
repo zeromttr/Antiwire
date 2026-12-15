@@ -9,7 +9,7 @@ Three Cargo workspaces, and they do not share settings:
 
 | Root | Edition | MSRV | Guide |
 |---|---|---|---|
-| `src/antiwire-rs` | 2021 | 1.90 | this file |
+| `src/antiwire-rs` | 2024 | 1.90 | this file |
 | `packages/firew-rs` | 2021 | 1.90 | [AGENTS.md](packages/firew-rs/AGENTS.md) |
 | `packages/netmet-rs` | 2024 | 1.90 | [AGENTS.md](packages/netmet-rs/AGENTS.md) |
 
@@ -17,7 +17,7 @@ Three Cargo workspaces, and they do not share settings:
 reached by path dependency, and each has its own `Cargo.lock` and `target/`.
 
 **Run `cargo fmt` from inside the workspace you are editing.** `cargo fmt --all` from here
-reformats the edition-2024 crates in `netmet-rs` to edition-2021 style, which their own
+reformats the edition-2021 crates in `firew-rs` to edition-2024 style, which their own
 `cargo fmt --check` then rejects. To format one file: `rustfmt --edition 2024 <path>`.
 
 ```bash
@@ -37,7 +37,7 @@ All under `crates/`. The name prefix `antiwire-` is dropped below.
 | Crate | What it holds |
 |---|---|
 | `daemon` | The binary. `cli.rs` has every flag. `daemon/` is the normal run (`daemon/windows` the Windows service), `heal/` is `--heal-host-state`, `reaper/` is `--reap-parent` (reverts host state when the watched daemon exits), `update_helper.rs` is `--apply-update` and `--recover-update`, `setup/` is the data directory and logging, `process_lock.rs` the single-instance lock. |
-| `runtime` | `AntiwireRuntime`: starts and stops DNS redirection, firewall rules, flow collection and the schedulers. `context.rs` is the service graph, `host_revert.rs` reverts DNS and firewall state, `rule_retarget.rs` moves an application's rules to its updated executable, `keystore.rs` picks the key store that protects the database. |
+| `runtime` | `AntiwireRuntime`: starts and stops DNS redirection, firewall rules, flow collection and the schedulers. `context.rs` is the service graph, `host_revert.rs` reverts DNS and firewall state, `rule_retarget.rs` moves an application's rules to its updated executable. |
 | `ipc` | The gRPC server. `handlers/` has one file per API area, `proto_bridge/` converts between domain and wire types, `auth.rs` is the token, `ipc_tls.rs` the certificate, `endpoint.rs` where it listens, `stream.rs` the streaming RPCs. |
 | `proto` | `proto/antiwire.proto`, the one `AntiwireService`, and its generated types. The client loads the same file at runtime. |
 | `services` | What the handlers call; nothing here knows about gRPC. `rule_service/`, `hosts_blocklist/`, `geo_database/`, `network_mapping/`, `ai_decisions/`, `domain_lookup/`, `doh.rs` (the block on public DoH resolvers), `settings_service.rs` and `settings_feed.rs`, `sync_runner.rs` and `background.rs` (scheduled downloads), `assemble.rs` (wires them together). |
@@ -47,9 +47,8 @@ All under `crates/`. The name prefix `antiwire-` is dropped below.
 
 | Crate | What it holds |
 |---|---|
-| `dns` | The resolver stub. `udp_server.rs`, `tcp_server.rs` and `listener.rs` take queries, `query_engine/` answers them, `upstream/` forwards, `response_cache/` caches. Blocking: `policy_adapter.rs` (rules and blocklists), `block/` (responses and signals), `ai/` (the AI gate), `new_domain.rs` (young domains), `rebinding.rs`, `special_use.rs`, `provider_block.rs` (an upstream's own block). Attribution: `port_mapper.rs` and `owner_worker.rs`. `interceptor.rs` starts and stops it, and `lifecycle.rs` does so when settings change; `network_watch.rs` handles network changes and resume. |
-| `dns-redirect` | **The only way to change the host's DNS settings.** See [system DNS](#system-dns). |
-| `dns-os` | The per-OS calls underneath `dns-redirect`: `linux.rs`, `macos.rs`, `windows/` (including `boot_heal.rs`), `redirect_journal.rs`. |
+| `dns` | The resolver stub. `udp_server.rs`, `tcp_server.rs` and `listener.rs` take queries, `query_engine/` answers them, `upstream/` forwards, `response_cache/` caches. Blocking: `policy_adapter.rs` (rules and blocklists), `block/` (responses and signals), `ai/` (the AI gate), `new_domain.rs` (young domains), `rebinding.rs`, `special_use.rs`, `provider_block.rs` (an upstream's own block). Attribution: `port_mapper.rs` and `bounded_worker.rs`. `interceptor.rs` starts and stops it, and `lifecycle.rs` does so when settings change; `network_watch.rs` handles network changes and resume. |
+| `dns-redirect` | **The only way to change the host's DNS settings.** Holds the per-OS calls privately under `os/` (`linux.rs`, `macos.rs`, `windows/` including `boot_heal.rs`, `redirect_journal.rs`). See [system DNS](#system-dns). |
 
 ### Traffic
 
@@ -76,7 +75,7 @@ All under `crates/`. The name prefix `antiwire-` is dropped below.
 | `http` | **The only outbound HTTP client.** It refuses destinations on this machine or the local network, so every request goes through it. |
 | `downloader` | Blocklist and hosts downloads: size limits, gunzip, hash checks (`hosts/`). |
 | `lookup` | Domain registration records from IANA, RDAP and WHOIS, plus certificate transparency (`ct.rs`). |
-| `aibackend`, `ai` | The TypeSafe AI client, and domain classification on top of it. |
+| `ai` | The TypeSafe AI client (`client.rs`) and domain classification on top of it. |
 | `update` | The self-updater. `trust.rs` (repository and signing key), `channel.rs`, `manifest.rs`, `service.rs` (checks and status), `apply.rs` (the swap, run by the helper), `package*.rs` (Linux packages), `service_control/` (systemd, launchd). Design: `tasks/update-plan.md`. |
 
 ### Shared homes
@@ -108,7 +107,7 @@ own. [Operating system calls](#operating-system-calls) covers what the call itse
 - Reuse the wrapper that exists before writing a native call again. Most native code is in
   `antiwire-daemon/src/daemon/windows/` (service, privileges, sessions), `antiwire-platform`
   (`code_signing.rs`, `process_wait.rs`), `antiwire-secrets` (`acl.rs`, `group.rs`,
-  `windows.rs`), `antiwire-dns-os` (`windows/native.rs`, `linux.rs`),
+  `windows.rs`), `antiwire-dns-redirect` (`os/windows/native.rs`, `os/linux.rs`),
   `antiwire-flow/src/process_resolver/`, `antiwire-dns/src/udp_socket.rs` and
   `antiwire-capture/src/native.rs`. Firewall calls belong in `firew`, and flow telemetry in
   `netmet`.
@@ -191,12 +190,11 @@ site happens to do.
 ### Commands
 
 - **Prefer a native API.** Run a program only when no API exists or the program is the
-  documented interface. The Windows DNS path does this: `windows/native.rs` first, PowerShell as
-  the fallback.
+  documented interface. The Windows DNS path uses the native IP Helper API (`os/windows/native.rs`).
 - **Never go through a shell.** Use `Command::new(program)` with each argument passed to `arg`.
   No `sh -c`, and no `cmd /c` or `powershell -Command` line built by formatting values into it.
   When an interpreter is unavoidable, the script is a constant and values reach it through
-  stdin. For a Windows command line, use `antiwire-dns-os/src/windows/command_line.rs`; do not
+  stdin. For a Windows command line, use `antiwire-system-program/src/command_line.rs`; do not
   quote by hand.
 - **Name the program by absolute path** in a system directory, as the macOS code does
   (`/sbin/pfctl`, `/usr/bin/ditto`). A bare name is looked up on `PATH`, which a privileged
@@ -205,8 +203,8 @@ site happens to do.
   passed. A value that came from the network, a file, the client or another process never
   reaches a command unvalidated.
 - **Bound every child.** Give it a timeout, kill it when the timeout passes or the daemon stops,
-  and limit how much output is read. `antiwire-dns-os/src/windows/command.rs` runs children in a
-  kill-on-close job.
+  and limit how much output is read. `antiwire-system-program` runs Windows children in a
+  kill-on-close job (`job.rs`).
 - **Set the environment deliberately.** Pass what the tool needs (`DEBIAN_FRONTEND` for `apt-get`,
   `LC_ALL=C` when output is parsed) and do not let an inherited variable change its behavior.
 - **Check the exit status, then parse strictly.** A failed command is an error, never an empty
@@ -246,7 +244,7 @@ site happens to do.
 
 Anything that changes the host's DNS settings to point at the resolver, or puts them back, goes
 through `antiwire-dns-redirect`: `DnsRedirect` for a running resolver, `restore_orphaned` for
-what a dead daemon left. No other crate calls `antiwire-dns-os` for DNS, so every caller follows
+what a dead daemon left. The per-OS calls live privately under `os/`, so every caller follows
 the same rules: originals are saved before anything changes, and the record is cleared only
 after a confirmed restore. The record is the store's `dns_redirect` table, which only that crate
 writes, plus a journal in the data directory.
@@ -295,7 +293,7 @@ sudo $cmd
 | `antiwire-capture/tests/live_capture.rs` | Npcap or libpcap with capture permission; the application-capture case also needs a loopback capture interface |
 | `antiwire-enforce/tests/live_firewall.rs` | Administrator and native firewall access |
 | `antiwire-enforce/tests/stale_test_rules.rs` | Administrator; **deletes** the inbound "Query User" rules Windows creates for each rebuilt test binary under a `deps` directory |
-| `antiwire-dns-os/tests/windows_dns_redirect.rs` | Elevated shell; **modifies adapter DNS settings** |
+| `antiwire-dns-redirect/tests/windows_dns_redirect.rs` | Elevated shell; **modifies adapter DNS settings** |
 | `antiwire-dns-redirect/tests/live_redirect.rs` | Elevated shell or root; **points the host's DNS at 127.0.0.1** for a few seconds, then restores it. With an installed daemon redirecting DNS, the adapters already point at loopback, so the round trip proves less |
 
 The `netmetrics` and `firew` tests are listed in their own guides. Running an elevated

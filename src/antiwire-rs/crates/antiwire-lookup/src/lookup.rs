@@ -57,6 +57,12 @@ impl Lookup {
         })
     }
 
+    /// Clones the underlying public HTTPS client so sibling lookup services can
+    /// share its TLS root store and connection pool.
+    pub fn http_client(&self) -> HttpClient {
+        self.client.clone()
+    }
+
     /// Registration record for `domain`.
     ///
     /// The registry RDAP server from the IANA bootstrap is asked first. A

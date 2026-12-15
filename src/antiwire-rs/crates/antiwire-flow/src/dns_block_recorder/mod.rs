@@ -395,21 +395,41 @@ fn is_daemon_executable(daemon_path: Option<&Path>, app_path: &str) -> bool {
     let Some(daemon_path) = daemon_path else {
         return false;
     };
-    if app_path.is_empty() {
+    if app_path.is_empty() || app_path.contains("::") {
         return false;
     }
     let candidate = Path::new(app_path);
+    if !candidate.is_absolute() {
+        return false;
+    }
+    let paths_equal = |left: &Path, right: &Path| {
+        #[cfg(windows)]
+        {
+            left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
+        }
+        #[cfg(not(windows))]
+        {
+            left == right
+        }
+    };
+    if paths_equal(candidate, daemon_path) {
+        return true;
+    }
+    // Reject non-matching file names before touching the filesystem with `canonicalize`.
+    match (candidate.file_name(), daemon_path.file_name()) {
+        (Some(candidate_name), Some(daemon_name)) => {
+            #[cfg(windows)]
+            let same_name = candidate_name.eq_ignore_ascii_case(daemon_name);
+            #[cfg(not(windows))]
+            let same_name = candidate_name == daemon_name;
+            if !same_name {
+                return false;
+            }
+        }
+        _ => return false,
+    }
     let candidate = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    #[cfg(windows)]
-    {
-        candidate
-            .as_os_str()
-            .eq_ignore_ascii_case(daemon_path.as_os_str())
-    }
-    #[cfg(not(windows))]
-    {
-        candidate == daemon_path
-    }
+    paths_equal(&candidate, daemon_path)
 }
 
 /// What the worker remembers of a caller's blocks of a name.

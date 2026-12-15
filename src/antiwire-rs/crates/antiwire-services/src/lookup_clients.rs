@@ -150,12 +150,13 @@ impl LookupClients {
     /// When an HTTP client cannot be built.
     pub fn online() -> Result<Self, antiwire_lookup::Error> {
         // One registry client, so the record inspector and the resolver
-        // share its cached IANA bootstrap.
+        // share its cached IANA bootstrap, and crt.sh shares its HTTP pool.
         let registry = Arc::new(Lookup::new()?);
+        let certificates = Arc::new(CertificateSearch::with_client(registry.http_client()));
         Ok(Self {
             registration_dates: RegistrationDates::official(Arc::clone(&registry)),
             registry: RegistryClient::Online(registry),
-            certificates: CertificateLog::Online(Arc::new(CertificateSearch::new()?)),
+            certificates: CertificateLog::Online(certificates),
             classifiers: ClassifierSource::TypeSafe(Arc::default()),
         })
     }
