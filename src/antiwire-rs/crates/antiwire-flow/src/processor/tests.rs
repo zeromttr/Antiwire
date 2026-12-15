@@ -1,17 +1,18 @@
 use super::*;
 use crate::processor::hint_scopes::executable_key;
 use crate::system_services;
-use crate::test_support::owner;
+use crate::test_support;
+use crate::test_support::{
+    dhcp_key, dhcp_server_key, owner, ownerless_meta, test_processor, user_app,
+};
 use crate::timestamps::unix_ms;
 use antiwire_events::NotificationHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
-use antiwire_secrets::UnixSecureFileKeyProvider;
 use antiwire_store::{ConnectionDomainUpgrade, DnsCacheEntry, Store};
 use antiwire_tuning::{FLOW_DNS_ANSWER_HARD_CAP, FLOW_DNS_ANSWER_WRITE_AT};
 use netmetrics_core::{DnsHintAt, FlowMeta, ProcessIdentity, Protocol};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
-use tempfile::tempdir;
 
 /// The opening of the connection `log` describes, by a process whose start
 /// time is unknown.
@@ -36,13 +37,7 @@ fn settle_closed(processor: &FlowProcessor) {
 }
 
 fn sample_key() -> FlowKey {
-    FlowKey {
-        protocol: Protocol::Tcp,
-        local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
-        local_port: 50_000,
-        remote_addr: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
-        remote_port: 443,
-    }
+    test_support::sample_key(Ipv4Addr::new(93, 184, 216, 34))
 }
 
 /// An answer for `query` that no process is known to have asked for, taken two minutes
@@ -58,32 +53,9 @@ fn expired_shared_answer(query: &str, answers: Vec<String>) -> FlowEvent {
     }
 }
 
-fn test_processor(store: Arc<Store>, traffic_hub: TrafficStreamingHub) -> FlowProcessor {
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
-    let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
-    let siem = SiemExporter::new(SiemConfig::default());
-    FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            Arc::clone(&store),
-            alerts.clone(),
-            SiemExporter::new(SiemConfig::default()),
-        )),
-        None,
-        rule_engine,
-        store,
-        traffic_hub,
-        alerts,
-        siem,
-        Arc::new(crate::DnsQueryCorrelator::default()),
-    )
-}
-
 #[tokio::test]
 async fn publishes_update_event_on_byte_delta() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
 
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let mut subscription = traffic_hub.subscribe();
@@ -115,10 +87,7 @@ async fn publishes_update_event_on_byte_delta() {
 /// allocation is skipped.
 #[test]
 fn byte_totals_advance_without_a_traffic_subscriber() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = test_processor(store, traffic_hub.clone());
 
@@ -141,10 +110,7 @@ fn byte_totals_advance_without_a_traffic_subscriber() {
 /// once the buffer's writer has saved it.
 #[test]
 fn a_buffered_dns_answer_names_its_address_and_is_then_saved() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let ip = sample_key().remote_addr;
     let id = ip.to_string();
@@ -171,38 +137,14 @@ fn a_buffered_dns_answer_names_its_address_and_is_then_saved() {
 
 #[tokio::test]
 async fn publishes_traffic_event_on_closed_flow() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
 
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let mut subscription = traffic_hub.subscribe();
     let processor = test_processor(store, traffic_hub.clone());
 
     let key = sample_key();
-    let mut log = NewConnectionLog {
-        replace_domain: false,
-        is_close: true,
-        conn_pid: 0,
-        conn_id: 0,
-        timestamp: OffsetDateTime::now_utc(),
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: key.local_addr.to_string(),
-        src_port: i32::from(key.local_port),
-        dst_ip: key.remote_addr.to_string(),
-        dst_port: i32::from(key.remote_port),
-        dst_domain: "example.com".to_owned(),
-        bytes_sent: 128,
-        bytes_received: 64,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: OffsetDateTime::now_utc(),
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
-    };
+    let mut log = test_support::test_log(&key);
 
     processor.enrich_connection_log(
         &key,
@@ -226,10 +168,7 @@ async fn publishes_traffic_event_on_closed_flow() {
 
 #[test]
 fn dns_resolution_updates_cache_for_enrichment() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
 
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = test_processor(store, traffic_hub);
@@ -245,26 +184,11 @@ fn dns_resolution_updates_cache_for_enrichment() {
     });
 
     let mut log = NewConnectionLog {
-        replace_domain: false,
         is_close: false,
-        conn_pid: 0,
-        conn_id: 0,
-        timestamp: OffsetDateTime::now_utc(),
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: key.local_addr.to_string(),
-        src_port: i32::from(key.local_port),
-        dst_ip: key.remote_addr.to_string(),
-        dst_port: i32::from(key.remote_port),
         dst_domain: String::new(),
         bytes_sent: 0,
         bytes_received: 0,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: OffsetDateTime::now_utc(),
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
+        ..test_support::test_log(&key)
     };
 
     // Query with matching PID 1234 gets process-scoped resolution without "(inferred)"
@@ -281,10 +205,7 @@ fn dns_resolution_updates_cache_for_enrichment() {
 
 #[test]
 fn shared_dns_hint_is_labeled_as_inferred() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let observed_at = unix_ms(OffsetDateTime::now_utc());
@@ -309,11 +230,7 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
         crate::test_support::owner(1234, None),
         crate::test_support::owner(0, None),
     ] {
-        let dir = tempdir().expect("tempdir");
-        let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-        let store = Arc::new(
-            Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"),
-        );
+        let (_dir, store) = test_support::fixture();
         let key = sample_key();
         store
             .upsert_dns_cache(&DnsCacheEntry {
@@ -349,10 +266,7 @@ fn ambiguous_dns_candidates_do_not_fall_back_to_a_single_global_name() {
 
 #[test]
 fn discarded_live_candidates_block_global_fallback_after_retained_names_expire() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let observed_at = unix_ms(OffsetDateTime::now_utc()).saturating_sub(100);
@@ -387,10 +301,7 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
 
 #[test]
 fn process_hint_wins_over_persistent_inference() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let key = sample_key();
     store
         .upsert_dns_cache(&DnsCacheEntry {
@@ -420,10 +331,7 @@ fn process_hint_wins_over_persistent_inference() {
 
 #[test]
 fn shared_hint_wins_over_persistent_inference() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let key = sample_key();
     store
         .upsert_dns_cache(&DnsCacheEntry {
@@ -451,10 +359,7 @@ fn shared_hint_wins_over_persistent_inference() {
 
 #[test]
 fn record_dns_resolution_batches_canonical_deduped_answers() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
 
     processor.handle_event(&expired_shared_answer(
@@ -480,11 +385,8 @@ fn record_dns_resolution_batches_canonical_deduped_answers() {
 }
 
 #[test]
-fn persistent_inference_rejects_mappings_past_the_maximum_age() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+fn persistent_inference_checks_age_and_clock_skew() {
+    let (_dir, store) = test_support::fixture();
     // Prime the retention gate so the old rows below persist until their
     // own assertions run instead of being purged by the first write.
     store
@@ -497,80 +399,38 @@ fn persistent_inference_rejects_mappings_past_the_maximum_age() {
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let now = OffsetDateTime::now_utc();
 
-    // 24h30m: the old whole-hours comparison admitted this (24 <= 24).
-    let stale_ip: IpAddr = "192.0.2.241".parse().expect("ip");
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: stale_ip.to_string(),
-            domain: "stale.example".to_owned(),
-            last_seen: now - time::Duration::hours(24) - time::Duration::minutes(30),
-        })
-        .expect("upsert stale");
-    assert_eq!(processor.lookup_domain(9999, &stale_ip), "");
-
-    // Safely inside the window: still inferred.
-    let fresh_ip: IpAddr = "192.0.2.242".parse().expect("ip");
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: fresh_ip.to_string(),
-            domain: "fresh.example".to_owned(),
-            last_seen: now - time::Duration::hours(23) - time::Duration::minutes(59),
-        })
-        .expect("upsert fresh");
-    assert_eq!(
-        processor.lookup_domain(9999, &fresh_ip),
-        "fresh.example (inferred)"
-    );
-}
-
-#[test]
-fn persistent_inference_rejects_far_future_timestamps() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: "192.0.2.240".to_owned(),
-            domain: "prime.example".to_owned(),
-            last_seen: OffsetDateTime::now_utc(),
-        })
-        .expect("prime");
-    let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
-    let now = OffsetDateTime::now_utc();
-
-    // A minute of drift is tolerated...
-    let drift_ip: IpAddr = "192.0.2.243".parse().expect("ip");
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: drift_ip.to_string(),
-            domain: "drift.example".to_owned(),
-            last_seen: now + time::Duration::minutes(1),
-        })
-        .expect("upsert drift");
-    assert_eq!(
-        processor.lookup_domain(9999, &drift_ip),
-        "drift.example (inferred)"
-    );
-
-    // ...an hour is clock skew, not data.
-    let skew_ip: IpAddr = "192.0.2.244".parse().expect("ip");
-    store
-        .upsert_dns_cache(&DnsCacheEntry {
-            id: skew_ip.to_string(),
-            domain: "skew.example".to_owned(),
-            last_seen: now + time::Duration::hours(1),
-        })
-        .expect("upsert skew");
-    assert_eq!(processor.lookup_domain(9999, &skew_ip), "");
+    // Include the half-hour past the 24h boundary that whole-hour comparisons missed.
+    for (address, domain, minutes, expected) in [
+        ("192.0.2.241", "stale.example", -1470, ""),
+        (
+            "192.0.2.242",
+            "fresh.example",
+            -1439,
+            "fresh.example (inferred)",
+        ),
+        (
+            "192.0.2.243",
+            "drift.example",
+            1,
+            "drift.example (inferred)",
+        ),
+        ("192.0.2.244", "skew.example", 60, ""),
+    ] {
+        let ip = address.parse().expect("ip");
+        store
+            .upsert_dns_cache(&DnsCacheEntry {
+                id: address.to_owned(),
+                domain: domain.to_owned(),
+                last_seen: now + time::Duration::minutes(minutes),
+            })
+            .expect("upsert");
+        assert_eq!(processor.lookup_domain(9999, &ip), expected, "{domain}");
+    }
 }
 
 #[test]
 fn recorded_answer_is_visible_to_the_next_lookup() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
 
@@ -589,10 +449,7 @@ fn recorded_answer_is_visible_to_the_next_lookup() {
 
 #[test]
 fn dns_hint_uses_native_ttl_and_observation_time() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
 
@@ -619,10 +476,7 @@ fn dns_hint_uses_native_ttl_and_observation_time() {
 
 #[test]
 fn stub_hint_names_the_querying_process_without_an_inferred_suffix() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
 
@@ -642,10 +496,7 @@ fn stub_hint_names_the_querying_process_without_an_inferred_suffix() {
 
 #[test]
 fn global_dns_cache_fallback_labels_as_inferred() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
 
     let key = sample_key();
     store
@@ -660,26 +511,11 @@ fn global_dns_cache_fallback_labels_as_inferred() {
     let processor = test_processor(store, traffic_hub);
 
     let mut log = NewConnectionLog {
-        replace_domain: false,
         is_close: false,
-        conn_pid: 0,
-        conn_id: 0,
-        timestamp: OffsetDateTime::now_utc(),
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: key.local_addr.to_string(),
-        src_port: i32::from(key.local_port),
-        dst_ip: key.remote_addr.to_string(),
-        dst_port: i32::from(key.remote_port),
         dst_domain: String::new(),
         bytes_sent: 0,
         bytes_received: 0,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: OffsetDateTime::now_utc(),
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
+        ..test_support::test_log(&key)
     };
 
     // Enrich with no in-memory hint hit; falls back to SQLite cache labeled as inferred
@@ -696,57 +532,23 @@ fn global_dns_cache_fallback_labels_as_inferred() {
 
 #[test]
 fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
 
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
     let mut engine = RuleEngine::new();
     let mut builder = antiwire_policy::BlocklistBuilder::new(10);
     builder.add_from_list("test_list", "evil.example");
     let prepared = builder.prepare().expect("prepare");
     engine.publish_blocklist(prepared);
-    let rule_engine = Arc::new(RwLock::new(engine));
-    let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            Arc::clone(&store),
-            alerts.clone(),
-            SiemExporter::new(SiemConfig::default()),
-        )),
-        None,
-        rule_engine,
-        store,
-        traffic_hub,
-        alerts,
-        siem,
-        Arc::new(crate::DnsQueryCorrelator::default()),
-    );
+    let processor = test_support::test_processor_with_policy(store, traffic_hub, engine);
 
     let key = sample_key();
     let mut log = NewConnectionLog {
-        replace_domain: false,
         is_close: false,
-        conn_pid: 0,
-        conn_id: 0,
-        timestamp: OffsetDateTime::now_utc(),
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: key.local_addr.to_string(),
-        src_port: i32::from(key.local_port),
-        dst_ip: key.remote_addr.to_string(),
-        dst_port: i32::from(key.remote_port),
         dst_domain: "evil.example".to_owned(),
         bytes_sent: 1024,
         bytes_received: 2048,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: OffsetDateTime::now_utc(),
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
+        ..test_support::test_log(&key)
     };
 
     processor.enrich_connection_log(
@@ -785,10 +587,7 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
 
 #[test]
 fn dns_resolved_names_are_sanitized_before_they_are_cached() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let ip = sample_key().remote_addr;
 
@@ -814,10 +613,7 @@ fn dns_resolved_names_are_sanitized_before_they_are_cached() {
 /// tables must sanitize the name themselves and wake the connections waiting on it.
 #[test]
 fn stub_resolution_names_are_sanitized_and_wake_waiting_connections() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let ip = sample_key().remote_addr;
 
@@ -842,10 +638,7 @@ fn stub_resolution_names_are_sanitized_and_wake_waiting_connections() {
 
 #[test]
 fn dns_metadata_hints_are_sanitized_before_they_are_cached() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let ip = sample_key().remote_addr;
     let observed_at = unix_ms(OffsetDateTime::now_utc());
@@ -868,57 +661,11 @@ fn system_test_fixture() -> (
     AlertPublisher,
     FlowProcessor,
 ) {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
-    let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
-    let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            Arc::clone(&store),
-            alerts.clone(),
-            SiemExporter::new(SiemConfig::default()),
-        )),
-        None,
-        rule_engine,
-        Arc::clone(&store),
-        traffic_hub.clone(),
-        alerts.clone(),
-        siem,
-        Arc::new(crate::DnsQueryCorrelator::default()),
-    );
+    let (processor, alerts) =
+        test_support::build_processor(store.clone(), traffic_hub.clone(), RuleEngine::new(), 8);
     (dir, store, traffic_hub, alerts, processor)
-}
-
-fn dhcp_key() -> FlowKey {
-    FlowKey {
-        protocol: Protocol::Udp,
-        local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 50)),
-        local_port: 68,
-        remote_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 1)),
-        remote_port: 67,
-    }
-}
-
-fn dhcp_server_key() -> FlowKey {
-    FlowKey {
-        protocol: Protocol::Udp,
-        local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 1)),
-        local_port: 67,
-        remote_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 60)),
-        remote_port: 68,
-    }
-}
-
-fn ownerless_meta() -> FlowMeta {
-    FlowMeta {
-        owner: owner(0, None),
-        open_ts: 0,
-        cookie: None,
-    }
 }
 
 fn app_meta(pid: u32, executable: &str, name: &str) -> FlowMeta {
@@ -954,20 +701,6 @@ fn verified_dhcp_meta(pid: u32, start_ts: u64) -> FlowMeta {
         open_ts: 0,
         cookie: None,
     }
-}
-
-/// A user-mode application path that is trusted on every host, so
-/// attribution tests behave identically on Windows, Linux, and macOS.
-#[cfg(windows)]
-fn user_app() -> (&'static str, &'static str) {
-    (r"C:\apps\vpn.exe", "vpn.exe")
-}
-
-/// A user-mode application path that is trusted on every host, so
-/// attribution tests behave identically on Windows, Linux, and macOS.
-#[cfg(not(windows))]
-fn user_app() -> (&'static str, &'static str) {
-    ("/tmp/vpn.exe", "vpn.exe")
 }
 
 /// Base directory for building overlong test paths on any host.
@@ -1395,10 +1128,7 @@ impl DomainStore for FlakyDomainStore {
 
 /// A flaky store and the real one behind it.
 fn flaky_store() -> (tempfile::TempDir, Arc<FlakyDomainStore>, Arc<Store>) {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let inner =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (dir, inner) = test_support::fixture();
     let flaky = Arc::new(FlakyDomainStore {
         inner: Arc::clone(&inner),
         mode: Mutex::new(StoreMode::Working),
@@ -1660,26 +1390,15 @@ fn hint_from(processor: &FlowProcessor, pid: u32, executable: &str, query: &str,
 fn closed_log(key: &FlowKey, pid: i32, app_path: &str, dst_domain: &str) -> NewConnectionLog {
     let now = OffsetDateTime::now_utc();
     NewConnectionLog {
-        replace_domain: false,
-        is_close: true,
         conn_pid: pid,
         conn_id: 7,
         timestamp: now,
-        app_id: 1,
         app_path: app_path.to_owned(),
-        protocol: "TCP".to_owned(),
-        src_ip: key.local_addr.to_string(),
-        src_port: i32::from(key.local_port),
-        dst_ip: key.remote_addr.to_string(),
-        dst_port: i32::from(key.remote_port),
         dst_domain: dst_domain.to_owned(),
         bytes_sent: 10,
         bytes_received: 20,
-        action_taken: "ALLOWED".to_owned(),
         last_seen: now,
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
+        ..test_support::test_log(key)
     }
 }
 
@@ -1688,10 +1407,7 @@ fn closed_log(key: &FlowKey, pid: i32, app_path: &str, dst_domain: &str) -> NewC
 /// because the hint was held under a different PID.
 #[test]
 fn a_name_another_process_of_the_same_executable_asked_for_is_confirmed() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     hint_from(&processor, 4321, BROWSER, "site.example", key.remote_addr);
@@ -1729,10 +1445,7 @@ fn a_name_another_process_of_the_same_executable_asked_for_is_confirmed() {
 /// as a late hint from the connection's own process does.
 #[test]
 fn a_late_hint_from_a_sibling_process_confirms_a_closed_row() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let log = closed_log(&key, 1234, BROWSER, "site.example (inferred)");
@@ -1772,10 +1485,7 @@ fn a_late_hint_from_a_sibling_process_confirms_a_closed_row() {
 /// were held without limit, each with a copy of its record.
 #[test]
 fn closed_connections_held_for_a_name_are_bounded_however_few_addresses_they_share() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let cap = closed_names::CLOSED_NAMES_CAP;
@@ -1803,10 +1513,7 @@ fn closed_connections_held_for_a_name_are_bounded_however_few_addresses_they_sha
 /// same key a connection from that executable is looked up under.
 #[test]
 fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_101;
     let now_ms = netmetrics_core::unix_now_ms();
@@ -1845,10 +1552,7 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
 /// it now.
 #[test]
 fn a_late_answer_to_an_earlier_holder_of_the_pid_does_not_name_its_successor() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_102;
     let now_ms = netmetrics_core::unix_now_ms();
@@ -1887,10 +1591,7 @@ fn a_late_answer_to_an_earlier_holder_of_the_pid_does_not_name_its_successor() {
 /// was named from the global address table, as inferred.
 #[test]
 fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
@@ -1938,10 +1639,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
 /// had asked for one of them an instant before connecting.
 #[test]
 fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
@@ -1999,10 +1697,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
 /// and confirm it.
 #[test]
 fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
@@ -2094,10 +1789,7 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
 /// made before, or a later answer for the address would rename the row.
 #[test]
 fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
@@ -2175,10 +1867,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
 /// arrived a moment later.
 #[test]
 fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let mut log = closed_log(&key, 1234, "app.exe", "");
@@ -2228,10 +1917,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
 /// name is complete but unconfirmed takes only a confirmation.
 #[test]
 fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
@@ -2299,10 +1985,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
 /// left the connection unconfirmed.
 #[test]
 fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
@@ -2342,10 +2025,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
 /// a sibling's connection is matched to it.
 #[test]
 fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_001;
     let started_at = netmetrics_core::unix_now_ms() - 10_000;
@@ -2373,10 +2053,7 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
 /// it opened with must not be lost because the hint has since expired.
 #[test]
 fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
@@ -2410,36 +2087,22 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
 /// quiet machine nothing else told a subscriber to read it again.
 #[tokio::test]
 async fn a_late_confirmed_row_is_published_again_with_its_name() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let hub = TrafficStreamingHub::with_capacity(4);
     let mut subscription = hub.subscribe();
     let processor = test_processor(Arc::clone(&store), hub);
     let key = sample_key();
     let now = OffsetDateTime::now_utc();
     let log = NewConnectionLog {
-        replace_domain: false,
-        is_close: true,
         conn_pid: 1234,
         conn_id: 7,
         timestamp: now,
-        app_id: 1,
         app_path: "app.exe".to_owned(),
-        protocol: "TCP".to_owned(),
-        src_ip: key.local_addr.to_string(),
-        src_port: i32::from(key.local_port),
-        dst_ip: key.remote_addr.to_string(),
-        dst_port: i32::from(key.remote_port),
         dst_domain: "late.example (inferred)".to_owned(),
         bytes_sent: 10,
         bytes_received: 20,
-        action_taken: "ALLOWED".to_owned(),
         last_seen: now,
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
+        ..test_support::test_log(&key)
     };
     store
         .insert_connection_logs(std::slice::from_ref(&log))
@@ -2509,10 +2172,7 @@ fn a_short_domain_upgrade_answer_retries_the_rest() {
 /// one's executable, and confirmed that name for its other processes.
 #[test]
 fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let pid = 919_101;
@@ -2594,11 +2254,7 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
     // The row's name after evidence that arrived `arrived_after_opening_ms`
     // after the connection opened, or only now when `None`.
     let name_after = |arrived_after_opening_ms: Option<u64>| {
-        let dir = tempdir().expect("tempdir");
-        let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-        let store = Arc::new(
-            Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"),
-        );
+        let (_dir, store) = test_support::fixture();
         let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
         let key = sample_key();
         // Opened a minute ago: nothing from before then is still on its way.

@@ -344,15 +344,13 @@ fn cache_key_for(app_path: &str, app_name: &str, authoritative_path: bool) -> (S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support;
     use antiwire_events::NotificationHub;
     use antiwire_policy::BASENAME_FALLBACK_PATH;
-    use antiwire_secrets::UnixSecureFileKeyProvider;
     use tempfile::tempdir;
 
     fn fixture(dir: &std::path::Path) -> (Arc<Store>, AlertPublisher, AppIdResolver) {
-        let keystore = UnixSecureFileKeyProvider::new(dir.join("key"));
-        let store =
-            Arc::new(Store::open_with_keystore(dir.join("db.sqlite"), &keystore).expect("open"));
+        let store = test_support::open_store(dir);
         let publisher = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
         let resolver = AppIdResolver::new(
             Arc::clone(&store),
@@ -500,30 +498,20 @@ mod tests {
 
     #[test]
     fn cache_keys_follow_path_authority() {
-        assert_eq!(
-            cache_key_for(
-                r"C:\apps\app.exe",
-                "app.exe",
-                path_is_authoritative(r"C:\apps\app.exe")
-            ),
-            (r"C:\apps\app.exe".to_owned(), String::new())
-        );
-        assert_eq!(
-            cache_key_for(
+        for (path, name, expected) in [
+            (r"C:\apps\app.exe", "app.exe", ""),
+            (
                 "Unknown (Exited)",
                 crate::process_resolver::UNKNOWN_APP_NAME,
-                path_is_authoritative("Unknown (Exited)")
+                "",
             ),
-            ("Unknown (Exited)".to_owned(), String::new())
-        );
-        assert_eq!(
-            cache_key_for(
-                BASENAME_FALLBACK_PATH,
-                "svchost.exe",
-                path_is_authoritative(BASENAME_FALLBACK_PATH)
-            ),
-            (BASENAME_FALLBACK_PATH.to_owned(), "svchost.exe".to_owned())
-        );
+            (BASENAME_FALLBACK_PATH, "svchost.exe", "svchost.exe"),
+        ] {
+            assert_eq!(
+                cache_key_for(path, name, path_is_authoritative(path)),
+                (path.to_owned(), expected.to_owned())
+            );
+        }
     }
 
     #[tokio::test]
@@ -786,11 +774,7 @@ mod tests {
 
     #[test]
     fn failed_authoritative_write_returns_zero_and_retries_after_recovery() {
-        let dir = tempdir().expect("tempdir");
-        let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-        let store = Arc::new(
-            Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"),
-        );
+        let (_dir, store) = test_support::fixture();
         let publisher = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
         let seen = OffsetDateTime::now_utc();
         let first = store

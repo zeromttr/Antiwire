@@ -32,3 +32,6 @@ pub use paths::UpdatePaths;
 pub use service::{UpdateService, UpdateSupport, recover_interrupted_install};
 pub use status::{UpdateState, UpdateStatus};
 pub use version::PRODUCT_VERSION;
+
+#[cfg(test)]
+mod test_support;

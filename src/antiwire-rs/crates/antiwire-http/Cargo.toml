@@ -11,6 +11,9 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 bytes = { workspace = true }
 reqwest = { workspace = true, features = ["http2"] }
@@ -18,4 +21,5 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
+antiwire-http = { workspace = true, features = ["test-support"] }
 flate2 = { workspace = true }

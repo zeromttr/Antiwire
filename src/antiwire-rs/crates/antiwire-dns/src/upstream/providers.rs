@@ -672,22 +672,26 @@ mod tests {
 
     #[test]
     fn doh_uses_the_provider_host_or_its_own_url() {
-        assert_eq!(
-            urls(DnsProtocol::Https, "cloudflare", ""),
-            ["https://cloudflare-dns.com/dns-query"]
-        );
-        assert_eq!(
-            urls(DnsProtocol::H3, "quad9", ""),
-            ["https://dns.quad9.net/dns-query"]
-        );
-        assert_eq!(
-            urls(DnsProtocol::Https, "cleanbrowsing", ""),
-            ["https://doh.cleanbrowsing.org/doh/security-filter/"]
-        );
-        assert_eq!(
-            urls(DnsProtocol::Https, "opendns-fam", ""),
-            ["https://doh.familyshield.opendns.com/dns-query"]
-        );
+        for (protocol, provider, url) in [
+            (
+                DnsProtocol::Https,
+                "cloudflare",
+                "https://cloudflare-dns.com/dns-query",
+            ),
+            (DnsProtocol::H3, "quad9", "https://dns.quad9.net/dns-query"),
+            (
+                DnsProtocol::Https,
+                "cleanbrowsing",
+                "https://doh.cleanbrowsing.org/doh/security-filter/",
+            ),
+            (
+                DnsProtocol::Https,
+                "opendns-fam",
+                "https://doh.familyshield.opendns.com/dns-query",
+            ),
+        ] {
+            assert_eq!(urls(protocol, provider, ""), [url], "{provider}");
+        }
     }
 
     #[test]

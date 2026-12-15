@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn message_and_wire_parsers_agree() {
-        let private_v4 = build_service_binding_hint_response(65, 4, &[192, 0, 2, 1, 10, 1, 2, 3]);
+        let private_v4 = ipv4_hints(true);
         let message = Message::from_vec(&private_v4).expect("message");
         assert!(contains_rebinding_address(&private_v4));
         assert!(message_contains_rebinding_address(&message));
@@ -343,51 +343,56 @@ mod tests {
 
     #[test]
     fn rebinding_address_inspects_additional_records() {
-        let mut public = build_a_response("example.com", [93, 184, 216, 34]);
-        append_additional_a(&mut public, [93, 184, 216, 34]);
-        assert!(!contains_rebinding_address(&public));
+        let public = Ipv4Addr::new(93, 184, 216, 34);
+        for (ip, expected) in [(public, false), (Ipv4Addr::new(10, 1, 2, 3), true)] {
+            let mut message = answer_message(RData::A(A(public)));
+            message.add_additional(crate::test_support::a_record("extra.example.", 30, ip));
+            assert_eq!(
+                contains_rebinding_address(&message.to_vec().expect("encode")),
+                expected,
+                "{ip}"
+            );
+        }
+    }
 
-        let mut private = public.clone();
-        let len = private.len();
-        private[len - 4] = 10;
-        private[len - 3] = 1;
-        private[len - 2] = 2;
-        private[len - 1] = 3;
-        assert!(contains_rebinding_address(&private));
+    use hickory_proto::rr::rdata::{A, AAAA};
+
+    fn ipv4_hints(private: bool) -> Vec<u8> {
+        let mut hints = vec![A(Ipv4Addr::new(192, 0, 2, 1))];
+        if private {
+            hints.push(A(Ipv4Addr::new(10, 1, 2, 3)));
+        }
+        wire_answer(https(
+            1,
+            ".",
+            vec![(
+                SvcParamKey::Ipv4Hint,
+                SvcParamValue::Ipv4Hint(IpHint(hints)),
+            )],
+        ))
     }
 
     #[test]
     fn rebinding_address_inspects_svcb_hints() {
-        let public = build_service_binding_hint_response(65, 4, &[192, 0, 2, 1]);
-        assert!(!contains_rebinding_address(&public));
-
-        let private_v4 = build_service_binding_hint_response(65, 4, &[192, 0, 2, 1, 10, 1, 2, 3]);
-        assert!(contains_rebinding_address(&private_v4));
-
-        let private_v6 = build_service_binding_hint_response(
-            64,
-            6,
-            &[0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
-        );
-        assert!(contains_rebinding_address(&private_v6));
-    }
-
-    /// The same NAT64 case through an SVCB `ipv6hint` on the wire path.
-    #[test]
-    fn rebinding_address_inspects_nat64_svcb_hint() {
-        let nat64_private = build_service_binding_hint_response(
-            64,
-            6,
-            &[
-                0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, 0xc0, 0xa8, 0x01, 0x01,
-            ],
-        );
-        assert!(contains_rebinding_address(&nat64_private));
+        assert!(!contains_rebinding_address(&ipv4_hints(false)));
+        assert!(contains_rebinding_address(&ipv4_hints(true)));
+        for ip in ["fc00::1", "64:ff9b::c0a8:101"] {
+            let hint = SvcParamValue::Ipv6Hint(IpHint(vec![AAAA(ip.parse().expect("IPv6"))]));
+            let wire = wire_answer(RData::SVCB(SVCB::new(
+                1,
+                Name::root(),
+                vec![(SvcParamKey::Ipv6Hint, hint)],
+            )));
+            assert!(contains_rebinding_address(&wire), "{ip}");
+        }
     }
 
     /// A NOERROR answer for `example.com.` holding only `answer`, sent through
     /// the wire format so it parses the way an upstream reply does.
     fn wire_answer(answer: RData) -> Vec<u8> {
+        answer_message(answer).to_vec().expect("encode")
+    }
+    fn answer_message(answer: RData) -> Message {
         use hickory_proto::op::{OpCode, Query};
         use hickory_proto::rr::Record;
 
@@ -395,7 +400,7 @@ mod tests {
         let mut message = Message::response(0xABCD, OpCode::Query);
         message.add_query(Query::query(owner.clone(), RecordType::A));
         message.add_answer(Record::from_rdata(owner, 30, answer));
-        message.to_vec().expect("encode")
+        message
     }
 
     fn name(ascii: &str) -> Name {
@@ -531,82 +536,5 @@ mod tests {
             "svc.example.net.",
             public_hint
         ))));
-    }
-
-    fn build_a_response(domain: &str, ipv4: [u8; 4]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&[0xAB, 0xCD, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-        encode_name(domain, &mut out);
-        out.extend_from_slice(&[0, 1, 0, 1]);
-        encode_name(domain, &mut out);
-        out.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 30, 0, 4]);
-        out.extend_from_slice(&ipv4);
-        out
-    }
-
-    fn append_additional_a(packet: &mut Vec<u8>, ipv4: [u8; 4]) {
-        let arcount = u16::from_be_bytes([packet[10], packet[11]]);
-        packet[10] = ((arcount + 1) >> 8) as u8;
-        packet[11] = ((arcount + 1) & 0xFF) as u8;
-        encode_name("extra.example", packet);
-        packet.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 30, 0, 4]);
-        packet.extend_from_slice(&ipv4);
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "DNS wire fields are byte-wise by definition; each cast writes the low byte of a length or type field"
-    )]
-    fn build_service_binding_hint_response(
-        record_type: u16,
-        parameter_key: u16,
-        hint_bytes: &[u8],
-    ) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(&[0xAB, 0xCD, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
-        encode_name("example.com", &mut out);
-        out.extend_from_slice(&[0, 1, 0, 1]);
-        encode_name("example.com", &mut out);
-        let mut rdata = Vec::new();
-        rdata.extend_from_slice(&[0, 1]);
-        rdata.push(0);
-        rdata.extend_from_slice(&[
-            (parameter_key >> 8) as u8,
-            (parameter_key & 0xFF) as u8,
-            (hint_bytes.len() >> 8) as u8,
-            (hint_bytes.len() & 0xFF) as u8,
-        ]);
-        rdata.extend_from_slice(hint_bytes);
-        out.extend_from_slice(&[
-            (record_type >> 8) as u8,
-            (record_type & 0xFF) as u8,
-            0,
-            1,
-            0,
-            0,
-            0,
-            30,
-            (rdata.len() >> 8) as u8,
-            (rdata.len() & 0xFF) as u8,
-        ]);
-        out.extend_from_slice(&rdata);
-        out
-    }
-
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "DNS labels are at most 63 bytes, so the length byte cannot truncate"
-    )]
-    fn encode_name(domain: &str, out: &mut Vec<u8>) {
-        if domain.is_empty() {
-            out.push(0);
-            return;
-        }
-        for label in domain.split('.') {
-            let label = label.as_bytes();
-            out.push(label.len() as u8);
-            out.extend_from_slice(label);
-        }
-        out.push(0);
     }
 }

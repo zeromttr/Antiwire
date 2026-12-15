@@ -848,9 +848,7 @@ mod tests {
         state.store(&paths.install_state()).expect("save state");
     }
 
-    fn load(paths: &UpdatePaths) -> InstallState {
-        InstallState::load(&paths.install_state()).expect("load state")
-    }
+    use crate::test_support::load;
 
     #[test]
     fn success_commits_state_and_removes_stale_trees() {
@@ -908,28 +906,6 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn the_new_client_is_in_place_before_the_swap_is_recorded() {
-        struct RecordBlocked<'a> {
-            inner: &'a FakeDaemonService,
-            state_path: PathBuf,
-        }
-
-        impl DaemonService for RecordBlocked<'_> {
-            fn stop(&self, timeout: Duration) -> Result<(), UpdateError> {
-                self.inner.stop(timeout)
-            }
-
-            fn set_image(&self, daemon_exe: &Path, data_dir: &Path) -> Result<(), UpdateError> {
-                self.inner.set_image(daemon_exe, data_dir)
-            }
-
-            fn start_healthy(&self, start: Duration, settle: Duration) -> Result<(), UpdateError> {
-                self.inner.start_healthy(start, settle)?;
-                fs::remove_file(&self.state_path).expect("remove state");
-                fs::create_dir(&self.state_path).expect("block the state file");
-                Ok(())
-            }
-        }
-
         let fx = fixture();
         let paths = &fx.paths;
         save(
@@ -942,9 +918,15 @@ mod tests {
             },
         );
         let fake = FakeDaemonService::new(paths, &old());
-        let service = RecordBlocked {
+        let state_path = paths.install_state();
+        let service = crate::test_support::OnStart {
             inner: &fake,
-            state_path: paths.install_state(),
+            start: |start, settle| {
+                fake.start_healthy(start, settle)?;
+                fs::remove_file(&state_path).expect("remove state");
+                fs::create_dir(&state_path).expect("block the state file");
+                Ok(())
+            },
         };
 
         apply(paths, &new(), "req-1", &service).expect_err("the record cannot be written");

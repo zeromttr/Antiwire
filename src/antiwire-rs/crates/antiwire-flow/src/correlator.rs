@@ -446,25 +446,23 @@ fn normalize_domain(domain: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::query_event;
     use crate::timestamps::from_unix_ms;
-    use netmetrics_core::{DnsCallerIdentity, DnsCorrelationId};
+    use netmetrics_core::DnsCorrelationId;
 
     #[test]
     fn single_query_correlates_to_requesting_pid() {
         let correlator = DnsQueryCorrelator::default();
         let now_ms = 1_000_000;
 
-        correlator.record_query(&DnsQueryEvent {
-            name: "malicious.example.com".to_owned(),
-            caller: DnsCallerIdentity {
-                logging_pid: None,
-                requesting_pid: Some(4242),
-                resolver_pid: Some(1000), // Dnscache
-            },
-            correlation: DnsCorrelationId::default(),
-            timestamp: now_ms,
-            requester: crate::test_support::owner(4242, None),
-        });
+        correlator.record_query(&query_event(
+            "malicious.example.com",
+            None,
+            Some(4242),
+            Some(1000),
+            DnsCorrelationId::default(),
+            now_ms,
+        ));
 
         // Query arrives from socket owned by Dnscache (pid 1000)
         let result = correlator.correlate(
@@ -484,30 +482,24 @@ mod tests {
         let now_ms = 1_000_000;
 
         // Query 1: from PID 4242 via resolver PID 1000
-        correlator.record_query(&DnsQueryEvent {
-            name: "example.com".to_owned(),
-            caller: DnsCallerIdentity {
-                logging_pid: None,
-                requesting_pid: Some(4242),
-                resolver_pid: Some(1000),
-            },
-            correlation: DnsCorrelationId::default(),
-            timestamp: now_ms,
-            requester: crate::test_support::owner(4242, None),
-        });
+        correlator.record_query(&query_event(
+            "example.com",
+            None,
+            Some(4242),
+            Some(1000),
+            DnsCorrelationId::default(),
+            now_ms,
+        ));
 
         // Query 2: from PID 9999 via resolver PID 2000
-        correlator.record_query(&DnsQueryEvent {
-            name: "example.com".to_owned(),
-            caller: DnsCallerIdentity {
-                logging_pid: None,
-                requesting_pid: Some(9999),
-                resolver_pid: Some(2000),
-            },
-            correlation: DnsCorrelationId::default(),
-            timestamp: now_ms,
-            requester: crate::test_support::owner(9999, None),
-        });
+        correlator.record_query(&query_event(
+            "example.com",
+            None,
+            Some(9999),
+            Some(2000),
+            DnsCorrelationId::default(),
+            now_ms,
+        ));
 
         // Correlate with socket owner 1000
         let result = correlator.correlate("example.com", 1000, Some(from_unix_ms(now_ms).unwrap()));
@@ -522,17 +514,14 @@ mod tests {
         let correlator = DnsQueryCorrelator::default();
         let now_ms = 1_000_000;
 
-        correlator.record_query(&DnsQueryEvent {
-            name: "example.com".to_owned(),
-            caller: DnsCallerIdentity {
-                logging_pid: Some(1000),
-                requesting_pid: Some(4242),
-                resolver_pid: None,
-            },
-            correlation: DnsCorrelationId::default(),
-            timestamp: now_ms,
-            requester: crate::test_support::owner(4242, None),
-        });
+        correlator.record_query(&query_event(
+            "example.com",
+            Some(1000),
+            Some(4242),
+            None,
+            DnsCorrelationId::default(),
+            now_ms,
+        ));
 
         let result = correlator.correlate("example.com", 1000, Some(from_unix_ms(now_ms).unwrap()));
 
@@ -546,17 +535,14 @@ mod tests {
         let correlator = DnsQueryCorrelator::default();
         let now_ms = 1_000_000;
 
-        correlator.record_query(&DnsQueryEvent {
-            name: "example.com".to_owned(),
-            caller: DnsCallerIdentity {
-                logging_pid: Some(4242),
-                requesting_pid: Some(4242),
-                resolver_pid: None,
-            },
-            correlation: DnsCorrelationId::default(),
-            timestamp: now_ms,
-            requester: crate::test_support::owner(4242, None),
-        });
+        correlator.record_query(&query_event(
+            "example.com",
+            Some(4242),
+            Some(4242),
+            None,
+            DnsCorrelationId::default(),
+            now_ms,
+        ));
 
         let result = correlator.correlate("example.com", 4242, Some(from_unix_ms(now_ms).unwrap()));
 
@@ -570,28 +556,22 @@ mod tests {
         let now_ms = 1_000_000;
 
         // Two queries for same domain with different requesting PIDs under same resolver
-        correlator.record_query(&DnsQueryEvent {
-            name: "shared.example".to_owned(),
-            caller: DnsCallerIdentity {
-                logging_pid: None,
-                requesting_pid: Some(1111),
-                resolver_pid: Some(1000),
-            },
-            correlation: DnsCorrelationId::default(),
-            timestamp: now_ms,
-            requester: crate::test_support::owner(1111, None),
-        });
-        correlator.record_query(&DnsQueryEvent {
-            name: "shared.example".to_owned(),
-            caller: DnsCallerIdentity {
-                logging_pid: None,
-                requesting_pid: Some(2222),
-                resolver_pid: Some(1000),
-            },
-            correlation: DnsCorrelationId::default(),
-            timestamp: now_ms,
-            requester: crate::test_support::owner(2222, None),
-        });
+        correlator.record_query(&query_event(
+            "shared.example",
+            None,
+            Some(1111),
+            Some(1000),
+            DnsCorrelationId::default(),
+            now_ms,
+        ));
+        correlator.record_query(&query_event(
+            "shared.example",
+            None,
+            Some(2222),
+            Some(1000),
+            DnsCorrelationId::default(),
+            now_ms,
+        ));
 
         let result =
             correlator.correlate("shared.example", 1000, Some(from_unix_ms(now_ms).unwrap()));
@@ -606,17 +586,14 @@ mod tests {
         let correlator = DnsQueryCorrelator::new(100, 2000);
         let now_ms = 1_000_000;
 
-        correlator.record_query(&DnsQueryEvent {
-            name: "old.example".to_owned(),
-            caller: DnsCallerIdentity {
-                logging_pid: None,
-                requesting_pid: Some(4242),
-                resolver_pid: Some(1000),
-            },
-            correlation: DnsCorrelationId::default(),
-            timestamp: now_ms,
-            requester: crate::test_support::owner(4242, None),
-        });
+        correlator.record_query(&query_event(
+            "old.example",
+            None,
+            Some(4242),
+            Some(1000),
+            DnsCorrelationId::default(),
+            now_ms,
+        ));
 
         // Block event happens 10 seconds later
         let result = correlator.correlate(
@@ -636,17 +613,14 @@ mod tests {
     #[test]
     fn unrelated_resolver_does_not_replace_a_known_socket_owner() {
         let correlator = DnsQueryCorrelator::default();
-        correlator.record_query(&DnsQueryEvent {
-            name: "shared.example".to_owned(),
-            caller: DnsCallerIdentity {
-                logging_pid: None,
-                requesting_pid: Some(4242),
-                resolver_pid: Some(1000),
-            },
-            correlation: DnsCorrelationId::default(),
-            timestamp: 1_000_000,
-            requester: crate::test_support::owner(4242, None),
-        });
+        correlator.record_query(&query_event(
+            "shared.example",
+            None,
+            Some(4242),
+            Some(1000),
+            DnsCorrelationId::default(),
+            1_000_000,
+        ));
 
         let result = correlator.correlate(
             "shared.example",
@@ -679,107 +653,48 @@ mod tests {
     /// A block is emitted as its query arrives, so the clearly nearest request
     /// is the one that caused it even when older callers are still in the window.
     #[test]
-    fn nearest_request_disambiguates_multiple_callers() {
-        let correlator = DnsQueryCorrelator::default();
-        let target_ms = 1_000_000;
-        correlator.record_query(&query_event(
-            "popular.example",
-            None,
-            Some(1111),
-            None,
-            DnsCorrelationId::default(),
-            target_ms - 40,
-        ));
-        correlator.record_query(&query_event(
-            "popular.example",
-            None,
-            Some(2222),
-            None,
-            DnsCorrelationId::default(),
-            target_ms - 3_000,
-        ));
-
-        let result =
-            correlator.correlate("popular.example", 0, Some(from_unix_ms(target_ms).unwrap()));
-
-        assert_eq!(result.requesting_pid, Some(1111));
-        assert_eq!(result.status, DnsAttributionStatus::Inferred);
-        assert!(!result.ambiguous);
-    }
-
-    /// Two callers that close in time are indistinguishable and must stay
-    /// ambiguous rather than being guessed at.
-    #[test]
-    fn near_simultaneous_callers_stay_ambiguous() {
-        let correlator = DnsQueryCorrelator::default();
-        let target_ms = 1_000_000;
-        for (pid, offset) in [(1111_u32, 100_u64), (2222, 300)] {
-            correlator.record_query(&query_event(
+    fn nearest_caller_requires_a_recent_and_distinct_request() {
+        for (domain, first, second, expected, status) in [
+            (
+                "popular.example",
+                40,
+                3000,
+                Some(1111),
+                DnsAttributionStatus::Inferred,
+            ),
+            (
                 "simultaneous.example",
+                100,
+                300,
                 None,
-                Some(pid),
-                None,
-                DnsCorrelationId::default(),
-                target_ms - offset,
-            ));
-        }
-
-        let result = correlator.correlate(
-            "simultaneous.example",
-            0,
-            Some(from_unix_ms(target_ms).unwrap()),
-        );
-
-        assert_eq!(result.requesting_pid, None);
-        assert!(result.ambiguous);
-        assert_eq!(result.status, DnsAttributionStatus::Ambiguous);
-    }
-
-    /// A nearest caller outside the tight window cannot explain an immediate
-    /// block, so the time gap does not become an attribution.
-    #[test]
-    fn distant_nearest_caller_does_not_disambiguate() {
-        let correlator = DnsQueryCorrelator::default();
-        let target_ms = 1_000_000;
-        for (pid, offset) in [(1111_u32, 4_000_u64), (2222, 4_900)] {
-            correlator.record_query(&query_event(
+                DnsAttributionStatus::Ambiguous,
+            ),
+            (
                 "stale.example",
+                4000,
+                4900,
                 None,
-                Some(pid),
-                None,
-                DnsCorrelationId::default(),
-                target_ms - offset,
-            ));
-        }
-
-        let result =
-            correlator.correlate("stale.example", 0, Some(from_unix_ms(target_ms).unwrap()));
-
-        assert_eq!(result.requesting_pid, None);
-        assert!(result.ambiguous);
-    }
-
-    fn query_event(
-        name: &str,
-        logging_pid: Option<u32>,
-        requesting_pid: Option<u32>,
-        resolver_pid: Option<u32>,
-        correlation: DnsCorrelationId,
-        timestamp: u64,
-    ) -> DnsQueryEvent {
-        DnsQueryEvent {
-            name: name.to_owned(),
-            caller: DnsCallerIdentity {
-                logging_pid,
-                requesting_pid,
-                resolver_pid,
-            },
-            correlation,
-            timestamp,
-            requester: crate::test_support::owner(requesting_pid.unwrap_or(0), None),
+                DnsAttributionStatus::Ambiguous,
+            ),
+        ] {
+            let correlator = DnsQueryCorrelator::default();
+            let target_ms = 1_000_000;
+            for (pid, offset) in [(1111, first), (2222, second)] {
+                correlator.record_query(&query_event(
+                    domain,
+                    None,
+                    Some(pid),
+                    None,
+                    DnsCorrelationId::default(),
+                    target_ms - offset,
+                ));
+            }
+            let result = correlator.correlate(domain, 0, Some(from_unix_ms(target_ms).unwrap()));
+            assert_eq!(result.requesting_pid, expected, "{domain}");
+            assert_eq!(result.status, status, "{domain}");
+            assert_eq!(result.ambiguous, expected.is_none(), "{domain}");
         }
     }
-
     /// A request/response pair sharing an `ActivityId` describes one query. The
     /// response's header-derived PID must not turn the transaction's explicit
     /// `ClientPID` into a second caller.

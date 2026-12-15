@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use antiwire_policy::RuleEngine;
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode};
+use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
 use crate::block::DnsQueryContext;
@@ -79,12 +79,7 @@ fn percentile(sorted: &[Duration], permille: usize) -> Option<Duration> {
         .copied()
 }
 
-fn edns_with(dnssec_ok: bool, max_payload: u16) -> Edns {
-    let mut edns = Edns::new();
-    edns.set_dnssec_ok(dnssec_ok);
-    edns.set_max_payload(max_payload);
-    edns
-}
+use crate::test_support::edns_with;
 
 /// Measures the production cache-hit path the listeners take after parsing,
 /// including response encoding, for one-answer and many-answer entries, and
@@ -241,11 +236,7 @@ const HIT_NAME: &str = "cache.perf.example.";
 const AGED: Duration = Duration::from_secs(10);
 
 fn a_record(name: &str, index: u8) -> Record {
-    Record::from_rdata(
-        Name::from_ascii(name).expect("answer name"),
-        300,
-        RData::A(rdata::A(std::net::Ipv4Addr::new(192, 0, 2, index))),
-    )
+    crate::test_support::a_record(name, 300, std::net::Ipv4Addr::new(192, 0, 2, index))
 }
 
 /// Times cache hits for an entry holding `answers`, seeded `age` old, asked

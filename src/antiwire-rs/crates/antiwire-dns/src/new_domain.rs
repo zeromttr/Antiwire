@@ -495,23 +495,19 @@ mod tests {
     }
 
     #[test]
-    fn subdomains_are_judged_by_their_registered_domain() {
-        assert_eq!(registered_domain("www.example.com"), Some("example.com"));
-        assert_eq!(
-            registered_domain("a.b.example.co.uk"),
-            Some("example.co.uk")
-        );
-        assert_eq!(registered_domain("example.com"), Some("example.com"));
+    fn only_names_with_a_registry_resolve_to_their_registered_domain() {
+        for (name, expected) in [
+            ("www.example.com", Some("example.com")),
+            ("a.b.example.co.uk", Some("example.co.uk")),
+            ("example.com", Some("example.com")),
+            ("printer.lan", None),
+            ("com", None),
+            ("1.2.0.192.in-addr.arpa", None),
+            ("data.iana.org", None),
+        ] {
+            assert_eq!(registered_domain(name), expected, "{name}");
+        }
     }
-
-    #[test]
-    fn names_without_a_registry_are_never_looked_up() {
-        assert_eq!(registered_domain("printer.lan"), None);
-        assert_eq!(registered_domain("com"), None);
-        assert_eq!(registered_domain("1.2.0.192.in-addr.arpa"), None);
-        assert_eq!(registered_domain("data.iana.org"), None);
-    }
-
     #[test]
     fn lookup_servers_do_not_wait_for_a_lookup() {
         assert!(!waits_for_lookup("rdap.verisign.com"));

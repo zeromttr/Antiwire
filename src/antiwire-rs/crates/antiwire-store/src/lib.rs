@@ -35,3 +35,6 @@ pub use store::{
     DeletionFence, OutcomeRevision, Resident, ResidentDecision, SeenSubdomain, Store,
     normalize_domain_key,
 };
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;

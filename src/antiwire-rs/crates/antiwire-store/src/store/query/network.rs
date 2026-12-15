@@ -1,6 +1,6 @@
 //! Network mapping queries: discovered devices, scan ranges, presence watches.
 
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension};
 use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
@@ -159,10 +159,7 @@ impl Store {
     /// Deletes a network scan range by id.
     pub fn delete_scan_range(&self, id: i32) -> Result<()> {
         self.db
-            .execute(
-                "DELETE FROM network_scan_ranges WHERE id = ?1",
-                rusqlite::params![id],
-            )
+            .execute("DELETE FROM network_scan_ranges WHERE id = ?1", [id])
             .map(|_| ())
     }
 
@@ -249,49 +246,27 @@ impl Store {
     /// Deletes a network device watch by id.
     pub fn delete_device_watch(&self, id: i32) -> Result<()> {
         self.db
-            .execute(
-                "DELETE FROM network_device_watches WHERE id = ?1",
-                rusqlite::params![id],
-            )
+            .execute("DELETE FROM network_device_watches WHERE id = ?1", [id])
             .map(|_| ())
     }
 }
 
-fn map_network_device(row: &Row) -> std::result::Result<NetworkDevice, rusqlite::Error> {
-    Ok(NetworkDevice {
-        mac_address: row.get(0)?,
-        ip_address: row.get(1)?,
-        manufacturer: row.get(2)?,
-        mdns_name: row.get(3)?,
-        adapter_id: row.get(4)?,
-        first_seen: get_timestamp(row, 5)?,
-        last_seen: get_timestamp(row, 6)?,
-        present: row.get(7)?,
-    })
-}
+row_mapper!(map_network_device(row) -> NetworkDevice {
+    mac_address: 0, ip_address: 1, manufacturer: 2, mdns_name: 3, adapter_id: 4,
+    first_seen: (get_timestamp(row, 5)?),
+    last_seen: (get_timestamp(row, 6)?),
+    present: 7,
+});
 
-fn map_network_scan_range(row: &Row) -> std::result::Result<NetworkScanRange, rusqlite::Error> {
-    Ok(NetworkScanRange {
-        id: row.get(0)?,
-        adapter_id: row.get(1)?,
-        cidr: row.get(2)?,
-    })
-}
+row_mapper!(map_network_scan_range(row) -> NetworkScanRange {
+    id: 0, adapter_id: 1, cidr: 2,
+});
 
-fn map_network_device_watch(row: &Row) -> std::result::Result<NetworkDeviceWatch, rusqlite::Error> {
-    Ok(NetworkDeviceWatch {
-        id: row.get(0)?,
-        ip_address: row.get(1)?,
-        mac_address: row.get(2)?,
-        adapter_id: row.get(3)?,
-        cidr: row.get(4)?,
-        interval_minutes: row.get(5)?,
-        enabled: row.get(6)?,
-        present: row.get(7)?,
-        baseline_established: row.get(8)?,
-        last_checked: get_timestamp(row, 9)?,
-    })
-}
+row_mapper!(map_network_device_watch(row) -> NetworkDeviceWatch {
+    id: 0, ip_address: 1, mac_address: 2, adapter_id: 3, cidr: 4, interval_minutes: 5,
+    enabled: 6, present: 7, baseline_established: 8,
+    last_checked: (get_timestamp(row, 9)?),
+});
 
 #[cfg(test)]
 mod save_watch_tests {

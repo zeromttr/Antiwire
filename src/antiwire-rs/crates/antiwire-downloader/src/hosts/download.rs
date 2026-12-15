@@ -152,42 +152,38 @@ mod tests {
     use crate::client::DownloadClient;
     use crate::hosts::batch::download_hosts_batch;
     use crate::{DownloadConfig, HostsDownloadItem};
+    use antiwire_http::test_support::{Server, serve_once, spawn_http_server};
     use antiwire_policy::HostsParserMode;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
-    async fn drain_http_request(socket: &mut tokio::net::TcpStream) {
-        let mut buf = [0_u8; 1024];
-        loop {
-            let read = socket.read(&mut buf).await.expect("read request chunk");
-            if read == 0 || buf[..read].windows(4).any(|window| window == b"\r\n\r\n") {
-                break;
+    struct TestEnv {
+        dir: tempfile::TempDir,
+        client: DownloadClient,
+        config: DownloadConfig,
+    }
+    impl TestEnv {
+        fn new(max_bytes: u64, idle_timeout: Duration) -> Self {
+            Self {
+                dir: tempfile::tempdir().expect("tempdir"),
+                client: DownloadClient::for_local_tests(),
+                config: DownloadConfig {
+                    max_bytes,
+                    idle_timeout,
+                },
             }
         }
+        async fn download(&self, item: &HostsDownloadItem) -> Result<bool, crate::DownloadError> {
+            download_hosts_list(&self.client.inner, item, &self.config).await
+        }
+        async fn fetch(
+            &self,
+            name: &str,
+            url: String,
+            dest: &std::path::Path,
+        ) -> Result<bool, crate::DownloadError> {
+            self.download(&item(name, vec![url], dest.to_owned())).await
+        }
     }
-
-    async fn spawn_http_server<F>(handler: F) -> String
-    where
-        F: Fn() -> Vec<u8> + Send + Sync + 'static,
-    {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                drain_http_request(&mut socket).await;
-                let body = handler();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
-            }
-        });
-        format!("http://{addr}/")
-    }
-
     fn item(name: &str, urls: Vec<String>, dest_path: std::path::PathBuf) -> HostsDownloadItem {
         HostsDownloadItem {
             name: name.to_owned(),
@@ -199,23 +195,14 @@ mod tests {
 
     #[tokio::test]
     async fn download_hosts_list_streams_and_cleans() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("cleaned.txt");
+        let env = TestEnv::new(1024, Duration::from_secs(5));
+        let dest = env.dir.path().join("cleaned.txt");
         let url = spawn_http_server(|| {
             b"0.0.0.0 ads.example.com\n# comment\n0.0.0.0 tracker.example.com\n".to_vec()
         })
         .await;
 
-        let client = DownloadClient::for_local_tests();
-        let download_item = item("test", vec![url], dest.clone());
-        let config = DownloadConfig {
-            max_bytes: 1024,
-            idle_timeout: Duration::from_secs(5),
-        };
-
-        download_hosts_list(&client.inner, &download_item, &config)
-            .await
-            .expect("download");
+        env.fetch("test", url, &dest).await.expect("download");
 
         let content = tokio::fs::read_to_string(dest).await.expect("read");
         assert!(content.contains("ads.example.com"));
@@ -225,28 +212,21 @@ mod tests {
 
     #[tokio::test]
     async fn download_cleans_mixed_blocklist_formats() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("mixed.txt");
+        let env = TestEnv::new(4096, Duration::from_secs(5));
+        let dest = env.dir.path().join("mixed.txt");
         let url = spawn_http_server(|| {
             b"||ads.example.com^\nlocal=/tracker.example.com/\n*.wildcard.example.com\n".to_vec()
         })
         .await;
 
-        let client = DownloadClient::for_local_tests();
         let download_item = HostsDownloadItem {
             name: "mixed".to_owned(),
             urls: vec![url],
             dest_path: dest.clone(),
             parser_mode: HostsParserMode::AllowBareDomains,
         };
-        let config = DownloadConfig {
-            max_bytes: 4096,
-            idle_timeout: Duration::from_secs(5),
-        };
 
-        download_hosts_list(&client.inner, &download_item, &config)
-            .await
-            .expect("download");
+        env.download(&download_item).await.expect("download");
 
         let content = tokio::fs::read_to_string(dest).await.expect("read");
         assert!(content.contains("ads.example.com"));
@@ -259,22 +239,17 @@ mod tests {
 
     #[tokio::test]
     async fn fallback_uses_second_mirror_on_first_failure() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("mirror.txt");
+        let env = TestEnv::new(4096, Duration::from_secs(2));
+        let dest = env.dir.path().join("mirror.txt");
         let good_url = spawn_http_server(|| b"0.0.0.0 mirror.example.com\n".to_vec()).await;
 
-        let client = DownloadClient::for_local_tests();
         let download_item = item(
             "mirror-test",
             vec!["http://127.0.0.1:1/".to_owned(), good_url],
             dest.clone(),
         );
-        let config = DownloadConfig {
-            max_bytes: 4096,
-            idle_timeout: Duration::from_secs(2),
-        };
 
-        download_hosts_list(&client.inner, &download_item, &config)
+        env.download(&download_item)
             .await
             .expect("fallback download");
 
@@ -314,69 +289,43 @@ mod tests {
 
     #[tokio::test]
     async fn idle_timeout_fails_on_stall() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                drain_http_request(&mut socket).await;
+        let addr=serve_once(|mut socket| async move {
                 let partial = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello";
                 let _ = socket.write_all(partial.as_bytes()).await;
                 tokio::time::sleep(Duration::from_millis(300)).await;
-            }
-        });
+}).await;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let client = DownloadClient::for_local_tests();
+        let env = TestEnv::new(1024, Duration::from_millis(100));
         let download_item = item(
             "stall",
             vec![format!("http://{addr}/")],
-            dir.path().join("stall.txt"),
+            env.dir.path().join("stall.txt"),
         );
-        let config = DownloadConfig {
-            max_bytes: 1024,
-            idle_timeout: Duration::from_millis(100),
-        };
 
-        let error = download_hosts_list(&client.inner, &download_item, &config)
-            .await
-            .expect_err("stall");
+        let error = env.download(&download_item).await.expect_err("stall");
         assert!(matches!(error, crate::DownloadError::IdleTimeout));
     }
 
     #[tokio::test]
     async fn idle_timeout_resets_on_progress() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                drain_http_request(&mut socket).await;
-                let line1 = "0.0.0.0 a.example.com\n";
-                let line2 = "0.0.0.0 b.example.com\n";
-                let body_len = line1.len() + line2.len();
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
-                );
-                let _ = socket.write_all(header.as_bytes()).await;
-                let _ = socket.write_all(line1.as_bytes()).await;
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                let _ = socket.write_all(line2.as_bytes()).await;
-            }
-        });
+        let addr = serve_once(|mut socket| async move {
+            let line1 = "0.0.0.0 a.example.com\n";
+            let line2 = "0.0.0.0 b.example.com\n";
+            let body_len = line1.len() + line2.len();
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(line1.as_bytes()).await;
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let _ = socket.write_all(line2.as_bytes()).await;
+        })
+        .await;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("progress.txt");
-        let client = DownloadClient::for_local_tests();
-        let download_item = item("progress", vec![format!("http://{addr}/")], dest.clone());
-        let config = DownloadConfig {
-            max_bytes: 4096,
-            idle_timeout: Duration::from_millis(250),
-        };
+        let env = TestEnv::new(4096, Duration::from_millis(250));
+        let dest = env.dir.path().join("progress.txt");
 
-        download_hosts_list(&client.inner, &download_item, &config)
+        env.fetch("progress", format!("http://{addr}/"), &dest)
             .await
             .expect("progress download");
         let content = tokio::fs::read_to_string(dest).await.expect("read");
@@ -387,31 +336,21 @@ mod tests {
     #[tokio::test]
     async fn download_aborts_when_size_limit_exceeded() {
         let url = spawn_http_server(|| vec![b'x'; 32]).await;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let client = DownloadClient::for_local_tests();
-        let download_item = item("big", vec![url], dir.path().join("big.txt"));
-        let config = DownloadConfig {
-            max_bytes: 16,
-            idle_timeout: Duration::from_secs(5),
-        };
+        let env = TestEnv::new(16, Duration::from_secs(5));
+        let download_item = item("big", vec![url], env.dir.path().join("big.txt"));
 
-        let error = download_hosts_list(&client.inner, &download_item, &config)
-            .await
-            .expect_err("size limit");
+        let error = env.download(&download_item).await.expect_err("size limit");
         assert!(matches!(error, crate::DownloadError::SizeLimitExceeded(16)));
     }
 
     #[tokio::test]
     async fn concurrent_downloads_to_same_destination_commit_whole_files() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
+        let listener = Server::bind().await;
+        let addr = listener.addr();
         tokio::spawn(async move {
             for index in 0..2 {
-                let (mut socket, _) = listener.accept().await.expect("accept");
+                let (mut socket, _, _) = listener.accept().await;
                 tokio::spawn(async move {
-                    drain_http_request(&mut socket).await;
                     let domain = if index == 0 {
                         "first.example"
                     } else {
@@ -461,22 +400,17 @@ mod tests {
     async fn batch_respects_parallel_limit() {
         let active = Arc::new(AtomicUsize::new(0));
         let peak = Arc::new(AtomicUsize::new(0));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
+        let listener = Server::bind().await;
+        let addr = listener.addr();
         let active_accept = Arc::clone(&active);
         let peak_accept = Arc::clone(&peak);
         tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
+                let (mut socket, _, _) = listener.accept().await;
                 let now = active_accept.fetch_add(1, Ordering::SeqCst) + 1;
                 peak_accept.fetch_max(now, Ordering::SeqCst);
                 let active_done = Arc::clone(&active_accept);
                 tokio::spawn(async move {
-                    drain_http_request(&mut socket).await;
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     let body = b"0.0.0.0 parallel.example.com\n";
                     let response = format!(
@@ -513,31 +447,22 @@ mod tests {
 
     #[tokio::test]
     async fn header_stall_times_out() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                drain_http_request(&mut socket).await;
-                // Never send any response headers; stall the connection
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        });
+        let addr = serve_once(|socket| async move {
+            // Never send any response headers; stall the connection
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(socket);
+        })
+        .await;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let client = DownloadClient::for_local_tests();
+        let env = TestEnv::new(4096, Duration::from_millis(150));
         let download_item = item(
             "header-stall",
             vec![format!("http://{addr}/")],
-            dir.path().join("header_stall.txt"),
+            env.dir.path().join("header_stall.txt"),
         );
-        let config = DownloadConfig {
-            max_bytes: 4096,
-            idle_timeout: Duration::from_millis(150),
-        };
 
-        let error = download_hosts_list(&client.inner, &download_item, &config)
+        let error = env
+            .download(&download_item)
             .await
             .expect_err("should time out on stalled headers");
         assert!(matches!(error, crate::DownloadError::IdleTimeout));
@@ -545,21 +470,14 @@ mod tests {
 
     #[tokio::test]
     async fn non_utf8_comments_are_gracefully_handled() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("non_utf8.txt");
+        let env = TestEnv::new(4096, Duration::from_secs(5));
+        let dest = env.dir.path().join("non_utf8.txt");
         // Non-UTF8 byte 0xE9 (é in Latin-1) and 0xFF
         let mut body = b"0.0.0.0 valid.example.com # comment with \xE9 and \xFF\n".to_vec();
         body.extend_from_slice(b"0.0.0.0 second.example.com\n");
         let url = spawn_http_server(move || body.clone()).await;
 
-        let client = DownloadClient::for_local_tests();
-        let download_item = item("non-utf8", vec![url], dest.clone());
-        let config = DownloadConfig {
-            max_bytes: 4096,
-            idle_timeout: Duration::from_secs(5),
-        };
-
-        download_hosts_list(&client.inner, &download_item, &config)
+        env.fetch("non-utf8", url, &dest)
             .await
             .expect("non-utf8 comments should not fail download");
 
@@ -570,22 +488,15 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_line_is_safely_bounded() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("oversized.txt");
+        let env = TestEnv::new(128 * 1024, Duration::from_secs(5));
+        let dest = env.dir.path().join("oversized.txt");
         // Line exceeding 64KB without newline
         let mut body = vec![b'a'; 70 * 1024];
         body.push(b'\n');
         body.extend_from_slice(b"0.0.0.0 normal.example.com\n");
         let url = spawn_http_server(move || body.clone()).await;
 
-        let client = DownloadClient::for_local_tests();
-        let download_item = item("oversized", vec![url], dest.clone());
-        let config = DownloadConfig {
-            max_bytes: 128 * 1024,
-            idle_timeout: Duration::from_secs(5),
-        };
-
-        download_hosts_list(&client.inner, &download_item, &config)
+        env.fetch("oversized", url, &dest)
             .await
             .expect("oversized line should be safely bounded without error");
 
@@ -628,31 +539,20 @@ mod tests {
 
     #[tokio::test]
     async fn redirect_to_cloud_metadata_is_blocked() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                drain_http_request(&mut socket).await;
+        let addr=serve_once(|mut socket| async move {
                 let response = "HTTP/1.1 302 Found\r\nLocation: http://169.254.169.254/latest/meta-data/\r\nConnection: close\r\n\r\n";
                 let _ = socket.write_all(response.as_bytes()).await;
-            }
-        });
+}).await;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let client = DownloadClient::for_local_tests();
+        let env = TestEnv::new(4096, Duration::from_secs(5));
         let download_item = item(
             "metadata-ssrf",
             vec![format!("http://{addr}/redirect")],
-            dir.path().join("metadata.txt"),
+            env.dir.path().join("metadata.txt"),
         );
-        let config = DownloadConfig {
-            max_bytes: 4096,
-            idle_timeout: Duration::from_secs(5),
-        };
 
-        let err = download_hosts_list(&client.inner, &download_item, &config)
+        let err = env
+            .download(&download_item)
             .await
             .expect_err("redirect to cloud metadata must be blocked");
         assert!(matches!(err, crate::DownloadError::Refused(_)));
@@ -660,17 +560,12 @@ mod tests {
 
     #[tokio::test]
     async fn redirect_loop_is_terminated_safely() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
+        let listener = Server::bind().await;
+        let addr = listener.addr();
         tokio::spawn(async move {
             loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    break;
-                };
+                let (mut socket, _, _) = listener.accept().await;
                 tokio::spawn(async move {
-                    drain_http_request(&mut socket).await;
                     let response =
                         "HTTP/1.1 302 Found\r\nLocation: /loop\r\nConnection: close\r\n\r\n";
                     let _ = socket.write_all(response.as_bytes()).await;
@@ -678,19 +573,15 @@ mod tests {
             }
         });
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let client = DownloadClient::for_local_tests();
+        let env = TestEnv::new(4096, Duration::from_secs(5));
         let download_item = item(
             "loop-test",
             vec![format!("http://{addr}/loop")],
-            dir.path().join("loop.txt"),
+            env.dir.path().join("loop.txt"),
         );
-        let config = DownloadConfig {
-            max_bytes: 4096,
-            idle_timeout: Duration::from_secs(5),
-        };
 
-        let err = download_hosts_list(&client.inner, &download_item, &config)
+        let err = env
+            .download(&download_item)
             .await
             .expect_err("redirect loop should be terminated");
         assert!(matches!(err, crate::DownloadError::Refused(_)));
@@ -698,21 +589,16 @@ mod tests {
 
     #[tokio::test]
     async fn failed_download_does_not_corrupt_existing_file() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("existing.txt");
+        let env = TestEnv::new(64, Duration::from_secs(5));
+        let dest = env.dir.path().join("existing.txt");
         tokio::fs::write(&dest, b"original content that must not be corrupted\n")
             .await
             .expect("write original");
 
         let url = spawn_http_server(|| vec![b'z'; 512]).await;
-        let client = DownloadClient::for_local_tests();
-        let download_item = item("abort-test", vec![url], dest.clone());
-        let config = DownloadConfig {
-            max_bytes: 64,
-            idle_timeout: Duration::from_secs(5),
-        };
 
-        let err = download_hosts_list(&client.inner, &download_item, &config)
+        let err = env
+            .fetch("abort-test", url, &dest)
             .await
             .expect_err("should fail size limit");
         assert!(matches!(err, crate::DownloadError::SizeLimitExceeded(64)));
@@ -727,8 +613,8 @@ mod tests {
     /// used to replace a good list with an empty one.
     #[tokio::test]
     async fn page_without_domains_keeps_the_existing_list() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("existing.txt");
+        let env = TestEnv::new(1024, Duration::from_secs(5));
+        let dest = env.dir.path().join("existing.txt");
         tokio::fs::write(
             &dest,
             b"ads.example.com
@@ -743,14 +629,9 @@ mod tests {
             .to_vec()
         })
         .await;
-        let client = DownloadClient::for_local_tests();
-        let download_item = item("portal", vec![url], dest.clone());
-        let config = DownloadConfig {
-            max_bytes: 1024,
-            idle_timeout: Duration::from_secs(5),
-        };
 
-        let err = download_hosts_list(&client.inner, &download_item, &config)
+        let err = env
+            .fetch("portal", url, &dest)
             .await
             .expect_err("a page with no domains must be rejected");
         assert!(matches!(err, crate::DownloadError::EmptyList), "{err:?}");
@@ -761,7 +642,7 @@ mod tests {
 "
         );
         assert_eq!(
-            std::fs::read_dir(dir.path()).expect("list").count(),
+            std::fs::read_dir(env.dir.path()).expect("list").count(),
             1,
             "no staged file is left behind"
         );
@@ -769,18 +650,12 @@ mod tests {
 
     #[tokio::test]
     async fn http_status_error_aborts_without_creating_destination() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let addr = listener.local_addr().expect("local addr");
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                drain_http_request(&mut socket).await;
-                let response =
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = socket.write_all(response.as_bytes()).await;
-            }
-        });
+        let addr = serve_once(|mut socket| async move {
+            let response =
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(response.as_bytes()).await;
+        })
+        .await;
 
         let dir = tempfile::tempdir().expect("tempdir");
         let dest = dir.path().join("not_found.txt");
@@ -801,22 +676,15 @@ mod tests {
     #[tokio::test]
     async fn bare_tld_file_survives_clean() {
         let url = spawn_http_server(|| b"# Title: abused TLDs\nchristmas\nzip\n".to_vec()).await;
-        let dir = tempfile::tempdir().expect("tempdir");
-        let dest = dir.path().join("hagezi_abused_tlds.txt");
+        let env = TestEnv::new(4096, Duration::from_secs(5));
+        let dest = env.dir.path().join("hagezi_abused_tlds.txt");
 
-        let client = DownloadClient::for_local_tests();
         let download_item = HostsDownloadItem {
             parser_mode: HostsParserMode::AllowSingleLabelNames,
             ..item("tlds", vec![url], dest.clone())
         };
-        let config = DownloadConfig {
-            max_bytes: 4096,
-            idle_timeout: Duration::from_secs(5),
-        };
 
-        let updated = download_hosts_list(&client.inner, &download_item, &config)
-            .await
-            .expect("tld download");
+        let updated = env.download(&download_item).await.expect("tld download");
         assert!(updated);
         let content = tokio::fs::read_to_string(dest).await.expect("read");
         assert!(content.contains("christmas"));

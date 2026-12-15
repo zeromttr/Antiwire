@@ -7,23 +7,24 @@ use super::persistence::should_defer_unknown_persist;
 use super::*;
 use crate::processor::FlowProcessor;
 use crate::store::StoreFlowAdapter;
-use crate::test_support::owner;
+use crate::test_support;
+use crate::test_support::{
+    dhcp_key, dhcp_server_key, owner, ownerless_meta, test_processor, user_app,
+};
 use antiwire_events::TrafficStreamingHub;
-use antiwire_platform::{SiemConfig, SiemExporter};
+
 use antiwire_policy::RuleEngine;
-use antiwire_secrets::UnixSecureFileKeyProvider;
 use antiwire_store::ConnectionLogQuery;
 use antiwire_store::Store;
 use netmetrics_core::{CookieSource, FlowMeta, ProcessIdentity};
-use parking_lot::RwLock;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 use tempfile::tempdir;
 
-use crate::app_resolver::AppIdResolver;
-use antiwire_events::{AlertKind, AlertPublisher, NotificationHub};
+use antiwire_events::AlertKind;
 
 const UPGRADE_PATH: &str = if cfg!(windows) {
     r"C:\apps\upgrade.exe"
@@ -42,13 +43,7 @@ const CLOSE_HEAL_PATH: &str = if cfg!(windows) {
 };
 
 fn sample_key() -> FlowKey {
-    FlowKey {
-        protocol: Protocol::Tcp,
-        local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
-        local_port: 50_000,
-        remote_addr: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
-        remote_port: 443,
-    }
+    test_support::sample_key(Ipv4Addr::new(203, 0, 113, 5))
 }
 
 fn store_error(message: &str) -> crate::FlowError {
@@ -57,30 +52,7 @@ fn store_error(message: &str) -> crate::FlowError {
 
 #[test]
 fn the_row_of_an_unowned_flow_is_put_off_for_the_write_delay() {
-    let flow = ActiveFlow {
-        conn_id: 1,
-        open_pid: 0,
-        app_id: 0,
-        app_path: "Unknown (Exited)".to_owned(),
-        app_name: crate::process_resolver::UNKNOWN_APP_NAME.to_owned(),
-        pid: 0,
-        bytes_sent: 100,
-        bytes_received: 0,
-        persisted_sent: 0,
-        persisted_received: 0,
-        db_row_created: false,
-        cookie: None,
-        persisted_app_id: 0,
-        persisted_domain: String::new(),
-        name_lookup: NameLookup::default(),
-        traffic_template: None,
-        process_start_ts: None,
-        open_ts: 0,
-        finishing: false,
-        opened_at: OffsetDateTime::now_utc(),
-        heard_at: OffsetDateTime::now_utc(),
-        last_seen: OffsetDateTime::now_utc(),
-    };
+    let flow = active_flow();
     assert!(should_defer_unknown_persist(&flow));
 
     let expired = ActiveFlow {
@@ -151,7 +123,7 @@ fn zero_pid_open_never_downgrades_known_flow() {
 
 #[test]
 fn duplicate_ownerless_open_never_displaces_a_real_owner() {
-    let (_dir, store) = system_test_store();
+    let (_dir, store) = test_support::fixture();
     let tracker = system_tracker(&store);
     let key = dhcp_key();
     let pid = 459_301;
@@ -205,7 +177,7 @@ fn duplicate_ownerless_open_never_displaces_a_real_owner() {
 
 #[test]
 fn an_ownerless_open_does_not_block_a_later_owner() {
-    let (_dir, store) = system_test_store();
+    let (_dir, store) = test_support::fixture();
     let tracker = system_tracker(&store);
     let key = dhcp_key();
     // An ownerless open names no application, whatever its wire shape.
@@ -254,28 +226,9 @@ fn a_system_identity_without_a_store_id_has_its_owner() {
     // sighting write failed transiently) already has its owner: the id is
     // retried at flush time.
     let folded = ActiveFlow {
-        conn_id: 1,
-        open_pid: 0,
-        app_id: 0,
         app_path: "System".to_owned(),
         app_name: "system".to_owned(),
-        pid: 0,
-        bytes_sent: 100,
-        bytes_received: 0,
-        persisted_sent: 0,
-        persisted_received: 0,
-        db_row_created: false,
-        cookie: None,
-        persisted_app_id: 0,
-        persisted_domain: String::new(),
-        name_lookup: NameLookup::default(),
-        traffic_template: None,
-        process_start_ts: None,
-        open_ts: 0,
-        finishing: false,
-        opened_at: OffsetDateTime::now_utc(),
-        heard_at: OffsetDateTime::now_utc(),
-        last_seen: OffsetDateTime::now_utc(),
+        ..active_flow()
     };
     assert!(!is_unowned(&folded));
 
@@ -357,80 +310,6 @@ fn failed_store_write_remains_queued_for_retry() {
     assert_eq!(writes[0].bytes_received, 200);
 }
 
-fn dhcp_key() -> FlowKey {
-    FlowKey {
-        protocol: Protocol::Udp,
-        local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 50)),
-        local_port: 68,
-        remote_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 1)),
-        remote_port: 67,
-    }
-}
-
-fn dhcp_server_key() -> FlowKey {
-    FlowKey {
-        protocol: Protocol::Udp,
-        local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 1)),
-        local_port: 67,
-        remote_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 60)),
-        remote_port: 68,
-    }
-}
-
-fn ownerless_meta() -> FlowMeta {
-    FlowMeta {
-        owner: owner(0, None),
-        open_ts: 0,
-        cookie: None,
-    }
-}
-
-/// A user-mode application path that is trusted on every host, so
-/// attribution tests behave identically on Windows, Linux, and macOS.
-#[cfg(windows)]
-fn user_app() -> (&'static str, &'static str) {
-    (r"C:\apps\vpn.exe", "vpn.exe")
-}
-
-/// A user-mode application path that is trusted on every host, so
-/// attribution tests behave identically on Windows, Linux, and macOS.
-#[cfg(not(windows))]
-fn user_app() -> (&'static str, &'static str) {
-    ("/tmp/vpn.exe", "vpn.exe")
-}
-
-fn test_processor_and_hub(
-    store: Arc<Store>,
-    traffic_hub: TrafficStreamingHub,
-) -> (FlowProcessor, AlertPublisher) {
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
-    let rule_engine = Arc::new(RwLock::new(RuleEngine::new()));
-    let siem = SiemExporter::new(SiemConfig::default());
-    let processor = FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            Arc::clone(&store),
-            alerts.clone(),
-            SiemExporter::new(SiemConfig::default()),
-        )),
-        None,
-        rule_engine,
-        store,
-        traffic_hub,
-        alerts.clone(),
-        siem,
-        Arc::new(crate::DnsQueryCorrelator::default()),
-    );
-    (processor, alerts)
-}
-
-fn system_test_store() -> (tempfile::TempDir, Arc<Store>) {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
-    (dir, store)
-}
-
 fn system_tracker(store: &Arc<Store>) -> FlowTracker<StoreFlowAdapter> {
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(store), traffic_hub.clone()));
@@ -441,7 +320,7 @@ fn system_tracker(store: &Arc<Store>) -> FlowTracker<StoreFlowAdapter> {
 /// shape alone does not make it the system's.
 #[test]
 fn an_ownerless_dhcp_flow_stays_unknown() {
-    let (_dir, store) = system_test_store();
+    let (_dir, store) = test_support::fixture();
     let tracker = system_tracker(&store);
     let key = dhcp_key();
 
@@ -486,9 +365,14 @@ fn an_ownerless_dhcp_flow_stays_unknown() {
 
 #[tokio::test]
 async fn rogue_dhcp_server_keeps_app_and_alerts() {
-    let (_dir, store) = system_test_store();
+    let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
-    let (processor, publisher) = test_processor_and_hub(Arc::clone(&store), traffic_hub.clone());
+    let (processor, publisher) = test_support::build_processor(
+        Arc::clone(&store),
+        traffic_hub.clone(),
+        RuleEngine::new(),
+        8,
+    );
     let mut events = publisher.subscribe();
     let tracker = FlowTracker::with_processor(
         StoreFlowAdapter::new(Arc::clone(&store)),
@@ -617,10 +501,7 @@ fn periodic_flush_persists_active_flow_bytes() {
 /// before its DNS answer arrives: a later zero-byte tick still backfills it.
 #[test]
 fn late_domain_still_backfills_an_already_persisted_active_flow() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(&store), traffic_hub));
     let tracker =
@@ -702,11 +583,8 @@ fn enriched_flow_setup_with_policy(
     FlowTracker<StoreFlowAdapter>,
     FlowKey,
 ) {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
-    let processor = Arc::new(test_processor_with_policy(
+    let (dir, store) = test_support::fixture();
+    let processor = Arc::new(test_support::test_processor_with_policy(
         Arc::clone(&store),
         traffic_hub,
         engine,
@@ -1447,10 +1325,7 @@ fn an_existing_confirmed_domain_remains_stable() {
 
 #[test]
 fn repeated_identical_evidence_produces_no_extra_write() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = Arc::new(test_processor(
         Arc::clone(&store),
         TrafficStreamingHub::with_capacity(4),
@@ -1593,7 +1468,7 @@ fn active_count_tracks_open_and_closed_flows() {
 
 #[test]
 fn active_application_count_counts_distinct_owned_apps() {
-    let (_dir, store) = system_test_store();
+    let (_dir, store) = test_support::fixture();
     let tracker = system_tracker(&store);
     let (vpn_path, vpn_name) = user_app();
     let owned = |pid: u32| FlowMeta {
@@ -1635,7 +1510,7 @@ fn active_application_count_counts_distinct_owned_apps() {
 
 #[test]
 fn active_applications_group_live_flows_and_keep_closed_bytes() {
-    let (_dir, store) = system_test_store();
+    let (_dir, store) = test_support::fixture();
     let tracker = system_tracker(&store);
     let (vpn_path, vpn_name) = user_app();
     let owned = |pid: u32| FlowMeta {
@@ -1693,7 +1568,7 @@ fn active_applications_group_live_flows_and_keep_closed_bytes() {
 /// still receives is the application's, and its row is written once.
 #[test]
 fn a_finishing_flow_is_not_counted_and_keeps_its_bytes() {
-    let (_dir, store) = system_test_store();
+    let (_dir, store) = test_support::fixture();
     let tracker = system_tracker(&store);
     let (vpn_path, vpn_name) = user_app();
     let owned = FlowMeta {
@@ -1749,20 +1624,15 @@ fn a_finishing_flow_is_not_counted_and_keeps_its_bytes() {
 fn application_identity_skips_unattributed_owners() {
     let (vpn_path, vpn_name) = user_app();
     assert!(application_identity(vpn_path, vpn_name).is_some());
-    assert_eq!(application_identity("", "vpn.exe"), None);
-    assert_eq!(application_identity("  ", "vpn.exe"), None);
-    assert_eq!(
-        application_identity(
-            vpn_path,
-            &crate::process_resolver::UNKNOWN_APP_NAME.to_uppercase()
-        ),
-        None
-    );
+    let unknown = crate::process_resolver::UNKNOWN_APP_NAME.to_uppercase();
+    for (path, name) in [("", "vpn.exe"), ("  ", "vpn.exe"), (vpn_path, &unknown)] {
+        assert_eq!(application_identity(path, name), None);
+    }
 }
 
 #[test]
 fn application_flows_return_only_the_named_application() {
-    let (_dir, store) = system_test_store();
+    let (_dir, store) = test_support::fixture();
     let tracker = system_tracker(&store);
     let (vpn_path, vpn_name) = user_app();
     let owned = |path: &str, name: &str, pid: u32| FlowMeta {
@@ -1822,10 +1692,7 @@ fn application_flows_return_only_the_named_application() {
 fn inferred_flow_persists_as_unknown_no_owner_not_app_id_zero() {
     let writes = Arc::new(StdMutex::new(Vec::new()));
     let writes_clone = Arc::clone(&writes);
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
 
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(store.clone(), traffic_hub));
@@ -1873,10 +1740,7 @@ fn inferred_flow_persists_as_unknown_no_owner_not_app_id_zero() {
 
 #[test]
 fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(&store), traffic_hub));
     let unknown = processor.unknown_no_owner();
@@ -1938,10 +1802,7 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
 
 #[test]
 fn late_pid_attribution_moves_already_persisted_unknown_row() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(&store), traffic_hub.clone()));
     let unknown_app_id = processor.unknown_no_owner().0;
@@ -2009,10 +1870,7 @@ fn late_pid_attribution_moves_already_persisted_unknown_row() {
 /// accumulating onto the first connection's totals.
 #[test]
 fn reopened_tuple_starts_a_new_connection_row() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let tracker = FlowTracker::new(StoreFlowAdapter::new(Arc::clone(&store)));
     let key = sample_key();
     let meta = FlowMeta {
@@ -2063,10 +1921,7 @@ fn reopened_tuple_starts_a_new_connection_row() {
 /// row, lifetime totals, and a close time.
 #[test]
 fn close_of_fully_flushed_flow_records_close_in_store() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let tracker = FlowTracker::new(StoreFlowAdapter::new(Arc::clone(&store)));
     let key = sample_key();
     let meta = FlowMeta {
@@ -2103,10 +1958,7 @@ fn close_of_fully_flushed_flow_records_close_in_store() {
 fn an_unknown_flow_takes_the_owner_its_close_names() {
     let writes = Arc::new(StdMutex::new(Vec::new()));
     let writes_clone = Arc::clone(&writes);
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
 
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(store, traffic_hub));
@@ -2182,10 +2034,7 @@ fn open_placeholder_flow(
 
 #[test]
 fn placeholder_flow_upgrades_at_close_with_creation_time_evidence() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(&store), traffic_hub.clone()));
     let tracker =
@@ -2233,7 +2082,7 @@ fn placeholder_flow_upgrades_at_close_with_creation_time_evidence() {
 
 #[test]
 fn a_flow_takes_the_owner_netmet_names_it_again_for() {
-    let (_dir, store) = system_test_store();
+    let (_dir, store) = test_support::fixture();
     let tracker = system_tracker(&store);
     let key = sample_key();
     let pid = 452_001;
@@ -2414,40 +2263,9 @@ fn merges_bytes_when_etw_tuple_orientation_differs() {
     assert_eq!(batch[0].bytes_received, 9_216);
 }
 
-fn test_processor(store: Arc<Store>, traffic_hub: TrafficStreamingHub) -> FlowProcessor {
-    test_processor_with_policy(store, traffic_hub, RuleEngine::new())
-}
-
-fn test_processor_with_policy(
-    store: Arc<Store>,
-    traffic_hub: TrafficStreamingHub,
-    engine: RuleEngine,
-) -> FlowProcessor {
-    let alerts = AlertPublisher::unsaved(NotificationHub::with_capacity(4), None);
-    let rule_engine = Arc::new(RwLock::new(engine));
-    let siem = SiemExporter::new(SiemConfig::default());
-    FlowProcessor::with_correlator(
-        Arc::new(AppIdResolver::new(
-            Arc::clone(&store),
-            alerts.clone(),
-            SiemExporter::new(SiemConfig::default()),
-        )),
-        None,
-        rule_engine,
-        store,
-        traffic_hub,
-        alerts,
-        siem,
-        Arc::new(crate::DnsQueryCorrelator::default()),
-    )
-}
-
 #[tokio::test]
 async fn publishes_attributed_update_after_opened_and_bytes() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
 
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let mut subscription = traffic_hub.subscribe();
@@ -2497,10 +2315,7 @@ async fn publishes_attributed_update_after_opened_and_bytes() {
 /// the flow was first given, with nothing but the loop's ticks to prompt it.
 #[tokio::test]
 async fn the_event_loop_names_closed_and_open_flows_from_hints_that_arrive_late() {
-    let dir = tempdir().expect("tempdir");
-    let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store =
-        Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keystore).expect("open"));
+    let (_dir, store) = test_support::fixture();
     let processor = Arc::new(test_processor(
         Arc::clone(&store),
         TrafficStreamingHub::with_capacity(4),
@@ -3383,7 +3198,7 @@ fn a_flow_first_owned_by_system_takes_a_user_owner_from_its_close() {
 /// times alone cannot tell the two apart.
 #[test]
 fn another_processs_open_keeps_the_flows_identity() {
-    let (_dir, store) = system_test_store();
+    let (_dir, store) = test_support::fixture();
     let tracker = system_tracker(&store);
     let key = sample_key();
     let (owner, other) = (459_242, 459_243);
@@ -3487,28 +3302,15 @@ fn a_rejected_reattribution_does_not_block_byte_persistence() {
     tracker.active.lock().insert(
         key,
         ActiveFlow {
-            conn_id: 1,
             open_pid: 100,
             app_id: 2,
             app_path: r"C:\apps\browser.exe".to_owned(),
             app_name: "browser.exe".to_owned(),
             pid: 100,
-            bytes_sent: 100,
             bytes_received: 200,
-            persisted_sent: 0,
-            persisted_received: 0,
             db_row_created: true,
             persisted_app_id: 1,
-            persisted_domain: String::new(),
-            name_lookup: NameLookup::default(),
-            traffic_template: None,
-            cookie: None,
-            process_start_ts: None,
-            open_ts: 0,
-            finishing: false,
-            opened_at: OffsetDateTime::now_utc(),
-            heard_at: OffsetDateTime::now_utc(),
-            last_seen: OffsetDateTime::now_utc(),
+            ..active_flow()
         },
     );
 
@@ -4360,4 +4162,31 @@ fn reattributions_the_store_keeps_rejecting_side_by_side_are_dropped_together() 
         vec![4],
         "an entry rejected with none accepted after it may be an outage"
     );
+}
+
+fn active_flow() -> ActiveFlow {
+    ActiveFlow {
+        conn_id: 1,
+        open_pid: 0,
+        app_id: 0,
+        app_path: "Unknown (Exited)".to_owned(),
+        app_name: crate::process_resolver::UNKNOWN_APP_NAME.to_owned(),
+        pid: 0,
+        bytes_sent: 100,
+        bytes_received: 0,
+        persisted_sent: 0,
+        persisted_received: 0,
+        db_row_created: false,
+        cookie: None,
+        persisted_app_id: 0,
+        persisted_domain: String::new(),
+        name_lookup: NameLookup::default(),
+        traffic_template: None,
+        process_start_ts: None,
+        open_ts: 0,
+        finishing: false,
+        opened_at: OffsetDateTime::now_utc(),
+        heard_at: OffsetDateTime::now_utc(),
+        last_seen: OffsetDateTime::now_utc(),
+    }
 }

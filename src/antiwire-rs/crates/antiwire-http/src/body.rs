@@ -92,7 +92,7 @@ fn decode_utf8_lossy_limited(raw: Vec<u8>, limit: u64) -> Result<String, HttpErr
 mod tests {
     use super::*;
     use crate::{Destinations, HttpClient};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     /// Serves one response; `declared` is the Content-Length sent, if any.
     async fn serve(body: Vec<u8>, declared: Option<usize>) -> String {
@@ -101,22 +101,15 @@ mod tests {
 
     /// As [`serve`], with extra header lines, each ending in CRLF.
     async fn serve_with(body: Vec<u8>, declared: Option<usize>, extra: &'static str) -> String {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind");
-        let address = listener.local_addr().expect("address");
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = listener.accept().await {
-                let mut request = [0_u8; 1024];
-                let _ = socket.read(&mut request).await;
-                let length = declared.map_or_else(String::new, |length| {
-                    format!("Content-Length: {length}\r\n")
-                });
-                let head = format!("HTTP/1.1 200 OK\r\n{length}{extra}Connection: close\r\n\r\n");
-                let _ = socket.write_all(head.as_bytes()).await;
-                let _ = socket.write_all(&body).await;
-            }
-        });
+        let address = crate::test_support::serve_once(move |mut socket| async move {
+            let length = declared.map_or_else(String::new, |length| {
+                format!("Content-Length: {length}\r\n")
+            });
+            let head = format!("HTTP/1.1 200 OK\r\n{length}{extra}Connection: close\r\n\r\n");
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(&body).await;
+        })
+        .await;
         format!("http://{address}/")
     }
 

@@ -11,131 +11,15 @@ mod rules;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use antiwire_enforce::{EnforceError, EnforcementClient, FirewallFilter};
+use antiwire_enforce::EnforcementClient;
 use antiwire_events::{AlertPublisher, NotificationHub, NotificationSubscription};
 use antiwire_policy::{EnforcementOp, RuleDirection, RuleEngine, TargetType, Verdict};
 use antiwire_store::Store;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 
 use super::{NewCountryBlock, NewRule, RuleService};
 
-/// What a test sees of the native firewall, and how it scripts failures.
-#[derive(Clone, Default)]
-struct FakeFirewall {
-    state: Arc<Mutex<FirewallState>>,
-}
-
-#[derive(Default)]
-struct FirewallState {
-    started: bool,
-    fail_cleanup: bool,
-    ipv4_only: bool,
-    repairs: usize,
-    /// Ops the firewall accepted, in order. A failed op is not here.
-    applied: Vec<EnforcementOp>,
-    /// Lifecycle calls and applies, in order.
-    events: Vec<&'static str>,
-    failures: Vec<ScriptedFailure>,
-    drift: Vec<String>,
-}
-
-struct ScriptedFailure {
-    matches: Box<dyn Fn(&EnforcementOp) -> bool + Send>,
-    remaining: usize,
-}
-
-impl FakeFirewall {
-    /// Fails the next `count` ops that `matches`.
-    fn fail(&self, count: usize, matches: impl Fn(&EnforcementOp) -> bool + Send + 'static) {
-        self.state.lock().failures.push(ScriptedFailure {
-            matches: Box::new(matches),
-            remaining: count,
-        });
-    }
-
-    /// Reports `names` as rules changed outside Antiwire at the next drain.
-    fn drift(&self, names: &[&str]) {
-        self.state
-            .lock()
-            .drift
-            .extend(names.iter().map(|name| (*name).to_owned()));
-    }
-
-    fn applied(&self) -> Vec<EnforcementOp> {
-        self.state.lock().applied.clone()
-    }
-
-    fn events(&self) -> Vec<&'static str> {
-        self.state.lock().events.clone()
-    }
-
-    fn clear(&self) {
-        let mut state = self.state.lock();
-        state.applied.clear();
-        state.events.clear();
-    }
-}
-
-struct FakeFilter(FakeFirewall);
-
-impl FirewallFilter for FakeFilter {
-    fn start(&mut self) -> antiwire_enforce::Result<()> {
-        let mut state = self.0.state.lock();
-        state.started = true;
-        state.events.push("start");
-        Ok(())
-    }
-
-    fn stop(&mut self) -> antiwire_enforce::Result<()> {
-        let mut state = self.0.state.lock();
-        state.started = false;
-        state.events.push("stop");
-        Ok(())
-    }
-
-    fn is_enforcing(&self) -> bool {
-        self.0.state.lock().started
-    }
-
-    fn apply(&mut self, op: &EnforcementOp) -> antiwire_enforce::Result<()> {
-        let mut state = self.0.state.lock();
-        if !state.started && is_add(op) {
-            return Err(EnforceError::NotStarted);
-        }
-        state.events.push("apply");
-        if let Some(failure) = state
-            .failures
-            .iter_mut()
-            .find(|failure| failure.remaining > 0 && (failure.matches)(op))
-        {
-            failure.remaining -= 1;
-            return Err(EnforceError::InvalidOp("scripted failure".to_owned()));
-        }
-        state.applied.push(op.clone());
-        Ok(())
-    }
-
-    fn remove_all_managed(&mut self) -> antiwire_enforce::Result<()> {
-        let mut state = self.0.state.lock();
-        state.events.push("remove_all_managed");
-        if state.fail_cleanup {
-            return Err(EnforceError::InvalidOp("cleanup failed".into()));
-        }
-        Ok(())
-    }
-
-    fn supports_ipv6(&self) -> bool {
-        !self.0.state.lock().ipv4_only
-    }
-    fn check_rules(&mut self) -> antiwire_enforce::Result<usize> {
-        Ok(std::mem::take(&mut self.0.state.lock().repairs))
-    }
-
-    fn take_drift(&mut self) -> antiwire_enforce::Result<Vec<String>> {
-        Ok(std::mem::take(&mut self.0.state.lock().drift))
-    }
-}
-
+use antiwire_enforce::test_support::FakeFirewall;
 /// A rule service over a temporary store and a started fake firewall.
 struct Harness {
     _file: tempfile::NamedTempFile,
@@ -152,9 +36,8 @@ fn harness() -> Harness {
     let file = tempfile::NamedTempFile::new().expect("temp");
     let store = Arc::new(Store::open(file.path()).expect("open"));
     let engine = Arc::new(RwLock::new(RuleEngine::new()));
-    let firewall = FakeFirewall::default();
-    let enforce =
-        EnforcementClient::with_filter(FakeFilter(firewall.clone())).expect("enforcement worker");
+    let firewall = FakeFirewall::requiring_start(is_add);
+    let enforce = EnforcementClient::with_filter(firewall.clone()).expect("enforcement worker");
     enforce.start().expect("start");
     let publisher = AlertPublisher::unsaved(NotificationHub::with_capacity(16), None);
     let alerts = publisher.subscribe();

@@ -55,3 +55,6 @@ pub fn purge_ephemeral_rules() -> Result<()> {
 pub fn purge_resolver_dependent_rules() -> Result<()> {
     firew::purge_rules(true)
 }
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;

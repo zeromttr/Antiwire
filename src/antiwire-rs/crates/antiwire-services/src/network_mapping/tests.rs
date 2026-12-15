@@ -3,11 +3,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use antiwire_events::{
-    AlertKind, AlertPublisher, NotificationHub, NotificationSubscription, Severity,
-};
+use antiwire_events::{AlertKind, NotificationSubscription, Severity};
 use antiwire_netmap::{NetworkDeviceSnapshot, NetworkInterfaceRange, ScanError};
-use antiwire_platform::DataPaths;
+
 use antiwire_store::{NetworkDeviceWatch, NetworkScanRange, Store};
 use parking_lot::Mutex;
 use time::macros::datetime;
@@ -17,8 +15,6 @@ use super::{
     DeviceWatchRequest, NetworkMappingWorker, NetworkMappingWorkerError, NetworkScanner,
     valid_watch_interval, watch_is_due, watch_matches,
 };
-use crate::context::ServiceContext;
-use crate::settings_feed::SettingsFeed;
 
 /// Answers every scan with `devices`, waits until cancelled when `hold`, or
 /// panics when `panic`.
@@ -60,18 +56,10 @@ struct Harness {
 
 fn harness(scanner: FakeScanner) -> Harness {
     let dir = tempfile::tempdir().expect("temp dir");
-    let data_paths = DataPaths::new(dir.path());
-    let store = Arc::new(Store::open(data_paths.database()).expect("open store"));
-    let publisher = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
-    let alerts = publisher.subscribe();
-    let shutdown = CancellationToken::new();
-    let context = ServiceContext {
-        store: Arc::clone(&store),
-        settings: SettingsFeed::load(Arc::clone(&store)).expect("feed"),
-        alerts: publisher,
-        data_paths,
-        shutdown: shutdown.clone(),
-    };
+    let context = crate::test_support::temp_context(dir.path(), 8);
+    let alerts = context.alerts.subscribe();
+    let store = context.store.clone();
+    let shutdown = context.shutdown.clone();
     let worker = NetworkMappingWorker::with_scanner(&context, None, NetworkScanner::Fake(scanner));
     Harness {
         _dir: dir,

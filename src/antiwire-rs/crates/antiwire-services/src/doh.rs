@@ -92,58 +92,24 @@ pub(crate) fn doh_block_wanted(settings: &DaemonSetting) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use antiwire_enforce::FirewallFilter;
-
-    struct Recording {
-        started: bool,
-        applied: Arc<Mutex<Vec<EnforcementOp>>>,
-    }
-
-    impl FirewallFilter for Recording {
-        fn start(&mut self) -> antiwire_enforce::Result<()> {
-            self.started = true;
-            Ok(())
-        }
-
-        fn stop(&mut self) -> antiwire_enforce::Result<()> {
-            self.started = false;
-            Ok(())
-        }
-
-        fn is_enforcing(&self) -> bool {
-            self.started
-        }
-
-        fn apply(&mut self, op: &EnforcementOp) -> antiwire_enforce::Result<()> {
-            if !self.started {
-                return Err(EnforceError::NotStarted);
-            }
-            self.applied.lock().push(op.clone());
-            Ok(())
-        }
-    }
-
+    use antiwire_enforce::test_support::FakeFirewall;
     fn blocker() -> (
         tempfile::NamedTempFile,
         Arc<Store>,
-        Arc<Mutex<Vec<EnforcementOp>>>,
+        FakeFirewall,
         DohBlocker,
     ) {
         let file = tempfile::NamedTempFile::new().expect("temp");
         let store = Arc::new(Store::open(file.path()).expect("open"));
-        let applied = Arc::new(Mutex::new(Vec::new()));
-        let enforce = EnforcementClient::with_filter(Recording {
-            started: false,
-            applied: Arc::clone(&applied),
-        })
-        .expect("enforcement worker");
+        let applied = FakeFirewall::requiring_start(|_| true);
+        let enforce = EnforcementClient::with_filter(applied.clone()).expect("enforcement worker");
         enforce.start().expect("start");
         let doh = DohBlocker::new(Arc::clone(&store), enforce);
         (file, store, applied, doh)
     }
 
-    fn doh_ips(applied: &Mutex<Vec<EnforcementOp>>) -> Vec<String> {
-        match applied.lock().last() {
+    fn doh_ips(applied: &FakeFirewall) -> Vec<String> {
+        match applied.applied().last() {
             Some(EnforcementOp::AddDohBlock { doh_ips, port }) => {
                 assert_eq!(*port, 443);
                 doh_ips.clone()
@@ -163,12 +129,12 @@ mod tests {
         doh.enforce.start().unwrap();
         doh.retry_failed().unwrap();
         doh.retry_failed().unwrap();
-        assert_eq!(recorded.lock().len(), 1);
+        assert_eq!(recorded.applied().len(), 1);
         doh.enforce.stop().unwrap();
         assert!(doh.reconcile(&[&settings]).is_err());
         doh.enforce.start().unwrap();
         doh.retry_failed().unwrap();
-        assert_eq!(recorded.lock().len(), 1);
+        assert_eq!(recorded.applied().len(), 1);
     }
 
     #[test]
@@ -205,7 +171,7 @@ mod tests {
         doh.reconcile(&[]).expect("reconcile");
 
         assert!(matches!(
-            applied.lock().as_slice(),
+            applied.applied().as_slice(),
             [EnforcementOp::RemoveDohBlocks]
         ));
     }
@@ -222,7 +188,7 @@ mod tests {
         doh.reconcile(&[]).expect("reconcile");
 
         assert!(matches!(
-            applied.lock().as_slice(),
+            applied.applied().as_slice(),
             [EnforcementOp::RemoveDohBlocks]
         ));
     }

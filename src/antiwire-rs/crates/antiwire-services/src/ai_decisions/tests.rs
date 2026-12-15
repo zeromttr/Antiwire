@@ -7,26 +7,14 @@ use crate::lookup_fakes::LookupHarness;
 fn saved(domain: &str, verdict: &str) -> DomainDecision {
     let seen = datetime!(2026-01-01 00:00 UTC);
     DomainDecision {
-        domain: domain.to_owned(),
         model: "mock".to_owned(),
         rating_advertising: 0.2,
-        rating_tracking: 0.0,
-        rating_telemetry: 0.0,
-        rating_analytics: 0.0,
-        rating_malicious: 0.0,
-        rating_fraud: 0.0,
-        rating_cryptomining: 0.0,
-        rating_tunnel: 0.0,
         verdict: verdict.to_owned(),
         top_category: "advertising".to_owned(),
         top_score: 0.2,
-        rating_newly_registered: 0.0,
-        rating_registry_hold: 0.0,
-        rating_hidden_registrant: 0.0,
-        rating_abusive_registrar: 0.0,
-        scan_tier: "basic".to_owned(),
         first_seen: seen,
         updated_at: seen,
+        ..antiwire_store::test_support::test_decision(domain, 0.0)
     }
 }
 

@@ -1,7 +1,5 @@
 //! Alert notification queries.
 
-use rusqlite::Row;
-
 use crate::error::Result;
 use crate::models::{Alert, NewAlert, format_timestamp};
 
@@ -86,13 +84,8 @@ impl crate::store::Store {
     }
 }
 
-fn map_alert(row: &Row<'_>) -> rusqlite::Result<Alert> {
-    Ok(Alert {
-        id: row.get(0)?,
-        alert_type: row.get(1)?,
-        title: row.get(2)?,
-        message: row.get(3)?,
-        timestamp: get_timestamp(row, 4)?,
-        severity: row.get(5)?,
-    })
-}
+row_mapper!(map_alert(row) -> Alert {
+    id: 0, alert_type: 1, title: 2, message: 3,
+    timestamp: (get_timestamp(row, 4)?),
+    severity: 5,
+});

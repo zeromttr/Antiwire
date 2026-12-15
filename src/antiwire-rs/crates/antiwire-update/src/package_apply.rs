@@ -325,9 +325,7 @@ mod tests {
         (dir, paths)
     }
 
-    fn state(paths: &UpdatePaths) -> InstallState {
-        InstallState::load(&paths.install_state()).expect("state")
-    }
+    use crate::test_support::load as state;
 
     #[test]
     fn installs_and_keeps_the_package() {
@@ -363,9 +361,14 @@ mod tests {
             read: RefCell::new(None),
         };
         let result = {
-            let service = WritesDatabase {
+            let service = crate::test_support::OnStart {
                 inner: &fake,
-                database: &database,
+                start: |start, settle| {
+                    if *fake.installed.borrow() == Some(Version::new(0, 3, 0)) {
+                        std::fs::write(&database, b"migrated").expect("write database");
+                    }
+                    fake.start_healthy(start, settle)
+                },
             };
             apply(
                 &paths,
@@ -501,30 +504,6 @@ mod tests {
                 self.read.replace(Some(state));
             }
             Ok(())
-        }
-    }
-
-    /// Wraps the fake service so starting the new version overwrites the
-    /// database, as a new daemon running migrations would.
-    struct WritesDatabase<'a> {
-        inner: &'a Fake,
-        database: &'a Path,
-    }
-
-    impl DaemonService for WritesDatabase<'_> {
-        fn stop(&self, timeout: Duration) -> Result<(), UpdateError> {
-            self.inner.stop(timeout)
-        }
-
-        fn set_image(&self, daemon_exe: &Path, data_dir: &Path) -> Result<(), UpdateError> {
-            self.inner.set_image(daemon_exe, data_dir)
-        }
-
-        fn start_healthy(&self, start: Duration, settle: Duration) -> Result<(), UpdateError> {
-            if *self.inner.installed.borrow() == Some(Version::new(0, 3, 0)) {
-                std::fs::write(self.database, b"migrated").expect("write database");
-            }
-            self.inner.start_healthy(start, settle)
         }
     }
 }

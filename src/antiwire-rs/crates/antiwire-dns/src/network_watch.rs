@@ -253,17 +253,9 @@ fn network_fingerprint() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use antiwire_policy::DomainDecision;
+    use crate::test_support::AllowAll;
 
     use crate::settings::DnsConfig;
-
-    struct AllowAll;
-
-    impl PolicyEngine for AllowAll {
-        fn evaluate_domain_with_source(&self, _: &str) -> Option<DomainDecision> {
-            None
-        }
-    }
 
     #[test]
     fn fingerprint_is_stable_across_calls() {

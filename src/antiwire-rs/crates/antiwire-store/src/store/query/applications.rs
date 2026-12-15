@@ -2,7 +2,6 @@
 
 use antiwire_policy::{stable_identity, unowned_protocol_path};
 use rusqlite::OptionalExtension;
-use rusqlite::Row;
 use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
@@ -459,26 +458,17 @@ fn fallback_app_name(app_name: &str, app_path: &str) -> String {
     }
 }
 
-fn map_application(row: &Row) -> std::result::Result<Application, rusqlite::Error> {
-    Ok(Application {
-        id: row.get(0)?,
-        app_path: row.get(1)?,
-        app_name: row.get(2)?,
-        signature_fingerprint: row.get(3)?,
-        first_seen: get_timestamp(row, 4)?,
-    })
-}
+row_mapper!(map_application(row) -> Application {
+    id: 0, app_path: 1, app_name: 2, signature_fingerprint: 3,
+    first_seen: (get_timestamp(row, 4)?),
+});
 
 #[cfg(test)]
-fn map_application_path_history(
-    row: &Row,
-) -> std::result::Result<ApplicationPathHistoryEntry, rusqlite::Error> {
-    Ok(ApplicationPathHistoryEntry {
-        app_path: row.get(0)?,
-        first_seen: get_timestamp(row, 1)?,
-        last_seen: get_timestamp(row, 2)?,
-    })
-}
+row_mapper!(map_application_path_history(row) -> ApplicationPathHistoryEntry {
+    app_path: 0,
+    first_seen: (get_timestamp(row, 1)?),
+    last_seen: (get_timestamp(row, 2)?),
+});
 
 #[cfg(test)]
 mod id_lookup_tests {

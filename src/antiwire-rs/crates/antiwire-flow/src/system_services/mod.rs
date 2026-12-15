@@ -889,9 +889,9 @@ mod tests {
         let query_tcp = tcp_key("192.168.68.50", 51_235, "9.9.9.9", 53);
         let responder = udp_key("192.168.68.50", 53, "192.168.68.60", 51_234);
         for profile in [windows(), linux(), macos()] {
-            assert_eq!(matched(profile, &query), Some(SystemService::SystemDns));
-            assert_eq!(matched(profile, &query_tcp), Some(SystemService::SystemDns));
-            assert_eq!(matched(profile, &responder), Some(SystemService::SystemDns));
+            for key in [&query, &query_tcp, &responder] {
+                assert_eq!(matched(profile, key), Some(SystemService::SystemDns));
+            }
         }
     }
 

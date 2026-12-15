@@ -603,16 +603,7 @@ mod tests {
 
     #[test]
     fn a_split_country_names_each_part_in_its_description() {
-        let networks: Vec<IpNet> = (0..3)
-            .map(|index: u32| {
-                let octets = index.to_be_bytes();
-                IpNet::new(
-                    std::net::Ipv4Addr::new(10, octets[1], octets[2], octets[3]).into(),
-                    32,
-                )
-                .expect("net")
-            })
-            .collect();
+        let networks = crate::test_support::nets(3);
         let caps = BackendCaps {
             max_address_set_entries: Some(1),
             ipv4_only: false,
@@ -670,16 +661,7 @@ mod tests {
 
     #[test]
     fn a_set_capable_backend_maps_a_country_to_one_rule() {
-        let networks: Vec<IpNet> = (0..5_000)
-            .map(|index: u32| {
-                let octets = index.to_be_bytes();
-                IpNet::new(
-                    std::net::Ipv4Addr::new(10, octets[1], octets[2], octets[3]).into(),
-                    32,
-                )
-                .expect("net")
-            })
-            .collect();
+        let networks = crate::test_support::nets(5_000);
         let caps = BackendCaps {
             max_address_set_entries: Some(65_536),
             ipv4_only: false,
@@ -699,16 +681,7 @@ mod tests {
 
     #[test]
     fn a_backend_without_sets_chunks_the_country() {
-        let networks: Vec<IpNet> = (0..200)
-            .map(|index: u32| {
-                let octets = index.to_be_bytes();
-                IpNet::new(
-                    std::net::Ipv4Addr::new(10, octets[1], octets[2], octets[3]).into(),
-                    32,
-                )
-                .expect("net")
-            })
-            .collect();
+        let networks = crate::test_support::nets(200);
 
         let rules = apply_country_op(
             "US",

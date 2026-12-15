@@ -6,10 +6,17 @@ use std::sync::Arc;
 use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
-use antiwire_secrets::UnixSecureFileKeyProvider;
+mod fixtures;
+use antiwire_store::NewConnectionLog;
 use antiwire_store::Store;
+pub use fixtures::{build_processor, fixture, open_store};
+use netmetrics_core::{
+    DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowKey, FlowMeta, Protocol,
+};
 use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo, UnknownCause};
 use parking_lot::RwLock;
+use std::net::{IpAddr, Ipv4Addr};
+use time::OffsetDateTime;
 
 use crate::{AppIdResolver, FlowProcessor};
 
@@ -80,10 +87,8 @@ pub struct Fixture {
     pub siem: SiemExporter,
 }
 
-pub fn fixture() -> Fixture {
-    let dir = tempfile::tempdir().unwrap();
-    let keys = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-    let store = Arc::new(Store::open_with_keystore(dir.path().join("db.sqlite"), &keys).unwrap());
+pub fn saved_fixture() -> Fixture {
+    let (dir, store) = fixture();
     let siem = SiemExporter::new(SiemConfig {
         enabled: true,
         file_path: dir.path().join("siem.json"),
@@ -169,4 +174,114 @@ pub fn allocations(name_len: usize, path_len: usize, work: impl FnOnce()) -> [us
     work();
     let counts = ALLOCS.with(|state| state.replace(None).unwrap());
     [counts[2], counts[3], counts[4]]
+}
+
+pub fn dhcp_key() -> FlowKey {
+    FlowKey {
+        protocol: Protocol::Udp,
+        local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 50)),
+        local_port: 68,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 1)),
+        remote_port: 67,
+    }
+}
+
+pub fn dhcp_server_key() -> FlowKey {
+    FlowKey {
+        protocol: Protocol::Udp,
+        local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 1)),
+        local_port: 67,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 60)),
+        remote_port: 68,
+    }
+}
+
+pub fn ownerless_meta() -> FlowMeta {
+    FlowMeta {
+        owner: owner(0, None),
+        open_ts: 0,
+        cookie: None,
+    }
+}
+
+pub fn test_processor(store: Arc<Store>, traffic_hub: TrafficStreamingHub) -> FlowProcessor {
+    test_processor_with_policy(store, traffic_hub, RuleEngine::new())
+}
+
+pub fn test_processor_with_policy(
+    store: Arc<Store>,
+    traffic_hub: TrafficStreamingHub,
+    engine: RuleEngine,
+) -> FlowProcessor {
+    build_processor(store, traffic_hub, engine, 4).0
+}
+
+pub fn sample_key(remote: Ipv4Addr) -> FlowKey {
+    FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
+        local_port: 50_000,
+        remote_addr: IpAddr::V4(remote),
+        remote_port: 443,
+    }
+}
+
+/// A user-mode application path that is trusted on every host, so
+/// attribution tests behave identically on Windows, Linux, and macOS.
+#[cfg(windows)]
+pub fn user_app() -> (&'static str, &'static str) {
+    (r"C:\apps\vpn.exe", "vpn.exe")
+}
+
+/// A user-mode application path that is trusted on every host, so
+/// attribution tests behave identically on Windows, Linux, and macOS.
+#[cfg(not(windows))]
+pub fn user_app() -> (&'static str, &'static str) {
+    ("/tmp/vpn.exe", "vpn.exe")
+}
+
+pub fn test_log(key: &FlowKey) -> NewConnectionLog {
+    NewConnectionLog {
+        replace_domain: false,
+        is_close: true,
+        conn_pid: 0,
+        conn_id: 0,
+        timestamp: OffsetDateTime::now_utc(),
+        app_id: 1,
+        app_path: String::new(),
+        protocol: "TCP".to_owned(),
+        src_ip: key.local_addr.to_string(),
+        src_port: i32::from(key.local_port),
+        dst_ip: key.remote_addr.to_string(),
+        dst_port: i32::from(key.remote_port),
+        dst_domain: "example.com".to_owned(),
+        bytes_sent: 128,
+        bytes_received: 64,
+        action_taken: "ALLOWED".to_owned(),
+        last_seen: OffsetDateTime::now_utc(),
+        country_code: String::new(),
+        isp: String::new(),
+        blocklist_names: String::new(),
+    }
+}
+
+pub fn query_event(
+    name: &str,
+    logging_pid: Option<u32>,
+    requesting_pid: Option<u32>,
+    resolver_pid: Option<u32>,
+    correlation: DnsCorrelationId,
+    timestamp: u64,
+) -> DnsQueryEvent {
+    DnsQueryEvent {
+        name: name.to_owned(),
+        caller: DnsCallerIdentity {
+            logging_pid,
+            requesting_pid,
+            resolver_pid,
+        },
+        correlation,
+        timestamp,
+        requester: crate::test_support::owner(requesting_pid.unwrap_or(0), None),
+    }
 }

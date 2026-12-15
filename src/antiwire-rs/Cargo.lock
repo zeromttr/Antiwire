@@ -304,6 +304,7 @@ dependencies = [
 name = "antiwire-http"
 version = "0.1.2-beta.4"
 dependencies = [
+ "antiwire-http",
  "bytes",
  "flate2",
  "reqwest",

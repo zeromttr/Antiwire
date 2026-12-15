@@ -598,15 +598,19 @@ fn negative_response(soa_ttl: u32, minimum: u32) -> Message {
 
 #[test]
 fn negative_answers_use_the_soa_derived_ttl() {
-    // MINIMUM below the SOA's own TTL wins, and vice versa.
-    assert_eq!(
-        ResponseCache::message_ttl_seconds(&negative_response(3600, 12)),
-        12
-    );
-    assert_eq!(
-        ResponseCache::message_ttl_seconds(&negative_response(9, 3600)),
-        9
-    );
+    // Use the smaller SOA value, bounded at both ends.
+    for (ttl, minimum, expected) in [
+        (3600, 12, 12),
+        (9, 3600, 9),
+        (1, 1, DNS_MIN_UPSTREAM_TTL_SECONDS as u32),
+        (86_400, 86_400, DNS_NEGATIVE_ANSWER_TTL_SECONDS),
+    ] {
+        assert_eq!(
+            ResponseCache::message_ttl_seconds(&negative_response(ttl, minimum)),
+            expected,
+            "{ttl}/{minimum}"
+        );
+    }
 }
 
 /// A zone that lets "does not exist" be remembered for half an hour kept a name unreachable
@@ -898,20 +902,6 @@ fn stale_response_serves_expired_records_at_the_stale_ttl() {
     assert_eq!(aged.answers[0].ttl, DNS_STALE_ANSWER_TTL_SECONDS);
     assert_eq!(aged.additionals[0].ttl, DNS_STALE_ANSWER_TTL_SECONDS);
     assert_eq!(aged.additionals[1].ttl, 60);
-}
-
-#[test]
-fn soa_derived_negative_ttl_is_clamped_like_any_other() {
-    // Still bounded at both ends, so a zone cannot pin an entry for a day or
-    // force a sub-second re-query storm.
-    assert_eq!(
-        ResponseCache::message_ttl_seconds(&negative_response(1, 1)),
-        DNS_MIN_UPSTREAM_TTL_SECONDS as u32
-    );
-    assert_eq!(
-        ResponseCache::message_ttl_seconds(&negative_response(86_400, 86_400)),
-        DNS_NEGATIVE_ANSWER_TTL_SECONDS
-    );
 }
 
 #[test]

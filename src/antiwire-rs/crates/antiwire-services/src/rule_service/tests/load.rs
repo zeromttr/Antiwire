@@ -132,7 +132,7 @@ async fn startup_reports_cleanup_and_rejection_then_retries_only_missing_rules()
             .insert_rule(&saved_rule(RuleTargetKind::Ip, ip))
             .unwrap();
     }
-    h.firewall.state.lock().fail_cleanup = true;
+    h.firewall.fail_cleanup();
     h.firewall.fail(1, super::is_add);
     h.service.install_saved_rules().unwrap();
     let alert = h.alerts.recv().await.unwrap();
@@ -172,7 +172,7 @@ fn deleting_a_rejected_rule_cancels_its_retry() {
 #[tokio::test]
 async fn idle_repair_reports_native_changes() {
     let mut h = harness();
-    h.firewall.state.lock().repairs = 2;
+    h.firewall.set_repairs(2);
     h.service.check_enforcement(None);
     let alert = h.alerts.recv().await.unwrap();
     assert!(alert.message.contains("2 managed"));

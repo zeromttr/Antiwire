@@ -38,9 +38,9 @@ async fn wait_for_siem(path: &Path) -> String {
 
 #[tokio::test]
 async fn unicode_executable_identity_stays_raw_while_displays_are_neutralized() {
-    let fixture = test_support::fixture();
+    let saved_fixture = test_support::saved_fixture();
     let raw_name = "report\u{202E}\u{200B}.exe".to_owned();
-    let executable = fixture.dir.path().join(&raw_name);
+    let executable = saved_fixture.dir.path().join(&raw_name);
     std::fs::write(&executable, b"MZ").expect("create temporary executable-named file");
     assert!(
         executable.is_file(),
@@ -55,11 +55,13 @@ async fn unicode_executable_identity_stays_raw_while_displays_are_neutralized() 
         .expect("temporary path should be valid UTF-8")
         .to_owned();
 
-    let mut notifications = fixture.publisher.subscribe();
-    let app_id = fixture.resolver.get_or_create_app_id(&raw_path, &raw_name);
+    let mut notifications = saved_fixture.publisher.subscribe();
+    let app_id = saved_fixture
+        .resolver
+        .get_or_create_app_id(&raw_path, &raw_name);
     assert!(app_id > 0);
 
-    let application = fixture
+    let application = saved_fixture
         .store
         .list_applications()
         .expect("list applications")
@@ -77,7 +79,7 @@ async fn unicode_executable_identity_stays_raw_while_displays_are_neutralized() 
     assert_eq!(streamed.kind, AlertKind::NewApplication);
     assert_neutralized(&streamed.message, &raw_name);
 
-    let alert = fixture
+    let alert = saved_fixture
         .store
         .list_alerts()
         .expect("list persisted alerts")
@@ -86,6 +88,6 @@ async fn unicode_executable_identity_stays_raw_while_displays_are_neutralized() 
         .expect("persisted new-application alert");
     assert_neutralized(&alert.message, &raw_name);
 
-    let siem = wait_for_siem(&fixture.dir.path().join("siem.json")).await;
+    let siem = wait_for_siem(&saved_fixture.dir.path().join("siem.json")).await;
     assert_neutralized(&siem, &raw_name);
 }

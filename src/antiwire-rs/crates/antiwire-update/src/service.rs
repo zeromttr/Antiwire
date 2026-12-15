@@ -1725,41 +1725,62 @@ mod tests {
     }
 
     #[test]
-    fn development_build_reason() {
-        let support = decide(
-            &environment(false, true, true),
-            Some(test_trust()),
-            Some(layout()),
-            true,
-        );
-        assert_eq!(reason_of(support), "this is a development build");
+    fn reports_the_missing_update_requirement() {
+        let standard = environment(true, true, true);
+        for (env, trust, expected) in [
+            (
+                &environment(false, true, true),
+                Some(test_trust()),
+                "this is a development build",
+            ),
+            (&standard, None, "this build has no release signing key"),
+        ] {
+            assert_eq!(
+                reason_of(decide(env, trust.clone(), Some(layout()), true)),
+                expected
+            );
+            assert_eq!(
+                reason_of(decide_package(
+                    env,
+                    trust,
+                    Path::new("/var/lib/antiwire"),
+                    Some(PackageFormat::Deb)
+                )),
+                expected
+            );
+        }
+        for (env, paths, recorded, expected) in [
+            (
+                &environment(true, false, true),
+                Some(layout()),
+                true,
+                "Antiwire is not running as a service",
+            ),
+            (
+                &environment(true, true, false),
+                Some(layout()),
+                true,
+                "updates are only installed on Windows, macOS, and Linux",
+            ),
+            (
+                &standard,
+                None,
+                false,
+                "Antiwire was not installed in the versioned layout",
+            ),
+            (
+                &standard,
+                Some(layout()),
+                false,
+                "the install state does not record this version as installed",
+            ),
+        ] {
+            assert_eq!(
+                reason_of(decide(env, Some(test_trust()), paths, recorded)),
+                expected
+            );
+        }
     }
-
-    #[test]
-    fn not_service_reason() {
-        let support = decide(
-            &environment(true, false, true),
-            Some(test_trust()),
-            Some(layout()),
-            true,
-        );
-        assert_eq!(reason_of(support), "Antiwire is not running as a service");
-    }
-
-    #[test]
-    fn unsupported_platform_reason() {
-        let support = decide(
-            &environment(true, true, false),
-            Some(test_trust()),
-            Some(layout()),
-            true,
-        );
-        assert_eq!(
-            reason_of(support),
-            "updates are only installed on Windows, macOS, and Linux"
-        );
-    }
-
     #[test]
     fn a_package_install_is_supported() {
         let support = decide_package(
@@ -1786,24 +1807,6 @@ mod tests {
             None,
         );
         assert!(reason_of(support).contains(".deb or .rpm"));
-    }
-
-    #[test]
-    fn a_package_install_still_needs_a_release_build_and_a_key() {
-        let development = decide_package(
-            &environment(false, true, true),
-            Some(test_trust()),
-            Path::new("/var/lib/antiwire"),
-            Some(PackageFormat::Deb),
-        );
-        assert_eq!(reason_of(development), "this is a development build");
-        let unsigned = decide_package(
-            &environment(true, true, true),
-            None,
-            Path::new("/var/lib/antiwire"),
-            Some(PackageFormat::Deb),
-        );
-        assert_eq!(reason_of(unsigned), "this build has no release signing key");
     }
 
     fn package_manifest(version: Version, formats: &[PackageFormat]) -> PackageManifest {
@@ -1945,40 +1948,6 @@ mod tests {
         std::fs::write(&kept, b"tampered").expect("kept");
         assert!(!kept_package_matches(&kept, file));
         assert!(!kept_package_matches(&dir.path().join("missing.deb"), file));
-    }
-
-    #[test]
-    fn no_signing_key_reason() {
-        let support = decide(&environment(true, true, true), None, Some(layout()), true);
-        assert_eq!(reason_of(support), "this build has no release signing key");
-    }
-
-    #[test]
-    fn unversioned_layout_reason() {
-        let support = decide(
-            &environment(true, true, true),
-            Some(test_trust()),
-            None,
-            false,
-        );
-        assert_eq!(
-            reason_of(support),
-            "Antiwire was not installed in the versioned layout"
-        );
-    }
-
-    #[test]
-    fn unrecorded_install_reason() {
-        let support = decide(
-            &environment(true, true, true),
-            Some(test_trust()),
-            Some(layout()),
-            false,
-        );
-        assert_eq!(
-            reason_of(support),
-            "the install state does not record this version as installed"
-        );
     }
 
     #[test]
@@ -2613,11 +2582,18 @@ mod tests {
     #[test]
     fn offers_only_newer_releases_built_for_this_platform() {
         let manifest = manifest_for(&Version::new(0, 3, 0), b"a", b"b");
-        let platform = manifest.files[0].platform.clone();
-
-        assert!(offered_release(manifest.clone(), &platform, &Version::new(0, 2, 0)).is_some());
-        assert!(offered_release(manifest.clone(), &platform, &Version::new(0, 3, 0)).is_none());
-        assert!(offered_release(manifest, "macos-x86_64-other", &Version::new(0, 2, 0)).is_none());
+        let platform = manifest.files[0].platform.as_str();
+        for (target, minor, expected) in [
+            (platform, 2, true),
+            (platform, 3, false),
+            ("macos-x86_64-other", 2, false),
+        ] {
+            assert_eq!(
+                offered_release(manifest.clone(), target, &Version::new(0, minor, 0)).is_some(),
+                expected,
+                "{target} 0.{minor}.0"
+            );
+        }
     }
 
     fn store_pending(paths: &UpdatePaths, phase: ApplyPhase) {

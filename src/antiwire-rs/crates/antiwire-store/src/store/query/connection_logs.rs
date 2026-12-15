@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use antiwire_policy::UNKNOWN_APP_NAME;
 use antiwire_tuning::{DEFAULT_LOG_PAGE_SIZE, LOG_RETENTION_PURGE_BATCH_SIZE, MAX_LOG_PAGE_SIZE};
-use rusqlite::{OptionalExtension, Row, params_from_iter, types::Value};
+use rusqlite::{OptionalExtension, params_from_iter, types::Value};
 use time::OffsetDateTime;
 
 use crate::domain_evidence::prefer_dst_domain;
@@ -861,53 +861,33 @@ fn build_log_order_clause(query: &ConnectionLogQuery) -> String {
     format!("{order_expr} {direction}, id {direction}")
 }
 
-fn map_connection_log(row: &Row) -> std::result::Result<ConnectionLog, rusqlite::Error> {
-    Ok(ConnectionLog {
-        is_active: false,
-        id: row.get(0)?,
-        timestamp: get_timestamp(row, 1)?,
-        app_id: row.get(2)?,
-        protocol: row.get(3)?,
-        src_ip: row.get(4)?,
-        src_port: row.get(5)?,
-        dst_ip: row.get(6)?,
-        dst_port: row.get(7)?,
-        dst_domain: row.get(8)?,
-        bytes_sent: row.get(9)?,
-        bytes_received: row.get(10)?,
-        action_taken: row.get(11)?,
-        last_seen: get_timestamp(row, 12)?,
-        country_code: row.get(13)?,
-        isp: row.get(14)?,
-        blocklist_names: row.get(15)?,
-        conn_id: row.get(16)?,
-        conn_pid: row.get(17)?,
-        closed_at: {
-            let raw: String = row.get(18)?;
-            if raw.is_empty() {
-                None
-            } else {
-                Some(parse_timestamp(&raw).map_err(|_| rusqlite::Error::InvalidColumnIndex(18))?)
-            }
-        },
-        app_path: row.get(19)?,
-    })
-}
+row_mapper!(map_connection_log(row) -> ConnectionLog {
+    is_active: (false),
+    id: 0,
+    timestamp: (get_timestamp(row, 1)?),
+    app_id: 2, protocol: 3, src_ip: 4, src_port: 5, dst_ip: 6, dst_port: 7, dst_domain: 8,
+    bytes_sent: 9, bytes_received: 10, action_taken: 11,
+    last_seen: (get_timestamp(row, 12)?),
+    country_code: 13, isp: 14, blocklist_names: 15, conn_id: 16, conn_pid: 17,
+    closed_at: ({
+        let raw: String = row.get(18)?;
+        if raw.is_empty() {
+            None
+        } else {
+            Some(parse_timestamp(&raw).map_err(|_| rusqlite::Error::InvalidColumnIndex(18))?)
+        }
+    }),
+    app_path: 19,
+});
 
-fn map_application_log_summary(
-    row: &Row,
-) -> std::result::Result<ApplicationLogSummary, rusqlite::Error> {
-    Ok(ApplicationLogSummary {
-        app_id: row.get(0)?,
-        app_name: row.get(1)?,
-        app_path: row.get(2)?,
-        connection_count: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(u64::MAX),
-        blocked_count: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(u64::MAX),
-        bytes_sent: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(u64::MAX),
-        bytes_received: u64::try_from(row.get::<_, i64>(6)?).unwrap_or(u64::MAX),
-        last_seen: get_timestamp(row, 7)?,
-    })
-}
+row_mapper!(map_application_log_summary(row) -> ApplicationLogSummary {
+    app_id: 0, app_name: 1, app_path: 2,
+    connection_count: (u64::try_from(row.get::<_, i64>(3)?).unwrap_or(u64::MAX)),
+    blocked_count: (u64::try_from(row.get::<_, i64>(4)?).unwrap_or(u64::MAX)),
+    bytes_sent: (u64::try_from(row.get::<_, i64>(5)?).unwrap_or(u64::MAX)),
+    bytes_received: (u64::try_from(row.get::<_, i64>(6)?).unwrap_or(u64::MAX)),
+    last_seen: (get_timestamp(row, 7)?),
+});
 
 #[cfg(test)]
 mod tests {

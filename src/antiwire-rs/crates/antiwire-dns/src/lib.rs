@@ -41,7 +41,7 @@ pub mod bench_support;
 
 #[cfg(test)]
 mod integration_tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "bench-internals"))]
 mod test_support;
 
 pub use ai::decision::canonical_ai_key;

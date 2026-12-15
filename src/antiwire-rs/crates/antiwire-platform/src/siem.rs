@@ -1188,63 +1188,32 @@ mod tests {
     /// The escalation primitive: a caller who reaches the IPC API must not be able to
     /// aim the SYSTEM daemon's writes at a path of their choosing.
     #[test]
-    fn from_settings_rejects_an_export_path_outside_the_export_directory() {
-        let escapes = [
+    fn configured_export_paths_stay_inside_the_export_directory() {
+        let inside = siem_export_root().join("team").join("events.json");
+        let fallback = default_wazuh_file_path();
+        for (configured, expected) in [
             #[cfg(windows)]
-            r"C:\Windows\System32\drivers\etc\hosts",
+            (r"C:\Windows\System32\drivers\etc\hosts", &fallback),
             #[cfg(not(windows))]
-            "/etc/cron.d/antiwire",
-            "../../../evil.json",
-            "sub/../../../evil.json",
-        ];
-
-        for path in escapes {
-            let settings = DaemonSetting {
-                siem_enabled: true,
-                wazuh_file_path: path.to_owned(),
-                ..DaemonSetting::default()
-            };
-            assert_eq!(
-                SiemConfig::from_settings(&settings).file_path,
-                default_wazuh_file_path(),
-                "{path:?} must fall back to the default export path"
-            );
-        }
-    }
-
-    #[test]
-    fn from_settings_keeps_a_path_inside_the_export_directory() {
-        let expected = siem_export_root().join("team").join("events.json");
-        for configured in [
-            expected.to_string_lossy().into_owned(),
-            "team/events.json".to_owned(),
+            ("/etc/cron.d/antiwire", &fallback),
+            ("../../../evil.json", &fallback),
+            ("sub/../../../evil.json", &fallback),
+            ("   ", &fallback),
+            (&inside.to_string_lossy(), &inside),
+            ("team/events.json", &inside),
         ] {
             let settings = DaemonSetting {
                 siem_enabled: true,
-                wazuh_file_path: configured.clone(),
+                wazuh_file_path: configured.to_owned(),
                 ..DaemonSetting::default()
             };
             assert_eq!(
-                SiemConfig::from_settings(&settings).file_path,
+                &SiemConfig::from_settings(&settings).file_path,
                 expected,
-                "{configured:?} is inside the export directory and must be honoured"
+                "{configured:?}"
             );
         }
     }
-
-    #[test]
-    fn empty_export_path_uses_the_default() {
-        let settings = DaemonSetting {
-            siem_enabled: true,
-            wazuh_file_path: "   ".to_owned(),
-            ..DaemonSetting::default()
-        };
-        assert_eq!(
-            SiemConfig::from_settings(&settings).file_path,
-            default_wazuh_file_path()
-        );
-    }
-
     #[cfg(windows)]
     #[test]
     fn alternate_data_stream_suffix_is_rejected() {
@@ -1399,6 +1368,27 @@ mod tests {
         })
     }
 
+    fn threat_event() -> SiemEvent<'static> {
+        SiemEvent {
+            event_type: "threat",
+            timestamp: "2026-01-01T00:00:00Z".to_string(),
+            details: serde_json::json!({"ok":true}),
+        }
+    }
+
+    fn webhook_exporter(addr: std::net::SocketAddr) -> SiemExporter {
+        SiemExporter::new(SiemConfig {
+            enabled: true,
+            file_enabled: false,
+            syslog_enabled: false,
+            webhook_enabled: true,
+            webhook_url: format!("http://{addr}/hook"),
+            webhook_auth_header: "X-Api-Key".to_owned(),
+            webhook_auth_token: "secret".to_owned(),
+            ..SiemConfig::default()
+        })
+    }
+
     fn blocked_event() -> SiemEvent<'static> {
         SiemEvent {
             event_type: "blocked",
@@ -1499,21 +1489,8 @@ mod tests {
             let _ = tx.send(req);
         });
 
-        let exporter = SiemExporter::new(SiemConfig {
-            enabled: true,
-            file_enabled: false,
-            syslog_enabled: false,
-            webhook_enabled: true,
-            webhook_url: format!("http://{addr}/hook"),
-            webhook_auth_header: "X-Api-Key".to_owned(),
-            webhook_auth_token: "secret".to_owned(),
-            ..SiemConfig::default()
-        });
-        let event = SiemEvent {
-            event_type: "threat",
-            timestamp: "2026-01-01T00:00:00Z".to_string(),
-            details: serde_json::json!({ "ok": true }),
-        };
+        let exporter = webhook_exporter(addr);
+        let event = threat_event();
         exporter.export(&event).expect("webhook export");
 
         let req = rx.recv_timeout(Duration::from_secs(2)).expect("request");
@@ -1553,21 +1530,8 @@ mod tests {
             let _ = tx.send(requests);
         });
 
-        let exporter = SiemExporter::new(SiemConfig {
-            enabled: true,
-            file_enabled: false,
-            syslog_enabled: false,
-            webhook_enabled: true,
-            webhook_url: format!("http://{addr}/hook"),
-            webhook_auth_header: "X-Api-Key".to_owned(),
-            webhook_auth_token: "secret".to_owned(),
-            ..SiemConfig::default()
-        });
-        let event = SiemEvent {
-            event_type: "threat",
-            timestamp: "2026-01-01T00:00:00Z".to_string(),
-            details: serde_json::json!({ "ok": true }),
-        };
+        let exporter = webhook_exporter(addr);
+        let event = threat_event();
         let error = exporter
             .export(&event)
             .expect_err("a redirect is a failure");
@@ -1592,11 +1556,7 @@ mod tests {
                 webhook_url: url.to_owned(),
                 ..SiemConfig::default()
             });
-            let event = SiemEvent {
-                event_type: "threat",
-                timestamp: "2026-01-01T00:00:00Z".to_string(),
-                details: serde_json::json!({ "ok": true }),
-            };
+            let event = threat_event();
             let error = exporter.export(&event).expect_err("refused");
             let message = error.to_string();
             assert!(message.contains("refused"), "{url}: {message}");

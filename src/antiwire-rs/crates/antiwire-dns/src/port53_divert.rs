@@ -297,7 +297,6 @@ fn install_if_wanted(
 mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver, Sender};
-    use std::time::Instant;
 
     use super::*;
 
@@ -333,12 +332,11 @@ mod tests {
         })
     }
 
-    async fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
-        let deadline = Instant::now() + PLENTY;
-        while !holds() {
-            assert!(Instant::now() < deadline, "{what}");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+    async fn wait_until(what: &str, holds: impl FnMut() -> bool) {
+        assert!(
+            crate::test_support::wait_until(PLENTY, Duration::from_millis(5), holds).await,
+            "{what}"
+        );
     }
 
     fn never(_: String) {

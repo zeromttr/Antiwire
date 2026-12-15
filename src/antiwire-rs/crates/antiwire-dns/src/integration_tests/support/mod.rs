@@ -7,36 +7,15 @@ use std::time::{Duration, Instant};
 
 use crate::response_cache::{CachedAnswer, ResponseCache};
 use crate::service::testing::respond;
+pub(crate) use crate::test_support::AllowAll as AllowAllPolicy;
+pub(crate) use crate::test_support::BlockOnePolicy;
 use crate::{DnsConfig, QueryEngine};
-use antiwire_policy::{DomainBlockSource, DomainDecision, PolicyEngine, Verdict};
-use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
+use antiwire_policy::PolicyEngine;
+use hickory_proto::op::{Message, OpCode, Query, ResponseCode};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
-
-/// Policy that allows all domains through.
-pub struct AllowAllPolicy;
-
-impl PolicyEngine for AllowAllPolicy {
-    fn evaluate_domain_with_source(&self, _: &str) -> Option<DomainDecision> {
-        None
-    }
-}
-
-/// Policy that blocks a single domain.
-pub struct BlockOnePolicy {
-    pub domain: &'static str,
-}
-
-impl PolicyEngine for BlockOnePolicy {
-    fn evaluate_domain_with_source(&self, domain: &str) -> Option<DomainDecision> {
-        (domain == self.domain).then_some(DomainDecision {
-            verdict: Verdict::Block,
-            source: Some(DomainBlockSource::DnsRule),
-        })
-    }
-}
 
 /// AI settings that block a name judged malicious, in `mode`.
 pub fn ai_policy(mode: &str) -> crate::ai::AiPolicySnapshot {
@@ -180,48 +159,37 @@ impl MockUpstream {
     }
 
     pub async fn start_with(config: MockUpstreamConfig) -> Self {
-        let socket = UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind mock upstream");
-        let addr = socket.local_addr().expect("mock upstream addr");
+        let (socket, addr) = crate::test_support::udp_socket().await;
         let call_count = Arc::new(AtomicU32::new(0));
         let calls = Arc::clone(&call_count);
         let received = Received::default();
         let queries = Arc::clone(&received);
         let config = Arc::new(config);
-        let socket = Arc::new(socket);
+        let task = crate::test_support::serve_udp(socket, move |socket, peer, wire| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            // Each query is answered on its own, as a server answers
+            // queries in parallel: `delay` holds back one reply, not every
+            // query behind it.
 
-        let task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 512];
-            loop {
-                let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
-                    continue;
+            let queries = Arc::clone(&queries);
+            let config = Arc::clone(&config);
+            tokio::spawn(async move {
+                if config.delay > Duration::ZERO {
+                    tokio::time::sleep(config.delay).await;
+                }
+                if !config.respond {
+                    return;
+                }
+                let Ok(request) = Message::from_vec(&wire) else {
+                    return;
                 };
-                calls.fetch_add(1, Ordering::SeqCst);
-                // Each query is answered on its own, as a server answers
-                // queries in parallel: `delay` holds back one reply, not every
-                // query behind it.
-                let wire = buf[..len].to_vec();
-                let socket = Arc::clone(&socket);
-                let queries = Arc::clone(&queries);
-                let config = Arc::clone(&config);
-                tokio::spawn(async move {
-                    if config.delay > Duration::ZERO {
-                        tokio::time::sleep(config.delay).await;
-                    }
-                    if !config.respond {
-                        return;
-                    }
-                    let Ok(request) = Message::from_vec(&wire) else {
-                        return;
-                    };
-                    queries.lock().expect("received").push(request.clone());
-                    let response = mock_response(&config, &request);
-                    if let Ok(wire) = response.to_vec() {
-                        let _ = socket.send_to(&wire, peer).await;
-                    }
-                });
-            }
+                queries.lock().expect("received").push(request.clone());
+                let response = mock_response(&config, &request);
+                if let Ok(wire) = response.to_vec() {
+                    let _ = socket.send_to(&wire, peer).await;
+                }
+            });
+            std::future::ready(())
         });
 
         Self {
@@ -350,10 +318,7 @@ impl ControlledUpstream {
     }
 
     async fn spawn(drop_remaining: u32, respond: bool) -> Self {
-        let socket = UdpSocket::bind("127.0.0.1:0")
-            .await
-            .expect("bind controlled upstream");
-        let addr = socket.local_addr().expect("controlled upstream addr");
+        let (socket, addr) = crate::test_support::udp_socket().await;
         let inner = Arc::new(ControlledInner {
             calls: AtomicU32::new(0),
             drop_remaining: AtomicU32::new(drop_remaining),
@@ -361,12 +326,9 @@ impl ControlledUpstream {
             arrivals: std::sync::Mutex::new(Vec::new()),
         });
         let state = Arc::clone(&inner);
-        let task = tokio::spawn(async move {
-            let mut buf = vec![0u8; 512];
-            loop {
-                let Ok((len, peer)) = socket.recv_from(&mut buf).await else {
-                    continue;
-                };
+        let task = crate::test_support::serve_udp(socket, move |socket, peer, wire| {
+            let state = state.clone();
+            async move {
                 state.calls.fetch_add(1, Ordering::SeqCst);
                 state
                     .arrivals
@@ -375,13 +337,13 @@ impl ControlledUpstream {
                     .push(Instant::now());
                 if state.drop_remaining.load(Ordering::SeqCst) > 0 {
                     state.drop_remaining.fetch_sub(1, Ordering::SeqCst);
-                    continue;
+                    return;
                 }
                 if !state.respond.load(Ordering::SeqCst) {
-                    continue;
+                    return;
                 }
-                let Ok(request) = Message::from_vec(&buf[..len]) else {
-                    continue;
+                let Ok(request) = Message::from_vec(&wire) else {
+                    return;
                 };
                 let response =
                     build_a_response(&request, 30, std::net::Ipv4Addr::new(93, 184, 216, 34), 1);
@@ -441,10 +403,7 @@ pub fn stub_config_with_upstream(upstream: &MockUpstream) -> DnsConfig {
 }
 
 pub fn build_query(name: &str, qtype: RecordType, id: u16) -> Message {
-    let fqdn = Name::from_ascii(format!("{name}.")).expect("name");
-    let mut query = Message::new(id, MessageType::Query, OpCode::Query);
-    query.add_query(Query::query(fqdn, qtype));
-    query
+    crate::test_support::query(id, &format!("{name}."), qtype)
 }
 
 pub fn encode_query(name: &str, qtype: RecordType, id: u16) -> Vec<u8> {

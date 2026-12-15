@@ -1,20 +1,18 @@
 //! Redirects are checked hop by hop, like the request that started them.
 
+use antiwire_http::test_support::Server;
 use antiwire_http::{Destinations, HttpClient, HttpError, Method, StatusCode, header};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 /// Answers every connection with a redirect to `location`.
 async fn redirect_server(location: impl Fn(&str) -> String + Send + Sync + 'static) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let address = listener.local_addr().expect("address");
+    let listener = Server::bind().await;
+    let address = listener.addr();
     let base = format!("http://{address}");
     let own = base.clone();
     tokio::spawn(async move {
-        while let Ok((mut socket, _)) = listener.accept().await {
-            let mut request = [0_u8; 1024];
-            let _ = socket.read(&mut request).await;
+        loop {
+            let (mut socket, _, _) = listener.accept().await;
             let target = location(&own);
             let response = format!(
                 "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -80,25 +78,21 @@ async fn a_redirect_to_another_scheme_is_refused() {
 /// can carry tokens in its query.
 #[tokio::test]
 async fn a_redirect_does_not_send_a_referer() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let address = listener.local_addr().expect("address");
+    let listener = Server::bind().await;
+    let address = listener.addr();
     let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
     tokio::spawn(async move {
         // First request: redirect. Second: record what arrived.
-        if let Ok((mut socket, _)) = listener.accept().await {
-            let mut request = [0_u8; 2048];
-            let _ = socket.read(&mut request).await;
+        {
+            let (mut socket, _, _) = listener.accept().await;
             let response = format!(
                 "HTTP/1.1 302 Found\r\nLocation: http://{address}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
             let _ = socket.write_all(response.as_bytes()).await;
         }
-        if let Ok((mut socket, _)) = listener.accept().await {
-            let mut request = [0_u8; 2048];
-            let read = socket.read(&mut request).await.unwrap_or(0);
-            let _ = seen_tx.send(String::from_utf8_lossy(&request[..read]).into_owned());
+        {
+            let (mut socket, head, _) = listener.accept().await;
+            let _ = seen_tx.send(head);
             let _ = socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
@@ -122,16 +116,13 @@ async fn a_redirect_does_not_send_a_referer() {
 /// headers.
 #[tokio::test]
 async fn cross_origin_redirect_strips_custom_and_default_auth_headers() {
-    let target = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind target");
-    let target_addr = target.local_addr().expect("target addr");
+    let target = Server::bind().await;
+    let target_addr = target.addr();
     let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<String>();
     tokio::spawn(async move {
-        if let Ok((mut socket, _)) = target.accept().await {
-            let mut request = [0_u8; 2048];
-            let read = socket.read(&mut request).await.unwrap_or(0);
-            let _ = seen_tx.send(String::from_utf8_lossy(&request[..read]).into_owned());
+        {
+            let (mut socket, head, _) = target.accept().await;
+            let _ = seen_tx.send(head);
             let _ = socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                 .await;
@@ -182,15 +173,12 @@ async fn cross_origin_redirect_strips_custom_and_default_auth_headers() {
 /// A cross-origin 307 redirect must not replay a POST body to another origin.
 #[tokio::test]
 async fn cross_origin_307_does_not_replay_request_body() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind");
-    let addr = listener.local_addr().expect("addr");
+    let listener = Server::bind().await;
+    let addr = listener.addr();
     let other_port = addr.port().wrapping_add(1).max(1);
     tokio::spawn(async move {
-        if let Ok((mut socket, _)) = listener.accept().await {
-            let mut request = [0_u8; 1024];
-            let _ = socket.read(&mut request).await;
+        {
+            let (mut socket, _, _) = listener.accept().await;
             let response = format!(
                 "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{other_port}/steal\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );

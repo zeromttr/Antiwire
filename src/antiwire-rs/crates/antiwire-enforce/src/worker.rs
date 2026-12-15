@@ -362,37 +362,11 @@ fn handle(filter: &mut impl FirewallFilter, command: Command) -> bool {
 mod tests {
     use super::*;
 
-    struct CountingFilter {
-        started: bool,
-    }
-
-    impl FirewallFilter for CountingFilter {
-        fn start(&mut self) -> Result<()> {
-            self.started = true;
-            Ok(())
-        }
-
-        fn stop(&mut self) -> Result<()> {
-            self.started = false;
-            Ok(())
-        }
-
-        fn is_enforcing(&self) -> bool {
-            self.started
-        }
-
-        fn apply(&mut self, _op: &EnforcementOp) -> Result<()> {
-            if !self.started {
-                return Err(EnforceError::NotStarted);
-            }
-            Ok(())
-        }
-    }
-
+    use crate::test_support::FakeFirewall;
     #[test]
     fn serializes_commands_through_owned_filter() {
-        let client =
-            EnforcementClient::with_filter(CountingFilter { started: false }).expect("worker");
+        let client = EnforcementClient::with_filter(FakeFirewall::requiring_start(|_| true))
+            .expect("worker");
 
         client.start().expect("start");
         client.apply(EnforcementOp::RemoveDohBlocks).expect("apply");
@@ -401,40 +375,11 @@ mod tests {
         client.stop().expect("stop");
     }
 
-    /// Rejects one specific operation and records every one it accepts.
-    struct RejectingFilter {
-        applied: Arc<std::sync::Mutex<Vec<EnforcementOp>>>,
-    }
-
-    impl FirewallFilter for RejectingFilter {
-        fn start(&mut self) -> Result<()> {
-            Ok(())
-        }
-
-        fn stop(&mut self) -> Result<()> {
-            Ok(())
-        }
-
-        fn is_enforcing(&self) -> bool {
-            true
-        }
-
-        fn apply(&mut self, op: &EnforcementOp) -> Result<()> {
-            if *op == EnforcementOp::RemoveDohBlocks {
-                return Err(EnforceError::InvalidOp("rejected".to_owned()));
-            }
-            self.applied.lock().expect("applied").push(op.clone());
-            Ok(())
-        }
-    }
-
     #[test]
     fn apply_many_continues_past_a_rejected_operation() {
-        let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let client = EnforcementClient::with_filter(RejectingFilter {
-            applied: Arc::clone(&applied),
-        })
-        .expect("worker");
+        let firewall = FakeFirewall::default();
+        firewall.fail(1, |op| *op == EnforcementOp::RemoveDohBlocks);
+        let client = EnforcementClient::with_filter(firewall.clone()).expect("worker");
         let first = EnforcementOp::RemoveIpRule {
             rule_id: 1,
             ip: "192.0.2.1".to_owned(),
@@ -454,87 +399,19 @@ mod tests {
 
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].op, EnforcementOp::RemoveDohBlocks);
-        assert_eq!(*applied.lock().expect("applied"), vec![first, last]);
-    }
-
-    /// Panics on one specific operation.
-    struct PanickingFilter;
-
-    impl FirewallFilter for PanickingFilter {
-        fn start(&mut self) -> Result<()> {
-            Ok(())
-        }
-
-        fn stop(&mut self) -> Result<()> {
-            Ok(())
-        }
-
-        fn is_enforcing(&self) -> bool {
-            true
-        }
-
-        fn apply(&mut self, op: &EnforcementOp) -> Result<()> {
-            assert!(*op != EnforcementOp::RemoveDohBlocks, "backend bug");
-            Ok(())
-        }
-    }
-
-    /// Records which start and stop the worker ran.
-    struct LifecycleRecordingFilter {
-        calls: Arc<std::sync::Mutex<Vec<&'static str>>>,
-    }
-
-    impl FirewallFilter for LifecycleRecordingFilter {
-        fn start(&mut self) -> Result<()> {
-            self.calls.lock().expect("calls").push("start");
-            Ok(())
-        }
-
-        fn start_with_persistence(&mut self, keep_rules_offline: bool) -> Result<()> {
-            let started = if keep_rules_offline {
-                "start keeping rules"
-            } else {
-                "start"
-            };
-            self.calls.lock().expect("calls").push(started);
-            Ok(())
-        }
-
-        fn stop(&mut self) -> Result<()> {
-            self.calls.lock().expect("calls").push("stop");
-            Ok(())
-        }
-
-        fn stop_keeping_rules(&mut self) -> Result<()> {
-            self.calls.lock().expect("calls").push("keep");
-            Ok(())
-        }
-
-        fn is_enforcing(&self) -> bool {
-            true
-        }
-
-        fn apply(&mut self, _op: &EnforcementOp) -> Result<()> {
-            Ok(())
-        }
+        assert_eq!(firewall.applied(), vec![first, last]);
     }
 
     #[test]
     fn persistence_choices_reach_the_filter() {
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let client = EnforcementClient::with_filter(LifecycleRecordingFilter {
-            calls: Arc::clone(&calls),
-        })
-        .expect("worker");
+        let firewall = FakeFirewall::default();
+        let client = EnforcementClient::with_filter(firewall.clone()).expect("worker");
 
         client
             .start_with_persistence(true)
             .expect("start keeping rules");
         client.stop_keeping_rules().expect("stop keeping rules");
-        assert_eq!(
-            *calls.lock().expect("calls"),
-            ["start keeping rules", "keep"]
-        );
+        assert_eq!(firewall.events(), ["start keeping rules", "keep"]);
     }
 
     fn remove_rule() -> EnforcementOp {
@@ -546,8 +423,8 @@ mod tests {
 
     #[test]
     fn a_closed_worker_starts_nothing_and_installs_nothing() {
-        let client =
-            EnforcementClient::with_filter(CountingFilter { started: false }).expect("worker");
+        let client = EnforcementClient::with_filter(FakeFirewall::requiring_start(|_| true))
+            .expect("worker");
         client.start().expect("start");
         client.close(false).expect("close");
 
@@ -567,41 +444,12 @@ mod tests {
         client.stop().expect("a later stop still runs");
     }
 
-    /// Fails every stop and stays started, as a backend whose rule removal
-    /// fails does.
-    struct UnstoppableFilter {
-        started: bool,
-    }
-
-    impl FirewallFilter for UnstoppableFilter {
-        fn start(&mut self) -> Result<()> {
-            self.started = true;
-            Ok(())
-        }
-
-        fn stop(&mut self) -> Result<()> {
-            Err(EnforceError::InvalidOp("removal failed".to_owned()))
-        }
-
-        fn is_enforcing(&self) -> bool {
-            self.started
-        }
-
-        fn apply(&mut self, _op: &EnforcementOp) -> Result<()> {
-            if !self.started {
-                return Err(EnforceError::NotStarted);
-            }
-            Ok(())
-        }
-    }
-
-    /// The regression this guards: a stop that failed left the backend
-    /// open, and a request still running at shutdown could install rules
-    /// through it after the host was meant to be reverted.
     #[test]
     fn a_close_that_fails_still_closes_the_worker() {
-        let client =
-            EnforcementClient::with_filter(UnstoppableFilter { started: false }).expect("worker");
+        let client = EnforcementClient::with_filter(FakeFirewall::on_stop(|| {
+            Err(EnforceError::InvalidOp("removal failed".to_owned()))
+        }))
+        .expect("worker");
         client.start().expect("start");
 
         assert!(client.close(false).is_err());
@@ -618,51 +466,21 @@ mod tests {
 
     #[test]
     fn a_close_that_keeps_rules_stops_keeping_them() {
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let client = EnforcementClient::with_filter(LifecycleRecordingFilter {
-            calls: Arc::clone(&calls),
-        })
-        .expect("worker");
+        let firewall = FakeFirewall::default();
+        let client = EnforcementClient::with_filter(firewall.clone()).expect("worker");
 
         client.close(true).expect("close keeping rules");
         client.close(false).expect("close removing rules");
-        assert_eq!(*calls.lock().expect("calls"), ["keep", "stop"]);
+        assert_eq!(firewall.events(), ["keep", "stop"]);
     }
 
-    /// Blocks in `stop`, the call a dropped worker makes on its way out,
-    /// until the test releases it.
-    struct StuckFilter {
-        release: std::sync::Mutex<mpsc::Receiver<()>>,
-    }
-
-    impl FirewallFilter for StuckFilter {
-        fn start(&mut self) -> Result<()> {
-            Ok(())
-        }
-
-        fn stop(&mut self) -> Result<()> {
-            let _ = self.release.lock().expect("release").recv();
-            Ok(())
-        }
-
-        fn is_enforcing(&self) -> bool {
-            true
-        }
-
-        fn apply(&mut self, _op: &EnforcementOp) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    /// The regression this guards: dropping the client joined the worker
-    /// thread without limit, so a native call that never returned kept the
-    /// process alive after shutdown.
     #[test]
     fn dropping_the_client_does_not_wait_forever_for_a_stuck_worker() {
-        let (release, release_rx) = mpsc::channel();
-        let client = EnforcementClient::with_filter(StuckFilter {
-            release: std::sync::Mutex::new(release_rx),
-        })
+        let (release, release_rx) = mpsc::channel::<()>();
+        let client = EnforcementClient::with_filter(FakeFirewall::on_stop(move || {
+            let _ = release_rx.recv();
+            Ok(())
+        }))
         .expect("worker");
 
         let started = std::time::Instant::now();
@@ -685,7 +503,12 @@ mod tests {
     /// thread, and every later request failed until the daemon restarted.
     #[test]
     fn a_panicking_command_fails_alone() {
-        let client = EnforcementClient::with_filter(PanickingFilter).expect("worker");
+        let firewall = FakeFirewall::default();
+        firewall.fail(1, |op| {
+            assert!(*op != EnforcementOp::RemoveDohBlocks, "backend bug");
+            false
+        });
+        let client = EnforcementClient::with_filter(firewall).expect("worker");
 
         assert!(matches!(
             client.apply(EnforcementOp::RemoveDohBlocks),

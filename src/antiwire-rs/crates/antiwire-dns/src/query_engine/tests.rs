@@ -52,6 +52,7 @@ async fn network_reset_replaces_and_releases_the_upstream_pool() {
     .expect("retired upstream pool must be released");
 }
 
+use crate::test_support::{AllowAll, BLOCK_EXAMPLE, BlockAll};
 use parking_lot::Mutex;
 
 use super::local::*;
@@ -103,29 +104,22 @@ fn ai_eligibility_accepts_single_character_labels() {
             .expect("query")
             .ai_domain_valid()
     };
-    assert!(eligible("x.com."));
-    assert!(eligible("t.co."));
-    assert!(eligible("a.b.example."));
-    assert!(eligible("my-site.example."));
-    assert!(!eligible("x-.example."));
-    assert!(!eligible("_dmarc.example."));
+    for (name, expected) in [
+        ("x.com.", true),
+        ("t.co.", true),
+        ("a.b.example.", true),
+        ("my-site.example.", true),
+        ("x-.example.", false),
+        ("_dmarc.example.", false),
+    ] {
+        assert_eq!(eligible(name), expected, "{name}");
+    }
 }
 
 #[tokio::test]
 async fn blocked_domain_returns_without_upstream() {
-    struct BlockPolicy;
-
-    impl PolicyEngine for BlockPolicy {
-        fn evaluate_domain_with_source(&self, domain: &str) -> Option<DomainDecision> {
-            (domain == "blocked.example").then_some(DomainDecision {
-                verdict: Verdict::Block,
-                source: Some(DomainBlockSource::DnsRule),
-            })
-        }
-    }
-
     let engine = QueryEngine::new(
-        BlockPolicy,
+        BLOCK_EXAMPLE,
         DnsConfig {
             block_mode: BlockResponseMode::Sinkhole,
             upstreams: vec!["127.0.0.1:1".to_owned()],
@@ -250,14 +244,6 @@ async fn miss_path_evaluates_policy_exactly_once() {
 
 #[test]
 fn rejects_multi_question_and_non_query_messages_and_ignores_responses() {
-    struct AllowAll;
-
-    impl PolicyEngine for AllowAll {
-        fn evaluate_domain_with_source(&self, _: &str) -> Option<DomainDecision> {
-            None
-        }
-    }
-
     let engine = QueryEngine::new(
         AllowAll,
         DnsConfig {
@@ -411,14 +397,6 @@ fn cache_key_domain_is_normalized() {
     ));
     let key = parse_query(&request).expect("parse").cache_key;
     assert_eq!(key.domain, "long-ish.subdomain.example.example");
-}
-
-struct AllowAll;
-
-impl PolicyEngine for AllowAll {
-    fn evaluate_domain_with_source(&self, _: &str) -> Option<DomainDecision> {
-        None
-    }
 }
 
 fn spy_engine() -> QueryEngine<AllowAll> {
@@ -657,17 +635,6 @@ async fn async_miss_credits_the_client_when_another_request_filled_the_cache() {
 
 #[test]
 fn a_policy_block_is_answered_locally() {
-    struct BlockAll;
-
-    impl PolicyEngine for BlockAll {
-        fn evaluate_domain_with_source(&self, _: &str) -> Option<DomainDecision> {
-            Some(DomainDecision {
-                verdict: Verdict::Block,
-                source: Some(DomainBlockSource::DnsRule),
-            })
-        }
-    }
-
     let engine = QueryEngine::new(
         BlockAll,
         DnsConfig {

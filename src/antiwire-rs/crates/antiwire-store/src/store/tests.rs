@@ -4,6 +4,7 @@ use crate::models::{
     DnsCacheEntry, DomainDecision, FirewallRule, NetworkDevice, NetworkDeviceWatch, NewAlert,
     NewConnectionLog, activity_bucket_start, format_timestamp,
 };
+use crate::test_support::test_decision;
 use antiwire_policy::RuleTargetKind;
 use antiwire_secrets::SecretBytes;
 use std::sync::{Arc, Barrier};
@@ -1139,26 +1140,18 @@ fn domain_decision_upsert_preserves_first_seen() {
     );
 
     let decision = DomainDecision {
-        domain: "ADS.Example.com".to_owned(),
         model: "jev-1.13.0".to_owned(),
         rating_advertising: 0.92,
         rating_tracking: 0.41,
         rating_telemetry: 0.1,
         rating_analytics: 0.2,
-        rating_malicious: 0.01,
-        rating_fraud: 0.0,
-        rating_cryptomining: 0.0,
         rating_tunnel: 0.05,
-        verdict: "block".to_owned(),
         top_category: "advertising".to_owned(),
         top_score: 0.92,
-        rating_newly_registered: 0.0,
-        rating_registry_hold: 0.0,
-        rating_hidden_registrant: 0.0,
-        rating_abusive_registrar: 0.0,
         scan_tier: "advanced".to_owned(),
         first_seen: first,
         updated_at: first,
+        ..test_decision("ADS.Example.com", 0.01)
     };
     store
         .upsert_domain_decision(&decision)
@@ -1323,35 +1316,12 @@ fn connection_log_batch_insert_and_paginated_query() {
 
     let logs = vec![
         NewConnectionLog {
-            replace_domain: false,
-            is_close: false,
-            conn_pid: 0,
-            conn_id: 0,
-            timestamp: base,
-            app_id: 1,
-            app_path: String::new(),
-            protocol: "TCP".to_owned(),
-            src_ip: "10.0.0.1".to_owned(),
-            src_port: 12345,
-            dst_ip: "93.184.216.34".to_owned(),
-            dst_port: 443,
-            dst_domain: "example.com".to_owned(),
-            bytes_sent: 1024,
-            bytes_received: 4096,
-            action_taken: "ALLOWED".to_owned(),
-            last_seen: base,
             country_code: "US".to_owned(),
             isp: "Example ISP".to_owned(),
-            blocklist_names: String::new(),
+            ..test_log(base)
         },
         NewConnectionLog {
-            replace_domain: false,
-            is_close: false,
-            conn_pid: 0,
-            conn_id: 0,
-            timestamp: base,
             app_id: 2,
-            app_path: String::new(),
             protocol: "UDP".to_owned(),
             src_ip: "10.0.0.2".to_owned(),
             src_port: 53,
@@ -1362,9 +1332,7 @@ fn connection_log_batch_insert_and_paginated_query() {
             bytes_received: 64,
             action_taken: "BLOCKED".to_owned(),
             last_seen: base + time::Duration::seconds(5),
-            country_code: String::new(),
-            isp: String::new(),
-            blocklist_names: String::new(),
+            ..test_log(base)
         },
     ];
 
@@ -1422,48 +1390,19 @@ fn connection_log_query_filters_by_application_name() {
     store
         .insert_connection_logs(&[
             NewConnectionLog {
-                replace_domain: false,
-                is_close: false,
-                conn_pid: 0,
-                conn_id: 0,
-                timestamp: base,
                 app_id: chrome_id,
-                app_path: String::new(),
-                protocol: "TCP".to_owned(),
-                src_ip: "10.0.0.1".to_owned(),
-                src_port: 12345,
-                dst_ip: "93.184.216.34".to_owned(),
-                dst_port: 443,
-                dst_domain: "example.com".to_owned(),
-                bytes_sent: 1024,
-                bytes_received: 4096,
-                action_taken: "ALLOWED".to_owned(),
-                last_seen: base,
                 country_code: "US".to_owned(),
-                isp: String::new(),
-                blocklist_names: String::new(),
+                ..test_log(base)
             },
             NewConnectionLog {
-                replace_domain: false,
-                is_close: false,
-                conn_pid: 0,
-                conn_id: 0,
-                timestamp: base,
                 app_id: firefox_id,
-                app_path: String::new(),
-                protocol: "TCP".to_owned(),
                 src_ip: "10.0.0.2".to_owned(),
                 src_port: 54321,
                 dst_ip: "93.184.216.35".to_owned(),
-                dst_port: 443,
                 dst_domain: "mozilla.org".to_owned(),
                 bytes_sent: 512,
                 bytes_received: 256,
-                action_taken: "ALLOWED".to_owned(),
-                last_seen: base,
-                country_code: String::new(),
-                isp: String::new(),
-                blocklist_names: String::new(),
+                ..test_log(base)
             },
         ])
         .expect("insert logs");
@@ -1486,26 +1425,12 @@ fn connection_log_query_filters_by_application_id_within_shared_name() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
     let log_for = |app_id: i32, dst_ip: &str| NewConnectionLog {
-        replace_domain: false,
-        is_close: false,
-        conn_pid: 0,
-        conn_id: 0,
-        timestamp: base,
         app_id,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.1".to_owned(),
-        src_port: 12345,
         dst_ip: dst_ip.to_owned(),
-        dst_port: 443,
         dst_domain: String::new(),
         bytes_sent: 10,
         bytes_received: 10,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: base,
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
+        ..test_log(base)
     };
 
     // One name at two install paths forks two application rows by design.
@@ -1586,26 +1511,14 @@ fn connection_log_query_orders_globally_by_bytes_received() {
     for (index, bytes_received) in [(1_i32, 100_i64), (2, 900), (3, 500)] {
         store
             .insert_connection_logs(&[NewConnectionLog {
-                replace_domain: false,
-                is_close: false,
-                conn_pid: 0,
-                conn_id: 0,
-                timestamp: base + time::Duration::seconds(i64::from(index)),
                 app_id: index,
-                app_path: String::new(),
-                protocol: "TCP".to_owned(),
                 src_ip: format!("10.0.0.{index}"),
                 src_port: 40_000 + index,
                 dst_ip: format!("93.184.216.{index}"),
-                dst_port: 443,
                 dst_domain: format!("host{index}.example"),
                 bytes_sent: 10,
                 bytes_received,
-                action_taken: "ALLOWED".to_owned(),
-                last_seen: base + time::Duration::seconds(i64::from(index)),
-                country_code: String::new(),
-                isp: String::new(),
-                blocklist_names: String::new(),
+                ..test_log(base + time::Duration::seconds(i64::from(index)))
             }])
             .expect("insert log");
     }
@@ -1643,36 +1556,9 @@ fn connection_log_query_filters_by_protocol() {
 
     store
         .insert_connection_logs(&[
+            test_log(base),
             NewConnectionLog {
-                replace_domain: false,
-                is_close: false,
-                conn_pid: 0,
-                conn_id: 0,
-                timestamp: base,
-                app_id: 1,
-                app_path: String::new(),
-                protocol: "TCP".to_owned(),
-                src_ip: "10.0.0.1".to_owned(),
-                src_port: 12345,
-                dst_ip: "93.184.216.34".to_owned(),
-                dst_port: 443,
-                dst_domain: "example.com".to_owned(),
-                bytes_sent: 1024,
-                bytes_received: 4096,
-                action_taken: "ALLOWED".to_owned(),
-                last_seen: base,
-                country_code: String::new(),
-                isp: String::new(),
-                blocklist_names: String::new(),
-            },
-            NewConnectionLog {
-                replace_domain: false,
-                is_close: false,
-                conn_pid: 0,
-                conn_id: 0,
-                timestamp: base,
                 app_id: 2,
-                app_path: String::new(),
                 protocol: "UDP".to_owned(),
                 src_ip: "10.0.0.2".to_owned(),
                 src_port: 53,
@@ -1681,11 +1567,7 @@ fn connection_log_query_filters_by_protocol() {
                 dst_domain: String::new(),
                 bytes_sent: 128,
                 bytes_received: 64,
-                action_taken: "ALLOWED".to_owned(),
-                last_seen: base,
-                country_code: String::new(),
-                isp: String::new(),
-                blocklist_names: String::new(),
+                ..test_log(base)
             },
         ])
         .expect("insert logs");
@@ -1702,10 +1584,6 @@ fn connection_log_query_filters_by_protocol() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "country filter regression cases share one fixture"
-)]
 fn connection_log_query_filters_by_country_code() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
@@ -1713,70 +1591,27 @@ fn connection_log_query_filters_by_country_code() {
     store
         .insert_connection_logs(&[
             NewConnectionLog {
-                replace_domain: false,
-                is_close: false,
-                conn_pid: 0,
-                conn_id: 0,
-                timestamp: base,
-                app_id: 1,
-                app_path: String::new(),
-                protocol: "TCP".to_owned(),
-                src_ip: "10.0.0.1".to_owned(),
                 src_port: 12_345,
-                dst_ip: "93.184.216.34".to_owned(),
-                dst_port: 443,
-                dst_domain: "example.com".to_owned(),
-                bytes_sent: 1024,
-                bytes_received: 4096,
-                action_taken: "ALLOWED".to_owned(),
-                last_seen: base,
                 country_code: "US".to_owned(),
-                isp: String::new(),
-                blocklist_names: String::new(),
+                ..test_log(base)
             },
             NewConnectionLog {
-                replace_domain: false,
-                is_close: false,
-                conn_pid: 0,
-                conn_id: 0,
-                timestamp: base,
-                app_id: 1,
-                app_path: String::new(),
-                protocol: "TCP".to_owned(),
-                src_ip: "10.0.0.1".to_owned(),
                 src_port: 12_346,
                 dst_ip: "198.51.100.1".to_owned(),
-                dst_port: 443,
                 dst_domain: "other.example".to_owned(),
                 bytes_sent: 512,
                 bytes_received: 256,
-                action_taken: "ALLOWED".to_owned(),
-                last_seen: base,
                 country_code: "PR".to_owned(),
-                isp: String::new(),
-                blocklist_names: String::new(),
+                ..test_log(base)
             },
             NewConnectionLog {
-                replace_domain: false,
-                is_close: false,
-                conn_pid: 0,
-                conn_id: 0,
-                timestamp: base,
-                app_id: 1,
-                app_path: String::new(),
-                protocol: "TCP".to_owned(),
-                src_ip: "10.0.0.1".to_owned(),
                 src_port: 12_347,
                 dst_ip: "203.0.113.1".to_owned(),
-                dst_port: 443,
                 dst_domain: "nl.example".to_owned(),
                 bytes_sent: 256,
                 bytes_received: 128,
-                action_taken: "ALLOWED".to_owned(),
-                last_seen: base,
                 country_code: "NL".to_owned(),
-                isp: String::new(),
-                blocklist_names: String::new(),
+                ..test_log(base)
             },
         ])
         .expect("insert logs");
@@ -1807,22 +1642,16 @@ fn connection_log_query_filters_by_country_code() {
     assert_eq!(nl_only.logs[0].country_code, "NL");
 
     // Host matches the domain case-insensitively, or the exact IP.
-    let by_domain = store
-        .query_connection_logs(&ConnectionLogQuery {
-            host: Some("Other.Example".to_owned()),
-            ..ConnectionLogQuery::default()
-        })
-        .expect("host filter");
-    assert_eq!(by_domain.total_count, 1);
-    assert_eq!(by_domain.logs[0].country_code, "PR");
-
-    let by_ip = store
-        .query_connection_logs(&ConnectionLogQuery {
-            host: Some("203.0.113.1".to_owned()),
-            ..ConnectionLogQuery::default()
-        })
-        .expect("ip filter");
-    assert_eq!(by_ip.total_count, 1);
+    for (host, country) in [("Other.Example", "PR"), ("203.0.113.1", "NL")] {
+        let result = store
+            .query_connection_logs(&ConnectionLogQuery {
+                host: Some(host.to_owned()),
+                ..ConnectionLogQuery::default()
+            })
+            .expect("host filter");
+        assert_eq!(result.total_count, 1, "{host}");
+        assert_eq!(result.logs[0].country_code, country, "{host}");
+    }
 
     // Filters stack: port 443 and the US group together.
     let stacked = store
@@ -1848,26 +1677,12 @@ fn country_statistics_include_entire_history_and_normalize_codes() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
     let make_log = |country: &str, last_seen| NewConnectionLog {
-        replace_domain: false,
-        is_close: false,
-        conn_pid: 0,
-        conn_id: 0,
-        timestamp: base,
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.1".to_owned(),
         src_port: 12_345,
-        dst_ip: "93.184.216.34".to_owned(),
-        dst_port: 443,
-        dst_domain: "example.com".to_owned(),
         bytes_sent: 0,
         bytes_received: 0,
-        action_taken: "ALLOWED".to_owned(),
         last_seen,
         country_code: country.to_owned(),
-        isp: String::new(),
-        blocklist_names: String::new(),
+        ..test_log(base)
     };
     let mut logs: Vec<_> = [
         "IN", " us ", "DE", "GB", "FR", "CA", "AU", "JP", "", "  ", "OTHER", "-", "—",
@@ -1914,26 +1729,12 @@ fn partially_specified_time_windows_filter_returned_rows() {
     let base = datetime!(2026-02-01 10:00:00 UTC);
 
     let log = |dst_port: i32, timestamp, last_seen| NewConnectionLog {
-        replace_domain: false,
-        is_close: false,
-        conn_pid: 0,
-        conn_id: 0,
-        timestamp,
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.1".to_owned(),
-        src_port: 12345,
-        dst_ip: "93.184.216.34".to_owned(),
         dst_port,
         dst_domain: format!("host-{dst_port}"),
         bytes_sent: 10,
         bytes_received: 10,
-        action_taken: "ALLOWED".to_owned(),
         last_seen,
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
+        ..test_log(timestamp)
     };
     // "flow-started-early" began before any window but was last seen
     // during the late one, so a start-only window must still match it
@@ -2024,26 +1825,11 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
     let base = datetime!(2026-02-01 10:00:00 UTC);
 
     let first = NewConnectionLog {
-        replace_domain: false,
-        is_close: false,
-        timestamp: base,
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.1".to_owned(),
-        src_port: 12345,
-        dst_ip: "93.184.216.34".to_owned(),
-        dst_port: 443,
-        dst_domain: "example.com".to_owned(),
-        bytes_sent: 1024,
-        bytes_received: 4096,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: base,
         country_code: "US".to_owned(),
         isp: "Example ISP".to_owned(),
-        blocklist_names: String::new(),
         conn_id: 11,
         conn_pid: 7100,
+        ..test_log(base)
     };
     let second = NewConnectionLog {
         is_close: false,
@@ -2123,7 +1909,7 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
     assert_eq!(by_conn, vec![(11, 1537, 4354), (12, 7, 9)]);
 }
 
-fn close_test_log(base: OffsetDateTime) -> NewConnectionLog {
+fn test_log(base: OffsetDateTime) -> NewConnectionLog {
     NewConnectionLog {
         replace_domain: false,
         timestamp: base,
@@ -2142,9 +1928,17 @@ fn close_test_log(base: OffsetDateTime) -> NewConnectionLog {
         country_code: String::new(),
         isp: String::new(),
         blocklist_names: String::new(),
+        conn_id: 0,
+        conn_pid: 0,
+        is_close: false,
+    }
+}
+
+fn close_test_log(base: OffsetDateTime) -> NewConnectionLog {
+    NewConnectionLog {
         conn_id: 11,
         conn_pid: 7100,
-        is_close: false,
+        ..test_log(base)
     }
 }
 
@@ -2309,26 +2103,9 @@ fn relaunched_session_id_does_not_adopt_the_old_row() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
     let first = NewConnectionLog {
-        replace_domain: false,
-        is_close: false,
-        timestamp: base,
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.1".to_owned(),
-        src_port: 12345,
-        dst_ip: "93.184.216.34".to_owned(),
-        dst_port: 443,
-        dst_domain: "example.com".to_owned(),
-        bytes_sent: 1024,
-        bytes_received: 4096,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: base,
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
         conn_id: 11,
         conn_pid: 7100,
+        ..test_log(base)
     };
     store
         .insert_connection_logs(std::slice::from_ref(&first))
@@ -2735,26 +2512,13 @@ fn late_attribution_moves_unknown_connection_row() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
     let unknown = NewConnectionLog {
-        replace_domain: false,
-        is_close: false,
-        timestamp: base,
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.1".to_owned(),
         src_port: 12_345,
-        dst_ip: "93.184.216.34".to_owned(),
-        dst_port: 443,
-        dst_domain: "example.com".to_owned(),
-        bytes_sent: 1024,
-        bytes_received: 4096,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: base,
         country_code: "US".to_owned(),
         isp: "Example ISP".to_owned(),
         blocklist_names: "hagezi_light".to_owned(),
         conn_id: 5,
         conn_pid: 7100,
+        ..test_log(base)
     };
     store
         .insert_connection_logs(std::slice::from_ref(&unknown))
@@ -2889,26 +2653,12 @@ fn late_attribution_repoints_only_the_matching_connection() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
     let unknown = NewConnectionLog {
-        replace_domain: false,
-        is_close: false,
-        timestamp: base,
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.1".to_owned(),
         src_port: 12_345,
-        dst_ip: "93.184.216.34".to_owned(),
-        dst_port: 443,
         dst_domain: String::new(),
-        bytes_sent: 1024,
-        bytes_received: 4096,
-        action_taken: "ALLOWED".to_owned(),
-        last_seen: base,
-        country_code: String::new(),
-        isp: String::new(),
         blocklist_names: "hagezi_light".to_owned(),
         conn_id: 5,
         conn_pid: 7100,
+        ..test_log(base)
     };
     let resolved = NewConnectionLog {
         is_close: false,
@@ -3798,28 +3548,17 @@ fn open_with_keystore_resolves_key() {
 
 fn sample_log(index: usize) -> NewConnectionLog {
     NewConnectionLog {
-        replace_domain: false,
-        is_close: false,
-        conn_pid: 0,
         // Stable identity triples across batches: re-running the same
         // batch must accumulate onto the same rows.
         conn_id: i64::try_from(index % 250).unwrap_or(0) + 1,
-        timestamp: datetime!(2026-01-01 00:00:00 UTC),
-        app_id: 1,
-        app_path: String::new(),
-        protocol: "TCP".to_owned(),
         src_ip: "10.0.0.2".to_owned(),
         src_port: 40_000,
         dst_ip: format!("203.0.113.{}", index % 250),
-        dst_port: 443,
         dst_domain: String::new(),
         bytes_sent: 10,
         bytes_received: 20,
-        action_taken: "ALLOWED".to_owned(),
         last_seen: datetime!(2026-01-01 00:00:01 UTC),
-        country_code: String::new(),
-        isp: String::new(),
-        blocklist_names: String::new(),
+        ..test_log(datetime!(2026-01-01 00:00:00 UTC))
     }
 }
 
@@ -3917,26 +3656,11 @@ fn activity_buckets_accumulate_and_purge_with_retention() {
     let bucket_start = activity_bucket_start(bucket_time);
     store
         .insert_connection_logs(&[NewConnectionLog {
-            replace_domain: false,
-            is_close: false,
-            conn_pid: 0,
-            conn_id: 0,
-            timestamp: bucket_time,
-            app_id: 1,
-            app_path: String::new(),
-            protocol: "TCP".to_owned(),
             src_ip: "10.0.0.2".to_owned(),
             src_port: 4444,
-            dst_ip: "93.184.216.34".to_owned(),
-            dst_port: 443,
-            dst_domain: "example.com".to_owned(),
             bytes_sent: 5,
             bytes_received: 7,
-            action_taken: "ALLOWED".to_owned(),
-            last_seen: bucket_time,
-            country_code: String::new(),
-            isp: String::new(),
-            blocklist_names: String::new(),
+            ..test_log(bucket_time)
         }])
         .expect("insert log");
 

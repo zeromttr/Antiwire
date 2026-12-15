@@ -26,3 +26,6 @@ pub use ct::{CertificateName, CertificateSearch, CertificateSearchResult};
 pub use error::Error;
 pub use lookup::Lookup;
 pub use record::{DsRecord, NameserverAddresses, Registration, Source};
+
+#[cfg(feature = "test-support")]
+pub mod test_support;

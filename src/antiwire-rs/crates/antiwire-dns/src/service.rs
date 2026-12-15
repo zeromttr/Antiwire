@@ -779,12 +779,7 @@ mod tests {
         )
     }
 
-    fn edns_with(dnssec_ok: bool, max_payload: u16) -> Edns {
-        let mut edns = Edns::new();
-        edns.set_dnssec_ok(dnssec_ok);
-        edns.set_max_payload(max_payload);
-        edns
-    }
+    use crate::test_support::edns_with;
 
     async fn wait_for(flag: &AtomicBool) {
         tokio::time::timeout(Duration::from_secs(1), async {

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use antiwire_tuning::{DNS_AI_DECISION_CACHE_CAP, DNS_AI_DECISION_CACHE_TTL};
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension};
 use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
@@ -44,24 +44,16 @@ fn optional_time(value: Option<String>) -> rusqlite::Result<Option<OffsetDateTim
         .transpose()
 }
 
-fn map_domain_lookup(row: &Row<'_>) -> rusqlite::Result<DomainLookup> {
-    Ok(DomainLookup {
-        domain: row.get(0)?,
-        source: row.get(1)?,
-        registrar: row.get(2)?,
-        registrar_id: row.get(3)?,
-        statuses: split_list(&row.get::<_, String>(4)?),
-        nameservers: split_list(&row.get::<_, String>(5)?),
-        registered_at: optional_time(row.get(6)?)?,
-        expires_at: optional_time(row.get(7)?)?,
-        registry_updated_at: optional_time(row.get(8)?)?,
-        registrant_name: row.get(9)?,
-        registrant_organization: row.get(10)?,
-        redacted: row.get(11)?,
-        dnssec: row.get(12)?,
-        fetched_at: optional_time(Some(row.get(13)?))?.expect("fetched_at"),
-    })
-}
+row_mapper!(map_domain_lookup(row) -> DomainLookup {
+    domain: 0, source: 1, registrar: 2, registrar_id: 3,
+    statuses: (split_list(&row.get::<_, String>(4)?)),
+    nameservers: (split_list(&row.get::<_, String>(5)?)),
+    registered_at: (optional_time(row.get(6)?)?),
+    expires_at: (optional_time(row.get(7)?)?),
+    registry_updated_at: (optional_time(row.get(8)?)?),
+    registrant_name: 9, registrant_organization: 10, redacted: 11, dnssec: 12,
+    fetched_at: (optional_time(Some(row.get(13)?))?.expect("fetched_at")),
+});
 
 /// The `domain_decisions` columns in the order [`map_domain_decision`] reads
 /// them and [`write_decision`] binds them.
@@ -839,91 +831,35 @@ fn canonical_top_category(category: String) -> String {
     }
 }
 
-fn map_domain_decision(row: &Row) -> std::result::Result<DomainDecision, rusqlite::Error> {
-    Ok(DomainDecision {
-        domain: row.get(0)?,
-        model: row.get(1)?,
-        rating_advertising: row.get(2)?,
-        rating_tracking: row.get(3)?,
-        rating_telemetry: row.get(4)?,
-        rating_analytics: row.get(5)?,
-        rating_malicious: row.get(6)?,
-        rating_fraud: row.get(7)?,
-        rating_cryptomining: row.get(8)?,
-        rating_tunnel: row.get(9)?,
-        verdict: row.get(10)?,
-        top_category: canonical_top_category(row.get(11)?),
-        top_score: row.get(12)?,
-        scan_tier: normalize_scan_tier(&row.get::<_, String>(13)?),
-        first_seen: get_timestamp(row, 14)?,
-        updated_at: get_timestamp(row, 15)?,
-        rating_newly_registered: row.get(16)?,
-        rating_registry_hold: row.get(17)?,
-        rating_hidden_registrant: row.get(18)?,
-        rating_abusive_registrar: row.get(19)?,
-    })
-}
+row_mapper!(map_domain_decision(row) -> DomainDecision {
+    domain: 0, model: 1, rating_advertising: 2, rating_tracking: 3, rating_telemetry: 4,
+    rating_analytics: 5, rating_malicious: 6, rating_fraud: 7, rating_cryptomining: 8,
+    rating_tunnel: 9, verdict: 10,
+    top_category: (canonical_top_category(row.get(11)?)),
+    top_score: 12,
+    scan_tier: (normalize_scan_tier(&row.get::<_, String>(13)?)),
+    first_seen: (get_timestamp(row, 14)?),
+    updated_at: (get_timestamp(row, 15)?),
+    rating_newly_registered: 16, rating_registry_hold: 17, rating_hidden_registrant: 18,
+    rating_abusive_registrar: 19,
+});
 
 #[cfg(test)]
 mod cache_tests {
     use super::*;
     use crate::Store;
+    use crate::test_support::{test_decision, test_lookup};
     use std::time::{Duration, Instant};
     use time::OffsetDateTime;
-
-    fn decision(domain: &str, score: f64) -> DomainDecision {
-        let now = OffsetDateTime::now_utc();
-        DomainDecision {
-            domain: domain.to_owned(),
-            model: "test".to_owned(),
-            rating_advertising: 0.0,
-            rating_tracking: 0.0,
-            rating_telemetry: 0.0,
-            rating_analytics: 0.0,
-            rating_malicious: score,
-            rating_fraud: 0.0,
-            rating_cryptomining: 0.0,
-            rating_tunnel: 0.0,
-            verdict: "block".to_owned(),
-            top_category: "malicious".to_owned(),
-            top_score: score,
-            rating_newly_registered: 0.0,
-            rating_registry_hold: 0.0,
-            rating_hidden_registrant: 0.0,
-            rating_abusive_registrar: 0.0,
-            scan_tier: "basic".to_owned(),
-            first_seen: now,
-            updated_at: now,
-        }
-    }
-
-    fn lookup(domain: &str) -> DomainLookup {
-        DomainLookup {
-            domain: domain.to_owned(),
-            source: "rdap".to_owned(),
-            registrar: None,
-            registrar_id: None,
-            statuses: Vec::new(),
-            nameservers: Vec::new(),
-            registered_at: None,
-            expires_at: None,
-            registry_updated_at: None,
-            registrant_name: None,
-            registrant_organization: None,
-            redacted: false,
-            dnssec: None,
-            fetched_at: OffsetDateTime::now_utc(),
-        }
-    }
 
     #[test]
     fn a_late_lookup_cannot_restore_a_deleted_domain_but_a_new_lookup_can() {
         let store = Store::open(":memory:").unwrap();
         for has_decision in [false, true] {
-            let row = lookup("Example.COM.");
+            let row = test_lookup("Example.COM.");
             if has_decision {
                 store
-                    .upsert_domain_decision(&decision("example.com", 0.9))
+                    .upsert_domain_decision(&test_decision("example.com", 0.9))
                     .unwrap();
             }
             let started =
@@ -959,9 +895,9 @@ mod cache_tests {
         assert!(
             store
                 .save_advanced_check(
-                    &decision("sub.example.com", 0.9),
+                    &test_decision("sub.example.com", 0.9),
                     started,
-                    Some(&lookup("Example.COM."))
+                    Some(&test_lookup("Example.COM."))
                 )
                 .unwrap()
         );
@@ -977,9 +913,9 @@ mod cache_tests {
         assert!(
             store
                 .save_advanced_check(
-                    &decision("sub.example.com", 0.9),
+                    &test_decision("sub.example.com", 0.9),
                     DeletionFence::now(),
-                    Some(&lookup("example.com"))
+                    Some(&test_lookup("example.com"))
                 )
                 .unwrap()
         );
@@ -994,9 +930,9 @@ mod cache_tests {
         assert!(
             !store
                 .save_advanced_check(
-                    &decision("sub.example.com", 0.9),
+                    &test_decision("sub.example.com", 0.9),
                     started,
-                    Some(&lookup("example.com"))
+                    Some(&test_lookup("example.com"))
                 )
                 .unwrap()
         );
@@ -1013,11 +949,11 @@ mod cache_tests {
     fn failed_lookup_deletion_preserves_the_decision_and_cache() {
         let store = Store::open(":memory:").unwrap();
         store
-            .upsert_domain_decision(&decision("example.com", 0.9))
+            .upsert_domain_decision(&test_decision("example.com", 0.9))
             .unwrap();
         store.db.execute_batch("CREATE TRIGGER reject_lookup_delete BEFORE DELETE ON domain_lookups BEGIN SELECT RAISE(ABORT, 'test failure'); END;").unwrap();
         store
-            .upsert_domain_lookup(&lookup("example.com"), DeletionFence::now())
+            .upsert_domain_lookup(&test_lookup("example.com"), DeletionFence::now())
             .unwrap();
         assert!(store.delete_domain_decision("example.com").is_err());
         assert!(store.cached_domain_decision("example.com").is_some());
@@ -1031,7 +967,7 @@ mod cache_tests {
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
         let started = DeletionFence(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
         store
-            .upsert_domain_decision(&decision("ads.example", 0.9))
+            .upsert_domain_decision(&test_decision("ads.example", 0.9))
             .unwrap();
         assert!(
             store
@@ -1040,7 +976,7 @@ mod cache_tests {
                 .is_some()
         );
 
-        let stale = decision("ads.example", 0.9);
+        let stale = test_decision("ads.example", 0.9);
         assert!(
             !store
                 .insert_domain_decision_if_absent(&stale, started)
@@ -1068,9 +1004,9 @@ mod cache_tests {
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
         let started = DeletionFence::now();
         store
-            .upsert_domain_decision(&decision("ads.example", 0.2))
+            .upsert_domain_decision(&test_decision("ads.example", 0.2))
             .unwrap();
-        let mut newer_score = decision("ads.example", 0.9);
+        let mut newer_score = test_decision("ads.example", 0.9);
         newer_score.verdict = "block".to_owned();
         assert!(
             !store
@@ -1089,31 +1025,19 @@ mod cache_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
         store
-            .upsert_domain_decision(&decision("ads.example", 0.2))
+            .upsert_domain_decision(&test_decision("ads.example", 0.2))
             .unwrap();
         store
             .db
             .execute("DROP TABLE domain_lookups", rusqlite::params![])
             .unwrap();
-        let mut advanced = decision("ads.example", 0.9);
+        let mut advanced = test_decision("ads.example", 0.9);
         advanced.scan_tier = "advanced".to_owned();
         advanced.verdict = "block".to_owned();
         let now = OffsetDateTime::now_utc();
         let lookup = DomainLookup {
-            domain: "ads.example".to_owned(),
-            source: "rdap".to_owned(),
-            registrar: None,
-            registrar_id: None,
-            statuses: Vec::new(),
-            nameservers: Vec::new(),
-            registered_at: None,
-            expires_at: None,
-            registry_updated_at: None,
-            registrant_name: None,
-            registrant_organization: None,
-            redacted: false,
-            dnssec: None,
             fetched_at: now,
+            ..test_lookup("ads.example")
         };
         assert!(
             store
@@ -1138,23 +1062,13 @@ mod cache_tests {
     fn an_advanced_check_writes_a_lookup_row_only_when_given_one() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
-        let mut advanced = decision("example.com", 0.0);
+        let mut advanced = test_decision("example.com", 0.0);
         advanced.scan_tier = "advanced".to_owned();
         let lookup = DomainLookup {
-            domain: "example.com".to_owned(),
-            source: "rdap".to_owned(),
             registrar: Some("Reserved".to_owned()),
             registrar_id: Some("376".to_owned()),
-            statuses: Vec::new(),
-            nameservers: Vec::new(),
-            registered_at: None,
-            expires_at: None,
-            registry_updated_at: None,
-            registrant_name: None,
-            registrant_organization: None,
-            redacted: false,
             dnssec: Some(true),
-            fetched_at: OffsetDateTime::now_utc(),
+            ..test_lookup("example.com")
         };
 
         assert!(
@@ -1201,12 +1115,12 @@ mod cache_tests {
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
         assert!(store.cached_domain_decision("Example.COM.").is_none());
         store
-            .upsert_domain_decision(&decision("Example.COM.", 0.8))
+            .upsert_domain_decision(&test_decision("Example.COM.", 0.8))
             .unwrap();
         let first = store.cached_domain_decision("example.com").unwrap();
         assert!((first.rating_malicious - 0.8).abs() < f64::EPSILON);
         store
-            .upsert_domain_decision(&decision("example.com", 0.2))
+            .upsert_domain_decision(&test_decision("example.com", 0.2))
             .unwrap();
         let updated = store.cached_domain_decision("EXAMPLE.com.").unwrap();
         assert!((updated.rating_malicious - 0.2).abs() < f64::EPSILON);
@@ -1236,7 +1150,7 @@ mod cache_tests {
         assert!(store.cached_domain_decision("new.example").is_none());
 
         store
-            .upsert_domain_decision(&decision("new.example", 0.4))
+            .upsert_domain_decision(&test_decision("new.example", 0.4))
             .unwrap();
         assert!(store.cached_domain_decision("new.example").is_some());
         assert!(matches!(
@@ -1293,7 +1207,7 @@ mod cache_tests {
 
         absent("upsert.example");
         store
-            .upsert_domain_decision(&decision("upsert.example", 0.4))
+            .upsert_domain_decision(&test_decision("upsert.example", 0.4))
             .unwrap();
         saved("upsert.example");
 
@@ -1301,7 +1215,7 @@ mod cache_tests {
         assert!(
             store
                 .insert_domain_decision_if_absent(
-                    &decision("insert.example", 0.4),
+                    &test_decision("insert.example", 0.4),
                     DeletionFence::now()
                 )
                 .unwrap()
@@ -1312,7 +1226,7 @@ mod cache_tests {
         assert!(
             store
                 .save_advanced_check(
-                    &decision("advanced.example", 0.4),
+                    &test_decision("advanced.example", 0.4),
                     DeletionFence::now(),
                     None
                 )
@@ -1326,7 +1240,7 @@ mod cache_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
         store
-            .upsert_domain_decision(&decision("gone.example", 0.4))
+            .upsert_domain_decision(&test_decision("gone.example", 0.4))
             .unwrap();
         store.delete_domain_decision("gone.example").unwrap();
         assert_eq!(
@@ -1355,7 +1269,7 @@ mod cache_tests {
         assert!(first.get_domain_decision("late.example").unwrap().is_none());
         Store::open(&path)
             .unwrap()
-            .upsert_domain_decision(&decision("late.example", 0.8))
+            .upsert_domain_decision(&test_decision("late.example", 0.8))
             .unwrap();
         assert_eq!(
             first.resident_domain_decision("late.example").decision,
@@ -1382,7 +1296,7 @@ mod cache_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
         store
-            .upsert_domain_decision(&decision("saved.example", 0.4))
+            .upsert_domain_decision(&test_decision("saved.example", 0.4))
             .unwrap();
         assert!(
             store
@@ -1417,16 +1331,16 @@ mod cache_tests {
         let path = dir.path().join("decisions.db");
         let first = Store::open(&path).unwrap();
         first
-            .upsert_domain_decision(&decision("changed.example", 0.8))
+            .upsert_domain_decision(&test_decision("changed.example", 0.8))
             .unwrap();
         assert!(first.get_domain_decision("new.example").unwrap().is_none());
         // Another process changes one decision and saves the other.
         let second = Store::open(&path).unwrap();
         second
-            .upsert_domain_decision(&decision("changed.example", 0.2))
+            .upsert_domain_decision(&test_decision("changed.example", 0.2))
             .unwrap();
         second
-            .upsert_domain_decision(&decision("new.example", 0.6))
+            .upsert_domain_decision(&test_decision("new.example", 0.6))
             .unwrap();
         for domain in ["changed.example", "new.example"] {
             first.age_resident_decision(domain, ttl.saturating_sub(Duration::from_secs(1)));
@@ -1461,7 +1375,7 @@ mod cache_tests {
     #[test]
     fn clearing_residents_preserves_deletion_guards() {
         let cache = DecisionCache::new();
-        cache.insert(decision("saved.example", 0.5));
+        cache.insert(test_decision("saved.example", 0.5));
         cache.insert_not_saved("absent.example");
         cache.mark_deleted("deleted.example");
         cache.clear();
@@ -1473,7 +1387,7 @@ mod cache_tests {
     #[test]
     fn never_classified_names_do_not_evict_saved_decisions() {
         let cache = DecisionCache::new();
-        cache.insert(decision("kept.example", 0.5));
+        cache.insert(test_decision("kept.example", 0.5));
         for index in 0..=DNS_AI_DECISION_CACHE_CAP {
             cache.insert_not_saved(&format!("absent-{index}.example"));
         }
@@ -1496,11 +1410,11 @@ mod cache_tests {
         let path = dir.path().join("decisions.db");
         let first = Store::open(&path).unwrap();
         first
-            .upsert_domain_decision(&decision("shared.example", 0.8))
+            .upsert_domain_decision(&test_decision("shared.example", 0.8))
             .unwrap();
         let second = Store::open(&path).unwrap();
         second
-            .upsert_domain_decision(&decision("shared.example", 0.2))
+            .upsert_domain_decision(&test_decision("shared.example", 0.2))
             .unwrap();
         assert!(
             (first
@@ -1529,7 +1443,7 @@ mod cache_tests {
     fn cache_evicts_least_recently_used_decision() {
         let cache = DecisionCache::new();
         for index in 0..DNS_AI_DECISION_CACHE_CAP {
-            cache.insert(decision(&format!("domain-{index}.example"), 0.5));
+            cache.insert(test_decision(&format!("domain-{index}.example"), 0.5));
         }
         cache.saved.run_pending_tasks();
         assert!(
@@ -1540,7 +1454,7 @@ mod cache_tests {
                 .is_some()
         );
         cache.saved.run_pending_tasks();
-        cache.insert(decision("extra.example", 0.5));
+        cache.insert(test_decision("extra.example", 0.5));
         cache.saved.run_pending_tasks();
         assert!(
             cache
@@ -1563,32 +1477,18 @@ mod cache_tests {
 mod page_tests {
     use super::*;
     use crate::Store;
+    use crate::test_support::{test_decision, test_lookup};
     use time::OffsetDateTime;
 
     fn saved(store: &Store, domain: &str, verdict: &str, updated_unix: i64) {
         let updated_at = OffsetDateTime::from_unix_timestamp(updated_unix).unwrap();
         store
             .upsert_domain_decision(&DomainDecision {
-                domain: domain.to_owned(),
-                model: "test".to_owned(),
-                rating_advertising: 0.0,
-                rating_tracking: 0.0,
-                rating_telemetry: 0.0,
-                rating_analytics: 0.0,
-                rating_malicious: 0.9,
-                rating_fraud: 0.0,
-                rating_cryptomining: 0.0,
-                rating_tunnel: 0.0,
                 verdict: verdict.to_owned(),
                 top_category: if verdict.is_empty() { "" } else { "malicious" }.to_owned(),
-                top_score: 0.9,
-                rating_newly_registered: 0.0,
-                rating_registry_hold: 0.0,
-                rating_hidden_registrant: 0.0,
-                rating_abusive_registrar: 0.0,
-                scan_tier: "basic".to_owned(),
                 first_seen: updated_at,
                 updated_at,
+                ..test_decision(domain, 0.9)
             })
             .unwrap();
     }
@@ -1752,26 +1652,13 @@ mod page_tests {
         let updated_at = OffsetDateTime::from_unix_timestamp(1_700_000_400).unwrap();
         store
             .upsert_domain_decision(&DomainDecision {
-                domain: "lookalike.example".to_owned(),
-                model: "test".to_owned(),
-                rating_advertising: 0.0,
-                rating_tracking: 0.0,
-                rating_telemetry: 0.0,
-                rating_analytics: 0.0,
-                rating_malicious: 0.0,
                 rating_fraud: 0.91,
-                rating_cryptomining: 0.0,
-                rating_tunnel: 0.0,
                 verdict: "record".to_owned(),
                 top_category: "security_fraud".to_owned(),
                 top_score: 0.91,
-                rating_newly_registered: 0.0,
-                rating_registry_hold: 0.0,
-                rating_hidden_registrant: 0.0,
-                rating_abusive_registrar: 0.0,
-                scan_tier: "basic".to_owned(),
                 first_seen: updated_at,
                 updated_at,
+                ..test_decision("lookalike.example", 0.0)
             })
             .unwrap();
 
@@ -1826,42 +1713,27 @@ mod page_tests {
         let fetched = OffsetDateTime::UNIX_EPOCH;
         store
             .upsert_domain_lookup(
-                &crate::DomainLookup {
-                    domain: "Example.COM.".to_owned(),
-                    source: "rdap".to_owned(),
+                &DomainLookup {
                     registrar: Some("Reserved".to_owned()),
                     registrar_id: Some("376".to_owned()),
                     statuses: vec!["ok".to_owned()],
                     nameservers: vec!["ns.example".to_owned()],
                     registered_at: Some(fetched),
-                    expires_at: None,
-                    registry_updated_at: None,
-                    registrant_name: None,
                     registrant_organization: Some("IANA".to_owned()),
-                    redacted: false,
                     dnssec: Some(true),
                     fetched_at: fetched,
+                    ..test_lookup("Example.COM.")
                 },
                 DeletionFence::now(),
             )
             .unwrap();
         store
             .upsert_domain_lookup(
-                &crate::DomainLookup {
-                    domain: "example.com".to_owned(),
+                &DomainLookup {
                     source: "whois".to_owned(),
-                    registrar: None,
-                    registrar_id: None,
-                    statuses: Vec::new(),
-                    nameservers: Vec::new(),
-                    registered_at: None,
-                    expires_at: None,
-                    registry_updated_at: None,
-                    registrant_name: None,
-                    registrant_organization: None,
                     redacted: true,
-                    dnssec: None,
                     fetched_at: fetched,
+                    ..test_lookup("example.com")
                 },
                 DeletionFence::now(),
             )
@@ -1872,21 +1744,9 @@ mod page_tests {
         assert!(store.delete_domain_decision("missing.example").is_ok());
         store
             .upsert_domain_lookup(
-                &crate::DomainLookup {
-                    domain: "missing.example".to_owned(),
-                    source: "rdap".to_owned(),
-                    registrar: None,
-                    registrar_id: None,
-                    statuses: Vec::new(),
-                    nameservers: Vec::new(),
-                    registered_at: None,
-                    expires_at: None,
-                    registry_updated_at: None,
-                    registrant_name: None,
-                    registrant_organization: None,
-                    redacted: false,
-                    dnssec: None,
+                &DomainLookup {
                     fetched_at: fetched,
+                    ..test_lookup("missing.example")
                 },
                 DeletionFence::now(),
             )
