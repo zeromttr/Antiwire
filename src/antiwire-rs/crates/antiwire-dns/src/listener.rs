@@ -595,16 +595,30 @@ mod tests {
     async fn tcp_listener_rebinds_while_a_closed_connection_is_in_time_wait() {
         use tokio::io::AsyncReadExt;
 
-        let listener = bind_tcp_listener_at("127.0.0.1:0".parse().expect("addr")).expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        let (server_side, _) = listener.accept().await.expect("accept");
-        drop(server_side);
-        let mut byte = [0u8; 1];
-        assert_eq!(client.read(&mut byte).await.expect("eof"), 0);
-        drop(client);
-        drop(listener);
-        bind_tcp_listener_at(addr).expect("rebind with a connection in TIME_WAIT");
+        for attempt in 0..5 {
+            let listener =
+                bind_tcp_listener_at("127.0.0.1:0".parse().expect("addr")).expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let (server_side, _) = listener.accept().await.expect("accept");
+            drop(server_side);
+            let mut byte = [0u8; 1];
+            assert_eq!(client.read(&mut byte).await.expect("eof"), 0);
+            drop(client);
+            drop(listener);
+            match bind_tcp_listener_at(addr) {
+                Ok(_) => return,
+                Err(error)
+                    if attempt < 4
+                        && error.kind() == std::io::ErrorKind::AddrInUse
+                        && tokio::net::TcpStream::connect(addr).await.is_ok() =>
+                {
+                    // Another parallel test bound the same ephemeral port in the
+                    // window after `drop(listener)`. Retry on a fresh port.
+                }
+                Err(error) => panic!("rebind with a connection in TIME_WAIT: {error:?}"),
+            }
+        }
     }
 
     fn test_stub() -> Arc<QueryEngine<AllowAll>> {
