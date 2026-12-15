@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 import { api } from '#lib/api/daemon.ts';
 import type { Rule, Stats } from '#lib/types/index.ts';
-import { DaemonStore } from './daemon.ts';
+import { ACTIVITY_REFRESH_MS, DaemonStore } from './daemon.ts';
 
 const globals = globalThis as { window?: unknown };
 
@@ -174,5 +174,109 @@ describe('DaemonStore', () => {
     expect((api.getStats as unknown as { mock: { calls: unknown[] } }).mock.calls.length).toBe(
       calls,
     );
+  });
+
+  test('activity buckets reload automatically on the 30-second cadence', async () => {
+    let now = Date.now();
+    spies.push(spyOn(Date, 'now').mockImplementation(() => now));
+
+    const scheduled: Array<{ fn: () => void; delay: number }> = [];
+    const realSetTimeout = globalThis.setTimeout;
+    spies.push(
+      spyOn(globalThis, 'setTimeout').mockImplementation(((
+        fn: (...args: unknown[]) => void,
+        delay?: number,
+        ...args: unknown[]
+      ) => {
+        if (typeof delay === 'number' && delay > 5_000) {
+          scheduled.push({ fn: () => fn(...args), delay });
+          return scheduled.length as unknown as ReturnType<typeof setTimeout>;
+        }
+        return realSetTimeout(fn, delay, ...args);
+      }) as typeof setTimeout),
+    );
+
+    const freshBucket = {
+      bucketStart: Math.floor(now / 1000),
+      eventCount: 12,
+      bytesSent: 1024,
+      bytesReceived: 4096,
+      blockedCount: 1,
+    };
+    let fetchCount = 0;
+    stub('getActivityBuckets', async () => {
+      fetchCount += 1;
+      return fetchCount === 1 ? [] : [freshBucket];
+    });
+
+    await store.connect();
+    await settle();
+    expect(fetchCount).toBe(1);
+    expect(store.state.activityBuckets).toEqual([]);
+    const timer = scheduled.at(-1);
+    expect(timer?.delay).toBe(ACTIVITY_REFRESH_MS);
+
+    now += ACTIVITY_REFRESH_MS;
+    timer?.fn();
+    await settle();
+
+    expect(fetchCount).toBe(2);
+    expect(store.state.activityBuckets).toEqual([freshBucket]);
+    expect(store.state.activityWeekBuckets).toEqual([freshBucket]);
+    expect(scheduled.at(-1)?.delay).toBe(ACTIVITY_REFRESH_MS);
+  });
+
+  test('activity buckets catch up immediately when shown after 30+ seconds hidden', async () => {
+    let now = Date.now();
+    spies.push(spyOn(Date, 'now').mockImplementation(() => now));
+
+    const scheduledDelays: number[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    spies.push(
+      spyOn(globalThis, 'setTimeout').mockImplementation(((
+        fn: (...args: unknown[]) => void,
+        delay?: number,
+        ...args: unknown[]
+      ) => {
+        if (typeof delay === 'number' && delay > 5_000) {
+          scheduledDelays.push(delay);
+          return scheduledDelays.length as unknown as ReturnType<typeof setTimeout>;
+        }
+        return realSetTimeout(fn, delay, ...args);
+      }) as typeof setTimeout),
+    );
+
+    let fetchCount = 0;
+    const updatedBucket = {
+      bucketStart: Math.floor(now / 1000),
+      eventCount: 5,
+      bytesSent: 500,
+      bytesReceived: 1500,
+      blockedCount: 0,
+    };
+    stub('getActivityBuckets', async () => {
+      fetchCount += 1;
+      return fetchCount === 1 ? [] : [updatedBucket];
+    });
+
+    await store.connect();
+    await settle();
+    expect(fetchCount).toBe(1);
+
+    // Hidden for 10 seconds: showing again schedules only the remaining 20 seconds without refetching.
+    store.setWindowVisible(false);
+    now += 10_000;
+    store.setWindowVisible(true);
+    await settle();
+    expect(fetchCount).toBe(1);
+    expect(scheduledDelays.at(-1)).toBe(ACTIVITY_REFRESH_MS - 10_000);
+
+    // Hidden for 2 hours: showing again refetches immediately.
+    store.setWindowVisible(false);
+    now += 2 * 60 * 60 * 1000;
+    store.setWindowVisible(true);
+    await settle();
+    expect(fetchCount).toBe(2);
+    expect(store.state.activityBuckets).toEqual([updatedBucket]);
   });
 });

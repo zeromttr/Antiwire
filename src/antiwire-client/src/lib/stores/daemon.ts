@@ -20,7 +20,7 @@ import type {
   Toast,
 } from '#lib/types/index.ts';
 import { Reactive } from '#lib/state/reactive.ts';
-import { catchAsyncError, debugError, debugLog, isNative } from '#lib/utils/index.ts';
+import { debugError, debugLog, isNative } from '#lib/utils/index.ts';
 import { throughputChart } from './throughput-chart.ts';
 import { dashboardStatHistory } from './dashboard-stat-history.ts';
 import { seenSubdomainLookups } from './domain-lookups.ts';
@@ -93,6 +93,8 @@ const BACKGROUND_POLL_MS = 3000;
 /** Four weeks of 30-minute buckets: the heatmap shows one week, the records
  *  quick filters scrub back three more. Retention drops what it cannot keep. */
 const ACTIVITY_FETCH_DAYS = 28;
+/** Activity buckets aggregate 30-minute slots; refresh on a 30-second wall-clock cadence. */
+export const ACTIVITY_REFRESH_MS = 30 * 1000;
 
 const defaultStats: Stats = {
   bytesSent: 0,
@@ -198,6 +200,9 @@ export class DaemonStore extends Reactive {
   #backoffMs = 5000;
   #throughputTimer: ReturnType<typeof setTimeout> | null = null;
   #throughputPollInFlight = false;
+  #activityTimer: ReturnType<typeof setTimeout> | null = null;
+  #activityFetchInFlight = false;
+  #lastActivityFetchAt = 0;
   #refreshAllPromise: Promise<void> | null = null;
   #refreshAllQueued: Promise<void> | null = null;
   /**
@@ -212,7 +217,6 @@ export class DaemonStore extends Reactive {
   #historyEpoch = 0;
   /** Whether a socket count has been read on this connection. */
   #socketCountKnown = false;
-  #activityPollTick = 0;
   #windowVisible = true;
   #prevReceived = 0;
   #prevSent = 0;
@@ -251,6 +255,7 @@ export class DaemonStore extends Reactive {
       if (!this.#windowVisible || !this.#state.connected) return;
       this.#stopThroughputTimer();
       void this.#pollThroughput();
+      this.#syncActivityRefresh();
     });
   }
 
@@ -353,7 +358,8 @@ export class DaemonStore extends Reactive {
       this.#previousStatsAt = 0;
       dashboardStatHistory.reset();
       this.#recordsSummaryKey = null;
-      this.#activityPollTick = 0;
+      this.#stopActivityTimer();
+      this.#lastActivityFetchAt = 0;
       this.#activityWeekFetchId += 1;
       this.#activityWeekCache.clear();
       this.#patch({
@@ -378,6 +384,7 @@ export class DaemonStore extends Reactive {
         this.#patch({ downloadRate: 2600000, uploadRate: 340000 });
       }
       this.#startThroughputTimer();
+      this.#startActivityTimer();
     } catch (e) {
       this.#patch({ connected: false, error: e instanceof Error ? e.message : String(e) });
       this.#scheduleReconnect();
@@ -406,6 +413,69 @@ export class DaemonStore extends Reactive {
     this.#throughputTimer = null;
   }
 
+  #stopActivityTimer() {
+    if (this.#activityTimer) clearTimeout(this.#activityTimer);
+    this.#activityTimer = null;
+  }
+
+  /**
+   * Schedules the next activity bucket refresh for the remaining portion of
+   * `ACTIVITY_REFRESH_MS` since the last attempt. A hidden window pauses the
+   * timer and catches up when shown again (see `#syncActivityRefresh`).
+   */
+  #scheduleActivityRefresh() {
+    if (!this.#state.connected || this.#activityTimer || !this.#windowVisible) return;
+    const elapsed = this.#lastActivityFetchAt > 0 ? Date.now() - this.#lastActivityFetchAt : 0;
+    const delay = Math.max(0, ACTIVITY_REFRESH_MS - elapsed);
+    this.#activityTimer = setTimeout(() => {
+      this.#activityTimer = null;
+      void this.#refreshActivityBuckets();
+    }, delay);
+  }
+
+  #startActivityTimer() {
+    this.#stopActivityTimer();
+    this.#scheduleActivityRefresh();
+  }
+
+  /**
+   * Refreshes activity buckets immediately if at least `ACTIVITY_REFRESH_MS` has
+   * elapsed since the last attempt (e.g. after being hidden or asleep), otherwise
+   * ensures the refresh timer is scheduled for the remaining interval.
+   */
+  #syncActivityRefresh() {
+    if (!this.#state.connected || !this.#windowVisible) return;
+    if (
+      this.#lastActivityFetchAt === 0 ||
+      Date.now() - this.#lastActivityFetchAt >= ACTIVITY_REFRESH_MS
+    ) {
+      this.#stopActivityTimer();
+      void this.#refreshActivityBuckets();
+      return;
+    }
+    this.#scheduleActivityRefresh();
+  }
+
+  async #refreshActivityBuckets() {
+    if (!this.#state.connected || this.#activityFetchInFlight) return;
+    this.#activityFetchInFlight = true;
+    const session = this.#session;
+    const historyEpoch = this.#historyEpoch;
+    try {
+      const buckets = await api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS });
+      if (session !== this.#session || historyEpoch !== this.#historyEpoch) return;
+      this.#patch(this.#activityPatch(buckets));
+    } catch (error) {
+      debugError('daemon', 'refreshActivityBuckets:failed', error);
+    } finally {
+      if (session === this.#session) {
+        this.#lastActivityFetchAt = Date.now();
+      }
+      this.#activityFetchInFlight = false;
+      this.#scheduleActivityRefresh();
+    }
+  }
+
   /**
    * Schedules the next stats poll. A hidden window polls nothing: the main process reports
    * a lost connection itself (`daemon://stream-closed`, see `connectionLost`), and showing
@@ -428,6 +498,7 @@ export class DaemonStore extends Reactive {
     this.#session += 1;
     this.#patch({ connected: false });
     this.#stopThroughputTimer();
+    this.#stopActivityTimer();
     this.#scheduleReconnect();
   };
 
@@ -435,8 +506,12 @@ export class DaemonStore extends Reactive {
     if (this.#windowVisible === visible) return;
     this.#windowVisible = visible;
     this.#stopThroughputTimer();
+    this.#stopActivityTimer();
     if (!this.#state.connected) return;
-    if (visible) void this.#pollThroughput();
+    if (visible) {
+      void this.#pollThroughput();
+      this.#syncActivityRefresh();
+    }
   };
 
   async #pollThroughput() {
@@ -508,18 +583,6 @@ export class DaemonStore extends Reactive {
           dashboardStatHistory.record(this.#state.socketCount, blocked);
         }
         throughputChart.record(dl, ul);
-
-        this.#activityPollTick += 1;
-        if (this.#activityPollTick % 30 === 0) {
-          const historyEpoch = this.#historyEpoch;
-          void catchAsyncError(
-            api.getActivityBuckets({ days: ACTIVITY_FETCH_DAYS }).then((buckets) => {
-              if (session !== this.#session || historyEpoch !== this.#historyEpoch) return;
-              this.#patch(this.#activityPatch(buckets));
-            }),
-            (error) => debugError('daemon', 'pollThroughput:activity-failed', error),
-          );
-        }
       }
     } catch {
       if (session === this.#session) this.connectionLost();
@@ -636,12 +699,14 @@ export class DaemonStore extends Reactive {
       this.#patch(patch);
 
       if (activityResult.status === 'fulfilled' && historyCurrent) {
+        this.#lastActivityFetchAt = Date.now();
         if (this.#state.activityWeekStartSec == null) {
           this.#patch({
             activityWeekStartSec: activityWeekStartSecForOffset(Date.now(), 0),
           });
         }
         this.#patch(this.#activityPatch([...activityResult.value]));
+        this.#startActivityTimer();
       }
 
       if (
@@ -949,6 +1014,7 @@ export class DaemonStore extends Reactive {
    */
   readonly dispose = () => {
     this.#stopThroughputTimer();
+    this.#stopActivityTimer();
     this.#cancelReconnect();
     for (const timer of this.#toastTimers.values()) clearTimeout(timer);
     this.#toastTimers.clear();
