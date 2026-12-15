@@ -95,14 +95,67 @@ const AREAS = {
 
 export const AREA_NAMES = Object.keys(AREAS);
 
+/** Files whose version-only edits only need the version consistency check (`scripts`). */
+const VERSION_MANIFESTS = new Set([
+  `${RS}/Cargo.toml`,
+  `${RS}/Cargo.lock`,
+  `${CLIENT}/package.json`,
+]);
+
+/**
+ * True when a unified diff (with at least 1 line of context) only changes the product
+ * version in `Cargo.toml`, `package.json`, or in-workspace `antiwire-*` entries of
+ * `Cargo.lock`. Any other edit (dependencies, features, scripts, third-party lockfile
+ * versions) returns false so the full Rust/Bun suites still run.
+ */
+export function isVersionOnlyDiff(file, diffText) {
+  if (!VERSION_MANIFESTS.has(file) || !diffText) {
+    return false;
+  }
+  const diffLines = diffText.split(/\r?\n/u);
+  let sawMinus = false;
+  let sawPlus = false;
+  let prevContext = '';
+
+  for (const line of diffLines) {
+    if (line.startsWith('---') || line.startsWith('+++')) continue;
+    if (line.startsWith('@@')) {
+      prevContext = '';
+      continue;
+    }
+    if (line.startsWith(' ')) {
+      prevContext = line.slice(1);
+      continue;
+    }
+    if (!line.startsWith('-') && !line.startsWith('+')) continue;
+
+    if (line.startsWith('-')) sawMinus = true;
+    if (line.startsWith('+')) sawPlus = true;
+
+    if (file === `${RS}/Cargo.toml`) {
+      if (!/^[+-]version\s*=\s*"[^"]+"\s*$/u.test(line)) return false;
+    } else if (file === `${CLIENT}/package.json`) {
+      if (!/^[+-]\s*"version"\s*:\s*"[^"]+",?\s*$/u.test(line)) return false;
+    } else if (file === `${RS}/Cargo.lock`) {
+      if (!/^[+-]version = "[^"]+"\s*$/u.test(line)) return false;
+      if (!/^name = "antiwire-[a-z0-9-]+"\s*$/u.test(prevContext)) return false;
+    }
+  }
+  return sawMinus && sawPlus;
+}
+
 /** The set of areas the changed files touch. */
-export function changedAreas(files) {
+export function changedAreas(files, { isVersionOnly } = {}) {
   const areas = new Set();
   for (const file of files) {
     if (CI_FILES.includes(file)) {
       return new Set(AREA_NAMES);
     }
     if (isDoc(file)) {
+      continue;
+    }
+    if (VERSION_MANIFESTS.has(file) && isVersionOnly?.(file)) {
+      areas.add('scripts');
       continue;
     }
     for (const [name, matches] of Object.entries(AREAS)) {
@@ -340,39 +393,88 @@ const exists = (rev) => {
 };
 
 /**
- * The files this event changed, or null when every area should run (a dispatch with
- * scope=all, or history that cannot be compared). Needs a full clone, except on pull
- * requests, whose merge commit only needs its first parent.
+ * The git base rev this event compares HEAD against, or null when every area should run
+ * (a dispatch with scope=all, or history that cannot be compared).
  */
-export function changedFiles(env) {
+export function diffBase(env) {
   const event = env.EVENT_NAME;
-  // --no-renames lists both sides of a move, so moving a file out of an area still runs it.
-  const diff = (base) => lines(git('diff', '--name-only', '--no-renames', base, 'HEAD'));
-
   if (event === 'pull_request') {
     // actions/checkout checks out the merge commit; its first parent is the base branch.
-    return diff('HEAD^1');
+    return 'HEAD^1';
   }
   if (event === 'push') {
     const before = env.BEFORE ?? '';
     if (/^0*$/u.test(before) || !exists(before)) return null;
-    return diff(before);
+    return before;
   }
   if (event === 'schedule') {
-    const base = git('rev-list', '-1', '--first-parent', `--before=${scheduleWindow(env.SCHEDULE)}`, 'HEAD');
-    return base ? diff(base) : null;
+    const base = git(
+      'rev-list',
+      '-1',
+      '--first-parent',
+      `--before=${scheduleWindow(env.SCHEDULE)}`,
+      'HEAD',
+    );
+    return base || null;
   }
   // workflow_dispatch, including packages.yml calling this workflow.
   if (env.SCOPE !== 'changed') return null;
-  const base = git('merge-base', 'origin/main', 'HEAD');
-  return diff(base);
+  return git('merge-base', 'origin/main', 'HEAD');
+}
+
+/**
+ * The files this event changed, or null when every area should run (a dispatch with
+ * scope=all, or history that cannot be compared). Needs a full clone, except on pull
+ * requests, whose merge commit only needs its first parent.
+ *
+ * On a pull_request `synchronize`, if the newly pushed commits only touch files that
+ * map to no CI area (for example `AGENTS.md` or other docs), returns `[]` so CI does
+ * not re-run the entire PR's suites for a docs-only follow-up commit.
+ */
+export function changedFiles(env) {
+  // --no-renames lists both sides of a move, so moving a file out of an area still runs it.
+  const diff = (base, head = 'HEAD') =>
+    lines(git('diff', '--name-only', '--no-renames', base, head));
+
+  if (
+    env.EVENT_NAME === 'pull_request' &&
+    env.EVENT_ACTION === 'synchronize' &&
+    env.PR_BEFORE &&
+    !/^0*$/u.test(env.PR_BEFORE) &&
+    exists(env.PR_BEFORE) &&
+    exists('HEAD^2')
+  ) {
+    const delta = diff(env.PR_BEFORE, 'HEAD^2');
+    if (delta.length > 0 && changedAreas(delta).size === 0) {
+      return [];
+    }
+  }
+
+  const base = diffBase(env);
+  return base === null ? null : diff(base);
+}
+
+function isVersionOnlyFile(base, file) {
+  if (!base || !VERSION_MANIFESTS.has(file)) return false;
+  try {
+    const diffText = git('diff', '-U1', '--no-renames', base, 'HEAD', '--', file);
+    return isVersionOnlyDiff(file, diffText);
+  } catch {
+    return false;
+  }
 }
 
 function main(argv) {
   const filesFlag = argv.indexOf('--files');
   const env = process.env;
+  const base = filesFlag >= 0 ? null : diffBase(env);
   const files = filesFlag >= 0 ? argv.slice(filesFlag + 1) : changedFiles(env);
-  const areas = files === null ? new Set(AREA_NAMES) : changedAreas(files);
+  const areas =
+    files === null
+      ? new Set(AREA_NAMES)
+      : changedAreas(files, {
+          isVersionOnly: (file) => isVersionOnlyFile(base, file),
+        });
   const runners =
     filesFlag >= 0
       ? runnersFor({ event: 'pull_request' })

@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { AREA_NAMES, changedAreas, plan, runnersFor } from './ci-plan.mjs';
+import { AREA_NAMES, changedAreas, isVersionOnlyDiff, plan, runnersFor } from './ci-plan.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PR = runnersFor({ event: 'pull_request' });
@@ -287,5 +287,83 @@ describe('ci-plan runners', () => {
     const result = planFor(['.github/workflows/ci.yml'], ['windows']);
     const lld = Object.fromEntries(result.matrix.include.map((entry) => [entry.suite, entry.lld]));
     expect(lld).toEqual({ daemon: true, netmet: true, firew: true });
+  });
+});
+
+describe('ci-plan version-only detection', () => {
+  test('recognizes version-only edits in Cargo.toml, package.json, and workspace Cargo.lock', () => {
+    const cargoDiff = [
+      '--- a/src/antiwire-rs/Cargo.toml',
+      '+++ b/src/antiwire-rs/Cargo.toml',
+      '@@ -34,3 +34,3 @@',
+      ' [workspace.package]',
+      '-version = "0.1.2-beta.4"',
+      '+version = "0.1.2-beta.5"',
+      ' edition = "2024"',
+    ].join('\n');
+    expect(isVersionOnlyDiff('src/antiwire-rs/Cargo.toml', cargoDiff)).toBe(true);
+
+    const pkgDiff = [
+      '--- a/src/antiwire-client/package.json',
+      '+++ b/src/antiwire-client/package.json',
+      '@@ -2,3 +2,3 @@',
+      '   "name": "antiwire-client",',
+      '-  "version": "0.1.2-beta.4",',
+      '+  "version": "0.1.2-beta.5",',
+      '   "private": true,',
+    ].join('\n');
+    expect(isVersionOnlyDiff('src/antiwire-client/package.json', pkgDiff)).toBe(true);
+
+    const lockDiff = [
+      '--- a/src/antiwire-rs/Cargo.lock',
+      '+++ b/src/antiwire-rs/Cargo.lock',
+      '@@ -10,3 +10,3 @@',
+      ' name = "antiwire-daemon"',
+      '-version = "0.1.2-beta.4"',
+      '+version = "0.1.2-beta.5"',
+      ' dependencies = [',
+    ].join('\n');
+    expect(isVersionOnlyDiff('src/antiwire-rs/Cargo.lock', lockDiff)).toBe(true);
+  });
+
+  test('rejects dependency or third-party lockfile edits as non-version-only', () => {
+    const cargoDepDiff = [
+      '@@ -74,3 +74,3 @@',
+      ' [workspace.dependencies]',
+      '-serde = "1.0.0"',
+      '+serde = "1.0.1"',
+    ].join('\n');
+    expect(isVersionOnlyDiff('src/antiwire-rs/Cargo.toml', cargoDepDiff)).toBe(false);
+
+    const thirdPartyLockDiff = [
+      '@@ -100,3 +100,3 @@',
+      ' name = "serde"',
+      '-version = "1.0.200"',
+      '+version = "1.0.201"',
+    ].join('\n');
+    expect(isVersionOnlyDiff('src/antiwire-rs/Cargo.lock', thirdPartyLockDiff)).toBe(false);
+
+    const pkgDepDiff = [
+      '@@ -20,3 +20,3 @@',
+      '   "dependencies": {',
+      '-    "react": "^19.0.0"',
+      '+    "react": "^19.1.0"',
+    ].join('\n');
+    expect(isVersionOnlyDiff('src/antiwire-client/package.json', pkgDepDiff)).toBe(false);
+  });
+
+  test('a version-only bump runs only the scripts job, not Rust or Bun', () => {
+    const files = [
+      'src/antiwire-rs/Cargo.toml',
+      'src/antiwire-rs/Cargo.lock',
+      'src/antiwire-client/package.json',
+      '.github/workflows/packages.yml',
+    ];
+    const areas = changedAreas(files, { isVersionOnly: () => true });
+    const result = plan(areas, PR);
+    expect(result.scripts).toBe(true);
+    expect(result.deny).toBe(false);
+    expect(result.bun).toBe(false);
+    expect(result.matrix.include).toEqual([]);
   });
 });

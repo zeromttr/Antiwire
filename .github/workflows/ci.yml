@@ -114,9 +114,15 @@ jobs:
 
       - name: Plan
         id: plan
-        run: node scripts/ci-plan.mjs
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$EVENT_ACTION" = "synchronize" ] && [ -n "$PR_BEFORE" ]; then
+            git fetch --no-tags --depth=1 origin "$PR_BEFORE" || true
+          fi
+          node scripts/ci-plan.mjs
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_BEFORE: ${{ github.event.before }}
           SCHEDULE: ${{ github.event.schedule }}
           BEFORE: ${{ github.event.before }}
           OS: ${{ inputs.os }}
