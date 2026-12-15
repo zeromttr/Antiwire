@@ -88,22 +88,14 @@ impl RuleService {
 
     fn find_rule(&self, selector: &RuleSelector) -> Result<Option<FirewallRule>> {
         match selector {
-            RuleSelector::Id(id) => match self.store.get_rule(*id) {
-                Ok(rule) => Ok(Some(rule)),
-                Err(antiwire_store::StoreError::RuleNotFound(_)) => Ok(None),
-                Err(error) => Err(error.into()),
-            },
+            RuleSelector::Id(id) => self.rule_by_id(*id),
             RuleSelector::Target {
                 target_type,
                 target,
             } => {
                 let kind = RuleTargetKind::from(*target_type);
                 let target = normalize_target(*target_type, target)?;
-                Ok(self
-                    .store
-                    .list_rules()?
-                    .into_iter()
-                    .find(|rule| rule.target_type == kind && rule.target_value == target))
+                self.rule_by_target(kind, &target)
             }
         }
     }

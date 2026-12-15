@@ -30,9 +30,10 @@ impl Store {
                     (w.ip_address <> '' AND w.ip_address = d.ip_address))
                 ORDER BY d.last_seen LIMIT ?2)",
         ] {
-            removed += self
-                .db
-                .execute_cached(sql, rusqlite::params![cutoff, LOG_RETENTION_PURGE_BATCH_SIZE])?;
+            removed += self.db.execute_cached(
+                sql,
+                rusqlite::params![cutoff, LOG_RETENTION_PURGE_BATCH_SIZE],
+            )?;
         }
         if removed > 0 {
             self.db.reclaim_pages()?;

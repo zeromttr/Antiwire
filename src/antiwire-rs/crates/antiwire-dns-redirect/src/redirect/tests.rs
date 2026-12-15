@@ -1,8 +1,8 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use antiwire_dns_os::{AppliedRedirect, RedirectCoverage};
+use crate::os::{AppliedRedirect, RedirectCoverage};
 use antiwire_store::Store;
 
 use super::{DnsRedirect, RedirectOutcome};
@@ -20,7 +20,7 @@ fn redirecting(apply: fn(bool, &str) -> Option<AppliedRedirect>) -> RedirectBack
     }
 }
 
-#[allow(clippy::unnecessary_wraps)]
+#[expect(clippy::unnecessary_wraps, reason = "stands in for a fallible apply")]
 fn apply_all(_: bool, plan: &str) -> Option<AppliedRedirect> {
     Some(AppliedRedirect::complete(plan))
 }
@@ -213,10 +213,12 @@ async fn a_new_redirect_stops_a_background_restore_first() {
         },
     );
     redirect.assume_redirected("wifi");
-    assert!(redirect
-        .restore()
-        .await
-        .is_err_and(|error| error.is_retryable()));
+    assert!(
+        redirect
+            .restore()
+            .await
+            .is_err_and(|error| error.is_retryable())
+    );
     redirect.keep_restoring();
 
     let outcome = redirect.redirect(true).await.expect("redirect");

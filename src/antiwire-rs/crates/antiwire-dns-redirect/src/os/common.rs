@@ -1,11 +1,10 @@
 //! Shared helpers for OS DNS backends.
 //!
 //! [`plan_redirect`] and [`apply_redirect`] are the capture-then-redirect
-//! pattern used by macOS and the Windows PowerShell fallback. Linux plans its
-//! single resolver file itself, and the native Windows path keeps its own
-//! per-adapter merge logic.
+//! pattern macOS uses. Linux plans its single resolver file itself and shares
+//! only [`apply_redirect`]; Windows keeps its own per-adapter merge logic.
 
-use crate::{AppliedRedirect, RedirectCoverage};
+use crate::os::{AppliedRedirect, RedirectCoverage};
 
 /// The snapshot a redirect must be able to reverse, captured before anything
 /// changes. The caller persists it, then calls [`apply_redirect`].
@@ -17,7 +16,7 @@ use crate::{AppliedRedirect, RedirectCoverage};
 ///
 /// Keep originals for families still on loopback. Merge new services and
 /// external changes before reapplying. Failed capture defers the redirect.
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn plan_redirect(
     prior_saved_json: &str,
     capture_state: impl FnOnce() -> Option<String>,
@@ -55,10 +54,13 @@ pub(crate) fn apply_redirect(
 #[cfg(test)]
 mod tests {
     use super::{apply_redirect, plan_redirect};
-    use crate::{AppliedRedirect, RedirectCoverage};
+    use crate::os::{AppliedRedirect, RedirectCoverage};
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[allow(clippy::unnecessary_wraps)]
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "stands in for a fallible coverage probe"
+    )]
     fn all(_: bool, _: &str) -> Option<RedirectCoverage> {
         Some(RedirectCoverage::Complete)
     }
@@ -95,14 +97,13 @@ mod tests {
         .expect("some adapters were redirected");
         assert_eq!(applied.snapshot, "plan");
         assert_eq!(applied.coverage, RedirectCoverage::Partial);
-        assert!(!applied.is_complete());
         assert!(
             flushed.load(Ordering::SeqCst),
             "the adapters that did change are flushed"
         );
 
         let applied = apply_redirect(false, "plan", all, || {}).expect("redirected");
-        assert!(applied.is_complete());
+        assert_eq!(applied.coverage, RedirectCoverage::Complete);
     }
 
     fn keep_prior(prior: &str, _current: &str) -> String {

@@ -2,7 +2,7 @@
 
 use super::timestamps::{datetime_to_unix_secs, unix_secs_to_datetime};
 
-use antiwire_store::{ActivityBucket, ACTIVITY_BUCKET_SECONDS};
+use antiwire_store::{ACTIVITY_BUCKET_SECONDS, ActivityBucket};
 use time::OffsetDateTime;
 
 /// Maximum activity window in days, for both `days` and explicit ranges.

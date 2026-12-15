@@ -1,5 +1,6 @@
 use crate::app_filter::{AppFilter, HoldQueue, Released};
-use crate::native::{self, NativeCapture, NativePacket, NextPacketResult, OpenError};
+use crate::decode::Decoded;
+use crate::native::{self, NativeCapture, NextPacketResult, OpenError};
 use antiwire_tuning::{
     CAPTURE_LIVE_PAYLOAD_MAX_BYTES, CAPTURE_LIVE_QUEUE_MAX_CAPACITY,
     CAPTURE_LIVE_QUEUE_MEMORY_BUDGET, CAPTURE_LIVE_QUEUE_MIN_CAPACITY,
@@ -9,15 +10,14 @@ use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::net::{Ipv4Addr, Ipv6Addr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 use thiserror::Error;
-use tokio::sync::{watch, Notify};
+use tokio::sync::{Notify, watch};
 
 const DEFAULT_CAPTURE_MAX_BYTES: u64 = 50 * 1024 * 1024;
 const HARD_CAPTURE_MAX_BYTES: u64 = 500 * 1024 * 1024;
@@ -320,19 +320,6 @@ impl SessionState {
     }
 }
 
-/// The capture interfaces, or why libpcap or Npcap could not list them.
-fn discover_devices() -> Result<Vec<CaptureDevice>, String> {
-    Ok(native::discover_devices()?
-        .into_iter()
-        .map(|device| CaptureDevice {
-            name: device.name,
-            description: device.description,
-            addresses: device.addresses,
-            loopback: device.loopback,
-        })
-        .collect())
-}
-
 /// Single active capture with separate bounded archive and live-stream queues.
 ///
 /// Every method takes `&self`, so the session is shared as it is. Starts are
@@ -382,10 +369,11 @@ fn remove_orphaned_archives(dir: &std::path::Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with(ARCHIVE_PREFIX) && name.ends_with(ARCHIVE_SUFFIX) {
-            if let Err(error) = std::fs::remove_file(entry.path()) {
-                tracing::warn!(%error, file = %name, "could not delete a leftover capture archive");
-            }
+        if name.starts_with(ARCHIVE_PREFIX)
+            && name.ends_with(ARCHIVE_SUFFIX)
+            && let Err(error) = std::fs::remove_file(entry.path())
+        {
+            tracing::warn!(%error, file = %name, "could not delete a leftover capture archive");
         }
     }
 }
@@ -417,10 +405,10 @@ impl CaptureSession {
     /// The capture interfaces, discovered again unless a capture is running.
     /// Blocking.
     pub fn discover_devices(&self) -> Vec<CaptureDevice> {
-        if !self.status().is_active() {
-            if let Err(error) = self.refresh_devices() {
-                tracing::debug!(%error, "capture interfaces unavailable");
-            }
+        if !self.status().is_active()
+            && let Err(error) = self.refresh_devices()
+        {
+            tracing::debug!(%error, "capture interfaces unavailable");
         }
         self.devices.read().clone()
     }
@@ -428,7 +416,7 @@ impl CaptureSession {
     /// Discovers the interfaces again. When discovery fails the list is emptied, and the
     /// error says why.
     fn refresh_devices(&self) -> Result<(), String> {
-        let found = discover_devices();
+        let found = native::discover_devices();
         let mut devices = self.devices.write();
         match found {
             Ok(found) => {
@@ -817,7 +805,7 @@ fn record_packets(
         }
         let frame = match capture.next_packet() {
             Ok(NextPacketResult::Packet(packet)) => {
-                Some(decode_packet(packet, capture.link_layer()))
+                Some(Decoded::new(packet, capture.link_layer()))
             }
             Ok(NextPacketResult::Timeout) => None,
             Err(error) => {
@@ -885,7 +873,7 @@ fn store_released(
     let mut kept = Vec::new();
     for item in released.drain(..) {
         let frame = match item {
-            Released::Keep(frame) => frame,
+            Released::Keep(decoded) => decoded.into_frame(),
             Released::Filtered => {
                 filtered += 1;
                 continue;
@@ -922,290 +910,6 @@ fn fail_capture_start(
     let _ = ready.send(Err(error));
 }
 
-fn decode_packet(packet: NativePacket, link_layer: u32) -> CaptureFrame {
-    let summary = summarize_packet(&packet.data, link_layer);
-    CaptureFrame {
-        sequence: 0,
-        timestamp_us: packet.timestamp_us,
-        captured_length: packet.captured_length,
-        original_length: packet.original_length,
-        link_layer,
-        protocol: summary.protocol,
-        source: summary.source,
-        destination: summary.destination,
-        source_port: summary.source_port,
-        destination_port: summary.destination_port,
-        info: summary.info,
-        payload: packet.data,
-    }
-}
-
-#[derive(Default)]
-struct PacketSummary {
-    protocol: String,
-    source: String,
-    destination: String,
-    source_port: u32,
-    destination_port: u32,
-    info: String,
-}
-
-fn summarize_packet(data: &[u8], link_layer: u32) -> PacketSummary {
-    let (offset, ether_type) = match link_layer {
-        1 if data.len() >= 14 => {
-            let mut ether_type = u16::from_be_bytes([data[12], data[13]]);
-            let mut offset = 14;
-            if matches!(ether_type, 0x8100 | 0x88a8) && data.len() >= 18 {
-                ether_type = u16::from_be_bytes([data[16], data[17]]);
-                offset = 18;
-            }
-            (offset, Some(ether_type))
-        }
-        0 if data.len() >= 4 => (4, None),
-        113 if data.len() >= 16 => {
-            let protocol = u16::from_be_bytes([data[14], data[15]]);
-            (16, Some(protocol))
-        }
-        // Raw IP (12, 101) has no link header, and neither does a link type this does not know.
-        _ => (0, None),
-    };
-
-    if ether_type == Some(0x0806) {
-        return PacketSummary {
-            protocol: "ARP".to_owned(),
-            info: "Address Resolution Protocol".to_owned(),
-            ..PacketSummary::default()
-        };
-    }
-    // Version-nibble sniffing applies only to the raw-IP link layers summarized above
-    // (DLT 0 NULL, 12/101 RAW), which have no protocol field. Link layers that carry a
-    // protocol field — Ethernet (1), LINUX_SLL (113), SLL2 (276), or any unhandled DLT —
-    // are left unclassified rather than guessed from header bytes, which would read
-    // MAC/protocol fields as IP versions and fabricate addresses.
-    let version_nibble = if ether_type.is_none() && matches!(link_layer, 0 | 12 | 101) {
-        data.get(offset).map(|byte| byte >> 4)
-    } else {
-        None
-    };
-    if ether_type == Some(0x0800) || version_nibble == Some(4) {
-        return summarize_ipv4(data, offset);
-    }
-    if ether_type == Some(0x86dd) || version_nibble == Some(6) {
-        return summarize_ipv6(data, offset);
-    }
-    PacketSummary {
-        protocol: "OTHER".to_owned(),
-        info: format!("Link-layer frame (DLT {link_layer})"),
-        ..PacketSummary::default()
-    }
-}
-
-fn summarize_ipv4(data: &[u8], offset: usize) -> PacketSummary {
-    if data.len() < offset + 20 {
-        return truncated_summary("IPv4");
-    }
-    let header_length = usize::from(data[offset] & 0x0f) * 4;
-    if header_length < 20 || data.len() < offset + header_length {
-        return truncated_summary("IPv4");
-    }
-    let source = Ipv4Addr::new(
-        data[offset + 12],
-        data[offset + 13],
-        data[offset + 14],
-        data[offset + 15],
-    )
-    .to_string();
-    let destination = Ipv4Addr::new(
-        data[offset + 16],
-        data[offset + 17],
-        data[offset + 18],
-        data[offset + 19],
-    )
-    .to_string();
-    let fragment_offset = u16::from_be_bytes([data[offset + 6], data[offset + 7]]) & 0x1fff;
-    if fragment_offset != 0 {
-        return PacketSummary {
-            protocol: "IPv4".to_owned(),
-            source,
-            destination,
-            info: format!("Fragment at byte {}", u32::from(fragment_offset) * 8),
-            ..PacketSummary::default()
-        };
-    }
-    summarize_transport(
-        data,
-        offset + header_length,
-        data[offset + 9],
-        source,
-        destination,
-    )
-}
-
-fn summarize_ipv6(data: &[u8], offset: usize) -> PacketSummary {
-    if data.len() < offset + 40 {
-        return truncated_summary("IPv6");
-    }
-    let mut source_bytes = [0_u8; 16];
-    source_bytes.copy_from_slice(&data[offset + 8..offset + 24]);
-    let mut destination_bytes = [0_u8; 16];
-    destination_bytes.copy_from_slice(&data[offset + 24..offset + 40]);
-    let source = Ipv6Addr::from(source_bytes).to_string();
-    let destination = Ipv6Addr::from(destination_bytes).to_string();
-    let mut next_header = data[offset + 6];
-    let mut transport_offset = offset + 40;
-    for _ in 0..8 {
-        let extension_length = match next_header {
-            0 | 43 | 60 => {
-                if data.len() < transport_offset + 2 {
-                    return truncated_ip_summary("IPv6 extension header", source, destination);
-                }
-                let following_header = data[transport_offset];
-                let length = (usize::from(data[transport_offset + 1]) + 1) * 8;
-                next_header = following_header;
-                length
-            }
-            44 => {
-                if data.len() < transport_offset + 8 {
-                    return truncated_ip_summary("IPv6 fragment header", source, destination);
-                }
-                let following_header = data[transport_offset];
-                let fragment =
-                    u16::from_be_bytes([data[transport_offset + 2], data[transport_offset + 3]]);
-                if fragment & 0xfff8 != 0 {
-                    return PacketSummary {
-                        protocol: "IPv6".to_owned(),
-                        source,
-                        destination,
-                        info: format!("Fragment (next header {following_header})"),
-                        ..PacketSummary::default()
-                    };
-                }
-                next_header = following_header;
-                8
-            }
-            51 => {
-                if data.len() < transport_offset + 2 {
-                    return truncated_ip_summary("IPv6 authentication header", source, destination);
-                }
-                let following_header = data[transport_offset];
-                let length = (usize::from(data[transport_offset + 1]) + 2) * 4;
-                next_header = following_header;
-                length
-            }
-            59 => {
-                return PacketSummary {
-                    protocol: "IPv6".to_owned(),
-                    source,
-                    destination,
-                    info: "No next header".to_owned(),
-                    ..PacketSummary::default()
-                };
-            }
-            _ => break,
-        };
-        if data.len() < transport_offset.saturating_add(extension_length) {
-            return truncated_ip_summary("IPv6 extension header", source, destination);
-        }
-        transport_offset = transport_offset.saturating_add(extension_length);
-    }
-    summarize_transport(data, transport_offset, next_header, source, destination)
-}
-
-fn truncated_ip_summary(label: &str, source: String, destination: String) -> PacketSummary {
-    PacketSummary {
-        protocol: "IPv6".to_owned(),
-        source,
-        destination,
-        info: format!("Truncated {label}"),
-        ..PacketSummary::default()
-    }
-}
-
-fn summarize_transport(
-    data: &[u8],
-    offset: usize,
-    protocol_number: u8,
-    source: String,
-    destination: String,
-) -> PacketSummary {
-    let (protocol, minimum_length) = match protocol_number {
-        6 => ("TCP", 20),
-        17 => ("UDP", 8),
-        1 => ("ICMP", 0),
-        58 => ("ICMPv6", 0),
-        number => {
-            return PacketSummary {
-                protocol: format!("IP/{number}"),
-                source,
-                destination,
-                info: format!("IP protocol {number}"),
-                ..PacketSummary::default()
-            };
-        }
-    };
-    if minimum_length == 0 {
-        return PacketSummary {
-            protocol: protocol.to_owned(),
-            source,
-            destination,
-            info: protocol.to_owned(),
-            ..PacketSummary::default()
-        };
-    }
-    if data.len() < offset + minimum_length {
-        return PacketSummary {
-            protocol: protocol.to_owned(),
-            source,
-            destination,
-            info: format!("Truncated {protocol} header"),
-            ..PacketSummary::default()
-        };
-    }
-    let source_port = u32::from(u16::from_be_bytes([data[offset], data[offset + 1]]));
-    let destination_port = u32::from(u16::from_be_bytes([data[offset + 2], data[offset + 3]]));
-    let info = if protocol == "TCP" {
-        let flags = tcp_flags(data[offset + 13]);
-        format!("{source_port} → {destination_port}{flags}")
-    } else {
-        format!("{source_port} → {destination_port}")
-    };
-    PacketSummary {
-        protocol: protocol.to_owned(),
-        source,
-        destination,
-        source_port,
-        destination_port,
-        info,
-    }
-}
-
-fn tcp_flags(flags: u8) -> String {
-    let labels = [
-        (0x02, "SYN"),
-        (0x10, "ACK"),
-        (0x01, "FIN"),
-        (0x04, "RST"),
-        (0x08, "PSH"),
-        (0x20, "URG"),
-    ]
-    .into_iter()
-    .filter_map(|(mask, label)| (flags & mask != 0).then_some(label))
-    .collect::<Vec<_>>();
-    if labels.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", labels.join(", "))
-    }
-}
-
-fn truncated_summary(protocol: &str) -> PacketSummary {
-    PacketSummary {
-        protocol: protocol.to_owned(),
-        info: format!("Truncated {protocol} packet"),
-        ..PacketSummary::default()
-    }
-}
-
 fn write_pcap_header(
     writer: &mut impl Write,
     snap_length: u32,
@@ -1240,33 +944,6 @@ fn pcap_record_size(frame: &CaptureFrame) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn ethernet_ipv4_tcp_packet() -> Vec<u8> {
-        let mut packet = vec![0_u8; 14 + 20 + 20];
-        packet[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
-        packet[14] = 0x45;
-        packet[23] = 6;
-        packet[26..30].copy_from_slice(&[192, 168, 1, 10]);
-        packet[30..34].copy_from_slice(&[1, 1, 1, 1]);
-        packet[34..36].copy_from_slice(&52_000_u16.to_be_bytes());
-        packet[36..38].copy_from_slice(&443_u16.to_be_bytes());
-        packet[47] = 0x12;
-        packet
-    }
-
-    fn ethernet_ipv6_hop_by_hop_udp_packet() -> Vec<u8> {
-        let mut packet = vec![0_u8; 14 + 40 + 8 + 8];
-        packet[12..14].copy_from_slice(&0x86dd_u16.to_be_bytes());
-        packet[14] = 0x60;
-        packet[20] = 0;
-        packet[22..38].copy_from_slice(&Ipv6Addr::LOCALHOST.octets());
-        packet[38..54].copy_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).octets());
-        packet[54] = 17;
-        packet[55] = 0;
-        packet[62..64].copy_from_slice(&53_000_u16.to_be_bytes());
-        packet[64..66].copy_from_slice(&53_u16.to_be_bytes());
-        packet
-    }
 
     fn test_frame(sequence: u64, payload: Vec<u8>) -> CaptureFrame {
         let length = u32::try_from(payload.len()).unwrap();
@@ -1343,61 +1020,6 @@ mod tests {
         state.push_frame(frame, stored_bytes);
         assert_eq!(state.live_frames[0].payload.len(), 4);
         assert_eq!(state.live_frames[0].payload.capacity(), 4);
-    }
-
-    #[test]
-    fn ethernet_tcp_packet_is_summarized() {
-        let summary = summarize_packet(&ethernet_ipv4_tcp_packet(), 1);
-        assert_eq!(summary.protocol, "TCP");
-        assert_eq!(summary.source, "192.168.1.10");
-        assert_eq!(summary.destination, "1.1.1.1");
-        assert_eq!(summary.source_port, 52_000);
-        assert_eq!(summary.destination_port, 443);
-        assert!(summary.info.contains("SYN"));
-        assert!(summary.info.contains("ACK"));
-    }
-
-    #[test]
-    fn ipv6_extension_headers_are_followed_to_udp() {
-        let summary = summarize_packet(&ethernet_ipv6_hop_by_hop_udp_packet(), 1);
-        assert_eq!(summary.protocol, "UDP");
-        assert_eq!(summary.source, "::1");
-        assert_eq!(summary.destination, "2001:db8::1");
-        assert_eq!(summary.source_port, 53_000);
-        assert_eq!(summary.destination_port, 53);
-    }
-
-    #[test]
-    fn ethernet_unknown_ethertype_is_not_version_sniffed() {
-        let mut packet = ethernet_ipv4_tcp_packet();
-        packet[12..14].copy_from_slice(&0x88b5_u16.to_be_bytes());
-        let summary = summarize_packet(&packet, 1);
-        assert_eq!(summary.protocol, "OTHER");
-        assert!(summary.info.contains("DLT 1"));
-    }
-
-    #[test]
-    fn raw_ipv4_frame_is_version_sniffed() {
-        let packet = ethernet_ipv4_tcp_packet()[14..].to_vec();
-        let summary = summarize_packet(&packet, 101);
-        assert_eq!(summary.protocol, "TCP");
-        assert_eq!(summary.source, "192.168.1.10");
-    }
-
-    #[test]
-    fn truncated_ethernet_frame_is_left_unclassified() {
-        let mut packet = ethernet_ipv4_tcp_packet()[..12].to_vec();
-        packet[0] = 0x45;
-        let summary = summarize_packet(&packet, 1);
-        assert_eq!(summary.protocol, "OTHER");
-    }
-
-    #[test]
-    fn unhandled_link_layer_is_left_unclassified() {
-        let packet = ethernet_ipv4_tcp_packet()[14..].to_vec();
-        let summary = summarize_packet(&packet, 276);
-        assert_eq!(summary.protocol, "OTHER");
-        assert!(summary.info.contains("DLT 276"));
     }
 
     #[test]

@@ -3,10 +3,10 @@
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use super::snapshot::{open_regular, SnapshotCache};
+use super::snapshot::{SnapshotCache, open_regular};
 use antiwire_policy::{
-    is_builtin_list_id, BlocklistBuilder, HostsParser, HostsParserMode, SyncTarget,
-    SYSTEM_HOSTS_LIST_ID,
+    BlocklistBuilder, HostsParser, HostsParserMode, SYSTEM_HOSTS_LIST_ID, SyncTarget,
+    is_builtin_list_id,
 };
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};

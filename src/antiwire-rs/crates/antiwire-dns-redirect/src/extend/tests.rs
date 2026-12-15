@@ -1,7 +1,7 @@
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use antiwire_dns_os::{AppliedRedirect, RedirectCoverage};
+use crate::os::{AppliedRedirect, RedirectCoverage};
 use antiwire_store::StoreError;
 use antiwire_tuning::DNS_REDIRECT_EXTENSION_RETRY;
 
@@ -32,19 +32,19 @@ async fn new_adapters_join_an_applied_redirect_and_its_persisted_snapshot() {
     );
 }
 
-#[allow(clippy::unnecessary_wraps)]
+#[expect(clippy::unnecessary_wraps, reason = "stands in for a fallible planner")]
 fn add_vpn(prior: Option<&str>) -> Option<String> {
     let prior = prior.expect("an extension plans on top of its redirect");
     Some(format!("{prior}+vpn"))
 }
 
-#[allow(clippy::unnecessary_wraps)]
+#[expect(clippy::unnecessary_wraps, reason = "stands in for a fallible planner")]
 fn apply_plan(plan: &str) -> Option<AppliedRedirect> {
     Some(AppliedRedirect::complete(plan))
 }
 
 /// An apply that redirects some adapters of `plan` and fails on others.
-#[allow(clippy::unnecessary_wraps)]
+#[expect(clippy::unnecessary_wraps, reason = "stands in for a fallible planner")]
 fn apply_partly(plan: &str) -> Option<AppliedRedirect> {
     Some(AppliedRedirect {
         snapshot: plan.to_owned(),

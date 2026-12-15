@@ -1,12 +1,11 @@
 use std::path::Path;
 
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 
-use crate::error::{map_stream_io_error, DownloadError};
-use crate::response::{limited_body, send};
-use crate::writer::AtomicWriter;
 use crate::DownloadConfig;
+use crate::error::DownloadError;
+use crate::response::{LimitedBody, send};
+use crate::writer::AtomicWriter;
 
 /// Streams `url` to `dest_path`. With `expected_sha256`, the body is hashed as
 /// it is written and the file is committed only if it matches; otherwise the
@@ -29,34 +28,20 @@ pub(crate) async fn download_file(
     let writer = AtomicWriter::new(dest_path.to_path_buf());
 
     let result = async {
-        let mut limited = limited_body(response, config.max_bytes);
-        let mut buf = vec![0_u8; 64 * 1024];
+        let mut body = LimitedBody::new(response, config, config.max_bytes);
         let mut hasher = expected_sha256.map(|_| Sha256::new());
 
-        loop {
-            match tokio::time::timeout(config.idle_timeout, limited.read(&mut buf)).await {
-                Ok(Ok(0)) => break,
-                Ok(Ok(read)) => {
-                    if let Some(hasher) = hasher.as_mut() {
-                        hasher.update(&buf[..read]);
-                    }
-                    writer
-                        .write(buf[..read].to_vec())
-                        .await
-                        .map_err(DownloadError::from)?;
-                }
-                Ok(Err(error)) => {
-                    let limit_exceeded = limited.limit_exceeded();
-                    return Err(map_stream_io_error(error, limit_exceeded, config.max_bytes));
-                }
-                Err(_) => return Err(DownloadError::IdleTimeout),
+        while let Some(chunk) = body.next().await? {
+            if let Some(hasher) = hasher.as_mut() {
+                hasher.update(&chunk);
             }
+            writer.write(chunk).await.map_err(DownloadError::from)?;
         }
 
-        if let (Some(hasher), Some(expected)) = (hasher, expected_sha256) {
-            if hasher.finalize().as_slice() != expected {
-                return Err(DownloadError::HashMismatch);
-            }
+        if let (Some(hasher), Some(expected)) = (hasher, expected_sha256)
+            && hasher.finalize().as_slice() != expected
+        {
+            return Err(DownloadError::HashMismatch);
         }
         writer.commit().await.map_err(DownloadError::from)?;
         Ok(())
@@ -72,8 +57,8 @@ mod tests {
     use std::time::Duration;
 
     use super::download_file;
-    use crate::client::DownloadClient;
     use crate::DownloadConfig;
+    use crate::client::DownloadClient;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn drain_http_request(socket: &mut tokio::net::TcpStream) {
@@ -157,8 +142,7 @@ mod tests {
         tokio::spawn(async move {
             if let Ok((mut socket, _)) = listener.accept().await {
                 drain_http_request(&mut socket).await;
-                let partial =
-                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello";
+                let partial = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello";
                 let _ = socket.write_all(partial.as_bytes()).await;
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }

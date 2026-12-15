@@ -1,38 +1,22 @@
-use std::net::IpAddr;
-
 use antiwire_policy::{EnforcementOp, RuleDirection, Verdict};
 use firew_rs::AddressSetMode;
 
-use crate::country::{plan_country_chunks, BackendCaps};
+use crate::country::{BackendCaps, plan_country_chunks};
 use firew_rs::{Action, Direction, PortRange, Protocol, Rule};
 use ipnet::IpNet;
 
 use crate::EnforceError;
 
-/// Stable logical keys used to install and remove [`firew_rs::Rule`] rows.
-pub(crate) fn op_rule_keys(op: &EnforcementOp) -> Result<Vec<String>, EnforceError> {
-    match op {
-        EnforcementOp::AddIpRule { rule_id, ip, .. }
-        | EnforcementOp::RemoveIpRule { rule_id, ip, .. } => Ok(vec![ip_rule_key(*rule_id, ip)?]),
-        EnforcementOp::AddDohBlock { doh_ips, port, .. } => doh_ips
-            .iter()
-            .flat_map(|ip| {
-                [
-                    doh_block_key(ip, *port, Protocol::Tcp),
-                    doh_block_key(ip, *port, Protocol::Udp),
-                ]
-            })
-            .collect(),
-        EnforcementOp::RemoveDohBlocks => Ok(Vec::new()),
-        EnforcementOp::AddAppRule { rule_id, .. }
-        | EnforcementOp::RemoveAppRule { rule_id, .. } => Ok(vec![app_rule_key(*rule_id)]),
-        EnforcementOp::RemoveDnsRule { rule_id, .. } => Ok(vec![dns_rule_key(*rule_id)]),
-        // Country keys depend on how many chunks the backend needs, so the
-        // filter tracks them per rule id rather than deriving them here.
-        EnforcementOp::AddCountryBlock { .. } | EnforcementOp::RemoveCountryBlock { .. } => {
-            Ok(Vec::new())
+/// Only single-rule removals need a key derived from the operation.
+pub(crate) fn removal_key(op: &EnforcementOp) -> Result<Option<String>, EnforceError> {
+    Ok(match op {
+        EnforcementOp::RemoveIpRule { rule_id, ip, .. } => {
+            Some(ip_rule_key(*rule_id, network(ip)?))
         }
-    }
+        EnforcementOp::RemoveAppRule { rule_id, .. } => Some(app_rule_key(*rule_id)),
+        EnforcementOp::RemoveDnsRule { rule_id, .. } => Some(dns_rule_key(*rule_id)),
+        _ => None,
+    })
 }
 
 /// Expands one [`EnforcementOp`] into portable firewall rules.
@@ -47,11 +31,10 @@ pub(crate) fn apply_op(
             verdict,
             direction,
         } => {
-            let key = ip_rule_key(*rule_id, ip)?;
-            Ok(vec![(
-                key,
-                ip_policy_rule(*rule_id, ip, *verdict, *direction, caps)?,
-            )])
+            let net = network(ip)?;
+            let key = ip_rule_key(*rule_id, net);
+            let rule = ip_policy_rule(&key, net, *verdict, *direction, caps)?;
+            Ok(vec![(key, rule)])
         }
         EnforcementOp::AddAppRule {
             rule_id,
@@ -60,17 +43,18 @@ pub(crate) fn apply_op(
             direction,
         } => {
             let key = app_rule_key(*rule_id);
-            Ok(vec![(
-                key,
-                app_policy_rule(*rule_id, app_path, *verdict, *direction)?,
-            )])
+            let rule = app_policy_rule(&key, app_path, *verdict, *direction)?;
+            Ok(vec![(key, rule)])
         }
         EnforcementOp::AddDohBlock { doh_ips, port } => {
             let mut rules = Vec::with_capacity(doh_ips.len() * 2);
             for ip in doh_ips {
-                for protocol in [Protocol::Tcp, Protocol::Udp] {
-                    let key = doh_block_key(ip, *port, protocol)?;
-                    rules.push((key, doh_block_rule(ip, *port, protocol)?));
+                let net = network(ip)?;
+                let suffix = encode_ip_suffix(net);
+                for (protocol, tag) in [(Protocol::Tcp, 't'), (Protocol::Udp, 'u')] {
+                    let key = format!("{DOH_KEY_PREFIX}{suffix}{port:05}{tag}");
+                    let rule = doh_block_rule(&key, net, *port, protocol)?;
+                    rules.push((key, rule));
                 }
             }
             Ok(rules)
@@ -148,7 +132,10 @@ pub(crate) fn country_key_prefix(code: &str) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct field of the native rule"
+)]
 fn country_block_rule(
     key: &str,
     code: &str,
@@ -186,8 +173,8 @@ fn country_block_rule(
     Ok(rule)
 }
 
-fn ip_rule_key(rule_id: i32, ip: &str) -> Result<String, EnforceError> {
-    Ok(format!("ir{rule_id:05}{}", encode_ip_suffix(ip)?))
+fn ip_rule_key(rule_id: i32, net: IpNet) -> String {
+    format!("ir{rule_id:05}{}", encode_ip_suffix(net))
 }
 
 fn app_rule_key(rule_id: i32) -> String {
@@ -204,36 +191,19 @@ fn dns_rule_key(rule_id: i32) -> String {
 /// ones that must not outlive it. See [`crate::firew`].
 pub(crate) const DOH_KEY_PREFIX: &str = "dh";
 
-fn doh_block_key(ip: &str, port: u16, protocol: Protocol) -> Result<String, EnforceError> {
-    let proto = match protocol {
-        Protocol::Tcp => 't',
-        Protocol::Udp => 'u',
-        _ => {
-            return Err(EnforceError::InvalidOp(format!(
-                "unsupported DoH block protocol: {protocol:?}"
-            )));
-        }
-    };
-    Ok(format!(
-        "{DOH_KEY_PREFIX}{}{port:05}{proto}",
-        encode_ip_suffix(ip)?
-    ))
-}
-
-/// Encodes an IP or CIDR into a compact ASCII suffix that fits [`firew_rs::RuleKey`] limits.
-fn encode_ip_suffix(ip: &str) -> Result<String, EnforceError> {
-    let net = parse_ip_net(ip)?;
+/// Compact ASCII suffix within the native rule key length limit.
+fn encode_ip_suffix(net: IpNet) -> String {
     match net {
         IpNet::V4(v4) => {
             let octets = v4.addr().octets();
-            Ok(format!(
+            format!(
                 "{:03}{:03}{:03}{:03}{:02}",
                 octets[0],
                 octets[1],
                 octets[2],
                 octets[3],
                 v4.prefix_len()
-            ))
+            )
         }
         IpNet::V6(v6) => {
             // All 16 octets plus the prefix length, packed six bits per
@@ -243,7 +213,7 @@ fn encode_ip_suffix(ip: &str) -> Result<String, EnforceError> {
             let mut bytes = [0u8; 17];
             bytes[..16].copy_from_slice(&v6.addr().octets());
             bytes[16] = v6.prefix_len();
-            Ok(pack_key_bits(&bytes))
+            pack_key_bits(&bytes)
         }
     }
 }
@@ -275,14 +245,9 @@ fn pack_key_bits(bytes: &[u8]) -> String {
     out
 }
 
-fn parse_ip_net(ip: &str) -> Result<IpNet, EnforceError> {
-    if let Ok(addr) = ip.parse::<IpAddr>() {
-        let prefix = if addr.is_ipv4() { 32 } else { 128 };
-        return IpNet::new(addr, prefix)
-            .map_err(|error| EnforceError::InvalidOp(format!("invalid IP/CIDR {ip}: {error}")));
-    }
-    ip.parse::<IpNet>()
-        .map_err(|error| EnforceError::InvalidOp(format!("invalid IP/CIDR {ip}: {error}")))
+fn network(ip: &str) -> Result<IpNet, EnforceError> {
+    antiwire_policy::parse_ip_net(ip)
+        .ok_or_else(|| EnforceError::InvalidOp(format!("invalid IP/CIDR {ip}")))
 }
 
 fn verdict_action(verdict: Verdict) -> Action {
@@ -313,18 +278,14 @@ fn rule_direction(direction: RuleDirection) -> Direction {
 /// around the range: into an address set where the backend has them, or else one row per
 /// part.
 fn ip_policy_rule(
-    rule_id: i32,
-    ip: &str,
+    key: &str,
+    ip: IpNet,
     verdict: Verdict,
     direction: RuleDirection,
     caps: BackendCaps,
 ) -> Result<Rule, EnforceError> {
-    let parts = outside_loopback(parse_ip_net(ip)?);
-    let builder = Rule::builder(
-        ip_rule_key(rule_id, ip)?,
-        verdict_action(verdict),
-        rule_direction(direction),
-    );
+    let parts = outside_loopback(ip);
+    let builder = Rule::builder(key, verdict_action(verdict), rule_direction(direction));
     let builder = match parts.as_slice() {
         [] => {
             return Err(EnforceError::InvalidOp(format!(
@@ -379,35 +340,31 @@ fn collect_outside(net: IpNet, hole: IpNet, parts: &mut Vec<IpNet>) {
 }
 
 fn app_policy_rule(
-    rule_id: i32,
+    key: &str,
     app_path: &str,
     verdict: Verdict,
     direction: RuleDirection,
 ) -> Result<Rule, EnforceError> {
-    Rule::builder(
-        app_rule_key(rule_id),
-        verdict_action(verdict),
-        rule_direction(direction),
-    )
-    .application_path(app_path)
-    .build()
-    .map_err(|error| EnforceError::InvalidOp(error.to_string()))
+    Rule::builder(key, verdict_action(verdict), rule_direction(direction))
+        .application_path(app_path)
+        .build()
+        .map_err(|error| EnforceError::InvalidOp(error.to_string()))
 }
 
-fn doh_block_rule(ip: &str, port: u16, protocol: Protocol) -> Result<Rule, EnforceError> {
-    let net = parse_ip_net(ip)?;
+fn doh_block_rule(
+    key: &str,
+    net: IpNet,
+    port: u16,
+    protocol: Protocol,
+) -> Result<Rule, EnforceError> {
     let port_range =
         PortRange::single(port).map_err(|error| EnforceError::InvalidOp(error.to_string()))?;
-    Rule::builder(
-        doh_block_key(ip, port, protocol)?,
-        Action::Block,
-        Direction::Outbound,
-    )
-    .protocol(protocol)
-    .remote_address(net)
-    .remote_port(port_range)
-    .build()
-    .map_err(|error| EnforceError::InvalidOp(error.to_string()))
+    Rule::builder(key, Action::Block, Direction::Outbound)
+        .protocol(protocol)
+        .remote_address(net)
+        .remote_port(port_range)
+        .build()
+        .map_err(|error| EnforceError::InvalidOp(error.to_string()))
 }
 
 #[cfg(test)]
@@ -433,7 +390,14 @@ mod tests {
     }
 
     fn ip_rule(ip: &str, caps: BackendCaps) -> Result<Rule, EnforceError> {
-        ip_policy_rule(1, ip, Verdict::Block, RuleDirection::Both, caps)
+        let net = network(ip)?;
+        ip_policy_rule(
+            &ip_rule_key(1, net),
+            net,
+            Verdict::Block,
+            RuleDirection::Both,
+            caps,
+        )
     }
 
     fn nets(rule: &Rule) -> Vec<String> {
@@ -479,10 +443,11 @@ mod tests {
         let rule = ip_rule("::/0", SETS).expect("rule");
         let loopback: IpNet = "::1/128".parse().expect("net");
         assert_eq!(rule.remote_addresses().len(), 128);
-        assert!(rule
-            .remote_addresses()
-            .iter()
-            .all(|net| !net.contains(&loopback)));
+        assert!(
+            rule.remote_addresses()
+                .iter()
+                .all(|net| !net.contains(&loopback))
+        );
         // Every other address is still covered: the parts add up to all but one.
         let covered: u128 = rule
             .remote_addresses()
@@ -558,12 +523,12 @@ mod tests {
 
     #[test]
     fn leftover_dns_remove_uses_stable_dr_key() {
-        let keys = op_rule_keys(&EnforcementOp::RemoveDnsRule {
+        let keys = removal_key(&EnforcementOp::RemoveDnsRule {
             rule_id: 13,
             domain: "example.test".to_owned(),
         })
         .expect("dns remove key");
-        assert_eq!(keys, ["dr00013"]);
+        assert_eq!(keys.as_deref(), Some("dr00013"));
     }
 
     #[test]
@@ -590,13 +555,13 @@ mod tests {
     fn ipv6_keys_no_longer_collide_on_a_shared_high_half() {
         // These differ only in the low 8 octets. Encoding just the first half
         // made them the same key, so one rule silently replaced the other.
-        let a = ip_rule_key(1, "2001:db8::1/128").expect("key a");
-        let b = ip_rule_key(1, "2001:db8::2/128").expect("key b");
+        let a = ip_rule_key(1, network("2001:db8::1/128").expect("key a"));
+        let b = ip_rule_key(1, network("2001:db8::2/128").expect("key b"));
         assert_ne!(a, b);
 
         // Same high half, different prefix length.
-        let c = ip_rule_key(1, "2001:db8::/64").expect("key c");
-        let d = ip_rule_key(1, "2001:db8::/48").expect("key d");
+        let c = ip_rule_key(1, network("2001:db8::/64").expect("key c"));
+        let d = ip_rule_key(1, network("2001:db8::/48").expect("key d"));
         assert_ne!(c, d);
     }
 
@@ -607,7 +572,7 @@ mod tests {
             "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128",
             "::/0",
         ] {
-            let key = ip_rule_key(99_999, target).expect("key");
+            let key = ip_rule_key(99_999, network(target).expect("key"));
             assert!(key.len() <= 32, "{key} is {} chars", key.len());
             assert!(
                 key.bytes()
@@ -762,9 +727,11 @@ mod tests {
                 .sum::<usize>(),
             200
         );
-        assert!(rules
-            .iter()
-            .all(|(_, rule)| rule.address_set_mode() == AddressSetMode::Cartesian));
+        assert!(
+            rules
+                .iter()
+                .all(|(_, rule)| rule.address_set_mode() == AddressSetMode::Cartesian)
+        );
         // Keys must stay distinct or chunks would overwrite one another.
         let keys: std::collections::HashSet<&String> = rules.iter().map(|(k, _)| k).collect();
         assert_eq!(keys.len(), rules.len());

@@ -1,40 +1,39 @@
 //! How the local network is scanned.
 
 use antiwire_netmap::{
-    discover_local_ipv4_interfaces, NetworkDeviceSnapshot, NetworkInterfaceRange, ScanError,
-    SystemNetworkScanner,
+    NetworkDeviceSnapshot, NetworkInterfaceRange, ScanError, SystemNetworkScanner,
+    discover_local_ipv4_interfaces,
 };
 use tokio_util::sync::CancellationToken;
 
 /// Finds devices on the local network.
-#[async_trait::async_trait]
-pub trait NetworkScanner: Send + Sync {
-    /// Devices answering in `ranges`, until `cancellation` fires.
-    async fn scan(
-        &self,
-        ranges: &[String],
-        cancellation: &CancellationToken,
-    ) -> Result<Vec<NetworkDeviceSnapshot>, ScanError>;
-
-    /// Private IPv4 ranges of this host's active interfaces.
-    async fn local_ranges(&self) -> Result<Vec<NetworkInterfaceRange>, ScanError>;
+pub(super) enum NetworkScanner {
+    /// Probes with UDP and reads the operating system's neighbor table.
+    System,
+    #[cfg(test)]
+    Fake(super::tests::FakeScanner),
 }
 
-/// Probes with UDP and reads the operating system's neighbor table.
-#[derive(Debug, Default)]
-pub struct SystemScanner;
-
-#[async_trait::async_trait]
-impl NetworkScanner for SystemScanner {
-    async fn scan(
+impl NetworkScanner {
+    /// Devices answering in `ranges`, until `cancellation` fires.
+    pub(super) async fn scan(
         &self,
         ranges: &[String],
         cancellation: &CancellationToken,
     ) -> Result<Vec<NetworkDeviceSnapshot>, ScanError> {
-        SystemNetworkScanner.scan(ranges, cancellation).await
+        match self {
+            Self::System => SystemNetworkScanner.scan(ranges, cancellation).await,
+            #[cfg(test)]
+            Self::Fake(scanner) => scanner.scan(cancellation).await,
+        }
     }
 
-    async fn local_ranges(&self) -> Result<Vec<NetworkInterfaceRange>, ScanError> {
-        discover_local_ipv4_interfaces().await
+    /// Private IPv4 ranges of this host's active interfaces.
+    pub(super) async fn local_ranges(&self) -> Result<Vec<NetworkInterfaceRange>, ScanError> {
+        match self {
+            Self::System => discover_local_ipv4_interfaces().await,
+            #[cfg(test)]
+            Self::Fake(_) => Ok(super::tests::FakeScanner::local_ranges()),
+        }
     }
 }

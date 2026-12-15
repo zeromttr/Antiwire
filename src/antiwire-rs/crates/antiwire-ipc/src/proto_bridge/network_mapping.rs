@@ -10,7 +10,7 @@ use antiwire_proto::{
 use antiwire_services::{DeviceWatchRequest, NetworkOverview};
 use antiwire_store::NetworkScanRange;
 
-pub(crate) fn netmap_overview_to_proto(overview: &NetworkOverview) -> ProtoNetmapState {
+pub(crate) fn netmap_overview_to_proto(overview: NetworkOverview) -> ProtoNetmapState {
     let NetworkOverview {
         state,
         devices,
@@ -19,16 +19,10 @@ pub(crate) fn netmap_overview_to_proto(overview: &NetworkOverview) -> ProtoNetma
     } = overview;
     ProtoNetmapState {
         supported: true,
-        message: state.message.clone(),
+        message: state.message,
         devices: devices
-            .iter()
+            .into_iter()
             .map(|device| ProtoNetworkDevice {
-                mac_address: device.mac_address.clone(),
-                ip_address: device.ip_address.clone(),
-                manufacturer: device.manufacturer.clone(),
-                mdns_name: device.mdns_name.clone(),
-                adapter_id: device.adapter_id.clone(),
-                present: device.present,
                 watched: watches.iter().any(|watch| {
                     antiwire_services::watch_matches_addr(
                         watch,
@@ -36,32 +30,38 @@ pub(crate) fn netmap_overview_to_proto(overview: &NetworkOverview) -> ProtoNetma
                         &device.mac_address,
                     )
                 }),
+                mac_address: device.mac_address,
+                ip_address: device.ip_address,
+                manufacturer: device.manufacturer,
+                mdns_name: device.mdns_name,
+                adapter_id: device.adapter_id,
+                present: device.present,
                 last_seen: format_timestamp_rfc3339(device.last_seen),
             })
             .collect(),
         scan_ranges: scan_ranges
-            .iter()
+            .into_iter()
             .map(|range| ProtoScanRange {
                 id: range.id,
-                adapter_id: range.adapter_id.clone(),
-                cidr: range.cidr.clone(),
+                adapter_id: range.adapter_id,
+                cidr: range.cidr,
             })
             .collect(),
         device_watches: watches
-            .iter()
+            .into_iter()
             .map(|watch| ProtoDeviceWatch {
                 id: watch.id,
-                ip_address: watch.ip_address.clone(),
-                mac_address: watch.mac_address.clone(),
-                adapter_id: watch.adapter_id.clone(),
-                cidr: watch.cidr.clone(),
+                ip_address: watch.ip_address,
+                mac_address: watch.mac_address,
+                adapter_id: watch.adapter_id,
+                cidr: watch.cidr,
                 interval_minutes: i32_to_u32(watch.interval_minutes),
                 enabled: watch.enabled,
                 present: watch.present,
                 last_checked: format_timestamp_rfc3339(watch.last_checked),
             })
             .collect(),
-        last_scan: state.last_scan.clone(),
+        last_scan: state.last_scan,
         is_scanning: state.scan_in_progress,
     }
 }

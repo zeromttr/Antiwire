@@ -4,28 +4,33 @@ use std::str::FromStr;
 use crate::upstream::upstreams_for_settings;
 
 /// Upstream transport selected from daemon settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, strum::EnumString)]
+#[strum(ascii_case_insensitive)]
 pub(crate) enum DnsProtocol {
     #[default]
+    #[strum(serialize = "udp", serialize = "plain")]
     Udp,
+    #[strum(serialize = "tcp")]
     Tcp,
+    #[strum(serialize = "dot", serialize = "tls")]
     Tls,
+    #[strum(serialize = "doq", serialize = "quic")]
     Quic,
+    #[strum(serialize = "doh", serialize = "https")]
     Https,
+    #[strum(serialize = "doh3", serialize = "h3")]
     H3,
 }
 
 impl DnsProtocol {
     fn parse(value: &str) -> Option<Self> {
-        Some(match value.trim().to_ascii_lowercase().as_str() {
-            "udp" | "plain" => Self::Udp,
-            "tcp" => Self::Tcp,
-            "dot" | "tls" => Self::Tls,
-            "doq" | "quic" => Self::Quic,
-            "doh" | "https" => Self::Https,
-            "doh3" | "h3" => Self::H3,
-            _ => return None,
-        })
+        value.trim().parse().ok()
+    }
+
+    /// Whether the transport is encrypted, and so needs a TLS client.
+    #[must_use]
+    pub(crate) fn is_encrypted(self) -> bool {
+        !matches!(self, Self::Udp | Self::Tcp)
     }
 
     /// The protocol a settings string selects.

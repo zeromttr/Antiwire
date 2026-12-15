@@ -11,7 +11,7 @@
 pub const INFERRED_SUFFIX: &str = " (inferred)";
 
 /// The strongest scope a stored domain can represent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
 pub enum DomainEvidence {
     /// No domain: empty, or a bare IP placeholder.
     None,
@@ -52,15 +52,12 @@ pub fn domain_evidence(domain: &str) -> DomainEvidence {
 /// and its domain is then stored without asking this.
 #[must_use]
 pub fn prefer_dst_domain(existing: &str, new: &str) -> String {
-    match (domain_evidence(existing), domain_evidence(new)) {
-        (_, DomainEvidence::None) => existing.to_owned(),
-        (DomainEvidence::None, _) | (DomainEvidence::Inferred, DomainEvidence::Confirmed) => {
-            new.to_owned()
-        }
-        (DomainEvidence::Confirmed, _) | (DomainEvidence::Inferred, DomainEvidence::Inferred) => {
-            existing.to_owned()
-        }
+    if domain_evidence(new) > domain_evidence(existing) {
+        new
+    } else {
+        existing
     }
+    .to_owned()
 }
 
 fn looks_like_ip(value: &str) -> bool {

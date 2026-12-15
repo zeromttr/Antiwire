@@ -26,8 +26,8 @@ use dns_view::DnsPolicyHandle;
 
 pub use dns_view::{DnsPolicyHandle as PublishedDnsPolicyHandle, DnsPolicyView};
 pub use domain::{
-    DomainBlockSource, DomainDecision, PolicyEngine, AI_BLOCK_LABEL, FIREWALL_RULE_LABEL,
-    LOADING_BLOCKLISTS_LABEL,
+    AI_BLOCK_LABEL, DomainBlockSource, DomainDecision, FIREWALL_RULE_LABEL,
+    LOADING_BLOCKLISTS_LABEL, PolicyEngine,
 };
 
 /// Authoritative policy evaluator shared by DNS and connection enforcement paths.

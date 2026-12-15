@@ -2,12 +2,12 @@
 
 use std::path::Path;
 
-use antiwire_dns_os::redirect_journal;
+use crate::os::redirect_journal;
 use antiwire_store::Store;
 use tracing::{info, warn};
 
 use crate::backend::RedirectBackend;
-use crate::{record, RedirectError};
+use crate::{RedirectError, record};
 
 /// What [`restore_orphaned`] found and restored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

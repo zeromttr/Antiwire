@@ -11,11 +11,6 @@ use antiwire_store::Store;
 use antiwire_update::UpdateService;
 use tokio_util::sync::CancellationToken;
 
-use crate::handlers::{
-    AiDecisionsApi, AlertsApi, CaptureApi, DomainLookupApi, NetworkMappingApi, RulesApi,
-    SettingsApi, TrafficApi, UpdatesApi,
-};
-
 /// What a [`ServiceImpl`] serves.
 pub struct ServiceParts {
     pub services: DomainServices,
@@ -31,72 +26,9 @@ pub struct ServiceParts {
     pub shutdown: CancellationToken,
 }
 
-/// The gRPC service: one facade per domain, each holding only what its
-/// RPCs use. The handlers live in [`crate::handlers`].
-pub struct ServiceImpl {
-    pub(crate) ai_decisions: AiDecisionsApi,
-    pub(crate) capture: CaptureApi,
-    pub(crate) domain_lookup: DomainLookupApi,
-    pub(crate) network_mapping: NetworkMappingApi,
-    pub(crate) alerts: AlertsApi,
-    pub(crate) rules: RulesApi,
-    pub(crate) settings: SettingsApi,
-    pub(crate) traffic: TrafficApi,
-    pub(crate) updates: UpdatesApi,
-}
-
-impl ServiceImpl {
-    pub(crate) fn new(parts: ServiceParts) -> Self {
-        let ServiceParts {
-            services,
-            store,
-            traffic_hub,
-            alerts,
-            active_connections,
-            collector_health,
-            capture,
-            updates,
-            shutdown,
-        } = parts;
-        Self {
-            ai_decisions: AiDecisionsApi {
-                decisions: services.ai_decisions,
-            },
-            capture: CaptureApi {
-                capture,
-                active_connections: Arc::clone(&active_connections),
-                shutdown: shutdown.clone(),
-            },
-            domain_lookup: DomainLookupApi {
-                lookups: services.domain_lookup,
-            },
-            network_mapping: NetworkMappingApi {
-                worker: services.network_mapping,
-            },
-            alerts: AlertsApi {
-                store: Arc::clone(&store),
-                alerts,
-                shutdown: shutdown.clone(),
-            },
-            rules: RulesApi {
-                rules: services.rules,
-            },
-            settings: SettingsApi {
-                settings: services.settings,
-                hosts_blocklist: services.hosts_blocklist,
-                geo_database: services.geo_database,
-            },
-            traffic: TrafficApi {
-                store,
-                traffic_hub,
-                active_connections,
-                collector_health,
-                shutdown,
-            },
-            updates: UpdatesApi { updates },
-        }
-    }
-}
+/// The gRPC service. The handlers live in [`crate::handlers`], as methods
+/// of [`ServiceParts`].
+pub struct ServiceImpl(pub(crate) ServiceParts);
 
 #[cfg(test)]
 mod tests {
@@ -296,15 +228,19 @@ mod tests {
             .expect("delete AI decision")
             .into_inner();
         assert!(deleted.success);
-        assert!(service
-            .store
-            .get_domain_decision("ads.example")
-            .expect("lookup")
-            .is_none());
-        assert!(service
-            .store
-            .cached_domain_decision("ads.example")
-            .is_none());
+        assert!(
+            service
+                .store
+                .get_domain_decision("ads.example")
+                .expect("lookup")
+                .is_none()
+        );
+        assert!(
+            service
+                .store
+                .cached_domain_decision("ads.example")
+                .is_none()
+        );
         let missing = service
             .delete_ai_decision(Request::new(antiwire_proto::DeleteAiDecisionRequest {
                 domain: "ads.example".to_owned(),
@@ -368,11 +304,13 @@ mod tests {
             .await
             .expect_err("no api key");
         assert_eq!(unconfigured.code(), tonic::Code::FailedPrecondition);
-        assert!(service
-            .store
-            .get_domain_decision("ads.example")
-            .expect("lookup")
-            .is_some());
+        assert!(
+            service
+                .store
+                .get_domain_decision("ads.example")
+                .expect("lookup")
+                .is_some()
+        );
     }
 
     #[tokio::test]

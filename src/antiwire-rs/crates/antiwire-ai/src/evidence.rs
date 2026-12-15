@@ -5,7 +5,7 @@
 //! Only the fields a question asks about are sent, each cut to the characters
 //! and length a real value uses.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 
 /// Structured registration record. Personal name, email, and phone are not fields.

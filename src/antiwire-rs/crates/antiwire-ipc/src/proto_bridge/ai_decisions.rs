@@ -25,12 +25,12 @@ pub(crate) fn ai_decisions_query_from_proto(
     })
 }
 
-pub(crate) fn domain_decision_to_proto(decision: &DomainDecision) -> AiDecision {
+pub(crate) fn domain_decision_to_proto(decision: DomainDecision) -> AiDecision {
     AiDecision {
-        domain: decision.domain.clone(),
-        model: decision.model.clone(),
-        verdict: decision.verdict.clone(),
-        top_category: decision.top_category.clone(),
+        domain: decision.domain,
+        model: decision.model,
+        verdict: decision.verdict,
+        top_category: decision.top_category,
         top_score: decision.top_score,
         rating_advertising: decision.rating_advertising,
         rating_tracking: decision.rating_tracking,
@@ -40,7 +40,7 @@ pub(crate) fn domain_decision_to_proto(decision: &DomainDecision) -> AiDecision 
         rating_fraud: decision.rating_fraud,
         rating_cryptomining: decision.rating_cryptomining,
         rating_tunnel: decision.rating_tunnel,
-        scan_tier: decision.scan_tier.clone(),
+        scan_tier: decision.scan_tier,
         rating_newly_registered: decision.rating_newly_registered,
         rating_registry_hold: decision.rating_registry_hold,
         rating_hidden_registrant: decision.rating_hidden_registrant,
@@ -50,12 +50,12 @@ pub(crate) fn domain_decision_to_proto(decision: &DomainDecision) -> AiDecision 
     }
 }
 
-pub(crate) fn ai_decision_page_to_response(page: &DomainDecisionPage) -> AiDecisionsResponse {
+pub(crate) fn ai_decision_page_to_response(page: DomainDecisionPage) -> AiDecisionsResponse {
     let count = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
     AiDecisionsResponse {
         decisions: page
             .decisions
-            .iter()
+            .into_iter()
             .map(domain_decision_to_proto)
             .collect(),
         total_count: count(page.total_count),

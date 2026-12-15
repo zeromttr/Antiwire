@@ -18,14 +18,13 @@ use crate::sync_runner::Trigger;
 /// Writes `blocked-<name>.test` into each requested cache, or fails the
 /// lists a test names.
 #[derive(Default)]
-struct FakeFetcher {
+pub(super) struct FakeFetcher {
     failing: Mutex<Vec<String>>,
     requested: Mutex<Vec<String>>,
 }
 
-#[async_trait::async_trait]
-impl HostsFetcher for FakeFetcher {
-    async fn fetch(&self, items: &[HostsDownloadItem]) -> Vec<HostsDownloadOutcome> {
+impl FakeFetcher {
+    pub(super) fn fetch(&self, items: &[HostsDownloadItem]) -> Vec<HostsDownloadOutcome> {
         items
             .iter()
             .map(|item| {
@@ -128,7 +127,7 @@ fn harness(lists: &str) -> Harness {
     let service = HostsBlocklistService::with_fetcher(
         &context,
         Arc::clone(&engine),
-        Arc::clone(&fetcher) as Arc<dyn HostsFetcher>,
+        HostsFetcher::Fake(Arc::clone(&fetcher)),
     );
     let harness = Harness {
         dir,
@@ -192,12 +191,13 @@ async fn an_unreadable_cache_is_queued_for_repair() {
     let cache = h.cache("hagezi_light");
     std::fs::write(&cache, [0xff, 0xfe, b'\n']).expect("invalid cache");
 
-    assert!(h
-        .service
-        .inner
-        .reload_from_cache(super::Reload::Cached)
-        .await
-        .expect("reload"));
+    assert!(
+        h.service
+            .inner
+            .reload_from_cache(super::Reload::Cached)
+            .await
+            .expect("reload")
+    );
 
     assert!(h.gate_armed());
     assert!(h.service.inner.cache_needs_repair(&cache));

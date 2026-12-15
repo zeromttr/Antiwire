@@ -1,4 +1,4 @@
-use antiwire_store::{activity_bucket_start, DaemonSetting, Store};
+use antiwire_store::{DaemonSetting, Store, activity_bucket_start};
 use antiwire_tuning::{DEFAULT_LOG_RETENTION_DAYS, UNLIMITED_LOG_RETENTION_DAYS};
 use time::OffsetDateTime;
 

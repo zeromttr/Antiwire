@@ -5,21 +5,36 @@ use std::io::Read;
 use std::os::windows::{fs::OpenOptionsExt as _, io::AsRawHandle as _};
 use std::path::PathBuf;
 use windows::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, WRITE_DAC,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_GENERIC_READ, GetFileInformationByHandle, WRITE_DAC,
 };
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_LOCAL_MACHINE, CRYPT_INTEGER_BLOB,
+    CRYPT_INTEGER_BLOB, CRYPTPROTECT_LOCAL_MACHINE, CryptProtectData, CryptUnprotectData,
 };
+use windows::core::PCWSTR;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::acl::restrict_private_file;
 use crate::error::KeyStoreError;
-use crate::keystore::{ensure_parent_dir, validate_key_length, KeyStore};
+use crate::keystore::{KeyStore, ensure_parent_dir, validate_key_length};
 use crate::secret::SecretBytes;
+
+/// Whether `file` is reached only by the name it was opened with: not a
+/// reparse point, and with no second hard link another name could reach it
+/// through.
+///
+/// # Errors
+///
+/// When the handle's file information cannot be read.
+pub fn is_single_link_file(file: &fs::File) -> std::io::Result<bool> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: GetFileInformationByHandle (Microsoft Learn) borrows the live
+    // file handle and writes to a full-sized, exclusive output structure.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &raw mut info) }?;
+    Ok(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 && info.nNumberOfLinks == 1)
+}
 
 /// Owns a successful `CryptProtectData` or `CryptUnprotectData` output (Microsoft Learn).
 struct DpapiOutput(CRYPT_INTEGER_BLOB);
@@ -146,12 +161,7 @@ impl KeyStore for WindowsDpapiKeyProvider {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(self.read_error(error)),
         };
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: GetFileInformationByHandle (Microsoft Learn) borrows the live
-        // file handle and writes to a full-sized, exclusive output structure.
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &raw mut info) }
-            .map_err(|error| self.read_error(error.into()))?;
-        if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 || info.nNumberOfLinks != 1 {
+        if !is_single_link_file(&file).map_err(|error| self.read_error(error))? {
             return Err(KeyStoreError::InsecurePermissions);
         }
         restrict_private_file(&file).map_err(|source| KeyStoreError::Acl {

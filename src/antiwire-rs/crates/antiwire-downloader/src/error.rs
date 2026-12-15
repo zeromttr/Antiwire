@@ -37,20 +37,6 @@ impl From<antiwire_http::HttpError> for DownloadError {
     }
 }
 
-/// Maps an I/O error from a `ByteLimitedReader`-wrapped stream to a
-/// [`DownloadError`].
-pub(crate) fn map_stream_io_error(
-    error: std::io::Error,
-    limit_exceeded: bool,
-    max_bytes: u64,
-) -> DownloadError {
-    if limit_exceeded {
-        DownloadError::SizeLimitExceeded(max_bytes)
-    } else {
-        error.into()
-    }
-}
-
 /// Collapses per-mirror failures into a single download error for one list.
 pub(crate) fn aggregate_mirror_errors(
     name: &str,

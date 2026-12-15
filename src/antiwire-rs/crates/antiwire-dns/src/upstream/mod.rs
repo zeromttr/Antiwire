@@ -6,16 +6,16 @@ mod providers;
 mod resolver;
 
 pub(crate) use admission::{AdmissionClass, SharedUpstreamAdmission, UpstreamAdmission};
-pub use doh_block::{doh_block_targets, DOH_PORT};
+pub use doh_block::{DOH_PORT, doh_block_targets};
 #[cfg(any(test, feature = "bench-internals"))]
 pub(crate) use providers::resolve_upstream_urls;
 pub(crate) use providers::upstreams_for_settings;
-pub(crate) use providers::{withhold_shape, WithholdShape};
-pub(crate) use resolver::{
-    build_upstream_dns, check_upstream_endpoints, dialled_addresses, UpstreamAnswer, UpstreamDns,
-};
+pub(crate) use providers::{WithholdShape, withhold_shape};
 #[cfg(test)]
-pub(crate) use resolver::{RecoveryHold, MAX_IN_FLIGHT_PER_TIER};
+pub(crate) use resolver::{MAX_IN_FLIGHT_PER_TIER, RecoveryHold};
+pub(crate) use resolver::{
+    UpstreamAnswer, UpstreamDns, build_upstream_dns, check_upstream_endpoints, dialled_addresses,
+};
 
 use hickory_proto::rr::rdata::opt::EdnsCode;
 use hickory_resolver::net::NetError;

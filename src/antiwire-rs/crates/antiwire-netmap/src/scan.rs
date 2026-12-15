@@ -63,6 +63,8 @@ pub enum ScanError {
     Cancelled,
     #[error("failed to inspect the operating system neighbor table: {0}")]
     NeighborTable(#[source] io::Error),
+    #[error("failed to list the local network interfaces: {0}")]
+    Interfaces(#[source] io::Error),
     #[error("failed to create the discovery socket: {0}")]
     Socket(#[source] io::Error),
 }
@@ -145,15 +147,14 @@ impl SystemNetworkScanner {
 ///
 /// # Errors
 ///
-/// Returns [`ScanError::NoRanges`] when the platform command is unavailable or
-/// no private interface range can be derived from its output.
+/// Returns [`ScanError::NoRanges`] when no interface has a private IPv4 address,
+/// and [`ScanError::Interfaces`] when the interfaces could not be listed.
 pub async fn discover_local_ipv4_interfaces() -> Result<Vec<NetworkInterfaceRange>, ScanError> {
-    let output = tokio::task::spawn_blocking(read_interface_table)
+    let addresses = tokio::task::spawn_blocking(read_interface_addresses)
         .await
-        .map_err(|error| ScanError::NeighborTable(io::Error::other(error)))?
-        .map_err(ScanError::NeighborTable)?;
+        .map_err(|error| ScanError::Interfaces(io::Error::other(error)))?;
 
-    let ranges = parse_interface_networks(&output);
+    let ranges = private_interface_ranges(addresses);
     if ranges.is_empty() {
         Err(ScanError::NoRanges)
     } else {
@@ -557,144 +558,35 @@ fn read_neighbor_table() -> io::Result<String> {
     run_command("arp", &["-an"])
 }
 
-#[cfg(windows)]
-fn read_interface_table() -> io::Result<String> {
-    run_command("ipconfig", &[])
+/// Each interface's IPv4 addresses with their prefix lengths, ordered by interface name.
+fn read_interface_addresses() -> Vec<(String, Ipv4Addr, u8)> {
+    let mut addresses: Vec<_> = sysinfo::Networks::new_with_refreshed_list()
+        .iter()
+        .flat_map(|(name, data)| {
+            data.ip_networks()
+                .iter()
+                .filter_map(move |network| match network.addr {
+                    IpAddr::V4(address) => Some((name.clone(), address, network.prefix)),
+                    IpAddr::V6(_) => None,
+                })
+        })
+        .collect();
+    addresses.sort_unstable();
+    addresses
 }
 
-#[cfg(target_os = "linux")]
-fn read_interface_table() -> io::Result<String> {
-    run_command("ip", &["-o", "-4", "addr", "show", "scope", "global"])
-        .or_else(|_| run_command("ifconfig", &[]))
-}
-
-#[cfg(any(target_os = "macos", not(any(windows, target_os = "linux"))))]
-fn read_interface_table() -> io::Result<String> {
-    run_command("ifconfig", &[])
-}
-
-#[cfg(test)]
-fn parse_interface_ranges(table: &str) -> Vec<String> {
-    parse_interface_networks(table)
-        .into_iter()
-        .map(|range| range.cidr)
-        .collect()
-}
-
-fn parse_interface_networks(table: &str) -> Vec<NetworkInterfaceRange> {
+/// The private ranges the addresses are on, each named after the first interface on it.
+fn private_interface_ranges(
+    addresses: impl IntoIterator<Item = (String, Ipv4Addr, u8)>,
+) -> Vec<NetworkInterfaceRange> {
     let mut ranges = BTreeMap::<String, String>::new();
-    let mut current_interface = String::new();
-    let mut pending_ip = None;
-
-    for line in table.lines() {
-        if let Some(interface) = parse_interface_header(line) {
-            current_interface = interface;
-            pending_ip = None;
-        }
-
-        let parts: Vec<_> = line.split_whitespace().collect();
-        let Some(inet_index) = parts.iter().position(|part| *part == "inet") else {
-            // Windows ipconfig places an IPv4 address and subnet mask on
-            // adjacent labelled lines.
-            let lower = line.to_ascii_lowercase();
-            let value = line.rsplit_once(':').map(|(_, value)| value.trim());
-            if lower.contains("ipv4") {
-                pending_ip = value
-                    .and_then(parse_ipconfig_address)
-                    .map(|ip| (ip, current_interface.clone()));
-            } else if lower.contains("subnet mask") {
-                if let (Some((ip, adapter)), Some(prefix)) =
-                    (pending_ip.take(), value.and_then(parse_subnet_mask))
-                {
-                    insert_private_interface_range(&mut ranges, &adapter, ip, prefix);
-                }
-            }
-            continue;
-        };
-
-        // Linux `ip -o -4 addr` includes a canonical CIDR token and places
-        // the interface name immediately before `inet`.
-        if let Some(network) = parts
-            .get(inet_index + 1)
-            .and_then(|value| value.parse::<Ipv4Net>().ok())
-        {
-            let adapter = inet_index
-                .checked_sub(1)
-                .and_then(|index| parts.get(index))
-                .copied()
-                .unwrap_or_default();
-            insert_private_interface_range(
-                &mut ranges,
-                adapter,
-                network.addr(),
-                network.prefix_len(),
-            );
-            continue;
-        }
-
-        // macOS/BSD ifconfig emits `inet A.B.C.D netmask 0xffffff00` below
-        // an interface header such as `en0: flags=...`.
-        let Some(ip) = parts
-            .get(inet_index + 1)
-            .and_then(|value| value.parse::<Ipv4Addr>().ok())
-        else {
-            continue;
-        };
-        let Some(mask_index) = parts.iter().position(|part| *part == "netmask") else {
-            continue;
-        };
-        let Some(prefix) = parts
-            .get(mask_index + 1)
-            .and_then(|mask| parse_subnet_mask(mask))
-        else {
-            continue;
-        };
-        insert_private_interface_range(&mut ranges, &current_interface, ip, prefix);
+    for (adapter, ip, prefix) in addresses {
+        insert_private_interface_range(&mut ranges, &adapter, ip, prefix);
     }
-
     ranges
         .into_iter()
         .map(|(cidr, adapter_id)| NetworkInterfaceRange { adapter_id, cidr })
         .collect()
-}
-
-fn parse_interface_header(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let lower = trimmed.to_ascii_lowercase();
-
-    if trimmed.ends_with(':') {
-        if let Some(adapter_index) = lower.find(" adapter ") {
-            let label_start = adapter_index + " adapter ".len();
-            return Some(trimmed[label_start..].trim_end_matches(':').to_owned());
-        }
-    }
-
-    if !line.chars().next().is_some_and(char::is_whitespace) && lower.contains(": flags=") {
-        return trimmed
-            .split_once(':')
-            .map(|(interface, _)| interface.to_owned());
-    }
-
-    None
-}
-
-fn parse_ipconfig_address(value: &str) -> Option<Ipv4Addr> {
-    value
-        .split_whitespace()
-        .next()?
-        .trim_end_matches("(Preferred)")
-        .parse()
-        .ok()
-}
-
-fn parse_subnet_mask(value: &str) -> Option<u8> {
-    let mask = if let Some(hex) = value.strip_prefix("0x") {
-        u32::from_str_radix(hex, 16).ok()?
-    } else {
-        u32::from(value.parse::<Ipv4Addr>().ok()?)
-    };
-    let prefix = u8::try_from(mask.leading_ones()).ok()?;
-    (mask == u32::MAX.checked_shl(u32::from(32 - prefix)).unwrap_or(0)).then_some(prefix)
 }
 
 /// Shortest prefix of a scan range found on an adapter: a `/22` has 1,022 hosts,
@@ -927,31 +819,55 @@ printer.local (192.168.1.9) at 10:9a:dd:aa:bb:cc on en0 ifscope [ethernet]
         }
     }
 
+    fn ranges(addresses: &[(&str, [u8; 4], u8)]) -> Vec<NetworkInterfaceRange> {
+        private_interface_ranges(
+            addresses
+                .iter()
+                .map(|(adapter, ip, prefix)| ((*adapter).to_owned(), Ipv4Addr::from(*ip), *prefix)),
+        )
+    }
+
     #[test]
-    fn parses_cross_platform_interface_ranges() {
-        let linux = "2: eth0    inet 192.168.50.12/24 brd 192.168.50.255 scope global eth0";
-        assert_eq!(parse_interface_ranges(linux), ["192.168.50.0/24"]);
-        assert_eq!(parse_interface_networks(linux)[0].adapter_id, "eth0");
-
-        let macos = "en0: flags=8863<UP,BROADCAST> mtu 1500\n\
-                     \tinet 10.0.0.12 netmask 0xffffff00 broadcast 10.0.0.255";
-        assert_eq!(parse_interface_ranges(macos), ["10.0.0.0/24"]);
-        assert_eq!(parse_interface_networks(macos)[0].adapter_id, "en0");
-
-        let windows = "Wireless LAN adapter Wi-Fi:\n\n\
-                       IPv4 Address. . . . . . . . . . . : 172.16.4.22(Preferred)\n\
-                       Subnet Mask . . . . . . . . . . . : 255.255.252.0";
-        assert_eq!(parse_interface_ranges(windows), ["172.16.4.0/22"]);
-        assert_eq!(parse_interface_networks(windows)[0].adapter_id, "Wi-Fi");
+    fn private_interface_addresses_give_their_ranges() {
+        let found = ranges(&[
+            ("eth0", [192, 168, 50, 12], 24),
+            ("Wi-Fi", [172, 16, 4, 22], 22),
+            ("lo", [127, 0, 0, 1], 8),
+            ("wan", [203, 0, 113, 7], 24),
+            ("en1", [192, 168, 50, 99], 24),
+        ]);
+        assert_eq!(
+            found,
+            [
+                NetworkInterfaceRange {
+                    adapter_id: "Wi-Fi".to_owned(),
+                    cidr: "172.16.4.0/22".to_owned(),
+                },
+                NetworkInterfaceRange {
+                    adapter_id: "eth0".to_owned(),
+                    cidr: "192.168.50.0/24".to_owned(),
+                },
+            ]
+        );
     }
 
     /// The whole `/20` holds 4,094 hosts and would be refused, failing the default scan.
     #[test]
     fn an_adapter_on_a_large_network_gives_a_range_small_enough_to_scan() {
-        let large = "2: eth0    inet 172.28.9.208/20 brd 172.28.15.255 scope global eth0";
-        let ranges = parse_interface_ranges(large);
-        assert_eq!(ranges, ["172.28.8.0/22"]);
-        validate_scan_ranges(&ranges).expect("the adapter's own range can be scanned");
+        let found: Vec<_> = ranges(&[("eth0", [172, 28, 9, 208], 20)])
+            .into_iter()
+            .map(|range| range.cidr)
+            .collect();
+        assert_eq!(found, ["172.28.8.0/22"]);
+        validate_scan_ranges(&found).expect("the adapter's own range can be scanned");
+    }
+
+    #[test]
+    fn this_hosts_interfaces_can_be_read() {
+        for (adapter, _, prefix) in read_interface_addresses() {
+            assert_ne!(adapter, "");
+            assert!(prefix <= 32);
+        }
     }
 
     #[tokio::test]

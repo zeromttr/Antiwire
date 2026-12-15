@@ -112,3 +112,39 @@ pub struct Registration {
     /// Registrar record merged in: its RDAP URL, or its WHOIS server.
     pub registrar_source: Option<String>,
 }
+
+impl Registration {
+    /// The registry record stays authoritative for dates, statuses and
+    /// delegation. The registrar's record adds what a thin registry leaves out.
+    pub(crate) fn merge_registrar(self, registrar: Self) -> Self {
+        let registry = self;
+        Registration {
+            registrant_name: registrar.registrant_name.or(registry.registrant_name),
+            registrant_organization: registrar
+                .registrant_organization
+                .or(registry.registrant_organization),
+            registrant_country: registrar.registrant_country.or(registry.registrant_country),
+            registrant_region: registrar.registrant_region.or(registry.registrant_region),
+            registrant_contact_url: registrar
+                .registrant_contact_url
+                .or(registry.registrant_contact_url),
+            redacted: registrar.redacted || registry.redacted,
+            registrar_url: registry.registrar_url.or(registrar.registrar_url),
+            registrar_country: registrar.registrar_country.or(registry.registrar_country),
+            whois_server: if registry.source == Source::Whois {
+                registry.whois_server
+            } else {
+                registrar.whois_server.or(registry.whois_server)
+            },
+            abuse_email: registry.abuse_email.or(registrar.abuse_email),
+            abuse_phone: registry.abuse_phone.or(registrar.abuse_phone),
+            abuse_url: registrar.abuse_url.or(registry.abuse_url),
+            registrar_expires_at: registrar
+                .registrar_expires_at
+                .or(registry.registrar_expires_at),
+            transferred_at: registry.transferred_at.or(registrar.transferred_at),
+            registrar_source: registrar.registry_source,
+            ..registry
+        }
+    }
+}

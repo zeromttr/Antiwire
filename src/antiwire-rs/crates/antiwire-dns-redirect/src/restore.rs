@@ -1,22 +1,42 @@
 //! Puts adapter DNS back from the recorded snapshot.
 
+use std::sync::Arc;
+
 use tracing::warn;
 
+use crate::RedirectError;
+use crate::blocking::blocking_os;
 use crate::host::Host;
 use crate::state::SharedRedirect;
-use crate::RedirectError;
 
 /// Recover a previous run's record only when no live snapshot supersedes it.
 pub(crate) fn load_outstanding(
     redirect: &SharedRedirect,
     host: &Host,
 ) -> Result<(), RedirectError> {
-    if !redirect.applied() {
-        if let Some(snapshot) = host.load_record()? {
-            redirect.record(snapshot);
-        }
+    if !redirect.applied()
+        && let Some(snapshot) = host.load_record()?
+    {
+        redirect.record(snapshot);
     }
     Ok(())
+}
+
+/// [`load_outstanding`] off the runtime: reading the record may wait on the
+/// database and the journal. A read that never finished counts as one that
+/// failed, so the record is read again before anything relies on it.
+pub(crate) async fn load_outstanding_off_runtime(
+    redirect: &Arc<SharedRedirect>,
+    host: &Host,
+) -> Result<(), RedirectError> {
+    let (job, host) = (Arc::clone(redirect), host.clone());
+    blocking_os(move || load_outstanding(&job, &host))
+        .await
+        .unwrap_or_else(|| {
+            Err(RedirectError::Journal(std::io::Error::other(
+                "the redirect record read did not finish",
+            )))
+        })
 }
 
 /// Restores adapter DNS from the snapshot and settles the redirect, under the

@@ -16,7 +16,7 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-use super::{DaemonService, POLL_INTERVAL};
+use super::{DaemonService, POLL_INTERVAL, confirm_settled, poll_until, wait_for_process_exit};
 use crate::UpdateError;
 
 /// The job label, as installed by `packaging/macos/install.sh`.
@@ -155,15 +155,16 @@ impl DaemonService for LaunchdDaemonService {
         // launchctl(1) does not say whether `bootout` returns before launchd
         // has removed the job, and a `bootstrap` while it still lists the label
         // can fail. So wait until `print` no longer finds the job.
-        while Self::status()?.is_some() {
-            if Instant::now() >= deadline {
-                return Err(UpdateError::Service(format!(
+        poll_until(
+            deadline,
+            || Ok(Self::status()?.is_none().then_some(())),
+            || {
+                UpdateError::Service(format!(
                     "{LABEL} was still loaded {} seconds after bootout",
                     timeout.as_secs()
-                )));
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
+                ))
+            },
+        )?;
         match status.pid {
             Some(pid) => wait_for_process_exit(pid, deadline),
             None => Ok(()),
@@ -219,37 +220,24 @@ impl DaemonService for LaunchdDaemonService {
             std::thread::sleep(POLL_INTERVAL);
         }
 
-        let deadline = Instant::now() + start_timeout;
-        let pid = loop {
-            if let Some(JobStatus {
-                running: true,
-                pid: Some(pid),
-            }) = Self::status()?
-            {
-                break pid;
-            }
-            if Instant::now() >= deadline {
-                return Err(UpdateError::Unhealthy(format!(
-                    "the daemon did not start within {} seconds",
-                    start_timeout.as_secs()
-                )));
-            }
-            std::thread::sleep(POLL_INTERVAL);
+        let running = || {
+            Ok(match Self::status()? {
+                Some(JobStatus {
+                    running: true,
+                    pid: Some(pid),
+                }) => Some(pid),
+                _ => None,
+            })
         };
-
+        let pid = poll_until(Instant::now() + start_timeout, running, || {
+            UpdateError::Unhealthy(format!(
+                "the daemon did not start within {} seconds",
+                start_timeout.as_secs()
+            ))
+        })?;
         // launchd reports running as soon as the process exists, and KeepAlive
-        // restarts a crash with a new pid, so health is the same process still
-        // running after the settle window.
-        std::thread::sleep(settle);
-        match Self::status()? {
-            Some(JobStatus {
-                running: true,
-                pid: Some(now),
-            }) if now == pid => Ok(()),
-            _ => Err(UpdateError::Unhealthy(
-                "the daemon stopped or restarted during the settle window".to_owned(),
-            )),
-        }
+        // restarts a crash with a new pid.
+        confirm_settled(settle, pid, running)
     }
 }
 
@@ -267,29 +255,6 @@ fn command_error(action: &str, output: &Output) -> UpdateError {
         "could not {action}: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     ))
-}
-
-/// Waits until `pid` is gone, or `deadline` passes.
-#[cfg(target_os = "macos")]
-#[allow(unsafe_code)]
-fn wait_for_process_exit(pid: u32, deadline: Instant) -> Result<(), UpdateError> {
-    let Ok(pid) = libc::pid_t::try_from(pid) else {
-        return Ok(());
-    };
-    loop {
-        // SAFETY: signal 0 only checks that the process exists; nothing is sent.
-        let alive = unsafe { libc::kill(pid, 0) } == 0
-            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-        if !alive {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(UpdateError::Service(format!(
-                "process {pid} did not exit within the stop timeout"
-            )));
-        }
-        std::thread::sleep(POLL_INTERVAL);
-    }
 }
 
 #[cfg(test)]

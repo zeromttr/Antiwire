@@ -17,8 +17,10 @@ use std::path::Path;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
-use crate::manifest::{is_bare_name, is_sha256_hex, verify_signature, MAX_NOTES_CHARS};
 use crate::UpdateError;
+use crate::manifest::{
+    SignedManifest, is_bare_name, is_sha256_hex, validate_listing, verify_signed,
+};
 
 /// The two package formats a release publishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -80,11 +82,7 @@ pub fn verify(
     signature: &[u8],
     key: &ed25519_dalek::VerifyingKey,
 ) -> Result<PackageManifest, UpdateError> {
-    verify_signature(manifest_bytes, signature, key)?;
-    let manifest: PackageManifest = serde_json::from_slice(manifest_bytes)
-        .map_err(|error| UpdateError::BadManifest(error.to_string()))?;
-    manifest.validate()?;
-    Ok(manifest)
+    verify_signed(manifest_bytes, signature, key)
 }
 
 impl PackageManifest {
@@ -114,37 +112,20 @@ impl PackageManifest {
             .iter()
             .any(|package| package.platform == platform)
     }
+}
 
+impl SignedManifest for PackageManifest {
     fn validate(&self) -> Result<(), UpdateError> {
-        if self.notes.chars().count() > MAX_NOTES_CHARS {
-            return Err(UpdateError::BadManifest(format!(
-                "the notes are longer than {MAX_NOTES_CHARS} characters"
-            )));
-        }
-        for (index, package) in self.packages.iter().enumerate() {
-            if !is_bare_name(&package.name) {
-                return Err(UpdateError::BadManifest(format!(
-                    "{:?} is not a bare file name",
-                    package.name
-                )));
-            }
-            if !is_sha256_hex(&package.sha256) {
-                return Err(UpdateError::BadManifest(format!(
-                    "the hash of {} is not 64 lowercase hex characters",
-                    package.name
-                )));
-            }
-            if self.packages[..index]
-                .iter()
-                .any(|other| other.platform == package.platform && other.format == package.format)
-            {
-                return Err(UpdateError::BadManifest(format!(
-                    "the .{} for {} is listed more than once",
-                    package.format, package.platform
-                )));
-            }
-        }
-        Ok(())
+        let packages = self.packages.iter().map(|package| {
+            (
+                &*package.name,
+                &*package.sha256,
+                (package.format, &*package.platform),
+            )
+        });
+        validate_listing(&self.notes, packages, |(format, platform)| {
+            format!("the .{format} for {platform} is listed more than once")
+        })
     }
 }
 
@@ -264,7 +245,7 @@ fn store_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> Result<(), Upd
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -322,9 +303,11 @@ mod tests {
             .package_for("linux-x86_64", PackageFormat::Rpm)
             .expect("rpm");
         assert_eq!(rpm.name, "antiwire-0.3.0-1.x86_64.rpm");
-        assert!(manifest
-            .package_for("linux-aarch64", PackageFormat::Rpm)
-            .is_err());
+        assert!(
+            manifest
+                .package_for("linux-aarch64", PackageFormat::Rpm)
+                .is_err()
+        );
         assert!(manifest.has_platform("linux-aarch64"));
         assert!(!manifest.has_platform("linux-riscv64"));
     }

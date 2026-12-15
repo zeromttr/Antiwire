@@ -1,13 +1,14 @@
 //! Packet capture control, streaming, and downloads.
 
+use super::ServerStream;
 use crate::proto_bridge::{
-    capture_device_to_proto, capture_frame_to_proto, capture_status_to_proto, CaptureId,
+    CaptureId, capture_device_to_proto, capture_frame_to_proto, capture_status_to_proto,
 };
-use crate::reply::{blocking, done, refused};
-use crate::stream::{spawn_stream, StreamSink};
+use crate::reply::{action, blocking, refused};
+use crate::service::ServiceParts;
+use crate::stream::{StreamSink, spawn_stream};
 use antiwire_capture::{
-    AppFilter, AppFlowSource, CaptureError, CaptureOptions, CaptureSession, CaptureStartup,
-    FlowTuple,
+    AppFilter, AppFlowSource, CaptureError, CaptureOptions, CaptureStartup, FlowTuple,
 };
 use antiwire_events::ActiveConnectionCounter;
 use antiwire_tuning::{
@@ -18,22 +19,13 @@ use antiwire_tuning::{
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
-use tokio_util::sync::CancellationToken;
-use tonic::{Request, Response, Status};
+use tonic::Status;
 
-/// Packet capture.
-pub(crate) struct CaptureApi {
-    pub(crate) capture: Arc<CaptureSession>,
-    pub(crate) active_connections: Arc<dyn ActiveConnectionCounter>,
-    pub(crate) shutdown: CancellationToken,
-}
-
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
-impl CaptureApi {
-    pub(super) async fn handle_list_capture_devices(
+impl ServiceParts {
+    pub(super) async fn list_capture_devices(
         &self,
-        _request: Request<antiwire_proto::Empty>,
-    ) -> Result<Response<antiwire_proto::CaptureDevicesResponse>, Status> {
+        _request: antiwire_proto::Empty,
+    ) -> Result<antiwire_proto::CaptureDevicesResponse, Status> {
         let capture = Arc::clone(&self.capture);
         let devices = blocking("capture discovery", move || capture.discover_devices()).await?;
         let available = !devices.is_empty();
@@ -42,18 +34,17 @@ impl CaptureApi {
         } else {
             "Npcap is unavailable on Windows, or libpcap is unavailable on macOS/Linux.".to_owned()
         };
-        Ok(Response::new(antiwire_proto::CaptureDevicesResponse {
-            devices: devices.iter().map(capture_device_to_proto).collect(),
+        Ok(antiwire_proto::CaptureDevicesResponse {
+            devices: devices.into_iter().map(capture_device_to_proto).collect(),
             available,
             message,
-        }))
+        })
     }
 
-    pub(super) async fn handle_start_capture(
+    pub(super) async fn start_capture(
         &self,
-        request: Request<antiwire_proto::StartCaptureRequest>,
-    ) -> Result<Response<antiwire_proto::CaptureSessionResponse>, Status> {
-        let request = request.into_inner();
+        request: antiwire_proto::StartCaptureRequest,
+    ) -> Result<antiwire_proto::CaptureSessionResponse, Status> {
         let mut options = CaptureOptions {
             device_name: request.device_name,
             capture_filter: request.capture_filter,
@@ -93,51 +84,45 @@ impl CaptureApi {
                 .map_err(|error| capture_error_status(&error))
         })
         .await??;
-        Ok(Response::new(antiwire_proto::CaptureSessionResponse {
+        Ok(antiwire_proto::CaptureSessionResponse {
             capture_id: CaptureId.to_string(),
             started: true,
             message: "Capture started.".to_owned(),
-        }))
-    }
-
-    pub(super) fn handle_stop_capture(
-        &self,
-        request: Request<antiwire_proto::CaptureControl>,
-    ) -> Response<antiwire_proto::ActionResponse> {
-        if let Err(missing) = CaptureId::from_proto(&request.into_inner().capture_id) {
-            return Response::new(refused(missing.message()));
-        }
-        Response::new(match self.capture.stop() {
-            Ok(()) => done("Capture is stopping."),
-            Err(error) => refused(error),
         })
     }
 
-    pub(super) fn handle_get_capture_status(
+    pub(super) fn stop_capture(
         &self,
-        request: Request<antiwire_proto::CaptureControl>,
-    ) -> Result<Response<antiwire_proto::CaptureStatus>, Status> {
-        let id = CaptureId::from_proto(&request.into_inner().capture_id)?;
-        Ok(Response::new(capture_status_to_proto(
-            id,
-            &self.capture.snapshot(),
-        )))
+        antiwire_proto::CaptureControl { capture_id }: antiwire_proto::CaptureControl,
+    ) -> antiwire_proto::ActionResponse {
+        if let Err(missing) = CaptureId::from_proto(&capture_id) {
+            return refused(missing.message());
+        }
+        action(self.capture.stop(), |()| "Capture is stopping.")
+    }
+
+    pub(super) fn get_capture_status(
+        &self,
+        antiwire_proto::CaptureControl { capture_id }: antiwire_proto::CaptureControl,
+    ) -> Result<antiwire_proto::CaptureStatus, Status> {
+        let id = CaptureId::from_proto(&capture_id)?;
+        Ok(capture_status_to_proto(id, self.capture.snapshot()))
     }
 
     /// Sends the status now, again at each change, and at the sampling
     /// interval for the counters while the capture runs; ends with the
     /// capture.
-    pub(super) fn handle_stream_capture_status(
+    pub(super) fn stream_capture_status(
         &self,
-        request: Request<antiwire_proto::CaptureControl>,
-    ) -> Result<Response<super::StreamCaptureStatusStream>, Status> {
-        let id = CaptureId::from_proto(&request.into_inner().capture_id)?;
+        antiwire_proto::CaptureControl { capture_id }: antiwire_proto::CaptureControl,
+    ) -> Result<ServerStream<antiwire_proto::CaptureStatus>, Status> {
+        let id = CaptureId::from_proto(&capture_id)?;
         let capture = Arc::clone(&self.capture);
         let mut changes = capture.status_changes();
         let interval = Duration::from_millis(
             u64::try_from(CAPTURE_STATS_SAMPLE_MIN_INTERVAL_MS).unwrap_or(500),
         );
-        Ok(Response::new(spawn_stream(
+        Ok(spawn_stream(
             IPC_STATUS_STREAM_CAPACITY,
             &self.shutdown,
             |sink| async move {
@@ -146,7 +131,7 @@ impl CaptureApi {
                     let mut active = false;
                     let sent = sink
                         .send_with(|| {
-                            let status = capture_status_to_proto(id, &capture.snapshot());
+                            let status = capture_status_to_proto(id, capture.snapshot());
                             active = status.active;
                             status
                         })
@@ -160,18 +145,18 @@ impl CaptureApi {
                     }
                 }
             },
-        )))
+        ))
     }
 
     /// Streams the live frames of the capture current when it opens. Only
     /// the newest stream receives them; an older one ends.
-    pub(super) fn handle_stream_captured_packets(
+    pub(super) fn stream_captured_packets(
         &self,
-        request: Request<antiwire_proto::CaptureControl>,
-    ) -> Result<Response<super::StreamCapturedPacketsStream>, Status> {
-        CaptureId::from_proto(&request.into_inner().capture_id)?;
+        antiwire_proto::CaptureControl { capture_id }: antiwire_proto::CaptureControl,
+    ) -> Result<ServerStream<antiwire_proto::CapturedPacket>, Status> {
+        CaptureId::from_proto(&capture_id)?;
         let reader = self.capture.frame_reader();
-        Ok(Response::new(spawn_stream(
+        Ok(spawn_stream(
             IPC_PACKET_STREAM_CAPACITY,
             &self.shutdown,
             |sink| async move {
@@ -189,21 +174,21 @@ impl CaptureApi {
                     }
                 }
             },
-        )))
+        ))
     }
 
-    pub(super) async fn handle_download_capture(
+    pub(super) async fn download_capture(
         &self,
-        request: Request<antiwire_proto::CaptureControl>,
-    ) -> Result<Response<super::DownloadCaptureStream>, Status> {
-        CaptureId::from_proto(&request.into_inner().capture_id)?;
+        antiwire_proto::CaptureControl { capture_id }: antiwire_proto::CaptureControl,
+    ) -> Result<ServerStream<antiwire_proto::CaptureChunk>, Status> {
+        CaptureId::from_proto(&capture_id)?;
         let capture = Arc::clone(&self.capture);
         let reader = blocking("capture reader", move || capture.capture_reader())
             .await?
             .map_err(|error| capture_error_status(&error))?;
         let reader = tokio::fs::File::from_std(reader);
         // Ends with the client or with the server, like every other stream.
-        Ok(Response::new(spawn_stream(
+        Ok(spawn_stream(
             IPC_DOWNLOAD_STREAM_CAPACITY,
             &self.shutdown,
             |sink| async move {
@@ -211,7 +196,7 @@ impl CaptureApi {
                     sink.fail(status).await;
                 }
             },
-        )))
+        ))
     }
 }
 

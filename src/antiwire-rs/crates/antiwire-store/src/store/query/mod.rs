@@ -22,11 +22,15 @@ mod subdomains;
 pub use domain_decisions::{DeletionFence, OutcomeRevision, Resident, ResidentDecision};
 pub use subdomains::SeenSubdomain;
 
-/// `%value%` with LIKE metacharacters escaped for `ESCAPE '\'`.
-fn like_contains_pattern(value: &str) -> String {
-    let escaped = value
+/// `value` with LIKE metacharacters escaped for `ESCAPE '\'`.
+fn escape_like(value: &str) -> String {
+    value
         .replace('\\', "\\\\")
         .replace('%', "\\%")
-        .replace('_', "\\_");
-    format!("%{escaped}%")
+        .replace('_', "\\_")
+}
+
+/// `%value%` with LIKE metacharacters escaped for `ESCAPE '\'`.
+fn like_contains_pattern(value: &str) -> String {
+    format!("%{}%", escape_like(value))
 }

@@ -5,9 +5,9 @@ use std::sync::Arc;
 use antiwire_policy::{EnforcementOp, RuleEngine, Verdict};
 use parking_lot::RwLock;
 
-use super::{app, harness, is_add, Harness};
-use crate::rule_service::classify::snapshots;
+use super::{Harness, app, harness, is_add};
 use crate::rule_service::RetargetOutcome;
+use crate::rule_service::classify::snapshots;
 
 const V1: &str = r"c:\users\me\app-1.0\app.exe";
 const V2: &str = r"c:\users\me\app-2.0\app.exe";

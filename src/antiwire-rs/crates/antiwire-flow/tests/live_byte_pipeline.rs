@@ -2,7 +2,6 @@
 //!
 //! Runs the production path — real collector, real bridge, real `FlowTracker` — and reports
 //! what actually lands in the store, so a byte loss can be pinned to a specific layer.
-#![allow(missing_docs)]
 #![cfg(windows)]
 
 use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};

@@ -15,4 +15,13 @@ workspace = true
 tempfile = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_System_SystemInformation"] }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Tests check quoted command lines against the parser child processes use.
+windows = { workspace = true, features = ["Win32_UI_Shell"] }

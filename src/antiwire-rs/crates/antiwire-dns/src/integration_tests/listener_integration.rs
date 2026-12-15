@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::support;
 use super::support::{
-    encode_query, stub_config_with_upstream, BlockOnePolicy, MockUpstream, MockUpstreamConfig,
+    BlockOnePolicy, MockUpstream, MockUpstreamConfig, encode_query, stub_config_with_upstream,
 };
 use crate::{BlockResponseMode, DnsConfig, DnsListener, QueryEngine};
 use hickory_proto::op::{Message, ResponseCode};

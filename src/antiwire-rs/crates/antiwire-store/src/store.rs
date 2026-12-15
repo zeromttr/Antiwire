@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use antiwire_secrets::{KeyStore, KeyStoreError, SecretBytes, DB_KEY_LEN};
+use antiwire_secrets::{DB_KEY_LEN, KeyStore, KeyStoreError, SecretBytes};
 use parking_lot::Mutex;
 use rusqlite::Row;
 use time::OffsetDateTime;

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
-use antiwire_http::header::{HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use antiwire_http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use antiwire_http::{Destinations, HttpClient, HttpError, Method, Url};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::Value;
@@ -411,10 +411,12 @@ mod tests {
         assert_eq!(response.noul("c"), None);
         assert_eq!(response.noul("missing"), None);
 
-        assert!(serde_json::from_str::<SystemOneResponse>(
-            r#"{"model":"m","answers":{"a":{"type":"noul","noul":"high"}}}"#
-        )
-        .is_err());
+        assert!(
+            serde_json::from_str::<SystemOneResponse>(
+                r#"{"model":"m","answers":{"a":{"type":"noul","noul":"high"}}}"#
+            )
+            .is_err()
+        );
         assert!(serde_json::from_str::<SystemOneResponse>(r#"{"answers":{}}"#).is_err());
     }
 

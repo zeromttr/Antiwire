@@ -24,7 +24,6 @@ antiwire-dns-redirect = { workspace = true }
 antiwire-ai = { workspace = true }
 antiwire-lookup = { workspace = true }
 netmetrics = { workspace = true }
-async-trait = { workspace = true }
 bytes = { workspace = true }
 dashmap = { workspace = true }
 futures-util = { workspace = true }
@@ -36,7 +35,9 @@ parking_lot = { workspace = true }
 psl = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
-smallvec = { workspace = true }
+smol_str = { workspace = true }
+bitflags = { workspace = true }
+strum = { workspace = true }
 socket2 = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }

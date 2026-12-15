@@ -1,10 +1,10 @@
 //! In-flight miss coalescing and generation gating.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use tokio::sync::OnceCell;
 
 use crate::{DnsError, Result};

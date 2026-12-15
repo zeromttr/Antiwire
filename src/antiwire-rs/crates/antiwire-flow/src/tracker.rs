@@ -1,7 +1,7 @@
-use crate::processor::{FlowProcessor, NameRequest, Naming, Opening};
-use crate::store::FlowStore;
 #[cfg(test)]
 use crate::Result;
+use crate::processor::{FlowProcessor, NameRequest, Naming, Opening};
+use crate::store::FlowStore;
 use antiwire_events::CollectorHealth;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
 #[cfg(test)]
@@ -19,8 +19,8 @@ use netmetrics_core::{ByteDelta, DegradeReason, FlowMeta, ProcessIdentity, Proto
 use netmetrics_core::{FlowKey, SocketCookie};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 use time::OffsetDateTime;
 #[cfg(test)]
@@ -101,11 +101,6 @@ struct ActiveFlow {
     app_path: String,
     app_name: String,
     pid: u32,
-    protocol: String,
-    src_ip: String,
-    src_port: i32,
-    dst_ip: String,
-    dst_port: i32,
     bytes_sent: u64,
     bytes_received: u64,
     /// Byte totals already persisted for this active session (upsert deltas).
@@ -398,7 +393,7 @@ impl<S: FlowStore> FlowTracker<S> {
         let mut apps: HashMap<String, Acc> = HashMap::new();
         {
             let active = self.active.lock();
-            for flow in active.values() {
+            for (flow_key, flow) in active.iter() {
                 let Some(key) = application_identity(&flow.app_path, &flow.app_name) else {
                     continue;
                 };
@@ -417,7 +412,7 @@ impl<S: FlowStore> FlowTracker<S> {
                 acc.sent = acc.sent.saturating_add(flow.bytes_sent);
                 acc.received = acc.received.saturating_add(flow.bytes_received);
                 let destination = if flow.persisted_domain.is_empty() {
-                    flow.dst_ip.clone()
+                    flow_key.remote_addr.to_string()
                 } else {
                     flow.persisted_domain.clone()
                 };

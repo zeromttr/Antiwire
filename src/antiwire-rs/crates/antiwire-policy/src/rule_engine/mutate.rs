@@ -6,7 +6,7 @@ use crate::hash::reverse_hash_pair;
 use crate::normalize::parse_ip_net;
 use crate::rule::{CountrySnapshot, RuleSnapshot, TargetType, Verdict};
 use crate::rule_index::{
-    remove_ip_entry, remove_keyed_rule, upsert_ip_entry, upsert_keyed_rule, IpRuleEntry,
+    IpRuleEntry, remove_ip_entry, remove_keyed_rule, upsert_ip_entry, upsert_keyed_rule,
 };
 
 use super::RuleEngine;

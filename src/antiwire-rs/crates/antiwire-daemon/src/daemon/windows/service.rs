@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 use crate::daemon::shutdown_signal::service_stop_requested;
 use antiwire_platform::crash;
 
-use crate::daemon::{block_on_bounded, run_daemon, DaemonHost};
 use crate::Cli;
+use crate::daemon::{DaemonHost, block_on_bounded, run_daemon};
 use ::windows_service::service::{
     ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };

@@ -7,20 +7,20 @@ mod tests;
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_geo::OuiResolver;
 use antiwire_netmap::{
-    canonical_mac, validate_scan_ranges, NetworkDeviceSnapshot, NetworkMappingState, ScanError,
+    NetworkDeviceSnapshot, NetworkMappingState, ScanError, canonical_mac, validate_scan_ranges,
 };
 use antiwire_store::{NetworkDevice, NetworkDeviceWatch, NetworkScanRange, Store, StoreError};
 use parking_lot::RwLock;
 use thiserror::Error;
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
@@ -28,7 +28,7 @@ use crate::background::BackgroundTasks;
 use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
 
-pub use scanner::{NetworkScanner, SystemScanner};
+use scanner::NetworkScanner;
 
 /// How often scheduled scans and due presence checks are looked for.
 const MONITOR_TICK: Duration = Duration::from_secs(5);
@@ -49,6 +49,12 @@ pub enum NetworkMappingWorkerError {
     ShuttingDown,
     #[error("network mapping store error: {0}")]
     Store(String),
+}
+
+impl From<tokio::task::JoinError> for NetworkMappingWorkerError {
+    fn from(error: tokio::task::JoinError) -> Self {
+        Self::Store(format!("store work did not finish: {error}"))
+    }
 }
 
 impl From<StoreError> for NetworkMappingWorkerError {
@@ -103,7 +109,7 @@ struct Inner {
     settings: SettingsFeed,
     alerts: AlertPublisher,
     oui: Option<OuiResolver>,
-    scanner: Arc<dyn NetworkScanner>,
+    scanner: NetworkScanner,
     state: RwLock<NetworkMappingState>,
     /// The saved watches, refreshed on every change, so the monitor does not
     /// read the store on each tick.
@@ -120,14 +126,13 @@ impl NetworkMappingWorker {
     /// A worker that scans through the operating system.
     #[must_use]
     pub fn new(context: &ServiceContext, oui: Option<OuiResolver>) -> Self {
-        Self::with_scanner(context, oui, Arc::new(SystemScanner))
+        Self::with_scanner(context, oui, NetworkScanner::System)
     }
 
-    #[must_use]
-    pub fn with_scanner(
+    fn with_scanner(
         context: &ServiceContext,
         oui: Option<OuiResolver>,
-        scanner: Arc<dyn NetworkScanner>,
+        scanner: NetworkScanner,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -181,14 +186,15 @@ impl NetworkMappingWorker {
     pub async fn overview(&self) -> Result<NetworkOverview> {
         let detected = self.inner.scanner.local_ranges().await.unwrap_or_default();
         let store = Arc::clone(&self.inner.store);
-        let (devices, mut scan_ranges, watches) = blocking(move || {
-            Ok((
-                store.list_network_devices()?,
-                store.list_scan_ranges()?,
-                store.list_device_watches()?,
-            ))
-        })
-        .await?;
+        let (devices, mut scan_ranges, watches) =
+            crate::blocking::<NetworkMappingWorkerError, _>(move || {
+                Ok((
+                    store.list_network_devices()?,
+                    store.list_scan_ranges()?,
+                    store.list_device_watches()?,
+                ))
+            })
+            .await?;
         for (index, interface) in detected.into_iter().enumerate() {
             if let Some(saved) = scan_ranges
                 .iter_mut()
@@ -258,7 +264,8 @@ impl NetworkMappingWorker {
             return Ok(false);
         }
         let store = Arc::clone(&self.inner.store);
-        blocking(move || store.clear_network_devices().map_err(Into::into)).await?;
+        crate::blocking::<NetworkMappingWorkerError, _>(move || store.clear_network_devices())
+            .await?;
         self.inner.state.write().devices.clear();
         Ok(true)
     }
@@ -273,7 +280,7 @@ impl NetworkMappingWorker {
     pub async fn save_scan_range(&self, range: NetworkScanRange) -> Result<i32> {
         validate_scan_ranges(std::slice::from_ref(&range.cidr))?;
         let store = Arc::clone(&self.inner.store);
-        blocking(move || store.save_scan_range(&range).map_err(Into::into)).await
+        crate::blocking::<NetworkMappingWorkerError, _>(move || store.save_scan_range(&range)).await
     }
 
     /// Removes the scan range with `id`.
@@ -285,7 +292,7 @@ impl NetworkMappingWorker {
     pub async fn remove_scan_range(&self, id: i32) -> Result<()> {
         require_saved_id(id, "scan range")?;
         let store = Arc::clone(&self.inner.store);
-        blocking(move || store.delete_scan_range(id).map_err(Into::into)).await
+        crate::blocking::<NetworkMappingWorkerError, _>(move || store.delete_scan_range(id)).await
     }
 
     /// Saves a device watch, replacing the one with its id when that is
@@ -300,7 +307,10 @@ impl NetworkMappingWorker {
     pub async fn save_device_watch(&self, request: DeviceWatchRequest) -> Result<i32> {
         let watch = validated_watch(request)?;
         let store = Arc::clone(&self.inner.store);
-        let id = blocking(move || store.save_device_watch(&watch).map_err(Into::into)).await?;
+        let id = crate::blocking::<NetworkMappingWorkerError, _>(move || {
+            store.save_device_watch(&watch)
+        })
+        .await?;
         self.reload_watches().await?;
         Ok(id)
     }
@@ -314,26 +324,27 @@ impl NetworkMappingWorker {
     pub async fn remove_device_watch(&self, id: i32) -> Result<()> {
         require_saved_id(id, "device watch")?;
         let store = Arc::clone(&self.inner.store);
-        blocking(move || store.delete_device_watch(id).map_err(Into::into)).await?;
+        crate::blocking::<NetworkMappingWorkerError, _>(move || store.delete_device_watch(id))
+            .await?;
         self.reload_watches().await
     }
 
     async fn tick(&self) {
-        if let Err(error) = self.check_due_watches().await {
-            if !matches!(
+        if let Err(error) = self.check_due_watches().await
+            && !matches!(
                 error,
                 NetworkMappingWorkerError::Busy | NetworkMappingWorkerError::ShuttingDown
-            ) {
-                tracing::warn!(%error, "network presence check could not start");
-            }
+            )
+        {
+            tracing::warn!(%error, "network presence check could not start");
         }
-        if let Err(error) = self.start_automatic_scan_if_due().await {
-            if !matches!(
+        if let Err(error) = self.start_automatic_scan_if_due().await
+            && !matches!(
                 error,
                 NetworkMappingWorkerError::Busy | NetworkMappingWorkerError::ShuttingDown
-            ) {
-                tracing::warn!(%error, "automatic network scan could not start");
-            }
+            )
+        {
+            tracing::warn!(%error, "automatic network scan could not start");
         }
     }
 
@@ -402,8 +413,10 @@ impl NetworkMappingWorker {
                     .map(|device| snapshot_to_store(device, scanned_at))
                     .collect();
                 let store = Arc::clone(&self.inner.store);
-                let saved =
-                    blocking(move || store.apply_network_scan(&rows).map_err(Into::into)).await;
+                let saved = crate::blocking::<NetworkMappingWorkerError, _>(move || {
+                    store.apply_network_scan(&rows)
+                })
+                .await;
                 let mut state = self.inner.state.write();
                 match saved {
                     Ok(()) => {
@@ -490,13 +503,17 @@ impl NetworkMappingWorker {
         let alerts = self.inner.alerts.clone();
         let watches = watches.to_vec();
         let devices = devices.to_vec();
-        blocking(move || persist_watch_results(&store, &alerts, &watches, &devices, checked_at))
-            .await
+        crate::blocking::<NetworkMappingWorkerError, _>(move || {
+            persist_watch_results(&store, &alerts, &watches, &devices, checked_at)
+        })
+        .await
     }
 
     async fn reload_watches(&self) -> Result<()> {
         let store = Arc::clone(&self.inner.store);
-        let watches = blocking(move || store.list_device_watches().map_err(Into::into)).await?;
+        let watches =
+            crate::blocking::<NetworkMappingWorkerError, _>(move || store.list_device_watches())
+                .await?;
         *self.inner.watches.write() = watches;
         Ok(())
     }
@@ -518,12 +535,13 @@ impl NetworkMappingWorker {
             return Ok(requested);
         }
         let store = Arc::clone(&self.inner.store);
-        let saved: Vec<String> = blocking(move || store.list_scan_ranges().map_err(Into::into))
-            .await?
-            .into_iter()
-            .map(|range| range.cidr)
-            .filter(|range| !range.is_empty())
-            .collect();
+        let saved: Vec<String> =
+            crate::blocking::<NetworkMappingWorkerError, _>(move || store.list_scan_ranges())
+                .await?
+                .into_iter()
+                .map(|range| range.cidr)
+                .filter(|range| !range.is_empty())
+                .collect();
         if !saved.is_empty() {
             return Ok(saved);
         }
@@ -698,7 +716,7 @@ fn persist_watch_results(
     watches: &[NetworkDeviceWatch],
     devices: &[NetworkDeviceSnapshot],
     checked_at: OffsetDateTime,
-) -> Result<Vec<bool>> {
+) -> std::result::Result<Vec<bool>, StoreError> {
     for device in devices {
         store.upsert_network_device(&snapshot_to_store(device, checked_at))?;
     }
@@ -769,15 +787,4 @@ fn snapshot_to_store(device: &NetworkDeviceSnapshot, seen_at: OffsetDateTime) ->
         last_seen: seen_at,
         present: device.is_online,
     }
-}
-
-/// Runs blocking store `work` off the async runtime.
-async fn blocking<T, F>(work: F) -> Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T> + Send + 'static,
-{
-    tokio::task::spawn_blocking(work).await.map_err(|error| {
-        NetworkMappingWorkerError::Store(format!("store work did not finish: {error}"))
-    })?
 }

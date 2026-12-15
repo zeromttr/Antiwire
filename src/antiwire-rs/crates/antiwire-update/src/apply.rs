@@ -39,6 +39,93 @@ pub fn apply(
     request_id: &str,
     service: &dyn DaemonService,
 ) -> Result<(), UpdateError> {
+    run(&ImageInstall, paths, version, request_id, service)
+}
+
+/// Rolls back a swap left in phase `Swapping` by a crash or reboot. Does
+/// nothing when no swap is pending.
+///
+/// # Errors
+///
+/// When the rollback itself fails.
+pub fn recover(paths: &UpdatePaths, service: &dyn DaemonService) -> Result<(), UpdateError> {
+    recover_with(&ImageInstall, paths, service)
+}
+
+/// One kind of install. [`run`] and [`recover_with`] drive the steps every
+/// kind shares: the request check, the stop, the database backup and its
+/// restore, the health check, and the record of the outcome.
+pub(crate) trait InstallTarget {
+    /// What [`Self::stage`] found.
+    type Staged;
+
+    /// Checks, before the service is touched, that `version` is staged and can
+    /// be installed.
+    fn stage(&self, paths: &UpdatePaths, version: &Version) -> Result<Self::Staged, UpdateError>;
+
+    /// Installs `version` while the service is stopped and the database is
+    /// backed up. The service is started afterwards.
+    fn change(
+        &self,
+        paths: &UpdatePaths,
+        version: &Version,
+        staged: &Self::Staged,
+        service: &dyn DaemonService,
+    ) -> Result<(), UpdateError>;
+
+    /// Checks that the healthy service is `version`.
+    fn confirm(&self, _version: &Version, _staged: &Self::Staged) -> Result<(), UpdateError> {
+        Ok(())
+    }
+
+    /// Runs once `version` is healthy, before it is recorded as current.
+    fn publish(&self, _paths: &UpdatePaths, _version: &Version) {}
+
+    /// Removes what the committed install no longer needs. Failures are
+    /// logged, because the install has already committed.
+    fn clean_up(
+        &self,
+        paths: &UpdatePaths,
+        state: &InstallState,
+        version: &Version,
+        staged: &Self::Staged,
+    );
+
+    /// Points the stopped service back at `current` during a rollback, before
+    /// the reason is recorded.
+    fn point_back(
+        &self,
+        _paths: &UpdatePaths,
+        _current: &Version,
+        _service: &dyn DaemonService,
+    ) -> Result<(), UpdateError> {
+        Ok(())
+    }
+
+    /// Reinstalls the version `version` replaced during a rollback, after the
+    /// reason is recorded, for an install whose own scripts start the daemon.
+    fn reinstall_previous(
+        &self,
+        _paths: &UpdatePaths,
+        _version: &Version,
+        _failures: &mut Vec<String>,
+    ) {
+    }
+}
+
+/// Applies the requested install of `target`.
+///
+/// # Errors
+///
+/// [`UpdateError::NoRequest`] when there is no matching request; otherwise the
+/// error that made the install roll back.
+pub(crate) fn run<T: InstallTarget>(
+    target: &T,
+    paths: &UpdatePaths,
+    version: &Version,
+    request_id: &str,
+    service: &dyn DaemonService,
+) -> Result<(), UpdateError> {
     let state_path = paths.install_state();
     let mut state = InstallState::load(&state_path)?;
     let requested = state.pending.as_ref().is_some_and(|pending| {
@@ -55,47 +142,63 @@ pub fn apply(
         ));
     };
 
-    // Each failure below happens before the service is touched, so there is
-    // nothing to roll back; the request is only marked as failed.
-    let new_exe = paths.daemon_exe(version);
-    if !new_exe.is_file() {
-        let missing = io::Error::from(io::ErrorKind::NotFound);
-        let error = UpdateError::io("find", &new_exe, missing);
-        return Err(record_failure(&state_path, &mut state, error));
-    }
-    // A backup left by an earlier attempt must not be restored by this one.
-    if let Err(error) = discard_backup(paths, version) {
-        return Err(record_failure(&state_path, &mut state, error));
-    }
+    // Each failure here happens before the service is touched, so there is
+    // nothing to roll back; the request is only marked as failed. A backup left
+    // by an earlier attempt must not be restored by this one.
+    let staged = match target
+        .stage(paths, version)
+        .and_then(|staged| discard_backup(paths, version).map(|()| staged))
+    {
+        Ok(staged) => staged,
+        Err(error) => return Err(record_failure(&state_path, &mut state, error)),
+    };
 
     if let Some(pending) = state.pending.as_mut() {
         pending.phase = ApplyPhase::Swapping;
     }
     state.store(&state_path)?;
-    tracing::info!(%version, "swapping the daemon service to the new version");
+    tracing::info!(%version, "installing the new version");
 
     prepare_change(paths, &mut state, service)?;
-    match swap(paths, version, service) {
-        Ok(()) => commit(paths, &mut state, version, &current),
-        Err(cause) => {
-            // A rollback failure is already in `last_error`; the swap's own
-            // error is what the caller needs to see.
-            if let Err(rollback) = roll_back(paths, &mut state, &current, version, service, &cause)
-            {
-                tracing::error!(error = %rollback, "rollback did not fully succeed");
-            }
-            Err(cause)
+    let changed = backup_database(paths, version)
+        .and_then(|()| target.change(paths, version, &staged, service))
+        .and_then(|()| service.start_healthy(START_TIMEOUT, SETTLE_TIME))
+        .and_then(|()| target.confirm(version, &staged));
+    if let Err(cause) = changed {
+        // A rollback failure is already in `last_error`; the install's own
+        // error is what the caller needs to see.
+        if let Err(rollback) = roll_back(
+            target, paths, &mut state, &current, version, service, &cause,
+        ) {
+            tracing::error!(error = %rollback, "rollback did not fully succeed");
         }
+        return Err(cause);
     }
+
+    // Before the install is recorded as finished, which is when the new daemon
+    // tells the client to reopen: the reopened client must be the new one.
+    target.publish(paths, version);
+    state.previous = Some(current);
+    state.current = Some(version.clone());
+    state.pending = None;
+    state.last_error = None;
+    state.store(&state_path)?;
+    target.clean_up(paths, &state, version, &staged);
+    tracing::info!(%version, "update installed");
+    Ok(())
 }
 
-/// Rolls back a swap left in phase `Swapping` by a crash or reboot. Does
-/// nothing when no swap is pending.
+/// Rolls back an install of `target` left in phase `Swapping` by a crash or
+/// reboot. Does nothing when no install is pending.
 ///
 /// # Errors
 ///
 /// When the rollback itself fails.
-pub fn recover(paths: &UpdatePaths, service: &dyn DaemonService) -> Result<(), UpdateError> {
+pub(crate) fn recover_with<T: InstallTarget>(
+    target: &T,
+    paths: &UpdatePaths,
+    service: &dyn DaemonService,
+) -> Result<(), UpdateError> {
     let state_path = paths.install_state();
     let mut state = InstallState::load(&state_path)?;
     let Some(pending) = state.pending.clone() else {
@@ -109,9 +212,13 @@ pub fn recover(paths: &UpdatePaths, service: &dyn DaemonService) -> Result<(), U
         return Err(record_failure(&state_path, &mut state, error));
     };
 
-    tracing::warn!(version = %pending.version, "rolling back an interrupted swap");
-    let cause = UpdateError::Unhealthy(format!("the swap to {} was interrupted", pending.version));
+    tracing::warn!(version = %pending.version, "rolling back an interrupted install");
+    let cause = UpdateError::Unhealthy(format!(
+        "the install of {} was interrupted",
+        pending.version
+    ));
     roll_back(
+        target,
         paths,
         &mut state,
         &current,
@@ -123,7 +230,7 @@ pub fn recover(paths: &UpdatePaths, service: &dyn DaemonService) -> Result<(), U
 
 /// At this point the configured image and database are still the original
 /// pair. A failed verification must not enter the destructive rollback path.
-pub(crate) fn prepare_change(
+fn prepare_change(
     paths: &UpdatePaths,
     state: &mut InstallState,
     service: &dyn DaemonService,
@@ -153,7 +260,7 @@ fn restart_in_place(service: &dyn DaemonService, failures: &mut Vec<String>) {
 
 /// A blocked rollback keeps its backup and pending phase. Only restart the
 /// currently configured image, which still matches the live database.
-pub(crate) fn stop_for_rollback(service: &dyn DaemonService, failures: &mut Vec<String>) -> bool {
+fn stop_for_rollback(service: &dyn DaemonService, failures: &mut Vec<String>) -> bool {
     if !record(
         failures,
         "the service could not be stopped for rollback",
@@ -172,62 +279,79 @@ pub(crate) fn stop_for_rollback(service: &dyn DaemonService, failures: &mut Vec<
     true
 }
 
-/// The steps between the request and the health check. Any error here means
-/// the swap must roll back.
-fn swap(
-    paths: &UpdatePaths,
-    version: &Version,
-    service: &dyn DaemonService,
-) -> Result<(), UpdateError> {
-    backup_database(paths, version)?;
-    service.set_image(&paths.daemon_exe(version), paths.data_dir())?;
-    service.start_healthy(START_TIMEOUT, SETTLE_TIME)
-}
+/// The swap of the daemon image: the service is pointed at the new version's
+/// tree, on Windows and macOS.
+struct ImageInstall;
 
-/// Makes `version` the current install once its service is healthy, then
-/// removes what the install no longer needs.
-fn commit(
-    paths: &UpdatePaths,
-    state: &mut InstallState,
-    version: &Version,
-    current: &Version,
-) -> Result<(), UpdateError> {
-    // Before the swap is recorded as finished, which is when the new daemon
-    // tells the client to reopen: the reopened client must be the new one. A
-    // failure leaves the user launching the previous version's client, which
-    // keeps working until a later update removes that tree, so it is logged
-    // rather than undoing a healthy install.
-    if let Err(error) = publish_client(paths, version) {
-        tracing::warn!(error = %error, "the new client was not published");
-    }
-    state.previous = Some(current.clone());
-    state.current = Some(version.clone());
-    state.pending = None;
-    state.last_error = None;
-    state.store(&paths.install_state())?;
-    clean_up(paths, state, version);
-    tracing::info!(%version, "update installed");
-    Ok(())
-}
+impl InstallTarget for ImageInstall {
+    type Staged = ();
 
-/// Makes the new client the one the user launches.
-///
-/// Windows repoints the `current` junction the Start Menu shortcut goes
-/// through. macOS replaces `/Applications/Antiwire.app`. A client that is
-/// running keeps its old image until the user reopens it.
-fn publish_client(paths: &UpdatePaths, version: &Version) -> Result<(), UpdateError> {
-    #[cfg(windows)]
-    {
-        point_current_link(&paths.current_link(), &paths.version_root(version))
+    fn stage(&self, paths: &UpdatePaths, version: &Version) -> Result<(), UpdateError> {
+        let new_exe = paths.daemon_exe(version);
+        if new_exe.is_file() {
+            Ok(())
+        } else {
+            let missing = io::Error::from(io::ErrorKind::NotFound);
+            Err(UpdateError::io("find", &new_exe, missing))
+        }
     }
-    #[cfg(target_os = "macos")]
-    {
-        publish_app_bundle(&paths.client_exe(version), Path::new(APPLICATIONS_APP))
+
+    fn change(
+        &self,
+        paths: &UpdatePaths,
+        version: &Version,
+        (): &(),
+        service: &dyn DaemonService,
+    ) -> Result<(), UpdateError> {
+        service.set_image(&paths.daemon_exe(version), paths.data_dir())
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = (paths, version);
-        Ok(())
+
+    /// Makes the new client the one the user launches.
+    ///
+    /// Windows repoints the `current` junction the Start Menu shortcut goes
+    /// through. macOS replaces `/Applications/Antiwire.app`. A client that is
+    /// running keeps its old image until the user reopens it. A failure leaves
+    /// the user launching the previous version's client, which keeps working
+    /// until a later update removes that tree, so it is logged rather than
+    /// undoing a healthy install.
+    fn publish(&self, paths: &UpdatePaths, version: &Version) {
+        #[cfg(windows)]
+        let published = point_current_link(&paths.current_link(), &paths.version_root(version));
+        #[cfg(target_os = "macos")]
+        let published = publish_app_bundle(&paths.client_exe(version), Path::new(APPLICATIONS_APP));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let published: Result<(), UpdateError> = {
+            let _ = (paths, version);
+            Ok(())
+        };
+        if let Err(error) = published {
+            tracing::warn!(error = %error, "the new client was not published");
+        }
+    }
+
+    /// Removes the version trees older than `previous`, and the staging.
+    fn clean_up(&self, paths: &UpdatePaths, state: &InstallState, version: &Version, (): &()) {
+        let keep: Vec<PathBuf> = state
+            .current
+            .iter()
+            .chain(state.previous.iter())
+            .map(|kept| paths.version_root(kept))
+            .collect();
+        for path in child_paths(&paths.versions_dir()) {
+            if !keep.contains(&path) {
+                remove_entry(&path);
+            }
+        }
+        clean_staging(paths, version);
+    }
+
+    fn point_back(
+        &self,
+        paths: &UpdatePaths,
+        current: &Version,
+        service: &dyn DaemonService,
+    ) -> Result<(), UpdateError> {
+        service.set_image(&paths.daemon_exe(current), paths.data_dir())
     }
 }
 
@@ -301,23 +425,19 @@ fn swap_in(staged: &Path, app: &Path, replaced: &Path) -> Result<(), UpdateError
         fs::rename(app, replaced).map_err(|error| UpdateError::io("move", app, error))?;
     }
     if let Err(error) = fs::rename(staged, app) {
-        if replacing {
-            if let Err(restore) = fs::rename(replaced, app) {
-                tracing::error!(error = %restore, "the previous app bundle could not be put back");
-            }
+        if replacing && let Err(restore) = fs::rename(replaced, app) {
+            tracing::error!(error = %restore, "the previous app bundle could not be put back");
         }
         return Err(UpdateError::io("move", staged, error));
     }
-    if replacing {
-        if let Err(error) = fs::remove_dir_all(replaced) {
-            tracing::warn!(error = %error, "the replaced app bundle was not removed");
-        }
+    if replacing && let Err(error) = fs::remove_dir_all(replaced) {
+        tracing::warn!(error = %error, "the replaced app bundle was not removed");
     }
     Ok(())
 }
 
-/// Puts `current` back in service and records why the swap failed in `state`,
-/// before that version starts, so it shows the reason.
+/// Puts `current` back in service and records why the install failed in
+/// `state`, before that version starts, so it shows the reason.
 ///
 /// The database copy is restored only when the backup was completed, because
 /// the service must be stopped first. Every step is attempted even after an
@@ -328,7 +448,8 @@ fn swap_in(staged: &Path, app: &Path, replaced: &Path) -> Result<(), UpdateError
 ///
 /// The rollback's own failures. The original cause is recorded in
 /// `last_error` and is not part of this error.
-fn roll_back(
+fn roll_back<T: InstallTarget>(
+    target: &T,
     paths: &UpdatePaths,
     state: &mut InstallState,
     current: &Version,
@@ -342,9 +463,10 @@ fn roll_back(
         record(
             &mut failures,
             "the previous version could not be pointed at",
-            service.set_image(&paths.daemon_exe(current), paths.data_dir()),
+            target.point_back(paths, current, service),
         );
         record_reason_before_restart(paths, state, cause, &failures);
+        target.reinstall_previous(paths, version, &mut failures);
         record(
             &mut failures,
             "the previous version did not start",
@@ -359,7 +481,7 @@ fn roll_back(
 /// recorded after the restart would not be shown until the next one.
 ///
 /// `pending` is kept, so a rollback cut short is still recovered.
-pub(crate) fn record_reason_before_restart(
+fn record_reason_before_restart(
     paths: &UpdatePaths,
     state: &mut InstallState,
     cause: &UpdateError,
@@ -376,7 +498,7 @@ pub(crate) fn record_reason_before_restart(
 /// # Errors
 ///
 /// The rollback's own failures, including a failure to record the reason.
-pub(crate) fn finish_rollback(
+fn finish_rollback(
     paths: &UpdatePaths,
     state: &mut InstallState,
     cause: &UpdateError,
@@ -416,11 +538,7 @@ fn store_reason(
 
 /// Clears the pending install and records `error` as the reason it failed.
 /// For failures before the service was touched.
-pub(crate) fn record_failure(
-    state_path: &Path,
-    state: &mut InstallState,
-    error: UpdateError,
-) -> UpdateError {
+fn record_failure(state_path: &Path, state: &mut InstallState, error: UpdateError) -> UpdateError {
     state.pending = None;
     state.last_error = Some(error.to_string());
     if let Err(store) = state.store(state_path) {
@@ -468,7 +586,7 @@ fn database_files(data_dir: &Path) -> Vec<OsString> {
 /// is copied into it. A copy does not keep the database's own restriction: on
 /// Windows it takes what its directory passes on, and the data directory lets
 /// every local account read.
-pub(crate) fn backup_database(paths: &UpdatePaths, version: &Version) -> Result<(), UpdateError> {
+fn backup_database(paths: &UpdatePaths, version: &Version) -> Result<(), UpdateError> {
     let target = paths.db_backup(version);
     let partial = with_suffix(&target, ".partial");
     fs::create_dir_all(&partial).map_err(|error| UpdateError::io("create", &partial, error))?;
@@ -498,7 +616,7 @@ fn copy_database(data_dir: &Path, dest: &Path) -> Result<(), UpdateError> {
 /// Puts the database back from the copy taken before the swap, then deletes
 /// the copy. A copy that could not be put back is kept, and the failure is
 /// added to `failures`.
-pub(crate) fn restore_backup(paths: &UpdatePaths, version: &Version, failures: &mut Vec<String>) {
+fn restore_backup(paths: &UpdatePaths, version: &Version, failures: &mut Vec<String>) {
     let backup = paths.db_backup(version);
     if !backup.is_dir() {
         return;
@@ -508,10 +626,8 @@ pub(crate) fn restore_backup(paths: &UpdatePaths, version: &Version, failures: &
         "the database could not be restored",
         restore_database(paths.data_dir(), &backup),
     );
-    if restored {
-        if let Err(error) = discard_backup(paths, version) {
-            tracing::warn!(error = %error, "the restored database backup was not removed");
-        }
+    if restored && let Err(error) = discard_backup(paths, version) {
+        tracing::warn!(error = %error, "the restored database backup was not removed");
     }
 }
 
@@ -535,27 +651,10 @@ fn restore_database(data_dir: &Path, backup: &Path) -> Result<(), UpdateError> {
 }
 
 /// Removes the backup for `version`, complete or partial.
-pub(crate) fn discard_backup(paths: &UpdatePaths, version: &Version) -> Result<(), UpdateError> {
+fn discard_backup(paths: &UpdatePaths, version: &Version) -> Result<(), UpdateError> {
     let target = paths.db_backup(version);
     remove_dir_if_present(&with_suffix(&target, ".partial"))?;
     remove_dir_if_present(&target)
-}
-
-/// Best-effort removal of version trees and staging the install no longer
-/// needs. Failures are logged, because the install has already committed.
-fn clean_up(paths: &UpdatePaths, state: &InstallState, version: &Version) {
-    let keep: Vec<PathBuf> = state
-        .current
-        .iter()
-        .chain(state.previous.iter())
-        .map(|kept| paths.version_root(kept))
-        .collect();
-    for path in child_paths(&paths.versions_dir()) {
-        if !keep.contains(&path) {
-            remove_entry(&path);
-        }
-    }
-    clean_staging(paths, version);
 }
 
 /// Best-effort removal of every download, verified copy, and database backup
@@ -917,19 +1016,23 @@ mod tests {
             *service.calls.borrow(),
             [Call::Stop, Call::Start(paths.daemon_exe(&old()))]
         );
-        assert!(InstallState::load(&paths.install_state())
-            .unwrap()
-            .pending
-            .is_none());
+        assert!(
+            InstallState::load(&paths.install_state())
+                .unwrap()
+                .pending
+                .is_none()
+        );
         state.pending = Some(pending(ApplyPhase::Swapping));
         save(paths, &state);
         backup_database(paths, &new()).unwrap();
         fs::write(paths.data_dir().join(DB), b"live").unwrap();
         assert!(recover(paths, &service).is_err());
-        assert!(InstallState::load(&paths.install_state())
-            .unwrap()
-            .pending
-            .is_some());
+        assert!(
+            InstallState::load(&paths.install_state())
+                .unwrap()
+                .pending
+                .is_some()
+        );
         assert!(paths.db_backup(&new()).exists());
         assert_eq!(fs::read(paths.data_dir().join(DB)).unwrap(), b"live");
     }

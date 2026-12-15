@@ -20,18 +20,16 @@ use antiwire_policy::PolicyEngine;
 use crate::query_engine::QueryEngine;
 
 /// Reason a flush was triggered, for logging.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "snake_case")]
 enum FlushReason {
     NetworkChanged,
     ResumedFromSuspend,
 }
 
 impl FlushReason {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::NetworkChanged => "network_changed",
-            Self::ResumedFromSuspend => "resumed_from_suspend",
-        }
+    fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
@@ -167,10 +165,10 @@ impl NetworkWatcher {
     /// `Drop` can abort the task rather than detach it during shutdown.
     pub(crate) async fn stop(&mut self) {
         self.cancel.cancel();
-        if let Some(task) = self.task.as_mut() {
-            if let Err(error) = task.await {
-                warn!(%error, "dns network watcher task failed");
-            }
+        if let Some(task) = self.task.as_mut()
+            && let Err(error) = task.await
+        {
+            warn!(%error, "dns network watcher task failed");
         }
         self.task = None;
     }

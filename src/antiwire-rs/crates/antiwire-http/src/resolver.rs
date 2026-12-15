@@ -116,8 +116,10 @@ mod tests {
         else {
             panic!("localhost must resolve under PublicPrivateAndLoopback");
         };
-        assert!(allowed
-            .into_iter()
-            .all(|address| address.ip().is_loopback()));
+        assert!(
+            allowed
+                .into_iter()
+                .all(|address| address.ip().is_loopback())
+        );
     }
 }

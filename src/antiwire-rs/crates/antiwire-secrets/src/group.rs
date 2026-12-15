@@ -49,10 +49,10 @@ pub fn restrict_to_admins_and_group(file: &std::fs::File, group: &str) -> io::Re
 /// happens to share the name, is not what the installer created.
 #[cfg(windows)]
 fn local_group_sid(name: &str) -> io::Result<Option<String>> {
-    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED};
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows::Win32::Security::{LookupAccountNameW, SidTypeAlias, PSID, SID_NAME_USE};
+    use windows::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE, SidTypeAlias};
+    use windows::core::{PCWSTR, PWSTR};
 
     use crate::acl::LocalAllocGuard;
 

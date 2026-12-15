@@ -12,19 +12,18 @@ use parking_lot::Mutex;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
-use super::{refresh_due, GeoDatabaseService, GeoDatabaseSource, CITY_MMDB_FILENAME};
+use super::{CITY_MMDB_FILENAME, GeoDatabaseService, GeoSource, refresh_due};
 use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
 
 /// Writes `body` as the download, or fails with `error`.
-struct FakeSource {
+pub(super) struct FakeSource {
     body: Vec<u8>,
     error: Mutex<Option<String>>,
 }
 
-#[async_trait::async_trait]
-impl GeoDatabaseSource for FakeSource {
-    async fn download_latest(&self, dest: &Path) -> Result<String, String> {
+impl FakeSource {
+    pub(super) fn download_latest(&self, dest: &Path) -> Result<String, String> {
         if let Some(error) = self.error.lock().clone() {
             return Err(error);
         }
@@ -86,7 +85,7 @@ fn harness() -> Harness {
     let service = GeoDatabaseService::with_source(
         &context,
         Arc::clone(&geo),
-        Arc::clone(&source) as Arc<dyn GeoDatabaseSource>,
+        GeoSource::Fake(Arc::clone(&source)),
     );
     Harness {
         _dir: dir,

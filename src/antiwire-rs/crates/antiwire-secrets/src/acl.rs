@@ -126,11 +126,11 @@ pub fn restrict_private_file(file: &std::fs::File) -> io::Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn apply_file_sddl(file: &std::fs::File, sddl: &str) -> io::Result<()> {
-    use windows::core::PCWSTR;
     use windows::Win32::Security::Authorization::{
         ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     };
     use windows::Win32::Security::PSECURITY_DESCRIPTOR;
+    use windows::core::PCWSTR;
 
     let sddl = wide(sddl);
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
@@ -174,8 +174,8 @@ pub fn is_privileged_owner(file: &std::fs::File) -> io::Result<bool> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows::Win32::Security::{
-        IsWellKnownSid, WinBuiltinAdministratorsSid, WinLocalSystemSid, OWNER_SECURITY_INFORMATION,
-        PSECURITY_DESCRIPTOR, PSID,
+        IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        WinBuiltinAdministratorsSid, WinLocalSystemSid,
     };
 
     let mut owner = PSID(std::ptr::null_mut());
@@ -236,13 +236,13 @@ fn apply_dacl(
     descriptor: windows::Win32::Security::PSECURITY_DESCRIPTOR,
 ) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle as _;
-    use windows::core::BOOL;
     use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};
+    use windows::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
     use windows::Win32::Security::{
-        GetSecurityDescriptorDacl, ACL, DACL_SECURITY_INFORMATION,
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
         PROTECTED_DACL_SECURITY_INFORMATION,
     };
+    use windows::core::BOOL;
 
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut present = BOOL(0);
@@ -321,7 +321,7 @@ impl LocalAllocGuard {
 #[cfg(windows)]
 impl Drop for LocalAllocGuard {
     fn drop(&mut self) {
-        use windows::Win32::Foundation::{LocalFree, HLOCAL};
+        use windows::Win32::Foundation::{HLOCAL, LocalFree};
 
         if self.0.is_null() {
             return;
@@ -347,7 +347,6 @@ fn wide_os(path: &Path) -> Vec<u16> {
 /// landed rather than merely that the call returned success.
 #[cfg(all(test, windows))]
 pub(crate) fn dacl_sddl(path: &Path) -> io::Result<String> {
-    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Security::Authorization::{
         ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
         SDDL_REVISION_1, SE_FILE_OBJECT,
@@ -355,6 +354,7 @@ pub(crate) fn dacl_sddl(path: &Path) -> io::Result<String> {
     use windows::Win32::Security::{
         DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
     };
+    use windows::core::{PCWSTR, PWSTR};
 
     let wide_path = wide_os(path);
     let mut descriptor = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
@@ -425,8 +425,8 @@ mod tests {
     fn token_owner_is_privileged() -> bool {
         use windows::Win32::Foundation::{CloseHandle, HANDLE};
         use windows::Win32::Security::{
-            GetTokenInformation, IsWellKnownSid, TokenOwner, WinBuiltinAdministratorsSid,
-            WinLocalSystemSid, TOKEN_OWNER, TOKEN_QUERY,
+            GetTokenInformation, IsWellKnownSid, TOKEN_OWNER, TOKEN_QUERY, TokenOwner,
+            WinBuiltinAdministratorsSid, WinLocalSystemSid,
         };
         use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 

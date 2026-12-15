@@ -16,6 +16,10 @@ workspace = true
 test-support = [
     "antiwire-enforce/test-support",
     "antiwire-events/test-support",
+    "dep:antiwire-geo",
+    "dep:antiwire-platform",
+    "dep:arc-swap",
+    "dep:parking_lot",
 ]
 
 [dependencies]
@@ -23,9 +27,7 @@ antiwire-capture = { workspace = true }
 antiwire-dns = { workspace = true }
 antiwire-enforce = { workspace = true }
 antiwire-events = { workspace = true }
-antiwire-geo = { workspace = true, features = ["embedded-oui"] }
 antiwire-lookup = { workspace = true }
-antiwire-platform = { workspace = true }
 antiwire-policy = { workspace = true }
 antiwire-proto = { workspace = true }
 antiwire-secrets = { workspace = true }
@@ -33,12 +35,10 @@ antiwire-services = { workspace = true }
 antiwire-store = { workspace = true }
 antiwire-tuning = { workspace = true }
 antiwire-update = { workspace = true }
-arc-swap = { workspace = true }
 atomic-write-file = { workspace = true }
 data-encoding = { workspace = true }
 directories = { workspace = true }
 getrandom = "0.4"
-parking_lot = { workspace = true }
 tempfile = { workspace = true }
 time = { workspace = true }
 tokio = { workspace = true }
@@ -50,9 +50,16 @@ rcgen = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 zeroize = { workspace = true }
+# Only `TestService` uses these; see the `test-support` feature.
+antiwire-geo = { workspace = true, optional = true }
+antiwire-platform = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }
 
 [dev-dependencies]
+antiwire-store = { workspace = true, features = ["test-support"] }
 antiwire-events = { workspace = true, features = ["test-support"] }
+antiwire-proto = { workspace = true, features = ["client"] }
 antiwire-ipc = { workspace = true, features = ["test-support"] }
 antiwire-enforce = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true }

@@ -5,9 +5,9 @@
 use antiwire_policy::PolicyEngine;
 use hickory_proto::op::Message;
 
-use super::request::PreparedQuery;
 use super::QueryEngine;
-use crate::new_domain::{NewDomainVerdict, NEW_DOMAIN_BLOCK_LABEL};
+use super::request::PreparedQuery;
+use crate::new_domain::{NEW_DOMAIN_BLOCK_LABEL, NewDomainVerdict};
 use crate::port_mapper::QueryClient;
 
 impl<P> QueryEngine<P>

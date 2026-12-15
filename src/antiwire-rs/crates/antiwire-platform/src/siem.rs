@@ -12,8 +12,8 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 use tracing::warn;
 
 use crate::syslog_message;
@@ -172,7 +172,10 @@ fn is_category_owned_alert(alert_type: &str) -> bool {
 
 // Connection is the common event; keep its log inline to avoid an additional
 // allocation on every flow. The channel already bounds the enum's storage.
-#[allow(clippy::large_enum_variant)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "connections are the common event; boxing would allocate per flow"
+)]
 enum SiemCommand {
     Connection {
         log: antiwire_store::NewConnectionLog,
@@ -237,16 +240,16 @@ impl Drop for SiemWorker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(deadline);
         let _ = self.tx.try_send(SiemCommand::Wake);
-        if let Ok(join) = self.join.get_mut() {
-            if let Some(join) = join.take() {
-                while !join.is_finished() && Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                if !join.is_finished() {
-                    warn!("SIEM worker did not stop in time; detaching the in-flight export");
-                } else if join.join().is_err() {
-                    warn!("SIEM worker panicked");
-                }
+        if let Ok(join) = self.join.get_mut()
+            && let Some(join) = join.take()
+        {
+            while !join.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if !join.is_finished() {
+                warn!("SIEM worker did not stop in time; detaching the in-flight export");
+            } else if join.join().is_err() {
+                warn!("SIEM worker panicked");
             }
         }
     }
@@ -438,14 +441,14 @@ impl SiemExporter {
         if !self.worker.enabled.load(Ordering::Relaxed) {
             return;
         }
-        if let Err(error) = self.worker.tx.try_send(build()) {
-            if matches!(error, TrySendError::Full(_) | TrySendError::Disconnected(_)) {
-                let dropped = self.worker.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                // Throttled to powers of two: a sustained overflow logs a
-                // handful of lines rather than one per event.
-                if dropped.is_power_of_two() {
-                    tracing::warn!(dropped, "SIEM export queue full; events dropped");
-                }
+        if let Err(error) = self.worker.tx.try_send(build())
+            && matches!(error, TrySendError::Full(_) | TrySendError::Disconnected(_))
+        {
+            let dropped = self.worker.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            // Throttled to powers of two: a sustained overflow logs a
+            // handful of lines rather than one per event.
+            if dropped.is_power_of_two() {
+                tracing::warn!(dropped, "SIEM export queue full; events dropped");
             }
         }
     }
@@ -556,26 +559,38 @@ struct WorkerState {
     /// The open TCP or TLS connection to the syslog collector, reused across
     /// events.
     syslog_stream: Option<Box<dyn Write + Send>>,
-    http: antiwire_http::BlockingHttpClient,
+    /// Drives webhook requests on the worker's own thread, which blocks on
+    /// each one in turn as it does on the file and syslog sinks.
+    runtime: tokio::runtime::Runtime,
+    http: antiwire_http::HttpClient,
 }
 
 impl WorkerState {
     fn new(config: SiemConfig) -> Self {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("siem runtime");
         // A SIEM collector usually runs on the local network or on this
         // machine, so both are reachable; link-local and metadata addresses
         // never are. Redirects are not followed: a custom auth header would be
         // sent on to wherever a redirect points.
-        let http = antiwire_http::HttpClientBuilder::new("antiwire-siem")
-            .destinations(antiwire_http::Destinations::PublicPrivateAndLoopback)
-            .https_only(false)
-            .max_redirects(0)
-            .timeout(WEBHOOK_TIMEOUT)
-            .connect_timeout(WEBHOOK_TIMEOUT)
-            .build_blocking()
-            .expect("siem http client");
+        let http = {
+            let _runtime = runtime.enter();
+            antiwire_http::HttpClientBuilder::new("antiwire-siem")
+                .destinations(antiwire_http::Destinations::PublicPrivateAndLoopback)
+                .https_only(false)
+                .max_redirects(0)
+                .timeout(WEBHOOK_TIMEOUT)
+                .connect_timeout(WEBHOOK_TIMEOUT)
+                .build()
+                .expect("siem http client")
+        };
         Self {
             config,
             syslog_stream: None,
+            runtime,
             http,
         }
     }
@@ -703,23 +718,23 @@ impl WorkerState {
         }
 
         let mut last_error = None;
-        if self.config.file_enabled {
-            if let Err(error) = self.write_file(event) {
-                warn!(error = %error, "siem file export failed");
-                last_error = Some(error);
-            }
+        if self.config.file_enabled
+            && let Err(error) = self.write_file(event)
+        {
+            warn!(error = %error, "siem file export failed");
+            last_error = Some(error);
         }
-        if self.config.syslog_enabled {
-            if let Err(error) = self.send_syslog(event) {
-                warn!(error = %error, "siem syslog export failed");
-                last_error = Some(error);
-            }
+        if self.config.syslog_enabled
+            && let Err(error) = self.send_syslog(event)
+        {
+            warn!(error = %error, "siem syslog export failed");
+            last_error = Some(error);
         }
-        if self.config.webhook_enabled {
-            if let Err(error) = self.send_webhook(event) {
-                warn!(error = %error, "siem webhook export failed");
-                last_error = Some(error);
-            }
+        if self.config.webhook_enabled
+            && let Err(error) = self.send_webhook(event)
+        {
+            warn!(error = %error, "siem webhook export failed");
+            last_error = Some(error);
         }
 
         match last_error {
@@ -839,7 +854,10 @@ impl WorkerState {
             request = request.header(header_name, &self.config.webhook_auth_token);
         }
 
-        let response = request.send().map_err(std::io::Error::other)?;
+        let response = self
+            .runtime
+            .block_on(request.send())
+            .map_err(std::io::Error::other)?;
         if !response.status().is_success() {
             return Err(std::io::Error::other(format!(
                 "webhook returned HTTP {}",
@@ -956,7 +974,7 @@ fn confine_to_root(candidate: &Path, root: &Path) -> Result<PathBuf, &'static st
             // `events.json:payload` addresses an NTFS alternate data stream, which
             // `starts_with` below would happily accept as being "inside" the root.
             Component::Normal(part) if part.to_string_lossy().contains(':') => {
-                return Err("contains an alternate-data-stream separator")
+                return Err("contains an alternate-data-stream separator");
             }
             _ => {}
         }
@@ -1029,7 +1047,7 @@ fn invalid_export() -> io::Error {
 /// Walk one component per openat(2)/mkdirat(2), holding the parent descriptor.
 #[cfg(unix)]
 fn open_export_at(base: &Path, relative: &Path) -> io::Result<File> {
-    use rustix::fs::{mkdirat, openat, Mode, OFlags};
+    use rustix::fs::{Mode, OFlags, mkdirat, openat};
     use std::os::unix::fs::MetadataExt as _;
     let mut dir = File::open(base)?;
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
@@ -1099,10 +1117,7 @@ fn open_export_at(base: &Path, relative: &Path) -> io::Result<File> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(current.join(relative.file_name().ok_or_else(invalid_export)?))?;
     let meta = file.metadata()?;
-    if !meta.is_file()
-        || is_link(&meta)
-        || winapi_util::file::information(&file)?.number_of_links() != 1
-    {
+    if !meta.is_file() || !antiwire_secrets::is_single_link_file(&file)? {
         return Err(invalid_export());
     }
     Ok(file)

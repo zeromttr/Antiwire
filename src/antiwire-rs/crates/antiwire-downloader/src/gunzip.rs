@@ -41,8 +41,8 @@ pub fn gunzip_file(src_path: &Path, dest_path: &Path, max_bytes: u64) -> Result<
 #[cfg(test)]
 mod tests {
     use super::gunzip_file;
-    use flate2::write::GzEncoder;
     use flate2::Compression;
+    use flate2::write::GzEncoder;
     use std::io::Write;
 
     fn write_gz(dir: &std::path::Path, name: &str, contents: &[u8]) -> std::path::PathBuf {

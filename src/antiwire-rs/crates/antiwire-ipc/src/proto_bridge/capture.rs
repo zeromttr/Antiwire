@@ -19,7 +19,6 @@ impl CaptureId {
     /// # Errors
     ///
     /// `NotFound` for any id but the session's.
-    #[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
     pub(crate) fn from_proto(id: &str) -> Result<Self, Status> {
         if id == Self::WIRE {
             Ok(Self)
@@ -35,18 +34,18 @@ impl std::fmt::Display for CaptureId {
     }
 }
 
-pub(crate) fn capture_device_to_proto(device: &CaptureDevice) -> ProtoCaptureDevice {
+pub(crate) fn capture_device_to_proto(device: CaptureDevice) -> ProtoCaptureDevice {
     ProtoCaptureDevice {
-        name: device.name.clone(),
-        description: device.description.clone(),
-        addresses: device.addresses.clone(),
+        name: device.name,
+        description: device.description,
+        addresses: device.addresses,
         loopback: device.loopback,
     }
 }
 
 pub(crate) fn capture_status_to_proto(
     capture_id: CaptureId,
-    snapshot: &CaptureSnapshot,
+    snapshot: CaptureSnapshot,
 ) -> ProtoCaptureStatus {
     let (state, active) = match snapshot.status {
         SessionCaptureStatus::Idle => ("idle", false),
@@ -64,10 +63,10 @@ pub(crate) fn capture_status_to_proto(
         bytes: snapshot.bytes,
         dropped_packets: snapshot.dropped_packets,
         elapsed_seconds: snapshot.elapsed_seconds,
-        device_name: snapshot.device_name.clone(),
-        message: snapshot.message.clone(),
+        device_name: snapshot.device_name,
+        message: snapshot.message,
         filtered_packets: snapshot.filtered_packets,
-        app_name: snapshot.app_name.clone(),
+        app_name: snapshot.app_name,
     }
 }
 

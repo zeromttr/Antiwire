@@ -18,20 +18,20 @@ mod tier;
 mod tls;
 
 use std::net::IpAddr;
-use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use hickory_proto::op::DnsRequestOptions;
-use hickory_resolver::config::ResolverOpts;
 use hickory_resolver::PoolContext;
+use hickory_resolver::config::ResolverOpts;
 use tracing::{info, warn};
 
 use antiwire_tuning::{DNS_TRANSPORT_RETRY_ATTEMPTS, DNS_TRANSPORT_TIMEOUT};
 
-use crate::settings::DnsProtocol;
 use crate::Result;
+use crate::settings::DnsProtocol;
 
-use self::endpoint::{collect_upstream_endpoints, UpstreamEndpoint};
+use self::endpoint::{UpstreamEndpoint, collect_upstream_endpoints};
 use self::runtime::UpstreamRuntime;
 use self::tier::Tier;
 
@@ -182,7 +182,11 @@ fn build_from_tiers(
     // Nothing in the context is mutated at runtime — opportunistic encryption
     // stays disabled — so one context backs every tier. That also shares one
     // rustls `ClientConfig`, and with it one session-resumption cache.
-    let pool_context = Arc::new(PoolContext::new(opts, tls::upstream_tls_config()?));
+    let encrypted = groups
+        .iter()
+        .flat_map(|endpoints| endpoints.iter())
+        .any(|endpoint| endpoint.protocol.is_encrypted());
+    let pool_context = Arc::new(PoolContext::new(opts, tls::upstream_tls_config(encrypted)?));
     let provider = UpstreamRuntime::new();
     let tiers: Vec<Arc<Tier>> = groups
         .iter()

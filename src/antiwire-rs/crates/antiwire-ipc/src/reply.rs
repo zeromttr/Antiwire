@@ -36,6 +36,18 @@ pub(crate) fn refused(reason: impl Display) -> ActionResponse {
     }
 }
 
+/// The reply to an action that `outcome` reports: done with the message
+/// `message` makes of its value, or refused for its error.
+pub(crate) fn action<T, E: Display, M: Into<String>>(
+    outcome: Result<T, E>,
+    message: impl FnOnce(T) -> M,
+) -> ActionResponse {
+    match outcome {
+        Ok(value) => done(message(value)),
+        Err(error) => refused(error),
+    }
+}
+
 /// `Internal`, for a failure an RPC that returns data cannot recover from.
 pub(crate) fn internal(error: impl Display) -> Status {
     Status::internal(error.to_string())
@@ -46,7 +58,6 @@ pub(crate) fn internal(error: impl Display) -> Status {
 /// # Errors
 ///
 /// `Internal` when the read fails or never finishes; `what` names it.
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 pub(crate) async fn query<T, E, F>(what: &'static str, work: F) -> Result<T, Status>
 where
     T: Send + 'static,
@@ -63,7 +74,6 @@ where
 /// # Errors
 ///
 /// `Internal` when the task panics or is cancelled; `what` names the work.
-#[allow(clippy::result_large_err)] // `tonic::Status` is required by the gRPC surface.
 pub(crate) async fn blocking<T, F>(what: &'static str, work: F) -> Result<T, Status>
 where
     T: Send + 'static,

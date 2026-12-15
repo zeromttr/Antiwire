@@ -9,7 +9,6 @@
 mod ai_decisions;
 mod assemble;
 mod background;
-mod backoff;
 mod context;
 mod doh;
 mod domain_lookup;
@@ -29,18 +28,15 @@ pub use assemble::{DomainServices, DomainServicesParts};
 pub use context::ServiceContext;
 pub use doh::{DohBlockError, DohBlocker};
 pub use domain_lookup::{
-    CertificateLookup, DomainLookupError, DomainLookupService, RegistrationLookup, SeenSubdomains,
-    SEEN_SUBDOMAIN_LIMIT,
+    CertificateLookup, DomainLookupError, DomainLookupService, RegistrationLookup,
+    SEEN_SUBDOMAIN_LIMIT, SeenSubdomains,
 };
-pub use geo_database::{GeoDatabaseService, GeoDatabaseSource, JsDelivrGeoSource};
-pub use hosts_blocklist::{HostsBlocklistService, HostsFetcher, HttpHostsFetcher};
-pub use lookup_clients::{
-    CertificateLog, ClassifierSource, DomainClassifier, LookupClients, RegistryClient,
-    TypeSafeClassifiers,
-};
+pub use geo_database::GeoDatabaseService;
+pub use hosts_blocklist::HostsBlocklistService;
+pub use lookup_clients::LookupClients;
 pub use network_mapping::{
-    watch_matches_addr, DeviceWatchRequest, NetworkMappingWorker, NetworkMappingWorkerError,
-    NetworkOverview, NetworkScanner, SystemScanner,
+    DeviceWatchRequest, NetworkMappingWorker, NetworkMappingWorkerError, NetworkOverview,
+    watch_matches_addr,
 };
 pub use rule_service::{
     CountryRuleSummary, CountrySelector, DomainBlock, NewCountryBlock, NewRule, RetargetOutcome,
@@ -48,3 +44,14 @@ pub use rule_service::{
 };
 pub use settings_feed::SettingsFeed;
 pub use settings_service::{SettingsError, SettingsService, SettingsServiceParts, SettingsUpdate};
+
+/// Run synchronous store work outside the async runtime.
+async fn blocking<E, T>(
+    work: impl FnOnce() -> Result<T, antiwire_store::StoreError> + Send + 'static,
+) -> Result<T, E>
+where
+    E: From<antiwire_store::StoreError> + From<tokio::task::JoinError>,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work).await?.map_err(Into::into)
+}

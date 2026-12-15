@@ -11,16 +11,15 @@ use antiwire_platform::{DataPaths, RetentionPolicy, RetentionScheduler, SiemConf
 use antiwire_services::{LookupClients, SettingsFeed};
 use antiwire_store::Store;
 use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, SHUTDOWN_DRAIN_TIMEOUT, SHUTDOWN_REVERT_TIMEOUT};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use tokio_util::task::AbortOnDropHandle;
 use tracing::{error, info, warn};
 
 use crate::context::{
-    adopt_build_update_channel, assemble_daemon_context, build_update_service, DaemonContext,
+    DaemonContext, adopt_build_update_channel, assemble_daemon_context, build_update_service,
 };
 use crate::host_revert::OrphanedPending;
-use crate::keystore::platform_keystore;
 
 /// How a runtime is hosted, which decides how it is built.
 enum Host {
@@ -99,7 +98,10 @@ impl AntiwireRuntime {
         let is_service = matches!(host, Host::Service);
         let data_paths = DataPaths::new(data_dir);
         data_paths.ensure_root().context("data dir")?;
-        let keystore = platform_keystore(&data_paths);
+        #[cfg(windows)]
+        let keystore = antiwire_secrets::WindowsDpapiKeyProvider::new(data_paths.db_key());
+        #[cfg(not(windows))]
+        let keystore = antiwire_secrets::UnixSecureFileKeyProvider::new(data_paths.db_key());
 
         // Once before the store opens, to restrict files left by an earlier run before
         // anything reads them, and once after, to cover the WAL sidecars SQLite creates while
@@ -618,7 +620,7 @@ mod tests {
             false
         }
 
-        fn apply(&mut self, _op: EnforcementOp) -> antiwire_enforce::Result<()> {
+        fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
             Err(EnforceError::NotStarted)
         }
     }
@@ -646,7 +648,7 @@ mod tests {
             self.started
         }
 
-        fn apply(&mut self, _op: EnforcementOp) -> antiwire_enforce::Result<()> {
+        fn apply(&mut self, _op: &EnforcementOp) -> antiwire_enforce::Result<()> {
             if self.started {
                 Ok(())
             } else {

@@ -11,6 +11,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The generated gRPC client, for tests that call the daemon's API.
+client = []
+
 [dependencies]
 prost = { workspace = true }
 tonic = { workspace = true }

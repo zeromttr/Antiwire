@@ -1,20 +1,19 @@
 //! Persisted `TypeSafe` ratings and the applied decision, one row per domain.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use lru::LruCache;
-use parking_lot::Mutex;
-use rusqlite::{OptionalExtension, Row};
+use antiwire_tuning::{DNS_AI_DECISION_CACHE_CAP, DNS_AI_DECISION_CACHE_TTL};
+use moka::policy::EvictionPolicy;
+use moka::sync::Cache;
+use rusqlite::{Connection, OptionalExtension, Row};
 use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
 use crate::models::{
-    bool_to_i64, format_timestamp, i64_to_bool, normalize_scan_tier, parse_timestamp,
     DomainDecision, DomainDecisionPage, DomainDecisionQuery, DomainDecisionVerdictFilter,
-    DomainLookup,
+    DomainLookup, format_timestamp, normalize_scan_tier, parse_timestamp,
 };
 
 use crate::store::get_timestamp;
@@ -58,26 +57,100 @@ fn map_domain_lookup(row: &Row<'_>) -> rusqlite::Result<DomainLookup> {
         registry_updated_at: optional_time(row.get(8)?)?,
         registrant_name: row.get(9)?,
         registrant_organization: row.get(10)?,
-        redacted: i64_to_bool(row.get(11)?),
-        dnssec: row.get::<_, Option<i64>>(12)?.map(i64_to_bool),
+        redacted: row.get(11)?,
+        dnssec: row.get(12)?,
         fetched_at: optional_time(Some(row.get(13)?))?.expect("fetched_at"),
     })
 }
 
-const DOMAIN_DECISION_COLUMNS: &str = "
-    domain, model, rating_advertising, rating_tracking, rating_telemetry, rating_analytics,
-    rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel, verdict, top_category,
-    top_score, scan_tier, first_seen, updated_at,
-    rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
-    rating_abusive_registrar";
+/// The `domain_decisions` columns in the order [`map_domain_decision`] reads
+/// them and [`write_decision`] binds them.
+macro_rules! decision_columns {
+    () => {
+        "domain, model, rating_advertising, rating_tracking, rating_telemetry, rating_analytics,
+         rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel, verdict, top_category,
+         top_score, scan_tier, first_seen, updated_at,
+         rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
+         rating_abusive_registrar"
+    };
+}
 
-const SELECT_DOMAIN_DECISION: &str = "SELECT
-    domain, model, rating_advertising, rating_tracking, rating_telemetry, rating_analytics,
-    rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel, verdict, top_category,
-    top_score, scan_tier, first_seen, updated_at,
-    rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
-    rating_abusive_registrar
-  FROM domain_decisions WHERE domain = ?1";
+const DOMAIN_DECISION_COLUMNS: &str = decision_columns!();
+
+const SELECT_DOMAIN_DECISION: &str = concat!(
+    "SELECT ",
+    decision_columns!(),
+    " FROM domain_decisions WHERE domain = ?1"
+);
+
+macro_rules! decision_write {
+    ($conflict:literal) => {
+        concat!("INSERT INTO domain_decisions (", decision_columns!(),
+            ") VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+             ON CONFLICT(domain) DO ", $conflict, " RETURNING ", decision_columns!())
+    };
+}
+const INSERT_DOMAIN_DECISION: &str = decision_write!("NOTHING");
+const UPSERT_DOMAIN_DECISION: &str = decision_write!(
+    "UPDATE SET
+        model = excluded.model,
+        rating_advertising = excluded.rating_advertising,
+        rating_tracking = excluded.rating_tracking,
+        rating_telemetry = excluded.rating_telemetry,
+        rating_analytics = excluded.rating_analytics,
+        rating_malicious = excluded.rating_malicious,
+        rating_fraud = excluded.rating_fraud,
+        rating_cryptomining = excluded.rating_cryptomining,
+        rating_tunnel = excluded.rating_tunnel,
+        verdict = excluded.verdict,
+        top_category = excluded.top_category,
+        top_score = excluded.top_score,
+        scan_tier = excluded.scan_tier,
+        updated_at = excluded.updated_at,
+        rating_newly_registered = excluded.rating_newly_registered,
+        rating_registry_hold = excluded.rating_registry_hold,
+        rating_hidden_registrant = excluded.rating_hidden_registrant,
+        rating_abusive_registrar = excluded.rating_abusive_registrar"
+);
+
+/// Writes `decision` under the normalized `domain` with `sql`, one of
+/// [`INSERT_DOMAIN_DECISION`] and [`UPSERT_DOMAIN_DECISION`], and returns the
+/// row as SQLite saved it: `scan_tier` normalized and an existing
+/// `first_seen` kept. `None` when the statement saved nothing.
+fn write_decision(
+    conn: &Connection,
+    sql: &str,
+    domain: &str,
+    decision: &DomainDecision,
+) -> rusqlite::Result<Option<DomainDecision>> {
+    conn.prepare_cached(sql)?
+        .query_row(
+            rusqlite::params![
+                domain,
+                decision.model,
+                decision.rating_advertising,
+                decision.rating_tracking,
+                decision.rating_telemetry,
+                decision.rating_analytics,
+                decision.rating_malicious,
+                decision.rating_fraud,
+                decision.rating_cryptomining,
+                decision.rating_tunnel,
+                decision.verdict,
+                decision.top_category,
+                decision.top_score,
+                normalize_scan_tier(&decision.scan_tier),
+                format_timestamp(decision.first_seen),
+                format_timestamp(decision.updated_at),
+                decision.rating_newly_registered,
+                decision.rating_registry_hold,
+                decision.rating_hidden_registrant,
+                decision.rating_abusive_registrar,
+            ],
+            map_domain_decision,
+        )
+        .optional()
+}
 
 const DEFAULT_DECISION_PAGE_SIZE: usize = 100;
 const MAX_DECISION_PAGE_SIZE: usize = 500;
@@ -126,6 +199,7 @@ impl DomainDecisionVerdictFilter {
     }
 }
 
+#[derive(Clone)]
 struct CacheEntry {
     decision: DomainDecision,
     cached_at: Instant,
@@ -136,7 +210,7 @@ struct CacheEntry {
 pub enum ResidentDecision<T = DomainDecision> {
     /// The saved decision.
     Saved(T),
-    /// SQLite was read within [`antiwire_tuning::DNS_AI_DECISION_CACHE_TTL`]
+    /// SQLite was read within [`DNS_AI_DECISION_CACHE_TTL`]
     /// and has no decision for the domain.
     NotSaved,
     /// Not in memory. Only [`crate::Store::get_domain_decision`] can tell.
@@ -172,7 +246,7 @@ impl<T> Resident<T> {
     /// `decision` as read at `read_at`, or [`Self::UNKNOWN`] once that is
     /// too long ago to rely on.
     fn aged(read_at: Instant, decision: impl FnOnce() -> ResidentDecision<T>) -> Self {
-        let ttl = antiwire_tuning::DNS_AI_DECISION_CACHE_TTL;
+        let ttl = DNS_AI_DECISION_CACHE_TTL;
         let age = read_at.elapsed();
         if age >= ttl {
             return Self::UNKNOWN;
@@ -184,54 +258,40 @@ impl<T> Resident<T> {
     }
 }
 
-/// Saved decisions, and the domains a read found none for. The write lock in
-/// Store serializes fills with commits; the cache lock itself is never held
-/// during SQLite I/O.
+/// Store serializes fills with commits. Readers check saved decisions first.
 pub(crate) struct DecisionCache {
-    entries: Mutex<Residents>,
-    /// Domains deleted in this process, so an older in-flight save cannot recreate them.
-    deleted_at: Mutex<HashMap<String, Instant>>,
-}
-
-/// Both halves under one lock, so a domain is never in both at once.
-struct Residents {
-    saved: LruCache<String, CacheEntry>,
-    /// Domains SQLite had no decision for, by when it was read. Kept apart
-    /// from `saved` so a run of never-classified names cannot evict the
-    /// decisions that are enforced from memory.
-    not_saved: LruCache<String, Instant>,
+    saved: Cache<String, Arc<CacheEntry>>,
+    /// A burst of never-classified names must not evict saved decisions.
+    not_saved: Cache<String, Instant>,
+    /// Recent deletions suppress older in-flight saves.
+    deleted_at: Cache<String, Instant>,
 }
 
 impl DecisionCache {
     pub(crate) fn new() -> Self {
-        let capacity = NonZeroUsize::new(antiwire_tuning::DNS_AI_DECISION_CACHE_CAP)
-            .expect("AI decision cache capacity must be nonzero");
+        fn bounded<V: Clone + Send + Sync + 'static>(ttl: Duration) -> Cache<String, V> {
+            Cache::builder()
+                .max_capacity(DNS_AI_DECISION_CACHE_CAP as u64)
+                .eviction_policy(EvictionPolicy::lru())
+                .time_to_live(ttl)
+                .build()
+        }
+
         Self {
-            entries: Mutex::new(Residents {
-                saved: LruCache::new(capacity),
-                not_saved: LruCache::new(capacity),
-            }),
-            deleted_at: Mutex::new(HashMap::new()),
+            saved: bounded(DNS_AI_DECISION_CACHE_TTL),
+            not_saved: bounded(DNS_AI_DECISION_CACHE_TTL),
+            deleted_at: bounded(DECISION_DELETE_GUARD),
         }
     }
 
     fn mark_deleted(&self, domain: &str) {
-        let mut deleted = self.deleted_at.lock();
-        let now = Instant::now();
-        deleted.retain(|_, at| now.saturating_duration_since(*at) < DECISION_DELETE_GUARD);
-        deleted.insert(domain.to_owned(), now);
+        self.deleted_at.insert(domain.to_owned(), Instant::now());
     }
 
     fn deleted_after(&self, domain: &str, fence: DeletionFence) -> bool {
-        let mut deleted = self.deleted_at.lock();
-        let Some(at) = deleted.get(domain).copied() else {
-            return false;
-        };
-        if at.elapsed() >= DECISION_DELETE_GUARD {
-            deleted.remove(domain);
-            return false;
-        }
-        at > fence.0
+        self.deleted_at
+            .get(domain)
+            .is_some_and(|at| at > fence.0 && at.elapsed() < DECISION_DELETE_GUARD)
     }
 
     fn resident(&self, domain: &str) -> Resident {
@@ -239,61 +299,57 @@ impl DecisionCache {
     }
 
     fn project<T>(&self, domain: &str, read: impl FnOnce(&DomainDecision) -> T) -> Resident<T> {
-        let mut entries = self.entries.lock();
-        let resident = if let Some(entry) = entries.saved.get(domain) {
+        if let Some(entry) = self.saved.get(domain) {
             Resident::aged(entry.cached_at, || {
                 ResidentDecision::Saved(read(&entry.decision))
             })
-        } else if let Some(read_at) = entries.not_saved.get(domain) {
-            Resident::aged(*read_at, || ResidentDecision::NotSaved)
+        } else if let Some(read_at) = self.not_saved.get(domain) {
+            Resident::aged(read_at, || ResidentDecision::NotSaved)
         } else {
-            return Resident::UNKNOWN;
-        };
-        if matches!(resident.decision, ResidentDecision::Unknown) {
-            entries.saved.pop(domain);
-            entries.not_saved.pop(domain);
+            Resident::UNKNOWN
         }
-        resident
     }
 
     fn insert(&self, decision: DomainDecision) {
-        let mut entries = self.entries.lock();
-        entries.not_saved.pop(&decision.domain);
-        entries.saved.put(
-            decision.domain.clone(),
-            CacheEntry {
-                decision,
-                cached_at: Instant::now(),
-            },
-        );
+        let entry = Arc::new(CacheEntry {
+            decision,
+            cached_at: Instant::now(),
+        });
+        let domain = &entry.decision.domain;
+        self.saved.insert(domain.clone(), Arc::clone(&entry));
+        self.not_saved.invalidate(domain);
     }
 
     /// Records that SQLite, read just now, has no decision for `domain`.
     fn insert_not_saved(&self, domain: &str) {
-        let mut entries = self.entries.lock();
-        entries.saved.pop(domain);
-        entries.not_saved.put(domain.to_owned(), Instant::now());
+        self.saved.invalidate(domain);
+        self.not_saved.insert(domain.to_owned(), Instant::now());
     }
 
     /// Forgets everything about `domain`, so the next read asks SQLite.
     fn remove(&self, domain: &str) {
-        let mut entries = self.entries.lock();
-        entries.saved.pop(domain);
-        entries.not_saved.pop(domain);
+        self.saved.invalidate(domain);
+        self.not_saved.invalidate(domain);
+    }
+
+    #[cfg(test)]
+    fn clear(&self) {
+        self.saved.invalidate_all();
+        self.not_saved.invalidate_all();
     }
 
     /// Updates the verdict fields of a resident entry. A miss leaves the cache
     /// empty so the next read fills it from the row just written.
     fn revise_outcome(&self, domain: &str, verdict: &str, top_category: &str, top_score: f64) {
-        let mut entries = self.entries.lock();
-        // The row exists: it was just updated.
-        entries.not_saved.pop(domain);
-        let Some(entry) = entries.saved.get_mut(domain) else {
+        self.not_saved.invalidate(domain);
+        let Some(mut entry) = self.saved.get(domain) else {
             return;
         };
-        verdict.clone_into(&mut entry.decision.verdict);
-        top_category.clone_into(&mut entry.decision.top_category);
-        entry.decision.top_score = top_score;
+        let decision = &mut Arc::make_mut(&mut entry).decision;
+        verdict.clone_into(&mut decision.verdict);
+        top_category.clone_into(&mut decision.top_category);
+        decision.top_score = top_score;
+        self.saved.insert(domain.to_owned(), entry);
     }
 }
 
@@ -321,22 +377,18 @@ impl crate::store::Store {
         if self.decision_cache.deleted_after(&domain, fence) {
             return Ok(false);
         }
-        let inserted = self.write_domain_decision(
-            "INSERT INTO domain_decisions (
-                domain, model, rating_advertising, rating_tracking, rating_telemetry,
-                rating_analytics, rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel,
-                verdict, top_category, top_score, scan_tier, first_seen, updated_at,
-                rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
-                rating_abusive_registrar
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-             ON CONFLICT(domain) DO NOTHING",
-            &domain,
-            decision,
-        )?;
-        if inserted == 0 {
+        let inserted = self.db.transaction_with(|tx| {
+            Ok(write_decision(
+                tx,
+                INSERT_DOMAIN_DECISION,
+                &domain,
+                decision,
+            )?)
+        })?;
+        let Some(inserted) = inserted else {
             return Ok(false);
-        }
-        self.remember_decision(&domain);
+        };
+        self.decision_cache.insert(inserted);
         Ok(true)
     }
 
@@ -352,39 +404,15 @@ impl crate::store::Store {
         if fence.is_some_and(|fence| self.decision_cache.deleted_after(&domain, fence)) {
             return Ok(false);
         }
-        self.write_domain_decision(
-            "INSERT INTO domain_decisions (
-                domain, model, rating_advertising, rating_tracking, rating_telemetry,
-                rating_analytics, rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel,
-                verdict, top_category, top_score, scan_tier, first_seen, updated_at,
-                rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
-                rating_abusive_registrar
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-             ON CONFLICT(domain) DO UPDATE SET
-                model = excluded.model,
-                rating_advertising = excluded.rating_advertising,
-                rating_tracking = excluded.rating_tracking,
-                rating_telemetry = excluded.rating_telemetry,
-                rating_analytics = excluded.rating_analytics,
-                rating_malicious = excluded.rating_malicious,
-                rating_fraud = excluded.rating_fraud,
-                rating_cryptomining = excluded.rating_cryptomining,
-                rating_tunnel = excluded.rating_tunnel,
-                verdict = excluded.verdict,
-                top_category = excluded.top_category,
-                top_score = excluded.top_score,
-                scan_tier = excluded.scan_tier,
-                updated_at = excluded.updated_at,
-                rating_newly_registered = excluded.rating_newly_registered,
-                rating_registry_hold = excluded.rating_registry_hold,
-                rating_hidden_registrant = excluded.rating_hidden_registrant,
-                rating_abusive_registrar = excluded.rating_abusive_registrar",
-            &domain,
-            decision,
-        )?;
-        // Read back the committed row: ON CONFLICT preserves first_seen and
-        // normalizes scan_tier, so the caller's value is not always identical.
-        self.remember_decision(&domain);
+        let saved = self.db.transaction_with(|tx| {
+            Ok(write_decision(
+                tx,
+                UPSERT_DOMAIN_DECISION,
+                &domain,
+                decision,
+            )?)
+        })?;
+        self.remember_saved(&domain, saved);
         Ok(true)
     }
 
@@ -413,27 +441,35 @@ impl crate::store::Store {
         }
         let lookup_domain = lookup_domain
             .filter(|lookup_domain| !self.decision_cache.deleted_after(lookup_domain, fence));
-        self.db.transaction_with(|tx| {
-            Self::write_domain_decision_tx(tx, &domain, decision)?;
+        let saved = self.db.transaction_with(|tx| {
+            let saved = write_decision(tx, UPSERT_DOMAIN_DECISION, &domain, decision)?;
             if let Some((lookup, lookup_domain)) = lookup.zip(lookup_domain.as_ref()) {
                 Self::write_domain_lookup_tx(tx, lookup_domain, lookup)?;
             }
-            Ok(())
+            Ok(saved)
         })?;
-        self.remember_decision(&domain);
+        self.remember_saved(&domain, saved);
         Ok(true)
+    }
+
+    /// Remembers the row a write returned for the normalized `domain`, or
+    /// forgets the domain when the write returned none.
+    fn remember_saved(&self, domain: &str, saved: Option<DomainDecision>) {
+        match saved {
+            Some(saved) => self.decision_cache.insert(saved),
+            None => self.decision_cache.remove(domain),
+        }
     }
 
     /// Returns a resident saved decision without touching SQLite. A missing
     /// entry means only that the caller must use `get_domain_decision`.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn cached_domain_decision(&self, domain: &str) -> Option<DomainDecision> {
         let domain = normalize_domain_key(domain).ok()?;
         self.decision_cache.resident(&domain).decision.saved()
     }
 
     /// Copy selected fields for an already normalized key without cloning the row.
-    /// The projection runs under the cache lock and must not block or call back
-    /// into the store.
     #[must_use]
     pub fn project_normalized_decision<T>(
         &self,
@@ -447,7 +483,8 @@ impl crate::store::Store {
     /// touching SQLite: the decision, that a recent read found none, or
     /// nothing. Every write in this process replaces what is remembered, so
     /// only another process's write can be missed, and for no longer than
-    /// [`antiwire_tuning::DNS_AI_DECISION_CACHE_TTL`].
+    /// [`DNS_AI_DECISION_CACHE_TTL`].
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn resident_domain_decision(&self, domain: &str) -> Resident {
         normalize_domain_key(domain).map_or(Resident::UNKNOWN, |domain| {
@@ -469,12 +506,12 @@ impl crate::store::Store {
         let Some(read_at) = Instant::now().checked_sub(age) else {
             return;
         };
-        let mut entries = self.decision_cache.entries.lock();
-        if let Some(entry) = entries.saved.get_mut(domain) {
-            entry.cached_at = read_at;
-        }
-        if let Some(entry) = entries.not_saved.get_mut(domain) {
-            *entry = read_at;
+        let cache = &self.decision_cache;
+        if let Some(mut entry) = cache.saved.get(domain) {
+            Arc::make_mut(&mut entry).cached_at = read_at;
+            cache.saved.insert(domain.to_owned(), entry);
+        } else if cache.not_saved.contains_key(domain) {
+            cache.not_saved.insert(domain.to_owned(), read_at);
         }
     }
 
@@ -652,101 +689,6 @@ impl crate::store::Store {
         )
     }
 
-    fn write_domain_decision(
-        &self,
-        sql: &str,
-        domain: &str,
-        decision: &DomainDecision,
-    ) -> Result<u64> {
-        let scan_tier = normalize_scan_tier(&decision.scan_tier);
-        let first_seen = format_timestamp(decision.first_seen);
-        let updated_at = format_timestamp(decision.updated_at);
-        self.db.execute(
-            sql,
-            rusqlite::params![
-                domain,
-                decision.model,
-                decision.rating_advertising,
-                decision.rating_tracking,
-                decision.rating_telemetry,
-                decision.rating_analytics,
-                decision.rating_malicious,
-                decision.rating_fraud,
-                decision.rating_cryptomining,
-                decision.rating_tunnel,
-                decision.verdict,
-                decision.top_category,
-                decision.top_score,
-                scan_tier,
-                first_seen,
-                updated_at,
-                decision.rating_newly_registered,
-                decision.rating_registry_hold,
-                decision.rating_hidden_registrant,
-                decision.rating_abusive_registrar,
-            ],
-        )
-    }
-
-    fn write_domain_decision_tx(
-        tx: &rusqlite::Transaction<'_>,
-        domain: &str,
-        decision: &DomainDecision,
-    ) -> Result<usize> {
-        let scan_tier = normalize_scan_tier(&decision.scan_tier);
-        tx.execute(
-            "INSERT INTO domain_decisions (
-                domain, model, rating_advertising, rating_tracking, rating_telemetry,
-                rating_analytics, rating_malicious, rating_fraud, rating_cryptomining, rating_tunnel,
-                verdict, top_category, top_score, scan_tier, first_seen, updated_at,
-                rating_newly_registered, rating_registry_hold, rating_hidden_registrant,
-                rating_abusive_registrar
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
-             ON CONFLICT(domain) DO UPDATE SET
-                model = excluded.model,
-                rating_advertising = excluded.rating_advertising,
-                rating_tracking = excluded.rating_tracking,
-                rating_telemetry = excluded.rating_telemetry,
-                rating_analytics = excluded.rating_analytics,
-                rating_malicious = excluded.rating_malicious,
-                rating_fraud = excluded.rating_fraud,
-                rating_cryptomining = excluded.rating_cryptomining,
-                rating_tunnel = excluded.rating_tunnel,
-                verdict = excluded.verdict,
-                top_category = excluded.top_category,
-                top_score = excluded.top_score,
-                scan_tier = excluded.scan_tier,
-                updated_at = excluded.updated_at,
-                rating_newly_registered = excluded.rating_newly_registered,
-                rating_registry_hold = excluded.rating_registry_hold,
-                rating_hidden_registrant = excluded.rating_hidden_registrant,
-                rating_abusive_registrar = excluded.rating_abusive_registrar",
-            rusqlite::params![
-                domain,
-                decision.model,
-                decision.rating_advertising,
-                decision.rating_tracking,
-                decision.rating_telemetry,
-                decision.rating_analytics,
-                decision.rating_malicious,
-                decision.rating_fraud,
-                decision.rating_cryptomining,
-                decision.rating_tunnel,
-                decision.verdict,
-                decision.top_category,
-                decision.top_score,
-                scan_tier,
-                format_timestamp(decision.first_seen),
-                format_timestamp(decision.updated_at),
-                decision.rating_newly_registered,
-                decision.rating_registry_hold,
-                decision.rating_hidden_registrant,
-                decision.rating_abusive_registrar,
-            ],
-        )
-        .map_err(Into::into)
-    }
-
     fn write_domain_lookup_tx(
         tx: &rusqlite::Transaction<'_>,
         domain: &str,
@@ -784,23 +726,12 @@ impl crate::store::Store {
                 lookup.registry_updated_at.map(format_timestamp),
                 lookup.registrant_name,
                 lookup.registrant_organization,
-                bool_to_i64(lookup.redacted),
-                lookup.dnssec.map(bool_to_i64),
+                lookup.redacted,
+                lookup.dnssec,
                 format_timestamp(lookup.fetched_at),
             ],
         )
         .map_err(Into::into)
-    }
-
-    fn remember_decision(&self, domain: &str) {
-        match self.db.query_optional(
-            SELECT_DOMAIN_DECISION,
-            rusqlite::params![domain],
-            map_domain_decision,
-        ) {
-            Ok(Some(stored)) => self.decision_cache.insert(stored),
-            _ => self.decision_cache.remove(domain),
-        }
     }
 
     /// Returns one page of saved decisions, most recently updated first.
@@ -997,9 +928,11 @@ mod cache_tests {
             }
             let started =
                 DeletionFence(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
-            assert!(store
-                .upsert_domain_lookup(&row, DeletionFence::now())
-                .unwrap());
+            assert!(
+                store
+                    .upsert_domain_lookup(&row, DeletionFence::now())
+                    .unwrap()
+            );
             assert_eq!(
                 store
                     .delete_domain_decision("EXAMPLE.COM.")
@@ -1009,9 +942,11 @@ mod cache_tests {
             );
             assert!(!store.upsert_domain_lookup(&row, started).unwrap());
             assert!(store.get_domain_lookup("example.com").unwrap().is_none());
-            assert!(store
-                .upsert_domain_lookup(&row, DeletionFence::now())
-                .unwrap());
+            assert!(
+                store
+                    .upsert_domain_lookup(&row, DeletionFence::now())
+                    .unwrap()
+            );
             assert!(store.get_domain_lookup("example.com").unwrap().is_some());
         }
     }
@@ -1021,27 +956,33 @@ mod cache_tests {
         let store = Store::open(":memory:").unwrap();
         let started = DeletionFence(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
         store.delete_domain_decision("example.com").unwrap();
-        assert!(store
-            .save_advanced_check(
-                &decision("sub.example.com", 0.9),
-                started,
-                Some(&lookup("Example.COM."))
-            )
-            .unwrap());
-        assert!(store
-            .get_domain_decision("sub.example.com")
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .save_advanced_check(
+                    &decision("sub.example.com", 0.9),
+                    started,
+                    Some(&lookup("Example.COM."))
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_domain_decision("sub.example.com")
+                .unwrap()
+                .is_some()
+        );
         assert!(store.get_domain_lookup("example.com").unwrap().is_none());
 
         // A check that starts after the deletion saves the registration row.
-        assert!(store
-            .save_advanced_check(
-                &decision("sub.example.com", 0.9),
-                DeletionFence::now(),
-                Some(&lookup("example.com"))
-            )
-            .unwrap());
+        assert!(
+            store
+                .save_advanced_check(
+                    &decision("sub.example.com", 0.9),
+                    DeletionFence::now(),
+                    Some(&lookup("example.com"))
+                )
+                .unwrap()
+        );
         assert!(store.get_domain_lookup("example.com").unwrap().is_some());
     }
 
@@ -1050,17 +991,21 @@ mod cache_tests {
         let store = Store::open(":memory:").unwrap();
         let started = DeletionFence(Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
         store.delete_domain_decision("sub.example.com").unwrap();
-        assert!(!store
-            .save_advanced_check(
-                &decision("sub.example.com", 0.9),
-                started,
-                Some(&lookup("example.com"))
-            )
-            .unwrap());
-        assert!(store
-            .get_domain_decision("sub.example.com")
-            .unwrap()
-            .is_none());
+        assert!(
+            !store
+                .save_advanced_check(
+                    &decision("sub.example.com", 0.9),
+                    started,
+                    Some(&lookup("example.com"))
+                )
+                .unwrap()
+        );
+        assert!(
+            store
+                .get_domain_decision("sub.example.com")
+                .unwrap()
+                .is_none()
+        );
         assert!(store.get_domain_lookup("example.com").unwrap().is_none());
     }
 
@@ -1088,24 +1033,32 @@ mod cache_tests {
         store
             .upsert_domain_decision(&decision("ads.example", 0.9))
             .unwrap();
-        assert!(store
-            .delete_domain_decision("ads.example")
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .delete_domain_decision("ads.example")
+                .unwrap()
+                .is_some()
+        );
 
         let stale = decision("ads.example", 0.9);
-        assert!(!store
-            .insert_domain_decision_if_absent(&stale, started)
-            .unwrap());
-        assert!(!store
-            .upsert_domain_decision_unless_deleted(&stale, Some(started))
-            .unwrap());
+        assert!(
+            !store
+                .insert_domain_decision_if_absent(&stale, started)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .upsert_domain_decision_unless_deleted(&stale, Some(started))
+                .unwrap()
+        );
         assert!(store.get_domain_decision("ads.example").unwrap().is_none());
 
         let later = DeletionFence::now();
-        assert!(store
-            .insert_domain_decision_if_absent(&stale, later)
-            .unwrap());
+        assert!(
+            store
+                .insert_domain_decision_if_absent(&stale, later)
+                .unwrap()
+        );
         assert!(store.get_domain_decision("ads.example").unwrap().is_some());
     }
 
@@ -1119,9 +1072,11 @@ mod cache_tests {
             .unwrap();
         let mut newer_score = decision("ads.example", 0.9);
         newer_score.verdict = "block".to_owned();
-        assert!(!store
-            .insert_domain_decision_if_absent(&newer_score, started)
-            .unwrap());
+        assert!(
+            !store
+                .insert_domain_decision_if_absent(&newer_score, started)
+                .unwrap()
+        );
         let kept = store
             .get_domain_decision("ads.example")
             .unwrap()
@@ -1160,9 +1115,11 @@ mod cache_tests {
             dnssec: None,
             fetched_at: now,
         };
-        assert!(store
-            .save_advanced_check(&advanced, DeletionFence::now(), Some(&lookup))
-            .is_err());
+        assert!(
+            store
+                .save_advanced_check(&advanced, DeletionFence::now(), Some(&lookup))
+                .is_err()
+        );
         let tier: String = store
             .db
             .query_row(
@@ -1200,14 +1157,18 @@ mod cache_tests {
             fetched_at: OffsetDateTime::now_utc(),
         };
 
-        assert!(store
-            .save_advanced_check(&advanced, DeletionFence::now(), None)
-            .unwrap());
+        assert!(
+            store
+                .save_advanced_check(&advanced, DeletionFence::now(), None)
+                .unwrap()
+        );
         assert!(store.get_domain_lookup("example.com").unwrap().is_none());
 
-        assert!(store
-            .save_advanced_check(&advanced, DeletionFence::now(), Some(&lookup))
-            .unwrap());
+        assert!(
+            store
+                .save_advanced_check(&advanced, DeletionFence::now(), Some(&lookup))
+                .unwrap()
+        );
         assert_eq!(
             store
                 .get_domain_lookup("example.com")
@@ -1288,20 +1249,24 @@ mod cache_tests {
     fn a_remembered_absence_is_answered_without_reading_sqlite() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
-        assert!(store
-            .get_domain_decision("absent.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_domain_decision("absent.example")
+                .unwrap()
+                .is_none()
+        );
 
         // A read would now fail, so only memory can answer.
         store
             .db
             .execute_batch("ALTER TABLE domain_decisions RENAME TO hidden_decisions;")
             .unwrap();
-        assert!(store
-            .get_domain_decision("Absent.Example.")
-            .expect("answered from memory")
-            .is_none());
+        assert!(
+            store
+                .get_domain_decision("Absent.Example.")
+                .expect("answered from memory")
+                .is_none()
+        );
         assert!(store.get_domain_decision("other.example").is_err());
     }
 
@@ -1333,22 +1298,26 @@ mod cache_tests {
         saved("upsert.example");
 
         absent("insert.example");
-        assert!(store
-            .insert_domain_decision_if_absent(
-                &decision("insert.example", 0.4),
-                DeletionFence::now()
-            )
-            .unwrap());
+        assert!(
+            store
+                .insert_domain_decision_if_absent(
+                    &decision("insert.example", 0.4),
+                    DeletionFence::now()
+                )
+                .unwrap()
+        );
         saved("insert.example");
 
         absent("advanced.example");
-        assert!(store
-            .save_advanced_check(
-                &decision("advanced.example", 0.4),
-                DeletionFence::now(),
-                None
-            )
-            .unwrap());
+        assert!(
+            store
+                .save_advanced_check(
+                    &decision("advanced.example", 0.4),
+                    DeletionFence::now(),
+                    None
+                )
+                .unwrap()
+        );
         saved("advanced.example");
     }
 
@@ -1365,10 +1334,12 @@ mod cache_tests {
             ResidentDecision::Unknown
         );
 
-        assert!(store
-            .get_domain_decision("never.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_domain_decision("never.example")
+                .unwrap()
+                .is_none()
+        );
         store.delete_domain_decision("never.example").unwrap();
         assert_eq!(
             store.resident_domain_decision("never.example").decision,
@@ -1392,7 +1363,7 @@ mod cache_tests {
             "another process's write is not seen before the entry expires"
         );
 
-        first.age_resident_decision("late.example", antiwire_tuning::DNS_AI_DECISION_CACHE_TTL);
+        first.age_resident_decision("late.example", DNS_AI_DECISION_CACHE_TTL);
         assert_eq!(
             first.resident_domain_decision("late.example").decision,
             ResidentDecision::Unknown
@@ -1406,17 +1377,19 @@ mod cache_tests {
 
     #[test]
     fn an_entry_near_the_end_of_its_residency_is_due_a_refresh() {
-        let ttl = antiwire_tuning::DNS_AI_DECISION_CACHE_TTL;
+        let ttl = DNS_AI_DECISION_CACHE_TTL;
         let lead = antiwire_tuning::DNS_AI_DECISION_REFRESH_LEAD;
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("decisions.db")).unwrap();
         store
             .upsert_domain_decision(&decision("saved.example", 0.4))
             .unwrap();
-        assert!(store
-            .get_domain_decision("absent.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_domain_decision("absent.example")
+                .unwrap()
+                .is_none()
+        );
 
         for domain in ["saved.example", "absent.example"] {
             assert!(
@@ -1439,7 +1412,7 @@ mod cache_tests {
 
     #[test]
     fn a_reload_reads_sqlite_again_and_restarts_the_residency() {
-        let ttl = antiwire_tuning::DNS_AI_DECISION_CACHE_TTL;
+        let ttl = DNS_AI_DECISION_CACHE_TTL;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("decisions.db");
         let first = Store::open(&path).unwrap();
@@ -1461,20 +1434,24 @@ mod cache_tests {
 
         let reloaded = first.reload_domain_decision("Changed.Example.").unwrap();
         assert!((reloaded.unwrap().rating_malicious - 0.2).abs() < f64::EPSILON);
-        assert!(first
-            .reload_domain_decision("new.example")
-            .unwrap()
-            .is_some());
+        assert!(
+            first
+                .reload_domain_decision("new.example")
+                .unwrap()
+                .is_some()
+        );
         for domain in ["changed.example", "new.example"] {
             let resident = first.resident_domain_decision(domain);
             assert!(matches!(resident.decision, ResidentDecision::Saved(_)));
             assert!(!resident.refresh_due, "{domain} starts a new residency");
         }
 
-        assert!(first
-            .reload_domain_decision("none.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            first
+                .reload_domain_decision("none.example")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             first.resident_domain_decision("none.example").decision,
             ResidentDecision::NotSaved
@@ -1482,12 +1459,25 @@ mod cache_tests {
     }
 
     #[test]
+    fn clearing_residents_preserves_deletion_guards() {
+        let cache = DecisionCache::new();
+        cache.insert(decision("saved.example", 0.5));
+        cache.insert_not_saved("absent.example");
+        cache.mark_deleted("deleted.example");
+        cache.clear();
+        assert_eq!(cache.resident("saved.example"), Resident::UNKNOWN);
+        assert_eq!(cache.resident("absent.example"), Resident::UNKNOWN);
+        assert!(cache.deleted_at.contains_key("deleted.example"));
+    }
+
+    #[test]
     fn never_classified_names_do_not_evict_saved_decisions() {
         let cache = DecisionCache::new();
         cache.insert(decision("kept.example", 0.5));
-        for index in 0..=antiwire_tuning::DNS_AI_DECISION_CACHE_CAP {
+        for index in 0..=DNS_AI_DECISION_CACHE_CAP {
             cache.insert_not_saved(&format!("absent-{index}.example"));
         }
+        cache.not_saved.run_pending_tasks();
         assert!(cache.resident("kept.example").decision.saved().is_some());
         assert_eq!(
             cache.resident("absent-0.example").decision,
@@ -1521,16 +1511,7 @@ mod cache_tests {
                 .abs()
                 < f64::EPSILON
         );
-        first
-            .decision_cache
-            .entries
-            .lock()
-            .saved
-            .get_mut("shared.example")
-            .unwrap()
-            .cached_at = Instant::now()
-            .checked_sub(antiwire_tuning::DNS_AI_DECISION_CACHE_TTL)
-            .unwrap();
+        first.age_resident_decision("shared.example", DNS_AI_DECISION_CACHE_TTL);
         assert!(first.cached_domain_decision("shared.example").is_none());
         assert!(
             (first
@@ -1547,25 +1528,34 @@ mod cache_tests {
     #[test]
     fn cache_evicts_least_recently_used_decision() {
         let cache = DecisionCache::new();
-        for index in 0..antiwire_tuning::DNS_AI_DECISION_CACHE_CAP {
+        for index in 0..DNS_AI_DECISION_CACHE_CAP {
             cache.insert(decision(&format!("domain-{index}.example"), 0.5));
         }
-        assert!(cache
-            .resident("domain-0.example")
-            .decision
-            .saved()
-            .is_some());
+        cache.saved.run_pending_tasks();
+        assert!(
+            cache
+                .resident("domain-0.example")
+                .decision
+                .saved()
+                .is_some()
+        );
+        cache.saved.run_pending_tasks();
         cache.insert(decision("extra.example", 0.5));
-        assert!(cache
-            .resident("domain-1.example")
-            .decision
-            .saved()
-            .is_none());
-        assert!(cache
-            .resident("domain-0.example")
-            .decision
-            .saved()
-            .is_some());
+        cache.saved.run_pending_tasks();
+        assert!(
+            cache
+                .resident("domain-1.example")
+                .decision
+                .saved()
+                .is_none()
+        );
+        assert!(
+            cache
+                .resident("domain-0.example")
+                .decision
+                .saved()
+                .is_some()
+        );
     }
 }
 
@@ -1798,10 +1788,12 @@ mod page_tests {
         assert!(store.get_domain_decision("ads.example").unwrap().is_some());
         assert!(store.cached_domain_decision("ads.example").is_some());
 
-        assert!(store
-            .delete_domain_decision("ADS.EXAMPLE.")
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .delete_domain_decision("ADS.EXAMPLE.")
+                .unwrap()
+                .is_some()
+        );
 
         assert!(store.cached_domain_decision("ads.example").is_none());
         assert!(store.get_domain_decision("ads.example").unwrap().is_none());
@@ -1812,14 +1804,18 @@ mod page_tests {
         assert_eq!(page.total_count, 3);
         assert_eq!(page.block_count, 0);
 
-        assert!(store
-            .delete_domain_decision("ads.example")
-            .unwrap()
-            .is_none());
-        assert!(store
-            .delete_domain_decision("missing.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .delete_domain_decision("ads.example")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .delete_domain_decision("missing.example")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1895,14 +1891,18 @@ mod page_tests {
                 DeletionFence::now(),
             )
             .unwrap();
-        assert!(store
-            .delete_domain_decision("missing.example")
-            .unwrap()
-            .is_none());
-        assert!(store
-            .get_domain_lookup("missing.example")
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .delete_domain_decision("missing.example")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_domain_lookup("missing.example")
+                .unwrap()
+                .is_none()
+        );
         assert!(store.get_domain_lookup("example.com").unwrap().is_some());
     }
 }

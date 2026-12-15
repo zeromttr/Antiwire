@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use antiwire_dns_os::backend::{capture_state, is_elevated, restore};
+use antiwire_dns_redirect::live_tests::{capture_state, is_elevated, restore};
 use antiwire_dns_redirect::{DnsRedirect, RedirectOutcome};
 use antiwire_secrets::UnixSecureFileKeyProvider;
 use antiwire_store::Store;
@@ -18,10 +18,10 @@ struct RestoreOnDrop(Option<String>);
 
 impl Drop for RestoreOnDrop {
     fn drop(&mut self) {
-        if let Some(saved) = self.0.take() {
-            if !restore(&saved) {
-                eprintln!("DNS test cleanup failed; the settings it found: {saved}");
-            }
+        if let Some(saved) = self.0.take()
+            && !restore(&saved)
+        {
+            eprintln!("DNS test cleanup failed; the settings it found: {saved}");
         }
     }
 }

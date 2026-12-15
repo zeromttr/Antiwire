@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 
-use super::{block_on_bounded, run_daemon, shutdown_signal, DaemonHost};
+use super::{DaemonHost, block_on_bounded, run_daemon, shutdown_signal};
 use crate::cli::Cli;
 
 pub(crate) mod detach;

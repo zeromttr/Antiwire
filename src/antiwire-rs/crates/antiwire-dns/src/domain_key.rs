@@ -1,103 +1,19 @@
-//! Heap-free owned domain name for the response-cache key.
+//! The normalized domain name a response-cache key owns.
 //!
-//! Every query builds a key, so the key's string must not cost a heap
-//! allocation. A wire-format name is at most 255 bytes and its presentation
-//! form is one byte shorter, so an inline buffer covers every valid name;
-//! only Hickory's escaped presentation of a label with unusual bytes can grow
-//! past that, and it spills to the heap.
+//! Every query builds a key, so the name is a [`SmolStr`]: names up to 23
+//! bytes, most of those asked, are held inline, and a longer one in one shared
+//! allocation that a clone does not copy.
 
 use hickory_proto::rr::Name;
-use smallvec::SmallVec;
-use std::borrow::Borrow;
-use std::fmt;
-use std::hash::{Hash, Hasher};
-use std::ops::Deref;
+use smol_str::{SmolStr, SmolStrBuilder};
 
-/// Longest presentation-form name without a trailing dot: the 255-byte wire
-/// limit less the root byte and one length byte that no dot replaces.
-const INLINE_CAPACITY: usize = Name::MAX_LENGTH - 2;
-
-/// A normalized (lowercase, no trailing dot) domain name owned by a cache key.
-#[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct DomainKey(SmallVec<[u8; INLINE_CAPACITY]>);
-
-impl DomainKey {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn from_str(value: &str) -> Self {
-        Self(SmallVec::from_slice(value.as_bytes()))
-    }
-
-    fn push(&mut self, value: char) {
-        self.push_str(value.encode_utf8(&mut [0; 4]));
-    }
-
-    fn push_str(&mut self, value: &str) {
-        self.0.extend_from_slice(value.as_bytes());
-    }
-
-    fn make_ascii_lowercase(&mut self) {
-        self.0.make_ascii_lowercase();
-    }
-
-    pub(crate) fn as_str(&self) -> &str {
-        // Construction and mutation accept only UTF-8 strings/chars; ASCII
-        // case conversion preserves UTF-8, and the byte buffer stays private.
-        std::str::from_utf8(&self.0).expect("domain key contains valid UTF-8")
-    }
-
-    pub(crate) fn spilled(&self) -> bool {
-        self.0.spilled()
-    }
-}
-
-impl Deref for DomainKey {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Borrow<str> for DomainKey {
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl Hash for DomainKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
-    }
-}
-
-impl fmt::Debug for DomainKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_str(), formatter)
-    }
-}
-
-impl fmt::Display for DomainKey {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl PartialEq<&str> for DomainKey {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-/// Normalizes `name` without allocating for any valid unescaped name.
+/// Normalizes `name` (lowercase, no trailing dot).
 ///
 /// Labels made only of hostname-safe bytes are copied straight from Hickory's
 /// label storage; anything else defers to `Name::to_ascii` so the key matches
 /// what [`Name::from_ascii`] will parse back for prefetch.
-pub(crate) fn from_name(name: &Name) -> DomainKey {
-    let mut key = DomainKey::new();
+pub(crate) fn from_name(name: &Name) -> SmolStr {
+    let mut key = SmolStrBuilder::new();
     for (index, label) in name.iter().enumerate() {
         let Some(label) = plain_label(label) else {
             return from_presentation(name.to_ascii());
@@ -105,25 +21,25 @@ pub(crate) fn from_name(name: &Name) -> DomainKey {
         if index > 0 {
             key.push('.');
         }
-        key.push_str(label);
+        for character in label.chars() {
+            key.push(character.to_ascii_lowercase());
+        }
     }
-    key.make_ascii_lowercase();
-    key
+    key.finish()
 }
 
 /// Builds a key from a presentation-form name, dropping one trailing dot.
-pub(crate) fn from_presentation(mut name: String) -> DomainKey {
+pub(crate) fn from_presentation(mut name: String) -> SmolStr {
     if name.ends_with('.') {
         name.pop();
     }
     name.make_ascii_lowercase();
-    // Copy into the inline buffer whenever the presentation fits.
-    DomainKey::from_str(&name)
+    SmolStr::new(name)
 }
 
 /// Bytes a key holds outside its own `size_of`, for cache weighting.
-pub(crate) fn heap_bytes(key: &DomainKey) -> usize {
-    if key.spilled() {
+pub(crate) fn heap_bytes(key: &SmolStr) -> usize {
+    if key.is_heap_allocated() {
         key.len()
     } else {
         0
@@ -160,21 +76,27 @@ mod tests {
     }
 
     #[test]
-    fn plain_names_stay_inline_and_match_hickory_presentation() {
+    fn plain_names_match_hickory_presentation() {
         for text in [
             "example.test.",
             "ExAmPlE.TeSt.",
             "_dmarc.example.test.",
             "*.wildcard.test.",
             "xn--e1afmkfd.xn--p1ai.",
+            "Long-Ish.SubDomain.ExAmPlE.example.",
             "a.",
             ".",
         ] {
             let name = Name::from_ascii(text).expect("name");
-            let key = from_name(&name);
-            assert!(!key.spilled(), "{text}");
-            assert_eq!(key.as_str(), to_ascii_normalized(&name), "{text}");
+            assert_eq!(from_name(&name), to_ascii_normalized(&name), "{text}");
         }
+    }
+
+    #[test]
+    fn short_names_stay_inline() {
+        let key = from_name(&Name::from_ascii("Clients4.Google.com.").expect("name"));
+        assert!(!key.is_heap_allocated());
+        assert_eq!(heap_bytes(&key), 0);
     }
 
     #[test]
@@ -191,30 +113,16 @@ mod tests {
         name.set_fqdn(true);
         let key = from_name(&name);
         assert!(key.contains("\\."), "escapes survive: {key}");
-        assert_eq!(key.as_str(), to_ascii_normalized(&name));
-        assert!(
-            !key.spilled(),
-            "escaped forms still fit the wire limit here"
-        );
+        assert_eq!(key, to_ascii_normalized(&name));
     }
 
     #[test]
-    fn longest_valid_name_is_inline() {
-        let label = "a".repeat(63);
-        let text = format!("{label}.{label}.{label}.{}.", "b".repeat(61));
-        let name = Name::from_ascii(&text).expect("253-byte name");
-        let key = from_name(&name);
-        assert!(!key.spilled());
-        assert_eq!(key.len(), INLINE_CAPACITY);
-    }
-
-    #[test]
-    fn oversized_presentation_spills_to_the_heap_without_changing_equality() {
-        let long = "x".repeat(INLINE_CAPACITY + 1);
+    fn long_names_are_weighed_by_their_length() {
+        let long = "x".repeat(64);
         let heap = from_presentation(long.clone());
-        assert!(heap.spilled());
+        assert!(heap.is_heap_allocated());
         assert_eq!(heap_bytes(&heap), long.len());
-        assert_eq!(heap, from_presentation(long.clone()));
+        assert_eq!(heap, from_presentation(long));
     }
 
     #[test]
@@ -235,18 +143,15 @@ mod tests {
             hash(&|hasher| "example.test".hash(hasher)),
             "a key hashes like the plain string it holds"
         );
-        assert_eq!(heap_bytes(&a), 0);
     }
 
     #[test]
-    fn heap_keys_support_string_lookup_and_preserve_unicode() {
+    fn keys_support_string_lookup_and_preserve_unicode() {
         use std::collections::HashMap;
 
-        let text = format!("{}é", "x".repeat(INLINE_CAPACITY));
+        let text = format!("{}é", "x".repeat(40));
         let key = from_presentation(text.clone());
-        assert!(key.spilled());
-        assert_eq!(heap_bytes(&key), text.len());
-        assert_eq!(key.clone().to_string(), text);
+        assert_eq!(key.to_string(), text);
         let keys = HashMap::from([(key, 7)]);
         assert_eq!(keys.get(text.as_str()), Some(&7));
     }

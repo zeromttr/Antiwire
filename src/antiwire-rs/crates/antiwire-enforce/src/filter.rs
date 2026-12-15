@@ -38,7 +38,7 @@ pub trait FirewallFilter: Send {
     fn is_enforcing(&self) -> bool;
 
     /// Applies one enforcement intent.
-    fn apply(&mut self, op: EnforcementOp) -> Result<()>;
+    fn apply(&mut self, op: &EnforcementOp) -> Result<()>;
 
     /// Removes every rule in this manager's namespace, leaving the backend open.
     ///

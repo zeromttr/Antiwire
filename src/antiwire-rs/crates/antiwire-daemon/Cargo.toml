@@ -37,12 +37,8 @@ directories = { workspace = true }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# Only Windows locks through it; see src/process_lock.rs.
-single-instance = "0.3.3"
-antiwire-dns-os = { workspace = true }
 antiwire-dns-redirect = { workspace = true }
-antiwire-store = { workspace = true }
-windows-service = "0.8"
+windows-service = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

@@ -69,8 +69,8 @@ impl BackgroundTasks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test]
     async fn shutdown_stops_running_tasks_and_refuses_new_ones() {

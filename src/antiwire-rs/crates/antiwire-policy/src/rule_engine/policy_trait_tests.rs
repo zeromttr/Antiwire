@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 use crate::rule::{RuleSnapshot, TargetType, Verdict};
-use crate::{normalize_rule, RuleDirection};
+use crate::{RuleDirection, normalize_rule};
 
 /// Minimal implementation providing only the trait's required method, the
 /// shape an external integrator would write. Guards the single-pass

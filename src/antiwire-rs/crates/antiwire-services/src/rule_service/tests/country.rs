@@ -81,10 +81,11 @@ fn removing_a_country_clears_it_everywhere() {
         .add_country_rule(&country("KP", &["175.45.176.0/22"]))
         .expect("add");
 
-    assert!(h
-        .service
-        .remove_country_rule(&CountrySelector::Code("kp".to_owned()))
-        .expect("remove"));
+    assert!(
+        h.service
+            .remove_country_rule(&CountrySelector::Code("kp".to_owned()))
+            .expect("remove")
+    );
 
     assert_eq!(h.store.list_rules().expect("rules"), []);
     assert_eq!(
@@ -96,10 +97,11 @@ fn removing_a_country_clears_it_everywhere() {
         h.engine.read().evaluate("app.exe", "175.45.176.5", ""),
         None
     );
-    assert!(!h
-        .service
-        .remove_country_rule(&CountrySelector::Id(summary.id))
-        .expect("second remove"));
+    assert!(
+        !h.service
+            .remove_country_rule(&CountrySelector::Id(summary.id))
+            .expect("second remove")
+    );
 }
 
 #[test]
@@ -152,12 +154,13 @@ fn a_failed_removal_that_cannot_reinstall_says_so() {
 
     assert!(error.is_inconsistent(), "{error}");
     h.service.check_enforcement(None);
-    assert!(h
-        .service
-        .list()
-        .unwrap()
-        .enforcement_warning
-        .contains("Restart"));
+    assert!(
+        h.service
+            .list()
+            .unwrap()
+            .enforcement_warning
+            .contains("Restart")
+    );
     assert!(
         error.to_string().contains(&format!(
             "the firewall rule for rule {} was not restored",
@@ -184,12 +187,13 @@ fn ipv4_backend_preserves_saved_ipv6_without_evaluating_it() {
     assert_eq!(h.store.list_rule_cidrs(saved.id).unwrap().len(), 2);
     assert_eq!(h.engine.read().evaluate("", "2001:db8::1", ""), None);
     h.service.install_saved_rules().unwrap();
-    assert!(h
-        .service
-        .list()
-        .unwrap()
-        .enforcement_warning
-        .contains("IPv4"));
+    assert!(
+        h.service
+            .list()
+            .unwrap()
+            .enforcement_warning
+            .contains("IPv4")
+    );
     assert_eq!(
         h.engine.read().evaluate("", "192.0.2.1", ""),
         Some(Verdict::Block)

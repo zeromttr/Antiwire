@@ -1,10 +1,12 @@
-use std::fmt;
 use std::sync::Arc;
 
 use ipnet::IpNet;
 
 /// Firewall action for a matched rule or blocklist entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, strum::IntoStaticStr, strum::EnumString,
+)]
+#[strum(serialize_all = "UPPERCASE", ascii_case_insensitive)]
 pub enum Verdict {
     Allow,
     Block,
@@ -17,53 +19,48 @@ impl Verdict {
     }
 
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Allow => "ALLOW",
-            Self::Block => "BLOCK",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Parses a wire/database action string, case-insensitively.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        let value = value.trim();
-        if value.eq_ignore_ascii_case("ALLOW") {
-            Some(Self::Allow)
-        } else if value.eq_ignore_ascii_case("BLOCK") {
-            Some(Self::Block)
-        } else {
-            None
-        }
-    }
-}
-
-impl fmt::Display for Verdict {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        value.trim().parse().ok()
     }
 }
 
 /// Traffic direction a rule applies to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    strum::Display,
+    strum::IntoStaticStr,
+    strum::EnumString,
+)]
+#[strum(ascii_case_insensitive)]
 pub enum RuleDirection {
     /// Traffic arriving at this host.
+    #[strum(to_string = "INBOUND", serialize = "IN")]
     Inbound,
     /// Traffic leaving this host.
     #[default]
+    #[strum(to_string = "OUTBOUND", serialize = "OUT")]
     Outbound,
     /// Both directions.
+    #[strum(to_string = "BOTH", serialize = "ANY")]
     Both,
 }
 
 impl RuleDirection {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Inbound => "INBOUND",
-            Self::Outbound => "OUTBOUND",
-            Self::Both => "BOTH",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
     /// Parses a wire/database direction string, case-insensitively.
@@ -73,30 +70,18 @@ impl RuleDirection {
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         let value = value.trim();
-        if value.is_empty()
-            || value.eq_ignore_ascii_case("OUT")
-            || value.eq_ignore_ascii_case("OUTBOUND")
-        {
-            Some(Self::Outbound)
-        } else if value.eq_ignore_ascii_case("IN") || value.eq_ignore_ascii_case("INBOUND") {
-            Some(Self::Inbound)
-        } else if value.eq_ignore_ascii_case("BOTH") || value.eq_ignore_ascii_case("ANY") {
-            Some(Self::Both)
-        } else {
-            None
+        if value.is_empty() {
+            return Some(Self::Outbound);
         }
-    }
-}
-
-impl fmt::Display for RuleDirection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        value.parse().ok()
     }
 }
 
 /// Rule target category.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, strum::IntoStaticStr)]
+#[strum(serialize_all = "UPPERCASE")]
 pub enum TargetType {
+    #[strum(to_string = "APPLICATION")]
     App,
     Dns,
     Ip,
@@ -104,18 +89,8 @@ pub enum TargetType {
 
 impl TargetType {
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::App => "APPLICATION",
-            Self::Dns => "DNS",
-            Self::Ip => "IP",
-        }
-    }
-}
-
-impl fmt::Display for TargetType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
@@ -187,10 +162,17 @@ impl CountrySnapshot {
 }
 
 /// What a stored firewall rule targets: one of the [`TargetType`]s, or a country.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+///
+/// Parsing accepts the `APP` and `IP_CIDR` aliases older clients and rows use.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, strum::IntoStaticStr, strum::EnumString,
+)]
+#[strum(serialize_all = "UPPERCASE", ascii_case_insensitive)]
 pub enum RuleTargetKind {
+    #[strum(to_string = "APPLICATION", serialize = "APP")]
     Application,
     Dns,
+    #[strum(to_string = "IP", serialize = "IP_CIDR")]
     Ip,
     Country,
 }
@@ -198,26 +180,14 @@ pub enum RuleTargetKind {
 impl RuleTargetKind {
     /// The name the store and the wire use.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Application => "APPLICATION",
-            Self::Dns => "DNS",
-            Self::Ip => "IP",
-            Self::Country => "COUNTRY",
-        }
+    pub fn as_str(self) -> &'static str {
+        self.into()
     }
 
-    /// Parses a stored or wire name, case-insensitively. Accepts the `APP` and
-    /// `IP_CIDR` aliases older clients and rows use.
+    /// Parses a stored or wire name, case-insensitively.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_uppercase().as_str() {
-            "APPLICATION" | "APP" => Some(Self::Application),
-            "DNS" => Some(Self::Dns),
-            "IP" | "IP_CIDR" => Some(Self::Ip),
-            "COUNTRY" => Some(Self::Country),
-            _ => None,
-        }
+        value.trim().parse().ok()
     }
 
     /// The single-target type of a simple rule, or `None` for a country.
@@ -239,12 +209,6 @@ impl From<TargetType> for RuleTargetKind {
             TargetType::Dns => Self::Dns,
             TargetType::Ip => Self::Ip,
         }
-    }
-}
-
-impl fmt::Display for RuleTargetKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 
@@ -270,5 +234,28 @@ mod tests {
         assert_eq!(RuleTargetKind::parse("PORT"), None);
         assert_eq!(RuleTargetKind::Country.target_type(), None);
         assert_eq!(RuleTargetKind::from(TargetType::Dns), RuleTargetKind::Dns);
+        assert_eq!(RuleTargetKind::Application.to_string(), "APPLICATION");
+        assert_eq!(TargetType::App.as_str(), "APPLICATION");
+    }
+
+    #[test]
+    fn directions_and_verdicts_round_trip_and_accept_short_forms() {
+        for direction in [
+            RuleDirection::Inbound,
+            RuleDirection::Outbound,
+            RuleDirection::Both,
+        ] {
+            assert_eq!(RuleDirection::parse(direction.as_str()), Some(direction));
+        }
+        assert_eq!(RuleDirection::Inbound.to_string(), "INBOUND");
+        assert_eq!(RuleDirection::parse(" in "), Some(RuleDirection::Inbound));
+        assert_eq!(RuleDirection::parse("out"), Some(RuleDirection::Outbound));
+        assert_eq!(RuleDirection::parse("Any"), Some(RuleDirection::Both));
+        assert_eq!(RuleDirection::parse(""), Some(RuleDirection::Outbound));
+        assert_eq!(RuleDirection::parse("sideways"), None);
+
+        assert_eq!(Verdict::Block.as_str(), "BLOCK");
+        assert_eq!(Verdict::parse(" allow "), Some(Verdict::Allow));
+        assert_eq!(Verdict::parse("deny"), None);
     }
 }

@@ -4,15 +4,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::support::{
-    ai_policy, allow_policy, behind_both_gates, build_query, forward, positive_cache_entry,
-    sinkholed, stub_config_with_controlled, stub_config_with_upstream, BlockOnePolicy,
-    ControlledUpstream, MockUpstream, MockUpstreamConfig, NegativeAnswer, BENIGN, MALICIOUS,
-    OLD_DOMAIN, YOUNG_DOMAIN,
+    BENIGN, BlockOnePolicy, ControlledUpstream, MALICIOUS, MockUpstream, MockUpstreamConfig,
+    NegativeAnswer, OLD_DOMAIN, YOUNG_DOMAIN, ai_policy, allow_policy, behind_both_gates,
+    build_query, forward, positive_cache_entry, sinkholed, stub_config_with_controlled,
+    stub_config_with_upstream,
 };
 use crate::service::testing::{respond, respond_locally};
 use crate::{BlockResponseMode, CacheKey, CacheProbe, DnsConfig, QueryEngine, ResponseCache};
 use hickory_proto::op::{Message, ResponseCode};
-use hickory_proto::rr::{rdata, Name, RData, RecordType};
+use hickory_proto::rr::{Name, RData, RecordType, rdata};
 
 /// End-to-end negative caching: the upstream's authority SOA has to survive
 /// hickory's `NoRecords` error, the synthesized answer, and the cache entry, or
@@ -949,13 +949,9 @@ async fn ad_reaches_only_clients_that_ask_for_it() {
 /// A classifier that never answers, so the proactive gate runs out its budget.
 struct HungClassifier;
 
-#[async_trait::async_trait]
 impl crate::ai::Classifier for HungClassifier {
-    async fn classify(
-        &self,
-        _domain: &str,
-    ) -> Result<antiwire_ai::DomainAssessment, crate::ai::classifier::ClassifierError> {
-        std::future::pending().await
+    fn classify<'a>(&'a self, _domain: &'a str) -> crate::ai::classifier::ClassifyFuture<'a> {
+        Box::pin(async move { std::future::pending().await })
     }
 }
 
@@ -1251,7 +1247,7 @@ async fn a_cached_answer_is_served_locally_once_ai_knows_the_name() {
 
 #[tokio::test]
 async fn a_saved_decision_in_memory_is_applied_without_the_miss_path() {
-    use crate::ai::classifier::test_helpers::{assessment_for, MockBehavior, MockClassifier};
+    use crate::ai::classifier::test_helpers::{MockBehavior, MockClassifier, assessment_for};
 
     let store = crate::test_support::leaked_store();
     let classifier =

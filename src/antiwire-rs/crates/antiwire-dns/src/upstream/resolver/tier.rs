@@ -7,8 +7,8 @@
 //! first recovery attempt may start as soon as the tier goes down. Server
 //! choice inside a tier is Hickory's.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use hickory_proto::op::{DnsRequest, DnsRequestOptions, Message, MessageType};
@@ -27,7 +27,7 @@ use super::error_kind::{
 };
 use super::exchange::{Turn, UpstreamAnswer};
 use super::runtime::UpstreamRuntime;
-use super::{resolve_error_msg, transport_tag, MAX_IN_FLIGHT_PER_TIER};
+use super::{MAX_IN_FLIGHT_PER_TIER, resolve_error_msg, transport_tag};
 use crate::settings::DnsProtocol;
 
 pub(super) struct Tier {

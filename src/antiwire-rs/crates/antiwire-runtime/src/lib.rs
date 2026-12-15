@@ -8,12 +8,11 @@
 
 mod context;
 mod host_revert;
-mod keystore;
 mod rule_retarget;
 mod runtime;
 
 pub use host_revert::{
-    restore_adapter_dns, restore_stopped_dns, retry_orphaned_host_state,
-    revert_orphaned_host_state, OrphanedPending, OrphanedRevert, PendingDns,
+    OrphanedPending, OrphanedRevert, PendingDns, restore_adapter_dns, restore_stopped_dns,
+    retry_orphaned_host_state, revert_orphaned_host_state,
 };
 pub use runtime::AntiwireRuntime;

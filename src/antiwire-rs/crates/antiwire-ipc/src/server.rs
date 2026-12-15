@@ -19,7 +19,7 @@ use tonic::transport::Server;
 use tracing::info;
 use zeroize::Zeroizing;
 
-use crate::auth::{publish_new_token, AuthInterceptor};
+use crate::auth::{AuthInterceptor, publish_new_token};
 use crate::endpoint::{IpcEndpoint, IpcPaths};
 use crate::error::IpcError;
 use crate::service::{ServiceImpl, ServiceParts};
@@ -41,7 +41,7 @@ impl GrpcServer {
         Self {
             endpoint,
             paths,
-            service: ServiceImpl::new(parts),
+            service: ServiceImpl(parts),
             shutdown,
         }
     }

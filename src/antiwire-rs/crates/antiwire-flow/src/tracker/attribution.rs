@@ -17,10 +17,11 @@ impl<S: FlowStore> FlowTracker<S> {
         app_path: String,
         app_name: String,
     ) -> (i32, String, String) {
-        if app_path.is_empty() && app_id == 0 {
-            if let Some(processor) = &self.processor {
-                return processor.unknown_no_owner();
-            }
+        if app_path.is_empty()
+            && app_id == 0
+            && let Some(processor) = &self.processor
+        {
+            return processor.unknown_no_owner();
         }
         (app_id, app_path, app_name)
     }

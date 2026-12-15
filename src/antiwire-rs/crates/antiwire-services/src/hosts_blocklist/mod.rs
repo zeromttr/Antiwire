@@ -9,15 +9,15 @@ mod tests;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use antiwire_downloader::HostsDownloadItem;
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_platform::DataPaths;
 use antiwire_policy::{
-    blocklist_sync_allow_hosts, blocklist_sync_interval_hours, is_builtin_list_id,
-    resolve_sync_targets, BlocklistBuilder, RuleEngine, SyncTarget,
+    BlocklistBuilder, RuleEngine, SyncTarget, blocklist_sync_allow_hosts,
+    blocklist_sync_interval_hours, is_builtin_list_id, resolve_sync_targets,
 };
 use antiwire_store::DaemonSetting;
 use parking_lot::RwLock;
@@ -31,9 +31,9 @@ use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
 use cache::{
-    cache_path, load_cache_into_builder, prune_orphan_cache_files, system_hosts, CacheLoad,
+    CacheLoad, cache_path, load_cache_into_builder, prune_orphan_cache_files, system_hosts,
 };
-pub use fetcher::{HostsFetcher, HttpHostsFetcher};
+use fetcher::HostsFetcher;
 
 /// Keeps the published hosts blocklist matching the selected lists.
 ///
@@ -48,7 +48,7 @@ struct Inner {
     alerts: AlertPublisher,
     data_paths: DataPaths,
     blocklist: Arc<RwLock<RuleEngine>>,
-    fetcher: Arc<dyn HostsFetcher>,
+    fetcher: HostsFetcher,
     snapshot_key: Option<ring::hmac::Key>,
     /// Orders rebuilds, so the last one published reflects the last settings.
     rebuild_gate: Arc<Mutex<()>>,
@@ -77,14 +77,13 @@ impl HostsBlocklistService {
     /// A service that downloads over HTTP.
     #[must_use]
     pub fn new(context: &ServiceContext, blocklist: Arc<RwLock<RuleEngine>>) -> Self {
-        Self::with_fetcher(context, blocklist, Arc::new(HttpHostsFetcher::new()))
+        Self::with_fetcher(context, blocklist, HostsFetcher::http())
     }
 
-    #[must_use]
-    pub fn with_fetcher(
+    fn with_fetcher(
         context: &ServiceContext,
         blocklist: Arc<RwLock<RuleEngine>>,
-        fetcher: Arc<dyn HostsFetcher>,
+        fetcher: HostsFetcher,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -100,8 +99,7 @@ impl HostsBlocklistService {
                         kind: AlertKind::HostsSyncFailed,
                         title: "Hosts Sync Failed",
                         summary: "Failed to sync some blocklists",
-                        backoff_base_minutes: antiwire_tuning::HOSTS_SYNC_BACKOFF_BASE_MINUTES,
-                        backoff_cap_minutes: antiwire_tuning::HOSTS_SYNC_BACKOFF_CAP_MINUTES,
+                        backoff: antiwire_tuning::SYNC_BACKOFF,
                     },
                     context.alerts.clone(),
                     context.shutdown.clone(),
@@ -459,12 +457,11 @@ impl Inner {
         if !needs_sync {
             self.clear_boot_gate();
             // Publish before disk I/O. The rebuild gate still orders replacements.
-            if let Some(cache) = pending {
-                if let Err(error) =
+            if let Some(cache) = pending
+                && let Err(error) =
                     spawn_snapshot_save(rebuild, move || cache.save(&prepared)).await
-                {
-                    warn!(%error, "blocklist snapshot write did not finish");
-                }
+            {
+                warn!(%error, "blocklist snapshot write did not finish");
             }
         }
         Ok(needs_sync)

@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use antiwire_policy::{
-    normalize_rule, CountrySnapshot, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType,
-    Verdict,
+    CountrySnapshot, RuleDirection, RuleSnapshot, RuleTargetKind, TargetType, Verdict,
+    normalize_rule,
 };
 use antiwire_store::FirewallRule;
 

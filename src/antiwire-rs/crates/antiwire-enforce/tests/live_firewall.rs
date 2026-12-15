@@ -3,6 +3,23 @@
 use antiwire_enforce::EnforcementClient;
 use antiwire_policy::{EnforcementOp, RuleDirection, Verdict};
 
+/// Shrinks the address-set ceiling the enforcement client reads at start, so a
+/// few networks exercise the multi-part path.
+#[expect(
+    unsafe_code,
+    reason = "edition 2024 makes std::env::set_var unsafe; there is no safe way to set it"
+)]
+fn cap_address_sets_at_three() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: `set_var` is unsound only while another thread reads the environment
+        // outside std. In this binary only std reads it (`EnforcementClient::start`
+        // through `std::env::var`), and std serializes its reads and writes on one lock.
+        // `Once` keeps the write to a single call with a single value.
+        unsafe { std::env::set_var("FIREW_MAX_ADDRESS_SET_ENTRIES", "3") };
+    });
+}
+
 #[test]
 #[ignore = "requires administrator and native firewall access"]
 fn live_doh_block_rules() {
@@ -40,7 +57,7 @@ fn live_country_block_names_are_readable() {
         })
         .collect();
 
-    std::env::set_var("FIREW_MAX_ADDRESS_SET_ENTRIES", "3");
+    cap_address_sets_at_three();
     let client = EnforcementClient::try_new().expect("firewall worker");
     client.start().expect("start");
     let installed = client.apply(EnforcementOp::AddCountryBlock {
@@ -96,7 +113,7 @@ fn live_country_block_replace_then_remove_leaves_nothing() {
         code: "ZZ".to_owned(),
     };
 
-    std::env::set_var("FIREW_MAX_ADDRESS_SET_ENTRIES", "3");
+    cap_address_sets_at_three();
     let client = EnforcementClient::try_new().expect("firewall worker");
     client.start().expect("start");
 

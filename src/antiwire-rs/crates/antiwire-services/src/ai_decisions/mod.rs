@@ -46,7 +46,7 @@ pub enum AiDecisionError {
     #[error("classification failed: {0}")]
     Classification(antiwire_ai::Error),
     #[error(transparent)]
-    Store(StoreError),
+    Store(#[from] StoreError),
     #[error("the decision update did not finish: {0}")]
     Interrupted(String),
 }
@@ -55,8 +55,8 @@ pub enum AiDecisionError {
 pub struct AiDecisionService {
     store: Arc<Store>,
     settings: SettingsFeed,
-    registry: Arc<dyn RegistryClient>,
-    classifiers: Arc<dyn ClassifierSource>,
+    registry: RegistryClient,
+    classifiers: ClassifierSource,
 }
 
 impl AiDecisionService {
@@ -65,8 +65,8 @@ impl AiDecisionService {
         Self {
             store: Arc::clone(&context.store),
             settings: context.settings.clone(),
-            registry: Arc::clone(&clients.registry),
-            classifiers: Arc::clone(&clients.classifiers),
+            registry: clients.registry.clone(),
+            classifiers: clients.classifiers.clone(),
         }
     }
 
@@ -80,7 +80,7 @@ impl AiDecisionService {
         query: DomainDecisionQuery,
     ) -> Result<DomainDecisionPage, AiDecisionError> {
         let store = Arc::clone(&self.store);
-        blocking(move || store.query_domain_decisions(&query)).await
+        crate::blocking::<AiDecisionError, _>(move || store.query_domain_decisions(&query)).await
     }
 
     /// Deletes the saved decision for `domain`, returning whether one existed.
@@ -95,7 +95,7 @@ impl AiDecisionService {
         let key = decision_key(domain)?;
         let store = Arc::clone(&self.store);
         // The flush can start an OS process, so it runs on the blocking thread too.
-        blocking(move || {
+        crate::blocking::<AiDecisionError, _>(move || {
             let deleted = store.delete_domain_decision(&key)?;
             if let Some(previous) = &deleted {
                 antiwire_dns::apply_verdict_change(&previous.verdict, "");
@@ -126,7 +126,7 @@ impl AiDecisionService {
         let existing = {
             let store = Arc::clone(&self.store);
             let key = key.clone();
-            blocking(move || store.get_domain_decision(&key)).await?
+            crate::blocking::<AiDecisionError, _>(move || store.get_domain_decision(&key)).await?
         }
         .ok_or(AiDecisionError::NotFound)?;
         let settings = self.settings.current();
@@ -171,7 +171,7 @@ impl AiDecisionService {
         let store = Arc::clone(&self.store);
         let saved = stored.clone();
         // The flush can start an OS process, so it runs on the blocking thread too.
-        let written = blocking(move || {
+        let written = crate::blocking::<AiDecisionError, _>(move || {
             let written = match scan {
                 Scan::Basic => store.upsert_domain_decision_unless_deleted(&saved, Some(fence)),
                 Scan::Advanced => store.save_advanced_check(&saved, fence, lookup.as_ref()),
@@ -193,14 +193,10 @@ fn decision_key(domain: &str) -> Result<String, AiDecisionError> {
     antiwire_dns::canonical_ai_key(domain).ok_or(AiDecisionError::EmptyDomain)
 }
 
-/// Runs store work on a blocking thread.
-async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
-) -> Result<T, AiDecisionError> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|error| AiDecisionError::Interrupted(error.to_string()))?
-        .map_err(AiDecisionError::Store)
+impl From<tokio::task::JoinError> for AiDecisionError {
+    fn from(error: tokio::task::JoinError) -> Self {
+        Self::Interrupted(error.to_string())
+    }
 }
 
 /// The registration facts the classifier is asked about.

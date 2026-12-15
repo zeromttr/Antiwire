@@ -7,6 +7,7 @@ use std::sync::Arc;
 use antiwire_store::{Store, StoreError};
 
 use crate::backend::RedirectBackend;
+use crate::os::AppliedRedirect;
 use crate::record;
 
 /// What every change to a redirect goes through: the OS calls, and the
@@ -40,6 +41,24 @@ impl Host {
 
     pub(crate) const fn arms_boot_recovery(&self) -> bool {
         self.boot_recovery
+    }
+
+    /// The OS call that plans a redirect, for IPv6 too when `ipv6`.
+    pub(crate) fn planner(
+        &self,
+        ipv6: bool,
+    ) -> impl FnOnce(Option<&str>) -> Option<String> + Send + 'static {
+        let plan = self.backend.plan;
+        move |prior| plan(ipv6, prior)
+    }
+
+    /// The OS call that applies a plan, for IPv6 too when `ipv6`.
+    pub(crate) fn applier(
+        &self,
+        ipv6: bool,
+    ) -> impl FnOnce(&str) -> Option<AppliedRedirect> + Send + 'static {
+        let apply = self.backend.apply;
+        move |plan| apply(ipv6, plan)
     }
 
     /// The snapshot that restores a redirect an earlier run left recorded.

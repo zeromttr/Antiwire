@@ -298,10 +298,9 @@ impl AppIdResolver {
                 for app in apps {
                     if let Some(name) =
                         process_resolver::name_without_stray_suffix(&app.app_name, &app.app_path)
+                        && let Err(error) = self.store.rename_application(app.id, name)
                     {
-                        if let Err(error) = self.store.rename_application(app.id, name) {
-                            warn!(%error, app_id = app.id, "failed to repair an application name");
-                        }
+                        warn!(%error, app_id = app.id, "failed to repair an application name");
                     }
                     if !app.app_path.is_empty() {
                         let authoritative = path_is_authoritative(&app.app_path);
@@ -549,12 +548,16 @@ mod tests {
 
         let event = events.recv().await.expect("path change");
         assert_eq!(event.kind, AlertKind::ApplicationPathChanged);
-        assert!(event
-            .message
-            .contains(r"C:\Users\me\AppData\Local\Temp\updater.exe"));
-        assert!(event
-            .message
-            .contains(r"C:\Program Files\Vendor\v1\updater.exe"));
+        assert!(
+            event
+                .message
+                .contains(r"C:\Users\me\AppData\Local\Temp\updater.exe")
+        );
+        assert!(
+            event
+                .message
+                .contains(r"C:\Program Files\Vendor\v1\updater.exe")
+        );
 
         // Both locations remain independently attributable.
         assert_eq!(store.list_applications().expect("apps").len(), 2);
@@ -843,11 +846,13 @@ mod tests {
             r"C:\one\same.exe",
             "oldest-name lookup remains the old row while the real path gets its own row"
         );
-        assert!(store
-            .list_applications()
-            .expect("applications")
-            .iter()
-            .any(|app| app.id == recovered && app.app_path == candidate));
+        assert!(
+            store
+                .list_applications()
+                .expect("applications")
+                .iter()
+                .any(|app| app.id == recovered && app.app_path == candidate)
+        );
     }
 
     #[test]

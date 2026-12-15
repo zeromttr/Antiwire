@@ -5,7 +5,7 @@
 use netmetrics_core::Protocol;
 
 use super::{
-    AddrScope, Impersonation, OwnerKind, ServiceOwner, Signature, SystemProfile, SystemService,
+    AddrScope, Impersonation, OwnerKind, ServiceOwner, Signature, SystemProfile, SystemService as S,
 };
 
 /// The service host running the Windows DNS Client, which resolves names for
@@ -16,389 +16,152 @@ pub(super) const DNS_CLIENT: OwnerKind = OwnerKind::SvchostService("Dnscache");
 const UDP: Option<Protocol> = Some(Protocol::Udp);
 const EITHER: Option<Protocol> = None;
 
+const fn server(
+    service: S,
+    protocol: Option<Protocol>,
+    port: u16,
+    signal: Impersonation,
+) -> Signature {
+    signature(service, protocol, port, 0, AddrScope::Any, Some(signal))
+}
+
+const fn signature(
+    service: S,
+    protocol: Option<Protocol>,
+    local_port: u16,
+    remote_port: u16,
+    remote_scope: AddrScope,
+    impersonation: Option<Impersonation>,
+) -> Signature {
+    Signature {
+        service,
+        protocol,
+        local_port,
+        remote_port,
+        remote_scope,
+        impersonation,
+    }
+}
+
+const fn owner(service: S, kind: OwnerKind) -> ServiceOwner {
+    ServiceOwner { service, kind }
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+const fn binary(service: S, name: &'static str, dirs: &'static [&'static str]) -> ServiceOwner {
+    owner(service, OwnerKind::DirBoundName { name, dirs })
+}
+
 /// Wire signatures shared by all three profiles. Matching is first-hit: every
 /// server-role entry precedes its client entry, so server-shaped flows never
 /// reach the client shape. Client entries therefore leave the impersonation
 /// signal empty; only server entries signal.
 static SIGNATURES: &[Signature] = &[
     // DHCPv4 server role (e.g. ICS): always an alert.
-    Signature {
-        service: SystemService::DhcpV4Server,
-        protocol: UDP,
-        local_port: 67,
-        remote_port: 0,
-        remote_scope: AddrScope::Any,
-        impersonation: Some(Impersonation::Alert),
-    },
+    server(S::DhcpV4Server, UDP, 67, Impersonation::Alert),
     // DHCPv4 client: fixed source port, broadcast discovery or unicast renewal.
-    Signature {
-        service: SystemService::DhcpV4Client,
-        protocol: UDP,
-        local_port: 68,
-        remote_port: 67,
-        remote_scope: AddrScope::Any,
-        impersonation: None,
-    },
-    Signature {
-        service: SystemService::DhcpV6Server,
-        protocol: UDP,
-        local_port: 547,
-        remote_port: 0,
-        remote_scope: AddrScope::Any,
-        impersonation: Some(Impersonation::Alert),
-    },
-    Signature {
-        service: SystemService::DhcpV6Client,
-        protocol: UDP,
-        local_port: 546,
-        remote_port: 547,
-        remote_scope: AddrScope::Any,
-        impersonation: None,
-    },
+    signature(S::DhcpV4Client, UDP, 68, 67, AddrScope::Any, None),
+    server(S::DhcpV6Server, UDP, 547, Impersonation::Alert),
+    signature(S::DhcpV6Client, UDP, 546, 547, AddrScope::Any, None),
     // NTP server role. Counted, not alerted: source port 123 is also the
     // Windows client default, so a bound port cannot distinguish server
     // impersonation from an ordinary client.
-    Signature {
-        service: SystemService::Ntp,
-        protocol: UDP,
-        local_port: 123,
-        remote_port: 0,
-        remote_scope: AddrScope::Any,
-        impersonation: Some(Impersonation::Watch),
-    },
-    Signature {
-        service: SystemService::Ntp,
-        protocol: UDP,
-        local_port: 0,
-        remote_port: 123,
-        remote_scope: AddrScope::Any,
-        impersonation: None,
-    },
+    server(S::Ntp, UDP, 123, Impersonation::Watch),
+    signature(S::Ntp, UDP, 0, 123, AddrScope::Any, None),
     // System DNS server role.
-    Signature {
-        service: SystemService::SystemDns,
-        protocol: EITHER,
-        local_port: 53,
-        remote_port: 0,
-        remote_scope: AddrScope::Any,
-        impersonation: Some(Impersonation::Alert),
-    },
-    Signature {
-        service: SystemService::SystemDns,
-        protocol: EITHER,
-        local_port: 0,
-        remote_port: 53,
-        remote_scope: AddrScope::Any,
-        impersonation: None,
-    },
+    server(S::SystemDns, EITHER, 53, Impersonation::Alert),
+    signature(S::SystemDns, EITHER, 0, 53, AddrScope::Any, None),
     // Link-local discovery, server role first: a responder answering from the
     // service port is the same signature family as the query. Watch tier:
     // legitimate desktop listeners exist. Server entries match any peer, so
     // a known rogue answering unicast still signals.
-    Signature {
-        service: SystemService::Mdns,
-        protocol: UDP,
-        local_port: 5353,
-        remote_port: 0,
-        remote_scope: AddrScope::Any,
-        impersonation: Some(Impersonation::Watch),
-    },
-    Signature {
-        service: SystemService::Mdns,
-        protocol: UDP,
-        local_port: 0,
-        remote_port: 5353,
-        remote_scope: AddrScope::MulticastOrLoopback,
-        impersonation: None,
-    },
-    Signature {
-        service: SystemService::Llmnr,
-        protocol: UDP,
-        local_port: 5355,
-        remote_port: 0,
-        remote_scope: AddrScope::Any,
-        impersonation: Some(Impersonation::Watch),
-    },
-    Signature {
-        service: SystemService::Llmnr,
-        protocol: UDP,
-        local_port: 0,
-        remote_port: 5355,
-        remote_scope: AddrScope::MulticastOrLoopback,
-        impersonation: None,
-    },
-    Signature {
-        service: SystemService::Ssdp,
-        protocol: UDP,
-        local_port: 1900,
-        remote_port: 0,
-        remote_scope: AddrScope::Any,
-        impersonation: Some(Impersonation::Watch),
-    },
-    Signature {
-        service: SystemService::Ssdp,
-        protocol: UDP,
-        local_port: 0,
-        remote_port: 1900,
-        remote_scope: AddrScope::MulticastOrLoopback,
-        impersonation: None,
-    },
-    Signature {
-        service: SystemService::WsDiscovery,
-        protocol: UDP,
-        local_port: 3702,
-        remote_port: 0,
-        remote_scope: AddrScope::Any,
-        impersonation: Some(Impersonation::Watch),
-    },
-    Signature {
-        service: SystemService::WsDiscovery,
-        protocol: UDP,
-        local_port: 0,
-        remote_port: 3702,
-        remote_scope: AddrScope::MulticastOrLoopback,
-        impersonation: None,
-    },
+    server(S::Mdns, UDP, 5353, Impersonation::Watch),
+    signature(S::Mdns, UDP, 0, 5353, AddrScope::MulticastOrLoopback, None),
+    server(S::Llmnr, UDP, 5355, Impersonation::Watch),
+    signature(S::Llmnr, UDP, 0, 5355, AddrScope::MulticastOrLoopback, None),
+    server(S::Ssdp, UDP, 1900, Impersonation::Watch),
+    signature(S::Ssdp, UDP, 0, 1900, AddrScope::MulticastOrLoopback, None),
+    server(S::WsDiscovery, UDP, 3702, Impersonation::Watch),
+    signature(
+        S::WsDiscovery,
+        UDP,
+        0,
+        3702,
+        AddrScope::MulticastOrLoopback,
+        None,
+    ),
     // NetBIOS-NS: the Windows stack is kernel-resident; a user-mode responder
     // still alerts.
-    Signature {
-        service: SystemService::NetBiosNs,
-        protocol: UDP,
-        local_port: 137,
-        remote_port: 0,
-        remote_scope: AddrScope::Any,
-        impersonation: Some(Impersonation::Alert),
-    },
-    Signature {
-        service: SystemService::NetBiosNs,
-        protocol: UDP,
-        local_port: 0,
-        remote_port: 137,
-        remote_scope: AddrScope::Any,
-        impersonation: None,
-    },
+    server(S::NetBiosNs, UDP, 137, Impersonation::Alert),
+    signature(S::NetBiosNs, UDP, 0, 137, AddrScope::Any, None),
 ];
 
 #[cfg(any(test, target_os = "windows"))]
 static WINDOWS_ALLOWLIST: &[ServiceOwner] = &[
-    ServiceOwner {
-        service: SystemService::DhcpV4Client,
-        kind: OwnerKind::SvchostService("Dhcp"),
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV6Client,
-        kind: OwnerKind::SvchostService("Dhcp"),
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV4Server,
-        kind: OwnerKind::SvchostService("SharedAccess"),
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV6Server,
-        kind: OwnerKind::SvchostService("SharedAccess"),
-    },
-    ServiceOwner {
-        service: SystemService::Ntp,
-        kind: OwnerKind::SvchostService("W32Time"),
-    },
-    ServiceOwner {
-        service: SystemService::SystemDns,
-        kind: DNS_CLIENT,
-    },
-    ServiceOwner {
-        service: SystemService::SystemDns,
-        kind: OwnerKind::SvchostService("SharedAccess"),
-    },
-    ServiceOwner {
-        service: SystemService::SystemDns,
-        kind: OwnerKind::SystemBinary("dns.exe"),
-    },
-    ServiceOwner {
-        service: SystemService::Mdns,
-        kind: DNS_CLIENT,
-    },
-    ServiceOwner {
-        service: SystemService::Mdns,
-        kind: OwnerKind::SystemBinary("mDNSResponder.exe"),
-    },
-    ServiceOwner {
-        service: SystemService::Llmnr,
-        kind: DNS_CLIENT,
-    },
-    ServiceOwner {
-        service: SystemService::Ssdp,
-        kind: OwnerKind::SvchostService("SSDPSRV"),
-    },
-    ServiceOwner {
-        service: SystemService::WsDiscovery,
-        kind: OwnerKind::SvchostService("fdPHost"),
-    },
-    ServiceOwner {
-        service: SystemService::NetBiosNs,
-        kind: OwnerKind::SvchostService("lmhsvc"),
-    },
+    owner(S::DhcpV4Client, OwnerKind::SvchostService("Dhcp")),
+    owner(S::DhcpV6Client, OwnerKind::SvchostService("Dhcp")),
+    owner(S::DhcpV4Server, OwnerKind::SvchostService("SharedAccess")),
+    owner(S::DhcpV6Server, OwnerKind::SvchostService("SharedAccess")),
+    owner(S::Ntp, OwnerKind::SvchostService("W32Time")),
+    owner(S::SystemDns, DNS_CLIENT),
+    owner(S::SystemDns, OwnerKind::SvchostService("SharedAccess")),
+    owner(S::SystemDns, OwnerKind::SystemBinary("dns.exe")),
+    owner(S::Mdns, DNS_CLIENT),
+    owner(S::Mdns, OwnerKind::SystemBinary("mDNSResponder.exe")),
+    owner(S::Llmnr, DNS_CLIENT),
+    owner(S::Ssdp, OwnerKind::SvchostService("SSDPSRV")),
+    owner(S::WsDiscovery, OwnerKind::SvchostService("fdPHost")),
+    owner(S::NetBiosNs, OwnerKind::SvchostService("lmhsvc")),
 ];
 
 #[cfg(any(test, target_os = "linux"))]
 static LINUX_ALLOWLIST: &[ServiceOwner] = &[
-    ServiceOwner {
-        service: SystemService::DhcpV4Client,
-        kind: OwnerKind::DirBoundName {
-            name: "dhclient",
-            dirs: &["/usr/sbin/", "/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV6Client,
-        kind: OwnerKind::DirBoundName {
-            name: "dhclient",
-            dirs: &["/usr/sbin/", "/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV4Client,
-        kind: OwnerKind::DirBoundName {
-            name: "NetworkManager",
-            dirs: &["/usr/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV6Client,
-        kind: OwnerKind::DirBoundName {
-            name: "NetworkManager",
-            dirs: &["/usr/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV4Client,
-        kind: OwnerKind::DirBoundName {
-            name: "systemd-networkd",
-            dirs: &["/usr/lib/systemd/", "/lib/systemd/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV6Client,
-        kind: OwnerKind::DirBoundName {
-            name: "systemd-networkd",
-            dirs: &["/usr/lib/systemd/", "/lib/systemd/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV4Server,
-        kind: OwnerKind::DirBoundName {
-            name: "dhcpd",
-            dirs: &["/usr/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::Ntp,
-        kind: OwnerKind::DirBoundName {
-            name: "systemd-timesyncd",
-            dirs: &["/usr/lib/systemd/", "/lib/systemd/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::Ntp,
-        kind: OwnerKind::DirBoundName {
-            name: "chronyd",
-            dirs: &["/usr/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::Ntp,
-        kind: OwnerKind::DirBoundName {
-            name: "ntpd",
-            dirs: &["/usr/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::SystemDns,
-        kind: OwnerKind::DirBoundName {
-            name: "systemd-resolved",
-            dirs: &["/usr/lib/systemd/", "/lib/systemd/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::Mdns,
-        kind: OwnerKind::DirBoundName {
-            name: "avahi-daemon",
-            dirs: &["/usr/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::Llmnr,
-        kind: OwnerKind::DirBoundName {
-            name: "systemd-resolved",
-            dirs: &["/usr/lib/systemd/", "/lib/systemd/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::NetBiosNs,
-        kind: OwnerKind::DirBoundName {
-            name: "nmbd",
-            dirs: &["/usr/sbin/"],
-        },
-    },
+    binary(S::DhcpV4Client, "dhclient", &["/usr/sbin/", "/sbin/"]),
+    binary(S::DhcpV6Client, "dhclient", &["/usr/sbin/", "/sbin/"]),
+    binary(S::DhcpV4Client, "NetworkManager", &["/usr/sbin/"]),
+    binary(S::DhcpV6Client, "NetworkManager", &["/usr/sbin/"]),
+    binary(
+        S::DhcpV4Client,
+        "systemd-networkd",
+        &["/usr/lib/systemd/", "/lib/systemd/"],
+    ),
+    binary(
+        S::DhcpV6Client,
+        "systemd-networkd",
+        &["/usr/lib/systemd/", "/lib/systemd/"],
+    ),
+    binary(S::DhcpV4Server, "dhcpd", &["/usr/sbin/"]),
+    binary(
+        S::Ntp,
+        "systemd-timesyncd",
+        &["/usr/lib/systemd/", "/lib/systemd/"],
+    ),
+    binary(S::Ntp, "chronyd", &["/usr/sbin/"]),
+    binary(S::Ntp, "ntpd", &["/usr/sbin/"]),
+    binary(
+        S::SystemDns,
+        "systemd-resolved",
+        &["/usr/lib/systemd/", "/lib/systemd/"],
+    ),
+    binary(S::Mdns, "avahi-daemon", &["/usr/sbin/"]),
+    binary(
+        S::Llmnr,
+        "systemd-resolved",
+        &["/usr/lib/systemd/", "/lib/systemd/"],
+    ),
+    binary(S::NetBiosNs, "nmbd", &["/usr/sbin/"]),
 ];
 
 #[cfg(any(test, target_os = "macos"))]
 static MACOS_ALLOWLIST: &[ServiceOwner] = &[
-    ServiceOwner {
-        service: SystemService::DhcpV4Client,
-        kind: OwnerKind::DirBoundName {
-            name: "configd",
-            dirs: &["/usr/libexec/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV6Client,
-        kind: OwnerKind::DirBoundName {
-            name: "configd",
-            dirs: &["/usr/libexec/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::DhcpV4Server,
-        kind: OwnerKind::DirBoundName {
-            name: "bootpd",
-            dirs: &["/usr/libexec/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::Ntp,
-        kind: OwnerKind::DirBoundName {
-            name: "ntpd",
-            dirs: &["/usr/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::Ntp,
-        kind: OwnerKind::DirBoundName {
-            name: "timed",
-            dirs: &["/usr/libexec/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::SystemDns,
-        kind: OwnerKind::DirBoundName {
-            name: "mDNSResponder",
-            dirs: &["/usr/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::Mdns,
-        kind: OwnerKind::DirBoundName {
-            name: "mDNSResponder",
-            dirs: &["/usr/sbin/"],
-        },
-    },
-    ServiceOwner {
-        service: SystemService::NetBiosNs,
-        kind: OwnerKind::DirBoundName {
-            name: "netbiosd",
-            dirs: &["/usr/sbin/"],
-        },
-    },
+    binary(S::DhcpV4Client, "configd", &["/usr/libexec/"]),
+    binary(S::DhcpV6Client, "configd", &["/usr/libexec/"]),
+    binary(S::DhcpV4Server, "bootpd", &["/usr/libexec/"]),
+    binary(S::Ntp, "ntpd", &["/usr/sbin/"]),
+    binary(S::Ntp, "timed", &["/usr/libexec/"]),
+    binary(S::SystemDns, "mDNSResponder", &["/usr/sbin/"]),
+    binary(S::Mdns, "mDNSResponder", &["/usr/sbin/"]),
+    binary(S::NetBiosNs, "netbiosd", &["/usr/sbin/"]),
 ];
 
 #[cfg(any(test, target_os = "windows"))]

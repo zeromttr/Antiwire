@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::backoff::SyncBackoff;
+use antiwire_tuning::Backoff;
 
 /// Who asked for a sync.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,8 +38,7 @@ pub(crate) struct FailurePolicy {
     pub(crate) title: &'static str,
     /// Leads the alert's message, followed by the error.
     pub(crate) summary: &'static str,
-    pub(crate) backoff_base_minutes: f64,
-    pub(crate) backoff_cap_minutes: f64,
+    pub(crate) backoff: Backoff,
 }
 
 /// Runs one kind of sync.
@@ -59,7 +58,7 @@ impl SyncRunner {
     ) -> Self {
         Self {
             gate: Mutex::new(()),
-            backoff: SyncBackoff::new(policy.backoff_base_minutes, policy.backoff_cap_minutes),
+            backoff: SyncBackoff::new(policy.backoff),
             policy,
             alerts,
             shutdown,
@@ -91,10 +90,10 @@ impl SyncRunner {
                 Err(_) => return Ok(SyncOutcome::Coalesced),
             },
         };
-        if trigger == Trigger::Automatic {
-            if let Some(resume) = self.backoff.deferred_until(OffsetDateTime::now_utc()) {
-                return Ok(SyncOutcome::Deferred(resume));
-            }
+        if trigger == Trigger::Automatic
+            && let Some(resume) = self.backoff.deferred_until(OffsetDateTime::now_utc())
+        {
+            return Ok(SyncOutcome::Deferred(resume));
         }
         match self.shutdown.run_until_cancelled(sync()).await {
             None => Ok(SyncOutcome::Cancelled),
@@ -122,10 +121,95 @@ impl SyncRunner {
     }
 }
 
+/// How long automatic syncs wait after failures.
+///
+/// The first failure defers automatic retries by the base delay; each further
+/// failure doubles the deferral, up to the cap. Manual syncs ignore
+/// the deferral; a successful sync resets it. Every method takes the current
+/// time, so the schedule is testable without a clock.
+struct SyncBackoff {
+    delays: Backoff,
+    state: parking_lot::Mutex<BackoffState>,
+}
+
+#[derive(Default)]
+struct BackoffState {
+    consecutive_failures: u32,
+    deferred_until: Option<OffsetDateTime>,
+}
+
+impl SyncBackoff {
+    fn new(delays: Backoff) -> Self {
+        Self {
+            delays,
+            state: parking_lot::Mutex::new(BackoffState::default()),
+        }
+    }
+
+    /// Records a failure at `now`, and returns when automatic syncs resume.
+    fn register_failure(&self, now: OffsetDateTime) -> OffsetDateTime {
+        let mut state = self.state.lock();
+        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+        let resume = now + self.delays.delay(state.consecutive_failures);
+        state.deferred_until = Some(resume);
+        resume
+    }
+
+    /// When automatic syncs resume, if they are deferred at `now`.
+    fn deferred_until(&self, now: OffsetDateTime) -> Option<OffsetDateTime> {
+        self.state
+            .lock()
+            .deferred_until
+            .filter(|resume| now < *resume)
+    }
+
+    /// Clears the deferral after a successful sync.
+    fn reset(&self) {
+        *self.state.lock() = BackoffState::default();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use antiwire_events::NotificationHub;
+    use std::time::Duration;
+    use time::macros::datetime;
+    #[test]
+    fn each_failure_doubles_the_deferral_up_to_the_cap() {
+        let backoff = SyncBackoff::new(Backoff::new(
+            Duration::from_secs(600),
+            Duration::from_secs(1800),
+        ));
+        let now = datetime!(2026-01-01 00:00:00 UTC);
+
+        assert_eq!(backoff.deferred_until(now), None);
+        let first = backoff.register_failure(now);
+        assert_eq!(first, now + time::Duration::minutes(10));
+        assert_eq!(
+            backoff.register_failure(now),
+            now + time::Duration::minutes(20)
+        );
+        assert_eq!(
+            backoff.register_failure(now),
+            now + time::Duration::minutes(30),
+            "capped"
+        );
+
+        assert!(backoff.deferred_until(now).is_some());
+        assert_eq!(
+            backoff.deferred_until(now + time::Duration::minutes(31)),
+            None,
+            "the deferral lifts on its own"
+        );
+        backoff.reset();
+        assert_eq!(backoff.deferred_until(now), None);
+        assert_eq!(
+            backoff.register_failure(now),
+            first,
+            "a success starts over"
+        );
+    }
 
     fn runner() -> (
         SyncRunner,
@@ -140,8 +224,7 @@ mod tests {
                 kind: AlertKind::HostsSyncFailed,
                 title: "Sync Failed",
                 summary: "Failed to sync",
-                backoff_base_minutes: 10.0,
-                backoff_cap_minutes: 60.0,
+                backoff: Backoff::new(Duration::from_secs(600), Duration::from_secs(3600)),
             },
             alerts,
             shutdown.clone(),

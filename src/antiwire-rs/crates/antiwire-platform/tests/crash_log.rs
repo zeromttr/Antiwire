@@ -4,7 +4,7 @@
 //! which is the part that has to work when the daemon disappears with no console
 //! and no tracing subscriber.
 
-use antiwire_platform::{crash, DataPaths};
+use antiwire_platform::{DataPaths, crash};
 
 /// The panic hook and the data directory are process-wide, so both assertions
 /// live in one test: a second test racing to re-point either would flake.

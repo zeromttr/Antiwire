@@ -12,9 +12,9 @@
 //! application's second query from another application's lookup.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -151,10 +151,10 @@ impl ShedReporter {
 
     fn recovered(&self) {
         let _gate = self.gate.lock();
-        if self.reported.swap(false, Ordering::Relaxed) {
-            if let Some(health) = self.health.load_full() {
-                health.clear_records_shed();
-            }
+        if self.reported.swap(false, Ordering::Relaxed)
+            && let Some(health) = self.health.load_full()
+        {
+            health.clear_records_shed();
         }
     }
 }

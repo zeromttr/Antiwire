@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use antiwire_tuning::{DNS_RESTORE_RETRY_INITIAL_DELAY, DNS_RESTORE_RETRY_MAX_DELAY};
+use antiwire_tuning::DNS_RESTORE_RETRY;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -23,7 +23,7 @@ impl RestoreRetry {
         let cancel = CancellationToken::new();
         let cancelled = cancel.clone();
         let task = tokio::spawn(async move {
-            let mut delay = DNS_RESTORE_RETRY_INITIAL_DELAY;
+            let mut delay = DNS_RESTORE_RETRY.base;
             loop {
                 tokio::select! {
                     () = cancelled.cancelled() => return,
@@ -58,7 +58,7 @@ impl RestoreRetry {
                     }
                     _ => {}
                 }
-                delay = delay.saturating_mul(2).min(DNS_RESTORE_RETRY_MAX_DELAY);
+                delay = DNS_RESTORE_RETRY.after(delay);
             }
         });
         Self {
@@ -72,10 +72,10 @@ impl RestoreRetry {
     /// request does not detach a restore that the next request must still join.
     pub(crate) async fn stop(&mut self) {
         self.cancel.cancel();
-        if let Some(task) = self.task.as_mut() {
-            if let Err(error) = task.await {
-                warn!(%error, "dns restore retry task failed");
-            }
+        if let Some(task) = self.task.as_mut()
+            && let Err(error) = task.await
+        {
+            warn!(%error, "dns restore retry task failed");
         }
         self.task = None;
     }

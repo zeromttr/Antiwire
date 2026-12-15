@@ -16,6 +16,7 @@ hickory-proto = { workspace = true, features = ["mdns"] }
 hickory-resolver = { workspace = true }
 ipnet = { workspace = true }
 serde = { workspace = true }
+sysinfo = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

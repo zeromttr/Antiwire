@@ -15,7 +15,6 @@ workspace = true
 antiwire-secrets = { workspace = true }
 sha2 = { workspace = true }
 ring = { workspace = true }
-async-trait = { workspace = true }
 antiwire-ai = { workspace = true }
 antiwire-dns = { workspace = true }
 antiwire-downloader = { workspace = true }

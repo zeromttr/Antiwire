@@ -1,6 +1,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use bytes::Bytes;
 use tokio::sync::mpsc::{self, Sender};
 use tokio::task::JoinHandle;
 
@@ -35,7 +36,7 @@ impl AtomicWriter {
         Self { sender, task }
     }
 
-    pub(crate) async fn write(&self, bytes: Vec<u8>) -> std::io::Result<()> {
+    pub(crate) async fn write(&self, bytes: Bytes) -> std::io::Result<()> {
         self.sender
             .send(WriterCommand::Chunk(bytes))
             .await
@@ -76,7 +77,7 @@ impl AtomicWriter {
 }
 
 enum WriterCommand {
-    Chunk(Vec<u8>),
+    Chunk(Bytes),
     Commit,
 }
 
@@ -105,13 +106,17 @@ fn is_writer_closed(error: &std::io::Error) -> bool {
 mod tests {
     use super::AtomicWriter;
     use crate::DownloadError;
+    use bytes::Bytes;
 
     #[tokio::test]
     async fn missing_commit_is_reported_as_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let dest = dir.path().join("out.txt");
         let writer = AtomicWriter::new(dest.clone());
-        writer.write(b"data".to_vec()).await.expect("write");
+        writer
+            .write(Bytes::from_static(b"data"))
+            .await
+            .expect("write");
 
         let error = writer
             .complete(Ok(()))
@@ -126,7 +131,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let dest = dir.path().join("out.txt");
         let writer = AtomicWriter::new(dest.clone());
-        writer.write(b"data".to_vec()).await.expect("write");
+        writer
+            .write(Bytes::from_static(b"data"))
+            .await
+            .expect("write");
 
         let error = writer
             .complete(Err(DownloadError::IdleTimeout))

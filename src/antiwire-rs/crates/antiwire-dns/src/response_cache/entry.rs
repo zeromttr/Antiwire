@@ -16,7 +16,7 @@ use crate::answers::AnswerHint;
 use crate::upstream::UpstreamAnswer;
 use crate::{DnsError, Result};
 
-use super::aging::{cap_record_ttls, is_negative, AgedBucket};
+use super::aging::{AgedBucket, cap_record_ttls, is_negative};
 use super::key::CacheKey;
 
 /// Cached DNS answer with freshness metadata.

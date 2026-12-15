@@ -20,7 +20,7 @@ pub(crate) use antiwire_proto::TOKEN_HEADER;
 /// accounts, before the file was restricted, stops working. The client re-reads the
 /// file when it changes, so a rotation costs it at most one failed request.
 pub(crate) fn publish_new_token(path: &Path) -> Result<Zeroizing<String>, IpcError> {
-    use crate::atomic_file::{write_token, TokenAccess};
+    use crate::atomic_file::{TokenAccess, write_token};
 
     let token = generate_token()?;
     match write_token(path, token.as_bytes())? {
@@ -36,7 +36,6 @@ pub(crate) fn publish_new_token(path: &Path) -> Result<Zeroizing<String>, IpcErr
 }
 
 /// Validates the `x-antiwire-token` metadata entry on an incoming request.
-#[allow(clippy::result_large_err)] // `tonic::Status` is the gRPC auth error type.
 pub(crate) fn authorize_request(
     metadata: &tonic::metadata::MetadataMap,
     expected: &str,

@@ -70,7 +70,9 @@ ArchitecturesAllowed={#InstallArch}
 ArchitecturesInstallIn64BitMode={#InstallArch}
 PrivilegesRequired=admin
 SetupLogging=yes
-MinVersion=10.0
+; Windows 10 version 2004 (build 19041): the daemon sets adapter DNS through
+; GetInterfaceDnsSettings and SetInterfaceDnsSettings, which first shipped there.
+MinVersion=10.0.19041
 ; Through the `current` junction (see PointCurrentAtThisVersion), which self-updates repoint.
 UninstallDisplayIcon={app}\current\ui\{#ClientExe}
 

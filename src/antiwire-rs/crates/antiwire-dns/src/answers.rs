@@ -141,7 +141,7 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use hickory_proto::op::{MessageType, OpCode, Query, ResponseCode};
-    use hickory_proto::rr::{rdata, RecordType};
+    use hickory_proto::rr::{RecordType, rdata};
 
     use super::*;
 

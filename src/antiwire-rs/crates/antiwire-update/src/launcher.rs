@@ -136,7 +136,7 @@ fn helper_command(daemon_exe: &Path, data_dir: &Path, mode: &[&OsStr]) -> Comman
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    detach(&mut command);
+    detach_breakaway(&mut command);
     command
 }
 
@@ -181,21 +181,17 @@ fn spawn_helper(
 
 /// Puts the child in its own process group, so a `kill` of the daemon's group
 /// leaves it running.
-#[cfg(all(unix, not(target_os = "linux")))]
-fn detach(command: &mut Command) {
+/// See setpgid(2) and `std::os::unix::process::CommandExt::process_group`.
+#[cfg(unix)]
+pub fn detach_breakaway(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
-}
-
-#[cfg(windows)]
-fn detach(command: &mut Command) {
-    detach_breakaway(command);
 }
 
 /// Starts `command` outside the daemon's lifetime: in a new process group,
 /// with no console, and broken away from the daemon's job object, so a
 /// service stop does not end it. Used for this helper and the host-state
-/// reaper.
+/// reaper. See [Process Creation Flags](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags).
 #[cfg(windows)]
 pub fn detach_breakaway(command: &mut Command) {
     use std::os::windows::process::CommandExt;

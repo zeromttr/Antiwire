@@ -7,7 +7,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::os::windows::io::AsRawSocket;
 
 use tracing::warn;
-use windows::Win32::Networking::WinSock::{WSAIoctl, SIO_UDP_CONNRESET, SOCKET};
+use windows::Win32::Networking::WinSock::{SIO_UDP_CONNRESET, SOCKET, WSAIoctl};
 
 /// Binds a UDP socket for the DNS listener and applies Windows-specific tuning.
 pub(crate) fn bind_dns_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {

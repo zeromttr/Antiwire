@@ -15,11 +15,11 @@ use antiwire_policy::PolicyEngine;
 use futures_util::future::{self, Either};
 use hickory_proto::op::Message;
 
+use super::QueryEngine;
 use super::ai::AiLocal;
 use super::local::GateBlock;
 use super::miss::remaining_deadline;
 use super::request::PreparedQuery;
-use super::QueryEngine;
 use crate::ai::coordinator::ProactiveOutcome;
 use crate::ai::decision::AiEvaluation;
 use crate::block::DnsQueryContext;

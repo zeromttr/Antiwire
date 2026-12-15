@@ -80,12 +80,12 @@ pub(crate) fn app_summary_request_to_query(
 }
 
 pub(crate) fn log_page_to_response<S: BuildHasher>(
-    page: &ConnectionLogPage,
+    page: ConnectionLogPage,
     apps: &HashMap<i32, (String, String), S>,
 ) -> LogResponse {
     let logs: Vec<TrafficEvent> = page
         .logs
-        .iter()
+        .into_iter()
         .map(|log| connection_log_to_traffic_event(log, apps))
         .collect();
 
@@ -98,7 +98,7 @@ pub(crate) fn log_page_to_response<S: BuildHasher>(
 }
 
 pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
-    log: &ConnectionLog,
+    log: ConnectionLog,
     apps: &HashMap<i32, (String, String), S>,
 ) -> TrafficEvent {
     let (app_name, current_path) = apps
@@ -110,7 +110,7 @@ pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
     let app_path = if log.app_path.is_empty() {
         current_path
     } else {
-        log.app_path.clone()
+        log.app_path
     };
     TrafficEvent {
         // A saved row carries the flow's totals.
@@ -118,18 +118,18 @@ pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
         timestamp: datetime_to_unix_secs(log.timestamp),
         app_name,
         app_path,
-        protocol: log.protocol.clone(),
-        src_ip: log.src_ip.clone(),
+        protocol: log.protocol,
+        src_ip: log.src_ip,
         src_port: i32_to_u32(log.src_port),
-        dst_ip: log.dst_ip.clone(),
+        dst_ip: log.dst_ip,
         dst_port: i32_to_u32(log.dst_port),
-        dst_domain: log.dst_domain.clone(),
+        dst_domain: log.dst_domain,
         bytes_sent: i64_to_u64(log.bytes_sent),
         bytes_received: i64_to_u64(log.bytes_received),
-        action: log.action_taken.clone(),
+        action: log.action_taken,
         last_seen: datetime_to_unix_secs(log.last_seen),
-        country_code: log.country_code.clone(),
-        isp: log.isp.clone(),
+        country_code: log.country_code,
+        isp: log.isp,
         blocklist_names: antiwire_store::decode_blocklist_names(&log.blocklist_names),
         id: log.id,
         closed_at: log.closed_at.map_or(0, datetime_to_unix_secs),
@@ -139,11 +139,11 @@ pub(super) fn connection_log_to_traffic_event<S: BuildHasher>(
     }
 }
 
-pub(crate) fn app_summary_to_proto(summary: &ApplicationLogSummary) -> ProtoAppSummary {
+pub(crate) fn app_summary_to_proto(summary: ApplicationLogSummary) -> ProtoAppSummary {
     ProtoAppSummary {
         app_id: summary.app_id,
-        app_name: summary.app_name.clone(),
-        app_path: summary.app_path.clone(),
+        app_name: summary.app_name,
+        app_path: summary.app_path,
         total_count: u32::try_from(summary.connection_count).unwrap_or(u32::MAX),
         blocked_count: u32::try_from(summary.blocked_count).unwrap_or(u32::MAX),
         total_bytes: summary.bytes_sent.saturating_add(summary.bytes_received),

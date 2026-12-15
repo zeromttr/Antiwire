@@ -1,10 +1,10 @@
 //! Elevated Windows integration test for DNS redirect lifecycle.
 #![cfg(windows)]
 
-use antiwire_dns_os::windows::{
+use antiwire_dns_redirect::AppliedRedirect;
+use antiwire_dns_redirect::live_tests::{
     apply_redirect, capture_state, is_elevated, plan_redirect, restore,
 };
-use antiwire_dns_os::AppliedRedirect;
 
 /// Plan, then apply, as the daemon does with the plan persisted in between.
 fn redirect_capturing(redirect_v6: bool, prior_saved_json: &str) -> Option<AppliedRedirect> {

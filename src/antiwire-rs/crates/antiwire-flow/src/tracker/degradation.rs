@@ -216,7 +216,7 @@ pub(super) fn degradation_key(reason: &DegradeReason) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{report_event_lag, AttributionReport};
+    use super::{AttributionReport, report_event_lag};
     use antiwire_events::CollectorHealth;
     use antiwire_tuning::FLOW_ATTRIBUTION_REPORT_INTERVAL;
     use netmetrics_core::{AttributionStats, ClockLag};

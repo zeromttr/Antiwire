@@ -6,12 +6,11 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 
 use antiwire_tuning::HOSTS_SNAPSHOT_NAME_BYTES as MAX_NAME_BYTES;
-use ring::hmac;
-use sha2::{Digest, Sha256};
+use ring::{digest, hmac};
 use xorf::{BinaryFuse16, Descriptor};
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 
-use super::{BlocklistSnapshot, NamedList, PreparedBlocklist, MAX_BLOCKLIST_ENTRIES};
+use super::{BlocklistSnapshot, MAX_BLOCKLIST_ENTRIES, NamedList, PreparedBlocklist};
 
 // An integer makes a file written with the opposite byte order a cache miss.
 const MAGIC: u64 = u64::from_le_bytes(*b"AWBL0003");
@@ -98,12 +97,16 @@ impl PreparedBlocklist {
     }
 
     fn payload_hash(&self) -> io::Result<[u8; 32]> {
-        let mut hash = Sha256::new();
+        let mut hash = digest::Context::new(&digest::SHA256);
         self.payload(|bytes| {
             hash.update(bytes);
             Ok(())
         })?;
-        Ok(hash.finalize().into())
+        Ok(hash
+            .finish()
+            .as_ref()
+            .try_into()
+            .expect("SHA-256 is 32 bytes"))
     }
 
     /// Write a machine-local snapshot bound to the selected source files.

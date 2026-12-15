@@ -1,6 +1,6 @@
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -323,17 +323,12 @@ fn handle(filter: &mut impl FirewallFilter, command: Command) -> bool {
             let _ = reply.send(stopped);
         }
         Command::Apply(op, reply) => {
-            let _ = reply.send(filter.apply(op));
+            let _ = reply.send(filter.apply(&op));
         }
         Command::ApplyMany(ops, reply) => {
             let failed = ops
                 .into_iter()
-                .filter_map(|op| {
-                    filter
-                        .apply(op.clone())
-                        .err()
-                        .map(|error| FailedOp { op, error })
-                })
+                .filter_map(|op| filter.apply(&op).err().map(|error| FailedOp { op, error }))
                 .collect();
             let _ = reply.send(Ok(failed));
         }
@@ -386,7 +381,7 @@ mod tests {
             self.started
         }
 
-        fn apply(&mut self, _op: EnforcementOp) -> Result<()> {
+        fn apply(&mut self, _op: &EnforcementOp) -> Result<()> {
             if !self.started {
                 return Err(EnforceError::NotStarted);
             }
@@ -424,11 +419,11 @@ mod tests {
             true
         }
 
-        fn apply(&mut self, op: EnforcementOp) -> Result<()> {
-            if op == EnforcementOp::RemoveDohBlocks {
+        fn apply(&mut self, op: &EnforcementOp) -> Result<()> {
+            if *op == EnforcementOp::RemoveDohBlocks {
                 return Err(EnforceError::InvalidOp("rejected".to_owned()));
             }
-            self.applied.lock().expect("applied").push(op);
+            self.applied.lock().expect("applied").push(op.clone());
             Ok(())
         }
     }
@@ -478,8 +473,8 @@ mod tests {
             true
         }
 
-        fn apply(&mut self, op: EnforcementOp) -> Result<()> {
-            assert!(op != EnforcementOp::RemoveDohBlocks, "backend bug");
+        fn apply(&mut self, op: &EnforcementOp) -> Result<()> {
+            assert!(*op != EnforcementOp::RemoveDohBlocks, "backend bug");
             Ok(())
         }
     }
@@ -519,7 +514,7 @@ mod tests {
             true
         }
 
-        fn apply(&mut self, _op: EnforcementOp) -> Result<()> {
+        fn apply(&mut self, _op: &EnforcementOp) -> Result<()> {
             Ok(())
         }
     }
@@ -592,7 +587,7 @@ mod tests {
             self.started
         }
 
-        fn apply(&mut self, _op: EnforcementOp) -> Result<()> {
+        fn apply(&mut self, _op: &EnforcementOp) -> Result<()> {
             if !self.started {
                 return Err(EnforceError::NotStarted);
             }
@@ -654,7 +649,7 @@ mod tests {
             true
         }
 
-        fn apply(&mut self, _op: EnforcementOp) -> Result<()> {
+        fn apply(&mut self, _op: &EnforcementOp) -> Result<()> {
             Ok(())
         }
     }

@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use antiwire_dns::clear_port53_divert;
-use antiwire_dns_redirect::{restore_orphaned, OrphanedRedirect, RedirectError};
+use antiwire_dns_redirect::{OrphanedRedirect, RedirectError, restore_orphaned};
 use antiwire_platform::DataPaths;
 use antiwire_store::Store;
 use anyhow::Context;
@@ -293,10 +293,12 @@ mod tests {
         };
         assert!(pending.any());
         assert!(!pending.retryable());
-        assert!(OrphanedPending {
-            divert: true,
-            ..pending
-        }
-        .retryable());
+        assert!(
+            OrphanedPending {
+                divert: true,
+                ..pending
+            }
+            .retryable()
+        );
     }
 }

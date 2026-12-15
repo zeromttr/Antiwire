@@ -1,6 +1,6 @@
 use super::*;
 use crate::rule::{RuleSnapshot, TargetType, Verdict};
-use crate::{normalize_rule, EnforcementOp, RuleDirection};
+use crate::{EnforcementOp, RuleDirection, normalize_rule};
 
 #[test]
 fn public_evaluators_match_dns_rules_with_a_trailing_root_dot() {

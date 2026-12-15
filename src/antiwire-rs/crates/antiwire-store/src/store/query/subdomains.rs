@@ -2,10 +2,10 @@
 
 use time::OffsetDateTime;
 
+use crate::INFERRED_SUFFIX;
 use crate::error::Result;
 use crate::models::parse_timestamp;
 use crate::store::Store;
-use crate::INFERRED_SUFFIX;
 
 /// One hostname under a domain, from local connection and DNS history.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,11 +31,7 @@ impl Store {
         if domain.is_empty() {
             return Ok(Vec::new());
         }
-        let escaped = domain
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let under = format!("%.{escaped}");
+        let under = format!("%.{}", super::escape_like(&domain));
         let inferred = INFERRED_SUFFIX;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let sql = "

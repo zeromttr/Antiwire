@@ -1,6 +1,7 @@
 //! On-demand packet capture with bounded in-memory frame queues.
 
 mod app_filter;
+mod decode;
 mod native;
 mod session;
 

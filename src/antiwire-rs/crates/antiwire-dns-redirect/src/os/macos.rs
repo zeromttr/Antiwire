@@ -1,13 +1,18 @@
 //! macOS network-service DNS capture, loopback redirection, and restoration.
 
-use std::process::Command;
+use std::io;
+use std::process::Output;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::{AppliedRedirect, RedirectCoverage};
+#[cfg(target_os = "macos")]
+use crate::os::AppliedRedirect;
+use crate::os::RedirectCoverage;
 
-const NETWORKSETUP: &str = "/usr/sbin/networksetup";
+/// How long a resolver tool may run before it is stopped.
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 const LOOPBACK_V4: &str = "127.0.0.1";
 const LOOPBACK_V6: &str = "::1";
 
@@ -17,6 +22,7 @@ struct NetworkServiceDns {
     servers: Vec<String>,
 }
 
+#[cfg(target_os = "macos")]
 pub fn capture_state() -> Option<String> {
     capture_services(network_services()?, dns_servers)
 }
@@ -43,6 +49,7 @@ fn capture_services(
 
 /// Points each enabled service `plan` records, and no other, at loopback.
 /// Returns whether every one it tried changed, or `None` when none did.
+#[cfg(target_os = "macos")]
 fn redirect_planned(redirect_v6: bool, plan: &str) -> Option<RedirectCoverage> {
     redirect_services(redirect_v6, plan, network_services, set_dns_servers)
 }
@@ -93,15 +100,17 @@ fn redirect_services(
 }
 
 /// The snapshot to persist before [`apply_redirect`] changes anything.
+#[cfg(target_os = "macos")]
 pub fn plan_redirect(_redirect_v6: bool, prior_saved_json: &str) -> Option<String> {
-    crate::common::plan_redirect(prior_saved_json, capture_state, add_new_services)
+    crate::os::common::plan_redirect(prior_saved_json, capture_state, add_new_services)
 }
 
 /// Redirects the services `plan` records, and only those, to loopback.
 /// Returns the snapshot restore must reverse, which is `plan`, and whether
 /// every service it tried changed.
+#[cfg(target_os = "macos")]
 pub fn apply_redirect(redirect_v6: bool, plan: &str) -> Option<AppliedRedirect> {
-    crate::common::apply_redirect(redirect_v6, plan, redirect_planned, flush_cache)
+    crate::os::common::apply_redirect(redirect_v6, plan, redirect_planned, flush_cache)
 }
 
 /// `prior` with the services in `current` it does not describe, for a
@@ -140,6 +149,7 @@ fn add_new_services(prior: &str, current: &str) -> String {
     serde_json::to_string(&merged).unwrap_or_else(|_| prior.to_owned())
 }
 
+#[cfg(target_os = "macos")]
 pub fn valid_snapshot(snapshot: &str) -> bool {
     serde_json::from_str::<Vec<NetworkServiceDns>>(snapshot).is_ok_and(|entries| {
         entries.iter().all(|e| {
@@ -225,23 +235,36 @@ fn points_at_loopback(servers: &[String]) -> bool {
         })
 }
 
-pub fn flush_cache() {
-    let _ = Command::new("/usr/bin/dscacheutil")
-        .arg("-flushcache")
-        .status();
-    let _ = Command::new("/usr/bin/killall")
-        .args(["-HUP", "mDNSResponder"])
-        .status();
+/// Runs the system tool `program` with `args`, bounded, in the C locale.
+fn run(program: &str, args: &[&str]) -> io::Result<Output> {
+    antiwire_system_program::run(
+        antiwire_system_program::system_command(program)?.args(args),
+        COMMAND_TIMEOUT,
+    )
 }
 
+/// dscacheutil(1) drops the directory service cache, and `SIGHUP` makes
+/// mDNSResponder(8) drop its own. A failed flush leaves entries to expire.
+#[cfg(target_os = "macos")]
+pub fn flush_cache() {
+    for (program, args) in [
+        ("dscacheutil", &["-flushcache"][..]),
+        ("killall", &["-HUP", "mDNSResponder"][..]),
+    ] {
+        match run(program, args) {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => warn!(program, status = %output.status, "DNS cache flush failed"),
+            Err(error) => warn!(program, %error, "DNS cache flush could not run"),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn network_services() -> Option<Vec<String>> {
     list_network_services(false)
 }
 fn list_network_services(include_disabled: bool) -> Option<Vec<String>> {
-    let Ok(output) = Command::new(NETWORKSETUP)
-        .arg("-listallnetworkservices")
-        .output()
-    else {
+    let Ok(output) = run("networksetup", &["-listallnetworkservices"]) else {
         warn!("networksetup could not list macOS network services");
         return None;
     };
@@ -269,10 +292,7 @@ fn parse_network_services(output: &str, include_disabled: bool) -> Vec<String> {
 }
 
 fn dns_servers(service: &str) -> Option<Vec<String>> {
-    let Ok(output) = Command::new(NETWORKSETUP)
-        .args(["-getdnsservers", service])
-        .output()
-    else {
+    let Ok(output) = run("networksetup", &["-getdnsservers", service]) else {
         warn!(%service, "networksetup could not capture DNS servers");
         return None;
     };
@@ -310,15 +330,14 @@ fn parse_dns_servers(success: bool, stdout: &str) -> Option<Vec<String>> {
 }
 
 fn set_dns_servers(service: &str, servers: &[&str]) -> bool {
-    let status = Command::new(NETWORKSETUP)
-        .arg("-setdnsservers")
-        .arg(service)
-        .args(servers)
-        .status();
-    match status {
-        Ok(status) if status.success() => true,
-        Ok(status) => {
-            warn!(%status, %service, "networksetup failed to update DNS servers");
+    let args: Vec<&str> = ["-setdnsservers", service]
+        .into_iter()
+        .chain(servers.iter().copied())
+        .collect();
+    match run("networksetup", &args) {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            warn!(status = %output.status, %service, "networksetup failed to update DNS servers");
             false
         }
         Err(error) => {

@@ -2,47 +2,50 @@
 
 use hickory_proto::op::Message;
 
-use crate::domain_key::DomainKey;
+use smol_str::SmolStr;
 
-/// Query properties that change what a correct answer looks like, and so
-/// must not be shared between cache entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "the four flags are independent DNS protocol bits, not application state"
-)]
-pub(crate) struct QueryFlags {
-    /// RD header bit: authoritative/non-recursive answers must not alias the
-    /// recursive answer normally requested by stub clients.
-    pub(crate) recursion_desired: bool,
-    /// Client sent an OPT record. A non-EDNS client must not receive one back.
-    pub(crate) edns: bool,
-    /// EDNS DO bit: DNSSEC answers carry RRSIGs that plain queries must not get.
-    pub(crate) dnssec_ok: bool,
-    /// CD header bit: checking-disabled answers bypass upstream validation.
-    pub(crate) checking_disabled: bool,
+bitflags::bitflags! {
+    /// Query properties that change what a correct answer looks like, and so
+    /// must not be shared between cache entries.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub(crate) struct QueryFlags: u8 {
+        /// RD header bit: authoritative/non-recursive answers must not alias
+        /// the recursive answer normally requested by stub clients.
+        const RECURSION_DESIRED = 1;
+        /// Client sent an OPT record. A non-EDNS client must not receive one
+        /// back.
+        const EDNS = 1 << 1;
+        /// EDNS DO bit: DNSSEC answers carry RRSIGs that plain queries must
+        /// not get.
+        const DNSSEC_OK = 1 << 2;
+        /// CD header bit: checking-disabled answers bypass upstream
+        /// validation.
+        const CHECKING_DISABLED = 1 << 3;
+    }
 }
 
 impl QueryFlags {
     #[must_use]
     pub(crate) fn from_request(request: &Message) -> Self {
         let edns = request.edns.as_ref();
-        Self {
-            recursion_desired: request.metadata.recursion_desired,
-            edns: edns.is_some(),
-            dnssec_ok: edns.is_some_and(|edns| edns.flags().dnssec_ok),
-            checking_disabled: request.metadata.checking_disabled,
-        }
+        let mut flags = Self::empty();
+        flags.set(Self::RECURSION_DESIRED, request.metadata.recursion_desired);
+        flags.set(Self::EDNS, edns.is_some());
+        flags.set(
+            Self::DNSSEC_OK,
+            edns.is_some_and(|edns| edns.flags().dnssec_ok),
+        );
+        flags.set(Self::CHECKING_DISABLED, request.metadata.checking_disabled);
+        flags
     }
 }
 
 /// Cache lookup key for a DNS question.
 ///
-/// The domain is stored inline (see [`DomainKey`]), so building, hashing, and
-/// cloning a key never touches the heap for any valid unescaped name.
+/// The domain is normalized by [`crate::domain_key`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CacheKey {
-    pub(crate) domain: DomainKey,
+    pub(crate) domain: SmolStr,
     pub(crate) qtype: hickory_proto::rr::RecordType,
     pub(crate) qclass: u16,
     pub(crate) flags: QueryFlags,
@@ -66,7 +69,7 @@ impl CacheKey {
 
     /// Builds a key from a domain that has already been normalized.
     pub(crate) fn from_normalized_query(
-        domain: DomainKey,
+        domain: SmolStr,
         qtype: hickory_proto::rr::RecordType,
         qclass: u16,
     ) -> Self {

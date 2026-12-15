@@ -1,6 +1,9 @@
 //! Maps [`antiwire_policy::EnforcementOp`] intents to host firewall rules via [`firew_rs`].
 
-#![allow(clippy::missing_errors_doc)]
+#![expect(
+    clippy::missing_errors_doc,
+    reason = "errors are documented on the error type"
+)]
 
 /// Manager tag identifying rules this daemon owns.
 ///
@@ -38,7 +41,7 @@ pub use worker::{EnforcementClient, FailedOp};
 ///
 /// Returns an error when the firewall backend cannot be opened or a removal fails.
 pub fn purge_ephemeral_rules() -> Result<()> {
-    firew::purge_ephemeral_rules()
+    firew::purge_rules(false)
 }
 
 /// Removes only the firewall rules a dead daemon left that must not outlive
@@ -50,5 +53,5 @@ pub fn purge_ephemeral_rules() -> Result<()> {
 ///
 /// Returns an error when the firewall backend cannot be opened or a removal fails.
 pub fn purge_resolver_dependent_rules() -> Result<()> {
-    firew::purge_resolver_dependent_rules()
+    firew::purge_rules(true)
 }

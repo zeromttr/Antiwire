@@ -4,7 +4,6 @@ mod client;
 mod error;
 mod gunzip;
 mod hosts;
-mod limited_reader;
 mod raw;
 mod response;
 mod writer;

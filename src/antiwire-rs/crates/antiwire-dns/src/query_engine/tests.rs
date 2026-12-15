@@ -69,8 +69,8 @@ use antiwire_policy::{DomainBlockSource, Verdict};
 use antiwire_tuning::{DNS_FAIL_FAST_REPLY_BUDGET, DNS_FAIL_FAST_REPLY_WINDOW, DNS_QUERY_DEADLINE};
 use hickory_proto::op::{Edns, Message, ResponseCode};
 use hickory_proto::op::{MessageType, OpCode, Query};
-use hickory_proto::rr::{rdata::opt::EdnsOption, Name};
 use hickory_proto::rr::{DNSClass, Record, RecordType};
+use hickory_proto::rr::{Name, rdata::opt::EdnsOption};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -293,23 +293,10 @@ fn rejects_multi_question_and_non_query_messages_and_ignores_responses() {
 fn cache_key_separates_edns_dnssec_and_checking_disabled_variants() {
     let plain = CacheKey::from_query("example.example", RecordType::A, 1);
     let variants = [
-        QueryFlags {
-            recursion_desired: true,
-            ..QueryFlags::default()
-        },
-        QueryFlags {
-            edns: true,
-            ..QueryFlags::default()
-        },
-        QueryFlags {
-            edns: true,
-            dnssec_ok: true,
-            ..QueryFlags::default()
-        },
-        QueryFlags {
-            checking_disabled: true,
-            ..QueryFlags::default()
-        },
+        QueryFlags::RECURSION_DESIRED,
+        QueryFlags::EDNS,
+        QueryFlags::EDNS | QueryFlags::DNSSEC_OK,
+        QueryFlags::CHECKING_DISABLED,
     ];
     for flags in variants {
         assert_ne!(plain, plain.clone().with_flags(flags), "{flags:?}");
@@ -336,12 +323,7 @@ fn parsed_flags_follow_the_client_query() {
     assert_eq!(key.domain, "example.example");
     assert_eq!(
         key.flags,
-        QueryFlags {
-            recursion_desired: false,
-            edns: true,
-            dnssec_ok: true,
-            checking_disabled: true,
-        }
+        QueryFlags::EDNS | QueryFlags::DNSSEC_OK | QueryFlags::CHECKING_DISABLED
     );
 
     // A reconstructed prefetch query must carry the same terms.
@@ -352,7 +334,7 @@ fn parsed_flags_follow_the_client_query() {
 
 #[test]
 fn records_outside_the_question_bypass_the_shared_cache() {
-    use hickory_proto::rr::rdata::tsig::{TsigAlgorithm, TSIG};
+    use hickory_proto::rr::rdata::tsig::{TSIG, TsigAlgorithm};
 
     let mut query = hint_answer(std::net::Ipv4Addr::LOCALHOST, 60);
     query.metadata.message_type = MessageType::Query;
@@ -421,14 +403,13 @@ fn edns_options_and_nonstandard_fields_bypass_the_cache() {
 }
 
 #[test]
-fn cache_key_domain_is_built_inline() {
+fn cache_key_domain_is_normalized() {
     let mut request = Message::new(0, MessageType::Query, OpCode::Query);
     request.add_query(Query::query(
         Name::from_ascii("Long-Ish.SubDomain.ExAmPlE.example.").expect("name"),
         RecordType::A,
     ));
     let key = parse_query(&request).expect("parse").cache_key;
-    assert!(!key.domain.spilled(), "no heap for the key");
     assert_eq!(key.domain, "long-ish.subdomain.example.example");
 }
 
@@ -470,22 +451,6 @@ impl crate::DnsHintSink for RecordingHints {
     fn record_resolution(&self, _query: &str, _answers: &[std::net::IpAddr]) {}
 }
 
-/// Waits until the attribution worker has recorded the hints queued so far.
-fn settle_hints(engine: &QueryEngine<AllowAll>) {
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let mut job: crate::owner_worker::OwnerJob = Box::new(move || {
-        let _ = done_tx.send(());
-    });
-    // A full queue hands the job back; the worker is draining it.
-    while let Err(refused) = engine.owner_worker.submit(job) {
-        job = refused;
-        std::thread::yield_now();
-    }
-    done_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("the attribution worker ran");
-}
-
 fn hint_context() -> DnsQueryContext {
     DnsQueryContext {
         client_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -496,7 +461,7 @@ fn hint_context() -> DnsQueryContext {
 }
 
 fn hint_answer(address: std::net::Ipv4Addr, ttl: u32) -> Message {
-    use hickory_proto::rr::{rdata, RData};
+    use hickory_proto::rr::{RData, rdata};
 
     let name = Name::from_ascii("hint.example.").expect("name");
     let mut message = Message::new(1, MessageType::Response, OpCode::Query);
@@ -531,7 +496,7 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
         &answer.serve_at(Instant::now()),
     );
     let after = unix_ms();
-    settle_hints(&engine);
+    engine.owner_worker.settle();
 
     assert_eq!(&*hints.0.lock(), &[(0, "hint.example".to_owned(), 1_000)]);
     let answered_at = hints.1.lock()[0];
@@ -620,7 +585,7 @@ fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
         "the hint waits for the attribution worker"
     );
 
-    while engine.owner_worker.submit(Box::new(|| {})).is_ok() {}
+    engine.owner_worker.fill_queue();
     // A refusal only describes that submission. Taking the next job
     // frees exactly one slot, even though that job is still blocked.
     first.send(()).unwrap();
@@ -636,7 +601,7 @@ fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
     );
 
     second.send(()).expect("the worker is waiting");
-    settle_hints(&engine);
+    engine.owner_worker.settle();
     let recorded = hints.0.lock();
     let domains: Vec<_> = recorded
         .iter()
@@ -652,7 +617,7 @@ fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
 fn cached_provider_block_does_not_create_a_hint() {
     let engine = spy_engine();
     engine.set_upstream_endpoints_for_test(vec![
-        "https://security.cloudflare-dns.com/dns-query".to_owned()
+        "https://security.cloudflare-dns.com/dns-query".to_owned(),
     ]);
     let hints = Arc::new(RecordingHints::default());
     engine.set_hint_sink(hints.clone());
@@ -685,7 +650,7 @@ async fn async_miss_credits_the_client_when_another_request_filled_the_cache() {
     let _ = engine
         .handle_parsed_miss(&request, Some(hint_context()), prepared, Instant::now())
         .await;
-    settle_hints(&engine);
+    engine.owner_worker.settle();
 
     assert_eq!(hints.0.lock().len(), 1);
 }
@@ -785,7 +750,7 @@ async fn expired_query_deadline_records_a_timeout() {
 
 mod ai_gate {
     use super::*;
-    use crate::ai::classifier::test_helpers::{assessment_for, MockClassifier};
+    use crate::ai::classifier::test_helpers::{MockClassifier, assessment_for};
     use crate::ai::decision::{AiCategorySetting, AiDecisionMode, AiEvaluation, CategoryScores};
     use crate::ai::{AiCoordinator, AiPolicySnapshot};
 
@@ -917,10 +882,12 @@ mod ai_gate {
         // Sinkhole block: NOERROR with one answer, no upstream needed.
         assert_eq!(response.answers.len(), 1);
         assert_eq!(classifier.call_count(), 1);
-        assert!(store
-            .get_domain_decision("EVIL.EXAMPLE.")
-            .expect("read")
-            .is_some());
+        assert!(
+            store
+                .get_domain_decision("EVIL.EXAMPLE.")
+                .expect("read")
+                .is_some()
+        );
         let names = wait_for_recorded(&recorded);
         assert_eq!(names, vec![antiwire_policy::AI_BLOCK_LABEL.to_owned()]);
         ai.shutdown().await;
@@ -994,23 +961,17 @@ mod ai_gate {
     }
 
     struct Hang;
-    #[async_trait::async_trait]
     impl crate::ai::Classifier for Hang {
-        async fn classify(
-            &self,
-            _: &str,
-        ) -> std::result::Result<
-            antiwire_ai::DomainAssessment,
-            crate::ai::classifier::ClassifierError,
-        > {
-            futures_util::future::pending::<()>().await;
-            Err(crate::ai::classifier::ClassifierError::Transient(
-                "hung".to_owned(),
-            ))
+        fn classify<'a>(&'a self, _domain: &'a str) -> crate::ai::classifier::ClassifyFuture<'a> {
+            Box::pin(async move {
+                futures_util::future::pending::<()>().await;
+                Err(crate::ai::classifier::ClassifierError::Transient(
+                    "hung".to_owned(),
+                ))
+            })
         }
     }
 
-    #[allow(clippy::items_after_statements)]
     #[tokio::test]
     async fn ai_timeout_fails_open_within_foreground_budget() {
         let store = test_store();
@@ -1145,7 +1106,7 @@ mod ai_gate {
     /// with NODATA as sinkhole gives, not resolved upstream.
     #[tokio::test]
     async fn custom_mode_ai_block_does_not_fall_through_to_upstream() {
-        use crate::integration_tests::support::{stub_config_with_upstream, MockUpstream};
+        use crate::integration_tests::support::{MockUpstream, stub_config_with_upstream};
         let upstream = MockUpstream::start().await;
         let assessment = assessment_for("evil.example", 0.97);
         let classifier = MockClassifier::with_assessment("evil.example", assessment);
@@ -1239,18 +1200,13 @@ mod ai_gate {
         release: Arc<tokio::sync::Notify>,
     }
 
-    #[async_trait::async_trait]
     impl crate::ai::Classifier for PendingClassifier {
-        async fn classify(
-            &self,
-            domain: &str,
-        ) -> std::result::Result<
-            antiwire_ai::DomainAssessment,
-            crate::ai::classifier::ClassifierError,
-        > {
-            self.started.notify_one();
-            self.release.notified().await;
-            Ok(assessment_for(domain, 0.97))
+        fn classify<'a>(&'a self, domain: &'a str) -> crate::ai::classifier::ClassifyFuture<'a> {
+            Box::pin(async move {
+                self.started.notify_one();
+                self.release.notified().await;
+                Ok(assessment_for(domain, 0.97))
+            })
         }
     }
 
@@ -1442,9 +1398,9 @@ async fn hung_miss_records_a_timeout_instead_of_success() {
 
 mod new_domain_gate {
     use super::*;
-    use crate::new_domain::testing::{days_ago, FixedSource};
+    use crate::new_domain::testing::{FixedSource, days_ago};
     use crate::new_domain::{
-        NewDomainGuard, RegistrationAnswer, RegistrationCache, NEW_DOMAIN_BLOCK_LABEL,
+        NEW_DOMAIN_BLOCK_LABEL, NewDomainGuard, RegistrationAnswer, RegistrationCache,
     };
 
     struct RecordingSink {

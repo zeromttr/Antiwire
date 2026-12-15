@@ -4,12 +4,12 @@
 
 use std::sync::Arc;
 
-use antiwire_policy::{PolicyEngine, AI_BLOCK_LABEL};
+use antiwire_policy::{AI_BLOCK_LABEL, PolicyEngine};
 use hickory_proto::op::{Message, ResponseCode};
 use tracing::debug;
 
-use super::request::PreparedQuery;
 use super::QueryEngine;
+use super::request::PreparedQuery;
 use crate::ai::coordinator::ResidentOutcome;
 use crate::ai::decision::AiEvaluation;
 use crate::ai::{AiCoordinator, PostResponseWork};

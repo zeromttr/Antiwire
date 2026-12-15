@@ -16,7 +16,7 @@ use antiwire_tuning::{
     DNS_UPSTREAM_ADMISSION_TIMEOUT,
 };
 
-use super::resolver::{resolve_error_msg, UpstreamAnswer, UpstreamDns};
+use super::resolver::{UpstreamAnswer, UpstreamDns, resolve_error_msg};
 
 /// Whether upstream work is client-visible or speculative refresh/prefetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

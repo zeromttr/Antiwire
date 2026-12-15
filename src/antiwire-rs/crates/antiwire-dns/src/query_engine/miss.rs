@@ -11,15 +11,16 @@ use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
 use tracing::{debug, info, warn};
 
-use super::request::PreparedQuery;
-use super::response::{prepare_cached_message, prepare_uncached_message, PreparedResponse};
 use super::QueryEngine;
+use super::request::PreparedQuery;
+use super::response::{PreparedResponse, prepare_cached_message, prepare_uncached_message};
 use crate::block::DnsQueryContext;
 use crate::messages::{build_nodata_response, build_servfail_response};
 use crate::port_mapper::QueryClient;
 use crate::rebinding::message_find_rebinding_address;
 use crate::response_cache::{
-    CacheKey, CacheProbe, CachedAnswer, ResponseCache, SharedOutcome, FETCH_GENERATION_ATTEMPTS,
+    CacheKey, CacheProbe, CachedAnswer, FETCH_GENERATION_ATTEMPTS, QueryFlags, ResponseCache,
+    SharedOutcome,
 };
 use crate::upstream::{AdmissionClass, SharedUpstreamAdmission};
 use crate::{DnsError, Result};
@@ -361,7 +362,7 @@ where
         };
         Some(withheld_answer(
             miss.request,
-            miss.cache_key.flags.dnssec_ok,
+            miss.cache_key.flags.contains(QueryFlags::DNSSEC_OK),
             reason,
         ))
     }

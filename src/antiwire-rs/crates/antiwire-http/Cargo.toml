@@ -11,13 +11,8 @@ repository.workspace = true
 [lints]
 workspace = true
 
-[features]
-# The blocking client, for code that runs on a thread of its own (SIEM export).
-blocking = ["reqwest/blocking"]
-
 [dependencies]
 bytes = { workspace = true }
-futures-util = { workspace = true }
 reqwest = { workspace = true, features = ["http2"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }

@@ -314,11 +314,13 @@ mod tests {
     #[test]
     fn removal_requires_the_lock_and_confirmed_recovery() {
         assert!(verify_with(|| Ok(None), |_| {}).is_err());
-        assert!(verify_with(
-            || Ok(Some(Err(anyhow::anyhow!("still redirected")))),
-            |_| {}
-        )
-        .is_err());
+        assert!(
+            verify_with(
+                || Ok(Some(Err(anyhow::anyhow!("still redirected")))),
+                |_| {}
+            )
+            .is_err()
+        );
         let mut attempts = 0;
         verify_with(
             || {

@@ -4,12 +4,13 @@
 //! signature over those exact bytes. Verify the signature before parsing.
 
 use semver::Version;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::UpdateError;
 
 /// Longest release notes shown in the client's confirm dialog.
-pub(crate) const MAX_NOTES_CHARS: usize = 2000;
+const MAX_NOTES_CHARS: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,16 +60,30 @@ pub fn verify(
     signature: &[u8],
     key: &ed25519_dalek::VerifyingKey,
 ) -> Result<Manifest, UpdateError> {
-    verify_signature(manifest_bytes, signature, key)?;
-    let manifest: Manifest = serde_json::from_slice(manifest_bytes)
+    verify_signed(manifest_bytes, signature, key)
+}
+
+/// A manifest published with a detached signature.
+pub(crate) trait SignedManifest: DeserializeOwned {
+    /// The checks the parsed manifest must pass.
+    fn validate(&self) -> Result<(), UpdateError>;
+}
+
+/// Checks a raw 64-byte ed25519 `signature` over `bytes` before anything is
+/// parsed, then parses and validates the manifest.
+pub(crate) fn verify_signed<T: SignedManifest>(
+    bytes: &[u8],
+    signature: &[u8],
+    key: &ed25519_dalek::VerifyingKey,
+) -> Result<T, UpdateError> {
+    verify_signature(bytes, signature, key)?;
+    let manifest: T = serde_json::from_slice(bytes)
         .map_err(|error| UpdateError::BadManifest(error.to_string()))?;
     manifest.validate()?;
     Ok(manifest)
 }
 
-/// Checks a raw 64-byte ed25519 `signature` over `bytes`. Shared by every
-/// signed manifest, and run before any of them is parsed.
-pub(crate) fn verify_signature(
+fn verify_signature(
     bytes: &[u8],
     signature: &[u8],
     key: &ed25519_dalek::VerifyingKey,
@@ -104,39 +119,54 @@ impl Manifest {
             client: find(FileRole::Client)?,
         })
     }
+}
 
+impl SignedManifest for Manifest {
     fn validate(&self) -> Result<(), UpdateError> {
-        if self.notes.chars().count() > MAX_NOTES_CHARS {
+        let files = self
+            .files
+            .iter()
+            .map(|file| (&*file.name, &*file.sha256, (file.role, &*file.platform)));
+        validate_listing(&self.notes, files, |(role, platform)| {
+            format!(
+                "the {} file for {platform} is listed more than once",
+                role_name(*role)
+            )
+        })
+    }
+}
+
+/// The checks every manifest makes of its notes and assets: the notes fit the
+/// confirm dialog, and each asset has a bare file name and a lowercase hex
+/// SHA-256, and is the only one in its `slot`.
+pub(crate) fn validate_listing<'a, S: PartialEq>(
+    notes: &str,
+    assets: impl IntoIterator<Item = (&'a str, &'a str, S)>,
+    listed_twice: impl Fn(&S) -> String,
+) -> Result<(), UpdateError> {
+    if notes.chars().count() > MAX_NOTES_CHARS {
+        return Err(UpdateError::BadManifest(format!(
+            "the notes are longer than {MAX_NOTES_CHARS} characters"
+        )));
+    }
+    let mut slots = Vec::new();
+    for (name, sha256, slot) in assets {
+        if !is_bare_name(name) {
             return Err(UpdateError::BadManifest(format!(
-                "the notes are longer than {MAX_NOTES_CHARS} characters"
+                "{name:?} is not a bare file name"
             )));
         }
-        for (index, file) in self.files.iter().enumerate() {
-            if !is_bare_name(&file.name) {
-                return Err(UpdateError::BadManifest(format!(
-                    "{:?} is not a bare file name",
-                    file.name
-                )));
-            }
-            if !is_sha256_hex(&file.sha256) {
-                return Err(UpdateError::BadManifest(format!(
-                    "the hash of {} is not 64 lowercase hex characters",
-                    file.name
-                )));
-            }
-            if self.files[..index]
-                .iter()
-                .any(|other| other.role == file.role && other.platform == file.platform)
-            {
-                return Err(UpdateError::BadManifest(format!(
-                    "the {} file for {} is listed more than once",
-                    role_name(file.role),
-                    file.platform
-                )));
-            }
+        if !is_sha256_hex(sha256) {
+            return Err(UpdateError::BadManifest(format!(
+                "the hash of {name} is not 64 lowercase hex characters"
+            )));
         }
-        Ok(())
+        if slots.contains(&slot) {
+            return Err(UpdateError::BadManifest(listed_twice(&slot)));
+        }
+        slots.push(slot);
     }
+    Ok(())
 }
 
 /// The two files one platform needs.
@@ -172,7 +202,7 @@ pub(crate) fn is_sha256_hex(hash: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     use super::*;
 

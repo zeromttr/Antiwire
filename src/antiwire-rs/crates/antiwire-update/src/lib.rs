@@ -29,6 +29,6 @@ pub mod version;
 pub use channel::Channel;
 pub use error::UpdateError;
 pub use paths::UpdatePaths;
-pub use service::{recover_interrupted_install, UpdateService, UpdateSupport};
+pub use service::{UpdateService, UpdateSupport, recover_interrupted_install};
 pub use status::{UpdateState, UpdateStatus};
 pub use version::PRODUCT_VERSION;

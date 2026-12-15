@@ -206,7 +206,7 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{mpsc, Arc};
+    use std::sync::{Arc, mpsc};
 
     #[test]
     fn reader_sees_committed_data_without_waiting_for_writer() {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use antiwire_lookup::{CertificateSearchResult, Registration};
 use antiwire_store::{
-    DeletionFence, DomainLookup, SeenSubdomain, Store, StoreError, INFERRED_SUFFIX,
+    DeletionFence, DomainLookup, INFERRED_SUFFIX, SeenSubdomain, Store, StoreError,
 };
 use time::OffsetDateTime;
 
@@ -75,8 +75,8 @@ pub struct CertificateLookup {
 pub struct DomainLookupService {
     store: Arc<Store>,
     settings: SettingsFeed,
-    registry: Arc<dyn RegistryClient>,
-    certificates: Arc<dyn CertificateLog>,
+    registry: RegistryClient,
+    certificates: CertificateLog,
 }
 
 impl DomainLookupService {
@@ -85,8 +85,8 @@ impl DomainLookupService {
         Self {
             store: Arc::clone(&context.store),
             settings: context.settings.clone(),
-            registry: Arc::clone(&clients.registry),
-            certificates: Arc::clone(&clients.certificates),
+            registry: clients.registry.clone(),
+            certificates: clients.certificates.clone(),
         }
     }
 

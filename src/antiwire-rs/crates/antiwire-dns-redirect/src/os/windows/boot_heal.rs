@@ -11,7 +11,7 @@ use std::process::Command;
 
 use tracing::{info, warn};
 
-use super::command_line::command_line;
+use antiwire_system_program::command_line::command_line;
 
 const TASK_NAME: &str = "AntiwireDnsHeal";
 
@@ -23,7 +23,8 @@ fn run_task(
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> std::io::Result<std::process::ExitStatus> {
     let path = antiwire_system_program::require_system_program("schtasks")?;
-    super::command::status(Command::new(path).args(args))
+    antiwire_system_program::run(Command::new(path).args(args), super::COMMAND_TIMEOUT)
+        .map(|output| output.status)
 }
 
 /// Registers a one-shot ONSTART task, run as SYSTEM, that heals host DNS from

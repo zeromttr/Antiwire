@@ -1,46 +1,74 @@
 //! Network mapping queries: discovered devices, scan ranges, presence watches.
 
-use rusqlite::{OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row};
 use time::OffsetDateTime;
 
 use crate::error::{Result, StoreError};
-use crate::models::{
-    bool_to_i64, format_timestamp, i64_to_bool, NetworkDevice, NetworkDeviceWatch, NetworkScanRange,
-};
+use crate::models::{NetworkDevice, NetworkDeviceWatch, NetworkScanRange, format_timestamp};
 
 use crate::store::Store;
 use crate::store::{get_timestamp, row_id_to_i32};
 
+/// Inserts or updates one discovered device keyed by MAC address. An empty
+/// mDNS name keeps the one already known.
+fn upsert_device(conn: &Connection, device: &NetworkDevice) -> rusqlite::Result<usize> {
+    conn.prepare_cached(
+        "INSERT INTO network_devices (
+            mac_address, ip_address, manufacturer, mdns_name, adapter_id,
+            first_seen, last_seen, present
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(mac_address) DO UPDATE SET
+            ip_address = excluded.ip_address,
+            manufacturer = excluded.manufacturer,
+            mdns_name = CASE
+                WHEN excluded.mdns_name = '' THEN network_devices.mdns_name
+                ELSE excluded.mdns_name
+            END,
+            adapter_id = excluded.adapter_id,
+            last_seen = excluded.last_seen,
+            present = excluded.present",
+    )?
+    .execute(rusqlite::params![
+        device.mac_address,
+        device.ip_address,
+        device.manufacturer,
+        device.mdns_name,
+        device.adapter_id,
+        format_timestamp(device.first_seen),
+        format_timestamp(device.last_seen),
+        device.present,
+    ])
+}
+
+/// Inserts one device watch and returns its id.
+fn insert_watch(conn: &Connection, watch: &NetworkDeviceWatch) -> Result<i32> {
+    conn.execute(
+        "INSERT INTO network_device_watches (
+            ip_address, mac_address, adapter_id, cidr, interval_minutes,
+            enabled, present, baseline_established, last_checked
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        rusqlite::params![
+            watch.ip_address,
+            watch.mac_address,
+            watch.adapter_id,
+            watch.cidr,
+            watch.interval_minutes,
+            watch.enabled,
+            watch.present,
+            watch.baseline_established,
+            format_timestamp(watch.last_checked),
+        ],
+    )?;
+    row_id_to_i32(conn.last_insert_rowid())
+}
+
 impl Store {
     /// Inserts or updates a discovered network device keyed by MAC address.
     pub fn upsert_network_device(&self, device: &NetworkDevice) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO network_devices (
-                mac_address, ip_address, manufacturer, mdns_name, adapter_id,
-                first_seen, last_seen, present
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(mac_address) DO UPDATE SET
-                ip_address = excluded.ip_address,
-                manufacturer = excluded.manufacturer,
-                mdns_name = CASE
-                    WHEN excluded.mdns_name = '' THEN network_devices.mdns_name
-                    ELSE excluded.mdns_name
-                END,
-                adapter_id = excluded.adapter_id,
-                last_seen = excluded.last_seen,
-                present = excluded.present",
-            rusqlite::params![
-                device.mac_address,
-                device.ip_address,
-                device.manufacturer,
-                device.mdns_name,
-                device.adapter_id,
-                format_timestamp(device.first_seen),
-                format_timestamp(device.last_seen),
-                bool_to_i64(device.present),
-            ],
-        )?;
-        Ok(())
+        self.db.transaction(|tx| {
+            upsert_device(tx, device)?;
+            Ok(())
+        })
     }
 
     /// Atomically applies a complete network scan.
@@ -50,35 +78,9 @@ impl Store {
     pub fn apply_network_scan(&self, devices: &[NetworkDevice]) -> Result<()> {
         self.db.transaction(|tx| {
             tx.execute("UPDATE network_devices SET present = 0", [])?;
-            let mut upsert = tx.prepare(
-                "INSERT INTO network_devices (
-                    mac_address, ip_address, manufacturer, mdns_name, adapter_id,
-                    first_seen, last_seen, present
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                 ON CONFLICT(mac_address) DO UPDATE SET
-                    ip_address = excluded.ip_address,
-                    manufacturer = excluded.manufacturer,
-                    mdns_name = CASE
-                        WHEN excluded.mdns_name = '' THEN network_devices.mdns_name
-                        ELSE excluded.mdns_name
-                    END,
-                    adapter_id = excluded.adapter_id,
-                    last_seen = excluded.last_seen,
-                    present = excluded.present",
-            )?;
             for device in devices {
-                upsert.execute(rusqlite::params![
-                    device.mac_address,
-                    device.ip_address,
-                    device.manufacturer,
-                    device.mdns_name,
-                    device.adapter_id,
-                    format_timestamp(device.first_seen),
-                    format_timestamp(device.last_seen),
-                    bool_to_i64(device.present),
-                ])?;
+                upsert_device(tx, device)?;
             }
-            drop(upsert);
             Ok(())
         })
     }
@@ -98,7 +100,7 @@ impl Store {
              WHERE (?3 <> '' AND LOWER(mac_address) = LOWER(?3))
                 OR (?4 <> '' AND ip_address = ?4)",
             rusqlite::params![
-                bool_to_i64(present),
+                present,
                 format_timestamp(checked_at),
                 mac_address,
                 ip_address,
@@ -211,48 +213,14 @@ impl Store {
                     rusqlite::params![watch.id],
                 )?;
             }
-            tx.execute(
-                "INSERT INTO network_device_watches (
-                    ip_address, mac_address, adapter_id, cidr, interval_minutes,
-                    enabled, present, baseline_established, last_checked
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                rusqlite::params![
-                    watch.ip_address,
-                    watch.mac_address,
-                    watch.adapter_id,
-                    watch.cidr,
-                    watch.interval_minutes,
-                    bool_to_i64(watch.enabled),
-                    bool_to_i64(watch.present),
-                    bool_to_i64(watch.baseline_established),
-                    format_timestamp(watch.last_checked),
-                ],
-            )?;
-            row_id_to_i32(tx.last_insert_rowid())
+            insert_watch(tx, watch)
         })
     }
 
     /// Inserts a network device watch and returns its id.
     #[cfg(any(test, feature = "test-support"))]
     pub fn insert_device_watch(&self, watch: &NetworkDeviceWatch) -> Result<i32> {
-        let row_id = self.db.execute_insert(
-            "INSERT INTO network_device_watches (
-                ip_address, mac_address, adapter_id, cidr, interval_minutes,
-                enabled, present, baseline_established, last_checked
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            rusqlite::params![
-                watch.ip_address,
-                watch.mac_address,
-                watch.adapter_id,
-                watch.cidr,
-                watch.interval_minutes,
-                bool_to_i64(watch.enabled),
-                bool_to_i64(watch.present),
-                bool_to_i64(watch.baseline_established),
-                format_timestamp(watch.last_checked),
-            ],
-        )?;
-        row_id_to_i32(row_id)
+        self.db.transaction_with(|tx| insert_watch(tx, watch))
     }
 
     /// Records the result of one scheduled device presence check.
@@ -269,8 +237,8 @@ impl Store {
                  SET present = ?1, baseline_established = ?2, last_checked = ?3
                  WHERE id = ?4",
                 rusqlite::params![
-                    bool_to_i64(present),
-                    bool_to_i64(baseline_established),
+                    present,
+                    baseline_established,
                     format_timestamp(checked_at),
                     id,
                 ],
@@ -298,7 +266,7 @@ fn map_network_device(row: &Row) -> std::result::Result<NetworkDevice, rusqlite:
         adapter_id: row.get(4)?,
         first_seen: get_timestamp(row, 5)?,
         last_seen: get_timestamp(row, 6)?,
-        present: i64_to_bool(row.get(7)?),
+        present: row.get(7)?,
     })
 }
 
@@ -318,9 +286,9 @@ fn map_network_device_watch(row: &Row) -> std::result::Result<NetworkDeviceWatch
         adapter_id: row.get(3)?,
         cidr: row.get(4)?,
         interval_minutes: row.get(5)?,
-        enabled: i64_to_bool(row.get(6)?),
-        present: i64_to_bool(row.get(7)?),
-        baseline_established: i64_to_bool(row.get(8)?),
+        enabled: row.get(6)?,
+        present: row.get(7)?,
+        baseline_established: row.get(8)?,
         last_checked: get_timestamp(row, 9)?,
     })
 }

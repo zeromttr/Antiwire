@@ -14,8 +14,8 @@ use time::macros::datetime;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    valid_watch_interval, watch_is_due, watch_matches, DeviceWatchRequest, NetworkMappingWorker,
-    NetworkMappingWorkerError, NetworkScanner,
+    DeviceWatchRequest, NetworkMappingWorker, NetworkMappingWorkerError, NetworkScanner,
+    valid_watch_interval, watch_is_due, watch_matches,
 };
 use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
@@ -23,17 +23,15 @@ use crate::settings_feed::SettingsFeed;
 /// Answers every scan with `devices`, waits until cancelled when `hold`, or
 /// panics when `panic`.
 #[derive(Default)]
-struct FakeScanner {
+pub(super) struct FakeScanner {
     devices: Mutex<Vec<NetworkDeviceSnapshot>>,
     hold: bool,
     panic: bool,
 }
 
-#[async_trait::async_trait]
-impl NetworkScanner for FakeScanner {
-    async fn scan(
+impl FakeScanner {
+    pub(super) async fn scan(
         &self,
-        _ranges: &[String],
         cancellation: &CancellationToken,
     ) -> Result<Vec<NetworkDeviceSnapshot>, ScanError> {
         assert!(!self.panic, "scanner failed");
@@ -44,11 +42,11 @@ impl NetworkScanner for FakeScanner {
         Ok(self.devices.lock().clone())
     }
 
-    async fn local_ranges(&self) -> Result<Vec<NetworkInterfaceRange>, ScanError> {
-        Ok(vec![NetworkInterfaceRange {
+    pub(super) fn local_ranges() -> Vec<NetworkInterfaceRange> {
+        vec![NetworkInterfaceRange {
             adapter_id: "eth0".to_owned(),
             cidr: "192.168.1.0/24".to_owned(),
-        }])
+        }]
     }
 }
 
@@ -74,7 +72,7 @@ fn harness(scanner: FakeScanner) -> Harness {
         data_paths,
         shutdown: shutdown.clone(),
     };
-    let worker = NetworkMappingWorker::with_scanner(&context, None, Arc::new(scanner));
+    let worker = NetworkMappingWorker::with_scanner(&context, None, NetworkScanner::Fake(scanner));
     Harness {
         _dir: dir,
         store,
@@ -264,15 +262,16 @@ async fn watches_are_validated_before_they_are_saved() {
 async fn scan_ranges_are_validated_and_ids_required() {
     let h = harness(FakeScanner::default());
 
-    assert!(h
-        .worker
-        .save_scan_range(NetworkScanRange {
-            id: 0,
-            adapter_id: String::new(),
-            cidr: "0.0.0.0/0".to_owned(),
-        })
-        .await
-        .is_err());
+    assert!(
+        h.worker
+            .save_scan_range(NetworkScanRange {
+                id: 0,
+                adapter_id: String::new(),
+                cidr: "0.0.0.0/0".to_owned(),
+            })
+            .await
+            .is_err()
+    );
     assert!(matches!(
         h.worker.remove_scan_range(0).await,
         Err(NetworkMappingWorkerError::Invalid(_))

@@ -35,14 +35,14 @@ use crate::new_domain::{NewDomainGuard, RegistrationDates};
 use crate::provider_block::ProviderFilter;
 use crate::response_cache::ResponseCache;
 use crate::settings::{DnsConfig, DnsProtocol};
-use crate::upstream::{build_upstream_dns, SharedUpstreamAdmission, UpstreamAdmission};
+use crate::upstream::{SharedUpstreamAdmission, UpstreamAdmission, build_upstream_dns};
 use crate::{DnsError, Result};
 
 use self::local::FailFastBudget;
 pub(crate) use self::request::PreparedQuery;
+pub(crate) use self::response::PreparedResponse;
 #[cfg(test)]
 pub(crate) use self::response::prepare_uncached_message;
-pub(crate) use self::response::PreparedResponse;
 
 /// Orchestrates DNS query handling with cache fast path and bounded upstream work.
 pub(crate) struct QueryEngine<P> {
@@ -73,7 +73,7 @@ pub(crate) struct QueryEngine<P> {
     /// Doubly wrapped: arc-swap holds only sized values.
     hint_sink: ArcSwapOption<Arc<dyn crate::DnsHintSink>>,
     /// Finishes hint attribution off the reply path; see `note_client_hint`.
-    owner_worker: crate::owner_worker::OwnerWorker,
+    owner_worker: crate::bounded_worker::BoundedWorker<hints::HintJob>,
     prefetch_tasks: TaskTracker,
     prefetch_cancel: CancellationToken,
     fail_fast_replies: FailFastBudget,
@@ -135,15 +135,15 @@ where
             block_signals: Arc::new(BlockSignalLogger::new(block_sink)),
             fail_fast_replies: FailFastBudget::new(),
             hint_sink: ArcSwapOption::empty(),
-            owner_worker: crate::owner_worker::OwnerWorker::default(),
+            owner_worker: hints::HintJob::worker(),
             prefetch_tasks: TaskTracker::new(),
             prefetch_cancel: CancellationToken::new(),
             upstream_config_warnings,
         };
-        if let Some(store) = store {
-            if let Some(ai) = crate::ai_support::build_coordinator_from_store(store) {
-                engine.set_ai(Some(ai));
-            }
+        if let Some(store) = store
+            && let Some(ai) = crate::ai_support::build_coordinator_from_store(store)
+        {
+            engine.set_ai(Some(ai));
         }
         Ok(engine)
     }

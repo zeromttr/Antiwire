@@ -1,13 +1,14 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hickory_proto::op::{Edns, Message, Metadata, Query, ResponseCode};
-use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
 use crate::ede::blocked_by_policy_option;
 use crate::{DnsError, Result};
 
 /// Policy block response style mirrored from daemon settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, strum::IntoStaticStr, strum::EnumString)]
+#[strum(serialize_all = "lowercase", ascii_case_insensitive)]
 pub(crate) enum BlockResponseMode {
     #[default]
     Sinkhole,
@@ -17,24 +18,15 @@ pub(crate) enum BlockResponseMode {
 }
 
 impl BlockResponseMode {
+    /// The mode a settings string names; an unknown one is the default.
     #[must_use]
     pub(crate) fn from_settings(value: &str) -> Self {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "nxdomain" => Self::NxDomain,
-            "refused" => Self::Refused,
-            "custom" => Self::Custom,
-            _ => Self::Sinkhole,
-        }
+        value.trim().parse().unwrap_or_default()
     }
 
     #[must_use]
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Sinkhole => "sinkhole",
-            Self::NxDomain => "nxdomain",
-            Self::Refused => "refused",
-            Self::Custom => "custom",
-        }
+    pub(crate) fn as_str(self) -> &'static str {
+        self.into()
     }
 }
 
@@ -149,8 +141,8 @@ fn append_custom_answer(response: &mut Message, name: Name, qtype: RecordType, i
 mod tests {
     use super::*;
     use hickory_proto::op::{MessageType, OpCode};
-    use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
     use hickory_proto::rr::RecordType;
+    use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 
     fn sample_question(qtype: RecordType) -> Query {
         let name = Name::from_ascii("blocked.example.").expect("name");

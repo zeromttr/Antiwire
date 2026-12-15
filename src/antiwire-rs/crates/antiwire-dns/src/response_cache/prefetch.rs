@@ -1,16 +1,13 @@
 //! Background prefetch reservations and their bounded retry backoff.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use moka::sync::Cache;
 
-use antiwire_tuning::{
-    Backoff, DNS_REFRESH_RETRY_BASE_DELAY_MS, DNS_REFRESH_RETRY_MAX_DELAY_MS,
-    DNS_RESPONSE_CACHE_HARD_CAP,
-};
+use antiwire_tuning::{DNS_REFRESH_RETRY, DNS_RESPONSE_CACHE_HARD_CAP};
 
 use super::entry::CachedAnswer;
 use super::key::CacheKey;
@@ -21,20 +18,10 @@ pub(super) struct PrefetchBackoff {
     pub(super) retry_after: Instant,
 }
 
-fn prefetch_retry_delay(failures: u32) -> Duration {
-    let base = Duration::from_millis(u64::try_from(DNS_REFRESH_RETRY_BASE_DELAY_MS).unwrap_or(1));
-    let cap = Duration::from_millis(u64::try_from(DNS_REFRESH_RETRY_MAX_DELAY_MS).unwrap_or(0));
-    Backoff::new(base, cap.max(base)).delay(failures)
-}
-
 /// Builds the backoff cache with an idle TTL long enough to outlive any
 /// configured retry delay.
 pub(super) fn new_backoff_cache() -> Cache<CacheKey, PrefetchBackoff> {
-    let retry_state_ttl = Duration::from_millis(
-        u64::try_from(DNS_REFRESH_RETRY_MAX_DELAY_MS)
-            .unwrap_or(30_000)
-            .saturating_mul(2),
-    );
+    let retry_state_ttl = DNS_REFRESH_RETRY.cap.saturating_mul(2);
     Cache::builder()
         .max_capacity(u64::try_from(DNS_RESPONSE_CACHE_HARD_CAP).unwrap_or(1))
         .time_to_idle(retry_state_ttl)
@@ -127,7 +114,7 @@ impl PrefetchReservation {
                 self.key.clone(),
                 PrefetchBackoff {
                     failures,
-                    retry_after: Instant::now() + prefetch_retry_delay(failures),
+                    retry_after: Instant::now() + DNS_REFRESH_RETRY.delay(failures),
                 },
             );
         }

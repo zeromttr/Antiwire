@@ -96,7 +96,6 @@ skip-tree = [
     { crate = "windows-sys", reason = "foundational Windows bindings; version churn is expected and not unifiable" },
     { crate = "windows-targets", reason = "paired with windows-sys version lines" },
     { crate = "windows", reason = "official Windows bindings crate; multiple minor lines in the graph" },
-    { crate = "single-instance", reason = "pulls nix 0.23 and bitflags 1" },
 ]
 
 [bans.workspace-dependencies]

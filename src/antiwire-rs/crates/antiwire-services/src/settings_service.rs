@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use antiwire_dns::{
-    apply_dns_settings_change, doh_block_targets, DnsDependencies, DnsInterceptorSlot,
+    DnsDependencies, DnsInterceptorSlot, apply_dns_settings_change, doh_block_targets,
 };
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_store::{DaemonSetting, StoreError};
@@ -11,7 +11,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
 
-use crate::doh::{doh_block_wanted, DohBlocker};
+use crate::doh::{DohBlocker, doh_block_wanted};
 use crate::geo_database::GeoDatabaseService;
 use crate::hosts_blocklist::HostsBlocklistService;
 use crate::settings_feed::SettingsFeed;
@@ -185,11 +185,11 @@ async fn apply(
 
     // First: this starts or stops the firewall, which the `DoH` block below is installed in,
     // and starting it clears every rule Antiwire manages.
-    if previous.uses_packet_rules() != updated.uses_packet_rules() {
-        if let Err(error) = reinstall_rules(&parts.rules).await {
-            tracing::warn!(%error, "firewall rules were not brought in line with the settings");
-            not_applied.push(format!("Firewall rules: {error}"));
-        }
+    if previous.uses_packet_rules() != updated.uses_packet_rules()
+        && let Err(error) = reinstall_rules(&parts.rules).await
+    {
+        tracing::warn!(%error, "firewall rules were not brought in line with the settings");
+        not_applied.push(format!("Firewall rules: {error}"));
     }
 
     if !previous.persist_rules_offline
@@ -230,10 +230,8 @@ async fn apply(
         tracing::warn!(%error, "dns settings apply failed");
         not_applied.push(format!("DNS: {error}"));
     }
-    if doh_changed {
-        if let Err(error) = reconcile_doh(&parts.doh, None).await {
-            not_applied.push(format!("DNS-over-HTTPS blocking: {error}"));
-        }
+    if doh_changed && let Err(error) = reconcile_doh(&parts.doh, None).await {
+        not_applied.push(format!("DNS-over-HTTPS blocking: {error}"));
     }
     if let Err(error) = parts
         .hosts_blocklist
@@ -392,16 +390,20 @@ mod tests {
     #[test]
     fn settings_the_daemon_cannot_use_are_refused() {
         assert!(validate(&DaemonSetting::default()).is_ok());
-        assert!(validate(&DaemonSetting {
-            dns_protocol: "carrier-pigeon".to_owned(),
-            ..DaemonSetting::default()
-        })
-        .is_err());
-        assert!(validate(&DaemonSetting {
-            dns_new_domain_max_age_days: 3,
-            ..DaemonSetting::default()
-        })
-        .is_err());
+        assert!(
+            validate(&DaemonSetting {
+                dns_protocol: "carrier-pigeon".to_owned(),
+                ..DaemonSetting::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&DaemonSetting {
+                dns_new_domain_max_age_days: 3,
+                ..DaemonSetting::default()
+            })
+            .is_err()
+        );
     }
 
     #[test]

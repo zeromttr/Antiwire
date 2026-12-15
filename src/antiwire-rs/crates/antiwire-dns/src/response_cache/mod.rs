@@ -15,8 +15,8 @@ mod prefetch;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use dashmap::DashMap;
@@ -26,12 +26,12 @@ use parking_lot::RwLock;
 use antiwire_tuning::DNS_RESPONSE_CACHE_BYTE_CAP;
 
 use self::coalesce::InflightCell;
-use self::entry::{cache_entry_weight, AnswerExpiry};
-use self::failure::{new_failure_cache, ResolutionFailure};
-use self::prefetch::{new_backoff_cache, PrefetchBackoff};
+use self::entry::{AnswerExpiry, cache_entry_weight};
+use self::failure::{ResolutionFailure, new_failure_cache};
+use self::prefetch::{PrefetchBackoff, new_backoff_cache};
 
 pub(crate) use self::aging::{AgedSections, ServedAnswer};
-pub(crate) use self::coalesce::{Fetched, SharedOutcome, FETCH_GENERATION_ATTEMPTS};
+pub(crate) use self::coalesce::{FETCH_GENERATION_ATTEMPTS, Fetched, SharedOutcome};
 pub(crate) use self::entry::{CacheProbe, CachedAnswer, StoredAnswer};
 pub(crate) use self::key::{CacheKey, QueryFlags};
 pub(crate) use self::prefetch::PrefetchReservation;

@@ -91,8 +91,8 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use tokio_stream::StreamExt as _;
@@ -143,10 +143,12 @@ mod tests {
 
         shutdown.cancel();
 
-        assert!(tokio::time::timeout(Duration::from_secs(1), stream.next())
-            .await
-            .expect("ended")
-            .is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), stream.next())
+                .await
+                .expect("ended")
+                .is_none()
+        );
     }
 
     #[tokio::test]

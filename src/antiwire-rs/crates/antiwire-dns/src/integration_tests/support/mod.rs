@@ -1,8 +1,8 @@
 //! Shared helpers for antiwire-dns integration tests.
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::response_cache::{CachedAnswer, ResponseCache};
@@ -10,7 +10,7 @@ use crate::service::testing::respond;
 use crate::{DnsConfig, QueryEngine};
 use antiwire_policy::{DomainBlockSource, DomainDecision, PolicyEngine, Verdict};
 use hickory_proto::op::{Message, MessageType, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
@@ -70,7 +70,7 @@ pub fn behind_both_gates<P: PolicyEngine + Send + Sync>(
     lookup: Duration,
     age_days: i64,
 ) -> (QueryEngine<P>, Arc<crate::ai::AiCoordinator>) {
-    use crate::new_domain::testing::{days_ago, FixedSource};
+    use crate::new_domain::testing::{FixedSource, days_ago};
     use crate::new_domain::{NewDomainGuard, RegistrationCache};
 
     let registry = RegistrationCache::new(FixedSource::new([(domain, days_ago(age_days))], lookup));

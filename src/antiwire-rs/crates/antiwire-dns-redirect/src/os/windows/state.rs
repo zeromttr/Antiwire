@@ -35,8 +35,9 @@ pub struct AdapterDnsEntry {
     pub address_family: i32,
     #[serde(rename = "Dhcp")]
     pub dhcp: bool,
-    /// Windows PowerShell `ConvertTo-Json` unwraps a one-element collection to a
-    /// bare string. Accept both forms so captured snapshots remain restorable.
+    /// Snapshots older daemons captured through Windows PowerShell, whose
+    /// `ConvertTo-Json` unwraps a one-element collection to a bare string, are
+    /// still restorable: both forms are accepted.
     #[serde(default, deserialize_with = "deserialize_servers", rename = "Servers")]
     pub servers: Vec<String>,
 }
@@ -53,58 +54,7 @@ pub fn deserialize_entries(json: &str) -> Option<Vec<AdapterDnsEntry>> {
     serde_json::from_str(trimmed).ok()
 }
 
-/// `prior` with the entries of `current` for adapter families it does not
-/// cover, for a redirect that reuses a recovered snapshot.
-///
-/// An entry already on loopback is skipped: with no original recorded for it,
-/// loopback is all a restore could write back. A `prior` that does not parse
-/// is returned unchanged rather than rewritten.
-pub fn add_new_entries(prior: &str, current: &str) -> String {
-    let (Some(mut merged), Some(current)) =
-        (deserialize_entries(prior), deserialize_entries(current))
-    else {
-        return prior.to_owned();
-    };
-    let covered = |candidate: &AdapterDnsEntry, recorded: &AdapterDnsEntry| {
-        candidate.address_family == recorded.address_family
-            && if candidate.interface_guid.is_empty() || recorded.interface_guid.is_empty() {
-                candidate
-                    .interface_alias
-                    .eq_ignore_ascii_case(&recorded.interface_alias)
-            } else {
-                candidate
-                    .interface_guid
-                    .eq_ignore_ascii_case(&recorded.interface_guid)
-            }
-    };
-    let mut added = false;
-    for entry in current {
-        let on_loopback = entry.servers.iter().any(|server| {
-            server
-                .trim()
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-        });
-        if !on_loopback {
-            if let Some(saved) = merged.iter_mut().find(|s| covered(&entry, s)) {
-                if *saved == entry {
-                    continue;
-                }
-                *saved = entry;
-            } else {
-                merged.push(entry);
-            }
-            added = true;
-        }
-    }
-    if added {
-        serialize_entries(&merged)
-    } else {
-        prior.to_owned()
-    }
-}
-
-/// Parse an IP for restore (PowerShell JSON and native IP Helper).
+/// Parse an IP for restore.
 ///
 /// Canonical form (`IpAddr::to_string`) is the only string later written, so
 /// quote-breaking payloads cannot survive this step.
@@ -188,34 +138,6 @@ fn canonicalize_restorable_entry(mut entry: AdapterDnsEntry) -> Option<AdapterDn
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_repeat_redirect_records_adapters_added_since() {
-        let prior = r#"[{"InterfaceAlias":"Wi-Fi","InterfaceGuid":"{A}","AddressFamily":2,"Dhcp":false,"Servers":["192.0.2.1"]}]"#;
-        let current = r#"[
-            {"InterfaceAlias":"Wi-Fi","InterfaceGuid":"{a}","AddressFamily":2,"Dhcp":false,"Servers":["127.0.0.1"]},
-            {"InterfaceAlias":"Wi-Fi","InterfaceGuid":"{a}","AddressFamily":23,"Dhcp":true,"Servers":[]},
-            {"InterfaceAlias":"VPN","InterfaceGuid":"{B}","AddressFamily":2,"Dhcp":false,"Servers":["198.51.100.1"]},
-            {"InterfaceAlias":"Stale","InterfaceGuid":"{C}","AddressFamily":2,"Dhcp":false,"Servers":["127.0.0.1"]}
-        ]"#;
-        let merged = deserialize_entries(&add_new_entries(prior, current)).expect("snapshot");
-        let identities: Vec<(&str, i32)> = merged
-            .iter()
-            .map(|entry| (entry.interface_alias.as_str(), entry.address_family))
-            .collect();
-        assert_eq!(
-            identities,
-            [("Wi-Fi", AF_IPV4), ("Wi-Fi", AF_IPV6), ("VPN", AF_IPV4)]
-        );
-        assert_eq!(
-            merged[0].servers,
-            ["192.0.2.1"],
-            "the prior original is kept"
-        );
-        assert_eq!(add_new_entries("not json", current), "not json");
-        let changed = prior.replace("192.0.2.1", "192.0.2.2");
-        assert_eq!(add_new_entries(prior, &changed), changed);
-    }
 
     #[test]
     fn json_round_trip() {

@@ -3,8 +3,8 @@
 
 use std::net::IpAddr;
 
-use super::hint_scopes::executable_key;
 use super::FlowProcessor;
+use super::hint_scopes::executable_key;
 use crate::domain_stats::{HintOwner, HintSource};
 use crate::sanitize;
 #[cfg(windows)]

@@ -9,11 +9,11 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::session::CaptureFrame;
+use crate::decode::Decoded;
 
 /// Transport protocol of a [`FlowTuple`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -152,38 +152,15 @@ impl OwnedFlows {
     }
 }
 
-/// The TCP or UDP endpoints of a decoded frame, when it has them.
-///
-/// Fragments after the first, ICMP, and non-IP frames have no ports, and
-/// truncated transport headers decode with port zero; none can be matched.
-fn frame_endpoints(frame: &CaptureFrame) -> Option<(Transport, SocketAddr, SocketAddr)> {
-    let transport = match frame.protocol.as_str() {
-        "TCP" => Transport::Tcp,
-        "UDP" => Transport::Udp,
-        _ => return None,
-    };
-    let source_port = u16::try_from(frame.source_port).ok().filter(|&p| p != 0)?;
-    let destination_port = u16::try_from(frame.destination_port)
-        .ok()
-        .filter(|&p| p != 0)?;
-    let source: IpAddr = frame.source.parse().ok()?;
-    let destination: IpAddr = frame.destination.parse().ok()?;
-    Some((
-        transport,
-        SocketAddr::new(source, source_port),
-        SocketAddr::new(destination, destination_port),
-    ))
-}
-
 struct Held {
     arrived: Instant,
-    frame: CaptureFrame,
+    packet: Decoded,
     endpoints: (Transport, SocketAddr, SocketAddr),
 }
 
-/// What [`HoldQueue::release`] decided about a frame.
+/// What [`HoldQueue::release`] decided about a packet.
 pub(crate) enum Released {
-    Keep(CaptureFrame),
+    Keep(Decoded),
     /// Not the application's; counted, not stored.
     Filtered,
 }
@@ -211,17 +188,17 @@ impl HoldQueue {
         }
     }
 
-    /// Queues a frame; one that can never match is filtered at once.
-    pub(crate) fn push(&mut self, frame: CaptureFrame, now: Instant) -> Option<Released> {
-        let Some(endpoints) = frame_endpoints(&frame) else {
+    /// Queues a packet; one that can never match is filtered at once.
+    pub(crate) fn push(&mut self, packet: Decoded, now: Instant) -> Option<Released> {
+        let Some(endpoints) = packet.endpoints() else {
             return Some(Released::Filtered);
         };
         self.held_bytes = self
             .held_bytes
-            .saturating_add(size_of::<Held>() + frame.heap_bytes());
+            .saturating_add(size_of::<Held>() + packet.heap_bytes());
         self.held.push_back(Held {
             arrived: now,
-            frame,
+            packet,
             endpoints,
         });
         None
@@ -249,9 +226,9 @@ impl HoldQueue {
             };
             self.held_bytes = self
                 .held_bytes
-                .saturating_sub(size_of::<Held>() + held.frame.heap_bytes());
+                .saturating_sub(size_of::<Held>() + held.packet.heap_bytes());
             out.push(if owned {
-                Released::Keep(held.frame)
+                Released::Keep(held.packet)
             } else {
                 Released::Filtered
             });
@@ -267,6 +244,7 @@ impl HoldQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::test_packets::decoded;
     use parking_lot::Mutex;
 
     #[derive(Default)]
@@ -300,23 +278,12 @@ mod tests {
         }
     }
 
-    fn frame(protocol: &str, source: &str, destination: &str) -> CaptureFrame {
-        let source: SocketAddr = source.parse().unwrap();
-        let destination: SocketAddr = destination.parse().unwrap();
-        CaptureFrame {
-            sequence: 0,
-            timestamp_us: 0,
-            captured_length: 4,
-            original_length: 4,
-            link_layer: 1,
-            protocol: protocol.to_owned(),
-            source: source.ip().to_string(),
-            destination: destination.ip().to_string(),
-            source_port: u32::from(source.port()),
-            destination_port: u32::from(destination.port()),
-            info: String::new(),
-            payload: vec![0; 4],
-        }
+    fn frame(transport: Transport, source: &str, destination: &str) -> Decoded {
+        decoded(
+            transport,
+            source.parse().unwrap(),
+            destination.parse().unwrap(),
+        )
     }
 
     fn filter(source: &Arc<FakeSource>) -> AppFilter {
@@ -350,8 +317,8 @@ mod tests {
         let now = Instant::now();
         let mut queue = HoldQueue::new(&filter(&source), now);
 
-        assert!(queue.push(frame("TCP", APP, PEER), now).is_none());
-        assert!(queue.push(frame("TCP", PEER, APP), now).is_none());
+        assert!(queue.push(frame(Transport::Tcp, APP, PEER), now).is_none());
+        assert!(queue.push(frame(Transport::Tcp, PEER, APP), now).is_none());
         let mut out = Vec::new();
         queue.release(now, false, &mut out);
 
@@ -366,13 +333,7 @@ mod tests {
         let mut queue = HoldQueue::new(&filter(&source), now);
 
         assert!(matches!(
-            queue.push(frame("ICMP", APP, PEER), now),
-            Some(Released::Filtered)
-        ));
-        let mut truncated = frame("TCP", APP, PEER);
-        truncated.source_port = 0;
-        assert!(matches!(
-            queue.push(truncated, now),
+            queue.push(frame(Transport::Tcp, "10.0.0.2:0", PEER), now),
             Some(Released::Filtered)
         ));
         assert_eq!(queue.len(), 0);
@@ -384,7 +345,7 @@ mod tests {
         source.set(Some(Vec::new()));
         let start = Instant::now();
         let mut queue = HoldQueue::new(&filter(&source), start);
-        queue.push(frame("TCP", APP, PEER), start);
+        queue.push(frame(Transport::Tcp, APP, PEER), start);
 
         let mut out = Vec::new();
         queue.release(start + Duration::from_millis(100), false, &mut out);
@@ -404,8 +365,8 @@ mod tests {
         source.set(Some(vec![tcp(APP, PEER)]));
         let start = Instant::now();
         let mut queue = HoldQueue::new(&filter(&source), start);
-        queue.push(frame("TCP", OTHER, PEER), start);
-        queue.push(frame("TCP", APP, PEER), start);
+        queue.push(frame(Transport::Tcp, OTHER, PEER), start);
+        queue.push(frame(Transport::Tcp, APP, PEER), start);
 
         let mut out = Vec::new();
         queue.release(start + Duration::from_secs(1), false, &mut out);
@@ -429,7 +390,7 @@ mod tests {
 
         source.set(Some(Vec::new()));
         let later = start + Duration::from_secs(1);
-        queue.push(frame("TCP", PEER, APP), later);
+        queue.push(frame(Transport::Tcp, PEER, APP), later);
         let mut out = Vec::new();
         queue.release(later, false, &mut out);
         assert_eq!(kept(&out), 1);
@@ -444,7 +405,7 @@ mod tests {
 
         source.set(None);
         let later = start + Duration::from_secs(1);
-        queue.push(frame("TCP", APP, PEER), later);
+        queue.push(frame(Transport::Tcp, APP, PEER), later);
         let mut out = Vec::new();
         queue.release(later, false, &mut out);
         assert_eq!(kept(&out), 1);
@@ -463,10 +424,13 @@ mod tests {
         ]));
         let now = Instant::now();
         let mut queue = HoldQueue::new(&filter(&source), now);
-        queue.push(frame("TCP", APP, PEER), now);
-        queue.push(frame("UDP", "[fe80::2]:5353", "[fe80::1]:5353"), now);
+        queue.push(frame(Transport::Tcp, APP, PEER), now);
+        queue.push(
+            frame(Transport::Udp, "[fe80::2]:5353", "[fe80::1]:5353"),
+            now,
+        );
         // Same ports, other transport.
-        queue.push(frame("UDP", APP, PEER), now);
+        queue.push(frame(Transport::Udp, APP, PEER), now);
 
         let mut out = Vec::new();
         queue.release(now, true, &mut out);
@@ -480,8 +444,8 @@ mod tests {
         source.set(Some(Vec::new()));
         let start = Instant::now();
         let mut queue = HoldQueue::new(&filter(&source), start);
-        queue.push(frame("TCP", APP, PEER), start);
-        queue.push(frame("TCP", OTHER, PEER), start);
+        queue.push(frame(Transport::Tcp, APP, PEER), start);
+        queue.push(frame(Transport::Tcp, OTHER, PEER), start);
 
         source.set(Some(vec![tcp(APP, PEER)]));
         let mut out = Vec::new();
@@ -497,9 +461,9 @@ mod tests {
         source.set(Some(Vec::new()));
         let start = Instant::now();
         let mut queue = HoldQueue::new(&filter(&source), start);
-        // Even tiny frames need room for endpoints, strings and queue metadata.
+        // Even tiny packets need room for their headers, endpoints and queue metadata.
         for _ in 0..12 {
-            queue.push(frame("TCP", OTHER, PEER), start);
+            queue.push(frame(Transport::Tcp, OTHER, PEER), start);
         }
 
         let mut out = Vec::new();

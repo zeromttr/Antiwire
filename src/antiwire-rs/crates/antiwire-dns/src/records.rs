@@ -20,8 +20,8 @@ use hickory_proto::rr::{Name, RData, RecordType};
 
 use crate::dns_name::is_at_or_below;
 use crate::error::{DnsError, Result};
-use crate::settings::{dns_config_from_settings, DnsProtocol};
-use crate::upstream::{build_upstream_dns, UpstreamDns};
+use crate::settings::{DnsProtocol, dns_config_from_settings};
+use crate::upstream::{UpstreamDns, build_upstream_dns};
 
 /// Time allowed for each query.
 const QUERY_BUDGET: Duration = Duration::from_secs(5);
@@ -468,8 +468,8 @@ fn bare(name: &Name) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_proto::rr::rdata::{A, MX, TXT};
     use hickory_proto::rr::Record;
+    use hickory_proto::rr::rdata::{A, MX, TXT};
 
     #[test]
     fn plans_host_domain_mail_dkim_and_reverse_questions_once() {
@@ -495,9 +495,10 @@ mod tests {
             .filter(|query| query.name == "example.com" && query.record_type == RecordType::A)
             .count();
         assert_eq!(a_questions, 1);
-        assert!(apex
-            .iter()
-            .all(|query| query.purpose != RecordPurpose::Reverse));
+        assert!(
+            apex.iter()
+                .all(|query| query.purpose != RecordPurpose::Reverse)
+        );
     }
 
     #[test]
@@ -641,10 +642,12 @@ mod tests {
         }
         println!("via {} for {}", lookup.upstream, lookup.domain);
         assert_eq!(lookup.domain, "iana.org");
-        assert!(lookup
-            .sets
-            .iter()
-            .any(|set| set.record_type == "NS" && !set.answers.is_empty()));
+        assert!(
+            lookup
+                .sets
+                .iter()
+                .any(|set| set.record_type == "NS" && !set.answers.is_empty())
+        );
     }
 
     #[test]

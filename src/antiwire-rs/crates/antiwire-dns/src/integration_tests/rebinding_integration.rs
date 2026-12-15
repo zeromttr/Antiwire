@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::support::{
-    allow_policy, build_query, forward, positive_cache_entry, stub_config_with_upstream,
-    wait_until, MockUpstream, MockUpstreamConfig,
+    MockUpstream, MockUpstreamConfig, allow_policy, build_query, forward, positive_cache_entry,
+    stub_config_with_upstream, wait_until,
 };
 use crate::query_engine::EngineServices;
 use crate::service::testing::respond_locally;

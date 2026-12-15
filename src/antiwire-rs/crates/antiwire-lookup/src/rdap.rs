@@ -1,8 +1,8 @@
 //! RDAP domain documents (RFC 9083).
 
-use serde_json::Value;
+use serde::{Deserialize, de::IgnoredAny};
 use time::format_description::well_known::Rfc3339;
-use time::{Date, Month, OffsetDateTime};
+use time::{Date, OffsetDateTime};
 
 use crate::error::Error;
 use crate::record::{DsRecord, NameserverAddresses, Registration, Source};
@@ -12,108 +12,298 @@ pub(crate) fn domain_url(base: &str, domain: &str) -> String {
     format!("{}/domain/{domain}", base.trim_end_matches('/'))
 }
 
-/// Builds a [`Registration`] from one RDAP domain object read from `url`.
-pub(crate) fn parse_rdap(body: &str, queried: &str, url: &str) -> Result<Registration, Error> {
-    let value: Value = serde_json::from_str(body).map_err(|_| Error::Malformed)?;
-    if error_code(&value) == Some(404) {
-        return Err(Error::NotFound(queried.to_owned()));
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Document {
+    error_code: Option<ErrorCode>,
+    ldh_name: String,
+    handle: Option<String>,
+    unicode_name: Option<String>,
+    port43: Option<String>,
+    links: Vec<Link>,
+    status: Vec<String>,
+    entities: Vec<Entity>,
+    events: Vec<Event>,
+    nameservers: Vec<Server>,
+    redacted: Vec<IgnoredAny>,
+    #[serde(rename = "secureDNS")]
+    secure_dns: Security,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Link {
+    rel: String,
+    href: String,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Event {
+    event_action: String,
+    event_date: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Server {
+    ldh_name: String,
+    ip_addresses: Addresses,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Addresses {
+    v4: Vec<String>,
+    v6: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Security {
+    delegation_signed: Option<bool>,
+    ds_data: Vec<DsData>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct DsData {
+    key_tag: Option<u64>,
+    algorithm: Option<u64>,
+    digest_type: Option<u64>,
+    digest: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Entity {
+    roles: Vec<String>,
+    entities: Vec<Entity>,
+    public_ids: Vec<PublicId>,
+    links: Vec<Link>,
+    vcard_array: Option<(IgnoredAny, Vec<Property>)>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PublicId {
+    #[serde(rename = "type")]
+    kind: String,
+    identifier: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct Parameters {
+    cc: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ErrorCode {
+    Number(u64),
+    Text(String),
+}
+
+// A multi-valued jCard extension may have more than four elements.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Property {
+    Entry(CardEntry),
+    Extension(IgnoredAny),
+}
+
+type CardEntry = (String, Parameters, IgnoredAny, CardValue);
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CardValue {
+    Text(String),
+    Parts(Vec<CardPart>),
+    Other(IgnoredAny),
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CardPart {
+    Text(String),
+    Other(IgnoredAny),
+}
+impl CardPart {
+    fn text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Other(_) => None,
+        }
     }
-    if value.get("errorCode").is_some() {
+}
+
+fn clean(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+fn server_names(servers: Vec<Server>) -> (Vec<String>, Vec<NameserverAddresses>) {
+    let mut nameservers = Vec::new();
+    let mut nameserver_addresses = Vec::new();
+    for server in servers {
+        let name = server.ldh_name.trim_end_matches('.').to_ascii_lowercase();
+        if name.is_empty() {
+            continue;
+        }
+        let ips = server.ip_addresses;
+        let addresses: Vec<_> = ips
+            .v4
+            .iter()
+            .chain(&ips.v6)
+            .filter_map(|ip| clean(ip))
+            .collect();
+        if !addresses.is_empty() {
+            nameserver_addresses.push(NameserverAddresses {
+                name: name.clone(),
+                addresses,
+            });
+        }
+        nameservers.push(name);
+    }
+    (nameservers, nameserver_addresses)
+}
+
+fn read_document(body: &str, queried: &str) -> Result<(Document, String), Error> {
+    let value: Document = serde_json::from_str(body).map_err(|_| Error::Malformed)?;
+    if let Some(code) = &value.error_code {
+        let missing = match code {
+            ErrorCode::Number(n) => *n == 404,
+            ErrorCode::Text(text) => text.parse::<u64>() == Ok(404),
+        };
+        return Err(if missing {
+            Error::NotFound(queried.to_owned())
+        } else {
+            Error::Malformed
+        });
+    }
+    let domain = value.ldh_name.trim_end_matches('.').to_ascii_lowercase();
+    if domain.is_empty() {
         return Err(Error::Malformed);
     }
-    let domain = value
-        .get("ldhName")
-        .and_then(Value::as_str)
-        .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
-        .filter(|name| !name.is_empty())
-        .ok_or(Error::Malformed)?;
+    Ok((value, domain))
+}
 
-    let entities = value
-        .get("entities")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
+/// Reads the registration and its optional registrar referral together.
+pub(crate) fn parse_rdap(
+    body: &str,
+    queried: &str,
+    url: &str,
+) -> Result<(Registration, Option<String>), Error> {
+    let (value, domain) = read_document(body, queried)?;
+    let referral = registrar_link(&value.links);
+    let entities = &value.entities;
     let registrar = first_role(entities, "registrar");
     let registrant = first_role(entities, "registrant");
     let abuse = registrar
-        .and_then(|entity| entity.get("entities")?.as_array())
-        .and_then(|nested| nested.iter().find(|entity| has_role(entity, "abuse")))
+        .and_then(|entity| {
+            entity
+                .entities
+                .iter()
+                .find(|nested| has_role(nested, "abuse"))
+        })
         .or_else(|| first_role(entities, "abuse"));
 
     let registrant_name = registrant.and_then(|entity| vcard_text(entity, "fn"));
     let registrant_organization = registrant.and_then(|entity| vcard_text(entity, "org"));
     let registrant_address = registrant.and_then(vcard_address);
-    let redacted = value
-        .get("redacted")
-        .and_then(Value::as_array)
-        .is_some_and(|items| !items.is_empty())
-        || registrant.is_some_and(entity_has_redactions);
+    let redacted = !value.redacted.is_empty() || registrant.is_some_and(entity_has_redactions);
 
-    Ok(Registration {
-        domain,
-        queried: queried.to_owned(),
-        source: Source::Rdap,
-        registrar: registrar
-            .and_then(|entity| vcard_text(entity, "fn").or_else(|| vcard_text(entity, "org"))),
-        registrar_id: registrar.and_then(registrar_id),
-        statuses: strings(value.get("status"))
-            .into_iter()
-            .map(|status| status.to_ascii_lowercase())
-            .collect(),
-        nameservers: nameservers(&value),
-        registered_at: event_time(&value, "registration"),
-        expires_at: event_time(&value, "expiration"),
-        updated_at: event_time(&value, "last changed"),
-        registrant_name: published(registrant_name),
-        registrant_organization: published(registrant_organization),
-        redacted,
-        dnssec: value
-            .pointer("/secureDNS/delegationSigned")
-            .and_then(Value::as_bool),
-        ds_records: ds_records(&value),
-        nameserver_addresses: nameserver_addresses(&value),
-        handle: text_field(&value, "handle"),
-        unicode_name: text_field(&value, "unicodeName")
-            .map(|name| name.trim_end_matches('.').to_owned())
-            .filter(|name| !name.eq_ignore_ascii_case(value["ldhName"].as_str().unwrap_or(""))),
-        registrar_url: registrar.and_then(|entity| {
-            link(entity, "about")
-                .or_else(|| vcard_text(entity, "url"))
-                .and_then(|url| web_url(&url))
-        }),
-        registrar_country: registrar.and_then(vcard_address).and_then(|a| a.country),
-        whois_server: text_field(&value, "port43"),
-        abuse_email: published(abuse.and_then(|entity| vcard_text(entity, "email"))),
-        abuse_phone: published(abuse.and_then(|entity| vcard_text(entity, "tel")))
-            .map(|tel| tel.trim_start_matches("tel:").to_owned()),
-        abuse_url: abuse
-            .and_then(|entity| vcard_text(entity, "contact-uri"))
-            .and_then(|url| web_url(&url)),
-        registrant_country: registrant_address.as_ref().and_then(|a| a.country.clone()),
-        registrant_region: registrant_address.and_then(|a| a.region),
-        registrant_contact_url: registrant
-            .and_then(|entity| vcard_text(entity, "contact-uri"))
-            .and_then(|url| web_url(&url)),
-        registrar_expires_at: event_time(&value, "registrar expiration"),
-        transferred_at: event_time(&value, "transfer"),
-        database_updated_at: event_time(&value, "last update of RDAP database"),
-        registry_source: Some(url.to_owned()),
-        registrar_source: None,
-    })
+    let (nameservers, nameserver_addresses) = server_names(value.nameservers);
+    let event_time = |action: &str| {
+        value
+            .events
+            .iter()
+            .find(|event| event.event_action.eq_ignore_ascii_case(action))
+            .and_then(|event| parse_time(&event.event_date))
+    };
+    Ok((
+        Registration {
+            domain,
+            queried: queried.to_owned(),
+            source: Source::Rdap,
+            registrar: registrar
+                .and_then(|entity| vcard_text(entity, "fn").or_else(|| vcard_text(entity, "org"))),
+            registrar_id: registrar.and_then(registrar_id),
+            statuses: value
+                .status
+                .iter()
+                .filter_map(|s| clean(s))
+                .map(|status| status.to_ascii_lowercase())
+                .collect(),
+            nameservers,
+            registered_at: event_time("registration"),
+            expires_at: event_time("expiration"),
+            updated_at: event_time("last changed"),
+            registrant_name: published(registrant_name),
+            registrant_organization: published(registrant_organization),
+            redacted,
+            dnssec: value.secure_dns.delegation_signed,
+            ds_records: value
+                .secure_dns
+                .ds_data
+                .into_iter()
+                .filter_map(|item| {
+                    Some(DsRecord {
+                        key_tag: u32::try_from(item.key_tag?).ok()?,
+                        algorithm: u8::try_from(item.algorithm?).ok()?,
+                        digest_type: u8::try_from(item.digest_type?).ok()?,
+                        digest: item.digest?.trim().to_ascii_uppercase(),
+                    })
+                })
+                .collect(),
+            nameserver_addresses,
+            handle: value.handle.as_deref().and_then(clean),
+            unicode_name: value
+                .unicode_name
+                .as_deref()
+                .and_then(clean)
+                .map(|name| name.trim_end_matches('.').to_owned())
+                .filter(|name| !name.eq_ignore_ascii_case(&value.ldh_name)),
+            registrar_url: registrar.and_then(|entity| {
+                link(entity, "about")
+                    .or_else(|| vcard_text(entity, "url"))
+                    .and_then(|url| web_url(&url))
+            }),
+            registrar_country: registrar.and_then(vcard_address).and_then(|a| a.country),
+            whois_server: value.port43.as_deref().and_then(clean),
+            abuse_email: published(abuse.and_then(|entity| vcard_text(entity, "email"))),
+            abuse_phone: published(abuse.and_then(|entity| vcard_text(entity, "tel")))
+                .map(|tel| tel.trim_start_matches("tel:").to_owned()),
+            abuse_url: abuse
+                .and_then(|entity| vcard_text(entity, "contact-uri"))
+                .and_then(|url| web_url(&url)),
+            registrant_country: registrant_address.as_ref().and_then(|a| a.country.clone()),
+            registrant_region: registrant_address.and_then(|a| a.region),
+            registrant_contact_url: registrant
+                .and_then(|entity| vcard_text(entity, "contact-uri"))
+                .and_then(|url| web_url(&url)),
+            registrar_expires_at: event_time("registrar expiration"),
+            transferred_at: event_time("transfer"),
+            database_updated_at: event_time("last update of RDAP database"),
+            registry_source: Some(url.to_owned()),
+            registrar_source: None,
+        },
+        referral,
+    ))
 }
 
 /// The registrar's own RDAP record for this domain, linked from the registry's.
 ///
 /// Thin registries publish it as a `related` link; only an HTTPS URL for a
 /// domain object is followed.
-pub(crate) fn registrar_link(body: &str) -> Option<String> {
-    let value: Value = serde_json::from_str(body).ok()?;
-    let links = value.get("links")?.as_array()?;
+fn registrar_link(links: &[Link]) -> Option<String> {
     links.iter().find_map(|item| {
-        let rel = item.get("rel")?.as_str()?;
-        let href = item.get("href")?.as_str()?.trim();
+        let rel = &item.rel;
+        let href = item.href.trim();
         let rdap_type = item
-            .get("type")
-            .and_then(Value::as_str)
+            .kind
+            .as_deref()
             .is_none_or(|kind| kind.contains("rdap") || kind.contains("json"));
         (rel.eq_ignore_ascii_case("related")
             && rdap_type
@@ -123,55 +313,12 @@ pub(crate) fn registrar_link(body: &str) -> Option<String> {
     })
 }
 
-/// The registry record stays authoritative for dates, statuses and
-/// delegation. The registrar's record adds what a thin registry leaves out.
-pub(crate) fn merge_registrar(registry: Registration, registrar: Registration) -> Registration {
-    Registration {
-        registrant_name: registrar.registrant_name.or(registry.registrant_name),
-        registrant_organization: registrar
-            .registrant_organization
-            .or(registry.registrant_organization),
-        registrant_country: registrar.registrant_country.or(registry.registrant_country),
-        registrant_region: registrar.registrant_region.or(registry.registrant_region),
-        registrant_contact_url: registrar
-            .registrant_contact_url
-            .or(registry.registrant_contact_url),
-        redacted: registrar.redacted || registry.redacted,
-        registrar_url: registry.registrar_url.or(registrar.registrar_url),
-        registrar_country: registrar.registrar_country.or(registry.registrar_country),
-        whois_server: registrar.whois_server.or(registry.whois_server),
-        abuse_email: registry.abuse_email.or(registrar.abuse_email),
-        abuse_phone: registry.abuse_phone.or(registrar.abuse_phone),
-        abuse_url: registrar.abuse_url.or(registry.abuse_url),
-        registrar_expires_at: registrar
-            .registrar_expires_at
-            .or(registry.registrar_expires_at),
-        transferred_at: registry.transferred_at.or(registrar.transferred_at),
-        registrar_source: registrar.registry_source,
-        ..registry
-    }
-}
-
-fn error_code(value: &Value) -> Option<u64> {
-    match value.get("errorCode")? {
-        Value::Number(number) => number.as_u64(),
-        Value::String(text) => text.parse().ok(),
-        _ => None,
-    }
-}
-
-fn text_field(value: &Value, key: &str) -> Option<String> {
-    let text = value.get(key)?.as_str()?.trim();
-    (!text.is_empty()).then(|| text.to_owned())
-}
-
-fn link(entity: &Value, rel: &str) -> Option<String> {
-    entity.get("links")?.as_array()?.iter().find_map(|item| {
-        let found = item.get("rel")?.as_str()?.eq_ignore_ascii_case(rel);
-        found
-            .then(|| item.get("href")?.as_str().map(str::to_owned))
-            .flatten()
-    })
+fn link(entity: &Entity, rel: &str) -> Option<String> {
+    entity
+        .links
+        .iter()
+        .find(|item| item.rel.eq_ignore_ascii_case(rel))
+        .map(|item| item.href.clone())
 }
 
 /// A web address a person can open; anything but `http`/`https` is dropped.
@@ -188,130 +335,37 @@ pub(crate) fn web_url(text: &str) -> Option<String> {
     (!url.contains(char::is_whitespace)).then_some(url)
 }
 
-fn nameservers(value: &Value) -> Vec<String> {
-    value
-        .get("nameservers")
-        .and_then(Value::as_array)
-        .map(|servers| {
-            servers
-                .iter()
-                .filter_map(|server| {
-                    server
-                        .get("ldhName")
-                        .and_then(Value::as_str)
-                        .map(|name| name.trim_end_matches('.').to_ascii_lowercase())
-                })
-                .filter(|name| !name.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn nameserver_addresses(value: &Value) -> Vec<NameserverAddresses> {
-    let Some(servers) = value.get("nameservers").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    servers
-        .iter()
-        .filter_map(|server| {
-            let name = server
-                .get("ldhName")?
-                .as_str()?
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            let ips = server.get("ipAddresses")?;
-            let addresses: Vec<String> = strings(ips.get("v4"))
-                .into_iter()
-                .chain(strings(ips.get("v6")))
-                .collect();
-            (!name.is_empty() && !addresses.is_empty())
-                .then_some(NameserverAddresses { name, addresses })
-        })
-        .collect()
-}
-
-fn ds_records(value: &Value) -> Vec<DsRecord> {
-    let Some(items) = value.pointer("/secureDNS/dsData").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|item| {
-            let number = |key: &str| item.get(key).and_then(Value::as_u64);
-            let digest = item.get("digest")?.as_str()?.trim().to_ascii_uppercase();
-            Some(DsRecord {
-                key_tag: u32::try_from(number("keyTag")?).ok()?,
-                algorithm: u8::try_from(number("algorithm")?).ok()?,
-                digest_type: u8::try_from(number("digestType")?).ok()?,
-                digest,
-            })
-        })
-        .collect()
-}
-
-fn event_time(value: &Value, action: &str) -> Option<OffsetDateTime> {
-    let events = value.get("events")?.as_array()?;
-    let stamp = events.iter().find_map(|event| {
-        let found = event
-            .get("eventAction")?
-            .as_str()?
-            .eq_ignore_ascii_case(action);
-        found.then(|| event.get("eventDate")?.as_str()).flatten()
-    })?;
-    parse_time(stamp)
-}
-
-fn first_role<'a>(entities: &'a [Value], role: &str) -> Option<&'a Value> {
+fn first_role<'a>(entities: &'a [Entity], role: &str) -> Option<&'a Entity> {
     entities
         .iter()
+        .chain(entities.iter().flat_map(|entity| &entity.entities))
         .find(|entity| has_role(entity, role))
-        .or_else(|| {
-            entities.iter().find_map(|entity| {
-                let nested = entity.get("entities")?.as_array()?;
-                nested.iter().find(|entity| has_role(entity, role))
-            })
+}
+fn has_role(entity: &Entity, role: &str) -> bool {
+    entity.roles.iter().any(|r| r.eq_ignore_ascii_case(role))
+}
+fn registrar_id(entity: &Entity) -> Option<String> {
+    entity
+        .public_ids
+        .iter()
+        .find(|id| id.kind.eq_ignore_ascii_case("IANA Registrar ID"))
+        .and_then(|id| id.identifier.clone())
+}
+fn vcard_entries(entity: &Entity) -> impl Iterator<Item = &CardEntry> {
+    entity
+        .vcard_array
+        .iter()
+        .flat_map(|(_, entries)| entries)
+        .filter_map(|property| match property {
+            Property::Entry(entry) => Some(entry),
+            Property::Extension(_) => None,
         })
 }
 
-fn has_role(entity: &Value, role: &str) -> bool {
-    entity
-        .get("roles")
-        .and_then(Value::as_array)
-        .is_some_and(|roles| {
-            roles.iter().any(|item| {
-                item.as_str()
-                    .is_some_and(|text| text.eq_ignore_ascii_case(role))
-            })
-        })
-}
-
-fn registrar_id(entity: &Value) -> Option<String> {
-    let ids = entity.get("publicIds")?.as_array()?;
-    ids.iter().find_map(|id| {
-        let kind = id.get("type")?.as_str()?;
-        kind.eq_ignore_ascii_case("IANA Registrar ID")
-            .then(|| id.get("identifier")?.as_str().map(str::to_owned))
-            .flatten()
-    })
-}
-
-fn vcard_entries(entity: &Value) -> &[Value] {
-    entity
-        .get("vcardArray")
-        .and_then(|card| card.get(1))
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice)
-}
-
-fn vcard_text(entity: &Value, key: &str) -> Option<String> {
-    vcard_entries(entity).iter().find_map(|entry| {
-        let fields = entry.as_array()?;
-        let name = fields.first()?.as_str()?;
-        if !name.eq_ignore_ascii_case(key) {
-            return None;
-        }
-        let text = fields.get(3)?.as_str()?.trim();
-        (!text.is_empty()).then(|| text.to_owned())
+fn vcard_text(entity: &Entity, key: &str) -> Option<String> {
+    vcard_entries(entity).find_map(|(name, _, _, value)| match value {
+        CardValue::Text(text) if name.eq_ignore_ascii_case(key) => clean(text),
+        _ => None,
     })
 }
 
@@ -322,29 +376,15 @@ struct Address {
     region: Option<String>,
 }
 
-fn vcard_address(entity: &Value) -> Option<Address> {
-    let fields = vcard_entries(entity).iter().find_map(|entry| {
-        let fields = entry.as_array()?;
-        fields
-            .first()?
-            .as_str()?
-            .eq_ignore_ascii_case("adr")
-            .then_some(fields)
-    })?;
-    let code = fields
-        .get(1)
-        .and_then(|params| params.get("cc"))
-        .and_then(Value::as_str)
-        .map(|code| code.trim().to_ascii_uppercase());
-    let parts = fields.get(3).and_then(Value::as_array);
-    let part = |index: usize| {
-        published(
-            parts
-                .and_then(|parts| parts.get(index))
-                .and_then(Value::as_str)
-                .map(|text| text.trim().to_owned())
-                .filter(|text| !text.is_empty()),
-        )
+fn vcard_address(entity: &Entity) -> Option<Address> {
+    let (_, params, _, value) =
+        vcard_entries(entity).find(|(name, ..)| name.eq_ignore_ascii_case("adr"))?;
+    let code = params.cc.as_ref().map(|s| s.trim().to_ascii_uppercase());
+    let part = |index: usize| match value {
+        CardValue::Parts(parts) => {
+            published(parts.get(index).and_then(CardPart::text).and_then(clean))
+        }
+        _ => None,
     };
     let address = Address {
         country: published(code.filter(|code| !code.is_empty())).or_else(|| part(6)),
@@ -354,32 +394,12 @@ fn vcard_address(entity: &Value) -> Option<Address> {
 }
 
 /// True when any vCard value on the entity is marked as withheld.
-fn entity_has_redactions(entity: &Value) -> bool {
-    vcard_entries(entity).iter().any(|entry| {
-        entry
-            .as_array()
-            .and_then(|fields| fields.get(3))
-            .is_some_and(|value| match value {
-                Value::String(text) => is_redacted(Some(text)),
-                Value::Array(parts) => parts.iter().any(|part| is_redacted(part.as_str())),
-                _ => false,
-            })
+fn entity_has_redactions(entity: &Entity) -> bool {
+    vcard_entries(entity).any(|(_, _, _, value)| match value {
+        CardValue::Text(text) => is_redacted(Some(text)),
+        CardValue::Parts(parts) => parts.iter().any(|part| is_redacted(part.text())),
+        CardValue::Other(_) => false,
     })
-}
-
-fn strings(value: Option<&Value>) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// True for the placeholders registries publish in place of withheld data.
@@ -421,14 +441,11 @@ pub(crate) fn parse_time(text: &str) -> Option<OffsetDateTime> {
         }
     }
     let date_only = text.get(..10)?;
-    let mut parts = date_only.split('-');
-    let year: i32 = parts.next()?.parse().ok()?;
-    let month = Month::try_from(parts.next()?.parse::<u8>().ok()?).ok()?;
-    let day: u8 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    let date = Date::from_calendar_date(year, month, day).ok()?;
+    let date = Date::parse(
+        date_only,
+        time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .ok()?;
     Some(date.midnight().assume_utc())
 }
 
@@ -511,7 +528,7 @@ mod tests {
 
     #[test]
     fn reads_the_registry_record() {
-        let record = parse_rdap(SAMPLE, "www.example.com", URL).unwrap();
+        let (record, _) = parse_rdap(SAMPLE, "www.example.com", URL).unwrap();
         assert_eq!(record.domain, "example.com");
         assert_eq!(record.queried, "www.example.com");
         assert_eq!(record.source, Source::Rdap);
@@ -539,7 +556,7 @@ mod tests {
 
     #[test]
     fn reads_the_registry_extras() {
-        let record = parse_rdap(SAMPLE, "example.com", URL).unwrap();
+        let (record, referral) = parse_rdap(SAMPLE, "example.com", URL).unwrap();
         assert_eq!(record.handle.as_deref(), Some("2336799_DOMAIN_COM-VRSN"));
         assert_eq!(record.registrar_url.as_deref(), Some("http://www.iana.org"));
         assert_eq!(record.abuse_email.as_deref(), Some("abuse@iana.org"));
@@ -571,23 +588,23 @@ mod tests {
         );
         assert_eq!(record.registry_source.as_deref(), Some(URL));
         assert_eq!(
-            registrar_link(SAMPLE).as_deref(),
+            referral.as_deref(),
             Some("https://rdap.registrar.example/rdap/domain/EXAMPLE.COM")
         );
     }
 
     #[test]
     fn the_registrar_record_adds_registrant_details_but_never_personal_contacts() {
-        let registry = parse_rdap(SAMPLE, "example.com", URL).unwrap();
+        let (registry, _) = parse_rdap(SAMPLE, "example.com", URL).unwrap();
         let registrar_url = "https://rdap.registrar.example/rdap/domain/EXAMPLE.COM";
-        let registrar = parse_rdap(REGISTRAR, "example.com", registrar_url).unwrap();
+        let (registrar, _) = parse_rdap(REGISTRAR, "example.com", registrar_url).unwrap();
         assert_eq!(
             registrar.registrant_name, None,
             "a redacted name is dropped"
         );
         assert!(registrar.redacted);
 
-        let merged = merge_registrar(registry, registrar);
+        let merged = registry.merge_registrar(registrar);
         assert_eq!(
             merged.registrant_organization.as_deref(),
             Some("Example Org LLC")
@@ -626,9 +643,10 @@ mod tests {
         let other = r#"{"links": [{"rel": "related", "href": "https://rdap.example/entity/1"}]}"#;
         let html = r#"{"links": [{"rel": "related", "type": "text/html",
             "href": "https://rdap.example/domain/a.com"}]}"#;
-        assert_eq!(registrar_link(plain), None);
-        assert_eq!(registrar_link(other), None);
-        assert_eq!(registrar_link(html), None);
+        for body in [plain, other, html] {
+            let document: Document = serde_json::from_str(body).unwrap();
+            assert_eq!(registrar_link(&document.links), None);
+        }
     }
 
     #[test]
@@ -639,6 +657,15 @@ mod tests {
         );
         assert_eq!(web_url("javascript:alert(1)"), None);
         assert_eq!(web_url("mailto:a@example.com"), None);
+    }
+
+    #[test]
+    fn extra_card_values_do_not_discard_the_registration() {
+        let body = r#"{"ldhName":"example.com","entities":[{"roles":["registrant"],
+        "vcardArray":["vcard",[["categories",{},"text","a","b"],["fn",{},"text","Example"]]]}]}"#;
+        let (record, link) = parse_rdap(body, "example.com", URL).unwrap();
+        assert_eq!(record.registrant_name.as_deref(), Some("Example"));
+        assert!(link.is_none());
     }
 
     #[test]

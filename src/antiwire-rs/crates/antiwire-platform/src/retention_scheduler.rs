@@ -9,7 +9,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
 
-use crate::retention::{purge_connection_logs, RetentionPolicy};
+use crate::retention::{RetentionPolicy, purge_connection_logs};
 
 /// Runs `work` on the blocking pool: SQLite calls must not hold a runtime
 /// worker. `None` when the blocking task panicked or was cancelled.

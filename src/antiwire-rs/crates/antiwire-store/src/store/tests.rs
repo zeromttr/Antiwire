@@ -1,8 +1,8 @@
 use super::*;
 use crate::models::{
-    activity_bucket_start, format_timestamp, Application, ConnectionDomainUpgrade,
-    ConnectionLogAttribution, ConnectionLogQuery, DnsBypass, DnsCacheEntry, DomainDecision,
-    FirewallRule, NetworkDevice, NetworkDeviceWatch, NewAlert, NewConnectionLog,
+    Application, ConnectionDomainUpgrade, ConnectionLogAttribution, ConnectionLogQuery, DnsBypass,
+    DnsCacheEntry, DomainDecision, FirewallRule, NetworkDevice, NetworkDeviceWatch, NewAlert,
+    NewConnectionLog, activity_bucket_start, format_timestamp,
 };
 use antiwire_policy::RuleTargetKind;
 use antiwire_secrets::SecretBytes;
@@ -1131,10 +1131,12 @@ fn domain_decision_upsert_preserves_first_seen() {
     let first = datetime!(2026-04-01 09:00:00 UTC);
     let later = datetime!(2026-04-02 10:00:00 UTC);
 
-    assert!(store
-        .get_domain_decision("ads.example.com")
-        .expect("get missing")
-        .is_none());
+    assert!(
+        store
+            .get_domain_decision("ads.example.com")
+            .expect("get missing")
+            .is_none()
+    );
 
     let decision = DomainDecision {
         domain: "ADS.Example.com".to_owned(),
@@ -1787,10 +1789,12 @@ fn connection_log_query_filters_by_country_code() {
         .expect("us filter");
 
     assert_eq!(us_only.total_count, 2);
-    assert!(us_only
-        .logs
-        .iter()
-        .all(|log| log.country_code == "US" || log.country_code == "PR"));
+    assert!(
+        us_only
+            .logs
+            .iter()
+            .all(|log| log.country_code == "US" || log.country_code == "PR")
+    );
 
     let nl_only = store
         .query_connection_logs(&ConnectionLogQuery {
@@ -2951,10 +2955,11 @@ fn late_attribution_repoints_only_the_matching_connection() {
     by_conn.sort_unstable();
     assert_eq!(by_conn, vec![(5, 2, 1024, 4096), (6, 2, 512, 256)]);
     assert!(page.logs.iter().any(|log| log.dst_domain == "example.com"));
-    assert!(page
-        .logs
-        .iter()
-        .any(|log| log.blocklist_names == "hagezi_light"));
+    assert!(
+        page.logs
+            .iter()
+            .any(|log| log.blocklist_names == "hagezi_light")
+    );
 }
 
 #[test]
@@ -3086,10 +3091,12 @@ fn dns_front_cache_serves_repeated_misses_without_sqlite() {
 fn newly_recorded_answer_replaces_a_cached_miss_immediately() {
     let (_file, store) = temp_store();
     let observed = OffsetDateTime::now_utc();
-    assert!(store
-        .get_dns_cache("198.51.100.7")
-        .expect("lookup")
-        .is_none());
+    assert!(
+        store
+            .get_dns_cache("198.51.100.7")
+            .expect("lookup")
+            .is_none()
+    );
     store
         .upsert_dns_cache(&DnsCacheEntry {
             id: "198.51.100.7".to_owned(),
@@ -3423,19 +3430,23 @@ fn dns_writes_drive_one_retention_purge_then_gate_on_interval() {
     store
         .upsert_dns_cache_batch(std::slice::from_ref(&entry))
         .expect("batch");
-    assert!(store
-        .get_dns_cache_row("192.0.2.210")
-        .expect("row")
-        .is_none());
+    assert!(
+        store
+            .get_dns_cache_row("192.0.2.210")
+            .expect("row")
+            .is_none()
+    );
     // The next write finds the interval gate closed, so its expired row
     // persists until a later pass.
     store
         .upsert_dns_cache_batch(std::slice::from_ref(&entry))
         .expect("batch");
-    assert!(store
-        .get_dns_cache_row("192.0.2.210")
-        .expect("row")
-        .is_some());
+    assert!(
+        store
+            .get_dns_cache_row("192.0.2.210")
+            .expect("row")
+            .is_some()
+    );
 }
 
 #[test]
@@ -3639,12 +3650,16 @@ fn concurrent_dns_reads_and_writes_stay_coherent() {
 fn domain_sighting_is_reported_only_once() {
     let (_file, store) = temp_store();
     let now = datetime!(2026-08-10 12:00:00 UTC);
-    assert!(store
-        .record_domain_sighting("Example.COM", now)
-        .expect("first"));
-    assert!(!store
-        .record_domain_sighting("example.com", now)
-        .expect("second"));
+    assert!(
+        store
+            .record_domain_sighting("Example.COM", now)
+            .expect("first")
+    );
+    assert!(
+        !store
+            .record_domain_sighting("example.com", now)
+            .expect("second")
+    );
     assert!(!store.record_domain_sighting("  ", now).expect("blank"));
 }
 

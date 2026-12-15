@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use antiwire_http::{read_text_limited, HttpClient};
+use antiwire_http::{HttpClient, read_text_limited};
 use tokio::sync::Mutex;
 
 use crate::bootstrap::{self, Services};
 use crate::error::Error;
 use crate::name::query_names;
-use crate::rdap::{self, domain_url, merge_registrar, registrar_link};
+use crate::rdap::{self, domain_url};
 use crate::record::Registration;
 use crate::whois::lookup_whois;
 
@@ -149,10 +149,10 @@ impl Lookup {
             match self.fetch_rdap(&url).await {
                 Ok(body) => match rdap::parse_rdap(&body, queried, &url) {
                     Err(Error::NotFound(_)) => {}
-                    Ok(record) if follow_registrar => {
-                        return Ok(self.with_registrar(record, &body).await)
+                    Ok((record, Some(link))) if follow_registrar => {
+                        return Ok(self.with_registrar(record, &link).await);
                     }
-                    Ok(record) => return Ok(record),
+                    Ok((record, _)) => return Ok(record),
                     Err(error) => return Err(error),
                 },
                 Err(Error::NotFound(_)) => {}
@@ -164,19 +164,16 @@ impl Lookup {
 
     /// Merges the registrar's RDAP record when the registry links one and it
     /// describes the same domain.
-    async fn with_registrar(&self, registry: Registration, registry_body: &str) -> Registration {
-        let Some(url) = registrar_link(registry_body) else {
-            return registry;
-        };
-        if registry.registry_source.as_deref() == Some(url.as_str()) {
+    async fn with_registrar(&self, registry: Registration, url: &str) -> Registration {
+        if registry.registry_source.as_deref() == Some(url) {
             return registry;
         }
-        let Ok(body) = self.fetch_rdap(&url).await else {
+        let Ok(body) = self.fetch_rdap(url).await else {
             return registry;
         };
-        match rdap::parse_rdap(&body, &registry.queried, &url) {
-            Ok(registrar) if registrar.domain.eq_ignore_ascii_case(&registry.domain) => {
-                merge_registrar(registry, registrar)
+        match rdap::parse_rdap(&body, &registry.queried, url) {
+            Ok((registrar, _)) if registrar.domain.eq_ignore_ascii_case(&registry.domain) => {
+                registry.merge_registrar(registrar)
             }
             _ => registry,
         }

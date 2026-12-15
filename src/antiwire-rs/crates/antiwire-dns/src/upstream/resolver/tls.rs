@@ -33,9 +33,15 @@ use tracing::debug;
 
 use crate::{DnsError, Result};
 
-/// TLS client settings for every encrypted upstream connection.
-pub(super) fn upstream_tls_config() -> Result<TlsConfig> {
-    tls_config_trusting(with_compiled_in_roots(os_trust_store()))
+/// TLS client settings for every encrypted upstream connection. Without an
+/// encrypted upstream nothing is ever verified, so no trust store is read.
+pub(super) fn upstream_tls_config(encrypted: bool) -> Result<TlsConfig> {
+    let roots = if encrypted {
+        with_compiled_in_roots(os_trust_store())
+    } else {
+        RootCertStore::empty()
+    };
+    tls_config_trusting(roots)
 }
 
 /// `roots`, plus every Mozilla root compiled into the daemon.
@@ -85,7 +91,8 @@ mod tests {
 
     #[test]
     fn the_settings_build_on_this_host() {
-        upstream_tls_config().expect("upstream TLS settings");
+        upstream_tls_config(true).expect("upstream TLS settings");
+        upstream_tls_config(false).expect("plain upstream settings");
     }
 
     /// A host whose OS store holds no usable root still verifies against the

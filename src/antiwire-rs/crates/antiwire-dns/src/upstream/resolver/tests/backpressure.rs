@@ -2,7 +2,7 @@
 
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 
 use crate::upstream::{AdmissionClass, UpstreamAdmission};
@@ -136,10 +136,12 @@ async fn cold_start_publishes_readiness_before_waking_the_next_sender() {
     };
     let request = query(2, "queued.test.");
     let mut queued = std::pin::pin!(tier.send(&request, &turn, None));
-    assert!(queued
-        .as_mut()
-        .poll(&mut Context::from_waker(&waker))
-        .is_pending());
+    assert!(
+        queued
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
     server.answering.send(true).expect("release first reply");
     first.await.unwrap().expect("first answer");
     assert_eq!(handoff.still_opening.get(), Some(&false));

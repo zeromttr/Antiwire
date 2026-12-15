@@ -5,8 +5,8 @@ use netmetrics::Ownership;
 
 use super::PendingBlock;
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult, DnsQueryCorrelator};
-use crate::process_resolver::{is_synthetic_path, ResolvedIdentity};
-use crate::system_services::{is_dns_resolver, ResolverHost};
+use crate::process_resolver::{ResolvedIdentity, is_synthetic_path};
+use crate::system_services::{ResolverHost, is_dns_resolver};
 
 pub(super) fn attributed_requesting_pid(correlation: DnsCorrelationResult) -> Option<u32> {
     if correlation.ambiguous {

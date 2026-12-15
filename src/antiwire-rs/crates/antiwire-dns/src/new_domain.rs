@@ -17,11 +17,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use moka::sync::Cache;
 use moka::Expiry;
+use moka::sync::Cache;
 use parking_lot::Mutex;
 use time::OffsetDateTime;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{Semaphore, watch};
 use tracing::debug;
 
 use antiwire_tuning::DNS_GATE_UPSTREAM_RESERVE;
@@ -455,7 +455,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{days_ago, FixedSource};
+    use super::testing::{FixedSource, days_ago};
     use super::*;
 
     fn guard(days: u32, source: Arc<FixedSource>) -> NewDomainGuard {

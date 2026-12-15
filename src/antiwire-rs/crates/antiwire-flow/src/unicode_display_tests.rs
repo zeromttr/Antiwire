@@ -25,10 +25,11 @@ fn assert_neutralized(text: &str, raw_name: &str) {
 async fn wait_for_siem(path: &Path) -> String {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        if let Ok(contents) = std::fs::read_to_string(path) {
-            if contents.contains(r"\\u{202E}") && contents.contains(r"\\u{200B}") {
-                return contents;
-            }
+        if let Ok(contents) = std::fs::read_to_string(path)
+            && contents.contains(r"\\u{202E}")
+            && contents.contains(r"\\u{200B}")
+        {
+            return contents;
         }
         assert!(Instant::now() < deadline, "SIEM event was never written");
         tokio::time::sleep(Duration::from_millis(10)).await;

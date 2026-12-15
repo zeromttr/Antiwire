@@ -16,9 +16,10 @@
 //! hit path never clones the client message. Synthesis runs only on a match.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::LazyLock;
 
 use hickory_proto::op::{Edns, Message, Metadata, OpCode, Query, ResponseCode};
-use hickory_proto::rr::{rdata, Name, RData, Record, RecordType};
+use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
 use crate::dns_name::{is_at_or_below, labels_below};
 
@@ -32,7 +33,8 @@ const SUDN_NEGATIVE_TTL: u32 = 60;
 /// Reserved zones that must never reach a public upstream. `home.arpa` is a
 /// real locally-served zone, so its apex takes the empty-zone path and only
 /// names below it are NXDOMAIN.
-const RESERVED_NXDOMAIN_ZONES: &[&str] = &["invalid", "test", "home.arpa", "onion", "alt", "local"];
+const RESERVED_NXDOMAIN_ZONES: [&str; 6] =
+    ["invalid", "test", "home.arpa", "onion", "alt", "local"];
 
 /// Locally-served zones where every name, apex included, is NODATA.
 ///
@@ -40,7 +42,7 @@ const RESERVED_NXDOMAIN_ZONES: &[&str] = &["invalid", "test", "home.arpa", "onio
 /// a forwarder must not pass it upstream, where `_dns.resolver.arpa` would
 /// describe the upstream provider instead. Without Designated Resolvers to
 /// advertise, §4 asks for NODATA throughout the zone.
-const NODATA_ZONES: &[&str] = &["resolver.arpa"];
+const NODATA_ZONES: [&str; 1] = ["resolver.arpa"];
 
 /// The top-level labels every special-use name ends in. A name under none of
 /// them, almost every name asked about, is turned away by one look at its
@@ -67,7 +69,25 @@ const RESOLVER_ADDRESS_PTRS: [&str; 2] = ["1.0.0.127.in-addr.arpa", IPV6_LOOPBAC
 /// that server's reverse record, as `nslookup` does, then shows this instead
 /// of `localhost`. One label, so nothing can mistake it for a name to look up
 /// under a search domain.
-const RESOLVER_NAME: &[u8] = b"Antiwire Resolver";
+static RESOLVER_NAME: LazyLock<Name> = LazyLock::new(|| {
+    let mut name = Name::from_labels([b"Antiwire Resolver".as_slice()]).expect("one valid label");
+    name.set_fqdn(true);
+    name
+});
+
+/// The zone names a synthesized answer carries, built once.
+static LOCALHOST: LazyLock<Name> = LazyLock::new(|| fqdn("localhost"));
+static IPV4_LOOPBACK_ZONE: LazyLock<Name> = LazyLock::new(|| fqdn("127.in-addr.arpa"));
+static RESERVED_NXDOMAIN_ZONE_NAMES: LazyLock<[Name; 6]> =
+    LazyLock::new(|| RESERVED_NXDOMAIN_ZONES.map(fqdn));
+static NODATA_ZONE_NAMES: LazyLock<[Name; 1]> = LazyLock::new(|| NODATA_ZONES.map(fqdn));
+
+/// One of the constant zones above as a fully qualified name.
+fn fqdn(zone: &str) -> Name {
+    let mut name = Name::from_ascii(zone).expect("a valid constant zone");
+    name.set_fqdn(true);
+    name
+}
 
 /// How a special-use name should be answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +158,7 @@ pub(crate) fn classify_special_use_with(
     if is_reverse_loopback(domain) {
         return Some(SpecialUse::new(SpecialUseKind::ReverseLoopback));
     }
-    if nodata_zone(domain).is_some() {
+    if zone_index(domain, &NODATA_ZONES).is_some() {
         return Some(SpecialUse::new(SpecialUseKind::NoData));
     }
     if is_reserved_nxdomain(domain, answer_local_names) {
@@ -168,11 +188,10 @@ pub(crate) fn synthesize_special_use(
     let mut response = match kind {
         SpecialUseKind::Localhost => synthesize_localhost_response(metadata, question, edns, qtype),
         SpecialUseKind::ResolverAddress => {
-            synthesize_ptr_response(metadata, question, edns, qtype, resolver_name())
+            synthesize_ptr_response(metadata, question, edns, qtype, RESOLVER_NAME.clone())
         }
         SpecialUseKind::ReverseLoopback => {
-            let localhost = Name::from_ascii("localhost.").expect("valid name");
-            synthesize_ptr_response(metadata, question, edns, qtype, localhost)
+            synthesize_ptr_response(metadata, question, edns, qtype, LOCALHOST.clone())
         }
         SpecialUseKind::NxDomain => synthesize_nxdomain_response(metadata, question, edns),
         SpecialUseKind::EmptyZoneApex | SpecialUseKind::NoData => {
@@ -189,32 +208,27 @@ pub(crate) fn synthesize_special_use(
 }
 
 fn negative_soa_zone(name: &Name, kind: SpecialUseKind) -> Name {
+    let in_zone = |zones: &[&str], names: &[Name]| {
+        zone_index(name.to_utf8().trim_end_matches('.'), zones)
+            .and_then(|index| names.get(index))
+            .cloned()
+    };
     let zone = match kind {
-        SpecialUseKind::Localhost => name_from_str("localhost"),
+        SpecialUseKind::Localhost => Some(LOCALHOST.clone()),
         SpecialUseKind::ResolverAddress | SpecialUseKind::ReverseLoopback => {
             if is_at_or_below(name.to_utf8().trim_end_matches('.'), "ip6.arpa") {
                 Some(name.clone())
             } else {
-                name_from_str("127.in-addr.arpa")
+                Some(IPV4_LOOPBACK_ZONE.clone())
             }
         }
         SpecialUseKind::EmptyZoneApex => Some(name.clone()),
-        SpecialUseKind::NoData => {
-            nodata_zone(name.to_utf8().trim_end_matches('.')).and_then(name_from_str)
-        }
+        SpecialUseKind::NoData => in_zone(&NODATA_ZONES, &*NODATA_ZONE_NAMES),
         SpecialUseKind::NxDomain => {
-            reserved_nxdomain_zone(name.to_utf8().trim_end_matches('.')).and_then(name_from_str)
+            in_zone(&RESERVED_NXDOMAIN_ZONES, &*RESERVED_NXDOMAIN_ZONE_NAMES)
         }
     };
     zone.unwrap_or_else(Name::root)
-}
-
-fn name_from_str(domain: &str) -> Option<Name> {
-    let domain = domain.trim_end_matches('.');
-    if domain.is_empty() {
-        return None;
-    }
-    Name::from_ascii(format!("{domain}.")).ok()
 }
 
 /// [`classify_special_use_with`] with `.local` answered locally, the default.
@@ -278,25 +292,18 @@ fn is_reverse_loopback(domain: &str) -> bool {
     labels.len() == 3 && labels.iter().all(|label| label.parse::<u8>().is_ok())
 }
 
-fn is_reserved_nxdomain(domain: &str, answer_local_names: bool) -> bool {
-    reserved_nxdomain_zone(domain).is_some_and(|zone| answer_local_names || zone != "local")
-}
-
 /// RFC 6761 `invalid` and `test`, RFC 8375 `home.arpa`, RFC 7686 `onion` (MUST
 /// NOT be forwarded), RFC 9476 `alt`, RFC 6762 `local` (mDNS only; a unicast
 /// resolver can never answer it).
-fn reserved_nxdomain_zone(domain: &str) -> Option<&'static str> {
-    RESERVED_NXDOMAIN_ZONES
-        .iter()
-        .copied()
-        .find(|zone| is_at_or_below(domain, zone))
+fn is_reserved_nxdomain(domain: &str, answer_local_names: bool) -> bool {
+    zone_index(domain, &RESERVED_NXDOMAIN_ZONES)
+        .and_then(|index| RESERVED_NXDOMAIN_ZONES.get(index))
+        .is_some_and(|zone| answer_local_names || *zone != "local")
 }
 
-fn nodata_zone(domain: &str) -> Option<&'static str> {
-    NODATA_ZONES
-        .iter()
-        .copied()
-        .find(|zone| is_at_or_below(domain, zone))
+/// Which of `zones` `domain` is at or below.
+fn zone_index(domain: &str, zones: &[&str]) -> Option<usize> {
+    zones.iter().position(|zone| is_at_or_below(domain, zone))
 }
 
 /// RFC 6303 §4 and RFC 7793 reverse zones a recursive resolver serves itself.
@@ -460,13 +467,6 @@ fn synthesize_localhost_response(
     response
 }
 
-/// [`RESOLVER_NAME`] as a fully qualified name.
-fn resolver_name() -> Name {
-    let mut name = Name::from_labels([RESOLVER_NAME]).expect("one valid label");
-    name.set_fqdn(true);
-    name
-}
-
 /// Answers a PTR query for a loopback address with `target`, and any other
 /// type with NODATA.
 fn synthesize_ptr_response(
@@ -507,7 +507,7 @@ mod tests {
     fn every_special_use_zone_is_under_a_listed_tld() {
         let zones = RESERVED_NXDOMAIN_ZONES
             .iter()
-            .chain(NODATA_ZONES)
+            .chain(&NODATA_ZONES)
             .chain(&RESOLVER_ADDRESS_PTRS)
             .chain(&["localhost", "in-addr.arpa", "ip6.arpa", IPV6_LOOPBACK_PTR]);
         for zone in zones {
@@ -978,10 +978,11 @@ mod tests {
         let resp = match_special_use_domain(&nodata, "localhost", RecordType::TXT).expect("match");
         assert_eq!(resp.metadata.response_code, ResponseCode::NoError);
         assert_eq!(resp.answers, []);
-        assert!(resp
-            .authorities
-            .iter()
-            .any(|record| record.record_type() == RecordType::SOA));
+        assert!(
+            resp.authorities
+                .iter()
+                .any(|record| record.record_type() == RecordType::SOA)
+        );
 
         // A positive answer must not pretend to be a negative.
         let positive = make_query("localhost.", RecordType::A);

@@ -478,10 +478,12 @@ mod tests {
             ..DaemonSetting::default()
         };
         let policy = AiPolicySnapshot::from_settings(&settings, 1);
-        assert!(policy
-            .categories
-            .iter()
-            .all(|category| category.threshold_percent == 60));
+        assert!(
+            policy
+                .categories
+                .iter()
+                .all(|category| category.threshold_percent == 60)
+        );
         let evaluation = AiEvaluation::evaluate(&CategoryScores::new([0.0; 8]), &policy);
         assert_eq!(evaluation.outcome, AiOutcome::Allow);
     }

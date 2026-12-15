@@ -1,14 +1,14 @@
 use std::net::IpAddr;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use antiwire_events::{
     Alert, AlertKind, AlertPublisher, Severity, TrafficEvent, TrafficEventKind, TrafficStreamingHub,
 };
 use antiwire_geo::GeoIpLookup;
 use antiwire_platform::SiemExporter;
-use antiwire_policy::{DomainBlockSource, RuleEngine, Verdict, FIREWALL_RULE_LABEL};
+use antiwire_policy::{DomainBlockSource, FIREWALL_RULE_LABEL, RuleEngine, Verdict};
 use antiwire_store::NewConnectionLog;
 use antiwire_tuning::{FLOW_FLUSH_INTERVAL, SEEN_DOMAINS_CAP};
 use arc_swap::ArcSwap;
@@ -144,7 +144,10 @@ pub struct FlowProcessor {
 }
 
 impl FlowProcessor {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is a distinct collaborator of the processor"
+    )]
     pub fn with_correlator(
         app_resolver: Arc<AppIdResolver>,
         geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
@@ -302,16 +305,15 @@ impl FlowProcessor {
             }
         };
 
-        if log.country_code.is_empty() || log.isp.is_empty() {
-            if let Some(geo) = &self.geo {
-                if let Ok(result) = geo.load().lookup(key.remote_addr) {
-                    if log.country_code.is_empty() {
-                        log.country_code = result.country_code;
-                    }
-                    if log.isp.is_empty() {
-                        log.isp = result.isp;
-                    }
-                }
+        if (log.country_code.is_empty() || log.isp.is_empty())
+            && let Some(geo) = &self.geo
+            && let Ok(result) = geo.load().lookup(key.remote_addr)
+        {
+            if log.country_code.is_empty() {
+                log.country_code = result.country_code;
+            }
+            if log.isp.is_empty() {
+                log.isp = result.isp;
             }
         }
 

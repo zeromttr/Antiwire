@@ -4,6 +4,7 @@ pub(crate) mod ai;
 pub(crate) mod ai_support;
 mod answers;
 mod block;
+mod bounded_worker;
 mod dns_name;
 mod domain_key;
 mod ede;
@@ -14,7 +15,6 @@ mod listener;
 mod messages;
 mod network_watch;
 mod new_domain;
-mod owner_worker;
 mod policy_adapter;
 mod port53_divert;
 mod port_mapper;
@@ -46,18 +46,18 @@ mod test_support;
 
 pub use ai::decision::canonical_ai_key;
 pub use ai_support::{advanced_decision, apply_verdict_change, refreshed_decision};
-pub use block::forget_cached_answers;
 pub use block::DnsBlockSink;
 pub use block::DnsHintSink;
+pub use block::forget_cached_answers;
 pub use error::DnsError;
 pub(crate) use error::Result;
 pub use lifecycle::{
-    apply_dns_settings_change, attach_dns_hint_sink, bootstrap_dns_interceptor,
-    shutdown_dns_interceptor, DnsDependencies, DnsInterceptorSlot,
+    DnsDependencies, DnsInterceptorSlot, apply_dns_settings_change, attach_dns_hint_sink,
+    bootstrap_dns_interceptor, shutdown_dns_interceptor,
 };
-pub use new_domain::{is_supported_new_domain_max_age, RegistrationDates, NEW_DOMAIN_MAX_AGE_DAYS};
+pub use new_domain::{NEW_DOMAIN_MAX_AGE_DAYS, RegistrationDates, is_supported_new_domain_max_age};
 pub use records::{
-    find_domain, lookup_records, RecordAnswer, RecordLookup, RecordPurpose, RecordSet,
+    RecordAnswer, RecordLookup, RecordPurpose, RecordSet, find_domain, lookup_records,
 };
 pub use settings::{check_upstream_settings, is_known_dns_protocol};
 
@@ -111,7 +111,7 @@ pub const fn windivert_supported() -> bool {
     netmetrics::windivert::is_supported()
 }
 
-pub use upstream::{doh_block_targets, DOH_PORT};
+pub use upstream::{DOH_PORT, doh_block_targets};
 
 #[cfg(test)]
 pub(crate) use block::BlockResponseMode;

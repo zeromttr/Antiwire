@@ -1,7 +1,7 @@
 //! Controls the platform service that runs the daemon.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::UpdateError;
 
@@ -71,6 +71,50 @@ const SERVICE_NAME: &str = "AntiwireDaemon";
 /// How often the service state is polled while waiting for a transition.
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Polls `ready` every [`POLL_INTERVAL`] until it yields a value.
+///
+/// # Errors
+///
+/// What `ready` returns, or `timed_out()` once `deadline` has passed.
+fn poll_until<T>(
+    deadline: Instant,
+    mut ready: impl FnMut() -> Result<Option<T>, UpdateError>,
+    timed_out: impl FnOnce() -> UpdateError,
+) -> Result<T, UpdateError> {
+    loop {
+        if let Some(value) = ready()? {
+            return Ok(value);
+        }
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        std::thread::sleep(POLL_INTERVAL);
+    }
+}
+
+/// Waits out `settle`, then checks that `process` is still the one running.
+/// A service manager restarts a crashed daemon as a new process, so health is
+/// the same process still running after the settle window.
+///
+/// # Errors
+///
+/// What `running_now` returns, or [`UpdateError::Unhealthy`] when another
+/// process, or none, is running.
+fn confirm_settled<P: PartialEq>(
+    settle: Duration,
+    process: P,
+    running_now: impl FnOnce() -> Result<Option<P>, UpdateError>,
+) -> Result<(), UpdateError> {
+    std::thread::sleep(settle);
+    if running_now()? == Some(process) {
+        Ok(())
+    } else {
+        Err(UpdateError::Unhealthy(
+            "the daemon stopped or restarted during the settle window".to_owned(),
+        ))
+    }
+}
+
 #[cfg(windows)]
 impl DaemonService for WindowsDaemonService {
     fn stop(&self, timeout: Duration) -> Result<(), UpdateError> {
@@ -95,31 +139,27 @@ impl DaemonService for WindowsDaemonService {
                 .map_err(|error| service_error("stop the service", &error))?;
         }
 
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let state = service
-                .query_status()
-                .map_err(|error| service_error("read the service status", &error))?
-                .current_state;
-            if state == ServiceState::Stopped {
-                break;
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err(UpdateError::Service(format!(
+        let deadline = Instant::now() + timeout;
+        poll_until(
+            deadline,
+            || {
+                let status = service
+                    .query_status()
+                    .map_err(|error| service_error("read the service status", &error))?;
+                Ok((status.current_state == ServiceState::Stopped).then_some(()))
+            },
+            || {
+                UpdateError::Service(format!(
                     "the service did not stop within {} seconds",
                     timeout.as_secs()
-                )));
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
+                ))
+            },
+        )?;
 
         // The service reports stopped a moment before its process is gone. The
         // revert of host state runs after that, so wait for the process itself.
         match process_id {
-            Some(pid) => wait_for_process_exit(
-                pid,
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            ),
+            Some(pid) => wait_for_process_exit(pid, deadline),
             None => Ok(()),
         }
     }
@@ -161,39 +201,25 @@ impl DaemonService for WindowsDaemonService {
             UpdateError::Unhealthy(format!("the service did not start: {error}"))
         })?;
 
-        let deadline = std::time::Instant::now() + start_timeout;
-        let pid = loop {
+        let running = || {
             let status = service
                 .query_status()
                 .map_err(|error| service_error("read the service status", &error))?;
             match status.current_state {
-                ServiceState::Running => break status.process_id,
-                ServiceState::Stopped => {
-                    return Err(UpdateError::Unhealthy(
-                        "the service stopped right after it started".to_owned(),
-                    ));
-                }
-                _ => {}
+                ServiceState::Running => Ok(Some(status.process_id)),
+                ServiceState::Stopped => Err(UpdateError::Unhealthy(
+                    "the service stopped right after it started".to_owned(),
+                )),
+                _ => Ok(None),
             }
-            if std::time::Instant::now() >= deadline {
-                return Err(UpdateError::Unhealthy(format!(
-                    "the service did not report running within {} seconds",
-                    start_timeout.as_secs()
-                )));
-            }
-            std::thread::sleep(POLL_INTERVAL);
         };
-
-        std::thread::sleep(settle);
-        let status = service
-            .query_status()
-            .map_err(|error| service_error("read the service status", &error))?;
-        if status.current_state != ServiceState::Running || status.process_id != pid {
-            return Err(UpdateError::Unhealthy(
-                "the service stopped or restarted during the settle window".to_owned(),
-            ));
-        }
-        Ok(())
+        let pid = poll_until(Instant::now() + start_timeout, running, || {
+            UpdateError::Unhealthy(format!(
+                "the service did not report running within {} seconds",
+                start_timeout.as_secs()
+            ))
+        })?;
+        confirm_settled(settle, pid, running)
     }
 }
 
@@ -267,20 +293,19 @@ fn service_error(action: &str, error: &windows_service::Error) -> UpdateError {
     UpdateError::Service(format!("could not {action}: {error}"))
 }
 
-/// Waits until the process `pid` exits, or `timeout` passes.
+/// Waits until the process `pid` exits, or `deadline` passes.
 ///
 /// # Errors
 ///
-/// [`UpdateError::Service`] when the process is still running after `timeout`.
+/// [`UpdateError::Service`] when the process is still running at `deadline`.
 ///
-/// A process that cannot be opened, for lack of access say, is not taken
-/// for gone: the open is retried until `timeout`. See
-/// [`antiwire_platform::process_wait::wait_for_exit`].
-#[cfg(windows)]
-fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), UpdateError> {
-    use antiwire_platform::process_wait::{wait_for_exit, ProcessWait};
+/// A process that cannot be opened or signaled, for lack of access say, is
+/// not taken for gone. See [`antiwire_platform::process_wait::wait_for_exit`].
+#[cfg(any(windows, target_os = "macos"))]
+fn wait_for_process_exit(pid: u32, deadline: Instant) -> Result<(), UpdateError> {
+    use antiwire_platform::process_wait::{ProcessWait, wait_for_exit};
 
-    match wait_for_exit(pid, Some(std::time::Instant::now() + timeout)) {
+    match wait_for_exit(pid, Some(deadline)) {
         ProcessWait::Exited => Ok(()),
         ProcessWait::TimedOut => Err(UpdateError::Service(format!(
             "process {pid} did not exit within the stop timeout"
@@ -288,13 +313,12 @@ fn wait_for_process_exit(pid: u32, timeout: Duration) -> Result<(), UpdateError>
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
     /// The Remote Procedure Call service runs on every Windows machine, and
     /// any account can read its status.
-    #[cfg(windows)]
     fn rpc_service(
         access: windows_service::service::ServiceAccess,
     ) -> windows_service::service::Service {
@@ -306,7 +330,6 @@ mod tests {
             .expect("open RpcSs")
     }
 
-    #[cfg(windows)]
     #[test]
     fn reads_the_process_of_a_running_service() {
         let service = rpc_service(windows_service::service::ServiceAccess::QUERY_STATUS);
@@ -315,7 +338,6 @@ mod tests {
         assert_eq!(service_process_id(&service).expect("process id"), reported);
     }
 
-    #[cfg(windows)]
     #[test]
     fn a_handle_without_status_access_is_refused() {
         let service = rpc_service(windows_service::service::ServiceAccess::QUERY_CONFIG);

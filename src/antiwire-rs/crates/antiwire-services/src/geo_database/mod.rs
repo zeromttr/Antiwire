@@ -22,8 +22,7 @@ use crate::context::ServiceContext;
 use crate::settings_feed::SettingsFeed;
 use crate::sync_runner::{FailurePolicy, SyncOutcome, SyncRunner, Trigger};
 
-use source::CITY_GZ_FILENAME;
-pub use source::{GeoDatabaseSource, JsDelivrGeoSource};
+use source::{CITY_GZ_FILENAME, GeoSource};
 
 const CITY_MMDB_FILENAME: &str = "GeoLite2-City.mmdb";
 /// A decompressed download waiting to be opened. `GeoIpLookup` only opens
@@ -41,7 +40,7 @@ struct Inner {
     alerts: AlertPublisher,
     data_paths: DataPaths,
     geo: Arc<ArcSwap<GeoIpLookup>>,
-    source: Arc<dyn GeoDatabaseSource>,
+    source: GeoSource,
     syncs: SyncRunner,
     tasks: BackgroundTasks,
     /// Orders installing a loaded database against disabling enrichment. A
@@ -56,14 +55,13 @@ impl GeoDatabaseService {
     /// are enriched from.
     #[must_use]
     pub fn new(context: &ServiceContext, geo: Arc<ArcSwap<GeoIpLookup>>) -> Self {
-        Self::with_source(context, geo, Arc::new(JsDelivrGeoSource::new()))
+        Self::with_source(context, geo, GeoSource::js_delivr())
     }
 
-    #[must_use]
-    pub fn with_source(
+    fn with_source(
         context: &ServiceContext,
         geo: Arc<ArcSwap<GeoIpLookup>>,
-        source: Arc<dyn GeoDatabaseSource>,
+        source: GeoSource,
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -77,8 +75,7 @@ impl GeoDatabaseService {
                         kind: AlertKind::GeoIpSyncFailed,
                         title: "GeoIP Database Update Failed",
                         summary: "Failed to update the GeoIP database",
-                        backoff_base_minutes: antiwire_tuning::GEOIP_SYNC_BACKOFF_BASE_MINUTES,
-                        backoff_cap_minutes: antiwire_tuning::GEOIP_SYNC_BACKOFF_CAP_MINUTES,
+                        backoff: antiwire_tuning::SYNC_BACKOFF,
                     },
                     context.alerts.clone(),
                     context.shutdown.clone(),
@@ -302,9 +299,9 @@ fn refresh_due(path: &Path, loaded: bool, settings: &DaemonSetting, now: OffsetD
 }
 
 fn remove_intermediate(path: &Path) {
-    if let Err(error) = std::fs::remove_file(path) {
-        if error.kind() != std::io::ErrorKind::NotFound {
-            warn!(path = ?path, %error, "failed to remove intermediate geoip file");
-        }
+    if let Err(error) = std::fs::remove_file(path)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(path = ?path, %error, "failed to remove intermediate geoip file");
     }
 }

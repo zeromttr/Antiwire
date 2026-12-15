@@ -1,6 +1,6 @@
 //! Redirects are checked hop by hop, like the request that started them.
 
-use antiwire_http::{header, Destinations, HttpClient, HttpError, Method, StatusCode};
+use antiwire_http::{Destinations, HttpClient, HttpError, Method, StatusCode, header};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Answers every connection with a redirect to `location`.

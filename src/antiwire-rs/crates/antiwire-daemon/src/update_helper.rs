@@ -13,22 +13,14 @@
 
 use std::path::Path;
 
-use antiwire_update::launcher::{APPLY_FLAG, RECOVER_FLAG};
+#[cfg(any(windows, target_os = "macos"))]
+use antiwire_update::apply as installer;
+#[cfg(target_os = "linux")]
+use antiwire_update::{package_apply as installer, package_install::SystemPackageInstaller};
 use anyhow::Result;
 
 /// Log file the helper appends to, in the data directory.
 pub const LOG_FILE: &str = "update.log";
-
-/// Whether this process was started as the helper. Logging is set up before
-/// the command line is parsed, so the helper's log must be chosen from the raw
-/// arguments.
-///
-/// Reads them as `OsString`s: `std::env::args` panics on an argument that is
-/// not valid Unicode, before the crash log could say why.
-#[must_use]
-pub fn is_helper_invocation() -> bool {
-    std::env::args_os().any(|arg| arg == APPLY_FLAG || arg == RECOVER_FLAG)
-}
 
 /// Runs the swap that the client requested. Refuses to run while another helper
 /// holds the lock.
@@ -37,62 +29,21 @@ pub fn is_helper_invocation() -> bool {
 ///
 /// When the helper is not in a versioned tree, another helper is running, or
 /// the swap fails (after any rollback).
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub fn run_apply(data_dir: &Path, version: &str, request_id: &str) -> Result<()> {
     let version = parse_version(version)?;
+    #[cfg(any(windows, target_os = "macos"))]
     let paths = update_paths(data_dir)?;
+    #[cfg(target_os = "linux")]
+    let paths = antiwire_update::UpdatePaths::for_package(data_dir);
     with_helper_lock(IfBusy::Fail, || {
         tracing::info!(%version, "apply helper started");
-        antiwire_update::apply::apply(
+        installer::apply(
             &paths,
             &version,
             request_id,
             &RecoveryService::new(data_dir),
-        )?;
-        Ok(())
-    })
-}
-
-/// Installs the package the client requested. Refuses to run while another
-/// helper holds the lock.
-///
-/// # Errors
-///
-/// When another helper is running or the install fails (after any rollback).
-#[cfg(target_os = "linux")]
-pub fn run_apply(data_dir: &Path, version: &str, request_id: &str) -> Result<()> {
-    use antiwire_update::package_install::SystemPackageInstaller;
-
-    let version = parse_version(version)?;
-    let paths = antiwire_update::UpdatePaths::for_package(data_dir);
-    with_helper_lock(IfBusy::Fail, || {
-        tracing::info!(%version, "package update helper started");
-        antiwire_update::package_apply::apply(
-            &paths,
-            &version,
-            request_id,
-            &RecoveryService::new(data_dir),
-            &SystemPackageInstaller,
-        )?;
-        Ok(())
-    })
-}
-
-/// Rolls back an interrupted package install. Does nothing while an apply
-/// holds the lock, because that apply owns the install.
-///
-/// # Errors
-///
-/// When the rollback fails.
-#[cfg(target_os = "linux")]
-pub fn run_recover(data_dir: &Path) -> Result<()> {
-    use antiwire_update::package_install::SystemPackageInstaller;
-
-    let paths = antiwire_update::UpdatePaths::for_package(data_dir);
-    with_helper_lock(IfBusy::Skip, || {
-        antiwire_update::package_apply::recover(
-            &paths,
-            &RecoveryService::new(data_dir),
+            #[cfg(target_os = "linux")]
             &SystemPackageInstaller,
         )?;
         Ok(())
@@ -105,11 +56,19 @@ pub fn run_recover(data_dir: &Path) -> Result<()> {
 /// # Errors
 ///
 /// When the helper is not in a versioned tree or the rollback fails.
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub fn run_recover(data_dir: &Path) -> Result<()> {
+    #[cfg(any(windows, target_os = "macos"))]
     let paths = update_paths(data_dir)?;
+    #[cfg(target_os = "linux")]
+    let paths = antiwire_update::UpdatePaths::for_package(data_dir);
     with_helper_lock(IfBusy::Skip, || {
-        antiwire_update::apply::recover(&paths, &RecoveryService::new(data_dir))?;
+        installer::recover(
+            &paths,
+            &RecoveryService::new(data_dir),
+            #[cfg(target_os = "linux")]
+            &SystemPackageInstaller,
+        )?;
         Ok(())
     })
 }

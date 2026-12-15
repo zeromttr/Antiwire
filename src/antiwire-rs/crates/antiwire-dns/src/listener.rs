@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use antiwire_policy::PolicyEngine;
 use antiwire_tuning::{
-    DNS_LISTENER_REBIND_INITIAL_DELAY, DNS_LISTENER_REBIND_MAX_DELAY, DNS_LISTENER_STABLE_UPTIME,
-    DNS_SERVER_SHUTDOWN_TIMEOUT, DNS_TCP_LISTEN_BACKLOG,
+    DNS_LISTENER_REBIND, DNS_LISTENER_STABLE_UPTIME, DNS_SERVER_SHUTDOWN_TIMEOUT,
+    DNS_TCP_LISTEN_BACKLOG,
 };
 use futures_util::future::{BoxFuture, FutureExt};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -119,18 +119,16 @@ struct BoundStack {
 }
 
 /// The transport a listener serves, and so the one a query arrived over.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[strum(serialize_all = "lowercase")]
 pub(crate) enum Transport {
     Udp,
     Tcp,
 }
 
 impl Transport {
-    pub(crate) const fn as_str(self) -> &'static str {
-        match self {
-            Self::Udp => "udp",
-            Self::Tcp => "tcp",
-        }
+    pub(crate) fn as_str(self) -> &'static str {
+        self.into()
     }
 
     fn bind(self, addr: SocketAddr) -> Result<BoundSocket> {
@@ -285,7 +283,7 @@ where
     F: Future<Output = Result<()>> + Send + 'static,
 {
     let transport = socket.transport();
-    let mut delay = DNS_LISTENER_REBIND_INITIAL_DELAY;
+    let mut delay = DNS_LISTENER_REBIND.base;
     loop {
         let started = Instant::now();
         let mut serving = JoinSet::new();
@@ -317,7 +315,7 @@ where
         );
 
         if started.elapsed() >= DNS_LISTENER_STABLE_UPTIME {
-            delay = DNS_LISTENER_REBIND_INITIAL_DELAY;
+            delay = DNS_LISTENER_REBIND.base;
         }
         let Some(rebound) = rebind_listener(transport, addr, &mut delay, &shutdown).await else {
             return Ok(());
@@ -352,7 +350,7 @@ async fn rebind_listener(
             () = tokio::time::sleep(*delay) => {}
         }
         let attempt = transport.bind(addr);
-        *delay = delay.saturating_mul(2).min(DNS_LISTENER_REBIND_MAX_DELAY);
+        *delay = DNS_LISTENER_REBIND.after(*delay);
         match attempt {
             Ok(socket) => return Some(socket),
             Err(error) => {
@@ -591,22 +589,36 @@ mod tests {
     }
 
     /// The server side closes first, so its end of the connection sits in
-    /// TIME_WAIT on the listening port when the listener is rebound.
+    /// `TIME_WAIT` on the listening port when the listener is rebound.
     #[cfg(not(windows))]
     #[tokio::test]
     async fn tcp_listener_rebinds_while_a_closed_connection_is_in_time_wait() {
         use tokio::io::AsyncReadExt;
 
-        let listener = bind_tcp_listener_at("127.0.0.1:0".parse().expect("addr")).expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
-        let (server_side, _) = listener.accept().await.expect("accept");
-        drop(server_side);
-        let mut byte = [0u8; 1];
-        assert_eq!(client.read(&mut byte).await.expect("eof"), 0);
-        drop(client);
-        drop(listener);
-        bind_tcp_listener_at(addr).expect("rebind with a connection in TIME_WAIT");
+        for attempt in 0..5 {
+            let listener =
+                bind_tcp_listener_at("127.0.0.1:0".parse().expect("addr")).expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let (server_side, _) = listener.accept().await.expect("accept");
+            drop(server_side);
+            let mut byte = [0u8; 1];
+            assert_eq!(client.read(&mut byte).await.expect("eof"), 0);
+            drop(client);
+            drop(listener);
+            match bind_tcp_listener_at(addr) {
+                Ok(_) => return,
+                Err(error)
+                    if attempt < 4
+                        && error.kind() == std::io::ErrorKind::AddrInUse
+                        && tokio::net::TcpStream::connect(addr).await.is_ok() =>
+                {
+                    // Another parallel test bound the same ephemeral port in the
+                    // window after `drop(listener)`. Retry on a fresh port.
+                }
+                Err(error) => panic!("rebind with a connection in TIME_WAIT: {error:?}"),
+            }
+        }
     }
 
     fn test_stub() -> Arc<QueryEngine<AllowAll>> {
@@ -853,13 +865,13 @@ mod tests {
         // An unbiased select picks either ready branch at random, so repeat.
         for _ in 0..32 {
             let shutdown = CancellationToken::new();
-            let mut delay = DNS_LISTENER_REBIND_INITIAL_DELAY;
+            let mut delay = DNS_LISTENER_REBIND.base;
             let mut rebind =
                 std::pin::pin!(rebind_listener(Transport::Udp, addr, &mut delay, &shutdown));
             // Start the backoff, then let it expire and request shutdown
             // before the rebind is polled again.
             assert!(rebind.as_mut().now_or_never().is_none());
-            tokio::time::advance(DNS_LISTENER_REBIND_INITIAL_DELAY * 2).await;
+            tokio::time::advance(DNS_LISTENER_REBIND.base * 2).await;
             shutdown.cancel();
             assert!(
                 rebind.await.is_none(),
