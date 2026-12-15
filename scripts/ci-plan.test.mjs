@@ -18,11 +18,19 @@ describe('ci-plan areas', () => {
     expect(result.bun || result.scripts || result.ebpf || result.firewLive).toBe(false);
   });
 
-  test('a daemon change runs the daemon only', () => {
+  test('a daemon source change runs the daemon only and skips cargo deny', () => {
     const result = planFor(['src/antiwire-rs/crates/antiwire-flow/src/lib.rs']);
     expect(suites(result)).toEqual(['antiwire-rs (ubuntu)', 'antiwire-rs (windows)']);
-    expect(result.denyRs).toEqual(['Cargo.toml']);
+    expect(result.deny).toBe(false);
+    expect(result.denyRs).toEqual([]);
     expect(result.firewLive).toBe(false);
+  });
+
+  test('a daemon manifest change runs cargo deny and the daemon suite', () => {
+    const result = planFor(['src/antiwire-rs/crates/antiwire-flow/Cargo.toml']);
+    expect(suites(result)).toEqual(['antiwire-rs (ubuntu)', 'antiwire-rs (windows)']);
+    expect(result.deny).toBe(true);
+    expect(result.denyRs).toEqual(['Cargo.toml']);
   });
 
   test('a netmet change also builds the daemon that depends on it', () => {
@@ -33,8 +41,11 @@ describe('ci-plan areas', () => {
       'netmet-rs (ubuntu)',
       'netmet-rs (windows)',
     ]);
-    expect(result.denyRs).toEqual(['Cargo.toml', 'packages/netmet-rs/Cargo.toml']);
+    expect(result.denyRs).toEqual([]);
     expect(result.ebpf).toBe(false);
+
+    const manifest = planFor(['src/antiwire-rs/packages/netmet-rs/Cargo.toml']);
+    expect(manifest.denyRs).toEqual(['Cargo.toml', 'packages/netmet-rs/Cargo.toml']);
   });
 
   test('only the Windows netmet leg also checks the ARM64 build without WinDivert', () => {
@@ -76,7 +87,10 @@ describe('ci-plan areas', () => {
     expect(suites(result)).toContain('firew-rs (ubuntu)');
     expect(suites(result)).toContain('antiwire-rs (ubuntu)');
     expect(result.firewLive).toBe(false);
-    expect(result.denyRs).toEqual(['Cargo.toml', 'packages/firew-rs/Cargo.toml']);
+    expect(result.denyRs).toEqual([]);
+
+    const manifest = planFor(['src/antiwire-rs/packages/firew-rs/Cargo.lock']);
+    expect(manifest.denyRs).toEqual(['Cargo.toml', 'packages/firew-rs/Cargo.toml']);
   });
 
   test('a change to what runs the elevated tests starts nothing outside an elevated run', () => {

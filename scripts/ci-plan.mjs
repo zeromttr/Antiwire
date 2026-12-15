@@ -90,6 +90,18 @@ const AREAS = {
     'scripts/repository.test.mjs',
     'scripts/ci-plan.test.mjs',
   ),
+  denyDaemon: any(
+    oneOf(`${RS}/Cargo.toml`, `${RS}/Cargo.lock`),
+    (file) => under(`${RS}/crates`)(file) && file.endsWith('/Cargo.toml'),
+  ),
+  denyNetmet: any(
+    oneOf(`${NETMET}/Cargo.toml`, `${NETMET}/Cargo.lock`),
+    (file) => under(`${NETMET}/crates`)(file) && file.endsWith('/Cargo.toml'),
+  ),
+  denyFirew: any(
+    oneOf(`${FIREW}/Cargo.toml`, `${FIREW}/Cargo.lock`),
+    (file) => under(`${FIREW}/crates`)(file) && file.endsWith('/Cargo.toml'),
+  ),
   denyRs: oneOf(`${RS}/deny.toml`),
 };
 
@@ -363,9 +375,9 @@ export function plan(areas, runners, { elevated: onlyElevated = false } = {}) {
       firewLive: linux && has('firew', 'elevated'),
     };
   }
-  if (has('daemon', 'netmet', 'firew', 'denyRs')) denyRs.push('Cargo.toml');
-  if (has('netmet', 'denyRs')) denyRs.push('packages/netmet-rs/Cargo.toml');
-  if (has('firew', 'denyRs')) denyRs.push('packages/firew-rs/Cargo.toml');
+  if (has('denyDaemon', 'denyNetmet', 'denyFirew', 'denyRs')) denyRs.push('Cargo.toml');
+  if (has('denyNetmet', 'denyRs')) denyRs.push('packages/netmet-rs/Cargo.toml');
+  if (has('denyFirew', 'denyRs')) denyRs.push('packages/firew-rs/Cargo.toml');
 
   return {
     matrix: { include },
