@@ -30,6 +30,8 @@ on:
       - ".bun-version"
       - ".github/workflows/ci.yml"
       - ".github/workflows/packages.yml"
+      - "!src/antiwire-rs/packages/*/docs/**"
+      - "!src/antiwire-rs/packages/*/.github/**"
       - "!**/*.md"
   pull_request:
     # Drafts skip CI (see the plan job `if`); marking a PR ready runs it.
@@ -42,6 +44,8 @@ on:
       - ".bun-version"
       - ".github/workflows/ci.yml"
       - ".github/workflows/packages.yml"
+      - "!src/antiwire-rs/packages/*/docs/**"
+      - "!src/antiwire-rs/packages/*/.github/**"
       - "!**/*.md"
   schedule:
     # These strings must match NIGHTLY and WEEKLY in scripts/ci-plan.mjs.
@@ -114,9 +118,15 @@ jobs:
 
       - name: Plan
         id: plan
-        run: node scripts/ci-plan.mjs
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$EVENT_ACTION" = "synchronize" ] && [ -n "$PR_BEFORE" ]; then
+            git fetch --no-tags --depth=1 origin "$PR_BEFORE" || true
+          fi
+          node scripts/ci-plan.mjs
         env:
           EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          PR_BEFORE: ${{ github.event.before }}
           SCHEDULE: ${{ github.event.schedule }}
           BEFORE: ${{ github.event.before }}
           OS: ${{ inputs.os }}
@@ -331,11 +341,10 @@ jobs:
 
   bun:
     name: client Bun
-    needs: [plan, deny]
+    needs: [plan]
     if: >-
       !cancelled() &&
-      needs.plan.outputs.bun == 'true' &&
-      (needs.deny.result == 'success' || needs.deny.result == 'skipped')
+      needs.plan.outputs.bun == 'true'
     timeout-minutes: 15
     runs-on: blacksmith-4vcpu-ubuntu-2404
     defaults:
@@ -393,11 +402,10 @@ jobs:
   # must match all of them (see release.yml).
   scripts:
     name: Version consistency and script tests
-    needs: [plan, deny]
+    needs: [plan]
     if: >-
       !cancelled() &&
-      needs.plan.outputs.scripts == 'true' &&
-      (needs.deny.result == 'success' || needs.deny.result == 'skipped')
+      needs.plan.outputs.scripts == 'true'
     timeout-minutes: 5
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
