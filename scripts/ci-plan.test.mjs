@@ -126,6 +126,21 @@ describe('ci-plan areas', () => {
     expect(result.matrix.include).toEqual([]);
   });
 
+  test('a change to a packaging script that has tests, or to their fixture, runs them', () => {
+    for (const path of [
+      'packaging/linux/preremove.sh',
+      'packaging/macos/install.sh',
+      'packaging/macos/uninstall.sh',
+      'installer.iss',
+      'scripts/shell-fixture.mjs',
+    ]) {
+      const result = planFor([path]);
+      expect(result.scripts).toBe(true);
+      expect(result.deny || result.bun).toBe(false);
+      expect(result.matrix.include).toEqual([]);
+    }
+  });
+
   test('an Electron main-process change runs Bun, not Rust', () => {
     const result = planFor(['src/antiwire-client/electron/main/index.ts']);
     expect(result.bun).toBe(true);

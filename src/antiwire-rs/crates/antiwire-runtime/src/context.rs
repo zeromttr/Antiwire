@@ -18,6 +18,7 @@ use antiwire_services::{
 };
 use antiwire_store::Store;
 use antiwire_update::launcher::DetachedLauncher;
+use antiwire_update::service::{HelperLock, no_helper};
 use antiwire_update::{Channel, UpdateService, UpdateSupport};
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
@@ -187,16 +188,17 @@ pub(crate) fn adopt_build_update_channel(store: &Store, running: &semver::Versio
 }
 
 /// Builds the updater. Only a service install on a release build with the
-/// versioned layout can install; everything else reports why it cannot. The
+/// versioned layout can install; everything else reports why it cannot. A
+/// service gives the lock its update helpers take as `helper_lock`. The
 /// update channel is read from the saved settings at each check, so a change
 /// applies to the next check without a restart.
 pub(crate) fn build_update_service(
     data_dir: &std::path::Path,
-    is_service: bool,
+    helper_lock: Option<HelperLock>,
     settings: SettingsFeed,
 ) -> Arc<UpdateService> {
     let support = match std::env::current_exe() {
-        Ok(daemon_exe) => UpdateSupport::detect(data_dir, &daemon_exe, is_service),
+        Ok(daemon_exe) => UpdateSupport::detect(data_dir, &daemon_exe, helper_lock.is_some()),
         Err(error) => {
             warn!(error = %error, "cannot locate the daemon executable; updates are unavailable");
             UpdateSupport::Unsupported {
@@ -208,6 +210,7 @@ pub(crate) fn build_update_service(
     UpdateService::with_channel(
         support,
         Arc::new(DetachedLauncher),
+        helper_lock.unwrap_or_else(no_helper),
         Arc::new(move || Channel::parse_or_stable(&settings.current().update_channel)),
     )
 }

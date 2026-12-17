@@ -59,6 +59,17 @@ pub(crate) struct Cli {
     #[arg(long, hide = true)]
     pub(crate) verify_stopped_dns: bool,
 
+    /// Ready the host for a manual install or uninstall, then exit: stop the
+    /// daemon and confirm DNS recovery. Hidden; the installers read the exit code.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[arg(long, hide = true)]
+    pub(crate) prepare_install: bool,
+
+    /// Let `--prepare-install` go on over an interrupted update. Hidden.
+    #[cfg(any(windows, target_os = "macos"))]
+    #[arg(long, hide = true, requires = "prepare_install")]
+    pub(crate) replace_interrupted_update: bool,
+
     /// Watch this pid and revert host state when it exits. Hidden reaper mode.
     #[arg(long, hide = true)]
     pub(crate) reap_parent: Option<u32>,

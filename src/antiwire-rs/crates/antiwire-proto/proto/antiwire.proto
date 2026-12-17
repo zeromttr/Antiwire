@@ -999,6 +999,13 @@ message UpdateStatus {
     // tarball, or a tree from before versioned installs), or no compiled-in feed.
     UPDATE_STATE_UNSUPPORTED = 5;
   }
+  // What an INSTALLING daemon is doing. A daemon that predates it sends UNSPECIFIED.
+  enum InstallStage {
+    INSTALL_STAGE_UNSPECIFIED = 0;
+    INSTALL_STAGE_DOWNLOADING = 1;
+    // Verifying, staging, or swapping.
+    INSTALL_STAGE_INSTALLING = 2;
+  }
   State state = 1;
   // Version of the running daemon. A client older than this asks to be reopened.
   string current_version = 2;
@@ -1014,6 +1021,10 @@ message UpdateStatus {
   int64 last_checked_at = 7;
   // Why the last check could not read the release feeds; empty when it could.
   string check_error = 8;
+  InstallStage install_stage = 9;
+  // Progress while DOWNLOADING, 0 otherwise. The total is from the signed manifest.
+  uint64 downloaded_bytes = 10;
+  uint64 total_bytes = 11;
 }
 
 message InstallUpdateRequest {

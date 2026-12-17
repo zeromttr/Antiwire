@@ -171,9 +171,10 @@ fn reaper_file_name() -> String {
 ///
 /// Nothing is done when it already is. Otherwise a new link is made beside
 /// it under a temporary name and renamed over it, so `reaper` is never
-/// missing. When the rename fails, for example because a running reaper
-/// still holds the old file on Windows, the old file is kept and the error
-/// returned.
+/// missing. An update replaces `daemon` at the same path, and the reaper of the
+/// daemon before it can still be exiting, which holds the old file on Windows,
+/// so the rename waits a moment for that. When it still fails, the old file is
+/// kept and the error returned.
 fn link_reaper(daemon: &Path, reaper: &Path) -> std::io::Result<()> {
     if is_same_file(daemon, reaper) {
         return Ok(());
@@ -183,7 +184,7 @@ fn link_reaper(daemon: &Path, reaper: &Path) -> std::io::Result<()> {
     // A leftover from an earlier run of this pid; the link below needs the name.
     let _ = std::fs::remove_file(&staged);
     std::fs::hard_link(daemon, &staged)?;
-    std::fs::rename(&staged, reaper).inspect_err(|_| {
+    antiwire_secrets::rename_retrying(&staged, reaper).inspect_err(|_| {
         let _ = std::fs::remove_file(&staged);
     })
 }
@@ -284,6 +285,29 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0, "no staged link is left behind");
+    }
+
+    /// An update moves the live daemon aside and a new one into its place.
+    #[test]
+    fn the_reaper_link_follows_a_daemon_swapped_at_the_same_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reaper = dir.path().join("antiwire-reaper.exe");
+        let daemon = daemon_build(dir.path(), "build 1");
+        link_reaper(&daemon, &reaper).expect("first link");
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let staged = dir.path().join("antiwire-daemon.exe.new");
+        let replaced = dir.path().join("antiwire-daemon.exe.old");
+        std::fs::write(&staged, "build 2").expect("stage");
+        std::fs::rename(&daemon, &replaced).expect("move aside");
+        std::fs::rename(&staged, &daemon).expect("move in");
+        link_reaper(&daemon, &reaper).expect("relink");
+        assert_eq!(std::fs::read_to_string(&reaper).expect("read"), "build 2");
+
+        // A rollback: the old file comes back with its old times.
+        std::fs::rename(&replaced, &daemon).expect("put back");
+        link_reaper(&daemon, &reaper).expect("relink to the old build");
+        assert_eq!(std::fs::read_to_string(&reaper).expect("read"), "build 1");
     }
 
     /// The regression this guards: a failure to replace the link was

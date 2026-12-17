@@ -170,13 +170,25 @@ describe('update status', () => {
     checkError: '',
   };
 
-  it('carries the channel and the last check', () => {
+  it('carries the channel, the last check and this client', () => {
     expect(updateStatusToDto(base, '0.3.0')).toMatchObject({
       state: 'up_to_date',
       channel: 'beta',
       lastCheckedAt: 1_700_000_000,
       checkError: '',
       clientVersion: '0.3.0',
+    });
+  });
+
+  it('carries the download progress, and none from a daemon that does not send it', () => {
+    const installStage = 'INSTALL_STAGE_DOWNLOADING';
+    expect(
+      updateStatusToDto({ ...base, installStage, downloadedBytes: 42, totalBytes: 100 }, '0.3.0'),
+    ).toMatchObject({ downloading: true, downloadedBytes: 42, totalBytes: 100 });
+    expect(updateStatusToDto(base, '0.3.0')).toMatchObject({
+      downloading: false,
+      downloadedBytes: 0,
+      totalBytes: 0,
     });
   });
 

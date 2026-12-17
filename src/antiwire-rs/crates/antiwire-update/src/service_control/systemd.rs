@@ -5,20 +5,23 @@
 //! paths. [`DaemonService::set_image`] is therefore refused. Stop, start, and
 //! the health check go through `systemctl`.
 
-use std::path::Path;
-use std::process::{Command, Output};
+use std::path::{Path, PathBuf};
+use std::process::Output;
 use std::time::{Duration, Instant};
 
-use super::{DaemonService, confirm_settled, poll_until};
-use crate::UpdateError;
-use antiwire_system_program::require_system_program;
+use super::{DaemonService, Proof, confirm_settled, poll_until};
+use crate::commands::{self, QUICK};
+use crate::{UpdateError, readiness};
+use antiwire_system_program::system_command;
 
 /// The unit in `packaging/linux/antiwire-daemon.service`.
-pub const UNIT: &str = "antiwire-daemon.service";
+const UNIT: &str = "antiwire-daemon.service";
 
 /// The daemon's systemd unit.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemdDaemonService;
+#[derive(Debug, Clone)]
+pub struct SystemdDaemonService {
+    data_dir: PathBuf,
+}
 
 /// The unit properties the swap reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,11 +61,19 @@ pub(crate) fn parse_show(output: &str) -> UnitStatus {
 }
 
 impl SystemdDaemonService {
-    fn status() -> Result<UnitStatus, UpdateError> {
-        let output = systemctl(&["show", UNIT, "--property=ActiveState,SubState,MainPID"])?;
-        if !output.status.success() {
-            return Err(command_error("read the daemon unit", &output));
+    /// The unit, for a daemon whose data directory is `data_dir`.
+    #[must_use]
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            data_dir: data_dir.to_path_buf(),
         }
+    }
+
+    fn status() -> Result<UnitStatus, UpdateError> {
+        let output = systemctl_ok(
+            "read the daemon unit",
+            &["show", UNIT, "--property=ActiveState,SubState,MainPID"],
+        )?;
         Ok(parse_show(&String::from_utf8_lossy(&output.stdout)))
     }
 }
@@ -70,10 +81,7 @@ impl SystemdDaemonService {
 impl DaemonService for SystemdDaemonService {
     fn stop(&self, timeout: Duration) -> Result<(), UpdateError> {
         let deadline = Instant::now() + timeout;
-        let output = systemctl(&["stop", "--no-block", UNIT])?;
-        if !output.status.success() {
-            return Err(command_error("stop the daemon unit", &output));
-        }
+        systemctl_ok("stop the daemon unit", &["stop", "--no-block", UNIT])?;
         poll_until(
             deadline,
             || Ok(Self::status()?.stopped().then_some(())),
@@ -92,47 +100,47 @@ impl DaemonService for SystemdDaemonService {
         )))
     }
 
-    /// Enables and starts the unit, then waits until the same process has run
-    /// for `settle`.
+    /// Enables and starts the unit, waits for its process to give `proof`, then
+    /// until the same process has run for `settle`.
     ///
     /// Enabling is part of starting because a package from before
     /// `preremove.sh` checked its argument disables the unit during an RPM
     /// upgrade. The package's post-install script may already have started the
     /// new daemon; `start` leaves a running unit alone.
-    fn start_healthy(&self, start_timeout: Duration, settle: Duration) -> Result<(), UpdateError> {
+    fn start_healthy(
+        &self,
+        proof: Proof,
+        start_timeout: Duration,
+        settle: Duration,
+    ) -> Result<(), UpdateError> {
+        // The daemon the post-install script started may have announced itself
+        // already; only another process's announcement is stale.
+        readiness::discard_stale(&self.data_dir, Self::status()?.running())?;
         // The package may have replaced the unit file.
-        let reload = systemctl(&["daemon-reload"])?;
-        if !reload.status.success() {
-            return Err(command_error("reload systemd", &reload));
-        }
-        let enable = systemctl(&["enable", UNIT])?;
-        if !enable.status.success() {
-            return Err(command_error("enable the daemon unit", &enable));
-        }
+        systemctl_ok("reload systemd", &["daemon-reload"])?;
+        systemctl_ok("enable the daemon unit", &["enable", UNIT])?;
         // A build that kept crashing, restarted by `Restart=on-failure`, the
         // package scripts and the swap, can leave the unit over its start rate
         // limit, and systemd then refuses this start. `reset-failed` "also
         // resets ... the start rate limit counter" (systemctl(1)). A failure
         // here is only logged: the start below reports what matters.
-        let reset = systemctl(&["reset-failed", UNIT])?;
-        if !reset.status.success() {
-            tracing::warn!(
-                error = %String::from_utf8_lossy(&reset.stderr).trim(),
-                "could not reset the daemon unit's failed state"
-            );
+        if let Err(error) = systemctl_ok("reset the daemon unit", &["reset-failed", UNIT]) {
+            tracing::warn!(%error, "a start limit the daemon reached may still apply");
         }
-        let start = systemctl(&["start", UNIT])?;
+        // Waits for a stop that is still finishing, so it gets the whole budget.
+        let start = systemctl(&["start", UNIT], start_timeout)?;
         if !start.status.success() {
             return Err(UpdateError::Unhealthy(format!(
                 "{UNIT} did not start: {}",
-                String::from_utf8_lossy(&start.stderr).trim()
+                commands::stderr(&start)
             )));
         }
 
         let running = || Ok(Self::status()?.running());
-        let pid = poll_until(Instant::now() + start_timeout, running, || {
+        let ready = || Ok(running()?.filter(|pid| proof.given_by(*pid, &self.data_dir)));
+        let pid = poll_until(Instant::now() + start_timeout, ready, || {
             UpdateError::Unhealthy(format!(
-                "the daemon did not start within {} seconds",
+                "the daemon was not ready within {} seconds",
                 start_timeout.as_secs()
             ))
         })?;
@@ -141,21 +149,15 @@ impl DaemonService for SystemdDaemonService {
     }
 }
 
-fn systemctl(args: &[&str]) -> Result<Output, UpdateError> {
-    let systemctl = require_system_program("systemctl")
-        .map_err(|error| UpdateError::io("find", "systemctl", error))?;
-    Command::new(systemctl)
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|error| UpdateError::io("run", "systemctl", error))
+/// Runs `systemctl` to `action`, and fails unless it succeeds.
+fn systemctl_ok(action: &str, args: &[&str]) -> Result<Output, UpdateError> {
+    commands::succeeded(action, systemctl(args, QUICK)?)
 }
 
-fn command_error(action: &str, output: &Output) -> UpdateError {
-    UpdateError::Service(format!(
-        "could not {action}: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
+fn systemctl(args: &[&str], timeout: Duration) -> Result<Output, UpdateError> {
+    let mut command =
+        system_command("systemctl").map_err(|error| UpdateError::io("find", "systemctl", error))?;
+    commands::run(command.args(args), timeout)
 }
 
 #[cfg(test)]

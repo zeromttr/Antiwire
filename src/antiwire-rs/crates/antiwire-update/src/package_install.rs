@@ -9,22 +9,23 @@
 
 use std::ffi::OsString;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 
 use semver::Version;
 
 use crate::UpdateError;
+use crate::commands::{self, QUICK};
 use crate::package::PackageFormat;
-use antiwire_system_program::{require_system_program, system_program};
+use antiwire_system_program::{system_command, system_program};
 
 /// The package name in `packaging/linux/nfpm.yaml`.
-pub const PACKAGE_NAME: &str = "antiwire";
+const PACKAGE_NAME: &str = "antiwire";
 
 /// The system package manager, as a trait so the install swap is tested
 /// without one.
 pub trait PackageInstaller {
-    /// The installed version of [`PACKAGE_NAME`], or `None` when it is not
-    /// installed.
+    /// The installed version of the Antiwire package, or `None` when it is not
+    /// installed, or only partly: unpacked, or not configured.
     ///
     /// # Errors
     ///
@@ -46,6 +47,10 @@ pub trait PackageInstaller {
     ) -> Result<(), UpdateError>;
 }
 
+/// Tells `packaging/linux/preremove.sh` that this updater runs the upgrade, and has
+/// already stopped the daemon and recovered its host state.
+const UPDATER_ENV: (&str, &str) = ("ANTIWIRE_UPDATE_HELPER", "1");
+
 /// Runs the package manager on this machine.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemPackageInstaller;
@@ -54,7 +59,7 @@ impl PackageInstaller for SystemPackageInstaller {
     fn installed_version(&self, format: PackageFormat) -> Result<Option<Version>, UpdateError> {
         let query = match format {
             PackageFormat::Deb => {
-                Invocation::new("dpkg-query").args(["-W", "-f=${Version}", PACKAGE_NAME])
+                Invocation::new("dpkg-query").args(["-W", DEB_QUERY_FORMAT, PACKAGE_NAME])
             }
             PackageFormat::Rpm => {
                 Invocation::new("rpm").args(["-q", "--qf", "%{VERSION}", PACKAGE_NAME])
@@ -64,8 +69,13 @@ impl PackageInstaller for SystemPackageInstaller {
         if !output.status.success() {
             return Ok(None);
         }
-        let raw = String::from_utf8_lossy(&output.stdout);
-        parse_package_version(&raw).map(Some).ok_or_else(|| {
+        let printed = String::from_utf8_lossy(&output.stdout);
+        let raw = match format {
+            PackageFormat::Deb => installed_deb_version(&printed),
+            PackageFormat::Rpm => Some(&*printed),
+        };
+        let Some(raw) = raw else { return Ok(None) };
+        parse_package_version(raw).map(Some).ok_or_else(|| {
             UpdateError::Service(format!(
                 "the package manager reports an unreadable version: {}",
                 raw.trim()
@@ -82,7 +92,7 @@ impl PackageInstaller for SystemPackageInstaller {
         let invocation = install_invocation(format, package, rollback, &|name| {
             system_program(name).is_some()
         });
-        let output = invocation.output()?;
+        let output = commands::run_package_manager(&mut invocation.command()?)?;
         if output.status.success() {
             return Ok(());
         }
@@ -130,6 +140,17 @@ pub fn owner_format(daemon_exe: &Path) -> Option<PackageFormat> {
     None
 }
 
+/// Makes `dpkg-query -W` print the package's status word and its version, each
+/// on a line of its own: dpkg-query(1).
+const DEB_QUERY_FORMAT: &str = "-f=${db:Status-Status}\\n${Version}";
+
+/// The version in what `dpkg-query` printed, when the package is fully installed.
+/// dpkg names a version from the moment it starts to unpack it: dpkg(1).
+fn installed_deb_version(printed: &str) -> Option<&str> {
+    let (status, version) = printed.split_once('\n')?;
+    (status.trim() == "installed").then_some(version)
+}
+
 /// `dpkg-query -S` prints `package[, package…]: path`. True when
 /// [`PACKAGE_NAME`] is one of the packages.
 fn dpkg_search_names_package(stdout: &str) -> bool {
@@ -153,8 +174,7 @@ fn dpkg_search_names_package(stdout: &str) -> bool {
 /// The revision follows the last hyphen, and is dropped before `~` and `_`
 /// become hyphens. Afterwards it could not be told apart: semver accepts
 /// `0.3.0-beta.1-1` as the prerelease `beta.1-1`.
-#[must_use]
-pub fn parse_package_version(raw: &str) -> Option<Version> {
+fn parse_package_version(raw: &str) -> Option<Version> {
     let raw = raw.trim();
     let raw = raw.split_once(':').map_or(raw, |(_, rest)| rest);
     let upstream = match raw.rsplit_once('-') {
@@ -204,15 +224,16 @@ impl Invocation {
         self
     }
 
-    fn output(&self) -> Result<std::process::Output, UpdateError> {
-        let program = require_system_program(self.program)
+    fn command(&self) -> Result<Command, UpdateError> {
+        let mut command = system_command(self.program)
             .map_err(|error| UpdateError::io("find", self.program, error))?;
-        Command::new(&program)
-            .args(&self.args)
-            .envs(self.env.iter().copied())
-            .stdin(std::process::Stdio::null())
-            .output()
-            .map_err(|error| UpdateError::io("run", program, error))
+        command.args(&self.args).envs(self.env.iter().copied());
+        Ok(command)
+    }
+
+    /// What a query of the package database printed.
+    fn output(&self) -> Result<Output, UpdateError> {
+        commands::run(&mut self.command()?, QUICK)
     }
 }
 
@@ -224,12 +245,16 @@ pub(crate) fn install_invocation(
     rollback: bool,
     available: &dyn Fn(&str) -> bool,
 ) -> Invocation {
-    match (format, rollback) {
+    let invocation = match (format, rollback) {
+        // By default apt runs dpkg on a terminal in a session of its own, where a
+        // signal to apt's process group does not reach it (configure-index).
         (PackageFormat::Deb, false) if available("apt-get") => Invocation::new("apt-get")
             .args([
                 "install",
                 "-y",
                 "--allow-downgrades",
+                "-o",
+                "Dpkg::Use-Pty=0",
                 "-o",
                 "Dpkg::Options::=--force-confdef",
                 "-o",
@@ -258,7 +283,8 @@ pub(crate) fn install_invocation(
             .args(["--non-interactive", "install", "--allow-unsigned-rpm"])
             .arg(package),
         (PackageFormat::Rpm, false) => Invocation::new("rpm").arg("-U").arg(package),
-    }
+    };
+    invocation.env(UPDATER_ENV.0, UPDATER_ENV.1)
 }
 
 /// The end of a command's error output, which is where the reason is.
@@ -308,6 +334,23 @@ mod tests {
     }
 
     #[test]
+    fn a_deb_counts_only_once_it_is_fully_installed() {
+        assert_eq!(installed_deb_version("installed\n0.3.0"), Some("0.3.0"));
+        // The last is what a dpkg that does not know the status field prints.
+        for status in [
+            "unpacked\n",
+            "half-configured\n",
+            "triggers-pending\n",
+            "config-files\n",
+            "\n",
+            "",
+        ] {
+            let printed = format!("{status}0.3.0");
+            assert_eq!(installed_deb_version(&printed), None, "{status}");
+        }
+    }
+
+    #[test]
     fn reads_the_owner_from_dpkg_search() {
         assert!(dpkg_search_names_package(
             "antiwire: /usr/bin/antiwire-daemon\n"
@@ -337,6 +380,7 @@ mod tests {
         ));
         assert_eq!(program, "apt-get");
         assert_eq!(args.first().map(String::as_str), Some("install"));
+        assert!(args.contains(&"Dpkg::Use-Pty=0".to_owned()));
         assert_eq!(args.last().map(String::as_str), package.to_str());
 
         let (program, _) = program_and_args(&install_invocation(
@@ -393,6 +437,16 @@ mod tests {
         ));
         assert_eq!(program, "rpm");
         assert!(args.contains(&"--oldpackage".to_owned()));
+    }
+
+    #[test]
+    fn every_install_tells_the_package_scripts_who_runs_it() {
+        for format in [PackageFormat::Deb, PackageFormat::Rpm] {
+            for rollback in [false, true] {
+                let invocation = install_invocation(format, Path::new("/x/a"), rollback, &|_| true);
+                assert!(invocation.env.contains(&UPDATER_ENV), "{format} {rollback}");
+            }
+        }
     }
 
     #[test]

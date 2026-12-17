@@ -481,6 +481,10 @@ export interface UpdateStatus {
   /** Unix seconds of the last check; 0 before the first. */
   lastCheckedAt: number;
   checkError: string;
+  /** `UpdateStatus.InstallStage` by name; absent or unspecified from an older daemon. */
+  installStage?: string | number;
+  downloadedBytes?: number;
+  totalBytes?: number;
 }
 
 /** Unary RPCs this client calls: request and response per method. */

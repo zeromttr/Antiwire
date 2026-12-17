@@ -61,6 +61,10 @@ fn detached_log_name(cli: &Cli) -> Option<&'static str> {
     if cli.apply_update.is_some() || cli.recover_update {
         return Some(crate::update_helper::LOG_FILE);
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    if cli.prepare_install {
+        return Some(crate::update_helper::LOG_FILE);
+    }
     // The reaper's standard streams are the null device.
     if cli.reap_parent.is_some() {
         return Some("reaper.log");

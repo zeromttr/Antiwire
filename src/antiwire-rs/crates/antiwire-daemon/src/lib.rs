@@ -6,10 +6,13 @@
 
 use anyhow::Result;
 use std::path::Path;
+use std::process::ExitCode;
 
 mod cli;
 mod daemon;
 mod heal;
+#[cfg(any(windows, target_os = "macos"))]
+mod prepare_install;
 mod process_lock;
 mod reaper;
 mod setup;
@@ -31,7 +34,7 @@ fn run_oneshot(cli: &Cli, data_dir: &Path) -> Option<Result<()>> {
         return Some(result);
     }
     if cli.verify_stopped_dns {
-        return Some(heal::verify_stopped_dns(data_dir));
+        return Some(heal::verify_stopped_dns(data_dir).map(drop));
     }
     if cli.heal_host_state {
         return Some(heal::heal_host_state(data_dir));
@@ -61,9 +64,14 @@ fn run_update_helper(cli: &Cli, data_dir: &Path) -> Option<Result<()>> {
 ///
 /// When the mode fails; the error is also written to the crash log, as is
 /// a failure of the Windows service dispatcher.
-pub fn run() -> Result<()> {
+pub fn run() -> Result<ExitCode> {
     let (cli, data_dir) = setup::startup();
+    #[cfg(any(windows, target_os = "macos"))]
+    if cli.prepare_install {
+        let replace = cli.replace_interrupted_update;
+        return Ok(prepare_install::run(&data_dir, replace));
+    }
     let result = run_oneshot(&cli, &data_dir).unwrap_or_else(|| daemon::run(cli, data_dir));
     setup::record_fatal(&result);
-    result
+    result.map(|()| ExitCode::SUCCESS)
 }

@@ -1,9 +1,11 @@
-import { describe, expect, it } from 'bun:test';
+import { beforeAll, describe, expect, it } from 'bun:test';
+import { loadMessages } from '#lib/i18n/messages.ts';
 import type { UpdateStatus } from '#lib/types/index.ts';
 import {
   channelOfVersion,
   channelSwitchNote,
   compareVersions,
+  installProgressLabel,
   normalizeUpdateChannel,
   updateFooterView,
   updatesPanelStatus,
@@ -19,6 +21,9 @@ function status(overrides: Partial<UpdateStatus> = {}): UpdateStatus {
     channel: 'stable',
     lastCheckedAt: 0,
     checkError: '',
+    downloading: false,
+    downloadedBytes: 0,
+    totalBytes: 0,
     clientVersion: '0.2.0',
     ...overrides,
   };
@@ -77,6 +82,15 @@ describe('compareVersions', () => {
   it('returns 0 when either side is not a version', () => {
     expect(compareVersions('', '0.2.0')).toBe(0);
     expect(compareVersions('0.2.0', 'latest')).toBe(0);
+    for (const malformed of ['0.2.0-..', '0.2.0-beta..1', '0.2.0-01', '0.2.0-', '0.2.0+a..b']) {
+      expect(compareVersions(malformed, '0.1.0')).toBe(0);
+    }
+  });
+
+  it('reads every prerelease identifier semver allows', () => {
+    for (const version of ['0.2.0-0', '0.2.0-beta.0', '0.2.0-x-y.1a', '0.2.0-01a', '0.2.0--']) {
+      expect(compareVersions(version, '0.1.0')).toBe(1);
+    }
   });
 });
 
@@ -116,6 +130,17 @@ describe('updatesPanelStatus', () => {
       updatesPanelStatus(status({ ...newerDaemon, state: 'installing' }), false, '').kind,
     ).toBe('installing');
     expect(updatesPanelStatus(status(newerDaemon), true, '').kind).toBe('checking');
+  });
+
+  it('asks for a reopen when a rollback left the daemon older than the client', () => {
+    expect(
+      updatesPanelStatus(
+        status({ currentVersion: '0.2.0', clientVersion: '0.3.0', state: 'failed', detail: 'x' }),
+        false,
+        '',
+      ),
+    ).toEqual({ kind: 'reopen', version: '0.2.0' });
+    expect(updatesPanelStatus(status({ currentVersion: '' }), false, '').kind).toBe('up_to_date');
   });
 
   it('says why the feeds could not be read when nothing is offered', () => {
@@ -202,12 +227,20 @@ describe('updateFooterView', () => {
     ).toEqual({ kind: 'reopen', version: '0.10.0' });
   });
 
-  it('shows nothing when the client is newer than the daemon', () => {
+  it('asks for a reopen when a rollback left the daemon older than the client', () => {
+    const rolledBack = { currentVersion: '0.2.0', clientVersion: '0.3.0' };
+    expect(updateFooterView(status({ ...rolledBack, state: 'up_to_date' }))).toEqual({
+      kind: 'reopen',
+      version: '0.2.0',
+    });
     expect(
-      updateFooterView(
-        status({ state: 'up_to_date', currentVersion: '0.2.0', clientVersion: '0.3.0' }),
-      ),
-    ).toEqual({ kind: 'none' });
+      updateFooterView(status({ ...rolledBack, state: 'failed', availableVersion: '0.3.0' })).kind,
+    ).toBe('reopen');
+  });
+
+  it('never asks for a reopen over a version it cannot read', () => {
+    expect(updateFooterView(status({ currentVersion: '' }))).toEqual({ kind: 'none' });
+    expect(updateFooterView(status({ clientVersion: 'dev' }))).toEqual({ kind: 'none' });
   });
 
   describe('precedence', () => {
@@ -243,6 +276,24 @@ describe('updateFooterView', () => {
   });
 });
 
+describe('installProgressLabel', () => {
+  beforeAll(() => loadMessages('en'));
+
+  it('shows how much is downloaded, once the size is known', () => {
+    const at = (downloadedBytes: number, totalBytes: number) =>
+      installProgressLabel(
+        status({ state: 'installing', downloading: true, downloadedBytes, totalBytes }),
+      );
+    expect(at(42, 100)).toBe('Downloading update… 42%');
+    expect(at(0, 100)).toBe('Downloading update… 0%');
+    expect(at(0, 0)).toBe('Downloading update…');
+  });
+
+  it('says installing after the download, and for a daemon that reports no progress', () => {
+    expect(installProgressLabel(status({ state: 'installing' }))).toBe('Installing the update…');
+  });
+});
+
 describe('channelOfVersion', () => {
   it('reads the channel from the prerelease label', () => {
     expect(channelOfVersion('0.3.0')).toBe('stable');
@@ -251,6 +302,8 @@ describe('channelOfVersion', () => {
     expect(channelOfVersion('0.4.1-nightly.20261107.12')).toBe('nightly');
     expect(channelOfVersion('0.4.0-alpha.1')).toBeNull();
     expect(channelOfVersion('')).toBeNull();
+    expect(channelOfVersion('0.4.0-beta..1')).toBeNull();
+    expect(channelOfVersion('0.4.0-beta.01')).toBeNull();
   });
 });
 

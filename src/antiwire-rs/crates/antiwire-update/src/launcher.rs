@@ -6,18 +6,22 @@
 //! partway through the install. The helper therefore runs as its own transient
 //! unit, started with `systemd-run`.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(any(target_os = "linux", test))]
+use std::ffi::OsString;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(not(target_os = "linux"))]
+use std::process::Stdio;
 
 use semver::Version;
 
 use crate::state::new_request_id;
 
 /// Command-line flag that selects the apply helper in `antiwire-daemon`.
-pub const APPLY_FLAG: &str = "--apply-update";
+const APPLY_FLAG: &str = "--apply-update";
 /// Command-line flag carrying the request id to the helper.
-pub const REQUEST_FLAG: &str = "--update-request";
+const REQUEST_FLAG: &str = "--update-request";
 /// Command-line flag that runs only crash recovery of an unfinished swap.
 pub const RECOVER_FLAG: &str = "--recover-update";
 
@@ -78,7 +82,8 @@ impl HelperLauncher for DetachedLauncher {
 }
 
 /// Prefix of the transient units the Linux helper runs in.
-pub const UNIT_PREFIX: &str = "antiwire-update-";
+#[cfg(any(target_os = "linux", test))]
+const UNIT_PREFIX: &str = "antiwire-update-";
 
 /// `systemd-run` arguments that run the helper as the transient unit
 /// `antiwire-update-{name}`.
@@ -86,8 +91,8 @@ pub const UNIT_PREFIX: &str = "antiwire-update-";
 /// `--collect` removes the unit once it ends, even when it failed, so the next
 /// update can reuse the name. The unit name keeps `[A-Za-z0-9-]` only, which
 /// request ids already are.
-#[must_use]
-pub fn systemd_run_args(
+#[cfg(any(target_os = "linux", test))]
+fn systemd_run_args(
     name: &str,
     daemon_exe: &Path,
     data_dir: &Path,
@@ -162,19 +167,18 @@ fn spawn_helper(
     mode: &[&OsStr],
     unit: &str,
 ) -> std::io::Result<()> {
-    let output = Command::new(antiwire_system_program::require_system_program(
-        "systemd-run",
-    )?)
-    .args(systemd_run_args(unit, daemon_exe, data_dir, mode))
-    .stdin(Stdio::null())
-    .output()?;
+    use crate::commands;
+
+    let mut command = antiwire_system_program::system_command("systemd-run")?;
+    command.args(systemd_run_args(unit, daemon_exe, data_dir, mode));
+    let output = antiwire_system_program::run(&mut command, commands::QUICK)?;
     if output.status.success() {
         Ok(())
     } else {
         Err(std::io::Error::other(format!(
             "systemd-run exited with {}: {}",
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            commands::stderr(&output)
         )))
     }
 }

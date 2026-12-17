@@ -10,12 +10,14 @@ use crate::writer::AtomicWriter;
 /// Streams `url` to `dest_path`. With `expected_sha256`, the body is hashed as
 /// it is written and the file is committed only if it matches; otherwise the
 /// staged file is dropped and the existing destination is left untouched.
+/// `on_chunk` is told the size of each chunk written.
 pub(crate) async fn download_file(
     client: &antiwire_http::HttpClient,
     url: &str,
     dest_path: &Path,
     config: &DownloadConfig,
     expected_sha256: Option<&[u8; 32]>,
+    on_chunk: impl Fn(u64) + Send,
 ) -> Result<(), DownloadError> {
     if let Some(parent) = dest_path.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -35,7 +37,9 @@ pub(crate) async fn download_file(
             if let Some(hasher) = hasher.as_mut() {
                 hasher.update(&chunk);
             }
+            let size = chunk.len() as u64;
             writer.write(chunk).await.map_err(DownloadError::from)?;
+            on_chunk(size);
         }
 
         if let (Some(hasher), Some(expected)) = (hasher, expected_sha256)
@@ -54,6 +58,7 @@ pub(crate) async fn download_file(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
     use super::download_file;
@@ -75,12 +80,16 @@ mod tests {
             idle_timeout: Duration::from_secs(5),
         };
 
-        download_file(&client.inner, &url, &dest, &config, None)
-            .await
-            .expect("download");
+        let written = AtomicU64::new(0);
+        download_file(&client.inner, &url, &dest, &config, None, |size| {
+            written.fetch_add(size, Ordering::Relaxed);
+        })
+        .await
+        .expect("download");
 
         let content = tokio::fs::read(dest).await.expect("read");
         assert_eq!(content, *binary);
+        assert_eq!(written.into_inner(), 5000);
     }
 
     #[tokio::test]
@@ -94,7 +103,7 @@ mod tests {
             idle_timeout: Duration::from_secs(5),
         };
 
-        let error = download_file(&client.inner, &url, &dest, &config, None)
+        let error = download_file(&client.inner, &url, &dest, &config, None, |_| {})
             .await
             .expect_err("size limit");
         assert!(matches!(error, crate::DownloadError::SizeLimitExceeded(16)));
@@ -117,7 +126,7 @@ mod tests {
             idle_timeout: Duration::from_millis(100),
         };
 
-        let error = download_file(&client.inner, &url, &dest, &config, None)
+        let error = download_file(&client.inner, &url, &dest, &config, None, |_| {})
             .await
             .expect_err("stall");
         assert!(matches!(error, crate::DownloadError::IdleTimeout));
@@ -139,7 +148,7 @@ mod tests {
             idle_timeout: Duration::from_secs(5),
         };
 
-        let error = download_file(&client.inner, &url, &dest, &config, None)
+        let error = download_file(&client.inner, &url, &dest, &config, None, |_| {})
             .await
             .expect_err("should fail with io error");
         match error {
@@ -170,7 +179,7 @@ mod tests {
             idle_timeout: Duration::from_secs(5),
         };
 
-        download_file(&client.inner, &url, &dest, &config, Some(&digest))
+        download_file(&client.inner, &url, &dest, &config, Some(&digest), |_| {})
             .await
             .expect("matching download");
         assert_eq!(tokio::fs::read(&dest).await.expect("read"), body);
@@ -188,9 +197,16 @@ mod tests {
             idle_timeout: Duration::from_secs(5),
         };
 
-        let error = download_file(&client.inner, &url, &dest, &config, Some(&[0_u8; 32]))
-            .await
-            .expect_err("mismatch");
+        let error = download_file(
+            &client.inner,
+            &url,
+            &dest,
+            &config,
+            Some(&[0_u8; 32]),
+            |_| {},
+        )
+        .await
+        .expect_err("mismatch");
         assert!(matches!(error, crate::DownloadError::HashMismatch));
         assert_eq!(tokio::fs::read(&dest).await.expect("read"), b"previous");
         let leftovers = std::fs::read_dir(dir.path()).expect("list").count();

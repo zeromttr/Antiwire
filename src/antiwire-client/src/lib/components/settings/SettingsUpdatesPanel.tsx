@@ -23,12 +23,13 @@ import { ChoiceCard } from '#lib/components/ui/ChoiceCard.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import {
   channelSwitchNote,
+  installProgressLabel,
   normalizeUpdateChannel,
   updatesPanelStatus,
   type UpdatesPanelStatus,
 } from '#lib/models/update-status.ts';
 import { shallowEqual, useSelector } from '#lib/state/reactive.ts';
-import { updates } from '#lib/stores/updates.ts';
+import { updates, type RestartStep } from '#lib/stores/updates.ts';
 import { UPDATE_CHANNELS, type UpdateChannel, type UpdateStatus } from '#lib/types/index.ts';
 import { formatDateTime } from '#lib/utils/format.ts';
 import type { SettingsWorkspace } from './settings-workspace.ts';
@@ -78,7 +79,7 @@ function channelLabel(channel: string): string {
 }
 
 /** What the status card says. Leads with the state, then one line on what it means. */
-function hero(view: UpdatesPanelStatus, status: UpdateStatus | null): Hero {
+function hero(view: UpdatesPanelStatus, status: UpdateStatus | null, restart: RestartStep): Hero {
   const current = status?.currentVersion || m.common_em_dash();
   switch (view.kind) {
     case 'checking':
@@ -103,10 +104,19 @@ function hero(view: UpdatesPanelStatus, status: UpdateStatus | null): Hero {
         tone: 'busy',
         icon: RefreshCw,
         spin: true,
-        title: m.settings_updates_installing(),
+        title: installProgressLabel(status),
         body: m.shell_update_dialog_body(),
       };
     case 'reopen':
+      if (restart === 'countdown' || restart === 'relaunching') {
+        return {
+          tone: 'busy',
+          icon: RefreshCw,
+          spin: true,
+          title: m.shell_update_restarting({ version: view.version }),
+          body: '',
+        };
+      }
       return {
         tone: 'ok',
         icon: ShieldCheck,
@@ -156,7 +166,12 @@ function hero(view: UpdatesPanelStatus, status: UpdateStatus | null): Hero {
 export function SettingsUpdatesPanel({ set, settings }: Props) {
   const state = useSelector(
     updates,
-    (u) => ({ status: u.status, checking: u.checking, checkFailure: u.checkFailure }),
+    (u) => ({
+      status: u.status,
+      checking: u.checking,
+      checkFailure: u.checkFailure,
+      restart: u.restart,
+    }),
     shallowEqual,
   );
   const headingId = useId();
@@ -168,7 +183,7 @@ export function SettingsUpdatesPanel({ set, settings }: Props) {
     ? channelSwitchNote(status.currentVersion, saved, chosen)
     : ({ kind: 'none' } as const);
   const view = updatesPanelStatus(status, state.checking, state.checkFailure);
-  const card = hero(view, status);
+  const card = hero(view, status, state.restart);
   const Icon = card.icon;
   const notesUrl =
     view.kind === 'available' || view.kind === 'unsupported'
@@ -207,6 +222,17 @@ export function SettingsUpdatesPanel({ set, settings }: Props) {
               >
                 <Download size={14} />
                 {m.settings_updates_install_button()}
+              </Button>
+            )}
+            {view.kind === 'reopen' && state.restart === 'offer' && (
+              <Button variant="primary" size="sm" onClick={() => void updates.relaunch()}>
+                <RotateCcw size={14} />
+                {m.shell_update_restart()}
+              </Button>
+            )}
+            {view.kind === 'reopen' && state.restart === 'countdown' && (
+              <Button variant="secondary" size="sm" onClick={updates.cancelRestart}>
+                {m.common_cancel()}
               </Button>
             )}
             {view.kind !== 'installing' && (

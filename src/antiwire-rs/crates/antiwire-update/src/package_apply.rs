@@ -6,27 +6,26 @@
 //!
 //! 1. Accept only a `pending` request in phase `Requested` with a matching id,
 //!    and move it to `Swapping` before touching the service.
-//! 2. Stop the service and copy the database to `db-backup/{version}`.
-//! 3. Install the new package with the package manager.
+//! 2. Stop the service, take the daemon lock, and copy the database to
+//!    `db-backup/{version}`.
+//! 3. Release the lock, which the package's scripts take, and install the new
+//!    package with the package manager.
 //! 4. Start the service until healthy, and check that the package manager
 //!    reports the new version installed.
-//! 5. Success: `previous = current`, `current = version`, keep the package for
-//!    the next rollback, remove the staging files.
-//! 6. Failure: stop, restore the database and delete its copy, set
-//!    `last_error`, reinstall the previous version's package, start, clear
-//!    `pending`.
+//! 5. Success: `current = version`, clear `pending`, keep the package for the
+//!    next rollback, remove the staging files.
+//! 6. Failure: mark `pending` as rolling back, stop, restore the database, set
+//!    `last_error`, reinstall the previous version's package, delete the
+//!    database copy, start, clear `pending`.
 
 use std::path::{Path, PathBuf};
 
 use semver::Version;
 
-use crate::apply::{
-    InstallTarget, clean_staging, record, recover_with, remove_dir_if_present, run,
-};
+use crate::apply::{InstallTarget, clean_staging, recover_with, remove_dir_if_present, run};
 use crate::package::{INSTALLED_RECORD_FILE, PackageFormat, PackagePlan};
 use crate::package_install::PackageInstaller;
-use crate::service_control::DaemonService;
-use crate::state::InstallState;
+use crate::service_control::{DaemonService, StoppedGuard};
 use crate::{UpdateError, UpdatePaths};
 
 /// Applies the requested package install.
@@ -42,8 +41,12 @@ pub fn apply(
     service: &dyn DaemonService,
     installer: &dyn PackageInstaller,
 ) -> Result<(), UpdateError> {
+    // Without a plan there is nothing to install either, and `run` says so.
+    let format = PackagePlan::load(&paths.verified(version))
+        .ok()
+        .map(|plan| plan.format);
     run(
-        &PackageInstall { installer },
+        &PackageInstall { installer, format },
         paths,
         version,
         request_id,
@@ -51,27 +54,40 @@ pub fn apply(
     )
 }
 
-/// Rolls back an install left in phase `Swapping` by a crash or reboot. Does
-/// nothing when no install is pending.
+/// Ends an install, or the rollback of one, left unfinished by a crash, a
+/// reboot or a failed step. Does nothing when none is in flight.
+///
+/// `running` is the version of the daemon that asked for the recovery, and
+/// `format` that of the package that owns it, if one does.
 ///
 /// # Errors
 ///
 /// When the rollback itself fails.
 pub fn recover(
     paths: &UpdatePaths,
+    running: &Version,
+    format: Option<PackageFormat>,
     service: &dyn DaemonService,
     installer: &dyn PackageInstaller,
 ) -> Result<(), UpdateError> {
-    recover_with(&PackageInstall { installer }, paths, service)
+    recover_with(
+        &PackageInstall { installer, format },
+        paths,
+        running,
+        service,
+    )
 }
 
 /// The install of a Linux package through the package manager.
-struct PackageInstall<'a> {
-    installer: &'a dyn PackageInstaller,
+pub(crate) struct PackageInstall<'a> {
+    pub installer: &'a dyn PackageInstaller,
+    /// The package manager to ask what is installed. The staged files, which
+    /// name it too, can be gone when an install is recorded late.
+    pub format: Option<PackageFormat>,
 }
 
 /// The staged package and its format.
-struct StagedPackage {
+pub(crate) struct StagedPackage {
     format: PackageFormat,
     package: PathBuf,
 }
@@ -99,35 +115,37 @@ impl InstallTarget for PackageInstall<'_> {
         _version: &Version,
         staged: &StagedPackage,
         _service: &dyn DaemonService,
+        stopped: StoppedGuard,
     ) -> Result<(), UpdateError> {
+        // The package's scripts run the daemon, which takes this lock.
+        drop(stopped);
         tracing::info!(format = %staged.format, "installing the new package");
         self.installer
             .install(staged.format, &staged.package, false)
     }
 
     /// The package manager, not only the service, must report the new version.
-    fn confirm(&self, version: &Version, staged: &StagedPackage) -> Result<(), UpdateError> {
-        match self.installer.installed_version(staged.format)? {
+    fn confirm(&self, version: &Version) -> Result<(), UpdateError> {
+        let installed =
+            (self.format).map_or(Ok(None), |format| self.installer.installed_version(format))?;
+        match installed {
             Some(found) if found == *version => Ok(()),
             Some(found) => Err(UpdateError::Unhealthy(format!(
                 "the package manager reports {found} installed, not {version}"
             ))),
             None => Err(UpdateError::Unhealthy(
-                "the package manager reports antiwire as not installed".to_owned(),
+                "the package manager does not report antiwire as fully installed".to_owned(),
             )),
         }
     }
 
     /// Keeps the installed package for the next rollback, then removes the
     /// staging. Without the copy the next update downloads this package again.
-    fn clean_up(
-        &self,
-        paths: &UpdatePaths,
-        _state: &InstallState,
-        version: &Version,
-        staged: &StagedPackage,
-    ) {
-        if let Err(error) = keep_installed_package(paths, &staged.package) {
+    fn clean_up(&self, paths: &UpdatePaths, version: &Version) {
+        let kept = self
+            .stage(paths, version)
+            .and_then(|staged| keep_installed_package(paths, &staged.package));
+        if let Err(error) = kept {
             tracing::warn!(error = %error, "the installed package was not kept for rollback");
         }
         clean_staging(paths, version);
@@ -139,26 +157,28 @@ impl InstallTarget for PackageInstall<'_> {
         &self,
         paths: &UpdatePaths,
         version: &Version,
-        failures: &mut Vec<String>,
-    ) {
+    ) -> Result<(), UpdateError> {
         let staged = paths.verified(version);
-        match PackagePlan::load(&staged) {
-            Ok(PackagePlan {
-                format,
-                rollback: Some(previous),
-                ..
-            }) => {
-                record(
-                    failures,
-                    "the previous version could not be reinstalled",
-                    self.installer.install(format, &staged.join(previous), true),
-                );
-            }
-            Ok(PackagePlan { rollback: None, .. }) => {
-                failures.push("no package of the previous version was available".to_owned());
-            }
-            Err(error) => failures.push(format!("the install plan could not be read: {error}")),
-        }
+        let plan = PackagePlan::load(&staged).map_err(lasting)?;
+        let Some(previous) = plan.rollback else {
+            return Err(UpdateError::NoRollback(
+                "no package of the previous version was available".to_owned(),
+            ));
+        };
+        let package = staged.join(previous);
+        package
+            .metadata()
+            .map_err(|error| lasting(UpdateError::io("find", &package, error)))?;
+        self.installer.install(plan.format, &package, true)
+    }
+}
+
+/// What a rollback needs is missing or malformed, which no later attempt changes,
+/// unless it only could not be read.
+fn lasting(error: UpdateError) -> UpdateError {
+    match &error {
+        UpdateError::Io { source, .. } if source.kind() != std::io::ErrorKind::NotFound => error,
+        _ => UpdateError::NoRollback(error.to_string()),
     }
 }
 
@@ -191,7 +211,8 @@ mod tests {
 
     use super::*;
     use crate::package::{InstalledPackage, PackageFile};
-    use crate::state::{ApplyPhase, PendingInstall};
+    use crate::service_control::Proof;
+    use crate::state::{ApplyPhase, InstallState, PendingInstall};
 
     const REQUEST: &str = "request-1";
 
@@ -203,6 +224,7 @@ mod tests {
         /// The version each package file installs, by file name.
         versions: Vec<(&'static str, Version)>,
         fail_install: bool,
+        fail_rollback: bool,
         fail_healthy_once: RefCell<bool>,
     }
 
@@ -216,6 +238,7 @@ mod tests {
                     ("old.deb", Version::new(0, 2, 0)),
                 ],
                 fail_install: false,
+                fail_rollback: false,
                 fail_healthy_once: RefCell::new(false),
             }
         }
@@ -223,6 +246,19 @@ mod tests {
         fn log(&self) -> Vec<String> {
             self.log.borrow().clone()
         }
+    }
+
+    /// [`super::recover`] for a daemon a package owns.
+    fn recover(paths: &UpdatePaths, running: &Version, fake: &Fake) -> Result<(), UpdateError> {
+        super::recover(paths, running, Some(PackageFormat::Deb), fake, fake)
+    }
+
+    fn finalize(paths: &UpdatePaths, version: &Version, fake: &Fake) -> Result<(), UpdateError> {
+        let package = PackageInstall {
+            installer: fake,
+            format: Some(PackageFormat::Deb),
+        };
+        crate::apply::finalize(&package, paths, version)
     }
 
     impl DaemonService for Fake {
@@ -235,7 +271,12 @@ mod tests {
             unreachable!("the package flow never repoints the unit")
         }
 
-        fn start_healthy(&self, _start: Duration, _settle: Duration) -> Result<(), UpdateError> {
+        fn start_healthy(
+            &self,
+            _proof: Proof,
+            _start: Duration,
+            _settle: Duration,
+        ) -> Result<(), UpdateError> {
             self.log.borrow_mut().push("start".to_owned());
             if self.fail_healthy_once.replace(false) {
                 return Err(UpdateError::Unhealthy("crashed".to_owned()));
@@ -267,7 +308,7 @@ mod tests {
                 "install {name}{}",
                 if rollback { " (rollback)" } else { "" }
             ));
-            if self.fail_install && !rollback {
+            if (self.fail_install && !rollback) || (self.fail_rollback && rollback) {
                 return Err(UpdateError::Service("dpkg exploded".to_owned()));
             }
             let version = self
@@ -312,11 +353,9 @@ mod tests {
         std::fs::write(dir.path().join("antiwire.libsql"), b"before").expect("database");
         InstallState {
             current: Some(Version::new(0, 2, 0)),
-            previous: None,
             pending: Some(PendingInstall {
-                version,
                 request_id: REQUEST.to_owned(),
-                phase: ApplyPhase::Requested,
+                ..PendingInstall::requested(version)
             }),
             last_error: None,
         }
@@ -327,6 +366,15 @@ mod tests {
 
     use crate::test_support::load as state;
 
+    /// An install that its helper took and did not finish.
+    fn interrupted() -> (tempfile::TempDir, UpdatePaths) {
+        let (dir, paths) = staged(Some("old.deb"));
+        let mut interrupted = state(&paths);
+        interrupted.pending.as_mut().expect("pending").phase = ApplyPhase::Swapping;
+        interrupted.store(&paths.install_state()).expect("state");
+        (dir, paths)
+    }
+
     #[test]
     fn installs_and_keeps_the_package() {
         let (_dir, paths) = staged(Some("old.deb"));
@@ -336,7 +384,6 @@ mod tests {
         assert_eq!(fake.log(), ["stop", "install new.deb", "start"]);
         let state = state(&paths);
         assert_eq!(state.current, Some(Version::new(0, 3, 0)));
-        assert_eq!(state.previous, Some(Version::new(0, 2, 0)));
         assert_eq!(state.pending, None);
         assert!(paths.installed_packages().join("new.deb").is_file());
         assert!(
@@ -363,11 +410,11 @@ mod tests {
         let result = {
             let service = crate::test_support::OnStart {
                 inner: &fake,
-                start: |start, settle| {
+                start: |proof, start, settle| {
                     if *fake.installed.borrow() == Some(Version::new(0, 3, 0)) {
                         std::fs::write(&database, b"migrated").expect("write database");
                     }
-                    fake.start_healthy(start, settle)
+                    fake.start_healthy(proof, start, settle)
                 },
             };
             apply(
@@ -416,9 +463,10 @@ mod tests {
                 .last_error
                 .is_some_and(|error| error.contains("crashed"))
         );
-        assert_eq!(
-            restarted.pending.map(|pending| pending.phase),
-            Some(ApplyPhase::Swapping)
+        assert!(
+            restarted
+                .pending
+                .is_some_and(|it| it.rolling_back && it.phase == ApplyPhase::Swapping)
         );
     }
 
@@ -434,6 +482,106 @@ mod tests {
         let error = state(&paths).last_error.expect("recorded");
         assert!(error.contains("dpkg exploded"));
         assert!(error.contains("no package of the previous version"));
+        assert_eq!(state(&paths).pending, None, "no later attempt can help");
+    }
+
+    /// Without this the daemon would hand the same rollback to a helper, and be
+    /// restarted by it, for ever.
+    #[test]
+    fn an_interrupted_install_that_cannot_be_undone_is_given_up_at_once() {
+        for missing in [crate::package::PLAN_FILE, "old.deb"] {
+            let (_dir, paths) = interrupted();
+            let verified = paths.verified(&Version::new(0, 3, 0));
+            std::fs::remove_file(verified.join(missing)).expect("remove");
+            let fake = Fake::new(Version::new(0, 3, 0));
+
+            recover(&paths, &Version::new(0, 2, 0), &fake).expect_err("nothing to reinstall");
+
+            assert_eq!(fake.log(), ["stop", "start"], "{missing}");
+            let state = state(&paths);
+            assert_eq!(state.pending, None, "{missing}");
+            assert!(state.last_error.expect("recorded").contains(missing));
+        }
+    }
+
+    /// Starting the daemon of a half-finished rollback migrates the restored
+    /// database again, so the next attempt needs the copy. The version that did
+    /// not work may look healthy then, and is still not recorded.
+    #[test]
+    fn a_failed_downgrade_is_tried_again_and_never_recorded_as_finished() {
+        let (dir, paths) = staged(Some("old.deb"));
+        let database = dir.path().join("antiwire.libsql");
+        let version = Version::new(0, 3, 0);
+        let mut fake = Fake::new(Version::new(0, 2, 0));
+        *fake.fail_healthy_once.borrow_mut() = true;
+        fake.fail_rollback = true;
+        apply(&paths, &version, REQUEST, &fake, &fake).expect_err("crashed");
+
+        for fail_rollback in [true, false] {
+            let failed = state(&paths);
+            assert_eq!(failed.current, Some(Version::new(0, 2, 0)));
+            assert!(failed.in_flight() && failed.pending.is_some_and(|it| it.rolling_back));
+            assert!(paths.db_backup(&version).is_dir(), "the copy is kept");
+            assert_eq!(*fake.installed.borrow(), Some(version.clone()));
+            let recorded = finalize(&paths, &version, &fake);
+            assert!(matches!(recorded, Err(UpdateError::NoRequest)));
+
+            std::fs::write(&database, b"migrated").expect("write database");
+            fake.fail_rollback = fail_rollback;
+            let recovered = recover(&paths, &version, &fake);
+            assert_eq!(recovered.is_err(), fail_rollback);
+        }
+        assert_eq!(*fake.installed.borrow(), Some(Version::new(0, 2, 0)));
+        assert_eq!(std::fs::read(&database).expect("database"), b"before");
+        assert!(!paths.db_backup(&version).exists());
+        assert_eq!(state(&paths).pending, None);
+    }
+
+    /// The service runs, but its package can be another version, or half
+    /// configured. The staged files say nothing about that.
+    #[test]
+    fn an_interrupted_install_is_finished_only_if_the_package_manager_agrees() {
+        let version = Version::new(0, 3, 0);
+        for (installed, finished) in [
+            (Some(version.clone()), true),
+            (Some(Version::new(0, 2, 9)), false),
+            (None, false),
+        ] {
+            for staging in [true, false] {
+                let (_dir, paths) = interrupted();
+                if !staging {
+                    std::fs::remove_dir_all(paths.verified(&version)).expect("remove staging");
+                }
+                let before = state(&paths);
+                let fake = Fake::new(Version::new(0, 2, 0));
+                *fake.installed.borrow_mut() = installed.clone();
+
+                let recorded = finalize(&paths, &version, &fake);
+                if finished {
+                    recorded.expect("finalize");
+                    let kept = paths.installed_packages().join("new.deb");
+                    assert_eq!(kept.is_file(), staging);
+                    before.store(&paths.install_state()).expect("state");
+                } else {
+                    assert!(matches!(recorded, Err(UpdateError::Unhealthy(_))));
+                    assert_eq!(state(&paths), before, "nothing was changed");
+                }
+
+                let recovered = recover(&paths, &version, &fake);
+                assert_eq!(recovered.is_ok(), finished || staging);
+                let state = state(&paths);
+                assert_eq!(state.pending, None);
+                assert_eq!(state.current == Some(version.clone()), finished);
+            }
+        }
+        // A daemon no package owns cannot ask, and one no helper took is not its.
+        let (_dir, paths) = interrupted();
+        let fake = Fake::new(version.clone());
+        super::recover(&paths, &version, None, &fake, &fake).expect("rolled back");
+        assert_eq!(state(&paths).current, Some(Version::new(0, 2, 0)));
+        let (_dir, paths) = staged(None);
+        let recorded = finalize(&paths, &version, &fake);
+        assert!(matches!(recorded, Err(UpdateError::NoRequest)));
     }
 
     #[test]
@@ -463,15 +611,10 @@ mod tests {
 
     #[test]
     fn recovers_an_interrupted_install() {
-        let (_dir, paths) = staged(Some("old.deb"));
-        let mut interrupted = state(&paths);
-        if let Some(pending) = interrupted.pending.as_mut() {
-            pending.phase = ApplyPhase::Swapping;
-        }
-        interrupted.store(&paths.install_state()).expect("state");
+        let (_dir, paths) = interrupted();
 
         let fake = Fake::new(Version::new(0, 3, 0));
-        recover(&paths, &fake, &fake).expect("recovered");
+        recover(&paths, &Version::new(0, 2, 0), &fake).expect("recovered");
         assert_eq!(fake.log(), ["stop", "install old.deb (rollback)", "start"]);
         let state = state(&paths);
         assert_eq!(state.pending, None);

@@ -1,14 +1,15 @@
 //! System programs: found only in the system directories, and run bounded.
 //!
 //! [`system_program`] finds a utility without searching `PATH`. [`run`] runs a
-//! child with a deadline and a cap on what it may print, and kills it, and on
-//! Windows every process it started, when either is passed. [`run_command`] is
-//! both together for a utility whose output is parsed.
+//! child with a deadline and a cap on what it may print, and kills it, with the
+//! processes it started, when either is passed. [`run_keeping_tail`] has only the
+//! deadline. [`run_command`] is the first two together for a utility whose output
+//! is parsed.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
@@ -118,14 +119,30 @@ pub fn run_command(program: &str, arguments: &[&str]) -> io::Result<String> {
 /// to either stream. On Windows it runs in a job that kills every process it
 /// started when the job closes, so a descendant cannot outlive it; a program
 /// that starts children must not do so before it is assigned to the job,
-/// which happens right after it starts. Output goes to unnamed temporary
-/// files, so a descendant holding a pipe open cannot keep this waiting.
+/// which happens right after it starts. On Unix stopping it kills the process
+/// group it leads: every descendant that did not move to another. Output goes to
+/// unnamed temporary files, so a descendant holding a pipe open cannot keep this
+/// waiting.
 ///
 /// # Errors
 ///
 /// When the child cannot start, runs past `timeout` (`TimedOut`) or prints
 /// too much. An unsuccessful exit is not an error: check `status`.
 pub fn run(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    run_bounded(command, timeout, None)
+}
+
+/// [`run`], except that the child may print any amount, of which the last `kept`
+/// bytes of each stream are returned: for one that must not be stopped partway.
+///
+/// # Errors
+///
+/// As [`run`], except for printing too much.
+pub fn run_keeping_tail(command: &mut Command, timeout: Duration, kept: u64) -> io::Result<Output> {
+    run_bounded(command, timeout, Some(kept))
+}
+
+fn run_bounded(command: &mut Command, timeout: Duration, tail: Option<u64>) -> io::Result<Output> {
     let deadline = Instant::now() + timeout;
     #[cfg(windows)]
     let job = job::KillOnClose::new()?;
@@ -135,6 +152,12 @@ pub fn run(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     {
         use std::os::windows::process::CommandExt as _;
         command.creation_flags(job::CREATE_NO_WINDOW);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // A group of its own, led by the child, for `kill_group`.
+        command.process_group(0);
     }
     let mut child = command
         .stdin(Stdio::null())
@@ -149,45 +172,52 @@ pub fn run(command: &mut Command, timeout: Duration) -> io::Result<Output> {
             return Err(error);
         }
     }
-    let status = loop {
-        let status = match child.try_wait() {
-            Ok(status) => status,
-            Err(error) => {
-                stop(&mut child);
-                return Err(error);
-            }
-        };
-        if let Some(status) = status {
-            break status;
+    let status = wait_bounded(&mut child, deadline, || {
+        Ok(tail.is_none() && (too_large(&stdout)? || too_large(&stderr)?))
+    })
+    .inspect_err(|_| stop(&mut child))?;
+    #[cfg(windows)]
+    drop(job);
+    Ok(Output {
+        status,
+        stdout: read_capped(&mut stdout, tail)?,
+        stderr: read_capped(&mut stderr, tail)?,
+    })
+}
+
+/// Waits for `child` to exit. On an error the caller has to stop it.
+fn wait_bounded(
+    child: &mut Child,
+    deadline: Instant,
+    printed_too_much: impl Fn() -> io::Result<bool>,
+) -> io::Result<ExitStatus> {
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
         }
-        if too_large(&stdout)? || too_large(&stderr)? {
-            stop(&mut child);
+        if printed_too_much()? {
             return Err(io::Error::other("system command output too large"));
         }
         if Instant::now() >= deadline {
-            stop(&mut child);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "system command timed out",
             ));
         }
         std::thread::sleep(POLL);
-    };
-    #[cfg(windows)]
-    drop(job);
-    Ok(Output {
-        status,
-        stdout: read_capped(&mut stdout)?,
-        stderr: read_capped(&mut stderr)?,
-    })
+    }
 }
 
 fn too_large(file: &File) -> io::Result<bool> {
     Ok(file.metadata()?.len() > MAX_COMMAND_OUTPUT)
 }
 
-fn read_capped(file: &mut File) -> io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(0))?;
+/// Reads `file`, or the last `tail` bytes of it.
+fn read_capped(file: &mut File, tail: Option<u64>) -> io::Result<Vec<u8>> {
+    let length = file.metadata()?.len();
+    file.seek(SeekFrom::Start(
+        tail.map_or(0, |tail| length.saturating_sub(tail)),
+    ))?;
     let mut bytes = Vec::new();
     file.take(MAX_COMMAND_OUTPUT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > MAX_COMMAND_OUTPUT {
@@ -196,11 +226,38 @@ fn read_capped(file: &mut File) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Kills `child` and reaps it, so it is not left a zombie on Unix. The reap
+/// Kills every process in the group `child` leads: kill(2).
+#[cfg(unix)]
+#[expect(unsafe_code, reason = "Signal a whole process group")]
+fn kill_group(child: &Child) -> io::Result<()> {
+    let group = libc::pid_t::try_from(child.id()).map_err(io::Error::other)?;
+    // Negated, 0 would name this process's own group and 1 every process.
+    if group <= 1 {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    // SAFETY: `kill` takes two integers and touches no memory of this process.
+    // `group` is above 1, so its negation cannot overflow and names only the
+    // process group with that ID. The child has not been reaped, so the kernel
+    // has not given its ID to another process or group.
+    if unsafe { libc::kill(-group, libc::SIGKILL) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Kills `child`, on Unix with the group it leads, and reaps it, so it is not
+/// left a zombie on Unix. On Windows its job ends what it started. The reap
 /// waits a bounded grace, so even an unresponsive kernel cannot extend the
 /// caller's deadline into an unbounded wait.
 fn stop(child: &mut Child) {
-    let _ = child.kill();
+    #[cfg(unix)]
+    let group_killed = kill_group(child).is_ok();
+    #[cfg(not(unix))]
+    let group_killed = false;
+    if !group_killed {
+        let _ = child.kill();
+    }
     let deadline = Instant::now() + Duration::from_millis(250);
     while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
         std::thread::sleep(POLL);
@@ -265,9 +322,24 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(3));
     }
 
+    fn is_running(pid: &str) -> bool {
+        #[cfg(windows)]
+        {
+            let filter = format!("PID eq {pid}");
+            let listed = run_command("tasklist", &["/NH", "/FI", &filter]).unwrap();
+            listed.contains(pid)
+        }
+        // ps(1) fails for a process that is gone. A killed one stays a zombie
+        // until its new parent collects it.
+        #[cfg(unix)]
+        {
+            run_command("ps", &["-o", "stat=", "-p", pid])
+                .is_ok_and(|state| !state.trim_start().starts_with('Z'))
+        }
+    }
+
     /// A process the child started is stopped with it. The child waits before
-    /// starting it, so it is in the job by then.
-    #[cfg(windows)]
+    /// starting it, so on Windows it is in the job by then.
     #[test]
     fn a_child_past_its_deadline_is_stopped_with_its_descendants() {
         let dir = tempfile::tempdir().unwrap();
@@ -277,12 +349,8 @@ mod tests {
         let error = run(&mut command, Duration::from_secs(5)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         let pid = std::fs::read_to_string(&pid_file).expect("the grandchild started");
-        let filter = format!("PID eq {}", pid.trim());
         let deadline = Instant::now() + Duration::from_secs(5);
-        while run_command("tasklist", &["/NH", "/FI", &filter])
-            .unwrap()
-            .contains(pid.trim())
-        {
+        while is_running(pid.trim()) {
             assert!(Instant::now() < deadline, "the grandchild outlived the job");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -296,6 +364,28 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(error.to_string(), "system command output too large");
+    }
+
+    #[test]
+    fn a_talkative_child_can_finish_with_the_end_of_its_output_kept() {
+        let output = run_keeping_tail(
+            &mut this_test_binary("ANTIWIRE_SYSTEM_PROGRAM_FLOOD"),
+            Duration::from_secs(30),
+            100,
+        )
+        .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 100);
+        let end = String::from_utf8_lossy(&output.stdout);
+        assert!(end.contains("test result: ok"), "{end}");
+    }
+
+    #[test]
+    fn output_shorter_than_the_tail_is_kept_whole() {
+        let mut file = tempfile::tempfile().unwrap();
+        io::Write::write_all(&mut file, b"short").unwrap();
+        assert_eq!(read_capped(&mut file, Some(100)).unwrap(), b"short");
+        assert_eq!(read_capped(&mut file, Some(2)).unwrap(), b"rt");
     }
 
     #[test]

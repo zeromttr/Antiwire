@@ -19,8 +19,6 @@ pub struct InstallState {
     /// The version the daemon service points at. `None` before the first
     /// versioned install recorded it.
     pub current: Option<Version>,
-    /// The version to roll back to. Its tree is never deleted while it is here.
-    pub previous: Option<Version>,
     pub pending: Option<PendingInstall>,
     /// Why the last install failed, shown until the next install request.
     pub last_error: Option<String>,
@@ -31,6 +29,38 @@ pub struct PendingInstall {
     pub version: Version,
     pub request_id: String,
     pub phase: ApplyPhase,
+    /// How many times a rollback of this install was cut short.
+    #[serde(default)]
+    pub recoveries: u32,
+    /// Set before a rollback touches anything, so an install that was partly
+    /// undone is never taken for one that worked. Not a phase of its own: the
+    /// daemon a rollback returns to may be too old to read that.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rolling_back: bool,
+    /// The service ran the previous version from its own tree, which a rollback
+    /// has to restore: such a daemon recognizes only that path as an install.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub previous_image_versioned: bool,
+}
+
+impl PendingInstall {
+    /// Each attempt to roll back restarts the daemon, so it cannot go on for ever.
+    const MAX_RECOVERIES: u32 = 5;
+
+    pub(crate) fn requested(version: Version) -> Self {
+        Self {
+            version,
+            request_id: new_request_id(),
+            phase: ApplyPhase::Requested,
+            recoveries: 0,
+            rolling_back: false,
+            previous_image_versioned: false,
+        }
+    }
+
+    pub(crate) fn recoveries_spent(&self) -> bool {
+        self.recoveries >= Self::MAX_RECOVERIES
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,7 +69,8 @@ pub enum ApplyPhase {
     /// Files are verified and in the version tree; the helper has not started.
     Requested,
     /// The helper accepted the request and may have stopped the service. A
-    /// leftover `Swapping` after a crash or reboot is rolled back.
+    /// leftover `Swapping` after a crash or reboot is finished if the new
+    /// version works, and rolled back otherwise.
     Swapping,
 }
 
@@ -85,13 +116,24 @@ impl InstallState {
             .map_err(|error| UpdateError::io("commit", path, error))
     }
 
+    /// The install a helper has accepted and neither finished nor undone.
+    fn accepted(&self) -> Option<&PendingInstall> {
+        self.pending
+            .as_ref()
+            .filter(|pending| pending.phase == ApplyPhase::Swapping)
+    }
+
     /// Whether a helper has accepted a request and not finished it: `pending`
     /// in phase [`ApplyPhase::Swapping`].
     #[must_use]
-    pub fn swapping(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|pending| pending.phase == ApplyPhase::Swapping)
+    pub fn in_flight(&self) -> bool {
+        self.accepted().is_some()
+    }
+
+    /// Whether `version` is being installed, and its rollback has not begun.
+    pub(crate) fn swapping_to(&self, version: &Version) -> bool {
+        self.accepted()
+            .is_some_and(|pending| !pending.rolling_back && pending.version == *version)
     }
 
     /// Whether `version` is the installed version: `current`, or the version a
@@ -100,12 +142,23 @@ impl InstallState {
     /// The helper starts the new daemon and waits for it to stay healthy before
     /// it records the version as `current`, so that daemon finds itself in
     /// `pending`. The helper then either records it or stops it and rolls back.
+    /// A failed rollback can leave that daemon running, to have it tried again.
     #[must_use]
     pub fn names_installed(&self, version: &Version) -> bool {
         self.current.as_ref() == Some(version)
-            || self.pending.as_ref().is_some_and(|pending| {
-                pending.phase == ApplyPhase::Swapping && pending.version == *version
-            })
+            || self
+                .accepted()
+                .is_some_and(|pending| pending.version == *version)
+    }
+}
+
+#[cfg(test)]
+impl InstallState {
+    pub(crate) fn installed(current: Version) -> Self {
+        Self {
+            current: Some(current),
+            ..Self::default()
+        }
     }
 }
 
@@ -138,8 +191,10 @@ mod tests {
         let path = dir.path().join("install-state.json");
         let state = InstallState {
             current: Some(Version::new(0, 2, 0)),
-            previous: Some(Version::new(0, 1, 0)),
-            pending: Some(pending(Version::new(0, 3, 0), ApplyPhase::Swapping)),
+            pending: Some(PendingInstall {
+                previous_image_versioned: true,
+                ..pending(Version::new(0, 3, 0), ApplyPhase::Swapping)
+            }),
             last_error: None,
         };
         state.store(&path).expect("store");
@@ -148,10 +203,31 @@ mod tests {
 
     fn pending(version: Version, phase: ApplyPhase) -> PendingInstall {
         PendingInstall {
-            version,
-            request_id: new_request_id(),
             phase,
+            ..PendingInstall::requested(version)
         }
+    }
+
+    /// Versions up to 0.1.2-beta.5 recorded the version `current` replaced, and
+    /// none of the fields added since. They refuse a phase they do not know.
+    #[test]
+    fn older_versions_and_this_one_read_each_others_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("install-state.json");
+        let old = r#"{"current":"0.2.0","previous":"0.1.0","last_error":null,
+            "pending":{"version":"0.3.0","request_id":"a","phase":"swapping"}}"#;
+        std::fs::write(&path, old).expect("write");
+        let state = InstallState::load(&path).expect("load");
+        assert_eq!(state.current, Some(Version::new(0, 2, 0)));
+        let mut entry = state.pending.expect("pending");
+        assert!(!entry.recoveries_spent());
+        assert!(!entry.rolling_back && !entry.previous_image_versioned);
+
+        entry.rolling_back = true;
+        let stored = serde_json::to_value(&entry).expect("serialize");
+        assert_eq!(stored["phase"], "swapping");
+        assert_eq!(stored["rolling_back"], true);
+        assert_eq!(stored.get("previous_image_versioned"), None);
     }
 
     #[test]
@@ -166,14 +242,25 @@ mod tests {
     }
 
     #[test]
-    fn names_the_version_a_swap_is_putting_in_place_installed() {
-        let swapping = InstallState {
-            current: Some(Version::new(0, 2, 0)),
-            pending: Some(pending(Version::new(0, 3, 0), ApplyPhase::Swapping)),
-            ..InstallState::default()
-        };
-        assert!(swapping.names_installed(&Version::new(0, 3, 0)));
-        assert!(swapping.names_installed(&Version::new(0, 2, 0)));
+    fn a_rollback_is_in_flight_but_can_no_longer_be_finished() {
+        let version = Version::new(0, 3, 0);
+        for (phase, rolling_back, in_flight, can_finish) in [
+            (ApplyPhase::Requested, false, false, false),
+            (ApplyPhase::Swapping, false, true, true),
+            (ApplyPhase::Swapping, true, true, false),
+        ] {
+            let mut state = InstallState::installed(Version::new(0, 2, 0));
+            state.pending = Some(PendingInstall {
+                rolling_back,
+                ..pending(version.clone(), phase)
+            });
+            let case = format!("{phase:?}/{rolling_back}");
+            assert_eq!(state.in_flight(), in_flight, "{case}");
+            assert_eq!(state.swapping_to(&version), can_finish, "{case}");
+            assert!(!state.swapping_to(&Version::new(0, 2, 0)), "{case}");
+            assert_eq!(state.names_installed(&version), in_flight, "{case}");
+            assert!(state.names_installed(&Version::new(0, 2, 0)), "{case}");
+        }
     }
 
     #[test]

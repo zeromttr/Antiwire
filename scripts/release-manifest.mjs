@@ -27,9 +27,24 @@
  * which install the release's .deb or .rpm. It must match `PackageManifest` in
  * antiwire-update/src/package.rs. It is a separate file because adding packages to
  * manifest.json would make every daemon already installed reject it.
+ *
+ *   ANTIWIRE_UPDATE_SIGNING_KEY=<seed> ANTIWIRE_UPDATE_PUBLIC_KEY=<key> \
+ *     node scripts/release-manifest.mjs verify-key
+ *   ANTIWIRE_UPDATE_PUBLIC_KEY=<key> node scripts/release-manifest.mjs verify \
+ *     --version 0.2.0 --dir dist
+ *
+ * `verify-key` fails unless the two keys are a pair. `verify` fails unless DIR holds both
+ * manifests, each for that version and signed with the key's pair.
  */
 
-import { createHash, createPrivateKey, generateKeyPairSync, sign } from 'node:crypto';
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  sign,
+  verify,
+} from 'node:crypto';
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,6 +52,12 @@ import { parseArgs } from 'node:util';
 
 /** PKCS#8 DER prefix for an ed25519 private key (RFC 8410); the 32-byte seed follows it. */
 const PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
+
+/** SPKI DER prefix for an ed25519 public key (RFC 8410); the 32 raw bytes follow it. */
+const SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
+
+const TREE_MANIFEST = 'manifest.json';
+const PACKAGE_MANIFEST = 'manifest-linux.json';
 
 const MAX_NOTES = 2000;
 const VERSION_PATTERN =
@@ -48,18 +69,58 @@ const USAGE = `usage:
   release-manifest.mjs build --version <x.y.z> --notes-file <file> --out <dir> \\
     (--platform <os-arch> --daemon <file> --client <file>)...
   release-manifest.mjs packages --version <x.y.z> --notes-file <file> --out <dir> \\
-    (--platform <linux-arch> --deb <file> --rpm <file>)...`;
+    (--platform <linux-arch> --deb <file> --rpm <file>)...
+  release-manifest.mjs verify-key
+  release-manifest.mjs verify --version <x.y.z> --dir <dir>`;
 
 /** Package formats a Linux release publishes, as `PackageFormat` in package.rs names them. */
 const PACKAGE_FORMATS = new Set(['deb', 'rpm']);
 
 /** A new keypair as base64: the 32-byte seed (secret) and the 32-byte raw public key. */
 export function generateKeys() {
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const { privateKey } = generateKeyPairSync('ed25519');
   return {
     seed: privateKey.export({ format: 'der', type: 'pkcs8' }).subarray(-32).toString('base64'),
-    publicKey: publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('base64'),
+    publicKey: rawPublicKey(privateKey),
   };
+}
+
+/** The 32-byte raw public key of `privateKey`, as base64. */
+function rawPublicKey(privateKey) {
+  return createPublicKey(privateKey)
+    .export({ format: 'der', type: 'spki' })
+    .subarray(-32)
+    .toString('base64');
+}
+
+/** Throws unless `publicKey`, which the daemons are built with, is the seed's. */
+export function checkKeyPair(seedBase64, publicKey) {
+  if (rawPublicKey(privateKeyFromSeed(seedBase64)) !== publicKey) {
+    throw new Error(
+      'ANTIWIRE_UPDATE_PUBLIC_KEY is not the public key of ANTIWIRE_UPDATE_SIGNING_KEY; ' +
+        'daemons built with it would refuse this release',
+    );
+  }
+}
+
+/** Throws unless a daemon built with `publicKey` accepts both manifests in `dir` for `version`. */
+export async function checkManifests({ dir, version, publicKey }) {
+  const raw = Buffer.from(publicKey ?? '', 'base64');
+  const key = createPublicKey({
+    key: Buffer.concat([SPKI_PREFIX, raw]),
+    format: 'der',
+    type: 'spki',
+  });
+  for (const name of [TREE_MANIFEST, PACKAGE_MANIFEST]) {
+    const bytes = await readFile(join(dir, name));
+    if (!verify(null, bytes, key, await readFile(join(dir, `${name}.sig`)))) {
+      throw new Error(`${name}.sig is not a signature of ${name} by the update key`);
+    }
+    const named = JSON.parse(bytes.toString('utf8')).version;
+    if (named !== version) {
+      throw new Error(`${name} is for ${named}, not ${version}`);
+    }
+  }
 }
 
 /** The signing key for a base64 seed. Refuses a missing or malformed seed. */
@@ -155,7 +216,7 @@ export async function buildRelease({ version, notes, builds, outDir, privateKey 
     manifest.files.push(await manifestFile('daemon', platform, daemon));
     manifest.files.push(await manifestFile('client', platform, client));
   }
-  await writeSigned(outDir, 'manifest.json', manifest, privateKey);
+  await writeSigned(outDir, TREE_MANIFEST, manifest, privateKey);
   return manifest;
 }
 
@@ -193,8 +254,27 @@ export async function buildPackageManifest({ version, notes, packages, outDir, p
   for (const { platform, format, file } of packages) {
     manifest.packages.push({ platform, format, ...(await describeFile(`.${format}`, file)) });
   }
-  await writeSigned(outDir, 'manifest-linux.json', manifest, privateKey);
+  await writeSigned(outDir, PACKAGE_MANIFEST, manifest, privateKey);
   return manifest;
+}
+
+function requireOptions(values, options) {
+  for (const option of options) {
+    if (!values[option]) {
+      throw new Error(`${USAGE}\nmissing --${option}`);
+    }
+  }
+}
+
+async function verifyCommand(rest) {
+  const { values } = parseArgs({
+    args: rest,
+    strict: true,
+    options: { version: { type: 'string' }, dir: { type: 'string' } },
+  });
+  requireOptions(values, ['version', 'dir']);
+  await checkManifests({ ...values, publicKey: process.env.ANTIWIRE_UPDATE_PUBLIC_KEY });
+  console.log(`Both manifests in ${values.dir} are for ${values.version} and signed`);
 }
 
 async function packagesCommand(rest) {
@@ -210,11 +290,7 @@ async function packagesCommand(rest) {
       rpm: { type: 'string', multiple: true },
     },
   });
-  for (const option of ['version', 'notes-file', 'out', 'platform', 'deb', 'rpm']) {
-    if (!values[option]) {
-      throw new Error(`${USAGE}\nmissing --${option}`);
-    }
-  }
+  requireOptions(values, ['version', 'notes-file', 'out', 'platform', 'deb', 'rpm']);
   const { platform, deb, rpm } = values;
   if (deb.length !== platform.length || rpm.length !== platform.length) {
     throw new Error(`${USAGE}\neach --platform needs one --deb and one --rpm`);
@@ -232,7 +308,7 @@ async function packagesCommand(rest) {
     outDir,
     privateKey,
   });
-  console.log(`Wrote ${join(outDir, 'manifest-linux.json')} and manifest-linux.json.sig`);
+  console.log(`Wrote ${join(outDir, PACKAGE_MANIFEST)} and ${PACKAGE_MANIFEST}.sig`);
 }
 
 async function main(argv) {
@@ -245,6 +321,15 @@ async function main(argv) {
     return;
   }
 
+  if (command === 'verify-key' && rest.length === 0) {
+    checkKeyPair(process.env.ANTIWIRE_UPDATE_SIGNING_KEY, process.env.ANTIWIRE_UPDATE_PUBLIC_KEY);
+    console.log('The update keys are a pair');
+    return;
+  }
+  if (command === 'verify') {
+    await verifyCommand(rest);
+    return;
+  }
   if (command === 'packages') {
     await packagesCommand(rest);
     return;
@@ -264,11 +349,7 @@ async function main(argv) {
       client: { type: 'string', multiple: true },
     },
   });
-  for (const option of ['version', 'notes-file', 'out', 'platform', 'daemon', 'client']) {
-    if (!values[option]) {
-      throw new Error(`${USAGE}\nmissing --${option}`);
-    }
-  }
+  requireOptions(values, ['version', 'notes-file', 'out', 'platform', 'daemon', 'client']);
   const { platform, daemon, client } = values;
   if (daemon.length !== platform.length || client.length !== platform.length) {
     throw new Error(`${USAGE}\neach --platform needs one --daemon and one --client`);
@@ -288,7 +369,7 @@ async function main(argv) {
     outDir,
     privateKey,
   });
-  console.log(`Wrote ${join(outDir, 'manifest.json')} and manifest.json.sig`);
+  console.log(`Wrote ${join(outDir, TREE_MANIFEST)} and ${TREE_MANIFEST}.sig`);
 }
 
 const invokedDirectly =

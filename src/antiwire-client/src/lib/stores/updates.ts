@@ -1,4 +1,5 @@
 import { api, type UpdateActionResult } from '#lib/api/daemon.ts';
+import { updateFooterView } from '#lib/models/update-status.ts';
 import { Reactive } from '#lib/state/reactive.ts';
 import type { UpdateStatus } from '#lib/types/index.ts';
 import { daemonErrorMessage, debugError, formatErrorMessage } from '#lib/utils/index.ts';
@@ -8,12 +9,23 @@ export interface UpdatesClient {
   getUpdateStatus(): Promise<UpdateStatus>;
   checkForUpdates(): Promise<UpdateStatus>;
   installUpdate(version: string): Promise<UpdateActionResult>;
+  relaunchClient(): Promise<{ relaunched: boolean }>;
 }
+
+/** How long the user can stop the client from restarting itself after an update. */
+export const AUTO_RESTART_MS = 2_500;
+
+/**
+ * Where the restart stands while the daemon runs another version than this client: a button
+ * offers it, it starts by itself in a moment, it is under way, or it failed and the user has to.
+ */
+export type RestartStep = 'offer' | 'countdown' | 'relaunching' | 'manual';
 
 /**
  * The update status the footer and the Updates settings section share, and the install
  * dialog either of them can open. Only a click starts a check outside the daemon's own
- * schedule, and only the dialog's Install button starts an install.
+ * schedule, and only the dialog's Install button starts an install. The client restarts
+ * itself only after an install started here, so it cannot go on restarting itself.
  */
 export class UpdatesStore extends Reactive {
   status: UpdateStatus | null = null;
@@ -25,12 +37,19 @@ export class UpdatesStore extends Reactive {
   installSubmitting = false;
   /** Why the daemon refused the last Install click, shown until the dialog is reopened. */
   installError = '';
+  restart: RestartStep = 'offer';
+  #countdown: ReturnType<typeof setTimeout> | undefined;
+  /** The daemon accepted an install from this client, and it has not ended yet. */
+  #installing = false;
 
   /**
    * Counts manual checks and installs, started and finished. A background refresh that
    * began under another count read the status before one of them changed it.
    */
   #actions = 0;
+
+  /** A check was asked for while one was running, which may have read the old settings. */
+  #recheck = false;
 
   constructor(private readonly client: UpdatesClient) {
     super();
@@ -46,30 +65,91 @@ export class UpdatesStore extends Reactive {
     try {
       const status = await this.client.getUpdateStatus();
       if (actions !== this.#actions) return;
-      this.status = status;
+      this.#adopt(status);
       this.changed();
     } catch (error) {
       debugError('updates', 'status-failed', error);
     }
   };
 
-  /** Asks the daemon to read the release feeds now. A second click waits for the first. */
+  /**
+   * Asks the daemon to read the release feeds now. Asking while a check runs makes it run
+   * once more, so the last answer is for the channel saved last.
+   */
   check = async (): Promise<void> => {
-    if (this.checking) return;
+    if (this.checking) {
+      this.#recheck = true;
+      return;
+    }
     this.checking = true;
-    this.checkFailure = '';
     this.#actions += 1;
-    this.changed();
     try {
-      this.status = await this.client.checkForUpdates();
-    } catch (error) {
-      debugError('updates', 'check-failed', error);
-      this.checkFailure = daemonErrorMessage(formatErrorMessage(error));
+      do {
+        this.#recheck = false;
+        this.checkFailure = '';
+        this.changed();
+        await this.#checkOnce();
+      } while (this.#recheck);
     } finally {
       this.checking = false;
       this.#actions += 1;
       this.changed();
     }
+  };
+
+  async #checkOnce(): Promise<void> {
+    try {
+      this.#adopt(await this.client.checkForUpdates());
+    } catch (error) {
+      debugError('updates', 'check-failed', error);
+      this.checkFailure = daemonErrorMessage(formatErrorMessage(error));
+    }
+  }
+
+  /**
+   * Takes a new status, and restarts the client when the update it asked for is in. A failed
+   * update that could not be undone also leaves another version running, but only offers it.
+   */
+  #adopt(status: UpdateStatus): void {
+    this.status = status;
+    const failed = status.state === 'failed';
+    if (failed) this.#installing = false;
+    const stopped = failed && this.restart === 'countdown';
+    if (updateFooterView(status).kind === 'reopen' && !stopped) {
+      if (this.#installing && this.restart === 'offer') {
+        this.restart = 'countdown';
+        this.#countdown = setTimeout(() => void this.relaunch(), AUTO_RESTART_MS);
+      }
+      return;
+    }
+    clearTimeout(this.#countdown);
+    if (this.restart !== 'relaunching') this.restart = 'offer';
+    if (status.state === 'up_to_date') this.#installing = false;
+  }
+
+  /** Keeps this client running; the restart button takes over. */
+  cancelRestart = (): void => {
+    clearTimeout(this.#countdown);
+    this.#installing = false;
+    this.restart = 'offer';
+    this.changed();
+  };
+
+  /** Replaces this client with the installed one, or asks the user to when that fails. */
+  relaunch = async (): Promise<void> => {
+    if (this.restart === 'relaunching') return;
+    clearTimeout(this.#countdown);
+    this.#installing = false;
+    this.restart = 'relaunching';
+    this.changed();
+    try {
+      // This client is quitting; keep saying so until it is gone.
+      if ((await this.client.relaunchClient()).relaunched) return;
+    } catch (error) {
+      debugError('updates', 'relaunch-failed', error);
+    }
+    this.restart = 'manual';
+    this.changed();
   };
 
   setInstallDialogOpen = (open: boolean): void => {
@@ -90,6 +170,7 @@ export class UpdatesStore extends Reactive {
       const result = await this.client.installUpdate(version);
       if (result.success) {
         this.installDialogOpen = false;
+        this.#installing = true;
       } else {
         this.installError = result.message;
       }
