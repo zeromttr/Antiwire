@@ -8,6 +8,7 @@ import { m } from '#lib/i18n/messages.ts';
 import {
   applyOnboardingChoices,
   onboardingChoicesFromSettings,
+  onboardingCustomResolverInvalid,
   type OnboardingChoices,
 } from '#lib/models/onboarding-settings.ts';
 import { stepIn } from '#lib/motion.ts';
@@ -59,6 +60,8 @@ export default function OnboardingModal({
 
   const connected = useSelector(daemon, (d) => d.state.connected);
   const current = steps[step];
+  const resolverInvalid = onboardingCustomResolverInvalid(choices);
+  const primaryBlocked = (step === 1 || step === lastStep) && resolverInvalid;
 
   /** Bumped by "Try again", to run the settings load once more after it failed. */
   const [loadAttempt, setLoadAttempt] = useState(0);
@@ -139,6 +142,7 @@ export default function OnboardingModal({
   }
 
   async function next() {
+    if (primaryBlocked) return;
     if (step < lastStep) {
       const furthest = Math.max(reached, step + 1);
       setReached(furthest);
@@ -255,7 +259,7 @@ export default function OnboardingModal({
                 <Button
                   variant="primary"
                   onClick={() => void next()}
-                  disabled={(!choices && step > 0) || saving || !connected}
+                  disabled={(!choices && step > 0) || primaryBlocked || saving || !connected}
                 >
                   {saving
                     ? m.onboarding_saving()

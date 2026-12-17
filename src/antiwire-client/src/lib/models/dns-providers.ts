@@ -57,8 +57,33 @@ function localizedProviderOptions(ids: readonly string[]): Record<string, string
   return options;
 }
 
+export const DEFAULT_DNS_PROTOCOL: DnsProtocol = 'doh';
+export const DEFAULT_DNS_PROVIDER = 'cloudflare';
+export const DOQ_FALLBACK_PROVIDER = 'quad9';
+
 export function providerOptionsForProtocol(protocol: string): Record<string, string> {
   return localizedProviderOptions(protocol === 'doq' ? DOQ_CAPABLE_PROVIDER_IDS : DNS_PROVIDER_IDS);
+}
+
+export function providerOptionListForProtocol(
+  protocol: string,
+): { value: string; label: string }[] {
+  return Object.entries(providerOptionsForProtocol(protocol)).map(([value, label]) => ({
+    value,
+    label,
+  }));
+}
+
+/**
+ * Returns `provider` if the given protocol supports it; otherwise falls back to a
+ * protocol-compatible default (`quad9` for DoQ, `cloudflare` for the rest).
+ */
+export function resolveDnsProviderForProtocol(protocol: string, provider: string): string {
+  const trimmed = (provider || DEFAULT_DNS_PROVIDER).trim();
+  const allowed: readonly string[] =
+    protocol === 'doq' ? DOQ_CAPABLE_PROVIDER_IDS : DNS_PROVIDER_IDS;
+  if (allowed.includes(trimmed)) return trimmed;
+  return protocol === 'doq' ? DOQ_FALLBACK_PROVIDER : DEFAULT_DNS_PROVIDER;
 }
 
 export const DNS_PROTOCOLS = ['doh', 'doh3', 'dot', 'doq'] as const;

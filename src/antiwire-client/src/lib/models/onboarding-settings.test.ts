@@ -3,6 +3,7 @@ import type { SettingsDto } from '../api/daemon';
 import {
   applyOnboardingChoices,
   onboardingChoicesFromSettings,
+  onboardingCustomResolverInvalid,
   type OnboardingChoices,
 } from './onboarding-settings';
 import { RECOMMENDED_BLOCKLIST_IDS } from './blocklists';
@@ -144,9 +145,77 @@ describe('onboarding settings', () => {
     const doh3 = { ...settings, dnsProtocol: 'doh3', dohProvider: 'google' };
     const choices = onboardingChoicesFromSettings(doh3);
     expect(choices.resolverProtocol).toBe('doh3');
+    expect(choices.resolverProvider).toBe('google');
 
     const updated = applyOnboardingChoices(doh3, choices);
     expect(updated.dnsProtocol).toBe('doh3');
     expect(updated.dohProvider).toBe('google');
+  });
+
+  test('applies a selected DNS provider and custom resolver URL', () => {
+    const choices: OnboardingChoices = {
+      ...onboardingChoicesFromSettings(settings),
+      resolverProvider: 'adguard',
+    };
+    expect(applyOnboardingChoices(settings, choices).dohProvider).toBe('adguard');
+
+    const customChoices: OnboardingChoices = {
+      ...choices,
+      resolverProvider: 'custom',
+      resolverCustomUrl: 'https://dns.example.com/dns-query',
+    };
+    const customUpdated = applyOnboardingChoices(settings, customChoices);
+    expect(customUpdated.dohProvider).toBe('custom');
+    expect(customUpdated.dohCustomUrl).toBe('https://dns.example.com/dns-query');
+  });
+
+  test('normalizes an incompatible provider when loading DoQ settings', () => {
+    const choices = onboardingChoicesFromSettings({
+      ...settings,
+      dnsProtocol: 'doq',
+      dohProvider: 'cloudflare',
+    });
+    expect(choices.resolverProvider).toBe('quad9');
+  });
+
+  test('validates the custom resolver URL only when enabled and custom is selected', () => {
+    const base = onboardingChoicesFromSettings(settings);
+    expect(onboardingCustomResolverInvalid(null)).toBe(false);
+    expect(
+      onboardingCustomResolverInvalid({
+        ...base,
+        resolverProvider: 'cloudflare',
+        resolverCustomUrl: 'not a url',
+      }),
+    ).toBe(false);
+    expect(
+      onboardingCustomResolverInvalid({
+        ...base,
+        resolverEnabled: false,
+        resolverProvider: 'custom',
+        resolverCustomUrl: 'not a url',
+      }),
+    ).toBe(false);
+    expect(
+      onboardingCustomResolverInvalid({
+        ...base,
+        resolverProvider: 'custom',
+        resolverCustomUrl: 'http://dns.example.com/dns-query',
+      }),
+    ).toBe(true);
+    expect(
+      onboardingCustomResolverInvalid({
+        ...base,
+        resolverProvider: 'custom',
+        resolverCustomUrl: 'https://dns.example.com/dns-query',
+      }),
+    ).toBe(false);
+    expect(
+      onboardingCustomResolverInvalid({
+        ...base,
+        resolverProvider: 'custom',
+        resolverCustomUrl: '',
+      }),
+    ).toBe(false);
   });
 });

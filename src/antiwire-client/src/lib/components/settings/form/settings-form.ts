@@ -1,6 +1,13 @@
 import type { SettingsDto } from '#lib/api/daemon.ts';
 import { m } from '#lib/i18n/messages.ts';
-import { providerOptionsForProtocol } from '#lib/models/dns-providers.ts';
+import {
+  DEFAULT_DNS_PROTOCOL,
+  DEFAULT_DNS_PROVIDER,
+  DOQ_FALLBACK_PROVIDER,
+  providerOptionListForProtocol,
+  providerOptionsForProtocol,
+  resolveDnsProviderForProtocol,
+} from '#lib/models/dns-providers.ts';
 import {
   isValidOptionalHostname,
   isValidOptionalHttpUrl,
@@ -19,9 +26,7 @@ export type SettingsSection =
   | 'Updates'
   | 'About';
 
-export const DEFAULT_DNS_PROTOCOL = 'doh';
-export const DEFAULT_DNS_PROVIDER = 'cloudflare';
-export const DOQ_FALLBACK_PROVIDER = 'quad9';
+export { DEFAULT_DNS_PROTOCOL, DEFAULT_DNS_PROVIDER, DOQ_FALLBACK_PROVIDER };
 
 export function dnsProtocol(settings: SettingsDto): string {
   return settings.dnsProtocol || DEFAULT_DNS_PROTOCOL;
@@ -32,26 +37,19 @@ export function dnsProviderOptions(settings: SettingsDto): Record<string, string
 }
 
 export function dnsProviderOptionList(settings: SettingsDto): { value: string; label: string }[] {
-  return Object.entries(dnsProviderOptions(settings)).map(([value, label]) => ({
-    value,
-    label,
-  }));
+  return providerOptionListForProtocol(dnsProtocol(settings));
 }
 
 export function safeDnsProvider(settings: SettingsDto): string {
-  const options = dnsProviderOptions(settings);
-  const current = (settings.dohProvider || DEFAULT_DNS_PROVIDER).trim();
-  return current in options ? current : (Object.keys(options)[0] ?? DEFAULT_DNS_PROVIDER);
+  return resolveDnsProviderForProtocol(dnsProtocol(settings), settings.dohProvider);
 }
 
 export function applyDnsProtocol(settings: SettingsDto, protocol: string): SettingsDto {
-  const next = { ...settings, dnsProtocol: protocol };
-  const provider = (next.dohProvider || DEFAULT_DNS_PROVIDER).trim();
-  const options = providerOptionsForProtocol(protocol);
-  if (!(provider in options)) {
-    next.dohProvider = protocol === 'doq' ? DOQ_FALLBACK_PROVIDER : DEFAULT_DNS_PROVIDER;
-  }
-  return next;
+  return {
+    ...settings,
+    dnsProtocol: protocol,
+    dohProvider: resolveDnsProviderForProtocol(protocol, settings.dohProvider),
+  };
 }
 
 /*

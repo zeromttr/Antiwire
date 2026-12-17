@@ -1,5 +1,11 @@
 import type { SettingsDto } from '../api/daemon';
-import { DNS_PROTOCOLS, DOQ_CAPABLE_PROVIDER_IDS, type DnsProtocol } from './dns-providers';
+import {
+  DEFAULT_DNS_PROTOCOL,
+  DNS_PROTOCOLS,
+  resolveDnsProviderForProtocol,
+  type DnsProtocol,
+} from './dns-providers';
+import { isValidOptionalResolverUrl } from './settings-validation';
 import {
   RECOMMENDED_BLOCKLIST_IDS,
   parseBlocklistSelection,
@@ -13,6 +19,8 @@ export type RetentionChoice = (typeof RETENTION_OPTIONS)[number];
 export interface OnboardingChoices {
   resolverEnabled: boolean;
   resolverProtocol: DnsProtocol;
+  resolverProvider: string;
+  resolverCustomUrl: string;
   blocklistIds: string[];
   geoIpEnabled: boolean;
   desktopNotifications: boolean;
@@ -20,6 +28,15 @@ export interface OnboardingChoices {
   newApplicationAlerts: boolean;
   threatAlerts: boolean;
   retention: RetentionChoice;
+}
+
+export function onboardingCustomResolverInvalid(choices: OnboardingChoices | null): boolean {
+  return (
+    choices != null &&
+    choices.resolverEnabled &&
+    choices.resolverProvider === 'custom' &&
+    !isValidOptionalResolverUrl(choices.resolverCustomUrl)
+  );
 }
 
 function retentionChoice(settings: SettingsDto): RetentionChoice {
@@ -38,12 +55,17 @@ export function onboardingChoicesFromSettings(
     : recommendBlocklists
       ? [...RECOMMENDED_BLOCKLIST_IDS]
       : [];
+  const resolverProtocol: DnsProtocol = (DNS_PROTOCOLS as readonly string[]).includes(
+    settings.dnsProtocol,
+  )
+    ? (settings.dnsProtocol as DnsProtocol)
+    : DEFAULT_DNS_PROTOCOL;
 
   return {
     resolverEnabled: settings.dnsResolverEnabled,
-    resolverProtocol: (DNS_PROTOCOLS as readonly string[]).includes(settings.dnsProtocol)
-      ? (settings.dnsProtocol as DnsProtocol)
-      : 'doh',
+    resolverProtocol,
+    resolverProvider: resolveDnsProviderForProtocol(resolverProtocol, settings.dohProvider),
+    resolverCustomUrl: settings.dohCustomUrl,
     blocklistIds: selected,
     geoIpEnabled: settings.geoIpEnabled,
     desktopNotifications: settings.notifyEveryConnection,
@@ -59,17 +81,17 @@ export function applyOnboardingChoices(
   choices: OnboardingChoices,
 ): SettingsDto {
   const blocklistIds = new Set(choices.blocklistIds);
-  const provider =
-    choices.resolverProtocol === 'doq' &&
-    !(DOQ_CAPABLE_PROVIDER_IDS as readonly string[]).includes(settings.dohProvider)
-      ? 'quad9'
-      : settings.dohProvider;
+  const provider = resolveDnsProviderForProtocol(
+    choices.resolverProtocol,
+    choices.resolverProvider,
+  );
 
   return {
     ...settings,
     dnsResolverEnabled: choices.resolverEnabled,
     dnsProtocol: choices.resolverProtocol,
     dohProvider: provider,
+    dohCustomUrl: choices.resolverCustomUrl,
     hostsBlocklistEnabled: blocklistIds.size > 0,
     hostsBlocklistSelectedLists: serializeBlocklistSelection(blocklistIds),
     geoIpEnabled: choices.geoIpEnabled,
