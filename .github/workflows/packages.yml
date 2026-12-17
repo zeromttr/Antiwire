@@ -409,33 +409,14 @@ jobs:
           workspaces: |
             src/antiwire-rs
           # Release profile artifacts — separate from debug test caches.
-          # v4 drops archives saved before this repo's crates were included.
-          prefix-key: v4
+          # v5 drops archives built in the old AlmaLinux 9 container.
+          prefix-key: v5
           shared-key: packages-release
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            clang \
-            libbpf-dev \
-            linux-tools-common \
-            linux-tools-generic \
-            pkg-config
-
-          if ! /usr/sbin/bpftool -V >/dev/null 2>&1; then
-            FALLBACK="$(find /usr/lib -type f -name bpftool -perm -111 2>/dev/null | sort -V | tail -n 1 || true)"
-            test -n "$FALLBACK"
-            sudo ln -sf "$FALLBACK" /usr/local/bin/bpftool
-          else
-            sudo ln -sf /usr/sbin/bpftool /usr/local/bin/bpftool
-          fi
+        run: bash src/antiwire-rs/scripts/ci-install-ebpf-deps.sh
 
       - name: Build Linux eBPF objects
         run: sh ./build.sh
