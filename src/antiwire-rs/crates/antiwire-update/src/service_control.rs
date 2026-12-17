@@ -17,10 +17,31 @@ pub use systemd::SystemdDaemonService;
 
 /// How long a stop may take. Matches the installer's wait.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(90);
-/// How long the new daemon has to report running.
+/// How long a started daemon has to give its [`Proof`].
 pub const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long a started daemon must stay running before it counts as healthy.
 pub const SETTLE_TIME: Duration = Duration::from_secs(15);
+
+/// Keeps every other Antiwire process out of the database until it is dropped.
+pub type StoppedGuard = Box<dyn std::any::Any>;
+
+/// What shows that a started daemon works, before its settle time begins. Windows
+/// needs neither: there a daemon reports `Running` once its gRPC server listens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Proof {
+    /// It announced that it serves ([`crate::readiness`]), as the version being
+    /// installed does: it is at least as new as this one.
+    Serving,
+    /// Its process runs. A rollback can put back a version that announces nothing.
+    Running,
+}
+
+impl Proof {
+    /// Whether the running process `pid` has given this proof.
+    fn given_by(self, pid: u32, data_dir: &Path) -> bool {
+        self == Self::Running || crate::readiness::announced(data_dir) == Some(pid)
+    }
+}
 
 /// The daemon service. A trait so the swap logic is tested without a real
 /// service manager.
@@ -32,13 +53,16 @@ pub trait DaemonService {
     /// [`UpdateError::Service`] when it is still running after `timeout`.
     fn stop(&self, timeout: Duration) -> Result<(), UpdateError>;
 
-    /// Verify host recovery before replacing files. Service managers without
-    /// host changes have nothing to verify.
+    /// Verify host recovery before replacing files, and keep every other Antiwire
+    /// process out of the database until the guard is dropped, which has to be
+    /// before the service starts. Service managers without host changes have
+    /// nothing to verify.
     ///
     /// # Errors
-    /// Fails when a stopped daemon still owns unresolved host state.
-    fn verify_stopped(&self) -> Result<(), UpdateError> {
-        Ok(())
+    /// Fails when a stopped daemon still owns unresolved host state, or another
+    /// process holds on to the database.
+    fn hold_stopped(&self) -> Result<StoppedGuard, UpdateError> {
+        Ok(Box::new(()))
     }
 
     /// Points the service at `daemon_exe --data-dir {data_dir}`. Called only
@@ -49,21 +73,29 @@ pub trait DaemonService {
     /// [`UpdateError::Service`] when the configuration cannot be changed.
     fn set_image(&self, daemon_exe: &Path, data_dir: &Path) -> Result<(), UpdateError>;
 
-    /// Starts the service and returns once it is healthy: it reports running
-    /// within `start_timeout` and the same process is still running after
-    /// `settle`. On Windows the daemon reports running only after its gRPC
-    /// listener is bound; launchd reports it as soon as the process exists.
+    /// Starts the service, unless it is already running, and returns once it
+    /// is healthy: it gives `proof` within `start_timeout` and the same process
+    /// is still running after `settle`.
     ///
     /// # Errors
     ///
     /// [`UpdateError::Unhealthy`] otherwise.
-    fn start_healthy(&self, start_timeout: Duration, settle: Duration) -> Result<(), UpdateError>;
+    fn start_healthy(
+        &self,
+        proof: Proof,
+        start_timeout: Duration,
+        settle: Duration,
+    ) -> Result<(), UpdateError>;
 }
 
 /// The `AntiwireDaemon` Windows service.
 #[cfg(windows)]
-#[derive(Debug, Default, Clone, Copy)]
-pub struct WindowsDaemonService;
+#[derive(Debug, Default)]
+pub struct WindowsDaemonService {
+    /// The process the last start ran. It may still be exiting, with the database
+    /// open, after the service manager forgot it, so a stop waits for it too.
+    started: std::cell::RefCell<Option<antiwire_platform::process_wait::PinnedProcess>>,
+}
 
 #[cfg(windows)]
 const SERVICE_NAME: &str = "AntiwireDaemon";
@@ -116,37 +148,53 @@ fn confirm_settled<P: PartialEq>(
 }
 
 #[cfg(windows)]
+impl WindowsDaemonService {
+    /// Whether the service is registered.
+    ///
+    /// # Errors
+    ///
+    /// [`UpdateError::Service`] when the service manager does not say.
+    pub fn is_installed(&self) -> Result<bool, UpdateError> {
+        let access = windows_service::service::ServiceAccess::QUERY_STATUS;
+        Ok(find_service(access)?.is_some())
+    }
+}
+
+#[cfg(windows)]
 impl DaemonService for WindowsDaemonService {
     fn stop(&self, timeout: Duration) -> Result<(), UpdateError> {
+        use windows::Win32::Foundation::{
+            ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_NOT_ACTIVE,
+        };
         use windows_service::service::{ServiceAccess, ServiceState};
 
         let service = open_service(ServiceAccess::QUERY_STATUS | ServiceAccess::STOP)?;
-        let status = service
-            .query_status()
-            .map_err(|error| service_error("read the service status", &error))?;
-        if status.current_state == ServiceState::Stopped {
-            return Ok(());
-        }
         // Not `status.process_id`, which windows-service fills in only for a
         // running service. A rollback can stop one that is still starting or
         // already stopping, and its process must be gone before the database is
         // restored.
         let process_id = service_process_id(&service)?;
-        // A stop already pending would be refused, so only send one when none is in flight.
-        if status.current_state != ServiceState::StopPending {
-            service
-                .stop()
-                .map_err(|error| service_error("stop the service", &error))?;
-        }
-
         let deadline = Instant::now() + timeout;
         poll_until(
             deadline,
             || {
-                let status = service
-                    .query_status()
-                    .map_err(|error| service_error("read the service status", &error))?;
-                Ok((status.current_state == ServiceState::Stopped).then_some(()))
+                match query_status(&service)?.current_state {
+                    ServiceState::Stopped => return Ok(Some(())),
+                    // A second stop would be refused.
+                    ServiceState::StopPending => return Ok(None),
+                    _ => {}
+                }
+                match service.stop() {
+                    Ok(_) => Ok(None),
+                    // Still starting, or just stopped; asked again at the next poll.
+                    Err(windows_service::Error::Winapi(error))
+                        if is_win32(&error, ERROR_SERVICE_CANNOT_ACCEPT_CTRL)
+                            || is_win32(&error, ERROR_SERVICE_NOT_ACTIVE) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(error) => Err(service_error("stop the service", &error)),
+                }
             },
             || {
                 UpdateError::Service(format!(
@@ -158,10 +206,14 @@ impl DaemonService for WindowsDaemonService {
 
         // The service reports stopped a moment before its process is gone. The
         // revert of host state runs after that, so wait for the process itself.
-        match process_id {
-            Some(pid) => wait_for_process_exit(pid, deadline),
-            None => Ok(()),
+        if let Some(pid) = process_id {
+            wait_for_process_exit(pid, deadline)?;
         }
+        if let Some(started) = self.started.borrow().as_ref() {
+            wait_for_process_exit(started.pid(), deadline)?;
+        }
+        self.started.replace(None);
+        Ok(())
     }
 
     fn set_image(&self, daemon_exe: &Path, data_dir: &Path) -> Result<(), UpdateError> {
@@ -193,18 +245,46 @@ impl DaemonService for WindowsDaemonService {
             .map_err(|error| service_error("change the service configuration", &error))
     }
 
-    fn start_healthy(&self, start_timeout: Duration, settle: Duration) -> Result<(), UpdateError> {
+    fn start_healthy(
+        &self,
+        _proof: Proof,
+        start_timeout: Duration,
+        settle: Duration,
+    ) -> Result<(), UpdateError> {
+        use antiwire_platform::process_wait::PinnedProcess;
         use windows_service::service::{ServiceAccess, ServiceState};
 
         let service = open_service(ServiceAccess::QUERY_STATUS | ServiceAccess::START)?;
-        service.start(&[] as &[&str]).map_err(|error| {
-            UpdateError::Unhealthy(format!("the service did not start: {error}"))
-        })?;
+        let deadline = Instant::now() + start_timeout;
+        poll_until(
+            deadline,
+            || match service.start(&[] as &[&str]) {
+                Ok(()) => Ok(Some(())),
+                // A stop that outlasted its timeout may still be finishing.
+                Err(error) => match query_status(&service)?.current_state {
+                    ServiceState::StopPending => Ok(None),
+                    ServiceState::Running | ServiceState::StartPending => Ok(Some(())),
+                    _ => Err(UpdateError::Unhealthy(format!(
+                        "the service did not start: {error}"
+                    ))),
+                },
+            },
+            || {
+                UpdateError::Unhealthy(format!(
+                    "the service was still stopping after {} seconds",
+                    start_timeout.as_secs()
+                ))
+            },
+        )?;
 
         let running = || {
-            let status = service
-                .query_status()
-                .map_err(|error| service_error("read the service status", &error))?;
+            let known = self.started.borrow().as_ref().map(PinnedProcess::pid);
+            if let Some(pid) = service_process_id(&service)?
+                && known != Some(pid)
+            {
+                self.started.replace(PinnedProcess::open(pid).ok());
+            }
+            let status = query_status(&service)?;
             match status.current_state {
                 ServiceState::Running => Ok(Some(status.process_id)),
                 ServiceState::Stopped => Err(UpdateError::Unhealthy(
@@ -213,7 +293,7 @@ impl DaemonService for WindowsDaemonService {
                 _ => Ok(None),
             }
         };
-        let pid = poll_until(Instant::now() + start_timeout, running, || {
+        let pid = poll_until(deadline, running, || {
             UpdateError::Unhealthy(format!(
                 "the service did not report running within {} seconds",
                 start_timeout.as_secs()
@@ -228,13 +308,43 @@ impl DaemonService for WindowsDaemonService {
 fn open_service(
     access: windows_service::service::ServiceAccess,
 ) -> Result<windows_service::service::Service, UpdateError> {
+    find_service(access)?
+        .ok_or_else(|| UpdateError::Service("the Antiwire service is not installed".to_owned()))
+}
+
+#[cfg(windows)]
+fn query_status(
+    service: &windows_service::service::Service,
+) -> Result<windows_service::service::ServiceStatus, UpdateError> {
+    service
+        .query_status()
+        .map_err(|error| service_error("read the service status", &error))
+}
+
+/// [`open_service`], or `None` when the service is not registered.
+#[cfg(windows)]
+fn find_service(
+    access: windows_service::service::ServiceAccess,
+) -> Result<Option<windows_service::service::Service>, UpdateError> {
+    use windows::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
         .map_err(|error| service_error("connect to the service manager", &error))?;
-    manager
-        .open_service(SERVICE_NAME, access)
-        .map_err(|error| service_error("open the Antiwire service", &error))
+    match manager.open_service(SERVICE_NAME, access) {
+        Ok(service) => Ok(Some(service)),
+        Err(windows_service::Error::Winapi(error))
+            if is_win32(&error, ERROR_SERVICE_DOES_NOT_EXIST) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(service_error("open the Antiwire service", &error)),
+    }
+}
+
+#[cfg(windows)]
+fn is_win32(error: &std::io::Error, code: windows::Win32::Foundation::WIN32_ERROR) -> bool {
+    error.raw_os_error() == Some(code.0.cast_signed())
 }
 
 /// The id of `service`'s process, or `None` when it has none because it is
@@ -313,8 +423,24 @@ fn wait_for_process_exit(pid: u32, deadline: Instant) -> Result<(), UpdateError>
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_is_taken_for_serving_only_once_it_announced_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let this = std::process::id();
+        assert!(!Proof::Serving.given_by(this, dir.path()));
+        assert!(Proof::Running.given_by(this, dir.path()));
+        let _announced = crate::readiness::Announcement::publish(dir.path()).expect("announce");
+        assert!(Proof::Serving.given_by(this, dir.path()));
+        assert!(!Proof::Serving.given_by(this.wrapping_add(1), dir.path()));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
     use super::*;
 
     /// The Remote Procedure Call service runs on every Windows machine, and

@@ -1,6 +1,6 @@
 //! Errors from checking, staging, and applying updates.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Every failure the updater reports. The `Display` text is shown to the user
 /// as `UpdateStatus::detail`, so it should say what went wrong in plain words.
@@ -30,6 +30,9 @@ pub enum UpdateError {
     Service(String),
     #[error("the new version did not start correctly: {0}")]
     Unhealthy(String),
+    /// What a rollback needs is gone, so trying it again cannot help.
+    #[error("there is nothing to roll back to: {0}")]
+    NoRollback(String),
     #[error("{action} {path}: {source}")]
     Io {
         action: &'static str,
@@ -41,11 +44,26 @@ pub enum UpdateError {
 
 impl UpdateError {
     /// Wraps an I/O error with what was being done and to which path.
-    pub fn io(action: &'static str, path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+    pub(crate) fn io(
+        action: &'static str,
+        path: impl Into<PathBuf>,
+        source: std::io::Error,
+    ) -> Self {
         Self::Io {
             action,
             path: path.into(),
             source,
         }
+    }
+}
+
+/// Adds what was being done, and to which path, to an I/O error.
+pub(crate) trait IoResultExt<T> {
+    fn at(self, action: &'static str, path: &Path) -> Result<T, UpdateError>;
+}
+
+impl<T> IoResultExt<T> for std::io::Result<T> {
+    fn at(self, action: &'static str, path: &Path) -> Result<T, UpdateError> {
+        self.map_err(|source| UpdateError::io(action, path, source))
     }
 }

@@ -9,11 +9,12 @@ use antiwire_ipc::{GrpcServer, IpcEndpoint, IpcPaths};
 use antiwire_runtime::AntiwireRuntime;
 use antiwire_tuning::{IPC_SERVER_DRAIN_TIMEOUT, PROCESS_EXIT_BLOCKING_TIMEOUT};
 use antiwire_update::launcher::DetachedLauncher;
+use antiwire_update::readiness;
 use anyhow::{Context, Result};
 use tracing::{info, warn};
 
 use crate::cli::Cli;
-use crate::{process_lock, reaper};
+use crate::{process_lock, reaper, update_helper};
 
 pub(crate) mod shutdown_signal;
 #[cfg(windows)]
@@ -97,6 +98,10 @@ where
         return Ok(());
     };
     let _single_instance = lock?;
+    // Holding the lock, this is the only daemon.
+    if let Err(error) = readiness::discard_stale(&data_dir, None) {
+        warn!(%error, "an earlier daemon's readiness announcement was not removed");
+    }
 
     if let Err(error) = reaper::spawn(&data_dir) {
         // The daemon still restores host state when it stops, and the next
@@ -114,8 +119,10 @@ where
     let ipc_paths = IpcPaths::from_environment();
 
     let runtime = Arc::new(match host {
-        DaemonHost::Interactive => AntiwireRuntime::bootstrap_interactive(data_dir)?,
-        DaemonHost::Service => AntiwireRuntime::bootstrap(data_dir)?,
+        DaemonHost::Interactive => AntiwireRuntime::bootstrap_interactive(&data_dir)?,
+        DaemonHost::Service => {
+            AntiwireRuntime::bootstrap(&data_dir, update_helper::helper_lock_probe())?
+        }
     });
     // A stop that arrives now lets the start finish rather than abandoning
     // it: a start cut short would leave DNS redirected with nothing to
@@ -135,6 +142,8 @@ where
         let _ = listening_tx.send(bound.to_string());
     }));
 
+    // Withdrawn when this function returns, before the lock is released.
+    let mut _announcement = None;
     // A stop while the server binds is acted on at once, and the daemon is
     // then never reported ready.
     let listening = unless_shutdown(listening_rx, shutdown.as_mut()).await;
@@ -145,6 +154,9 @@ where
         }
         Some(Ok(bound)) => {
             info!(listen = %bound, "antiwire-daemon running");
+            _announcement = readiness::Announcement::publish(&data_dir)
+                .inspect_err(|error| warn!(%error, "readiness was not announced"))
+                .ok();
             on_ready();
             tokio::select! {
                 () = shutdown.as_mut() => {

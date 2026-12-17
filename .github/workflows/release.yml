@@ -123,6 +123,9 @@ jobs:
             echo "::error::Secret ANTIWIRE_UPDATE_SIGNING_KEY is not set in the release environment. Use the seed printed by scripts/release-manifest.mjs generate-key."
             exit 1
           fi
+          # Daemons built with a public key that does not match would refuse every later update.
+          ANTIWIRE_UPDATE_PUBLIC_KEY="$PUBLIC_KEY" ANTIWIRE_UPDATE_SIGNING_KEY="$SIGNING_KEY" \
+            node scripts/release-manifest.mjs verify-key
 
       - name: Check versions match the tag
         run: node scripts/check-versions.mjs --expect "${{ steps.version.outputs.version }}"
@@ -643,6 +646,12 @@ jobs:
         env:
           ANTIWIRE_UPDATE_SIGNING_KEY: ${{ secrets.ANTIWIRE_UPDATE_SIGNING_KEY }}
 
+      # With the key the daemons were built with, before anything is published.
+      - name: Verify the signed manifests
+        run: node scripts/release-manifest.mjs verify --version "$VERSION" --dir stage
+        env:
+          ANTIWIRE_UPDATE_PUBLIC_KEY: ${{ needs.prepare.outputs.public_key }}
+
       # Written last, from the exact bytes that get uploaded, so it covers every asset,
       # the manifest included. Verify with `sha256sum --check --ignore-missing SHA256SUMS`.
       - name: Write checksums
@@ -673,6 +682,7 @@ jobs:
 
   # Points the beta or nightly feed at this release. Runs one at a time per channel, and only
   # ever moves a feed forward, so two releases finishing together cannot leave it older.
+  # Running it again repairs a feed whose upload was cut short.
   channel-feed:
     needs: [prepare, publish]
     if: needs.prepare.outputs.channel != 'stable'
@@ -687,6 +697,7 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       FEED: feed-${{ needs.prepare.outputs.channel }}
       GH_TOKEN: ${{ github.token }}
+      ANTIWIRE_UPDATE_PUBLIC_KEY: ${{ needs.prepare.outputs.public_key }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -701,12 +712,51 @@ jobs:
             exit 1
           fi
 
+          # Exits 0 when the first version is newer, and 1 when it is not.
+          newer() {
+            local status=0
+            node scripts/release-channel.mjs newer "$1" "$2" || status=$?
+            if [ "$status" -gt 1 ]; then
+              echo "::error::Versions $1 and $2 could not be compared."
+              exit 1
+            fi
+            return "$status"
+          }
+
+          # Downloads the feed's manifests into $1. A new feed has none; one that is listed
+          # and cannot be downloaded is an error, not an empty feed.
+          fetch_feed() {
+            local listed name
+            rm -rf "$1"
+            mkdir -p "$1"
+            listed="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$FEED" \
+              --jq '.assets[] | select(.state == "uploaded") | .name')"
+            for name in manifest.json manifest.json.sig manifest-linux.json manifest-linux.json.sig; do
+              if grep -qxF "$name" <<< "$listed"; then
+                gh release download "$FEED" --dir "$1" --pattern "$name"
+              fi
+            done
+          }
+
+          fetch_feed current
+          # An upload cut short can leave the two manifests at different versions.
           CURRENT=""
-          if gh release download "$FEED" --pattern manifest.json --output "$RUNNER_TEMP/current.json" 2>/dev/null; then
-            CURRENT="$(jq -r .version "$RUNNER_TEMP/current.json")"
-          fi
-          if [ -n "$CURRENT" ] && ! node scripts/release-channel.mjs newer "$VERSION" "$CURRENT"; then
-            echo "$FEED already names $CURRENT, which is not older than $VERSION; leaving it."
+          for manifest in current/manifest.json current/manifest-linux.json; do
+            [ -f "$manifest" ] || continue
+            named="$(jq -er .version "$manifest")"
+            if [ -z "$CURRENT" ] || newer "$named" "$CURRENT"; then
+              CURRENT="$named"
+            fi
+          done
+
+          if [ "$CURRENT" = "$VERSION" ]; then
+            if node scripts/release-manifest.mjs verify --version "$VERSION" --dir current; then
+              echo "$FEED already names $VERSION."
+              exit 0
+            fi
+            echo "::warning::$FEED names $VERSION but is incomplete; uploading it again."
+          elif [ -n "$CURRENT" ] && ! newer "$VERSION" "$CURRENT"; then
+            echo "$FEED already names $CURRENT, which is newer than $VERSION; leaving it."
             exit 0
           fi
 
@@ -714,7 +764,10 @@ jobs:
           gh release download "$TAG" --dir feed \
             --pattern manifest.json --pattern manifest.json.sig \
             --pattern manifest-linux.json --pattern manifest-linux.json.sig
-          test "$(jq -r .version feed/manifest.json)" = "$VERSION"
-          test "$(jq -r .version feed/manifest-linux.json)" = "$VERSION"
+          node scripts/release-manifest.mjs verify --version "$VERSION" --dir feed
           gh release upload "$FEED" --clobber feed/*
+
+          # What daemons now get, not what was sent.
+          fetch_feed uploaded
+          node scripts/release-manifest.mjs verify --version "$VERSION" --dir uploaded
           echo "$FEED now names $VERSION (was ${CURRENT:-empty})."

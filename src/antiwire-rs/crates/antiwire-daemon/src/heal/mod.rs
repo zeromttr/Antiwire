@@ -16,6 +16,8 @@ use std::time::Duration;
 use anyhow::Result;
 use tracing::{info, warn};
 
+use crate::process_lock::{ProcessLock, try_daemon_lock};
+
 #[cfg(windows)]
 mod windows;
 
@@ -30,22 +32,33 @@ pub(crate) const RETRY_DELAYS: [Duration; 3] = [
 
 /// A reaper may still own the lock after the service manager reports a stop.
 /// Neither a busy lock nor a failed restore permits removing recovery state.
-pub(crate) fn verify_stopped_dns(data_dir: &Path) -> Result<()> {
+///
+/// Returns the daemon lock it verified under, still held, so the caller can
+/// rely on the result until it drops it: no daemon, reaper or heal runs before.
+pub(crate) fn verify_stopped_dns(data_dir: &Path) -> Result<ProcessLock> {
     verify_with(
-        || crate::process_lock::while_no_daemon(|| antiwire_runtime::restore_stopped_dns(data_dir)),
+        || {
+            Ok(try_daemon_lock()?
+                .map(|lock| antiwire_runtime::restore_stopped_dns(data_dir).map(|()| lock)))
+        },
         std::thread::sleep,
     )
 }
 
-fn verify_with(
-    mut attempt: impl FnMut() -> Result<Option<Result<()>>>,
+/// Retries `attempt` until it verifies the host, and returns the lock it took.
+fn verify_with<L>(
+    mut attempt: impl FnMut() -> Result<Option<Result<L>>>,
     sleep: impl FnMut(Duration),
-) -> Result<()> {
+) -> Result<L> {
+    let mut held = None;
     let mut last = None;
-    let done = retry(
+    retry(
         || {
             match attempt()? {
-                Some(Ok(())) => return Ok(Some(Healed::Restored)),
+                Some(Ok(lock)) => {
+                    held = Some(lock);
+                    return Ok(Some(Healed::Restored));
+                }
                 Some(Err(error)) => last = Some(error),
                 None => last = Some(anyhow::anyhow!("daemon or reaper still owns the host")),
             }
@@ -53,10 +66,7 @@ fn verify_with(
         },
         sleep,
     )?;
-    if done.is_none() {
-        return Err(last.unwrap_or_else(|| anyhow::anyhow!("DNS recovery not confirmed")));
-    }
-    Ok(())
+    held.ok_or_else(|| last.unwrap_or_else(|| anyhow::anyhow!("DNS recovery not confirmed")))
 }
 
 /// How a heal ended.
@@ -313,24 +323,25 @@ mod tests {
 
     #[test]
     fn removal_requires_the_lock_and_confirmed_recovery() {
-        assert!(verify_with(|| Ok(None), |_| {}).is_err());
+        assert!(verify_with(|| Ok(None::<Result<()>>), |_| {}).is_err());
         assert!(
             verify_with(
-                || Ok(Some(Err(anyhow::anyhow!("still redirected")))),
+                || Ok(Some(Err::<(), _>(anyhow::anyhow!("still redirected")))),
                 |_| {}
             )
             .is_err()
         );
         let mut attempts = 0;
-        verify_with(
+        let held = verify_with(
             || {
                 attempts += 1;
-                Ok((attempts == 2).then_some(Ok(())))
+                Ok((attempts == 2).then_some(Ok("the lock")))
             },
             |_| {},
         )
         .unwrap();
         assert_eq!(attempts, 2);
+        assert_eq!(held, "the lock", "the caller gets it still held");
     }
 
     #[test]

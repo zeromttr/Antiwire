@@ -13,8 +13,8 @@ export function updateStateName(state: string | number): string {
 }
 
 /**
- * `clientVersion` is this client's product version. The daemon reports its
- * own; the client asks to be reopened when the daemon's is newer.
+ * `clientVersion` is this client's own. The daemon reports its version; the client has to
+ * restart when the two differ.
  */
 export function updateStatusToDto(s: UpdateStatus, clientVersion: string) {
   return {
@@ -26,6 +26,9 @@ export function updateStatusToDto(s: UpdateStatus, clientVersion: string) {
     channel: s.channel || 'stable',
     lastCheckedAt: Number(s.lastCheckedAt) || 0,
     checkError: s.checkError ?? '',
+    downloading: s.installStage === 'INSTALL_STAGE_DOWNLOADING',
+    downloadedBytes: Number(s.downloadedBytes) || 0,
+    totalBytes: Number(s.totalBytes) || 0,
     clientVersion,
   };
 }

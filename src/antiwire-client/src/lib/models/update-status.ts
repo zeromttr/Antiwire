@@ -1,4 +1,6 @@
+import { m } from '#lib/i18n/messages.ts';
 import { UPDATE_CHANNELS, type UpdateChannel, type UpdateStatus } from '#lib/types/index.ts';
+import { formatPercent } from '#lib/utils/format.ts';
 
 /** Which footer control the update status shows. `none` renders nothing. */
 export type UpdateFooterView =
@@ -14,11 +16,16 @@ export type UpdateFooterView =
 
 /** Foreground refresh cadence; the footer also refreshes on connecting and when the window shows. */
 export const UPDATE_CHECK_MS = 15 * 60 * 1000;
-/** Refresh cadence while the daemon is installing, so the footer follows the restart. */
-export const UPDATE_INSTALL_POLL_MS = 5_000;
+/** Refresh cadence while the daemon is installing, so the footer follows the download and the restart. */
+export const UPDATE_INSTALL_POLL_MS = 1_000;
 
 const NO_VIEW: UpdateFooterView = { kind: 'none' };
-const VERSION = /^(\d+(?:\.\d+)*)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/;
+/**
+ * Semver, except that a version may have fewer or more than three parts. A prerelease is
+ * dot-separated identifiers, none empty, and a number among them has no leading zero.
+ */
+const VERSION =
+  /^(\d+(?:\.\d+)*)(-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 interface ParsedVersion {
   core: number[];
@@ -95,7 +102,7 @@ export function channelOfVersion(version: string): UpdateChannel | null {
 /** What the Updates section says when the picked channel is not the saved one. */
 export type ChannelSwitchNote =
   | { kind: 'none' }
-  /** The installed release is less stable than the picked channel, which never goes back. */
+  /** The installed release stays until the picked, more stable channel has a newer one. */
   | { kind: 'stay'; version: string }
   /** The picked channel can offer its newest release at the next check. */
   | { kind: 'now' };
@@ -103,7 +110,8 @@ export type ChannelSwitchNote =
 /**
  * The note for switching from the `saved` channel to `chosen` while `installed` runs. The
  * daemon never offers an older version, so a channel more stable than the installed release's
- * own reaches the user only with its first release newer than that one.
+ * own reaches the user only with its first release newer than that one. Whether it already has
+ * one is not known until the next check, so the note gives the condition and promises neither.
  */
 export function channelSwitchNote(
   installed: string,
@@ -117,13 +125,14 @@ export function channelSwitchNote(
 }
 
 /**
- * Picks the footer control for an update status. A newer daemon wins over everything but an
- * install in progress, because the client has to be reopened before anything else applies.
+ * Picks the footer control for an update status. A daemon at another version than this client
+ * wins over everything but an install in progress, because the client has to restart before
+ * anything else applies. The daemon is the older of the two after an update was rolled back.
  */
 export function updateFooterView(status: UpdateStatus | null): UpdateFooterView {
   if (!status) return NO_VIEW;
   if (status.state === 'installing') return { kind: 'installing' };
-  if (compareVersions(status.currentVersion, status.clientVersion) > 0) {
+  if (compareVersions(status.currentVersion, status.clientVersion) !== 0) {
     return { kind: 'reopen', version: status.currentVersion };
   }
   if (status.state === 'failed') {
@@ -141,12 +150,20 @@ export function updateFooterView(status: UpdateStatus | null): UpdateFooterView 
   return NO_VIEW;
 }
 
+/** What an install in progress is doing, with how much it has downloaded once that is known. */
+export function installProgressLabel(status: UpdateStatus | null): string {
+  if (!status?.downloading) return m.settings_updates_installing();
+  const label = m.shell_update_downloading();
+  if (status.totalBytes === 0) return label;
+  return `${label} ${formatPercent(Math.min(1, status.downloadedBytes / status.totalBytes))}`;
+}
+
 /** What the Updates settings section says about the last check. */
 export type UpdatesPanelStatus =
   | { kind: 'checking' }
   | { kind: 'unreachable'; detail: string }
   | { kind: 'installing' }
-  /** The daemon runs a newer version than this client, which has to be reopened. */
+  /** The daemon runs another version than this client, which has to restart. */
   | { kind: 'reopen'; version: string }
   | { kind: 'failed'; detail: string }
   | { kind: 'available'; version: string }
@@ -169,7 +186,7 @@ export function updatesPanelStatus(
   if (checkFailure) return { kind: 'unreachable', detail: checkFailure };
   if (!status) return { kind: 'unknown' };
   if (status.state === 'installing') return { kind: 'installing' };
-  if (compareVersions(status.currentVersion, status.clientVersion) > 0) {
+  if (compareVersions(status.currentVersion, status.clientVersion) !== 0) {
     return { kind: 'reopen', version: status.currentVersion };
   }
   if (status.state === 'failed') return { kind: 'failed', detail: status.detail };

@@ -72,7 +72,7 @@ const AREAS = {
     oneOf('.bun-version'),
   ),
   // The product version is written in these three places (see scripts/check-versions.mjs),
-  // and these scripts have tests the scripts job runs.
+  // and these scripts, the Linux package's among them, have tests the scripts job runs.
   scripts: oneOf(
     '.bun-version',
     `${CLIENT}/package.json`,
@@ -89,6 +89,14 @@ const AREAS = {
     'scripts/repository.mjs',
     'scripts/repository.test.mjs',
     'scripts/ci-plan.test.mjs',
+    'scripts/preremove.test.mjs',
+    'packaging/linux/preremove.sh',
+    'scripts/macos-install.test.mjs',
+    'packaging/macos/install.sh',
+    'packaging/macos/uninstall.sh',
+    'scripts/shell-fixture.mjs',
+    'scripts/windows-installer.test.mjs',
+    'installer.iss',
   ),
   denyDaemon: any(
     oneOf(`${RS}/Cargo.toml`, `${RS}/Cargo.lock`),

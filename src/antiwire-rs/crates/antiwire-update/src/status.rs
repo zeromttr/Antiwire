@@ -17,6 +17,18 @@ pub enum UpdateState {
     Unsupported,
 }
 
+/// What a daemon that reports [`UpdateState::Installing`] is doing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InstallStage {
+    Downloading {
+        downloaded: u64,
+        total: u64,
+    },
+    /// Verifying, staging, or swapping.
+    #[default]
+    Installing,
+}
+
 /// A newer release named by a verified manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvailableRelease {
@@ -28,6 +40,8 @@ pub struct AvailableRelease {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateStatus {
     pub state: UpdateState,
+    /// Set while the state is `Installing`.
+    pub stage: Option<InstallStage>,
     pub current_version: Version,
     pub available: Option<AvailableRelease>,
     /// User-facing reason for `Failed` or `Unsupported`; empty otherwise.

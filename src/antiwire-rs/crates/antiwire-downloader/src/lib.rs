@@ -62,7 +62,8 @@ impl DownloadClient {
     /// Downloads a raw (non-hosts-list) file to disk, streamed with no line
     /// parsing so binary content such as a gzip archive is preserved verbatim.
     /// The file is committed only when its SHA-256 equals `sha256`; on a
-    /// mismatch the existing destination is left untouched.
+    /// mismatch the existing destination is left untouched. `on_chunk` is told
+    /// the size of each chunk written, for a progress display.
     ///
     /// # Errors
     ///
@@ -75,8 +76,9 @@ impl DownloadClient {
         dest_path: &Path,
         config: &DownloadConfig,
         sha256: &[u8; 32],
+        on_chunk: impl Fn(u64) + Send,
     ) -> Result<(), DownloadError> {
-        raw::download_file(&self.inner, url, dest_path, config, Some(sha256)).await
+        raw::download_file(&self.inner, url, dest_path, config, Some(sha256), on_chunk).await
     }
 
     /// Reads a small response body into memory, such as release metadata.

@@ -17,7 +17,8 @@ use antiwire_services::{
 };
 use antiwire_store::Store;
 use antiwire_update::launcher::DetachedLauncher;
-use antiwire_update::{UpdateService, UpdateSupport};
+use antiwire_update::service::no_helper;
+use antiwire_update::{Channel, UpdateService, UpdateSupport};
 use arc_swap::ArcSwap;
 use parking_lot::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -127,12 +128,14 @@ impl TestParts {
             active_connections,
             collector_health: Arc::new(CollectorHealth::default()),
             capture: Arc::new(CaptureSession::new()),
-            updates: UpdateService::new(
+            updates: UpdateService::with_channel(
                 UpdateSupport::Unsupported {
                     reason: "test".into(),
                     trust: None,
                 },
                 Arc::new(DetachedLauncher),
+                no_helper(),
+                Arc::new(|| Channel::Stable),
             ),
             shutdown: CancellationToken::new(),
         };

@@ -11,6 +11,7 @@ use antiwire_platform::{DataPaths, RetentionPolicy, RetentionScheduler, SiemConf
 use antiwire_services::{LookupClients, SettingsFeed};
 use antiwire_store::Store;
 use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, SHUTDOWN_DRAIN_TIMEOUT, SHUTDOWN_REVERT_TIMEOUT};
+use antiwire_update::service::HelperLock;
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use tokio_util::task::AbortOnDropHandle;
@@ -24,8 +25,9 @@ use crate::host_revert::OrphanedPending;
 /// How a runtime is hosted, which decides how it is built.
 enum Host {
     /// Run by a service manager, with the native firewall. Only a service
-    /// can install updates.
-    Service,
+    /// can install updates, and tells from the lock whether an update helper
+    /// is at work.
+    Service(HelperLock),
     /// An interactive Windows run, with the native firewall. It registers
     /// the boot DNS heal task, since no service manager stops it on shutdown.
     Interactive,
@@ -57,14 +59,18 @@ pub struct AntiwireRuntime {
 }
 
 impl AntiwireRuntime {
-    /// Builds a runtime using the native firewall backend.
+    /// Builds the service's runtime, using the native firewall backend.
+    /// `helper_lock` takes the lock update helpers hold while they work.
     ///
     /// # Errors
     ///
     /// Returns an error when the data directory, store, or service graph cannot
     /// be initialized.
-    pub fn bootstrap(data_dir: impl Into<std::path::PathBuf>) -> Result<Self> {
-        Self::bootstrap_inner(data_dir.into(), Host::Service)
+    pub fn bootstrap(
+        data_dir: impl Into<std::path::PathBuf>,
+        helper_lock: HelperLock,
+    ) -> Result<Self> {
+        Self::bootstrap_inner(data_dir.into(), Host::Service(helper_lock))
     }
 
     /// Interactive (non-service) Windows entry: the DNS redirect arms boot recovery.
@@ -95,7 +101,6 @@ impl AntiwireRuntime {
 
     fn bootstrap_inner(data_dir: std::path::PathBuf, host: Host) -> Result<Self> {
         let arm_boot_recovery = matches!(host, Host::Interactive);
-        let is_service = matches!(host, Host::Service);
         let data_paths = DataPaths::new(data_dir);
         data_paths.ensure_root().context("data dir")?;
         #[cfg(windows)]
@@ -116,12 +121,16 @@ impl AntiwireRuntime {
         adopt_build_update_channel(&store, &antiwire_update::version::product_version());
 
         let settings = SettingsFeed::load(Arc::clone(&store)).context("load settings")?;
-        let enforce = if let Host::Embedded(enforce) = host {
-            enforce
-        } else {
-            EnforcementClient::try_new().context("firewall worker")?
+        let (enforce, helper_lock) = match host {
+            Host::Embedded(enforce) => (Some(enforce), None),
+            Host::Interactive => (None, None),
+            Host::Service(helper_lock) => (None, Some(helper_lock)),
         };
-        let updates = build_update_service(&data_paths.root, is_service, settings.clone());
+        let enforce = match enforce {
+            Some(enforce) => enforce,
+            None => EnforcementClient::try_new().context("firewall worker")?,
+        };
+        let updates = build_update_service(&data_paths.root, helper_lock, settings.clone());
         let lookups = LookupClients::online().context("lookup clients")?;
         let context =
             assemble_daemon_context(data_paths, store, settings, enforce, updates, lookups);

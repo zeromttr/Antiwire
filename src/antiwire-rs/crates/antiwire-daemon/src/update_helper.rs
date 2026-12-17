@@ -13,10 +13,16 @@
 
 use std::path::Path;
 
+use antiwire_update::UpdateError;
 #[cfg(any(windows, target_os = "macos"))]
 use antiwire_update::apply as installer;
+use antiwire_update::service::HelperLock;
+use antiwire_update::service_control::{self, Proof, StoppedGuard};
 #[cfg(target_os = "linux")]
-use antiwire_update::{package_apply as installer, package_install::SystemPackageInstaller};
+use antiwire_update::{
+    package_apply as installer,
+    package_install::{SystemPackageInstaller, owner_format},
+};
 use anyhow::Result;
 
 /// Log file the helper appends to, in the data directory.
@@ -27,7 +33,7 @@ pub const LOG_FILE: &str = "update.log";
 ///
 /// # Errors
 ///
-/// When the helper is not in a versioned tree, another helper is running, or
+/// When the helper is not in an install, another helper is running, or
 /// the swap fails (after any rollback).
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub fn run_apply(data_dir: &Path, version: &str, request_id: &str) -> Result<()> {
@@ -50,12 +56,12 @@ pub fn run_apply(data_dir: &Path, version: &str, request_id: &str) -> Result<()>
     })
 }
 
-/// Rolls back an interrupted swap. Does nothing while an apply holds the lock,
-/// because that apply owns the swap.
+/// Finishes or rolls back an interrupted swap. Does nothing while an apply holds
+/// the lock, because that apply owns the swap.
 ///
 /// # Errors
 ///
-/// When the helper is not in a versioned tree or the rollback fails.
+/// When the helper is not in an install or the rollback fails.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub fn run_recover(data_dir: &Path) -> Result<()> {
     #[cfg(any(windows, target_os = "macos"))]
@@ -65,6 +71,11 @@ pub fn run_recover(data_dir: &Path) -> Result<()> {
     with_helper_lock(IfBusy::Skip, || {
         installer::recover(
             &paths,
+            &antiwire_update::version::product_version(),
+            #[cfg(target_os = "linux")]
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| owner_format(&exe)),
             &RecoveryService::new(data_dir),
             #[cfg(target_os = "linux")]
             &SystemPackageInstaller,
@@ -97,46 +108,51 @@ const UNSUPPORTED: &str = "the update helper runs only on Windows, macOS, and Li
 
 /// The service manager the daemon runs under on this platform.
 #[cfg(windows)]
-type DaemonService = antiwire_update::service_control::WindowsDaemonService;
+type DaemonService = service_control::WindowsDaemonService;
 #[cfg(target_os = "macos")]
-type DaemonService = antiwire_update::service_control::LaunchdDaemonService;
+type DaemonService = service_control::LaunchdDaemonService;
 #[cfg(target_os = "linux")]
-type DaemonService = antiwire_update::service_control::SystemdDaemonService;
+type DaemonService = service_control::SystemdDaemonService;
 
 /// Every backup and rollback follows a service stop. Gate the stop result
-/// on DNS recovery so neither can overwrite the only usable record.
-struct RecoveryService<'a> {
-    inner: DaemonService,
+/// on DNS recovery so neither can overwrite the only usable record. The daemon
+/// lock held from then on keeps a reaper out of the database.
+pub(crate) struct RecoveryService<'a> {
+    pub(crate) inner: DaemonService,
     data_dir: &'a Path,
 }
 
 impl<'a> RecoveryService<'a> {
-    fn new(data_dir: &'a Path) -> Self {
+    pub(crate) fn new(data_dir: &'a Path) -> Self {
         Self {
+            #[cfg(windows)]
             inner: DaemonService::default(),
+            #[cfg(unix)]
+            inner: DaemonService::new(data_dir),
             data_dir,
         }
     }
 }
 
-impl antiwire_update::service_control::DaemonService for RecoveryService<'_> {
-    fn stop(&self, timeout: std::time::Duration) -> Result<(), antiwire_update::UpdateError> {
+impl service_control::DaemonService for RecoveryService<'_> {
+    fn stop(&self, timeout: std::time::Duration) -> Result<(), UpdateError> {
         self.inner.stop(timeout)
     }
-    fn verify_stopped(&self) -> Result<(), antiwire_update::UpdateError> {
-        crate::heal::verify_stopped_dns(self.data_dir).map_err(|error| {
-            antiwire_update::UpdateError::Service(format!("DNS recovery failed: {error:#}"))
-        })
+    fn hold_stopped(&self) -> Result<StoppedGuard, UpdateError> {
+        let lock = crate::heal::verify_stopped_dns(self.data_dir)
+            .map_err(|error| UpdateError::Service(format!("DNS recovery failed: {error:#}")))?;
+        Ok(Box::new(lock))
     }
-    fn set_image(&self, exe: &Path, data: &Path) -> Result<(), antiwire_update::UpdateError> {
+    fn set_image(&self, exe: &Path, data: &Path) -> Result<(), UpdateError> {
         self.inner.set_image(exe, data)
     }
     fn start_healthy(
         &self,
+        proof: Proof,
         timeout: std::time::Duration,
         settle: std::time::Duration,
-    ) -> Result<(), antiwire_update::UpdateError> {
-        self.inner.start_healthy(timeout, settle)
+    ) -> Result<(), UpdateError> {
+        self.inner.start_healthy(proof, timeout, settle)
     }
 }
 
@@ -152,6 +168,44 @@ fn helper_lock() -> Result<Option<crate::process_lock::ProcessLock>> {
     use anyhow::Context;
 
     crate::process_lock::ProcessLock::try_acquire(LOCK_NAME).context("create update helper lock")
+}
+
+/// The helper lock, for a starting helper: waits out a daemon that only looks
+/// whether the lock is free, which it does for a moment.
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub(crate) fn wait_for_helper_lock() -> Result<Option<crate::process_lock::ProcessLock>> {
+    poll_lock(helper_lock, std::thread::sleep)
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+fn poll_lock<L>(
+    mut acquire: impl FnMut() -> Result<Option<L>>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<Option<L>> {
+    for _ in 0..40 {
+        if let Some(lock) = acquire()? {
+            return Ok(Some(lock));
+        }
+        sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(None)
+}
+
+/// Takes the helper lock for the daemon's update service. Not being able to tell
+/// counts as a helper at work.
+pub(crate) fn helper_lock_probe() -> HelperLock {
+    std::sync::Arc::new(|| {
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        match helper_lock() {
+            Ok(lock) => lock.map(|lock| -> Box<dyn std::any::Any> { Box::new(lock) }),
+            Err(error) => {
+                tracing::warn!(error = %error, "the update helper's lock could not be checked");
+                None
+            }
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        Some(Box::new(()))
+    })
 }
 
 /// What to do when another helper already holds the lock.
@@ -174,7 +228,7 @@ enum IfBusy {
 /// [`IfBusy::Fail`], or when `body` fails.
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 fn with_helper_lock(if_busy: IfBusy, body: impl FnOnce() -> Result<()>) -> Result<()> {
-    with_lock(helper_lock, if_busy, body)
+    with_lock(wait_for_helper_lock, if_busy, body)
 }
 
 /// Runs `body` while holding the lock `acquire` takes, or, while it is busy,
@@ -211,7 +265,7 @@ fn parse_version(version: &str) -> Result<semver::Version> {
 ///
 /// # Errors
 ///
-/// When the helper is not running from `versions/{version}/daemon/`.
+/// When the helper runs from neither place an install keeps a daemon.
 #[cfg(any(windows, target_os = "macos"))]
 fn update_paths(data_dir: &Path) -> Result<antiwire_update::UpdatePaths> {
     use anyhow::Context;
@@ -219,7 +273,7 @@ fn update_paths(data_dir: &Path) -> Result<antiwire_update::UpdatePaths> {
     let exe = std::env::current_exe().context("locate the helper executable")?;
     antiwire_update::UpdatePaths::from_daemon_exe(data_dir, &exe).ok_or_else(|| {
         anyhow::anyhow!(
-            "the update helper must run from a versioned install tree, not {}",
+            "the update helper must run from an installed daemon, not {}",
             exe.display()
         )
     })
@@ -273,6 +327,18 @@ mod tests {
         let broken = || -> Result<Option<()>> { Err(anyhow::anyhow!("no lock")) };
         assert!(with_lock(broken, IfBusy::Fail, || panic!("must not run")).is_err());
         assert!(with_lock(broken, IfBusy::Skip, || panic!("must not run")).is_err());
+    }
+
+    #[test]
+    fn a_helper_waits_out_a_moment_the_lock_is_looked_at() {
+        let mut free = [None, None, Some(())].into_iter();
+        let lock = poll_lock(|| Ok(free.next().flatten()), |_| {});
+        assert_eq!(lock.expect("no failure"), Some(()));
+
+        let mut waited = std::time::Duration::ZERO;
+        let lock = poll_lock(busy, |pause| waited += pause);
+        assert_eq!(lock.expect("busy"), None);
+        assert_eq!(waited.as_secs(), 2);
     }
 
     #[test]

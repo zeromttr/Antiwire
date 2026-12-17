@@ -19,6 +19,8 @@ mod linux;
 mod macos;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::PinnedProcess;
 
 /// How [`wait_for_exit`] ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,21 +124,27 @@ mod tests {
     use std::process::{Child, Command, Stdio};
     use std::sync::mpsc;
 
-    /// A long-running child.
-    fn long_running() -> Child {
-        #[cfg(windows)]
-        let mut command = {
-            let mut command = Command::new("cmd");
-            command.args(["/c", "ping -n 30 127.0.0.1 >nul"]);
-            command
-        };
-        #[cfg(unix)]
-        let mut command = {
-            let mut command = Command::new("sleep");
-            command.arg("30");
-            command
-        };
-        command
+    /// Tells [`child_process`] to run on.
+    const SLEEP: &str = "ANTIWIRE_PROCESS_WAIT_SLEEP";
+
+    /// Run as a child by [`long_running`].
+    #[test]
+    fn child_process() {
+        if std::env::var_os(SLEEP).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+    }
+
+    /// A long-running child: this test binary, so that killing it leaves no
+    /// process of its own behind.
+    pub(super) fn long_running() -> Child {
+        Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "process_wait::tests::child_process",
+                "--nocapture",
+            ])
+            .env(SLEEP, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

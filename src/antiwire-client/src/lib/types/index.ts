@@ -68,6 +68,11 @@ export interface UpdateStatus {
   lastCheckedAt: number;
   /** Why the last check could not read the release feeds; empty when it could. */
   checkError: string;
+  /** An `installing` daemon is still downloading. False from a daemon that does not say. */
+  downloading: boolean;
+  downloadedBytes: number;
+  /** Size of the whole download; 0 when not known. */
+  totalBytes: number;
   clientVersion: string;
 }
 

@@ -100,6 +100,7 @@ export const COMMANDS = [
   'get_update_status',
   'check_for_updates',
   'install_update',
+  'relaunch_client',
   // Window
   'minimize_window',
   'toggle_maximize_window',

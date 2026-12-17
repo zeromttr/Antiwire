@@ -48,6 +48,8 @@
 #endif
 
 #define ServiceName "AntiwireDaemon"
+; Must match LOCK_NAME in antiwire-daemon/src/update_helper.rs.
+#define UpdateMutex "Global\AntiwireUpdateHelper"
 ; Must match IPC_CLIENT_GROUP in antiwire-proto: only its members can read ipc.token.
 #define ClientGroup "Antiwire Users"
 #define ServiceDisplay "Antiwire Daemon"
@@ -77,13 +79,16 @@ MinVersion=10.0.19041
 UninstallDisplayIcon={app}\current\ui\{#ClientExe}
 
 [Files]
-; Each release installs into its own version tree. The service points at the tree of the
-; version installed here; the shortcut goes through the `current` junction. Self-updates add
-; further trees and move the service and the junction themselves, so the uninstaller removes
-; all of `versions`.
+; Each release installs into its own version tree, which update helpers run from and the
+; shortcut reaches through the `current` junction. Self-updates add further trees and move the
+; junction themselves, so the uninstaller removes all of `versions`.
 Source: "src\antiwire-rs\{#ReleaseDir}\{#DaemonExe}"; DestDir: "{app}\versions\{#AppVersion}\daemon"; Flags: ignoreversion
 ; The whole Electron app directory: antiwire.exe, its runtime, and resources\app.asar.
 Source: "{#ClientDir}\*"; DestDir: "{app}\versions\{#AppVersion}\ui"; Flags: ignoreversion recursesubdirs createallsubdirs
+; The daemon the service runs, at one path for every version, because Windows Firewall,
+; Defender and the event log tell programs apart by path. Last, so that a failed copy of the
+; files above has not replaced it.
+Source: "src\antiwire-rs\{#ReleaseDir}\{#DaemonExe}"; DestDir: "{app}"; Flags: ignoreversion; BeforeInstall: SetLiveDaemonAside
 
 [InstallDelete]
 ; Versions before this layout kept the daemon and client in {app}\Daemon and {app}\UI.
@@ -104,12 +109,23 @@ Name: "{commonappdata}\Antiwire\blocklists"
 ; The AppUserModelID matches app.setAppUserModelId() so toasts are attributed to Antiwire.
 Name: "{group}\Antiwire";Filename: "{app}\current\ui\{#ClientExe}"; AppUserModelID: "com.antiwire.client"
 
+[Run]
+; Never elevated, as the client is not. Setup may have to ask for a new sign-in first, as only
+; then can the client read the daemon's token.
+Filename: "{app}\current\ui\{#ClientExe}"; Description: "{cm:LaunchProgram,Antiwire}"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: CanLaunchClient
+
 [UninstallDelete]
 ; Self-updates add version trees that Inno never installed, so the whole directory goes
 ; rather than the files this script recorded. The junction goes first; Inno removes a
 ; junction without following it.
 Type: filesandordirs; Name: "{app}\current"
 Type: filesandordirs; Name: "{app}\versions"
+; What an update that was cut short leaves, and the daemon's link to run its reaper from.
+Type: filesandordirs; Name: "{app}\current.new"
+Type: filesandordirs; Name: "{app}\current.old"
+Type: files; Name: "{app}\{#DaemonExe}.new"
+Type: files; Name: "{app}\{#DaemonExe}.old"
+Type: files; Name: "{app}\antiwire-reaper.exe"
 ; The update state describes the installed versions, so it is removed with them. The rest
 ; of the data directory is kept, as above; the updates folder is staging only.
 Type: files; Name: "{commonappdata}\Antiwire\install-state.json"
@@ -119,11 +135,17 @@ Type: filesandordirs; Name: "{commonappdata}\Antiwire\updates"
 const
   DataDir = '{commonappdata}\Antiwire';
 
-  { Service control manager access rights and service states (winsvc.h). }
-  SC_MANAGER_CONNECT   = $0001;
-  SERVICE_QUERY_STATUS = $0004;
-  SERVICE_STOPPED      = $00000001;
-  SERVICE_RUNNING      = $00000004;
+  { What `antiwire-daemon --prepare-install` exits with: Refusal in prepare_install.rs. }
+  UPDATE_RUNNING     = 3;
+  UPDATE_INTERRUPTED = 4;
+  NOT_STOPPED        = 5;
+  DNS_NOT_RESTORED   = 6;
+  BACKUP_NOT_KEPT    = 7;
+
+  { winerror.h, as sc.exe exits with them. }
+  ERROR_ALREADY_EXISTS         = 183;
+  ERROR_SERVICE_DOES_NOT_EXIST = 1060;
+  ERROR_SERVICE_NOT_ACTIVE     = 1062;
 
   { The daemon's own stop budget is ~20s (SHUTDOWN_REVERT_TIMEOUT 4s for the adapter DNS
     restore and firewall rule removal, then SHUTDOWN_DRAIN_TIMEOUT 15s), and it reports a
@@ -151,25 +173,20 @@ const
   FailureRestartDelayMs  = 60000;
   FailureResetPeriodSecs = 86400;
 
-type
-  TServiceStatus = record
-    dwServiceType: Cardinal;
-    dwCurrentState: Cardinal;
-    dwControlsAccepted: Cardinal;
-    dwWin32ExitCode: Cardinal;
-    dwServiceSpecificExitCode: Cardinal;
-    dwCheckPoint: Cardinal;
-    dwWaitHint: Cardinal;
-  end;
+var
+  { The update helper's mutex while this process holds it, and 0 otherwise. }
+  UpdateLock: THandle;
+  { Setup stopped the installed daemon and has not started one since. }
+  DaemonStopped: Boolean;
+  { The previous daemon is at LiveDaemon + '.old', and the new one does not run yet. }
+  LiveDaemonAside: Boolean;
+  { The person installing cannot use the daemon before they sign in again. }
+  SignInAgain: Boolean;
 
-function OpenSCManagerW(lpMachineName, lpDatabaseName: String; dwDesiredAccess: Cardinal): THandle;
-  external 'OpenSCManagerW@advapi32.dll stdcall';
-function OpenServiceW(hSCManager: THandle; lpServiceName: String; dwDesiredAccess: Cardinal): THandle;
-  external 'OpenServiceW@advapi32.dll stdcall';
-function QueryServiceStatus(hService: THandle; var lpServiceStatus: TServiceStatus): Boolean;
-  external 'QueryServiceStatus@advapi32.dll stdcall';
-function CloseServiceHandle(hSCObject: THandle): Boolean;
-  external 'CloseServiceHandle@advapi32.dll stdcall';
+function CreateMutexW(lpMutexAttributes: Cardinal; bInitialOwner: Boolean; lpName: String): THandle;
+  external 'CreateMutexW@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
 
 function Sc(const Params: String): Integer;
 var
@@ -181,101 +198,56 @@ begin
   Result := ResultCode;
 end;
 
-{ Reads the current service state. Returns False when the service is not registered, which
-  every caller treats as "nothing left to stop or wait for". }
-function TryGetServiceState(var State: Cardinal): Boolean;
-var
-  Manager, Service: THandle;
-  Status: TServiceStatus;
-begin
-  Result := False;
-  State := 0;
-
-  Manager := OpenSCManagerW('', 'ServicesActive', SC_MANAGER_CONNECT);
-  if Manager = 0 then
-    Exit;
-  try
-    Service := OpenServiceW(Manager, '{#ServiceName}', SERVICE_QUERY_STATUS);
-    if Service = 0 then
-      Exit;
-    try
-      if QueryServiceStatus(Service, Status) then
-      begin
-        State := Status.dwCurrentState;
-        Result := True;
-      end;
-    finally
-      CloseServiceHandle(Service);
-    end;
-  finally
-    CloseServiceHandle(Manager);
-  end;
-end;
-
-function WaitForServiceState(Target: Cardinal; TimeoutMs: Integer): Boolean;
+{ Runs sc.exe with Command on the service until it exits with Target. `interrogate` exits with
+  0 while the service runs, and ERROR_SERVICE_NOT_ACTIVE once it has stopped. }
+function WaitForSc(const Command: String; Target, TimeoutMs: Integer): Boolean;
 var
   Waited: Integer;
-  State: Cardinal;
 begin
   Waited := 0;
-  repeat
-    if not TryGetServiceState(State) then
-    begin
-      { Not registered: reachable only after a delete, and never a reason to keep waiting
-        for a stop. }
-      Result := (Target = SERVICE_STOPPED);
-      Exit;
-    end;
-    if State = Target then
-    begin
-      Result := True;
-      Exit;
-    end;
+  Result := Sc(Command + ' {#ServiceName}') = Target;
+  while not Result and (Waited < TimeoutMs) do
+  begin
     Sleep(PollIntervalMs);
     Waited := Waited + PollIntervalMs;
-  until Waited >= TimeoutMs;
-  Result := False;
-end;
-
-{ Stops the daemon and waits for it to actually be stopped.
-
-  The wait is the point. `sc stop` only sends the control and prints whatever status
-  ControlService handed back — normally STOP_PENDING — then exits, so a bare
-  `sc stop` / `sc delete` pair returns while the daemon is still reverting adapter DNS
-  and tearing down its firewall rules. `sc delete` does not kill it (DeleteService just
-  marks the service for deletion), but the uninstaller would go on to delete
-  antiwire-daemon.exe out from under the running process. }
-function StopDaemonService: Boolean;
-var
-  State: Cardinal;
-begin
-  if not TryGetServiceState(State) then
-  begin
-    Result := True;
-    Exit;
+    Result := Sc(Command + ' {#ServiceName}') = Target;
   end;
-
-  if State <> SERVICE_STOPPED then
-    Sc('stop {#ServiceName}');
-
-  Result := WaitForServiceState(SERVICE_STOPPED, StopTimeoutMs);
 end;
 
 { Deletes the registration and waits for the SCM to drop it. A service still marked for
   deletion makes the next `sc create` fail with ERROR_SERVICE_MARKED_FOR_DELETE. }
 procedure DeleteDaemonService;
-var
-  Waited: Integer;
-  State: Cardinal;
 begin
   Sc('delete {#ServiceName}');
+  WaitForSc('query', ERROR_SERVICE_DOES_NOT_EXIST, DeleteTimeoutMs);
+end;
 
-  Waited := 0;
-  while (Waited < DeleteTimeoutMs) and TryGetServiceState(State) do
-  begin
-    Sleep(PollIntervalMs);
-    Waited := Waited + PollIntervalMs;
-  end;
+{ Has Daemon stop the service and put adapter DNS back. Returns its exit code, 0 when it did. }
+function PrepareInstall(const Daemon, Options: String): Integer;
+var
+  ResultCode: Integer;
+begin
+  if not Exec(Daemon, '--prepare-install' + Options + ' --data-dir "' + ExpandConstant(DataDir) + '"',
+              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := -1;
+  Log(Daemon + ' --prepare-install' + Options + ' -> ' + IntToStr(ResultCode));
+  Result := ResultCode;
+end;
+
+{ Keeps update helpers out from PrepareInstall, which checks for them, until this process is
+  done. Returns False when one started in between. As in the helper, the mutex existing is what
+  makes it taken. }
+function HoldUpdateLock: Boolean;
+begin
+  UpdateLock := CreateMutexW(0, False, '{#UpdateMutex}');
+  Result := (UpdateLock <> 0) and (DLLGetLastError <> ERROR_ALREADY_EXISTS);
+end;
+
+procedure ReleaseUpdateLock;
+begin
+  if UpdateLock <> 0 then
+    CloseHandle(UpdateLock);
+  UpdateLock := 0;
 end;
 
 { Locks down C:\ProgramData\Antiwire.
@@ -316,11 +288,45 @@ begin
   Result := ResultCode;
 end;
 
+{ Runs a PowerShell script, written to Setup's own temp directory, which other accounts cannot
+  write to. Returns its exit code, or -1 when it could not be run. }
+function RunScript(const Name, Script, Params: String): Integer;
+var
+  Path: String;
+  ResultCode: Integer;
+begin
+  Path := ExpandConstant('{tmp}\' + Name + '.ps1');
+  if not SaveStringToFile(Path, Script, False) or
+     not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+              '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Path + '" ' + Params,
+              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ResultCode := -1;
+  Log(Name + ' -> ' + IntToStr(ResultCode));
+  Result := ResultCode;
+end;
+
+{ Ends the clients of this install, for every user. A client keeps running in the tray when its
+  window closes, so it cannot be asked to quit, and Setup's own check for files in use does not
+  look in the trees of other versions. One that stays is no reason to stop Setup: it keeps
+  running the old version, whose files the daemon removes later. }
+procedure CloseClients;
+begin
+  RunScript('close-clients',
+    'param([string]$Root)' + #13#10 +
+    '$clients = @(Get-Process {#StringChange(ClientExe, ".exe", "")} -ErrorAction SilentlyContinue |' + #13#10 +
+    '  Where-Object { $_.Path -and $_.Path.StartsWith("$Root\", ''OrdinalIgnoreCase'') })' + #13#10 +
+    'if ($clients) {' + #13#10 +
+    '  $clients | Stop-Process -Force -ErrorAction SilentlyContinue' + #13#10 +
+    '  $clients | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue' + #13#10 +
+    '}' + #13#10 +
+    'exit 0' + #13#10,
+    '-Root "' + RemoveBackslashUnlessRoot(ExpandConstant('{app}')) + '"');
+end;
+
 (* Creates the group whose members may use the daemon, and adds the person installing.
   Setup runs elevated, possibly under a different administrator account than the one
   signed in (an over-the-shoulder UAC prompt), so {username} is not necessarily the
-  person at the keyboard. The owner of the shell in this session is. The script is
-  written to Setup's own temp directory, which other accounts cannot write to.
+  person at the keyboard. The owner of the shell in this session is.
 
   The script exits 0 when it added the account, 2 when the account was already a
   member (ERROR_MEMBER_IN_ALIAS, 0x80070562), and anything else on failure. net.exe
@@ -329,13 +335,11 @@ end;
   sign-in. *)
 procedure SetUpClientGroup;
 var
-  Script: String;
   ResultCode: Integer;
 begin
   Net('localgroup "{#ClientGroup}" /add /comment:"Accounts allowed to use the Antiwire daemon."');
 
-  Script := ExpandConstant('{tmp}\add-client-group-member.ps1');
-  SaveStringToFile(Script,
+  ResultCode := RunScript('add-client-group-member',
     '$ErrorActionPreference = ''Stop''' + #13#10 +
     'try {' + #13#10 +
     '  $session = (Get-Process -Id $PID).SessionId' + #13#10 +
@@ -352,15 +356,10 @@ begin
     '  }' + #13#10 +
     '  exit 0' + #13#10 +
     '} catch { exit 1 }' + #13#10,
-    False);
+    '');
 
-  if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-              '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + Script + '"',
-              '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-    ResultCode := -1;
-  Log('add client group member -> ' + IntToStr(ResultCode));
-
-  if ResultCode = 0 then
+  SignInAgain := ResultCode = 0;
+  if SignInAgain then
     SuppressibleMsgBox('Your account was added to the "{#ClientGroup}" group. Sign out and ' +
                        'back in before opening Antiwire.',
                        mbInformation, MB_OK, IDOK)
@@ -370,6 +369,11 @@ begin
                        'Computer Management, or run in an administrator prompt:' + #13#10 + #13#10 +
                        'net localgroup "{#ClientGroup}" %USERNAME% /add',
                        mbError, MB_OK, IDOK);
+end;
+
+function CanLaunchClient: Boolean;
+begin
+  Result := not SignInAgain;
 end;
 
 { Has the service control manager start the daemon again when its process dies, as systemd
@@ -390,21 +394,44 @@ begin
     Log('could not set the service failure actions; a crashed daemon stays stopped');
 end;
 
-{ Registers the daemon.
+function LiveDaemon: String;
+begin
+  Result := ExpandConstant('{app}\{#DaemonExe}');
+end;
+
+{ Moves the previous daemon aside before Setup copies the new one, as Setup cannot bring back a
+  file it replaced. An update cut short between two renames left it aside already. }
+procedure SetLiveDaemonAside;
+begin
+  if FileExists(LiveDaemon) then
+  begin
+    DeleteFile(LiveDaemon + '.old');
+    RenameFile(LiveDaemon, LiveDaemon + '.old');
+  end;
+  LiveDaemonAside := FileExists(LiveDaemon + '.old') and not FileExists(LiveDaemon);
+  Log('previous daemon set aside: ' + IntToStr(Ord(LiveDaemonAside)));
+end;
+
+{ Registers the daemon, or points the registered service at it. An existing service is never
+  deleted: until this runs it names the previous daemon, so an install that fails earlier
+  leaves one that still starts.
 
   sc.exe takes everything after `binPath= ` as a single argument, so the executable path
   and its arguments are quoted inside that argument — the install directory contains a
   space by default, and an unquoted ImagePath is its own problem. --data-dir is passed
   explicitly even though `default_data_dir()` resolves to the same place in a release
   build, so the directory the ACL above was applied to is the one the daemon actually uses. }
-function CreateDaemonService: Boolean;
+function RegisterDaemonService: Boolean;
 var
-  ImagePath: String;
+  Verb, ImagePath: String;
 begin
-  ImagePath := '\"' + ExpandConstant('{app}\versions\{#AppVersion}\daemon\{#DaemonExe}') + '\"' +
+  Verb := 'config';
+  if Sc('query {#ServiceName}') = ERROR_SERVICE_DOES_NOT_EXIST then
+    Verb := 'create';
+  ImagePath := '\"' + LiveDaemon + '\"' +
                ' --data-dir \"' + ExpandConstant(DataDir) + '\"';
 
-  Result := Sc('create {#ServiceName}' +
+  Result := Sc(Verb + ' {#ServiceName}' +
                ' binPath= "' + ImagePath + '"' +
                ' DisplayName= "{#ServiceDisplay}"' +
                ' start= auto') = 0;
@@ -441,29 +468,83 @@ begin
                        mbError, MB_OK, IDOK);
 end;
 
+{ Puts the previous daemon back and starts it, when Setup stopped it and did not get as far as
+  running the new one. }
+procedure RestoreDaemonService;
+begin
+  ReleaseUpdateLock;
+  if LiveDaemonAside then
+  begin
+    DeleteFile(LiveDaemon);
+    if not RenameFile(LiveDaemon + '.old', LiveDaemon) then
+      Log('could not put the previous daemon back from ' + LiveDaemon + '.old');
+  end;
+  LiveDaemonAside := False;
+  if DaemonStopped then
+    Sc('start {#ServiceName}');
+  DaemonStopped := False;
+end;
+
+function Confirmed(const Question: String): Boolean;
+begin
+  Result := SuppressibleMsgBox(Question, mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  State: Cardinal;
+  Daemon: String;
+  State, Code: Integer;
 begin
   Result := '';
   NeedsRestart := False;
 
-  { Upgrade path: the old service has the running executable locked and would make
-    `sc create` fail with ERROR_SERVICE_EXISTS, leaving the previous ImagePath in place. }
-  if not TryGetServiceState(State) then
-    Exit;
+  { The daemon being installed does this, as older ones cannot. }
+  ExtractTemporaryFile('{#DaemonExe}');
+  Daemon := ExpandConstant('{tmp}\{#DaemonExe}');
+  State := Sc('interrogate {#ServiceName}');
+  Code := PrepareInstall(Daemon, '');
+  if (Code = UPDATE_INTERRUPTED) and
+     Confirmed('An Antiwire update is not finished yet. The {#ServiceDisplay} service finishes or ' +
+               'undoes it when it starts, so it is better to wait a minute and run Setup again.' + #13#10 + #13#10 +
+               'Replace it with this version anyway? Do so only if the service no longer starts.') then
+    Code := PrepareInstall(Daemon, ' --replace-interrupted-update');
+  DaemonStopped := (Code <> UPDATE_RUNNING) and (Code <> UPDATE_INTERRUPTED) and
+                   (State <> ERROR_SERVICE_DOES_NOT_EXIST) and (State <> ERROR_SERVICE_NOT_ACTIVE);
+  if (Code = DNS_NOT_RESTORED) and
+     Confirmed('The {#ServiceDisplay} service stopped, but this computer''s DNS settings could not ' +
+               'be confirmed as restored.' + #13#10 + #13#10 +
+               'Install this version anyway? It restores them when it starts.') then
+    Code := 0;
+  if (Code = 0) and not HoldUpdateLock then
+    Code := UPDATE_RUNNING;
 
-  if not StopDaemonService then
-  begin
+  case Code of
+    0:
+      begin
+        { Here and not later, because Setup looks for files in use next. }
+        CloseClients;
+        Exit;
+      end;
+    UPDATE_RUNNING:
+      Result := 'Antiwire is installing an update. Run Setup again when it has finished.';
+    UPDATE_INTERRUPTED:
+      Result := 'An Antiwire update is not finished yet. Run Setup again in a minute.';
+    DNS_NOT_RESTORED:
+      Result := 'DNS recovery could not be confirmed. Run Setup again after it completes.';
+    BACKUP_NOT_KEPT:
+      Result := 'A database backup that an update left could not be moved to a safe place. ' +
+                'See update.log in ' + ExpandConstant(DataDir) + ', then run Setup again.';
+  else
     Result := 'The {#ServiceDisplay} service could not be stopped. Stop it manually and ' +
               'run Setup again.';
-    Exit;
   end;
+  RestoreDaemonService;
+end;
 
-  DeleteDaemonService;
-  { The service reports Stopped from run_windows_service before the process itself has
-    exited, so give the binary a moment to be released before it is overwritten. }
-  Sleep(2000);
+{ Also runs when the install was cancelled, or failed after PrepareToInstall. }
+procedure DeinitializeSetup;
+begin
+  RestoreDaemonService;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -475,19 +556,9 @@ begin
   { Before the service starts: the daemon grants this group read on ipc.token. }
   SetUpClientGroup;
 
-  { Written by a manual install, which starts a fresh rollback history on purpose: the older
-    version trees on disk are not recorded, so `previous` is null and nothing can roll back to
-    them. The updater reads `current` from it. }
-  if not SaveStringToFile(ExpandConstant(DataDir + '\install-state.json'),
-                          '{"current":"{#AppVersion}","previous":null,"pending":null,"last_error":null}',
-                          False) then
-    SuppressibleMsgBox('Setup could not write the Antiwire update state file. Antiwire will ' +
-                       'not be able to install updates until this installer is run again.',
-                       mbError, MB_OK, IDOK);
-
-  PointCurrentAtThisVersion;
-
-  if not CreateDaemonService then
+  { Before the state file and the junction, so that they name the previous version for as long
+    as the service runs it. }
+  if not RegisterDaemonService then
   begin
     SuppressibleMsgBox('The {#ServiceDisplay} service could not be registered. ' +
                        'Antiwire will not enforce any rules until it is.',
@@ -495,48 +566,77 @@ begin
     Exit;
   end;
 
+  { Replaces whatever the updater recorded, so an update this install interrupted is not
+    resumed. The updater reads `current` from it. }
+  if not SaveStringToFile(ExpandConstant(DataDir + '\install-state.json'),
+                          '{"current":"{#AppVersion}","pending":null,"last_error":null}',
+                          False) then
+    SuppressibleMsgBox('Setup could not write the Antiwire update state file. Antiwire will ' +
+                       'not be able to install updates until this installer is run again.',
+                       mbError, MB_OK, IDOK);
+
+  PointCurrentAtThisVersion;
+
   { Written after `sc create`, which is what creates the key this value lives under. }
   if not RegWriteDWordValue(HKEY_LOCAL_MACHINE,
                             'SYSTEM\CurrentControlSet\Services\{#ServiceName}',
                             'PreshutdownTimeout', PreshutdownTimeoutMs) then
     Log('could not pin PreshutdownTimeout; the machine default applies');
 
+  ReleaseUpdateLock;
+  DaemonStopped := False;
+  LiveDaemonAside := False;
   Sc('start {#ServiceName}');
-  if not WaitForServiceState(SERVICE_RUNNING, StartTimeoutMs) then
+  if not WaitForSc('interrogate', 0, StartTimeoutMs) then
     SuppressibleMsgBox('The {#ServiceDisplay} service did not reach the running state. ' +
                        'Check the Windows event log, then start it from Services.',
                        mbError, MB_OK, IDOK);
 end;
 
-function VerifyStoppedDns: Boolean;
-var
-  Code: Integer;
+{ As PrepareInstall, with whichever installed daemon runs. With none, only the service is
+  stopped: refusing would leave a damaged install that cannot be removed. Exit code 2 is a
+  daemon too old to know the option, and a negative one is Windows failing to run the file. }
+function PrepareUninstall: Integer;
 begin
-  Result := Exec(ExpandConstant('{app}\current\daemon\{#DaemonExe}'),
-                 '--verify-stopped-dns --data-dir "' + ExpandConstant(DataDir) + '"',
-                 '', SW_HIDE, ewWaitUntilTerminated, Code);
-  if Result then
-    Result := Code = 0;
+  Result := PrepareInstall(LiveDaemon, ' --replace-interrupted-update');
+  if (Result < 0) or (Result = 2) then
+    Result := PrepareInstall(ExpandConstant('{app}\current\daemon\{#DaemonExe}'),
+                             ' --replace-interrupted-update');
+  if (Result < 0) or (Result = 2) then
+  begin
+    Result := 0;
+    if (Sc('stop {#ServiceName}') <> ERROR_SERVICE_DOES_NOT_EXIST) and
+       not WaitForSc('interrogate', ERROR_SERVICE_NOT_ACTIVE, StopTimeoutMs) then
+      Result := NOT_STOPPED;
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
+  Reason: String;
 begin
   { usUninstall runs before any files are removed, so the daemon gets its full teardown
     window with its own executable still on disk. }
   if CurUninstallStep <> usUninstall then
     Exit;
 
-  if not StopDaemonService then
+  Code := PrepareUninstall;
+  if (Code = 0) and not HoldUpdateLock then
+    Code := UPDATE_RUNNING;
+  if Code <> 0 then
   begin
-    SuppressibleMsgBox('The service did not stop. Uninstall cancelled so DNS recovery remains available.',
-                       mbError, MB_OK, IDOK);
-    Abort;
-  end;
-  if not VerifyStoppedDns then
-  begin
-    SuppressibleMsgBox('DNS recovery could not be confirmed. Uninstall cancelled. Retry after recovery completes.',
-                       mbError, MB_OK, IDOK);
+    Reason := 'The service did not stop. Uninstall cancelled so DNS recovery remains available.';
+    if Code = UPDATE_RUNNING then
+      Reason := 'Antiwire is installing an update. Uninstall it when that has finished.';
+    if Code = DNS_NOT_RESTORED then
+      Reason := 'DNS recovery could not be confirmed. Uninstall cancelled. Retry after recovery completes.';
+    if Code = BACKUP_NOT_KEPT then
+      Reason := 'A database backup that an update left could not be moved to a safe place. Uninstall ' +
+                'cancelled. See update.log in ' + ExpandConstant(DataDir) + '.';
+    SuppressibleMsgBox(Reason, mbError, MB_OK, IDOK);
     Abort;
   end;
   DeleteDaemonService;
+  CloseClients;
 end;

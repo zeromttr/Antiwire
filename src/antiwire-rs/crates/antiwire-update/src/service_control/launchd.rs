@@ -9,38 +9,39 @@
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::{
-    ffi::OsStr,
     path::PathBuf,
-    process::{Command, Output},
+    process::Command,
     time::{Duration, Instant},
 };
 
 #[cfg(target_os = "macos")]
-use super::{DaemonService, POLL_INTERVAL, confirm_settled, poll_until, wait_for_process_exit};
+use super::{
+    DaemonService, POLL_INTERVAL, Proof, confirm_settled, poll_until, wait_for_process_exit,
+};
 use crate::UpdateError;
+#[cfg(target_os = "macos")]
+use crate::{
+    commands::{self, QUICK},
+    readiness,
+};
 
 /// The job label, as installed by `packaging/macos/install.sh`.
 #[cfg(target_os = "macos")]
-pub const LABEL: &str = "com.antiwire.daemon";
+const LABEL: &str = "com.antiwire.daemon";
 
 /// The job's plist, as installed by `packaging/macos/install.sh`.
 #[cfg(target_os = "macos")]
-pub const PLIST: &str = "/Library/LaunchDaemons/com.antiwire.daemon.plist";
+const PLIST: &str = "/Library/LaunchDaemons/com.antiwire.daemon.plist";
+
+#[cfg(target_os = "macos")]
+const LAUNCHCTL: &str = "/bin/launchctl";
 
 /// The daemon's launchd job.
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone)]
 pub struct LaunchdDaemonService {
     plist: PathBuf,
-}
-
-#[cfg(target_os = "macos")]
-impl Default for LaunchdDaemonService {
-    fn default() -> Self {
-        Self {
-            plist: PathBuf::from(PLIST),
-        }
-    }
+    data_dir: PathBuf,
 }
 
 /// What `launchctl print` says about a loaded job.
@@ -120,15 +121,33 @@ pub(crate) fn program_arguments_json(
 
 #[cfg(target_os = "macos")]
 impl LaunchdDaemonService {
+    /// The job, for a daemon whose data directory is `data_dir`.
+    #[must_use]
+    pub fn new(data_dir: &Path) -> Self {
+        Self {
+            plist: PathBuf::from(PLIST),
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+
+    /// Whether the job is loaded.
+    ///
+    /// # Errors
+    ///
+    /// When `launchctl` cannot be run.
+    pub fn is_installed(&self) -> Result<bool, UpdateError> {
+        Ok(Self::status()?.is_some())
+    }
+
     fn target() -> String {
         format!("system/{LABEL}")
     }
 
     /// `None` when the job is not loaded.
     fn status() -> Result<Option<JobStatus>, UpdateError> {
-        let output = run(
-            "/bin/launchctl",
-            &[OsStr::new("print"), OsStr::new(&Self::target())],
+        let output = commands::run(
+            Command::new(LAUNCHCTL).arg("print").arg(Self::target()),
+            QUICK,
         )?;
         if !output.status.success() {
             return Ok(None);
@@ -145,12 +164,13 @@ impl DaemonService for LaunchdDaemonService {
         };
         let deadline = Instant::now() + timeout;
         // An unloaded job cannot be revived by KeepAlive.
-        let output = run(
-            "/bin/launchctl",
-            &[OsStr::new("bootout"), OsStr::new(&Self::target())],
+        // It may wait for the daemon to stop, so it gets the whole budget.
+        let output = commands::run(
+            Command::new(LAUNCHCTL).arg("bootout").arg(Self::target()),
+            timeout,
         )?;
-        if !output.status.success() && Self::status()?.is_some() {
-            return Err(command_error("unload the daemon job", &output));
+        if Self::status()?.is_some() {
+            commands::succeeded("unload the daemon job", output)?;
         }
         // launchctl(1) does not say whether `bootout` returns before launchd
         // has removed the job, and a `bootstrap` while it still lists the label
@@ -178,48 +198,27 @@ impl DaemonService for LaunchdDaemonService {
         let staged = self.plist.with_extension("plist.new");
         std::fs::copy(&self.plist, &staged)
             .map_err(|error| UpdateError::io("copy", &self.plist, error))?;
-        let output = run(
-            "/usr/bin/plutil",
-            &[
-                OsStr::new("-replace"),
-                OsStr::new("ProgramArguments"),
-                OsStr::new("-json"),
-                OsStr::new(&arguments),
-                staged.as_os_str(),
-            ],
-        )?;
-        if !output.status.success() {
+        let edited = commands::run(
+            Command::new("/usr/bin/plutil")
+                .args(["-replace", "ProgramArguments", "-json", &arguments])
+                .arg(&staged),
+            QUICK,
+        )
+        .and_then(|output| commands::succeeded("rewrite the daemon job", output));
+        if let Err(error) = edited {
             let _ = std::fs::remove_file(&staged);
-            return Err(command_error("rewrite the daemon job", &output));
+            return Err(error);
         }
         std::fs::rename(&staged, &self.plist)
             .map_err(|error| UpdateError::io("replace", &self.plist, error))
     }
 
-    fn start_healthy(&self, start_timeout: Duration, settle: Duration) -> Result<(), UpdateError> {
-        let retry_until = Instant::now() + BOOTSTRAP_RETRY;
-        loop {
-            let output = run(
-                "/bin/launchctl",
-                &[
-                    OsStr::new("bootstrap"),
-                    OsStr::new("system"),
-                    self.plist.as_os_str(),
-                ],
-            )?;
-            if output.status.success() {
-                break;
-            }
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            if Instant::now() >= retry_until || !bootstrap_should_retry(&stderr) {
-                return Err(UpdateError::Unhealthy(format!(
-                    "the daemon job did not load: {}",
-                    stderr.trim()
-                )));
-            }
-            std::thread::sleep(POLL_INTERVAL);
-        }
-
+    fn start_healthy(
+        &self,
+        proof: Proof,
+        start_timeout: Duration,
+        settle: Duration,
+    ) -> Result<(), UpdateError> {
         let running = || {
             Ok(match Self::status()? {
                 Some(JobStatus {
@@ -229,9 +228,34 @@ impl DaemonService for LaunchdDaemonService {
                 _ => None,
             })
         };
-        let pid = poll_until(Instant::now() + start_timeout, running, || {
+        let already_running = running()?;
+        readiness::discard_stale(&self.data_dir, already_running)?;
+        let retry_until = Instant::now() + BOOTSTRAP_RETRY;
+        // A job that a failed stop left running is loaded, and launchd refuses
+        // to load it again.
+        while already_running.is_none() {
+            let output = commands::run(
+                Command::new(LAUNCHCTL)
+                    .args(["bootstrap", "system"])
+                    .arg(&self.plist),
+                QUICK,
+            )?;
+            if output.status.success() {
+                break;
+            }
+            let stderr = commands::stderr(&output);
+            if Instant::now() >= retry_until || !bootstrap_should_retry(&stderr) {
+                return Err(UpdateError::Unhealthy(format!(
+                    "the daemon job did not load: {stderr}"
+                )));
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+
+        let ready = || Ok(running()?.filter(|pid| proof.given_by(*pid, &self.data_dir)));
+        let pid = poll_until(Instant::now() + start_timeout, ready, || {
             UpdateError::Unhealthy(format!(
-                "the daemon did not start within {} seconds",
+                "the daemon was not ready within {} seconds",
                 start_timeout.as_secs()
             ))
         })?;
@@ -239,22 +263,6 @@ impl DaemonService for LaunchdDaemonService {
         // restarts a crash with a new pid.
         confirm_settled(settle, pid, running)
     }
-}
-
-#[cfg(target_os = "macos")]
-fn run(program: &str, args: &[&std::ffi::OsStr]) -> Result<Output, UpdateError> {
-    Command::new(program)
-        .args(args)
-        .output()
-        .map_err(|error| UpdateError::io("run", program, error))
-}
-
-#[cfg(target_os = "macos")]
-fn command_error(action: &str, output: &Output) -> UpdateError {
-    UpdateError::Service(format!(
-        "could not {action}: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
 }
 
 #[cfg(test)]

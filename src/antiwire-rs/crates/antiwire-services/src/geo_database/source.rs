@@ -51,7 +51,7 @@ async fn download_from_js_delivr(client: &DownloadClient, dest: &Path) -> Result
         idle_timeout: antiwire_tuning::GEOIP_DOWNLOAD_IDLE_TIMEOUT,
     };
     client
-        .download_verified_file(&url, dest, &config, &release.sha256)
+        .download_verified_file(&url, dest, &config, &release.sha256, |_| {})
         .await
         .map_err(|error| error.to_string())?;
     Ok(release.version)

@@ -1,5 +1,5 @@
 import clsx from 'clsx';
-import { ArrowDown, ArrowUp, Download, SlidersHorizontal } from 'lucide-react';
+import { ArrowDown, ArrowUp, Download, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { invoke, isNative } from '#lib/bridge.ts';
 import { AnimatedText } from '#lib/components/ui/AnimatedText.tsx';
@@ -7,6 +7,7 @@ import { m } from '#lib/i18n/messages.ts';
 import {
   UPDATE_CHECK_MS,
   UPDATE_INSTALL_POLL_MS,
+  installProgressLabel,
   updateFooterView,
 } from '#lib/models/update-status.ts';
 import { shallowEqual, useSelector } from '#lib/state/reactive.ts';
@@ -27,7 +28,11 @@ interface Props {
 export function StatusBar({ onShowSetup }: Props) {
   const update = useSelector(
     updates,
-    (u) => ({ status: u.status, dialogOpen: u.installDialogOpen }),
+    (u) => ({
+      status: u.status,
+      dialogOpen: u.installDialogOpen,
+      restart: u.restart,
+    }),
     shallowEqual,
   );
   const updateStatus = update.status;
@@ -137,9 +142,35 @@ export function StatusBar({ onShowSetup }: Props) {
             </button>
           )}
           {updateView.kind === 'installing' ? (
-            <span>{m.shell_update_installing()}</span>
+            <span>{installProgressLabel(updateStatus)}</span>
           ) : updateView.kind === 'reopen' ? (
-            <span>{m.shell_update_reopen({ version: updateView.version })}</span>
+            update.restart === 'offer' ? (
+              <button
+                type="button"
+                className={styles.updateButton}
+                onClick={() => void updates.relaunch()}
+              >
+                <RotateCcw size={10} />
+                {m.shell_update_restart()}
+              </button>
+            ) : update.restart === 'manual' ? (
+              <span>{m.shell_update_reopen({ version: updateView.version })}</span>
+            ) : (
+              <>
+                <span role="status">
+                  {m.shell_update_restarting({ version: updateView.version })}
+                </span>
+                {update.restart === 'countdown' && (
+                  <button
+                    type="button"
+                    className={styles.updateButton}
+                    onClick={updates.cancelRestart}
+                  >
+                    {m.common_cancel()}
+                  </button>
+                )}
+              </>
+            )
           ) : updateView.kind === 'unsupported' ? (
             <span>{m.shell_update_unsupported({ version: updateView.version })}</span>
           ) : updateView.kind === 'available' ? (

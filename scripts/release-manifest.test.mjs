@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { createHash, createPublicKey, sign, verify } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   buildPackageManifest,
   buildRelease,
+  checkKeyPair,
+  checkManifests,
   generateKeys,
   privateKeyFromSeed,
 } from './release-manifest.mjs';
@@ -73,6 +75,14 @@ describe('release-manifest', () => {
   test('refuses a missing or malformed signing seed', () => {
     expect(() => privateKeyFromSeed(undefined)).toThrow('not set');
     expect(() => privateKeyFromSeed(Buffer.alloc(31).toString('base64'))).toThrow('32-byte');
+  });
+
+  test('accepts only the public key of the signing seed, written the same way', () => {
+    expect(() => checkKeyPair(seed, publicKey)).not.toThrow();
+    for (const other of [generateKeys().publicKey, `${publicKey}\n`, undefined, 'AAAA']) {
+      expect(() => checkKeyPair(seed, other)).toThrow('is not the public key');
+    }
+    expect(() => checkKeyPair('', publicKey)).toThrow('SIGNING_KEY is not set');
   });
 
   test('writes a manifest in the Rust Manifest shape with a verifiable signature', async () => {
@@ -224,6 +234,33 @@ describe('release-manifest', () => {
         'at least one',
       );
       await expect(buildPackageManifest(packages({ notes: '' }))).rejects.toThrow('empty');
+    });
+
+    /** Checks both manifests of 0.2.0, the Linux one changed by `linux`, after `damage`. */
+    async function check({ linux, damage, version = '0.2.0', key = publicKey }) {
+      const options = build();
+      await buildRelease(options);
+      await buildPackageManifest(packages({ outDir: options.outDir, ...linux }));
+      await damage?.(options.outDir);
+      await checkManifests({ dir: options.outDir, version, publicKey: key });
+    }
+
+    test('verifies that both manifests of a release are whole, signed and its own', async () => {
+      await check({});
+      await expect(check({ version: '0.2.1' })).rejects.toThrow('is for 0.2.0, not 0.2.1');
+      await expect(check({ key: generateKeys().publicKey })).rejects.toThrow('not a signature');
+      await expect(check({ key: '' })).rejects.toThrow();
+      // An interrupted upload can leave one manifest of each release.
+      const mixed = check({ linux: { version: '0.1.9' } });
+      await expect(mixed).rejects.toThrow('manifest-linux.json is for 0.1.9');
+
+      for (const manifest of ['manifest.json', 'manifest-linux.json']) {
+        for (const name of [manifest, `${manifest}.sig`]) {
+          const changed = check({ damage: (dir) => appendFile(join(dir, name), ' ') });
+          await expect(changed).rejects.toThrow('not a signature');
+          await expect(check({ damage: (dir) => rm(join(dir, name)) })).rejects.toThrow(name);
+        }
+      }
     });
   });
 });

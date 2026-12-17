@@ -9,8 +9,9 @@
 //! ([`package`]).
 
 pub mod apply;
-pub mod channel;
-pub mod error;
+mod channel;
+mod commands;
+mod error;
 #[cfg(windows)]
 mod junction;
 pub mod launcher;
@@ -18,12 +19,13 @@ pub mod manifest;
 pub mod package;
 pub mod package_apply;
 pub mod package_install;
-pub mod paths;
+mod paths;
+pub mod readiness;
 pub mod service;
 pub mod service_control;
-pub mod state;
+mod state;
 pub mod status;
-pub mod trust;
+mod trust;
 pub mod version;
 
 pub use channel::Channel;

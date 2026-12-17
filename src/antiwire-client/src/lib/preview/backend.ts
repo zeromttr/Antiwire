@@ -169,10 +169,15 @@ export function createPreviewBackend(clock = Date.now) {
           channel: 'stable',
           lastCheckedAt: Math.floor(clock() / 1000),
           checkError: '',
+          downloading: false,
+          downloadedBytes: 0,
+          totalBytes: 0,
           clientVersion: '0.1.0',
         };
       case 'install_update':
         return { success: true, message: 'Synthetic browser preview' };
+      case 'relaunch_client':
+        return { relaunched: false };
       case 'get_active_applications': {
         // Live-looking sample: every preview app is connected, rates drift so
         // the list reorders, and one app opened a connection moments ago.

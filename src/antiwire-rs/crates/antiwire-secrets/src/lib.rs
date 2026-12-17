@@ -23,7 +23,7 @@ pub use group::group_id;
 #[cfg(windows)]
 pub use group::restrict_to_admins_and_group;
 pub use keystore::{DB_KEY_LEN, KeyStore};
-pub use private_file::{write_private_file, write_private_stream};
+pub use private_file::{rename_retrying, write_private_file, write_private_stream};
 pub use secret::SecretBytes;
 #[cfg(any(unix, test, feature = "test-support"))]
 pub use unix::UnixSecureFileKeyProvider;

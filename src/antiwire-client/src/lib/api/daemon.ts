@@ -447,6 +447,8 @@ export const api = {
   /** Starts the update the user confirmed; the daemon downloads and applies it, restarting filtering. */
   installUpdate: (version: string) =>
     call<UpdateActionResult>('install_update', { version }, LONG_IPC_TIMEOUT_MS),
+  /** Quits this client and starts the installed one; `relaunched` is false when it cannot. */
+  relaunchClient: () => call<{ relaunched: boolean }>('relaunch_client'),
   /** Registry RDAP or WHOIS can be slow; the daemon's own client gives up after 20s per request. */
   lookupDomain: (domain: string) =>
     call<unknown>('lookup_domain', { domain }, LONG_IPC_TIMEOUT_MS).then(normalizeDomainLookup),

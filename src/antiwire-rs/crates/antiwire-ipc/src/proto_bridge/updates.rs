@@ -1,6 +1,7 @@
 //! Update status conversion to protobuf IPC types.
 
-use antiwire_update::status::UpdateState;
+use antiwire_proto::update_status::InstallStage as ProtoStage;
+use antiwire_update::status::{InstallStage, UpdateState};
 
 pub(crate) fn update_status_to_proto(
     status: antiwire_update::UpdateStatus,
@@ -12,6 +13,13 @@ pub(crate) fn update_status_to_proto(
         UpdateState::Installing => antiwire_proto::update_status::State::UpdateStateInstalling,
         UpdateState::Failed => antiwire_proto::update_status::State::UpdateStateFailed,
         UpdateState::Unsupported => antiwire_proto::update_status::State::UpdateStateUnsupported,
+    };
+    let (install_stage, downloaded_bytes, total_bytes) = match status.stage {
+        None => (ProtoStage::Unspecified, 0, 0),
+        Some(InstallStage::Downloading { downloaded, total }) => {
+            (ProtoStage::Downloading, downloaded, total)
+        }
+        Some(InstallStage::Installing) => (ProtoStage::Installing, 0, 0),
     };
     let (available_version, notes) = status
         .available
@@ -31,6 +39,9 @@ pub(crate) fn update_status_to_proto(
         channel: status.channel.name().to_owned(),
         last_checked_at,
         check_error: status.check_error,
+        install_stage: install_stage as i32,
+        downloaded_bytes,
+        total_bytes,
     }
 }
 
@@ -45,6 +56,7 @@ mod tests {
     ) -> antiwire_update::UpdateStatus {
         antiwire_update::UpdateStatus {
             state,
+            stage: None,
             current_version: "0.2.0".parse().expect("version"),
             available,
             detail: "reason".to_owned(),
@@ -68,6 +80,33 @@ mod tests {
             ..status(UpdateState::Unknown, None)
         };
         assert_eq!(update_status_to_proto(never).last_checked_at, 0);
+    }
+
+    #[test]
+    fn carries_the_install_stage_and_its_progress() {
+        let downloading = InstallStage::Downloading {
+            downloaded: 42,
+            total: 100,
+        };
+        for (stage, expected) in [
+            (None, (ProtoStage::Unspecified, 0, 0)),
+            (Some(downloading), (ProtoStage::Downloading, 42, 100)),
+            (
+                Some(InstallStage::Installing),
+                (ProtoStage::Installing, 0, 0),
+            ),
+        ] {
+            let proto = update_status_to_proto(antiwire_update::UpdateStatus {
+                stage,
+                ..status(UpdateState::Installing, None)
+            });
+            let (stage, downloaded, total) = expected;
+            assert_eq!(proto.install_stage, stage as i32);
+            assert_eq!(
+                (proto.downloaded_bytes, proto.total_bytes),
+                (downloaded, total)
+            );
+        }
     }
 
     fn release() -> AvailableRelease {

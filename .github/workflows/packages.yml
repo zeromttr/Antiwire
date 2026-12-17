@@ -273,6 +273,7 @@ jobs:
           set -euo pipefail
           sudo installer -pkg "dist/Antiwire-${ANTIWIRE_VERSION}-macos-aarch64.pkg" -target /
           test -d /Applications/Antiwire.app
+          test -x /usr/local/libexec/antiwire/antiwire-daemon
           test -x "/usr/local/libexec/antiwire/versions/${ANTIWIRE_VERSION}/daemon/antiwire-daemon"
           test ! -e "/Library/Application Support/Antiwire/installer"
           sudo cat /var/lib/antiwire/install-state.json

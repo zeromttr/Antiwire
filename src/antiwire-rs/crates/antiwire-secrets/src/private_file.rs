@@ -74,27 +74,38 @@ pub fn write_private_stream<T>(
     write(&mut file)?;
     file.sync_all()?;
     drop(file);
-    rename_into_place(&path, target)?;
+    rename_retrying(&path, target)?;
     Ok(restricted)
 }
 
-/// Replaces `target` with `staging`.
+/// Milliseconds between the attempts of [`rename_retrying`].
+const RENAME_PAUSES: [u64; 5] = [50, 100, 200, 400, 800];
+
+/// Renames the file or directory `from` to `to`, replacing a file there.
 ///
-/// A reader holding the old file open can briefly block the replace on Windows,
-/// so a failed rename is retried a few times before it is reported.
-fn rename_into_place(staging: &Path, target: &Path) -> io::Result<()> {
-    const ATTEMPTS: u32 = 5;
-    let mut attempt = 1;
-    loop {
-        match fs::rename(staging, target) {
-            Ok(()) => return Ok(()),
-            Err(error) if attempt >= ATTEMPTS => return Err(error),
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(50));
-                attempt += 1;
+/// On Windows a reader, a virus scanner or the indexer that has either open for a
+/// moment makes the rename fail, so that failure is retried a few times.
+///
+/// # Errors
+///
+/// The last attempt's error.
+pub fn rename_retrying(from: &Path, to: &Path) -> io::Result<()> {
+    for pause in RENAME_PAUSES {
+        match fs::rename(from, to) {
+            Err(error) if held_open(&error) => {
+                std::thread::sleep(Duration::from_millis(pause));
             }
+            done => return done,
         }
     }
+    fs::rename(from, to)
+}
+
+/// Whether a rename failed because something has the file open:
+/// `ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION` or `ERROR_LOCK_VIOLATION`
+/// (<https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499->).
+fn held_open(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
 }
 
 #[cfg(test)]
@@ -174,6 +185,42 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(fs::read(&target).unwrap(), b"complete");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// A scanner can hold a file of a directory that is being moved.
+    #[cfg(windows)]
+    #[test]
+    fn a_rename_waits_out_a_file_held_open_for_a_moment() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let from = dir.path().join("from");
+        fs::create_dir(&from).expect("directory");
+        fs::write(from.join("file"), "x").expect("file");
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(from.join("file"))
+            .expect("hold");
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(held);
+        });
+
+        rename_retrying(&from, &dir.path().join("to")).expect("renamed once released");
+
+        release.join().expect("release");
+        assert!(dir.path().join("to").join("file").is_file());
+    }
+
+    #[test]
+    fn a_rename_that_cannot_succeed_fails_at_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let started = std::time::Instant::now();
+        let error = rename_retrying(&dir.path().join("absent"), &dir.path().join("to"))
+            .expect_err("nothing to rename");
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(started.elapsed() < Duration::from_millis(RENAME_PAUSES.iter().sum()));
     }
 
     #[test]
