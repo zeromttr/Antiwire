@@ -431,6 +431,7 @@ impl crate::DnsHintSink for RecordingHints {
 
 fn hint_context() -> DnsQueryContext {
     DnsQueryContext {
+        tcp: None,
         client_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         client_port: 0,
         transport: crate::listener::Transport::Udp,
@@ -469,7 +470,7 @@ fn cached_hint_uses_the_ttl_sent_to_the_client() {
     };
     let before = unix_ms();
     engine.note_client_hint(
-        Some(QueryClient::scanned_here(hint_context())),
+        Some(QueryClient::scanned_here(&hint_context())),
         "hint.example",
         &answer.serve_at(Instant::now()),
     );
@@ -547,7 +548,7 @@ fn a_hint_is_recorded_off_the_reply_path_and_unowned_when_the_worker_is_full() {
     let served = answer.clone().serve_at(answer.cached_at);
     let serve = |domain: &str| {
         engine.note_client_hint(
-            Some(QueryClient::scanned_here(hint_context())),
+            Some(QueryClient::scanned_here(&hint_context())),
             domain,
             &served,
         );
@@ -603,7 +604,7 @@ fn cached_provider_block_does_not_create_a_hint() {
     let answer = ResponseCache::entry_from_message(&message, false).expect("entry");
 
     engine.note_client_hint(
-        Some(QueryClient::scanned_here(hint_context())),
+        Some(QueryClient::scanned_here(&hint_context())),
         "hint.example",
         &answer.serve_at(Instant::now()),
     );
@@ -626,7 +627,7 @@ async fn async_miss_credits_the_client_when_another_request_filled_the_cache() {
     );
 
     let _ = engine
-        .handle_parsed_miss(&request, Some(hint_context()), prepared, Instant::now())
+        .handle_parsed_miss(&request, Some(&hint_context()), prepared, Instant::now())
         .await;
     engine.owner_worker.settle();
 

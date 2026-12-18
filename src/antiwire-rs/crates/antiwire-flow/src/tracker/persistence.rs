@@ -10,11 +10,12 @@ use crate::timestamps::unix_ms;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
 use antiwire_tuning::{
     FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, FLOW_ISOLATION_BUDGET, FLOW_ISOLATION_MAX_REJECTIONS,
-    UNOWNED_FLOW_WRITE_DELAY,
+    FLOW_MAINTENANCE_INTERVAL, UNOWNED_FLOW_WRITE_DELAY,
 };
 use netmetrics::SocketOwnerCache;
-use netmetrics::owner_cache::{Pending, Wait};
+use netmetrics::owner_cache::{CachedSnapshot, Wait};
 use netmetrics_core::{FlowKey, Protocol};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
@@ -571,15 +572,15 @@ impl<S: FlowStore> FlowTracker<S> {
             .filter_map(|(key, flow)| (flow.last_seen < cutoff).then_some(*key))
             .collect();
 
-        // The TCP connections still established, read when the first idle one is
-        // met: such a connection is quiet, not gone.
-        let mut established = None;
+        // A recent positive can keep an idle connection another sweep.
+        // A missing row needs a read started during this sweep. On failure
+        // leave TCP alone and retry next time. UDP has no such dependency.
+        let established = idle_tcp_snapshot(&stale_keys, SocketOwnerCache::shared());
         for key in stale_keys {
             if key.protocol == Protocol::Tcp
                 && established
-                    .get_or_insert_with(|| established_tcp(Instant::now()))
                     .as_ref()
-                    .is_some_and(|table| table.contains_established_tcp(&key))
+                    .is_none_or(|table| table.owners().contains_established_tcp(&key))
             {
                 continue;
             }
@@ -686,22 +687,36 @@ pub(super) fn should_defer_unknown_persist(flow: &ActiveFlow) -> bool {
     is_unowned(flow) && OffsetDateTime::now_utc() - flow.heard_at < UNOWNED_FLOW_WRITE_DELAY
 }
 
-/// How long the idle sweep waits for a socket-table scan another caller is running
-/// before it scans on its own. A scan takes well under a millisecond.
+/// Limit the whole sweep to one wait for another caller's in-flight read.
 const SOCKET_TABLE_WAIT: Duration = Duration::from_secs(1);
 
-/// The host's TCP sockets from a scan started at or after `since`, or `None` when the
-/// table could not be read. A table the shared cache could not scan in time is
-/// scanned directly.
-fn established_tcp(since: Instant) -> Option<netmetrics_core::SocketOwnerSnapshot> {
+/// Reuse the shared table for up to half a maintenance period. One
+/// missing tuple triggers a single fresh read for the whole sweep.
+pub(super) fn idle_tcp_snapshot<S>(
+    keys: &[FlowKey],
+    cache: &SocketOwnerCache<S>,
+) -> Option<Arc<CachedSnapshot>>
+where
+    S: Fn(Protocol) -> netmetrics_core::SocketOwnerSnapshot,
+{
+    let tcp = || keys.iter().filter(|key| key.protocol == Protocol::Tcp);
+    tcp().next()?;
+    let since = Instant::now();
     let wait = since
         .checked_add(SOCKET_TABLE_WAIT)
         .map_or(Wait::Never, Wait::Until);
-    match SocketOwnerCache::shared().snapshot_since(Protocol::Tcp, since, wait) {
-        Ok(snapshot) => Some(snapshot.owners().clone()),
-        Err(Pending::ScanFailed) => None,
-        Err(_) => Some(netmetrics::socket_owner_snapshot_for(Protocol::Tcp)),
+    let read = |at| cache.snapshot_since(Protocol::Tcp, at, wait).ok();
+    let recent = read(
+        since
+            .checked_sub(FLOW_MAINTENANCE_INTERVAL / 2)
+            .unwrap_or(since),
+    )?;
+    if recent.captured_at() < since
+        && tcp().any(|key| !recent.owners().contains_established_tcp(key))
+    {
+        return read(since);
     }
+    Some(recent)
 }
 
 /// When `flow` opened, on the clock its DNS hints are stamped by

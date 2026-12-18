@@ -920,3 +920,28 @@ fn a_lookup_is_turned_away_without_waiting_while_a_scan_runs() {
         assert_eq!(scanning.join().expect("scan"), Ok(Ownership::NotFound));
     });
 }
+
+#[cfg(windows)]
+#[test]
+fn collector_rows_keep_their_timestamp_and_do_not_spend_a_scan_slot() {
+    let mut cache = SocketOwnerCache::with_scanner(REFRESH, |_| udp(&[(51_100, 73)]));
+    cache.recent = Some(|protocol, since| {
+        assert_eq!(protocol, Protocol::Udp);
+        let at = ago(Duration::from_secs(1));
+        (at >= since).then(|| (at, udp(&[(51_100, 42)])))
+    });
+    let snapshot = cache
+        .snapshot_since(Protocol::Udp, ago(LONG), Wait::Never)
+        .unwrap();
+    assert!(snapshot.captured_at().elapsed() >= Duration::from_secs(1));
+    assert_eq!(cache.scans(), 0);
+    assert_eq!(
+        cache.udp_owner(51_100, ago(LONG), Wait::Never),
+        Ok(Ownership::Resolved(42))
+    );
+    assert_eq!(
+        cache.udp_owner(51_100, Instant::now(), Wait::Never),
+        Ok(Ownership::Resolved(73))
+    );
+    assert_eq!(cache.scans(), 1);
+}

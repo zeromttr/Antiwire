@@ -10,7 +10,7 @@ fn endpoint(port: u16) -> LocalEndpoint {
 
 /// The PID `owners` names for `key` at `at`, its start key left out.
 fn pid_at(owners: &mut Owners, key: EndpointKey, at: Instant, now: Instant) -> Option<u32> {
-    owners.owner_at(key, at, now).map(|(pid, _)| pid)
+    owners.owner_at(key, None, at, now).map(|(pid, _)| pid)
 }
 
 /// The UDP socket on `port`, owned by `pid`.
@@ -970,5 +970,191 @@ fn a_close_delivered_before_its_bind_ends_it() {
         feed.recorded_owner_at(Protocol::Udp, endpoint(50_034), ms(base, 25)),
         Some((1111, 0)),
         "the close is forgotten"
+    );
+}
+
+/// A lookup that has to wait for the reader asks the source once to deliver what it has
+/// logged; one the record already answers asks nothing.
+#[test]
+fn a_waiting_lookup_hurries_the_source_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let feed = EndpointOwnerFeed::default().with_hurry(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let arrived = Instant::now();
+    let deadline = Instant::now() + Duration::from_millis(20);
+    assert_eq!(
+        feed.owner_at(Protocol::Udp, endpoint(50_041), arrived, deadline),
+        EndpointOwner::Behind
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "once, however long it waited"
+    );
+
+    feed.received(Instant::now(), None, Instant::now());
+    assert_eq!(
+        feed.owner_at(
+            Protocol::Udp,
+            endpoint(50_041),
+            arrived,
+            Instant::now() + Duration::from_secs(5)
+        ),
+        EndpointOwner::NotFound
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "a caught-up feed asks nothing"
+    );
+}
+
+/// After the source lost events, an owner it recorded may have closed or been replaced
+/// unseen: forgetting leaves nothing to name, and the feed records afresh.
+#[test]
+fn a_forgotten_feed_names_no_owner_it_recorded_before() {
+    let base = Instant::now();
+    let feed = EndpointOwnerFeed::default();
+    feed.bound(ms(base, 10), claim(50_042, 7, Some(1)), base);
+    let at = |offset| feed.recorded_owner_at(Protocol::Udp, endpoint(50_042), ms(base, offset));
+    assert_eq!(at(20), Some((7, 0)));
+    feed.forget();
+    assert_eq!(at(20), None);
+    feed.bound(ms(base, 30), claim(50_042, 8, Some(2)), base);
+    assert_eq!(at(40), Some((8, 0)));
+}
+
+/// The reply path reads the record without waiting: a bind already recorded names its
+/// owner at once, though only provisionally, since the reader has not caught up; a miss
+/// is `Behind`, not `NotFound`. Either asks the source to deliver what it logged, so the
+/// lookup that waits later finds it sooner; a caught-up record asks nothing.
+#[test]
+fn a_lookup_without_waiting_answers_at_once_and_hurries_a_reader_behind() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let feed = Arc::new(EndpointOwnerFeed::default().with_hurry(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    let arrived = Instant::now();
+    feed.bound(
+        arrived.checked_sub(Duration::from_millis(5)).unwrap(),
+        claim(50_043, 7, Some(1)),
+        arrived,
+    );
+    publish(&feed);
+    let started = Instant::now();
+    assert_eq!(
+        recorded_endpoint_owner_at(Protocol::Udp, endpoint(50_043), arrived),
+        EndpointOwner::Resolved(7)
+    );
+    assert_eq!(
+        recorded_endpoint_owner_at(Protocol::Udp, endpoint(50_044), arrived),
+        EndpointOwner::Behind
+    );
+    assert!(started.elapsed() < Duration::from_millis(500), "it waited");
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "each asked for a delivery");
+
+    feed.received(Instant::now(), None, Instant::now());
+    assert_eq!(
+        recorded_endpoint_owner_at(Protocol::Udp, endpoint(50_044), arrived),
+        EndpointOwner::NotFound
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "a caught-up record asks nothing"
+    );
+    withdraw(&feed);
+    assert_eq!(
+        recorded_endpoint_owner_at(Protocol::Udp, endpoint(50_043), arrived),
+        EndpointOwner::Unavailable
+    );
+}
+
+#[test]
+fn tcp_cache_requires_confirmed_connect_on_this_stream_and_this_feed() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let feed = Arc::new(EndpointOwnerFeed::default());
+    publish(&feed);
+    let start = Instant::now();
+    let client = "127.0.0.1:50044".parse().unwrap();
+    let server = "127.0.0.1:53".parse().unwrap();
+    let other = "127.0.0.1:443".parse().unwrap();
+    let stream = TcpConnection::new(client, server);
+    let opening = |pid, peer, offset| {
+        feed.connected(
+            ms(start, offset),
+            SocketClaim {
+                protocol: Protocol::Tcp,
+                ..claim(50044, pid, None)
+            },
+            peer,
+            start,
+        );
+    };
+    let lookup = |stream: &TcpConnection, offset| {
+        stream.owner_at(endpoint_of(client), ms(start, offset), Duration::ZERO)
+    };
+    opening(7, server, 1);
+    assert_eq!(lookup(&stream, 3), EndpointOwner::Resolved(7));
+    assert_eq!(stream.cached(), None, "deadline alone cannot confirm a PID");
+    opening(8, server, 2);
+    opening(9, other, 3);
+    feed.received(ms(start, 4), None, start);
+    assert_eq!(lookup(&stream, 4), EndpointOwner::Resolved(8));
+    assert_eq!(stream.cached(), Some(8));
+    opening(10, server, 5);
+    let next = TcpConnection::new(client, server);
+    assert_eq!(next.cached(), None);
+    assert_eq!(lookup(&next, 6), EndpointOwner::Resolved(10));
+    assert_eq!(
+        next.cached(),
+        None,
+        "earlier progress cannot cover a later accept"
+    );
+    assert_eq!(lookup(&stream, 4), EndpointOwner::Resolved(8));
+    feed.forget();
+    assert_eq!(
+        stream.cached(),
+        None,
+        "loss while the feed is still published"
+    );
+    opening(11, server, 7);
+    feed.received(ms(start, 8), None, start);
+    assert_eq!(lookup(&next, 8), EndpointOwner::Resolved(11));
+    assert_eq!(next.cached(), Some(11));
+    withdraw(&feed);
+    assert_eq!(next.cached(), None);
+}
+
+#[test]
+fn queued_lookups_complete_on_progress_but_a_lost_batch_cannot_confirm() {
+    let feed = Arc::new(EndpointOwnerFeed::default());
+    let start = Instant::now();
+    let port = 50045;
+    feed.bound(start, claim(port, 77, Some(1)), start);
+    let at = ms(start, 1);
+    let pending = Arc::clone(&feed);
+    let worker = std::thread::spawn(move || {
+        pending.owner_at(
+            Protocol::Udp,
+            endpoint(port),
+            at,
+            start + Duration::from_secs(3),
+        )
+    });
+    feed.bound(at, claim(port, 88, Some(2)), at);
+    feed.received(at, None, at);
+    assert_eq!(worker.join().unwrap(), EndpointOwner::Resolved(88));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    feed.forget();
+    assert_eq!(
+        feed.owner_now(Protocol::Udp, endpoint(port), at),
+        EndpointOwner::Behind
     );
 }

@@ -387,7 +387,7 @@ where
         &self,
         request: &Message,
         prepared: &PreparedQuery,
-        context: Option<DnsQueryContext>,
+        context: Option<&DnsQueryContext>,
         gate_block: impl FnOnce() -> Option<Message>,
     ) -> Option<GateBlock> {
         let Some(decision) = self

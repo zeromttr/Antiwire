@@ -95,6 +95,26 @@ pub struct AttributionStats {
     /// UDP flows opened without a start key that were given one later, by their socket's
     /// bind or by later datagrams (Windows only).
     pub udp_keyed_late: u64,
+    /// Windows TCP owner-module polls attempted by the collector.
+    pub tcp_owner_polls: u64,
+    /// Windows UDP owner-module polls attempted by the collector.
+    pub udp_owner_polls: u64,
+    /// Windows socket lookups served from previously read native tables on a cache miss.
+    pub owner_snapshot_reuses: u64,
+    /// TCPIP session flushes attempted, including failures.
+    pub tcpip_flushes: u64,
+    /// Failed TCPIP flushes.
+    pub tcpip_flush_failures: u64,
+    /// TCPIP progress markers confirmed without session loss.
+    pub tcpip_markers: u64,
+    /// TCPIP batches without a usable delivery marker.
+    pub tcpip_marker_failures: u64,
+    /// Longest confirmed TCPIP marker round trip in microseconds.
+    pub tcpip_marker_max_us: u64,
+    /// Endpoint lookups whose requested delivery deadline expired.
+    pub owner_timeouts: u64,
+    /// Client lookups served by a confirmed TCP connection owner.
+    pub tcp_owner_cache_hits: u64,
     /// Flushes of the TCPIP session asked for because a UDP datagram's socket had no bind
     /// recorded, at most one for each port every few seconds (Windows only).
     pub udp_bind_flushes: u64,
@@ -170,6 +190,26 @@ pub struct AttributionCounters {
     pub udp_opened_keyless: AtomicU64,
     /// See [`AttributionStats::udp_keyed_late`].
     pub udp_keyed_late: AtomicU64,
+    /// See [`AttributionStats::tcp_owner_polls`].
+    pub tcp_owner_polls: AtomicU64,
+    /// See [`AttributionStats::udp_owner_polls`].
+    pub udp_owner_polls: AtomicU64,
+    /// See [`AttributionStats::owner_snapshot_reuses`].
+    pub owner_snapshot_reuses: AtomicU64,
+    /// See [`AttributionStats::tcpip_flushes`].
+    pub tcpip_flushes: AtomicU64,
+    /// See [`AttributionStats::tcpip_flush_failures`].
+    pub tcpip_flush_failures: AtomicU64,
+    /// See [`AttributionStats::tcpip_markers`].
+    pub tcpip_markers: AtomicU64,
+    /// See [`AttributionStats::tcpip_marker_failures`].
+    pub tcpip_marker_failures: AtomicU64,
+    /// See [`AttributionStats::tcpip_marker_max_us`].
+    pub tcpip_marker_max_us: AtomicU64,
+    /// See [`AttributionStats::owner_timeouts`].
+    pub owner_timeouts: AtomicU64,
+    /// See [`AttributionStats::tcp_owner_cache_hits`].
+    pub tcp_owner_cache_hits: AtomicU64,
     /// See [`AttributionStats::udp_bind_flushes`].
     pub udp_bind_flushes: AtomicU64,
     /// See [`AttributionStats::udp_closes_unbound`].
@@ -225,6 +265,16 @@ impl AttributionCounters {
             udp_opened_keyed: AtomicU64::new(0),
             udp_opened_keyless: AtomicU64::new(0),
             udp_keyed_late: AtomicU64::new(0),
+            tcp_owner_polls: AtomicU64::new(0),
+            udp_owner_polls: AtomicU64::new(0),
+            owner_snapshot_reuses: AtomicU64::new(0),
+            tcpip_flushes: AtomicU64::new(0),
+            tcpip_flush_failures: AtomicU64::new(0),
+            tcpip_markers: AtomicU64::new(0),
+            tcpip_marker_failures: AtomicU64::new(0),
+            tcpip_marker_max_us: AtomicU64::new(0),
+            owner_timeouts: AtomicU64::new(0),
+            tcp_owner_cache_hits: AtomicU64::new(0),
             udp_bind_flushes: AtomicU64::new(0),
             udp_closes_unbound: AtomicU64::new(0),
             udp_bound_closes_unbound: AtomicU64::new(0),
@@ -293,6 +343,16 @@ impl AttributionCounters {
             udp_opened_keyed: load(&self.udp_opened_keyed),
             udp_opened_keyless: load(&self.udp_opened_keyless),
             udp_keyed_late: load(&self.udp_keyed_late),
+            tcp_owner_polls: load(&self.tcp_owner_polls),
+            udp_owner_polls: load(&self.udp_owner_polls),
+            owner_snapshot_reuses: load(&self.owner_snapshot_reuses),
+            tcpip_flushes: load(&self.tcpip_flushes),
+            tcpip_flush_failures: load(&self.tcpip_flush_failures),
+            tcpip_markers: load(&self.tcpip_markers),
+            tcpip_marker_failures: load(&self.tcpip_marker_failures),
+            tcpip_marker_max_us: load(&self.tcpip_marker_max_us),
+            owner_timeouts: load(&self.owner_timeouts),
+            tcp_owner_cache_hits: load(&self.tcp_owner_cache_hits),
             udp_bind_flushes: load(&self.udp_bind_flushes),
             udp_closes_unbound: load(&self.udp_closes_unbound),
             udp_bound_closes_unbound: load(&self.udp_bound_closes_unbound),

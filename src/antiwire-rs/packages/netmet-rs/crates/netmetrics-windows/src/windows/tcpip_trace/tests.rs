@@ -482,6 +482,7 @@ fn readers(pid: u32) -> Readers {
 /// connection, and is told to the collector by its local endpoint.
 #[test]
 fn the_feed_records_connection_owners_only_while_verified() {
+    let _turn = publishing_turn();
     let (sink, receiver) = EventSink::channel(16);
     let feed = unverified_feed();
     let mapped: SocketAddr = "[::ffff:192.0.2.1]:50000".parse().unwrap();
@@ -552,6 +553,7 @@ fn the_feed_records_connection_owners_only_while_verified() {
 /// arrives after it from another CPU, is dropped by the cache and keys no flow.
 #[test]
 fn a_record_the_cache_drops_keys_no_flow() {
+    let _turn = publishing_turn();
     let (sink, receiver) = EventSink::channel(16);
     let feed = unverified_feed();
     feed.owners.start_reading();
@@ -728,6 +730,7 @@ fn a_failed_self_test_stops_the_session_until_a_retry() {
 /// that they are not once it stops, each change once.
 #[test]
 fn the_collector_is_told_when_start_keys_are_given() {
+    let _turn = publishing_turn();
     let (sink, receiver) = EventSink::channel(16);
     let start = Instant::now();
     let mut source =
@@ -768,6 +771,7 @@ fn the_collector_is_told_when_start_keys_are_given() {
 /// it gives.
 #[test]
 fn a_dropped_word_about_start_keys_is_sent_again() {
+    let _turn = publishing_turn();
     let (sink, receiver) = EventSink::channel(1);
     let start = Instant::now();
     let mut source =
@@ -847,6 +851,7 @@ fn the_self_test_passes_on_this_system() {
 /// buffer, leaves the newer socket's owner; and a pass of the self-test starts afresh.
 #[test]
 fn udp_binds_name_their_sockets_until_closed_by_endpoint() {
+    let _turn = publishing_turn();
     let feed = unverified_feed();
     let owners = &feed.owners;
     let bound: SocketAddr = "192.0.2.1:55010".parse().unwrap();
@@ -889,6 +894,7 @@ fn udp_binds_name_their_sockets_until_closed_by_endpoint() {
 /// told to the collector.
 #[test]
 fn a_reused_endpoint_object_names_each_socket_in_turn() {
+    let _turn = publishing_turn();
     let feed = unverified_feed();
     let owners = &feed.owners;
     let (sink, receiver) = EventSink::channel(16);
@@ -983,6 +989,7 @@ fn endpoint_of(local: SocketAddr) -> LocalEndpoint {
 /// flushed.
 #[test]
 fn a_missed_bind_asks_for_one_flush_for_its_port_until_a_bind() {
+    let _turn = publishing_turn();
     let counters: &'static AttributionCounters = Box::leak(Box::default());
     let owners = TcpipOwners {
         counters,
@@ -1017,6 +1024,7 @@ fn a_missed_bind_asks_for_one_flush_for_its_port_until_a_bind() {
 /// socket's apart.
 #[test]
 fn closes_of_unbound_udp_sockets_are_counted_while_read() {
+    let _turn = publishing_turn();
     let counters: &'static AttributionCounters = Box::leak(Box::default());
     let owners = TcpipOwners {
         counters,
@@ -1070,6 +1078,231 @@ fn a_session_that_lost_events_forgets_its_udp_owners() {
             .udp_owner_at(endpoint_of(bound), ago(1))
             .is_some()
     }
+    let _turn = publishing_turn();
     assert!(kept(|| Ok(Running)));
     assert!(!kept(|| Ok(Losing)));
+}
+
+/// Reading TCPIP publishes its owners for endpoint owner lookups, which the tests that
+/// start reading share, so they take turns.
+fn publishing_turn() -> MutexGuard<'static, ()> {
+    static PUBLISHING: Mutex<()> = Mutex::new(());
+    PUBLISHING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What an endpoint owner lookup of `local` at `ms` milliseconds ago answers, waiting up to
+/// `wait` for TCPIP.
+fn looked_up(local: SocketAddr, ms: i64, wait: Duration) -> netmetrics_core::EndpointOwner {
+    let at = crate::filetime::filetime_instant(ago(ms)).expect("a recent time");
+    netmetrics_core::endpoint_owner::endpoint_owner_at(Protocol::Udp, endpoint_of(local), at, wait)
+}
+
+/// Both protocols share the lifecycle of the verified session.
+#[test]
+fn endpoint_lookups_follow_the_verified_session() {
+    use netmetrics_core::EndpointOwner;
+    use netmetrics_core::endpoint_owner::endpoint_owners_available as available;
+
+    let _turn = publishing_turn();
+    let (sink, _receiver) = EventSink::channel(16);
+    let mut source = TcpipSource::start(
+        readers(PID),
+        Duration::from_secs(60),
+        &sink,
+        Instant::now(),
+        || Ok(Losing),
+    );
+    let feed = Arc::clone(&source.readers.feed);
+    let bound: SocketAddr = "192.0.2.1:55030".parse().unwrap();
+    let wait = Duration::from_millis(5);
+    bind_udp(&feed, bound, 2_000, &sink);
+    // Other tests leave feeds of their own published, so only this one's owner is checked.
+    assert_ne!(
+        looked_up(bound, 10, wait),
+        EndpointOwner::Resolved(PID),
+        "not read yet"
+    );
+
+    feed.owners.start_reading();
+    assert!(available());
+    let listener = remote();
+    let connect = |pid, ms| {
+        let action = SocketAction::Connected {
+            local: bound,
+            remote: listener,
+        };
+        feed.feed(&owner(action, pid, SEQUENCE), ago(ms), &sink);
+    };
+    let tcp = |address, ms| {
+        let at = filetime_instant(ago(ms)).unwrap();
+        netmetrics_core::endpoint_owner::endpoint_owner_at(
+            Protocol::Tcp,
+            endpoint_of(address),
+            at,
+            Duration::ZERO,
+        )
+    };
+    // A late connect must still name an earlier query. The other side of a
+    // loopback connection cannot establish the caller's ownership.
+    connect(PID + 2, 1_000);
+    connect(PID + 1, 3_000);
+    let accept = SocketAction::Accepted {
+        local: listener,
+        remote: bound,
+    };
+    feed.feed(&owner(accept, PID + 3, SEQUENCE), ago(900), &sink);
+    assert_eq!(tcp(listener, 100), EndpointOwner::Behind);
+    assert_eq!(tcp(bound, 4_000), EndpointOwner::Behind);
+    assert_eq!(tcp(bound, 2_000), EndpointOwner::Resolved(PID + 1));
+    bind_udp(&feed, bound, 2_000, &sink);
+    assert_eq!(looked_up(bound, 10, wait), EndpointOwner::Resolved(PID));
+    assert_eq!(
+        looked_up(bound, 4_000, wait),
+        EndpointOwner::Behind,
+        "binds prove nothing of TCPIP's progress, so a miss is never NotFound"
+    );
+
+    assert_eq!(tcp(bound, 100), EndpointOwner::Resolved(PID + 2));
+    source.report_losses(&sink);
+    assert_eq!(tcp(bound, 100), EndpointOwner::Behind);
+    assert!(available(), "a loss forgets, and reading goes on");
+    assert_eq!(looked_up(bound, 10, wait), EndpointOwner::Behind);
+
+    bind_udp(&feed, bound, 2_000, &sink);
+    feed.owners.stop_reading();
+    assert!(!available());
+    assert_eq!(tcp(bound, 100), EndpointOwner::Unavailable);
+    feed.owners.start_reading();
+    assert_eq!(
+        looked_up(bound, 10, wait),
+        EndpointOwner::Behind,
+        "a new start records afresh"
+    );
+
+    drop(source);
+    assert!(!available(), "dropping the source withdraws its owners");
+}
+
+/// A lookup the record does not answer asks for TCPIP's events to be delivered, and waits
+/// for them: a bind delivered meanwhile answers it.
+#[test]
+fn a_waiting_lookup_is_answered_by_a_bind_delivered_meanwhile() {
+    let _turn = publishing_turn();
+    let feed = Arc::new(unverified_feed());
+    let (sink, _receiver) = EventSink::channel(16);
+    let bound: SocketAddr = "192.0.2.1:55031".parse().unwrap();
+    feed.owners.start_reading();
+    let late = {
+        let feed = Arc::clone(&feed);
+        let sink = sink.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            bind_udp(&feed, bound, 2_000, &sink);
+        })
+    };
+    assert_eq!(
+        looked_up(bound, 10, Duration::from_millis(500)),
+        netmetrics_core::EndpointOwner::Resolved(PID)
+    );
+    late.join().expect("the late bind");
+    feed.owners.stop_reading();
+}
+
+#[test]
+fn a_close_without_a_usable_time_cannot_leave_an_old_owner_for_the_marker() {
+    use netmetrics_core::EndpointOwner;
+    let _turn = publishing_turn();
+    let feed = unverified_feed();
+    let (sink, _receiver) = EventSink::channel(16);
+    let bound = "192.0.2.1:55032".parse().unwrap();
+    feed.owners.start_reading();
+    bind_udp(&feed, bound, 2_000, &sink);
+    assert_eq!(
+        looked_up(bound, 10, Duration::ZERO),
+        EndpointOwner::Resolved(PID)
+    );
+    feed.owners.udp_closed(bound, ENDPOINT, 0);
+    assert_eq!(looked_up(bound, 10, Duration::ZERO), EndpointOwner::Behind);
+    feed.owners.stop_reading();
+}
+
+fn owner_poll_fixture() -> (TcpipOwners, crate::owner_module::CookiePoller) {
+    let poller = crate::owner_module::CookiePoller::new(
+        Arc::default(),
+        Arc::default(),
+        Duration::from_secs(1),
+        std::collections::HashSet::new(),
+    );
+    (TcpipOwners::default(), poller)
+}
+
+#[test]
+fn quiet_owner_polls_resume_on_activity_loss_retry_and_health_transitions() {
+    let (owners, poller) = owner_poll_fixture();
+    let start = Instant::now();
+    let mut schedule = super::super::OwnerPolls::new(start, Duration::from_secs(1));
+    let mut tick = |ms, lost, retry| {
+        schedule.due(
+            start + Duration::from_millis(ms),
+            &owners,
+            lost,
+            retry,
+            &poller,
+        )
+    };
+    let both = Some((true, true));
+    assert_eq!(tick(0, false, false), both);
+    assert_eq!(tick(1000, false, false), both, "unverified");
+    owners.verified.store(true, Ordering::Release);
+    assert_eq!(tick(1100, false, false), both, "recovery");
+    assert_eq!(tick(2100, false, false), None);
+    owners.mark_active(Protocol::Udp);
+    assert_eq!(tick(2200, false, false), None);
+    assert_eq!(tick(3100, false, false), Some((false, true)));
+    owners.mark_active(Protocol::Tcp);
+    assert_eq!(tick(4100, false, false), Some((true, false)));
+    assert_eq!(tick(5100, false, false), None);
+    assert_eq!(tick(5200, true, false), both, "loss");
+    assert_eq!(tick(6200, false, true), both, "failed poll");
+    for t in 7..11 {
+        assert_eq!(tick(t * 1000 + 200, false, false), None);
+    }
+    assert_eq!(tick(11200, false, false), both, "quiet deadline");
+    owners.verified.store(false, Ordering::Release);
+    assert_eq!(tick(11300, false, false), both, "withdrawal");
+}
+
+#[test]
+#[ignore = "diagnostic: real IP Helper reads over simulated quiet intervals"]
+fn quiet_socket_poll_cost() {
+    let (owners, mut poller) = owner_poll_fixture();
+    owners.verified.store(true, Ordering::Release);
+    let (sink, _events) = EventSink::channel(65536);
+    let poll = |poller: &mut crate::owner_module::CookiePoller, tcp, udp| {
+        poller
+            .poll(&sink, netmetrics_core::unix_now_ms(), tcp, udp)
+            .unwrap();
+    };
+    for _ in 0..3 {
+        poll(&mut poller, true, true);
+    }
+    for seconds in [1, 5, 10, 30] {
+        let started = Instant::now();
+        let mut schedule = super::super::OwnerPolls::new(started, Duration::from_secs(1));
+        schedule.quiet = Duration::from_secs(seconds);
+        let mut both = 0;
+        for t in 0..600 {
+            let at = started + Duration::from_secs(t);
+            if let Some((tcp, udp)) = schedule.due(at, &owners, false, false, &poller) {
+                assert!(tcp && udp);
+                poll(&mut poller, tcp, udp);
+                both += 1;
+            }
+        }
+        println!(
+            "quiet={seconds}s simulated=600s paired_polls={both} elapsed_us={}",
+            started.elapsed().as_micros()
+        );
+        assert_eq!(both, 600 / seconds);
+    }
 }

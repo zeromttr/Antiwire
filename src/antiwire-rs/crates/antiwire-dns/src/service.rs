@@ -41,6 +41,7 @@ use crate::query_guard::{catch_query_panic, catch_sync_query_panic};
 /// listener's buffer: parsing copies out what the answer needs.
 #[derive(Clone, Copy)]
 pub(crate) struct Query<'a> {
+    pub(crate) tcp: Option<&'a Arc<netmetrics::endpoint_owner::TcpConnection>>,
     pub(crate) wire: &'a [u8],
     pub(crate) src: SocketAddr,
     pub(crate) transport: Transport,
@@ -233,6 +234,7 @@ where
         });
     };
     let context = DnsQueryContext {
+        tcp: query.tcp.cloned(),
         client_addr: query.src.ip(),
         client_port: query.src.port(),
         transport: query.transport,
@@ -247,7 +249,7 @@ where
         Transport::Tcp => Scans::Here,
     };
     let local = catch_sync_query_panic(query.transport, || {
-        answer_locally(engine, &request, questions, context, scans)
+        answer_locally(engine, &request, questions, &context, scans)
     });
     match local {
         Some(Ok(Some(mut reply))) => {
@@ -276,7 +278,7 @@ pub(crate) fn answer_locally<P>(
     engine: &QueryEngine<P>,
     request: &Message,
     questions: Questions<'_>,
-    context: DnsQueryContext,
+    context: &DnsQueryContext,
     scans: Scans<'_>,
 ) -> Result<Option<Reply>, PreparedQuery>
 where
@@ -337,7 +339,7 @@ where
     };
     let answered = catch_query_panic(context.transport, async {
         let prepared = engine
-            .handle_parsed_miss(&request, Some(context), query, context.received_at)
+            .handle_parsed_miss(&request, Some(&context), query, context.received_at)
             .await;
         encode_prepared(&request, questions, context.transport, prepared, || {
             engine.ai_coordinator()
@@ -627,6 +629,7 @@ pub(crate) mod testing {
     /// `wire` as a UDP query from one loopback client.
     pub(crate) fn client_query(wire: &[u8], received_at: Instant) -> Query<'_> {
         Query {
+            tcp: None,
             wire,
             src: CLIENT.parse().expect("client address"),
             transport: Transport::Udp,

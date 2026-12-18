@@ -2,7 +2,7 @@
 
 use super::flush::{DNS_EVENTS, FlushedTrace};
 use super::orphan_sweep::start_sweeping_orphans;
-use super::session::{Buffers, SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
+use super::session::{SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
 use crate::filetime::event_unix_ms;
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
@@ -61,7 +61,6 @@ pub(super) fn start_dns_trace(name: &str, sink: &EventSink) -> Result<FlushedTra
             UserTrace::new().enable(dns_provider(sink)),
             name,
             SIDE_TRACE_BUFFER_MB,
-            Buffers::Shared,
             "netmetrics-etw-dns",
         )
     })?;

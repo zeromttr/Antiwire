@@ -3583,6 +3583,54 @@ fn evict_idle_finalizes_stale_flows_and_keeps_fresh_ones() {
 }
 
 #[test]
+fn idle_sweep_shares_hits_and_rechecks_all_misses_together() {
+    use super::persistence::idle_tcp_snapshot;
+    use netmetrics::owner_cache::Wait;
+    let first = FlowKey {
+        protocol: Protocol::Tcp,
+        ..sample_key()
+    };
+    let second = FlowKey {
+        local_port: first.local_port + 1,
+        ..first
+    };
+    let third = FlowKey {
+        local_port: first.local_port + 2,
+        ..first
+    };
+    let calls = std::cell::Cell::new(0);
+    let cache = netmetrics::SocketOwnerCache::with_scanner(Duration::from_secs(60), |_| {
+        calls.set(calls.get() + 1);
+        let mut rows = netmetrics_core::SocketOwnerSnapshot::default();
+        rows.insert_tcp(first, 42);
+        if calls.get() > 1 {
+            rows.insert_tcp(second, 43);
+        }
+        rows
+    });
+    assert!(
+        idle_tcp_snapshot(
+            &[FlowKey {
+                protocol: Protocol::Udp,
+                ..first
+            }],
+            &cache
+        )
+        .is_none()
+    );
+    assert_eq!(cache.scans(), 0);
+    let before = cache
+        .snapshot_since(Protocol::Tcp, std::time::Instant::now(), Wait::Never)
+        .unwrap();
+    let reused = idle_tcp_snapshot(&[first], &cache).unwrap();
+    assert!(Arc::ptr_eq(&before, &reused));
+    let refreshed = idle_tcp_snapshot(&[first, second, third], &cache).unwrap();
+    assert_eq!(cache.scans(), 2);
+    assert!(refreshed.owners().contains_established_tcp(&second));
+    assert!(!refreshed.owners().contains_established_tcp(&third));
+}
+
+#[test]
 fn evict_idle_keeps_a_quiet_tcp_connection_that_is_still_established() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let client =

@@ -18,8 +18,9 @@ use crate::port_mapper::{Ownership, PendingOwner, Purpose, QueryClient};
 use std::net::IpAddr;
 
 /// Optional per-query client metadata for block attribution.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct DnsQueryContext {
+    pub(crate) tcp: Option<Arc<netmetrics::endpoint_owner::TcpConnection>>,
     pub(crate) client_addr: IpAddr,
     pub(crate) client_port: u16,
     pub(crate) transport: Transport,
@@ -233,7 +234,8 @@ mod tests {
             RecordType::A,
             Some("blocklist"),
             BlockResponseMode::NxDomain,
-            Some(QueryClient::scanned_here(DnsQueryContext {
+            Some(QueryClient::scanned_here(&DnsQueryContext {
+                tcp: None,
                 client_addr: addr.ip(),
                 client_port: addr.port(),
                 transport: Transport::Udp,

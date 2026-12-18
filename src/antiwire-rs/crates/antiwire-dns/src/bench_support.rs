@@ -73,7 +73,7 @@ pub fn run() {
 
 /// The sample `permille` thousandths of the way through `sorted` (500 is the
 /// median, 1000 the maximum), or `None` when there are no samples.
-fn percentile(sorted: &[Duration], permille: usize) -> Option<Duration> {
+pub(crate) fn percentile(sorted: &[Duration], permille: usize) -> Option<Duration> {
     sorted
         .get(sorted.len().saturating_sub(1) * permille / 1_000)
         .copied()
@@ -292,12 +292,13 @@ fn time_cache_hits(
     let mut cached_at = seed();
     let hit = || -> Reply {
         let context = DnsQueryContext {
+            tcp: None,
             client_addr: client.ip(),
             client_port: client.port(),
             transport: Transport::Udp,
             received_at: Instant::now(),
         };
-        answer_locally(&stub, &request, questions, context, Scans::Here)
+        answer_locally(&stub, &request, questions, &context, Scans::Here)
             .ok()
             .flatten()
             .expect("seeded name is a cache hit")

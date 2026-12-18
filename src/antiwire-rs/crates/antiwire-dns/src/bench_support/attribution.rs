@@ -64,7 +64,7 @@ pub(super) fn run() {
     runtime.block_on(async {
         println!(
             "attribution: recorded owners available={}",
-            crate::port_mapper::recorded_owners_available()
+            netmetrics::endpoint_owner::available()
         );
         for (label, sink, client) in [
             ("cache_hit no_sink", false, Client::FreshSocket),
@@ -159,12 +159,13 @@ where
                 .expect("local addr");
             let start = Instant::now();
             let context = DnsQueryContext {
+                tcp: None,
                 client_addr: src.ip(),
                 client_port: src.port(),
                 transport: Transport::Udp,
                 received_at: start,
             };
-            let reply = answer_locally(engine, &request, questions, context, Scans::Here);
+            let reply = answer_locally(engine, &request, questions, &context, Scans::Here);
             samples.push(start.elapsed());
             assert!(matches!(reply, Ok(Some(_))), "{label}: answered locally");
         }

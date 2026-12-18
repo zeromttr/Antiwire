@@ -4,9 +4,7 @@
 //! PID ended.
 use super::flush::{FlushedTrace, PROCESS_EVENTS};
 use super::orphan_sweep::start_sweeping_orphans;
-use super::session::{
-    Buffers, SIDE_TRACE_BUFFER_MB, capture_state, report_decode_error_once, start_trace,
-};
+use super::session::{SIDE_TRACE_BUFFER_MB, capture_state, report_decode_error_once, start_trace};
 use crate::device_path::DevicePaths;
 use crate::filetime::{event_unix_ms, filetime_field, filetime_to_unix_ms};
 use crate::process_image::file_name;
@@ -46,7 +44,6 @@ pub(super) fn start(name: &str, sink: &EventSink) -> Result<FlushedTrace, Backen
             UserTrace::new().enable(provider(sink, paths.clone())),
             name,
             SIDE_TRACE_BUFFER_MB,
-            Buffers::Shared,
             "netmetrics-etw-process-image",
         )
     })?;

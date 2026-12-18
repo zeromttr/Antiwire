@@ -35,6 +35,7 @@ mod windows;
 pub use dns_bypass::{
     DnsDivert, install as install_dns_divert, original_endpoint as dns_divert_original_endpoint,
 };
+pub use owner_module::recent_socket_owners;
 pub use windivert_opt_in::{
     disable_windivert, enable_windivert, windivert_enabled, windivert_supported,
 };
