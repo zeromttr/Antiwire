@@ -3,7 +3,7 @@
 
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -35,6 +35,48 @@ pub(super) struct Turn {
     /// Cancelled when the exchange ends: answered, failed, out of time, or
     /// dropped by its caller.
     pub(super) exchange_over: CancellationToken,
+    /// Whether an attempt has been sent, shared by every attempt of the
+    /// exchange: [`UNSENT`], [`SENT`] or [`CLOSED`].
+    sending: Arc<AtomicU8>,
+}
+
+/// No attempt has been sent yet.
+const UNSENT: u8 = 0;
+/// At least one attempt has been sent.
+const SENT: u8 = 1;
+/// The exchange ran out of time before any attempt was sent, and has said
+/// so; no attempt may be sent after that.
+const CLOSED: u8 = 2;
+
+impl Turn {
+    pub(super) fn new(slot_deadline: Instant) -> Self {
+        Self {
+            slot_deadline,
+            exchange_over: CancellationToken::new(),
+            sending: Arc::new(AtomicU8::new(UNSENT)),
+        }
+    }
+
+    /// Claims the right to send an attempt. False once the exchange has run
+    /// out of time with nothing sent: it has already reported the query as
+    /// never sent, so this attempt must stay unsent too.
+    pub(super) fn claim_send(&self) -> bool {
+        match self
+            .sending
+            .compare_exchange(UNSENT, SENT, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => true,
+            Err(state) => state == SENT,
+        }
+    }
+
+    /// Closes the turn when the exchange runs out of time. True when no
+    /// attempt was sent, and so none ever will be.
+    fn close_unsent(&self) -> bool {
+        self.sending
+            .compare_exchange(UNSENT, CLOSED, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
 }
 
 /// Held by every attempt an exchange starts, so it is released only when the
@@ -66,22 +108,28 @@ impl UpstreamDns {
         let limit = budget
             .unwrap_or(DOH_FORWARD_TIMEOUT)
             .min(DOH_FORWARD_TIMEOUT);
-        let turn = Turn {
-            slot_deadline: Instant::now() + slot_wait(budget),
-            exchange_over: CancellationToken::new(),
-        };
+        let turn = Turn::new(Instant::now() + slot_wait(budget));
         // However this exchange ends, its attempts still waiting to be sent
         // stop waiting.
         let _over = turn.exchange_over.clone().drop_guard();
         let attempts = race(&self.tiers, request, guard.as_ref(), &turn);
         let Ok(result) = tokio::time::timeout(limit, attempts).await else {
+            // Out of time with every attempt still waiting its turn — behind
+            // a tier's first connection, say — the query never left this
+            // host, and its name must not be held as failing.
+            let sent = !turn.close_unsent();
             debug!(
                 protocol = self.protocol,
                 exchange_id,
                 limit_ms = limit.as_millis(),
+                sent,
                 "dns upstream exchange ran out of time"
             );
-            return Err(NetError::Timeout);
+            return Err(if sent {
+                NetError::Timeout
+            } else {
+                resolve_error_msg(crate::upstream::NOT_SENT_IN_TIME)
+            });
         };
         if let Err(error) = &result {
             debug!(
@@ -228,8 +276,8 @@ fn start(
 ///
 /// A tier whose connection another attempt is opening gets none. This
 /// attempt would only wait behind that one, and behind a blocked port it
-/// waits until the connection fails, seconds later: the delay would be spent
-/// on a query that was never sent.
+/// waits until that attempt gives up the gate: the delay would be spent on a
+/// query that was never sent.
 fn head_start(tier: &Tier) -> Duration {
     if tier.is_opening() {
         Duration::ZERO

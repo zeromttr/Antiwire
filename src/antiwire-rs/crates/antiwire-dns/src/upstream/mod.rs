@@ -81,6 +81,9 @@ const TIER_BUSY: &str = "upstream tier busy";
 const TIER_WENT_DOWN: &str = "upstream tier went down";
 /// Every tier is down and its one recovery attempt is already running.
 const EVERY_TIER_DOWN: &str = "every upstream tier is down";
+/// The exchange ran out of time while each of its attempts still waited its
+/// turn: behind the attempt opening a tier's connection, or for a slot.
+const NOT_SENT_IN_TIME: &str = "upstream query not sent in time";
 
 /// True for errors raised before the query left this host.
 ///
@@ -90,7 +93,7 @@ pub(crate) fn query_never_sent(error: &NetError) -> bool {
     matches!(
         error,
         NetError::Msg(message)
-            if [ADMISSION_DENIED, TIER_BUSY, TIER_WENT_DOWN, EVERY_TIER_DOWN]
+            if [ADMISSION_DENIED, TIER_BUSY, TIER_WENT_DOWN, EVERY_TIER_DOWN, NOT_SENT_IN_TIME]
                 .contains(&message.as_str())
     )
 }
