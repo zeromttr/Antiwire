@@ -388,8 +388,8 @@ jobs:
 
   linux:
     needs: prepare
-    # Native runners: the client links against the target's WebKitGTK, and the eBPF objects
-    # are compiled for the build machine's architecture (see ebpf/build.sh).
+    # Native runners: the eBPF objects are compiled for the build machine's architecture
+    # (see ebpf/build.sh), and the daemon container matches the runner's architecture.
     runs-on: ${{ matrix.runner }}
     # Release builds; a hung job would otherwise run for six hours.
     timeout-minutes: 60
@@ -444,36 +444,16 @@ jobs:
         with:
           workspaces: |
             src/antiwire-rs
-          # v4 drops archives saved before this repo's crates were included. rust-cache adds
+          # v5 drops archives built in the old AlmaLinux 9 container. rust-cache adds
           # the runner's architecture to the key, which keeps the two builds apart.
-          prefix-key: v4
+          prefix-key: v5
           shared-key: packages-release
           cache-workspace-crates: true
           # Only main publishes, as on Windows.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install build dependencies
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            patchelf \
-            clang \
-            libbpf-dev \
-            linux-tools-common \
-            linux-tools-generic \
-            pkg-config
-
-          if ! /usr/sbin/bpftool -V >/dev/null 2>&1; then
-            FALLBACK="$(find /usr/lib -type f -name bpftool -perm -111 2>/dev/null | sort -V | tail -n 1 || true)"
-            test -n "$FALLBACK"
-            sudo ln -sf "$FALLBACK" /usr/local/bin/bpftool
-          else
-            sudo ln -sf /usr/sbin/bpftool /usr/local/bin/bpftool
-          fi
+        run: bash src/antiwire-rs/scripts/ci-install-ebpf-deps.sh
 
       - name: Build Linux eBPF objects
         run: sh ./build.sh
