@@ -130,10 +130,7 @@ async fn cold_start_publishes_readiness_before_waking_the_next_sender() {
         still_opening: OnceLock::new(),
     });
     let waker = Waker::from(Arc::clone(&handoff));
-    let turn = exchange::Turn {
-        slot_deadline: tokio::time::Instant::now() + Duration::from_secs(1),
-        exchange_over: tokio_util::sync::CancellationToken::new(),
-    };
+    let turn = exchange::Turn::new(tokio::time::Instant::now() + Duration::from_secs(1));
     let request = query(2, "queued.test.");
     let mut queued = std::pin::pin!(tier.send(&request, &turn, None));
     assert!(
@@ -146,6 +143,172 @@ async fn cold_start_publishes_readiness_before_waking_the_next_sender() {
     first.await.unwrap().expect("first answer");
     assert_eq!(handoff.still_opening.get(), Some(&false));
     queued.await.expect("queued answer");
+}
+
+/// Accepts TCP connections and never says a word, so a TLS handshake with it
+/// stalls until the client gives up, as one behind a blackholing middlebox
+/// does.
+struct StalledHandshakes {
+    addr: SocketAddr,
+    connections: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl StalledHandshakes {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("TCP listener");
+        let addr = listener.local_addr().expect("listen address");
+        let connections = Arc::new(AtomicUsize::new(0));
+        let task = {
+            let connections = Arc::clone(&connections);
+            tokio::spawn(async move {
+                let mut open = Vec::new();
+                while let Ok((stream, _)) = listener.accept().await {
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    open.push(stream);
+                }
+            })
+        };
+        Self {
+            addr,
+            connections,
+            task,
+        }
+    }
+}
+
+impl Drop for StalledHandshakes {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The regression this guards: a query that ran out of time behind the
+/// attempt opening its tier's first connection was reported as an upstream
+/// timeout, though it never left this host, and its name was held as failing.
+#[tokio::test]
+async fn a_query_out_of_time_behind_a_connecting_tier_was_never_sent() {
+    let server = HeldTcp::start().await;
+    server.answering.send(false).expect("hold replies");
+    let upstream = Arc::new(tiers_of(&[(DnsProtocol::Tcp, &[server.addr])]));
+    let opener = {
+        let upstream = Arc::clone(&upstream);
+        tokio::spawn(async move {
+            upstream
+                .exchange(&query(1, "opener.test."), Some(DNS_TRANSPORT_TIMEOUT / 2))
+                .await
+        })
+    };
+    assert!(
+        wait_until(Duration::from_secs(1), || server
+            .received
+            .load(Ordering::SeqCst)
+            == 1)
+        .await
+    );
+    assert!(upstream.tiers[0].is_opening());
+
+    // Out of time well before the opener gives up the gate.
+    let waited = upstream
+        .exchange(&query(2, "waiter.test."), Some(DNS_TRANSPORT_TIMEOUT / 4))
+        .await;
+    let error = waited.err().expect("no answer behind a held connection");
+    assert!(crate::upstream::query_never_sent(&error), "{error}");
+    assert_eq!(server.received.load(Ordering::SeqCst), 1);
+
+    let error = opener
+        .await
+        .expect("opener task")
+        .err()
+        .expect("the opener is never answered");
+    assert!(
+        matches!(error, NetError::Timeout),
+        "a query that was sent and timed out is an upstream timeout: {error}"
+    );
+}
+
+/// The regression this guards: an attempt whose TLS handshake stalled held
+/// the cold-start gate for Hickory's five-second connect timeout, so every
+/// other query to the tier ran out of time behind it.
+#[tokio::test]
+async fn a_stalled_handshake_gives_up_the_gate_after_one_transport_timeout() {
+    let server = StalledHandshakes::start().await;
+    let upstream = Arc::new(tiers_of(&[(DnsProtocol::Tls, &[server.addr])]));
+    let _opener = {
+        let upstream = Arc::clone(&upstream);
+        tokio::spawn(async move { upstream.exchange(&query(1, "opener.test."), None).await })
+    };
+    assert!(
+        wait_until(Duration::from_secs(1), || server
+            .connections
+            .load(Ordering::SeqCst)
+            == 1)
+        .await
+    );
+    let waiter = {
+        let upstream = Arc::clone(&upstream);
+        tokio::spawn(async move {
+            upstream
+                .exchange(
+                    &query(2, "waiter.test."),
+                    Some(antiwire_tuning::DNS_QUERY_DEADLINE),
+                )
+                .await
+        })
+    };
+
+    tokio::time::sleep(DNS_TRANSPORT_TIMEOUT / 2).await;
+    assert_eq!(
+        server.connections.load(Ordering::SeqCst),
+        1,
+        "the waiter does not start a handshake of its own while the opener holds the gate"
+    );
+    assert!(
+        wait_until(DNS_TRANSPORT_TIMEOUT, || server
+            .connections
+            .load(Ordering::SeqCst)
+            == 2)
+        .await,
+        "the opener gives up the gate after one transport timeout"
+    );
+    let error = waiter
+        .await
+        .expect("waiter task")
+        .err()
+        .expect("the waiter's handshake stalls too");
+    assert!(
+        matches!(error, NetError::Timeout),
+        "the waiter was sent, so its timeout is an upstream timeout: {error}"
+    );
+}
+
+/// An attempt that gave up the gate may still finish its handshake. Once any
+/// attempt reaches a server, those queued behind the gate go out at once
+/// rather than wait on whoever holds it now.
+#[tokio::test]
+async fn attempts_behind_the_gate_go_out_once_any_attempt_reaches_a_server() {
+    let server = HeldTcp::start().await;
+    let upstream = Arc::new(tiers_of(&[(DnsProtocol::Tcp, &[server.addr])]));
+    let tier = Arc::clone(&upstream.tiers[0]);
+    let _gate = tier.hold_cold_start().expect("a cold tier's gate");
+    let waiter = {
+        let upstream = Arc::clone(&upstream);
+        tokio::spawn(async move { upstream.exchange(&query(1, "waiter.test."), None).await })
+    };
+    tokio::time::sleep(DOH_HEDGE_DELAY).await;
+    assert_eq!(
+        server.received.load(Ordering::SeqCst),
+        0,
+        "the waiter queues behind the gate"
+    );
+
+    tier.record(tier::Reach::Reached, None);
+    waiter
+        .await
+        .expect("waiter task")
+        .expect("answered while the gate is still held");
 }
 
 #[tokio::test]
@@ -375,6 +538,90 @@ async fn saturated_tier_does_not_failure_hold_names() {
         server.received.load(Ordering::SeqCst),
         MAX_IN_FLIGHT_PER_TIER + 4
     );
+}
+
+/// The regression this guards: a query that ran out of time behind a tier's
+/// first connection was held as failing (RFC 9520), though it never left this
+/// host, so the name kept failing after the connection came up.
+#[tokio::test]
+async fn a_query_out_of_time_behind_a_connecting_tier_is_not_failure_held() {
+    use crate::integration_tests::support::{allow_policy, forward};
+    use crate::{DnsConfig, QueryEngine};
+
+    let server = HeldTcp::start().await;
+    let engine = QueryEngine::new(
+        allow_policy(),
+        DnsConfig {
+            protocol: DnsProtocol::Tcp,
+            upstreams: vec![server.addr.to_string()],
+            ..DnsConfig::default()
+        },
+    );
+    let gate = engine.hold_cold_start_for_test();
+    assert_eq!(gate.len(), 1, "the tier is cold");
+
+    let response = forward(&engine, &query(1, "unsent.example."))
+        .await
+        .expect("reply");
+    assert_eq!(
+        response.response_code,
+        hickory_proto::op::ResponseCode::ServFail
+    );
+    // The miss answers at its deadline; let its fetch settle.
+    tokio::time::sleep(DOH_HEDGE_DELAY).await;
+    assert_eq!(server.received.load(Ordering::SeqCst), 0);
+
+    // A held name would be refused here without being asked upstream.
+    drop(gate);
+    let response = forward(&engine, &query(2, "unsent.example."))
+        .await
+        .expect("immediate retry");
+    assert_eq!(
+        response.response_code,
+        hickory_proto::op::ResponseCode::NoError
+    );
+    assert_eq!(response.answers.len(), 1);
+}
+
+#[tokio::test]
+async fn a_query_sent_and_never_answered_is_failure_held() {
+    use crate::integration_tests::support::{allow_policy, forward};
+    use crate::{DnsConfig, QueryEngine};
+
+    let server = HeldTcp::start().await;
+    server.answering.send(false).expect("hold replies");
+    let engine = QueryEngine::new(
+        allow_policy(),
+        DnsConfig {
+            protocol: DnsProtocol::Tcp,
+            upstreams: vec![server.addr.to_string()],
+            ..DnsConfig::default()
+        },
+    );
+
+    let response = forward(&engine, &query(1, "silent.example."))
+        .await
+        .expect("reply");
+    assert_eq!(
+        response.response_code,
+        hickory_proto::op::ResponseCode::ServFail
+    );
+    // The miss answers at its deadline; let its fetch settle.
+    tokio::time::sleep(DOH_HEDGE_DELAY).await;
+    let sent = server.received.load(Ordering::SeqCst);
+    assert!(sent >= 1);
+
+    // Held: refused at once, without being asked upstream again.
+    let started = Instant::now();
+    let response = forward(&engine, &query(2, "silent.example."))
+        .await
+        .expect("reply");
+    assert_eq!(
+        response.response_code,
+        hickory_proto::op::ResponseCode::ServFail
+    );
+    assert!(started.elapsed() < DNS_TRANSPORT_TIMEOUT);
+    assert_eq!(server.received.load(Ordering::SeqCst), sent);
 }
 
 /// A primary that takes connections and never answers, as a blocked port 853

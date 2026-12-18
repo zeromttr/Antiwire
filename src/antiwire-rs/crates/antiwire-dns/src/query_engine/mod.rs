@@ -303,6 +303,11 @@ where
         self.upstream().inner().recovery_occupied_for_test()
     }
 
+    #[cfg(test)]
+    pub(crate) fn hold_cold_start_for_test(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        self.upstream().inner().hold_cold_start_for_test()
+    }
+
     /// Test hook: rebuild the pool from new endpoints on the next reset.
     #[cfg(test)]
     pub(crate) fn set_upstream_endpoints_for_test(&self, endpoints: Vec<String>) {

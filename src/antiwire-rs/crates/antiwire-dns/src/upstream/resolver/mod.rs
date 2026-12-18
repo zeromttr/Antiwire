@@ -55,8 +55,9 @@ pub(crate) const MAX_IN_FLIGHT_PER_TIER: usize = 32;
 pub(crate) fn resolver_opts_from_tuning() -> ResolverOpts {
     let mut opts = ResolverOpts::default();
     // Hickory applies `timeout` to UDP receive, TCP/TLS connect, and every
-    // request wait, including DoH, DoQ, and H3 since 0.26.2. HTTPS/QUIC
-    // connection setup uses Hickory's own connect timeout, not this value.
+    // request wait, including DoH, DoQ, and H3 since 0.26.2. TLS, HTTPS and
+    // QUIC handshakes use Hickory's own five-second connect timeout, not this
+    // value; `Tier::send` keeps that from holding up a tier's other queries.
     opts.timeout = DNS_TRANSPORT_TIMEOUT;
     // `RetryDnsHandle::new(handle, attempts)` stores `attempts` as remaining
     // retries after the initial send. `1` therefore permits two ordinary
@@ -137,6 +138,16 @@ impl UpstreamDns {
     #[cfg(test)]
     pub(crate) fn recovery_occupied_for_test(&self) -> bool {
         self.tiers.iter().all(|tier| tier.health.is_recovering())
+    }
+
+    /// Test hook: hold every connection-based tier's cold-start gate, as
+    /// attempts whose handshakes never finish would.
+    #[cfg(test)]
+    pub(crate) fn hold_cold_start_for_test(&self) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+        self.tiers
+            .iter()
+            .filter_map(|tier| tier.hold_cold_start())
+            .collect()
     }
 }
 

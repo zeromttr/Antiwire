@@ -8,7 +8,6 @@
 //! choice inside a tier is Hickory's.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use hickory_proto::op::{DnsRequest, DnsRequestOptions, Message, MessageType};
@@ -16,10 +15,12 @@ use hickory_resolver::net::xfer::{DnsHandle, FirstAnswer};
 use hickory_resolver::net::{NetError, RetryDnsHandle};
 use hickory_resolver::{NameServerPool, PoolContext};
 use parking_lot::Mutex;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch};
 use tracing::{debug, info, warn};
 
-use antiwire_tuning::{DNS_UPSTREAM_RECOVERY_INTERVAL, DOH_ENDPOINT_FAILURE_THRESHOLD};
+use antiwire_tuning::{
+    DNS_TRANSPORT_TIMEOUT, DNS_UPSTREAM_RECOVERY_INTERVAL, DOH_ENDPOINT_FAILURE_THRESHOLD,
+};
 
 use super::endpoint::UpstreamEndpoint;
 use super::error_kind::{
@@ -104,7 +105,7 @@ impl Tier {
         // requests on one pooled connection. Queue excess work here, and
         // refuse it locally once its wait runs out, before Hickory turns its
         // Busy into an ambiguous NoConnections failure.
-        let Some(_turn) = self.wait_for(turn).await else {
+        let Some((mut opening, _slot)) = self.wait_for(turn).await else {
             return Err(resolve_error_msg(crate::upstream::TIER_BUSY));
         };
         // The tier may have gone down during the wait. A down tier is asked
@@ -113,11 +114,31 @@ impl Tier {
         if recovery.is_none() && self.health.is_down() {
             return Err(resolve_error_msg(crate::upstream::TIER_WENT_DOWN));
         }
+        if !turn.claim_send() {
+            return Err(resolve_error_msg(crate::upstream::NOT_SENT_IN_TIME));
+        }
 
-        let (result, reach) = self.send_request(request).await;
+        let sending = self.send_request(request);
+        let (result, reach) = if opening.is_some() {
+            tokio::pin!(sending);
+            // Hickory gives a TLS, HTTPS or QUIC handshake five seconds of its
+            // own, past any client's deadline. Hold the gate for one transport
+            // attempt at most, then let the next attempt open a connection of
+            // its own: a handshake that slow is likely lost, and one stuck
+            // behind a blackhole must not hold up every query to the tier.
+            if let Ok(sent) = tokio::time::timeout(DNS_TRANSPORT_TIMEOUT, &mut sending).await {
+                sent
+            } else {
+                drop(opening.take());
+                sending.await
+            }
+        } else {
+            sending.await
+        };
         // Publish readiness before releasing the cold-start permit. Otherwise
         // the next waiter can take the gate for another full round trip.
         self.record(reach, recovery);
+        drop(opening);
         result
     }
 
@@ -201,8 +222,9 @@ impl Tier {
     /// exchange: an attempt nobody is waiting for is not worth a query, and
     /// must not go on holding what admitted its exchange. The wait behind a
     /// connection has no other limit, because the connection may be all that
-    /// stands between a client and its answer. The wait for a slot also ends
-    /// at the turn's deadline.
+    /// stands between a client and its answer; the attempt ahead gives up the
+    /// gate after one transport timeout (see [`Self::send`]). The wait for a
+    /// slot also ends at the turn's deadline.
     async fn wait_for(
         &self,
         turn: &Turn,
@@ -229,6 +251,13 @@ impl Tier {
     /// started now would wait behind it.
     pub(super) fn is_opening(&self) -> bool {
         self.cold_start.as_ref().is_some_and(ColdStart::is_held)
+    }
+
+    /// Test hook: holds the cold-start gate, as an attempt whose handshake
+    /// never finishes would. `None` for UDP, or when the gate is taken.
+    #[cfg(test)]
+    pub(super) fn hold_cold_start(&self) -> Option<OwnedSemaphorePermit> {
+        self.cold_start.as_ref().and_then(ColdStart::hold)
     }
 
     /// Applies one attempt's outcome, settling `recovery` if it held one.
@@ -409,16 +438,17 @@ impl RecoveryHold {
 /// Hickory 0.26 opens a new connection for every request that arrives while
 /// none exists, so a burst after startup or a network change would otherwise
 /// start one TLS or HTTP/2 handshake per query. Once an attempt reaches a
-/// server the gate opens for everyone; it closes again when the tier goes down.
+/// server the gate opens for everyone, including attempts already waiting
+/// behind another; it closes again when the tier goes down.
 struct ColdStart {
-    ready: AtomicBool,
+    ready: watch::Sender<bool>,
     slot: Arc<Semaphore>,
 }
 
 impl ColdStart {
     fn new() -> Self {
         Self {
-            ready: AtomicBool::new(false),
+            ready: watch::Sender::new(false),
             slot: Arc::new(Semaphore::new(1)),
         }
     }
@@ -426,24 +456,46 @@ impl ColdStart {
     /// Waits for the gate. `None` means the tier is warm. The caller bounds
     /// the wait.
     async fn admit(&self) -> Option<OwnedSemaphorePermit> {
-        if self.ready.load(Ordering::Acquire) {
+        let mut ready = self.ready.subscribe();
+        if *ready.borrow_and_update() {
             return None;
         }
-        // The gate is never closed, so the wait only ends with a permit.
-        let permit = Arc::clone(&self.slot).acquire_owned().await.ok()?;
-        (!self.ready.load(Ordering::Acquire)).then_some(permit)
+        tokio::select! {
+            // Another attempt reached a server, perhaps one that gave up the
+            // gate before its slow handshake finished.
+            _ = ready.wait_for(|ready| *ready) => None,
+            // The gate is never closed, so the wait only ends with a permit.
+            permit = Arc::clone(&self.slot).acquire_owned() => {
+                let permit = permit.ok()?;
+                (!self.is_ready()).then_some(permit)
+            }
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        *self.ready.borrow()
     }
 
     /// Whether the tier is cold and an attempt holds the gate.
     fn is_held(&self) -> bool {
-        !self.ready.load(Ordering::Acquire) && self.slot.available_permits() == 0
+        !self.is_ready() && self.slot.available_permits() == 0
     }
 
     fn mark_ready(&self) {
-        self.ready.store(true, Ordering::Release);
+        // Every answer lands here; only the first after a cold start wakes
+        // anyone.
+        if !self.is_ready() {
+            self.ready.send_replace(true);
+        }
     }
 
     fn rearm(&self) {
-        self.ready.store(false, Ordering::Release);
+        self.ready.send_replace(false);
+    }
+
+    /// Takes the gate as an attempt opening the connection would.
+    #[cfg(test)]
+    fn hold(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.slot).try_acquire_owned().ok()
     }
 }
