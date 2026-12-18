@@ -242,8 +242,9 @@ where
                 .await
             {
                 SharedOutcome::Ready(Ok(entry)) => return Some(entry),
-                // The answer was resolved over a retired network and discarded;
-                // loop around and retry with a freshly acquired pair.
+                // The network was retired under this attempt: its fetch was
+                // dropped or its result discarded. Loop around and retry with
+                // a freshly acquired pair.
                 SharedOutcome::GenerationRetired => {}
                 // A background refresh this miss joined gave up for reasons of
                 // its own. Fetch under the miss's own admission and deadline,

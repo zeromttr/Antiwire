@@ -18,9 +18,11 @@ pub(crate) type SharedFetchResult = std::result::Result<CachedAnswer, Arc<DnsErr
 #[derive(Clone)]
 pub(crate) enum SharedOutcome {
     Ready(SharedFetchResult),
-    /// The generation this fetch started under was retired mid-flight, so its
-    /// answer or error was discarded instead of served, cached or shared.
-    /// Every waiter may safely retry under the current generation.
+    /// The generation this fetch started under was retired mid-flight. Every
+    /// waiter is woken when it is, without waiting for the fetch, and an
+    /// answer or error that arrives anyway is discarded instead of served,
+    /// cached or shared. Every waiter may safely retry under the current
+    /// generation.
     GenerationRetired,
     /// The fetch gave up for reasons of its own, not the name's (see
     /// [`Fetched::Withdrawn`]). Its cell is gone from the map, so a waiter
@@ -91,7 +93,8 @@ impl Drop for InflightWaiter<'_, '_> {
 
 impl super::ResponseCache {
     /// One admission attempt for `key`: joins (or installs) the in-flight cell
-    /// under `generation_at_start` and awaits its outcome.
+    /// under `generation_at_start` and awaits its outcome, or the retirement
+    /// of that generation, whichever comes first.
     ///
     /// Exposed so the query engine can retry a retired fetch with a freshly
     /// acquired upstream pool: each attempt pairs the generation passed here
@@ -117,11 +120,15 @@ impl super::ResponseCache {
         // network that has since gone away — or install a fresh cell that the
         // trailing `clear()` drops, splitting the callers behind it onto
         // duplicate upstream fetches instead of coalescing onto it.
-        let cell = {
-            let _generation_guard = self.generation_gate.read();
+        let (cell, retired) = {
+            let generation_guard = self.generation_gate.read();
             if self.generation.load(Ordering::Acquire) != generation_at_start {
                 return SharedOutcome::GenerationRetired;
             }
+            // Taken under the same read lock as the check above, so it is the
+            // token of `generation_at_start`: a bump that lands after the lock
+            // is released cancels this very token.
+            let retired = generation_guard.clone();
 
             let existing = self.inflight.get(key).and_then(|entry| {
                 (entry.generation == generation_at_start).then(|| {
@@ -129,7 +136,7 @@ impl super::ResponseCache {
                     Arc::clone(entry.value())
                 })
             });
-            if let Some(cell) = existing {
+            let cell = if let Some(cell) = existing {
                 cell
             } else {
                 match self.inflight.entry(key.clone()) {
@@ -154,7 +161,8 @@ impl super::ResponseCache {
                         cell
                     }
                 }
-            }
+            };
+            (cell, retired)
         };
         let _waiter = InflightWaiter {
             map: &self.inflight,
@@ -162,39 +170,49 @@ impl super::ResponseCache {
             cell: Arc::clone(&cell),
         };
 
-        cell.result
-            .get_or_init(|| async {
-                if self.generation.load(Ordering::Acquire) != generation_at_start {
-                    return SharedOutcome::GenerationRetired;
-                }
+        let shared = cell.result.get_or_init(|| async {
+            if self.generation.load(Ordering::Acquire) != generation_at_start {
+                return SharedOutcome::GenerationRetired;
+            }
 
-                let fetched = init().await.into();
-                let _generation_guard = self.generation_gate.read();
-                if self.generation.load(Ordering::Acquire) != generation_at_start {
-                    // The upstream exchange raced a generation bump. An answer
-                    // came over the retired network, and an error may say only
-                    // that the network went away: discard either rather than
-                    // adopt, cache or share it, so the waiters retry.
-                    return SharedOutcome::GenerationRetired;
-                }
-                let outcome = match fetched {
-                    Fetched::Done(Ok(entry)) => {
-                        if entry.cacheable {
-                            self.inner.insert(key.clone(), entry.clone());
-                        }
-                        self.clear_failure(key);
-                        SharedOutcome::Ready(Ok(entry))
+            let fetched = init().await.into();
+            let _generation_guard = self.generation_gate.read();
+            if self.generation.load(Ordering::Acquire) != generation_at_start {
+                // The upstream exchange raced a generation bump. An answer
+                // came over the retired network, and an error may say only
+                // that the network went away: discard either rather than
+                // adopt, cache or share it, so the waiters retry.
+                return SharedOutcome::GenerationRetired;
+            }
+            let outcome = match fetched {
+                Fetched::Done(Ok(entry)) => {
+                    if entry.cacheable {
+                        self.inner.insert(key.clone(), entry.clone());
                     }
-                    Fetched::Done(Err(error)) => SharedOutcome::Ready(Err(Arc::new(error))),
-                    Fetched::Withdrawn => SharedOutcome::Withdrawn,
-                };
-                // Existing waiters own the cell. A later miss must not inherit a
-                // completed error, withdrawal or uncacheable answer.
-                self.inflight
-                    .remove_if(key, |_, current| Arc::ptr_eq(current, &cell));
-                outcome
-            })
-            .await
-            .clone()
+                    self.clear_failure(key);
+                    SharedOutcome::Ready(Ok(entry))
+                }
+                Fetched::Done(Err(error)) => SharedOutcome::Ready(Err(Arc::new(error))),
+                Fetched::Withdrawn => SharedOutcome::Withdrawn,
+            };
+            // Existing waiters own the cell. A later miss must not inherit a
+            // completed error, withdrawal or uncacheable answer.
+            self.inflight
+                .remove_if(key, |_, current| Arc::ptr_eq(current, &cell));
+            outcome
+        });
+
+        // Every waiter on the cell, the one running the fetch and those
+        // coalesced onto it, races the same token, so all of them retry on the
+        // new network as soon as the bump lands. The waiter running the fetch
+        // drops it here, which abandons the exchange on the retired network.
+        // A waiter that would take the fetch over from it sees the token
+        // already cancelled and leaves too, and one already inside the
+        // initializer finds the generation moved and does not fetch.
+        tokio::select! {
+            biased;
+            () = retired.cancelled() => SharedOutcome::GenerationRetired,
+            outcome = shared => outcome.clone(),
+        }
     }
 }

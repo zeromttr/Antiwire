@@ -1,7 +1,7 @@
 //! Tests for the response cache module tree.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use antiwire_tuning::{
@@ -88,6 +88,72 @@ async fn an_error_from_a_retired_generation_is_retried_not_shared() {
         })
         .await;
     assert!(matches!(outcome, SharedOutcome::GenerationRetired));
+}
+
+/// The regression this guards: a bump emptied the in-flight map but left every
+/// caller already waiting on a fetch of the retired generation, the one running
+/// it and those coalesced onto it, waiting until the old network answered or
+/// the query deadline ran out. A fetch here never ends, as one to a blackholed
+/// upstream does not, so only the bump can end the wait. Every waiter must
+/// leave on it, the fetch must be dropped, and no waiter may start it again.
+#[tokio::test]
+async fn retiring_a_generation_wakes_every_waiter_on_its_fetch() {
+    struct OnDrop(Arc<AtomicBool>);
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let cache = ResponseCache::new();
+    let key = CacheKey::from_query("blackholed.test", RecordType::A, 1);
+    let generation = cache.current_generation();
+    let fetches = AtomicUsize::new(0);
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let stalled = || {
+        fetches.fetch_add(1, Ordering::SeqCst);
+        let on_drop = OnDrop(Arc::clone(&abandoned));
+        async move {
+            let _on_drop = on_drop;
+            std::future::pending::<Result<CachedAnswer>>().await
+        }
+    };
+
+    let leader = cache.resolve_once(&key, generation, &stalled);
+    let follower = cache.resolve_once(&key, generation, &stalled);
+    tokio::pin!(leader, follower);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut leader)
+            .await
+            .is_err(),
+        "the fetch is in flight"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut follower)
+            .await
+            .is_err(),
+        "the follower joins the fetch"
+    );
+
+    cache.bump_generation();
+    let (leader, follower) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(leader, follower)
+    })
+    .await
+    .expect("the bump wakes every waiter");
+
+    assert!(matches!(leader, SharedOutcome::GenerationRetired));
+    assert!(matches!(follower, SharedOutcome::GenerationRetired));
+    assert!(
+        abandoned.load(Ordering::SeqCst),
+        "the fetch on the retired network is dropped"
+    );
+    assert_eq!(
+        fetches.load(Ordering::SeqCst),
+        1,
+        "no waiter takes the retired fetch over"
+    );
+    assert!(cache.inflight.is_empty());
 }
 
 #[tokio::test]
