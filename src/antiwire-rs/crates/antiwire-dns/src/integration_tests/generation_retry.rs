@@ -117,8 +117,7 @@ async fn foreground_retry_after_network_reset_uses_the_new_pool() {
 /// it used goes away, was answered SERVFAIL instead of retried on the new pool.
 #[tokio::test]
 async fn a_failure_after_a_network_reset_is_retried_on_the_new_pool() {
-    // Long enough for the reset to land while the fetch is in flight, short
-    // enough to leave the retry the transport attempt admission reserves.
+    // Long enough for the reset to land while the fetch is in flight.
     let old = MockUpstream::start_with(MockUpstreamConfig {
         delay: Duration::from_millis(150),
         servfail: true,
@@ -152,6 +151,60 @@ async fn a_failure_after_a_network_reset_is_retried_on_the_new_pool() {
         Some(NEW_MARKER),
         "the old pool's failure must be retried on the new pool, not answered"
     );
+}
+
+/// The regression this guards: the reset retired the generation but left the
+/// query fetching it, and every query coalesced onto that fetch, waiting on the
+/// old network until its exchange timed out, so a query to an upstream that
+/// went away with the old network was answered SERVFAIL. The reset must wake
+/// them all and send them to the new pool. The old upstream never answers, so
+/// only that wake can produce the new pool's answer.
+#[tokio::test]
+async fn a_reset_wakes_queries_waiting_on_a_blackholed_upstream() {
+    let old = MockUpstream::start_with(MockUpstreamConfig {
+        respond: false,
+        ..MockUpstreamConfig::default()
+    })
+    .await;
+    let new = MockUpstream::start_with(MockUpstreamConfig {
+        answer_ipv4: NEW_MARKER,
+        ..MockUpstreamConfig::default()
+    })
+    .await;
+    let engine = engine_pointing_at(&old);
+
+    let query = |id| {
+        let engine = Arc::clone(&engine);
+        let query = build_query("blackholed.example", RecordType::A, id);
+        tokio::spawn(async move { respond(&engine, &query, Instant::now()).await })
+    };
+    let leader = query(1);
+    wait_for_calls(&old, 1, "the first foreground fetch").await;
+    let key = CacheKey::from_query("blackholed.example", RecordType::A, 1);
+    assert!(engine.response_cache().fetch_in_flight(&key));
+    let follower = query(2);
+    // Give the follower time to join the in-flight fetch. Had it not joined
+    // yet, it would only fetch from the new pool itself.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    engine.set_upstream_endpoints_for_test(vec![new.endpoint()]);
+    engine
+        .reset_after_network_change()
+        .await
+        .expect("rebuild upstream pool");
+
+    for (task, who) in [(leader, "the leader"), (follower, "the coalesced follower")] {
+        let bytes = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap_or_else(|_| panic!("{who} completes"))
+            .expect("join");
+        let response = Message::from_vec(&bytes).expect("decode response");
+        assert_eq!(
+            answer_ip(&response),
+            Some(NEW_MARKER),
+            "{who} must be answered by the new pool, not time out on the old one"
+        );
+    }
 }
 
 /// Prefetch captures nothing at spawn time: a reset between the spawn and the
