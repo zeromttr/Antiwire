@@ -1225,3 +1225,84 @@ fn a_close_without_a_usable_time_cannot_leave_an_old_owner_for_the_marker() {
     assert_eq!(looked_up(bound, 10, Duration::ZERO), EndpointOwner::Behind);
     feed.owners.stop_reading();
 }
+
+fn owner_poll_fixture() -> (TcpipOwners, crate::owner_module::CookiePoller) {
+    let poller = crate::owner_module::CookiePoller::new(
+        Arc::default(),
+        Arc::default(),
+        Duration::from_secs(1),
+        std::collections::HashSet::new(),
+    );
+    (TcpipOwners::default(), poller)
+}
+
+#[test]
+fn quiet_owner_polls_resume_on_activity_loss_retry_and_health_transitions() {
+    let (owners, poller) = owner_poll_fixture();
+    let start = Instant::now();
+    let mut schedule = super::super::OwnerPolls::new(start, Duration::from_secs(1));
+    let mut tick = |ms, lost, retry| {
+        schedule.due(
+            start + Duration::from_millis(ms),
+            &owners,
+            lost,
+            retry,
+            &poller,
+        )
+    };
+    let both = Some((true, true));
+    assert_eq!(tick(0, false, false), both);
+    assert_eq!(tick(1000, false, false), both, "unverified");
+    owners.verified.store(true, Ordering::Release);
+    assert_eq!(tick(1100, false, false), both, "recovery");
+    assert_eq!(tick(2100, false, false), None);
+    owners.mark_active(Protocol::Udp);
+    assert_eq!(tick(2200, false, false), None);
+    assert_eq!(tick(3100, false, false), Some((false, true)));
+    owners.mark_active(Protocol::Tcp);
+    assert_eq!(tick(4100, false, false), Some((true, false)));
+    assert_eq!(tick(5100, false, false), None);
+    assert_eq!(tick(5200, true, false), both, "loss");
+    assert_eq!(tick(6200, false, true), both, "failed poll");
+    for t in 7..11 {
+        assert_eq!(tick(t * 1000 + 200, false, false), None);
+    }
+    assert_eq!(tick(11200, false, false), both, "quiet deadline");
+    owners.verified.store(false, Ordering::Release);
+    assert_eq!(tick(11300, false, false), both, "withdrawal");
+}
+
+#[test]
+#[ignore = "diagnostic: real IP Helper reads over simulated quiet intervals"]
+fn quiet_socket_poll_cost() {
+    let (owners, mut poller) = owner_poll_fixture();
+    owners.verified.store(true, Ordering::Release);
+    let (sink, _events) = EventSink::channel(65536);
+    let poll = |poller: &mut crate::owner_module::CookiePoller, tcp, udp| {
+        poller
+            .poll(&sink, netmetrics_core::unix_now_ms(), tcp, udp)
+            .unwrap();
+    };
+    for _ in 0..3 {
+        poll(&mut poller, true, true);
+    }
+    for seconds in [1, 5, 10, 30] {
+        let started = Instant::now();
+        let mut schedule = super::super::OwnerPolls::new(started, Duration::from_secs(1));
+        schedule.quiet = Duration::from_secs(seconds);
+        let mut both = 0;
+        for t in 0..600 {
+            let at = started + Duration::from_secs(t);
+            if let Some((tcp, udp)) = schedule.due(at, &owners, false, false, &poller) {
+                assert!(tcp && udp);
+                poll(&mut poller, tcp, udp);
+                both += 1;
+            }
+        }
+        println!(
+            "quiet={seconds}s simulated=600s paired_polls={both} elapsed_us={}",
+            started.elapsed().as_micros()
+        );
+        assert_eq!(both, 600 / seconds);
+    }
+}

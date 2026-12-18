@@ -43,6 +43,9 @@ pub type Scanner = fn(Protocol) -> SocketOwnerSnapshot;
 /// names the protocols it could not read.
 type TableReader = dyn Fn(Option<Protocol>) -> SocketScan + Sync;
 
+#[cfg(windows)]
+type RecentReader = fn(Protocol, Instant) -> Option<(Instant, SocketOwnerSnapshot)>;
+
 /// How a cache reads the socket tables.
 enum Reader<S> {
     /// A [`SocketOwnerCache::with_scanner`] scanner, which cannot fail.
@@ -107,6 +110,11 @@ pub struct CachedSnapshot {
 }
 
 impl CachedSnapshot {
+    /// Start of the underlying read, including when a collector supplied it.
+    pub fn captured_at(&self) -> Instant {
+        self.captured_at
+    }
+
     /// The socket owners the scan found.
     pub fn owners(&self) -> &SocketOwnerSnapshot {
         &self.owners
@@ -120,6 +128,9 @@ impl CachedSnapshot {
 pub struct SocketOwnerCache<S = Scanner> {
     refresh: Duration,
     reader: Reader<S>,
+    /// A successful Windows poll can supply both families without a new scan.
+    #[cfg(windows)]
+    recent: Option<RecentReader>,
     /// One slot per protocol, or slot 0 for both when a scan reads every table.
     /// A shared slot is only right for a scanner that ignores the protocol it
     /// is given: a snapshot of one protocol answers "not found" for the other.
@@ -137,6 +148,8 @@ impl SocketOwnerCache {
         Self {
             refresh,
             reader: Reader::Fallible(&crate::platform::socket_owner_scan),
+            #[cfg(windows)]
+            recent: Some(crate::platform::recent_socket_owners),
             per_protocol: cfg!(windows),
             slots: [Slot::new(), Slot::new()],
             scans: AtomicU64::new(0),
@@ -167,6 +180,8 @@ where
         Self {
             refresh,
             reader: Reader::Scanner(scan),
+            #[cfg(windows)]
+            recent: None,
             per_protocol: true,
             slots: [Slot::new(), Slot::new()],
             scans: AtomicU64::new(0),
@@ -341,7 +356,16 @@ where
                 if wait.passed(now) {
                     return Err(Pending::DeadlinePassed);
                 }
-                return self.scan_now(slot, state, protocol, now).map(scanned);
+                return self
+                    .scan_now(
+                        slot,
+                        state,
+                        protocol,
+                        now,
+                        #[cfg(windows)]
+                        need,
+                    )
+                    .map(scanned);
             }
             let Wait::Until(deadline) = wait else {
                 return Err(Pending::Busy);
@@ -380,12 +404,32 @@ where
         mut state: MutexGuard<'_, ScanState>,
         protocol: Protocol,
         now: Instant,
+        #[cfg(windows)] need: Instant,
     ) -> Result<Arc<CachedSnapshot>, Pending> {
         state.running_since = Some(now);
+        #[cfg(windows)]
+        let previous = state.last_started;
         state.last_started = Some(now);
         drop(state);
         // Marks the scan finished and wakes waiters even if `scan` panics.
         let finished = Finished(slot);
+        // Import only a read that started after the event. This does not
+        // spend the scan budget or suppress a subsequent fresh lookup.
+        #[cfg(windows)]
+        if let Some(recent) = self.recent
+            && let Some((captured_at, owners)) = recent(protocol, need)
+        {
+            slot.lock_state().last_started = previous;
+            netmetrics_core::AttributionCounters::count(
+                &netmetrics_core::ATTRIBUTION.owner_snapshot_reuses,
+            );
+            let snapshot = Arc::new(CachedSnapshot {
+                owners,
+                captured_at,
+            });
+            drop(finished.with_outcome(Some(protocol), &[], &snapshot));
+            return Ok(snapshot);
+        }
         self.scans.fetch_add(1, Ordering::Relaxed);
         let read = self.per_protocol.then_some(protocol);
         let scan = match &self.reader {

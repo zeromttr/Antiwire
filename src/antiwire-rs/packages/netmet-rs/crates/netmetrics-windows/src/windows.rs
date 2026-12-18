@@ -93,7 +93,7 @@ impl Backend for WindowsBackend {
             tcpip_owners,
         } = etw;
 
-        let tcpip_feed = OwnerFeed::new(tcpip_owners, flow_owners);
+        let tcpip_feed = OwnerFeed::new(Arc::clone(&tcpip_owners), flow_owners);
 
         let start_process = || process_trace::start(names.process(), &sink);
         let mut process_trace =
@@ -114,7 +114,8 @@ impl Backend for WindowsBackend {
             poll_interval,
             ip_helper.into_announced(),
         );
-        let mut next_cookie_poll = Instant::now();
+        let mut polls = OwnerPolls::new(Instant::now(), poll_interval);
+        let mut dropped = sink.lifecycle_dropped();
         let mut reported_cookie_error = false;
         let mut next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
         let mut resync = process_trace::Resync::new(sink.lifecycle_dropped());
@@ -138,11 +139,35 @@ impl Backend for WindowsBackend {
             if let Some(trace) = dns_trace.as_mut() {
                 trace.poll(&sink, Instant::now(), start_dns);
             }
+            let current = sink.lifecycle_dropped();
+            let mut lost = current != dropped;
+            dropped = current;
+            if Instant::now() >= next_loss_poll {
+                lost |= kernel_trace.report_losses(&sink);
+                let process_lost = process_trace.report_losses(&sink);
+                if let Some(trace) = dns_trace.as_mut() {
+                    trace.report_losses(&sink);
+                }
+                if let Some(tcpip) = tcpip.as_mut() {
+                    lost |= tcpip.report_losses(&sink);
+                }
+                // A trace that is down is asked for its rundown when it starts again.
+                if resync.due(sink.lifecycle_dropped(), process_lost, Instant::now())
+                    && process_trace.is_running()
+                {
+                    process_trace::request_rundown(names.process(), &sink);
+                }
+                next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
+            }
             let now = Instant::now();
-            // ETW carries no socket handle, so identity is joined on from the owner-module
-            // tables. A failure here costs cookies, never the event stream.
-            if now >= next_cookie_poll {
-                match cookie_poller.poll(&sink, unix_now_ms()) {
+            if let Some((tcp, udp)) = polls.due(
+                now,
+                &tcpip_owners,
+                lost,
+                reported_cookie_error,
+                &cookie_poller,
+            ) {
+                match cookie_poller.poll(&sink, unix_now_ms(), tcp, udp) {
                     Ok(()) => reported_cookie_error = false,
                     Err(detail) if !reported_cookie_error => {
                         reported_cookie_error = true;
@@ -153,26 +178,8 @@ impl Backend for WindowsBackend {
                     }
                     Err(_) => {}
                 }
-                next_cookie_poll = Instant::now() + poll_interval;
             }
-            if Instant::now() >= next_loss_poll {
-                kernel_trace.report_losses(&sink);
-                let process_lost = process_trace.report_losses(&sink);
-                if let Some(trace) = dns_trace.as_mut() {
-                    trace.report_losses(&sink);
-                }
-                if let Some(tcpip) = tcpip.as_mut() {
-                    tcpip.report_losses(&sink);
-                }
-                // A trace that is down is asked for its rundown when it starts again.
-                if resync.due(sink.lifecycle_dropped(), process_lost, Instant::now())
-                    && process_trace.is_running()
-                {
-                    process_trace::request_rundown(names.process(), &sink);
-                }
-                next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
-            }
-            let deadline = next_cookie_poll.min(next_loss_poll);
+            let deadline = polls.next.min(next_loss_poll);
             stop.wait_deadline(deadline);
         }
 
@@ -182,6 +189,60 @@ impl Backend for WindowsBackend {
         kernel_trace
             .stop()
             .map_err(|error| error.into_backend_error("kernel ETW"))
+    }
+}
+
+/// Check for activity at the configured cadence. Only verified, quiet
+/// protocols can skip a poll. Cookie validity still uses the base interval.
+struct OwnerPolls {
+    interval: Duration,
+    quiet: Duration,
+    next: Instant,
+    tcp_by: Instant,
+    udp_by: Instant,
+    verified: bool,
+}
+
+impl OwnerPolls {
+    fn new(now: Instant, interval: Duration) -> Self {
+        Self {
+            interval,
+            quiet: interval.max(owner_module::TCP_COUNT_TTL),
+            next: now,
+            tcp_by: now,
+            udp_by: now,
+            verified: false,
+        }
+    }
+
+    fn due(
+        &mut self,
+        now: Instant,
+        owners: &TcpipOwners,
+        lost: bool,
+        retry: bool,
+        poller: &CookiePoller,
+    ) -> Option<(bool, bool)> {
+        let verified = owners.verified();
+        let reset = lost || verified != self.verified;
+        if !reset && now < self.next {
+            return None;
+        }
+        self.verified = verified;
+        let both = reset || !verified || retry;
+        let check = |protocol, by: &mut Instant, pending| {
+            // Clear before reading, so a concurrent event remains pending.
+            let active = owners.take_activity(protocol);
+            let due = both || active || pending || now >= *by;
+            if due {
+                *by = now + self.quiet;
+            }
+            due
+        };
+        let tcp = check(Protocol::Tcp, &mut self.tcp_by, poller.pending_tcp());
+        let udp = check(Protocol::Udp, &mut self.udp_by, poller.pending_udp());
+        self.next = (now + self.interval).min(self.tcp_by).min(self.udp_by);
+        (tcp || udp).then_some((tcp, udp))
     }
 }
 

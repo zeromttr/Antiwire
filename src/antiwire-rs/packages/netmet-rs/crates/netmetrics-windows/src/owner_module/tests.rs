@@ -524,7 +524,7 @@ fn owner_pid_buffer_capacities() -> (usize, usize) {
     let buffers = OWNER_PID_BUFFERS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    (buffers.0.capacity_bytes(), buffers.1.capacity_bytes())
+    (buffers.v4.capacity_bytes(), buffers.v6.capacity_bytes())
 }
 
 /// The live table can grow between two reads, as any socket opened meanwhile makes it, so
@@ -1284,4 +1284,31 @@ fn a_published_snapshot_is_filled_again_once_no_reader_holds_it() {
     assert_eq!(**slot.load(), [1, 1, 1]);
     assert!(spare.is_none(), "a snapshot a reader holds is not reused");
     drop(reader);
+}
+
+#[test]
+fn a_complete_poll_supplies_both_protocols_with_original_capture_times() {
+    use netmetrics_core::{LocalEndpoint, Ownership};
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let mut poller = poller_after_fallback(HashSet::new());
+    let (sink, _events) = EventSink::channel(256);
+    let since = Instant::now();
+    poller.poll(&sink, 0, true, true).unwrap();
+    for (protocol, addr) in [
+        (Protocol::Tcp, listener.local_addr().unwrap()),
+        (Protocol::Udp, udp.local_addr().unwrap()),
+    ] {
+        let (at, owners) = recent_socket_owners(protocol, since).unwrap();
+        assert!(at >= since);
+        let endpoint = LocalEndpoint {
+            address: addr.ip(),
+            port: addr.port(),
+        };
+        assert_eq!(
+            owners.local_endpoint_owner(protocol, endpoint),
+            Ownership::Resolved(std::process::id())
+        );
+        assert!(recent_socket_owners(protocol, Instant::now() + Duration::from_secs(1)).is_none());
+    }
 }

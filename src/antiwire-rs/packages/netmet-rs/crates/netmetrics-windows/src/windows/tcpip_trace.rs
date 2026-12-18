@@ -338,6 +338,10 @@ pub(super) struct TcpipOwners {
     /// Set while the self-test of the session's latest start has passed: until then, a
     /// flow no source names is in fallback mode.
     verified: AtomicBool,
+    /// The collector consumes these at its normal tick. Callbacks only
+    /// mark activity, never wait for a table or initiate a scan.
+    tcp_active: AtomicBool,
+    udp_active: AtomicBool,
     /// Shared client history since the last verified start or loss. UDP bind
     /// cookies pair with closes. Each outgoing TCP connect starts a distinct
     /// claim, superseded by the next connect on that endpoint. Only markers
@@ -355,6 +359,8 @@ impl Default for TcpipOwners {
     fn default() -> Self {
         Self {
             verified: AtomicBool::default(),
+            tcp_active: AtomicBool::default(),
+            udp_active: AtomicBool::default(),
             endpoints: ArcSwap::default(),
             missed_binds: Mutex::new(ExpiringMap::new(MISSED_BIND_PORTS)),
             counters: &ATTRIBUTION,
@@ -363,6 +369,24 @@ impl Default for TcpipOwners {
 }
 
 impl TcpipOwners {
+    fn activity(&self, protocol: Protocol) -> &AtomicBool {
+        match protocol {
+            Protocol::Tcp => &self.tcp_active,
+            Protocol::Udp => &self.udp_active,
+        }
+    }
+
+    pub(super) fn mark_active(&self, protocol: Protocol) {
+        let active = self.activity(protocol);
+        if !active.load(Ordering::Relaxed) {
+            active.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn take_activity(&self, protocol: Protocol) -> bool {
+        self.activity(protocol).swap(false, Ordering::Relaxed)
+    }
+
     /// Whether TCPIP's owners are read.
     pub(super) fn verified(&self) -> bool {
         self.verified.load(Ordering::Acquire)
@@ -631,6 +655,10 @@ fn provider(sink: &EventSink, readers: &Readers) -> Provider {
             if !READ_EVENTS.contains(&record.event_id()) {
                 return;
             }
+            feed.owners.mark_active(match record.event_id() {
+                TCP_CONNECT | TCP_ACCEPT => Protocol::Tcp,
+                _ => Protocol::Udp,
+            });
             let decoded = locator
                 .event_schema(record)
                 .map_err(|error| format!("no schema: {error:?}"))
@@ -804,12 +832,14 @@ impl<T: SideSession> TcpipSource<T> {
     }
 
     /// A lost UDP close or TCP connect could leave an obsolete owner.
-    pub(super) fn report_losses(&mut self, sink: &EventSink) {
+    pub(super) fn report_losses(&mut self, sink: &EventSink) -> bool {
         if let Some(trace) = self.trace.as_mut()
             && trace.report_losses(sink)
         {
             self.readers.feed.owners.reset_endpoints();
+            return true;
         }
+        false
     }
 }
 

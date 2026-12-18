@@ -368,3 +368,60 @@ fn elevated_two_processes_both_count_bytes() {
         "the first process counted {first_after} bytes after the second stopped"
     );
 }
+
+/// The collector already read the owner-module tables. Point-in-time
+/// lookups for sockets opened before that poll should need no new scans.
+#[test]
+#[ignore = "requires Administrator and kernel ETW"]
+fn elevated_collector_shares_live_tcp_and_udp_owners() {
+    use netmetrics::{LocalEndpoint, Ownership, SocketOwnerCache, owner_cache::Wait};
+    let (mut collector, events) = start_collector(false);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let udp = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let since = std::time::Instant::now();
+    let before = netmetrics::attribution_stats();
+    // A poll that was already running at bind time may miss the new sockets.
+    wait_until(Duration::from_secs(12), || {
+        let stats = netmetrics::attribution_stats();
+        stats.tcp_owner_polls >= before.tcp_owner_polls + 2
+            && stats.udp_owner_polls >= before.udp_owner_polls + 2
+    });
+    let cache = SocketOwnerCache::shared();
+    let scans = cache.scans();
+    let tcp = cache
+        .snapshot_since(Protocol::Tcp, since, Wait::Never)
+        .unwrap();
+    let from = client.local_addr().unwrap();
+    let to = server.local_addr().unwrap();
+    let key = FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: from.ip(),
+        local_port: from.port(),
+        remote_addr: to.ip(),
+        remote_port: to.port(),
+    };
+    assert!(tcp.owners().contains_established_tcp(&key));
+    let addr = udp.local_addr().unwrap();
+    let endpoint = LocalEndpoint {
+        address: addr.ip(),
+        port: addr.port(),
+    };
+    assert_eq!(
+        cache.owner(Protocol::Udp, endpoint, since, Wait::Never),
+        Ok(Ownership::Resolved(std::process::id()))
+    );
+    assert_eq!(cache.scans(), scans);
+    let after = netmetrics::attribution_stats();
+    assert!(after.owner_snapshot_reuses >= before.owner_snapshot_reuses + 2);
+    println!(
+        "tcp_polls={} udp_polls={} reuses={} new_scans={}",
+        after.tcp_owner_polls - before.tcp_owner_polls,
+        after.udp_owner_polls - before.udp_owner_polls,
+        after.owner_snapshot_reuses - before.owner_snapshot_reuses,
+        cache.scans() - scans
+    );
+    collector.stop().expect("stop");
+    assert_every_session_ran(&events.lock().expect("events"));
+}

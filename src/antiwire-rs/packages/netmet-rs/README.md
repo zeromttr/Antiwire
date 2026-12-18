@@ -89,6 +89,21 @@ The library chooses no directory of its own. The official DLL and signed driver 
 
 The package is downloaded by the first `dns_divert::start` that finds none in that directory, and a start whose download fails returns the error: nothing tries again until the next start.
 
+On Windows the collector checks TCP and UDP activity independently at the
+configured polling interval (one second by default). Once the TCPIP self-test
+passes, an inactive protocol with no pending work can skip reads for up to
+five seconds, or the configured interval if longer. Startup, a change in
+TCPIP availability, lost kernel or TCPIP events and dropped lifecycle events
+trigger a read of both tables. Failed reads retry at the normal cadence. A
+longer pause never extends how long a socket cookie can identify a new event.
+
+`SocketOwnerCache::shared()` can answer from the last successful Windows
+owner-module read if both address families were read and the scan started
+at or after the requested time. It decodes those rows on demand and keeps
+the original scan time. TCP reads also refresh the active connection count.
+`attribution_stats()` reports collector reads in `tcp_owner_polls` and
+`udp_owner_polls`, and imports from the native buffers in `owner_snapshot_reuses`.
+
 Historical endpoint ownership uses one bounded tracker for both TCP and UDP.
 `endpoint_owner::available()` checks whether a native reader is running.
 `endpoint_owner::recorded_owner_at` returns a provisional result immediately and

@@ -8,6 +8,7 @@ use netmetrics_sys::{SocketScan, requested_protocols};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP_STATE, MIB_TCP_STATE_CLOSE_WAIT,
@@ -423,19 +424,57 @@ pub(super) fn fetch_into_with(
 }
 
 /// Reads the table whose rows are `R` into `buffer` and returns those rows.
-pub(super) fn fetch_rows<R: OwnerRow>(buffer: &mut AlignedBuffer) -> Result<&[R], String> {
+fn fetch_rows<R: OwnerRow>(buffer: &mut AlignedBuffer) -> Result<&[R], String> {
     fetch_into(R::FAMILY.into(), R::CLASS, buffer)?;
     Ok(buffer.rows())
 }
 
+/// One reusable pair per table class. Only a successful read of both
+/// families can serve another caller. Never re-date the rows on reuse.
+pub(super) struct TableBuffers {
+    pub(super) v4: AlignedBuffer,
+    pub(super) v6: AlignedBuffer,
+    captured_at: Option<Instant>,
+}
+
+impl TableBuffers {
+    const fn new() -> Self {
+        Self {
+            v4: AlignedBuffer::new(),
+            v6: AlignedBuffer::new(),
+            captured_at: None,
+        }
+    }
+}
+
 /// Reads both families of one table class into `buffers` and passes their rows to `read`.
 fn with_rows<R4: OwnerRow, R6: OwnerRow, T>(
-    buffers: &Mutex<(AlignedBuffer, AlignedBuffer)>,
+    buffers: &Mutex<TableBuffers>,
     read: impl FnOnce(&[R4], &[R6]) -> T,
 ) -> Result<T, String> {
     let mut buffers = buffers.lock().unwrap_or_else(PoisonError::into_inner);
-    let (v4, v6) = &mut *buffers;
-    Ok(read(fetch_rows(v4)?, fetch_rows(v6)?))
+    let TableBuffers {
+        v4,
+        v6,
+        captured_at,
+    } = &mut *buffers;
+    *captured_at = None;
+    let started = Instant::now();
+    let result = read(fetch_rows(v4)?, fetch_rows(v6)?);
+    *captured_at = Some(started);
+    Ok(result)
+}
+
+pub(super) fn with_tcp_rows<T>(
+    read: impl FnOnce(&[MIB_TCPROW_OWNER_MODULE], &[MIB_TCP6ROW_OWNER_MODULE]) -> T,
+) -> Result<T, String> {
+    with_rows(&TCP_TABLE_BUFFERS, read)
+}
+
+pub(super) fn with_udp_rows<T>(
+    read: impl FnOnce(&[MIB_UDPROW_OWNER_MODULE], &[MIB_UDP6ROW_OWNER_MODULE]) -> T,
+) -> Result<T, String> {
+    with_rows(&UDP_TABLE_BUFFERS, read)
 }
 
 pub(super) fn tcp_table_size_ok(size: u32) -> Result<(), String> {
@@ -451,14 +490,11 @@ pub(super) fn tcp_table_size_ok(size: u32) -> Result<(), String> {
 /// Reads every established TCP connection with its creation timestamp: the rows the IP
 /// Helper fallback lists as flows.
 pub(crate) fn snapshot() -> Result<Vec<OwnedSocket>, String> {
-    with_rows(
-        &TCP_TABLE_BUFFERS,
-        |rows4: &[MIB_TCPROW_OWNER_MODULE], rows6: &[MIB_TCP6ROW_OWNER_MODULE]| {
-            established_sockets(rows4)
-                .chain(established_sockets(rows6))
-                .collect()
-        },
-    )
+    with_tcp_rows(|rows4, rows6| {
+        established_sockets(rows4)
+            .chain(established_sockets(rows6))
+            .collect()
+    })
 }
 
 /// The owned connections among `rows` whose state is established.
@@ -472,15 +508,13 @@ pub(super) fn established_sockets<R: TcpRow + CreatedRow>(
 
 /// TCP owner-module table buffers kept between the IP Helper fallback's polls and
 /// [`socket_owner_scan`] calls, so a table that fits is read in one call.
-static TCP_TABLE_BUFFERS: Mutex<(AlignedBuffer, AlignedBuffer)> =
-    Mutex::new((AlignedBuffer::new(), AlignedBuffer::new()));
+static TCP_TABLE_BUFFERS: Mutex<TableBuffers> = Mutex::new(TableBuffers::new());
 
 /// UDP table buffers kept between [`socket_owner_scan`] and
 /// [`owns_local_endpoint`] calls. A buffer already large enough reads its table
 /// in one call; a fresh one first needs a sizing call, which made up a third of
 /// a UDP scan.
-static UDP_TABLE_BUFFERS: Mutex<(AlignedBuffer, AlignedBuffer)> =
-    Mutex::new((AlignedBuffer::new(), AlignedBuffer::new()));
+static UDP_TABLE_BUFFERS: Mutex<TableBuffers> = Mutex::new(TableBuffers::new());
 
 /// Adds each connection among `rows` by its tuple, and each listener by its local bind.
 fn insert_tcp_rows<R: TcpRow + CreatedRow>(owners: &mut SocketOwnerSnapshot, rows: &[R]) {
@@ -493,6 +527,55 @@ fn insert_tcp_rows<R: TcpRow + CreatedRow>(owners: &mut SocketOwnerSnapshot, row
     }
 }
 
+fn tcp_rows(
+    owners: &mut SocketOwnerSnapshot,
+    rows4: &[MIB_TCPROW_OWNER_MODULE],
+    rows6: &[MIB_TCP6ROW_OWNER_MODULE],
+) {
+    insert_tcp_rows(owners, rows4);
+    insert_tcp_rows(owners, rows6);
+}
+
+fn udp_rows(
+    owners: &mut SocketOwnerSnapshot,
+    rows4: &[MIB_UDPROW_OWNER_MODULE],
+    rows6: &[MIB_UDP6ROW_OWNER_MODULE],
+) {
+    for endpoint in rows4
+        .iter()
+        .filter_map(udp_endpoint)
+        .chain(rows6.iter().filter_map(udp_endpoint))
+    {
+        owners.insert_udp(
+            LocalEndpoint {
+                address: endpoint.local_addr,
+                port: endpoint.local_port,
+            },
+            endpoint.pid,
+        );
+    }
+}
+
+/// Reuses a complete owner-module read, including a collector poll, without
+/// walking IP Helper again. Decode on demand, never in the ETW callback.
+pub fn recent_socket_owners(
+    protocol: Protocol,
+    since: Instant,
+) -> Option<(Instant, SocketOwnerSnapshot)> {
+    let tables = match protocol {
+        Protocol::Tcp => &TCP_TABLE_BUFFERS,
+        Protocol::Udp => &UDP_TABLE_BUFFERS,
+    };
+    let tables = tables.lock().unwrap_or_else(PoisonError::into_inner);
+    let at = tables.captured_at.filter(|at| *at >= since)?;
+    let mut owners = SocketOwnerSnapshot::default();
+    match protocol {
+        Protocol::Tcp => tcp_rows(&mut owners, tables.v4.rows(), tables.v6.rows()),
+        Protocol::Udp => udp_rows(&mut owners, tables.v4.rows(), tables.v6.rows()),
+    }
+    Some((at, owners))
+}
+
 /// The owners in every protocol's tables, or only in `only`'s, and the protocols whose
 /// tables could not be read. Each protocol reads both its families, and a failure of
 /// either fails the protocol and leaves its sockets out.
@@ -501,31 +584,14 @@ pub(crate) fn socket_owner_scan(only: Option<Protocol>) -> SocketScan {
     for protocol in requested_protocols(only) {
         let owners = &mut scan.owners;
         let read = match protocol {
-            Protocol::Tcp => with_rows(
-                &TCP_TABLE_BUFFERS,
-                |rows4: &[MIB_TCPROW_OWNER_MODULE], rows6: &[MIB_TCP6ROW_OWNER_MODULE]| {
-                    insert_tcp_rows(owners, rows4);
-                    insert_tcp_rows(owners, rows6);
-                },
-            ),
-            Protocol::Udp => with_rows(
-                &UDP_TABLE_BUFFERS,
-                |rows4: &[MIB_UDPROW_OWNER_MODULE], rows6: &[MIB_UDP6ROW_OWNER_MODULE]| {
-                    let endpoints = rows4
-                        .iter()
-                        .filter_map(udp_endpoint)
-                        .chain(rows6.iter().filter_map(udp_endpoint));
-                    for endpoint in endpoints {
-                        owners.insert_udp(
-                            LocalEndpoint {
-                                address: endpoint.local_addr,
-                                port: endpoint.local_port,
-                            },
-                            endpoint.pid,
-                        );
-                    }
-                },
-            ),
+            Protocol::Tcp => with_tcp_rows(|v4, v6| {
+                tcp_rows(owners, v4, v6);
+                super::store_tcp_socket_count(
+                    count_established_connections(v4)
+                        .saturating_add(count_established_connections(v6)),
+                );
+            }),
+            Protocol::Udp => with_udp_rows(|v4, v6| udp_rows(owners, v4, v6)),
         };
         if read.is_err() {
             scan.failed.push(protocol);
@@ -568,8 +634,7 @@ pub(super) fn ingest_udp<R: CreatedRow>(rows: &[R], map: &mut HashMap<(IpAddr, u
     }
 }
 
-pub(super) static OWNER_PID_BUFFERS: Mutex<(AlignedBuffer, AlignedBuffer)> =
-    Mutex::new((AlignedBuffer::new(), AlignedBuffer::new()));
+pub(super) static OWNER_PID_BUFFERS: Mutex<TableBuffers> = Mutex::new(TableBuffers::new());
 
 /// Counts the established TCP connections in the `OWNER_PID` tables without allocating a
 /// row vector.
@@ -609,12 +674,9 @@ pub(crate) fn owns_local_endpoint(
             },
         )
     } else {
-        with_rows(
-            &UDP_TABLE_BUFFERS,
-            |rows4: &[MIB_UDPROW_OWNER_MODULE], rows6: &[MIB_UDP6ROW_OWNER_MODULE]| {
-                owned_by(rows4, pid, &matches) || owned_by(rows6, pid, &matches)
-            },
-        )
+        with_udp_rows(|rows4, rows6| {
+            owned_by(rows4, pid, &matches) || owned_by(rows6, pid, &matches)
+        })
     }
 }
 

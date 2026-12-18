@@ -1,20 +1,15 @@
 //! Reusable owner-table polling buffers, snapshot publication, and lifecycle events.
 
-use super::tables::{AlignedBuffer, fetch_rows, ingest_tcp, ingest_tcp_listeners, ingest_udp};
+use super::tables::{ingest_tcp, ingest_tcp_listeners, ingest_udp, with_tcp_rows, with_udp_rows};
 use super::{TcpOwnerSnapshot, TcpSeen, UdpBind, UdpOwnerSnapshot, store_tcp_socket_count};
 use crate::filetime::filetime_now;
 use arc_swap::ArcSwap;
-use netmetrics_core::{FlowKey, Protocol, SocketCookie};
+use netmetrics_core::{ATTRIBUTION, AttributionCounters, FlowKey, Protocol, SocketCookie};
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use windows::Win32::NetworkManagement::IpHelper::{
-    MIB_TCP6ROW_OWNER_MODULE, MIB_TCPROW_OWNER_MODULE, MIB_UDP6ROW_OWNER_MODULE,
-    MIB_UDPROW_OWNER_MODULE,
-};
-
 /// First poll opens the row. Later polls only attach a cookie to a flow ETW already tracks.
 pub(crate) fn tcp_table_event(
     seed: bool,
@@ -66,10 +61,6 @@ pub(super) fn emit_tcp_table_row(
 #[derive(Debug)]
 pub(crate) struct CookiePoller {
     poll_interval: Duration,
-    tcp4: AlignedBuffer,
-    tcp6: AlignedBuffer,
-    udp4: AlignedBuffer,
-    udp6: AlignedBuffer,
     seen_tcp: HashMap<FlowKey, TcpSeen>,
     pub(super) working_tcp: HashMap<FlowKey, TcpSeen>,
     working_listeners: HashMap<(IpAddr, u16), Option<TcpSeen>>,
@@ -125,10 +116,6 @@ impl CookiePoller {
     ) -> Self {
         Self {
             poll_interval,
-            tcp4: AlignedBuffer::new(),
-            tcp6: AlignedBuffer::new(),
-            udp4: AlignedBuffer::new(),
-            udp6: AlignedBuffer::new(),
             seen_tcp: HashMap::new(),
             working_tcp: HashMap::new(),
             working_listeners: HashMap::new(),
@@ -177,9 +164,25 @@ impl CookiePoller {
     ///
     /// TCP and UDP tables are polled independently: a UDP failure does not imply every bind
     /// disappeared, and does not roll back a successful TCP poll.
-    pub(crate) fn poll(&mut self, sink: &EventSink, timestamp: u64) -> Result<(), String> {
-        let tcp = self.poll_tcp(sink, timestamp);
-        let udp = self.poll_udp(sink);
+    pub(crate) fn poll(
+        &mut self,
+        sink: &EventSink,
+        timestamp: u64,
+        tcp: bool,
+        udp: bool,
+    ) -> Result<(), String> {
+        let tcp = if tcp {
+            AttributionCounters::count(&ATTRIBUTION.tcp_owner_polls);
+            self.poll_tcp(sink, timestamp)
+        } else {
+            Ok(())
+        };
+        let udp = if udp {
+            AttributionCounters::count(&ATTRIBUTION.udp_owner_polls);
+            self.poll_udp(sink)
+        } else {
+            Ok(())
+        };
         match (tcp, udp) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
@@ -187,18 +190,26 @@ impl CookiePoller {
         }
     }
 
+    pub(crate) fn pending_tcp(&self) -> bool {
+        !self.pending_tcp_seed.is_empty() || !self.fallback_tcp.is_empty()
+    }
+
+    pub(crate) fn pending_udp(&self) -> bool {
+        !self.pending_udp_closes.is_empty()
+    }
+
     fn poll_tcp(&mut self, sink: &EventSink, timestamp: u64) -> Result<(), String> {
         // Every row returned below was observed no earlier than this point. An event at or
         // before this boundary therefore occurred while a returned socket was still alive.
         let valid_through = filetime_now();
-        let rows4 = fetch_rows::<MIB_TCPROW_OWNER_MODULE>(&mut self.tcp4)?;
-        let rows6 = fetch_rows::<MIB_TCP6ROW_OWNER_MODULE>(&mut self.tcp6)?;
-        self.working_tcp.clear();
-        self.working_listeners.clear();
-        ingest_tcp(rows4, &mut self.working_tcp);
-        ingest_tcp(rows6, &mut self.working_tcp);
-        ingest_tcp_listeners(rows4, &mut self.working_listeners);
-        ingest_tcp_listeners(rows6, &mut self.working_listeners);
+        with_tcp_rows(|rows4, rows6| {
+            self.working_tcp.clear();
+            self.working_listeners.clear();
+            ingest_tcp(rows4, &mut self.working_tcp);
+            ingest_tcp(rows6, &mut self.working_tcp);
+            ingest_tcp_listeners(rows4, &mut self.working_listeners);
+            ingest_tcp_listeners(rows6, &mut self.working_listeners);
+        })?;
         // Before the rows are announced: a tuple the fallback listed that now belongs to
         // another connection is then opened under its new cookie, not closed.
         self.close_ended_fallback_flows(sink, timestamp);
@@ -249,11 +260,11 @@ impl CookiePoller {
 
     fn poll_udp(&mut self, sink: &EventSink) -> Result<(), String> {
         let valid_through = filetime_now();
-        let rows4 = fetch_rows::<MIB_UDPROW_OWNER_MODULE>(&mut self.udp4)?;
-        let rows6 = fetch_rows::<MIB_UDP6ROW_OWNER_MODULE>(&mut self.udp6)?;
-        self.working_udp.clear();
-        ingest_udp(rows4, &mut self.working_udp);
-        ingest_udp(rows6, &mut self.working_udp);
+        with_udp_rows(|rows4, rows6| {
+            self.working_udp.clear();
+            ingest_udp(rows4, &mut self.working_udp);
+            ingest_udp(rows6, &mut self.working_udp);
+        })?;
         for (key, previous) in &self.seen_udp {
             if self.working_udp.contains_key(key) {
                 continue;

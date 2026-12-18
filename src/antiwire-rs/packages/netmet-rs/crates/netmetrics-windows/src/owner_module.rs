@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 mod poller;
 mod tables;
+pub use tables::recent_socket_owners;
 #[cfg(test)]
 mod tests;
 
@@ -365,7 +366,7 @@ impl UdpOwnerSnapshot {
 }
 
 /// How long a published TCP count may be reused before RPC walks `OWNER_PID`.
-const TCP_COUNT_TTL: Duration = Duration::from_secs(5);
+pub(crate) const TCP_COUNT_TTL: Duration = Duration::from_secs(5);
 
 /// The count from the last successful read of the TCP owner table.
 #[derive(Clone, Copy, Debug)]

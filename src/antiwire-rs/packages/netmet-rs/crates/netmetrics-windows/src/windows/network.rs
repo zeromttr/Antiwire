@@ -398,6 +398,7 @@ pub(super) fn decode_network_event(
     // threads (e.g. DPC/interrupt or worker threads). Resolve the owner from the event's
     // connection instead: the per-event socket table, then the connection id learned from an
     // earlier event of the same connection.
+    owners.tcpip.mark_active(protocol);
     let bound = owners.bound(&key, raw_timestamp);
     let snapshot = owners.socket_owner(&key, raw_timestamp, payload_pid, bound);
     let now = Instant::now();
