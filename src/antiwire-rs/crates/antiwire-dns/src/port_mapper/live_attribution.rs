@@ -404,12 +404,13 @@ fn serve(shape: Shape, prebound: &Arc<Vec<UdpSocket>>) -> (Vec<Answered>, usize)
         received += 1;
         let received_at = Instant::now();
         let context = DnsQueryContext {
+            tcp: None,
             client_addr: client.ip(),
             client_port: client.port(),
             transport: crate::listener::Transport::Udp,
             received_at,
         };
-        let pending = PendingOwner::of(QueryClient::scanned_here(context), Purpose::BlockedQuery);
+        let pending = PendingOwner::of(QueryClient::scanned_here(&context), Purpose::BlockedQuery);
         let reply_path = received_at.elapsed();
         let _ = server.send_to(&buffer, client);
         if worker
@@ -627,12 +628,18 @@ fn closed_loopback_clients_are_named_from_history() {
             (peer, Transport::Udp)
         };
         let context = DnsQueryContext {
+            tcp: (transport == Transport::Tcp).then(|| {
+                Arc::new(netmetrics::endpoint_owner::TcpConnection::new(
+                    peer,
+                    tcp.local_addr().unwrap(),
+                ))
+            }),
             client_addr: peer.ip(),
             client_port: peer.port(),
             transport,
             received_at: Instant::now(),
         };
-        let pending = PendingOwner::of(QueryClient::scanned_here(context), Purpose::BlockedQuery);
+        let pending = PendingOwner::of(QueryClient::scanned_here(&context), Purpose::BlockedQuery);
         assert!(matches!(
             pending,
             PendingOwner::Deferred(_) | PendingOwner::Provisional(..)
@@ -643,12 +650,23 @@ fn closed_loopback_clients_are_named_from_history() {
         let expected = client.id();
         assert_eq!(u32::from_le_bytes(pid), expected);
         assert!(client.wait().unwrap().success());
-        lookups.push((mode, pending, expected));
+        lookups.push((mode, pending, expected, context));
     }
-    for (mode, pending, expected) in lookups {
+    for (mode, pending, expected, context) in lookups {
         let owner = pending.resolve(Purpose::BlockedQuery);
         assert_eq!(owner, Ownership::Resolved(expected), "{mode} client");
+        println!("{mode} resolved in {:?}", context.received_at.elapsed());
+        if let Some(connection) = context.tcp {
+            assert_eq!(
+                connection.cached(),
+                Some(expected),
+                "TCP marker never confirmed"
+            );
+        }
     }
+    let stats = netmetrics::attribution_stats();
+    println!("{stats:?}");
+    assert!(stats.tcpip_markers > 0);
     assert_eq!(shared_table_scans(), scans);
     collector.stop().expect("stop");
     assert!(!netmetrics::endpoint_owner::available());

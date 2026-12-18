@@ -10,7 +10,7 @@ fn endpoint(port: u16) -> LocalEndpoint {
 
 /// The PID `owners` names for `key` at `at`, its start key left out.
 fn pid_at(owners: &mut Owners, key: EndpointKey, at: Instant, now: Instant) -> Option<u32> {
-    owners.owner_at(key, at, now).map(|(pid, _)| pid)
+    owners.owner_at(key, None, at, now).map(|(pid, _)| pid)
 }
 
 /// The UDP socket on `port`, owned by `pid`.
@@ -1073,5 +1073,88 @@ fn a_lookup_without_waiting_answers_at_once_and_hurries_a_reader_behind() {
     assert_eq!(
         recorded_endpoint_owner_at(Protocol::Udp, endpoint(50_043), arrived),
         EndpointOwner::Unavailable
+    );
+}
+
+#[test]
+fn tcp_cache_requires_confirmed_connect_on_this_stream_and_this_feed() {
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let feed = Arc::new(EndpointOwnerFeed::default());
+    publish(&feed);
+    let start = Instant::now();
+    let client = "127.0.0.1:50044".parse().unwrap();
+    let server = "127.0.0.1:53".parse().unwrap();
+    let other = "127.0.0.1:443".parse().unwrap();
+    let stream = TcpConnection::new(client, server);
+    let opening = |pid, peer, offset| {
+        feed.connected(
+            ms(start, offset),
+            SocketClaim {
+                protocol: Protocol::Tcp,
+                ..claim(50044, pid, None)
+            },
+            peer,
+            start,
+        );
+    };
+    let lookup = |stream: &TcpConnection, offset| {
+        stream.owner_at(endpoint_of(client), ms(start, offset), Duration::ZERO)
+    };
+    opening(7, server, 1);
+    assert_eq!(lookup(&stream, 3), EndpointOwner::Resolved(7));
+    assert_eq!(stream.cached(), None, "deadline alone cannot confirm a PID");
+    opening(8, server, 2);
+    opening(9, other, 3);
+    feed.received(ms(start, 4), None, start);
+    assert_eq!(lookup(&stream, 4), EndpointOwner::Resolved(8));
+    assert_eq!(stream.cached(), Some(8));
+    opening(10, server, 5);
+    let next = TcpConnection::new(client, server);
+    assert_eq!(next.cached(), None);
+    assert_eq!(lookup(&next, 6), EndpointOwner::Resolved(10));
+    assert_eq!(
+        next.cached(),
+        None,
+        "earlier progress cannot cover a later accept"
+    );
+    assert_eq!(lookup(&stream, 4), EndpointOwner::Resolved(8));
+    feed.forget();
+    assert_eq!(
+        stream.cached(),
+        None,
+        "loss while the feed is still published"
+    );
+    opening(11, server, 7);
+    feed.received(ms(start, 8), None, start);
+    assert_eq!(lookup(&next, 8), EndpointOwner::Resolved(11));
+    assert_eq!(next.cached(), Some(11));
+    withdraw(&feed);
+    assert_eq!(next.cached(), None);
+}
+
+#[test]
+fn queued_lookups_complete_on_progress_but_a_lost_batch_cannot_confirm() {
+    let feed = Arc::new(EndpointOwnerFeed::default());
+    let start = Instant::now();
+    let port = 50045;
+    feed.bound(start, claim(port, 77, Some(1)), start);
+    let at = ms(start, 1);
+    let pending = Arc::clone(&feed);
+    let worker = std::thread::spawn(move || {
+        pending.owner_at(
+            Protocol::Udp,
+            endpoint(port),
+            at,
+            start + Duration::from_secs(3),
+        )
+    });
+    feed.bound(at, claim(port, 88, Some(2)), at);
+    feed.received(at, None, at);
+    assert_eq!(worker.join().unwrap(), EndpointOwner::Resolved(88));
+    assert!(start.elapsed() < Duration::from_secs(2));
+    feed.forget();
+    assert_eq!(
+        feed.owner_now(Protocol::Udp, endpoint(port), at),
+        EndpointOwner::Behind
     );
 }

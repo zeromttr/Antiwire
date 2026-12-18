@@ -11,14 +11,15 @@
 //!
 //! The session is apart from the process session, so a TCPIP provider that cannot be
 //! enabled (Windows allows eight sessions per provider) or that logs a great deal costs
-//! the process session nothing. It has a buffer for each CPU, so events logged on two CPUs
-//! can arrive in either order: anything kept from them must be applied by event time, never
-//! in the order they arrive.
+//! the process session nothing. It shares a buffer across CPUs so a progress
+//! marker follows the events already logged. Keep claims in event-time order.
+
+mod marker;
 
 use super::flush::{FlushedTrace, TCPIP_EVENTS};
 use super::orphan_sweep::start_sweeping_orphans;
 use super::process_trace::start_key;
-use super::session::{Buffers, SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
+use super::session::{SIDE_TRACE_BUFFER_MB, report_decode_error_once, start_trace};
 use super::{SideSession, SideTrace, SideTraceKind};
 use crate::filetime::{filetime_instant, timestamp_unix_ms};
 use crate::flow_owner::{FlowOwner, FlowOwnerCache};
@@ -339,8 +340,8 @@ pub(super) struct TcpipOwners {
     verified: AtomicBool,
     /// Shared client history since the last verified start or loss. UDP bind
     /// cookies pair with closes. Each outgoing TCP connect starts a distinct
-    /// claim, superseded by the next connect on that endpoint. Neither proves
-    /// progress because per-CPU buffers can arrive out of order.
+    /// claim, superseded by the next connect on that endpoint. Only markers
+    /// advance the reader past a batch of queries.
     endpoints: ArcSwap<EndpointOwnerFeed>,
     /// The ports whose datagrams' socket had no recorded bind, each until [`MISSED_BIND`]
     /// after the flush that asked for it, or a bind on it. By port alone, since a bind on a
@@ -433,12 +434,23 @@ impl TcpipOwners {
         owner
     }
 
+    // An ownership change without a usable time could supersede any
+    // previous claim. A subsequent marker must never confirm that claim.
+    fn update_endpoints(&self, timestamp: i64, apply: impl FnOnce(&EndpointOwnerFeed, Instant)) {
+        let feed = self.endpoints.load();
+        if let Some(at) = filetime_instant(timestamp) {
+            apply(&feed, at);
+        } else {
+            feed.forget();
+        }
+    }
+
     /// Records that `owner` bound the UDP socket at `local`, at `timestamp`, and tells the
     /// collector, which keys the held flows the socket's first datagrams opened before the
     /// bind was delivered.
     fn udp_bound(&self, owner: &SocketOwner, local: SocketAddr, timestamp: i64, sink: &EventSink) {
         self.missed_binds().remove(&local.port());
-        if let Some(at) = filetime_instant(timestamp) {
+        self.update_endpoints(timestamp, |feed, at| {
             let claim = endpoint_claim(
                 Protocol::Udp,
                 local,
@@ -446,8 +458,8 @@ impl TcpipOwners {
                 Some(owner.endpoint),
                 owner.start_key,
             );
-            self.endpoints.load().bound(at, claim, Instant::now());
-        }
+            feed.bound(at, claim, Instant::now());
+        });
         sink.emit(BackendEvent::UdpBound {
             local_addr: local.ip(),
             local_port: local.port(),
@@ -472,15 +484,16 @@ impl TcpipOwners {
     /// Records, while TCPIP is read, that the UDP socket bound to `local` whose endpoint
     /// object is at `endpoint` closed at `timestamp`.
     fn udp_closed(&self, local: SocketAddr, endpoint: u64, timestamp: i64) {
-        if self.verified()
-            && let Some(at) = filetime_instant(timestamp)
-        {
-            self.endpoints.load().unbound(
+        if !self.verified() {
+            return;
+        }
+        self.update_endpoints(timestamp, |feed, at| {
+            feed.unbound(
                 at,
                 endpoint_claim(Protocol::Udp, local, 0, Some(endpoint), 0),
                 Instant::now(),
             );
-        }
+        });
     }
 }
 
@@ -534,14 +547,11 @@ impl OwnerFeed {
                 // Record the caller, never the listener on the other end of a
                 // loopback connection. Keep even a late connect that the flow
                 // cache below will discard: it can answer an earlier query.
-                if let Some(at) = filetime_instant(timestamp) {
+                self.owners.update_endpoints(timestamp, |feed, at| {
                     let claim =
                         endpoint_claim(Protocol::Tcp, local, owner.pid, None, owner.start_key);
-                    self.owners
-                        .endpoints
-                        .load()
-                        .bound(at, claim, Instant::now());
-                }
+                    feed.connected(at, claim, remote, Instant::now());
+                });
                 (local, remote)
             }
             SocketAction::Accepted { local, remote } => (local, remote),
@@ -588,16 +598,21 @@ impl OwnerFeed {
 /// `readers`. When no more sessions can enable the provider, it stops the sessions dead
 /// collectors left behind and tries once more.
 fn start(name: &str, sink: &EventSink, readers: &Readers) -> Result<FlushedTrace, BackendError> {
+    let (progress, markers) = marker::channel();
     let trace = start_sweeping_orphans("TCPIP ETW", || {
         start_trace(
-            UserTrace::new().enable(provider(sink, readers)),
+            UserTrace::new()
+                .enable(provider(sink, readers))
+                .enable(progress.provider()),
             name,
             SIDE_TRACE_BUFFER_MB,
-            Buffers::PerCpu,
             "netmetrics-etw-tcpip",
         )
     })?;
-    Ok(FlushedTrace::new(trace, name, &TCPIP_EVENTS))
+    Ok(FlushedTrace::with_flusher(
+        trace,
+        markers.start(name, Arc::clone(&readers.feed.owners)),
+    ))
 }
 
 /// The TCPIP provider, with a callback that decodes its events and shows them to
@@ -639,13 +654,19 @@ fn provider(sink: &EventSink, readers: &Readers) -> Provider {
                     feed.owners.udp_closed_unbound(bound);
                 }
                 Ok(None) => {}
-                Err(what) => report_decode_error_once(&sink, &mut reported, SOURCE, || {
-                    format!(
-                        "event {} version {}: {what}",
-                        record.event_id(),
-                        record.version()
-                    )
-                }),
+                Err(what) => {
+                    // A marker cannot make an undecodable ownership change safe.
+                    if record.event_id() != TCP_ACCEPT {
+                        feed.owners.endpoints.load().forget();
+                    }
+                    report_decode_error_once(&sink, &mut reported, SOURCE, || {
+                        format!(
+                            "event {} version {}: {what}",
+                            record.event_id(),
+                            record.version()
+                        )
+                    });
+                }
             }
         })
         .build()

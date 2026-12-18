@@ -2,7 +2,7 @@
 
 use super::network::{ConnIdCache, OwnerSources, decode_network_event};
 use super::session::{
-    Buffers, EtwError, KERNEL_TRACE_BUFFER_MB, RunningTrace, report_decode_error_once, start_trace,
+    EtwError, KERNEL_TRACE_BUFFER_MB, RunningTrace, report_decode_error_once, start_trace,
 };
 use super::tcpip_trace::TcpipOwners;
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
@@ -66,7 +66,6 @@ pub(super) fn start_kernel_trace(
             ),
         logger_name,
         KERNEL_TRACE_BUFFER_MB,
-        Buffers::Shared,
         "netmetrics-etw-kernel",
     )
 }

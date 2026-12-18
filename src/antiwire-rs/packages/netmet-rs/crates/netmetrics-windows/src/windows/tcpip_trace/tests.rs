@@ -1207,3 +1207,21 @@ fn a_waiting_lookup_is_answered_by_a_bind_delivered_meanwhile() {
     late.join().expect("the late bind");
     feed.owners.stop_reading();
 }
+
+#[test]
+fn a_close_without_a_usable_time_cannot_leave_an_old_owner_for_the_marker() {
+    use netmetrics_core::EndpointOwner;
+    let _turn = publishing_turn();
+    let feed = unverified_feed();
+    let (sink, _receiver) = EventSink::channel(16);
+    let bound = "192.0.2.1:55032".parse().unwrap();
+    feed.owners.start_reading();
+    bind_udp(&feed, bound, 2_000, &sink);
+    assert_eq!(
+        looked_up(bound, 10, Duration::ZERO),
+        EndpointOwner::Resolved(PID)
+    );
+    feed.owners.udp_closed(bound, ENDPOINT, 0);
+    assert_eq!(looked_up(bound, 10, Duration::ZERO), EndpointOwner::Behind);
+    feed.owners.stop_reading();
+}

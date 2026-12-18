@@ -94,7 +94,7 @@ where
         &self,
         request: &Message,
         prepared: &PreparedQuery,
-        context: Option<DnsQueryContext>,
+        context: Option<&DnsQueryContext>,
         enqueued_at: Instant,
     ) -> Option<GateBlock> {
         if prepared.explicit_allow {

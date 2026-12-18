@@ -159,12 +159,13 @@ where
                 .expect("local addr");
             let start = Instant::now();
             let context = DnsQueryContext {
+                tcp: None,
                 client_addr: src.ip(),
                 client_port: src.port(),
                 transport: Transport::Udp,
                 received_at: start,
             };
-            let reply = answer_locally(engine, &request, questions, context, Scans::Here);
+            let reply = answer_locally(engine, &request, questions, &context, Scans::Here);
             samples.push(start.elapsed());
             assert!(matches!(reply, Ok(Some(_))), "{label}: answered locally");
         }

@@ -6,9 +6,10 @@
 use crate::expiring_map::ExpiringMap;
 use std::collections::VecDeque;
 use std::fmt;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeBounds;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use crate::socket::wildcards_covering;
@@ -78,6 +79,9 @@ pub struct SocketClaim {
 /// until its close when that has been seen.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Claim {
+    // Windows connect events identify the other end too. A port shared
+    // with another destination is insufficient to cache a TCP owner.
+    peer: Option<LocalEndpoint>,
     established_at: Instant,
     ended_at: Option<Instant>,
     pid: u32,
@@ -168,6 +172,7 @@ impl Owners {
         &mut self,
         key: EndpointKey,
         bound_at: Instant,
+        peer: Option<LocalEndpoint>,
         (pid, cookie, start_key): (u32, Option<u64>, u64),
         now: Instant,
     ) {
@@ -204,6 +209,7 @@ impl Owners {
         insert_claim(
             history,
             Claim {
+                peer,
                 established_at: bound_at,
                 ended_at: close,
                 pid,
@@ -304,6 +310,7 @@ impl Owners {
             insert_claim(
                 history,
                 Claim {
+                    peer: None,
                     established_at,
                     ended_at: None,
                     pid,
@@ -352,7 +359,13 @@ impl Owners {
 
     /// The owner of the newest claim established at or before `at`, unless
     /// that claim had ended by then. Its PID can be [`UNKNOWN_OWNER`].
-    fn owner_at(&mut self, key: EndpointKey, at: Instant, now: Instant) -> Option<ClaimOwner> {
+    fn owner_at(
+        &mut self,
+        key: EndpointKey,
+        peer: Option<LocalEndpoint>,
+        at: Instant,
+        now: Instant,
+    ) -> Option<ClaimOwner> {
         self.entries.expire(now);
         // Unconnected UDP sockets can remain wildcard-bound in kernel I/O
         // records even though the captured query has a concrete source address.
@@ -362,12 +375,9 @@ impl Owners {
         // do not extend either: the closed one must age out so the live one,
         // which keeps producing events, answers again.
         let candidate = |key: &EndpointKey| {
-            let claim = self
-                .entries
-                .get(key)?
-                .iter()
-                .rev()
-                .find(|claim| claim.established_at <= at)?;
+            let claim = self.entries.get(key)?.iter().rev().find(|claim| {
+                claim.established_at <= at && (peer.is_none() || claim.peer == peer)
+            })?;
             claim
                 .ended_at
                 .is_none_or(|ended_at| ended_at > at)
@@ -492,6 +502,7 @@ impl fmt::Debug for Backlog {
 #[derive(Debug, Default)]
 pub struct EndpointOwnerFeed {
     state: Mutex<FeedState>,
+    generation: AtomicU64,
     progressed: Condvar,
     backlog: Option<Backlog>,
     hurry: Option<Hurry>,
@@ -513,7 +524,10 @@ impl EndpointOwnerFeed {
     /// ended or replaced them. A lookup waiting meanwhile answers from what is recorded
     /// after this.
     pub fn forget(&self) {
-        self.lock().owners = Owners::default();
+        let mut state = self.lock();
+        state.owners = Owners::default();
+        state.processed_through = None;
+        self.generation.fetch_add(1, Ordering::Release);
     }
 
     /// Lets lookups ask the native buffer whether it holds events the reader
@@ -604,9 +618,25 @@ impl EndpointOwnerFeed {
     /// closes ([`Self::unbound`]): the source may give the cookie to the endpoint's next
     /// socket.
     pub fn bound(&self, event_at: Instant, claim: SocketClaim, now: Instant) {
+        self.bound_to(event_at, claim, None, now);
+    }
+
+    /// Records a distinct outgoing TCP connection, including its destination.
+    pub fn connected(&self, event_at: Instant, claim: SocketClaim, peer: SocketAddr, now: Instant) {
+        self.bound_to(event_at, claim, Some(endpoint_of(peer)), now);
+    }
+
+    fn bound_to(
+        &self,
+        event_at: Instant,
+        claim: SocketClaim,
+        peer: Option<LocalEndpoint>,
+        now: Instant,
+    ) {
         self.lock().owners.bind(
             EndpointKey::new(claim.protocol, claim.endpoint),
             event_at,
+            peer,
             (claim.pid, claim.cookie, claim.start_key),
             now,
         );
@@ -644,7 +674,7 @@ impl EndpointOwnerFeed {
         received_at: Instant,
         deadline: Instant,
     ) -> EndpointOwner {
-        let (caught_up, owner) = self.lookup(protocol, endpoint, received_at, deadline);
+        let (caught_up, owner) = self.lookup(protocol, endpoint, None, received_at, deadline);
         reported(caught_up, owner)
     }
 
@@ -662,7 +692,7 @@ impl EndpointOwnerFeed {
         endpoint: LocalEndpoint,
         received_at: Instant,
     ) -> EndpointOwner {
-        let (caught_up, owner) = self.lookup(protocol, endpoint, received_at, Instant::now());
+        let (caught_up, owner) = self.lookup(protocol, endpoint, None, received_at, Instant::now());
         if !caught_up && let Some(hurry) = &self.hurry {
             (hurry.0)();
         }
@@ -679,7 +709,7 @@ impl EndpointOwnerFeed {
         endpoint: LocalEndpoint,
         at: Instant,
     ) -> Option<(u32, u64)> {
-        let (_, owner) = self.lookup(protocol, endpoint, at, Instant::now());
+        let (_, owner) = self.lookup(protocol, endpoint, None, at, Instant::now());
         owner.filter(|&(pid, _)| pid != UNKNOWN_OWNER)
     }
 
@@ -690,6 +720,7 @@ impl EndpointOwnerFeed {
         &self,
         protocol: Protocol,
         endpoint: LocalEndpoint,
+        peer: Option<LocalEndpoint>,
         received_at: Instant,
         deadline: Instant,
     ) -> (bool, Option<ClaimOwner>) {
@@ -701,7 +732,10 @@ impl EndpointOwnerFeed {
             let backlog = self.backlog.as_ref();
             let caught_up = state.caught_up(received_at, now, backlog);
             if caught_up || now >= deadline {
-                let owner = state.owners.owner_at(key, received_at, now);
+                if !caught_up && hurried {
+                    crate::AttributionCounters::count(&crate::ATTRIBUTION.owner_timeouts);
+                }
+                let owner = state.owners.owner_at(key, peer, received_at, now);
                 return (caught_up, owner);
             }
             if let Some(hurry) = self.hurry.as_ref().filter(|_| !hurried) {
@@ -738,6 +772,86 @@ fn reported(caught_up: bool, owner: Option<ClaimOwner>) -> EndpointOwner {
         None if caught_up => EndpointOwner::NotFound,
         None => EndpointOwner::Behind,
     }
+}
+
+fn endpoint_of(addr: SocketAddr) -> LocalEndpoint {
+    LocalEndpoint {
+        address: canonicalize_ip(addr.ip()),
+        port: addr.port(),
+    }
+}
+
+/// One accepted TCP stream. Only a matching connect that the active source
+/// has confirmed can name later queries on this stream. Never share this
+/// across accepts, even when all addresses and ports are identical.
+#[derive(Debug)]
+pub struct TcpConnection {
+    client: LocalEndpoint,
+    server: LocalEndpoint,
+    confirmed: OnceLock<(Weak<EndpointOwnerFeed>, u64, u32)>,
+}
+
+impl TcpConnection {
+    /// The peer and local addresses on the accepted server socket.
+    #[must_use]
+    pub fn new(client: SocketAddr, server: SocketAddr) -> Self {
+        Self {
+            client: endpoint_of(client),
+            server: endpoint_of(server),
+            confirmed: OnceLock::new(),
+        }
+    }
+
+    /// Returns immediately. Replacing the feed on loss or restart invalidates
+    /// even a previously confirmed owner.
+    #[must_use]
+    pub fn cached(&self) -> Option<u32> {
+        let (source, generation, pid) = self.confirmed.get()?;
+        let current = active();
+        let feed = current.as_ref()?;
+        if Arc::as_ptr(feed) != source.as_ptr()
+            || feed.generation.load(Ordering::Acquire) != *generation
+        {
+            return None;
+        }
+        crate::AttributionCounters::count(&crate::ATTRIBUTION.tcp_owner_cache_hits);
+        Some(*pid)
+    }
+
+    /// Like [`endpoint_owner_at`], but requires both ends to match before
+    /// remembering a PID. A redirected endpoint may have a different peer,
+    /// so use the original endpoint history without caching in that case.
+    #[must_use]
+    pub fn owner_at(&self, client: LocalEndpoint, at: Instant, timeout: Duration) -> EndpointOwner {
+        if self.client != client {
+            return endpoint_owner_at(Protocol::Tcp, client, at, timeout);
+        }
+        if let Some(pid) = self.cached() {
+            return EndpointOwner::Resolved(pid);
+        }
+        let Some(feed) = active().clone() else {
+            return EndpointOwner::Unavailable;
+        };
+        // A concurrent loss can invalidate even a lookup still in flight.
+        let generation = feed.generation.load(Ordering::Acquire);
+        let (caught_up, owner) = feed.lookup(
+            Protocol::Tcp,
+            client,
+            Some(self.server),
+            at,
+            deadline(timeout),
+        );
+        let result = reported(caught_up, owner);
+        if caught_up && let EndpointOwner::Resolved(pid) = result {
+            let _ = self.confirmed.set((Arc::downgrade(&feed), generation, pid));
+        }
+        result
+    }
+}
+
+fn deadline(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or(now)
 }
 
 static ACTIVE: Mutex<Option<Arc<EndpointOwnerFeed>>> = Mutex::new(None);
@@ -784,9 +898,7 @@ pub fn endpoint_owner_at(
     let Some(feed) = active().clone() else {
         return EndpointOwner::Unavailable;
     };
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .unwrap_or_else(Instant::now);
+    let deadline = deadline(timeout);
     feed.owner_at(protocol, endpoint, received_at, deadline)
 }
 

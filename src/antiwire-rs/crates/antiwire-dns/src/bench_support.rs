@@ -292,12 +292,13 @@ fn time_cache_hits(
     let mut cached_at = seed();
     let hit = || -> Reply {
         let context = DnsQueryContext {
+            tcp: None,
             client_addr: client.ip(),
             client_port: client.port(),
             transport: Transport::Udp,
             received_at: Instant::now(),
         };
-        answer_locally(&stub, &request, questions, context, Scans::Here)
+        answer_locally(&stub, &request, questions, &context, Scans::Here)
             .ok()
             .flatten()
             .expect("seeded name is a cache hit")

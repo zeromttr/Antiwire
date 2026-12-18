@@ -196,13 +196,13 @@ pub(crate) enum Scans<'a> {
 /// owner may scan.
 #[derive(Clone, Copy)]
 pub(crate) struct QueryClient<'a> {
-    pub(crate) context: DnsQueryContext,
+    pub(crate) context: &'a DnsQueryContext,
     pub(crate) scans: Scans<'a>,
 }
 
-impl QueryClient<'_> {
+impl<'a> QueryClient<'a> {
     /// A client whose owner is looked up on this thread ([`Scans::Here`]).
-    pub(crate) fn scanned_here(context: DnsQueryContext) -> Self {
+    pub(crate) fn scanned_here(context: &'a DnsQueryContext) -> Self {
         Self {
             context,
             scans: Scans::Here,
@@ -242,7 +242,7 @@ impl PromisedOwner {
 /// The owner of a query's client socket as far as the reply path found it,
 /// finished off the reply path with [`Self::resolve`].
 pub(crate) enum PendingOwner {
-    /// Resolved from the socket table before the response was sent. A later
+    /// Confirmed on this TCP stream or resolved from a socket table. A later
     /// lookup misses the short-lived UDP socket that a client closes as soon
     /// as it has its answer.
     Resolved(Ownership),
@@ -269,15 +269,23 @@ impl PendingOwner {
     /// query; the recorded owners, where there are any, answer it then.
     pub(crate) fn of(client: QueryClient<'_>, purpose: Purpose) -> Self {
         let context = client.context;
+        if let Some(pid) = context
+            .tcp
+            .as_ref()
+            .and_then(|connection| connection.cached())
+        {
+            return Self::Resolved(Ownership::Resolved(pid));
+        }
         match reply_path_source(netmetrics::endpoint_owner::available()) {
-            ReplyPathSource::Recorded => Self::Deferred(context),
-            ReplyPathSource::RecordFirst => {
-                Self::record_first(context, netmetrics::endpoint_owner::recorded_owner_at)
-            }
+            ReplyPathSource::Recorded => Self::Deferred(context.clone()),
+            ReplyPathSource::RecordFirst => Self::record_first(
+                context.clone(),
+                netmetrics::endpoint_owner::recorded_owner_at,
+            ),
             ReplyPathSource::Table => match reply_path_query_owner(client, purpose) {
                 ReplyPathOwner::Known(owner) => Self::Resolved(owner),
-                ReplyPathOwner::Promised(owner) => Self::Promised(owner, context),
-                ReplyPathOwner::Busy => Self::Deferred(context),
+                ReplyPathOwner::Promised(owner) => Self::Promised(owner, context.clone()),
+                ReplyPathOwner::Busy => Self::Deferred(context.clone()),
             },
         }
     }
@@ -328,9 +336,8 @@ enum ReplyPathSource {
     /// and proves within about a millisecond that it has caught up with the
     /// query (Linux, macOS), so the whole lookup runs off the reply path.
     Recorded,
-    /// The record as it stands, without waiting (Windows). TCPIP events
-    /// arrive out of order, on the session's timer, so the record cannot prove
-    /// it caught up: its owner is provisional, and a miss is no answer.
+    /// The record as it stands, without waiting (Windows). Until the next
+    /// TCPIP marker its owner is provisional, and a miss is no answer.
     /// Reading it asks for the events it is missing, and the lookup off the
     /// reply path waits for them ([`RECORDED_OWNER_TIMEOUT`]). The socket table
     /// is not scanned here: that is left to the record's misses, off the reply
@@ -431,7 +438,7 @@ pub(crate) fn reply_path_query_owner(client: QueryClient<'_>, purpose: Purpose) 
     if !purpose.may_scan() {
         return ReplyPathOwner::Known(Ownership::NotFound);
     }
-    let context = &client.context;
+    let context = client.context;
     let (protocol, endpoint) = client_endpoint(context);
     match lookup_without_scan(protocol, endpoint, context, false) {
         socket_table::WithoutScan::Owner(owner) => ReplyPathOwner::Known(owner),
@@ -499,15 +506,9 @@ fn scan_here(
     }
 }
 
-/// How long after a query arrived deferred attribution waits for the event
-/// source to catch up with it. On Linux and macOS it normally has within a
-/// millisecond, and this bounds a stalled one. On Windows the source cannot
-/// prove it caught up, and delivers connects and binds on a timer: the reply path
-/// asks for them to be flushed, and the lookup waits this long before it
-/// trusts the record, a provisional owner included. In elevated runs a flushed
-/// bind was recorded within 1.06 s of its query; this leaves a little more,
-/// and stays inside the query deadline, so a miss can still go on to the
-/// socket table.
+/// Maximum time since arrival for the native reader to catch up. A Windows
+/// marker normally wakes the worker sooner. Keep the old delivery window
+/// when the session cannot establish progress.
 pub(crate) const RECORDED_OWNER_TIMEOUT: std::time::Duration = if cfg!(windows) {
     std::time::Duration::from_millis(1_250)
 } else {
@@ -531,7 +532,14 @@ pub(crate) const RECORDED_OWNER_TIMEOUT: std::time::Duration = if cfg!(windows) 
 /// when the record names an owner of the endpoint now that it did not name
 /// for the query, a socket bound there since.
 pub(crate) fn deferred_query_owner(context: &DnsQueryContext, purpose: Purpose) -> Ownership {
-    deferred_query_owner_from(context, purpose, netmetrics::endpoint_owner::owner_at)
+    deferred_query_owner_from(context, purpose, |protocol, endpoint, at, wait| {
+        if let Some(connection) = &context.tcp
+            && at == context.received_at
+        {
+            return connection.owner_at(endpoint, at, wait);
+        }
+        netmetrics::endpoint_owner::owner_at(protocol, endpoint, at, wait)
+    })
 }
 
 /// [`deferred_query_owner`], reading recorded owners from `recorded`, which
@@ -744,6 +752,7 @@ mod refine_tests {
     ) -> DnsQueryContext {
         let local = socket.local_addr().expect("local address");
         DnsQueryContext {
+            tcp: None,
             client_addr: local.ip(),
             client_port: local.port(),
             transport: crate::listener::Transport::Udp,
@@ -833,6 +842,7 @@ mod refine_tests {
             .checked_sub(antiwire_tuning::DNS_QUERY_DEADLINE + std::time::Duration::from_secs(1))
             .expect("instant supports subtraction");
         let context = DnsQueryContext {
+            tcp: None,
             client_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             client_port: 50_000,
             transport: crate::listener::Transport::Udp,
@@ -842,6 +852,7 @@ mod refine_tests {
         let done = Arc::new(AtomicUsize::new(0));
         let started = std::time::Instant::now();
         for _ in 0..JOBS {
+            let context = context.clone();
             let done = Arc::clone(&done);
             assert!(
                 worker
@@ -888,7 +899,7 @@ mod refine_tests {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("client socket");
         let context = context_for(&socket, std::time::Instant::now());
         assert!(matches!(
-            PendingOwner::record_first(context, |_, _, _| EndpointOwner::Resolved(7)),
+            PendingOwner::record_first(context.clone(), |_, _, _| EndpointOwner::Resolved(7)),
             PendingOwner::Provisional(7, _)
         ));
         for miss in [
@@ -898,7 +909,7 @@ mod refine_tests {
             EndpointOwner::Unavailable,
         ] {
             assert!(matches!(
-                PendingOwner::record_first(context, |_, _, _| miss),
+                PendingOwner::record_first(context.clone(), |_, _, _| miss),
                 PendingOwner::Deferred(_)
             ));
         }
@@ -988,6 +999,7 @@ mod refine_tests {
             let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
             let local = socket.local_addr().expect("local address");
             let context = DnsQueryContext {
+                tcp: None,
                 client_addr: local.ip(),
                 client_port: local.port(),
                 transport: crate::listener::Transport::Udp,
@@ -995,7 +1007,7 @@ mod refine_tests {
             };
             let scans = shared_table_scans();
             assert!(matches!(
-                reply_path_query_owner(QueryClient::scanned_here(context), Purpose::ServedAnswer),
+                reply_path_query_owner(QueryClient::scanned_here(&context), Purpose::ServedAnswer),
                 ReplyPathOwner::Known(Ownership::NotFound)
             ));
             assert_eq!(

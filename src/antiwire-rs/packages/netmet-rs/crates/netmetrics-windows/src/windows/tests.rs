@@ -9,7 +9,7 @@ use super::network::{
     users_disagree,
 };
 use super::session::{
-    Buffers, EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
+    EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
     SessionLosses, etw_trace_properties, failed_start_may_own_session, session_losses,
 };
 use super::*;
@@ -874,7 +874,7 @@ fn etw_buffer_counts_cover_the_memory_asked_for_within_their_bounds() {
         (64, 1024, 1024),
         (u32::MAX, 1024, 1024),
     ] {
-        let properties = etw_trace_properties(megabytes, Buffers::Shared);
+        let properties = etw_trace_properties(megabytes);
         assert_eq!(
             (properties.min_buffer, properties.max_buffer),
             (min_buffer, max_buffer),
@@ -883,23 +883,17 @@ fn etw_buffer_counts_cover_the_memory_asked_for_within_their_bounds() {
     }
 }
 
-/// Every session is real time. A shared one logs the events of every CPU to one buffer, so
-/// the process session delivers them in the order they were logged, as the collector's
-/// hold relies on; the TCPIP session has a buffer for each CPU.
+/// Process progress and TCPIP confirmation both require shared buffering.
 #[test]
-fn etw_sessions_are_real_time_with_the_buffers_asked_for() {
+fn etw_sessions_are_real_time_with_shared_buffers() {
     for megabytes in [SIDE_TRACE_BUFFER_MB, KERNEL_TRACE_BUFFER_MB] {
         assert_eq!(
-            etw_trace_properties(megabytes, Buffers::Shared).log_file_mode,
+            etw_trace_properties(megabytes).log_file_mode,
             LoggingMode::EVENT_TRACE_REAL_TIME_MODE
                 | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
             "{megabytes} MB"
         );
     }
-    assert_eq!(
-        etw_trace_properties(SIDE_TRACE_BUFFER_MB, Buffers::PerCpu).log_file_mode,
-        LoggingMode::EVENT_TRACE_REAL_TIME_MODE
-    );
 }
 
 /// An event's own PID and the owner recorded for its flow disagree only when both are user

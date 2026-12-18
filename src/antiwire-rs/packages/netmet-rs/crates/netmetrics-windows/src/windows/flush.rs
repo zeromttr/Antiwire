@@ -44,7 +44,7 @@ struct FlushCounts {
 #[derive(Debug)]
 pub(super) struct FlushTarget {
     active: Mutex<Vec<Arc<Shared>>>,
-    /// Reported for the DNS-Client sessions only.
+    /// Optional request and outcome counters.
     counts: Option<&'static FlushCounts>,
     thread_name: &'static str,
 }
@@ -200,6 +200,10 @@ impl Shared {
     }
 }
 
+pub(super) fn flush_session(session: &str) -> bool {
+    control_session(session, EVENT_TRACE_CONTROL_FLUSH) == 0
+}
+
 /// A running side trace and the thread that flushes it on request. Dropping it stops both.
 pub(super) struct FlushedTrace {
     // Declared before `trace` so it stops flushing before the session it names is stopped.
@@ -214,8 +218,15 @@ impl FlushedTrace {
         name: &str,
         target: &'static FlushTarget,
     ) -> Self {
+        Self::with_flusher(trace, SessionFlusher::start(name, target))
+    }
+
+    pub(super) fn with_flusher(
+        trace: RunningTrace<UserTrace>,
+        flusher: Option<SessionFlusher>,
+    ) -> Self {
         Self {
-            _flusher: SessionFlusher::start(name, target),
+            _flusher: flusher,
             trace,
         }
     }
@@ -237,9 +248,15 @@ impl SessionFlusher {
     /// session's timer, as they did before, so the trace is still worth running.
     pub(super) fn start(session: &str, target: &'static FlushTarget) -> Option<Self> {
         let session = session.to_owned();
-        let flusher = Self::spawn(target, FLUSH_DELAY, move || {
-            control_session(&session, EVENT_TRACE_CONTROL_FLUSH) == 0
-        })?;
+        Self::register(target, FLUSH_DELAY, move || flush_session(&session))
+    }
+
+    pub(super) fn register(
+        target: &'static FlushTarget,
+        delay: Duration,
+        flush: impl FnMut() -> bool + Send + 'static,
+    ) -> Option<Self> {
+        let flusher = Self::spawn(target, delay, flush)?;
         target.active().push(Arc::clone(&flusher.shared));
         Some(flusher)
     }

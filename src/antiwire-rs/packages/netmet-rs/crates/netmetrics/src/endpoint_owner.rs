@@ -8,6 +8,6 @@
 
 pub use netmetrics_core::EndpointOwner;
 pub use netmetrics_core::endpoint_owner::{
-    endpoint_owner_at as owner_at, endpoint_owners_available as available,
+    TcpConnection, endpoint_owner_at as owner_at, endpoint_owners_available as available,
     recorded_endpoint_owner_at as recorded_owner_at,
 };

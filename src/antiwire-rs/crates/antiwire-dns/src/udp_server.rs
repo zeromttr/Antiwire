@@ -85,6 +85,7 @@ where
         }
 
         let query = Query {
+            tcp: None,
             wire: &buffer[..len],
             src,
             transport: Transport::Udp,

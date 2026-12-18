@@ -31,7 +31,7 @@ struct MissFetch<'a> {
     request: &'a Message,
     cache_key: &'a CacheKey,
     qtype: RecordType,
-    context: Option<DnsQueryContext>,
+    context: Option<&'a DnsQueryContext>,
     cache_eligible: bool,
 }
 
@@ -43,7 +43,7 @@ where
     pub(crate) async fn handle_parsed_miss(
         &self,
         request: &Message,
-        context: Option<DnsQueryContext>,
+        context: Option<&DnsQueryContext>,
         prepared: PreparedQuery,
         enqueued_at: Instant,
     ) -> PreparedResponse {
@@ -78,7 +78,7 @@ where
     async fn resolve_miss_entry(
         &self,
         request: &Message,
-        context: Option<DnsQueryContext>,
+        context: Option<&DnsQueryContext>,
         prepared: &PreparedQuery,
         enqueued_at: Instant,
     ) -> Option<CachedAnswer> {
@@ -142,7 +142,7 @@ where
     async fn handle_miss(
         &self,
         request: &Message,
-        context: Option<DnsQueryContext>,
+        context: Option<&DnsQueryContext>,
         prepared: &PreparedQuery,
         enqueued_at: Instant,
     ) -> Option<CachedAnswer> {

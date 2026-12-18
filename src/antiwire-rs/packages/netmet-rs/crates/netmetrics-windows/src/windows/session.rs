@@ -256,12 +256,11 @@ pub(super) fn start_trace<T: RealTimeTraceTrait>(
     builder: TraceBuilder<T>,
     name: &str,
     buffer_mb: u32,
-    buffers: Buffers,
     thread: &str,
 ) -> Result<RunningTrace<T>, EtwError> {
     let (trace, handle) = builder
         .named(name.to_owned())
-        .set_trace_properties(etw_trace_properties(buffer_mb, buffers))
+        .set_trace_properties(etw_trace_properties(buffer_mb))
         .start()
         .map_err(|error| {
             if failed_start_may_own_session(&error) {
@@ -296,20 +295,8 @@ pub(super) const KERNEL_TRACE_BUFFER_MB: u32 = 32;
 /// than the kernel network session, which logs every send and receive.
 pub(super) const SIDE_TRACE_BUFFER_MB: u32 = KERNEL_TRACE_BUFFER_MB / 4;
 
-/// How a session buffers the events of the CPUs.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Buffers {
-    /// One buffer for the events of every CPU, so the session delivers them in the order
-    /// they were logged.
-    Shared,
-    /// A buffer for each CPU, so logging an event takes no lock other CPUs contend for.
-    PerCpu,
-}
-
-/// Properties of every session this backend starts: real time, with `buffers` holding the
-/// events of the CPUs.
-///
-/// The process-image session needs the common buffer ([`Buffers::Shared`]). With a buffer
+/// All sessions use a shared buffer. Process starts and TCPIP markers must
+/// reach the consumer in logging order across processors. With a buffer
 /// for each CPU, a session delivers each buffer as it fills or is flushed, so the start of
 /// a process logged on one CPU can come after a later event logged on another, and the
 /// `ProcessEventsReached` the collector's hold waits for would claim a start it has not
@@ -322,12 +309,12 @@ pub(super) enum Buffers {
 /// `EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING` asks for that buffer in a real-time session
 /// on Windows 7 and later, older than any Windows this crate supports; see
 /// <https://learn.microsoft.com/windows/win32/etw/logging-mode-constants>. It is also
-/// ferrisetw's default, which every session here has had from the start; it is spelled
+/// ferrisetw's default. It is spelled
 /// out so the hold does not rest on a default. The same page advises against it above
 /// about 1,000 events a second, which the kernel network session can pass on a busy host.
-/// The TCPIP session, which logs every connect, accept and UDP bind and whose order
-/// nothing relies on, has a buffer for each CPU instead ([`Buffers::PerCpu`]).
-pub(super) fn etw_trace_properties(total_buffer_mb: u32, buffers: Buffers) -> TraceProperties {
+/// Monitor event and buffer loss under load. A TCPIP marker cannot confirm
+/// ownership when delivery has gaps.
+pub(super) fn etw_trace_properties(total_buffer_mb: u32) -> TraceProperties {
     const BUFFER_KB: u32 = 64;
     let min_buffer = total_buffer_mb
         .saturating_mul(1024)
@@ -338,13 +325,8 @@ pub(super) fn etw_trace_properties(total_buffer_mb: u32, buffers: Buffers) -> Tr
         min_buffer,
         max_buffer: min_buffer.saturating_mul(2).min(1024),
         flush_timer: Duration::from_secs(1),
-        log_file_mode: match buffers {
-            Buffers::Shared => {
-                LoggingMode::EVENT_TRACE_REAL_TIME_MODE
-                    | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING
-            }
-            Buffers::PerCpu => LoggingMode::EVENT_TRACE_REAL_TIME_MODE,
-        },
+        log_file_mode: LoggingMode::EVENT_TRACE_REAL_TIME_MODE
+            | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING,
     }
 }
 
