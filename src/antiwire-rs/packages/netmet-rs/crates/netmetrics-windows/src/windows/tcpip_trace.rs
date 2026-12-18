@@ -29,7 +29,7 @@ use ferrisetw::parser::Parser;
 use ferrisetw::provider::{EventFilter, Provider};
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
-use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, SocketClaim};
+use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, SocketClaim, publish, withdraw};
 use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{
     ATTRIBUTION, AttributionCounters, DegradeReason, FlowKey, LocalEndpoint, Protocol,
@@ -337,15 +337,11 @@ pub(super) struct TcpipOwners {
     /// Set while the self-test of the session's latest start has passed: until then, a
     /// flow no source names is in fallback mode.
     verified: AtomicBool,
-    /// The owners of UDP sockets by local endpoint, from their binds and closes since the
-    /// self-test last passed or the session last lost events, so a close missed then leaves
-    /// no owner behind. Each bind is a claim of its own ([`EndpointOwnerFeed::bound`]). A
-    /// close names its socket by the bind's `Endpoint` (the claim's cookie), an address the
-    /// kernel can give the endpoint's next socket, and ends only the newest claim with it
-    /// bound before the close: a close delivered after a newer bind on its address, from
-    /// another CPU's buffer, ends nothing of the newer socket, and one delivered before its
-    /// own bind ends that bind when it comes.
-    udp: ArcSwap<EndpointOwnerFeed>,
+    /// Shared client history since the last verified start or loss. UDP bind
+    /// cookies pair with closes. Each outgoing TCP connect starts a distinct
+    /// claim, superseded by the next connect on that endpoint. Neither proves
+    /// progress because per-CPU buffers can arrive out of order.
+    endpoints: ArcSwap<EndpointOwnerFeed>,
     /// The ports whose datagrams' socket had no recorded bind, each until [`MISSED_BIND`]
     /// after the flush that asked for it, or a bind on it. By port alone, since a bind on a
     /// wildcard address answers for every address.
@@ -358,7 +354,7 @@ impl Default for TcpipOwners {
     fn default() -> Self {
         Self {
             verified: AtomicBool::default(),
-            udp: ArcSwap::default(),
+            endpoints: ArcSwap::default(),
             missed_binds: Mutex::new(ExpiringMap::new(MISSED_BIND_PORTS)),
             counters: &ATTRIBUTION,
         }
@@ -371,15 +367,22 @@ impl TcpipOwners {
         self.verified.load(Ordering::Acquire)
     }
 
-    /// Reads TCPIP's owners from now, its UDP owners afresh.
+    /// Publish a fresh history only once the session has passed its self-test.
     fn start_reading(&self) {
-        self.forget_udp();
         self.verified.store(true, Ordering::Release);
+        self.reset_endpoints();
     }
 
-    /// Forgets the UDP owners, after events that could have ended them were lost.
-    fn forget_udp(&self) {
-        self.udp.store(Arc::default());
+    /// A lost event may have replaced an owner. Invalidate both protocols,
+    /// including the history held by lookups still waiting for delivery.
+    fn reset_endpoints(&self) {
+        let feed = Arc::new(EndpointOwnerFeed::default().with_hurry(|| TCPIP_EVENTS.request()));
+        let replaced = self.endpoints.swap(Arc::clone(&feed));
+        if self.verified() {
+            publish(&feed);
+        }
+        replaced.forget();
+        withdraw(&replaced);
     }
 
     /// The missed binds, whatever a panic holding them left.
@@ -406,8 +409,10 @@ impl TcpipOwners {
         TCPIP_EVENTS.request();
     }
 
+    /// Stops reading TCPIP's owners, and withdraws its endpoint owners from lookups.
     fn stop_reading(&self) {
         self.verified.store(false, Ordering::Release);
+        self.reset_endpoints();
     }
 
     /// The process (its PID and start key) whose UDP socket was bound to `local` at
@@ -418,7 +423,10 @@ impl TcpipOwners {
             return None;
         }
         let at = filetime_instant(timestamp)?;
-        let owner = self.udp.load().recorded_owner_at(Protocol::Udp, local, at);
+        let owner = self
+            .endpoints
+            .load()
+            .recorded_owner_at(Protocol::Udp, local, at);
         if owner.is_none() {
             self.bind_missed(local.port);
         }
@@ -431,8 +439,14 @@ impl TcpipOwners {
     fn udp_bound(&self, owner: &SocketOwner, local: SocketAddr, timestamp: i64, sink: &EventSink) {
         self.missed_binds().remove(&local.port());
         if let Some(at) = filetime_instant(timestamp) {
-            let claim = udp_claim(local, owner.pid, owner.endpoint, owner.start_key);
-            self.udp.load().bound(at, claim, Instant::now());
+            let claim = endpoint_claim(
+                Protocol::Udp,
+                local,
+                owner.pid,
+                Some(owner.endpoint),
+                owner.start_key,
+            );
+            self.endpoints.load().bound(at, claim, Instant::now());
         }
         sink.emit(BackendEvent::UdpBound {
             local_addr: local.ip(),
@@ -461,31 +475,37 @@ impl TcpipOwners {
         if self.verified()
             && let Some(at) = filetime_instant(timestamp)
         {
-            self.udp
-                .load()
-                .unbound(at, udp_claim(local, 0, endpoint, 0), Instant::now());
+            self.endpoints.load().unbound(
+                at,
+                endpoint_claim(Protocol::Udp, local, 0, Some(endpoint), 0),
+                Instant::now(),
+            );
         }
     }
 }
 
-/// The claim of the UDP socket bound to `local`, whose endpoint object is at `endpoint`,
-/// by the process `pid` with start key `start_key` (zero for a close, which names none).
-/// On IP and port only, as kernel ETW keys them.
-fn udp_claim(local: SocketAddr, pid: u32, endpoint: u64, start_key: u64) -> SocketClaim {
+/// TCPIP gives UDP binds and closes an endpoint cookie, TCP connects none.
+fn endpoint_claim(
+    protocol: Protocol,
+    local: SocketAddr,
+    pid: u32,
+    cookie: Option<u64>,
+    start_key: u64,
+) -> SocketClaim {
     SocketClaim {
-        protocol: Protocol::Udp,
+        protocol,
         endpoint: LocalEndpoint {
             address: local.ip(),
             port: local.port(),
         },
         pid,
-        cookie: Some(endpoint),
+        cookie,
         start_key,
     }
 }
 
 /// Where the TCPIP callback puts the owners it reads, while the self-test of the session's
-/// latest start has passed: the UDP binds in [`TcpipOwners`], and the owners of TCP
+/// latest start has passed: the client endpoints in [`TcpipOwners`], and the owners of TCP
 /// connections in the flow owner cache the kernel session reads and, as each flow's start
 /// key, in the collector.
 #[derive(Debug)]
@@ -510,8 +530,21 @@ impl OwnerFeed {
             return;
         }
         let (local, remote) = match owner.action {
-            SocketAction::Connected { local, remote }
-            | SocketAction::Accepted { local, remote } => (local, remote),
+            SocketAction::Connected { local, remote } => {
+                // Record the caller, never the listener on the other end of a
+                // loopback connection. Keep even a late connect that the flow
+                // cache below will discard: it can answer an earlier query.
+                if let Some(at) = filetime_instant(timestamp) {
+                    let claim =
+                        endpoint_claim(Protocol::Tcp, local, owner.pid, None, owner.start_key);
+                    self.owners
+                        .endpoints
+                        .load()
+                        .bound(at, claim, Instant::now());
+                }
+                (local, remote)
+            }
+            SocketAction::Accepted { local, remote } => (local, remote),
             SocketAction::UdpBound { local } => {
                 self.owners.udp_bound(owner, local, timestamp, sink);
                 return;
@@ -749,14 +782,20 @@ impl<T: SideSession> TcpipSource<T> {
         self.retry.failed(now);
     }
 
-    /// Reports what the session lost, while it runs. A loss may have taken UDP closes, so
-    /// the UDP owners are forgotten rather than left to name closed sockets.
+    /// A lost UDP close or TCP connect could leave an obsolete owner.
     pub(super) fn report_losses(&mut self, sink: &EventSink) {
         if let Some(trace) = self.trace.as_mut()
             && trace.report_losses(sink)
         {
-            self.readers.feed.owners.forget_udp();
+            self.readers.feed.owners.reset_endpoints();
         }
+    }
+}
+
+impl<T> Drop for TcpipSource<T> {
+    /// Withdraw both protocols when the session stops.
+    fn drop(&mut self) {
+        self.readers.feed.owners.stop_reading();
     }
 }
 

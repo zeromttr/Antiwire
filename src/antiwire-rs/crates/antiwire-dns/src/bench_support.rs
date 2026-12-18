@@ -73,7 +73,7 @@ pub fn run() {
 
 /// The sample `permille` thousandths of the way through `sorted` (500 is the
 /// median, 1000 the maximum), or `None` when there are no samples.
-fn percentile(sorted: &[Duration], permille: usize) -> Option<Duration> {
+pub(crate) fn percentile(sorted: &[Duration], permille: usize) -> Option<Duration> {
     sorted
         .get(sorted.len().saturating_sub(1) * permille / 1_000)
         .copied()

@@ -1,11 +1,18 @@
 //! Maps a query's client socket to its owning process id.
 //!
-//! A lookup on the reply path runs while the client is still waiting for its
-//! answer, so its socket is still bound and the live socket table can name the
-//! owner. A scan of that table is due at most once per refresh interval, and
-//! any other lookup goes to a worker. The scan itself runs off the UDP receive
-//! loop, before the reply it holds back is sent, so it stalls no other query:
-//! each caller says where a scan may run ([`Scans`]).
+//! Where an event source records the owners of the query's protocol, the
+//! record answers ([`ReplyPathSource`]): off the reply path, after it has had
+//! time to catch up with the query. On Windows the reply path also reads it
+//! once, without waiting, for a provisional owner, and asks for the events it
+//! is missing; it never scans the socket table there.
+//!
+//! Without such a source, a lookup on the reply path runs while the client is
+//! still waiting for its answer, so its socket is still bound and the live
+//! socket table can name the owner. A scan of that table is due at most once
+//! per refresh interval, and any other lookup goes to a worker. The scan
+//! itself runs off the UDP receive loop, before the reply it holds back is
+//! sent, so it stalls no other query: each caller says where a scan may run
+//! ([`Scans`]).
 
 use crate::block::DnsQueryContext;
 use crate::listener::Transport;
@@ -242,6 +249,12 @@ pub(crate) enum PendingOwner {
     /// Resolved from the socket table off the receive loop, before the
     /// response was sent, as `Resolved` is; finishing it waits for it.
     Promised(PromisedOwner, DnsQueryContext),
+    /// Named by the event source's record as it stood on the reply path,
+    /// before the source caught up with the query: a close of that socket and
+    /// the bind of the endpoint's next one may still have been on their way.
+    /// Finishing it reads the record again once it has caught up, as
+    /// `Deferred` does, and that answer stands.
+    Provisional(u32, DnsQueryContext),
     /// Resolved later from the owner an event source recorded, which outlives
     /// the socket (see [`deferred_query_owner`]), or from a socket-table scan
     /// the reply path could not run itself.
@@ -250,18 +263,43 @@ pub(crate) enum PendingOwner {
 
 impl PendingOwner {
     /// Takes what the reply path can learn of `client`'s owner while the
-    /// client still waits for its response. With recorded owners there is
-    /// nothing to take now. A scan that is not due yet is left for later,
-    /// racing the client's close, rather than stall every other query.
+    /// client still waits for its response, from where [`ReplyPathSource`]
+    /// says, never blocking on an event source. A scan that is not due yet is
+    /// left for later, racing the client's close, rather than stall every other
+    /// query; the recorded owners, where there are any, answer it then.
     pub(crate) fn of(client: QueryClient<'_>, purpose: Purpose) -> Self {
         let context = client.context;
-        if recorded_owners_available() {
-            return Self::Deferred(context);
+        match reply_path_source(netmetrics::endpoint_owner::available()) {
+            ReplyPathSource::Recorded => Self::Deferred(context),
+            ReplyPathSource::RecordFirst => {
+                Self::record_first(context, netmetrics::endpoint_owner::recorded_owner_at)
+            }
+            ReplyPathSource::Table => match reply_path_query_owner(client, purpose) {
+                ReplyPathOwner::Known(owner) => Self::Resolved(owner),
+                ReplyPathOwner::Promised(owner) => Self::Promised(owner, context),
+                ReplyPathOwner::Busy => Self::Deferred(context),
+            },
         }
-        match reply_path_query_owner(client, purpose) {
-            ReplyPathOwner::Known(owner) => Self::Resolved(owner),
-            ReplyPathOwner::Promised(owner) => Self::Promised(owner, context),
-            ReplyPathOwner::Busy => Self::Deferred(context),
+    }
+
+    /// What the record, read through `now` without waiting, says of
+    /// `context`'s client: a provisional owner, or nothing yet. Reading it asks
+    /// the source for the events it is missing, so the lookup that finishes
+    /// this off the reply path finds them sooner.
+    fn record_first(
+        context: DnsQueryContext,
+        now: impl FnOnce(
+            netmetrics::Protocol,
+            netmetrics::LocalEndpoint,
+            std::time::Instant,
+        ) -> netmetrics::endpoint_owner::EndpointOwner,
+    ) -> Self {
+        let (protocol, endpoint) = client_endpoint(&context);
+        match now(protocol, endpoint, context.received_at) {
+            netmetrics::endpoint_owner::EndpointOwner::Resolved(pid) => {
+                Self::Provisional(pid, context)
+            }
+            _ => Self::Deferred(context),
         }
     }
 
@@ -273,8 +311,43 @@ impl PendingOwner {
             Self::Promised(owner, context) => owner
                 .wait(&context)
                 .unwrap_or_else(|| deferred_query_owner(&context, purpose)),
+            Self::Provisional(pid, context) => {
+                let owner = deferred_query_owner(&context, purpose);
+                STATS.count_provisional(pid, owner);
+                owner
+            }
             Self::Deferred(context) => deferred_query_owner(&context, purpose),
         }
+    }
+}
+
+/// Where the reply path looks for the owner of a query's client.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplyPathSource {
+    /// Nowhere: an event source records the owners of the query's protocol,
+    /// and proves within about a millisecond that it has caught up with the
+    /// query (Linux, macOS), so the whole lookup runs off the reply path.
+    Recorded,
+    /// The record as it stands, without waiting (Windows). TCPIP events
+    /// arrive out of order, on the session's timer, so the record cannot prove
+    /// it caught up: its owner is provisional, and a miss is no answer.
+    /// Reading it asks for the events it is missing, and the lookup off the
+    /// reply path waits for them ([`RECORDED_OWNER_TIMEOUT`]). The socket table
+    /// is not scanned here: that is left to the record's misses, off the reply
+    /// path ([`deferred_query_owner`]).
+    RecordFirst,
+    /// The socket table when no native reader is available.
+    Table,
+}
+
+/// All native readers cover both TCP and UDP.
+fn reply_path_source(available: bool) -> ReplyPathSource {
+    if !available {
+        ReplyPathSource::Table
+    } else if cfg!(windows) {
+        ReplyPathSource::RecordFirst
+    } else {
+        ReplyPathSource::Recorded
     }
 }
 
@@ -427,15 +500,19 @@ fn scan_here(
 }
 
 /// How long after a query arrived deferred attribution waits for the event
-/// source to catch up with it. It normally has within a millisecond; this
-/// bounds a stalled one.
-pub(crate) const RECORDED_OWNER_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Whether an event source records client owners, so attribution can be
-/// finished off the reply path with [`deferred_query_owner`].
-pub(crate) fn recorded_owners_available() -> bool {
-    netmetrics::endpoint_owner::available()
-}
+/// source to catch up with it. On Linux and macOS it normally has within a
+/// millisecond, and this bounds a stalled one. On Windows the source cannot
+/// prove it caught up, and delivers connects and binds on a timer: the reply path
+/// asks for them to be flushed, and the lookup waits this long before it
+/// trusts the record, a provisional owner included. In elevated runs a flushed
+/// bind was recorded within 1.06 s of its query; this leaves a little more,
+/// and stays inside the query deadline, so a miss can still go on to the
+/// socket table.
+pub(crate) const RECORDED_OWNER_TIMEOUT: std::time::Duration = if cfg!(windows) {
+    std::time::Duration::from_millis(1_250)
+} else {
+    std::time::Duration::from_millis(50)
+};
 
 /// Owner of the socket `context`'s query came from, as the event source
 /// recorded it for the client endpoint when the query arrived.
@@ -448,11 +525,13 @@ pub(crate) fn recorded_owners_available() -> bool {
 /// [`RECORDED_OWNER_TIMEOUT`] after the query arrived at the latest, plus that
 /// lookup; call it off the reply path.
 ///
-/// A job that waited in a backlog past the query deadline skips the table
-/// fallback: the client has given up by then and its port may belong to
-/// another process, so the table would name the wrong owner.
+/// The table fallback is skipped where it would name another socket than the
+/// client's: for a job that waited in a backlog past the query deadline, when
+/// the client has given up and its port may belong to another process; and
+/// when the record names an owner of the endpoint now that it did not name
+/// for the query, a socket bound there since.
 pub(crate) fn deferred_query_owner(context: &DnsQueryContext, purpose: Purpose) -> Ownership {
-    deferred_query_owner_from(context, purpose, recorded_owner)
+    deferred_query_owner_from(context, purpose, netmetrics::endpoint_owner::owner_at)
 }
 
 /// [`deferred_query_owner`], reading recorded owners from `recorded`, which
@@ -460,7 +539,7 @@ pub(crate) fn deferred_query_owner(context: &DnsQueryContext, purpose: Purpose) 
 fn deferred_query_owner_from(
     context: &DnsQueryContext,
     purpose: Purpose,
-    recorded: impl FnOnce(
+    recorded: impl Fn(
         netmetrics::Protocol,
         netmetrics::LocalEndpoint,
         std::time::Instant,
@@ -472,12 +551,23 @@ fn deferred_query_owner_from(
     // worker runs lookups one after another, so a fresh wait each would let a
     // stalled source hold every queued lookup up by the whole timeout again.
     let wait = RECORDED_OWNER_TIMEOUT.saturating_sub(context.received_at.elapsed());
-    let recorded = recorded(protocol, endpoint, context.received_at, wait);
-    STATS.count_recorded(recorded, endpoint.address.is_loopback());
+    let at_query = recorded(protocol, endpoint, context.received_at, wait);
+    STATS.count_recorded(at_query, endpoint.address.is_loopback());
     // Off the reply path, so the fallback can wait for a scan in progress.
-    let owner = prefer_recorded(recorded, || {
+    let owner = prefer_recorded(at_query, || {
         if port_may_be_reused(context.received_at) {
             STATS.table_skipped.fetch_add(1, Ordering::Relaxed);
+            return Ownership::NotFound;
+        }
+        // The record named no owner for the query; one it names now was bound
+        // since, and the table would name that socket for this query.
+        if let netmetrics::endpoint_owner::EndpointOwner::Resolved(_) = recorded(
+            protocol,
+            endpoint,
+            std::time::Instant::now(),
+            std::time::Duration::ZERO,
+        ) {
+            STATS.table_rebound.fetch_add(1, Ordering::Relaxed);
             return Ownership::NotFound;
         }
         let owner = table_query_owner(context, purpose);
@@ -507,6 +597,13 @@ struct AttributionStats {
     table_unresolved: AtomicU64,
     /// Fallbacks skipped because the query was already past its deadline.
     table_skipped: AtomicU64,
+    /// Fallbacks skipped because the record names a socket bound to the
+    /// endpoint after the query.
+    table_rebound: AtomicU64,
+    /// Provisional owners the record named again once it caught up.
+    provisional_confirmed: AtomicU64,
+    /// Provisional owners it then named differently, or not at all.
+    provisional_overturned: AtomicU64,
     last_log: parking_lot::Mutex<Option<std::time::Instant>>,
 }
 
@@ -522,6 +619,9 @@ static STATS: AttributionStats = AttributionStats {
     table_resolved: AtomicU64::new(0),
     table_unresolved: AtomicU64::new(0),
     table_skipped: AtomicU64::new(0),
+    table_rebound: AtomicU64::new(0),
+    provisional_confirmed: AtomicU64::new(0),
+    provisional_overturned: AtomicU64::new(0),
     last_log: parking_lot::Mutex::new(None),
 };
 
@@ -544,6 +644,16 @@ impl AttributionStats {
         }
     }
 
+    /// Counts whether `confirmed` names the provisional owner `pid` again.
+    fn count_provisional(&self, pid: u32, confirmed: Ownership) {
+        let counter = if confirmed == Ownership::Resolved(pid) {
+            &self.provisional_confirmed
+        } else {
+            &self.provisional_overturned
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn log_periodically(&self) {
         let now = std::time::Instant::now();
         {
@@ -564,6 +674,9 @@ impl AttributionStats {
             table_resolved = load(&self.table_resolved),
             table_unresolved = load(&self.table_unresolved),
             table_skipped = load(&self.table_skipped),
+            table_rebound = load(&self.table_rebound),
+            provisional_confirmed = load(&self.provisional_confirmed),
+            provisional_overturned = load(&self.provisional_overturned),
             shared_table_scans = shared_table_scans(),
             "dns client attribution totals"
         );
@@ -613,15 +726,6 @@ fn client_endpoint(context: &DnsQueryContext) -> (netmetrics::Protocol, netmetri
     let endpoint =
         netmetrics::dns_divert::original_endpoint(protocol, endpoint).unwrap_or(endpoint);
     (protocol, endpoint)
-}
-
-fn recorded_owner(
-    protocol: netmetrics::Protocol,
-    endpoint: netmetrics::LocalEndpoint,
-    received_at: std::time::Instant,
-    wait: std::time::Duration,
-) -> netmetrics::endpoint_owner::EndpointOwner {
-    netmetrics::endpoint_owner::owner_at(protocol, endpoint, received_at, wait)
 }
 
 #[cfg(all(windows, feature = "bench-internals"))]
@@ -763,6 +867,89 @@ mod refine_tests {
         assert!(
             drained < RECORDED_OWNER_TIMEOUT,
             "lookups past their wait must not wait again: {drained:?}"
+        );
+    }
+
+    #[test]
+    fn only_an_unavailable_reader_selects_the_table_on_the_reply_path() {
+        assert_eq!(reply_path_source(false), ReplyPathSource::Table);
+        let active = if cfg!(windows) {
+            ReplyPathSource::RecordFirst
+        } else {
+            ReplyPathSource::Recorded
+        };
+        assert_eq!(reply_path_source(true), active);
+    }
+
+    /// The record read on the reply path names a provisional owner, or leaves
+    /// the lookup to finish later; it never turns to the socket table.
+    #[test]
+    fn the_record_first_reply_path_never_scans() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("client socket");
+        let context = context_for(&socket, std::time::Instant::now());
+        assert!(matches!(
+            PendingOwner::record_first(context, |_, _, _| EndpointOwner::Resolved(7)),
+            PendingOwner::Provisional(7, _)
+        ));
+        for miss in [
+            EndpointOwner::Behind,
+            EndpointOwner::NotFound,
+            EndpointOwner::Untrusted,
+            EndpointOwner::Unavailable,
+        ] {
+            assert!(matches!(
+                PendingOwner::record_first(context, |_, _, _| miss),
+                PendingOwner::Deferred(_)
+            ));
+        }
+    }
+
+    /// A provisional owner is not the answer: the record read once it caught
+    /// up is, as when the provisional owner's socket had closed and the port
+    /// gone to another process before the query, both delivered late.
+    #[test]
+    fn the_record_once_caught_up_overrules_a_provisional_owner() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("client socket");
+        let context = context_for(&socket, std::time::Instant::now());
+        let caught_up = |_, _, _, _| EndpointOwner::Resolved(8);
+        assert_eq!(
+            deferred_query_owner_from(&context, Purpose::BlockedQuery, caught_up),
+            Ownership::Resolved(8)
+        );
+    }
+
+    /// The regression this guards: a lookup the record could not answer went
+    /// on to the socket table, which names whoever holds the port when it is
+    /// scanned. The record knows a socket bound there since the query, so the
+    /// table is not asked; a socket it never saw bound, such as one opened
+    /// before the source started, still is.
+    #[test]
+    fn a_socket_the_record_saw_bound_after_the_query_keeps_the_table_out() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").expect("client socket");
+        let received_at = std::time::Instant::now();
+        let context = context_for(&socket, received_at);
+        let rebound = |_: netmetrics::Protocol,
+                       _: netmetrics::LocalEndpoint,
+                       at: std::time::Instant,
+                       _: std::time::Duration| {
+            if at > received_at {
+                EndpointOwner::Resolved(9)
+            } else {
+                EndpointOwner::Behind
+            }
+        };
+        // The client's socket is open, so the table would name this process.
+        assert_eq!(
+            deferred_query_owner_from(&context, Purpose::BlockedQuery, rebound),
+            Ownership::NotFound,
+            "the table was not asked"
+        );
+
+        let never_bound = |_, _, _, _| EndpointOwner::Behind;
+        assert_eq!(
+            deferred_query_owner_from(&context, Purpose::BlockedQuery, never_bound),
+            Ownership::Resolved(std::process::id()),
+            "a socket the record never saw is the table's to name"
         );
     }
 
@@ -950,3 +1137,8 @@ mod reply_path_tests {
         assert_eq!(scans.load(Ordering::Relaxed), 2);
     }
 }
+
+/// Elevated measurement of client attribution, from the socket tables alone and with
+/// recorded owners.
+#[cfg(all(test, windows, feature = "bench-internals"))]
+mod live_attribution;

@@ -19,7 +19,7 @@ use crate::response_cache::ServedAnswer;
 /// take a socket-table scan. A full queue is a backlog worth shedding, not one
 /// worth waiting out; hints that still run late skip the scan (see
 /// `port_mapper::deferred_query_owner`).
-const HINT_QUEUE_CAPACITY: usize = 1_024;
+pub(crate) const HINT_QUEUE_CAPACITY: usize = 1_024;
 
 /// A served answer, recorded under its client's owner once that is found.
 pub(super) struct HintJob {

@@ -64,7 +64,7 @@ pub(super) fn run() {
     runtime.block_on(async {
         println!(
             "attribution: recorded owners available={}",
-            crate::port_mapper::recorded_owners_available()
+            netmetrics::endpoint_owner::available()
         );
         for (label, sink, client) in [
             ("cache_hit no_sink", false, Client::FreshSocket),

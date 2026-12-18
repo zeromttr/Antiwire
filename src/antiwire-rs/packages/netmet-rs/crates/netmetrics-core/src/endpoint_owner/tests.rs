@@ -972,3 +972,106 @@ fn a_close_delivered_before_its_bind_ends_it() {
         "the close is forgotten"
     );
 }
+
+/// A lookup that has to wait for the reader asks the source once to deliver what it has
+/// logged; one the record already answers asks nothing.
+#[test]
+fn a_waiting_lookup_hurries_the_source_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let feed = EndpointOwnerFeed::default().with_hurry(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let arrived = Instant::now();
+    let deadline = Instant::now() + Duration::from_millis(20);
+    assert_eq!(
+        feed.owner_at(Protocol::Udp, endpoint(50_041), arrived, deadline),
+        EndpointOwner::Behind
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "once, however long it waited"
+    );
+
+    feed.received(Instant::now(), None, Instant::now());
+    assert_eq!(
+        feed.owner_at(
+            Protocol::Udp,
+            endpoint(50_041),
+            arrived,
+            Instant::now() + Duration::from_secs(5)
+        ),
+        EndpointOwner::NotFound
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        1,
+        "a caught-up feed asks nothing"
+    );
+}
+
+/// After the source lost events, an owner it recorded may have closed or been replaced
+/// unseen: forgetting leaves nothing to name, and the feed records afresh.
+#[test]
+fn a_forgotten_feed_names_no_owner_it_recorded_before() {
+    let base = Instant::now();
+    let feed = EndpointOwnerFeed::default();
+    feed.bound(ms(base, 10), claim(50_042, 7, Some(1)), base);
+    let at = |offset| feed.recorded_owner_at(Protocol::Udp, endpoint(50_042), ms(base, offset));
+    assert_eq!(at(20), Some((7, 0)));
+    feed.forget();
+    assert_eq!(at(20), None);
+    feed.bound(ms(base, 30), claim(50_042, 8, Some(2)), base);
+    assert_eq!(at(40), Some((8, 0)));
+}
+
+/// The reply path reads the record without waiting: a bind already recorded names its
+/// owner at once, though only provisionally, since the reader has not caught up; a miss
+/// is `Behind`, not `NotFound`. Either asks the source to deliver what it logged, so the
+/// lookup that waits later finds it sooner; a caught-up record asks nothing.
+#[test]
+fn a_lookup_without_waiting_answers_at_once_and_hurries_a_reader_behind() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&asked);
+    let feed = Arc::new(EndpointOwnerFeed::default().with_hurry(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    }));
+    let arrived = Instant::now();
+    feed.bound(
+        arrived.checked_sub(Duration::from_millis(5)).unwrap(),
+        claim(50_043, 7, Some(1)),
+        arrived,
+    );
+    publish(&feed);
+    let started = Instant::now();
+    assert_eq!(
+        recorded_endpoint_owner_at(Protocol::Udp, endpoint(50_043), arrived),
+        EndpointOwner::Resolved(7)
+    );
+    assert_eq!(
+        recorded_endpoint_owner_at(Protocol::Udp, endpoint(50_044), arrived),
+        EndpointOwner::Behind
+    );
+    assert!(started.elapsed() < Duration::from_millis(500), "it waited");
+    assert_eq!(asked.load(Ordering::SeqCst), 2, "each asked for a delivery");
+
+    feed.received(Instant::now(), None, Instant::now());
+    assert_eq!(
+        recorded_endpoint_owner_at(Protocol::Udp, endpoint(50_044), arrived),
+        EndpointOwner::NotFound
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "a caught-up record asks nothing"
+    );
+    withdraw(&feed);
+    assert_eq!(
+        recorded_endpoint_owner_at(Protocol::Udp, endpoint(50_043), arrived),
+        EndpointOwner::Unavailable
+    );
+}

@@ -89,16 +89,29 @@ The library chooses no directory of its own. The official DLL and signed driver 
 
 The package is downloaded by the first `dns_divert::start` that finds none in that directory, and a start whose download fails returns the error: nothing tries again until the next start.
 
-Historical endpoint ownership uses one shared bounded tracker and lookup API. Windows
-supplies it nothing, so ownership reports `Unavailable` there. Linux supplies eBPF owner
+Historical endpoint ownership uses one bounded tracker for both TCP and UDP.
+`endpoint_owner::available()` checks whether a native reader is running.
+`endpoint_owner::recorded_owner_at` returns a provisional result immediately and
+requests delivery when the reader is behind. `endpoint_owner::owner_at` waits up to
+the caller's timeout for the reader to catch up. Both report `Unavailable` without a reader.
+
+Windows publishes UDP binds and closes and outgoing TCP connects after the TCPIP
+self-test passes. TCP accepts still identify the server in the flow cache. The
+TCP endpoint history records the client side only. Each connect starts a new claim
+on the local endpoint, even when delivered before an earlier connect. TCP claims
+are superseded by the next connect or expire from history. They do not prove
+that a connection is still open. TCPIP buffers can arrive out of order, so the
+reader requests a flush and waits out the timeout before returning the best
+record it has, or `Behind` on a miss. Lost events reset both protocols, and
+stopping the session withdraws the feed. Linux supplies eBPF owner
 records from the connect, accept and send entry probes (plus byte records as extra
 history), and macOS supplies PKTAP packet PIDs. Linux needs an object that emits owner
 records and both send probes attached; otherwise ownership reports `Unavailable`. Events without a PID
 never replace a known owner. Native event timestamps
 preserve ownership across delayed delivery and port reuse. History retains up to
 four owner changes per endpoint, for 120 seconds since its last event or lookup,
-with an 8,192-endpoint bound. Repeated observations of one owner do not consume
-history slots. Lookup never backdates a socket-table snapshot. On Linux a TCP
+with an 8,192-endpoint bound. Repeated I/O on one socket does not consume
+extra slots. Each Windows connect or bind gets its own slot. Lookup never backdates a socket-table snapshot. On Linux a TCP
 endpoint's history begins when it connects or is accepted and a UDP endpoint's at its
 first send, and ends when that socket closes. A close ends only its own socket's
 claim, found by its cookie or, without one, by its owner, since the kernel frees a port
@@ -109,8 +122,8 @@ its cookie names, does not reopen its claim. After
 the newest claim ends, a lookup finds no owner until the next one is recorded, even
 when another socket shares the port. A Linux lookup
 waits until the eBPF ring holds nothing the reader has not taken, however slow the reader
-is to wake; Windows and macOS take a reader idle for 1 ms after the query as caught up. On macOS
-it begins at the first packet, which for TCP is the SYN. Traffic
+is to wake; macOS treats a reader idle for 1 ms after the query as caught up.
+On macOS history begins at the first packet, which for TCP is the SYN. Traffic
 not observed by the source cannot establish an owner. Snapshot-only modes return
 `Unavailable`.
 

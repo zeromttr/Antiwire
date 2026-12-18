@@ -466,6 +466,16 @@ fn idle_proof(since: Instant, received_at: Instant, asks_buffer: bool) -> Option
 /// Asks whether the native buffer holds events its reader has not taken yet.
 struct Backlog(Box<dyn Fn() -> bool + Send + Sync>);
 
+/// Asks the native source to deliver what it has logged now, rather than when its own
+/// buffering would.
+struct Hurry(Box<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for Hurry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Hurry")
+    }
+}
+
 impl Backlog {
     fn unread(&self) -> bool {
         (self.0)()
@@ -484,9 +494,28 @@ pub struct EndpointOwnerFeed {
     state: Mutex<FeedState>,
     progressed: Condvar,
     backlog: Option<Backlog>,
+    hurry: Option<Hurry>,
 }
 
 impl EndpointOwnerFeed {
+    /// Lets a lookup that has to wait for the reader ask the native source, through
+    /// `deliver`, to deliver what it has logged now: once per such lookup, so `deliver`
+    /// must be cheap and coalesce requests itself.
+    #[must_use]
+    pub fn with_hurry(self, deliver: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            hurry: Some(Hurry(Box::new(deliver))),
+            ..self
+        }
+    }
+
+    /// Forgets every owner recorded, after the native source lost events that could have
+    /// ended or replaced them. A lookup waiting meanwhile answers from what is recorded
+    /// after this.
+    pub fn forget(&self) {
+        self.lock().owners = Owners::default();
+    }
+
     /// Lets lookups ask the native buffer whether it holds events the reader
     /// has not taken: `unread` returns true when it does, or cannot tell.
     #[must_use]
@@ -616,12 +645,28 @@ impl EndpointOwnerFeed {
         deadline: Instant,
     ) -> EndpointOwner {
         let (caught_up, owner) = self.lookup(protocol, endpoint, received_at, deadline);
-        match owner.map(|(pid, _)| pid) {
-            Some(UNKNOWN_OWNER) => EndpointOwner::Untrusted,
-            Some(pid) => EndpointOwner::Resolved(pid),
-            None if caught_up => EndpointOwner::NotFound,
-            None => EndpointOwner::Behind,
+        reported(caught_up, owner)
+    }
+
+    /// Owner of `endpoint` when a query arrived at `received_at`, from what is recorded now,
+    /// without waiting for the listener. When the listener has not caught up with
+    /// `received_at`, it asks the native source to deliver what it has logged (see
+    /// [`Self::with_hurry`]), so a lookup that waits for it later finds it sooner.
+    ///
+    /// Until the listener has caught up, an owner named here is provisional: a close of its
+    /// socket, and the bind of the endpoint's next one, both before `received_at`, may not
+    /// have been delivered yet.
+    pub fn owner_now(
+        &self,
+        protocol: Protocol,
+        endpoint: LocalEndpoint,
+        received_at: Instant,
+    ) -> EndpointOwner {
+        let (caught_up, owner) = self.lookup(protocol, endpoint, received_at, Instant::now());
+        if !caught_up && let Some(hurry) = &self.hurry {
+            (hurry.0)();
         }
+        reported(caught_up, owner)
     }
 
     /// The owner of `endpoint` at `at` as far as what is recorded now tells, without waiting
@@ -650,6 +695,7 @@ impl EndpointOwnerFeed {
     ) -> (bool, Option<ClaimOwner>) {
         let key = EndpointKey::new(protocol, endpoint);
         let mut state = self.lock();
+        let mut hurried = false;
         loop {
             let now = Instant::now();
             let backlog = self.backlog.as_ref();
@@ -657,6 +703,10 @@ impl EndpointOwnerFeed {
             if caught_up || now >= deadline {
                 let owner = state.owners.owner_at(key, received_at, now);
                 return (caught_up, owner);
+            }
+            if let Some(hurry) = self.hurry.as_ref().filter(|_| !hurried) {
+                hurried = true;
+                (hurry.0)();
             }
             // Wake for the next event, or when an idle receive becomes proof. A
             // buffer with events unread waits for the reader to take them.
@@ -676,6 +726,17 @@ impl EndpointOwnerFeed {
 
     fn lock(&self) -> MutexGuard<'_, FeedState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a lookup reports of `owner`, recorded by a listener that has `caught_up` with the
+/// query or not.
+fn reported(caught_up: bool, owner: Option<ClaimOwner>) -> EndpointOwner {
+    match owner.map(|(pid, _)| pid) {
+        Some(UNKNOWN_OWNER) => EndpointOwner::Untrusted,
+        Some(pid) => EndpointOwner::Resolved(pid),
+        None if caught_up => EndpointOwner::NotFound,
+        None => EndpointOwner::Behind,
     }
 }
 
@@ -727,4 +788,22 @@ pub fn endpoint_owner_at(
         .checked_add(timeout)
         .unwrap_or_else(Instant::now);
     feed.owner_at(protocol, endpoint, received_at, deadline)
+}
+
+/// Owner of the local `endpoint` when a query arrived at `received_at`, as the running
+/// reader has recorded it so far, without waiting for it: cheap enough for a
+/// latency-sensitive path. See [`EndpointOwnerFeed::owner_now`]: a [`EndpointOwner::Resolved`]
+/// owner is provisional until the reader has caught up, which [`endpoint_owner_at`] waits
+/// for, and [`EndpointOwner::Behind`] means the reader may still record one. Returns
+/// [`EndpointOwner::Unavailable`] as [`endpoint_owner_at`] does.
+#[must_use]
+pub fn recorded_endpoint_owner_at(
+    protocol: Protocol,
+    endpoint: LocalEndpoint,
+    received_at: Instant,
+) -> EndpointOwner {
+    let Some(feed) = active().clone() else {
+        return EndpointOwner::Unavailable;
+    };
+    feed.owner_now(protocol, endpoint, received_at)
 }
