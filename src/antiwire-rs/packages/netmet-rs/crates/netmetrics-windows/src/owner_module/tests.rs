@@ -375,6 +375,28 @@ impl Repoll<(IpAddr, u16), UdpBind> for UdpOwnerSnapshot {
     }
 }
 
+impl UdpOwnerSnapshot {
+    /// The snapshot of a table read through `valid_through` that lists `sockets`, each a PID
+    /// and a creation time, on the local end of `key`.
+    pub(crate) fn listing(key: FlowKey, sockets: &[(u32, i64)], valid_through: i64) -> Self {
+        let mut live = HashMap::new();
+        for &(pid, created) in sockets {
+            insert_udp_bind(
+                &mut live,
+                OwnedUdpEndpoint {
+                    local_addr: key.local_addr,
+                    local_port: key.local_port,
+                    pid,
+                    created,
+                },
+            );
+        }
+        let mut snapshot = Self::default();
+        snapshot.repoll(&live, valid_through, Duration::ZERO);
+        snapshot
+    }
+}
+
 /// A snapshot with no sockets whose observation reaches `valid_until`.
 fn listening_until(valid_until: i64) -> TcpOwnerSnapshot {
     let mut snapshot = TcpOwnerSnapshot::default();
@@ -1058,6 +1080,35 @@ fn udp_validity_is_bounded_and_closed_generations_stay_strict() {
     }
 }
 
+/// Several sockets of one process on a bind name it, though none of their cookies: neither
+/// while they are listed nor once they are gone.
+#[test]
+fn sockets_of_one_process_on_a_bind_name_it_without_a_cookie() {
+    let mut map = HashMap::new();
+    for created in [12, 10, 11] {
+        insert_udp_bind(&mut map, udp_endpoint(1, created));
+    }
+    let bind = udp_endpoint(1, 10);
+    assert_eq!(map.get(&bind.key()), Some(&UdpBind::OneProcess(bind)));
+    let mut snapshot = UdpOwnerSnapshot::default();
+    snapshot.repoll(&map, 200, Duration::ZERO);
+    let at = |snapshot: &UdpOwnerSnapshot, time| {
+        assert!(!snapshot.is_shared(bind.local_addr, bind.local_port, time));
+        snapshot
+            .lookup(bind.local_addr, bind.local_port, time)
+            .map(|owner| (owner.pid, owner.created))
+    };
+    assert_eq!([at(&snapshot, 9), at(&snapshot, 150)], [None, Some((1, 0))]);
+    snapshot.repoll(&HashMap::new(), 300, Duration::ZERO);
+    assert_eq!(
+        [at(&snapshot, 250), at(&snapshot, 301)],
+        [Some((1, 0)), None]
+    );
+
+    insert_udp_bind(&mut map, udp_endpoint(2, 13));
+    assert_eq!(map.get(&bind.key()), Some(&UdpBind::Ambiguous));
+}
+
 #[test]
 fn identical_udp_rows_stay_unique() {
     let mut map = HashMap::new();
@@ -1242,7 +1293,7 @@ fn at_the_closed_owner_bound_the_ones_whose_grace_ends_first_are_dropped() {
     udp.repoll_at(&HashMap::from(live), 200, t0, Duration::ZERO);
     for port in 1..=bound {
         let closed = Closed {
-            owner: on(port),
+            owner: UdpBind::Unique(on(port)),
             valid_through: 200,
             keep_until: keep_until(port),
         };

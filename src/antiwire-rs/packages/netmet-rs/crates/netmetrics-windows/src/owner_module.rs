@@ -294,24 +294,51 @@ impl OwnedUdpEndpoint {
     }
 }
 
+/// The sockets the table lists on one local bind.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UdpBind {
+    /// One socket.
     Unique(OwnedUdpEndpoint),
+    /// Several sockets of one process, as the one created first: it names their process,
+    /// but not which of them a datagram is.
+    OneProcess(OwnedUdpEndpoint),
+    /// Sockets of several processes (`SO_REUSEADDR`).
     Ambiguous,
 }
 
-impl Owner for UdpBind {
-    type Gone = OwnedUdpEndpoint;
-
-    fn gone(self) -> Option<OwnedUdpEndpoint> {
+impl UdpBind {
+    /// These sockets and `other`.
+    fn and(self, other: OwnedUdpEndpoint) -> Self {
         match self {
-            Self::Unique(endpoint) => Some(endpoint),
-            Self::Ambiguous => None,
+            Self::Unique(endpoint) if endpoint == other => self,
+            Self::Unique(endpoint) | Self::OneProcess(endpoint) if endpoint.pid == other.pid => {
+                Self::OneProcess(OwnedUdpEndpoint {
+                    created: endpoint.created.min(other.created),
+                    ..endpoint
+                })
+            }
+            _ => Self::Ambiguous,
         }
     }
 
-    fn still(self, gone: OwnedUdpEndpoint) -> bool {
-        self == Self::Unique(gone)
+    /// The process's first socket, unless several processes share the bind.
+    fn endpoint(self) -> Option<OwnedUdpEndpoint> {
+        match self {
+            Self::Unique(endpoint) | Self::OneProcess(endpoint) => Some(endpoint),
+            Self::Ambiguous => None,
+        }
+    }
+}
+
+impl Owner for UdpBind {
+    type Gone = Self;
+
+    fn gone(self) -> Option<Self> {
+        self.endpoint().map(|_| self)
+    }
+
+    fn still(self, gone: Self) -> bool {
+        self == gone
     }
 }
 
@@ -322,17 +349,27 @@ pub(crate) struct UdpOwnerSnapshot {
 }
 
 impl UdpOwnerSnapshot {
+    /// The socket bound to `port` at `addr`, or at a wildcard that covers it, for an event
+    /// at `event_time`. When several of one process are, it names the process but has
+    /// `created == 0`, and must never contribute a cookie.
     pub(crate) fn lookup(
         &self,
         addr: IpAddr,
         port: u16,
         event_time: i64,
     ) -> Option<OwnedUdpEndpoint> {
-        self.bind(addr, port, event_time).and_then(UdpBind::gone)
+        match self.bind(addr, port, event_time)? {
+            UdpBind::Unique(endpoint) => Some(endpoint),
+            UdpBind::OneProcess(endpoint) => Some(OwnedUdpEndpoint {
+                created: 0,
+                ..endpoint
+            }),
+            UdpBind::Ambiguous => None,
+        }
     }
 
-    /// Whether several sockets were bound to `port` at `addr`, or at a wildcard that
-    /// covers it, so that [`Self::lookup`] names no one owner.
+    /// Whether sockets of several processes were bound to `port` at `addr`, or at a
+    /// wildcard that covers it, so that [`Self::lookup`] names no one owner.
     pub(crate) fn is_shared(&self, addr: IpAddr, port: u16, event_time: i64) -> bool {
         self.bind(addr, port, event_time) == Some(UdpBind::Ambiguous)
     }
@@ -350,18 +387,17 @@ impl UdpOwnerSnapshot {
     /// the search.
     fn lookup_bind(&self, addr: IpAddr, port: u16, event_time: i64) -> Option<UdpBind> {
         let binds = &self.binds;
-        match binds.live.get(&(addr, port)) {
-            Some(UdpBind::Unique(endpoint)) if binds.covers(endpoint.created, event_time) => {
-                Some(UdpBind::Unique(*endpoint))
-            }
-            Some(UdpBind::Ambiguous) => Some(UdpBind::Ambiguous),
-            Some(UdpBind::Unique(_)) | None => {
-                let closed = binds.closed.get(&(addr, port))?;
-                closed
-                    .covers(closed.owner.created, event_time)
-                    .then_some(UdpBind::Unique(closed.owner))
-            }
+        if let Some(live) = binds.live.get(&(addr, port))
+            && live
+                .endpoint()
+                .is_none_or(|endpoint| binds.covers(endpoint.created, event_time))
+        {
+            return Some(*live);
         }
+        let closed = binds.closed.get(&(addr, port))?;
+        closed
+            .covers(closed.owner.endpoint()?.created, event_time)
+            .then_some(closed.owner)
     }
 }
 
@@ -467,10 +503,6 @@ fn insert_tcp_listener(
 
 fn insert_udp_bind(map: &mut HashMap<(IpAddr, u16), UdpBind>, endpoint: OwnedUdpEndpoint) {
     map.entry(endpoint.key())
-        .and_modify(|existing| {
-            if *existing != UdpBind::Unique(endpoint) {
-                *existing = UdpBind::Ambiguous;
-            }
-        })
+        .and_modify(|existing| *existing = existing.and(endpoint))
         .or_insert(UdpBind::Unique(endpoint));
 }

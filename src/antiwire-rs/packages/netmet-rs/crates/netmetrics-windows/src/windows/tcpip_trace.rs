@@ -442,7 +442,7 @@ impl TcpipOwners {
 
     /// The process (its PID and start key) whose UDP socket was bound to `local` at
     /// `timestamp`, an ETW event's `FILETIME`, as far as TCPIP's events have told it, while
-    /// they are read.
+    /// they are read. The PID is zero when sockets of several processes were.
     pub(super) fn udp_owner_at(&self, local: LocalEndpoint, timestamp: i64) -> Option<(u32, u64)> {
         if !self.verified() {
             return None;

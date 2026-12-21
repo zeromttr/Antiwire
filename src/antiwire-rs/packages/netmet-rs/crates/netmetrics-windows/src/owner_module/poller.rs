@@ -271,7 +271,7 @@ impl CookiePoller {
             }
             let cookie = match previous {
                 UdpBind::Unique(endpoint) => Some(endpoint.cookie()),
-                UdpBind::Ambiguous => None,
+                UdpBind::OneProcess(_) | UdpBind::Ambiguous => None,
             };
             self.pending_udp_closes
                 .push(PendingUdpClose { key: *key, cookie });

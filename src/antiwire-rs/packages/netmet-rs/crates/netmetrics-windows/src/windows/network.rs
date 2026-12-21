@@ -292,7 +292,8 @@ pub(super) struct OwnerSources {
 
 impl OwnerSources {
     /// The process (its PID and start key) TCPIP saw bind the UDP socket of `key`'s flow, as
-    /// of an event at `timestamp` (its `FILETIME`); none for TCP.
+    /// of an event at `timestamp` (its `FILETIME`), with a PID of zero when sockets of
+    /// several processes shared its local port; none for TCP.
     fn bound(&self, key: &FlowKey, timestamp: i64) -> Option<(u32, u64)> {
         let local = LocalEndpoint {
             address: key.local_addr,
@@ -304,15 +305,17 @@ impl OwnerSources {
     }
 
     /// Counts why no source named an owner for the UDP datagram of `key`'s flow in an event
-    /// at `timestamp` (its `FILETIME`): several sockets shared its local port, or the
-    /// socket table listed none on it. TCP is not counted.
-    fn count_unowned(&self, key: &FlowKey, timestamp: i64) {
+    /// at `timestamp` (its `FILETIME`): several processes' sockets shared its local port, as
+    /// the socket table or `bound` ([`Self::bound`]) says, or the socket table listed none
+    /// on it. TCP is not counted.
+    fn count_unowned(&self, key: &FlowKey, timestamp: i64, bound: Option<(u32, u64)>) {
         let Some(owners) = self.udp.as_deref() else {
             return;
         };
-        let shared = owners
-            .load()
-            .is_shared(key.local_addr, key.local_port, timestamp);
+        let shared = bound.is_some()
+            || owners
+                .load()
+                .is_shared(key.local_addr, key.local_port, timestamp);
         AttributionCounters::count(if shared {
             &ATTRIBUTION.udp_unowned_shared_port
         } else {
@@ -338,12 +341,7 @@ impl OwnerSources {
                 let table = self
                     .udp
                     .as_deref()
-                    .and_then(|owners| {
-                        owners
-                            .load()
-                            .lookup(key.local_addr, key.local_port, timestamp)
-                    })
-                    .map(|owner| (owner.pid, Some(owner.cookie())));
+                    .and_then(|owners| udp_table_owner(&owners.load(), key, timestamp));
                 udp_owner(payload_pid, bound, table)
             }
         }
@@ -407,7 +405,7 @@ pub(super) fn decode_network_event(
     let attribution = connids.observe(parse_connid(&parser), &key, payload_pid, owner, now);
     let pid = attribution.pid;
     if pid == 0 {
-        owners.count_unowned(&key, raw_timestamp);
+        owners.count_unowned(&key, raw_timestamp, bound);
     }
     let unknown = fallback_cause(pid, owners.tcpip.verified());
 
@@ -511,9 +509,10 @@ pub(super) fn bound_start_key(bound: Option<(u32, u64)>, pid: u32) -> u64 {
 /// The owner of a UDP flow for an event that names `payload_pid` (zero for none): the
 /// socket table's, `table`, with its cookie, when it names the event's process; otherwise
 /// the process TCPIP saw bind the socket, `bound` (its PID and start key), or else `table`.
-/// The table's cookie is kept whenever the table names the owner. A bound process never
-/// overrides the event's own PID: a port shared by several sockets (`SO_REUSEADDR`) has
-/// one newest bind, but each event's PID is its own socket's.
+/// The table's cookie is kept whenever the table names the owner. Either names PID zero for
+/// a port that sockets of several processes share (`SO_REUSEADDR`). Any of them may then
+/// have moved the datagram, so only the event's own PID can tell whose it is, and there is
+/// no owner here.
 pub(super) fn udp_owner(
     payload_pid: u32,
     bound: Option<(u32, u64)>,
@@ -522,6 +521,9 @@ pub(super) fn udp_owner(
     if payload_pid != 0 && table.is_some_and(|(pid, _)| pid == payload_pid) {
         return table;
     }
+    if bound.is_some_and(|(pid, _)| pid == 0) || table.is_some_and(|(pid, _)| pid == 0) {
+        return None;
+    }
     let Some((pid, _)) = bound else {
         return table;
     };
@@ -529,6 +531,21 @@ pub(super) fn udp_owner(
         .filter(|&(owner, _)| owner == pid)
         .and_then(|(_, cookie)| cookie);
     Some((pid, cookie))
+}
+
+/// The owner `binds` lists for the UDP flow `key` in an event at `event_time`, with its
+/// socket's cookie when it has one socket there; a PID of zero when several processes share
+/// the port.
+pub(super) fn udp_table_owner(
+    binds: &UdpOwnerSnapshot,
+    key: &FlowKey,
+    event_time: i64,
+) -> Option<(u32, Option<netmetrics_core::SocketCookie>)> {
+    let (addr, port) = (key.local_addr, key.local_port);
+    match binds.lookup(addr, port, event_time) {
+        Some(owner) => Some((owner.pid, (owner.created > 0).then(|| owner.cookie()))),
+        None => binds.is_shared(addr, port, event_time).then_some((0, None)),
+    }
 }
 
 /// The socket table's owner of the TCP flow `key`, with its cookie.

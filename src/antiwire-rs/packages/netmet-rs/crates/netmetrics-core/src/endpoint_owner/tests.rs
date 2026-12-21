@@ -908,6 +908,76 @@ fn a_bind_is_its_own_socket_whatever_its_cookie() {
     assert_eq!(at(50_031, 35), Some((1111, 0)));
 }
 
+/// Sockets of two processes bound to one port (`SO_REUSEADDR`) share it, each until its own
+/// close: an address cannot tell whose a datagram was while both were open, and the close
+/// of the newer one leaves the port the older one's. Two sockets of one process name it.
+#[test]
+fn sockets_that_share_a_port_each_hold_it_until_their_own_close() {
+    let base = Instant::now();
+    let feed = EndpointOwnerFeed::default();
+    let at = |port, offset| feed.recorded_owner_at(Protocol::Udp, endpoint(port), ms(base, offset));
+    let shared = Some((UNKNOWN_OWNER, 0));
+
+    feed.bound(ms(base, 10), claim(50_060, 1111, Some(1)), base);
+    feed.bound(ms(base, 20), claim(50_060, 2222, Some(2)), base);
+    assert_eq!([at(50_060, 15), at(50_060, 25)], [Some((1111, 0)), shared]);
+    assert_eq!(
+        feed.owner_now(Protocol::Udp, endpoint(50_060), ms(base, 25)),
+        EndpointOwner::Untrusted
+    );
+    feed.unbound(ms(base, 30), claim(50_060, 0, Some(2)), base);
+    assert_eq!(at(50_060, 35), Some((1111, 0)));
+    feed.unbound(ms(base, 40), claim(50_060, 0, Some(1)), base);
+    assert_eq!([at(50_060, 25), at(50_060, 45)], [shared, None]);
+
+    feed.bound(ms(base, 10), claim(50_061, 1111, Some(1)), base);
+    feed.bound(ms(base, 20), claim(50_061, 1111, Some(2)), base);
+    assert_eq!(at(50_061, 25), Some((1111, 0)));
+    feed.unbound(ms(base, 30), claim(50_061, 0, Some(2)), base);
+    assert_eq!(at(50_061, 35), Some((1111, 0)));
+
+    // The first socket's close was lost, but its cookie names the second process's now.
+    feed.bound(ms(base, 10), claim(50_062, 1111, Some(1)), base);
+    feed.bound(ms(base, 20), claim(50_062, 2222, Some(1)), base);
+    assert_eq!(at(50_062, 25), Some((2222, 0)));
+}
+
+/// More sockets than an endpoint's history holds share a port: those that closed go first,
+/// then those of a process with a newer one, so the port stays every process's.
+#[test]
+fn a_crowded_port_forgets_a_process_only_when_it_must() {
+    let base = Instant::now();
+    let feed = EndpointOwnerFeed::default();
+    let at = |offset| feed.recorded_owner_at(Protocol::Udp, endpoint(50_063), ms(base, offset));
+    feed.bound(ms(base, 1), claim(50_063, 1111, Some(1)), base);
+    for socket in 2..10 {
+        feed.bound(ms(base, socket), claim(50_063, 2222, Some(socket)), base);
+    }
+    assert_eq!(at(20), Some((UNKNOWN_OWNER, 0)));
+    feed.unbound(ms(base, 30), claim(50_063, 0, Some(1)), base);
+    assert_eq!(at(35), Some((2222, 0)));
+    // The one that closed makes room for the next.
+    feed.bound(ms(base, 40), claim(50_063, 3333, Some(20)), base);
+    assert_eq!(at(45), Some((UNKNOWN_OWNER, 0)));
+}
+
+/// A shared port's history is not kept by lookups: a socket whose close was lost must age
+/// out, so the port's one live socket answers again.
+#[test]
+fn lookups_do_not_keep_a_shared_ports_owners() {
+    let base = Instant::now();
+    let mut owners = Owners::default();
+    owners.bind(key(50_064), ms(base, 10), None, (1111, Some(1), 0), base);
+    owners.bind(key(50_064), ms(base, 20), None, (2222, Some(2), 0), base);
+    let late = base + RETENTION / 2;
+    assert_eq!(
+        pid_at(&mut owners, key(50_064), late, late),
+        Some(UNKNOWN_OWNER)
+    );
+    let expired = base + RETENTION + Duration::from_secs(1);
+    assert_eq!(pid_at(&mut owners, key(50_064), expired, expired), None);
+}
+
 /// Two sockets bound in turn to one endpoint with one cookie, A from 10 ms to 20 ms and B
 /// from 30 ms to 40 ms, are each ended by their own close in whatever order the four events
 /// are delivered: a close is a socket's first after its bind, and a close recorded for a
@@ -1148,6 +1218,7 @@ fn queued_lookups_complete_on_progress_but_a_lost_batch_cannot_confirm() {
             start + Duration::from_secs(3),
         )
     });
+    feed.unbound(at, claim(port, 0, Some(1)), at);
     feed.bound(at, claim(port, 88, Some(2)), at);
     feed.received(at, None, at);
     assert_eq!(worker.join().unwrap(), EndpointOwner::Resolved(88));

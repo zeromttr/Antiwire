@@ -6,14 +6,14 @@ use super::network::prefer_flow_owner;
 use super::network::{
     CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, NetworkAttribution, NetworkClass,
     bound_start_key, classify_network_opcode, fallback_cause, tuple_is_reversed, udp_owner,
-    users_disagree,
+    udp_table_owner, users_disagree,
 };
 use super::session::{
     EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
     SessionLosses, etw_trace_properties, failed_start_may_own_session, session_losses,
 };
 use super::*;
-use crate::owner_module::OwnedSocket;
+use crate::owner_module::{OwnedSocket, UdpOwnerSnapshot};
 use ferrisetw::native::EvntraceNativeError;
 use ferrisetw::trace::{LoggingMode, TraceError};
 use netmetrics_core::{DnsCallerIdentity, FlowKey};
@@ -1141,6 +1141,36 @@ fn a_udp_flow_is_owned_by_the_process_tcpip_saw_bind_it() {
         udp_owner(42, Some((42, 3)), Some((7, cookie))),
         Some((42, None))
     );
+    // Several processes' sockets share the port, as either source says: neither names whose
+    // the datagram was, unless the event does.
+    assert_eq!(udp_owner(0, Some((42, 3)), Some((0, None))), None);
+    assert_eq!(udp_owner(0, Some((0, 0)), Some((7, cookie))), None);
+    assert_eq!(udp_owner(0, None, Some((0, None))), None);
+    assert_eq!(
+        udp_owner(7, Some((0, 0)), Some((7, cookie))),
+        Some((7, cookie))
+    );
+}
+
+/// The socket table names a UDP flow's owner with its socket's cookie, without one when the
+/// process has several sockets on the port, and as PID zero when several processes do.
+#[test]
+fn a_shared_udp_port_has_no_owner_in_the_socket_table() {
+    let key = FlowKey {
+        protocol: Protocol::Udp,
+        local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+        local_port: 5_353,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)),
+        remote_port: 5_353,
+    };
+    let owner = |sockets: &[(u32, i64)]| {
+        udp_table_owner(&UdpOwnerSnapshot::listing(key, sockets, 200), &key, 150)
+            .map(|(pid, cookie)| (pid, cookie.map(|cookie| cookie.value)))
+    };
+    assert_eq!(owner(&[]), None);
+    assert_eq!(owner(&[(7, 10)]), Some((7, Some(10))));
+    assert_eq!(owner(&[(7, 10), (7, 11)]), Some((7, None)));
+    assert_eq!(owner(&[(7, 10), (8, 11)]), Some((0, None)));
 }
 
 /// UDP bytes carry the start key of the process TCPIP saw bind their socket, when their
