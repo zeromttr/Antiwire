@@ -193,7 +193,7 @@ impl Backend for WindowsBackend {
 }
 
 /// Check for activity at the configured cadence. Only verified, quiet
-/// protocols can skip a poll. Cookie validity still uses the base interval.
+/// protocols can skip a poll.
 struct OwnerPolls {
     interval: Duration,
     quiet: Duration,
@@ -215,6 +215,8 @@ impl OwnerPolls {
         }
     }
 
+    /// Which tables, TCP's and UDP's, to read at `now`, or `None` until the next check. A
+    /// table not to be read has had no activity since the last check, and so is current.
     fn due(
         &mut self,
         now: Instant,
@@ -242,7 +244,7 @@ impl OwnerPolls {
         let tcp = check(Protocol::Tcp, &mut self.tcp_by, poller.pending_tcp());
         let udp = check(Protocol::Udp, &mut self.udp_by, poller.pending_udp());
         self.next = (now + self.interval).min(self.tcp_by).min(self.udp_by);
-        (tcp || udp).then_some((tcp, udp))
+        Some((tcp, udp))
     }
 }
 

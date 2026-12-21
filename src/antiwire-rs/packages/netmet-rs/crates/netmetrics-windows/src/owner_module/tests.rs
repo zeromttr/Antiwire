@@ -331,11 +331,11 @@ trait Repoll<K, V> {
         live: &HashMap<K, V>,
         valid_through: i64,
         now: Instant,
-        poll_interval: Duration,
+        validity: Duration,
     );
 
-    fn repoll(&mut self, live: &HashMap<K, V>, valid_through: i64, poll_interval: Duration) {
-        self.repoll_at(live, valid_through, Instant::now(), poll_interval);
+    fn repoll(&mut self, live: &HashMap<K, V>, valid_through: i64, validity: Duration) {
+        self.repoll_at(live, valid_through, Instant::now(), validity);
     }
 }
 
@@ -345,18 +345,11 @@ impl Repoll<FlowKey, TcpSeen> for TcpOwnerSnapshot {
         live: &HashMap<FlowKey, TcpSeen>,
         valid_through: i64,
         now: Instant,
-        poll_interval: Duration,
+        validity: Duration,
     ) {
         let previous = std::mem::take(self);
         let listeners = &previous.listeners;
-        self.refresh(
-            &previous,
-            live,
-            listeners,
-            valid_through,
-            now,
-            poll_interval,
-        );
+        self.refresh(&previous, live, listeners, valid_through, now, validity);
     }
 }
 
@@ -366,12 +359,12 @@ impl Repoll<(IpAddr, u16), UdpBind> for UdpOwnerSnapshot {
         live: &HashMap<(IpAddr, u16), UdpBind>,
         valid_through: i64,
         now: Instant,
-        poll_interval: Duration,
+        validity: Duration,
     ) {
         let previous = std::mem::take(self);
         let binds = &previous.binds;
         self.binds
-            .refresh(binds, live, valid_through, now, poll_interval);
+            .refresh(binds, live, valid_through, now, validity);
     }
 }
 
@@ -400,7 +393,7 @@ impl UdpOwnerSnapshot {
 /// A snapshot with no sockets whose observation reaches `valid_until`.
 fn listening_until(valid_until: i64) -> TcpOwnerSnapshot {
     let mut snapshot = TcpOwnerSnapshot::default();
-    snapshot.owners.valid_until = valid_until;
+    *snapshot.owners.valid_until.get_mut() = valid_until;
     snapshot
 }
 
@@ -470,7 +463,7 @@ fn tcp_owner_snapshot_matches_reverse_ipv4_and_ipv6() {
 }
 
 #[test]
-fn tcp_live_validity_is_bounded_by_one_poll_interval() {
+fn tcp_live_validity_is_bounded() {
     let (mut snapshot, key) = tcp_owner_snapshot(100, 200);
     let live = snapshot.owners.live.clone();
     let interval = Duration::from_nanos(5_000);
@@ -484,7 +477,32 @@ fn tcp_live_validity_is_bounded_by_one_poll_interval() {
     assert!(snapshot.lookup(&key.reverse(), 300).is_some());
     assert!(snapshot.lookup(&key.reverse(), 301).is_none());
     snapshot.repoll(&live, i64::MAX - 1, interval);
-    assert_eq!(snapshot.owners.valid_until, i64::MAX);
+    assert_eq!(*snapshot.owners.valid_until.get_mut(), i64::MAX);
+}
+
+/// A check that reads neither table, because nothing happened since the last one, keeps both
+/// published tables answering until past the next check, and no longer.
+#[test]
+fn a_check_that_skips_its_reads_keeps_the_published_tables_current() {
+    let (tcp, key) = tcp_owner_snapshot(100, 200);
+    let udp = UdpOwnerSnapshot::listing(key, &[(4242, 100)], 200);
+    let tcp = Arc::new(ArcSwap::from_pointee(tcp));
+    let udp = Arc::new(ArcSwap::from_pointee(udp));
+    let interval = Duration::from_secs(1);
+    let mut poller =
+        CookiePoller::new(Arc::clone(&tcp), Arc::clone(&udp), interval, HashSet::new());
+    let owners = |at| {
+        let by_tuple = tcp.load().lookup(&key, at).map(|owner| owner.pid);
+        let by_port = udp.load().lookup(key.local_addr, key.local_port, at);
+        [by_tuple, by_port.map(|owner| owner.pid)]
+    };
+    let (sink, _receiver) = EventSink::channel(8);
+    let now = crate::filetime::filetime_now();
+    assert_eq!(owners(now), [None, None], "read long ago");
+    poller.poll(&sink, 1, false, false).expect("reads nothing");
+    let next_check = valid_until(now, interval);
+    assert_eq!(owners(next_check + 1), [Some(4242), Some(4242)]);
+    assert_eq!(owners(valid_until(now, interval * 60)), [None, None]);
 }
 
 #[test]
@@ -1076,7 +1094,7 @@ fn udp_validity_is_bounded_and_closed_generations_stay_strict() {
         snapshot.repoll(&HashMap::new(), 450, interval);
         assert!(snapshot.lookup(local, endpoint.local_port, 451).is_none());
         snapshot.repoll(&live, i64::MAX - 1, interval);
-        assert_eq!(snapshot.binds.valid_until, i64::MAX);
+        assert_eq!(*snapshot.binds.valid_until.get_mut(), i64::MAX);
     }
 }
 

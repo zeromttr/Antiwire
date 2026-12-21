@@ -95,7 +95,10 @@ passes, an inactive protocol with no pending work can skip reads for up to
 five seconds, or the configured interval if longer. Startup, a change in
 TCPIP availability, lost kernel or TCPIP events and dropped lifecycle events
 trigger a read of both tables. Failed reads retry at the normal cadence. A
-longer pause never extends how long a socket cookie can identify a new event.
+table names the sockets of events timed up to 250 ms past the next check, by when
+that check's read is published. A check that skips a read, no event of the
+protocol having come since the last one, extends the table it has by as much, so
+the first event after a quiet spell finds its owner. A failed read extends nothing.
 
 `SocketOwnerCache::shared()` can answer from the last successful Windows
 owner-module read if both address families were read and the scan started

@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 mod poller;
@@ -100,15 +101,17 @@ impl<T> Closed<T> {
 /// One owner-module table as published for ETW events, which arrive late: the rows of the
 /// last poll, and the owners of rows that recent polls no longer listed.
 ///
-/// A live row matches an event only between its creation and one poll interval after the
-/// observation. A closed owner is kept for [`CLOSED_OWNER_GRACE`], and matches only events
-/// up to the observation that no longer listed it, so a delayed ETW payload with PID 0 can
-/// still be pinned. A later live owner of a reused key is tried first.
-#[derive(Clone, Debug)]
+/// A live row matches an event only between its creation and the time the table is valid
+/// until: about when the poll after the one that read it is published, or later when that
+/// poll was skipped because nothing had happened ([`Self::extend`]). A closed owner is kept
+/// for [`CLOSED_OWNER_GRACE`], and matches only events up to the observation that no longer
+/// listed it, so a delayed ETW payload with PID 0 can still be pinned. A later live owner
+/// of a reused key is tried first.
+#[derive(Debug)]
 struct OwnerTable<K, V: Owner> {
     live: HashMap<K, V>,
     closed: HashMap<K, Closed<V::Gone>>,
-    valid_until: i64,
+    valid_until: AtomicI64,
 }
 
 impl<K, V: Owner> Default for OwnerTable<K, V> {
@@ -116,7 +119,7 @@ impl<K, V: Owner> Default for OwnerTable<K, V> {
         Self {
             live: HashMap::new(),
             closed: HashMap::new(),
-            valid_until: 0,
+            valid_until: AtomicI64::new(0),
         }
     }
 }
@@ -124,11 +127,21 @@ impl<K, V: Owner> Default for OwnerTable<K, V> {
 impl<K: Copy + Eq + Hash, V: Owner> OwnerTable<K, V> {
     /// Whether a live row created at `created` may have sent an event at `event_time`.
     fn covers(&self, created: i64, event_time: i64) -> bool {
-        created > 0 && created <= event_time && event_time <= self.valid_until
+        created > 0
+            && created <= event_time
+            && event_time <= self.valid_until.load(Ordering::Relaxed)
+    }
+
+    /// Lets the table answer for `validity` more from `observed`, a time by which nothing
+    /// was seen to happen to its sockets since it was read.
+    fn extend(&self, observed: i64, validity: Duration) {
+        self.valid_until
+            .fetch_max(valid_until(observed, validity), Ordering::Relaxed);
     }
 
     /// Replaces this table's contents with the table that follows `previous`: the rows
-    /// `live` of a poll observed no earlier than `valid_through`, at `now`.
+    /// `live` of a poll observed no earlier than `valid_through`, at `now`, valid for
+    /// `validity` after that.
     ///
     /// An owner `previous` listed live that `live` lists no more is closed by this poll.
     /// The ones `previous` had closed are kept until their grace ends or their key is live
@@ -140,7 +153,7 @@ impl<K: Copy + Eq + Hash, V: Owner> OwnerTable<K, V> {
         live: &HashMap<K, V>,
         valid_through: i64,
         now: Instant,
-        poll_interval: Duration,
+        validity: Duration,
     ) {
         let reopened = |key: &K, owner: V::Gone| live.get(key).is_some_and(|row| row.still(owner));
         self.closed.clear();
@@ -178,11 +191,16 @@ impl<K: Copy + Eq + Hash, V: Owner> OwnerTable<K, V> {
             }
         }
         self.live.clone_from(live);
-        // FILETIME uses 100 ns ticks. A close/reuse within this interval is corrected
-        // by the next poll's changed cookie and the consumer's cookie split.
-        let ticks = i64::try_from(poll_interval.as_nanos() / 100).unwrap_or(i64::MAX);
-        self.valid_until = valid_through.saturating_add(ticks);
+        *self.valid_until.get_mut() = valid_until(valid_through, validity);
     }
+}
+
+/// The `FILETIME` (100 ns ticks) until which a table observed at `observed` answers. A close
+/// and reuse within `validity` is corrected by the next poll's changed cookie and the
+/// consumer's cookie split.
+fn valid_until(observed: i64, validity: Duration) -> i64 {
+    let ticks = i64::try_from(validity.as_nanos() / 100).unwrap_or(i64::MAX);
+    observed.saturating_add(ticks)
 }
 
 impl Owner for TcpSeen {
@@ -199,7 +217,7 @@ impl Owner for TcpSeen {
 
 /// Full-tuple TCP owners, and the owners of listening ports, published for delayed ETW
 /// delivery.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct TcpOwnerSnapshot {
     owners: OwnerTable<FlowKey, TcpSeen>,
     /// Listener owners keyed by local bind, used for inbound connections whose
@@ -258,10 +276,10 @@ impl TcpOwnerSnapshot {
         listeners: &HashMap<(IpAddr, u16), Option<TcpSeen>>,
         valid_through: i64,
         now: Instant,
-        poll_interval: Duration,
+        validity: Duration,
     ) {
         self.owners
-            .refresh(&previous.owners, live, valid_through, now, poll_interval);
+            .refresh(&previous.owners, live, valid_through, now, validity);
         self.listeners.clone_from(listeners);
     }
 }
@@ -343,7 +361,7 @@ impl Owner for UdpBind {
 }
 
 /// UDP bind owners published for ETW byte observations.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct UdpOwnerSnapshot {
     binds: OwnerTable<(IpAddr, u16), UdpBind>,
 }

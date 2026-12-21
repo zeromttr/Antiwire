@@ -1251,21 +1251,23 @@ fn quiet_owner_polls_resume_on_activity_loss_retry_and_health_transitions() {
         )
     };
     let both = Some((true, true));
+    let neither = Some((false, false));
     assert_eq!(tick(0, false, false), both);
+    assert_eq!(tick(500, false, false), None, "between checks");
     assert_eq!(tick(1000, false, false), both, "unverified");
     owners.verified.store(true, Ordering::Release);
     assert_eq!(tick(1100, false, false), both, "recovery");
-    assert_eq!(tick(2100, false, false), None);
+    assert_eq!(tick(2100, false, false), neither);
     owners.mark_active(Protocol::Udp);
     assert_eq!(tick(2200, false, false), None);
     assert_eq!(tick(3100, false, false), Some((false, true)));
     owners.mark_active(Protocol::Tcp);
     assert_eq!(tick(4100, false, false), Some((true, false)));
-    assert_eq!(tick(5100, false, false), None);
+    assert_eq!(tick(5100, false, false), neither);
     assert_eq!(tick(5200, true, false), both, "loss");
     assert_eq!(tick(6200, false, true), both, "failed poll");
     for t in 7..11 {
-        assert_eq!(tick(t * 1000 + 200, false, false), None);
+        assert_eq!(tick(t * 1000 + 200, false, false), neither);
     }
     assert_eq!(tick(11200, false, false), both, "quiet deadline");
     owners.verified.store(false, Ordering::Release);
@@ -1294,9 +1296,9 @@ fn quiet_socket_poll_cost() {
         for t in 0..600 {
             let at = started + Duration::from_secs(t);
             if let Some((tcp, udp)) = schedule.due(at, &owners, false, false, &poller) {
-                assert!(tcp && udp);
+                assert_eq!(tcp, udp);
                 poll(&mut poller, tcp, udp);
-                both += 1;
+                both += u64::from(tcp);
             }
         }
         println!(
