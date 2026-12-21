@@ -16,7 +16,7 @@ use std::time::Instant;
 #[derive(Default)]
 pub(super) struct AttributionReport {
     reported_at: Option<Instant>,
-    counts: [u64; 6],
+    counts: [u64; 7],
 }
 
 impl AttributionReport {
@@ -24,6 +24,7 @@ impl AttributionReport {
     pub(super) fn due(&mut self, stats: &AttributionStats, now: Instant) -> bool {
         let counts = [
             stats.flows_unknown_no_source,
+            stats.flows_unknown_shared_port,
             stats.flows_unknown_fallback_mode,
             stats.flows_unknown_outside_namespace,
             stats.user_pid_disagreements,
@@ -319,6 +320,7 @@ mod tests {
         );
 
         for failure in [
+            |stats: &mut AttributionStats| stats.flows_unknown_shared_port += 1,
             |stats: &mut AttributionStats| stats.flows_unknown_fallback_mode += 1,
             |stats: &mut AttributionStats| stats.flows_unknown_outside_namespace += 1,
             |stats: &mut AttributionStats| stats.user_pid_disagreements += 1,

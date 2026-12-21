@@ -63,7 +63,8 @@ pub enum BackendEvent {
     /// apart from the socket's own events (Windows TCPIP), which usually come first. A
     /// flow's first datagrams then carry no key: this gives it to the held UDP flows that
     /// process opened on the endpoint since the bind, as [`Self::OwnerKeyed`] does for one
-    /// flow. Enrichment only: it never creates a flow.
+    /// flow, and gives the process too to the flows opened there about when it was bound that
+    /// no event named one for. Enrichment only: it never creates a flow.
     UdpBound {
         /// Local address; unspecified covers every address that wildcard receives for.
         local_addr: IpAddr,
@@ -80,8 +81,8 @@ pub enum BackendEvent {
     /// keys on [`Self::Opened`] and [`Self::Bytes`]) gives them from now on: Windows TCPIP,
     /// while its self-test has passed. While it does, a new TCP flow without a key, of a PID
     /// the process table holds processes with keys of, waits for its key, or for the hold's
-    /// limit, rather than for the process events' progress. None is expected until one says
-    /// so.
+    /// limit, rather than for the process events' progress; so does a new flow whose events
+    /// named no process. None is expected until one says so.
     StartKeys {
         /// Whether keys are given.
         expected: bool,

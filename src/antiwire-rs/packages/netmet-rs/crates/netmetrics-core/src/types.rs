@@ -1,4 +1,4 @@
-use crate::{canonicalize_ip, unspecified_address};
+use crate::{canonicalize_ip, unspecified_address, wildcards_covering};
 use std::net::{IpAddr, Ipv4Addr};
 
 /// Transport protocol represented by a flow.
@@ -81,6 +81,19 @@ impl FlowKey {
     #[must_use]
     pub fn may_match_reversed(self) -> bool {
         !self.stays_on_host() && !is_group(self.local_addr) && !is_group(self.remote_addr)
+    }
+
+    /// Whether the flow is one of a `protocol` socket bound to `local_addr:local_port`. An
+    /// unspecified address is that of every address it receives for: `0.0.0.0` every IPv4
+    /// address, and `::` every address, since a dual-stack socket bound to it carries IPv4
+    /// as well.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_on(self, protocol: Protocol, local_addr: IpAddr, local_port: u16) -> bool {
+        self.protocol == protocol
+            && self.local_port == local_port
+            && (self.local_addr == local_addr
+                || wildcards_covering(self.local_addr).contains(&local_addr))
     }
 
     /// The same flow in canonical form, the one form every backend reports.
@@ -315,6 +328,9 @@ impl Owner {
 pub enum UnknownCause {
     /// No source named the flow's owner.
     NoSource,
+    /// Sockets of several processes were bound to the flow's local port, and nothing said
+    /// which of them the flow is of. Only Windows tells, and only of UDP.
+    SharedPort,
     /// The native source is unavailable, and the socket-table fallback that reported the
     /// flow ([`DegradeReason::SnapshotOnly`]) did not name its owner. On Windows also: the
     /// flow's events named no owner while the backend did not read Microsoft-Windows-TCPIP
@@ -721,6 +737,32 @@ mod tests {
             ..received
         };
         assert_eq!(unbound.canonical(), unbound, "two unspecified ends stay");
+    }
+
+    /// A flow is on its own local address, and on the wildcards that receive for it: an IPv4
+    /// one on both, an IPv6 one on its own only.
+    #[test]
+    fn a_flow_is_on_the_endpoints_its_socket_may_be_bound_to() {
+        let ipv4 = sample_key();
+        let ipv6 = FlowKey {
+            local_addr: "2001:db8::1".parse().expect("local address"),
+            ..sample_key()
+        };
+        let any_ipv4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let any = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+        for (key, address, on) in [
+            (ipv4, ipv4.local_addr, true),
+            (ipv4, any_ipv4, true),
+            (ipv4, any, true),
+            (ipv4, ipv4.remote_addr, false),
+            (ipv6, ipv6.local_addr, true),
+            (ipv6, any, true),
+            (ipv6, any_ipv4, false),
+        ] {
+            assert_eq!(key.is_on(Protocol::Tcp, address, 50_000), on, "{address}");
+            assert!(!key.is_on(Protocol::Udp, address, 50_000), "{address}");
+            assert!(!key.is_on(Protocol::Tcp, address, 443), "{address}");
+        }
     }
 
     fn sample_key() -> FlowKey {

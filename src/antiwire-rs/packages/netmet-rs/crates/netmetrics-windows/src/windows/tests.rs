@@ -5,8 +5,8 @@ use super::network::PreferredOwner;
 use super::network::prefer_flow_owner;
 use super::network::{
     CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, NetworkAttribution, NetworkClass,
-    bound_start_key, classify_network_opcode, fallback_cause, tuple_is_reversed, udp_owner,
-    udp_table_owner, users_disagree,
+    bound_start_key, classify_network_opcode, tuple_is_reversed, udp_owner, udp_table_owner,
+    unknown_cause, users_disagree,
 };
 use super::session::{
     EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
@@ -1067,15 +1067,14 @@ fn a_side_trace_is_restarted_on_a_schedule_and_each_kind_reports_as_before() {
 }
 
 /// A flow no source names is in fallback mode while the TCPIP source is not read, and
-/// otherwise has no source; a flow with a PID has an owner.
+/// otherwise has no source; one on a port that processes share is so whichever is read.
 #[test]
-fn a_flow_without_a_pid_is_in_fallback_mode_until_tcpip_is_read() {
-    assert_eq!(
-        fallback_cause(0, false),
-        Some(netmetrics_core::UnknownCause::FallbackMode)
-    );
-    assert_eq!(fallback_cause(0, true), None);
-    assert_eq!(fallback_cause(42, false), None);
+fn a_flow_without_a_pid_says_why_it_has_none() {
+    use netmetrics_core::UnknownCause::{FallbackMode, SharedPort};
+    assert_eq!(unknown_cause(false, false), Some(FallbackMode));
+    assert_eq!(unknown_cause(false, true), None);
+    assert_eq!(unknown_cause(true, false), Some(SharedPort));
+    assert_eq!(unknown_cause(true, true), Some(SharedPort));
 }
 
 /// A flow's open carries the start key TCPIP recorded for its process, and none recorded

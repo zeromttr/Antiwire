@@ -18,6 +18,9 @@ pub struct AttributionStats {
     pub flows_kernel: u64,
     /// Flows that closed with no owner, no source having named one.
     pub flows_unknown_no_source: u64,
+    /// Flows that closed with no owner because sockets of several processes shared their
+    /// local port (Windows only).
+    pub flows_unknown_shared_port: u64,
     /// Flows that closed with no owner because a socket-table fallback reported them.
     pub flows_unknown_fallback_mode: u64,
     /// Flows that closed with no owner because their process was outside the collector's
@@ -68,9 +71,9 @@ pub struct AttributionStats {
     /// Flows released when the hold's limit ran out and renamed later, when their
     /// process's start arrived (Windows only).
     pub holds_corrected_late: u64,
-    /// New TCP flows without a start key held to wait for their key, rather than the process
-    /// events' progress, since the source of keys gave them and the table held processes of
-    /// their PID with keys (Windows only).
+    /// New flows without a start key held to wait for their key, rather than the process
+    /// events' progress, since the source of keys gave them: TCP flows of a PID the table
+    /// held processes of with keys, and flows whose events named no process (Windows only).
     pub holds_awaited_key: u64,
     /// Of those, the flows released once their key, or their process's start, settled them
     /// (Windows only).
@@ -80,7 +83,8 @@ pub struct AttributionStats {
     pub holds_awaited_key_expired: u64,
     /// Of those, the flows that stopped waiting otherwise: released when the hold was full,
     /// when the flow ended another way or the backend stopped, or left to the process events'
-    /// progress when the source of keys stopped giving them. With the settled and the
+    /// progress when the source of keys stopped giving them, or when a UDP flow's own events
+    /// named its process first. With the settled and the
     /// expired, they sum to `holds_awaited_key` once nothing is held (Windows only).
     pub holds_awaited_key_other: u64,
     /// Of those, the flows still waiting with no key halfway through the hold's limit, for
@@ -144,6 +148,7 @@ pub struct AttributionCounters {
     flows_partial: AtomicU64,
     flows_kernel: AtomicU64,
     flows_unknown_no_source: AtomicU64,
+    flows_unknown_shared_port: AtomicU64,
     flows_unknown_fallback_mode: AtomicU64,
     flows_unknown_outside_namespace: AtomicU64,
     /// See [`AttributionStats::dns_via_system_resolver`].
@@ -240,6 +245,7 @@ impl AttributionCounters {
             flows_partial: AtomicU64::new(0),
             flows_kernel: AtomicU64::new(0),
             flows_unknown_no_source: AtomicU64::new(0),
+            flows_unknown_shared_port: AtomicU64::new(0),
             flows_unknown_fallback_mode: AtomicU64::new(0),
             flows_unknown_outside_namespace: AtomicU64::new(0),
             dns_via_system_resolver: AtomicU64::new(0),
@@ -304,6 +310,7 @@ impl AttributionCounters {
             Owner::Unknown(UnknownCause::NoSource | UnknownCause::ViaSystemResolver) => {
                 &self.flows_unknown_no_source
             }
+            Owner::Unknown(UnknownCause::SharedPort) => &self.flows_unknown_shared_port,
             Owner::Unknown(UnknownCause::FallbackMode) => &self.flows_unknown_fallback_mode,
             Owner::Unknown(UnknownCause::OutsideNamespace) => &self.flows_unknown_outside_namespace,
         });
@@ -318,6 +325,7 @@ impl AttributionCounters {
             flows_partial: load(&self.flows_partial),
             flows_kernel: load(&self.flows_kernel),
             flows_unknown_no_source: load(&self.flows_unknown_no_source),
+            flows_unknown_shared_port: load(&self.flows_unknown_shared_port),
             flows_unknown_fallback_mode: load(&self.flows_unknown_fallback_mode),
             flows_unknown_outside_namespace: load(&self.flows_unknown_outside_namespace),
             dns_via_system_resolver: load(&self.dns_via_system_resolver),
@@ -395,6 +403,7 @@ mod tests {
             Owner::Kernel,
             Owner::Unknown(UnknownCause::NoSource),
             Owner::Unknown(UnknownCause::ViaSystemResolver),
+            Owner::Unknown(UnknownCause::SharedPort),
             Owner::Unknown(UnknownCause::FallbackMode),
             Owner::Unknown(UnknownCause::OutsideNamespace),
         ] {
@@ -408,6 +417,7 @@ mod tests {
             flows_partial: 1,
             flows_kernel: 1,
             flows_unknown_no_source: 2,
+            flows_unknown_shared_port: 1,
             flows_unknown_fallback_mode: 1,
             flows_unknown_outside_namespace: 1,
             clock_drops: 1,

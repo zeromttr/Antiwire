@@ -148,7 +148,7 @@ impl Engine {
                 key,
                 timestamp,
                 pid,
-            } => self.close(key, pid, timestamp, out),
+            } => self.close(key, pid, timestamp, drain_at, out),
             BackendEvent::Finishing { key } => self.finish(key, out),
             BackendEvent::LocalEndpointClosed {
                 protocol,
@@ -347,7 +347,14 @@ impl Engine {
         outcome.attribution_changed |= renamed.is_some() && !outcome.inserted;
     }
 
-    fn close(&mut self, key: FlowKey, pid: u32, timestamp: u64, out: &mut Vec<FlowEvent>) {
+    fn close(
+        &mut self,
+        key: FlowKey,
+        pid: u32,
+        timestamp: u64,
+        now: Instant,
+        out: &mut Vec<FlowEvent>,
+    ) {
         // A close from before the flow opened is an earlier socket's on the same addresses,
         // delivered after a new socket took them. That socket's flow closed when the new one
         // replaced it, and the owner this close names is not the new flow's.
@@ -361,12 +368,13 @@ impl Engine {
         }
         // A held flow closes once it is released, so a start that arrives in the meantime
         // still names it.
-        if let Some(held) = self
-            .hold
-            .as_mut()
-            .and_then(|hold| hold.flow_key(key).and_then(|key| hold.flow_mut(&key)))
+        if let Some(hold) = self.hold.as_mut()
+            && let Some(key) = hold.flow_key(key)
         {
-            held.closing = true;
+            if let Some(held) = hold.flow_mut(&key) {
+                held.closing = true;
+            }
+            self.own_held(key, now, out);
             return;
         }
         let closed = self.flows.close(&key);
@@ -496,11 +504,13 @@ impl Engine {
 
     /// Notes the start key of the process that opened the flow at `key`, logged at `timestamp`
     /// (Unix ms), and names the flow for it; a flow with no owner, or the kernel's, is given
-    /// that process first. A held flow is released, with the DNS events its
-    /// process sent before it, when the process table holds that start. Another is
-    /// republished when its name changes, unless the key was logged before it opened, by more
-    /// than the clocks can disagree: that key is an earlier socket's on the same addresses,
-    /// and its process may be one the table no longer holds. A held flow takes the key
+    /// that process first. A held flow is released, with the DNS events its process sent
+    /// before it, when the process table holds that start, or when the process is the kernel,
+    /// which has none to wait for. Another is republished when its name changes.
+    ///
+    /// A key logged before the flow opened, by more than the clocks can disagree, is an
+    /// earlier socket's on the same addresses, and its process may be one the table no longer
+    /// holds: it names nothing. A held flow whose own events named its process takes the key
     /// whatever the clocks say: it is matched by PID, and a new socket on its addresses while
     /// it is held ends it first. Either way, a key of a process the table shows stopped
     /// before the flow opened names no process (`ProcessTable::at_with_start_key`).
@@ -513,20 +523,8 @@ impl Engine {
         now: Instant,
         out: &mut Vec<FlowEvent>,
     ) {
-        if let Some(hold) = self.hold.as_mut()
-            && let Some(key) = hold.flow_key(key)
-        {
-            if hold.key_flow(key, pid, start_key).is_none() {
-                return;
-            }
-            self.flows
-                .name_by_start_key(key, pid, start_key, &self.processes);
-            if self.processes.with_start_key(pid, start_key).settled() == Some(true)
-                && let Some(held) = hold.take_flow(&key)
-            {
-                let dns = hold.take_dns_through(held.pid, held.open_ts);
-                self.release(dns, vec![(key, held)], Release::Settled, Some(now), out);
-            }
+        if let Some(key) = self.hold.as_ref().and_then(|hold| hold.flow_key(key)) {
+            self.key_held(key, (pid, start_key), timestamp, now, out);
             return;
         }
         // The flow may be tracked under the key's addresses swapped.
@@ -553,6 +551,77 @@ impl Engine {
         }
     }
 
+    /// [`Self::key_flow`], for the flow held at `key`.
+    fn key_held(
+        &mut self,
+        key: FlowKey,
+        (pid, start_key): (u32, u64),
+        timestamp: u64,
+        now: Instant,
+        out: &mut Vec<FlowEvent>,
+    ) {
+        let (Some(hold), Some(opened)) = (self.hold.as_mut(), self.flows.open_ts(&key)) else {
+            return;
+        };
+        if start_key == 0 {
+            return;
+        }
+        let mut kernels = false;
+        if hold.is_unowned(&key) {
+            // Only the addresses say that the key is this flow's.
+            if opened > timestamp.saturating_add(PROCESS_CLOCK_SKEW_MS) {
+                return;
+            }
+            self.flows
+                .adopt_pid_if_present(key, pid, self.processes.at(pid, opened));
+            kernels = self
+                .flows
+                .get(&key)
+                .is_some_and(|record| record.meta.owner == Owner::Kernel);
+            hold.own_flow(key, pid, true);
+        }
+        if hold.key_flow(key, pid, start_key).is_none() {
+            return;
+        }
+        self.flows
+            .name_by_start_key(key, pid, start_key, &self.processes);
+        if kernels || self.processes.with_start_key(pid, start_key).settled() == Some(true) {
+            self.settle_held(key, now, out);
+        }
+    }
+
+    /// Gives the flow held at `key`, whose events had named no process, to the one the flow
+    /// table names for it since, without a start key, and releases it when nothing is left to
+    /// wait for.
+    fn own_held(&mut self, key: FlowKey, now: Instant, out: &mut Vec<FlowEvent>) {
+        let Some(hold) = self.hold.as_mut().filter(|hold| hold.is_unowned(&key)) else {
+            return;
+        };
+        let Some(meta) = self.flows.get(&key).map(|record| record.meta) else {
+            return;
+        };
+        let Some(pid) = meta.owner.pid() else {
+            return;
+        };
+        let awaits_key =
+            hold.keys_expected() && awaits_key(key.protocol, &meta.owner, &self.processes);
+        hold.own_flow(key, pid, awaits_key);
+        if !awaits_key && hold.settled(pid, meta.open_ts, None) {
+            self.settle_held(key, now, out);
+        }
+    }
+
+    /// Releases the flow held at `key`, now that its owner settled, after the DNS events its
+    /// process sent before it.
+    fn settle_held(&mut self, key: FlowKey, now: Instant, out: &mut Vec<FlowEvent>) {
+        if let Some(hold) = self.hold.as_mut()
+            && let Some(held) = hold.take_flow(&key)
+        {
+            let dns = hold.take_dns_through(held.pid, held.open_ts);
+            self.release(dns, vec![(key, held)], Release::Settled, Some(now), out);
+        }
+    }
+
     /// Tells the hold whether start keys are given from now on
     /// ([`BackendEvent::StartKeys`]).
     ///
@@ -569,7 +638,10 @@ impl Engine {
 
     /// Gives the start key of the process that bound a UDP socket to the held UDP flows it
     /// opened on that endpoint since, which have none: their first datagrams were decoded
-    /// before the bind was delivered.
+    /// before the bind was delivered. Gives the process itself to the flows on that endpoint
+    /// that no process was named for, held or released so when the hold ran out, that opened
+    /// within [`SETTLE_AFTER_START_MS`] of the bind: a flow further from it may be another
+    /// socket's.
     fn key_bound(&mut self, bound: &BackendEvent, now: Instant, out: &mut Vec<FlowEvent>) {
         let (
             &BackendEvent::UdpBound {
@@ -584,7 +656,21 @@ impl Engine {
         else {
             return;
         };
-        for key in hold.bound_flows(local_addr, local_port, pid, timestamp) {
+        let mut flows = hold.bound_flows(local_addr, local_port, pid, timestamp);
+        let mut unowned: Vec<(u64, FlowKey)> = hold
+            .unowned_flows()
+            .chain(&self.released_unsettled)
+            .filter(|key| key.is_on(Protocol::Udp, local_addr, local_port))
+            .filter_map(|key| self.flows.get(key))
+            .filter(|FlowRecord { key, meta }| {
+                awaits_key(key.protocol, &meta.owner, &self.processes)
+                    && meta.open_ts.abs_diff(timestamp) <= SETTLE_AFTER_START_MS
+            })
+            .map(|record| (record.meta.open_ts, record.key))
+            .collect();
+        unowned.sort_unstable();
+        flows.extend(unowned.into_iter().map(|(_, key)| key));
+        for key in flows {
             let had = self.flows.start_key(&key);
             self.key_flow(key, pid, start_key, timestamp, now, out);
             self.count_keyed_late(key, had);
@@ -742,9 +828,14 @@ impl Engine {
         // A superseded row must close before the replacement opens, so consumers see a clean
         // boundary between the two sockets rather than an overlap.
         self.close_displaced(outcome.superseded, out);
-        if !(outcome.inserted || outcome.attribution_changed || outcome.cookie_learned)
-            || self.is_held(outcome.key)
-        {
+        if !(outcome.inserted || outcome.attribution_changed || outcome.cookie_learned) {
+            return;
+        }
+        if self.is_held(outcome.key) {
+            // With a start key, the caller keys the held flow ([`Self::key_flow`]).
+            if outcome.attribution_changed && start_key == 0 {
+                self.own_held(outcome.key, now, out);
+            }
             return;
         }
         let Some(record) = self.flows.get(&outcome.key) else {
@@ -752,26 +843,24 @@ impl Engine {
         };
         if outcome.inserted
             && let Some(hold) = self.hold.as_mut()
-            && let Some(pid) = record.meta.owner.pid()
         {
-            let open_ts = record.meta.open_ts;
-            // A TCP flow without a key, while keys are given and the table knows the PID's
-            // processes by key, waits for its key: TCPIP names its process about a second
-            // after the kernel names the flow, and the time may name the PID's next process.
+            let FlowMeta { owner, open_ts, .. } = &record.meta;
+            let (pid, open_ts) = (owner.pid(), *open_ts);
             let awaits_key = hold.keys_expected()
                 && start_key == 0
-                && outcome.key.protocol == Protocol::Tcp
-                && self.processes.holds_start_keys(pid);
+                && awaits_key(outcome.key.protocol, owner, &self.processes);
             let keyed = if awaits_key {
                 Some(false)
             } else {
-                self.processes.with_start_key(pid, start_key).settled()
+                pid.and_then(|pid| self.processes.with_start_key(pid, start_key).settled())
             };
+            let pid = pid.unwrap_or(0);
             if !hold.settled(pid, open_ts, keyed) {
                 let held = (pid, start_key, open_ts);
                 let overflow = hold.hold_flow(outcome.key, held, awaits_key, now);
                 request_process_events();
-                if awaits_key {
+                // A UDP datagram that found no owner asked for its socket's bind itself.
+                if awaits_key && outcome.key.protocol == Protocol::Tcp {
                     request_tcpip_events();
                 }
                 if let Some((key, held)) = overflow {
@@ -1003,6 +1092,27 @@ impl Engine {
                 out.push(FlowEvent::Bytes(record.key, delta));
             }
             publish_close(record, out);
+        }
+    }
+}
+
+/// Whether a new flow without a start key, which `owner` owns, waits for its key rather than
+/// the process events' progress, while keys are given.
+///
+/// A TCP flow of a PID the table knows processes of by key does: TCPIP names its process
+/// about a second after the kernel names the flow, and the time may name the PID's next
+/// process. So does a flow whose events named no process, or the kernel, which sends for
+/// others: nothing but the source of keys may name one that has no later events. One whose
+/// port processes share has no one owner to be named for.
+fn awaits_key(protocol: Protocol, owner: &Owner, processes: &ProcessTable) -> bool {
+    match owner {
+        Owner::Kernel => true,
+        Owner::Unknown(cause) => *cause != UnknownCause::SharedPort,
+        named => {
+            protocol == Protocol::Tcp
+                && named
+                    .pid()
+                    .is_some_and(|pid| processes.holds_start_keys(pid))
         }
     }
 }

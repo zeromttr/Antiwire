@@ -2,7 +2,6 @@
 
 use super::attribution::Named;
 use super::{FlowEntry, FlowTable, UpsertOutcome};
-use crate::socket::wildcards_covering;
 use crate::{FlowKey, FlowMeta, FlowRecord, ProcessIdentity, Protocol, SocketCookie, UnknownCause};
 use std::collections::hash_map::Entry;
 use std::net::IpAddr;
@@ -182,10 +181,8 @@ impl FlowTable {
 
     /// Closes every flow whose local bind matches `protocol`, `local_addr`, and `local_port`.
     ///
-    /// An unspecified `local_addr` matches every address it receives for on `local_port`,
-    /// which is how a wildcard UDP bind disappearing is reported: `0.0.0.0` every IPv4
-    /// address, and `::` every address, since a dual-stack socket bound to it carries IPv4
-    /// as well.
+    /// An unspecified `local_addr` matches every address it receives for on `local_port`
+    /// ([`FlowKey::is_on`]), which is how a wildcard UDP bind disappearing is reported.
     pub fn close_local_endpoint(
         &mut self,
         protocol: Protocol,
@@ -197,12 +194,7 @@ impl FlowTable {
             .entries
             .iter()
             .filter_map(|(key, entry)| {
-                let bind_matches = key.protocol == protocol
-                    && key.local_port == local_port
-                    && (key.local_addr == local_addr
-                        || (local_addr.is_unspecified()
-                            && wildcards_covering(key.local_addr).contains(&local_addr)));
-                if !bind_matches {
+                if !key.is_on(protocol, local_addr, local_port) {
                     return None;
                 }
                 if let Some(vanished) = cookie

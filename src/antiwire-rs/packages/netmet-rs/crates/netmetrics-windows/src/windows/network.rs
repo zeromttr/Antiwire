@@ -252,11 +252,16 @@ pub(super) fn prefer_flow_owner(
     PreferredOwner { owner, recorded }
 }
 
-/// Why a flow whose events name `pid` has no owner, when that is PID 0, while the TCPIP
-/// source is `tcpip_verified` or not: without it, the backend names owners only from the
-/// event payload and the socket tables, a fallback.
-pub(super) fn fallback_cause(pid: u32, tcpip_verified: bool) -> Option<UnknownCause> {
-    (pid == 0 && !tcpip_verified).then_some(UnknownCause::FallbackMode)
+/// Why a flow whose events name no process has no owner, when more is known than that:
+/// processes `shared` its local port, or the TCPIP source is not `tcpip_verified`, without
+/// which the backend names owners only from the event payload and the socket tables, a
+/// fallback.
+pub(super) fn unknown_cause(shared: bool, tcpip_verified: bool) -> Option<UnknownCause> {
+    if shared {
+        Some(UnknownCause::SharedPort)
+    } else {
+        (!tcpip_verified).then_some(UnknownCause::FallbackMode)
+    }
 }
 
 impl PreferredOwner {
@@ -304,23 +309,31 @@ impl OwnerSources {
             .flatten()
     }
 
-    /// Counts why no source named an owner for the UDP datagram of `key`'s flow in an event
-    /// at `timestamp` (its `FILETIME`): several processes' sockets shared its local port, as
-    /// the socket table or `bound` ([`Self::bound`]) says, or the socket table listed none
-    /// on it. TCP is not counted.
-    fn count_unowned(&self, key: &FlowKey, timestamp: i64, bound: Option<(u32, u64)>) {
-        let Some(owners) = self.udp.as_deref() else {
-            return;
-        };
-        let shared = bound.is_some()
-            || owners
+    /// Why no source named an owner for `key`'s flow in an event at `timestamp` (its
+    /// `FILETIME`), as [`unknown_cause`] gives it: several processes' sockets shared a UDP
+    /// flow's local port when the socket table or `bound` ([`Self::bound`]) says so. Counts
+    /// UDP datagrams by whether that is why, or the socket table listed no socket on the
+    /// port.
+    fn why_unowned(
+        &self,
+        key: &FlowKey,
+        timestamp: i64,
+        bound: Option<(u32, u64)>,
+    ) -> Option<UnknownCause> {
+        let mut shared = bound.is_some();
+        if key.protocol == Protocol::Udp
+            && let Some(owners) = self.udp.as_deref()
+        {
+            shared |= owners
                 .load()
                 .is_shared(key.local_addr, key.local_port, timestamp);
-        AttributionCounters::count(if shared {
-            &ATTRIBUTION.udp_unowned_shared_port
-        } else {
-            &ATTRIBUTION.udp_unowned_unlisted
-        });
+            AttributionCounters::count(if shared {
+                &ATTRIBUTION.udp_unowned_shared_port
+            } else {
+                &ATTRIBUTION.udp_unowned_unlisted
+            });
+        }
+        unknown_cause(shared, self.tcpip.verified())
     }
 
     /// The owner of the socket of `key`'s flow for an event at `timestamp` (its `FILETIME`)
@@ -405,10 +418,9 @@ pub(super) fn decode_network_event(
     let owner = preferred.owner;
     let attribution = connids.observe(parse_connid(&parser), &key, payload_pid, owner, now);
     let pid = attribution.pid;
-    if pid == 0 {
-        owners.count_unowned(&key, looked_up_at, bound);
-    }
-    let unknown = fallback_cause(pid, owners.tcpip.verified());
+    let unknown = (pid == 0)
+        .then(|| owners.why_unowned(&key, looked_up_at, bound))
+        .flatten();
 
     let event = match class {
         NetworkClass::Open { .. } => BackendEvent::Opened {
