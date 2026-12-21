@@ -4,7 +4,7 @@ use super::FlowTracker;
 use crate::store::FlowStore;
 use antiwire_events::CollectorHealth;
 use antiwire_tuning::{FLOW_ATTRIBUTION_REPORT_INTERVAL, FLOW_EVENT_LAG_REPORT};
-use netmetrics_core::{AttributionStats, ClockLag, DegradeReason};
+use netmetrics_core::{AttributionStats, ClockLag, DegradeReason, PROCESS_CLOCK_SKEW_MS};
 use std::time::Instant;
 
 /// When attribution was last reported at info level, and the counts it showed.
@@ -102,10 +102,33 @@ impl<S: FlowStore> FlowTracker<S> {
         if let Some(health) = &self.collector_health {
             report_event_lag(health, &lag);
         }
+        self.report_event_lead(&lag);
         if let Some(processor) = &self.processor {
             let domains = processor.domain_lookup_stats();
             let dns_event_flushes = netmetrics::dns_event_flush_stats();
             tracing::debug!(?domains, ?dns_event_flushes, "connection domain telemetry");
+        }
+    }
+
+    /// Logs, once until it ends, that the collector's source stamps its events ahead of the
+    /// system clock by more than the clocks may disagree. The collector allows for it when
+    /// it looks owners up, but the times it gives flows are ahead too.
+    fn report_event_lead(&self, lag: &ClockLag) {
+        const REPORTED: &str = "event_clock_ahead";
+        let lead_ms = lag
+            .latest_ms
+            .and_then(|latest_ms| u64::try_from(latest_ms.saturating_neg()).ok())
+            .filter(|lead_ms| *lead_ms > PROCESS_CLOCK_SKEW_MS);
+        let mut reported = self.reported_degradations.lock();
+        let Some(lead_ms) = lead_ms else {
+            reported.remove(REPORTED);
+            return;
+        };
+        if reported.insert(REPORTED.to_owned()) {
+            tracing::warn!(
+                lead_ms,
+                "network events are stamped ahead of the system clock, which was probably set back"
+            );
         }
     }
 
@@ -216,8 +239,9 @@ pub(super) fn degradation_key(reason: &DegradeReason) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AttributionReport, report_event_lag};
+    use super::{AttributionReport, FlowTracker, report_event_lag};
     use antiwire_events::CollectorHealth;
+    use antiwire_store::NewConnectionLog;
     use antiwire_tuning::FLOW_ATTRIBUTION_REPORT_INTERVAL;
     use netmetrics_core::{AttributionStats, ClockLag};
     use std::time::Instant;
@@ -244,6 +268,30 @@ mod tests {
 
         report_event_lag(&health, &measured(4));
         assert_eq!(health.snapshot().detail, "");
+    }
+
+    /// Events stamped ahead by no more than the clocks may disagree are no news, nor are late
+    /// ones. A greater lead is reported until a minute's events no longer have it.
+    #[test]
+    fn events_ahead_of_the_system_clock_are_reported_until_they_no_longer_are() {
+        let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
+        let reported = |latest_ms| {
+            tracker.report_event_lead(&ClockLag {
+                latest_ms,
+                ..ClockLag::default()
+            });
+            !tracker.reported_degradations.lock().is_empty()
+        };
+        for (latest_ms, ahead) in [
+            (None, false),
+            (Some(98_000), false),
+            (Some(-1_000), false),
+            (Some(-1_001), true),
+            (Some(-3_600_000), true),
+            (Some(4), false),
+        ] {
+            assert_eq!(reported(latest_ms), ahead, "{latest_ms:?}");
+        }
     }
 
     #[test]

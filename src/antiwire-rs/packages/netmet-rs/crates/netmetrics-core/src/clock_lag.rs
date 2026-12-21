@@ -110,6 +110,21 @@ impl ClockLagGauge {
         self.current_min_ms.fetch_min(gap, Ordering::Relaxed);
     }
 
+    /// How far event times run ahead of the system clock, in milliseconds: zero when none
+    /// came stamped later than it was decoded. No event is delivered before it happens, so
+    /// unlike a lag, which a slow delivery causes too, a lead is the clocks'. It is taken
+    /// from the open window as well as the last one closed, so that the event just observed
+    /// never leads by more.
+    #[must_use]
+    pub fn ahead_ms(&self) -> u64 {
+        let current = self.current_min_ms.load(Ordering::Relaxed);
+        let gap = self
+            .snapshot()
+            .latest_ms
+            .map_or(current, |latest| latest.min(current));
+        u64::try_from(gap.saturating_neg()).unwrap_or(0)
+    }
+
     /// The minimums measured so far.
     #[must_use]
     pub fn snapshot(&self) -> ClockLag {
@@ -154,6 +169,25 @@ mod tests {
         gauge.observe(10_020, 10_000);
         gauge.observe(11_500, 11_500);
         assert_eq!(gauge.snapshot().latest_ms, Some(-20));
+    }
+
+    /// The lead is known from its first event, outlives the window it was measured in, and
+    /// goes once events have stopped leading for a whole window.
+    #[test]
+    fn a_lead_is_measured_at_once_and_a_lag_is_none() {
+        let gauge = ClockLagGauge::new(1_000);
+        gauge.reset(10_000);
+        assert_eq!(gauge.ahead_ms(), 0, "nothing observed");
+        gauge.observe(10_000, 10_040);
+        assert_eq!(gauge.ahead_ms(), 0, "a lag");
+        gauge.observe(13_500, 10_500);
+        assert_eq!(gauge.ahead_ms(), 3_000);
+        gauge.observe(10_600, 10_600);
+        assert_eq!(gauge.ahead_ms(), 3_000, "the least gap");
+        gauge.observe(11_100, 11_100);
+        assert_eq!(gauge.ahead_ms(), 3_000, "the last window's");
+        gauge.observe(12_200, 12_200);
+        assert_eq!(gauge.ahead_ms(), 0);
     }
 
     #[test]

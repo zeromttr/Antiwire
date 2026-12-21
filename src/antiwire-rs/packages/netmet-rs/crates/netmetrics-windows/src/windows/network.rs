@@ -1,7 +1,7 @@
 //! Kernel network event decoding, owner attribution, and diagnostic counters.
 
 use super::tcpip_trace::TcpipOwners;
-use crate::filetime::filetime_to_unix_ms;
+use crate::filetime::{event_unix_ms, on_system_clock};
 use crate::owner_module::{TcpOwnerSnapshot, UdpOwnerSnapshot};
 use arc_swap::ArcSwap;
 use ferrisetw::EventRecord;
@@ -10,7 +10,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use netmetrics_core::{
     ATTRIBUTION, AttributionCounters, ByteDelta, ClockLag, ClockLagGauge, FlowKey, LocalEndpoint,
     PROCESS_CLOCK_SKEW_MS, Protocol, UnknownCause, WINDOWS_SYSTEM_PID as SYSTEM_PID,
-    expiring_map::ExpiringMap, unix_now_ms,
+    expiring_map::ExpiringMap,
 };
 use netmetrics_sys::BackendEvent;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -387,7 +387,8 @@ pub(super) fn decode_network_event(
         remote_port: destination_port,
     };
     let key = if reverse { key.reverse() } else { key };
-    let (raw_timestamp, timestamp) = network_event_time(record);
+    let timestamp = event_unix_ms(record);
+    let looked_up_at = on_system_clock(record.raw_timestamp(), &ETW_CLOCK_LAG);
     if ignore_loopback && key.canonical().stays_on_host() {
         return Ok(None);
     }
@@ -397,15 +398,15 @@ pub(super) fn decode_network_event(
     // connection instead: the per-event socket table, then the connection id learned from an
     // earlier event of the same connection.
     owners.tcpip.mark_active(protocol);
-    let bound = owners.bound(&key, raw_timestamp);
-    let snapshot = owners.socket_owner(&key, raw_timestamp, payload_pid, bound);
+    let bound = owners.bound(&key, looked_up_at);
+    let snapshot = owners.socket_owner(&key, looked_up_at, payload_pid, bound);
     let now = Instant::now();
     let preferred = prefer_flow_owner(payload_pid, &key, snapshot, flow_owners, now);
     let owner = preferred.owner;
     let attribution = connids.observe(parse_connid(&parser), &key, payload_pid, owner, now);
     let pid = attribution.pid;
     if pid == 0 {
-        owners.count_unowned(&key, raw_timestamp, bound);
+        owners.count_unowned(&key, looked_up_at, bound);
     }
     let unknown = fallback_cause(pid, owners.tcpip.verified());
 
@@ -478,16 +479,6 @@ pub(super) static ETW_CLOCK_LAG: ClockLagGauge = ClockLagGauge::new(60_000);
 #[must_use]
 pub fn etw_clock_lag() -> ClockLag {
     ETW_CLOCK_LAG.snapshot()
-}
-
-fn network_event_time(record: &EventRecord) -> (i64, u64) {
-    let raw = record.raw_timestamp();
-    let now = unix_now_ms();
-    let Some(unix_ms) = u64::try_from(raw).ok().and_then(filetime_to_unix_ms) else {
-        return (raw, now);
-    };
-    ETW_CLOCK_LAG.observe(unix_ms, now);
-    (raw, unix_ms)
 }
 
 fn network_payload_pid(parser: &Parser<'_, '_>) -> u32 {

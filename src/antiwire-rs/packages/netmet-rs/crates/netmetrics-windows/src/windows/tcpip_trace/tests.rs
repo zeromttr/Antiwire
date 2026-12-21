@@ -961,6 +961,42 @@ fn a_reused_endpoint_object_names_each_socket_in_turn() {
     assert_eq!(told[0], (55_011, PID, SEQUENCE));
 }
 
+/// The system clock was set back an hour after the session started, so every event it logs
+/// is stamped an hour ahead. Its binds and closes are still recorded, each when it happened,
+/// and none makes TCPIP forget the others.
+#[test]
+fn binds_stamped_ahead_of_the_system_clock_are_recorded() {
+    let _turn = publishing_turn();
+    let feed = unverified_feed();
+    let owners = &feed.owners;
+    let (sink, _receiver) = EventSink::channel(16);
+    owners.start_reading();
+    let ahead = |ms: i64| ago(ms - 60 * 60 * 1_000);
+    let first: SocketAddr = "192.0.2.1:55023".parse().unwrap();
+    let second: SocketAddr = "192.0.2.1:55024".parse().unwrap();
+    // One of the session's events comes at once, which tells how far ahead it runs.
+    owners.udp_closed(second, ENDPOINT + 1, ahead(0));
+    for (local, ms) in [(first, 5_000), (second, 4_000)] {
+        let bound = owner(SocketAction::UdpBound { local }, PID, SEQUENCE);
+        feed.feed(
+            &SocketOwner {
+                endpoint: ENDPOINT,
+                ..bound
+            },
+            ahead(ms),
+            &sink,
+        );
+    }
+    owners.udp_closed(first, ENDPOINT, ahead(2_000));
+    let at = |local, ms| owners.udp_owner_at(endpoint_of(local), ago(ms));
+    let named = Some((PID, SEQUENCE));
+    assert_eq!(
+        [at(first, 6_000), at(first, 3_000), at(first, 1_000)],
+        [None, named, None]
+    );
+    assert_eq!([at(second, 4_500), at(second, 1_000)], [None, named]);
+}
+
 /// `ago` milliseconds before now, as a `FILETIME`.
 fn ago(ms: i64) -> i64 {
     crate::filetime::filetime_now() - ms * 10_000
