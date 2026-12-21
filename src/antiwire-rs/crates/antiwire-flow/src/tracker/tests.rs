@@ -2263,6 +2263,62 @@ fn merges_bytes_when_etw_tuple_orientation_differs() {
     assert_eq!(batch[0].bytes_received, 9_216);
 }
 
+/// The two rows of two processes that searched for devices over SSDP each showed as received
+/// what their own datagrams delivered to a listener on this host. The reverse of a flow to a
+/// group, and of a flow whose socket is known to be another, is a flow of its own.
+#[test]
+fn the_reverse_of_another_sockets_flow_is_a_flow_of_its_own() {
+    let group = FlowKey {
+        protocol: Protocol::Udp,
+        remote_port: 1_900,
+        ..test_support::sample_key(Ipv4Addr::new(239, 255, 255, 250))
+    };
+    for (key, sender, listener) in [(group, None, None), (sample_key(), Some(1), Some(2))] {
+        let writes = Arc::new(StdMutex::new(Vec::new()));
+        let writes_clone = Arc::clone(&writes);
+        let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
+            writes_clone.lock().expect("lock").extend_from_slice(logs);
+            Ok(())
+        });
+        let flow = |pid, cookie: Option<u64>| FlowMeta {
+            owner: owner(pid, None),
+            open_ts: 0,
+            cookie: cookie.map(|value| SocketCookie {
+                value,
+                source: CookieSource::WindowsCreateTimestamp,
+            }),
+        };
+        tracker.handle_event(&FlowEvent::Opened(key, flow(100, sender)));
+        tracker.handle_event(&FlowEvent::Bytes(
+            key,
+            ByteDelta {
+                sent: 680,
+                received: 0,
+            },
+        ));
+        tracker.handle_event(&FlowEvent::Opened(key.reverse(), flow(200, listener)));
+        tracker.handle_event(&FlowEvent::Bytes(
+            key.reverse(),
+            ByteDelta {
+                sent: 0,
+                received: 680,
+            },
+        ));
+        tracker.handle_event(&FlowEvent::Closed(key.reverse(), flow(200, listener)));
+        tracker.handle_event(&FlowEvent::Closed(key, flow(100, sender)));
+        tracker.flush().expect("flush");
+
+        let mut moved: Vec<_> = writes
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|log| (log.bytes_sent, log.bytes_received))
+            .collect();
+        moved.sort_unstable();
+        assert_eq!(moved, [(0, 680), (680, 0)]);
+    }
+}
+
 #[tokio::test]
 async fn publishes_attributed_update_after_opened_and_bytes() {
     let (_dir, store) = test_support::fixture();

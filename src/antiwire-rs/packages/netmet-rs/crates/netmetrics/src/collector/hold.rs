@@ -481,12 +481,12 @@ impl Hold {
         released
     }
 
-    /// The held flow tracked for `key`: under `key` or, between two hosts, its reverse,
-    /// as the flow table finds it.
+    /// The held flow tracked for `key`: under `key` or, where that may match
+    /// ([`FlowKey::may_match_reversed`]), its reverse, as the flow table finds it.
     pub(super) fn flow_key(&self, key: FlowKey) -> Option<FlowKey> {
         if self.flows.contains_key(&key) {
             Some(key)
-        } else if !key.stays_on_host() && self.flows.contains_key(&key.reverse()) {
+        } else if key.may_match_reversed() && self.flows.contains_key(&key.reverse()) {
             Some(key.reverse())
         } else {
             None

@@ -103,12 +103,12 @@ impl FlowTable {
             }
             Entry::Vacant(_) => {
                 // Bytes or a close for the reversed tuple of a flow are that flow's, unless
-                // the connection stays on this host (see `resolve_existing_key`) or their
+                // the key never matches reversed (`FlowKey::may_match_reversed`) or their
                 // cookie says they are another socket's, the other end of a connection
                 // between two addresses of this host. Those open a row of their own.
                 let reversed = key.reverse();
                 let routes = !refresh_open
-                    && !key.stays_on_host()
+                    && key.may_match_reversed()
                     && self.entries.get(&reversed).is_some_and(|flow| {
                         !flow
                             .meta

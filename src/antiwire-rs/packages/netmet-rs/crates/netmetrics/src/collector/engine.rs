@@ -529,6 +529,8 @@ impl Engine {
             }
             return;
         }
+        // The flow may be tracked under the key's addresses swapped.
+        let key = self.flows.resolve_existing_key(key);
         let Some(opened) = self
             .flows
             .open_ts(&key)
@@ -544,12 +546,8 @@ impl Engine {
         let renamed = self
             .flows
             .name_by_start_key(key, pid, start_key, &self.processes);
-        // The flow may be tracked under the key's addresses swapped.
         if (adopted || renamed.is_some())
-            && let Some(record) = self
-                .flows
-                .get(&key)
-                .or_else(|| self.flows.get(&key.reverse()))
+            && let Some(record) = self.flows.get(&key)
         {
             self.publish_renamed(record.key, record.meta, out);
         }

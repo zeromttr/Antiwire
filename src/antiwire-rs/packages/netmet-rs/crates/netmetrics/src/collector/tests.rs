@@ -1235,6 +1235,61 @@ fn reversed_bytes_wait_for_their_interval_and_flush_before_the_close() {
     );
 }
 
+/// Two processes search for devices over SSDP, and a third listens for them. Windows
+/// delivers each datagram to the listener as a receive whose key is the reverse of the
+/// sender's: what it received is counted on flows of its own, not on the senders', whichever
+/// of the two is delivered first.
+#[test]
+fn a_multicast_datagram_is_received_by_its_listener_and_not_by_its_sender() {
+    const LISTENER: u32 = 7;
+    let search = |port| FlowKey {
+        protocol: Protocol::Udp,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)),
+        remote_port: 1_900,
+        ..test_key(false, port)
+    };
+    let senders = [(42, search(50_020)), (43, search(50_021))];
+    for receive_first in [false, true] {
+        let mut steps = Vec::new();
+        for (pid, key) in senders {
+            for at in 1..=4 {
+                let sent = Event(at, traffic(key, pid, 170, 0, at));
+                let received = Event(at, traffic(key.reverse(), LISTENER, 0, 170, at));
+                steps.extend(if receive_first {
+                    [received, sent]
+                } else {
+                    [sent, received]
+                });
+            }
+        }
+        steps.push(Stop);
+        let events = trace(steps);
+        for (pid, key) in senders {
+            for (flow, owner, moved) in [
+                (key, pid, delta(680, 0)),
+                (key.reverse(), LISTENER, delta(0, 680)),
+            ] {
+                assert_eq!(
+                    opened_in(&events)
+                        .into_iter()
+                        .filter(|event| matches!(event, FlowEvent::Opened(at, _) if *at == flow))
+                        .collect::<Vec<_>>(),
+                    [FlowEvent::Opened(flow, meta(owner, 1))]
+                );
+                let mut total = ByteDelta::default();
+                for event in &events {
+                    if let FlowEvent::Bytes(at, bytes) = event
+                        && *at == flow
+                    {
+                        total.saturating_add_assign(*bytes);
+                    }
+                }
+                assert_eq!(total, moved, "{flow:?}, receive first: {receive_first}");
+            }
+        }
+    }
+}
+
 /// The Windows sequence: ETW opens the flow with no identity, the owner-module poller
 /// supplies the cookie one interval later, and traffic spans both.
 #[test]

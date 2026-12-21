@@ -147,11 +147,9 @@ impl FlowTable {
     /// Maps a byte/disconnect tuple to an already-open flow when a backend reports
     /// the reverse orientation (UDP Recv, or a TCP event that missed Connect).
     ///
-    /// Never for a key that stays on this host: both ends of that connection are here, each
-    /// its own socket that every backend reports the right way round, so the reversed tuple
-    /// is the other end, not this one.
-    fn resolve_existing_key(&self, key: FlowKey) -> FlowKey {
-        if !key.stays_on_host()
+    /// Only for a key that may match reversed ([`FlowKey::may_match_reversed`]).
+    pub fn resolve_existing_key(&self, key: FlowKey) -> FlowKey {
+        if key.may_match_reversed()
             && !self.entries.contains_key(&key)
             && self.entries.contains_key(&key.reverse())
         {

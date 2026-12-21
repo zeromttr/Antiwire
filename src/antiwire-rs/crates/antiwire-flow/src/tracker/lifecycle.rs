@@ -151,7 +151,7 @@ impl<S: FlowStore> FlowTracker<S> {
 
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
         let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        let resolved_key = self.resolve_active_key(key);
+        let resolved_key = self.resolve_active_key(key, meta.cookie);
         let now = OffsetDateTime::now_utc();
         let (
             ResolvedApplication {
@@ -319,59 +319,62 @@ impl<S: FlowStore> FlowTracker<S> {
         active.remove(key)
     }
 
-    /// Maps ETW byte events to an active flow when send/recv tuples disagree.
-    fn resolve_active_key(&self, key: FlowKey) -> FlowKey {
+    /// The key of the active flow that an event on `key` belongs to, when one does: `key`,
+    /// or else its reverse when send and receive tuples disagree.
+    ///
+    /// The reverse is that flow only where netmet's own table would take it for that
+    /// ([`FlowKey::may_match_reversed`]), and unless the event's `cookie` says it is another
+    /// socket's: netmet then tracks the two apart, and so must this.
+    fn active_key(&self, key: FlowKey, cookie: Option<SocketCookie>) -> Option<FlowKey> {
         let active = self.active.lock();
         if active.contains_key(&key) {
-            return key;
+            return Some(key);
         }
         let reversed = key.reverse();
-        if active.contains_key(&reversed) {
-            return reversed;
-        }
-        key
+        let same_socket = active.get(&reversed).is_some_and(|flow| {
+            !flow
+                .cookie
+                .zip(cookie)
+                .is_some_and(|(stored, incoming)| stored.contradicts(incoming))
+        });
+        (key.may_match_reversed() && same_socket).then_some(reversed)
+    }
+
+    /// [`Self::active_key`], or `key` when no active flow is an event's on it.
+    fn resolve_active_key(&self, key: FlowKey, cookie: Option<SocketCookie>) -> FlowKey {
+        self.active_key(key, cookie).unwrap_or(key)
     }
 
     /// Opens a flow on first byte when the open event was missed or reordered.
     fn ensure_active_flow(&self, key: FlowKey) -> FlowKey {
-        // Fast path: resolve orientation and presence under one lock acquisition.
-        // `resolve_active_key` followed by a second `contains_key` paid two.
-        let resolved = {
-            let active = self.active.lock();
-            if active.contains_key(&key) {
-                return key;
-            }
-            let reversed = key.reverse();
-            if active.contains_key(&reversed) {
-                return reversed;
-            }
-            key
-        };
+        if let Some(active) = self.active_key(key, None) {
+            return active;
+        }
         self.inferred_opens.fetch_add(1, Ordering::Relaxed);
         // An inferred open has no cookie: absent is the only honest value here, and it also
         // guarantees this path can never look like a socket change.
         self.on_opened(
-            resolved,
+            key,
             &FlowMeta {
                 owner: Owner::Unknown(UnknownCause::NoSource),
                 open_ts: 0,
                 cookie: None,
             },
         );
-        self.resolve_active_key(key)
+        key
     }
 
     /// The flow's connection is no longer established. It stays tracked, and what it
     /// still carries is added to it, until it closes.
     fn on_finishing(&self, key: FlowKey) {
-        let resolved_key = self.resolve_active_key(key);
+        let resolved_key = self.resolve_active_key(key, None);
         if let Some(flow) = self.active.lock().get_mut(&resolved_key) {
             flow.finishing = true;
         }
     }
 
     pub(super) fn on_closed(&self, key: FlowKey, meta: &FlowMeta) {
-        let resolved_key = self.resolve_active_key(key);
+        let resolved_key = self.resolve_active_key(key, meta.cookie);
         let Some(flow) = self.active.lock().remove(&resolved_key) else {
             return;
         };
