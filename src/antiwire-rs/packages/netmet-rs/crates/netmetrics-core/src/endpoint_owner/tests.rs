@@ -1229,3 +1229,36 @@ fn queued_lookups_complete_on_progress_but_a_lost_batch_cannot_confirm() {
         EndpointOwner::Behind
     );
 }
+
+/// A close says whose socket it was once that process has no other bound there: not while
+/// another of its sockets is, nor for a close whose bind is not recorded. A socket of another
+/// process on the port changes nothing, nor does an earlier socket whose close was lost and
+/// whose cookie the closed one took.
+#[test]
+fn the_last_close_of_a_process_on_an_endpoint_names_it() {
+    let base = Instant::now();
+    let feed = EndpointOwnerFeed::default();
+    let bind = |port, offset, pid, cookie| {
+        feed.bound(ms(base, offset), claim(port, pid, Some(cookie)), base);
+    };
+    let close =
+        |port, offset, cookie| feed.unbound(ms(base, offset), claim(port, 0, Some(cookie)), base);
+
+    bind(50_070, 10, 1111, 1);
+    bind(50_070, 11, 1111, 2);
+    bind(50_070, 12, 2222, 3);
+    assert_eq!(close(50_070, 20, 1), None, "another of its sockets is open");
+    assert_eq!(close(50_070, 21, 2), Some((1111, 0)));
+    assert_eq!(close(50_070, 22, 2), None, "closed already");
+    assert_eq!(close(50_070, 23, 3), Some((2222, 0)));
+    assert_eq!(close(50_071, 20, 1), None, "its bind is not recorded");
+
+    bind(50_072, 10, 1111, 1);
+    bind(50_072, 20, 1111, 1);
+    assert_eq!(close(50_072, 30, 1), Some((1111, 0)), "one lost its close");
+
+    bind(50_073, 10, 1111, 1);
+    bind(50_073, 30, 1111, 1);
+    assert_eq!(close(50_073, 20, 1), None, "bound again since");
+    assert_eq!(close(50_073, 40, 1), Some((1111, 0)));
+}

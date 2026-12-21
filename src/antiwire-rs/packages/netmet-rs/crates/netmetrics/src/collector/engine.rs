@@ -5,13 +5,13 @@ use super::hold::{HeldDns, HeldFlow, Hold, Release, SETTLE_AFTER_START_MS};
 use super::system_resolver;
 use crate::config::CollectorConfig;
 use netmetrics_core::{
-    ATTRIBUTION, AttributionCounters, ByteDelta, DegradeReason, DnsQueryEvent, DnsQueryObservation,
-    FlowEvent, FlowKey, FlowMeta, FlowRecord, FlowTable, IngressCoalescer, Owner,
-    PROCESS_CLOCK_SKEW_MS, ProcessIdentity, ProcessInfo, ProcessTable, Protocol, SocketCookie,
-    StopOutcome, UnknownCause, UpsertOutcome, start_keys_agree,
+    ATTRIBUTION, AttributionCounters, ByteDelta, ClosedUdpSocket, DegradeReason, DnsQueryEvent,
+    DnsQueryObservation, FlowEvent, FlowKey, FlowMeta, FlowRecord, FlowTable, IngressCoalescer,
+    Owner, PROCESS_CLOCK_SKEW_MS, ProcessIdentity, ProcessInfo, ProcessTable, Protocol,
+    SocketCookie, StopOutcome, UnknownCause, UpsertOutcome, start_keys_agree,
 };
 use netmetrics_sys::{BackendEvent, MAX_FLOWS};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,16 @@ const COALESCE_BYTE_THRESHOLD: u64 = 1024 * 1024;
 /// few milliseconds, so the opener's own start can fall just after its first event; a
 /// process started later than this is taken for the PID's next one (as the 299 ms of the
 /// elevated A/B's H2 was), which may have been announced before the opener's start, and
-/// the hold waits on. Naming still accepts [`PROCESS_CLOCK_SKEW_MS`].
+/// the hold waits on. Naming still accepts [`PROCESS_CLOCK_SKEW_MS`]. Also how long after a
+/// UDP socket closed a flow's last datagram may be timed and still be that socket's.
 const SETTLE_SKEW_MS: u64 = 50;
+/// How long the flows of a UDP socket that closed stay open ([`BackendEvent::UdpClosed`]):
+/// the kernel session's timer delivers the socket's last datagrams up to a second after they
+/// were logged, and the close may be delivered at once. Closed before those came, a flow
+/// would be opened again by them, with nothing left to close it.
+const UDP_CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// Most closed UDP sockets waiting. Beyond it, those that waited longest are closed early.
+const MAX_CLOSED_UDP: usize = 4_096;
 
 /// The flow and process tables, the bytes not yet published, and what has been reported.
 ///
@@ -56,6 +64,9 @@ pub(super) struct Engine {
     hold: Option<Hold>,
     /// Open flows released when the hold ran out, until they close or are renamed.
     released_unsettled: HashSet<FlowKey>,
+    /// The UDP sockets that closed, whose flows are still open, and when each was heard of,
+    /// the earliest first.
+    closed_udp: VecDeque<(Instant, ClosedUdpSocket)>,
 }
 
 impl Engine {
@@ -71,6 +82,7 @@ impl Engine {
             reported_evicted: 0,
             hold: None,
             released_unsettled: HashSet::new(),
+            closed_udp: VecDeque::new(),
         }
     }
 
@@ -156,6 +168,7 @@ impl Engine {
                 local_port,
                 cookie,
             } => self.close_endpoint(protocol, (local_addr, local_port), cookie, out),
+            BackendEvent::UdpClosed(socket) => self.closed_udp.push_back((drain_at, socket)),
             BackendEvent::Bytes {
                 key,
                 pid,
@@ -220,9 +233,10 @@ impl Engine {
         }
     }
 
-    /// Publishes the pending bytes whose coalescing interval has passed by `now`, and
-    /// releases what has been held as long as the hold allows by `applied`, when the worker
-    /// last had applied every native event queued by then.
+    /// Publishes the pending bytes whose coalescing interval has passed by `now`, releases
+    /// what has been held as long as the hold allows by `applied`, when the worker last had
+    /// applied every native event queued by then, and closes the flows of the UDP sockets
+    /// heard to have closed [`UDP_CLOSE_WAIT`] before `applied`.
     pub(super) fn on_timer(&mut self, now: Instant, applied: Instant, out: &mut Vec<FlowEvent>) {
         for (key, delta) in self.coalescer.drain_due(now) {
             self.publish_bytes(key, delta, out);
@@ -237,6 +251,26 @@ impl Engine {
         {
             request_tcpip_events();
         }
+        self.close_udp_sockets(applied, out);
+    }
+
+    /// Closes the flows of the UDP sockets that waited long enough by `applied`, in one pass
+    /// over the flow table however many there are.
+    fn close_udp_sockets(&mut self, applied: Instant, out: &mut Vec<FlowEvent>) {
+        let waited = self
+            .closed_udp
+            .partition_point(|(heard, _)| *heard + UDP_CLOSE_WAIT <= applied);
+        let due = waited.max(self.closed_udp.len().saturating_sub(MAX_CLOSED_UDP));
+        if due == 0 {
+            return;
+        }
+        let sockets: Vec<_> = self
+            .closed_udp
+            .drain(..due)
+            .map(|(_, socket)| socket)
+            .collect();
+        let closed = self.flows.close_udp_sockets(&sockets, SETTLE_SKEW_MS);
+        self.close_all(closed, out);
     }
 
     /// Sweeps stopped processes, then reports the native events dropped and the flows
@@ -281,6 +315,7 @@ impl Engine {
             publish_close(record, out);
         }
         self.released_unsettled.clear();
+        self.closed_udp.clear();
         self.processes = ProcessTable::new(MAX_FLOWS);
         flushed
     }
@@ -1157,6 +1192,7 @@ fn flow_key(event: &BackendEvent) -> Option<&FlowKey> {
         | BackendEvent::Finishing { key }
         | BackendEvent::Bytes { key, .. } => Some(key),
         BackendEvent::LocalEndpointClosed { .. }
+        | BackendEvent::UdpClosed(_)
         | BackendEvent::UdpBound { .. }
         | BackendEvent::StartKeys { .. }
         | BackendEvent::ProcessStarted(_)

@@ -3,7 +3,7 @@ use super::supervisor::{Next, Observation, Schedule};
 use super::worker::{Chunker, Worker};
 use super::*;
 use netmetrics_core::{
-    ByteDelta, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent,
+    ByteDelta, ClosedUdpSocket, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent,
     DnsQueryObservation, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol,
     UnknownCause, unix_now_ms,
 };
@@ -3265,6 +3265,94 @@ fn a_flow_of_the_system_process_is_held_until_tcpip_says_whose_it_is() {
             assert_eq!(waits(&counted), (1, 1, 0, 0));
         }
     }
+}
+
+/// `pid`'s UDP socket on every IPv4 address closed, the last it had on `local_port`.
+fn socket_closed(local_port: u16, pid: u32, closed_at: u64) -> BackendEvent {
+    BackendEvent::UdpClosed(ClosedUdpSocket {
+        local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        local_port,
+        pid,
+        start_key: 0,
+        closed_at,
+    })
+}
+
+/// The flows of a UDP socket that closed close two seconds after the collector heard of it,
+/// once: its last datagrams come from another session, up to a second later, and are counted
+/// first. That time runs only as far as the collector has applied what was queued. A flow
+/// the process's next socket has used since stays open.
+#[test]
+fn a_closed_udp_sockets_flows_close_once_its_last_datagrams_are_counted() {
+    let udp = |remote_port| FlowKey {
+        protocol: Protocol::Udp,
+        remote_port,
+        ..test_key(false, 51_080)
+    };
+    let (ended, used_again) = (udp(53), udp(54));
+    let steps = |last: Step| {
+        vec![
+            Event(0, traffic(ended, 42, 10, 0, 1_000)),
+            Event(0, traffic(used_again, 42, 10, 0, 1_000)),
+            Event(100, socket_closed(51_080, 42, 1_100)),
+            Event(1_100, traffic(ended, 42, 0, 20, 1_090)),
+            Event(1_200, traffic(used_again, 42, 5, 0, 1_151)),
+            last,
+        ]
+    };
+    let endings = |events: &[FlowEvent]| {
+        events
+            .iter()
+            .filter(|event| matches!(event, FlowEvent::Closed(..)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(endings(&trace(steps(Timer(2_099)))), []);
+    assert_eq!(endings(&trace(steps(Behind(9_000, 2_099)))), []);
+
+    let events = trace(steps(Timer(2_100)));
+    let closed = [FlowEvent::Closed(ended, meta(42, 1_000))];
+    assert_eq!(endings(&events), closed);
+    assert_eq!(opened_in(&events).len(), 2, "neither opened again");
+    assert_eq!(events.last(), Some(&closed[0]), "after its last bytes");
+    let moved = events.iter().fold(delta(0, 0), |mut moved, event| {
+        if let FlowEvent::Bytes(key, bytes) = event
+            && *key == ended
+        {
+            moved.saturating_add_assign(*bytes);
+        }
+        moved
+    });
+    assert_eq!(moved, delta(10, 20));
+
+    let mut again = steps(Timer(2_100));
+    again.push(Timer(9_000));
+    assert_eq!(endings(&trace(again)), closed, "once");
+}
+
+/// More sockets close at once than are waited for: those heard of first close their flows
+/// early, and the rest wait their time.
+#[test]
+fn a_crowd_of_closed_udp_sockets_closes_the_earliest_early() {
+    let udp = |port| FlowKey {
+        protocol: Protocol::Udp,
+        ..test_key(false, port)
+    };
+    let ports = 10_000..14_098;
+    let mut steps: Vec<Step> = ports
+        .clone()
+        .map(|port| Event(0, traffic(udp(port), 42, 10, 0, 1_000)))
+        .collect();
+    steps.extend(ports.map(|port| Event(1, socket_closed(port, 42, 1_100))));
+    steps.push(Timer(2));
+    let closed: Vec<_> = trace(steps)
+        .into_iter()
+        .filter_map(|event| match event {
+            FlowEvent::Closed(key, _) => Some(key.local_port),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed, [10_000, 10_001]);
 }
 
 /// A held flow takes its start key whatever TCPIP's clock says against the kernel

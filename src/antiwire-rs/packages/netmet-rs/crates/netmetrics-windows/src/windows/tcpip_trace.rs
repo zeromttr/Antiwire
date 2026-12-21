@@ -33,8 +33,8 @@ use ferrisetw::trace::UserTrace;
 use netmetrics_core::endpoint_owner::{EndpointOwnerFeed, SocketClaim, publish, withdraw};
 use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{
-    ATTRIBUTION, AttributionCounters, ClockLagGauge, DegradeReason, FlowKey, LocalEndpoint,
-    Protocol, unix_now_ms,
+    ATTRIBUTION, AttributionCounters, ClockLagGauge, ClosedUdpSocket, DegradeReason, FlowKey,
+    LocalEndpoint, Protocol, unix_now_ms,
 };
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::io;
@@ -514,18 +514,30 @@ impl TcpipOwners {
     }
 
     /// Records, while TCPIP is read, that the UDP socket bound to `local` whose endpoint
-    /// object is at `endpoint` closed at `timestamp`.
-    fn udp_closed(&self, local: SocketAddr, endpoint: u64, timestamp: i64) {
+    /// object is at `endpoint` closed at `timestamp`, and tells the collector when that was
+    /// the last socket its process had there, which ends the socket's flows. The socket
+    /// table is read too seldom to list one that is bound and closed between two reads.
+    fn udp_closed(&self, local: SocketAddr, endpoint: u64, timestamp: i64, sink: &EventSink) {
         if !self.verified() {
             return;
         }
+        let mut last_of = None;
         self.update_endpoints(timestamp, |feed, at| {
-            feed.unbound(
+            last_of = feed.unbound(
                 at,
                 endpoint_claim(Protocol::Udp, local, 0, Some(endpoint), 0),
                 Instant::now(),
             );
         });
+        if let Some((pid, start_key)) = last_of {
+            sink.emit(BackendEvent::UdpClosed(ClosedUdpSocket {
+                local_addr: local.ip(),
+                local_port: local.port(),
+                pid,
+                start_key,
+                closed_at: timestamp_unix_ms(timestamp),
+            }));
+        }
     }
 }
 
@@ -684,7 +696,7 @@ fn provider(sink: &EventSink, readers: &Readers) -> Provider {
                 }
                 Ok(Some(SocketEvent::UdpClosed { local, endpoint })) => {
                     feed.owners
-                        .udp_closed(local, endpoint, record.raw_timestamp());
+                        .udp_closed(local, endpoint, record.raw_timestamp(), &sink);
                 }
                 Ok(Some(SocketEvent::UdpClosedUnbound { bound })) => {
                     feed.owners.udp_closed_unbound(bound);

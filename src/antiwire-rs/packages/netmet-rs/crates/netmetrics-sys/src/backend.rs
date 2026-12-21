@@ -1,7 +1,7 @@
 use crate::{EventSink, StopFlag};
 use netmetrics_core::{
-    ByteDelta, DegradeReason, DnsQueryObservation, FlowKey, ProcessIdentity, ProcessInfo, Protocol,
-    SocketCookie, UnknownCause, canonicalize_ip,
+    ByteDelta, ClosedUdpSocket, DegradeReason, DnsQueryObservation, FlowKey, ProcessIdentity,
+    ProcessInfo, Protocol, SocketCookie, UnknownCause, canonicalize_ip,
 };
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -143,6 +143,12 @@ pub enum BackendEvent {
         /// flows whose cookie contradicts this value.
         cookie: Option<SocketCookie>,
     },
+    /// A UDP socket closed, the last its process had bound to that endpoint, as the source
+    /// that names the sockets' processes says (Windows TCPIP). It is delivered apart from the
+    /// socket's datagrams, some of which may come after it, so the collector closes the
+    /// flows it had ([`FlowTable::close_udp_sockets`](netmetrics_core::FlowTable::close_udp_sockets))
+    /// a while later.
+    UdpClosed(ClosedUdpSocket),
     /// Incremental byte delta.
     Bytes {
         /// Flow key.
@@ -235,6 +241,7 @@ impl BackendEvent {
             Self::LocalEndpointClosed { local_addr, .. } | Self::UdpBound { local_addr, .. } => {
                 *local_addr = canonicalize_ip(*local_addr);
             }
+            Self::UdpClosed(socket) => socket.local_addr = canonicalize_ip(socket.local_addr),
             Self::ProcessStarted(_)
             | Self::StartKeys { .. }
             | Self::ProcessStopped { .. }

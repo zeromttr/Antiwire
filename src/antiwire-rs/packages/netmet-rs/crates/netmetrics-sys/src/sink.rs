@@ -46,6 +46,7 @@ fn is_lifecycle(event: &BackendEvent) -> bool {
             | BackendEvent::Closed { .. }
             | BackendEvent::Finishing { .. }
             | BackendEvent::LocalEndpointClosed { .. }
+            | BackendEvent::UdpClosed(_)
             | BackendEvent::ProcessStarted(_)
             | BackendEvent::ProcessStopped { .. }
             | BackendEvent::ProcessEventsReached { .. }

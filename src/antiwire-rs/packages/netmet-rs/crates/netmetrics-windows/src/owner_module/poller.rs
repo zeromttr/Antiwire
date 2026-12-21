@@ -86,8 +86,9 @@ pub(crate) struct CookiePoller {
     /// first successful poll has closed the ones that ended in between.
     pub(super) fallback_tcp: HashSet<FlowKey>,
     /// UDP closes the channel rejected, oldest first, retried on later polls.
-    /// In ETW mode this poller is the only source of UDP closes, so a lost one
-    /// would leave its flows open until the idle timeout.
+    /// A lost one may leave its flows open until the idle timeout: only TCPIP
+    /// tells of a UDP close too, on the builds it is read on, and only of a socket
+    /// it saw bound.
     pub(super) pending_udp_closes: Vec<PendingUdpClose>,
 }
 

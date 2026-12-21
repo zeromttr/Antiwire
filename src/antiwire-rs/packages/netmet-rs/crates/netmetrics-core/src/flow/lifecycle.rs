@@ -1,8 +1,12 @@
 //! Flow opens, closes, and replacement when a socket cookie proves tuple reuse.
 
 use super::attribution::Named;
-use super::{FlowEntry, FlowTable, UpsertOutcome};
-use crate::{FlowKey, FlowMeta, FlowRecord, ProcessIdentity, Protocol, SocketCookie, UnknownCause};
+use super::{ClosedUdpSocket, FlowEntry, FlowTable, UpsertOutcome};
+use crate::{
+    FlowKey, FlowMeta, FlowRecord, Owner, ProcessIdentity, Protocol, SocketCookie, UnknownCause,
+    start_keys_agree,
+};
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::IpAddr;
 
@@ -74,6 +78,7 @@ impl FlowTable {
             }
             Entry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
+                entry.last_ts = entry.last_ts.max(timestamp);
                 if refresh_open {
                     entry.meta.open_ts = entry.meta.open_ts.min(timestamp);
                 }
@@ -132,6 +137,7 @@ impl FlowTable {
                     open_ts: timestamp,
                     cookie,
                 },
+                last_ts: timestamp,
                 generation,
                 finishing: false,
                 start_key: 0,
@@ -206,6 +212,48 @@ impl FlowTable {
                 Some(*key)
             })
             .collect();
+        keys.into_iter()
+            .filter_map(|key| self.close(&key))
+            .collect()
+    }
+
+    /// Closes the UDP flows of the sockets in `closed`: on a socket's endpoint, of its
+    /// process, and with no event more than `skew_ms`, what the clocks can disagree by, after
+    /// it closed. A flow with a later one is a later socket's of the process, on the same
+    /// addresses. A flow no process was named for is the socket's too, unless processes
+    /// shared its port.
+    pub fn close_udp_sockets(
+        &mut self,
+        closed: &[ClosedUdpSocket],
+        skew_ms: u64,
+    ) -> Vec<FlowRecord> {
+        let mut on_port: HashMap<u16, Vec<&ClosedUdpSocket>> = HashMap::new();
+        for socket in closed {
+            on_port.entry(socket.local_port).or_default().push(socket);
+        }
+        let mut keys: Vec<FlowKey> = self
+            .entries
+            .iter()
+            .filter(|(key, entry)| {
+                let of = |socket: &&ClosedUdpSocket| {
+                    key.is_on(Protocol::Udp, socket.local_addr, socket.local_port)
+                        && entry.last_ts <= socket.closed_at.saturating_add(skew_ms)
+                        && match &entry.meta.owner {
+                            Owner::Kernel | Owner::Unknown(UnknownCause::SharedPort) => false,
+                            Owner::Unknown(_) => true,
+                            named => {
+                                named.pid() == Some(socket.pid)
+                                    && start_keys_agree(entry.start_key, socket.start_key)
+                            }
+                        }
+                };
+                on_port
+                    .get(&key.local_port)
+                    .is_some_and(|sockets| sockets.iter().any(of))
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        keys.sort_unstable();
         keys.into_iter()
             .filter_map(|key| self.close(&key))
             .collect()

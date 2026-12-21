@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    CookieSource, Owner, ProcessIdentity, ProcessInfo, Protocol, SocketCookie, UnknownCause,
+    CookieSource, Owner, ProcessIdentity, ProcessInfo, ProcessTable, Protocol, SocketCookie,
+    UnknownCause,
 };
 use std::net::{IpAddr, Ipv4Addr};
 

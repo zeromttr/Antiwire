@@ -65,7 +65,7 @@ pub use dns_transaction::{
 };
 pub use error::MetricsError;
 #[doc(hidden)]
-pub use flow::{FlowTable, UpsertOutcome};
+pub use flow::{ClosedUdpSocket, FlowTable, UpsertOutcome};
 #[doc(hidden)]
 pub use ip_packet::{IpTransport, locate_transport};
 #[doc(hidden)]
