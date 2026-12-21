@@ -3756,6 +3756,79 @@ fn evict_idle_still_finalizes_a_quiet_udp_flow() {
     );
 }
 
+/// netmet still has an evicted flow open and names its owner no second time, so bytes it
+/// carries later are filed under the owner it had, on a record of their own, until it closes.
+#[test]
+fn an_evicted_flow_that_carries_bytes_again_keeps_its_owner() {
+    let (_dir, store) = test_support::fixture();
+    let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
+    let tracker =
+        FlowTracker::with_processor(|_: &[NewConnectionLog]| Ok(()), Some(Arc::new(processor)));
+    let flow = |local_port| FlowKey {
+        protocol: Protocol::Udp,
+        local_port,
+        ..sample_key()
+    };
+    let (owned, ownerless) = (flow(50_001), flow(50_002));
+    let meta = FlowMeta {
+        owner: owner(
+            453_010,
+            Some(ProcessIdentity {
+                executable: BROWSER_PATH.to_owned(),
+                name: "browser.exe".to_owned(),
+                start_ts: 111_000,
+                replaced: false,
+                start_key: 0,
+            }),
+        ),
+        open_ts: 0,
+        cookie: None,
+    };
+    let carry = |key| {
+        tracker.handle_event(&FlowEvent::Bytes(
+            key,
+            ByteDelta {
+                sent: 5,
+                received: 0,
+            },
+        ));
+    };
+    let evict = || {
+        for flow in tracker.active.lock().values_mut() {
+            flow.last_seen = OffsetDateTime::now_utc() - Duration::from_secs(31 * 60);
+        }
+        tracker.evict_idle();
+        assert_eq!(tracker.tracked_flow_count(), 0);
+    };
+    tracker.handle_event(&FlowEvent::Opened(owned, meta.clone()));
+    tracker.handle_event(&FlowEvent::Opened(ownerless, ownerless_meta()));
+    let before = tracker.active.lock()[&owned].conn_id;
+
+    evict();
+    carry(owned);
+    {
+        let active = tracker.active.lock();
+        let flow = &active[&owned];
+        assert_eq!(
+            (flow.pid, flow.app_path.as_str(), flow.process_start_ts),
+            (453_010, BROWSER_PATH, Some(111_000))
+        );
+        assert_eq!(flow.bytes_sent, 5);
+        assert_ne!(flow.conn_id, before);
+    }
+    assert_eq!(tracker.inferred_opens(), 0);
+    carry(ownerless);
+    assert!(is_unowned(&tracker.active.lock()[&ownerless]));
+    assert_eq!(tracker.inferred_opens(), 1);
+
+    // Its close forgets it: what comes on the tuple later is another socket's.
+    evict();
+    tracker.handle_event(&FlowEvent::Closed(owned, meta));
+    carry(owned);
+    assert!(is_unowned(&tracker.active.lock()[&owned]));
+    assert!(tracker.evicted_owners.lock().is_empty());
+}
+
 /// Once the active-flow map reaches its hard cap, opening another flow must
 /// evict the oldest one and persist it rather than growing without bound.
 #[test]
@@ -3767,17 +3840,17 @@ fn active_flow_cap_evicts_and_persists_the_oldest_flow() {
         Ok(())
     });
     let cap = FLOW_ACTIVE_FLOWS_HARD_CAP;
+    let flow = |index| FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+        local_port: u16::try_from(index).expect("distinct port within the cap"),
+        remote_addr: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
+        remote_port: 443,
+    };
 
     for index in 0..=cap {
-        let key = FlowKey {
-            protocol: Protocol::Tcp,
-            local_addr: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
-            local_port: u16::try_from(index).expect("distinct port within the cap"),
-            remote_addr: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
-            remote_port: 443,
-        };
         tracker.handle_event(&FlowEvent::Opened(
-            key,
+            flow(index),
             FlowMeta {
                 owner: owner(100, None),
                 open_ts: 0,
@@ -3795,6 +3868,18 @@ fn active_flow_cap_evicts_and_persists_the_oldest_flow() {
         writes.lock().expect("lock").len(),
         1,
         "the evicted flow must be queued for persistence"
+    );
+
+    // Whichever went, it is tracked again under its owner once it carries bytes.
+    let evicted = (0..=cap)
+        .map(flow)
+        .find(|key| !tracker.active.lock().contains_key(key))
+        .expect("the evicted flow");
+    tracker.handle_event(&FlowEvent::Bytes(evicted, ByteDelta::default()));
+    assert_eq!(tracker.flow_pid_for_test(&evicted), Some(100));
+    assert_eq!(
+        tracker.tracked_flow_count(),
+        u32::try_from(cap).expect("cap")
     );
 }
 
