@@ -14,8 +14,10 @@ use std::time::{Duration, Instant};
 
 /// Capacity of the non-blocking native data ingress queue.
 const INGRESS_CAPACITY: usize = 8_192;
-/// Capacity of the lifecycle reserve beside it, which byte bursts cannot fill.
-const INGRESS_CONTROL_CAPACITY: usize = 1_024;
+/// Capacity of the lifecycle reserve beside it, which byte bursts cannot fill. The Windows
+/// sessions hand over what they buffered at once, up to a second of a busy host's opens,
+/// closes, binds and owner keys, as a rundown does every running process.
+const INGRESS_CONTROL_CAPACITY: usize = 4_096;
 /// Most native events processed before the collector checks its timers and drains again.
 const INGRESS_DRAIN_BATCH: usize = 1_024;
 /// Most native events the ingress queues at once, of both classes.

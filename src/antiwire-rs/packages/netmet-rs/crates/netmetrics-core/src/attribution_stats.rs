@@ -132,8 +132,9 @@ pub struct AttributionStats {
     /// (Windows only). Counted by event.
     pub udp_bound_closes_unbound: u64,
     /// Lifecycle events a backend emitted that the collector's queue had no room for: a
-    /// flow's opening or close, a process's start or stop, or a report. Byte counts are not
-    /// among them; every event lost is in [`crate::DegradeReason::BufferOverflow`].
+    /// flow's opening or close, what names its owner, a process's start or stop, or a report.
+    /// Byte counts are not among them; every event lost is in
+    /// [`crate::DegradeReason::BufferOverflow`].
     pub lifecycle_events_lost: u64,
     /// The longest a flow or DNS event was held before its owner settled or the limit ran
     /// out, in milliseconds (Windows only). A maximum, not a count.
