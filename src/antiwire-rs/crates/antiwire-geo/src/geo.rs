@@ -4,11 +4,19 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
-use maxminddb::{Reader, geoip2};
+use maxminddb::{PathElement, Reader};
 use thiserror::Error;
+
+use crate::network_names::NetworkNames;
 
 // Allows the City database with ample room for growth, while bounding each load.
 const MAX_DATABASE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Where a Country or City record has its country code.
+const COUNTRY_CODE: [PathElement<'static>; 2] =
+    [PathElement::Key("country"), PathElement::Key("iso_code")];
+/// Where an ASN record has its network operator.
+const OPERATOR: [PathElement<'static>; 1] = [PathElement::Key("autonomous_system_organization")];
 
 #[derive(Debug, Error)]
 pub enum GeoError {
@@ -22,11 +30,12 @@ pub struct GeoResult {
     pub isp: String,
 }
 
-/// `GeoIP` lookup via `MaxMind` `GeoLite2` databases on disk.
+/// `GeoIP` lookup via `MaxMind` `GeoLite2` databases on disk. A database is read once; its
+/// file is neither kept in memory nor held open.
 pub struct GeoIpLookup {
-    country: Option<Reader<Vec<u8>>>,
-    asn: Option<Reader<Vec<u8>>>,
-    city: Option<Reader<Vec<u8>>>,
+    country: Option<NetworkNames>,
+    asn: Option<NetworkNames>,
+    city: Option<NetworkNames>,
 }
 
 impl Default for GeoIpLookup {
@@ -71,9 +80,9 @@ impl GeoIpLookup {
         city_path: Option<PathBuf>,
     ) -> Self {
         Self {
-            country: open_reader(country_path),
-            asn: open_reader(asn_path),
-            city: open_reader(city_path),
+            country: read_names(country_path, &COUNTRY_CODE),
+            asn: read_names(asn_path, &OPERATOR),
+            city: read_names(city_path, &COUNTRY_CODE),
         }
     }
 
@@ -96,38 +105,19 @@ impl GeoIpLookup {
             return Ok(GeoResult::default());
         }
 
-        let mut country_code = String::new();
-        let mut isp = String::new();
+        // The City database carries the country too, for a host that only has it.
+        let country_code = [&self.country, &self.city]
+            .into_iter()
+            .flatten()
+            .map(|names| names.name(ip))
+            .find(|code| !code.is_empty())
+            .unwrap_or_default();
+        let isp = self.asn.as_ref().map_or("", |names| names.name(ip));
 
-        if let Some(reader) = &self.country
-            && let Ok(Some(country)) = reader
-                .lookup(ip)
-                .and_then(|r| r.decode::<geoip2::Country>())
-        {
-            country_code = country.country.iso_code.unwrap_or_default().to_string();
-        }
-
-        if let Some(reader) = &self.asn
-            && let Ok(Some(asn)) = reader.lookup(ip).and_then(|r| r.decode::<geoip2::Asn>())
-        {
-            isp = asn
-                .autonomous_system_organization
-                .unwrap_or_default()
-                .to_string();
-        }
-
-        // The City database carries the country too, for a host that only has it. Its
-        // records decode as `Country`, which skips the city fields.
-        if country_code.is_empty()
-            && let Some(reader) = &self.city
-            && let Ok(Some(city)) = reader
-                .lookup(ip)
-                .and_then(|r| r.decode::<geoip2::Country>())
-        {
-            country_code = city.country.iso_code.unwrap_or_default().to_string();
-        }
-
-        Ok(GeoResult { country_code, isp })
+        Ok(GeoResult {
+            country_code: country_code.to_owned(),
+            isp: isp.to_owned(),
+        })
     }
 }
 
@@ -157,9 +147,9 @@ fn discover(directories: impl IntoIterator<Item = PathBuf>) -> [Option<PathBuf>;
     found
 }
 
-fn open_reader(path: Option<PathBuf>) -> Option<Reader<Vec<u8>>> {
-    path.and_then(|path| read_database(&path, MAX_DATABASE_BYTES).ok())
-        .and_then(|bytes| Reader::from_source(bytes).ok())
+fn read_names(path: Option<PathBuf>, name: &[PathElement<'_>]) -> Option<NetworkNames> {
+    let bytes = read_database(&path?, MAX_DATABASE_BYTES).ok()?;
+    NetworkNames::read(&Reader::from_source(bytes).ok()?, name)
 }
 
 fn read_database(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
@@ -170,8 +160,8 @@ fn read_database(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
             "GeoIP database is not a regular file within the size limit",
         ));
     }
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
     // Also bound the read: the file may grow after metadata was obtained.
-    let mut bytes = Vec::new();
     file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
         return Err(io::Error::other("GeoIP database exceeds the size limit"));
@@ -224,6 +214,7 @@ fn is_private_or_local(ip: IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{Database, map, text};
 
     #[test]
     fn discovery_uses_only_absolute_paths() {
@@ -276,6 +267,52 @@ mod tests {
         let geo = GeoIpLookup::new();
         assert!(!geo.is_loaded());
         assert!(geo.lookup("127.0.0.1".parse().unwrap()).is_err());
+    }
+
+    #[test]
+    fn each_database_answers_for_what_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |file: &str, networks: &[(&str, Vec<u8>)]| {
+            let path = dir.path().join(file);
+            std::fs::write(&path, Database::new(networks).bytes()).unwrap();
+            Some(path)
+        };
+        let located = |code| map(&[("country", map(&[("iso_code", text(code))]))]);
+        let operated = |name| map(&[("autonomous_system_organization", text(name))]);
+        let country = write("country", &[("1.0.0.0/8", located("AU"))]);
+        let asn = write("asn", &[("2.0.0.0/7", operated("Example Net"))]);
+        let city = write(
+            "city",
+            &[
+                ("1.0.0.0/8", located("NZ")),
+                ("2.0.0.0/8", located("FR")),
+                ("10.0.0.0/8", located("US")),
+            ],
+        );
+
+        let geo = GeoIpLookup::from_paths(country, asn, city);
+        for (address, country_code, isp) in [
+            ("1.1.1.1", "AU", ""),
+            ("2.1.1.1", "FR", "Example Net"),
+            ("3.1.1.1", "", "Example Net"),
+            ("4.1.1.1", "", ""),
+            ("10.1.1.1", "", ""),
+        ] {
+            let result = geo.lookup(address.parse().unwrap()).unwrap();
+            assert_eq!(result.country_code, country_code, "{address}");
+            assert_eq!(result.isp, isp, "{address}");
+        }
+    }
+
+    #[test]
+    fn a_damaged_database_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("damaged.mmdb");
+        let located = map(&[("country", map(&[("iso_code", text("AU"))]))]);
+        let mut database = Database::new(&[("1.0.0.0/8", located)]);
+        database.break_records();
+        std::fs::write(&path, database.bytes()).unwrap();
+        assert!(!GeoIpLookup::from_paths(None, None, Some(path)).is_loaded());
     }
 
     #[test]

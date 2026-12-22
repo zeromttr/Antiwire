@@ -15,6 +15,7 @@ default = []
 embedded-oui = ["dep:flate2"]
 
 [dependencies]
+ahash = { workspace = true }
 directories = { workspace = true }
 maxminddb = { workspace = true }
 thiserror = { workspace = true }
