@@ -476,7 +476,8 @@ export const api = {
     ),
   /**
    * The rules, the country rules and the rule support, from one daemon call. Anything but
-   * an explicit `false` counts as supported, as it was before the daemon said.
+   * an explicit `false` counts as supported, as it was before the daemon said. An empty
+   * `enforcementWarning` means every saved rule is enforced.
    */
   getRulesState: () =>
     call<{
@@ -488,7 +489,10 @@ export const api = {
       countryRules: Array.isArray(state?.countryRules)
         ? state.countryRules.map(normalizeCountryRule)
         : [],
-      support: { applicationRules: state?.support?.applicationRules !== false } as RuleSupport,
+      support: {
+        applicationRules: state?.support?.applicationRules !== false,
+        enforcementWarning: state?.support?.enforcementWarning ?? '',
+      } satisfies RuleSupport,
     })),
   addRule: (
     targetType: string,
