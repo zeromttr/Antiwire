@@ -3664,6 +3664,34 @@ fn subscribers_hear_when_bytes_put_off_are_written() {
     assert_eq!(heard(), []);
 }
 
+/// A name that changes is written at once, and the bytes put off go with it. The
+/// activity count is what it was when each of the two was a write of its own.
+#[test]
+fn a_changed_name_is_written_at_once_with_the_bytes_put_off() {
+    let (_dir, store, processor, tracker, key) = enriched_flow_setup(71_011);
+    let updates_so_far = || {
+        let now = OffsetDateTime::now_utc();
+        let hour = time::Duration::hours(1);
+        let buckets = store
+            .query_activity_buckets(now - hour, now + hour)
+            .expect("activity");
+        buckets.iter().map(|bucket| bucket.event_count).sum::<u64>()
+    };
+    let before = updates_so_far();
+    sends(&tracker, 10);
+    assert!(!tracker.flush_new_about_active_flows().expect("flush"));
+
+    insert_dns_metadata(&processor, &key, 71_011, "named.example");
+    tracker.flush_new_about_active_flows().expect("flush");
+
+    assert_eq!(single_persisted_domain(&store), "named.example");
+    let page = store
+        .query_connection_logs(&ConnectionLogQuery::default())
+        .expect("logs");
+    assert_eq!(page.logs[0].bytes_sent, 64 + 10);
+    assert_eq!(updates_so_far() - before, 2, "the bytes, and the name");
+}
+
 /// The regression this guards: bytes put off were written after the user deleted the
 /// history, so the connection was back with traffic from before. So was a flow whose row
 /// was put off for its owner.
