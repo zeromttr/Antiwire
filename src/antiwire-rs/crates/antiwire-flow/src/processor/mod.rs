@@ -216,6 +216,43 @@ impl FlowProcessor {
         self.domain_stats.snapshot()
     }
 
+    /// Takes in an event that is only evidence for naming others, and says
+    /// whether it was one: a process start, or a DNS query's caller.
+    ///
+    /// Called on the collector thread, ahead of the events still queued for
+    /// [`Self::handle_event`]. It takes locks held for one lookup or insert,
+    /// and never waits for the store or asks the system anything. A DNS answer
+    /// stays queued because naming its process can ask Windows what a service
+    /// host runs, and a process stop because it forgets the service host label
+    /// that flows queued before it still need.
+    pub(crate) fn take_evidence(&self, event: &FlowEvent) -> bool {
+        match event {
+            FlowEvent::DnsQuery(query) => {
+                if needs_dns_sanitization(&query.name) {
+                    let mut sanitized = query.clone();
+                    sanitized.name = sanitize::trimmed(&query.name, sanitize::MAX_DOMAIN_CHARS);
+                    self.correlator.record_query(&sanitized);
+                } else {
+                    self.correlator.record_query(query);
+                }
+            }
+            FlowEvent::ProcessStarted(process) => {
+                self.app_resolver.processes().process_started(process);
+                // A reused PID must not inherit its predecessor's names as
+                // confirmed. Hints recorded since the start are this process's.
+                if process.identity.start_ts > 0 {
+                    self.dns_hints
+                        .write()
+                        .forget_before(process.pid, process.identity.start_ts);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Handles an event [`Self::take_evidence`] left, in the order the
+    /// collector reported it.
     pub(crate) fn handle_event(&self, event: &FlowEvent) {
         match event {
             FlowEvent::DnsResolvedWithMetadata {
@@ -240,25 +277,6 @@ impl FlowProcessor {
                     *ttl_ms,
                     *observed_at,
                 );
-            }
-            FlowEvent::DnsQuery(query) => {
-                if needs_dns_sanitization(&query.name) {
-                    let mut sanitized = query.clone();
-                    sanitized.name = sanitize::trimmed(&query.name, sanitize::MAX_DOMAIN_CHARS);
-                    self.correlator.record_query(&sanitized);
-                } else {
-                    self.correlator.record_query(query);
-                }
-            }
-            FlowEvent::ProcessStarted(process) => {
-                self.app_resolver.processes().process_started(process);
-                // A reused PID must not inherit its predecessor's names as
-                // confirmed. Hints recorded since the start are this process's.
-                if process.identity.start_ts > 0 {
-                    self.dns_hints
-                        .write()
-                        .forget_before(process.pid, process.identity.start_ts);
-                }
             }
             FlowEvent::ProcessStopped { pid, stop_ts } => {
                 self.app_resolver

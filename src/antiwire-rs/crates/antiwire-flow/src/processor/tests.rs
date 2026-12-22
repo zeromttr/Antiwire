@@ -1528,7 +1528,7 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
         replaced: false,
         start_key: 0,
     };
-    processor.handle_event(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
+    processor.take_evidence(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
         pid,
         identity: identity.clone(),
     }));
@@ -1550,6 +1550,53 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
     );
 }
 
+/// What a blocked lookup waits for is taken ahead of the queue. The rest keeps
+/// its place in it: an answer, whose process may take a call to Windows to
+/// name, and a stop, which forgets what flows queued before it still need.
+#[test]
+fn process_starts_and_dns_queries_are_the_evidence() {
+    let (_dir, store) = test_support::fixture();
+    let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
+    let pid = 919_103;
+    let now = OffsetDateTime::now_utc();
+    let start_ts = unix_ms(now) - 10_000;
+    let started = FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
+        pid,
+        identity: ProcessIdentity {
+            executable: BROWSER.to_owned(),
+            name: "browser.exe".to_owned(),
+            start_ts,
+            replaced: false,
+            start_key: 0,
+        },
+    });
+    let asked = FlowEvent::DnsQuery(test_support::query_event(
+        "asked.test",
+        None,
+        Some(pid),
+        Some(test_support::NO_SUCH_PID),
+        netmetrics_core::DnsCorrelationId::default(),
+        unix_ms(now),
+    ));
+    let stopped = FlowEvent::ProcessStopped {
+        pid,
+        stop_ts: unix_ms(now),
+    };
+
+    assert!(processor.take_evidence(&started));
+    assert!(processor.take_evidence(&asked));
+    assert!(!processor.take_evidence(&stopped));
+
+    assert_eq!(
+        processor.hint_image(pid, unix_ms(now)).executable,
+        executable_key(BROWSER)
+    );
+    let caller = processor
+        .correlator
+        .correlate("asked.test", test_support::NO_SUCH_PID, Some(now));
+    assert_eq!(caller.requesting_pid, Some(pid));
+}
+
 /// An answer an earlier holder of a PID was given can be the first to arrive
 /// for the PID. The hints that follow are still those of the process that has
 /// it now.
@@ -1560,7 +1607,7 @@ fn a_late_answer_to_an_earlier_holder_of_the_pid_does_not_name_its_successor() {
     let pid = 919_102;
     let now_ms = netmetrics_core::unix_now_ms();
     let started = |executable: &str, name: &str, started_at: u64| {
-        processor.handle_event(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
+        processor.take_evidence(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
             pid,
             identity: ProcessIdentity {
                 executable: executable.to_owned(),
@@ -2032,7 +2079,7 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_001;
     let started_at = netmetrics_core::unix_now_ms() - 10_000;
-    processor.handle_event(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
+    processor.take_evidence(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
         pid,
         identity: ProcessIdentity {
             executable: BROWSER.to_owned(),
@@ -2181,7 +2228,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
     let pid = 919_101;
     let now_ms = netmetrics_core::unix_now_ms();
     let ran = |executable: &str, name: &str, started_at: u64, stopped_at: u64| {
-        processor.handle_event(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
+        processor.take_evidence(&FlowEvent::ProcessStarted(netmetrics_core::ProcessInfo {
             pid,
             identity: ProcessIdentity {
                 executable: executable.to_owned(),

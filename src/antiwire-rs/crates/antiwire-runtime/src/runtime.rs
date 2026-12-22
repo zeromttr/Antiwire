@@ -226,8 +226,9 @@ impl AntiwireRuntime {
         // Before DNS starts: the collector reports the processes already running,
         // which names the senders of the queries the resolver blocks or answers.
         let bridge = Arc::clone(&self.bridge);
+        let processor = Arc::clone(&self.context.flow_processor);
         let rx = run_blocking("start netmet bridge", move || {
-            bridge.lock().start(FLOW_EVENT_QUEUE_CAPACITY)
+            bridge.lock().start(FLOW_EVENT_QUEUE_CAPACITY, processor)
         })
         .await?
         .context("netmet bridge")?;

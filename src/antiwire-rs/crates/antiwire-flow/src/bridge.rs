@@ -1,13 +1,16 @@
+use std::sync::Arc;
+
 use netmetrics::Collector;
 use netmetrics_core::FlowEvent;
 use tokio::sync::mpsc;
 
-use crate::{FlowError, Result};
+use crate::{FlowError, FlowProcessor, Result};
 
 mod forwarder;
 use forwarder::{CollectorForwarder, QueueLimit};
 
-/// Spawns a [`Collector`] worker thread and forwards events into a Tokio channel.
+/// Spawns a [`Collector`] worker thread and forwards events into a Tokio channel,
+/// except the evidence a [`FlowProcessor`] takes at once.
 pub struct NetmetBridge {
     running: Option<Running>,
 }
@@ -34,6 +37,10 @@ impl NetmetBridge {
 
     /// Starts collection and returns the Tokio receiver side of the bridge.
     ///
+    /// `processor` is told of process starts and DNS queries on the collector's
+    /// thread, ahead of the events still queued for the receiver, which does
+    /// not get them.
+    ///
     /// # Errors
     ///
     /// Returns [`FlowError::InvalidConfig`] when `capacity` is zero,
@@ -41,7 +48,11 @@ impl NetmetBridge {
     /// [`FlowError::AlreadyRunning`] when a live collector is already attached, and
     /// [`FlowError::Metrics`] when the backend fails to build or start its collection
     /// session.
-    pub fn start(&mut self, capacity: usize) -> Result<mpsc::Receiver<FlowEvent>> {
+    pub fn start(
+        &mut self,
+        capacity: usize,
+        processor: Arc<FlowProcessor>,
+    ) -> Result<mpsc::Receiver<FlowEvent>> {
         if capacity == 0 {
             return Err(FlowError::InvalidConfig(
                 "event queue capacity must be at least 1".to_owned(),
@@ -60,7 +71,9 @@ impl NetmetBridge {
 
         let (tx, rx) = mpsc::channel(capacity);
         let mut collector = Collector::builder().build().map_err(FlowError::Metrics)?;
-        let (forwarder, limit) = CollectorForwarder::new(tx).map_err(FlowError::WorkerSpawn)?;
+        let (forwarder, limit) =
+            CollectorForwarder::new(tx, move |event| processor.take_evidence(event))
+                .map_err(FlowError::WorkerSpawn)?;
         collector
             .start(Box::new(forwarder))
             .map_err(FlowError::Metrics)?;
@@ -99,11 +112,20 @@ impl NetmetBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{build_processor, fixture};
+    use antiwire_events::TrafficStreamingHub;
+    use antiwire_policy::RuleEngine;
 
     #[test]
     fn start_with_zero_capacity_is_rejected() {
+        let (_dir, store) = fixture();
+        let hub = TrafficStreamingHub::with_capacity(4);
+        let (processor, _alerts) = build_processor(store, hub, RuleEngine::new(), 4);
         let mut bridge = NetmetBridge::new();
-        assert!(matches!(bridge.start(0), Err(FlowError::InvalidConfig(_))));
+        assert!(matches!(
+            bridge.start(0, Arc::new(processor)),
+            Err(FlowError::InvalidConfig(_))
+        ));
         bridge.stop().expect("stop after a rejected start");
     }
 

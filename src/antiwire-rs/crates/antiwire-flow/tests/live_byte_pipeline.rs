@@ -41,7 +41,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
 
     let mut bridge = NetmetBridge::new();
     let rx = bridge
-        .start(FLOW_EVENT_QUEUE_CAPACITY)
+        .start(FLOW_EVENT_QUEUE_CAPACITY, Arc::clone(&processor))
         .expect("bridge start");
 
     // Drain the bridge here rather than via `run`, so the events the tracker actually sees
@@ -70,10 +70,12 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
                     t.1 += delta.received;
                     "bytes"
                 }
-                netmetrics_core::FlowEvent::ProcessStarted(..) => "process_started",
                 netmetrics_core::FlowEvent::ProcessStopped { .. } => "process_stopped",
                 netmetrics_core::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
-                netmetrics_core::FlowEvent::DnsQuery(..) => "dns_query",
+                netmetrics_core::FlowEvent::ProcessStarted(..)
+                | netmetrics_core::FlowEvent::DnsQuery(..) => {
+                    unreachable!("the bridge gives these to the processor")
+                }
                 netmetrics_core::FlowEvent::Degraded { .. } => "degraded",
                 netmetrics_core::FlowEvent::Restored { .. } => "restored",
                 netmetrics_core::FlowEvent::Finishing(_) => "finishing",
