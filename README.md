@@ -139,8 +139,9 @@ sudo dnf install -y libpcap nftables iptables ipset
 <details>
 <summary>macOS</summary>
 
-macOS includes libpcap and PF. To enforce address and port rules, PF must
-already be enabled. The firewall library won't enable it system-wide.
+macOS includes libpcap and PF. PF is off until something turns it on, so Antiwire turns it on
+while its firewall or DNS redirection needs it. When Antiwire no longer does, PF goes off again
+unless another program is using it.
 
 The installer package is not signed with an Apple Developer ID, so macOS refuses to open it
 on a double-click. Try once, then allow it under System Settings → Privacy & Security → Open

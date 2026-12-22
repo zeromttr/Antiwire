@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use antiwire_policy::EnforcementOp;
 use firew_rs::{
@@ -10,11 +11,14 @@ use crate::country::BackendCaps;
 use crate::filter::FirewallFilter;
 use crate::mapping::DOH_KEY_PREFIX;
 use crate::mapping::{apply_country_op, apply_op, removal_key};
+use crate::packet_filter::{self, PacketFilter};
 use crate::{EnforceError, MANAGER_PREFIX, Result};
 
 /// [`FirewallFilter`] backed by [`firew_rs::Firewall`] on all supported platforms.
 pub(crate) struct FirewFilter {
     firewall: Option<Firewall>,
+    /// Kept running for as long as `firewall` is open, and longer for rules left installed.
+    packet_filter: Box<dyn PacketFilter>,
     /// Last fully committed rules, even if native rollback needs another attempt.
     installed: HashMap<String, Rule>,
     owns_namespace: bool,
@@ -32,17 +36,12 @@ pub(crate) struct FirewFilter {
     rules_end_with_process: bool,
 }
 
-impl Default for FirewFilter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl FirewFilter {
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(packet_filter: Box<dyn PacketFilter>) -> Self {
         Self {
             firewall: None,
+            packet_filter,
             installed: HashMap::new(),
             owns_namespace: false,
             needs_repair: false,
@@ -345,6 +344,7 @@ impl FirewallFilter for FirewFilter {
             return Err(EnforceError::AlreadyStarted);
         }
 
+        self.packet_filter.hold()?;
         match open_backend(keep_rules_offline) {
             Ok((firewall, rules_end_with_process)) => {
                 self.rules_end_with_process = rules_end_with_process;
@@ -363,6 +363,9 @@ impl FirewallFilter for FirewFilter {
                 self.firewall = Some(firewall);
             }
             Err(error) => {
+                if let Err(release) = self.packet_filter.release() {
+                    tracing::warn!(error = %release, "packet filter left running");
+                }
                 return Err(error.into());
             }
         }
@@ -374,7 +377,9 @@ impl FirewallFilter for FirewFilter {
         if let Some(firewall) = self.firewall.as_mut() {
             firewall.remove_all_rules()?;
         }
-        self.close(|_| Ok(()))
+        let closed = self.close(|_| Ok(()));
+        let released = self.packet_filter.release();
+        closed.and(released)
     }
 
     fn stop_keeping_rules(&mut self) -> Result<()> {
@@ -384,6 +389,7 @@ impl FirewallFilter for FirewFilter {
                  offline, so its rules end with this process; they persist from the next start"
             );
         }
+        self.packet_filter.leave_running();
         self.close(remove_resolver_dependent_rules)
     }
 
@@ -460,11 +466,16 @@ impl FirewallFilter for FirewFilter {
     }
 
     fn check_rules(&mut self) -> Result<usize> {
-        if self.is_enforcing() && self.owns_namespace {
-            self.repair()
-        } else {
-            Ok(0)
+        if !self.is_enforcing() || !self.owns_namespace {
+            return Ok(0);
         }
+        // While the packet filter was stopped, the rules in it were intact and did nothing.
+        let unenforced = if self.packet_filter.restart_if_stopped()? {
+            self.installed.len()
+        } else {
+            0
+        };
+        Ok(self.repair()?.max(unenforced))
     }
 
     fn supports_ipv6(&self) -> bool {
@@ -494,8 +505,26 @@ fn is_installed_as(installed: &Rule, wanted: &Rule) -> bool {
         && installed.address_set_mode() == wanted.address_set_mode()
 }
 
-/// Clean up after a stopped daemon and close the backend even on failure.
-pub(crate) fn purge_rules(keep_offline: bool) -> Result<()> {
+/// Clean up after a stopped daemon, whose data directory is `data_dir`.
+///
+/// The firewall opens only while the packet filter runs, and the daemon may have been the last
+/// to need it.
+pub(crate) fn purge_rules(data_dir: &Path, keep_offline: bool) -> Result<()> {
+    let mut packet_filter = packet_filter::on_host(data_dir);
+    if let Err(error) = packet_filter.hold() {
+        // Another program may keep it running, so the cleanup can still work.
+        tracing::warn!(%error, "packet filter not held for the firewall cleanup");
+    }
+    let purged = purge_installed(keep_offline);
+    if keep_offline {
+        packet_filter.leave_running();
+        return purged;
+    }
+    purged.and(packet_filter.release())
+}
+
+/// Closes the backend even on failure.
+fn purge_installed(keep_offline: bool) -> Result<()> {
     let mut firewall = Firewall::builder()
         .name_prefix(MANAGER_PREFIX)
         .memory_mode(false)
@@ -520,6 +549,59 @@ mod tests {
     use super::*;
     use antiwire_policy::{RuleDirection, Verdict};
     use firew_rs::{Action, Direction};
+    use std::sync::{Arc, Mutex};
+
+    fn unopened_filter() -> FirewFilter {
+        FirewFilter::new(packet_filter::on_host(&std::env::temp_dir()))
+    }
+
+    /// Notes what is asked of it. `hold` fails, so no test that starts the filter with it opens
+    /// the real firewall.
+    #[derive(Clone, Default)]
+    struct PacketFilterCalls(Arc<Mutex<Vec<&'static str>>>);
+
+    impl PacketFilterCalls {
+        fn note(&self, call: &'static str) {
+            self.0.lock().expect("calls").push(call);
+        }
+
+        fn take(&self) -> Vec<&'static str> {
+            std::mem::take(&mut self.0.lock().expect("calls"))
+        }
+    }
+
+    impl PacketFilter for PacketFilterCalls {
+        fn hold(&mut self) -> Result<()> {
+            self.note("hold");
+            Err(EnforceError::InvalidOp("no packet filter".into()))
+        }
+
+        fn release(&mut self) -> Result<()> {
+            self.note("release");
+            Ok(())
+        }
+
+        fn leave_running(&mut self) {
+            self.note("leave running");
+        }
+    }
+
+    #[test]
+    fn the_packet_filter_runs_from_before_the_firewall_opens_until_its_rules_are_gone() {
+        let packet_filter = PacketFilterCalls::default();
+        let mut filter = FirewFilter::new(Box::new(packet_filter.clone()));
+
+        filter
+            .start()
+            .expect_err("rules in a stopped packet filter do nothing");
+        assert!(!filter.is_enforcing());
+        assert_eq!(packet_filter.take(), ["hold"]);
+
+        filter.stop().expect("stop");
+        assert_eq!(packet_filter.take(), ["release"]);
+        filter.stop_keeping_rules().expect("persistent stop");
+        assert_eq!(packet_filter.take(), ["leave running"]);
+    }
 
     #[test]
     fn partial_country_deletes_restore_the_committed_set_or_report_failed_recovery() {
@@ -541,7 +623,7 @@ mod tests {
         assert_eq!(rules.len(), 2);
         let keys: Vec<_> = rules.iter().map(|(key, _)| key.clone()).collect();
         for fail in [false, true] {
-            let mut filter = FirewFilter::new();
+            let mut filter = unopened_filter();
             filter.installed.extend(rules.clone());
             let before = filter.installed.clone();
             let mut restored = false;
@@ -680,7 +762,7 @@ mod tests {
     /// A rule on a domain has no firewall rule, but removing it still asks for its key to go.
     #[test]
     fn a_removal_from_a_firewall_that_is_not_started_has_nothing_to_do() {
-        let mut filter = FirewFilter::new();
+        let mut filter = unopened_filter();
         for op in [
             EnforcementOp::RemoveDnsRule {
                 rule_id: 3,
@@ -711,7 +793,7 @@ mod tests {
     #[test]
     fn start_stop_lifecycle() {
         let _firewall = system_firewall();
-        let mut filter = FirewFilter::new();
+        let mut filter = unopened_filter();
         assert!(!filter.is_enforcing());
 
         if filter.start().is_ok() {
@@ -729,7 +811,7 @@ mod tests {
     #[test]
     fn installs_app_rules() {
         let _firewall = system_firewall();
-        let mut filter = FirewFilter::new();
+        let mut filter = unopened_filter();
         if filter.start().is_err() {
             return;
         }

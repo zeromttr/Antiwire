@@ -389,8 +389,10 @@ impl FlowProcessor {
 
         let engine = self.rule_engine.read();
         let eval_domain = strip_inferred_suffix(&log.dst_domain);
-        let verdict =
-            engine.evaluate_connection(app_path, Some(key.remote_addr), eval_domain, None);
+        // Nothing reports which side opened a flow, so it is judged as an outbound one. The
+        // verdict only decides for a flow that moved no bytes, and a refused one of those is
+        // an attempt to connect out: a refused inbound connection never reaches a socket.
+        let verdict = engine.evaluate_with_ip(app_path, key.remote_addr, eval_domain);
         if verdict == Some(Verdict::Block) {
             log.blocklist_names = antiwire_store::encode_blocklist_names(connection_block_labels(
                 &engine,
@@ -560,7 +562,7 @@ fn bounded<K: std::hash::Hash + Eq, V>(capacity: usize) -> LruCache<K, V> {
 }
 
 fn connection_block_labels(engine: &RuleEngine, app_path: &str, dest_domain: &str) -> Vec<String> {
-    if engine.evaluate_connection(app_path, None, "", None) == Some(Verdict::Block) {
+    if engine.evaluate(app_path, "", "") == Some(Verdict::Block) {
         return vec![FIREWALL_RULE_LABEL.to_owned()];
     }
 

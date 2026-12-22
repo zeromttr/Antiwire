@@ -21,4 +21,9 @@ ipnet = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+# For the pf reference it holds.
+[target.'cfg(target_os = "macos")'.dependencies]
+netmetrics = { workspace = true }
+
 [dev-dependencies]
+tempfile = { workspace = true }

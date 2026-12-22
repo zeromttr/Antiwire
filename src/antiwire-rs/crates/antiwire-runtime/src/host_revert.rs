@@ -89,8 +89,8 @@ pub struct OrphanedRevert {
 /// Either one that fails is reported in [`OrphanedRevert::pending`] for the
 /// caller to retry; the DNS recovery record is kept until then.
 ///
-/// `data_dir` is the dead daemon's: the macOS pf enable token its divert
-/// recorded is found there.
+/// `data_dir` is the dead daemon's: the macOS pf enable tokens its divert and
+/// its firewall recorded are found there.
 pub fn revert_orphaned_host_state(data_dir: &Path) -> OrphanedRevert {
     revert_pending(
         data_dir,
@@ -129,7 +129,7 @@ fn revert_pending(data_dir: &Path, mut pending: OrphanedPending) -> OrphanedReve
         .dns
         .and_then(|previous| restore_dns(data_dir, store.as_ref(), previous));
     pending.firewall =
-        pending.firewall && !revert_firewall(persist.as_ref().ok().copied().flatten());
+        pending.firewall && !revert_firewall(data_dir, persist.as_ref().ok().copied().flatten());
     OrphanedRevert {
         pending,
         result: persist.map(|_| ()),
@@ -138,15 +138,15 @@ fn revert_pending(data_dir: &Path, mut pending: OrphanedPending) -> OrphanedReve
 
 /// Removes the firewall rules the persistence setting says must go. Returns
 /// whether that succeeded.
-fn revert_firewall(persist: Option<bool>) -> bool {
+fn revert_firewall(data_dir: &Path, persist: Option<bool>) -> bool {
     let persist = persist.unwrap_or_else(|| {
         warn!("reaper: settings unavailable; removing managed firewall rules");
         false
     });
     finish_revert(
         persist,
-        || antiwire_enforce::purge_ephemeral_rules().map_err(Into::into),
-        || antiwire_enforce::purge_resolver_dependent_rules().map_err(Into::into),
+        || antiwire_enforce::purge_ephemeral_rules(data_dir).map_err(Into::into),
+        || antiwire_enforce::purge_resolver_dependent_rules(data_dir).map_err(Into::into),
     )
 }
 

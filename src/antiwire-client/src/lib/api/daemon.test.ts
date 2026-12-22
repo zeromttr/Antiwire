@@ -1,5 +1,34 @@
-import { describe, expect, it } from 'bun:test';
-import { requireMutationSuccess, raceWithTimeout } from './daemon';
+import { afterEach, describe, expect, it } from 'bun:test';
+import { api, requireMutationSuccess, raceWithTimeout } from './daemon';
+
+const globals = globalThis as { window?: unknown };
+
+/** Makes the main process answer every command with `reply`. */
+function answerWith(reply: unknown) {
+  globals.window = {
+    antiwire: { invoke: async () => reply, on: () => () => {}, platform: 'win32' },
+  };
+}
+
+describe('getRulesState', () => {
+  afterEach(() => {
+    delete globals.window;
+  });
+
+  it('keeps the warning that saved rules are not enforced', async () => {
+    const support = { applicationRules: false, enforcementWarning: 'Saved rules not enforced: 2' };
+    answerWith({ rules: [], countryRules: [], support });
+    expect((await api.getRulesState()).support).toEqual(support);
+  });
+
+  it('reports full support and no warning when the daemon says neither', async () => {
+    answerWith({ rules: [], countryRules: [] });
+    expect((await api.getRulesState()).support).toEqual({
+      applicationRules: true,
+      enforcementWarning: '',
+    });
+  });
+});
 
 describe('requireMutationSuccess', () => {
   it('allows successful daemon mutations', () => {

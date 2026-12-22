@@ -46,5 +46,7 @@ pub use netmetrics_core::{
 };
 #[cfg(target_os = "linux")]
 pub use netmetrics_linux::process_executable;
+#[cfg(target_os = "macos")]
+pub use netmetrics_macos::PfReference;
 pub use owner_cache::SocketOwnerCache;
 pub use sockets::socket_owner_snapshot_for;

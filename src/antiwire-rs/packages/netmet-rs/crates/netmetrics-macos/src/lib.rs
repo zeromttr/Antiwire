@@ -25,6 +25,9 @@ pub use dns_divert::{
     ActiveDivert as DnsDivert, clear as clear_dns_divert, install as install_dns_divert,
 };
 
+mod pf;
+pub use pf::PfReference;
+
 #[cfg(target_os = "macos")]
 mod macos;
 

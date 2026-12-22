@@ -25,7 +25,9 @@ run() {
 }
 
 platform="$(uname -s)"
-if [[ "$platform" == Darwin && ( "$SUITE" == firew || "$SUITE" == daemon ) ]]; then
+if [[ "$platform" == Darwin && "$SUITE" == firew ]]; then
+  # firew needs PF enabled and never enables it. The daemon does, so its suite runs without
+  # this, which would hide a daemon that did not.
   # macOS pfctl(8) -E takes a reference even when PF is already enabled.
   # Release only this runner's reference with -X, including on test failure.
   if ! pf_output="$(sudo /sbin/pfctl -E 2>&1)"; then

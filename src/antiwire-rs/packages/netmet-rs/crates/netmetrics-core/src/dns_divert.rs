@@ -357,9 +357,9 @@ pub fn macos_dns_divert_rules(redirect_v6: bool) -> String {
 /// A top-level custom anchor is loaded but never visited by that ruleset.
 pub const MACOS_DNS_DIVERT_ANCHOR: &str = "com.apple/antiwire_dns";
 
-/// A `pfctl(8)` call the macOS divert makes, and so the only ones it may make.
+/// A `pfctl(8)` call the macOS backend makes, and so the only ones it may make.
 ///
-/// It touches only its own anchor and its own enable reference: never `-e` or `-d`, which
+/// It touches only the divert's anchor and its own enable references: never `-e` or `-d`, which
 /// switch pf for the whole host, and never a `-f` or `-F` without `-a`, which would replace
 /// or flush the main ruleset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -384,6 +384,8 @@ pub enum MacosPfctlCommand<'a> {
     ListLoopback,
     /// `-s info`: whether pf is enabled, with its counters.
     Status,
+    /// `-s References`: the references held, each with its holder and its token.
+    ListReferences,
 }
 
 impl<'a> MacosPfctlCommand<'a> {
@@ -402,6 +404,7 @@ impl<'a> MacosPfctlCommand<'a> {
             Self::ListFilter => vec!["-sr"],
             Self::ListLoopback => vec!["-s", "Interfaces", "-v", "-i", "lo0"],
             Self::Status => vec!["-s", "info"],
+            Self::ListReferences => vec!["-s", "References"],
         }
     }
 }
@@ -631,6 +634,7 @@ mod tests {
                 vec!["-s", "Interfaces", "-v", "-i", "lo0"],
             ),
             (MacosPfctlCommand::Status, vec!["-s", "info"]),
+            (MacosPfctlCommand::ListReferences, vec!["-s", "References"]),
         ] {
             assert_eq!(command.args(), args, "{command:?}");
             assert!(!args.contains(&"-e") && !args.contains(&"-d"), "{args:?}");

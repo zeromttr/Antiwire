@@ -39,11 +39,15 @@ export function eventId(event: Pick<NotificationEvent, 'id' | 'timestamp' | 'typ
   return event.id === 0 ? `${event.timestamp}-${event.type}` : String(event.id);
 }
 
-function severity(raw: string): string {
-  switch (raw) {
+function severity({ severity, type }: Pick<NotificationEvent, 'severity' | 'type'>): string {
+  switch (severity) {
     case 'ERROR':
     case 'CRITICAL':
       return 'bad';
+    case 'HIGH':
+      // One of these is raised for every connection a rule blocks. That is the firewall
+      // doing its job, and a busy application would bury the alerts that need attention.
+      return type === 'MALICIOUS_FLOW' ? 'info' : 'bad';
     case 'WARNING':
       return 'warn';
     case 'SUCCESS':
@@ -58,7 +62,7 @@ export function eventToDto(event: NotificationEvent): AlertDto {
     id: eventId(event),
     title: event.title,
     body: event.message,
-    severity: severity(event.severity),
+    severity: severity(event),
     timestamp: String(event.timestamp),
     tag: event.type,
   };

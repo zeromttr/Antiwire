@@ -6,15 +6,12 @@ use crate::hash::reverse_hash_pair;
 use crate::normalize::with_normalized_domain;
 use crate::rule::{RuleDirection, Verdict};
 
-fn applies(rule: RuleDirection, flow: Option<RuleDirection>) -> bool {
-    rule == RuleDirection::Both || Some(rule) == flow
+/// Whether a rule covers outbound connections, the ones evaluated here.
+fn covers_outbound(rule: RuleDirection) -> bool {
+    rule != RuleDirection::Inbound
 }
 
-fn longest_match(
-    index: &IpRules,
-    net: IpNet,
-    direction: Option<RuleDirection>,
-) -> Option<(u8, IpRuleEntry)> {
+fn longest_match(index: &IpRules, net: IpNet) -> Option<(u8, IpRuleEntry)> {
     // Cover visits broad prefixes first. Keep the narrowest applicable rule.
     index
         .cover(&net)
@@ -22,7 +19,7 @@ fn longest_match(
             entries
                 .iter()
                 .rev()
-                .find(|entry| applies(entry.direction, direction))
+                .find(|entry| covers_outbound(entry.direction))
                 .map(|entry| (prefix.prefix_len(), *entry))
         })
         .last()
@@ -74,7 +71,7 @@ impl RuleEngine {
     /// ```
     #[must_use]
     pub fn evaluate(&self, app_path: &str, dest_ip: &str, dest_domain: &str) -> Option<Verdict> {
-        self.evaluate_internal(app_path, dest_ip, dest_domain)
+        self.evaluate_connection(app_path, dest_ip.parse().ok(), dest_domain)
     }
 
     /// Outbound connection evaluation when the caller already has a parsed address.
@@ -85,13 +82,9 @@ impl RuleEngine {
         dest_ip: IpAddr,
         dest_domain: &str,
     ) -> Option<Verdict> {
-        self.evaluate_connection(
-            app_path,
-            Some(dest_ip),
-            dest_domain,
-            Some(RuleDirection::Outbound),
-        )
+        self.evaluate_connection(app_path, Some(dest_ip), dest_domain)
     }
+
     /// Named blocklists that currently match `domain` or one of its suffixes.
     ///
     /// Empty when the domain is not on a named list, including untagged test
@@ -110,37 +103,20 @@ impl RuleEngine {
         self.blocklist.matching_normalized_blocklists(domain)
     }
 
-    fn evaluate_internal(
-        &self,
-        app_path: &str,
-        dest_ip: &str,
-        dest_domain: &str,
-    ) -> Option<Verdict> {
-        let dest_ip = dest_ip.parse::<IpAddr>().ok();
-        self.evaluate_connection(
-            app_path,
-            dest_ip,
-            dest_domain,
-            Some(RuleDirection::Outbound),
-        )
-    }
-
-    /// The verdict for one connection.
+    /// The verdict for one outbound connection.
     ///
     /// An application rule decides first, then a domain rule. A block on the
     /// destination address or its country still overrides an allow from
     /// either: the host firewall enforces address and country blocks over any
     /// allow, so a verdict of Allow there would not be what actually happened.
-    /// A flow without a known initiator only matches bidirectional packet rules.
-    #[must_use]
-    pub fn evaluate_connection(
+    /// A rule for inbound traffic alone never decides.
+    fn evaluate_connection(
         &self,
         app_path: &str,
         dest_ip: Option<IpAddr>,
         dest_domain: &str,
-        direction: Option<RuleDirection>,
     ) -> Option<Verdict> {
-        let named = self.app_or_domain_verdict(app_path, dest_domain, direction);
+        let named = self.app_or_domain_verdict(app_path, dest_domain);
         if named == Some(Verdict::Block) {
             return named;
         }
@@ -148,7 +124,7 @@ impl RuleEngine {
             return named;
         }
         let address = dest_ip.and_then(|address| {
-            self.lookup_ip_rule(IpNet::from(address), direction)
+            self.lookup_ip_rule(IpNet::from(address))
                 .map(|entry| entry.verdict)
         });
         match address {
@@ -157,36 +133,31 @@ impl RuleEngine {
         }
     }
 
-    fn app_or_domain_verdict(
-        &self,
-        app_path: &str,
-        dest_domain: &str,
-        direction: Option<RuleDirection>,
-    ) -> Option<Verdict> {
+    fn app_or_domain_verdict(&self, app_path: &str, dest_domain: &str) -> Option<Verdict> {
         if !self.app_rules.is_empty() && !app_path.is_empty() {
             // The exact identity wins first, so a per-service / per-module
             // rule overrides a rule on the whole host below. A rundll32 module
             // label is read from the process's own command line, which the
             // module can rewrite, so an allow on one is not trusted.
             if let Some(verdict) = self
-                .lookup_app_verdict(app_path, direction)
+                .lookup_app_verdict(app_path)
                 .filter(|verdict| *verdict == Verdict::Block || !is_self_reported_label(app_path))
             {
                 return Some(verdict);
             }
             // A rule created for an earlier install version keeps covering the
             // current path after an in-place update.
-            if let Some(verdict) = self.lookup_normalized_app_verdict(app_path, direction) {
+            if let Some(verdict) = self.lookup_normalized_app_verdict(app_path) {
                 return Some(verdict);
             }
             // Disambiguated host identities also honor a rule on the bare host
             // executable, so a rule created for the whole host keeps covering
             // every disambiguated row.
             if let Some(host) = host_exe_prefix(app_path) {
-                if let Some(verdict) = self.lookup_app_verdict(host, direction) {
+                if let Some(verdict) = self.lookup_app_verdict(host) {
                     return Some(verdict);
                 }
-                if let Some(verdict) = self.lookup_normalized_app_verdict(host, direction) {
+                if let Some(verdict) = self.lookup_normalized_app_verdict(host) {
                     return Some(verdict);
                 }
             }
@@ -197,11 +168,7 @@ impl RuleEngine {
     }
 
     /// Exact app-rule lookup: the most-recently-added matching rule wins.
-    fn lookup_app_verdict(
-        &self,
-        app_path: &str,
-        direction: Option<RuleDirection>,
-    ) -> Option<Verdict> {
+    fn lookup_app_verdict(&self, app_path: &str) -> Option<Verdict> {
         self.app_rules
             .get(&reverse_hash_pair(app_path))
             .and_then(|rules| {
@@ -210,7 +177,7 @@ impl RuleEngine {
                     .rev()
                     .filter_map(|id| self.rules_by_id.get(id))
                     .find(|rule| {
-                        applies(rule.direction, direction)
+                        covers_outbound(rule.direction)
                             && crate::same_app_path(&rule.target, app_path)
                     })
             })
@@ -227,11 +194,7 @@ impl RuleEngine {
     /// when the rule service moves it there after checking the publisher.
     /// Every flow comes through here, so the family is worked out only when
     /// some application rule blocks: without one there is nothing to inherit.
-    fn lookup_normalized_app_verdict(
-        &self,
-        app_path: &str,
-        direction: Option<RuleDirection>,
-    ) -> Option<Verdict> {
+    fn lookup_normalized_app_verdict(&self, app_path: &str) -> Option<Verdict> {
         if self.app_block_rules == 0 {
             return None;
         }
@@ -243,19 +206,15 @@ impl RuleEngine {
                 .iter()
                 .rev()
                 .filter_map(|id| self.rules_by_id.get(id))
-                .find(|rule| applies(rule.direction, direction))
+                .find(|rule| covers_outbound(rule.direction))
         })
         .map(|rule| rule.verdict)
         .filter(|verdict| *verdict == Verdict::Block)
     }
 
-    fn lookup_ip_rule(
-        &self,
-        network: IpNet,
-        direction: Option<RuleDirection>,
-    ) -> Option<IpRuleEntry> {
-        let user = longest_match(&self.ip_rules, network, direction);
-        let country = longest_match(&self.country_ip_rules, network, direction);
+    fn lookup_ip_rule(&self, network: IpNet) -> Option<IpRuleEntry> {
+        let user = longest_match(&self.ip_rules, network);
+        let country = longest_match(&self.country_ip_rules, network);
 
         match (user, country) {
             (Some((user_len, user)), Some((country_len, country))) => {

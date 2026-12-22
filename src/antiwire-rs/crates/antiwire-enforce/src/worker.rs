@@ -1,4 +1,5 @@
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::thread::JoinHandle;
@@ -8,7 +9,7 @@ use antiwire_policy::EnforcementOp;
 
 use crate::filter::FirewallFilter;
 use crate::firew::FirewFilter;
-use crate::{EnforceError, Result};
+use crate::{EnforceError, Result, packet_filter};
 
 const COMMAND_QUEUE_CAPACITY: usize = 256;
 
@@ -103,11 +104,15 @@ pub struct EnforcementClient {
 impl EnforcementClient {
     /// Starts a worker backed by the platform firewall implementation.
     ///
+    /// `data_dir` is the daemon's data directory. On macOS it holds the record of the pf
+    /// reference the firewall needs, which [`crate::purge_ephemeral_rules`] releases for a
+    /// daemon that died.
+    ///
     /// # Errors
     ///
     /// Returns an error if the worker thread cannot be created.
-    pub fn try_new() -> Result<Self> {
-        Self::spawn(FirewFilter::new())
+    pub fn try_new(data_dir: &Path) -> Result<Self> {
+        Self::spawn(FirewFilter::new(packet_filter::on_host(data_dir)))
     }
 
     #[cfg(any(test, feature = "test-support"))]

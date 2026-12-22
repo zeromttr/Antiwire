@@ -528,25 +528,16 @@ fn an_allow_on_a_rundll32_module_is_not_trusted_but_a_block_is() {
 }
 
 #[test]
-fn a_directional_rule_does_not_mask_broader_matches_for_other_flows() {
+fn an_inbound_rule_does_not_decide_or_mask_a_broader_match() {
     let mut engine = RuleEngine::new();
-    let ip = Some("192.0.2.5".parse().unwrap());
     for (id, target, direction, verdict) in [
         (1, "192.0.2.5", RuleDirection::Inbound, Verdict::Block),
         (2, "192.0.2.0/24", RuleDirection::Both, Verdict::Allow),
     ] {
         let rule = normalize_rule(TargetType::Ip, target, verdict, direction).unwrap();
         let _ = engine.upsert_rule(RuleSnapshot { id, ..rule });
-        assert_eq!(
-            engine.evaluate_connection("", ip, "", Some(RuleDirection::Inbound)),
-            Some(Verdict::Block)
-        );
         let expected = (id == 2).then_some(Verdict::Allow);
-        assert_eq!(engine.evaluate_connection("", ip, "", None), expected);
-        assert_eq!(
-            engine.evaluate_connection("", ip, "", Some(RuleDirection::Outbound)),
-            expected
-        );
+        assert_eq!(engine.evaluate("", "192.0.2.5", ""), expected);
     }
 }
 
@@ -635,18 +626,7 @@ fn overlapping_directions_at_one_prefix_restore_the_previous_rule() {
         RuleDirection::Outbound,
     );
     engine.replace_user_rules([base, outbound.clone()], []);
-    let ip = Some("192.0.2.1".parse().unwrap());
-    assert_eq!(
-        engine.evaluate_connection("", ip, "", None),
-        Some(Verdict::Block)
-    );
-    assert_eq!(
-        engine.evaluate_connection("", ip, "", Some(RuleDirection::Outbound)),
-        Some(Verdict::Allow)
-    );
+    assert_eq!(engine.evaluate("", "192.0.2.1", ""), Some(Verdict::Allow));
     let _ = engine.remove_rule(&outbound);
-    assert_eq!(
-        engine.evaluate_connection("", ip, "", Some(RuleDirection::Outbound)),
-        Some(Verdict::Block)
-    );
+    assert_eq!(engine.evaluate("", "192.0.2.1", ""), Some(Verdict::Block));
 }

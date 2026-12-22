@@ -9,6 +9,10 @@ use crate::EnforcementClient;
 /// The observer reads native state independently of the filter's tracking.
 pub(super) struct NativeRules {
     observer: Firewall,
+    /// Held for its `Drop`. It keeps the packet filter running for `observer`, which outlives
+    /// the filter under test.
+    _packet_filter: Box<dyn PacketFilter>,
+    data_dir: tempfile::TempDir,
 }
 
 impl NativeRules {
@@ -26,8 +30,15 @@ impl NativeRules {
                 .build()
                 .expect("open isolated native firewall")
         };
-        let rules = Self { observer: open() };
-        let mut filter = FirewFilter::new();
+        let data_dir = tempfile::tempdir().expect("data directory");
+        let mut packet_filter = packet_filter::on_host(data_dir.path());
+        packet_filter.hold().expect("start the packet filter");
+        let rules = Self {
+            observer: open(),
+            _packet_filter: packet_filter,
+            data_dir,
+        };
+        let mut filter = FirewFilter::new(packet_filter::on_host(rules.data_dir.path()));
         filter.firewall = Some(open());
         filter
             .remove_all_managed()
@@ -91,7 +102,7 @@ fn assert_cleanup_failure(result: Result<()>) {
 
 #[test]
 fn stopping_an_inactive_filter_is_idempotent() {
-    let mut filter = FirewFilter::new();
+    let mut filter = FirewFilter::new(packet_filter::on_host(&std::env::temp_dir()));
     filter
         .close(|_| panic!("an inactive filter has nothing to clean up"))
         .expect("already closed");
@@ -233,5 +244,25 @@ fn live_health_restores_externally_deleted_rule_and_leaves_healthy_rules_alone()
     rules.observer.remove_rule(&id).unwrap();
     assert_eq!(filter.check_rules().unwrap(), 1);
     assert_eq!(rules.keys(), before);
+    assert_eq!(filter.check_rules().unwrap(), 0);
+}
+
+/// A packet filter that another program has just stopped.
+struct Stopped(bool);
+
+impl PacketFilter for Stopped {
+    fn restart_if_stopped(&mut self) -> Result<bool> {
+        Ok(std::mem::take(&mut self.0))
+    }
+}
+
+/// The rules are all still in place then, so nothing but the packet filter shows that they
+/// were not enforced.
+#[test]
+#[ignore = "requires administrator and native firewall access"]
+fn live_health_counts_every_rule_that_a_stopped_packet_filter_did_not_enforce() {
+    let (rules, mut filter) = NativeRules::seed();
+    filter.packet_filter = Box::new(Stopped(true));
+    assert_eq!(filter.check_rules().unwrap(), rules.keys().len());
     assert_eq!(filter.check_rules().unwrap(), 0);
 }

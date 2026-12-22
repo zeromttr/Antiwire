@@ -51,6 +51,19 @@ describe('alert ids', () => {
     expect(eventToDto({ ...base, severity: 'SUCCESS' }).severity).toBe('ok');
     expect(eventToDto({ ...base, severity: 'INFO' }).severity).toBe('info');
   });
+
+  it('shows a high alert as serious, except the one raised for each blocked connection', () => {
+    const high = (type: string) =>
+      eventToDto({ id: 7, type, title: 't', message: 'm', timestamp: 5, severity: 'HIGH' });
+    for (const type of [
+      'FIREWALL_ENFORCEMENT',
+      'DNS_ENFORCEMENT_INCOMPLETE',
+      'SYSTEM_SERVICE_IMPERSONATION',
+    ]) {
+      expect(high(type).severity).toBe('bad');
+    }
+    expect(high('MALICIOUS_FLOW').severity).toBe('info');
+  });
 });
 
 const event: TrafficEvent = {
