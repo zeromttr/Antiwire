@@ -91,6 +91,7 @@ mod tests {
             local_port: port,
             remote_addr: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 4)),
             remote_port: 443,
+            sharer: 0,
         }
     }
 

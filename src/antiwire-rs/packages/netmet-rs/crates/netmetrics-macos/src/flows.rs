@@ -392,6 +392,7 @@ mod tests {
             local_port,
             remote_addr: Ipv4Addr::new(198, 51, 100, 20).into(),
             remote_port: 443,
+            sharer: 0,
         }
     }
 
@@ -810,6 +811,7 @@ mod tests {
                 local_port: port,
                 remote_addr: unspecified_address(address),
                 remote_port: 0,
+                sharer: 0,
             },
             TcpState::Closed,
             PID,

@@ -178,6 +178,7 @@ mod tests {
             local_port,
             remote_addr: Ipv4Addr::new(198, 51, 100, 20).into(),
             remote_port: 443,
+            sharer: 0,
         }
     }
 

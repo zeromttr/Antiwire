@@ -26,6 +26,7 @@ fn key(index: u32) -> FlowKey {
             u8::try_from(index % 250 + 1).expect("bounded octet"),
         )),
         remote_port: u16::try_from(index % 1024 + 1).expect("bounded port"),
+        sharer: 0,
     }
 }
 

@@ -174,6 +174,7 @@ fn a_listener_owns_inbound_connections_that_left_the_table() {
         local_port: 443,
         remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
         remote_port: 51_000,
+        sharer: 0,
     };
     assert_eq!(
         snapshot.lookup_owner_pid(&inbound),
@@ -186,6 +187,7 @@ fn a_listener_owns_inbound_connections_that_left_the_table() {
         local_port: 50_000,
         remote_addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
         remote_port: 443,
+        sharer: 0,
     };
     assert_eq!(snapshot.lookup_owner_pid(&established), Some(42));
 }
@@ -315,6 +317,7 @@ fn dual_stack_rows_own_their_ipv4_endpoints() {
         local_port: 50_001,
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: 8080,
+        sharer: 0,
     };
     assert_eq!(snapshot.lookup_owner_pid(&connection), Some(44));
     let departed = FlowKey {
@@ -373,6 +376,7 @@ fn a_dual_stack_connection_is_owned_under_its_ipv4_addresses() {
         local_port: local.port(),
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: port,
+        sharer: 0,
     };
     assert_eq!(snapshot.lookup_owner_pid(&connection), pid);
     assert_eq!(
@@ -422,6 +426,7 @@ fn only_established_connections_become_flows() {
         local_port: port,
         remote_addr: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
         remote_port: 443,
+        sharer: 0,
     };
     let server = |port| FlowKey {
         local_port: 443,
@@ -435,6 +440,7 @@ fn only_established_connections_become_flows() {
         local_port: 50_001,
         remote_addr: mapped_loopback,
         remote_port: 8080,
+        sharer: 0,
     };
     let connected_udp = FlowKey {
         protocol: Protocol::Udp,
@@ -442,6 +448,7 @@ fn only_established_connections_become_flows() {
         local_port: 54_321,
         remote_addr: IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
         remote_port: 53,
+        sharer: 0,
     };
     assert_eq!(
         flows,

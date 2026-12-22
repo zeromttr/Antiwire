@@ -11,6 +11,7 @@ fn local_close_drains_matching_udp() {
         local_port: 50_000,
         remote_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
         remote_port: 53,
+        sharer: 0,
     };
     table.open(udp, 42, |_| None, UnknownCause::NoSource, None, 10);
     let closed = table.close_local_endpoint(
@@ -34,6 +35,7 @@ fn an_ipv6_wildcard_close_drains_ipv4_flows_and_an_ipv4_one_spares_ipv6() {
         local_port: 50_000,
         remote_addr: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
         remote_port: 53,
+        sharer: 0,
     };
     let ipv6 = FlowKey {
         local_addr: "2001:db8::10".parse().expect("local address"),
@@ -71,6 +73,7 @@ fn delayed_local_close_does_not_drain_a_newer_bind_cookie() {
         local_port: 50_000,
         remote_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::new(1, 1, 1, 1)),
         remote_port: 53,
+        sharer: 0,
     };
     table.open(
         udp,

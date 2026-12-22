@@ -95,6 +95,7 @@ fn test_key(loopback: bool, port: u16) -> FlowKey {
         local_port: port,
         remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
         remote_port: 443,
+        sharer: 0,
     }
 }
 
@@ -424,6 +425,7 @@ fn a_dual_stack_sockets_records_reach_one_ipv4_flow() {
         local_port: 50_001,
         remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 53)),
         remote_port: 53,
+        sharer: 0,
     };
     let received_udp = FlowKey {
         local_addr: IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
@@ -1401,6 +1403,7 @@ fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
         local_port: 39_180,
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: 42_061,
+        sharer: 0,
     };
     let linux_cookie = |value| netmetrics_core::SocketCookie {
         value,
@@ -3328,6 +3331,59 @@ fn a_closed_udp_sockets_flows_close_once_its_last_datagrams_are_counted() {
     let mut again = steps(Timer(2_100));
     again.push(Timer(9_000));
     assert_eq!(endings(&trace(again)), closed, "once");
+}
+
+/// Two processes that share a UDP port are each given a copy of what a peer sends to a group.
+/// Each copy is counted for the process that was given it, and the flow of one ends with its
+/// socket, while a close of the addresses, which names no process, ends every flow on them.
+#[test]
+fn processes_that_share_a_udp_port_are_counted_apart() {
+    let shared = FlowKey {
+        protocol: Protocol::Udp,
+        local_addr: IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)),
+        ..test_key(false, 5_353)
+    };
+    let apart = FlowKey {
+        sharer: 43,
+        ..shared
+    };
+    let with = |ends: Vec<Step>| {
+        let mut steps = vec![
+            Event(0, traffic(shared, 42, 0, 10, 1_000)),
+            Event(0, traffic(shared, 43, 0, 10, 1_000)),
+            Event(1, traffic(shared, 42, 0, 20, 1_001)),
+            Event(1, traffic(shared, 43, 0, 20, 1_001)),
+        ];
+        steps.extend(ends);
+        trace(steps)
+    };
+
+    let events = with(vec![Event(100, closed(shared, 0, 1_100))]);
+    assert_eq!(
+        events,
+        [
+            FlowEvent::Opened(shared, meta(42, 1_000)),
+            FlowEvent::Opened(apart, meta(43, 1_000)),
+            FlowEvent::Bytes(shared, delta(0, 30)),
+            FlowEvent::Closed(shared, meta(42, 1_000)),
+            FlowEvent::Bytes(apart, delta(0, 30)),
+            FlowEvent::Closed(apart, meta(43, 1_000)),
+        ]
+    );
+
+    let events = with(vec![
+        Event(100, socket_closed(5_353, 42, 1_100)),
+        Timer(2_100),
+        Event(2_200, traffic(shared, 43, 0, 5, 3_200)),
+        Timer(9_000),
+    ]);
+    let closes: Vec<_> = events
+        .iter()
+        .filter(|event| matches!(event, FlowEvent::Closed(..)))
+        .collect();
+    assert_eq!(closes, [&FlowEvent::Closed(shared, meta(42, 1_000))]);
+    assert_eq!(opened_in(&events).len(), 2);
+    assert_eq!(events.last(), Some(&FlowEvent::Bytes(apart, delta(0, 5))));
 }
 
 /// More sockets close at once than are waited for: those heard of first close their flows

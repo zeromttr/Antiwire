@@ -245,6 +245,7 @@ mod tests {
             local_port: LOCAL.port(),
             remote_addr: (*remote.ip()).into(),
             remote_port: remote.port(),
+            sharer: 0,
         }
     }
 

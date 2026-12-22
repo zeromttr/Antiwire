@@ -672,6 +672,7 @@ mod tests {
             local_port,
             remote_addr: remote.parse::<IpAddr>().expect("remote addr"),
             remote_port,
+            sharer: 0,
         }
     }
 
@@ -682,6 +683,7 @@ mod tests {
             local_port,
             remote_addr: remote.parse::<IpAddr>().expect("remote addr"),
             remote_port,
+            sharer: 0,
         }
     }
 
@@ -794,6 +796,7 @@ mod tests {
             local_port: 546,
             remote_addr: "ff02::1:2".parse().unwrap(),
             remote_port: 547,
+            sharer: 0,
         };
         for profile in [windows(), linux(), macos()] {
             assert_eq!(matched(profile, &renew), Some(SystemService::DhcpV4Client));
@@ -814,6 +817,7 @@ mod tests {
             local_port: 547,
             remote_addr: "fe80::2".parse().unwrap(),
             remote_port: 546,
+            sharer: 0,
         };
         for profile in [windows(), linux(), macos()] {
             assert_eq!(matched(profile, &server), Some(SystemService::DhcpV4Server));
@@ -909,6 +913,7 @@ mod tests {
             local_port: 51_234,
             remote_addr: "ff02::c".parse().unwrap(),
             remote_port: 3702,
+            sharer: 0,
         };
         for profile in [windows(), linux(), macos()] {
             assert_eq!(matched(profile, &mdns), Some(SystemService::Mdns));
@@ -1299,6 +1304,7 @@ mod tests {
             local_port: 547,
             remote_addr: "fe80::2".parse().unwrap(),
             remote_port: 546,
+            sharer: 0,
         };
         assert_eq!(
             windows().classify(

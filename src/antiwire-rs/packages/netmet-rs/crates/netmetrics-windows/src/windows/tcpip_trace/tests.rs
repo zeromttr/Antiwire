@@ -510,6 +510,7 @@ fn the_feed_records_connection_owners_only_while_verified() {
         local_port: 50_000,
         remote_addr: remote().ip(),
         remote_port: remote().port(),
+        sharer: 0,
     };
     let v6_key = FlowKey {
         protocol: Protocol::Tcp,
@@ -517,6 +518,7 @@ fn the_feed_records_connection_owners_only_while_verified() {
         local_port: 50_001,
         remote_addr: "fe80::2".parse().unwrap(),
         remote_port: 443,
+        sharer: 0,
     };
     let keyed = |key| BackendEvent::OwnerKeyed {
         key,

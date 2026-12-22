@@ -137,6 +137,7 @@ impl WireFlowRecord {
                 local_port,
                 remote_addr,
                 remote_port,
+                sharer: 0,
             },
             pid,
             timestamp,

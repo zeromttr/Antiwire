@@ -180,6 +180,7 @@ pub(crate) fn socket_row(pid: u32, fields: &SocketFields) -> Option<SocketRow> {
             local_port: port(fields.local_port)?,
             remote_addr: address(fields.vflag, fields.remote_addr)?,
             remote_port: port(fields.remote_port)?,
+            sharer: 0,
         },
         tcp_state,
     })
@@ -523,6 +524,7 @@ mod tests {
             local_port: local.1,
             remote_addr: remote.0.parse().expect("remote address"),
             remote_port: remote.1,
+            sharer: 0,
         }
     }
 

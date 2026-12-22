@@ -223,6 +223,7 @@ impl SocketRow {
             local_port: self.local_port,
             remote_addr: self.remote_addr,
             remote_port: self.remote_port,
+            sharer: 0,
         })
     }
 

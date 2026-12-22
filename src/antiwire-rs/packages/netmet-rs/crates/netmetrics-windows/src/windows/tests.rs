@@ -224,6 +224,7 @@ fn network_key(remote_port: u16) -> FlowKey {
         local_port: 51_000,
         remote_addr: "203.0.113.7".parse().unwrap(),
         remote_port,
+        sharer: 0,
     }
 }
 
@@ -569,6 +570,7 @@ fn udp_receive_first_uses_the_destination_as_local_bind() {
             local_port: 9999,
             remote_addr: local.parse().unwrap(),
             remote_port: 12345,
+            sharer: 0,
         };
         let class = classify_network_opcode(Protocol::Udp, opcode).expect("UDP receive");
         let key = if tuple_is_reversed(class) {
@@ -602,6 +604,7 @@ fn tcp_accept_keeps_saddr_as_the_local_listener() {
             local_port: 53,
             remote_addr: remote.parse().unwrap(),
             remote_port: 51_000,
+            sharer: 0,
         };
         let class = classify_network_opcode(Protocol::Tcp, opcode).expect("TCP accept");
         let key = if tuple_is_reversed(class) {
@@ -635,6 +638,7 @@ fn tcp_recv_keeps_saddr_as_local_so_upstream_dns_is_not_inverted() {
             local_port: 52_946,
             remote_addr: remote.parse().unwrap(),
             remote_port: 53,
+            sharer: 0,
         };
         let class = classify_network_opcode(Protocol::Tcp, opcode).expect("TCP recv");
         assert!(
@@ -928,6 +932,7 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
         local_port: 53,
         remote_addr: loopback,
         remote_port: 59_702,
+        sharer: 0,
     };
     let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
     let now = Instant::now();
@@ -1091,6 +1096,7 @@ fn an_open_carries_the_start_key_recorded_for_its_process() {
         local_port: 50_000,
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: 443,
+        sharer: 0,
     };
     let keyed = |pid| crate::flow_owner::FlowOwner {
         pid,
@@ -1161,6 +1167,7 @@ fn a_shared_udp_port_has_no_owner_in_the_socket_table() {
         local_port: 5_353,
         remote_addr: IpAddr::V4(Ipv4Addr::new(224, 0, 0, 251)),
         remote_port: 5_353,
+        sharer: 0,
     };
     let owner = |sockets: &[(u32, i64)]| {
         udp_table_owner(&UdpOwnerSnapshot::listing(key, sockets, 200), &key, 150)

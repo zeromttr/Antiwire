@@ -116,6 +116,7 @@ fn first_tcp_poll_opens_a_flow_and_later_polls_only_learn_the_cookie() {
         local_port: 50_000,
         remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
         remote_port: 443,
+        sharer: 0,
     };
     let cookie = SocketCookie {
         value: 7,
@@ -183,6 +184,7 @@ fn rejected_seed_open_is_retried_as_an_open() {
         local_port: 50_000,
         remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
         remote_port: 443,
+        sharer: 0,
     };
     let seen = TcpSeen {
         pid: 42,
@@ -220,6 +222,7 @@ fn fallback_key(local_port: u16) -> FlowKey {
         local_port,
         remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
         remote_port: 443,
+        sharer: 0,
     }
 }
 
@@ -771,6 +774,7 @@ fn listener_fallback_attributes_inbound_when_the_tuple_is_absent() {
         local_port: 50_000,
         remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
         remote_port: 51_000,
+        sharer: 0,
     };
     let owner = snapshot
         .lookup(&inbound, 150)
@@ -813,6 +817,7 @@ fn listener_fallback_reaches_a_dual_stack_listener() {
         local_port: 50_000,
         remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
         remote_port: 51_000,
+        sharer: 0,
     };
     let owner = |snapshot: &TcpOwnerSnapshot| snapshot.lookup(&inbound, 150).map(|owner| owner.pid);
     assert_eq!(owner(&snapshot), Some(6));
@@ -907,6 +912,7 @@ fn ambiguous_listener_is_not_attributed() {
         local_port: 50_000,
         remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
         remote_port: 51_000,
+        sharer: 0,
     };
     assert!(snapshot.lookup(&inbound, 150).is_none());
 }
@@ -1284,6 +1290,7 @@ fn tcp_seen_on(port: u16, created: i64) -> (FlowKey, TcpSeen) {
         local_port: port,
         remote_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         remote_port: 443,
+        sharer: 0,
     };
     let seen = TcpSeen {
         pid: 4242,

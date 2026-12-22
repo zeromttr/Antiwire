@@ -22,6 +22,7 @@ fn native_history_survives_socket_closure_and_port_reuse_through_the_public_api(
         local_port: 50_000,
         remote_addr: "127.0.0.1".parse().unwrap(),
         remote_port: 53,
+        sharer: 0,
     };
     let now = Instant::now();
     let old = now.checked_sub(Duration::from_millis(30)).unwrap();

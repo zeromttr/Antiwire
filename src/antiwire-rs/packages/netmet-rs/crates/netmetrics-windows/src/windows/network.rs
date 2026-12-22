@@ -398,6 +398,7 @@ pub(super) fn decode_network_event(
         local_port: source_port,
         remote_addr: destination_addr,
         remote_port: destination_port,
+        sharer: 0,
     };
     let key = if reverse { key.reverse() } else { key };
     let timestamp = event_unix_ms(record);

@@ -149,6 +149,7 @@ fn flow_key(protocol: Protocol, local: SocketAddr, remote: SocketAddr) -> FlowKe
         local_port,
         remote_addr,
         remote_port,
+        sharer: 0,
     }
     .canonical()
 }

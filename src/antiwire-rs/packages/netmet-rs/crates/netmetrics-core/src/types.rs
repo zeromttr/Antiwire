@@ -46,6 +46,12 @@ pub struct FlowKey {
     pub remote_addr: IpAddr,
     /// Peer port.
     pub remote_port: u16,
+    /// The PID of the process the flow is of, when another process's flow had these
+    /// addresses first, and otherwise zero. Several processes can bind one UDP port
+    /// (`SO_REUSEADDR`) and exchange datagrams with the same peer, or each be given a copy of
+    /// what is sent to a group: each has a flow of its own. A source of events leaves it
+    /// zero, and the collector tells the flows apart ([`crate::FlowTable::key_for`]).
+    pub sharer: u32,
 }
 
 impl FlowKey {
@@ -127,6 +133,7 @@ impl FlowKey {
             local_port: self.remote_port,
             remote_addr: self.local_addr,
             remote_port: self.local_port,
+            sharer: self.sharer,
         }
     }
 }
@@ -601,6 +608,7 @@ mod tests {
             local_port: 1,
             remote_addr: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
             remote_port: 2,
+            sharer: 0,
         };
         assert!(key.is_loopback());
     }
@@ -718,6 +726,7 @@ mod tests {
             local_port: 50_000,
             remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
             remote_port: 53,
+            sharer: 0,
         };
         let received = FlowKey {
             local_addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
@@ -772,6 +781,7 @@ mod tests {
             local_port: 50_000,
             remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
             remote_port: 443,
+            sharer: 0,
         }
     }
 

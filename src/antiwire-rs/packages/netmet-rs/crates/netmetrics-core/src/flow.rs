@@ -1,8 +1,9 @@
 //! Capacity-bounded flow storage shared by every platform backend.
 
 use crate::attribution_stats::{ATTRIBUTION, AttributionCounters};
-use crate::{FlowKey, FlowMeta, FlowRecord};
-use std::collections::{HashMap, VecDeque, hash_map::Entry};
+use crate::process::WINDOWS_SYSTEM_PID;
+use crate::{FlowKey, FlowMeta, FlowRecord, Protocol, SocketCookie};
+use std::collections::{BTreeSet, HashMap, VecDeque, hash_map::Entry};
 use std::net::IpAddr;
 
 mod attribution;
@@ -71,6 +72,8 @@ pub struct UpsertOutcome {
 #[derive(Debug)]
 pub struct FlowTable {
     entries: HashMap<FlowKey, FlowEntry>,
+    /// The keys in `entries` with a [`FlowKey::sharer`], of which there are few.
+    shared: BTreeSet<FlowKey>,
     lru: VecDeque<(FlowKey, u64)>,
     generation: u64,
     max_flows: usize,
@@ -90,6 +93,7 @@ impl FlowTable {
         assert!(max_flows > 0, "flow capacity must be non-zero");
         Self {
             entries: HashMap::with_capacity(max_flows.min(4096)),
+            shared: BTreeSet::new(),
             lru: VecDeque::with_capacity(max_flows.min(4096)),
             generation: 0,
             max_flows,
@@ -132,6 +136,7 @@ impl FlowTable {
                 && entry.get().generation == generation
             {
                 self.evicted = self.evicted.saturating_add(1);
+                self.shared.remove(&key);
                 return Some(entry.remove().record(key));
             }
         }
@@ -160,6 +165,54 @@ impl FlowTable {
                 .collect();
         }
         self.lru.push_back((key, generation));
+    }
+
+    /// The key of the flow that an event of process `pid` on the addresses `key` belongs to,
+    /// tracked or not. `cookie` is that of the event's socket, when it is known.
+    ///
+    /// It is `key` as it is, whose flow may be tracked reversed
+    /// ([`Self::resolve_existing_key`]), unless another process owns that UDP flow. Then
+    /// both use the addresses, each through a socket of its own, and the flow is `pid`'s
+    /// apart ([`FlowKey::sharer`]): the first flow keeps its owner, so it would be given the
+    /// bytes of both. Two processes that use one socket, as after a `fork`, share its flow:
+    /// its cookie says so. An event that names no process, or the System process of Windows,
+    /// which sends for others, tells no flow apart.
+    #[must_use]
+    pub fn key_for(&self, key: FlowKey, pid: u32, cookie: Option<SocketCookie>) -> FlowKey {
+        if key.protocol != Protocol::Udp || pid == 0 || (cfg!(windows) && pid == WINDOWS_SYSTEM_PID)
+        {
+            return key;
+        }
+        let first = self.entries.get(&self.resolve_existing_key(key));
+        let owner = first.and_then(|flow| {
+            let same_socket = cookie.is_some() && flow.meta.cookie == cookie;
+            flow.meta.owner.pid().filter(|_| !same_socket)
+        });
+        if owner == Some(pid) {
+            return key;
+        }
+        let apart = self.resolve_existing_key(FlowKey { sharer: pid, ..key });
+        // The first flow may have closed, or had no owner, since this one opened.
+        if owner.is_some() || self.entries.contains_key(&apart) {
+            apart
+        } else {
+            key
+        }
+    }
+
+    /// The keys of the flows on the addresses of `key` of the processes that shared them with
+    /// the first flow's ([`Self::key_for`]), those tracked reversed last.
+    #[must_use]
+    pub fn sharing(&self, key: FlowKey) -> Vec<FlowKey> {
+        if key.protocol != Protocol::Udp {
+            return Vec::new();
+        }
+        let on = |key: FlowKey| {
+            let sharer = |sharer| FlowKey { sharer, ..key };
+            self.shared.range(sharer(1)..=sharer(u32::MAX)).copied()
+        };
+        let reversed = key.may_match_reversed().then(|| key.reverse());
+        on(key).chain(reversed.into_iter().flat_map(on)).collect()
     }
 
     /// Maps a byte/disconnect tuple to an already-open flow when a backend reports
