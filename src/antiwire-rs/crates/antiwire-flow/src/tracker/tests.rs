@@ -3492,6 +3492,36 @@ fn failed_chunk_retries_do_not_repeat_successful_byte_writes() {
     );
 }
 
+/// The regression this guards: new rows were written in the order of the map
+/// that holds the flows, so a burst of them touched pages all over the indexes.
+#[test]
+fn new_rows_are_written_in_the_order_their_flows_opened() {
+    let written = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&written);
+    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
+        sink.lock().extend(logs.iter().map(|log| log.src_port));
+        Ok(())
+    });
+    let ports = 1_000..1_300;
+    for local_port in ports.clone() {
+        tracker.handle_event(&FlowEvent::Opened(
+            FlowKey {
+                local_port,
+                ..sample_key()
+            },
+            FlowMeta {
+                owner: owner(100, None),
+                open_ts: 0,
+                cookie: None,
+            },
+        ));
+    }
+
+    tracker.flush_active_flows().expect("flush");
+
+    assert_eq!(*written.lock(), ports.map(i32::from).collect::<Vec<_>>());
+}
+
 /// A rejected chunk of active flows used to end the pass, so the flows in
 /// the chunks behind it were not written until the store took that one.
 #[test]

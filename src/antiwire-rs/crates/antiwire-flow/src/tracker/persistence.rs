@@ -298,7 +298,7 @@ impl<S: FlowStore> FlowTracker<S> {
             }
         }
 
-        let pending: Vec<(FlowKey, u64, u64, ActiveFlow)> = {
+        let mut pending: Vec<(FlowKey, u64, u64, ActiveFlow)> = {
             let active = self.active.lock();
             active
                 .iter()
@@ -316,6 +316,10 @@ impl<S: FlowStore> FlowTracker<S> {
                 })
                 .collect()
         };
+        // Written in the order they opened, rows that open together lie together
+        // in the table and its indexes. In the map's order each lands on pages of
+        // its own, and a burst takes several times as long to write.
+        pending.sort_unstable_by_key(|(_, _, _, flow)| flow.conn_id);
 
         let mut batch = Vec::new();
         let mut flushed = Vec::new();
