@@ -1,10 +1,11 @@
 //! Ageing of cached record TTLs and RFC 2308 negative-TTL derivation.
 
-use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::ProtoError;
+use hickory_proto::op::{EmitAndCount, Message, ResponseCode};
 use hickory_proto::rr::{RData, Record, RecordType};
+use hickory_proto::serialize::binary::{BinEncodable, BinEncoder};
 
 use antiwire_tuning::{
     DNS_MAX_UPSTREAM_TTL_SECONDS, DNS_MIN_UPSTREAM_TTL_SECONDS, DNS_NEGATIVE_ANSWER_TTL_SECONDS,
@@ -13,27 +14,6 @@ use antiwire_tuning::{
 
 use super::entry::CachedAnswer;
 use crate::answers::{AnswerHint, answered_addresses};
-
-#[derive(Debug)]
-pub(super) struct AgedBucket {
-    elapsed_secs: u32,
-    serving_stale: bool,
-    sections: Arc<AgedSections>,
-}
-
-/// Record sections of a cached answer with TTLs counted down for one serve.
-///
-/// Only the three record sections are copied; the cached header, question,
-/// and OPT record are read through the shared parse tree.
-#[derive(Debug, Clone)]
-pub(crate) struct AgedSections {
-    pub(crate) answers: Vec<Record>,
-    pub(crate) authorities: Vec<Record>,
-    pub(crate) additionals: Vec<Record>,
-    /// The address hint read from these sections, once something asks for it
-    /// (see [`ServedAnswer::hint`]).
-    pub(super) hint: OnceLock<Option<AnswerHint>>,
-}
 
 /// A cached answer as one serve sends it.
 ///
@@ -44,101 +24,168 @@ pub(crate) struct ServedAnswer {
     pub(crate) cached: CachedAnswer,
     /// Served past its TTL, which the reply marks EDE 3.
     pub(crate) stale: bool,
-    /// The record sections with their TTLs counted down. `None` within the
-    /// first second, when the stored records are sent exactly as they are.
-    pub(crate) sections: Option<Arc<AgedSections>>,
+    /// Whole seconds spent in the cache, which its TTLs are counted down by.
+    elapsed_secs: u32,
+}
+
+/// An answer's address hint, and the serves it holds for.
+#[derive(Debug)]
+pub(super) struct KeptHint {
+    elapsed_secs: u32,
+    stale: bool,
+    hint: Option<AnswerHint>,
 }
 
 impl CachedAnswer {
     /// This answer as a serve at `now` sends it.
     #[must_use]
     pub(crate) fn serve_at(self, now: Instant) -> ServedAnswer {
-        let stale = now >= self.fresh_until;
-        let elapsed = u32::try_from(now.saturating_duration_since(self.cached_at).as_secs())
-            .unwrap_or(u32::MAX);
-        let sections = (elapsed > 0).then(|| self.aged_sections(elapsed, stale));
         ServedAnswer {
+            stale: now >= self.fresh_until,
+            elapsed_secs: u32::try_from(now.saturating_duration_since(self.cached_at).as_secs())
+                .unwrap_or(u32::MAX),
             cached: self,
-            stale,
-            sections,
         }
-    }
-
-    /// The record sections with their TTLs counted down by `elapsed` seconds
-    /// in the cache, kept for the other serves in the same second.
-    ///
-    /// Only the three record sections are copied. The caller overlays the
-    /// client-specific transaction ID and RD bit itself and echoes the
-    /// request's own question section, so neither the header nor the question
-    /// section is ever cloned.
-    fn aged_sections(&self, elapsed: u32, serving_stale: bool) -> Arc<AgedSections> {
-        {
-            let guard = self.stored.aged.lock();
-            if let Some(bucket) = guard.as_ref()
-                && bucket.elapsed_secs == elapsed
-                && bucket.serving_stale == serving_stale
-            {
-                return Arc::clone(&bucket.sections);
-            }
-        }
-        let message = self.message();
-        let mut sections = AgedSections {
-            answers: message.answers.clone(),
-            authorities: message.authorities.clone(),
-            additionals: message.additionals.clone(),
-            hint: OnceLock::new(),
-        };
-        // Answers define positive-entry freshness and the SOA defines
-        // negative-entry freshness. Preserve those semantic records at a
-        // one-second floor when the configured minimum cache TTL is longer
-        // than their original TTL; auxiliary sections do not get extended.
-        // A stale serve keeps every section, its expired records at the
-        // RFC 8767 stale TTL.
-        let (answers, authorities, additionals) = if serving_stale {
-            (Expired::Stale, Expired::Stale, Expired::Stale)
-        } else if is_negative(message) {
-            (Expired::Floor, Expired::Floor, Expired::Drop)
-        } else {
-            (Expired::Floor, Expired::Drop, Expired::Drop)
-        };
-        age_records(&mut sections.answers, elapsed, answers);
-        age_records(&mut sections.authorities, elapsed, authorities);
-        age_records(&mut sections.additionals, elapsed, additionals);
-        let sections = Arc::new(sections);
-        *self.stored.aged.lock() = Some(AgedBucket {
-            elapsed_secs: elapsed,
-            serving_stale,
-            sections: Arc::clone(&sections),
-        });
-        sections
     }
 }
 
+// Answers define positive-entry freshness and the SOA defines negative-entry
+// freshness. Those records keep a one-second floor when the configured minimum
+// cache TTL is longer than their original TTL; auxiliary sections do not get
+// extended. A stale serve keeps every section, its expired records at the
+// RFC 8767 stale TTL.
 impl ServedAnswer {
+    #[must_use]
+    pub(crate) fn answers(&self) -> SentSection<'_> {
+        self.section(&self.cached.message().answers, Expired::Floor)
+    }
+
+    #[must_use]
+    pub(crate) fn authorities(&self) -> SentSection<'_> {
+        let message = self.cached.message();
+        let expired = if is_negative(message) {
+            Expired::Floor
+        } else {
+            Expired::Drop
+        };
+        self.section(&message.authorities, expired)
+    }
+
+    #[must_use]
+    pub(crate) fn additionals(&self) -> SentSection<'_> {
+        self.section(&self.cached.message().additionals, Expired::Drop)
+    }
+
+    fn section<'a>(&self, records: &'a [Record], while_fresh: Expired) -> SentSection<'a> {
+        SentSection {
+            records,
+            elapsed_secs: self.elapsed_secs,
+            expired: if self.stale {
+                Expired::Stale
+            } else {
+                while_fresh
+            },
+        }
+    }
+
     /// The addresses the answer gives for the name asked about, as this serve
-    /// sends them: read from the TTL-aged sections, which can have dropped an
-    /// expired additional record, and good for their aged TTL.
+    /// sends them: an expired additional record is left out, and the TTL is
+    /// the one counted down.
     ///
     /// Following a CNAME chain to its addresses costs more than serving the
-    /// answer does, so the hint is kept with the sections it was read from and
-    /// worked out once per entry and elapsed second, not on every hit.
+    /// answer does, so the hint is kept with the entry and worked out once per
+    /// elapsed second, not on every hit.
     #[must_use]
     pub(crate) fn hint(&self) -> Option<AnswerHint> {
-        let message = self.cached.message();
-        match &self.sections {
-            Some(sections) => sections
-                .hint
-                .get_or_init(|| {
-                    answered_addresses(message, &sections.answers, &sections.additionals)
-                })
-                .clone(),
-            None => self
-                .cached
-                .stored
-                .unaged_hint
-                .get_or_init(|| answered_addresses(message, &message.answers, &message.additionals))
-                .clone(),
+        let mut kept = self.cached.stored.hint.lock();
+        if let Some(kept) = kept.as_ref()
+            && kept.elapsed_secs == self.elapsed_secs
+            && kept.stale == self.stale
+        {
+            return kept.hint.clone();
         }
+        let hint = answered_addresses(self.cached.message(), self.answers(), self.additionals());
+        *kept = Some(KeptHint {
+            elapsed_secs: self.elapsed_secs,
+            stale: self.stale,
+            hint: hint.clone(),
+        });
+        hint
+    }
+}
+
+/// One record section as a reply carries it.
+///
+/// The stored records are borrowed and their TTLs counted down as they are
+/// read, so serving a cached answer copies none of them.
+#[derive(Clone, Copy)]
+pub(crate) struct SentSection<'a> {
+    records: &'a [Record],
+    elapsed_secs: u32,
+    expired: Expired,
+}
+
+/// A stored record under the TTL a reply gives it.
+#[derive(Clone, Copy)]
+pub(crate) struct SentRecord<'a> {
+    pub(crate) record: &'a Record,
+    pub(crate) ttl: u32,
+}
+
+impl<'a> SentSection<'a> {
+    pub(crate) const EMPTY: Self = Self::unaged(&[]);
+
+    /// `records` exactly as they are.
+    #[must_use]
+    pub(crate) const fn unaged(records: &'a [Record]) -> Self {
+        Self {
+            records,
+            elapsed_secs: 0,
+            expired: Expired::Floor,
+        }
+    }
+
+    pub(crate) fn iter(self) -> impl Iterator<Item = SentRecord<'a>> {
+        self.records.iter().filter_map(move |record| {
+            let ttl = self.expired.count_down(record.ttl, self.elapsed_secs)?;
+            Some(SentRecord { record, ttl })
+        })
+    }
+}
+
+impl EmitAndCount for SentSection<'_> {
+    /// Emits the records that fit, as Hickory does for a section of its own.
+    fn emit(&mut self, encoder: &mut BinEncoder<'_>) -> Result<usize, ProtoError> {
+        let mut count = 0;
+        for record in self.iter() {
+            // One at a time, because the encoder takes only references. It
+            // takes back a record that does not fit, and counts only its own
+            // call, so the records before that one are added here.
+            if let Err(mut error) = encoder.emit_all(std::iter::once(&record)) {
+                if let ProtoError::NotAllRecordsWritten { count: written, .. } = &mut error {
+                    *written = count;
+                }
+                return Err(error);
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+}
+
+impl BinEncodable for SentRecord<'_> {
+    /// [`Record`]'s own encoding (RFC 1035 §4.1.3) with this TTL in place of
+    /// the stored one.
+    fn emit(&self, encoder: &mut BinEncoder<'_>) -> Result<(), ProtoError> {
+        self.record.name.emit(encoder)?;
+        self.record.record_type().emit(encoder)?;
+        self.record.dns_class.emit(encoder)?;
+        encoder.emit_u32(self.ttl)?;
+        let length = encoder.place::<u16>()?;
+        self.record.data.emit(encoder)?;
+        let written = u16::try_from(encoder.len_since_place(&length))
+            .map_err(|_| ProtoError::Message("record data is longer than its length field"))?;
+        length.replace(encoder, written)
     }
 }
 
@@ -228,10 +275,11 @@ fn negative_ttl_seconds(message: &Message) -> Option<u32> {
         })
 }
 
-/// What [`age_records`] does with a record whose TTL has run out.
+/// What a serve does with a record whose TTL has run out.
 #[derive(Clone, Copy)]
 enum Expired {
-    /// Removes it.
+    /// Leaves it out: glue and authority data can expire while the answer
+    /// section, which determines the entry's lifetime, is still fresh.
     Drop,
     /// Keeps it at one second: it is held past its TTL by the configured
     /// minimum cache TTL, and the entry is still fresh.
@@ -241,31 +289,20 @@ enum Expired {
     Stale,
 }
 
-fn age_records(records: &mut Vec<Record>, elapsed: u32, expired: Expired) {
-    if let Expired::Floor | Expired::Stale = expired {
-        let expired_ttl = match expired {
-            Expired::Stale => DNS_STALE_ANSWER_TTL_SECONDS,
-            _ => 1,
-        };
-        for record in records {
-            // TTL 0 asks not to be cached at all, so it stays 0.
-            if record.ttl > 0 {
-                record.ttl = match record.ttl.saturating_sub(elapsed) {
-                    0 => expired_ttl,
-                    remaining => remaining,
-                };
-            }
+impl Expired {
+    /// The TTL to send for a record stored with `ttl`, `elapsed` seconds on,
+    /// or `None` to leave the record out.
+    fn count_down(self, ttl: u32, elapsed: u32) -> Option<u32> {
+        if elapsed == 0 {
+            return Some(ttl);
         }
-    } else {
-        // The entry can remain fresh because the answer section determines its
-        // lifetime while glue/authority data has a shorter independent TTL.
-        // Never extend those auxiliary records to the answer's expiry.
-        records.retain_mut(|record| {
-            if record.ttl <= elapsed {
-                return false;
-            }
-            record.ttl -= elapsed;
-            true
-        });
+        match (ttl.saturating_sub(elapsed), self) {
+            (0, Self::Drop) => None,
+            // TTL 0 asks not to be cached at all, so it stays 0.
+            (0, _) if ttl == 0 => Some(0),
+            (0, Self::Floor) => Some(1),
+            (0, Self::Stale) => Some(DNS_STALE_ANSWER_TTL_SECONDS),
+            (remaining, _) => Some(remaining),
+        }
     }
 }

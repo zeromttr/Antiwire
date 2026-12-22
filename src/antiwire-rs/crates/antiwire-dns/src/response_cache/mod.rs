@@ -31,9 +31,9 @@ use self::entry::{AnswerExpiry, cache_entry_weight};
 use self::failure::{ResolutionFailure, new_failure_cache};
 use self::prefetch::{PrefetchBackoff, new_backoff_cache};
 
-pub(crate) use self::aging::{AgedSections, ServedAnswer};
+pub(crate) use self::aging::{SentSection, ServedAnswer};
 pub(crate) use self::coalesce::{FETCH_GENERATION_ATTEMPTS, Fetched, SharedOutcome};
-pub(crate) use self::entry::{CacheProbe, CachedAnswer, StoredAnswer};
+pub(crate) use self::entry::{CacheProbe, CachedAnswer};
 pub(crate) use self::key::{CacheKey, QueryFlags};
 pub(crate) use self::prefetch::PrefetchReservation;
 

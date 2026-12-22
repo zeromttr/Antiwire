@@ -20,7 +20,7 @@ use crate::block::DnsQueryContext;
 use crate::listener::Transport;
 use crate::port_mapper::Scans;
 use crate::query_engine::{EngineServices, QueryEngine};
-use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
+use crate::response_cache::{CacheKey, QueryFlags, ResponseCache, SentSection};
 use crate::service::{Reply, answer_locally, parse};
 use crate::settings::DnsConfig;
 
@@ -204,8 +204,13 @@ fn measure_cold_hint_extraction() {
         ));
         message.answers = answers;
         message.additionals.clone_from(&unrelated);
-        let extract =
-            || crate::answers::answered_addresses(&message, &message.answers, &message.additionals);
+        let extract = || {
+            crate::answers::answered_addresses(
+                &message,
+                SentSection::unaged(&message.answers),
+                SentSection::unaged(&message.additionals),
+            )
+        };
         assert_eq!(
             extract().expect("addresses").addresses.len(),
             4,

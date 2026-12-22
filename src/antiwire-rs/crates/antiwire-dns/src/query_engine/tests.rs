@@ -523,7 +523,7 @@ fn a_served_answer_is_one_snapshot_on_either_side_of_each_boundary() {
         let hint = served.hint().expect("an address to hint");
         let prepared = prepare_cached_message(served, &request, None);
 
-        let sent = prepared.answers();
+        let sent: Vec<_> = prepared.answers().iter().collect();
         assert_eq!(sent.len(), 1, "{moment}: the record is sent");
         assert_eq!(sent[0].ttl, ttl, "{moment}: the TTL sent");
         assert_eq!(

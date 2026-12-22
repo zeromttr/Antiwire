@@ -23,7 +23,6 @@ use hickory_proto::op::{
     Edns, EmitAndCount, Header, HeaderCounts, Message, MessageType, Metadata, OpCode, ResponseCode,
     emit_message_parts,
 };
-use hickory_proto::rr::Record;
 use hickory_proto::serialize::binary::{BinEncodable, BinEncoder, EncodedSize};
 use tracing::warn;
 
@@ -36,6 +35,7 @@ use crate::query_engine::QueryEngine;
 use crate::query_engine::prepare_uncached_message;
 use crate::query_engine::{PreparedQuery, PreparedResponse};
 use crate::query_guard::{catch_query_panic, catch_sync_query_panic};
+use crate::response_cache::SentSection;
 
 /// One query as read off the wire, before parsing. The wire stays in the
 /// listener's buffer: parsing copies out what the answer needs.
@@ -377,9 +377,9 @@ pub(crate) fn servfail(request: &Message, questions: Questions<'_>, transport: T
             questions,
             transport,
             metadata,
-            &[],
-            &[],
-            &[],
+            SentSection::EMPTY,
+            SentSection::EMPTY,
+            SentSection::EMPTY,
             response_edns(request.edns.as_ref(), None),
         ),
         receipt: Receipt(None),
@@ -414,7 +414,7 @@ fn encode_prepared(
             ));
         }
     }
-    // Records are borrowed from the cached parse tree when no TTL aging is due.
+    // A cache hit's records are borrowed from the cached parse tree.
     Reply {
         bytes: encode(
             questions,
@@ -445,9 +445,9 @@ fn encode(
     mut questions: Questions<'_>,
     transport: Transport,
     mut metadata: Metadata,
-    answers: &[Record],
-    authorities: &[Record],
-    additionals: &[Record],
+    mut answers: SentSection<'_>,
+    mut authorities: SentSection<'_>,
+    mut additionals: SentSection<'_>,
     mut edns: Option<Edns>,
 ) -> Vec<u8> {
     let max_size = match transport {
@@ -491,9 +491,9 @@ fn encode(
         let result = emit_message_parts(
             &metadata,
             &mut questions,
-            &mut answers.iter(),
-            &mut authorities.iter(),
-            &mut additionals.iter(),
+            &mut answers,
+            &mut authorities,
+            &mut additionals,
             edns.as_ref(),
             None,
             &mut encoder,
@@ -684,7 +684,7 @@ mod tests {
 
     use antiwire_policy::{DomainDecision, RuleEngine};
     use hickory_proto::op::{Message, Query as Question};
-    use hickory_proto::rr::{Name, RData, RecordType, rdata};
+    use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
     use super::*;
     use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
@@ -843,8 +843,8 @@ mod tests {
                 Transport::Udp,
                 Metadata::response_from_request(&request.metadata),
                 records.answers(),
-                &[],
-                &[],
+                SentSection::EMPTY,
+                SentSection::EMPTY,
                 Some(opt.clone()),
             );
             assert!(bytes.len() <= 512);
@@ -853,6 +853,94 @@ mod tests {
             assert_eq!(reply.answers.len(), count);
             assert_eq!(reply.edns.expect("OPT").options(), opt.options());
         }
+    }
+
+    /// Counting a TTL down must change nothing else on the wire, whatever the
+    /// record holds.
+    #[test]
+    fn an_aged_section_is_encoded_as_hickory_encodes_records_with_those_ttls() {
+        use hickory_proto::rr::rdata::svcb::{Alpn, IpHint, SvcParamKey, SvcParamValue};
+
+        let name = |name: &str| Name::from_ascii(name).expect("name");
+        let owner = "records.example.";
+        let svcb = rdata::SVCB::new(
+            1,
+            Name::root(),
+            vec![
+                (
+                    SvcParamKey::Alpn,
+                    SvcParamValue::Alpn(Alpn(vec!["h3".to_owned()])),
+                ),
+                (
+                    SvcParamKey::Ipv4Hint,
+                    SvcParamValue::Ipv4Hint(IpHint(vec![rdata::A::new(192, 0, 2, 1)])),
+                ),
+            ],
+        );
+        let mut message = Message::response(0, OpCode::Query);
+        message.add_query(Question::query(name(owner), RecordType::A));
+        for data in [
+            RData::CNAME(rdata::CNAME(name("edge.records.example."))),
+            RData::A(rdata::A::new(192, 0, 2, 1)),
+            RData::AAAA(rdata::AAAA::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            RData::MX(rdata::MX::new(10, name("mail.example."))),
+            RData::SRV(rdata::SRV::new(1, 2, 443, name("srv.records.example."))),
+            RData::TXT(rdata::TXT::try_new([b"v=spf1 -all".as_slice()].into_iter()).expect("txt")),
+            RData::HTTPS(rdata::HTTPS(svcb)),
+        ] {
+            message.add_answer(Record::from_rdata(name(owner), 300, data));
+        }
+        message.add_authority(Record::from_rdata(
+            name("example."),
+            300,
+            RData::NS(rdata::NS(name("ns1.records.example."))),
+        ));
+        message.add_additional(crate::test_support::a_record(
+            "ns1.records.example.",
+            300,
+            std::net::Ipv4Addr::new(192, 0, 2, 53),
+        ));
+
+        let wire = query_message(7, owner).to_vec().expect("query");
+        let (request, questions) = parse(&wire).expect("parse");
+        let entry = ResponseCache::entry_from_message(&message, false).expect("entry");
+        let served = entry
+            .clone()
+            .serve_at(entry.cached_at + Duration::from_secs(10));
+        let encode = |answers, authorities, additionals| {
+            encode(
+                questions,
+                Transport::Tcp,
+                Metadata::response_from_request(&request.metadata),
+                answers,
+                authorities,
+                additionals,
+                None,
+            )
+        };
+        let aged = encode(served.answers(), served.authorities(), served.additionals());
+
+        for record in message
+            .answers
+            .iter_mut()
+            .chain(&mut message.authorities)
+            .chain(&mut message.additionals)
+        {
+            record.ttl = 290;
+        }
+        let mut expected = Vec::new();
+        emit_message_parts(
+            &Metadata::response_from_request(&request.metadata),
+            &mut { questions },
+            &mut message.answers.iter(),
+            &mut message.authorities.iter(),
+            &mut message.additionals.iter(),
+            None,
+            None,
+            &mut BinEncoder::new(&mut expected),
+        )
+        .expect("encode");
+        assert_eq!(aged, expected);
     }
 
     #[test]
@@ -880,9 +968,9 @@ mod tests {
             questions,
             Transport::Udp,
             metadata,
-            &[],
-            &[],
-            &[],
+            SentSection::EMPTY,
+            SentSection::EMPTY,
+            SentSection::EMPTY,
             Some(edns_with(true, 512)),
         );
         let reply = Message::from_vec(&bytes).expect("decode");
@@ -903,13 +991,16 @@ mod tests {
         let mut edns = edns_with(true, 512);
         edns.options_mut()
             .insert(crate::ede::blocked_by_policy_option());
-        for (answers, additionals) in [(records.answers(), &[][..]), (&[][..], records.answers())] {
+        for (answers, additionals) in [
+            (records.answers(), SentSection::EMPTY),
+            (SentSection::EMPTY, records.answers()),
+        ] {
             let bytes = encode(
                 questions,
                 Transport::Udp,
                 metadata,
                 answers,
-                &[],
+                SentSection::EMPTY,
                 additionals,
                 Some(edns.clone()),
             );
@@ -933,9 +1024,9 @@ mod tests {
             questions,
             Transport::Udp,
             metadata,
-            &[],
-            &[],
-            &[],
+            SentSection::EMPTY,
+            SentSection::EMPTY,
+            SentSection::EMPTY,
             Some(edns),
         );
         assert!(bytes.len() <= 512);
