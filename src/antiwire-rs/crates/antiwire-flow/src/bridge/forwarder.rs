@@ -262,6 +262,7 @@ mod tests {
             local_port: 50_000,
             remote_addr: "1.1.1.1".parse().unwrap(),
             remote_port: 443,
+            sharer: 0,
         }
     }
 

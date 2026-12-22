@@ -10,6 +10,7 @@ mod attribution;
 mod cookies;
 mod finishing;
 mod local_close;
+mod sharing;
 
 impl FlowTable {
     /// A byte observation that carries no attribution.
@@ -25,6 +26,7 @@ fn key(port: u16) -> FlowKey {
         local_port: port,
         remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20)),
         remote_port: 443,
+        sharer: 0,
     }
 }
 

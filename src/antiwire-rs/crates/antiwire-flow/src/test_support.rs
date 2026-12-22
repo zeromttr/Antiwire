@@ -183,6 +183,7 @@ pub fn dhcp_key() -> FlowKey {
         local_port: 68,
         remote_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 1)),
         remote_port: 67,
+        sharer: 0,
     }
 }
 
@@ -193,6 +194,7 @@ pub fn dhcp_server_key() -> FlowKey {
         local_port: 67,
         remote_addr: IpAddr::V4(Ipv4Addr::new(192, 168, 68, 60)),
         remote_port: 68,
+        sharer: 0,
     }
 }
 
@@ -223,6 +225,7 @@ pub fn sample_key(remote: Ipv4Addr) -> FlowKey {
         local_port: 50_000,
         remote_addr: IpAddr::V4(remote),
         remote_port: 443,
+        sharer: 0,
     }
 }
 

@@ -237,6 +237,7 @@ pub(super) fn tcp_socket<R: TcpRow + CreatedRow>(row: &R) -> Option<OwnedSocket>
             local_port: row.local_port(),
             remote_addr: row.remote_addr(),
             remote_port: row.remote_port(),
+            sharer: 0,
         },
         pid: row.pid(),
         created: row.created(),

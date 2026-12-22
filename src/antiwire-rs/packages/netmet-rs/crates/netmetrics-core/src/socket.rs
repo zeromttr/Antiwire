@@ -260,6 +260,7 @@ mod tests {
             local_port: port,
             remote_addr: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             remote_port: 53,
+            sharer: 0,
         }
     }
 
@@ -278,6 +279,7 @@ mod tests {
             local_port: 50_000,
             remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             remote_port: 53,
+            sharer: 0,
         };
         let mut snapshot = SocketOwnerSnapshot::default();
         snapshot.insert_tcp(client, 4242);
@@ -301,6 +303,7 @@ mod tests {
             local_port: 50_000,
             remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
             remote_port: port,
+            sharer: 0,
         }
     }
 
@@ -446,6 +449,7 @@ mod tests {
             local_port: 44_321,
             remote_addr: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
             remote_port: 443,
+            sharer: 0,
         };
         assert_eq!(snapshot.lookup_owner_pid(&key), None);
     }
@@ -458,6 +462,7 @@ mod tests {
             local_port: 50_000,
             remote_addr: "2606:4700:4700::1111".parse().expect("remote address"),
             remote_port: 443,
+            sharer: 0,
         };
         let mut snapshot = SocketOwnerSnapshot::default();
         snapshot.insert_tcp(key, 4242);
@@ -480,6 +485,7 @@ mod tests {
             local_port: 51_413,
             remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
             remote_port: 51_000,
+            sharer: 0,
         };
         assert_eq!(snapshot.lookup_owner_pid(&inbound), Some(4242));
 
@@ -489,6 +495,7 @@ mod tests {
             local_port: 51_000,
             remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
             remote_port: 51_413,
+            sharer: 0,
         };
         assert_eq!(
             snapshot.lookup_owner_pid(&outbound),
@@ -513,6 +520,7 @@ mod tests {
             local_port: 8080,
             remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
             remote_port: 51_000,
+            sharer: 0,
         };
         assert_eq!(snapshot.lookup_owner_pid(&inbound), Some(4242));
     }
@@ -533,6 +541,7 @@ mod tests {
             local_port: 52_946,
             remote_addr: IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
             remote_port: 53,
+            sharer: 0,
         };
         assert_eq!(
             snapshot.lookup_owner_pid(&outbound),
@@ -557,6 +566,7 @@ mod tests {
             local_port: 53,
             remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             remote_port: 50_000,
+            sharer: 0,
         };
         assert_eq!(snapshot.lookup_owner_pid(&inbound), Some(7));
     }
@@ -577,6 +587,7 @@ mod tests {
             local_port: 8080,
             remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
             remote_port: 51_000,
+            sharer: 0,
         };
         assert_eq!(
             snapshot.lookup_owner_pid(&flow),
@@ -600,6 +611,7 @@ mod tests {
             local_port: 51_413,
             remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
             remote_port: 51_000,
+            sharer: 0,
         };
         assert_eq!(snapshot.lookup_owner_pid(&inbound), None);
     }
@@ -732,6 +744,7 @@ mod tests {
             local_port: 8080,
             remote_addr: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7)),
             remote_port: 51_000,
+            sharer: 0,
         };
         assert_eq!(snapshot.lookup_owner_pid(&inbound), Some(4242));
         let reported = FlowKey {
@@ -757,6 +770,7 @@ mod tests {
             local_port: 50_000,
             remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             remote_port: 8080,
+            sharer: 0,
         };
         let reported = FlowKey {
             local_addr: mapped(Ipv4Addr::LOCALHOST),
@@ -807,6 +821,7 @@ mod tests {
             local_port: 50_000,
             remote_addr: "2001:db8::1".parse().expect("remote address"),
             remote_port: 443,
+            sharer: 0,
         };
         let mut snapshot = SocketOwnerSnapshot::default();
         snapshot.insert_tcp(key, 4242);

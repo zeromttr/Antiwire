@@ -35,7 +35,7 @@ pub struct AttributionStats {
     /// had the PID when it opened.
     pub generation_corrected: u64,
     /// Kernel events whose own user PID differed from the user owner TCPIP recorded for
-    /// their flow (Windows only).
+    /// their flow (Windows only). Of a busy flow's, one every few milliseconds is counted.
     pub user_pid_disagreements: u64,
     /// UDP datagrams no source named an owner for whose local port several sockets were
     /// bound to, so the socket table names no one of them (Windows only). Datagrams a

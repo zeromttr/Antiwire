@@ -387,6 +387,7 @@ fn sender_socket(query: &DnsPacket) -> FlowKey {
         local_port: query.source_port,
         remote_addr,
         remote_port,
+        sharer: 0,
     }
 }
 

@@ -1754,6 +1754,7 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
         local_port: 52_946,
         remote_addr: IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
         remote_port: 443,
+        sharer: 0,
     };
     tracker.handle_event(&FlowEvent::Bytes(
         key,
@@ -2319,6 +2320,46 @@ fn the_reverse_of_another_sockets_flow_is_a_flow_of_its_own() {
     }
 }
 
+/// netmet gives each process that shares a UDP port a flow of its own on the same addresses,
+/// and each has a row with its own bytes.
+#[test]
+fn processes_that_share_a_udp_port_have_a_row_each() {
+    let writes = Arc::new(StdMutex::new(Vec::new()));
+    let writes_clone = Arc::clone(&writes);
+    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
+        writes_clone.lock().expect("lock").extend_from_slice(logs);
+        Ok(())
+    });
+    let shared = FlowKey {
+        protocol: Protocol::Udp,
+        ..sample_key()
+    };
+    let apart = FlowKey {
+        sharer: 200,
+        ..shared
+    };
+    let flow = |pid| FlowMeta {
+        owner: owner(pid, None),
+        open_ts: 0,
+        cookie: None,
+    };
+    for (key, pid, received) in [(shared, 100, 30), (apart, 200, 50)] {
+        tracker.handle_event(&FlowEvent::Opened(key, flow(pid)));
+        tracker.handle_event(&FlowEvent::Bytes(key, ByteDelta { sent: 0, received }));
+    }
+    assert_eq!(tracker.tracked_flow_count(), 2);
+    tracker.handle_event(&FlowEvent::Closed(shared, flow(100)));
+    tracker.handle_event(&FlowEvent::Closed(apart, flow(200)));
+    tracker.flush().expect("flush");
+
+    let rows = writes.lock().expect("lock");
+    let received: Vec<_> = rows
+        .iter()
+        .map(|log| (log.app_id, log.bytes_received))
+        .collect();
+    assert_eq!(received, [(100, 30), (200, 50)]);
+}
+
 #[tokio::test]
 async fn publishes_attributed_update_after_opened_and_bytes() {
     let (_dir, store) = test_support::fixture();
@@ -2759,6 +2800,7 @@ async fn drive_open_close_flows<S: crate::store::FlowStore + 'static>(
             local_port: 40_000 + index,
             remote_addr: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
             remote_port: 443,
+            sharer: 0,
         };
         let meta = FlowMeta {
             owner: owner(71_100, None),
@@ -3701,6 +3743,7 @@ fn evict_idle_keeps_a_quiet_tcp_connection_that_is_still_established() {
         local_port: local.port(),
         remote_addr: remote.ip(),
         remote_port: remote.port(),
+        sharer: 0,
     };
     tracker.handle_event(&FlowEvent::Opened(
         key,
@@ -3846,6 +3889,7 @@ fn active_flow_cap_evicts_and_persists_the_oldest_flow() {
         local_port: u16::try_from(index).expect("distinct port within the cap"),
         remote_addr: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 5)),
         remote_port: 443,
+        sharer: 0,
     };
 
     for index in 0..=cap {

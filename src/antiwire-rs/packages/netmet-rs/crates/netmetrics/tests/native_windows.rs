@@ -112,6 +112,7 @@ fn send_loopback_payload() -> FlowKey {
         local_port: client_address.port(),
         remote_addr: server_address.ip(),
         remote_port: server_address.port(),
+        sharer: 0,
     }
 }
 
@@ -401,6 +402,7 @@ fn elevated_collector_shares_live_tcp_and_udp_owners() {
         local_port: from.port(),
         remote_addr: to.ip(),
         remote_port: to.port(),
+        sharer: 0,
     };
     assert!(tcp.owners().contains_established_tcp(&key));
     let addr = udp.local_addr().unwrap();

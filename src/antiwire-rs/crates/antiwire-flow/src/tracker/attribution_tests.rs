@@ -11,6 +11,7 @@ fn key(port: u16) -> FlowKey {
         local_port: port,
         remote_addr: "203.0.113.1".parse().unwrap(),
         remote_port: 443,
+        sharer: 0,
     }
 }
 

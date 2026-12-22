@@ -8,7 +8,7 @@ The library is meant to run inside a privileged process. Without Administrator /
 
 ## What it reports
 
-Each flow is a local-host 5-tuple (`tcp`/`udp`, local address/port, remote address/port) plus:
+Each flow is a local-host 5-tuple (`tcp`/`udp`, local address/port, remote address/port), and for processes that share a UDP port one process's use of it, plus:
 
 | Observation | Meaning |
 | --- | --- |
@@ -226,10 +226,11 @@ Other entry points:
 - Two cases still leave a flow open while `active_connection_count()` does not count its connection. A connection that was already half-closed when the collector started is opened, without `Finishing`, by the first bytes it carries. And macOS learns that an application shut down its sending side from the FIN it sends, which follows the data still queued.
 - On Windows, TCP polls after the first only attach a socket cookie and do not open a new flow. Time-wait and the other closing states stay in the owner map. On Linux, a `/proc/net/tcp` row a process holds names its owner in socket-table lookups whatever its state, a connection still being set up included; a time-wait row, or a handshake a listener has not completed, names none.
 - UDP has no kernel disconnect event in the TCP/IP provider this collector enables (send and receive only). A UDP flow closes when a UDP-table poll, at least 250 ms after the one before, sees its bind disappear. Where TCPIP is read, it also closes two seconds after TCPIP reports the close of the last socket its process had bound to the address, which is how a socket opened and closed between two polls ends its flows. Without TCPIP such a flow stays open until the consumer's own idle limit or eviction. On the IP Helper fallback, a UDP exchange that starts and ends between polls is not recorded.
+- Processes that share a UDP port (`SO_REUSEADDR`), as those that listen for mDNS or SSDP do, each have a flow of their own on the same addresses. The first process's flow has a `FlowKey::sharer` of zero, and each other's has its PID there. A datagram sent to a group is counted once for each process that was given a copy. Processes that use one socket, which its cookie says, share its flow. A datagram whose event names no process, or the Windows System process, is counted on the first flow.
 - DNS answers served by the local stub are recorded against the querying process, including answers taken from the stub cache. DNS-Client ETW still covers lookups that never reach the stub. The daemon's own upstream queries are not used as the client's name. On Windows, a lookup an application sends to a resolver itself, without the system DNS client, is not seen; Linux and macOS read the packets, so they report it and name its sender. On Linux, a query to `systemd-resolved` attributes to the app; the upstream query to a public resolver is `Unknown(ViaSystemResolver)`, with resolved as its resolver.
 - Procfs / IP Helper / macOS snapshot fallbacks can miss short-lived flows and do not invent per-flow byte totals.
 - Capacity uses deterministic LRU eviction and reports counts via `DegradeReason::CapacityExceeded`.
-- The ingress queue is bounded. Byte bursts cannot displace a small lifecycle reserve; overflow is counted, not blocked in native callbacks. Lifecycle events it had no room for (openings, closes, owner keys and UDP binds, process starts and stops, reports) are also counted apart, in `attribution_stats().lifecycle_events_lost`. A backend's `SnapshotOnly` and the `Restored` that ends it are not lost that way: the backend's own thread waits for room for them, since the consumer keeps the mode each sets.
+- The ingress queue is bounded. Byte bursts cannot displace a small lifecycle reserve. Byte counts that find the queue full are merged by flow, for up to 4,096 flows at once, so a burst loses none of them; any other overflow is counted, not blocked in native callbacks. Lifecycle events it had no room for (openings, closes, owner keys and UDP binds, process starts and stops, reports) are also counted apart, in `attribution_stats().lifecycle_events_lost`. A backend's `SnapshotOnly` and the `Restored` that ends it are not lost that way: the backend's own thread waits for room for them, since the consumer keeps the mode each sets.
 
 ## Example and tests
 

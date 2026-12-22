@@ -13,6 +13,7 @@ use netmetrics_core::{
     expiring_map::ExpiringMap,
 };
 use netmetrics_sys::BackendEvent;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -169,6 +170,71 @@ impl ConnIdCache {
             self.entries.insert(connid, entry, expires_at);
         }
         NetworkAttribution { pid, cookie }
+    }
+}
+
+/// How far apart two byte events of one flow can be, by their own times in milliseconds, for
+/// the later to take the owner looked up for the earlier. A busy flow logs an event for each
+/// of thousands of datagrams a millisecond, and a lookup takes several times as long as
+/// reading the event.
+pub(super) const OWNER_REUSE_MS: u64 = 10;
+
+/// Bound on the flows whose owner is kept that way, per transport. One more forgets them all.
+pub(super) const RECENT_OWNERS: usize = 1_024;
+
+/// What a flow event is attributed to.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct EventOwner {
+    pub(super) attribution: NetworkAttribution,
+    /// The start key of the owner's process that the event carries on, or zero.
+    pub(super) start_key: u64,
+    /// Why the owner's PID is zero, when more is known than that.
+    pub(super) unknown: Option<UnknownCause>,
+}
+
+/// The owners last looked up for the byte events of one transport's flows, each with the
+/// time of its event (Unix epoch milliseconds), by flow and the PID the events carry.
+#[derive(Debug, Default)]
+pub(super) struct RecentOwners {
+    owners: HashMap<(FlowKey, u32), (EventOwner, u64)>,
+}
+
+impl RecentOwners {
+    /// The owner kept for an event at `timestamp` of the flow `key` that carries
+    /// `payload_pid`, unless it was looked up for one more than [`OWNER_REUSE_MS`] away.
+    pub(super) fn find(
+        &self,
+        key: &FlowKey,
+        payload_pid: u32,
+        timestamp: u64,
+    ) -> Option<EventOwner> {
+        self.owners
+            .get(&(*key, payload_pid))
+            .filter(|(_, looked_up)| timestamp.abs_diff(*looked_up) <= OWNER_REUSE_MS)
+            .map(|(owner, _)| *owner)
+    }
+
+    /// Keeps `owner`, looked up for an event at `timestamp`, when it is a user process: any
+    /// other gives way to a user process as soon as a source names one (#27).
+    pub(super) fn keep(
+        &mut self,
+        key: FlowKey,
+        payload_pid: u32,
+        owner: EventOwner,
+        timestamp: u64,
+    ) {
+        if owner.attribution.pid == 0 || owner.attribution.pid == SYSTEM_PID {
+            return;
+        }
+        if self.owners.len() >= RECENT_OWNERS && !self.owners.contains_key(&(key, payload_pid)) {
+            self.forget();
+        }
+        self.owners.insert((key, payload_pid), (owner, timestamp));
+    }
+
+    /// Forgets every owner, as a TCP connection's open or close may change its flow's.
+    pub(super) fn forget(&mut self) {
+        self.owners.clear();
     }
 }
 
@@ -367,69 +433,75 @@ impl OwnerSources {
 /// would drop the event after it had crossed the queue
 /// ([`netmetrics_sys::BackendConfig::ignore_loopback`]), and a host's own traffic can be most
 /// of what the session carries.
+///
+/// The owner of a byte event is that of the flow's last one in `recent`, or else looked up.
 pub(super) fn decode_network_event(
     record: &EventRecord,
     locator: &SchemaLocator,
     protocol: Protocol,
     owners: &OwnerSources,
     connids: &mut ConnIdCache,
+    recent: &mut RecentOwners,
     ignore_loopback: bool,
 ) -> Result<Option<BackendEvent>, ()> {
-    let flow_owners = &*owners.flows;
     let Some(class) = classify_network_opcode(protocol, record.opcode()) else {
         return Ok(None);
     };
     let schema = locator.event_schema(record).map_err(|_| ())?;
     let parser = Parser::create(record, &schema);
     let payload_pid = network_payload_pid(&parser);
-    let reverse = tuple_is_reversed(class);
-    let (protocol, ipv6) = match class {
-        NetworkClass::Open { protocol, ipv6 }
-        | NetworkClass::Close { protocol, ipv6 }
-        | NetworkClass::Bytes { protocol, ipv6, .. } => (protocol, ipv6),
-    };
-    let source_addr = parse_address(&parser, "saddr", ipv6)?;
-    let destination_addr = parse_address(&parser, "daddr", ipv6)?;
-    let source_port = parse_port(&parser, "sport")?;
-    let destination_port = parse_port(&parser, "dport")?;
-    let key = FlowKey {
-        protocol,
-        local_addr: source_addr,
-        local_port: source_port,
-        remote_addr: destination_addr,
-        remote_port: destination_port,
-    };
-    let key = if reverse { key.reverse() } else { key };
+    let key = parse_flow_key(&parser, class)?;
     let timestamp = event_unix_ms(record);
     let looked_up_at = on_system_clock(record.raw_timestamp(), &ETW_CLOCK_LAG);
     if ignore_loopback && key.canonical().stays_on_host() {
         return Ok(None);
     }
+    owners.tcpip.mark_active(protocol);
+    let kept = if matches!(class, NetworkClass::Bytes { .. }) {
+        recent.find(&key, payload_pid, timestamp)
+    } else {
+        recent.forget();
+        None
+    };
     // When network payload PID parsing fails, do NOT fall back to record.process_id() (the ETW
     // event header PID). Microsoft explicitly warns that network events may be logged by other
     // threads (e.g. DPC/interrupt or worker threads). Resolve the owner from the event's
     // connection instead: the per-event socket table, then the connection id learned from an
     // earlier event of the same connection.
-    owners.tcpip.mark_active(protocol);
-    let bound = owners.bound(&key, looked_up_at);
-    let snapshot = owners.socket_owner(&key, looked_up_at, payload_pid, bound);
-    let now = Instant::now();
-    let preferred = prefer_flow_owner(payload_pid, &key, snapshot, flow_owners, now);
-    let owner = preferred.owner;
-    let attribution = connids.observe(parse_connid(&parser), &key, payload_pid, owner, now);
-    let pid = attribution.pid;
-    let unknown = (pid == 0)
-        .then(|| owners.why_unowned(&key, looked_up_at, bound))
-        .flatten();
+    let owner = kept.unwrap_or_else(|| {
+        let bound = owners.bound(&key, looked_up_at);
+        let snapshot = owners.socket_owner(&key, looked_up_at, payload_pid, bound);
+        let now = Instant::now();
+        let preferred = prefer_flow_owner(payload_pid, &key, snapshot, &owners.flows, now);
+        let connid = parse_connid(&parser);
+        let attribution = connids.observe(connid, &key, payload_pid, preferred.owner, now);
+        let pid = attribution.pid;
+        EventOwner {
+            attribution,
+            start_key: match class {
+                NetworkClass::Open { .. } => preferred.start_key_of(pid, timestamp),
+                NetworkClass::Close { .. } => 0,
+                NetworkClass::Bytes { .. } => bound_start_key(bound, pid),
+            },
+            unknown: (pid == 0)
+                .then(|| owners.why_unowned(&key, looked_up_at, bound))
+                .flatten(),
+        }
+    });
+    let EventOwner {
+        attribution: NetworkAttribution { pid, cookie },
+        start_key,
+        unknown,
+    } = owner;
 
     let event = match class {
         NetworkClass::Open { .. } => BackendEvent::Opened {
             key,
             pid,
             unknown,
-            cookie: attribution.cookie,
+            cookie,
             timestamp,
-            start_key: preferred.start_key_of(pid, timestamp),
+            start_key,
         },
         NetworkClass::Close { .. } => BackendEvent::Closed {
             key,
@@ -453,14 +525,17 @@ pub(super) fn decode_network_event(
                     received: 0,
                 }
             };
+            if kept.is_none() {
+                recent.keep(key, payload_pid, owner, timestamp);
+            }
             BackendEvent::Bytes {
                 key,
                 pid,
                 unknown,
                 delta,
                 timestamp,
-                cookie: attribution.cookie,
-                start_key: bound_start_key(bound, pid),
+                cookie,
+                start_key,
             }
         }
     };
@@ -491,6 +566,28 @@ pub(super) static ETW_CLOCK_LAG: ClockLagGauge = ClockLagGauge::new(60_000);
 #[must_use]
 pub fn etw_clock_lag() -> ClockLag {
     ETW_CLOCK_LAG.snapshot()
+}
+
+/// The flow a network event of `class` names, seen from this host.
+fn parse_flow_key(parser: &Parser<'_, '_>, class: NetworkClass) -> Result<FlowKey, ()> {
+    let (protocol, ipv6) = match class {
+        NetworkClass::Open { protocol, ipv6 }
+        | NetworkClass::Close { protocol, ipv6 }
+        | NetworkClass::Bytes { protocol, ipv6, .. } => (protocol, ipv6),
+    };
+    let key = FlowKey {
+        protocol,
+        local_addr: parse_address(parser, "saddr", ipv6)?,
+        local_port: parse_port(parser, "sport")?,
+        remote_addr: parse_address(parser, "daddr", ipv6)?,
+        remote_port: parse_port(parser, "dport")?,
+        sharer: 0,
+    };
+    Ok(if tuple_is_reversed(class) {
+        key.reverse()
+    } else {
+        key
+    })
 }
 
 fn network_payload_pid(parser: &Parser<'_, '_>) -> u32 {

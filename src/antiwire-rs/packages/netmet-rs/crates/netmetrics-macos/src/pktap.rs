@@ -204,6 +204,7 @@ pub(crate) fn decode(frame: &[u8]) -> Option<PktapPacket<'_>> {
             local_port,
             remote_addr,
             remote_port,
+            sharer: 0,
         },
         pid,
         acting_pid,

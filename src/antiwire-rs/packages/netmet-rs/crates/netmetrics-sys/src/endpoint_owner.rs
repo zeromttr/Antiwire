@@ -288,6 +288,7 @@ mod tests {
             local_port: 50_000,
             remote_addr: "127.0.0.1".parse().unwrap(),
             remote_port: 53,
+            sharer: 0,
         };
         let now = Instant::now();
         let first = now.checked_sub(Duration::from_millis(20)).unwrap();

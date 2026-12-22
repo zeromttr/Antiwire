@@ -28,6 +28,7 @@ mod tests {
             local_port: endpoint.port(),
             remote_addr: IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
             remote_port: 53,
+            sharer: 0,
         };
         assert_eq!(
             crate::platform::socket_owner_scan(None)
@@ -76,6 +77,7 @@ mod tests {
             local_port: bound.port(),
             remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
             remote_port: 9,
+            sharer: 0,
         };
         assert_eq!(
             socket_owner_snapshot_for(Protocol::Tcp).lookup_owner_pid(&departed),

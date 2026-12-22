@@ -175,6 +175,7 @@ fn dual_stack_exchange() -> (FlowKey, Instant) {
         local_port: client_address.port(),
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: port,
+        sharer: 0,
     };
     (connection, written)
 }
@@ -327,6 +328,7 @@ fn connection_read_with(read: impl FnOnce(TcpStream) + Send + 'static) -> FlowKe
         local_port: server_address.port(),
         remote_addr: client_address.ip(),
         remote_port: client_address.port(),
+        sharer: 0,
     }
 }
 
@@ -424,6 +426,7 @@ fn elevated_a_udp_datagram_peeked_and_then_read_is_counted_once() {
             local_port: receiver_address.port(),
             remote_addr: sender_address.ip(),
             remote_port: sender_address.port(),
+            sharer: 0,
         },
     );
 }
@@ -451,6 +454,7 @@ fn datagram_read_without_asking_its_sender(receiver: &UdpSocket, sender: &UdpSoc
         local_port: receiver_address.port(),
         remote_addr: sender_address.ip().to_canonical(),
         remote_port: sender_address.port(),
+        sharer: 0,
     }
 }
 
@@ -505,6 +509,7 @@ fn elevated_a_datagram_an_ipv6_socket_sends_over_ipv4_is_one_send_from_its_addre
         local_port: sender.local_addr().expect("sender address").port(),
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: receiver.local_addr().expect("receiver address").port(),
+        sharer: 0,
     };
     let mut buffer = vec![0_u8; READ_LEN];
     for destination in [IpAddr::V6(mapped_loopback), IpAddr::V4(Ipv4Addr::LOCALHOST)] {
@@ -598,6 +603,7 @@ fn finished_connection() -> FlowKey {
         local_port: client_port,
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: port,
+        sharer: 0,
     }
 }
 
@@ -629,6 +635,7 @@ fn elevated_a_connection_finished_before_start_is_not_opened() {
         local_port: client.local_addr().expect("client address").port(),
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: port,
+        sharer: 0,
     };
 
     let (mut collector, events) = start_ebpf(Collector::builder().ignore_loopback(false));
@@ -804,6 +811,7 @@ fn elevated_ebpf_that_cannot_start_falls_back_and_takes_over() {
         local_port: client.local_addr().expect("client address").port(),
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_port: server_port,
+        sharer: 0,
     };
     let pid = std::process::id();
     let listed_by_procfs = |events: &[FlowEvent]| {

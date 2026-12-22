@@ -336,6 +336,7 @@ impl Engine {
             cookie,
             timestamp,
         } = seen;
+        let key = self.flows.key_for(key, pid, cookie);
         self.end_held_close(key, out);
         // A connection that is established on the addresses of a finishing flow is a new
         // one: the finishing flow's close was not seen.
@@ -382,7 +383,23 @@ impl Engine {
         outcome.attribution_changed |= renamed.is_some() && !outcome.inserted;
     }
 
+    /// Closes the flow at `key`, and those of the other processes that shared its addresses:
+    /// a source that closes a UDP flow by its addresses found no socket left on them.
     fn close(
+        &mut self,
+        key: FlowKey,
+        pid: u32,
+        timestamp: u64,
+        now: Instant,
+        out: &mut Vec<FlowEvent>,
+    ) {
+        let shared = self.flows.sharing(key);
+        for key in std::iter::once(key).chain(shared) {
+            self.close_flow(key, pid, timestamp, now, out);
+        }
+    }
+
+    fn close_flow(
         &mut self,
         key: FlowKey,
         pid: u32,
@@ -434,6 +451,7 @@ impl Engine {
             cookie,
             timestamp,
         } = seen;
+        let key = self.flows.key_for(key, pid, cookie);
         self.end_held_close(key, out);
         self.close_reused(key, start_key, out);
         let had = self.flows.start_key(&key);
@@ -837,6 +855,7 @@ impl Engine {
             cookie,
             timestamp,
         } = seen;
+        let key = self.flows.key_for(key, pid, cookie);
         self.end_held_close(key, out);
         let unknown = self.unknown_cause(unknown);
         let process_at = |open_ts| self.processes.at(pid, open_ts);

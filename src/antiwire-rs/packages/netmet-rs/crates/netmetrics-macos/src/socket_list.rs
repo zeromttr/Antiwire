@@ -411,6 +411,7 @@ mod tests {
             local_port: local.port(),
             remote_addr: remote.ip(),
             remote_port: remote.port(),
+            sharer: 0,
         }
     }
 

@@ -129,6 +129,9 @@ impl FlowTable {
 
         let evicted = self.ensure_capacity();
         let generation = Self::next_generation(&mut self.generation);
+        if key.sharer != 0 {
+            self.shared.insert(key);
+        }
         self.entries.insert(
             key,
             FlowEntry {
@@ -291,6 +294,7 @@ impl FlowTable {
     /// Removes and returns a terminal record for a flow.
     pub fn close(&mut self, key: &FlowKey) -> Option<FlowRecord> {
         let key = self.resolve_existing_key(*key);
+        self.shared.remove(&key);
         self.entries.remove(&key).map(|entry| entry.record(key))
     }
 

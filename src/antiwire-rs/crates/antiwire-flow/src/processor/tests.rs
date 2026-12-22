@@ -777,6 +777,7 @@ fn an_ownerless_flow_is_filed_under_the_system_protocol_it_speaks() {
         local_port,
         remote_addr: remote.parse().expect("remote address"),
         remote_port,
+        sharer: 0,
     };
     let filed = |enabled, key: &FlowKey| {
         processor
@@ -865,6 +866,7 @@ fn system_rejects_forged_service_labels_from_metadata() {
         local_port: 51_234,
         remote_addr: IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
         remote_port: 53,
+        sharer: 0,
     };
     let (app_id, _, app_name) =
         processor.resolve_flow_app_inner(true, system_services::windows(), &dns, &meta);
@@ -961,6 +963,7 @@ async fn system_alert_keeps_evidence_despite_long_paths() {
         local_port: 53,
         remote_addr: "fe80::2".parse().unwrap(),
         remote_port: 51_234,
+        sharer: 0,
     };
     let (_, app_path, _) =
         processor.resolve_flow_app_inner(true, system_services::windows(), &key, &meta);
