@@ -4,9 +4,10 @@ use super::fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 use super::network::PreferredOwner;
 use super::network::prefer_flow_owner;
 use super::network::{
-    CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, NetworkAttribution, NetworkClass,
-    bound_start_key, classify_network_opcode, tuple_is_reversed, udp_owner, udp_table_owner,
-    unknown_cause, users_disagree,
+    CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, EventOwner, NetworkAttribution,
+    NetworkClass, OWNER_REUSE_MS, RECENT_OWNERS, RecentOwners, bound_start_key,
+    classify_network_opcode, tuple_is_reversed, udp_owner, udp_table_owner, unknown_cause,
+    users_disagree,
 };
 use super::session::{
     EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
@@ -230,6 +231,69 @@ fn network_key(remote_port: u16) -> FlowKey {
 
 fn test_cookie(key: FlowKey, pid: u32, created: i64) -> netmetrics_core::SocketCookie {
     OwnedSocket { key, pid, created }.cookie()
+}
+
+/// An owner looked up for `pid`.
+fn looked_up(pid: u32) -> EventOwner {
+    EventOwner {
+        attribution: NetworkAttribution { pid, cookie: None },
+        start_key: 7,
+        unknown: None,
+    }
+}
+
+/// A busy flow's owner answers for its events around the one it was looked up for, not for
+/// those further away, however often it was used meanwhile, nor for those that carry another
+/// PID, as another process's on a shared port do, nor for another flow's.
+#[test]
+fn an_owner_is_reused_only_for_the_same_events_of_a_moment() {
+    let mut recent = RecentOwners::default();
+    let key = network_key(443);
+    recent.keep(key, 42, looked_up(42), 1_000);
+    for timestamp in 1_000 - OWNER_REUSE_MS..=1_000 + OWNER_REUSE_MS {
+        assert_eq!(recent.find(&key, 42, timestamp), Some(looked_up(42)));
+    }
+    assert_eq!(recent.find(&key, 42, 1_001 + OWNER_REUSE_MS), None);
+    assert_eq!(recent.find(&key, 42, 999 - OWNER_REUSE_MS), None);
+    assert_eq!(recent.find(&key, 0, 1_000), None);
+    assert_eq!(recent.find(&network_key(80), 42, 1_000), None);
+
+    recent.keep(key, 42, looked_up(42), 2_000);
+    assert_eq!(recent.find(&key, 42, 2_000), Some(looked_up(42)));
+    recent.forget();
+    assert_eq!(recent.find(&key, 42, 2_000), None);
+}
+
+/// No owner, or the System process, gives way to a user process at the next event whose
+/// lookup names one, so neither is reused.
+#[test]
+fn only_a_user_process_is_reused_as_an_owner() {
+    let mut recent = RecentOwners::default();
+    let key = network_key(443);
+    for (payload_pid, pid) in [(0, 0), (0, 4), (4, 4)] {
+        recent.keep(key, payload_pid, looked_up(pid), 1_000);
+        assert_eq!(recent.find(&key, payload_pid, 1_000), None);
+    }
+    recent.keep(key, 4, looked_up(42), 1_000);
+    assert_eq!(recent.find(&key, 4, 1_000), Some(looked_up(42)));
+}
+
+#[test]
+fn the_owners_kept_for_reuse_are_bounded() {
+    let mut recent = RecentOwners::default();
+    let ports = 1..=u16::try_from(RECENT_OWNERS).expect("a port each");
+    for port in ports.clone() {
+        recent.keep(network_key(port), 42, looked_up(42), 1_000);
+    }
+    recent.keep(network_key(1), 42, looked_up(43), 1_000);
+    for port in ports.clone() {
+        assert!(recent.find(&network_key(port), 42, 1_000).is_some());
+    }
+    recent.keep(network_key(0), 42, looked_up(42), 1_000);
+    assert!(recent.find(&network_key(0), 42, 1_000).is_some());
+    for port in ports {
+        assert_eq!(recent.find(&network_key(port), 42, 1_000), None);
+    }
 }
 
 #[test]

@@ -312,10 +312,10 @@ pub(super) const SIDE_TRACE_BUFFER_MB: u32 = KERNEL_TRACE_BUFFER_MB / 4;
 /// ferrisetw's default. It is spelled
 /// out so the hold does not rest on a default. The same page advises against it above
 /// about 1,000 events a second, which the kernel network session can pass on a busy host.
-/// On build 26300 and 24 logical processors, four processes that sent and received 400,000
-/// datagrams a second in all, over loopback, lost no event (`tests/attribution.rs` of
-/// `netmetrics`, with `NETMETRICS_ATTRIBUTION_LOAD=200000`), and the collector fell behind
-/// at 700,000. Monitor event and buffer loss under load. A TCPIP marker cannot confirm
+/// On build 26300 and 24 logical processors, four processes that sent and received 700,000
+/// datagrams a second in all, over loopback, as many as they could, lost no event, and the
+/// collector was at most two seconds behind when they stopped (`tests/attribution.rs` of
+/// `netmetrics`, with `NETMETRICS_ATTRIBUTION_LOAD=4000000`). Monitor event and buffer loss under load. A TCPIP marker cannot confirm
 /// ownership when delivery has gaps.
 pub(super) fn etw_trace_properties(total_buffer_mb: u32) -> TraceProperties {
     const BUFFER_KB: u32 = 64;

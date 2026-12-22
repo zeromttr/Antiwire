@@ -1,6 +1,6 @@
 //! Kernel provider setup and network callback wiring.
 
-use super::network::{ConnIdCache, OwnerSources, decode_network_event};
+use super::network::{ConnIdCache, OwnerSources, RecentOwners, decode_network_event};
 use super::session::{
     EtwError, KERNEL_TRACE_BUFFER_MB, RunningTrace, report_decode_error_once, start_trace,
 };
@@ -87,6 +87,7 @@ fn network_callback(
     };
     let sink = sink.clone();
     let mut connids = ConnIdCache::default();
+    let mut recent = RecentOwners::default();
     let mut reported = false;
     move |record: &EventRecord, locator: &SchemaLocator| match decode_network_event(
         record,
@@ -94,6 +95,7 @@ fn network_callback(
         protocol,
         &owners,
         &mut connids,
+        &mut recent,
         ignore_loopback,
     ) {
         Ok(Some(event)) => {
