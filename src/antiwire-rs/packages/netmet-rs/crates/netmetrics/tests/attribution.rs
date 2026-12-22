@@ -68,7 +68,7 @@ const SHARERS: usize = 3;
 /// The helpers that make the load, so that several processors log events at once.
 const LOADERS: usize = 4;
 /// The datagrams the load sends from one socket before it opens the next.
-const PER_LOAD_SOCKET: u64 = 500;
+const PER_LOAD_SOCKET: u64 = 1_000;
 /// How far a reported process start may be before and after the helper's first clock reading.
 const START_BEFORE_MS: u64 = 5_000;
 const START_AFTER_MS: u64 = 1_000;
@@ -638,9 +638,10 @@ fn load(rate: usize, wait: impl FnOnce() -> u64 + Send) -> Vec<Use> {
 }
 
 /// Sends `to` the load of `rate` datagrams a second until `stopped`, and returns what each
-/// socket sent, by its address.
+/// socket sent, by its address. They stay open until then, so no port is used twice.
 fn send_load(to: SocketAddr, rate: usize, stopped: &AtomicBool) -> Vec<(SocketAddr, Moved)> {
-    let (mut sockets, mut count, began) = (Vec::new(), 0, Instant::now());
+    let (mut sockets, mut sent) = (Vec::new(), Vec::new());
+    let (mut count, began) = (0, Instant::now());
     while !stopped.load(Ordering::Relaxed) {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let (first, mut bytes) = (unix_now_ms(), 0);
@@ -657,14 +658,15 @@ fn send_load(to: SocketAddr, rate: usize, stopped: &AtomicBool) -> Vec<(SocketAd
         // The load may stop before a new socket sends anything: then it made no flow.
         if bytes > 0 {
             let address = socket.local_addr().expect("address");
-            sockets.push((address, (first, unix_now_ms(), bytes)));
+            sent.push((address, (first, unix_now_ms(), bytes)));
         }
+        sockets.push(socket);
     }
     let ms = began.elapsed().as_millis();
     // Written at once, so the lines of helpers that end together do not mix.
     let line = format!("load: {count} datagrams, {} a second\n", count * 1_000 / ms);
     eprint!("{line}");
-    sockets
+    sent
 }
 
 /// Receives the load until `stopped` and nothing more comes, and returns what came from
@@ -927,10 +929,11 @@ impl Run {
         }
         let sharers = SHARERS * quota.div_ceil(SHARERS * PER_HELPER);
         let mut sharing = self.plan("h12", "group", sharers, false);
+        // Ports nobody has now, which the helpers bind later: below the range each system gives
+        // ports out of, so that the load is given none of them meanwhile.
+        let mut free = (20_000..).filter(|&p| UdpSocket::bind((Ipv4Addr::LOCALHOST, p)).is_ok());
         for group in sharing.chunks_mut(SHARERS) {
-            // A port nobody has now; the helpers bind it once this socket is closed.
-            let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|s| s.local_addr());
-            let shared = SocketAddrV4::new(GROUP, free.expect("a free port").port());
+            let shared = SocketAddrV4::new(GROUP, free.next().expect("a free port"));
             for spec in group {
                 spec.target = shared.to_string();
             }
@@ -1047,6 +1050,33 @@ fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>) {
         let left = deadline.saturating_duration_since(Instant::now());
         common::wait_until(left.min(Duration::from_secs(1)), || any(&ready));
     }
+}
+
+/// Waits, 90 s at most, until the collector reports a loopback connection made now, and with
+/// it every event of the cases, and returns how long that took. One that keeps up takes about
+/// a second; one that fell behind first works through what it has not read yet.
+fn wait_until_caught_up(events: &Mutex<Vec<FlowEvent>>) -> Option<Duration> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listen");
+    let address = listener.local_addr().expect("address");
+    let probe = TcpStream::connect(address).expect("connect a probe");
+    // Both ports: the cases may have used either one before.
+    let ports = (probe.local_addr().expect("address").port(), address.port());
+    let (began, mut seen) = (Instant::now(), 0);
+    let mut caught_up = || {
+        // Only what is new: the consumer waits for this lock.
+        let events = events.lock().expect("events");
+        let new = &events[seen..];
+        seen = events.len();
+        new.iter()
+            .any(|event| matches!(event, FlowEvent::Opened(key, _) if (key.local_port, key.remote_port) == ports))
+    };
+    while began.elapsed() < Duration::from_secs(90) {
+        if caught_up() {
+            return Some(began.elapsed());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    None
 }
 
 /// `part` of `whole` in percent, rounded down to a tenth, or `-` of nothing.
@@ -1196,6 +1226,10 @@ fn attribution() {
     if !loading.is_empty() {
         let none = released_between(holds(), holds());
         cases.push(("background load", release(loading), none));
+    }
+    match wait_until_caught_up(&events) {
+        Some(after) => println!("caught up {} ms after the cases", after.as_millis()),
+        None => println!("had not caught up 90 s after the cases"),
     }
     // Let closes and the last ETW buffers arrive.
     thread::sleep(Duration::from_secs(3));
