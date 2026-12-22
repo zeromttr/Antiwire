@@ -81,28 +81,6 @@ fn processes_that_share_a_socket_share_its_flow() {
     assert_eq!(table.entries.len(), 2, "neither socket ended the other's");
 }
 
-/// A source that gives a datagram's addresses from its sender's side finds the flows of
-/// both processes, whichever is left. Each keeps the direction it was first seen in.
-#[test]
-fn flows_on_a_shared_port_are_found_reversed() {
-    let mut table = FlowTable::new(8);
-    let sent = FlowKey {
-        protocol: Protocol::Udp,
-        ..key(5353)
-    };
-    let received = of(43, sent.reverse());
-    assert_eq!(moved(&mut table, sent, 41, None), sent);
-    assert_eq!(moved(&mut table, sent, 42, None), of(42, sent));
-    assert_eq!(moved(&mut table, sent.reverse(), 43, None), received);
-    for _ in 0..2 {
-        assert_eq!(moved(&mut table, sent.reverse(), 42, None), of(42, sent));
-        assert_eq!(moved(&mut table, sent, 43, None), received);
-        assert_eq!(table.sharing(sent), [of(42, sent), received]);
-        assert_eq!(table.sharing(sent.reverse()), [received, of(42, sent)]);
-        table.close(&sent);
-    }
-}
-
 /// A flow that is closed, evicted or replaced shares its addresses no more.
 #[test]
 fn only_tracked_flows_share_a_port() {

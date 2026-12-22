@@ -1228,18 +1228,17 @@ fn a_flow_is_attributed_and_its_bytes_coalesce_until_it_closes() {
 }
 
 /// Bytes are due one interval after the drain that took them, whatever their event
-/// timestamps say, and reversed records reach the flow they belong to.
+/// timestamps say.
 #[test]
-fn reversed_bytes_wait_for_their_interval_and_flush_before_the_close() {
+fn bytes_wait_for_their_interval_and_flush_before_the_close() {
     let key = test_key(false, 50_004);
-    let reversed = key.reverse();
     assert_eq!(
         trace(vec![
             Event(0, opened(key, 1)),
-            Event(0, traffic(reversed, 42, 3, 4, 2)),
+            Event(0, traffic(key, 42, 3, 4, 2)),
             Timer(249),
-            Event(300, traffic(reversed, 42, 5, 6, 3)),
-            Event(300, closed(reversed, 0, 4)),
+            Event(300, traffic(key, 42, 5, 6, 3)),
+            Event(300, closed(key, 0, 4)),
         ]),
         [
             FlowEvent::Opened(key, meta(42, 1)),
@@ -2248,6 +2247,83 @@ fn the_far_end_of_a_connection_is_named_for_when_it_opened() {
             FlowEvent::Opened(far, named(20, server, 3_500)),
         ]
     );
+}
+
+/// Both ends of a connection between two addresses of this host are seen here, each under
+/// the other's addresses swapped. Windows says that an end opened again for each receive, and
+/// names the start key of its process at once or while the end waits for its owner. Each
+/// end is opened for its own process, moves its own bytes and closes, all once.
+#[test]
+fn both_ends_of_a_connection_on_this_host_are_told_apart() {
+    let client_end = test_key(false, 50_046);
+    let server_end = client_end.reverse();
+    let client = (42, keyed(1_000, 7));
+    let server = (43, keyed(1_100, 8));
+    for keyed_at_open in [true, false] {
+        let open = |key, (pid, process): &(u32, ProcessIdentity)| {
+            let start_key = if keyed_at_open { process.start_key } else { 0 };
+            let opened = BackendEvent::Opened {
+                key,
+                pid: *pid,
+                unknown: None,
+                cookie: None,
+                timestamp: 1_500,
+                start_key,
+            };
+            Event(1, opened)
+        };
+        let owner = |key, (pid, process): &(u32, ProcessIdentity)| {
+            let keyed = BackendEvent::OwnerKeyed {
+                key,
+                pid: *pid,
+                start_key: process.start_key,
+                timestamp: 1_500,
+            };
+            Event(3, keyed)
+        };
+        let events = trace_held(vec![
+            Event(0, BackendEvent::StartKeys { expected: true }),
+            Event(0, started(client.0, client.1.clone())),
+            Event(0, started(server.0, server.1.clone())),
+            open(client_end, &client),
+            open(server_end, &server),
+            open(server_end, &server),
+            Event(2, traffic(server_end, server.0, 0, 2_000, 1_501)),
+            Event(2, traffic(client_end, client.0, 2_000, 0, 1_501)),
+            open(client_end, &client),
+            owner(client_end, &client),
+            owner(server_end, &server),
+            Event(4, traffic(client_end, client.0, 0, 6_000, 1_502)),
+            Event(4, traffic(server_end, server.0, 6_000, 0, 1_502)),
+            Event(5, closed(client_end, client.0, 1_503)),
+            Event(5, closed(server_end, server.0, 1_503)),
+            Stop,
+        ]);
+        for (end, (pid, process), moved) in [
+            (client_end, &client, delta(2_000, 6_000)),
+            (server_end, &server, delta(6_000, 2_000)),
+        ] {
+            let of_this_end: Vec<_> = events
+                .iter()
+                .filter(|event| {
+                    matches!(event, FlowEvent::Opened(key, _)
+                        | FlowEvent::Bytes(key, _)
+                        | FlowEvent::Closed(key, _) if *key == end)
+                })
+                .cloned()
+                .collect();
+            let flow = named(*pid, process.clone(), 1_500);
+            assert_eq!(
+                of_this_end,
+                [
+                    FlowEvent::Opened(end, flow.clone()),
+                    FlowEvent::Bytes(end, moved),
+                    FlowEvent::Closed(end, flow),
+                ],
+                "keyed at open: {keyed_at_open}, {events:#?}"
+            );
+        }
+    }
 }
 
 /// Clocks disagree by up to a second, so a flow timed just before its process started is
@@ -4308,14 +4384,14 @@ fn a_full_hold_releases_a_flow_after_the_dns_events_that_may_name_it() {
     );
 }
 
-/// A held flow closed under its reverse key closes as itself, once released.
+/// A flow closed while it is held closes once released.
 #[test]
-fn a_held_flow_closed_by_its_reverse_key_closes_when_released() {
+fn a_flow_closed_while_held_closes_when_released() {
     let key = test_key(false, 51_010);
     let events = trace_held(vec![
         Event(0, started(42, identity(1_000))),
         Event(1, opened(key, 1_500)),
-        Event(2, closed(key.reverse(), 0, 1_502)),
+        Event(2, closed(key, 0, 1_502)),
         Event(150, started(42, identity(1_499))),
     ]);
     let opener = named(42, identity(1_499), 1_500);

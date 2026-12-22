@@ -275,115 +275,50 @@ fn kernel_cookie_upgrades_provisional_linux_inode_in_place() {
     assert_eq!(flow.meta.open_ts, 10);
 }
 
-/// Bytes on the reversed tuple with a cookie that contradicts the flow's are another socket:
-/// the other end of a connection between two addresses of this host. They open a row of
-/// their own and leave the flow alone.
+/// Every backend gives an event the key of the end it happened at, so an event on the reverse
+/// of a tracked key is another socket's, whatever the cookies say: the other end of a
+/// connection between two addresses of this host, or a listener of the group a datagram was
+/// sent to. It never touches this end.
 #[test]
-fn a_contradicting_byte_cookie_on_the_reversed_tuple_opens_its_own_row() {
-    let mut table = FlowTable::new(4);
-    table.open(
-        key(1),
-        42,
-        |_| None,
-        UnknownCause::NoSource,
-        Some(cookie(1)),
-        10,
-    );
-    let outcome = table.add_attributed_bytes_ref(
-        key(1).reverse(),
-        43,
-        |_| None,
-        UnknownCause::NoSource,
-        12,
-        Some(cookie(2)),
-    );
-    assert_eq!(outcome.key, key(1).reverse());
-    assert!(outcome.inserted);
-    assert!(outcome.superseded.is_none());
-    assert_eq!(table.entries.len(), 2);
-    let flow = table.get(&key(1)).expect("the flow");
-    assert_eq!(
-        (flow.meta.owner.pid(), flow.meta.cookie),
-        (Some(42), Some(cookie(1)))
-    );
-}
-
-/// A cookie learned for the reversed tuple that contradicts the flow's names another socket,
-/// which is not tracked: it is ignored, as for any untracked key.
-#[test]
-fn a_contradicting_cookie_learned_for_the_reversed_tuple_is_ignored() {
-    let mut table = FlowTable::new(4);
-    table.open(
-        key(1),
-        42,
-        |_| None,
-        UnknownCause::NoSource,
-        Some(cookie(1)),
-        10,
-    );
-    assert!(
-        table
-            .learn_cookie(
-                key(1).reverse(),
-                43,
-                |_| None,
-                UnknownCause::NoSource,
-                Some(cookie(2)),
-                12
-            )
-            .is_none()
-    );
-    let flow = table.get(&key(1)).expect("the flow");
-    assert_eq!(
-        (flow.meta.owner.pid(), flow.meta.cookie),
-        (Some(42), Some(cookie(1)))
-    );
-    assert_eq!(table.entries.len(), 1);
-}
-
-/// On a connection that never leaves this host both ends are here, each its own socket, and
-/// every backend reports each end the right way round. A record for the reversed tuple is
-/// the other end's, whatever its cookie, and never touches this one.
-#[test]
-fn the_other_end_of_a_connection_on_this_host_never_touches_this_end() {
-    let local = FlowKey {
+fn an_event_on_the_reverse_of_a_flow_never_touches_the_flow() {
+    let loopback = FlowKey {
         local_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
         remote_addr: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ..key(59_314)
+    };
+    let to_group = FlowKey {
+        protocol: Protocol::Udp,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)),
+        remote_port: 1_900,
         ..key(59_314)
     };
     let inode = SocketCookie {
         value: 9,
         source: CookieSource::LinuxInode,
     };
-    for stored in [None, Some(inode)] {
-        let mut table = FlowTable::new(4);
-        table.open(local, 42, |_| None, UnknownCause::NoSource, stored, 10);
-        let other = local.reverse();
-        assert!(
-            table
-                .learn_cookie(
-                    other,
-                    43,
-                    |_| None,
-                    UnknownCause::NoSource,
-                    Some(cookie(2)),
-                    11
-                )
-                .is_none()
-        );
-        assert!(!table.adopt_pid_if_present(other, 43, None));
-        assert!(table.open_ts(&other).is_none());
-        assert!(table.finish(&other).is_none());
-        assert!(table.close(&other).is_none());
-        let outcome =
-            table.add_attributed_bytes_ref(other, 43, |_| None, UnknownCause::NoSource, 12, None);
-        assert_eq!(outcome.key, other);
-        let flow = table.get(&local).expect("this end");
-        assert_eq!(
-            (flow.meta.owner.pid(), flow.meta.cookie),
-            (Some(42), stored),
-            "{stored:?}"
-        );
+    let none = UnknownCause::NoSource;
+    for this in [key(59_314), loopback, to_group] {
+        for stored in [None, Some(inode), Some(cookie(1))] {
+            let mut table = FlowTable::new(4);
+            table.open(this, 42, |_| None, none, stored, 10);
+            let other = this.reverse();
+            let learned = table.learn_cookie(other, 43, |_| None, none, Some(cookie(2)), 11);
+            assert!(learned.is_none());
+            assert!(!table.adopt_pid_if_present(other, 43, None));
+            assert_eq!(table.open_ts(&other), None);
+            assert!(!table.finish(&other));
+            assert!(table.close(&other).is_none());
+            let outcome = table.add_attributed_bytes_ref(other, 43, |_| None, none, 12, None);
+            assert_eq!((outcome.key, outcome.inserted), (other, true));
+            table.name_by_start_key(other, 43, 7, &ProcessTable::new(1));
+            assert_eq!((table.start_key(&other), table.start_key(&this)), (7, 0));
+            let flow = table.get(&this).expect("this end");
+            assert_eq!(
+                (flow.meta.owner.pid(), flow.meta.cookie),
+                (Some(42), stored),
+                "{this:?}"
+            );
+        }
     }
 }
 

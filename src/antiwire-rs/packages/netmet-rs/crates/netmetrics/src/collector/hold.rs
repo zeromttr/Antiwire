@@ -495,16 +495,9 @@ impl Hold {
         released
     }
 
-    /// The held flow tracked for `key`: under `key` or, where that may match
-    /// ([`FlowKey::may_match_reversed`]), its reverse, as the flow table finds it.
-    pub(super) fn flow_key(&self, key: FlowKey) -> Option<FlowKey> {
-        if self.flows.contains_key(&key) {
-            Some(key)
-        } else if key.may_match_reversed() && self.flows.contains_key(&key.reverse()) {
-            Some(key.reverse())
-        } else {
-            None
-        }
+    /// Whether the flow at `key` is held.
+    pub(super) fn holds_flow(&self, key: &FlowKey) -> bool {
+        self.flows.contains_key(key)
     }
 
     /// Where releases are counted.
@@ -661,15 +654,18 @@ impl Hold {
     }
 
     /// Notes that the held flow at `key`, if `pid` opened it, was opened by the process with
-    /// start key `start_key`. Returns the key it is held under when it is. A flow keeps the
-    /// first key it is given: another is another process's, on the same addresses.
-    pub(super) fn key_flow(&mut self, key: FlowKey, pid: u32, start_key: u64) -> Option<FlowKey> {
-        let key = self.flow_key(key)?;
-        let held = self.flows.get_mut(&key).filter(|held| {
+    /// start key `start_key`. Returns whether it was. A flow keeps the first start key it is
+    /// given: another is another process's, on the same addresses.
+    pub(super) fn key_flow(&mut self, key: &FlowKey, pid: u32, start_key: u64) -> bool {
+        let held = self.flows.get_mut(key).filter(|held| {
             held.pid == pid && start_key != 0 && start_keys_agree(held.start_key, start_key)
-        })?;
-        held.start_key = start_key;
-        Some(key)
+        });
+        if let Some(held) = held {
+            held.start_key = start_key;
+            true
+        } else {
+            false
+        }
     }
 
     /// Takes everything held.

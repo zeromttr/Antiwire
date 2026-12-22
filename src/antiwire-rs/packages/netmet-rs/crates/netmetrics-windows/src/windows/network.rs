@@ -78,10 +78,10 @@ pub(super) struct ConnIdEntry {
 /// Bounded `connid -> owner` memory for one transport.
 ///
 /// Kernel network events carry a connection identifier that is stable across
-/// every event of a connection, independent of address orientation and of the
-/// owner-module poll window. A PID (and cookie) learned from any event of the
-/// connection is applied to later events that miss their payload PID, so a
-/// delayed or reordered byte event does not fall back to an unknown owner.
+/// every event of a connection, independent of the owner-module poll window. A
+/// PID (and cookie) learned from any event of the connection is applied to
+/// later events that miss their payload PID, so a delayed or reordered byte
+/// event does not fall back to an unknown owner.
 #[derive(Debug)]
 pub(super) struct ConnIdCache {
     pub(super) entries: ExpiringMap<u64, ConnIdEntry>,
@@ -124,15 +124,11 @@ impl ConnIdCache {
         // A connid can be reused by a new socket after close. TCP must be the
         // same 5-tuple. One UDP socket keeps its connid across remotes, so the
         // local endpoint is enough.
-        let same_flow = cached.is_some_and(|ConnIdEntry { key: stored, .. }| {
-            if stored.protocol != key.protocol {
-                false
-            } else if stored.protocol == Protocol::Udp {
-                let stored_local = (stored.local_addr, stored.local_port);
-                stored_local == (key.local_addr, key.local_port)
-                    || stored_local == (key.remote_addr, key.remote_port)
-            } else {
-                stored == *key || stored == key.reverse()
+        let same_flow = cached.is_some_and(|ConnIdEntry { key: stored, .. }| match key.protocol {
+            Protocol::Tcp => stored == *key,
+            Protocol::Udp => {
+                stored.protocol == Protocol::Udp
+                    && (stored.local_addr, stored.local_port) == (key.local_addr, key.local_port)
             }
         });
         // The System process sends for others, so a user owner, from the event's owner or
@@ -270,22 +266,16 @@ pub(super) fn prefer_flow_owner(
     flow_owners: &Mutex<crate::flow_owner::FlowOwnerCache>,
     now: Instant,
 ) -> PreferredOwner {
-    let found = flow_owners
+    let flow = flow_owners
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .find(key, now)
-        // Between two endpoints on this host (the same address at each end, or two
-        // loopback addresses), a record under the addresses swapped is the process at the
-        // other end. It is no evidence of who owns this end, and no rival to the event's
-        // own PID.
-        .filter(|found| !(found.reversed && key.stays_on_host()));
-    if found
+        .find(key, now);
+    if flow
         .as_ref()
-        .is_some_and(|found| users_disagree(payload_pid, found.owner.pid))
+        .is_some_and(|owner| users_disagree(payload_pid, owner.pid))
     {
         AttributionCounters::count(&ATTRIBUTION.user_pid_disagreements);
     }
-    let flow = found.map(|found| found.owner);
     let recorded = flow
         .as_ref()
         .map(|owner| (owner.pid, owner.start_key, owner.logged_at));

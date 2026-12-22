@@ -2226,57 +2226,22 @@ fn a_renamed_flow_leaves_the_application_ids_other_flows_hold() {
     );
 }
 
-#[test]
-fn merges_bytes_when_etw_tuple_orientation_differs() {
-    let writes = Arc::new(StdMutex::new(Vec::new()));
-    let writes_clone = Arc::clone(&writes);
-    let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        writes_clone.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
-    });
-
-    let key = sample_key();
-    let meta = FlowMeta {
-        owner: owner(100, None),
-        open_ts: 0,
-        cookie: None,
-    };
-
-    tracker.handle_event(&FlowEvent::Opened(key, meta.clone()));
-    tracker.handle_event(&FlowEvent::Bytes(
-        key,
-        ByteDelta {
-            sent: 512,
-            received: 0,
-        },
-    ));
-    tracker.handle_event(&FlowEvent::Bytes(
-        key.reverse(),
-        ByteDelta {
-            sent: 0,
-            received: 9_216,
-        },
-    ));
-    tracker.handle_event(&FlowEvent::Closed(key, meta));
-    tracker.flush().expect("flush");
-
-    let batch = writes.lock().expect("lock");
-    assert_eq!(batch.len(), 1);
-    assert_eq!(batch[0].bytes_sent, 512);
-    assert_eq!(batch[0].bytes_received, 9_216);
-}
-
 /// The two rows of two processes that searched for devices over SSDP each showed as received
-/// what their own datagrams delivered to a listener on this host. The reverse of a flow to a
-/// group, and of a flow whose socket is known to be another, is a flow of its own.
+/// what their own datagrams delivered to a listener on this host. Both ends of a connection
+/// between two addresses of this host showed the other's bytes. The reverse of a flow is a
+/// flow of its own, whether or not the sockets of the two are known.
 #[test]
-fn the_reverse_of_another_sockets_flow_is_a_flow_of_its_own() {
+fn the_reverse_of_a_flow_is_a_flow_of_its_own() {
     let group = FlowKey {
         protocol: Protocol::Udp,
         remote_port: 1_900,
         ..test_support::sample_key(Ipv4Addr::new(239, 255, 255, 250))
     };
-    for (key, sender, listener) in [(group, None, None), (sample_key(), Some(1), Some(2))] {
+    for (key, sender, listener) in [
+        (group, None, None),
+        (sample_key(), None, None),
+        (sample_key(), Some(1), Some(2)),
+    ] {
         let writes = Arc::new(StdMutex::new(Vec::new()));
         let writes_clone = Arc::clone(&writes);
         let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {

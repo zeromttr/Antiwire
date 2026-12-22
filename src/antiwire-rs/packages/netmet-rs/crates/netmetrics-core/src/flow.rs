@@ -52,7 +52,7 @@ pub struct ClosedUdpSocket {
 /// Result of inserting or implicitly creating a flow row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpsertOutcome {
-    /// Canonical key used by the table after tuple-orientation reconciliation.
+    /// The row's key.
     pub key: FlowKey,
     /// Whether the requested key was newly inserted.
     pub inserted: bool,
@@ -170,8 +170,7 @@ impl FlowTable {
     /// The key of the flow that an event of process `pid` on the addresses `key` belongs to,
     /// tracked or not. `cookie` is that of the event's socket, when it is known.
     ///
-    /// It is `key` as it is, whose flow may be tracked reversed
-    /// ([`Self::resolve_existing_key`]), unless another process owns that UDP flow. Then
+    /// It is `key` as it is, unless another process owns that UDP flow. Then
     /// both use the addresses, each through a socket of its own, and the flow is `pid`'s
     /// apart ([`FlowKey::sharer`]): the first flow keeps its owner, so it would be given the
     /// bytes of both. Two processes that use one socket, as after a `fork`, share its flow:
@@ -183,7 +182,7 @@ impl FlowTable {
         {
             return key;
         }
-        let first = self.entries.get(&self.resolve_existing_key(key));
+        let first = self.entries.get(&key);
         let owner = first.and_then(|flow| {
             let same_socket = cookie.is_some() && flow.meta.cookie == cookie;
             flow.meta.owner.pid().filter(|_| !same_socket)
@@ -191,7 +190,7 @@ impl FlowTable {
         if owner == Some(pid) {
             return key;
         }
-        let apart = self.resolve_existing_key(FlowKey { sharer: pid, ..key });
+        let apart = FlowKey { sharer: pid, ..key };
         // The first flow may have closed, or had no owner, since this one opened.
         if owner.is_some() || self.entries.contains_key(&apart) {
             apart
@@ -201,32 +200,16 @@ impl FlowTable {
     }
 
     /// The keys of the flows on the addresses of `key` of the processes that shared them with
-    /// the first flow's ([`Self::key_for`]), those tracked reversed last.
+    /// the first flow's ([`Self::key_for`]).
     #[must_use]
     pub fn sharing(&self, key: FlowKey) -> Vec<FlowKey> {
         if key.protocol != Protocol::Udp {
             return Vec::new();
         }
-        let on = |key: FlowKey| {
-            let sharer = |sharer| FlowKey { sharer, ..key };
-            self.shared.range(sharer(1)..=sharer(u32::MAX)).copied()
-        };
-        let reversed = key.may_match_reversed().then(|| key.reverse());
-        on(key).chain(reversed.into_iter().flat_map(on)).collect()
-    }
-
-    /// Maps a byte/disconnect tuple to an already-open flow when a backend reports
-    /// the reverse orientation (UDP Recv, or a TCP event that missed Connect).
-    ///
-    /// Only for a key that may match reversed ([`FlowKey::may_match_reversed`]).
-    pub fn resolve_existing_key(&self, key: FlowKey) -> FlowKey {
-        if key.may_match_reversed()
-            && !self.entries.contains_key(&key)
-            && self.entries.contains_key(&key.reverse())
-        {
-            key.reverse()
-        } else {
-            key
-        }
+        let sharer = |sharer| FlowKey { sharer, ..key };
+        self.shared
+            .range(sharer(1)..=sharer(u32::MAX))
+            .copied()
+            .collect()
     }
 }

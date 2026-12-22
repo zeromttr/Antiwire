@@ -541,11 +541,7 @@ fn the_feed_records_connection_owners_only_while_verified() {
     for key in [v4_key, v6_key] {
         let recorded = owners.find(&key, Instant::now()).expect("recorded");
         assert_eq!(
-            (
-                recorded.owner.pid,
-                recorded.owner.start_key,
-                recorded.owner.logged_at
-            ),
+            (recorded.pid, recorded.start_key, recorded.logged_at),
             (PID, SEQUENCE, 1_000)
         );
     }

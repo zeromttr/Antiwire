@@ -449,7 +449,7 @@ fn a_live_owner_matches_events_within_its_observed_lifetime() {
 }
 
 #[test]
-fn tcp_owner_snapshot_matches_reverse_ipv4_and_ipv6() {
+fn tcp_owner_snapshot_names_one_end_of_an_ipv4_or_ipv6_connection() {
     let (mut snapshot, key4) = tcp_owner_snapshot(100, 200);
     let mut key6 = key4;
     key6.local_addr = IpAddr::V6(Ipv6Addr::LOCALHOST);
@@ -463,12 +463,14 @@ fn tcp_owner_snapshot_matches_reverse_ipv4_and_ipv6() {
         },
     );
     for key in [key4, key6] {
-        assert_eq!(snapshot.lookup(&key.reverse(), 150).unwrap().pid, 4242);
+        assert_eq!(snapshot.lookup(&key, 150).unwrap().pid, 4242);
+        assert!(snapshot.lookup(&key.reverse(), 150).is_none());
     }
     snapshot.repoll_at(&HashMap::new(), 300, Instant::now(), Duration::ZERO);
     for key in [key4, key6] {
-        assert_eq!(snapshot.lookup(&key.reverse(), 250).unwrap().pid, 4242);
-        assert!(snapshot.lookup(&key.reverse(), 301 + CLOCK_SKEW).is_none());
+        assert_eq!(snapshot.lookup(&key, 250).unwrap().pid, 4242);
+        assert!(snapshot.lookup(&key.reverse(), 250).is_none());
+        assert!(snapshot.lookup(&key, 301 + CLOCK_SKEW).is_none());
     }
 }
 
@@ -478,14 +480,12 @@ fn tcp_live_validity_is_bounded() {
     let live = snapshot.owners.live.clone();
     let interval = Duration::from_nanos(5_000);
     snapshot.repoll(&live, 200, interval);
-    for key in [key, key.reverse()] {
-        assert!(snapshot.lookup(&key, 250).is_some());
-        assert!(snapshot.lookup(&key, 251 + CLOCK_SKEW).is_none());
-        assert!(snapshot.lookup(&key, 99 - CLOCK_SKEW).is_none());
-    }
+    assert!(snapshot.lookup(&key, 250).is_some());
+    assert!(snapshot.lookup(&key, 251 + CLOCK_SKEW).is_none());
+    assert!(snapshot.lookup(&key, 99 - CLOCK_SKEW).is_none());
     snapshot.repoll(&HashMap::new(), 300, interval);
-    assert!(snapshot.lookup(&key.reverse(), 300).is_some());
-    assert!(snapshot.lookup(&key.reverse(), 301 + CLOCK_SKEW).is_none());
+    assert!(snapshot.lookup(&key, 300).is_some());
+    assert!(snapshot.lookup(&key, 301 + CLOCK_SKEW).is_none());
     snapshot.repoll(&live, i64::MAX - 1, interval);
     assert_eq!(*snapshot.owners.valid_until.get_mut(), i64::MAX);
 }

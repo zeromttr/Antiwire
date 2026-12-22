@@ -63,15 +63,6 @@ impl Default for FlowOwnerCache {
     }
 }
 
-/// An owner found for a flow, and how the record relates to it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct FoundOwner {
-    pub(crate) owner: FlowOwner,
-    /// The record is under the flow's addresses swapped. Between two local
-    /// endpoints that is the other end's owner.
-    pub(crate) reversed: bool,
-}
-
 impl FlowOwnerCache {
     /// Records the owner of `key` until it expires, and returns whether it did. A record
     /// of the same process there is merged with it. A record of another process, or of
@@ -96,20 +87,9 @@ impl FlowOwnerCache {
         true
     }
 
-    /// The owner of `key`, trying the reversed tuple when the first misses, with which
-    /// way round the record matched.
-    pub(crate) fn find(&mut self, key: &FlowKey, now: Instant) -> Option<FoundOwner> {
+    /// The owner of `key`.
+    pub(crate) fn find(&mut self, key: &FlowKey, now: Instant) -> Option<FlowOwner> {
         self.entries.expire(now);
-        let found = |owner, reversed| FoundOwner { owner, reversed };
-        self.lookup_live(key)
-            .map(|record| found(record, false))
-            .or_else(|| {
-                self.lookup_live(&key.reverse())
-                    .map(|record| found(record, true))
-            })
-    }
-
-    fn lookup_live(&self, key: &FlowKey) -> Option<FlowOwner> {
         self.entries.get(key).cloned()
     }
 }
@@ -128,11 +108,6 @@ mod tests {
             remote_port: 443,
             sharer: 0,
         }
-    }
-
-    /// The record held for `flow`.
-    fn held(cache: &mut FlowOwnerCache, flow: FlowKey, now: Instant) -> Option<FlowOwner> {
-        cache.find(&flow, now).map(|found| found.owner)
     }
 
     /// The record of the process with start key `start_key`, logged at `logged_at`.
@@ -157,12 +132,12 @@ mod tests {
             for record in records {
                 assert!(cache.insert(key(40_004), record, now));
             }
-            assert_eq!(held(&mut cache, key(40_004), now), Some(keyed(42, 7, 60)));
+            assert_eq!(cache.find(&key(40_004), now), Some(keyed(42, 7, 60)));
         }
         let mut cache = FlowOwnerCache::default();
         cache.insert(key(40_005), keyed(42, 7, 0), now);
         cache.insert(key(40_005), keyed(43, 0, 0), now);
-        assert_eq!(held(&mut cache, key(40_005), now), Some(keyed(43, 0, 0)));
+        assert_eq!(cache.find(&key(40_005), now), Some(keyed(43, 0, 0)));
     }
 
     /// Two processes that had one PID, one after the other, are not merged, and the record
@@ -177,7 +152,7 @@ mod tests {
             let mut cache = FlowOwnerCache::default();
             let inserted = records.map(|record| cache.insert(key(40_008), record, now));
             assert_eq!(inserted, kept);
-            assert_eq!(held(&mut cache, key(40_008), now), Some(keyed(42, 8, 200)));
+            assert_eq!(cache.find(&key(40_008), now), Some(keyed(42, 8, 200)));
         }
     }
 
@@ -194,23 +169,12 @@ mod tests {
             for record in records {
                 cache.insert(key(40_006), record, now);
             }
-            assert_eq!(held(&mut cache, key(40_006), now), Some(keyed(43, 0, 200)));
+            assert_eq!(cache.find(&key(40_006), now), Some(keyed(43, 0, 200)));
         }
         let mut cache = FlowOwnerCache::default();
         cache.insert(key(40_007), keyed(43, 0, 200), now);
         cache.insert(key(40_007), keyed(42, 0, 0), now);
-        assert_eq!(held(&mut cache, key(40_007), now), Some(keyed(42, 0, 0)));
-    }
-
-    #[test]
-    fn lookup_matches_either_orientation() {
-        let mut cache = FlowOwnerCache::default();
-        let now = Instant::now();
-        let forward = key(40_000);
-        cache.insert(forward, keyed(42, 0, 0), now);
-        let found = cache.find(&forward.reverse(), now).expect("reverse tuple");
-        assert_eq!(found.owner.pid, 42);
-        assert!(found.reversed);
+        assert_eq!(cache.find(&key(40_007), now), Some(keyed(42, 0, 0)));
     }
 
     #[test]
@@ -219,8 +183,8 @@ mod tests {
         let now = Instant::now();
         cache.insert(key(40_001), keyed(7, 0, 0), now);
         let expired = now + RETENTION + Duration::from_millis(1);
-        assert!(held(&mut cache, key(40_001), expired).is_none());
+        assert!(cache.find(&key(40_001), expired).is_none());
         assert!(!cache.insert(key(40_002), keyed(0, 0, 0), now));
-        assert!(held(&mut cache, key(40_002), now).is_none());
+        assert!(cache.find(&key(40_002), now).is_none());
     }
 }

@@ -308,7 +308,6 @@ impl FlowTable {
         pid: u32,
         process: Option<&ProcessIdentity>,
     ) -> bool {
-        let key = self.resolve_existing_key(key);
         let Some(entry) = self
             .entries
             .get_mut(&key)
@@ -320,28 +319,28 @@ impl FlowTable {
         Self::take_owner(&mut entry.meta.owner, named, self.counters)
     }
 
-    /// Notes that the process of `pid` with start key `start_key` opened the flow at `key`
-    /// (or, between two hosts, at its reverse), and names the flow for that key
-    /// ([`Self::name_for_key`]). Returns the flow's key when its owner changed. A flow
-    /// another PID owns is not named for `pid`'s process, and a flow keeps the first key it
-    /// is given, refusing another.
+    /// Notes that the process of `pid` with start key `start_key` opened the flow at `key`,
+    /// and names the flow for that start key ([`Self::name_for_key`]). Returns whether its
+    /// owner changed. A flow another PID owns is not named for `pid`'s process, and a flow
+    /// keeps the first start key it is given, refusing another.
     pub fn name_by_start_key(
         &mut self,
         key: FlowKey,
         pid: u32,
         start_key: u64,
         processes: &ProcessTable,
-    ) -> Option<FlowKey> {
-        let key = self.resolve_existing_key(key);
-        let entry = self.entries.get_mut(&key)?;
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return false;
+        };
         if start_key == 0
             || entry.meta.owner.pid() != Some(pid)
             || !start_keys_agree(entry.start_key, start_key)
         {
-            return None;
+            return false;
         }
         entry.start_key = start_key;
-        Self::name_for_key(entry, pid, processes, self.counters).then_some(key)
+        Self::name_for_key(entry, pid, processes, self.counters)
     }
 
     /// Names the flow of `entry`, which `pid` owns, for the process `processes` says opened
@@ -413,7 +412,6 @@ impl FlowTable {
     /// flow is untracked.
     #[must_use]
     pub fn start_key(&self, key: &FlowKey) -> u64 {
-        let key = self.resolve_existing_key(*key);
-        self.entries.get(&key).map_or(0, |entry| entry.start_key)
+        self.entries.get(key).map_or(0, |entry| entry.start_key)
     }
 }

@@ -15,7 +15,7 @@ fn a_finishing_flow_keeps_taking_bytes_until_it_closes() {
     );
     assert!(!table.is_finishing(&key(1)));
 
-    assert_eq!(table.finish(&key(1)), Some(key(1)));
+    assert!(table.finish(&key(1)));
     assert!(table.is_finishing(&key(1)));
     let outcome = table.add_bytes(key(1), 3);
     assert!(!outcome.inserted, "the bytes belong to the finishing flow");
@@ -32,18 +32,9 @@ fn a_finishing_flow_keeps_taking_bytes_until_it_closes() {
 fn a_flow_is_reported_finishing_once() {
     let mut table = FlowTable::new(4);
     table.open(key(1), 42, |_| None, UnknownCause::NoSource, None, 1);
-    assert_eq!(table.finish(&key(1)), Some(key(1)));
-    assert_eq!(table.finish(&key(1)), None);
-    assert_eq!(table.finish(&key(2)), None, "an untracked flow");
-}
-
-/// A backend may name the flow from its peer's side, as for a close.
-#[test]
-fn a_reversed_key_finishes_the_flow_it_names() {
-    let mut table = FlowTable::new(4);
-    table.open(key(1), 42, |_| None, UnknownCause::NoSource, None, 1);
-    assert_eq!(table.finish(&key(1).reverse()), Some(key(1)));
-    assert!(table.is_finishing(&key(1)));
+    assert!(table.finish(&key(1)));
+    assert!(!table.finish(&key(1)));
+    assert!(!table.finish(&key(2)), "an untracked flow");
 }
 
 /// An open for a tracked flow refreshes it and leaves its state alone: only the collector,

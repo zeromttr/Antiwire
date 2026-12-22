@@ -1,5 +1,5 @@
 use crate::{canonicalize_ip, unspecified_address, wildcards_covering};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 /// Transport protocol represented by a flow.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -74,21 +74,6 @@ impl FlowKey {
             || (self.local_addr == self.remote_addr && !self.local_addr.is_unspecified())
     }
 
-    /// Whether an event on this key that no flow is tracked under may belong to a flow
-    /// tracked under [`Self::reverse`], which a source that gives a datagram's addresses
-    /// from its sender's side reports.
-    ///
-    /// Not when the flow stays on this host: both ends are here, and the reverse is the
-    /// other one. Nor when either end is a multicast group or the IPv4 broadcast address.
-    /// A host delivers what it sends to a group to its own listeners too, so the reverse
-    /// of such a delivery is the sender's flow, and the bytes are the listener's. Whoever
-    /// answers a group answers from an address of its own, which is another flow.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn may_match_reversed(self) -> bool {
-        !self.stays_on_host() && !is_group(self.local_addr) && !is_group(self.remote_addr)
-    }
-
     /// Whether the flow is one of a `protocol` socket bound to `local_addr:local_port`. An
     /// unspecified address is that of every address it receives for: `0.0.0.0` every IPv4
     /// address, and `::` every address, since a dual-stack socket bound to it carries IPv4
@@ -124,7 +109,12 @@ impl FlowKey {
         }
     }
 
-    /// Swaps local and remote endpoints (packet vs connection orientation).
+    /// Swaps local and remote endpoints: the key of a packet's receiver from its sender's.
+    ///
+    /// It never names the same flow. A backend gives every event the key of the end it
+    /// happened at, so the reverse of a tracked key is another socket's: the other end of a
+    /// connection between two addresses of this host, or a listener of the group a datagram
+    /// was sent to.
     #[must_use]
     pub fn reverse(self) -> Self {
         Self {
@@ -136,13 +126,6 @@ impl FlowKey {
             sharer: self.sharer,
         }
     }
-}
-
-/// Whether what is sent to `address` goes to every listener of a group: a multicast
-/// address, or the IPv4 limited broadcast address. A subnet's own broadcast address is not
-/// told apart, since that takes the prefix length of the interface.
-fn is_group(address: IpAddr) -> bool {
-    address.is_multicast() || address == IpAddr::V4(Ipv4Addr::BROADCAST)
 }
 
 /// `address`, or the unspecified address of `peer`'s family when `address` is unspecified
@@ -638,37 +621,6 @@ mod tests {
             ..sample_key()
         };
         assert!(!unconnected.stays_on_host());
-    }
-
-    /// A datagram to a group is delivered to other sockets than its sender's, so the reverse
-    /// of the sender's key is theirs.
-    #[test]
-    fn only_an_event_between_two_hosts_may_match_reversed() {
-        let to = |remote_addr| FlowKey {
-            protocol: Protocol::Udp,
-            remote_addr,
-            ..sample_key()
-        };
-        for peer in [
-            sample_key().remote_addr,
-            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
-        ] {
-            assert!(to(peer).may_match_reversed(), "{peer}");
-            assert!(to(peer).reverse().may_match_reversed(), "{peer}");
-        }
-        for not_a_peer in [
-            IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)),
-            IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb)),
-            IpAddr::V4(Ipv4Addr::BROADCAST),
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            sample_key().local_addr,
-        ] {
-            assert!(!to(not_a_peer).may_match_reversed(), "{not_a_peer}");
-            assert!(
-                !to(not_a_peer).reverse().may_match_reversed(),
-                "{not_a_peer}"
-            );
-        }
     }
 
     fn mapped(address: Ipv4Addr) -> IpAddr {
