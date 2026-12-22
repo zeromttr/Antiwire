@@ -6,7 +6,9 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use hickory_proto::op::Message;
-use hickory_proto::rr::{Name, RData, Record};
+use hickory_proto::rr::{Name, RData};
+
+use crate::response_cache::SentSection;
 
 /// The addresses an answer gives for the name asked about, and how long they
 /// are good for.
@@ -29,8 +31,8 @@ pub(crate) struct AnswerHint {
 /// *other* names and must not be attributed to this one.
 pub(crate) fn answered_addresses(
     message: &Message,
-    answers: &[Record],
-    additionals: &[Record],
+    answers: SentSection<'_>,
+    additionals: SentSection<'_>,
 ) -> Option<AnswerHint> {
     let owned = owned_addresses(message, answers, additionals);
     let min_ttl = owned.iter().map(|(_, ttl)| *ttl).min()?;
@@ -40,11 +42,11 @@ pub(crate) fn answered_addresses(
     })
 }
 
-/// Owned addresses with their record TTLs.
+/// Owned addresses with the TTLs their records are sent with.
 fn owned_addresses(
     message: &Message,
-    answers: &[Record],
-    additionals: &[Record],
+    answers: SentSection<'_>,
+    additionals: SentSection<'_>,
 ) -> Vec<(IpAddr, u32)> {
     let Some(query) = message.queries.first() else {
         return Vec::new();
@@ -52,18 +54,18 @@ fn owned_addresses(
     let records = || answers.iter().chain(additionals.iter());
     // Most answers attributed here have no address at all (NXDOMAIN, TXT,
     // HTTPS) or no CNAME chain to walk. Neither needs the allocations below.
-    if !records().any(|record| ip_from_rdata(&record.data).is_some()) {
+    if !records().any(|sent| ip_from_rdata(&sent.record.data).is_some()) {
         return Vec::new();
     }
     // The record's type is checked before its owner name: most records that
     // are not addresses are not the name's own either, and comparing or
     // building a name costs far more than looking at the type.
     let addresses =
-        || records().filter_map(|record| ip_from_rdata(&record.data).map(|ip| (record, ip)));
-    if !records().any(|record| matches!(record.data, RData::CNAME(_))) {
+        || records().filter_map(|sent| ip_from_rdata(&sent.record.data).map(|ip| (sent, ip)));
+    if !records().any(|sent| matches!(sent.record.data, RData::CNAME(_))) {
         return addresses()
-            .filter(|(record, _)| same_name(&record.name, &query.name))
-            .map(|(record, ip)| (ip, record.ttl))
+            .filter(|(sent, _)| same_name(&sent.record.name, &query.name))
+            .map(|(sent, ip)| (ip, sent.ttl))
             .collect();
     }
 
@@ -72,10 +74,10 @@ fn owned_addresses(
     // whose CNAMEs are ordered reverse to the chain cost O(n^3) on an
     // attacker-controlled message. Identity is case- and FQDN-insensitive.
     let mut cname_targets = HashMap::new();
-    for record in records() {
-        if let RData::CNAME(target) = &record.data {
+    for sent in records() {
+        if let RData::CNAME(target) = &sent.record.data {
             cname_targets
-                .entry(CaseInsensitiveName(&record.name))
+                .entry(CaseInsensitiveName(&sent.record.name))
                 .or_insert(CaseInsensitiveName(&target.0));
         }
     }
@@ -90,8 +92,8 @@ fn owned_addresses(
     }
 
     addresses()
-        .filter(|(record, _)| owners.contains(&CaseInsensitiveName(&record.name)))
-        .map(|(record, ip)| (ip, record.ttl))
+        .filter(|(sent, _)| owners.contains(&CaseInsensitiveName(&sent.record.name)))
+        .map(|(sent, ip)| (ip, sent.ttl))
         .collect()
 }
 
@@ -141,9 +143,18 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     use hickory_proto::op::{MessageType, OpCode, Query, ResponseCode};
-    use hickory_proto::rr::{RecordType, rdata};
+    use hickory_proto::rr::{Record, RecordType, rdata};
 
     use super::*;
+
+    /// The hint of an answer sent as it stands.
+    fn hint(message: &Message) -> Option<AnswerHint> {
+        answered_addresses(
+            message,
+            SentSection::unaged(&message.answers),
+            SentSection::unaged(&message.additionals),
+        )
+    }
 
     fn response_for(domain: &str, qtype: RecordType) -> Message {
         let name = Name::from_ascii(format!("{domain}.")).expect("name");
@@ -166,7 +177,7 @@ mod tests {
     }
 
     fn addresses(message: &Message) -> Vec<IpAddr> {
-        answered_addresses(message, &message.answers, &message.additionals)
+        hint(message)
             .map(|hint| hint.addresses.to_vec())
             .unwrap_or_default()
     }
@@ -197,8 +208,7 @@ mod tests {
             5,
             RData::A(rdata::A(Ipv4Addr::new(203, 0, 113, 53))),
         ));
-        let hint =
-            answered_addresses(&message, &message.answers, &message.additionals).expect("hint");
+        let hint = hint(&message).expect("hint");
         assert_eq!(*hint.addresses, [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]);
         assert_eq!(hint.ttl_ms, 300_000);
     }
@@ -301,6 +311,6 @@ mod tests {
     fn an_answer_without_addresses_gives_no_hint() {
         let mut message = response_for("alias.example.test", RecordType::A);
         message.add_answer(cname_record("alias.example.test.", "target.example.test."));
-        assert!(answered_addresses(&message, &message.answers, &message.additionals).is_none());
+        assert!(hint(&message).is_none());
     }
 }

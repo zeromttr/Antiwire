@@ -11,7 +11,7 @@ use crate::DnsHintSink;
 use crate::answers::{AnswerHint, answered_addresses};
 use crate::bounded_worker::BoundedWorker;
 use crate::port_mapper::{PendingOwner, Purpose, QueryClient};
-use crate::response_cache::ServedAnswer;
+use crate::response_cache::{SentSection, ServedAnswer};
 
 /// Hints waiting for their client's owner. Each waits for the event source
 /// until `port_mapper::RECORDED_OWNER_TIMEOUT` after its query arrived, so a
@@ -72,7 +72,11 @@ where
         let Some(sink) = sink.as_deref() else {
             return;
         };
-        if let Some(hint) = answered_addresses(message, &message.answers, &message.additionals) {
+        if let Some(hint) = answered_addresses(
+            message,
+            SentSection::unaged(&message.answers),
+            SentSection::unaged(&message.additionals),
+        ) {
             sink.record_resolution(domain, &hint.addresses);
         }
     }

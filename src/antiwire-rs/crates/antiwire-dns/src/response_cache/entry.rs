@@ -1,9 +1,10 @@
 //! Cached answer representation, admission, and expiry.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::Message;
+use hickory_proto::op::{Message, Query};
+use hickory_proto::rr::Record;
 use moka::Expiry;
 use parking_lot::Mutex;
 
@@ -12,11 +13,10 @@ use antiwire_tuning::{
     DNS_RESPONSE_CACHE_HARD_CAP, DNS_RESPONSE_CACHE_MAX_ENTRY_BYTES, DNS_SERVE_STALE_GRACE,
 };
 
-use crate::answers::AnswerHint;
 use crate::upstream::UpstreamAnswer;
 use crate::{DnsError, Result};
 
-use super::aging::{AgedBucket, cap_record_ttls, is_negative};
+use super::aging::{KeptHint, cap_record_ttls, is_negative};
 use super::key::CacheKey;
 
 /// Cached DNS answer with freshness metadata.
@@ -44,12 +44,8 @@ pub(crate) struct CachedAnswer {
 pub(crate) struct StoredAnswer {
     /// Parsed response the cache-hit path encodes from.
     pub(crate) message: Message,
-    /// Reused TTL-aged sections for repeated hits in the same elapsed-second
-    /// bucket. Bounded by cache eviction.
-    pub(super) aged: Mutex<Option<AgedBucket>>,
-    /// The address hint for serves in the first second, which send the stored
-    /// sections unaged (see `ServedAnswer::hint`).
-    pub(super) unaged_hint: OnceLock<Option<AnswerHint>>,
+    /// The address hint last worked out (see `ServedAnswer::hint`).
+    pub(super) hint: Mutex<Option<KeptHint>>,
 }
 
 impl CachedAnswer {
@@ -69,6 +65,12 @@ pub(crate) enum CacheProbe {
 }
 
 /// Moka expiry: an entry lives until the end of its stale window.
+///
+/// A read does not move that end, so `expire_after_read` keeps its default.
+/// Working out the remaining time again there differs by nanoseconds, which
+/// moka 0.12 takes for a new expiry: it sets a timer for an entry it may not
+/// have admitted yet, and keeps the timer until it is due if it then turns
+/// the entry away.
 pub(super) struct AnswerExpiry;
 
 /// Time left in `value`'s stale window, zero once it has passed.
@@ -89,17 +91,6 @@ impl Expiry<CacheKey, CachedAnswer> for AnswerExpiry {
         Some(time_to_live(value, current_time))
     }
 
-    fn expire_after_read(
-        &self,
-        _key: &CacheKey,
-        value: &CachedAnswer,
-        current_time: Instant,
-        _duration_until_expiry: Option<Duration>,
-        _last_modified_at: Instant,
-    ) -> Option<Duration> {
-        Some(time_to_live(value, current_time))
-    }
-
     fn expire_after_update(
         &self,
         _key: &CacheKey,
@@ -111,10 +102,14 @@ impl Expiry<CacheKey, CachedAnswer> for AnswerExpiry {
     }
 }
 
-/// Conservatively estimates the resident memory of one entry while also
-/// translating the configured hard entry cap into a minimum per-entry weight.
-/// Moka has one scalar capacity, so this enforces the byte budget and ensures
-/// even tiny responses cannot exceed the entry-count bound.
+/// About what moka 0.12 allocates to track one entry, besides its key and
+/// value, measured over a full cache.
+const MOKA_ENTRY_BYTES: usize = 256;
+
+/// Estimates the resident memory of one entry while also translating the
+/// configured hard entry cap into a minimum per-entry weight. Moka has one
+/// scalar capacity, so this enforces the byte budget and ensures even tiny
+/// responses cannot exceed the entry-count bound.
 pub(super) fn cache_entry_weight(key: &CacheKey, value: &CachedAnswer) -> u32 {
     let byte_cap = usize::try_from(DNS_RESPONSE_CACHE_BYTE_CAP).unwrap_or(usize::MAX);
     let hard_cap = usize::try_from(DNS_RESPONSE_CACHE_HARD_CAP)
@@ -122,17 +117,18 @@ pub(super) fn cache_entry_weight(key: &CacheKey, value: &CachedAnswer) -> u32 {
         .max(1);
     let minimum_weight = byte_cap.saturating_add(hard_cap - 1) / hard_cap;
 
-    // DNS compression can make the parsed ownership tree materially larger
-    // than the packet. Three times the encoded size plus owned key/fixed
-    // storage is intentionally conservative without requiring a hot-path tree
-    // walk for exact heap accounting.
-    // One extra encoded-size budget covers the bounded aged-section snapshot.
-    let parsed_estimate = value.encoded_len.saturating_mul(4);
-    let structural = std::mem::size_of::<CacheKey>()
-        .saturating_add(std::mem::size_of::<CachedAnswer>())
-        .saturating_add(crate::domain_key::heap_bytes(&key.domain));
-    let bytes = parsed_estimate
-        .saturating_add(structural)
+    // A parsed record is far larger than its bytes in the packet, and every
+    // one is the same size however short it is, so records are counted, not
+    // derived from the packet's length. That length stands in for what names
+    // and record data keep outside the record.
+    let message = value.message();
+    let records = message.answers.len() + message.authorities.len() + message.additionals.len();
+    let bytes = std::mem::size_of::<(CacheKey, CachedAnswer, StoredAnswer)>()
+        .saturating_add(MOKA_ENTRY_BYTES)
+        .saturating_add(crate::domain_key::heap_bytes(&key.domain))
+        .saturating_add(message.queries.len() * std::mem::size_of::<Query>())
+        .saturating_add(records * std::mem::size_of::<Record>())
+        .saturating_add(value.encoded_len)
         .max(minimum_weight)
         .max(1);
     u32::try_from(bytes).unwrap_or(u32::MAX)
@@ -172,6 +168,15 @@ impl super::ResponseCache {
         let negative = force_negative || is_negative(&message);
         let ttl_seconds = Self::ttl_seconds(&message, negative);
         cap_record_ttls(&mut message, negative);
+        // The parser sizes each section by its record count, which includes the
+        // OPT record it moves out, and grows a long one by doubling.
+        for section in [
+            &mut message.answers,
+            &mut message.authorities,
+            &mut message.additionals,
+        ] {
+            section.shrink_to_fit();
+        }
         let cacheable = encoded_len <= DNS_RESPONSE_CACHE_MAX_ENTRY_BYTES as usize;
 
         let now = Instant::now();
@@ -197,8 +202,7 @@ impl super::ResponseCache {
         CachedAnswer {
             stored: Arc::new(StoredAnswer {
                 message,
-                aged: Mutex::new(None),
-                unaged_hint: OnceLock::new(),
+                hint: Mutex::new(None),
             }),
             encoded_len,
             fresh_until,

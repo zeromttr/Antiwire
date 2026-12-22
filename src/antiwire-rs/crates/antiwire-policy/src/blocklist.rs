@@ -7,6 +7,9 @@
 //! names cannot increase the false-positive probability. Construction is
 //! fallible and separate from atomic publication; a failed build leaves the
 //! currently published snapshot unchanged.
+//!
+//! Each named list has a filter of its own, which only says which lists a
+//! blocked name came from. It never decides whether a name is blocked.
 
 mod snapshot;
 
@@ -29,13 +32,16 @@ pub(crate) struct BlocklistSnapshot {
     /// Whether any entry is a single label (e.g. `localhost`). When false,
     /// lookups skip the bare-TLD suffix probe that could never match.
     has_single_label_entries: bool,
-    /// Exact hash-to-source relationships used only after a combined hit.
+    /// Which lists a name came from, asked only after a combined hit.
     named_lists: Box<[NamedList]>,
 }
 
 struct NamedList {
     name: String,
-    hashes: Box<[u64]>,
+    /// A list that has the name is always found, and one that does not about
+    /// once in 65,536 checks. Exact hashes would never be wrong, but take 3.5
+    /// times the memory, only to label a block.
+    filter: BinaryFuse16,
 }
 
 impl BlocklistSnapshot {
@@ -207,18 +213,18 @@ impl BlocklistBuilder {
         &mut self.named_lists[self.last_list]
     }
 
-    /// Deduplicates the accumulated hashes and constructs an immutable filter.
+    /// Deduplicates the accumulated hashes and constructs immutable filters.
     ///
     /// # Errors
     ///
-    /// Returns an error when the binary-fuse graph cannot be constructed.
+    /// Returns an error when a binary-fuse graph cannot be constructed.
     pub fn prepare(self) -> Result<PreparedBlocklist, &'static str> {
         self.prepare_with(|hashes| BinaryFuse16::try_from(hashes))
     }
 
     fn prepare_with(
         mut self,
-        construct: impl FnOnce(&[u64]) -> Result<BinaryFuse16, &'static str>,
+        construct: impl Fn(&[u64]) -> Result<BinaryFuse16, &'static str>,
     ) -> Result<PreparedBlocklist, &'static str> {
         if self.limit_exceeded {
             return Err(BLOCKLIST_TOO_LARGE);
@@ -226,26 +232,18 @@ impl BlocklistBuilder {
         self.deep_hashes.sort_unstable();
         self.deep_hashes.dedup();
         let deep_hashes = self.deep_hashes.into_boxed_slice();
-        // Keep each sorted source directly. No padded relationship tuples or
-        // per-entry source indices, and only one copy for a single named list.
-        let named_lists: Box<[_]> = self
-            .named_lists
-            .into_iter()
-            .map(|mut list| {
-                list.hashes.sort_unstable();
-                list.hashes.dedup();
-                NamedList {
-                    name: list.name,
-                    hashes: list.hashes.into_boxed_slice(),
-                }
-            })
-            .collect();
+        for list in &mut self.named_lists {
+            list.hashes.sort_unstable();
+            list.hashes.dedup();
+            list.hashes.shrink_to_fit();
+        }
         let mut union = self.untagged;
-        let keys = if named_lists.len() == 1 && union.is_empty() {
-            &*named_lists[0].hashes
+        // A single named list is the union already, so it is not copied.
+        let keys = if self.named_lists.len() == 1 && union.is_empty() {
+            self.named_lists[0].hashes.as_slice()
         } else {
-            union.reserve_exact(named_lists.iter().map(|list| list.hashes.len()).sum());
-            for list in &named_lists {
+            union.reserve_exact(self.named_lists.iter().map(|list| list.hashes.len()).sum());
+            for list in &self.named_lists {
                 union.extend_from_slice(&list.hashes);
             }
             union.sort_unstable();
@@ -259,6 +257,19 @@ impl BlocklistBuilder {
         } else {
             Some(construct(keys)?)
         };
+        // Freed before the lists' filters are built, and each list's hashes
+        // after its own, to keep the build's peak down.
+        drop(union);
+        let named_lists = self
+            .named_lists
+            .into_iter()
+            .map(|list| {
+                Ok(NamedList {
+                    filter: construct(&list.hashes)?,
+                    name: list.name,
+                })
+            })
+            .collect::<Result<_, &'static str>>()?;
         Ok(PreparedBlocklist(Arc::new(BlocklistSnapshot {
             filter,
             unique_count,
@@ -426,11 +437,7 @@ impl BlocklistSnapshot {
         });
         self.named_lists
             .iter()
-            .filter(|list| {
-                candidates
-                    .iter()
-                    .any(|hash| list.hashes.binary_search(hash).is_ok())
-            })
+            .filter(|list| candidates.iter().any(|hash| list.filter.contains(hash)))
             .map(|list| list.name.clone())
             .collect()
     }
@@ -478,8 +485,7 @@ mod tests {
         BLOCKLIST_TOO_LARGE, BlocklistBuilder, BlocklistEngine, for_each_suffix_hash,
         no_deeper_entries,
     };
-    use crate::hash::reverse_hash_pair;
-    use xorf::Filter;
+    use xorf::{BinaryFuse16, Filter};
 
     #[test]
     fn prepared_blocklist_deduplicates_domains() {
@@ -555,13 +561,6 @@ mod tests {
         assert_eq!(builder.untagged, [] as [u64; 0]);
         let prepared = builder.prepare().unwrap();
         assert_eq!(prepared.unique_count(), 2);
-        assert!(
-            prepared
-                .0
-                .named_lists
-                .iter()
-                .all(|list| list.hashes.len() == 2)
-        );
         assert_eq!(
             prepared.0.matching::<true>("a.example.com"),
             (0..130).map(|i| format!("source{i}")).collect::<Vec<_>>()
@@ -789,23 +788,43 @@ mod tests {
         );
     }
 
+    /// A list that has the name is always given, and one that does not is
+    /// given rarely enough not to matter to someone reading a log.
     #[test]
-    fn named_attribution_rejects_filter_false_positives() {
-        let mut builder = BlocklistBuilder::new(1);
-        builder.add_from_list("hagezi_light", "blocked.example");
-        let prepared = builder.prepare().expect("prepare named list");
-        let filter = prepared.0.filter.as_ref().expect("combined filter");
-        let false_positive = (0..2_000_000)
-            .map(|index| format!("allowed{index}.example"))
-            .find(|domain| filter.contains(&reverse_hash_pair(domain)))
-            .expect("find deterministic named-filter false positive");
+    fn named_attribution_misses_no_list_and_rarely_adds_one() {
+        const DOMAINS: usize = 50_000;
+        let mut builder = BlocklistBuilder::new(0);
+        for index in 0..DOMAINS {
+            builder.add_from_list("ads", &format!("a{index}.ads.example"));
+            builder.add_from_list("malware", &format!("m{index}.malware.example"));
+        }
+        let prepared = builder.prepare().expect("prepare named lists");
 
-        let engine = BlocklistEngine::new();
-        engine.publish(prepared);
+        let mut added = 0;
+        for index in 0..DOMAINS {
+            let lists = prepared
+                .0
+                .matching::<true>(&format!("sub.a{index}.ads.example"));
+            assert_eq!(lists[0], "ads");
+            added += lists.len() - 1;
+        }
+        // One in 65,536 for the single suffix that is listed.
+        assert!(added <= 10, "{added} of {DOMAINS} named a wrong list");
+    }
 
-        assert_eq!(
-            engine.matching_blocklists(&false_positive),
-            [] as [String; 0]
-        );
+    #[test]
+    fn a_list_filter_that_cannot_be_built_fails_the_preparation() {
+        let mut builder = BlocklistBuilder::new(0);
+        builder.add_from_list("one", "one.example");
+        builder.add_from_list("two", "two.example");
+
+        let failure = builder.prepare_with(|hashes| {
+            if hashes.len() == 1 {
+                return Err("injected construction failure");
+            }
+            BinaryFuse16::try_from(hashes)
+        });
+
+        assert_eq!(failure.err(), Some("injected construction failure"));
     }
 }

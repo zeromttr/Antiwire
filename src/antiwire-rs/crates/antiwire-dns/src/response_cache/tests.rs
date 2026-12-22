@@ -273,6 +273,45 @@ fn cache_weight_enforces_byte_and_entry_bounds() {
     assert!(cache_entry_weight(&long_key, &entry) > cache_entry_weight(&key, &entry));
 }
 
+/// A record takes the same memory however few bytes it has in the packet, so
+/// an answer of many short ones must not weigh as little as its packet.
+#[test]
+fn cache_weight_covers_every_parsed_record() {
+    let key = CacheKey::from_query("example.test", RecordType::A, 1);
+    let mut response = sample_response();
+    for host in 0..20 {
+        response.add_answer(crate::test_support::a_record(
+            "example.test.",
+            30,
+            std::net::Ipv4Addr::new(10, 0, 0, host),
+        ));
+    }
+    let entry = ResponseCache::entry_from_message(&response, false).expect("entry");
+    let weight = usize::try_from(cache_entry_weight(&key, &entry)).expect("weight fits");
+    assert!(weight > entry.message().answers.len() * size_of::<Record>());
+}
+
+/// The parser sizes a section by its record count, which includes the OPT
+/// record it then moves out of it.
+#[test]
+fn a_stored_answer_keeps_no_spare_record_slots() {
+    let mut response = sample_response();
+    response.edns = Some(crate::test_support::edns_with(false, 1232));
+    let wire = response.to_vec().expect("encode");
+    let message = Message::from_vec(&wire).expect("parse");
+    assert!(message.additionals.capacity() > message.additionals.len());
+
+    let entry = ResponseCache::entry_from_upstream(crate::upstream::UpstreamAnswer {
+        message,
+        encoded_len: Some(wire.len()),
+    })
+    .expect("entry");
+    let stored = entry.message();
+    for section in [&stored.answers, &stored.authorities, &stored.additionals] {
+        assert_eq!(section.capacity(), section.len());
+    }
+}
+
 #[tokio::test]
 async fn coalesces_concurrent_misses() {
     let cache = Arc::new(ResponseCache::new());
@@ -741,8 +780,7 @@ fn cname_chains_ending_in_nxdomain_or_nodata_use_negative_cache_rules() {
     let entry = ResponseCache::entry_from_message(&response, false).expect("entry");
     assert!(!entry.serve_stale);
     let now = entry.cached_at + Duration::from_secs(2);
-    let aged = entry.serve_at(now).sections.expect("aged");
-    assert_eq!(aged.authorities[0].ttl, 1);
+    assert_eq!(ttls(entry.serve_at(now).authorities()), [1]);
 
     for qtype in [RecordType::CNAME, RecordType::ANY] {
         response.queries[0].set_query_type(qtype);
@@ -763,23 +801,28 @@ fn fresh_response_drops_expired_auxiliary_records() {
         .checked_sub(Duration::from_secs(10))
         .expect("instant supports subtraction");
 
-    let aged = age(&entry).expect("ten seconds of age");
-    assert_eq!(aged.answers[0].ttl, 20);
-    assert_eq!(aged.additionals, []);
+    let served = serve(&entry);
+    assert_eq!(ttls(served.answers()), [20]);
+    assert_eq!(ttls(served.additionals()), [] as [u32; 0]);
 }
 
-fn age(entry: &CachedAnswer) -> Option<Arc<AgedSections>> {
-    entry.clone().serve_at(Instant::now()).sections
+fn serve(entry: &CachedAnswer) -> ServedAnswer {
+    entry.clone().serve_at(Instant::now())
+}
+
+/// The TTL of each record `section` sends.
+fn ttls(section: SentSection<'_>) -> Vec<u32> {
+    section.iter().map(|sent| sent.ttl).collect()
 }
 
 fn hint(entry: &CachedAnswer) -> Option<AnswerHint> {
-    entry.clone().serve_at(Instant::now()).hint()
+    serve(entry).hint()
 }
 
 /// A CNAME answer's hint is worked out once per elapsed second and shared by
 /// the hits in it, and it is read from the sections those hits are sent.
 #[test]
-fn an_answer_hint_is_kept_with_the_sections_it_was_read_from() {
+fn an_answer_hint_is_kept_for_the_second_it_was_read_in() {
     let mut response = sample_response();
     response.answers.clear();
     response.add_answer(Record::from_rdata(
@@ -860,69 +903,60 @@ fn record_ttls_are_capped_at_the_cache_lifetime() {
         aged_entry.cached_at = Instant::now()
             .checked_sub(Duration::from_secs(10))
             .expect("instant supports subtraction");
-        let aged = age(&aged_entry).expect("ten seconds of age");
-        assert_eq!(aged.answers[0].ttl, max - 10);
+        assert_eq!(ttls(serve(&aged_entry).answers()), [max - 10]);
     }
 }
 
 #[test]
 fn records_are_served_as_stored_within_the_first_second() {
+    let mut response = sample_response();
+    // Sent for this query only, so an aged serve would leave it out.
+    response.add_additional(crate::test_support::a_record(
+        "glue.example.test.",
+        0,
+        std::net::Ipv4Addr::new(10, 0, 0, 1),
+    ));
+    let entry = ResponseCache::entry_from_message(&response, false).expect("entry");
+    let served = entry
+        .clone()
+        .serve_at(entry.cached_at + Duration::from_millis(999));
+    assert_eq!(ttls(served.answers()), [30]);
+    assert_eq!(ttls(served.additionals()), [0]);
+}
+
+#[test]
+fn ttls_and_the_hint_count_down_with_each_elapsed_second() {
     let entry = ResponseCache::entry_from_message(&sample_response(), false).expect("entry");
-    assert!(
-        age(&entry).is_none(),
-        "nothing to count down yet, so nothing is copied"
-    );
+    for (elapsed, ttl) in [(2, 28), (3, 27)] {
+        let served = entry
+            .clone()
+            .serve_at(entry.cached_at + Duration::from_secs(elapsed));
+        assert_eq!(ttls(served.answers()), [ttl]);
+        assert_eq!(
+            served.hint().expect("hint").ttl_ms,
+            u64::from(ttl) * 1_000,
+            "a later second must not reuse the hint of the one before"
+        );
+    }
 }
 
 #[test]
-fn ttl_snapshot_is_reused_within_the_same_elapsed_second() {
+fn fresh_and_stale_serves_in_one_second_do_not_share_a_hint() {
     let mut entry = ResponseCache::entry_from_message(&sample_response(), false).expect("entry");
+    // Older than its TTL, so a stale serve sends a different one.
     entry.cached_at = Instant::now()
-        .checked_sub(Duration::from_secs(2))
-        .expect("instant supports subtraction");
-    let first = age(&entry).expect("aged");
-    let second = age(&entry).expect("aged again");
-    assert!(
-        Arc::ptr_eq(&first, &second),
-        "the same elapsed-second bucket must share one aged snapshot"
-    );
-    assert_eq!(first.answers[0].ttl, second.answers[0].ttl);
-}
-
-#[test]
-fn ttl_snapshot_is_rebuilt_when_the_elapsed_second_changes() {
-    let mut entry = ResponseCache::entry_from_message(&sample_response(), false).expect("entry");
-    entry.cached_at = Instant::now()
-        .checked_sub(Duration::from_secs(2))
-        .expect("instant supports subtraction");
-    let first = age(&entry).expect("two seconds of age");
-    entry.cached_at = Instant::now()
-        .checked_sub(Duration::from_secs(3))
-        .expect("instant supports subtraction");
-    let second = age(&entry).expect("three seconds of age");
-    assert!(
-        !Arc::ptr_eq(&first, &second),
-        "a later elapsed second must not reuse the previous snapshot"
-    );
-    assert_eq!(first.answers[0].ttl, 28);
-    assert_eq!(second.answers[0].ttl, 27);
-}
-
-#[test]
-fn ttl_snapshot_distinguishes_fresh_and_stale_buckets() {
-    let mut entry = ResponseCache::entry_from_message(&sample_response(), false).expect("entry");
-    entry.cached_at = Instant::now()
-        .checked_sub(Duration::from_secs(10))
+        .checked_sub(Duration::from_secs(40))
         .expect("instant supports subtraction");
     entry.fresh_until = Instant::now() + Duration::from_secs(20);
-    let fresh = age(&entry).expect("fresh aged");
+    let fresh = hint(&entry).expect("fresh hint");
     entry.fresh_until = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .expect("instant supports subtraction");
-    let stale = age(&entry).expect("stale aged");
-    assert!(
-        !Arc::ptr_eq(&fresh, &stale),
-        "fresh and stale serves in the same elapsed second must not share a snapshot"
+    let stale = hint(&entry).expect("stale hint");
+    assert_eq!(fresh.ttl_ms, 1_000);
+    assert_eq!(
+        stale.ttl_ms,
+        u64::from(DNS_STALE_ANSWER_TTL_SECONDS) * 1_000
     );
 }
 
@@ -935,9 +969,7 @@ fn minimum_cache_ttl_does_not_turn_a_positive_answer_into_nodata() {
         .checked_sub(Duration::from_secs(2))
         .expect("instant supports subtraction");
 
-    let aged = age(&entry).expect("two seconds of age");
-    assert_eq!(aged.answers.len(), 1);
-    assert_eq!(aged.answers[0].ttl, 1);
+    assert_eq!(ttls(serve(&entry).answers()), [1]);
 }
 
 /// RFC 8767 §4: each expired record of a stale answer goes out at the
@@ -964,10 +996,12 @@ fn stale_response_serves_expired_records_at_the_stale_ttl() {
         .checked_sub(Duration::from_secs(1))
         .expect("instant supports subtraction");
 
-    let aged = age(&entry).expect("forty seconds of age");
-    assert_eq!(aged.answers[0].ttl, DNS_STALE_ANSWER_TTL_SECONDS);
-    assert_eq!(aged.additionals[0].ttl, DNS_STALE_ANSWER_TTL_SECONDS);
-    assert_eq!(aged.additionals[1].ttl, 60);
+    let served = serve(&entry);
+    assert_eq!(ttls(served.answers()), [DNS_STALE_ANSWER_TTL_SECONDS]);
+    assert_eq!(
+        ttls(served.additionals()),
+        [DNS_STALE_ANSWER_TTL_SECONDS, 60]
+    );
 }
 
 #[test]
@@ -1168,11 +1202,22 @@ fn a_past_due_entry_expires_at_once() {
         Some(Duration::ZERO)
     );
     assert_eq!(
-        AnswerExpiry.expire_after_read(&key, &entry, now, None, now),
-        Some(Duration::ZERO)
-    );
-    assert_eq!(
         AnswerExpiry.expire_after_update(&key, &entry, now, None),
         Some(Duration::ZERO)
+    );
+}
+
+/// Any other value makes moka set the entry's timer again on every hit.
+#[test]
+fn a_read_leaves_the_expiry_as_it_is() {
+    use moka::Expiry;
+
+    let entry = entry_with_ttl(300);
+    let key = CacheKey::from_query("example.test", RecordType::A, 1);
+    let now = entry.cached_at + Duration::from_secs(1);
+    let remaining = Some(Duration::from_secs(7));
+    assert_eq!(
+        AnswerExpiry.expire_after_read(&key, &entry, now, remaining, entry.cached_at),
+        remaining
     );
 }
