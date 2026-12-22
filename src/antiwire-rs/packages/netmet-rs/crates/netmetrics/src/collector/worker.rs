@@ -18,10 +18,14 @@ const INGRESS_CAPACITY: usize = 8_192;
 /// sessions hand over what they buffered at once, up to a second of a busy host's opens,
 /// closes, binds and owner keys, as a rundown does every running process.
 const INGRESS_CONTROL_CAPACITY: usize = 4_096;
+/// Most flows whose bytes are merged while the data queue is full.
+const INGRESS_SPILL_CAPACITY: usize = 4_096;
 /// Most native events processed before the collector checks its timers and drains again.
 const INGRESS_DRAIN_BATCH: usize = 1_024;
-/// Most native events the ingress queues at once, of both classes.
-const INGRESS_QUEUED: usize = INGRESS_CAPACITY + INGRESS_CONTROL_CAPACITY;
+/// Most native events the ingress holds at once: of both classes, and merged, both those
+/// being received and those merged since.
+const INGRESS_QUEUED: usize =
+    INGRESS_CAPACITY + INGRESS_CONTROL_CAPACITY + 2 * INGRESS_SPILL_CAPACITY;
 /// Most events delivered in one consumer call.
 const BATCH_SIZE: usize = 256;
 
@@ -63,6 +67,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
         let (sink, ingress) = EventSink::ordered(
             INGRESS_CAPACITY,
             INGRESS_CONTROL_CAPACITY,
+            INGRESS_SPILL_CAPACITY,
             Arc::clone(&ingress_dropped),
         );
         Self {

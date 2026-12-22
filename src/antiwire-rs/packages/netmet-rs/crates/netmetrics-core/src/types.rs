@@ -330,7 +330,7 @@ impl Owner {
 }
 
 /// Why a flow's owner is not known.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum UnknownCause {
     /// No source named the flow's owner.
