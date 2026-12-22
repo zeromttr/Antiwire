@@ -706,6 +706,7 @@ mod tests {
             conn_pid: 0,
             is_close: false,
             replace_domain: false,
+            updates: 1,
         }
     }
 

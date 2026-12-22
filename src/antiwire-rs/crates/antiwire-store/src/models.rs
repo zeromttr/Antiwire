@@ -648,6 +648,9 @@ pub struct NewConnectionLog {
     /// For a connection whose name was judged again with more known of the
     /// moment it opened, where the earlier answer no longer stands.
     pub replace_domain: bool,
+    /// Updates to the connection that this one write stands for, which is what its
+    /// activity bucket counts. More than one where earlier updates were put off.
+    pub updates: u32,
 }
 
 /// Serializes named blocklist ids for `connection_logs.blocklist_names`.

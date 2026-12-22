@@ -1912,6 +1912,7 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
 fn test_log(base: OffsetDateTime) -> NewConnectionLog {
     NewConnectionLog {
         replace_domain: false,
+        updates: 1,
         timestamp: base,
         app_id: 1,
         app_path: String::new(),
@@ -3697,6 +3698,7 @@ fn activity_buckets_accumulate_and_purge_with_retention() {
             src_port: 4444,
             bytes_sent: 5,
             bytes_received: 7,
+            updates: 3,
             ..test_log(bucket_time)
         }])
         .expect("insert log");
@@ -3706,7 +3708,7 @@ fn activity_buckets_accumulate_and_purge_with_retention() {
         .expect("query buckets");
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0].bucket_start, bucket_start);
-    assert_eq!(buckets[0].event_count, 1);
+    assert_eq!(buckets[0].event_count, 3, "one for each update put off");
     assert_eq!(buckets[0].bytes_sent, 5);
     assert_eq!(buckets[0].bytes_received, 7);
 

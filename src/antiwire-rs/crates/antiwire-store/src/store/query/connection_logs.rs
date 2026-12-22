@@ -113,7 +113,7 @@ impl Store {
             for (log, start) in logs.iter().zip(&starts) {
                 let bucket = activity_bucket_start(log.last_seen);
                 let delta = activity.entry(bucket).or_default();
-                delta.event_count += 1;
+                delta.event_count += u64::from(log.updates);
                 delta.bytes_sent += u64::try_from(log.bytes_sent).unwrap_or(0);
                 delta.bytes_received += u64::try_from(log.bytes_received).unwrap_or(0);
 

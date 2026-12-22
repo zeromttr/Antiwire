@@ -24,6 +24,18 @@ use time::OffsetDateTime;
 /// held for a few milliseconds at a time, not for a whole backlog.
 const WRITE_CHUNK: usize = 128;
 
+/// What a pass over the active flows leaves for a later one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaves {
+    /// The bytes of flows that had some written lately (see [`ByteSaves`]), and what
+    /// [`Self::Unowned`] leaves.
+    RecentBytes,
+    /// The rows of flows netmet may still name an owner for.
+    Unowned,
+    /// Nothing: no later pass comes.
+    Nothing,
+}
+
 impl<S: FlowStore> FlowTracker<S> {
     /// Flushes queued re-attributions and closed connection logs.
     ///
@@ -178,7 +190,8 @@ impl<S: FlowStore> FlowTracker<S> {
         }
     }
 
-    /// Persists byte deltas for still-active flows on the periodic flush.
+    /// Persists byte deltas for still-active flows, with everything
+    /// [`Self::flush_new_about_active_flows`] does.
     ///
     /// Returns `true` when the store was actually contacted. A re-attribution rejection
     /// is reported but does not abort the byte persistence behind it: the two halves are
@@ -191,7 +204,18 @@ impl<S: FlowStore> FlowTracker<S> {
     /// A rejected re-attribution is returned only after the byte persistence behind it
     /// has been attempted.
     pub fn flush_active_flows(&self) -> Result<bool> {
-        self.persist_active_flows(true)
+        self.persist_active_flows(Leaves::Unowned)
+    }
+
+    /// Persists what is new about still-active flows on the periodic flush: rows, names,
+    /// owners, and the bytes of flows that have had none written lately. The bytes of the
+    /// others wait for [`Self::flush_active_flows`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::flush_active_flows`].
+    pub(super) fn flush_new_about_active_flows(&self) -> Result<bool> {
+        self.persist_active_flows(Leaves::RecentBytes)
     }
 
     /// Persists every active flow's byte deltas once more at shutdown.
@@ -204,7 +228,7 @@ impl<S: FlowStore> FlowTracker<S> {
     ///
     /// As [`Self::flush_active_flows`].
     pub(super) fn flush_active_flows_final(&self) -> Result<bool> {
-        self.persist_active_flows(false)
+        self.persist_active_flows(Leaves::Nothing)
     }
 
     /// Writes the owners found for active flows since their rows were written.
@@ -279,7 +303,7 @@ impl<S: FlowStore> FlowTracker<S> {
         clippy::too_many_lines,
         reason = "attribution, enrichment, and byte checkpoints share one persistence pass"
     )]
-    fn persist_active_flows(&self, defer_unknown: bool) -> Result<bool> {
+    fn persist_active_flows(&self, leaves: Leaves) -> Result<bool> {
         let (mut touched_store, reattribute_error) = self.reattribute_active_flows();
 
         // A connection whose address DNS evidence has just arrived for may
@@ -298,33 +322,36 @@ impl<S: FlowStore> FlowTracker<S> {
             }
         }
 
-        let mut pending: Vec<(FlowKey, u64, u64, ActiveFlow)> = {
-            let active = self.active.lock();
+        let now = Instant::now();
+        let bytes_due = |flow: &ActiveFlow| {
+            unwritten_bytes(flow) != (0, 0)
+                && (leaves != Leaves::RecentBytes || flow.byte_saves.due(now))
+        };
+        let mut pending: Vec<(FlowKey, ActiveFlow)> = {
+            let mut active = self.active.lock();
             active
-                .iter()
+                .iter_mut()
                 .filter_map(|(key, flow)| {
-                    let delta_sent = flow.bytes_sent.saturating_sub(flow.persisted_sent);
-                    let delta_received =
-                        flow.bytes_received.saturating_sub(flow.persisted_received);
                     // Decide before cloning and enriching. The previous shape cloned
                     // every active flow and ran the full enrich pipeline only to hit
                     // the skip check below, which discarded most of the work.
-                    if !flow_may_need_active_persist(flow, delta_sent, delta_received) {
+                    if !flow_may_need_active_persist(flow, bytes_due(flow)) {
+                        flow.byte_saves.note_put_off();
                         return None;
                     }
-                    Some((*key, delta_sent, delta_received, flow.clone()))
+                    Some((*key, flow.clone()))
                 })
                 .collect()
         };
         // Written in the order they opened, rows that open together lie together
         // in the table and its indexes. In the map's order each lands on pages of
         // its own, and a burst takes several times as long to write.
-        pending.sort_unstable_by_key(|(_, _, _, flow)| flow.conn_id);
+        pending.sort_unstable_by_key(|(_, flow)| flow.conn_id);
 
         let mut batch = Vec::new();
         let mut flushed = Vec::new();
-        for (key, delta_sent, delta_received, flow) in pending {
-            if defer_unknown && should_defer_unknown_persist(&flow) {
+        for (key, flow) in pending {
+            if leaves != Leaves::Nothing && should_defer_unknown_persist(&flow) {
                 continue;
             }
             let mut log = Self::build_connection_log(&key, &flow);
@@ -349,6 +376,8 @@ impl<S: FlowStore> FlowTracker<S> {
             // and marks it where the store would not take that name unasked.
             let accepted_domain = log.dst_domain.clone();
             let domain_changed = accepted_domain != flow.persisted_domain;
+            let other_change = !flow.db_row_created || domain_changed;
+            let row_changed = other_change || bytes_due(&flow);
             if let Some(live) = self
                 .active
                 .lock()
@@ -365,8 +394,11 @@ impl<S: FlowStore> FlowTracker<S> {
                 if let Some(naming) = looked_up.filter(|_| !domain_changed) {
                     live.name_lookup.made(flow.pid, flow.app_id, naming);
                 }
+                if !row_changed {
+                    live.byte_saves.note_put_off();
+                }
             }
-            if delta_sent == 0 && delta_received == 0 && flow.db_row_created && !domain_changed {
+            if !row_changed {
                 continue;
             }
             flushed.push((
@@ -379,8 +411,7 @@ impl<S: FlowStore> FlowTracker<S> {
             ));
             // Enrichment uses lifetime totals to distinguish transferred traffic
             // from a blocked attempt. The additive store receives only new bytes.
-            log.bytes_sent = i64::try_from(delta_sent).unwrap_or(i64::MAX);
-            log.bytes_received = i64::try_from(delta_received).unwrap_or(i64::MAX);
+            set_to_unwritten(&mut log, &flow, other_change);
             batch.push(log);
         }
 
@@ -390,6 +421,7 @@ impl<S: FlowStore> FlowTracker<S> {
         // chunk read as an outage (see [`isolation_spent`]).
         let mut write_error: Option<crate::FlowError> = None;
         let mut failing: Option<(Instant, usize)> = None;
+        let mut saved_late = None;
         let mut planned = batch.into_iter().zip(flushed);
         loop {
             if failing.is_some_and(|(since, failures)| isolation_spent(since, failures)) {
@@ -417,6 +449,14 @@ impl<S: FlowStore> FlowTracker<S> {
                         let (pid, owner) = (flow.pid, flow.app_id);
                         flow.name_lookup.made(pid, owner, naming);
                     }
+                    if (flow.persisted_sent, flow.persisted_received) == (sent, received) {
+                        flow.byte_saves.note_saved(flow.byte_saves.saved_at);
+                    } else {
+                        if saved_late.is_none() && flow.byte_saves.put_off > 0 {
+                            saved_late = self.byte_template(flow, &key);
+                        }
+                        flow.byte_saves.note_saved(Some(now));
+                    }
                     flow.persisted_sent = sent;
                     flow.persisted_received = received;
                     // Only the write that creates a row gives it an owner. A
@@ -430,6 +470,11 @@ impl<S: FlowStore> FlowTracker<S> {
                 }
             }
             std::thread::yield_now();
+        }
+        if let Some(processor) = &self.processor
+            && let Some(template) = saved_late
+        {
+            processor.publish_late_save(template);
         }
 
         match write_error.or(reattribute_error) {
@@ -445,8 +490,6 @@ impl<S: FlowStore> FlowTracker<S> {
         if let Some(attribution) = attribution_update(flow) {
             self.queue_attribution(attribution);
         }
-        let delta_sent = flow.bytes_sent.saturating_sub(flow.persisted_sent);
-        let delta_received = flow.bytes_received.saturating_sub(flow.persisted_received);
         let mut log = Self::build_connection_log(&key, flow);
         log.is_close = true;
 
@@ -486,8 +529,8 @@ impl<S: FlowStore> FlowTracker<S> {
             );
         }
 
-        log.bytes_sent = i64::try_from(delta_sent).unwrap_or(i64::MAX);
-        log.bytes_received = i64::try_from(delta_received).unwrap_or(i64::MAX);
+        // The close is a change of its own.
+        set_to_unwritten(&mut log, flow, true);
         self.push_pending_log(log);
     }
 
@@ -631,6 +674,8 @@ impl<S: FlowStore> FlowTracker<S> {
             // Set by `queue_closing_log` for the log that ends a closed flow.
             is_close: false,
             replace_domain: false,
+            // Set, as the bytes are, by `set_to_unwritten`.
+            updates: 1,
         }
     }
 }
@@ -717,16 +762,30 @@ pub(super) fn pid_to_i32(pid: u32) -> i32 {
     i32::try_from(pid).unwrap_or(0)
 }
 
+/// The bytes `flow` has sent and received that its row does not have yet.
+fn unwritten_bytes(flow: &ActiveFlow) -> (u64, u64) {
+    (
+        flow.bytes_sent.saturating_sub(flow.persisted_sent),
+        flow.bytes_received.saturating_sub(flow.persisted_received),
+    )
+}
+
+/// Turns a `log` of `flow` from its lifetime totals into what the store is to add.
+/// `other_change` says whether the log changes more than the row's bytes.
+fn set_to_unwritten(log: &mut NewConnectionLog, flow: &ActiveFlow, other_change: bool) {
+    let (sent, received) = unwritten_bytes(flow);
+    log.bytes_sent = i64::try_from(sent).unwrap_or(i64::MAX);
+    log.bytes_received = i64::try_from(received).unwrap_or(i64::MAX);
+    log.updates = flow.byte_saves.updates(other_change);
+}
+
 /// Whether an active flow can still produce a writable row change.
 ///
-/// Any real update requires new bytes, a row that does not exist yet, or a
-/// name that a lookup could now judge differently. Enrichment on a zero-delta
-/// tick is otherwise discarded by the post-enrich skip.
-fn flow_may_need_active_persist(flow: &ActiveFlow, delta_sent: u64, delta_received: u64) -> bool {
-    delta_sent > 0
-        || delta_received > 0
-        || !flow.db_row_created
-        || flow.name_lookup.due(flow.pid, flow.app_id)
+/// Any real update requires bytes that are due, a row that does not exist yet, or a
+/// name that a lookup could now judge differently. Enrichment on a tick without due
+/// bytes is otherwise discarded by the post-enrich skip.
+fn flow_may_need_active_persist(flow: &ActiveFlow, bytes_due: bool) -> bool {
+    bytes_due || !flow.db_row_created || flow.name_lookup.due(flow.pid, flow.app_id)
 }
 
 /// Whether the row of `flow` is put off: nothing names its owner yet, and the tracker

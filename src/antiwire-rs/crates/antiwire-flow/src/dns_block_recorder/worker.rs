@@ -640,6 +640,7 @@ impl DnsBlockWorker {
         let log = antiwire_store::NewConnectionLog {
             is_close: true,
             replace_domain: false,
+            updates: 1,
             conn_pid: 0,
             conn_id: 0,
             timestamp: item.timestamp,

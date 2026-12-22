@@ -12,6 +12,8 @@ use crate::test_support::{
     dhcp_key, dhcp_server_key, owner, ownerless_meta, test_processor, user_app,
 };
 use antiwire_events::TrafficStreamingHub;
+use antiwire_tuning::FLOW_FLUSH_INTERVAL;
+use futures_util::FutureExt;
 
 use antiwire_policy::RuleEngine;
 use antiwire_store::ConnectionLogQuery;
@@ -3131,6 +3133,7 @@ fn the_pending_backlog_is_capped() {
     for index in 0..overflow {
         tracker.push_pending_log(NewConnectionLog {
             replace_domain: false,
+            updates: 1,
             is_close: false,
             conn_pid: 0,
             conn_id: 0,
@@ -3520,6 +3523,193 @@ fn new_rows_are_written_in_the_order_their_flows_opened() {
     tracker.flush_active_flows().expect("flush");
 
     assert_eq!(*written.lock(), ports.map(i32::from).collect::<Vec<_>>());
+}
+
+type Written = Arc<Mutex<Vec<NewConnectionLog>>>;
+
+/// A tracker of one flow, on [`sample_key`], that has just had its row and its first
+/// bytes written, and what the tracker writes from then on.
+fn flow_with_bytes_just_written(
+    processor: Option<Arc<FlowProcessor>>,
+) -> (FlowTracker<impl FlowStore>, Written) {
+    let written = Written::default();
+    let sink = Arc::clone(&written);
+    let tracker = FlowTracker::with_processor(
+        move |logs: &[NewConnectionLog]| {
+            sink.lock().extend_from_slice(logs);
+            Ok(())
+        },
+        processor,
+    );
+    tracker.handle_event(&FlowEvent::Opened(
+        sample_key(),
+        FlowMeta {
+            owner: owner(100, None),
+            open_ts: 0,
+            cookie: None,
+        },
+    ));
+    tracker.expire_unknown_grace_for_test(&sample_key());
+    tracker.flush_new_about_active_flows().expect("the row");
+    sends(&tracker, 1);
+    tracker.flush_new_about_active_flows().expect("its bytes");
+    let first: Vec<_> = written.lock().drain(..).map(|log| log.bytes_sent).collect();
+    assert_eq!(first, [0, 1], "neither the row nor its first bytes wait");
+    (tracker, written)
+}
+
+fn sends(tracker: &FlowTracker<impl FlowStore>, sent: u64) {
+    tracker.handle_event(&FlowEvent::Bytes(
+        sample_key(),
+        ByteDelta { sent, received: 0 },
+    ));
+}
+
+/// The bytes and the update count of each write.
+fn bytes_and_updates(written: &Written) -> Vec<(i64, u32)> {
+    let written = written.lock();
+    written
+        .iter()
+        .map(|log| (log.bytes_sent, log.updates))
+        .collect()
+}
+
+/// The regression this guards: a connection that kept carrying bytes had its row
+/// written on every pass, ten times a second.
+#[test]
+fn the_bytes_of_a_busy_flow_wait_for_the_pass_that_writes_every_flows() {
+    let (tracker, written) = flow_with_bytes_just_written(None);
+    for _ in 0..3 {
+        sends(&tracker, 10);
+        assert!(!tracker.flush_new_about_active_flows().expect("flush"));
+    }
+    assert!(written.lock().is_empty());
+
+    tracker.flush_active_flows().expect("flush");
+    assert_eq!(bytes_and_updates(&written), [(30, 3)]);
+    tracker.flush_active_flows().expect("flush");
+    assert_eq!(written.lock().len(), 1, "nothing is left to write");
+}
+
+#[test]
+fn bytes_after_a_quiet_interval_are_written_by_the_next_pass() {
+    let (tracker, written) = flow_with_bytes_just_written(None);
+    if let Some(flow) = tracker.active.lock().get_mut(&sample_key()) {
+        flow.byte_saves.saved_at = Instant::now().checked_sub(FLOW_BYTE_SAVE_INTERVAL);
+    }
+    sends(&tracker, 10);
+    tracker.flush_new_about_active_flows().expect("flush");
+    assert_eq!(bytes_and_updates(&written), [(10, 1)]);
+}
+
+#[test]
+fn a_flow_that_closes_takes_the_bytes_put_off_with_it() {
+    let (tracker, written) = flow_with_bytes_just_written(None);
+    sends(&tracker, 10);
+    tracker.flush_new_about_active_flows().expect("flush");
+    sends(&tracker, 5);
+    tracker.handle_event(&FlowEvent::Closed(sample_key(), ownerless_meta()));
+    tracker.flush().expect("flush");
+    assert_eq!(bytes_and_updates(&written), [(15, 2)]);
+    assert!(written.lock()[0].is_close);
+}
+
+/// Bytes the store turned away are not put off: the next pass tries them again, so
+/// an outage is noticed, and is over, as soon as it was when every pass wrote them.
+#[test]
+fn bytes_the_store_rejected_are_tried_again_on_the_next_pass() {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let attempts = Arc::clone(&writes);
+    let tracker = FlowTracker::new(move |_: &[NewConnectionLog]| {
+        if attempts.fetch_add(1, Ordering::Relaxed) < 3 {
+            return Err(store_error("busy"));
+        }
+        Ok(())
+    });
+    sends(&tracker, 10);
+    tracker.expire_unknown_grace_for_test(&sample_key());
+    for _ in 0..3 {
+        assert!(tracker.flush_new_about_active_flows().is_err());
+    }
+    assert!(tracker.flush_new_about_active_flows().expect("recovered"));
+    assert!(!tracker.flush_new_about_active_flows().expect("no change"));
+    assert_eq!(writes.load(Ordering::Relaxed), 4);
+}
+
+/// Subscribers read the rows again when bytes are published, which is before bytes
+/// that were put off are written. On a quiet machine nothing else would tell them.
+#[test]
+fn subscribers_hear_when_bytes_put_off_are_written() {
+    let (_dir, store) = test_support::fixture();
+    let hub = TrafficStreamingHub::with_capacity(16);
+    let mut subscription = hub.subscribe();
+    let mut heard = move || {
+        let mut deltas = Vec::new();
+        while let Some(Some(event)) = subscription.recv().now_or_never() {
+            deltas.push((event.dst_ip, event.bytes_sent));
+        }
+        deltas
+    };
+    let (tracker, _) =
+        flow_with_bytes_just_written(Some(Arc::new(test_processor(Arc::clone(&store), hub))));
+    let to = || sample_key().remote_addr.to_string();
+    assert_eq!(heard(), [(to(), 1)], "bytes written at once are told once");
+
+    sends(&tracker, 10);
+    tracker.flush_new_about_active_flows().expect("flush");
+    assert_eq!(heard(), [(to(), 10)]);
+    tracker.flush_active_flows().expect("flush");
+    assert_eq!(heard(), [(to(), 0)]);
+    tracker.flush_active_flows().expect("flush");
+    assert_eq!(heard(), []);
+}
+
+/// The tests above call the passes themselves. This one leaves it to the tracker's
+/// loop, which decides when the bytes of every flow are written.
+#[tokio::test]
+async fn the_event_loop_writes_a_busy_flows_bytes_once_a_second() {
+    let written = Written::default();
+    let sink = Arc::clone(&written);
+    let tracker = Arc::new(FlowTracker::new(move |logs: &[NewConnectionLog]| {
+        sink.lock().extend_from_slice(logs);
+        Ok(())
+    }));
+    let (tx, rx) = mpsc::channel(32);
+    let running = tokio::spawn({
+        let tracker = Arc::clone(&tracker);
+        async move { tracker.run(rx).await }
+    });
+    let meta = FlowMeta {
+        owner: owner(100, None),
+        open_ts: 0,
+        cookie: None,
+    };
+    let sent = ByteDelta {
+        sent: 10,
+        received: 0,
+    };
+    tx.send(FlowEvent::Opened(sample_key(), meta))
+        .await
+        .expect("the loop is running");
+    let started = Instant::now();
+    for _ in 0..25 {
+        tx.send(FlowEvent::Bytes(sample_key(), sent))
+            .await
+            .expect("the loop is running");
+        tokio::time::sleep(FLOW_FLUSH_INTERVAL).await;
+    }
+    drop(tx);
+    running.await.expect("join").expect("tracker run");
+
+    let written = bytes_and_updates(&written);
+    assert_eq!(written.iter().map(|(sent, _)| sent).sum::<i64>(), 250);
+    // Besides one a second: the row, its first bytes, the pass the first second starts
+    // with, and the last bytes as the loop ends.
+    let most = started.elapsed().as_secs() + 4;
+    assert!(
+        written.len() as u64 <= most,
+        "more than {most} writes: {written:?}"
+    );
 }
 
 /// A rejected chunk of active flows used to end the pass, so the flows in
@@ -4100,6 +4290,7 @@ fn a_closing_flow_is_looked_up_once_more_unless_its_name_is_final() {
 fn queued_log(conn_id: i64) -> NewConnectionLog {
     NewConnectionLog {
         replace_domain: false,
+        updates: 1,
         is_close: true,
         conn_pid: 7,
         conn_id,
@@ -4472,6 +4663,7 @@ fn active_flow() -> ActiveFlow {
         bytes_received: 0,
         persisted_sent: 0,
         persisted_received: 0,
+        byte_saves: ByteSaves::default(),
         db_row_created: false,
         cookie: None,
         persisted_app_id: 0,

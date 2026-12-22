@@ -452,6 +452,16 @@ impl FlowProcessor {
             .publish_byte_delta(template, delta.sent, delta.received, unix_secs(now));
     }
 
+    /// Tells subscribers that rows were just given bytes published a while ago, naming
+    /// the flow of one of them in `template`.
+    ///
+    /// Subscribers read the rows when bytes are published. On a quiet machine no other
+    /// event would prompt them to read again once the last of those bytes are written.
+    pub(crate) fn publish_late_save(&self, template: Arc<TrafficEvent>) {
+        self.traffic_hub
+            .publish_byte_delta(template, 0, 0, unix_secs(OffsetDateTime::now_utc()));
+    }
+
     #[cfg(test)]
     pub(crate) fn publish_byte_update(
         &self,

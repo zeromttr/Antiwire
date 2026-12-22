@@ -254,6 +254,7 @@ pub fn user_app() -> (&'static str, &'static str) {
 pub fn test_log(key: &FlowKey) -> NewConnectionLog {
     NewConnectionLog {
         replace_domain: false,
+        updates: 1,
         is_close: true,
         conn_pid: 0,
         conn_id: 0,

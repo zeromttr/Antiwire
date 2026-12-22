@@ -5,7 +5,9 @@ use super::attribution::{
     application_identity, attributable_process_start_ts, closed_owner_kind, is_unknown_attribution,
     is_unowned, should_upgrade_cookie, takes_owner,
 };
-use super::{ActiveFlow, CLOSED_APP_BYTES_CAP, FlowOwner, NameLookup, RECEIVE_BATCH_LIMIT};
+use super::{
+    ActiveFlow, ByteSaves, CLOSED_APP_BYTES_CAP, FlowOwner, NameLookup, RECEIVE_BATCH_LIMIT,
+};
 use crate::Result;
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
@@ -14,8 +16,8 @@ use crate::store::FlowStore;
 use crate::timestamps::{from_unix_ms, unix_ms};
 use antiwire_events::CollectorHealth;
 use antiwire_tuning::{
-    FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_INTERVAL, FLOW_MAINTENANCE_INTERVAL,
-    FLOW_OPEN_TIME_MAX_AGE,
+    FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_BYTE_SAVE_INTERVAL, FLOW_FLUSH_INTERVAL,
+    FLOW_MAINTENANCE_INTERVAL, FLOW_OPEN_TIME_MAX_AGE,
 };
 use futures_util::FutureExt;
 use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, FlowMeta, Owner, SocketCookie, UnknownCause};
@@ -67,6 +69,7 @@ impl<S: FlowStore> FlowTracker<S> {
         maintenance.set_missed_tick_behavior(tokio_time::MissedTickBehavior::Skip);
         let mut db_flush = tokio_time::interval(FLOW_FLUSH_INTERVAL);
         db_flush.set_missed_tick_behavior(tokio_time::MissedTickBehavior::Skip);
+        let mut byte_save_due = TokioInstant::now();
         // Drain a bounded batch per wake-up. This amortizes Tokio channel and select!
         // overhead during bursts while retaining a hard upper bound so flush and
         // maintenance deadlines remain responsive under sustained ingress.
@@ -112,9 +115,19 @@ impl<S: FlowStore> FlowTracker<S> {
                         }
                     flush_deadline = TokioInstant::now() + self.coalesce;
                 }
-                _ = db_flush.tick() => {
-                    self.offload_blocking(|tracker| {
-                        tracker.note_active_flush_outcome(tracker.flush_active_flows());
+                ticked_at = db_flush.tick() => {
+                    // Every flow's bytes are written on one tick, not each flow's on its
+                    // own: rows side by side then share the pages they are written with.
+                    let save_bytes = ticked_at >= byte_save_due;
+                    if save_bytes {
+                        byte_save_due = ticked_at + FLOW_BYTE_SAVE_INTERVAL;
+                    }
+                    self.offload_blocking(move |tracker| {
+                        tracker.note_active_flush_outcome(if save_bytes {
+                            tracker.flush_active_flows()
+                        } else {
+                            tracker.flush_new_about_active_flows()
+                        });
                         // The opportunistic paths above stand down while the store is
                         // failing — a backlog stuck above the batch threshold would
                         // otherwise re-clone and re-submit itself on every single event.
@@ -227,6 +240,7 @@ impl<S: FlowStore> FlowTracker<S> {
             bytes_received: 0,
             persisted_sent: 0,
             persisted_received: 0,
+            byte_saves: ByteSaves::default(),
             db_row_created: false,
             persisted_app_id: owner.app_id,
             persisted_domain: String::new(),
@@ -266,7 +280,7 @@ impl<S: FlowStore> FlowTracker<S> {
         self.finalize_and_queue_log(key, flow);
     }
 
-    fn byte_template(
+    pub(super) fn byte_template(
         &self,
         flow: &mut ActiveFlow,
         key: &FlowKey,
@@ -295,6 +309,7 @@ impl<S: FlowStore> FlowTracker<S> {
             };
             flow.bytes_sent = flow.bytes_sent.saturating_add(delta.sent);
             flow.bytes_received = flow.bytes_received.saturating_add(delta.received);
+            flow.byte_saves.fresh |= !delta.is_zero();
             flow.last_seen = now;
             self.byte_template(flow, &resolved_key)
         };
