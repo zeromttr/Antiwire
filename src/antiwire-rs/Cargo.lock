@@ -293,6 +293,7 @@ dependencies = [
 name = "antiwire-geo"
 version = "0.1.2-beta.8"
 dependencies = [
+ "ahash",
  "directories",
  "flate2",
  "maxminddb",

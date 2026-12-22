@@ -270,8 +270,8 @@ impl Inner {
             remove_intermediate(&staged_path);
             return Err("downloaded GeoLite2-City database failed to open".to_owned());
         }
-        // The lookup reads the whole file into memory, so the staged file is
-        // not held open and can be renamed over the live one.
+        // The lookup does not hold the staged file open, so it can be renamed
+        // over the live one.
         if let Err(error) = std::fs::rename(&staged_path, dir.join(CITY_MMDB_FILENAME)) {
             remove_intermediate(&staged_path);
             return Err(format!("could not install GeoLite2-City database: {error}"));
