@@ -217,14 +217,15 @@ impl FlowProcessor {
     }
 
     /// Takes in an event that is only evidence for naming others, and says
-    /// whether it was one: a process start, or a DNS query's caller.
+    /// whether it did: a process start, a DNS query's caller, or a DNS answer.
     ///
     /// Called on the collector thread, ahead of the events still queued for
     /// [`Self::handle_event`]. It takes locks held for one lookup or insert,
-    /// and never waits for the store or asks the system anything. A DNS answer
-    /// stays queued because naming its process can ask Windows what a service
-    /// host runs, and a process stop because it forgets the service host label
-    /// that flows queued before it still need.
+    /// and never waits for the store or asks the system anything. So an answer
+    /// stays queued when naming its process means asking Windows what a
+    /// service host runs, which the tracker then does. A process stop stays
+    /// queued because it forgets the label that flows queued before it still
+    /// need.
     pub(crate) fn take_evidence(&self, event: &FlowEvent) -> bool {
         match event {
             FlowEvent::DnsQuery(query) => {
@@ -246,6 +247,19 @@ impl FlowProcessor {
                         .forget_before(process.pid, process.identity.start_ts);
                 }
             }
+            #[cfg(windows)]
+            FlowEvent::DnsResolvedWithMetadata {
+                attribution,
+                observed_at,
+                ..
+            } if self
+                .app_resolver
+                .processes()
+                .must_ask(ReportedOwner::of(attribution).pid, *observed_at) =>
+            {
+                return false;
+            }
+            FlowEvent::DnsResolvedWithMetadata { .. } => self.handle_event(event),
             _ => return false,
         }
         true

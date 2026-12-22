@@ -48,6 +48,16 @@ impl HostedIdentities {
         }
     }
 
+    /// Whether [`Self::disambiguate`] would ask Windows about process `pid`,
+    /// known as `identity`: it is a host whose label is not remembered.
+    pub(super) fn must_ask(&self, pid: u32, identity: &ResolvedIdentity) -> bool {
+        self.hosts.iter().any(|host| {
+            host.names(identity)
+                && is_system_host_binary(&identity.path, host.file)
+                && host.cached(pid, identity.start_ts).is_none()
+        })
+    }
+
     /// Drops every cached host identity for a PID that stopped or was reused.
     pub(super) fn forget(&self, pid: u32) {
         for host in &self.hosts {
@@ -288,6 +298,22 @@ mod tests {
             1,
             "the system host is still asked once"
         );
+    }
+
+    #[test]
+    fn only_a_system_host_with_no_remembered_label_is_asked_about() {
+        let hosted = HostedIdentities::new();
+        let host = identity(&system_path("rundll32.exe"), "rundll32.exe");
+        // PID 0 can never be opened, so asking about it learns nothing.
+        assert!(hosted.must_ask(0, &host));
+        hosted.disambiguate(0, host.clone());
+        assert!(!hosted.must_ask(0, &host), "the answer is remembered");
+        hosted.forget(0);
+        assert!(hosted.must_ask(0, &host));
+
+        assert!(!hosted.must_ask(0, &identity(r"C:\Tools\tool.exe", "tool.exe")));
+        let impostor = r"C:\Users\me\AppData\Local\Temp\rundll32.exe";
+        assert!(!hosted.must_ask(0, &identity(impostor, "rundll32.exe")));
     }
 
     #[test]

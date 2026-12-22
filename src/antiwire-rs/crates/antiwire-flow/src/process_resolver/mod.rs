@@ -170,14 +170,33 @@ impl ProcessIdentities {
         if is_windows_system(pid) {
             return Some(windows_system());
         }
+        let identity = self.reported_at(pid, at_ms)?;
+        #[cfg(any(windows, test))]
+        let identity = self.told_apart(pid, identity);
+        Some(identity)
+    }
+
+    /// Whether [`Self::identity_at`] would ask Windows what `pid` hosts, which can take
+    /// as long as Windows likes. It asks only about a service host or the like, and only
+    /// when it does not remember the answer.
+    #[cfg(windows)]
+    pub(crate) fn must_ask(&self, pid: u32, at_ms: u64) -> bool {
+        self.reported_at(pid, at_ms)
+            .is_some_and(|identity| self.hosted.must_ask(pid, &identity))
+    }
+
+    /// The process netmet reported to have `pid` at `at_ms`, as it reported it.
+    fn reported_at(&self, pid: u32, at_ms: u64) -> Option<ResolvedIdentity> {
         if pid == 0 || at_ms == 0 {
             return None;
         }
         let process = self.table.lock().at(pid, at_ms).cloned()?;
-        let identity = named(pid, &process.executable, &process.name, process.start_ts);
-        #[cfg(any(windows, test))]
-        let identity = self.told_apart(pid, identity);
-        Some(identity)
+        Some(named(
+            pid,
+            &process.executable,
+            &process.name,
+            process.start_ts,
+        ))
     }
 
     /// `identity`, the identity of process `pid`, with what a host process hosts told

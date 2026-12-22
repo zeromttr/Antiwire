@@ -37,9 +37,9 @@ impl NetmetBridge {
 
     /// Starts collection and returns the Tokio receiver side of the bridge.
     ///
-    /// `processor` is told of process starts and DNS queries on the collector's
-    /// thread, ahead of the events still queued for the receiver, which does
-    /// not get them.
+    /// `processor` is told of process starts, DNS queries and DNS answers on the
+    /// collector's thread, ahead of the events still queued for the receiver,
+    /// which gets only the few of them it leaves.
     ///
     /// # Errors
     ///

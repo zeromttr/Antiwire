@@ -10,11 +10,11 @@
 //! tracker in queue order and waits for channel room, so one queue holds
 //! everything the tracker has not taken yet.
 //!
-//! Evidence does not wait in that queue. What is told of a process or a DNS
-//! query helps to name other events, and a blocked lookup waits only a moment
-//! for it, less than the tracker can fall behind during a burst. The collector
-//! hands each event to the forwarder's `take_evidence` first, and queues only
-//! what that leaves.
+//! Evidence does not wait in that queue. What is told of a process, a DNS
+//! query or its answer helps to name other events, and a blocked lookup waits
+//! only a moment for it, less than the tracker can fall behind during a burst.
+//! The collector hands each event to the forwarder's `take_evidence` first,
+//! and queues only what that leaves.
 //!
 //! Stopping the collector does not wait for the tracker. The bridge lifts the
 //! queue's limit first ([`QueueLimit`]), so the collector's last events are

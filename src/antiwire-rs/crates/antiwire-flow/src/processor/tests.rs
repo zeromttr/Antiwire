@@ -53,6 +53,17 @@ fn expired_shared_answer(query: &str, answers: Vec<String>) -> FlowEvent {
     }
 }
 
+/// The answer `address` for `query`, given to `pid` at `observed_at` and good for a minute.
+fn answer(pid: u32, query: &str, address: IpAddr, observed_at: u64) -> FlowEvent {
+    FlowEvent::DnsResolvedWithMetadata {
+        attribution: test_support::owner(pid, None),
+        query: query.to_owned(),
+        answers: vec![address.to_string()],
+        ttl_ms: 60_000,
+        observed_at,
+    }
+}
+
 #[tokio::test]
 async fn publishes_update_event_on_byte_delta() {
     let (_dir, store) = test_support::fixture();
@@ -175,13 +186,7 @@ fn dns_resolution_updates_cache_for_enrichment() {
     let key = sample_key();
 
     let observed_at = unix_ms(OffsetDateTime::now_utc());
-    processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: crate::test_support::owner(1234, None),
-        query: "example.com".to_owned(),
-        answers: vec![key.remote_addr.to_string()],
-        ttl_ms: 60_000,
-        observed_at,
-    });
+    processor.handle_event(&answer(1234, "example.com", key.remote_addr, observed_at));
 
     let mut log = NewConnectionLog {
         is_close: false,
@@ -210,13 +215,7 @@ fn shared_dns_hint_is_labeled_as_inferred() {
     let key = sample_key();
     let observed_at = unix_ms(OffsetDateTime::now_utc());
 
-    processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: crate::test_support::owner(0, None),
-        query: "shared.example".to_owned(),
-        answers: vec![key.remote_addr.to_string()],
-        ttl_ms: 60_000,
-        observed_at,
-    });
+    processor.handle_event(&answer(0, "shared.example", key.remote_addr, observed_at));
 
     assert_eq!(
         processor.lookup_domain(4242, &key.remote_addr),
@@ -270,13 +269,12 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
     let observed_at = unix_ms(OffsetDateTime::now_utc()).saturating_sub(100);
-    processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: crate::test_support::owner(1234, None),
-        query: "discarded.example".to_owned(),
-        answers: vec![key.remote_addr.to_string()],
-        ttl_ms: 60_000,
+    processor.handle_event(&answer(
+        1234,
+        "discarded.example",
+        key.remote_addr,
         observed_at,
-    });
+    ));
     for index in 0..10 {
         processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
             attribution: crate::test_support::owner(1234, None),
@@ -289,13 +287,12 @@ fn discarded_live_candidates_block_global_fallback_after_retained_names_expire()
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
     processor.dns_answers.flush();
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
-    processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: crate::test_support::owner(1234, None),
-        query: "retained.example".to_owned(),
-        answers: vec![key.remote_addr.to_string()],
-        ttl_ms: 60_000,
+    processor.handle_event(&answer(
+        1234,
+        "retained.example",
+        key.remote_addr,
         observed_at,
-    });
+    ));
     assert_eq!(processor.lookup_domain(1234, &key.remote_addr), "");
 }
 
@@ -313,13 +310,7 @@ fn process_hint_wins_over_persistent_inference() {
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let observed_at = unix_ms(OffsetDateTime::now_utc());
 
-    processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: crate::test_support::owner(1234, None),
-        query: "live.example".to_owned(),
-        answers: vec![key.remote_addr.to_string()],
-        ttl_ms: 60_000,
-        observed_at,
-    });
+    processor.handle_event(&answer(1234, "live.example", key.remote_addr, observed_at));
 
     // The live process hint keeps priority and carries no inferred label,
     // even with a persistent mapping for the same address.
@@ -343,13 +334,7 @@ fn shared_hint_wins_over_persistent_inference() {
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let observed_at = unix_ms(OffsetDateTime::now_utc());
 
-    processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: crate::test_support::owner(0, None),
-        query: "shared.example".to_owned(),
-        answers: vec![key.remote_addr.to_string()],
-        ttl_ms: 60_000,
-        observed_at,
-    });
+    processor.handle_event(&answer(0, "shared.example", key.remote_addr, observed_at));
 
     assert_eq!(
         processor.lookup_domain(4242, &key.remote_addr),
@@ -643,13 +628,7 @@ fn dns_metadata_hints_are_sanitized_before_they_are_cached() {
     let ip = sample_key().remote_addr;
     let observed_at = unix_ms(OffsetDateTime::now_utc());
 
-    processor.handle_event(&FlowEvent::DnsResolvedWithMetadata {
-        attribution: crate::test_support::owner(1234, None),
-        query: "hint\nforged.example".to_owned(),
-        answers: vec![ip.to_string()],
-        ttl_ms: 60_000,
-        observed_at,
-    });
+    processor.handle_event(&answer(1234, "hint\nforged.example", ip, observed_at));
 
     assert_eq!(processor.lookup_domain(1234, &ip), "hintforged.example");
 }
@@ -1550,11 +1529,10 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
     );
 }
 
-/// What a blocked lookup waits for is taken ahead of the queue. The rest keeps
-/// its place in it: an answer, whose process may take a call to Windows to
-/// name, and a stop, which forgets what flows queued before it still need.
+/// What names other events is taken ahead of the queue. A stop keeps its place
+/// in it: it forgets what flows queued before it still need.
 #[test]
-fn process_starts_and_dns_queries_are_the_evidence() {
+fn process_starts_dns_queries_and_answers_are_the_evidence() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_103;
@@ -1578,6 +1556,8 @@ fn process_starts_and_dns_queries_are_the_evidence() {
         netmetrics_core::DnsCorrelationId::default(),
         unix_ms(now),
     ));
+    let address = IpAddr::from([203, 0, 113, 77]);
+    let answered = answer(pid, "asked.test", address, unix_ms(now));
     let stopped = FlowEvent::ProcessStopped {
         pid,
         stop_ts: unix_ms(now),
@@ -1585,7 +1565,10 @@ fn process_starts_and_dns_queries_are_the_evidence() {
 
     assert!(processor.take_evidence(&started));
     assert!(processor.take_evidence(&asked));
+    assert!(processor.take_evidence(&answered));
     assert!(!processor.take_evidence(&stopped));
+
+    assert_eq!(processor.lookup_domain(pid, &address), "asked.test");
 
     assert_eq!(
         processor.hint_image(pid, unix_ms(now)).executable,
@@ -1595,6 +1578,31 @@ fn process_starts_and_dns_queries_are_the_evidence() {
         .correlator
         .correlate("asked.test", test_support::NO_SUCH_PID, Some(now));
     assert_eq!(caller.requesting_pid, Some(pid));
+}
+
+/// Only Windows can say what a service host runs, and the collector must not
+/// wait for it: the host's first answer is left to the tracker, which asks.
+#[cfg(windows)]
+#[test]
+fn an_answer_that_means_asking_windows_is_left_in_the_queue() {
+    let (_dir, store) = test_support::fixture();
+    let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
+    let pid = test_support::NO_SUCH_PID;
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
+    let host = format!(r"{root}\System32\svchost.exe");
+    let processes = processor.app_resolver.processes();
+    processes.started(pid, &host, "svchost.exe", 1);
+    let address = IpAddr::from([203, 0, 113, 78]);
+    let answered = answer(pid, "service.test", address, 2_000);
+
+    assert!(!processor.take_evidence(&answered));
+    assert_eq!(processor.lookup_domain(pid, &address), "");
+
+    processor.handle_event(&answered);
+    assert!(
+        processor.take_evidence(&answered),
+        "what the tracker learned is remembered"
+    );
 }
 
 /// An answer an earlier holder of a PID was given can be the first to arrive
