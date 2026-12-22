@@ -288,9 +288,12 @@ impl ByteSaves {
 
 /// Aggregates [`FlowEvent`]s and writes connection logs in batches.
 ///
-/// [`Self::run`] does one unit of work at a time, so the tracker's state has
-/// one writer. The mutexes are there for the readers on other threads.
+/// [`Self::run`] does one unit of work at a time, and [`Self::save_unsaved`] comes
+/// between two, so the tracker's state has one writer. The other mutexes are there for
+/// the readers on other threads.
 pub struct FlowTracker<S: FlowStore> {
+    /// Held for each unit of work.
+    unit: Mutex<()>,
     store: S,
     processor: Option<Arc<FlowProcessor>>,
     active: Mutex<HashMap<FlowKey, ActiveFlow>>,
@@ -378,6 +381,7 @@ impl<S: FlowStore> FlowTracker<S> {
     #[must_use]
     pub fn with_processor(store: S, processor: Option<Arc<FlowProcessor>>) -> Self {
         Self {
+            unit: Mutex::new(()),
             store,
             processor,
             active: Mutex::new(HashMap::new()),

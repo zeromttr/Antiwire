@@ -593,8 +593,9 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
     ///
     /// A flush writes `SQLite`, and the idle sweep can read the host's whole TCP
     /// socket table; running either inline parks an async runtime worker for the
-    /// duration. [`Self::run`] awaits each unit before it starts the next, so the
-    /// tracker's state has one writer and a flush cannot interleave with a close.
+    /// duration. [`Self::run`] awaits each unit before it starts the next, and each
+    /// holds `unit` against [`Self::save_unsaved`], so the tracker's state has one
+    /// writer and a flush cannot interleave with a close.
     ///
     /// A panic in the work is logged and yields `None`, so one bad event or
     /// flush costs that unit of work instead of stopping connection logging.
@@ -604,7 +605,11 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
         T: Send + 'static,
     {
         let tracker = Arc::clone(self);
-        match tokio::task::spawn_blocking(move || work(&tracker)).await {
+        let unit = move || {
+            let _held = tracker.unit.lock();
+            work(&tracker)
+        };
+        match tokio::task::spawn_blocking(unit).await {
             Ok(value) => Some(value),
             Err(error) => {
                 tracing::error!(%error, "flow tracker work panicked; continuing");

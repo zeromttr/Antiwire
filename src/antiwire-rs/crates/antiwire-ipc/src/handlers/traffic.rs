@@ -187,7 +187,12 @@ impl ServiceParts {
     ) -> Result<antiwire_proto::DeleteHistoryResponse, Status> {
         let since = history_deletion_start(&request).map_err(Status::invalid_argument)?;
         let store = Arc::clone(&self.store);
-        let deleted = query("history delete", move || store.delete_history(since)).await?;
+        let tracked = Arc::clone(&self.active_connections);
+        let deleted = query("history delete", move || {
+            tracked.save_unsaved();
+            store.delete_history(since)
+        })
+        .await?;
         tracing::info!(deleted, ?since, "history deleted on request");
         Ok(antiwire_proto::DeleteHistoryResponse {
             success: true,

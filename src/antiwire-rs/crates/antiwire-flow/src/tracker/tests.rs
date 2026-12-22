@@ -3664,6 +3664,79 @@ fn subscribers_hear_when_bytes_put_off_are_written() {
     assert_eq!(heard(), []);
 }
 
+/// The regression this guards: bytes put off were written after the user deleted the
+/// history, so the connection was back with traffic from before. So was a flow whose row
+/// was put off for its owner.
+#[test]
+fn deleted_history_does_not_come_back_with_traffic_from_before() {
+    let (_dir, store, _processor, tracker, _key) = enriched_flow_setup(71_012);
+    let tracker = Arc::new(tracker);
+    let counter = crate::TrackerActiveConnectionCounter::new(Arc::clone(&tracker));
+    let bytes_sent = || {
+        let page = store
+            .query_connection_logs(&ConnectionLogQuery::default())
+            .expect("logs");
+        page.logs
+            .iter()
+            .map(|log| log.bytes_sent)
+            .collect::<Vec<_>>()
+    };
+    let unowned = FlowKey {
+        local_port: 7,
+        ..sample_key()
+    };
+    let sent = |key, sent| {
+        tracker.handle_event(&FlowEvent::Bytes(key, ByteDelta { sent, received: 0 }));
+    };
+    sent(sample_key(), 10);
+    sent(unowned, 20);
+    tracker.flush_new_about_active_flows().expect("flush");
+    assert_eq!(bytes_sent(), [64], "the rest is put off");
+
+    antiwire_events::ActiveConnectionCounter::save_unsaved(&counter);
+    store.delete_history(None).expect("delete");
+    tracker.expire_unknown_grace_for_test(&unowned);
+    tracker.flush_active_flows().expect("flush");
+    assert_eq!(bytes_sent(), [] as [i64; 0]);
+
+    sent(sample_key(), 5);
+    tracker.flush_active_flows().expect("flush");
+    assert_eq!(bytes_sent(), [5], "only the traffic from after");
+}
+
+/// Saving on another thread must not come in the middle of a unit of the loop's work:
+/// both would write the same bytes.
+#[test]
+fn the_event_loop_waits_for_whoever_holds_the_unit() {
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let tracker = Arc::new(FlowTracker::new(|_: &[NewConnectionLog]| Ok(())));
+    let (tx, rx) = mpsc::channel(4);
+    let running = runtime.spawn({
+        let tracker = Arc::clone(&tracker);
+        async move { tracker.run(rx).await }
+    });
+    let held = tracker.unit.lock();
+    tx.blocking_send(FlowEvent::Opened(sample_key(), ownerless_meta()))
+        .expect("the loop is running");
+    std::thread::sleep(FLOW_FLUSH_INTERVAL * 3);
+    assert_eq!(tracker.tracked_flow_count(), 0);
+
+    let saving = std::thread::spawn({
+        let tracker = Arc::clone(&tracker);
+        move || tracker.save_unsaved()
+    });
+    std::thread::sleep(FLOW_FLUSH_INTERVAL);
+    assert!(!saving.is_finished(), "a save waits for it too");
+    drop(held);
+    saving.join().expect("save");
+    drop(tx);
+    runtime
+        .block_on(running)
+        .expect("join")
+        .expect("tracker run");
+    assert_eq!(tracker.tracked_flow_count(), 1);
+}
+
 /// The tests above call the passes themselves. This one leaves it to the tracker's
 /// loop, which decides when the bytes of every flow are written.
 #[tokio::test]

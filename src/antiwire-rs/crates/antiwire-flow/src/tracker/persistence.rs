@@ -32,7 +32,7 @@ enum Leaves {
     RecentBytes,
     /// The rows of flows netmet may still name an owner for.
     Unowned,
-    /// Nothing: no later pass comes.
+    /// Nothing: no later pass comes, or it would come too late.
     Nothing,
 }
 
@@ -218,11 +218,22 @@ impl<S: FlowStore> FlowTracker<S> {
         self.persist_active_flows(Leaves::RecentBytes)
     }
 
-    /// Persists every active flow's byte deltas once more at shutdown.
+    /// Saves everything known of the flows so far, on the caller's thread and between
+    /// two units of [`Self::run`]'s work, so that deleting history afterwards deletes it
+    /// too. A write the store rejects stays queued for the next tick, as any does.
+    pub fn save_unsaved(&self) {
+        let _held = self.unit.lock();
+        self.note_active_flush_outcome(self.flush_active_flows_final());
+        self.note_flush_outcome("before a deletion", self.flush());
+    }
+
+    /// Persists every active flow's byte deltas with nothing left for a later pass, at
+    /// shutdown and before history is deleted.
     ///
     /// Unlike the periodic flush, an unowned flow whose row is still being put off
-    /// is written as it stands: there is no later tick to wait for, so deferring
-    /// it would lose its bytes.
+    /// is written as it stands. At shutdown there is no later tick to wait for, so
+    /// deferring it would lose its bytes; after a deletion a later tick would bring
+    /// back what was deleted.
     ///
     /// # Errors
     ///

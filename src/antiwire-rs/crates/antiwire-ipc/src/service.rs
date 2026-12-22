@@ -33,7 +33,11 @@ pub struct ServiceImpl(pub(crate) ServiceParts);
 #[cfg(test)]
 mod tests {
     use crate::TestService;
-    use antiwire_events::{Alert, AlertKind, Severity};
+    use antiwire_events::{
+        ActiveConnectionCounter, ActiveConnectionSample, Alert, AlertKind, Severity,
+    };
+    use antiwire_store::Store;
+    use std::sync::{Arc, OnceLock};
     use tonic::Request;
     // The handler impl lives in `crate::handlers`; tests here still call its
     // methods, so the trait must be in scope.
@@ -55,6 +59,34 @@ mod tests {
             ..antiwire_store::test_support::test_decision("ads.example", 0.1)
         }
     }
+
+    fn connection_log() -> antiwire_store::NewConnectionLog {
+        let now = time::OffsetDateTime::now_utc();
+        antiwire_store::NewConnectionLog {
+            timestamp: now,
+            app_id: 1,
+            app_path: String::new(),
+            protocol: "TCP".to_owned(),
+            src_ip: "10.0.0.1".to_owned(),
+            src_port: 12_345,
+            dst_ip: "203.0.113.1".to_owned(),
+            dst_port: 443,
+            dst_domain: String::new(),
+            bytes_sent: 0,
+            bytes_received: 0,
+            action_taken: "ALLOWED".to_owned(),
+            last_seen: now,
+            country_code: String::new(),
+            isp: String::new(),
+            blocklist_names: String::new(),
+            conn_id: 0,
+            conn_pid: 0,
+            is_close: false,
+            replace_domain: false,
+            updates: 1,
+        }
+    }
+
     #[tokio::test]
     async fn alerts_round_trip_via_service() {
         let service = TestService::new();
@@ -177,6 +209,44 @@ mod tests {
         assert!(all.success);
         assert_eq!(all.deleted_count, 1);
         assert_eq!(alerts().await, 0);
+    }
+
+    /// The regression this guards: traffic the flow tracker had yet to save was saved
+    /// after the deletion, which brought the connection back.
+    #[tokio::test]
+    async fn traffic_not_saved_yet_is_deleted_with_the_history() {
+        struct Unsaved(OnceLock<Arc<Store>>);
+        impl ActiveConnectionCounter for Unsaved {
+            fn active_connections_count(&self) -> ActiveConnectionSample {
+                ActiveConnectionSample::fresh(1)
+            }
+
+            fn save_unsaved(&self) {
+                let store = self.0.get().expect("set before the request");
+                store
+                    .insert_connection_logs(&[connection_log()])
+                    .expect("save the traffic");
+            }
+        }
+
+        let tracker = Arc::new(Unsaved(OnceLock::new()));
+        let service = TestService::with_active_connections(tracker.clone());
+        assert!(tracker.0.set(Arc::clone(&service.store)).is_ok());
+
+        let deleted = service
+            .delete_history(Request::new(antiwire_proto::DeleteHistoryRequest {
+                all: true,
+                since: 0,
+            }))
+            .await
+            .expect("delete all history")
+            .into_inner();
+        assert_eq!(deleted.deleted_count, 2, "its row and its activity");
+        let left = service
+            .store
+            .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
+            .expect("logs");
+        assert_eq!(left.total_count, 0);
     }
 
     #[tokio::test]
@@ -416,29 +486,9 @@ mod tests {
     #[tokio::test]
     async fn country_statistics_return_all_saved_country_counts() {
         let service = TestService::new();
-        let now = time::OffsetDateTime::now_utc();
         let mut log = antiwire_store::NewConnectionLog {
-            timestamp: now,
-            app_id: 1,
-            app_path: String::new(),
-            protocol: "TCP".to_owned(),
-            src_ip: "10.0.0.1".to_owned(),
-            src_port: 12_345,
-            dst_ip: "203.0.113.1".to_owned(),
-            dst_port: 443,
-            dst_domain: String::new(),
-            bytes_sent: 0,
-            bytes_received: 0,
-            action_taken: "ALLOWED".to_owned(),
-            last_seen: now,
             country_code: "IN".to_owned(),
-            isp: String::new(),
-            blocklist_names: String::new(),
-            conn_id: 0,
-            conn_pid: 0,
-            is_close: false,
-            replace_domain: false,
-            updates: 1,
+            ..connection_log()
         };
         service
             .store
