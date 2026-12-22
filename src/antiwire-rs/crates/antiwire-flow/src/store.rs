@@ -14,12 +14,13 @@ pub trait FlowStore: Send + Sync {
     /// Returns an error when the backing store rejects the write.
     fn insert_batch(&self, logs: &[NewConnectionLog]) -> Result<()>;
 
-    /// Moves an existing provisional row to its resolved application.
+    /// Moves existing provisional rows to their resolved applications, as one
+    /// write that is applied whole or not at all.
     ///
     /// # Errors
     ///
-    /// Returns an error when the backing store rejects the update.
-    fn reattribute(&self, attribution: &ConnectionLogAttribution) -> Result<()>;
+    /// Returns an error when the backing store rejects one of the updates.
+    fn reattribute(&self, attributions: &[ConnectionLogAttribution]) -> Result<()>;
 }
 
 /// Adapts [`Store::insert_connection_logs`] (per-connection triple upsert) to [`FlowStore`].
@@ -38,9 +39,9 @@ impl FlowStore for StoreFlowAdapter {
         self.store.insert_connection_logs(logs).map_err(Into::into)
     }
 
-    fn reattribute(&self, attribution: &ConnectionLogAttribution) -> Result<()> {
+    fn reattribute(&self, attributions: &[ConnectionLogAttribution]) -> Result<()> {
         self.store
-            .reattribute_connection_log(attribution)
+            .reattribute_connection_logs(attributions)
             .map_err(Into::into)
     }
 }
@@ -119,7 +120,7 @@ where
     }
 
     /// A closure sink keeps no provisional rows, so there is nothing to move.
-    fn reattribute(&self, _attribution: &ConnectionLogAttribution) -> Result<()> {
+    fn reattribute(&self, _attributions: &[ConnectionLogAttribution]) -> Result<()> {
         Ok(())
     }
 }

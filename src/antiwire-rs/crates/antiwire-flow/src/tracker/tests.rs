@@ -3385,7 +3385,7 @@ impl crate::store::FlowStore for ReattributeFailingStore {
         Ok(())
     }
 
-    fn reattribute(&self, _attribution: &ConnectionLogAttribution) -> crate::Result<()> {
+    fn reattribute(&self, _attributions: &[ConnectionLogAttribution]) -> crate::Result<()> {
         Err(store_error("reattribute rejected"))
     }
 }
@@ -4300,11 +4300,12 @@ impl crate::store::FlowStore for PoisonedAttributionStore {
         Ok(())
     }
 
-    fn reattribute(&self, attribution: &ConnectionLogAttribution) -> crate::Result<()> {
-        if attribution.conn_id == 666 {
+    fn reattribute(&self, attributions: &[ConnectionLogAttribution]) -> crate::Result<()> {
+        let conn_ids = attributions.iter().map(|attribution| attribution.conn_id);
+        if conn_ids.clone().any(|conn_id| conn_id == 666) {
             return Err(store_error("constraint failed"));
         }
-        self.applied.lock().expect("lock").push(attribution.conn_id);
+        self.applied.lock().expect("lock").extend(conn_ids);
         Ok(())
     }
 }
@@ -4352,6 +4353,46 @@ fn a_reattribution_the_store_keeps_rejecting_is_dropped_once_failures_persist() 
     );
     assert_eq!(*applied.lock().expect("lock"), vec![1, 2]);
     assert!(tracker.pending_attributions.lock().is_empty());
+}
+
+/// Corrections are written many to a transaction. One the store rejects, which
+/// takes its whole transaction with it, must not cost the other flows theirs.
+#[test]
+fn an_active_flow_the_store_rejects_does_not_cost_the_others_their_owner() {
+    let applied = Arc::new(StdMutex::new(Vec::new()));
+    let tracker = FlowTracker::new(PoisonedAttributionStore {
+        applied: Arc::clone(&applied),
+    });
+    let flows = 300;
+    for conn_id in 1..=flows {
+        let key = FlowKey {
+            local_port: u16::try_from(conn_id).expect("small"),
+            ..sample_key()
+        };
+        let flow = ActiveFlow {
+            conn_id: if conn_id == flows { 666 } else { conn_id },
+            app_id: 2,
+            db_row_created: true,
+            persisted_app_id: 1,
+            ..active_flow()
+        };
+        tracker.active.lock().insert(key, flow);
+    }
+
+    assert!(tracker.flush_active_flows().is_err());
+
+    let mut moved = applied.lock().expect("lock").clone();
+    moved.sort_unstable();
+    let others: Vec<i64> = (1..300).collect();
+    assert_eq!(moved, others, "each of the others is moved once");
+    let owed: Vec<u64> = tracker
+        .active
+        .lock()
+        .values()
+        .filter(|flow| flow.persisted_app_id != 2)
+        .map(|flow| flow.conn_id)
+        .collect();
+    assert_eq!(owed, [666], "only the rejected one is still owed");
 }
 
 /// The regression this guards: as with connection logs, two rejected entries
