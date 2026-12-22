@@ -8,6 +8,7 @@ use crate::test_support::{
 use crate::timestamps::unix_ms;
 use antiwire_events::NotificationHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
+use antiwire_policy::{RuleDirection, RuleSnapshot, TargetType, normalize_rule};
 use antiwire_store::{ConnectionDomainUpgrade, DnsCacheEntry, Store};
 use antiwire_tuning::{FLOW_DNS_ANSWER_HARD_CAP, FLOW_DNS_ANSWER_WRITE_AT};
 use netmetrics_core::{DnsHintAt, FlowMeta, ProcessIdentity, Protocol};
@@ -712,6 +713,59 @@ macro_rules! recv_until_type {
         }
         found
     }};
+}
+
+/// The client creates rules for outbound traffic unless told otherwise, so these are the
+/// rules most blocked connections meet.
+#[tokio::test]
+async fn a_connection_an_outbound_rule_blocks_is_recorded_and_reported_as_blocked() {
+    let path = test_support::app_path("blocked");
+    let key = sample_key();
+    let address = key.remote_addr.to_string();
+    for (target_type, target, direction, blocked) in [
+        (TargetType::App, &path, RuleDirection::Outbound, true),
+        (TargetType::App, &path, RuleDirection::Both, true),
+        (TargetType::App, &path, RuleDirection::Inbound, false),
+        (TargetType::Ip, &address, RuleDirection::Outbound, true),
+        (TargetType::Ip, &address, RuleDirection::Inbound, false),
+    ] {
+        let case = format!("{direction:?} rule on {target}");
+        let (_dir, store) = test_support::fixture();
+        let mut engine = RuleEngine::new();
+        let rule = normalize_rule(target_type, target, Verdict::Block, direction).expect("rule");
+        let _ = engine.upsert_rule(RuleSnapshot { id: 1, ..rule });
+        let (processor, alerts) =
+            test_support::build_processor(store, TrafficStreamingHub::with_capacity(4), engine, 8);
+        let mut events = alerts.subscribe();
+        let mut log = NewConnectionLog {
+            bytes_sent: 0,
+            bytes_received: 0,
+            ..test_support::test_log(&key)
+        };
+
+        processor.enrich_connection_log(
+            &key,
+            1234,
+            &path,
+            "blocked.exe",
+            NameRequest::Keep,
+            &mut log,
+        );
+        processor.publish_closed_flow(&path, "blocked.exe", &log);
+
+        let (action, label) = if blocked {
+            ("BLOCKED", FIREWALL_RULE_LABEL)
+        } else {
+            ("ALLOWED", "")
+        };
+        assert_eq!(log.action_taken, action, "{case}");
+        assert_eq!(log.blocklist_names, label, "{case}");
+        assert_eq!(
+            recv_until_type!(events, "MALICIOUS_FLOW").is_some(),
+            blocked,
+            "{case}"
+        );
+    }
 }
 
 #[test]
