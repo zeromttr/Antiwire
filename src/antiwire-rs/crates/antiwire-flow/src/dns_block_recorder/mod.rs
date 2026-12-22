@@ -511,5 +511,7 @@ fn sanitize_labels(names: &[String]) -> Vec<String> {
         .collect()
 }
 
+#[cfg(all(test, windows))]
+mod live_tests;
 #[cfg(test)]
 mod tests;

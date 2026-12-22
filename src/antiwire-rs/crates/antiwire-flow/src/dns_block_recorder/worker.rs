@@ -235,6 +235,9 @@ impl DnsBlockWorker {
         false
     }
 
+    /// Leaves `item` to wait for the evidence that names who asked, and asks
+    /// for that evidence. Windows logged it before the query was sent, but
+    /// would otherwise deliver it up to a second later, half the wait.
     pub(super) fn enqueue_pending(
         &self,
         item: PendingBlock,
@@ -252,6 +255,8 @@ impl DnsBlockWorker {
         }
         pending.push_back((Instant::now() + self.reconciliation_delay, item));
         self.pending_reconciliations.fetch_add(1, Ordering::Relaxed);
+        // The queries of one lookup, and of others within milliseconds, share a flush.
+        netmetrics::request_dns_event_flush();
     }
 
     /// Counts a block written before late evidence could reach it. The record
