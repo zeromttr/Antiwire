@@ -4,16 +4,20 @@
 //! [`attribution`] runs one collector and re-runs this test binary as helpers, from hard
 //! links to one copy of it. A helper reports that it is ready, waits for its input to close,
 //! acts, and prints a truth line for each flow or DNS question: its PID, when it started, the
-//! times it used the flow or name, the endpoints or name, and its path. The lines are joined
-//! with the collector's events and scored Correct, Partial, Unknown or Wrong. The table is
-//! printed; nothing is asserted yet. Under each case are the holds it released (Windows), and
-//! under each Wrong, Unknown or Partial line how its flow's holds were released, from the
-//! collector's hold journal.
+//! times it used the flow or name, the bytes it moved, the endpoints or name, and its path.
+//! The lines are joined with the collector's events and scored Correct, Partial, Unknown or
+//! Wrong, and the bytes are compared with those the collector counted for the helper. The
+//! table is printed; nothing is asserted yet. Under each case are the holds it released
+//! (Windows), and under each Wrong, Unknown or Partial line how its flow's holds were
+//! released, from the collector's hold journal.
 //!
 //! - `NETMETRICS_ATTRIBUTION_QUOTA`: the events per case, 200 by default.
 //! - `NETMETRICS_ATTRIBUTION_PEER`: the `address:port` of a TCP server on another host for
 //!   the outbound cases. Unset, they use a loopback server in this process. The inbound cases
 //!   always connect over loopback from this process.
+//! - `NETMETRICS_ATTRIBUTION_LOAD`: the datagrams per second one more helper sends itself over
+//!   loopback while the cases run, each sent and received, so twice as many native events. Its
+//!   flows are a case of their own.
 //! - `NETMETRICS_ATTRIBUTION_SERVE=address:port` runs this test as that peer until stopped.
 
 use netmetrics::DegradeReason::{BufferOverflow, SnapshotOnly};
@@ -23,26 +27,32 @@ use netmetrics::{
     attribution_stats, hold_counts, start_hold_journal, take_hold_journal,
 };
 use netmetrics_core::{normalize_dns_name, unix_now_ms};
-use socket2::{Domain, Socket, Type};
+use socket2::{Domain, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet};
 use std::env::consts::EXE_SUFFIX;
 use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Lines, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::mem::MaybeUninit;
+use std::net::{
+    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream, ToSocketAddrs,
+    UdpSocket,
+};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use std::{fmt, fs, thread};
 
 mod common;
 
 /// Set in a helper to what it does: `tcp:<hold ms>`, `deleted` (TCP from a binary it deletes
-/// first, on Linux), `udp`, `accept`, `accept6` (on `[::]`) or `dns`.
+/// first, on Linux), `udp`, `group` (UDP received from a group, on a port helpers share),
+/// `accept`, `accept6` (on `[::]`), `dns` or `load`.
 const ACTION_ENV: &str = "NETMETRICS_ATTRIBUTION_ACTION";
+/// How many flows or names it makes, or for `load` the datagrams it sends each second.
 const COUNT_ENV: &str = "NETMETRICS_ATTRIBUTION_COUNT";
-/// The peer's address, or the start of each DNS name.
+/// The peer's or the group's address, or the start of each DNS name.
 const TARGET_ENV: &str = "NETMETRICS_ATTRIBUTION_TARGET";
 const READY: &str = "netmetrics-attribution-ready ";
 const TRUTH: &str = "netmetrics-attribution-truth ";
@@ -50,6 +60,13 @@ const PAYLOAD: [u8; 1024] = [7; 1024];
 /// Groups of helpers that run at once, and the flows or names one helper makes.
 const PARALLEL: usize = 8;
 const PER_HELPER: usize = 20;
+/// The group H12's helpers join, on the loopback interface: one of the addresses for use
+/// within an organisation (RFC 2365).
+const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 12);
+/// How many helpers share a port in H12.
+const SHARERS: usize = 3;
+/// The datagrams the load sends from one socket before it opens the next.
+const PER_LOAD_SOCKET: u64 = 500;
 /// How far a reported process start may be before and after the helper's first clock reading.
 const START_BEFORE_MS: u64 = 5_000;
 const START_AFTER_MS: u64 = 1_000;
@@ -65,7 +82,8 @@ enum Observed {
     Dns(String),
 }
 
-type Use = (Observed, u64, u64);
+/// What a helper made, when it first and last used it, and the bytes it moved.
+type Use = (Observed, u64, u64, u64);
 
 /// The holds released while a case ran, flows and DNS events apart, by why; the flows
 /// renamed late, and the flows held to wait for their start key, with those settled,
@@ -129,13 +147,15 @@ fn by_reason(released: [u64; 6]) -> Option<String> {
 }
 
 /// One flow or DNS question as its helper saw it. Times are Unix epoch milliseconds:
-/// `started` is the helper's first clock reading, `first` and `last` bound its use.
+/// `started` is the helper's first clock reading, `first` and `last` bound its use. `bytes`
+/// is the payload it sent and received on a flow.
 #[derive(Clone, Debug, PartialEq)]
 struct Truth {
     pid: u32,
     started: u64,
     first: u64,
     last: u64,
+    bytes: u64,
     observed: Observed,
     path: String,
 }
@@ -157,7 +177,7 @@ fn flow_key(protocol: Protocol, local: SocketAddr, remote: SocketAddr) -> FlowKe
 impl fmt::Display for Truth {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (pid, started, first, last) = (self.pid, self.started, self.first, self.last);
-        write!(f, "{pid} {started} {first} {last} ")?;
+        write!(f, "{pid} {started} {first} {last} {} ", self.bytes)?;
         match &self.observed {
             Observed::Flow(key) => {
                 let local = SocketAddr::new(key.local_addr, key.local_port);
@@ -172,11 +192,11 @@ impl fmt::Display for Truth {
 
 impl Truth {
     fn parse(line: &str) -> Self {
-        let mut fields = line.splitn(8, ' ');
+        let mut fields = line.splitn(9, ' ');
         let mut next = || fields.next().expect("a whole truth line");
         let pid = next().parse().expect("a PID");
         let mut number = || next().parse().expect("a number");
-        let (started, first, last) = (number(), number(), number());
+        let (started, first, last, bytes) = (number(), number(), number(), number());
         let flow = |protocol, local: &str, remote: &str| {
             let address = |text: &str| text.parse().expect("an address");
             Observed::Flow(flow_key(protocol, address(local), address(remote)))
@@ -192,6 +212,7 @@ impl Truth {
             started,
             first,
             last,
+            bytes,
             observed,
             path,
         }
@@ -289,11 +310,36 @@ struct Index<'a> {
     askers: HashMap<String, Vec<u32>>,
     /// How each held flow on the endpoints was released.
     releases: HashMap<Join, Vec<&'a HoldRelease>>,
+    /// The bytes counted on the endpoints for each process, by its PID.
+    counted: HashMap<(Join, Option<u32>), u64>,
 }
 
 impl<'a> Index<'a> {
     fn new<'t>(events: &'a [FlowEvent], truths: impl IntoIterator<Item = &'t Truth>) -> Self {
         let mut index = Self::default();
+        // The bytes of each open flow, and its last owner.
+        let mut open: HashMap<FlowKey, (u64, Option<u32>)> = HashMap::new();
+        let mut count = |key: FlowKey, (bytes, owner)| {
+            *index.counted.entry((join(key), owner)).or_default() += bytes;
+        };
+        for event in events {
+            match event {
+                FlowEvent::Opened(key, meta) => {
+                    open.entry(*key).or_default().1 = meta.owner.pid();
+                }
+                FlowEvent::Bytes(key, delta) => {
+                    open.entry(*key).or_default().0 += delta.sent + delta.received;
+                }
+                FlowEvent::Closed(key, meta) => {
+                    let (bytes, _) = open.remove(key).unwrap_or_default();
+                    count(*key, (bytes, meta.owner.pid()));
+                }
+                _ => {}
+            }
+        }
+        for (key, flow) in open {
+            count(key, flow);
+        }
         for event in events {
             let (name, owner) = match event {
                 FlowEvent::Opened(key, meta) | FlowEvent::Closed(key, meta) => {
@@ -344,6 +390,26 @@ impl<'a> Index<'a> {
         let owners = owners.filter(|(_, meta)| self.counts(key, truth, meta));
         let score = |(_, meta): &(bool, &FlowMeta)| owner_score(truth, &meta.owner);
         owners.map(score).max().unwrap_or(Score::Unknown)
+    }
+
+    /// The bytes counted for the process of each of `truths` on its endpoints, of those it
+    /// moved there, in percent, or `-` when they moved none.
+    fn bytes(&self, truths: &[Truth]) -> String {
+        let flow = |truth: &Truth| match truth.observed {
+            Observed::Flow(key) => Some((join(key), Some(truth.pid))),
+            Observed::Dns(_) => None,
+        };
+        let moved: u64 = truths.iter().map(|truth| truth.bytes).sum();
+        let flows: HashSet<_> = truths.iter().filter_map(flow).collect();
+        let counted = flows.iter().filter_map(|flow| self.counted.get(flow));
+        let counted = u128::from(counted.sum::<u64>());
+        match u128::from(moved) {
+            0 => "-".to_owned(),
+            moved => {
+                let tenths = counted * 1_000 / moved;
+                format!("{}.{}%", tenths / 10, tenths % 10)
+            }
+        }
     }
 
     /// One line for a line that scored badly: the truth, then each owner reported for its
@@ -455,28 +521,39 @@ fn run_helper(action: &str) -> ! {
     let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is unset"));
     let count = var(COUNT_ENV).parse().expect("a count");
     let listener = match action {
-        "accept" => Some(TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listen")),
+        "accept" => {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listen");
+            Some(Socket::from(listener))
+        }
         "accept6" => {
             let socket = Socket::new(Domain::IPV6, Type::STREAM, None).expect("socket");
             socket.set_only_v6(false).expect("allow IPv4");
             let any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
             socket.bind(&any.into()).expect("bind [::]");
             socket.listen(128).expect("listen");
-            Some(TcpListener::from(socket))
+            Some(socket)
         }
+        "group" => Some(join_group(var(TARGET_ENV).parse().expect("the group"))),
         "deleted" => {
             fs::remove_file(&exe).expect("delete this binary");
             None
         }
         _ => None,
     };
-    let port = |listener: &TcpListener| listener.local_addr().expect("address").port();
-    println!("{READY}{}", listener.as_ref().map_or(0, port));
-    io::copy(&mut io::stdin(), &mut io::sink()).expect("wait for the input to close");
+    let tcp = listener.as_ref().filter(|_| action != "group");
+    println!("{READY}{}", tcp.map_or(0, |socket| local(socket).port()));
+    let wait = || io::copy(&mut io::stdin(), &mut io::sink()).expect("wait for the input to close");
+    let uses = if action == "load" {
+        load(count, wait)
+    } else {
+        wait();
+        act(action, count, &var(TARGET_ENV), listener.as_ref())
+    };
     let (pid, path) = (std::process::id(), exe.display());
-    let mut truth = Truth::parse(&format!("{pid} {started} 0 0 dns - - {path}"));
-    for (observed, first, last) in act(action, count, &var(TARGET_ENV), listener.as_ref()) {
+    let mut truth = Truth::parse(&format!("{pid} {started} 0 0 0 dns - - {path}"));
+    for (observed, first, last, bytes) in uses {
         (truth.observed, truth.first, truth.last) = (observed, first, last);
+        truth.bytes = bytes;
         println!("{TRUTH}{truth}");
     }
     io::stdout().flush().expect("flush");
@@ -484,16 +561,133 @@ fn run_helper(action: &str) -> ! {
     std::process::exit(0)
 }
 
-/// A TCP flow as `stream` sees it, used from `first` until now.
-fn tcp_flow(stream: &TcpStream, first: u64) -> Use {
-    let (local, peer) = (stream.local_addr(), stream.peer_addr());
-    let key = flow_key(Protocol::Tcp, local.expect("local"), peer.expect("peer"));
-    (Observed::Flow(key), first, unix_now_ms())
+/// The address `socket` is bound to.
+fn local(socket: &Socket) -> SocketAddr {
+    let local = socket.local_addr().expect("local address").as_socket();
+    local.expect("an IP address")
+}
+
+/// A TCP flow as `socket` sees it, used from `first` until now, that moved `bytes`.
+fn tcp_flow(socket: &Socket, first: u64, bytes: u64) -> Use {
+    let peer = socket.peer_addr().expect("peer").as_socket();
+    let key = flow_key(Protocol::Tcp, local(socket), peer.expect("an IP address"));
+    (Observed::Flow(key), first, unix_now_ms(), bytes)
+}
+
+/// A UDP socket on `group`'s port, which others can bind too, that is given a copy of what
+/// this host sends to `group` over loopback. It is bound to the loopback address, so
+/// Windows asks nobody whether this binary may receive; only Windows gives a socket bound
+/// to an interface's address the datagrams of its groups.
+fn join_group(group: SocketAddrV4) -> Socket {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).expect("socket");
+    socket.set_reuse_address(true).expect("share the port");
+    let address = if cfg!(windows) {
+        Ipv4Addr::LOCALHOST
+    } else {
+        *group.ip()
+    };
+    let address = SockAddr::from(SocketAddrV4::new(address, group.port()));
+    socket.bind(&address).expect("bind the shared port");
+    let joined = socket.join_multicast_v4(group.ip(), &Ipv4Addr::LOCALHOST);
+    joined.expect("join the group");
+    let timeout = Some(Duration::from_secs(5));
+    socket.set_read_timeout(timeout).expect("set a timeout");
+    socket
+}
+
+/// Sends `group` one datagram from each of `count` sockets, over loopback, and returns the
+/// sockets, whose ports are taken until they are dropped.
+fn send_to_group(group: SocketAddrV4, count: usize) -> Vec<Socket> {
+    let send = |_| {
+        let socket = Socket::new(Domain::IPV4, Type::DGRAM, None).expect("socket");
+        let interface = socket.set_multicast_if_v4(&Ipv4Addr::LOCALHOST);
+        interface.expect("send over loopback");
+        socket.send_to(&PAYLOAD, &group.into()).expect("send");
+        socket
+    };
+    (0..count).map(send).collect()
+}
+
+/// When a flow was first and last used, and the bytes it moved.
+type Moved = (u64, u64, u64);
+
+/// Sends itself `rate` datagrams a second over loopback until `wait` returns, from a new
+/// socket every [`PER_LOAD_SOCKET`], and returns both ends of each socket's flow with the
+/// bytes sent and received there.
+fn load(rate: usize, wait: impl FnOnce() -> u64 + Send) -> Vec<Use> {
+    let sink = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let to = sink.local_addr().expect("address");
+    let stopped = &AtomicBool::new(false);
+    let (from, into) = thread::scope(|scope| {
+        scope.spawn(|| {
+            wait();
+            stopped.store(true, Ordering::Relaxed);
+        });
+        let into = scope.spawn(|| receive_load(&Socket::from(sink), stopped));
+        let from = send_load(to, rate, stopped);
+        (from, into.join().expect("receive"))
+    });
+    let flow = |local, remote, (first, last, bytes)| {
+        let key = flow_key(Protocol::Udp, local, remote);
+        (Observed::Flow(key), first, last, bytes)
+    };
+    let from = from.into_iter().map(|(peer, moved)| flow(peer, to, moved));
+    let into = into.into_iter().map(|(peer, moved)| flow(to, peer, moved));
+    from.chain(into).collect()
+}
+
+/// Sends `to` the load of `rate` datagrams a second until `stopped`, and returns what each
+/// socket sent, by its address.
+fn send_load(to: SocketAddr, rate: usize, stopped: &AtomicBool) -> Vec<(SocketAddr, Moved)> {
+    let (mut sockets, mut count, began) = (Vec::new(), 0, Instant::now());
+    while !stopped.load(Ordering::Relaxed) {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let (first, mut bytes) = (unix_now_ms(), 0);
+        for _ in 0..PER_LOAD_SOCKET {
+            while count >= began.elapsed().as_millis() * rate as u128 / 1_000 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            bytes += socket.send_to(&PAYLOAD, to).expect("send") as u64;
+            count += 1;
+        }
+        let address = socket.local_addr().expect("address");
+        sockets.push((address, (first, unix_now_ms(), bytes)));
+    }
+    let ms = began.elapsed().as_millis();
+    eprintln!("load: {count} datagrams, {} a second", count * 1_000 / ms);
+    sockets
+}
+
+/// Receives the load until `stopped` and nothing more comes, and returns what came from
+/// each address.
+fn receive_load(socket: &Socket, stopped: &AtomicBool) -> HashMap<SocketAddr, Moved> {
+    // Room for bursts: a datagram that does not fit is not received.
+    socket.set_recv_buffer_size(16 << 20).expect("a buffer");
+    let idle = Some(Duration::from_millis(500));
+    socket.set_read_timeout(idle).expect("set a timeout");
+    let mut received = HashMap::new();
+    let mut buffer = [MaybeUninit::uninit(); PAYLOAD.len()];
+    loop {
+        match socket.recv_from(&mut buffer) {
+            Ok((bytes, from)) => {
+                let now = unix_now_ms();
+                let from = from.as_socket().expect("an IP address");
+                let moved = received.entry(from).or_insert((now, now, 0));
+                (moved.1, moved.2) = (now, moved.2 + bytes as u64);
+            }
+            Err(_) if stopped.load(Ordering::Relaxed) => return received,
+            Err(_) => {}
+        }
+    }
 }
 
 /// Does `action` `count` times; returns each observation with when it began and ended.
 /// UDP sockets stay open until it returns, so a helper never uses one port twice.
-fn act(action: &str, count: usize, target: &str, listener: Option<&TcpListener>) -> Vec<Use> {
+fn act(action: &str, count: usize, target: &str, listener: Option<&Socket>) -> Vec<Use> {
+    const BYTES: u64 = PAYLOAD.len() as u64;
     let peer = || target.parse::<SocketAddr>().expect("the peer's address");
     let hold = action.strip_prefix("tcp:").unwrap_or("0");
     let hold = hold.parse().expect("a hold time");
@@ -506,38 +700,46 @@ fn act(action: &str, count: usize, target: &str, listener: Option<&TcpListener>)
                 let socket = Socket::new(Domain::for_address(peer), Type::DGRAM, None);
                 let socket = socket.expect("socket");
                 socket.send_to(&PAYLOAD, &peer.into()).expect("send");
-                let local = socket.local_addr().expect("local address").as_socket();
-                let key = flow_key(Protocol::Udp, local.expect("an IP address"), peer);
-                observed.push((Observed::Flow(key), first, unix_now_ms()));
+                let key = flow_key(Protocol::Udp, local(&socket), peer);
+                observed.push((Observed::Flow(key), first, unix_now_ms(), BYTES));
                 sockets.push(socket);
             }
+            "group" => {
+                let socket = listener.expect("a socket in the group");
+                let mut buffer = [MaybeUninit::uninit(); PAYLOAD.len()];
+                let (bytes, from) = socket.recv_from(&mut buffer).expect("receive");
+                let from = from.as_socket().expect("an IP address");
+                let key = flow_key(Protocol::Udp, peer(), from);
+                observed.push((Observed::Flow(key), first, unix_now_ms(), bytes as u64));
+            }
             "accept" | "accept6" => {
-                let (mut stream, _) = listener.expect("a listener").accept().expect("accept");
-                stream.read_to_end(&mut Vec::new()).expect("receive");
-                observed.push(tcp_flow(&stream, first));
+                let (mut socket, _) = listener.expect("a listener").accept().expect("accept");
+                let bytes = socket.read_to_end(&mut Vec::new()).expect("receive");
+                observed.push(tcp_flow(&socket, first, bytes as u64));
             }
             "dns" => {
                 let name = format!("{target}-{index}.gt.invalid");
                 // The name does not exist; only the question matters.
                 let _ = (name.as_str(), 443).to_socket_addrs();
-                observed.push((Observed::Dns(name), first, unix_now_ms()));
+                observed.push((Observed::Dns(name), first, unix_now_ms(), 0));
             }
             _ => {
-                let mut stream = TcpStream::connect(peer()).expect("connect to the peer");
-                stream.write_all(&PAYLOAD).expect("send");
+                let stream = TcpStream::connect(peer()).expect("connect to the peer");
+                let mut socket = Socket::from(stream);
+                socket.write_all(&PAYLOAD).expect("send");
                 // Held connections stay open until the end; the others close at once.
                 if hold == 0 {
-                    observed.push(tcp_flow(&stream, first));
+                    observed.push(tcp_flow(&socket, first, BYTES));
                 } else {
-                    open.push((stream, first));
+                    open.push((socket, first));
                 }
             }
         }
     }
     thread::sleep(Duration::from_millis(hold));
-    for (mut stream, first) in open {
-        stream.write_all(&PAYLOAD).expect("send again");
-        observed.push(tcp_flow(&stream, first));
+    for (mut socket, first) in open {
+        socket.write_all(&PAYLOAD).expect("send again");
+        observed.push(tcp_flow(&socket, first, 2 * BYTES));
     }
     observed
 }
@@ -586,13 +788,19 @@ impl Spec {
     }
 }
 
-/// Closes every helper's input, so they all act at once, connects to those that listen, and
-/// returns their truth lines once they have exited.
+/// Closes every helper's input, so they all act at once, connects to those that listen,
+/// sends to the group that they share, and returns their truth lines once they have exited.
 fn release(mut running: Vec<Running>) -> Vec<Truth> {
     for helper in &mut running {
         drop(helper.child.stdin.take());
     }
     let mut truths = Vec::new();
+    let spec = running.first().map(|helper| helper.spec);
+    let group = spec.filter(|spec| spec.action == "group");
+    let _sockets = group.map(|spec| {
+        let group = spec.target.parse().expect("the group's address");
+        send_to_group(group, spec.count)
+    });
     for mut helper in running {
         let address = (Ipv4Addr::LOCALHOST, helper.port);
         for _ in (0..helper.spec.count).take_while(|_| helper.port != 0) {
@@ -711,6 +919,16 @@ impl Run {
         for (index, spec) in pairs.iter_mut().enumerate() {
             spec.target = format!("h6-{}-{}", self.nonce, index / 2);
         }
+        let sharers = SHARERS * quota.div_ceil(SHARERS * PER_HELPER);
+        let mut sharing = self.plan("h12", "group", sharers, false);
+        for group in sharing.chunks_mut(SHARERS) {
+            // A port nobody has now; the helpers bind it once this socket is closed.
+            let free = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|s| s.local_addr());
+            let shared = SocketAddrV4::new(GROUP, free.expect("a free port").port());
+            for spec in group {
+                spec.target = shared.to_string();
+            }
+        }
         let (mut cases, mut before) = (Vec::new(), holds());
         let mut measured = |name, truths| {
             let after = holds();
@@ -726,6 +944,7 @@ impl Run {
         measured("H7 PID reuse", self.pid_reuse());
         measured("H9 IPv4 to dual-stack [::]", run("h9", "accept6", each));
         measured("H10 started before the collector", release(prestarted));
+        measured("H12 one group, a shared port", run_all(&sharing, SHARERS));
         #[cfg(target_os = "linux")]
         {
             let mut shell = self.plan("h8", "tcp:0", quota, false);
@@ -824,14 +1043,23 @@ fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>) {
     }
 }
 
-/// Prints each `Degraded` event, then each case's counts, each under its first Wrong and
-/// Unknown lines explained.
+/// Prints each `Degraded` event, those of lost events as one, then each case's counts, each
+/// under its first Wrong and Unknown lines explained.
 fn print_table(cases: &[Case], events: &[FlowEvent], journal: &HoldJournal) {
+    let mut lost = 0;
     for event in events {
-        if let FlowEvent::Degraded { reason } = event {
-            println!("degraded: {reason:?}");
+        match event {
+            FlowEvent::Degraded {
+                reason: BufferOverflow { dropped },
+            } => lost += dropped,
+            FlowEvent::Degraded { reason } => println!("degraded: {reason:?}"),
+            _ => {}
         }
     }
+    println!(
+        "native events lost: {lost}, of them openings, closes and the like by the queue: {}",
+        attribution_stats().lifecycle_events_lost
+    );
     let mut index = Index::new(events, cases.iter().flat_map(|(_, truths, _)| truths));
     if journal.dropped > 0 {
         println!(
@@ -843,7 +1071,8 @@ fn print_table(cases: &[Case], events: &[FlowEvent], journal: &HoldJournal) {
         let held = index.releases.entry(join(release.key)).or_default();
         held.push(release);
     }
-    let header = ["events", "correct", "partial", "unknown", "wrong"].map(|c| format!("{c:>9}"));
+    let header = ["events", "correct", "partial", "unknown", "wrong", "bytes"];
+    let header = header.map(|c| format!("{c:>9}"));
     println!("{:<34}{}", "case", header.concat());
     for (name, truths, released) in cases {
         let mut counts = [0_usize; 4];
@@ -862,7 +1091,8 @@ fn print_table(cases: &[Case], events: &[FlowEvent], journal: &HoldJournal) {
         }
         let [unknown, partial, correct, wrong] = counts;
         let row = [truths.len(), correct, partial, unknown, wrong];
-        println!("{name:<34}{}", row.map(|n| format!("{n:>9}")).concat());
+        let row = row.map(|n| format!("{n:>9}")).concat();
+        println!("{name:<34}{row}{:>9}", index.bytes(truths));
         let (
             counts,
             [
@@ -934,7 +1164,18 @@ fn attribution() {
     let (mut collector, events) =
         common::start(Collector::builder().ignore_loopback(false).dns_hints(true));
     wait_until_collecting(&events);
-    let cases = run.cases(prestarted);
+    let load = std::env::var("NETMETRICS_ATTRIBUTION_LOAD").map(|rate| Spec {
+        command: vec![run.link("load").into()],
+        action: "load",
+        count: rate.parse().expect("a number of datagrams"),
+        target: String::new(),
+    });
+    let loading = load.as_ref().map(Spec::start);
+    let mut cases = run.cases(prestarted);
+    if let Ok(helper) = loading {
+        let none = released_between(holds(), holds());
+        cases.push(("background load", release(vec![helper]), none));
+    }
     // Let closes and the last ETW buffers arrive.
     thread::sleep(Duration::from_secs(3));
     collector.stop().expect("stop");
@@ -947,7 +1188,7 @@ fn attribution() {
 /// 10.0.0.2:50000 to 10.0.0.9:8080 used from 1 000 100 to 1 000 200; and the line for it.
 fn recorded_flow() -> (FlowKey, Truth, String) {
     let path = if cfg!(windows) { r"C:\t\h1" } else { "/t/h1" };
-    let line = format!("40 1000000 1000100 1000200 Tcp 10.0.0.2:50000 10.0.0.9:8080 {path}");
+    let line = format!("40 1000000 1000100 1000200 1024 Tcp 10.0.0.2:50000 10.0.0.9:8080 {path}");
     let line = line + EXE_SUFFIX;
     let truth = Truth::parse(&line);
     let Observed::Flow(key) = truth.observed else {
@@ -1089,6 +1330,36 @@ fn scorer_scores_flow_owners() {
     assert_eq!(join(unbound), join(key));
 }
 
+/// The bytes of a case are those counted for its helpers: not those of another process on
+/// the endpoints, and those of a flow whose process was named late, or that never closed.
+#[test]
+fn bytes_are_compared_by_process() {
+    let (key, truth, _) = recorded_flow();
+    let mut other = truth.clone();
+    other.pid = 41;
+    let apart = FlowKey { sharer: 41, ..key };
+    let delta = |sent, received| netmetrics::ByteDelta { sent, received };
+    let right = owner(40, &truth.path, "", 999_900);
+    let unknown = FlowMeta {
+        owner: Owner::Unknown(UnknownCause::NoSource),
+        ..right.clone()
+    };
+    let events = [
+        FlowEvent::Opened(key, unknown),
+        FlowEvent::Bytes(key, delta(512, 0)),
+        FlowEvent::Opened(apart, owner(41, &truth.path, "", 999_900)),
+        FlowEvent::Bytes(apart, delta(0, 256)),
+        FlowEvent::Closed(key, right.clone()),
+        FlowEvent::Opened(key, right),
+        FlowEvent::Bytes(key, delta(100, 28)),
+    ];
+    let index = Index::new(&events, [&truth, &other]);
+    assert_eq!(index.bytes(std::slice::from_ref(&truth)), "62.5%");
+    assert_eq!(index.bytes(&[truth, other]), "43.7%");
+    let question = Truth::parse("40 1 2 3 0 dns a - /t/h1");
+    assert_eq!(index.bytes(&[question]), "-");
+}
+
 /// A badly scored flow is explained with each owner reported for it, and how each of its
 /// holds during its use was released, or that it was not held. Hold counts are shown by
 /// reason, the zero ones left out.
@@ -1129,7 +1400,7 @@ fn a_flow_is_explained_with_its_holds() {
 #[test]
 fn scorer_scores_dns_questions_through_the_index() {
     let name = "h6-n-0-0.gt.invalid";
-    let truths = [40, 41].map(|pid| Truth::parse(&format!("{pid} 1 2 3 dns {name} - /t/h6")));
+    let truths = [40, 41].map(|pid| Truth::parse(&format!("{pid} 1 2 3 0 dns {name} - /t/h6")));
     assert_eq!(Truth::parse(&truths[0].to_string()), truths[0]);
     let question = |requester: Owner| {
         let caller = DnsCallerIdentity {
