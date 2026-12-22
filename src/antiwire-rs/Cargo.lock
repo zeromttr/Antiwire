@@ -236,6 +236,8 @@ dependencies = [
  "antiwire-policy",
  "firew-rs",
  "ipnet",
+ "netmetrics",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]

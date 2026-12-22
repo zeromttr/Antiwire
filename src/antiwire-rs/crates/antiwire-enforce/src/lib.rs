@@ -23,7 +23,10 @@ mod error;
 mod filter;
 mod firew;
 mod mapping;
+mod packet_filter;
 mod worker;
+
+use std::path::Path;
 
 pub use error::{EnforceError, Result};
 
@@ -32,7 +35,7 @@ pub use filter::FirewallFilter;
 
 pub use worker::{EnforcementClient, FailedOp};
 
-/// Removes firewall rules this daemon installed.
+/// Removes firewall rules a daemon with the data directory `data_dir` installed.
 ///
 /// Used when the daemon dies without running its own stop path. Persistent
 /// mode is the caller's decision; this always removes the managed set.
@@ -40,8 +43,8 @@ pub use worker::{EnforcementClient, FailedOp};
 /// # Errors
 ///
 /// Returns an error when the firewall backend cannot be opened or a removal fails.
-pub fn purge_ephemeral_rules() -> Result<()> {
-    firew::purge_rules(false)
+pub fn purge_ephemeral_rules(data_dir: &Path) -> Result<()> {
+    firew::purge_rules(data_dir, false)
 }
 
 /// Removes only the firewall rules a dead daemon left that must not outlive
@@ -52,8 +55,8 @@ pub fn purge_ephemeral_rules() -> Result<()> {
 /// # Errors
 ///
 /// Returns an error when the firewall backend cannot be opened or a removal fails.
-pub fn purge_resolver_dependent_rules() -> Result<()> {
-    firew::purge_rules(true)
+pub fn purge_resolver_dependent_rules(data_dir: &Path) -> Result<()> {
+    firew::purge_rules(data_dir, true)
 }
 
 #[cfg(any(test, feature = "test-support"))]

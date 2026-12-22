@@ -128,7 +128,7 @@ impl AntiwireRuntime {
         };
         let enforce = match enforce {
             Some(enforce) => enforce,
-            None => EnforcementClient::try_new().context("firewall worker")?,
+            None => EnforcementClient::try_new(&data_paths.root).context("firewall worker")?,
         };
         let updates = build_update_service(&data_paths.root, helper_lock, settings.clone());
         let lookups = LookupClients::online().context("lookup clients")?;

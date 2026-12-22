@@ -20,11 +20,61 @@ fn cap_address_sets_at_three() {
     });
 }
 
+/// A started client whose data directory lasts until the test ends.
+fn started_client() -> (tempfile::TempDir, EnforcementClient) {
+    let data_dir = tempfile::tempdir().expect("data directory");
+    let client = EnforcementClient::try_new(data_dir.path()).expect("firewall worker");
+    client.start().expect("start");
+    (data_dir, client)
+}
+
+#[cfg(target_os = "macos")]
+fn pf_is_enabled() -> bool {
+    let info = std::process::Command::new("/sbin/pfctl")
+        .args(["-s", "info"])
+        .output()
+        .expect("run pfctl");
+    assert!(info.status.success(), "pfctl -s info failed: {info:?}");
+    String::from_utf8_lossy(&info.stdout).contains("Status: Enabled")
+}
+
+/// pf is disabled on a Mac until something enables it, and enforces no rule until then. The
+/// daemon enables it for its own rules, and leaves it as it was once they are gone, however
+/// the daemon ended.
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires root; enables pf while it runs"]
+fn live_pf_runs_for_as_long_as_rules_may_be_installed() {
+    let before = pf_is_enabled();
+    println!("pf enabled before the test: {before}");
+
+    let (data_dir, client) = started_client();
+    assert!(pf_is_enabled(), "started");
+    client.close(true).expect("persistent stop");
+    drop(client);
+    assert!(pf_is_enabled(), "rules that stay installed need pf");
+
+    let next = || {
+        let client = EnforcementClient::try_new(data_dir.path()).expect("firewall worker");
+        client.start().expect("start");
+        client
+    };
+    let client = next();
+    client.close(false).expect("stop");
+    drop(client);
+    assert_eq!(pf_is_enabled(), before, "after a daemon that took over");
+
+    // A daemon that is killed releases nothing. What it leaves is the reaper's to clean up.
+    std::mem::forget(next());
+    assert!(pf_is_enabled(), "killed");
+    antiwire_enforce::purge_ephemeral_rules(data_dir.path()).expect("purge");
+    assert_eq!(pf_is_enabled(), before, "after a daemon that was killed");
+}
+
 #[test]
 #[ignore = "requires administrator and native firewall access"]
 fn live_doh_block_rules() {
-    let client = EnforcementClient::try_new().expect("firewall worker");
-    client.start().expect("start");
+    let (_data_dir, client) = started_client();
     client
         .apply(EnforcementOp::AddDohBlock {
             doh_ips: vec!["1.1.1.1".to_owned()],
@@ -58,8 +108,7 @@ fn live_country_block_names_are_readable() {
         .collect();
 
     cap_address_sets_at_three();
-    let client = EnforcementClient::try_new().expect("firewall worker");
-    client.start().expect("start");
+    let (_data_dir, client) = started_client();
     let installed = client.apply(EnforcementOp::AddCountryBlock {
         rule_id: 1,
         code: "US".to_owned(),
@@ -114,8 +163,7 @@ fn live_country_block_replace_then_remove_leaves_nothing() {
     };
 
     cap_address_sets_at_three();
-    let client = EnforcementClient::try_new().expect("firewall worker");
-    client.start().expect("start");
+    let (_data_dir, client) = started_client();
 
     // Three parts, then two: one part is updated in place, one is retired.
     client.apply(add(7)).expect("install three parts");
