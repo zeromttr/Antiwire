@@ -15,9 +15,9 @@
 //! - `NETMETRICS_ATTRIBUTION_PEER`: the `address:port` of a TCP server on another host for
 //!   the outbound cases. Unset, they use a loopback server in this process. The inbound cases
 //!   always connect over loopback from this process.
-//! - `NETMETRICS_ATTRIBUTION_LOAD`: the datagrams per second one more helper sends itself over
-//!   loopback while the cases run, each sent and received, so twice as many native events. Its
-//!   flows are a case of their own.
+//! - `NETMETRICS_ATTRIBUTION_LOAD`: the datagrams per second four more helpers send themselves
+//!   over loopback, between them, while the cases run. Each is sent and received, so there are
+//!   twice as many native events. Their flows are a case of their own.
 //! - `NETMETRICS_ATTRIBUTION_SERVE=address:port` runs this test as that peer until stopped.
 
 use netmetrics::DegradeReason::{BufferOverflow, SnapshotOnly};
@@ -65,6 +65,8 @@ const PER_HELPER: usize = 20;
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 12);
 /// How many helpers share a port in H12.
 const SHARERS: usize = 3;
+/// The helpers that make the load, so that several processors log events at once.
+const LOADERS: usize = 4;
 /// The datagrams the load sends from one socket before it opens the next.
 const PER_LOAD_SOCKET: u64 = 500;
 /// How far a reported process start may be before and after the helper's first clock reading.
@@ -392,24 +394,23 @@ impl<'a> Index<'a> {
         owners.map(score).max().unwrap_or(Score::Unknown)
     }
 
-    /// The bytes counted for the process of each of `truths` on its endpoints, of those it
-    /// moved there, in percent, or `-` when they moved none.
-    fn bytes(&self, truths: &[Truth]) -> String {
-        let flow = |truth: &Truth| match truth.observed {
-            Observed::Flow(key) => Some((join(key), Some(truth.pid))),
-            Observed::Dns(_) => None,
-        };
-        let moved: u64 = truths.iter().map(|truth| truth.bytes).sum();
-        let flows: HashSet<_> = truths.iter().filter_map(flow).collect();
-        let counted = flows.iter().filter_map(|flow| self.counted.get(flow));
-        let counted = u128::from(counted.sum::<u64>());
-        match u128::from(moved) {
-            0 => "-".to_owned(),
-            moved => {
-                let tenths = counted * 1_000 / moved;
-                format!("{}.{}%", tenths / 10, tenths % 10)
+    /// The bytes `truths` moved on their endpoints, how many of those were counted for the
+    /// process that moved them, and how many more than it moved were counted for one.
+    fn bytes(&self, truths: &[Truth]) -> [u64; 3] {
+        let mut moved: HashMap<(Join, Option<u32>), u64> = HashMap::new();
+        for truth in truths {
+            if let Observed::Flow(key) = truth.observed {
+                *moved.entry((join(key), Some(truth.pid))).or_default() += truth.bytes;
             }
         }
+        let mut sums = [0; 3];
+        for (flow, moved) in moved {
+            let counted = self.counted.get(&flow).copied().unwrap_or_default();
+            sums[0] += moved;
+            sums[1] += counted.min(moved);
+            sums[2] += counted.saturating_sub(moved);
+        }
+        sums
     }
 
     /// One line for a line that scored badly: the truth, then each owner reported for its
@@ -653,11 +654,16 @@ fn send_load(to: SocketAddr, rate: usize, stopped: &AtomicBool) -> Vec<(SocketAd
             bytes += socket.send_to(&PAYLOAD, to).expect("send") as u64;
             count += 1;
         }
-        let address = socket.local_addr().expect("address");
-        sockets.push((address, (first, unix_now_ms(), bytes)));
+        // The load may stop before a new socket sends anything: then it made no flow.
+        if bytes > 0 {
+            let address = socket.local_addr().expect("address");
+            sockets.push((address, (first, unix_now_ms(), bytes)));
+        }
     }
     let ms = began.elapsed().as_millis();
-    eprintln!("load: {count} datagrams, {} a second", count * 1_000 / ms);
+    // Written at once, so the lines of helpers that end together do not mix.
+    let line = format!("load: {count} datagrams, {} a second\n", count * 1_000 / ms);
+    eprint!("{line}");
     sockets
 }
 
@@ -1043,6 +1049,12 @@ fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>) {
     }
 }
 
+/// `part` of `whole` in percent, rounded down to a tenth, or `-` of nothing.
+fn percent(part: u64, whole: u64) -> String {
+    let tenths = (u128::from(part) * 1_000).checked_div(u128::from(whole));
+    tenths.map_or_else(|| "-".to_owned(), |t| format!("{}.{}%", t / 10, t % 10))
+}
+
 /// Prints each `Degraded` event, those of lost events as one, then each case's counts, each
 /// under its first Wrong and Unknown lines explained.
 fn print_table(cases: &[Case], events: &[FlowEvent], journal: &HoldJournal) {
@@ -1092,7 +1104,11 @@ fn print_table(cases: &[Case], events: &[FlowEvent], journal: &HoldJournal) {
         let [unknown, partial, correct, wrong] = counts;
         let row = [truths.len(), correct, partial, unknown, wrong];
         let row = row.map(|n| format!("{n:>9}")).concat();
-        println!("{name:<34}{row}{:>9}", index.bytes(truths));
+        let [moved, right, beyond] = index.bytes(truths);
+        println!("{name:<34}{row}{:>9}", percent(right, moved));
+        if beyond > 0 {
+            println!("  bytes counted for a process that did not move them: {beyond}");
+        }
         let (
             counts,
             [
@@ -1164,17 +1180,22 @@ fn attribution() {
     let (mut collector, events) =
         common::start(Collector::builder().ignore_loopback(false).dns_hints(true));
     wait_until_collecting(&events);
-    let load = std::env::var("NETMETRICS_ATTRIBUTION_LOAD").map(|rate| Spec {
-        command: vec![run.link("load").into()],
-        action: "load",
-        count: rate.parse().expect("a number of datagrams"),
-        target: String::new(),
-    });
-    let loading = load.as_ref().map(Spec::start);
+    let mut loaders = Vec::new();
+    if let Ok(rate) = std::env::var("NETMETRICS_ATTRIBUTION_LOAD") {
+        let rate: usize = rate.parse().expect("a number of datagrams");
+        let exe = run.link("load");
+        loaders.extend((0..LOADERS).map(|_| Spec {
+            command: vec![exe.clone().into()],
+            action: "load",
+            count: rate.div_ceil(LOADERS),
+            target: String::new(),
+        }));
+    }
+    let loading: Vec<_> = loaders.iter().map(Spec::start).collect();
     let mut cases = run.cases(prestarted);
-    if let Ok(helper) = loading {
+    if !loading.is_empty() {
         let none = released_between(holds(), holds());
-        cases.push(("background load", release(vec![helper]), none));
+        cases.push(("background load", release(loading), none));
     }
     // Let closes and the last ETW buffers arrive.
     thread::sleep(Duration::from_secs(3));
@@ -1354,10 +1375,21 @@ fn bytes_are_compared_by_process() {
         FlowEvent::Bytes(key, delta(100, 28)),
     ];
     let index = Index::new(&events, [&truth, &other]);
-    assert_eq!(index.bytes(std::slice::from_ref(&truth)), "62.5%");
-    assert_eq!(index.bytes(&[truth, other]), "43.7%");
+    let one = std::slice::from_ref(&truth);
+    assert_eq!(index.bytes(one), [1_024, 640, 0]);
+    assert_eq!(
+        index.bytes(&[truth.clone(), other.clone()]),
+        [2_048, 896, 0]
+    );
     let question = Truth::parse("40 1 2 3 0 dns a - /t/h1");
-    assert_eq!(index.bytes(&[question]), "-");
+    assert_eq!(index.bytes(&[question]), [0; 3]);
+    // The bytes of both counted for one are not those of the other.
+    let all = FlowEvent::Bytes(key, delta(2_048, 0));
+    let events = [events[5].clone(), all];
+    let index = Index::new(&events, [&truth, &other]);
+    assert_eq!(index.bytes(&[truth, other]), [2_048, 1_024, 1_024]);
+    assert_eq!(percent(1_024, 2_047), "50.0%");
+    assert_eq!(percent(0, 0), "-");
 }
 
 /// A badly scored flow is explained with each owner reported for it, and how each of its
