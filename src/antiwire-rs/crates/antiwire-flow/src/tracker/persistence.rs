@@ -216,7 +216,7 @@ impl<S: FlowStore> FlowTracker<S> {
             .lock()
             .iter()
             .filter_map(|(key, flow)| {
-                attribution_update(key, flow).map(|attribution| (*key, attribution))
+                attribution_update(flow).map(|attribution| (*key, attribution))
             })
             .unzip();
         let mut touched_store = false;
@@ -438,7 +438,7 @@ impl<S: FlowStore> FlowTracker<S> {
     /// flushed connection still has to record its end, even when the final
     /// delta is empty.
     pub(super) fn queue_closing_log(&self, key: FlowKey, flow: &ActiveFlow) {
-        if let Some(attribution) = attribution_update(&key, flow) {
+        if let Some(attribution) = attribution_update(flow) {
             self.queue_attribution(attribution);
         }
         let delta_sent = flow.bytes_sent.saturating_sub(flow.persisted_sent);
@@ -631,7 +631,7 @@ impl<S: FlowStore> FlowTracker<S> {
     }
 }
 
-fn attribution_update(key: &FlowKey, flow: &ActiveFlow) -> Option<ConnectionLogAttribution> {
+fn attribution_update(flow: &ActiveFlow) -> Option<ConnectionLogAttribution> {
     (flow.db_row_created
         && flow.persisted_app_id != flow.app_id
         && flow.persisted_app_id > 0
@@ -639,10 +639,6 @@ fn attribution_update(key: &FlowKey, flow: &ActiveFlow) -> Option<ConnectionLogA
         .then(|| ConnectionLogAttribution {
             from_app_id: flow.persisted_app_id,
             to_app_id: flow.app_id,
-            protocol: crate::processor::protocol_label(key.protocol).to_owned(),
-            src_ip: key.local_addr.to_string(),
-            dst_ip: key.remote_addr.to_string(),
-            dst_port: i32::from(key.remote_port),
             conn_id: conn_id_to_i64(flow.conn_id),
             conn_pid: pid_to_i32(flow.open_pid),
             conn_start: flow.opened_at,

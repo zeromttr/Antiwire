@@ -3935,10 +3935,6 @@ fn attribution_backlog_is_capped() {
         conn_pid: 0,
         from_app_id: 1,
         to_app_id,
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.2".to_owned(),
-        dst_ip: "203.0.113.5".to_owned(),
-        dst_port: 443,
         conn_id: 7,
         conn_start: OffsetDateTime::UNIX_EPOCH,
     };
@@ -4315,10 +4311,6 @@ fn queued_attribution(conn_id: i64, to_app_id: i32) -> ConnectionLogAttribution 
     ConnectionLogAttribution {
         from_app_id: 1,
         to_app_id,
-        protocol: "TCP".to_owned(),
-        src_ip: "10.0.0.2".to_owned(),
-        dst_ip: "203.0.113.9".to_owned(),
-        dst_port: 443,
         conn_id,
         conn_pid: 7,
         conn_start: OffsetDateTime::now_utc(),

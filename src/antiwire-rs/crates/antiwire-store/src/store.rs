@@ -38,6 +38,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         4,
         include_str!("../migrations/004_drop_redundant_indexes.sql"),
     ),
+    (
+        5,
+        include_str!("../migrations/005_drop_scattered_indexes.sql"),
+    ),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.

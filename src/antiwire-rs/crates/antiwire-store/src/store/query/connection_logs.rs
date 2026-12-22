@@ -154,9 +154,8 @@ impl Store {
     /// Moves persisted connections from a provisional application to their resolved
     /// owners, in order and all in one transaction.
     ///
-    /// A non-zero `conn_id` re-points exactly the row whose full identity
-    /// triple matches. A zero id falls back to the flow-tuple match. Rows are
-    /// never merged or deleted.
+    /// Each re-points exactly the row whose full identity triple matches. Rows
+    /// are never merged or deleted.
     ///
     /// # Errors
     ///
@@ -179,35 +178,13 @@ impl Store {
                     ORDER BY (closed_at = '') DESC, id DESC LIMIT 1)",
             )?;
             for attribution in attributions {
-                if attribution.conn_id != 0 {
-                    by_identity.execute(rusqlite::params![
-                        attribution.to_app_id,
-                        attribution.conn_id,
-                        attribution.conn_pid,
-                        format_timestamp(attribution.conn_start),
-                        attribution.from_app_id,
-                    ])?;
-                } else if attribution.from_app_id != attribution.to_app_id {
-                    tx.execute(
-                        "UPDATE connection_logs
-                          SET app_id = ?1,
-                              app_path = COALESCE(
-                                  (SELECT app_path FROM applications WHERE id = ?1), app_path)
-                          WHERE app_id = ?2
-                            AND LOWER(protocol) = LOWER(?3)
-                            AND LOWER(src_ip) = LOWER(?4)
-                            AND LOWER(dst_ip) = LOWER(?5)
-                            AND dst_port = ?6",
-                        rusqlite::params![
-                            attribution.to_app_id,
-                            attribution.from_app_id,
-                            attribution.protocol,
-                            attribution.src_ip,
-                            attribution.dst_ip,
-                            attribution.dst_port,
-                        ],
-                    )?;
-                }
+                by_identity.execute(rusqlite::params![
+                    attribution.to_app_id,
+                    attribution.conn_id,
+                    attribution.conn_pid,
+                    format_timestamp(attribution.conn_start),
+                    attribution.from_app_id,
+                ])?;
             }
             Ok(())
         })
