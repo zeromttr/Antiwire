@@ -13,7 +13,7 @@ use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
 use super::{BlocklistSnapshot, MAX_BLOCKLIST_ENTRIES, NamedList, PreparedBlocklist};
 
 // An integer makes a file written with the opposite byte order a cache miss.
-const MAGIC: u64 = u64::from_le_bytes(*b"AWBL0003");
+const MAGIC: u64 = u64::from_le_bytes(*b"AWBL0004");
 
 #[derive(FromBytes, IntoBytes, Immutable)]
 #[repr(C)]
@@ -22,15 +22,68 @@ struct Header {
     hint: [u8; 32],
     sources: [u8; 32],
     payload: [u8; 32],
+    /// The combined filter, all zero when no domain is listed.
+    filter: Shape,
+    unique: u32,
+    single_label: u32,
+    deep: u32,
+    /// Fingerprints of all the lists' filters together.
+    list_fingerprints: u32,
+}
+
+/// What a filter needs besides its fingerprints, and how many those are.
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+struct Shape {
     seed: u64,
     segment: u32,
     span: u32,
-    unique: u32,
-    single_label: u32,
-    fingerprints: u32,
-    deep: u32,
-    relationships: u32,
-    names: u32,
+}
+
+/// The most fingerprints one filter, or all the lists' filters, may have.
+const MAX_FINGERPRINTS: usize = MAX_BLOCKLIST_ENTRIES * 2;
+
+impl Shape {
+    fn of(filter: &BinaryFuse16) -> io::Result<Self> {
+        let shape = Self {
+            seed: filter.descriptor.seed,
+            segment: filter.descriptor.segment_length,
+            span: filter.descriptor.segment_count_length,
+        };
+        if shape.fingerprints()? as usize != filter.fingerprints.len() {
+            return Err(invalid());
+        }
+        Ok(shape)
+    }
+
+    /// How many fingerprints the filter has. xorf probes the base span and the
+    /// next two aligned segments, so any other number is not a filter.
+    fn fingerprints(&self) -> io::Result<u32> {
+        if !self.segment.is_power_of_two()
+            || self.span == 0
+            || !self.span.is_multiple_of(self.segment)
+        {
+            return Err(invalid());
+        }
+        self.segment
+            .checked_mul(2)
+            .and_then(|tail| self.span.checked_add(tail))
+            .filter(|&count| count as usize <= MAX_FINGERPRINTS)
+            .ok_or_else(invalid)
+    }
+
+    fn read(&self, input: &mut impl Read) -> io::Result<BinaryFuse16> {
+        let fingerprints = read_array(input, self.fingerprints()?)?;
+        Ok(BinaryFuse16 {
+            descriptor: Descriptor {
+                seed: self.seed,
+                segment_length: self.segment,
+                segment_length_mask: self.segment - 1,
+                segment_count_length: self.span,
+            },
+            fingerprints,
+        })
+    }
 }
 
 fn invalid() -> io::Error {
@@ -47,33 +100,20 @@ impl Header {
         if n > MAX_BLOCKLIST_ENTRIES
             || self.single_label > 1
             || self.deep > self.unique
-            || self.relationships as usize > MAX_BLOCKLIST_ENTRIES
-            || self.names > self.relationships
-            || (self.names == 0) != (self.relationships == 0)
-            || self.names as usize > MAX_NAME_BYTES
+            || self.list_fingerprints as usize > MAX_FINGERPRINTS
         {
             return Err(invalid());
         }
         if n == 0 {
-            if self.fingerprints != 0
-                || self.relationships != 0
+            if self.list_fingerprints != 0
                 || self.single_label != 0
-                || self.segment != 0
-                || self.span != 0
-                || self.seed != 0
+                || self.filter.as_bytes().iter().any(|&byte| byte != 0)
             {
                 return Err(invalid());
             }
-        } else if !self.segment.is_power_of_two()
-            || self.span == 0
-            || !self.span.is_multiple_of(self.segment)
-            || u64::from(self.span) + 2 * u64::from(self.segment) != u64::from(self.fingerprints)
-            || self.fingerprints as usize > MAX_BLOCKLIST_ENTRIES * 2
-        {
-            // xorf probes the base span and the next two aligned segments.
-            return Err(invalid());
+            return Ok(());
         }
-        Ok(())
+        self.filter.fingerprints().map(|_| ())
     }
 }
 
@@ -86,9 +126,9 @@ impl PreparedBlocklist {
         }
         emit(state.deep_hashes.as_bytes())?;
         let mut remaining = MAX_NAME_BYTES;
-        for NamedList { name, hashes } in &state.named_lists {
-            emit(&count(hashes.len())?.to_le_bytes())?;
-            emit(hashes.as_bytes())?;
+        for NamedList { name, filter } in &state.named_lists {
+            emit(Shape::of(filter)?.as_bytes())?;
+            emit(filter.fingerprints.as_bytes())?;
             remaining = remaining.checked_sub(name.len()).ok_or_else(invalid)?;
             emit(&count(name.len())?.to_le_bytes())?;
             emit(name.as_bytes())?;
@@ -121,24 +161,26 @@ impl PreparedBlocklist {
         key: &hmac::Key,
     ) -> io::Result<()> {
         let state = &self.0;
-        let mut header = Header {
+        let header = Header {
             magic: MAGIC,
             hint,
             sources,
             payload: self.payload_hash()?,
+            filter: match &state.filter {
+                Some(filter) => Shape::of(filter)?,
+                None => Shape::new_zeroed(),
+            },
             unique: count(state.unique_count)?,
             single_label: u32::from(state.has_single_label_entries),
             deep: count(state.deep_hashes.len())?,
-            relationships: count(state.named_lists.iter().map(|list| list.hashes.len()).sum())?,
-            names: count(state.named_lists.len())?,
-            ..Header::new_zeroed()
+            list_fingerprints: count(
+                state
+                    .named_lists
+                    .iter()
+                    .map(|list| list.filter.fingerprints.len())
+                    .sum(),
+            )?,
         };
-        if let Some(filter) = &state.filter {
-            header.seed = filter.descriptor.seed;
-            header.segment = filter.descriptor.segment_length;
-            header.span = filter.descriptor.segment_count_length;
-            header.fingerprints = count(filter.fingerprints.len())?;
-        }
         header.validate()?;
         out.write_all(header.as_bytes())?;
         out.write_all(hmac::sign(key, header.as_bytes()).as_ref())?;
@@ -174,32 +216,21 @@ impl PreparedBlocklist {
         let filter = if header.unique == 0 {
             None
         } else {
-            Some(BinaryFuse16 {
-                descriptor: Descriptor {
-                    seed: header.seed,
-                    segment_length: header.segment,
-                    segment_length_mask: header.segment - 1,
-                    segment_count_length: header.span,
-                },
-                fingerprints: read_array(&mut input, header.fingerprints)?,
-            })
+            Some(header.filter.read(&mut input)?)
         };
         let deep_hashes = read_array(&mut input, header.deep)?;
         let mut named_lists = Vec::new();
-        let mut relationships = header.relationships;
+        // Every filter has fingerprints, so the last list uses up the count.
+        let mut list_fingerprints = header.list_fingerprints;
         let mut remaining = MAX_NAME_BYTES;
-        for _ in 0..header.names {
+        while list_fingerprints > 0 {
+            let mut shape = Shape::new_zeroed();
+            input.read_exact(shape.as_mut_bytes())?;
+            list_fingerprints = list_fingerprints
+                .checked_sub(shape.fingerprints()?)
+                .ok_or_else(invalid)?;
+            let filter = shape.read(&mut input)?;
             let mut len = [0; 4];
-            input.read_exact(&mut len)?;
-            let entries = u32::from_le_bytes(len);
-            relationships = relationships.checked_sub(entries).ok_or_else(invalid)?;
-            if entries == 0 || entries > header.unique {
-                return Err(invalid());
-            }
-            let hashes = read_array(&mut input, entries)?;
-            if !hashes.is_sorted() {
-                return Err(invalid());
-            }
             input.read_exact(&mut len)?;
             let len = u32::from_le_bytes(len) as usize;
             remaining = remaining.checked_sub(len).ok_or_else(invalid)?;
@@ -210,10 +241,10 @@ impl PreparedBlocklist {
             input.read_exact(&mut name)?;
             named_lists.push(NamedList {
                 name: String::from_utf8(name).map_err(|_| invalid())?,
-                hashes,
+                filter,
             });
         }
-        if input.read(&mut [0])? != 0 || !deep_hashes.is_sorted() || relationships != 0 {
+        if input.read(&mut [0])? != 0 || !deep_hashes.is_sorted() {
             return Err(invalid());
         }
         let prepared = Self(Arc::new(BlocklistSnapshot {
@@ -351,20 +382,37 @@ mod tests {
     fn invalid_filter_geometry_and_excess_counts_are_rejected() {
         let mut header = Header {
             unique: 1,
-            segment: 4,
-            span: 4,
-            fingerprints: 12,
+            filter: Shape {
+                seed: 0,
+                segment: 4,
+                span: 4,
+            },
             ..Header::new_zeroed()
         };
         assert!(header.validate().is_ok());
-        header.segment = 0;
-        assert!(header.validate().is_err());
-        header.segment = 4;
-        header.span = u32::MAX - 3;
-        assert!(header.validate().is_err());
-        header.span = 4;
-        header.relationships = u32::MAX;
-        header.names = 1;
+        assert_eq!(header.filter.fingerprints().unwrap(), 12);
+        for (segment, span) in [
+            (0, 4),
+            (3, 6),
+            (4, 0),
+            (4, 6),
+            (4, u32::MAX - 3),
+            (1 << 31, 1 << 31),
+            (4, count(MAX_FINGERPRINTS).unwrap()),
+        ] {
+            header.filter = Shape {
+                seed: 0,
+                segment,
+                span,
+            };
+            assert!(header.validate().is_err(), "{segment} {span}");
+        }
+        header.filter = Shape {
+            seed: 0,
+            segment: 4,
+            span: 4,
+        };
+        header.list_fingerprints = u32::MAX;
         assert!(header.validate().is_err());
     }
 }
