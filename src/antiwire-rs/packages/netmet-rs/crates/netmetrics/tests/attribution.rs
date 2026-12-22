@@ -68,7 +68,7 @@ enum Observed {
 type Use = (Observed, u64, u64);
 
 /// The holds released while a case ran, flows and DNS events apart, by why; the flows
-/// renamed late, and the TCP flows held to wait for their start key, with those settled,
+/// renamed late, and the flows held to wait for their start key, with those settled,
 /// those released at the limit, those that stopped waiting otherwise, and those asked for
 /// again halfway; the UDP flows opened with a start key, opened without one, and keyed
 /// later, the TCPIP flushes asked for UDP binds not yet recorded, and TCPIP's closes of UDP

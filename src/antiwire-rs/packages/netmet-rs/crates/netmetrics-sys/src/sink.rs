@@ -32,17 +32,21 @@ enum Refused {
 }
 
 /// Whether `event` is lifecycle, which has room of its own in the queue: anything but byte
-/// counts, DNS and socket bookkeeping. An owner's key is not lifecycle, but a new TCP flow
-/// without one may be held until it comes, and a data burst must not cost it.
+/// counts and DNS. What names a flow's owner apart from the flow (an owner's key, a UDP
+/// socket's bind, and whether keys are given) is not lifecycle, but new flows are held until
+/// it comes, each is said once, and a data burst must not cost it.
 fn is_lifecycle(event: &BackendEvent) -> bool {
     matches!(
         event,
         BackendEvent::Opened { .. }
             | BackendEvent::OwnerKeyed { .. }
+            | BackendEvent::UdpBound { .. }
+            | BackendEvent::StartKeys { .. }
             | BackendEvent::CookieResolved { .. }
             | BackendEvent::Closed { .. }
             | BackendEvent::Finishing { .. }
             | BackendEvent::LocalEndpointClosed { .. }
+            | BackendEvent::UdpClosed(_)
             | BackendEvent::ProcessStarted(_)
             | BackendEvent::ProcessStopped { .. }
             | BackendEvent::ProcessEventsReached { .. }
@@ -463,25 +467,36 @@ mod tests {
         assert!(ingress.try_recv().is_none());
     }
 
+    /// What names a flow's owner apart from the flow is said once, so a burst of bytes that
+    /// fills its own class leaves room for it, and the loss of any of it is told.
     #[test]
-    fn an_owner_key_is_admitted_while_the_data_class_is_full() {
-        let (sink, ingress) = ordered(1, 1);
-        assert!(sink.emit(sample_bytes(1)));
-        assert!(!sink.emit(sample_bytes(2)), "the data class is full");
-        assert!(sink.emit(BackendEvent::OwnerKeyed {
-            key: sample_key(),
-            pid: 42,
-            start_key: 7,
-            timestamp: 3,
-        }));
-        assert!(matches!(
-            ingress.try_recv(),
-            Some(BackendEvent::Bytes { timestamp: 1, .. })
-        ));
-        assert!(matches!(
-            ingress.try_recv(),
-            Some(BackendEvent::OwnerKeyed { start_key: 7, .. })
-        ));
+    fn what_names_an_owner_is_admitted_while_the_data_class_is_full() {
+        for names_an_owner in [
+            BackendEvent::OwnerKeyed {
+                key: sample_key(),
+                pid: 42,
+                start_key: 7,
+                timestamp: 3,
+            },
+            BackendEvent::UdpBound {
+                local_addr: sample_key().local_addr,
+                local_port: 1,
+                pid: 42,
+                start_key: 7,
+                timestamp: 3,
+            },
+            BackendEvent::StartKeys { expected: true },
+        ] {
+            let (sink, ingress) = ordered(1, 1);
+            assert!(sink.emit(sample_bytes(1)));
+            assert!(!sink.emit(sample_bytes(2)), "the data class is full");
+            assert!(sink.emit(names_an_owner.clone()));
+            assert_eq!(sink.lifecycle_dropped(), 0);
+            assert!(!sink.emit(names_an_owner.clone()), "its class is full");
+            assert_eq!(sink.lifecycle_dropped(), 1, "{names_an_owner:?}");
+            assert_eq!(ingress.try_recv(), Some(sample_bytes(1)));
+            assert_eq!(ingress.try_recv(), Some(names_an_owner));
+        }
     }
 
     #[test]

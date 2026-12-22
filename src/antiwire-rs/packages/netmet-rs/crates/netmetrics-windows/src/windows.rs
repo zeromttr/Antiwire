@@ -95,6 +95,11 @@ impl Backend for WindowsBackend {
 
         let tcpip_feed = OwnerFeed::new(Arc::clone(&tcpip_owners), flow_owners);
 
+        // Read before the process session starts, whose first events are a rundown of every
+        // running process: a start the queue had no room for then is a loss that asks for
+        // another rundown, as one later is.
+        let mut dropped = sink.lifecycle_dropped();
+        let mut resync = process_trace::Resync::new(dropped);
         let start_process = || process_trace::start(names.process(), &sink);
         let mut process_trace =
             SideTrace::start(&PROCESS_IMAGE, &sink, Instant::now(), start_process);
@@ -115,10 +120,8 @@ impl Backend for WindowsBackend {
             ip_helper.into_announced(),
         );
         let mut polls = OwnerPolls::new(Instant::now(), poll_interval);
-        let mut dropped = sink.lifecycle_dropped();
         let mut reported_cookie_error = false;
         let mut next_loss_poll = Instant::now() + LOSS_POLL_INTERVAL;
-        let mut resync = process_trace::Resync::new(sink.lifecycle_dropped());
         while !stop.is_stop_requested() {
             process_trace.poll(&sink, Instant::now(), start_process);
             if let Some(tcpip) = tcpip.as_mut() {
@@ -193,7 +196,7 @@ impl Backend for WindowsBackend {
 }
 
 /// Check for activity at the configured cadence. Only verified, quiet
-/// protocols can skip a poll. Cookie validity still uses the base interval.
+/// protocols can skip a poll.
 struct OwnerPolls {
     interval: Duration,
     quiet: Duration,
@@ -215,6 +218,8 @@ impl OwnerPolls {
         }
     }
 
+    /// Which tables, TCP's and UDP's, to read at `now`, or `None` until the next check. A
+    /// table not to be read has had no activity since the last check, and so is current.
     fn due(
         &mut self,
         now: Instant,
@@ -242,7 +247,7 @@ impl OwnerPolls {
         let tcp = check(Protocol::Tcp, &mut self.tcp_by, poller.pending_tcp());
         let udp = check(Protocol::Udp, &mut self.udp_by, poller.pending_udp());
         self.next = (now + self.interval).min(self.tcp_by).min(self.udp_by);
-        (tcp || udp).then_some((tcp, udp))
+        Some((tcp, udp))
     }
 }
 

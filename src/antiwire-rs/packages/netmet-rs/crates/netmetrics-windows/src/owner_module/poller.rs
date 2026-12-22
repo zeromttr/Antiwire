@@ -10,6 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// How long past the poll interval a table answers for, so that events timed while the next
+/// poll reads and publishes its own still have one: a poll that starts late counts too.
+const PUBLISH_MARGIN: Duration = Duration::from_millis(250);
+
 /// First poll opens the row. Later polls only attach a cookie to a flow ETW already tracks.
 pub(crate) fn tcp_table_event(
     seed: bool,
@@ -60,7 +65,8 @@ pub(super) fn emit_tcp_table_row(
 /// per TCP socket over its lifetime.
 #[derive(Debug)]
 pub(crate) struct CookiePoller {
-    poll_interval: Duration,
+    /// How long a table answers for after it was observed, or found still current.
+    validity: Duration,
     seen_tcp: HashMap<FlowKey, TcpSeen>,
     pub(super) working_tcp: HashMap<FlowKey, TcpSeen>,
     working_listeners: HashMap<(IpAddr, u16), Option<TcpSeen>>,
@@ -80,8 +86,9 @@ pub(crate) struct CookiePoller {
     /// first successful poll has closed the ones that ended in between.
     pub(super) fallback_tcp: HashSet<FlowKey>,
     /// UDP closes the channel rejected, oldest first, retried on later polls.
-    /// In ETW mode this poller is the only source of UDP closes, so a lost one
-    /// would leave its flows open until the idle timeout.
+    /// A lost one may leave its flows open until the idle timeout: only TCPIP
+    /// tells of a UDP close too, on the builds it is read on, and only of a socket
+    /// it saw bound.
     pub(super) pending_udp_closes: Vec<PendingUdpClose>,
 }
 
@@ -115,7 +122,7 @@ impl CookiePoller {
         fallback_tcp: HashSet<FlowKey>,
     ) -> Self {
         Self {
-            poll_interval,
+            validity: poll_interval.saturating_add(PUBLISH_MARGIN),
             seen_tcp: HashMap::new(),
             working_tcp: HashMap::new(),
             working_listeners: HashMap::new(),
@@ -164,6 +171,11 @@ impl CookiePoller {
     ///
     /// TCP and UDP tables are polled independently: a UDP failure does not imply every bind
     /// disappeared, and does not roll back a successful TCP poll.
+    ///
+    /// `tcp` and `udp` say whether to read each table. One that need not be read, because no
+    /// event of its protocol came since the last call, is still current: the snapshot
+    /// published of it answers for as long after now as a new one would, so that the first
+    /// event after a quiet spell finds its socket's owner. A failed read extends nothing.
     pub(crate) fn poll(
         &mut self,
         sink: &EventSink,
@@ -175,12 +187,16 @@ impl CookiePoller {
             AttributionCounters::count(&ATTRIBUTION.tcp_owner_polls);
             self.poll_tcp(sink, timestamp)
         } else {
+            let current = self.tcp_owners.load();
+            current.owners.extend(filetime_now(), self.validity);
             Ok(())
         };
         let udp = if udp {
             AttributionCounters::count(&ATTRIBUTION.udp_owner_polls);
             self.poll_udp(sink)
         } else {
+            let current = self.udp_owners.load();
+            current.binds.extend(filetime_now(), self.validity);
             Ok(())
         };
         match (tcp, udp) {
@@ -250,7 +266,7 @@ impl CookiePoller {
                 &self.working_listeners,
                 valid_through,
                 Instant::now(),
-                self.poll_interval,
+                self.validity,
             );
         });
         std::mem::swap(&mut self.seen_tcp, &mut self.working_tcp);
@@ -271,7 +287,7 @@ impl CookiePoller {
             }
             let cookie = match previous {
                 UdpBind::Unique(endpoint) => Some(endpoint.cookie()),
-                UdpBind::Ambiguous => None,
+                UdpBind::OneProcess(_) | UdpBind::Ambiguous => None,
             };
             self.pending_udp_closes
                 .push(PendingUdpClose { key: *key, cookie });
@@ -283,7 +299,7 @@ impl CookiePoller {
                 &self.working_udp,
                 valid_through,
                 Instant::now(),
-                self.poll_interval,
+                self.validity,
             );
         });
         std::mem::swap(&mut self.seen_udp, &mut self.working_udp);

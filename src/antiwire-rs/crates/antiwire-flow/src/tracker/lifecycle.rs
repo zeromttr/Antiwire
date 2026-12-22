@@ -3,9 +3,9 @@
 use super::FlowTracker;
 use super::attribution::{
     application_identity, attributable_process_start_ts, closed_owner_kind, is_unknown_attribution,
-    should_upgrade_cookie, takes_owner,
+    is_unowned, should_upgrade_cookie, takes_owner,
 };
-use super::{ActiveFlow, CLOSED_APP_BYTES_CAP, NameLookup, RECEIVE_BATCH_LIMIT};
+use super::{ActiveFlow, CLOSED_APP_BYTES_CAP, FlowOwner, NameLookup, RECEIVE_BATCH_LIMIT};
 use crate::Result;
 use crate::app_resolver::ResolvedApplication;
 use crate::process_resolver;
@@ -151,7 +151,7 @@ impl<S: FlowStore> FlowTracker<S> {
 
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
         let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        let resolved_key = self.resolve_active_key(key);
+        let resolved_key = self.resolve_active_key(key, meta.cookie);
         let now = OffsetDateTime::now_utc();
         let (
             ResolvedApplication {
@@ -162,15 +162,10 @@ impl<S: FlowStore> FlowTracker<S> {
             },
             incoming_start_ts,
         ) = self.incoming_application(&resolved_key, meta);
-        let mut retired = Vec::new();
-
         // A contradicting cookie proves the tuple was recycled onto a different socket. Close
         // the previous flow first so the two never share byte totals or attribution.
-        if let Some(superseded) = self.take_superseded_flow(&resolved_key, meta.cookie) {
-            retired.push((resolved_key, superseded));
-        }
-
-        {
+        let superseded = self.take_superseded_flow(&resolved_key, meta.cookie);
+        if superseded.is_none() {
             let mut active = self.active.lock();
             if let Some(flow) = active.get_mut(&resolved_key) {
                 // netmet names an open flow again when it learns its owner better, so
@@ -186,18 +181,32 @@ impl<S: FlowStore> FlowTracker<S> {
                     flow.cookie = meta.cookie;
                 }
                 flow.last_seen = now;
-                drop(active);
-                for (key, flow) in retired {
-                    self.finalize_and_queue_log(key, flow);
-                }
                 return;
             }
         }
 
-        let capacity = FLOW_ACTIVE_FLOWS_HARD_CAP;
+        self.evicted_owners.lock().remove(&resolved_key);
+        let owner = FlowOwner {
+            pid: owner_pid,
+            process_start_ts: incoming_start_ts,
+            app_id,
+            app_path,
+            app_name,
+            cookie: meta.cookie,
+        };
+        self.track(resolved_key, owner, meta.open_ts);
+        if let Some(superseded) = superseded {
+            self.finalize_and_queue_log(resolved_key, superseded);
+        }
+    }
+
+    /// Tracks a flow owned by `owner`, which opened at `open_ts` (Unix milliseconds, zero
+    /// when nothing says), evicting the one idle longest when no more can be tracked.
+    fn track(&self, key: FlowKey, owner: FlowOwner, open_ts: u64) {
+        let now = OffsetDateTime::now_utc();
         let evicted = {
             let mut active = self.active.lock();
-            if active.len() < capacity {
+            if active.len() < FLOW_ACTIVE_FLOWS_HARD_CAP {
                 None
             } else {
                 let oldest = active
@@ -207,39 +216,54 @@ impl<S: FlowStore> FlowTracker<S> {
                 oldest.and_then(|key| active.remove(&key).map(|flow| (key, flow)))
             }
         };
-        if let Some((evicted_key, flow)) = evicted {
-            retired.push((evicted_key, flow));
-        }
-
         let flow = ActiveFlow {
             conn_id: self.next_conn_id.fetch_add(1, Ordering::Relaxed),
-            open_pid: owner_pid,
-            app_id,
-            app_path,
-            app_name,
-            pid: owner_pid,
+            open_pid: owner.pid,
+            app_id: owner.app_id,
+            app_path: owner.app_path,
+            app_name: owner.app_name,
+            pid: owner.pid,
             bytes_sent: 0,
             bytes_received: 0,
             persisted_sent: 0,
             persisted_received: 0,
             db_row_created: false,
-            persisted_app_id: app_id,
+            persisted_app_id: owner.app_id,
             persisted_domain: String::new(),
             geo: None,
             name_lookup: NameLookup::default(),
             traffic_template: None,
-            cookie: meta.cookie,
-            process_start_ts: incoming_start_ts,
-            open_ts: meta.open_ts,
+            cookie: owner.cookie,
+            process_start_ts: owner.process_start_ts,
+            open_ts,
             finishing: false,
-            opened_at: opened_at(meta.open_ts, now),
+            opened_at: opened_at(open_ts, now),
             heard_at: now,
             last_seen: now,
         };
-        self.active.lock().insert(resolved_key, flow);
-        for (key, flow) in retired {
-            self.finalize_and_queue_log(key, flow);
+        self.active.lock().insert(key, flow);
+        if let Some((evicted_key, evicted)) = evicted {
+            self.evict(evicted_key, evicted);
         }
+    }
+
+    /// Ends the record of a flow that is no longer tracked though netmet still has it open,
+    /// and keeps its owner, if it has one, for the record of what it carries later.
+    pub(super) fn evict(&self, key: FlowKey, flow: ActiveFlow) {
+        if !is_unowned(&flow) {
+            let owner = FlowOwner {
+                pid: flow.pid,
+                process_start_ts: flow.process_start_ts,
+                app_id: flow.app_id,
+                app_path: flow.app_path.clone(),
+                app_name: flow.app_name.clone(),
+                cookie: flow.cookie,
+            };
+            self.evicted_owners
+                .lock()
+                .insert(key, owner, OffsetDateTime::now_utc());
+        }
+        self.finalize_and_queue_log(key, flow);
     }
 
     fn byte_template(
@@ -319,60 +343,70 @@ impl<S: FlowStore> FlowTracker<S> {
         active.remove(key)
     }
 
-    /// Maps ETW byte events to an active flow when send/recv tuples disagree.
-    fn resolve_active_key(&self, key: FlowKey) -> FlowKey {
+    /// The key of the active flow that an event on `key` belongs to, when one does: `key`,
+    /// or else its reverse when send and receive tuples disagree.
+    ///
+    /// The reverse is that flow only where netmet's own table would take it for that
+    /// ([`FlowKey::may_match_reversed`]), and unless the event's `cookie` says it is another
+    /// socket's: netmet then tracks the two apart, and so must this.
+    fn active_key(&self, key: FlowKey, cookie: Option<SocketCookie>) -> Option<FlowKey> {
         let active = self.active.lock();
         if active.contains_key(&key) {
-            return key;
+            return Some(key);
         }
         let reversed = key.reverse();
-        if active.contains_key(&reversed) {
-            return reversed;
-        }
-        key
+        let same_socket = active.get(&reversed).is_some_and(|flow| {
+            !flow
+                .cookie
+                .zip(cookie)
+                .is_some_and(|(stored, incoming)| stored.contradicts(incoming))
+        });
+        (key.may_match_reversed() && same_socket).then_some(reversed)
     }
 
-    /// Opens a flow on first byte when the open event was missed or reordered.
+    /// [`Self::active_key`], or `key` when no active flow is an event's on it.
+    fn resolve_active_key(&self, key: FlowKey, cookie: Option<SocketCookie>) -> FlowKey {
+        self.active_key(key, cookie).unwrap_or(key)
+    }
+
+    /// Opens a flow on first byte when the open event was missed or reordered, or, under the
+    /// owner it had, when the flow was evicted.
     fn ensure_active_flow(&self, key: FlowKey) -> FlowKey {
-        // Fast path: resolve orientation and presence under one lock acquisition.
-        // `resolve_active_key` followed by a second `contains_key` paid two.
-        let resolved = {
-            let active = self.active.lock();
-            if active.contains_key(&key) {
-                return key;
-            }
-            let reversed = key.reverse();
-            if active.contains_key(&reversed) {
-                return reversed;
-            }
-            key
-        };
+        if let Some(active) = self.active_key(key, None) {
+            return active;
+        }
+        let evicted = self.evicted_owners.lock().remove(&key);
+        if let Some(owner) = evicted {
+            self.track(key, owner, 0);
+            return key;
+        }
         self.inferred_opens.fetch_add(1, Ordering::Relaxed);
         // An inferred open has no cookie: absent is the only honest value here, and it also
         // guarantees this path can never look like a socket change.
         self.on_opened(
-            resolved,
+            key,
             &FlowMeta {
                 owner: Owner::Unknown(UnknownCause::NoSource),
                 open_ts: 0,
                 cookie: None,
             },
         );
-        self.resolve_active_key(key)
+        key
     }
 
     /// The flow's connection is no longer established. It stays tracked, and what it
     /// still carries is added to it, until it closes.
     fn on_finishing(&self, key: FlowKey) {
-        let resolved_key = self.resolve_active_key(key);
+        let resolved_key = self.resolve_active_key(key, None);
         if let Some(flow) = self.active.lock().get_mut(&resolved_key) {
             flow.finishing = true;
         }
     }
 
     pub(super) fn on_closed(&self, key: FlowKey, meta: &FlowMeta) {
-        let resolved_key = self.resolve_active_key(key);
+        let resolved_key = self.resolve_active_key(key, meta.cookie);
         let Some(flow) = self.active.lock().remove(&resolved_key) else {
+            self.evicted_owners.lock().remove(&key);
             return;
         };
         let flow = self.take_closing_owner(flow, &resolved_key, meta);

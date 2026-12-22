@@ -3,7 +3,7 @@ use super::supervisor::{Next, Observation, Schedule};
 use super::worker::{Chunker, Worker};
 use super::*;
 use netmetrics_core::{
-    ByteDelta, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent,
+    ByteDelta, ClosedUdpSocket, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent,
     DnsQueryObservation, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol,
     UnknownCause, unix_now_ms,
 };
@@ -963,6 +963,18 @@ fn opened(key: netmetrics_core::FlowKey, timestamp: u64) -> BackendEvent {
     opened_keyed(key, timestamp, 0)
 }
 
+/// [`opened`], by `pid`, or by no process an event names for a PID of zero.
+fn opened_by(key: FlowKey, pid: u32, timestamp: u64) -> BackendEvent {
+    BackendEvent::Opened {
+        key,
+        pid,
+        unknown: None,
+        cookie: None,
+        timestamp,
+        start_key: 0,
+    }
+}
+
 /// [`opened`], for the socket with this Windows creation-time cookie.
 fn opened_by_socket(key: FlowKey, cookie: u64, timestamp: u64) -> BackendEvent {
     BackendEvent::Opened {
@@ -1020,7 +1032,7 @@ fn opened_in(events: &[FlowEvent]) -> Vec<FlowEvent> {
         .collect()
 }
 
-/// The TCP flows held to wait for their key, and those of them settled, released at the
+/// The flows held to wait for their key, and those of them settled, released at the
 /// limit and ended otherwise.
 fn waits(counted: &netmetrics_core::AttributionStats) -> (u64, u64, u64, u64) {
     (
@@ -1233,6 +1245,61 @@ fn reversed_bytes_wait_for_their_interval_and_flush_before_the_close() {
             FlowEvent::Closed(key, meta(42, 1)),
         ]
     );
+}
+
+/// Two processes search for devices over SSDP, and a third listens for them. Windows
+/// delivers each datagram to the listener as a receive whose key is the reverse of the
+/// sender's: what it received is counted on flows of its own, not on the senders', whichever
+/// of the two is delivered first.
+#[test]
+fn a_multicast_datagram_is_received_by_its_listener_and_not_by_its_sender() {
+    const LISTENER: u32 = 7;
+    let search = |port| FlowKey {
+        protocol: Protocol::Udp,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)),
+        remote_port: 1_900,
+        ..test_key(false, port)
+    };
+    let senders = [(42, search(50_020)), (43, search(50_021))];
+    for receive_first in [false, true] {
+        let mut steps = Vec::new();
+        for (pid, key) in senders {
+            for at in 1..=4 {
+                let sent = Event(at, traffic(key, pid, 170, 0, at));
+                let received = Event(at, traffic(key.reverse(), LISTENER, 0, 170, at));
+                steps.extend(if receive_first {
+                    [received, sent]
+                } else {
+                    [sent, received]
+                });
+            }
+        }
+        steps.push(Stop);
+        let events = trace(steps);
+        for (pid, key) in senders {
+            for (flow, owner, moved) in [
+                (key, pid, delta(680, 0)),
+                (key.reverse(), LISTENER, delta(0, 680)),
+            ] {
+                assert_eq!(
+                    opened_in(&events)
+                        .into_iter()
+                        .filter(|event| matches!(event, FlowEvent::Opened(at, _) if *at == flow))
+                        .collect::<Vec<_>>(),
+                    [FlowEvent::Opened(flow, meta(owner, 1))]
+                );
+                let mut total = ByteDelta::default();
+                for event in &events {
+                    if let FlowEvent::Bytes(at, bytes) = event
+                        && *at == flow
+                    {
+                        total.saturating_add_assign(*bytes);
+                    }
+                }
+                assert_eq!(total, moved, "{flow:?}, receive first: {receive_first}");
+            }
+        }
+    }
 }
 
 /// The Windows sequence: ETW opens the flow with no identity, the owner-module poller
@@ -2540,17 +2607,7 @@ fn a_flow_the_kernel_opened_is_named_for_the_user_process_that_follows() {
     let key = test_key(false, 50_055);
     let user = quick("/bin/user", 900);
     let events = trace(vec![
-        Event(
-            1_000,
-            BackendEvent::Opened {
-                key,
-                pid: 4,
-                unknown: None,
-                cookie: None,
-                timestamp: 1_000,
-                start_key: 0,
-            },
-        ),
+        Event(1_000, opened_by(key, 4, 1_000)),
         Event(1_001, traffic(key, 42, 1, 0, 1_001)),
         Event(1_002, started(42, user.clone())),
     ]);
@@ -2937,33 +2994,19 @@ fn a_settled_flow_is_named_by_a_start_key_learned_after_it_was_released() {
     );
 }
 
-/// A flow whose own events named no process is not held, and takes the process TCPIP names
-/// for it afterwards, unless that was logged before the flow opened: then it is an earlier
+/// A flow whose own events named no process is not held while no start keys are given, and
+/// takes the process TCPIP names for it afterwards, unless that was logged before the flow opened: then it is an earlier
 /// socket's on the same addresses.
 #[test]
 fn an_unowned_flow_takes_the_owner_named_for_it_later() {
     let key = test_key(false, 51_039);
     let stale = test_key(false, 51_040);
-    let unowned = |key, timestamp| BackendEvent::Opened {
-        key,
-        pid: 0,
-        unknown: None,
-        cookie: None,
-        timestamp,
-        start_key: 0,
-    };
-    let keyed_event = |key, timestamp| BackendEvent::OwnerKeyed {
-        key,
-        pid: 42,
-        start_key: 7,
-        timestamp,
-    };
     let events = trace_held(vec![
         Event(0, started(42, keyed(1_000, 7))),
         Event(1, unowned(key, 1_500)),
         Event(2, unowned(stale, 3_000)),
-        Event(3, keyed_event(key, 1_500)),
-        Event(4, keyed_event(stale, 1_000)),
+        Event(3, opener_named(key, 42, 1_500)),
+        Event(4, opener_named(stale, 42, 1_000)),
     ]);
     assert_eq!(
         events[1..],
@@ -2974,6 +3017,342 @@ fn an_unowned_flow_takes_the_owner_named_for_it_later() {
         ],
         "{events:#?}"
     );
+}
+
+/// A flow its events named no process for: a TCP open, or a UDP datagram.
+fn unowned(key: FlowKey, timestamp: u64) -> BackendEvent {
+    match key.protocol {
+        Protocol::Tcp => opened_by(key, 0, timestamp),
+        Protocol::Udp => traffic(key, 0, 10, 0, timestamp),
+    }
+}
+
+/// `pid`'s process with key 7 opened `key`'s TCP flow, or bound its UDP socket.
+fn opener_named(key: FlowKey, pid: u32, timestamp: u64) -> BackendEvent {
+    match key.protocol {
+        Protocol::Tcp => BackendEvent::OwnerKeyed {
+            key,
+            pid,
+            start_key: 7,
+            timestamp,
+        },
+        Protocol::Udp => BackendEvent::UdpBound {
+            local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            local_port: key.local_port,
+            pid,
+            start_key: 7,
+            timestamp,
+        },
+    }
+}
+
+/// While TCPIP gives start keys, a flow whose events named no process is held until TCPIP
+/// names the one that opened it, even once it closed: published before then, a short flow
+/// would stay no one's. The hold's limit releases it without an owner, and a name that
+/// comes after that still renames it while it is open.
+#[test]
+fn a_flow_no_event_names_is_held_until_its_opener_is_named() {
+    let tcp = test_key(false, 51_070);
+    let udp = FlowKey {
+        protocol: Protocol::Udp,
+        ..tcp
+    };
+    let keys = |expected| Event(0, BackendEvent::StartKeys { expected });
+    let opener = || Event(1, started(42, keyed(1_000, 7)));
+    for key in [tcp, udp] {
+        let named = || FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500));
+        let no_one = || FlowEvent::Opened(key, meta(0, 1_500));
+
+        let (events, counted) = trace_held_counted(vec![
+            keys(true),
+            opener(),
+            Event(2, unowned(key, 1_500)),
+            Event(3, reached(1_600)),
+            Event(4, closed(key, 0, 1_510)),
+            Event(5, opener_named(key, 42, 1_495)),
+        ]);
+        assert_eq!(opened_in(&events), [named()], "{key:?}");
+        assert!(
+            matches!(events.last(), Some(FlowEvent::Closed(closed, _)) if *closed == key),
+            "{events:#?}"
+        );
+        assert_eq!(waits(&counted), (1, 1, 0, 0), "{key:?}");
+
+        // Named before its process is known, it waits for that process's start.
+        let events = trace_held(vec![
+            keys(true),
+            Event(2, unowned(key, 1_500)),
+            Event(3, opener_named(key, 42, 1_495)),
+            Event(4, started(42, keyed(1_000, 7))),
+        ]);
+        assert_eq!(opened_in(&events), [named()], "{key:?}");
+
+        // Named only after the limit.
+        let (events, counted) = trace_held_counted(vec![
+            keys(true),
+            opener(),
+            Event(2, unowned(key, 1_500)),
+            Timer(310),
+            Event(311, opener_named(key, 42, 1_495)),
+        ]);
+        assert_eq!(opened_in(&events), [no_one(), named()], "{key:?}");
+        assert_eq!(waits(&counted), (1, 0, 1, 0), "{key:?}");
+        assert_eq!(counted.holds_corrected_late, 1, "{key:?}");
+
+        // Keys are given no longer: nothing is left to wait for.
+        let events = trace_held(vec![keys(true), Event(2, unowned(key, 1_500)), keys(false)]);
+        assert_eq!(opened_in(&events), [no_one()], "{key:?}");
+    }
+}
+
+/// A flow no event named a process for is not given one that opened an earlier socket on its
+/// addresses, that bound its port too long before or after the flow opened, or that bound
+/// another port; nor one of the processes that share its port, for which it is not held.
+#[test]
+fn a_flow_no_event_names_is_not_given_another_sockets_process() {
+    let tcp = test_key(false, 51_071);
+    let udp = FlowKey {
+        protocol: Protocol::Udp,
+        ..tcp
+    };
+    let elsewhere = FlowKey {
+        local_port: 51_072,
+        ..udp
+    };
+    for (key, other) in [
+        (tcp, opener_named(tcp, 42, 1_499)),
+        (udp, opener_named(udp, 42, 2_449)),
+        (udp, opener_named(udp, 42, 2_551)),
+        (udp, opener_named(elsewhere, 42, 2_500)),
+    ] {
+        for held in [true, false] {
+            let mut steps = vec![
+                Event(0, BackendEvent::StartKeys { expected: true }),
+                Event(1, started(42, keyed(1_000, 7))),
+                Event(2, unowned(key, 2_500)),
+                Event(if held { 3 } else { 311 }, other.clone()),
+                Timer(320),
+            ];
+            if !held {
+                steps.insert(3, Timer(310));
+            }
+            assert_eq!(
+                opened_in(&trace_held(steps)),
+                [FlowEvent::Opened(key, meta(0, 2_500))],
+                "held: {held}, {other:?}"
+            );
+        }
+    }
+
+    let shared = UnknownCause::SharedPort;
+    let events = trace_held(vec![
+        Event(0, BackendEvent::StartKeys { expected: true }),
+        Event(1, started(42, keyed(1_000, 7))),
+        Event(
+            2,
+            BackendEvent::Bytes {
+                key: udp,
+                pid: 0,
+                unknown: Some(shared),
+                delta: delta(10, 0),
+                timestamp: 2_500,
+                cookie: None,
+                start_key: 0,
+            },
+        ),
+        Event(3, opener_named(udp, 42, 2_495)),
+    ]);
+    assert_eq!(
+        opened_in(&events),
+        [FlowEvent::Opened(
+            udp,
+            FlowMeta {
+                owner: Owner::Unknown(shared),
+                ..meta(0, 2_500)
+            }
+        )],
+    );
+}
+
+/// A held flow that a later event of its own names is its process's from then on: UDP is
+/// settled by the progress, and TCP waits on for its key.
+#[test]
+fn a_held_flow_its_later_events_name_waits_as_its_process_s_flows_do() {
+    let tcp = test_key(false, 51_073);
+    let udp = FlowKey {
+        protocol: Protocol::Udp,
+        ..tcp
+    };
+    let process = || named(42, keyed(1_000, 7), 1_500);
+    let begun = |key| {
+        vec![
+            Event(0, BackendEvent::StartKeys { expected: true }),
+            Event(1, started(42, keyed(1_000, 7))),
+            Event(2, unowned(key, 1_500)),
+        ]
+    };
+
+    // The progress is there already, or comes later.
+    for (before, after) in [(1_600, 1_600), (1_400, 1_600)] {
+        let mut steps = begun(udp);
+        steps.extend([
+            Event(3, reached(before)),
+            Event(4, traffic(udp, 42, 5, 0, 1_520)),
+            Event(5, reached(after)),
+        ]);
+        let (events, counted) = trace_held_counted(steps);
+        assert_eq!(opened_in(&events), [FlowEvent::Opened(udp, process())]);
+        assert_eq!(waits(&counted), (1, 0, 0, 1));
+        assert_eq!(counted.holds_settled, 1);
+    }
+
+    // Its start settles it, as it would any flow of its PID.
+    let events = trace_held(vec![
+        Event(0, BackendEvent::StartKeys { expected: true }),
+        Event(2, unowned(udp, 1_500)),
+        Event(3, traffic(udp, 42, 5, 0, 1_520)),
+        Event(4, started(42, keyed(1_490, 7))),
+    ]);
+    assert_eq!(
+        opened_in(&events),
+        [FlowEvent::Opened(udp, named(42, keyed(1_490, 7), 1_500))]
+    );
+
+    // A close that names the process leaves the flow to its key.
+    for key_comes in [true, false] {
+        let mut steps = begun(tcp);
+        steps.extend([Event(3, reached(1_600)), Event(4, closed(tcp, 42, 1_520))]);
+        if key_comes {
+            steps.push(Event(5, opener_named(tcp, 42, 1_501)));
+        }
+        let (events, counted) = trace_held_counted(steps);
+        assert_eq!(opened_in(&events).len(), usize::from(key_comes));
+        assert_eq!(counted.holds_settled, u64::from(key_comes));
+    }
+}
+
+/// On Windows the System process sends for others, so its flow is held too, and named for
+/// the user process TCPIP names. When TCPIP names the System process itself, nothing is left
+/// to wait for.
+#[cfg(windows)]
+#[test]
+fn a_flow_of_the_system_process_is_held_until_tcpip_says_whose_it_is() {
+    let tcp = test_key(false, 51_074);
+    let udp = FlowKey {
+        protocol: Protocol::Udp,
+        ..tcp
+    };
+    for (key, by_system) in [
+        (tcp, opened_by(tcp, 4, 1_500)),
+        (udp, traffic(udp, 4, 1, 0, 1_500)),
+    ] {
+        for (opener, owner) in [
+            (42, named(42, keyed(1_000, 7), 1_500).owner),
+            (4, Owner::Kernel),
+        ] {
+            let (events, counted) = trace_held_counted(vec![
+                Event(0, BackendEvent::StartKeys { expected: true }),
+                Event(1, started(42, keyed(1_000, 7))),
+                Event(2, by_system.clone()),
+                Event(3, traffic(key, 4, 1, 0, 1_505)),
+                Event(4, opener_named(key, opener, 1_495)),
+            ]);
+            let meta = FlowMeta {
+                owner,
+                ..meta(0, 1_500)
+            };
+            assert_eq!(opened_in(&events), [FlowEvent::Opened(key, meta)]);
+            assert_eq!(waits(&counted), (1, 1, 0, 0));
+        }
+    }
+}
+
+/// `pid`'s UDP socket on every IPv4 address closed, the last it had on `local_port`.
+fn socket_closed(local_port: u16, pid: u32, closed_at: u64) -> BackendEvent {
+    BackendEvent::UdpClosed(ClosedUdpSocket {
+        local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        local_port,
+        pid,
+        start_key: 0,
+        closed_at,
+    })
+}
+
+/// The flows of a UDP socket that closed close two seconds after the collector heard of it,
+/// once: its last datagrams come from another session, up to a second later, and are counted
+/// first. That time runs only as far as the collector has applied what was queued. A flow
+/// the process's next socket has used since stays open.
+#[test]
+fn a_closed_udp_sockets_flows_close_once_its_last_datagrams_are_counted() {
+    let udp = |remote_port| FlowKey {
+        protocol: Protocol::Udp,
+        remote_port,
+        ..test_key(false, 51_080)
+    };
+    let (ended, used_again) = (udp(53), udp(54));
+    let steps = |last: Step| {
+        vec![
+            Event(0, traffic(ended, 42, 10, 0, 1_000)),
+            Event(0, traffic(used_again, 42, 10, 0, 1_000)),
+            Event(100, socket_closed(51_080, 42, 1_100)),
+            Event(1_100, traffic(ended, 42, 0, 20, 1_090)),
+            Event(1_200, traffic(used_again, 42, 5, 0, 1_151)),
+            last,
+        ]
+    };
+    let endings = |events: &[FlowEvent]| {
+        events
+            .iter()
+            .filter(|event| matches!(event, FlowEvent::Closed(..)))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(endings(&trace(steps(Timer(2_099)))), []);
+    assert_eq!(endings(&trace(steps(Behind(9_000, 2_099)))), []);
+
+    let events = trace(steps(Timer(2_100)));
+    let closed = [FlowEvent::Closed(ended, meta(42, 1_000))];
+    assert_eq!(endings(&events), closed);
+    assert_eq!(opened_in(&events).len(), 2, "neither opened again");
+    assert_eq!(events.last(), Some(&closed[0]), "after its last bytes");
+    let moved = events.iter().fold(delta(0, 0), |mut moved, event| {
+        if let FlowEvent::Bytes(key, bytes) = event
+            && *key == ended
+        {
+            moved.saturating_add_assign(*bytes);
+        }
+        moved
+    });
+    assert_eq!(moved, delta(10, 20));
+
+    let mut again = steps(Timer(2_100));
+    again.push(Timer(9_000));
+    assert_eq!(endings(&trace(again)), closed, "once");
+}
+
+/// More sockets close at once than are waited for: those heard of first close their flows
+/// early, and the rest wait their time.
+#[test]
+fn a_crowd_of_closed_udp_sockets_closes_the_earliest_early() {
+    let udp = |port| FlowKey {
+        protocol: Protocol::Udp,
+        ..test_key(false, port)
+    };
+    let ports = 10_000..14_098;
+    let mut steps: Vec<Step> = ports
+        .clone()
+        .map(|port| Event(0, traffic(udp(port), 42, 10, 0, 1_000)))
+        .collect();
+    steps.extend(ports.map(|port| Event(1, socket_closed(port, 42, 1_100))));
+    steps.push(Timer(2));
+    let closed: Vec<_> = trace(steps)
+        .into_iter()
+        .filter_map(|event| match event {
+            FlowEvent::Closed(key, _) => Some(key.local_port),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(closed, [10_000, 10_001]);
 }
 
 /// A held flow takes its start key whatever TCPIP's clock says against the kernel
@@ -3795,20 +4174,13 @@ fn a_flow_released_when_the_hold_runs_out_is_renamed_by_a_later_start() {
     assert_eq!(counted.max_hold_ms, 300);
 }
 
-/// No owner to wait for: a flow of the kernel, or of no PID, is published at once.
+/// Without start keys given, nothing would name a flow of the kernel, or of no PID, while it
+/// is held: it is published at once.
 #[test]
 fn a_flow_with_no_process_to_wait_for_is_not_held() {
     let key = test_key(false, 51_004);
-    let unowned = BackendEvent::Opened {
-        key,
-        pid: 0,
-        unknown: None,
-        cookie: None,
-        timestamp: 1_500,
-        start_key: 0,
-    };
     assert_eq!(
-        trace_held(vec![Event(0, unowned)]),
+        trace_held(vec![Event(0, unowned(key, 1_500))]),
         [FlowEvent::Opened(key, meta(0, 1_500))]
     );
 }
@@ -3817,16 +4189,8 @@ fn a_flow_with_no_process_to_wait_for_is_not_held() {
 #[test]
 fn a_kernel_flow_is_not_held() {
     let key = test_key(false, 51_005);
-    let kernel = BackendEvent::Opened {
-        key,
-        pid: 4,
-        unknown: None,
-        cookie: None,
-        timestamp: 1_500,
-        start_key: 0,
-    };
     assert_eq!(
-        trace_held(vec![Event(0, kernel)]),
+        trace_held(vec![Event(0, opened_by(key, 4, 1_500))]),
         [FlowEvent::Opened(
             key,
             FlowMeta {

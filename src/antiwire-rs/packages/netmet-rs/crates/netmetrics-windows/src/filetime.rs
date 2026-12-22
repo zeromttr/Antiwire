@@ -2,19 +2,29 @@
 
 use ferrisetw::EventRecord;
 use ferrisetw::parser::Parser;
-use netmetrics_core::unix_now_ms;
-use netmetrics_core::{ATTRIBUTION, AttributionCounters, PROCESS_CLOCK_SKEW_MS};
+use netmetrics_core::{
+    ATTRIBUTION, AttributionCounters, ClockLagGauge, PROCESS_CLOCK_SKEW_MS, unix_now_ms,
+};
 use netmetrics_sys::endpoint_owner::ClockSample;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The Unix epoch as a `FILETIME` tick count.
 pub(crate) const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
+/// The `FILETIME` ticks in a millisecond.
+const TICKS_PER_MS: i64 = 10_000;
+/// [`PROCESS_CLOCK_SKEW_MS`] in `FILETIME` ticks: how far an ETW event's time and a time
+/// the system clock gave may disagree.
+pub(crate) const CLOCK_SKEW: i64 = PROCESS_CLOCK_SKEW_MS.cast_signed() * TICKS_PER_MS;
+/// The most an event's time is believed to lead the system clock, in milliseconds: a day,
+/// more than the time zone a hardware clock can be off by at boot, when it is set back once
+/// the network answers.
+const MAX_LEAD_MS: u64 = 24 * 60 * 60 * 1_000;
 
 /// Unix milliseconds for a `FILETIME`, or `None` when it is before 1970.
 pub(crate) fn filetime_to_unix_ms(filetime: u64) -> Option<u64> {
     filetime
         .checked_sub(FILETIME_UNIX_EPOCH)
-        .map(|interval| interval / 10_000)
+        .map(|interval| interval / TICKS_PER_MS.cast_unsigned())
 }
 
 /// The `FILETIME` an ETW event carries in `field`, whichever integer type its schema gives
@@ -50,12 +60,33 @@ pub(crate) fn filetime_now() -> i64 {
     i64::try_from(u128::from(FILETIME_UNIX_EPOCH).saturating_add(unix_ticks)).unwrap_or(i64::MAX)
 }
 
+/// The time `filetime` of an ETW event decoded now, on the system clock, which socket
+/// tables and lookups go by. Each session stamps its events from a reference taken when it
+/// started, so once the system clock is set back, or drifts, they run ahead of it: `clock`
+/// measures by how much, this event's time included. A lead of up to
+/// [`PROCESS_CLOCK_SKEW_MS`], which every reader allows for, is left in.
+///
+/// Only for looking owners up. A flow keeps the time its event carries, which is compared
+/// with those of other events.
+pub(crate) fn on_system_clock(filetime: i64, clock: &ClockLagGauge) -> i64 {
+    let now = unix_now_ms();
+    if let Some(event) = u64::try_from(filetime).ok().and_then(filetime_to_unix_ms)
+        && event.saturating_sub(now) <= MAX_LEAD_MS
+    {
+        clock.observe(event, now);
+    }
+    let ahead = clock.ahead_ms();
+    if ahead <= PROCESS_CLOCK_SKEW_MS {
+        return filetime;
+    }
+    filetime.saturating_sub(ahead.cast_signed().saturating_mul(TICKS_PER_MS))
+}
+
 /// The `Instant` that the `FILETIME` `filetime` names, on the clock endpoint owners are
-/// looked up by, mapped through a [`ClockSample`] of the Unix time. Each ETW session
-/// stamps its events from a reference of its own, so a session's fresh events can be
-/// stamped up to [`PROCESS_CLOCK_SKEW_MS`] after now: they are taken for now. `None`,
-/// counted as a clock drop, for a time before 1970, after now by more than that (the clock
-/// was set back), or past what a `Duration` holds.
+/// looked up by, mapped through a [`ClockSample`] of the Unix time. A session's fresh events
+/// can be stamped up to [`PROCESS_CLOCK_SKEW_MS`] after now ([`on_system_clock`]): they are
+/// taken for now. `None`, counted as a clock drop, for a time before 1970, after now by more
+/// than that, or past what a `Duration` holds.
 pub(crate) fn filetime_instant(filetime: i64) -> Option<Instant> {
     let skew = Duration::from_millis(PROCESS_CLOCK_SKEW_MS);
     let mapped = u64::try_from(filetime)
@@ -102,6 +133,32 @@ mod tests {
         assert!(ahead >= before && ahead <= Instant::now(), "{ahead:?}");
         assert_eq!(filetime_instant(filetime_now() + 20_000_000), None);
         assert_eq!(filetime_instant(i64::MAX), None);
+    }
+
+    /// The system clock was set back an hour after the session started: its events name
+    /// instants again, in their order, and as far apart as they were. A lead every reader
+    /// allows for is left in, and a time no clock gives neither moves nor moves others.
+    #[test]
+    fn events_of_a_session_running_ahead_are_moved_back_to_the_system_clock() {
+        const HOUR: i64 = 60 * 60 * 1_000 * TICKS_PER_MS;
+        let ms_ago = |filetime: i64| (filetime_now() - filetime) / TICKS_PER_MS;
+        let clock = ClockLagGauge::new(60_000);
+        clock.reset(unix_now_ms());
+
+        let slightly = filetime_now() + CLOCK_SKEW / 2;
+        assert_eq!(on_system_clock(slightly, &clock), slightly);
+        assert_eq!(on_system_clock(i64::MAX, &clock), i64::MAX);
+
+        let latest = on_system_clock(filetime_now() + HOUR, &clock);
+        assert!(ms_ago(latest).abs() < 1_000, "{}", ms_ago(latest));
+        assert!(filetime_instant(latest).is_some());
+        let earlier = on_system_clock(filetime_now() + HOUR - 5 * CLOCK_SKEW, &clock);
+        assert!(
+            (4_000..6_000).contains(&ms_ago(earlier)),
+            "{}",
+            ms_ago(earlier)
+        );
+        assert_eq!(filetime_instant(on_system_clock(i64::MAX, &clock)), None);
     }
 
     #[test]

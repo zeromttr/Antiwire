@@ -870,7 +870,7 @@ fn udp_binds_name_their_sockets_until_closed_by_endpoint() {
     owners.start_reading();
     bind(PID, SEQUENCE, ENDPOINT, ago(4_000));
     bind(PID + 1, SEQUENCE + 1, ENDPOINT + 1, ago(2_000));
-    owners.udp_closed(bound, ENDPOINT, ago(3_000));
+    owners.udp_closed(bound, ENDPOINT, ago(3_000), &sink);
     assert_eq!(
         owners.udp_owner_at(local, ago(3_500)),
         Some((PID, SEQUENCE))
@@ -911,7 +911,7 @@ fn a_reused_endpoint_object_names_each_socket_in_turn() {
     // Bind A, close A, rebind on the same port with the same object.
     let rebound: SocketAddr = "192.0.2.1:55011".parse().unwrap();
     bind(rebound, PID, SEQUENCE, 4_000);
-    owners.udp_closed(rebound, ENDPOINT, ago(3_000));
+    owners.udp_closed(rebound, ENDPOINT, ago(3_000), &sink);
     bind(rebound, PID + 1, SEQUENCE + 1, 2_000);
     assert_eq!(at(rebound, 3_500), Some((PID, SEQUENCE)));
     assert_eq!(at(rebound, 2_500), None);
@@ -921,13 +921,13 @@ fn a_reused_endpoint_object_names_each_socket_in_turn() {
     let reordered: SocketAddr = "192.0.2.1:55012".parse().unwrap();
     bind(reordered, PID, SEQUENCE, 4_000);
     bind(reordered, PID, SEQUENCE, 2_000);
-    owners.udp_closed(reordered, ENDPOINT, ago(3_000));
+    owners.udp_closed(reordered, ENDPOINT, ago(3_000), &sink);
     assert_eq!(at(reordered, 2_500), None);
     assert_eq!(at(reordered, 1_000), Some((PID, SEQUENCE)));
 
     // A close delivered before its bind.
     let early: SocketAddr = "192.0.2.1:55013".parse().unwrap();
-    owners.udp_closed(early, ENDPOINT, ago(3_000));
+    owners.udp_closed(early, ENDPOINT, ago(3_000), &sink);
     bind(early, PID, SEQUENCE, 4_000);
     assert_eq!(at(early, 1_000), None);
 
@@ -959,6 +959,78 @@ fn a_reused_endpoint_object_names_each_socket_in_turn() {
         .collect();
     assert_eq!(told.len(), 7, "{told:?}");
     assert_eq!(told[0], (55_011, PID, SEQUENCE));
+}
+
+/// The close of the last UDP socket a process had on an endpoint is told to the collector,
+/// with the process that bound it, while TCPIP is read.
+#[test]
+fn a_closed_udp_socket_is_told_with_its_process() {
+    let _turn = publishing_turn();
+    let feed = unverified_feed();
+    let (sink, receiver) = EventSink::channel(16);
+    let bound: SocketAddr = "192.0.2.1:55025".parse().unwrap();
+    let closed_at = ago(1_000);
+    let told = || {
+        receiver
+            .try_iter()
+            .filter(|event| matches!(event, BackendEvent::UdpClosed(_)))
+            .collect::<Vec<_>>()
+    };
+    feed.owners.udp_closed(bound, ENDPOINT, closed_at, &sink);
+    assert_eq!(told(), [], "not read yet");
+
+    feed.owners.start_reading();
+    bind_udp(&feed, bound, 2_000, &sink);
+    feed.owners.udp_closed(bound, ENDPOINT, closed_at, &sink);
+    feed.owners.udp_closed(bound, ENDPOINT, ago(500), &sink);
+    assert_eq!(
+        told(),
+        [BackendEvent::UdpClosed(ClosedUdpSocket {
+            local_addr: bound.ip(),
+            local_port: bound.port(),
+            pid: PID,
+            start_key: SEQUENCE,
+            closed_at: timestamp_unix_ms(closed_at),
+        })],
+        "told once"
+    );
+    feed.owners.stop_reading();
+}
+
+/// The system clock was set back an hour after the session started, so every event it logs
+/// is stamped an hour ahead. Its binds and closes are still recorded, each when it happened,
+/// and none makes TCPIP forget the others.
+#[test]
+fn binds_stamped_ahead_of_the_system_clock_are_recorded() {
+    let _turn = publishing_turn();
+    let feed = unverified_feed();
+    let owners = &feed.owners;
+    let (sink, _receiver) = EventSink::channel(16);
+    owners.start_reading();
+    let ahead = |ms: i64| ago(ms - 60 * 60 * 1_000);
+    let first: SocketAddr = "192.0.2.1:55023".parse().unwrap();
+    let second: SocketAddr = "192.0.2.1:55024".parse().unwrap();
+    // One of the session's events comes at once, which tells how far ahead it runs.
+    owners.udp_closed(second, ENDPOINT + 1, ahead(0), &sink);
+    for (local, ms) in [(first, 5_000), (second, 4_000)] {
+        let bound = owner(SocketAction::UdpBound { local }, PID, SEQUENCE);
+        feed.feed(
+            &SocketOwner {
+                endpoint: ENDPOINT,
+                ..bound
+            },
+            ahead(ms),
+            &sink,
+        );
+    }
+    owners.udp_closed(first, ENDPOINT, ahead(2_000), &sink);
+    let at = |local, ms| owners.udp_owner_at(endpoint_of(local), ago(ms));
+    let named = Some((PID, SEQUENCE));
+    assert_eq!(
+        [at(first, 6_000), at(first, 3_000), at(first, 1_000)],
+        [None, named, None]
+    );
+    assert_eq!([at(second, 4_500), at(second, 1_000)], [None, named]);
 }
 
 /// `ago` milliseconds before now, as a `FILETIME`.
@@ -1221,7 +1293,7 @@ fn a_close_without_a_usable_time_cannot_leave_an_old_owner_for_the_marker() {
         looked_up(bound, 10, Duration::ZERO),
         EndpointOwner::Resolved(PID)
     );
-    feed.owners.udp_closed(bound, ENDPOINT, 0);
+    feed.owners.udp_closed(bound, ENDPOINT, 0, &sink);
     assert_eq!(looked_up(bound, 10, Duration::ZERO), EndpointOwner::Behind);
     feed.owners.stop_reading();
 }
@@ -1251,21 +1323,23 @@ fn quiet_owner_polls_resume_on_activity_loss_retry_and_health_transitions() {
         )
     };
     let both = Some((true, true));
+    let neither = Some((false, false));
     assert_eq!(tick(0, false, false), both);
+    assert_eq!(tick(500, false, false), None, "between checks");
     assert_eq!(tick(1000, false, false), both, "unverified");
     owners.verified.store(true, Ordering::Release);
     assert_eq!(tick(1100, false, false), both, "recovery");
-    assert_eq!(tick(2100, false, false), None);
+    assert_eq!(tick(2100, false, false), neither);
     owners.mark_active(Protocol::Udp);
     assert_eq!(tick(2200, false, false), None);
     assert_eq!(tick(3100, false, false), Some((false, true)));
     owners.mark_active(Protocol::Tcp);
     assert_eq!(tick(4100, false, false), Some((true, false)));
-    assert_eq!(tick(5100, false, false), None);
+    assert_eq!(tick(5100, false, false), neither);
     assert_eq!(tick(5200, true, false), both, "loss");
     assert_eq!(tick(6200, false, true), both, "failed poll");
     for t in 7..11 {
-        assert_eq!(tick(t * 1000 + 200, false, false), None);
+        assert_eq!(tick(t * 1000 + 200, false, false), neither);
     }
     assert_eq!(tick(11200, false, false), both, "quiet deadline");
     owners.verified.store(false, Ordering::Release);
@@ -1294,9 +1368,9 @@ fn quiet_socket_poll_cost() {
         for t in 0..600 {
             let at = started + Duration::from_secs(t);
             if let Some((tcp, udp)) = schedule.due(at, &owners, false, false, &poller) {
-                assert!(tcp && udp);
+                assert_eq!(tcp, udp);
                 poll(&mut poller, tcp, udp);
-                both += 1;
+                both += u64::from(tcp);
             }
         }
         println!(

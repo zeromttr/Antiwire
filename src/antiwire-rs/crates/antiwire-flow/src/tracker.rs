@@ -9,11 +9,12 @@ use antiwire_tuning::{
     FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, UNOWNED_FLOW_WRITE_DELAY,
 };
 use antiwire_tuning::{
-    FLOW_IDLE_TIMEOUT_MS, FLOW_PENDING_ATTRIBUTION_HARD_CAP, FLOW_PENDING_WRITE_HARD_CAP,
-    FLOW_WRITE_BATCH_SIZE, FLOW_WRITE_COALESCE_WINDOW,
+    FLOW_EVICTED_OWNERS_CAP, FLOW_IDLE_TIMEOUT_MS, FLOW_PENDING_ATTRIBUTION_HARD_CAP,
+    FLOW_PENDING_WRITE_HARD_CAP, FLOW_WRITE_BATCH_SIZE, FLOW_WRITE_COALESCE_WINDOW,
 };
 #[cfg(test)]
 use netmetrics_core::FlowEvent;
+use netmetrics_core::expiring_map::ExpiringMap;
 #[cfg(test)]
 use netmetrics_core::{ByteDelta, DegradeReason, FlowMeta, ProcessIdentity, Protocol};
 use netmetrics_core::{FlowKey, SocketCookie};
@@ -142,6 +143,18 @@ struct ActiveFlow {
     last_seen: OffsetDateTime,
 }
 
+/// What names a flow's owner: its process, the application that process is filed under, and
+/// its socket.
+#[derive(Debug)]
+struct FlowOwner {
+    pid: u32,
+    process_start_ts: Option<u64>,
+    app_id: i32,
+    app_path: String,
+    app_name: String,
+    cookie: Option<SocketCookie>,
+}
+
 /// When an active flow's name should be looked up again, and what the
 /// answer may then do to the name already written.
 ///
@@ -232,6 +245,11 @@ pub struct FlowTracker<S: FlowStore> {
     store: S,
     processor: Option<Arc<FlowProcessor>>,
     active: Mutex<HashMap<FlowKey, ActiveFlow>>,
+    /// The owners of the flows evicted while netmet still had them open, by when each was.
+    /// netmet names a flow's owner when it learns one, not again when the flow carries
+    /// bytes after being idle here, so an evicted flow could not be named again. Each is
+    /// kept until its flow is tracked again or closes; past the cap the oldest goes first.
+    evicted_owners: Mutex<ExpiringMap<FlowKey, FlowOwner, OffsetDateTime>>,
     /// Bytes of finished flows per application identity, so an application's
     /// running total survives its connections closing.
     closed_app_bytes: Mutex<HashMap<String, (u64, u64)>>,
@@ -258,8 +276,8 @@ pub struct FlowTracker<S: FlowStore> {
     watchdog: WatchdogTiming,
     /// Closed connections by the kind of owner they ended with.
     closed_owners: [AtomicU64; 5],
-    /// Flows opened on their first bytes, because no open was heard for them. Such a
-    /// flow has no owner until netmet names one.
+    /// Flows opened on their first bytes, because no open was heard for them, not counting
+    /// those evicted before. Such a flow has no owner until netmet names one.
     inferred_opens: AtomicU64,
     batch_size: usize,
     pending_cap: usize,
@@ -314,6 +332,7 @@ impl<S: FlowStore> FlowTracker<S> {
             store,
             processor,
             active: Mutex::new(HashMap::new()),
+            evicted_owners: Mutex::new(ExpiringMap::new(FLOW_EVICTED_OWNERS_CAP)),
             closed_app_bytes: Mutex::new(HashMap::new()),
             pending_attributions: Mutex::new(VecDeque::new()),
             pending: Mutex::new(Vec::new()),

@@ -589,7 +589,7 @@ impl<S: FlowStore> FlowTracker<S> {
             let Some(flow) = self.active.lock().remove(&key) else {
                 continue;
             };
-            self.finalize_and_queue_log(key, flow);
+            self.evict(key, flow);
         }
     }
 

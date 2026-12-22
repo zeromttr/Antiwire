@@ -47,6 +47,9 @@ pub const HOST_LABEL_CACHE_CAP: u64 = 65_536;
 pub const FLOW_EVENT_QUEUE_CAPACITY: usize = 8192;
 pub const FLOW_IDLE_TIMEOUT_MS: i64 = 30 * 60_000;
 pub const FLOW_ACTIVE_FLOWS_HARD_CAP: usize = 32_768;
+/// Flows evicted from tracking while the collector still has them open, whose owners are
+/// kept in case they carry bytes again. With the tracked ones, as many as it tracks.
+pub const FLOW_EVICTED_OWNERS_CAP: usize = 32_768;
 /// Cadence for persisting active-flow byte deltas to SQLite. This bounds how
 /// stale the records table's live byte counters can look, so it trades write
 /// rate for latency; 100 ms matches the write coalescing window below.

@@ -49,6 +49,26 @@ fn byte_events_merge_when_tuple_orientation_is_reversed() {
     assert!(table.get(&reversed).is_none());
 }
 
+/// A datagram sent to a group reaches the sockets that joined it, not its sender: neither
+/// what they receive nor their close is the sender's.
+#[test]
+fn events_for_the_reverse_of_a_flow_to_a_group_are_another_flows() {
+    let mut table = FlowTable::new(4);
+    let to_group = FlowKey {
+        protocol: Protocol::Udp,
+        remote_addr: IpAddr::V4(Ipv4Addr::new(239, 255, 255, 250)),
+        remote_port: 1_900,
+        ..key(1)
+    };
+    table.open(to_group, 42, |_| None, UnknownCause::NoSource, None, 10);
+    assert!(table.close(&to_group.reverse()).is_none());
+    let outcome = table.add_bytes(to_group.reverse(), 12);
+    assert!(outcome.inserted);
+    assert_eq!(outcome.key, to_group.reverse());
+    let sender = table.get(&to_group).expect("the sender's flow");
+    assert_eq!(sender.meta.owner.pid(), Some(42));
+}
+
 #[test]
 fn byte_events_for_the_reversed_tuple_keep_the_flow_from_eviction() {
     let mut table = FlowTable::new(2);

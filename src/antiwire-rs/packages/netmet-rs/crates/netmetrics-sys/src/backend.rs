@@ -1,7 +1,7 @@
 use crate::{EventSink, StopFlag};
 use netmetrics_core::{
-    ByteDelta, DegradeReason, DnsQueryObservation, FlowKey, ProcessIdentity, ProcessInfo, Protocol,
-    SocketCookie, UnknownCause, canonicalize_ip,
+    ByteDelta, ClosedUdpSocket, DegradeReason, DnsQueryObservation, FlowKey, ProcessIdentity,
+    ProcessInfo, Protocol, SocketCookie, UnknownCause, canonicalize_ip,
 };
 use std::error::Error;
 use std::fmt::{Display, Formatter};
@@ -63,7 +63,8 @@ pub enum BackendEvent {
     /// apart from the socket's own events (Windows TCPIP), which usually come first. A
     /// flow's first datagrams then carry no key: this gives it to the held UDP flows that
     /// process opened on the endpoint since the bind, as [`Self::OwnerKeyed`] does for one
-    /// flow. Enrichment only: it never creates a flow.
+    /// flow, and gives the process too to the flows opened there about when it was bound that
+    /// no event named one for. Enrichment only: it never creates a flow.
     UdpBound {
         /// Local address; unspecified covers every address that wildcard receives for.
         local_addr: IpAddr,
@@ -80,8 +81,8 @@ pub enum BackendEvent {
     /// keys on [`Self::Opened`] and [`Self::Bytes`]) gives them from now on: Windows TCPIP,
     /// while its self-test has passed. While it does, a new TCP flow without a key, of a PID
     /// the process table holds processes with keys of, waits for its key, or for the hold's
-    /// limit, rather than for the process events' progress. None is expected until one says
-    /// so.
+    /// limit, rather than for the process events' progress; so does a new flow whose events
+    /// named no process. None is expected until one says so.
     StartKeys {
         /// Whether keys are given.
         expected: bool,
@@ -142,6 +143,12 @@ pub enum BackendEvent {
         /// flows whose cookie contradicts this value.
         cookie: Option<SocketCookie>,
     },
+    /// A UDP socket closed, the last its process had bound to that endpoint, as the source
+    /// that names the sockets' processes says (Windows TCPIP). It is delivered apart from the
+    /// socket's datagrams, some of which may come after it, so the collector closes the
+    /// flows it had ([`FlowTable::close_udp_sockets`](netmetrics_core::FlowTable::close_udp_sockets))
+    /// a while later.
+    UdpClosed(ClosedUdpSocket),
     /// Incremental byte delta.
     Bytes {
         /// Flow key.
@@ -234,6 +241,7 @@ impl BackendEvent {
             Self::LocalEndpointClosed { local_addr, .. } | Self::UdpBound { local_addr, .. } => {
                 *local_addr = canonicalize_ip(*local_addr);
             }
+            Self::UdpClosed(socket) => socket.local_addr = canonicalize_ip(socket.local_addr),
             Self::ProcessStarted(_)
             | Self::StartKeys { .. }
             | Self::ProcessStopped { .. }

@@ -87,6 +87,17 @@ struct Claim {
     pid: u32,
     cookie: Option<u64>,
     start_key: u64,
+    /// Whether the claim is a bind whose own close the source reports: it then holds until
+    /// that close, whatever other sockets bind the endpoint meanwhile. Any other claim is
+    /// superseded by the endpoint's next one.
+    until_closed: bool,
+}
+
+impl Claim {
+    /// Whether the claim had not ended at `at`.
+    fn open_at(&self, at: Instant) -> bool {
+        self.ended_at.is_none_or(|ended_at| ended_at > at)
+    }
 }
 
 /// The owner a claim names: its PID and its process's start key.
@@ -118,13 +129,64 @@ impl Default for Owners {
     }
 }
 
-/// Inserts `claim` into `history` in time order, keeping the newest [`HISTORY`].
+/// Inserts `claim` into `history` in time order, keeping [`HISTORY`]: the newest, except
+/// that a bind that holds until its close goes only after those that ended, and after those
+/// whose process has a newer one, since the endpoint is still its process's too.
 fn insert_claim(history: &mut Vec<Claim>, claim: Claim) {
     let position = history.partition_point(|held| held.established_at <= claim.established_at);
     history.insert(position, claim);
     if history.len() > HISTORY {
-        history.remove(0);
+        let spare = |(at, held): (usize, &Claim)| {
+            !held.until_closed
+                || held.ended_at.is_some()
+                || history[at + 1..]
+                    .iter()
+                    .any(|newer| newer.ended_at.is_none() && newer.pid == held.pid)
+        };
+        let dropped = history.iter().enumerate().position(spare).unwrap_or(0);
+        history.remove(dropped);
     }
+}
+
+/// When the claim of `history` that held the endpoint at `at` was established, and its
+/// owner; with `peer`, among the claims of connections to it. That is the newest claim
+/// established by `at`, unless it had ended by then. Where claims hold until their own
+/// close, each that had not ended holds the endpoint, and none is its owner alone when
+/// their processes differ: the PID is then [`UNKNOWN_OWNER`].
+fn holder_at(
+    history: &[Claim],
+    peer: Option<LocalEndpoint>,
+    at: Instant,
+) -> Option<(Instant, ClaimOwner)> {
+    let by_then = &history[..history.partition_point(|claim| claim.established_at <= at)];
+    let newest = by_then
+        .iter()
+        .rev()
+        .find(|claim| peer.is_none() || claim.peer == peer)?;
+    if !newest.until_closed {
+        return newest
+            .open_at(at)
+            .then_some((newest.established_at, (newest.pid, newest.start_key)));
+    }
+    // One cookie names one live socket, so a newer bind with it proves this one closed.
+    let rebound = |index: usize, claim: &Claim| {
+        by_then[index + 1..]
+            .iter()
+            .any(|newer| newer.cookie == claim.cookie)
+    };
+    let mut holders = by_then
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|&(index, claim)| claim.until_closed && claim.open_at(at) && !rebound(index, claim))
+        .map(|(_, claim)| claim);
+    let holder = holders.next()?;
+    let owner = if holders.all(|other| other.pid == holder.pid) {
+        (holder.pid, holder.start_key)
+    } else {
+        (UNKNOWN_OWNER, 0)
+    };
+    Some((holder.established_at, owner))
 }
 
 /// The history of `key` in `entries`, made empty when it has none, after forgetting what
@@ -215,6 +277,7 @@ impl Owners {
                 pid,
                 cookie,
                 start_key,
+                until_closed: cookie.is_some(),
             },
         );
         self.entries
@@ -237,19 +300,36 @@ impl Owners {
     /// when it is delivered after the close, takes the close back ([`Self::bind`]). A close
     /// that ends none is kept for [`UNMATCHED_CLOSE`], for its bind delivered after it. The
     /// close does not extend retention.
-    fn unbind(&mut self, key: EndpointKey, ended_at: Instant, cookie: u64, now: Instant) {
+    ///
+    /// Returns the owner of the claim it ended, when no other open claim on `key` is of that
+    /// owner's PID.
+    fn unbind(
+        &mut self,
+        key: EndpointKey,
+        ended_at: Instant,
+        cookie: u64,
+        now: Instant,
+    ) -> Option<ClaimOwner> {
         self.forget_unmatched(now);
         self.entries.expire(now);
         let ended = self.entries.get_mut(&key).and_then(|history| {
-            history.iter_mut().rev().find(|claim| {
+            let ended = history.iter().rposition(|claim| {
                 claim.cookie == Some(cookie)
                     && claim.established_at <= ended_at
                     && claim.ended_at.is_none()
-            })
+            })?;
+            history[ended].ended_at = Some(ended_at);
+            Some((&*history, history[ended]))
         });
-        if let Some(claim) = ended {
-            claim.ended_at = Some(ended_at);
-            return;
+        if let Some((history, ended)) = ended {
+            // An older claim with the cookie is of a socket whose close was not seen: one
+            // cookie names one live socket.
+            let another = history.iter().any(|claim| {
+                claim.pid == ended.pid
+                    && claim.ended_at.is_none()
+                    && (claim.cookie != ended.cookie || claim.established_at > ended_at)
+            });
+            return (!another).then_some((ended.pid, ended.start_key));
         }
         if self.unmatched.len() >= UNMATCHED_CLOSES {
             self.unmatched.pop_front();
@@ -260,6 +340,7 @@ impl Owners {
             ended_at,
             kept_until: now.checked_add(UNMATCHED_CLOSE).unwrap_or(now),
         });
+        None
     }
 
     /// Records that `pid`, on the socket `cookie` names, established a flow on
@@ -316,6 +397,7 @@ impl Owners {
                     pid,
                     cookie,
                     start_key,
+                    until_closed: false,
                 },
             );
         }
@@ -357,8 +439,8 @@ impl Owners {
         }
     }
 
-    /// The owner of the newest claim established at or before `at`, unless
-    /// that claim had ended by then. Its PID can be [`UNKNOWN_OWNER`].
+    /// The owner of `key` at `at`, as [`holder_at`] finds it in the claims on its address
+    /// and on the wildcards that cover it. Its PID can be [`UNKNOWN_OWNER`].
     fn owner_at(
         &mut self,
         key: EndpointKey,
@@ -374,15 +456,7 @@ impl Owners {
         // an endpoint alone (for example, shared UDP ports). Do not guess, and
         // do not extend either: the closed one must age out so the live one,
         // which keeps producing events, answers again.
-        let candidate = |key: &EndpointKey| {
-            let claim = self.entries.get(key)?.iter().rev().find(|claim| {
-                claim.established_at <= at && (peer.is_none() || claim.peer == peer)
-            })?;
-            claim
-                .ended_at
-                .is_none_or(|ended_at| ended_at > at)
-                .then_some((claim.established_at, (claim.pid, claim.start_key)))
-        };
+        let candidate = |key: &EndpointKey| holder_at(self.entries.get(key)?, peer, at);
         let exact = candidate(&key);
         let fallback = wildcards_covering(key.address)
             .iter()
@@ -405,8 +479,10 @@ impl Owners {
             (None, Some(fallback)) => fallback,
             (None, None) => return None,
         };
-        self.entries
-            .set_deadline(&selected, now.checked_add(RETENTION).unwrap_or(now));
+        if owner.0 != UNKNOWN_OWNER {
+            self.entries
+                .set_deadline(&selected, now.checked_add(RETENTION).unwrap_or(now));
+        }
         Some(owner)
     }
 }
@@ -616,7 +692,8 @@ impl EndpointOwnerFeed {
     /// arrive out of time order and is no evidence of progress. Unlike [`Self::observed`],
     /// each bind is a claim of its own, and its cookie names the socket only until it
     /// closes ([`Self::unbound`]): the source may give the cookie to the endpoint's next
-    /// socket.
+    /// socket. With a cookie the claim holds until that close, beside those of the other
+    /// sockets that share the endpoint; without one the endpoint's next bind supersedes it.
     pub fn bound(&self, event_at: Instant, claim: SocketClaim, now: Instant) {
         self.bound_to(event_at, claim, None, now);
     }
@@ -646,15 +723,21 @@ impl EndpointOwnerFeed {
     /// `event_at`: it ends the newest claim with that cookie bound before then, or, when its
     /// bind is not recorded yet, that bind once it is, within a few seconds. A claim without
     /// a cookie names no socket and ends nothing.
-    pub fn unbound(&self, event_at: Instant, claim: SocketClaim, now: Instant) {
-        if let Some(cookie) = claim.cookie {
-            self.lock().owners.unbind(
-                EndpointKey::new(claim.protocol, claim.endpoint),
-                event_at,
-                cookie,
-                now,
-            );
-        }
+    ///
+    /// Returns the PID and start key of the process whose claim it ended, when that was its
+    /// last open one on the endpoint.
+    pub fn unbound(
+        &self,
+        event_at: Instant,
+        claim: SocketClaim,
+        now: Instant,
+    ) -> Option<(u32, u64)> {
+        self.lock().owners.unbind(
+            EndpointKey::new(claim.protocol, claim.endpoint),
+            event_at,
+            claim.cookie?,
+            now,
+        )
     }
 
     /// The listener stopped; waiting lookups answer from what was recorded.
@@ -701,7 +784,8 @@ impl EndpointOwnerFeed {
 
     /// The owner of `endpoint` at `at` as far as what is recorded now tells, without waiting
     /// for the listener: its PID and start key (zero when unknown), or `None` when no
-    /// socket's claim names one it can be trusted for.
+    /// socket's claim held it. The PID is zero when the claims that held it name different
+    /// processes, or one an event could not be trusted for.
     #[must_use]
     pub fn recorded_owner_at(
         &self,
@@ -709,8 +793,7 @@ impl EndpointOwnerFeed {
         endpoint: LocalEndpoint,
         at: Instant,
     ) -> Option<(u32, u64)> {
-        let (_, owner) = self.lookup(protocol, endpoint, None, at, Instant::now());
-        owner.filter(|&(pid, _)| pid != UNKNOWN_OWNER)
+        self.lookup(protocol, endpoint, None, at, Instant::now()).1
     }
 
     /// Waits for the listener to catch up with `received_at`, or for
