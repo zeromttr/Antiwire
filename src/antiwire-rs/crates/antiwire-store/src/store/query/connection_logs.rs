@@ -113,7 +113,7 @@ impl Store {
             for (log, start) in logs.iter().zip(&starts) {
                 let bucket = activity_bucket_start(log.last_seen);
                 let delta = activity.entry(bucket).or_default();
-                delta.event_count += 1;
+                delta.event_count += u64::from(log.updates);
                 delta.bytes_sent += u64::try_from(log.bytes_sent).unwrap_or(0);
                 delta.bytes_received += u64::try_from(log.bytes_received).unwrap_or(0);
 
@@ -151,22 +151,24 @@ impl Store {
         Ok(())
     }
 
-    /// Moves a persisted connection from a provisional application to its resolved owner.
+    /// Moves persisted connections from a provisional application to their resolved
+    /// owners, in order and all in one transaction.
     ///
-    /// A non-zero `conn_id` re-points exactly the row whose full identity
-    /// triple matches. A zero id falls back to the flow-tuple match. Rows are
-    /// never merged or deleted.
+    /// Each re-points exactly the row whose full identity triple matches. Rows
+    /// are never merged or deleted.
     ///
     /// # Errors
     ///
-    /// Returns an error when the update fails.
-    pub fn reattribute_connection_log(&self, attribution: &ConnectionLogAttribution) -> Result<()> {
-        if attribution.from_app_id == attribution.to_app_id && attribution.conn_id == 0 {
+    /// Returns an error when an update fails; nothing is applied.
+    pub fn reattribute_connection_logs(
+        &self,
+        attributions: &[ConnectionLogAttribution],
+    ) -> Result<()> {
+        if attributions.is_empty() {
             return Ok(());
         }
-
-        if attribution.conn_id != 0 {
-            self.db.execute(
+        self.db.transaction(|tx| {
+            let mut by_identity = tx.prepare_cached(
                 "UPDATE connection_logs
                   SET app_id = ?1,
                       app_path = COALESCE(
@@ -174,37 +176,18 @@ impl Store {
                   WHERE id = (SELECT id FROM connection_logs
                     WHERE conn_id = ?2 AND conn_pid = ?3 AND timestamp = ?4 AND app_id = ?5
                     ORDER BY (closed_at = '') DESC, id DESC LIMIT 1)",
-                rusqlite::params![
+            )?;
+            for attribution in attributions {
+                by_identity.execute(rusqlite::params![
                     attribution.to_app_id,
                     attribution.conn_id,
                     attribution.conn_pid,
                     format_timestamp(attribution.conn_start),
                     attribution.from_app_id,
-                ],
-            )?;
-            return Ok(());
-        }
-
-        self.db.execute(
-            "UPDATE connection_logs
-              SET app_id = ?1,
-                  app_path = COALESCE(
-                      (SELECT app_path FROM applications WHERE id = ?1), app_path)
-              WHERE app_id = ?2
-                AND LOWER(protocol) = LOWER(?3)
-                AND LOWER(src_ip) = LOWER(?4)
-                AND LOWER(dst_ip) = LOWER(?5)
-                AND dst_port = ?6",
-            rusqlite::params![
-                attribution.to_app_id,
-                attribution.from_app_id,
-                attribution.protocol,
-                attribution.src_ip,
-                attribution.dst_ip,
-                attribution.dst_port,
-            ],
-        )?;
-        Ok(())
+                ])?;
+            }
+            Ok(())
+        })
     }
 
     /// Applies domains to closed connections' rows, which no later log for

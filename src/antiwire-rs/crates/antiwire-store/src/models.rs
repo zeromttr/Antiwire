@@ -648,6 +648,9 @@ pub struct NewConnectionLog {
     /// For a connection whose name was judged again with more known of the
     /// moment it opened, where the earlier answer no longer stands.
     pub replace_domain: bool,
+    /// Updates to the connection that this one write stands for, which is what its
+    /// activity bucket counts. More than one where earlier updates were put off.
+    pub updates: u32,
 }
 
 /// Serializes named blocklist ids for `connection_logs.blocklist_names`.
@@ -698,12 +701,7 @@ pub fn decode_blocklist_names(raw: &str) -> Vec<String> {
 pub struct ConnectionLogAttribution {
     pub from_app_id: i32,
     pub to_app_id: i32,
-    pub protocol: String,
-    pub src_ip: String,
-    pub dst_ip: String,
-    pub dst_port: i32,
-    /// Owning connection session id. Non-zero re-points exactly the row whose
-    /// full identity triple matches; 0 falls back to the flow-tuple match.
+    /// Owning connection session id; never 0.
     pub conn_id: i64,
     /// Pid observed when the connection opened (pinned identity component).
     pub conn_pid: i32,

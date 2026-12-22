@@ -216,6 +216,57 @@ impl FlowProcessor {
         self.domain_stats.snapshot()
     }
 
+    /// Takes in an event that is only evidence for naming others, and says
+    /// whether it did: a process start, a DNS query's caller, or a DNS answer.
+    ///
+    /// Called on the collector thread, ahead of the events still queued for
+    /// [`Self::handle_event`]. It takes locks held for one lookup or insert,
+    /// and never waits for the store or asks the system anything. So an answer
+    /// stays queued when naming its process means asking Windows what a
+    /// service host runs, which the tracker then does. A process stop stays
+    /// queued because it forgets the label that flows queued before it still
+    /// need.
+    pub(crate) fn take_evidence(&self, event: &FlowEvent) -> bool {
+        match event {
+            FlowEvent::DnsQuery(query) => {
+                if needs_dns_sanitization(&query.name) {
+                    let mut sanitized = query.clone();
+                    sanitized.name = sanitize::trimmed(&query.name, sanitize::MAX_DOMAIN_CHARS);
+                    self.correlator.record_query(&sanitized);
+                } else {
+                    self.correlator.record_query(query);
+                }
+            }
+            FlowEvent::ProcessStarted(process) => {
+                self.app_resolver.processes().process_started(process);
+                // A reused PID must not inherit its predecessor's names as
+                // confirmed. Hints recorded since the start are this process's.
+                if process.identity.start_ts > 0 {
+                    self.dns_hints
+                        .write()
+                        .forget_before(process.pid, process.identity.start_ts);
+                }
+            }
+            #[cfg(windows)]
+            FlowEvent::DnsResolvedWithMetadata {
+                attribution,
+                observed_at,
+                ..
+            } if self
+                .app_resolver
+                .processes()
+                .must_ask(ReportedOwner::of(attribution).pid, *observed_at) =>
+            {
+                return false;
+            }
+            FlowEvent::DnsResolvedWithMetadata { .. } => self.handle_event(event),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Handles an event [`Self::take_evidence`] left, in the order the
+    /// collector reported it.
     pub(crate) fn handle_event(&self, event: &FlowEvent) {
         match event {
             FlowEvent::DnsResolvedWithMetadata {
@@ -240,25 +291,6 @@ impl FlowProcessor {
                     *ttl_ms,
                     *observed_at,
                 );
-            }
-            FlowEvent::DnsQuery(query) => {
-                if needs_dns_sanitization(&query.name) {
-                    let mut sanitized = query.clone();
-                    sanitized.name = sanitize::trimmed(&query.name, sanitize::MAX_DOMAIN_CHARS);
-                    self.correlator.record_query(&sanitized);
-                } else {
-                    self.correlator.record_query(query);
-                }
-            }
-            FlowEvent::ProcessStarted(process) => {
-                self.app_resolver.processes().process_started(process);
-                // A reused PID must not inherit its predecessor's names as
-                // confirmed. Hints recorded since the start are this process's.
-                if process.identity.start_ts > 0 {
-                    self.dns_hints
-                        .write()
-                        .forget_before(process.pid, process.identity.start_ts);
-                }
             }
             FlowEvent::ProcessStopped { pid, stop_ts } => {
                 self.app_resolver
@@ -418,6 +450,16 @@ impl FlowProcessor {
         self.record_byte_delta(delta);
         self.traffic_hub
             .publish_byte_delta(template, delta.sent, delta.received, unix_secs(now));
+    }
+
+    /// Tells subscribers that rows were just given bytes published a while ago, naming
+    /// the flow of one of them in `template`.
+    ///
+    /// Subscribers read the rows when bytes are published. On a quiet machine no other
+    /// event would prompt them to read again once the last of those bytes are written.
+    pub(crate) fn publish_late_save(&self, template: Arc<TrafficEvent>) {
+        self.traffic_hub
+            .publish_byte_delta(template, 0, 0, unix_secs(OffsetDateTime::now_utc()));
     }
 
     #[cfg(test)]

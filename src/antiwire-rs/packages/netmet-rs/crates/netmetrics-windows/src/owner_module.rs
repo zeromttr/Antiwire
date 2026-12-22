@@ -246,7 +246,7 @@ pub(crate) struct TcpOwnerSnapshot {
 impl TcpOwnerSnapshot {
     pub(crate) fn lookup(&self, key: &FlowKey, event_time: i64) -> Option<OwnedSocket> {
         let owners = &self.owners;
-        let (live, closed) = (find(&owners.live, key), find(&owners.closed, key));
+        let (live, closed) = (owners.live.get(key), owners.closed.get(key));
         let exact = [0, CLOCK_SKEW]
             .into_iter()
             .find_map(|skew| owners.owner_at(live, closed, event_time, skew));
@@ -297,11 +297,6 @@ impl TcpOwnerSnapshot {
             .refresh(&previous.owners, live, valid_through, now, validity);
         self.listeners.clone_from(listeners);
     }
-}
-
-/// The entry for a connection's tuple in either direction.
-fn find<'a, T>(map: &'a HashMap<FlowKey, T>, key: &FlowKey) -> Option<&'a T> {
-    map.get(key).or_else(|| map.get(&key.reverse()))
 }
 
 /// A UDP bind paired with the token that identifies it.

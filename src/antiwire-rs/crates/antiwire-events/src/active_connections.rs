@@ -45,7 +45,7 @@ pub struct ActiveApplicationSample {
     pub newest_opened_at: i64,
 }
 
-/// Reports how many connections are currently open in the flow tracker.
+/// What the flow tracker answers about the connections it follows, and does on request.
 pub trait ActiveConnectionCounter: Send + Sync {
     fn active_connections_count(&self) -> ActiveConnectionSample;
 
@@ -66,6 +66,11 @@ pub trait ActiveConnectionCounter: Send + Sync {
     fn application_flows(&self, _app_path: &str) -> Option<Vec<antiwire_capture::FlowTuple>> {
         None
     }
+
+    /// Saves the traffic recorded so far that has not been. Call it before deleting
+    /// history: what is saved afterwards would bring back connections just deleted.
+    /// A counter that records nothing has nothing to save.
+    fn save_unsaved(&self) {}
 }
 
 /// Default no-op counter for tests without a running flow tracker.

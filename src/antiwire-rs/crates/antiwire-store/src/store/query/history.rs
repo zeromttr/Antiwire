@@ -21,7 +21,9 @@ impl Store {
     /// after `since`. `None` deletes all of them. Returns the rows removed.
     ///
     /// A connection still open keeps flushing, so it reappears as a new row
-    /// carrying only the traffic sent after the deletion.
+    /// carrying only the traffic saved after the deletion. The flow tracker puts
+    /// some saves off, so have it save first (`FlowTracker::save_unsaved`), or
+    /// that includes traffic from before.
     pub fn delete_history(&self, since: Option<OffsetDateTime>) -> Result<u64, StoreError> {
         let removed = match since {
             None => {

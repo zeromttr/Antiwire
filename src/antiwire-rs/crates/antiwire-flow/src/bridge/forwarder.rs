@@ -10,6 +10,12 @@
 //! tracker in queue order and waits for channel room, so one queue holds
 //! everything the tracker has not taken yet.
 //!
+//! Evidence does not wait in that queue. What is told of a process, a DNS
+//! query or its answer helps to name other events, and a blocked lookup waits
+//! only a moment for it, less than the tracker can fall behind during a burst.
+//! The collector hands each event to the forwarder's `take_evidence` first,
+//! and queues only what that leaves.
+//!
 //! Stopping the collector does not wait for the tracker. The bridge lifts the
 //! queue's limit first ([`QueueLimit`]), so the collector's last events are
 //! queued past the capacity, and reach the tracker in order as it drains.
@@ -169,23 +175,31 @@ impl Drop for QueueLimit {
     }
 }
 
-pub(super) struct CollectorForwarder {
+pub(super) struct CollectorForwarder<E> {
     shared: Arc<Shared>,
+    /// Handles an event that must not wait in the queue, and says whether it
+    /// did. It runs on the collector thread, so it must not wait for the store.
+    take_evidence: E,
     _worker: JoinHandle<()>,
 }
 
-impl CollectorForwarder {
-    /// A forwarder into `tx`, and the limit of its queue.
-    pub(super) fn new(tx: mpsc::Sender<FlowEvent>) -> std::io::Result<(Self, QueueLimit)> {
+impl<E: Fn(&FlowEvent) -> bool> CollectorForwarder<E> {
+    /// A forwarder into `tx` of what `take_evidence` leaves, and the limit of
+    /// its queue.
+    pub(super) fn new(
+        tx: mpsc::Sender<FlowEvent>,
+        take_evidence: E,
+    ) -> std::io::Result<(Self, QueueLimit)> {
         let capacity = antiwire_tuning::FLOW_ACTIVE_FLOWS_HARD_CAP
             .saturating_mul(2)
             .max(1024);
-        Self::with_capacity(tx, capacity)
+        Self::with_capacity(tx, capacity, take_evidence)
     }
 
     fn with_capacity(
         tx: mpsc::Sender<FlowEvent>,
         capacity: usize,
+        take_evidence: E,
     ) -> std::io::Result<(Self, QueueLimit)> {
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::new(capacity)),
@@ -222,14 +236,20 @@ impl CollectorForwarder {
             })?;
         let forwarder = Self {
             shared: Arc::clone(&shared),
+            take_evidence,
             _worker: worker,
         };
         Ok((forwarder, QueueLimit(shared)))
     }
 }
 
-impl FlowConsumer for CollectorForwarder {
+impl<E: Fn(&FlowEvent) -> bool + Send + 'static> FlowConsumer for CollectorForwarder<E> {
     fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
+        // Before the queue is locked, and before any wait for room in it.
+        events.retain(|event| !(self.take_evidence)(event));
+        if events.is_empty() {
+            return;
+        }
         let mut queue = self.shared.queue.lock();
         for event in events.drain(..) {
             self.shared.admit(&mut queue, event);
@@ -239,7 +259,7 @@ impl FlowConsumer for CollectorForwarder {
     }
 }
 
-impl Drop for CollectorForwarder {
+impl<E> Drop for CollectorForwarder<E> {
     fn drop(&mut self) {
         self.shared.queue.lock().closed = true;
         self.shared.ready.notify_one();
@@ -274,12 +294,17 @@ mod tests {
         }
     }
 
+    /// Leaves every event to the queue.
+    fn queue_all(_: &FlowEvent) -> bool {
+        false
+    }
+
     /// Bytes counted before a flow's open or close reach the tracker ahead of
     /// it, and bytes counted after it never merge backwards across it.
     #[test]
     fn a_batch_reaches_the_tracker_in_collector_order() {
         let (tx, mut rx) = mpsc::channel(1);
-        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 16).unwrap();
+        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 16, queue_all).unwrap();
         let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
         let mut events = vec![
             bytes(1),
@@ -313,7 +338,7 @@ mod tests {
     #[test]
     fn collector_stays_nonblocking_and_final_bytes_precede_close() {
         let (tx, mut rx) = mpsc::channel(1);
-        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 16).unwrap();
+        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 16, queue_all).unwrap();
         let started = Instant::now();
         for _ in 0..1000 {
             forwarder.on_batch(&mut vec![FlowEvent::Bytes(
@@ -436,7 +461,7 @@ mod tests {
     #[test]
     fn a_burst_larger_than_the_queue_loses_no_lifecycle_event() {
         let (tx, mut rx) = mpsc::channel(1);
-        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 4).unwrap();
+        let (mut forwarder, _limit) = CollectorForwarder::with_capacity(tx, 4, queue_all).unwrap();
         let receiver = std::thread::spawn(move || {
             let mut ports = Vec::new();
             while let Some(event) = rx.blocking_recv() {
@@ -457,13 +482,57 @@ mod tests {
         assert_eq!(receiver.join().unwrap(), (0..200).collect::<Vec<_>>());
     }
 
+    /// The regression this guards: evidence waited behind every event the
+    /// tracker had yet to take, and the blocked lookup it was for was recorded
+    /// against the DNS service before it arrived.
+    #[test]
+    fn evidence_does_not_wait_for_the_tracker() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (evidence_tx, evidence_rx) = std::sync::mpsc::channel();
+        let stopped = |pid| FlowEvent::ProcessStopped { pid, stop_ts: 0 };
+        let take_even = move |event: &FlowEvent| match event {
+            FlowEvent::ProcessStopped { pid, .. } if pid % 2 == 0 => {
+                evidence_tx.send(*pid).unwrap();
+                true
+            }
+            _ => false,
+        };
+        let (mut forwarder, limit) = CollectorForwarder::with_capacity(tx, 1, take_even).unwrap();
+        let shared = Arc::clone(&forwarder.shared);
+        // The tracker reads nothing, so the collector ends up waiting for room
+        // in the middle of this batch.
+        let collector = std::thread::spawn(move || {
+            forwarder.on_batch(&mut (0..16).map(stopped).collect());
+        });
+        while shared.queue.lock().full_waits == 0 {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            evidence_rx.try_iter().collect::<Vec<_>>(),
+            (0..16).step_by(2).collect::<Vec<_>>(),
+            "all of the batch's evidence is taken before anything waits"
+        );
+
+        drop(limit);
+        collector.join().unwrap();
+        let mut queued = Vec::new();
+        while let Some(event) = rx.blocking_recv() {
+            queued.push(event);
+        }
+        assert_eq!(
+            queued,
+            (1..16).step_by(2).map(stopped).collect::<Vec<_>>(),
+            "the rest reaches the tracker in order, without the evidence"
+        );
+    }
+
     /// The regression this guards: a stop waited for the tracker. A collector
     /// waiting for room is released when the limit is lifted, and the tracker
     /// still gets every event, in order, once it reads.
     #[test]
     fn lifting_the_limit_releases_a_collector_waiting_for_room_and_loses_nothing() {
         let (tx, mut rx) = mpsc::channel(1);
-        let (mut forwarder, limit) = CollectorForwarder::with_capacity(tx, 1).unwrap();
+        let (mut forwarder, limit) = CollectorForwarder::with_capacity(tx, 1, queue_all).unwrap();
         let shared = Arc::clone(&forwarder.shared);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let collector = std::thread::spawn(move || {

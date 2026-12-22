@@ -68,7 +68,7 @@ impl SocketTable {
         }
     }
 
-    /// Whether the table still lists the TCP socket of `key`, in either direction.
+    /// Whether the table still lists the TCP socket of `key`.
     fn lists_tcp(&self, key: &FlowKey) -> bool {
         self.owners.contains_established_tcp(key)
     }
@@ -728,8 +728,7 @@ mod tests {
     }
 
     /// Of a row in every state, only the established and the close-wait one are listed as
-    /// connections. Capture keeps a flow whose socket is in any state but listening, in
-    /// either direction.
+    /// connections. Capture keeps a flow whose socket is in any state but listening.
     #[test]
     fn the_table_lists_only_established_connections_and_covers_every_connected_socket() {
         let states = [
@@ -759,11 +758,6 @@ mod tests {
             let key = key(Protocol::Tcp, local_port);
             let covered = state != TcpState::Listen;
             assert_eq!(table.lists_tcp(&key), covered, "{state:?}");
-            assert_eq!(
-                table.lists_tcp(&key.reverse()),
-                covered,
-                "{state:?} in reverse"
-            );
         }
     }
 

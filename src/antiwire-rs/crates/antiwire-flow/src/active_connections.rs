@@ -95,6 +95,10 @@ impl<S: FlowStore + Send + Sync + 'static> ActiveConnectionCounter
                 .collect(),
         )
     }
+
+    fn save_unsaved(&self) {
+        self.tracker.save_unsaved();
+    }
 }
 
 /// Shortest window a rate is measured over. Queries closer together (two

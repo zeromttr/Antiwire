@@ -980,68 +980,47 @@ fn only_two_different_user_processes_disagree_on_a_flows_owner() {
     }
 }
 
-/// The regression this guards: the owner lookup falls back to the flow's
-/// addresses swapped. Between two endpoints on this host that record is the
-/// process at the other end, and an event that carried no PID of its own was
-/// given it, so a resolver's side of a loopback query could be attributed to
-/// the client that sent it. With a PID on the event the pair was counted as
-/// a disagreement, though each was right about its own end.
+/// Of a connection between two endpoints on this host, each end's record is under its own
+/// addresses, and says nothing of who owns the other: the client of a local resolver does
+/// not own the resolver's end.
 #[test]
 #[cfg(target_arch = "x86_64")]
 fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
     let loopback = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
-    let server_side = FlowKey {
-        protocol: Protocol::Udp,
-        local_addr: loopback,
-        local_port: 53,
-        remote_addr: loopback,
-        remote_port: 59_702,
-        sharer: 0,
-    };
-    let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
-    let now = Instant::now();
-    // Only the client's flow was recorded.
-    cache.lock().expect("cache").insert(
-        server_side.reverse(),
-        crate::flow_owner::FlowOwner {
-            pid: 3_128,
-            start_key: 0,
-            logged_at: 0,
-        },
-        now,
-    );
-
-    let PreferredOwner { owner, .. } = prefer_flow_owner(0, &server_side, None, &cache, now);
-    assert_eq!(owner, None, "the client does not own the server's end");
-    let table = Some((21_612, None));
-    let PreferredOwner { owner, .. } = prefer_flow_owner(0, &server_side, table, &cache, now);
-    assert_eq!(owner, table, "the socket table still answers for this end");
-
-    // The client's own events still find the client's record.
-    let PreferredOwner { owner, .. } =
-        prefer_flow_owner(0, &server_side.reverse(), None, &cache, now);
-    assert_eq!(owner, Some((3_128, None)));
-
-    // The same address at each end is local too, loopback or not.
     let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 68, 50));
-    let same_host = FlowKey {
-        local_addr: lan,
-        remote_addr: lan,
-        ..server_side
-    };
-    cache.lock().expect("cache").insert(
-        same_host.reverse(),
-        crate::flow_owner::FlowOwner {
+    let second = IpAddr::V4(Ipv4Addr::new(192, 168, 68, 51));
+    let now = Instant::now();
+    for (local_addr, remote_addr) in [(loopback, loopback), (lan, lan), (lan, second)] {
+        let server_side = FlowKey {
+            protocol: Protocol::Udp,
+            local_addr,
+            local_port: 53,
+            remote_addr,
+            remote_port: 59_702,
+            sharer: 0,
+        };
+        // Only the client's flow was recorded.
+        let cache = Mutex::new(crate::flow_owner::FlowOwnerCache::default());
+        let client = crate::flow_owner::FlowOwner {
             pid: 3_128,
             start_key: 0,
             logged_at: 0,
-        },
-        now,
-    );
-    assert_eq!(
-        prefer_flow_owner(0, &same_host, None, &cache, now).owner,
-        None
-    );
+        };
+        cache
+            .lock()
+            .expect("cache")
+            .insert(server_side.reverse(), client, now);
+        let owner = |key: &FlowKey, table| prefer_flow_owner(0, key, table, &cache, now).owner;
+
+        assert_eq!(owner(&server_side, None), None, "{server_side:?}");
+        let table = Some((21_612, None));
+        assert_eq!(
+            owner(&server_side, table),
+            table,
+            "the socket table still answers"
+        );
+        assert_eq!(owner(&server_side.reverse(), None), Some((3_128, None)));
+    }
 }
 
 /// A side session whose processing has ended when `ended` holds a result.

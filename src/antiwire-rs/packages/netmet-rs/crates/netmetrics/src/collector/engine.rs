@@ -352,16 +352,15 @@ impl Engine {
             .flows
             .open(key, pid, process_at, unknown, cookie, timestamp);
         self.count_udp_open(&outcome, start_key);
-        let resolved = outcome.key;
         // A flow its bytes opened and the hold keeps is keyed in the hold, where the key can
         // settle it, as its bytes would key it.
-        let held = !outcome.inserted && self.is_held(resolved);
+        let held = !outcome.inserted && self.is_held(key);
         if !held {
             self.name_by_start_key(&mut outcome, pid, start_key);
         }
         self.publish_upsert(outcome, start_key, now, out);
         if held {
-            self.key_flow(resolved, pid, start_key, timestamp, now, out);
+            self.key_flow(key, pid, start_key, timestamp, now, out);
         }
     }
 
@@ -380,7 +379,7 @@ impl Engine {
         let renamed = self
             .flows
             .name_by_start_key(outcome.key, pid, start_key, &self.processes);
-        outcome.attribution_changed |= renamed.is_some() && !outcome.inserted;
+        outcome.attribution_changed |= renamed && !outcome.inserted;
     }
 
     /// Closes the flow at `key`, and those of the other processes that shared its addresses:
@@ -420,12 +419,8 @@ impl Engine {
         }
         // A held flow closes once it is released, so a start that arrives in the meantime
         // still names it.
-        if let Some(hold) = self.hold.as_mut()
-            && let Some(key) = hold.flow_key(key)
-        {
-            if let Some(held) = hold.flow_mut(&key) {
-                held.closing = true;
-            }
+        if let Some(held) = self.hold.as_mut().and_then(|hold| hold.flow_mut(&key)) {
+            held.closing = true;
             self.own_held(key, now, out);
             return;
         }
@@ -461,21 +456,20 @@ impl Engine {
             .flows
             .add_attributed_bytes_ref(key, pid, process_at, unknown, timestamp, cookie);
         self.count_udp_open(&outcome, start_key);
-        let resolved = outcome.key;
         // A held flow is keyed in the hold too, where the key can settle it.
-        let held = had == 0 && !outcome.inserted && self.is_held(resolved);
+        let held = had == 0 && !outcome.inserted && self.is_held(key);
         if had == 0 && !held {
             self.name_by_start_key(&mut outcome, pid, start_key);
         }
         let inserted = outcome.inserted;
         self.publish_upsert(outcome, start_key, now, out);
         if held {
-            self.key_flow(resolved, pid, start_key, timestamp, now, out);
+            self.key_flow(key, pid, start_key, timestamp, now, out);
         }
         if !inserted {
-            self.count_keyed_late(resolved, had);
+            self.count_keyed_late(key, had);
         }
-        resolved
+        key
     }
 
     /// Why a flow whose events name no PID has no owner: the reason the source `reported`,
@@ -576,12 +570,10 @@ impl Engine {
         now: Instant,
         out: &mut Vec<FlowEvent>,
     ) {
-        if let Some(key) = self.hold.as_ref().and_then(|hold| hold.flow_key(key)) {
+        if self.is_held(key) {
             self.key_held(key, (pid, start_key), timestamp, now, out);
             return;
         }
-        // The flow may be tracked under the key's addresses swapped.
-        let key = self.flows.resolve_existing_key(key);
         let Some(opened) = self
             .flows
             .open_ts(&key)
@@ -597,7 +589,7 @@ impl Engine {
         let renamed = self
             .flows
             .name_by_start_key(key, pid, start_key, &self.processes);
-        if (adopted || renamed.is_some())
+        if (adopted || renamed)
             && let Some(record) = self.flows.get(&key)
         {
             self.publish_renamed(record.key, record.meta, out);
@@ -633,7 +625,7 @@ impl Engine {
                 .is_some_and(|record| record.meta.owner == Owner::Kernel);
             hold.own_flow(key, pid, true);
         }
-        if hold.key_flow(key, pid, start_key).is_none() {
+        if !hold.key_flow(&key, pid, start_key) {
             return;
         }
         self.flows
@@ -935,9 +927,7 @@ impl Engine {
     }
 
     fn is_held(&self, key: FlowKey) -> bool {
-        self.hold
-            .as_ref()
-            .is_some_and(|hold| hold.flow_key(key).is_some())
+        self.hold.as_ref().is_some_and(|hold| hold.holds_flow(&key))
     }
 
     /// Publishes bytes whose interval ended, or keeps them with their flow while it is held.
@@ -954,9 +944,6 @@ impl Engine {
         let Some(hold) = self.hold.as_mut() else {
             return;
         };
-        let Some(key) = hold.flow_key(key) else {
-            return;
-        };
         if hold.flow_mut(&key).is_some_and(|held| held.closing)
             && let Some(held) = hold.take_flow(&key)
         {
@@ -966,7 +953,7 @@ impl Engine {
 
     /// Marks a flow as finishing, and reports it unless the flow is held.
     fn finish(&mut self, key: FlowKey, out: &mut Vec<FlowEvent>) {
-        if let Some(key) = self.flows.finish(&key) {
+        if self.flows.finish(&key) {
             match self.hold.as_mut().and_then(|hold| hold.flow_mut(&key)) {
                 Some(held) => held.finishing = true,
                 None => out.push(FlowEvent::Finishing(key)),

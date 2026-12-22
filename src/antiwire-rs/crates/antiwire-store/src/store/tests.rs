@@ -1912,6 +1912,7 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
 fn test_log(base: OffsetDateTime) -> NewConnectionLog {
     NewConnectionLog {
         replace_domain: false,
+        updates: 1,
         timestamp: base,
         app_id: 1,
         app_path: String::new(),
@@ -2255,17 +2256,13 @@ fn reattribution_selects_only_newest_open_duplicate() {
     // Also simulate duplicate open rows from an older writer.
     store.db.execute("INSERT INTO connection_logs SELECT NULL, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain, bytes_sent, bytes_received, action_taken, last_seen, country_code, isp, blocklist_names, conn_id, conn_pid, closed_at, app_path FROM connection_logs WHERE closed_at = ''", []).unwrap();
     store
-        .reattribute_connection_log(&ConnectionLogAttribution {
+        .reattribute_connection_logs(&[ConnectionLogAttribution {
             from_app_id: 1,
             to_app_id: 2,
-            protocol: log.protocol,
-            src_ip: log.src_ip,
-            dst_ip: log.dst_ip,
-            dst_port: log.dst_port,
             conn_id: log.conn_id,
             conn_pid: log.conn_pid,
             conn_start: now,
-        })
+        }])
         .unwrap();
     let page = store
         .query_connection_logs(&ConnectionLogQuery::default())
@@ -2273,6 +2270,55 @@ fn reattribution_selects_only_newest_open_duplicate() {
     let newest = page.logs.iter().max_by_key(|row| row.id).unwrap();
     assert_eq!(newest.app_id, 2);
     assert_eq!(page.logs.iter().filter(|row| row.app_id == 2).count(), 1);
+}
+
+/// A batch is all or nothing, so the caller can try its rows again one at a
+/// time without applying any of them twice.
+#[test]
+fn a_batch_of_reattributions_is_applied_whole_or_not_at_all() {
+    let (_file, store) = temp_store();
+    let now = datetime!(2026-03-01 12:00:00 UTC);
+    let rows: Vec<NewConnectionLog> = (1..=3)
+        .map(|conn_id| NewConnectionLog {
+            conn_id,
+            ..close_test_log(now)
+        })
+        .collect();
+    store.insert_connection_logs(&rows).unwrap();
+    let moved = |to_app_id| -> Vec<ConnectionLogAttribution> {
+        rows.iter()
+            .map(|log| ConnectionLogAttribution {
+                from_app_id: 1,
+                to_app_id,
+                conn_id: log.conn_id,
+                conn_pid: log.conn_pid,
+                conn_start: now,
+            })
+            .collect()
+    };
+    let owners = || {
+        let page = store
+            .query_connection_logs(&ConnectionLogQuery::default())
+            .unwrap();
+        page.logs.iter().map(|log| log.app_id).collect::<Vec<_>>()
+    };
+
+    // The database takes the first two and then rejects the last.
+    store
+        .db
+        .execute(
+            "CREATE TRIGGER rejects BEFORE UPDATE ON connection_logs WHEN NEW.app_id = 666
+              BEGIN SELECT RAISE(ABORT, 'rejected'); END",
+            [],
+        )
+        .unwrap();
+    let mut rejected = moved(2);
+    rejected[2].to_app_id = 666;
+    assert!(store.reattribute_connection_logs(&rejected).is_err());
+    assert_eq!(owners(), [1, 1, 1]);
+
+    store.reattribute_connection_logs(&moved(2)).unwrap();
+    assert_eq!(owners(), [2, 2, 2]);
 }
 
 #[test]
@@ -2288,17 +2334,13 @@ fn reattribution_falls_back_to_the_newest_closed_row() {
         .unwrap();
 
     store
-        .reattribute_connection_log(&ConnectionLogAttribution {
+        .reattribute_connection_logs(&[ConnectionLogAttribution {
             from_app_id: 1,
             to_app_id: 2,
-            protocol: log.protocol,
-            src_ip: log.src_ip,
-            dst_ip: log.dst_ip,
-            dst_port: log.dst_port,
             conn_id: log.conn_id,
             conn_pid: log.conn_pid,
             conn_start: now,
-        })
+        }])
         .unwrap();
 
     let page = store
@@ -2525,17 +2567,13 @@ fn late_attribution_moves_unknown_connection_row() {
         .expect("insert unknown flow");
 
     store
-        .reattribute_connection_log(&ConnectionLogAttribution {
+        .reattribute_connection_logs(&[ConnectionLogAttribution {
             from_app_id: 1,
             to_app_id: 2,
-            protocol: unknown.protocol.clone(),
-            src_ip: unknown.src_ip.clone(),
-            dst_ip: unknown.dst_ip.clone(),
-            dst_port: unknown.dst_port,
             conn_id: 5,
             conn_pid: 7100,
             conn_start: base,
-        })
+        }])
         .expect("reattribute");
 
     let page = store
@@ -2627,17 +2665,13 @@ fn late_attribution_adopts_the_resolved_applications_path() {
         .expect("insert placeholder flow");
 
     store
-        .reattribute_connection_log(&ConnectionLogAttribution {
+        .reattribute_connection_logs(&[ConnectionLogAttribution {
             from_app_id: placeholder,
             to_app_id: real,
-            protocol: "TCP".to_owned(),
-            src_ip: "10.0.0.1".to_owned(),
-            dst_ip: "93.184.216.34".to_owned(),
-            dst_port: 443,
             conn_id: 7,
             conn_pid: 7200,
             conn_start: base,
-        })
+        }])
         .expect("reattribute");
 
     let page = store
@@ -2678,17 +2712,13 @@ fn late_attribution_repoints_only_the_matching_connection() {
         .expect("insert both rows");
 
     store
-        .reattribute_connection_log(&ConnectionLogAttribution {
+        .reattribute_connection_logs(&[ConnectionLogAttribution {
             from_app_id: 1,
             to_app_id: 2,
-            protocol: unknown.protocol,
-            src_ip: unknown.src_ip,
-            dst_ip: unknown.dst_ip,
-            dst_port: unknown.dst_port,
             conn_id: 5,
             conn_pid: 7100,
             conn_start: base,
-        })
+        }])
         .expect("reattribute one connection");
 
     let page = store
@@ -3305,6 +3335,9 @@ fn dropped_indexes_leave_every_filter_on_an_index() {
         "idx_connection_logs_protocol",
         "idx_connection_logs_action_taken",
         "idx_activity_buckets_start",
+        "idx_connection_logs_flow_key",
+        "idx_connection_logs_dst_ip",
+        "idx_connection_logs_dst_domain",
     ] {
         assert!(!indexes.iter().any(|name| name == dropped), "{dropped}");
     }
@@ -3318,6 +3351,11 @@ fn dropped_indexes_leave_every_filter_on_an_index() {
         (
             "SELECT id FROM connection_logs WHERE timestamp >= '2030-01-01'
               ORDER BY bytes_sent DESC LIMIT 50",
+            "idx_connection_logs_timestamp",
+        ),
+        (
+            "SELECT id FROM connection_logs WHERE timestamp >= '2030-01-01'
+              ORDER BY dst_domain DESC LIMIT 50",
             "idx_connection_logs_timestamp",
         ),
         (
@@ -3660,6 +3698,7 @@ fn activity_buckets_accumulate_and_purge_with_retention() {
             src_port: 4444,
             bytes_sent: 5,
             bytes_received: 7,
+            updates: 3,
             ..test_log(bucket_time)
         }])
         .expect("insert log");
@@ -3669,7 +3708,7 @@ fn activity_buckets_accumulate_and_purge_with_retention() {
         .expect("query buckets");
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0].bucket_start, bucket_start);
-    assert_eq!(buckets[0].event_count, 1);
+    assert_eq!(buckets[0].event_count, 3, "one for each update put off");
     assert_eq!(buckets[0].bytes_sent, 5);
     assert_eq!(buckets[0].bytes_received, 7);
 

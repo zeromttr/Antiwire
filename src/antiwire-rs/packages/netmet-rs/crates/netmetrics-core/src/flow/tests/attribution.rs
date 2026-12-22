@@ -256,9 +256,8 @@ fn attributed_bytes_create_flow_with_pid() {
 fn attributed_bytes_upgrade_inferred_flow() {
     let mut table = FlowTable::new(2);
     table.add_bytes(key(1), 10);
-    let reversed = key(1).reverse();
     let outcome =
-        table.add_attributed_bytes_ref(reversed, 42, |_| None, UnknownCause::NoSource, 11, None);
+        table.add_attributed_bytes_ref(key(1), 42, |_| None, UnknownCause::NoSource, 11, None);
 
     assert!(!outcome.inserted);
     assert!(outcome.attribution_changed);
@@ -519,15 +518,12 @@ fn a_flow_with_a_start_key_is_named_for_it_alone() {
     }
     table.open(key(1), 42, |_| Some(&earlier), unknown, None, 1_500);
     assert_eq!(owner(&table, key(1)), running(42, &earlier));
-    assert!(table.name_by_start_key(key(1), 43, 8, &processes).is_none());
-    assert_eq!(
-        table.name_by_start_key(key(1), 42, 8, &processes),
-        Some(key(1))
-    );
+    assert!(!table.name_by_start_key(key(1), 43, 8, &processes));
+    assert!(table.name_by_start_key(key(1), 42, 8, &processes));
     assert_eq!(owner(&table, key(1)), running(42, &later));
     assert_eq!(table.start_key(&key(1)), 8);
-    assert!(table.name_by_start_key(key(1), 42, 7, &processes).is_none());
-    assert!(table.name_by_start_key(key(2), 42, 8, &processes).is_none());
+    assert!(!table.name_by_start_key(key(1), 42, 7, &processes));
+    assert!(!table.name_by_start_key(key(2), 42, 8, &processes));
     assert_eq!(owner(&table, key(1)), running(42, &later));
 
     let reopened = table.open(key(1), 42, |_| Some(&earlier), unknown, None, 1_500);
@@ -559,7 +555,7 @@ fn a_keyed_flow_named_by_the_time_is_unnamed_when_its_key_is_proved_another() {
         None,
         1_500,
     );
-    assert!(table.name_by_start_key(key(1), 42, 8, &processes).is_none());
+    assert!(!table.name_by_start_key(key(1), 42, 8, &processes));
     assert_eq!(owner(&table, key(1)), running(42, &earlier));
     processes.started(ProcessInfo {
         pid: 42,
@@ -595,7 +591,7 @@ fn a_keyed_flow_named_by_the_time_keeps_a_keyless_process_that_may_be_its_own() 
         None,
         1_500,
     );
-    assert!(table.name_by_start_key(key(1), 42, 8, &processes).is_none());
+    assert!(!table.name_by_start_key(key(1), 42, 8, &processes));
     assert_eq!(owner(&table, key(1)), running(42, &later));
     // The earlier process's late stop gives it its key.
     let stop = ProcessIdentity {
@@ -675,7 +671,7 @@ fn a_keyed_flow_takes_the_tables_account_of_its_process() {
         None,
         1_500,
     );
-    assert!(table.name_by_start_key(key(1), 42, 7, &processes).is_none());
+    assert!(!table.name_by_start_key(key(1), 42, 7, &processes));
     let keyed = with_key(&program("/bin/second", "second", 1_000), 7);
     processes.started(ProcessInfo {
         pid: 42,
@@ -700,10 +696,7 @@ fn a_keyed_flow_is_named_for_no_process_of_another_key() {
         None,
         1_500,
     );
-    assert_eq!(
-        table.name_by_start_key(key(1), 42, 9, &processes),
-        Some(key(1))
-    );
+    assert!(table.name_by_start_key(key(1), 42, 9, &processes));
     assert_eq!(owner(&table, key(1)), pid_only(42));
 }
 
@@ -738,10 +731,7 @@ fn a_keyed_flow_the_key_cannot_place_is_named_for_the_time_s_process() {
         None,
         1_500,
     );
-    assert_eq!(
-        table.name_by_start_key(key(2), 42, 9, &keyless),
-        Some(key(2))
-    );
+    assert!(table.name_by_start_key(key(2), 42, 9, &keyless));
     assert_eq!(owner(&table, key(2)), running(42, &first));
 }
 
@@ -762,7 +752,7 @@ fn a_keyed_flow_named_for_a_process_its_key_excludes_is_unnamed() {
         None,
         1_500,
     );
-    assert!(table.name_by_start_key(key(1), 42, 9, &processes).is_none());
+    assert!(!table.name_by_start_key(key(1), 42, 9, &processes));
     assert_eq!(owner(&table, key(1)), running(42, &later));
     processes.started(ProcessInfo {
         pid: 42,
@@ -787,7 +777,7 @@ fn a_keyed_flow_keeps_its_name_when_the_table_knows_nothing_of_its_time() {
         None,
         1_500,
     );
-    assert!(table.name_by_start_key(key(1), 42, 9, &empty).is_none());
+    assert!(!table.name_by_start_key(key(1), 42, 9, &empty));
     assert_eq!(owner(&table, key(1)), running(42, &announced));
     let later = program("/bin/later", "later", 9_000);
     assert_eq!(table.update_process(42, &table_of(&[&later])), []);
@@ -809,7 +799,7 @@ fn a_keyed_flow_keeps_its_name_when_its_pid_is_reused_after_its_process_is_dropp
         None,
         1_500,
     );
-    assert!(table.name_by_start_key(key(1), 42, 7, &processes).is_none());
+    assert!(!table.name_by_start_key(key(1), 42, 7, &processes));
     processes.stopped_with_identity(42, 2_000, None);
     assert_eq!(processes.sweep(2_000_000), 1);
     processes.started(ProcessInfo {
@@ -830,12 +820,9 @@ fn a_key_of_a_process_stopped_before_the_flow_opened_names_nothing() {
     processes.stopped_with_identity(42, 2_000, None);
     table.open(key(1), 42, |_| None, UnknownCause::NoSource, None, 3_001);
     table.open(key(2), 42, |_| None, UnknownCause::NoSource, None, 3_000);
-    assert!(table.name_by_start_key(key(1), 42, 5, &processes).is_none());
+    assert!(!table.name_by_start_key(key(1), 42, 5, &processes));
     assert_eq!(owner(&table, key(1)), pid_only(42));
-    assert_eq!(
-        table.name_by_start_key(key(2), 42, 5, &processes),
-        Some(key(2))
-    );
+    assert!(table.name_by_start_key(key(2), 42, 5, &processes));
     assert_eq!(owner(&table, key(2)), running(42, &gone));
 }
 
@@ -860,16 +847,13 @@ fn a_keyed_flow_loses_a_name_the_table_shows_ended_before_it_opened() {
     let mut table = FlowTable::new(4);
     let mut processes = table_of(&[&previous]);
     open(&mut table, key(1));
-    assert!(table.name_by_start_key(key(1), 42, 9, &processes).is_none());
+    assert!(!table.name_by_start_key(key(1), 42, 9, &processes));
     assert_eq!(owner(&table, key(1)), running(42, &previous));
     processes.stopped_with_identity(42, 300, None);
     assert_eq!(table.update_process(42, &processes).len(), 1);
     assert_eq!(owner(&table, key(1)), pid_only(42));
     open(&mut table, key(2));
-    assert_eq!(
-        table.name_by_start_key(key(2), 42, 9, &processes),
-        Some(key(2))
-    );
+    assert!(table.name_by_start_key(key(2), 42, 9, &processes));
     assert_eq!(owner(&table, key(2)), pid_only(42));
 
     let mut table = FlowTable::new(4);
@@ -901,10 +885,7 @@ fn a_matched_key_names_the_flow_though_the_table_knows_nothing_of_its_time() {
         None,
         1_500,
     );
-    assert_eq!(
-        table.name_by_start_key(key(1), 42, 9, &processes),
-        Some(key(1))
-    );
+    assert!(table.name_by_start_key(key(1), 42, 9, &processes));
     assert_eq!(owner(&table, key(1)), pid_only(42));
 
     let gone = with_key(&program("/bin/gone", "gone", 1_000), 5);
@@ -918,10 +899,7 @@ fn a_matched_key_names_the_flow_though_the_table_knows_nothing_of_its_time() {
         3_001,
     );
     processes.stopped_with_identity(42, 2_000, None);
-    assert_eq!(
-        table.name_by_start_key(key(2), 42, 5, &processes),
-        Some(key(2))
-    );
+    assert!(table.name_by_start_key(key(2), 42, 5, &processes));
     assert_eq!(owner(&table, key(2)), pid_only(42));
 }
 
@@ -942,10 +920,7 @@ fn a_key_of_a_process_started_after_the_flow_strips_its_name_uncounted() {
         None,
         1_500,
     );
-    assert_eq!(
-        table.name_by_start_key(key(1), 42, 8, &processes),
-        Some(key(1))
-    );
+    assert!(table.name_by_start_key(key(1), 42, 8, &processes));
     assert_eq!(owner(&table, key(1)), pid_only(42));
     assert_eq!(counters.snapshot().generation_corrected, 0);
 }
@@ -986,9 +961,6 @@ fn a_keyed_rename_to_another_process_is_counted_as_corrected() {
         None,
         1_500,
     );
-    assert_eq!(
-        table.name_by_start_key(key(2), 42, 8, &processes),
-        Some(key(2))
-    );
+    assert!(table.name_by_start_key(key(2), 42, 8, &processes));
     assert_eq!(corrected(), 2, "on a key");
 }

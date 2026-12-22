@@ -18,7 +18,7 @@ use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr};
 use time::OffsetDateTime;
 
-use crate::{AppIdResolver, FlowProcessor};
+use crate::{AppIdResolver, DnsQueryCorrelator, FlowProcessor};
 
 /// The owner netmet names for a flow its events give `pid` and `process`: none for PID
 /// zero, the kernel for the System process on Windows, and otherwise the process, by its
@@ -112,6 +112,14 @@ pub fn saved_fixture() -> Fixture {
 }
 
 pub fn processor(f: &Fixture, traffic: TrafficStreamingHub) -> Arc<FlowProcessor> {
+    processor_with_correlator(f, traffic, Arc::default())
+}
+
+pub fn processor_with_correlator(
+    f: &Fixture,
+    traffic: TrafficStreamingHub,
+    correlator: Arc<DnsQueryCorrelator>,
+) -> Arc<FlowProcessor> {
     Arc::new(FlowProcessor::with_correlator(
         f.resolver.clone(),
         None,
@@ -120,7 +128,7 @@ pub fn processor(f: &Fixture, traffic: TrafficStreamingHub) -> Arc<FlowProcessor
         traffic,
         f.publisher.clone(),
         f.siem.clone(),
-        Arc::new(crate::DnsQueryCorrelator::default()),
+        correlator,
     ))
 }
 
@@ -246,6 +254,7 @@ pub fn user_app() -> (&'static str, &'static str) {
 pub fn test_log(key: &FlowKey) -> NewConnectionLog {
     NewConnectionLog {
         replace_domain: false,
+        updates: 1,
         is_close: true,
         conn_pid: 0,
         conn_id: 0,

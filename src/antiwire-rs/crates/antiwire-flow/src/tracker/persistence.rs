@@ -20,6 +20,22 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
+/// Records one write puts in one transaction. The database's only writer is
+/// held for a few milliseconds at a time, not for a whole backlog.
+const WRITE_CHUNK: usize = 128;
+
+/// What a pass over the active flows leaves for a later one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaves {
+    /// The bytes of flows that had some written lately (see [`ByteSaves`]), and what
+    /// [`Self::Unowned`] leaves.
+    RecentBytes,
+    /// The rows of flows netmet may still name an owner for.
+    Unowned,
+    /// Nothing: no later pass comes, or it would come too late.
+    Nothing,
+}
+
 impl<S: FlowStore> FlowTracker<S> {
     /// Flushes queued re-attributions and closed connection logs.
     ///
@@ -54,13 +70,24 @@ impl<S: FlowStore> FlowTracker<S> {
             >= FLOW_FLUSH_FAILURES_BEFORE_DEGRADED;
         let mut remaining = batch.into_iter();
         loop {
-            let chunk: Vec<_> = remaining.by_ref().take(128).collect();
+            let chunk: Vec<_> = remaining.by_ref().take(WRITE_CHUNK).collect();
             if chunk.is_empty() {
                 return Ok(true);
             }
             let failed = match self.store.insert_batch(&chunk) {
                 Ok(()) => None,
-                Err(_) if isolate => self.insert_rows_isolating(chunk).err(),
+                Err(_) if isolate => write_isolating(
+                    chunk,
+                    |row| self.store.insert_batch(row),
+                    |row, error| {
+                        tracing::warn!(
+                            error = %error,
+                            conn_id = row.conn_id,
+                            "dropping a connection log the store keeps rejecting"
+                        );
+                    },
+                )
+                .err(),
                 Err(error) => Some((chunk, error)),
             };
             if let Some((unwritten, error)) = failed {
@@ -74,55 +101,6 @@ impl<S: FlowStore> FlowTracker<S> {
                 return Err(error);
             }
             std::thread::yield_now();
-        }
-    }
-
-    /// Writes `rows` one transaction each, in order.
-    ///
-    /// A rejected row is dropped once a row after it is accepted: the store
-    /// is evidently writable, so the fault is the row's. Any number of rows
-    /// side by side can be dropped that way. Rows rejected with none accepted
-    /// after them are handed back unwritten with the rows not tried, because
-    /// that is what an outage looks like too, and so are rejections that use
-    /// up the pass's time (see [`isolation_spent`]).
-    fn insert_rows_isolating(
-        &self,
-        rows: Vec<NewConnectionLog>,
-    ) -> std::result::Result<(), (Vec<NewConnectionLog>, crate::FlowError)> {
-        let started = Instant::now();
-        let mut rows = rows.into_iter();
-        // The rows rejected since the last one accepted, and the first of
-        // their errors.
-        let mut rejected: Vec<NewConnectionLog> = Vec::new();
-        let mut error: Option<crate::FlowError> = None;
-        for row in rows.by_ref() {
-            match self.store.insert_batch(std::slice::from_ref(&row)) {
-                Ok(()) => {
-                    if let Some(error) = error.take() {
-                        for bad in rejected.drain(..) {
-                            tracing::warn!(
-                                error = %error,
-                                conn_id = bad.conn_id,
-                                "dropping a connection log the store keeps rejecting"
-                            );
-                        }
-                    }
-                }
-                Err(rejection) => {
-                    rejected.push(row);
-                    error.get_or_insert(rejection);
-                    if isolation_spent(started, rejected.len()) {
-                        break;
-                    }
-                }
-            }
-        }
-        match error {
-            Some(error) => {
-                rejected.extend(rows);
-                Err((rejected, error))
-            }
-            None => Ok(()),
         }
     }
 
@@ -212,7 +190,8 @@ impl<S: FlowStore> FlowTracker<S> {
         }
     }
 
-    /// Persists byte deltas for still-active flows on the periodic flush.
+    /// Persists byte deltas for still-active flows, with everything
+    /// [`Self::flush_new_about_active_flows`] does.
     ///
     /// Returns `true` when the store was actually contacted. A re-attribution rejection
     /// is reported but does not abort the byte persistence behind it: the two halves are
@@ -225,56 +204,118 @@ impl<S: FlowStore> FlowTracker<S> {
     /// A rejected re-attribution is returned only after the byte persistence behind it
     /// has been attempted.
     pub fn flush_active_flows(&self) -> Result<bool> {
-        self.persist_active_flows(true)
+        self.persist_active_flows(Leaves::Unowned)
     }
 
-    /// Persists every active flow's byte deltas once more at shutdown.
+    /// Persists what is new about still-active flows on the periodic flush: rows, names,
+    /// owners, and the bytes of flows that have had none written lately. The bytes of the
+    /// others wait for [`Self::flush_active_flows`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::flush_active_flows`].
+    pub(super) fn flush_new_about_active_flows(&self) -> Result<bool> {
+        self.persist_active_flows(Leaves::RecentBytes)
+    }
+
+    /// Saves everything known of the flows so far, on the caller's thread and between
+    /// two units of [`Self::run`]'s work, so that deleting history afterwards deletes it
+    /// too. A write the store rejects stays queued for the next tick, as any does.
+    pub fn save_unsaved(&self) {
+        let _held = self.unit.lock();
+        self.note_active_flush_outcome(self.flush_active_flows_final());
+        self.note_flush_outcome("before a deletion", self.flush());
+    }
+
+    /// Persists every active flow's byte deltas with nothing left for a later pass, at
+    /// shutdown and before history is deleted.
     ///
     /// Unlike the periodic flush, an unowned flow whose row is still being put off
-    /// is written as it stands: there is no later tick to wait for, so deferring
-    /// it would lose its bytes.
+    /// is written as it stands. At shutdown there is no later tick to wait for, so
+    /// deferring it would lose its bytes; after a deletion a later tick would bring
+    /// back what was deleted.
     ///
     /// # Errors
     ///
     /// As [`Self::flush_active_flows`].
     pub(super) fn flush_active_flows_final(&self) -> Result<bool> {
-        self.persist_active_flows(false)
+        self.persist_active_flows(Leaves::Nothing)
+    }
+
+    /// Writes the owners found for active flows since their rows were written.
+    ///
+    /// Returns whether the store took any, and the first of its rejections.
+    fn reattribute_active_flows(&self) -> (bool, Option<crate::FlowError>) {
+        let (keys, attributions): (Vec<FlowKey>, Vec<ConnectionLogAttribution>) = self
+            .active
+            .lock()
+            .iter()
+            .filter_map(|(key, flow)| {
+                attribution_update(flow).map(|attribution| (*key, attribution))
+            })
+            .unzip();
+        let mut touched_store = false;
+        let mut first_error: Option<crate::FlowError> = None;
+        let mut write = |keys: &[FlowKey], attributions: &[ConnectionLogAttribution]| {
+            if let Err(error) = self.store.reattribute(attributions) {
+                first_error.get_or_insert(error);
+                return false;
+            }
+            self.note_reattributed(keys, attributions);
+            touched_store = true;
+            true
+        };
+        // One correction the store rejects fails its whole chunk, on every pass
+        // while its flow lives, so the rest of the chunk is then written without
+        // it. That ends when the rejections read as an outage (see
+        // [`isolation_spent`]), and the next pass tries again.
+        'chunks: for (keys, chunk) in keys
+            .chunks(WRITE_CHUNK)
+            .zip(attributions.chunks(WRITE_CHUNK))
+        {
+            if write(keys, chunk) {
+                continue;
+            }
+            let mut failing_since = Instant::now();
+            let mut rejections = 0;
+            for (key, attribution) in keys.iter().zip(chunk) {
+                if write(std::slice::from_ref(key), std::slice::from_ref(attribution)) {
+                    failing_since = Instant::now();
+                    rejections = 0;
+                } else {
+                    rejections += 1;
+                    if isolation_spent(failing_since, rejections) {
+                        break 'chunks;
+                    }
+                }
+            }
+        }
+        (touched_store, first_error)
+    }
+
+    /// Records that the rows of the flows at `keys` have the owners
+    /// `attributions` gave them, except where a flow has changed since.
+    fn note_reattributed(&self, keys: &[FlowKey], attributions: &[ConnectionLogAttribution]) {
+        let mut active = self.active.lock();
+        for (key, attribution) in keys.iter().zip(attributions) {
+            if let Some(flow) = active.get_mut(key)
+                && conn_id_to_i64(flow.conn_id) == attribution.conn_id
+                && pid_to_i32(flow.open_pid) == attribution.conn_pid
+                && flow.opened_at == attribution.conn_start
+                && flow.persisted_app_id == attribution.from_app_id
+                && flow.app_id == attribution.to_app_id
+            {
+                flow.persisted_app_id = attribution.to_app_id;
+            }
+        }
     }
 
     #[expect(
         clippy::too_many_lines,
         reason = "attribution, enrichment, and byte checkpoints share one persistence pass"
     )]
-    fn persist_active_flows(&self, defer_unknown: bool) -> Result<bool> {
-        let attributions: Vec<(FlowKey, ConnectionLogAttribution)> = self
-            .active
-            .lock()
-            .iter()
-            .filter_map(|(key, flow)| {
-                attribution_update(key, flow).map(|attribution| (*key, attribution))
-            })
-            .collect();
-        let mut reattribute_error: Option<crate::FlowError> = None;
-        let mut touched_store = false;
-        for (key, attribution) in attributions {
-            match self.store.reattribute(&attribution) {
-                Ok(()) => {
-                    touched_store = true;
-                    if let Some(flow) = self.active.lock().get_mut(&key)
-                        && conn_id_to_i64(flow.conn_id) == attribution.conn_id
-                        && pid_to_i32(flow.open_pid) == attribution.conn_pid
-                        && flow.opened_at == attribution.conn_start
-                        && flow.persisted_app_id == attribution.from_app_id
-                        && flow.app_id == attribution.to_app_id
-                    {
-                        flow.persisted_app_id = attribution.to_app_id;
-                    }
-                }
-                Err(error) => {
-                    reattribute_error.get_or_insert(error);
-                }
-            }
-        }
+    fn persist_active_flows(&self, leaves: Leaves) -> Result<bool> {
+        let (mut touched_store, reattribute_error) = self.reattribute_active_flows();
 
         // A connection whose address DNS evidence has just arrived for may
         // now be named, or named better. Nothing else prompts another lookup.
@@ -292,29 +333,36 @@ impl<S: FlowStore> FlowTracker<S> {
             }
         }
 
-        let pending: Vec<(FlowKey, u64, u64, ActiveFlow)> = {
-            let active = self.active.lock();
+        let now = Instant::now();
+        let bytes_due = |flow: &ActiveFlow| {
+            unwritten_bytes(flow) != (0, 0)
+                && (leaves != Leaves::RecentBytes || flow.byte_saves.due(now))
+        };
+        let mut pending: Vec<(FlowKey, ActiveFlow)> = {
+            let mut active = self.active.lock();
             active
-                .iter()
+                .iter_mut()
                 .filter_map(|(key, flow)| {
-                    let delta_sent = flow.bytes_sent.saturating_sub(flow.persisted_sent);
-                    let delta_received =
-                        flow.bytes_received.saturating_sub(flow.persisted_received);
                     // Decide before cloning and enriching. The previous shape cloned
                     // every active flow and ran the full enrich pipeline only to hit
                     // the skip check below, which discarded most of the work.
-                    if !flow_may_need_active_persist(flow, delta_sent, delta_received) {
+                    if !flow_may_need_active_persist(flow, bytes_due(flow)) {
+                        flow.byte_saves.note_put_off();
                         return None;
                     }
-                    Some((*key, delta_sent, delta_received, flow.clone()))
+                    Some((*key, flow.clone()))
                 })
                 .collect()
         };
+        // Written in the order they opened, rows that open together lie together
+        // in the table and its indexes. In the map's order each lands on pages of
+        // its own, and a burst takes several times as long to write.
+        pending.sort_unstable_by_key(|(_, flow)| flow.conn_id);
 
         let mut batch = Vec::new();
         let mut flushed = Vec::new();
-        for (key, delta_sent, delta_received, flow) in pending {
-            if defer_unknown && should_defer_unknown_persist(&flow) {
+        for (key, flow) in pending {
+            if leaves != Leaves::Nothing && should_defer_unknown_persist(&flow) {
                 continue;
             }
             let mut log = Self::build_connection_log(&key, &flow);
@@ -339,6 +387,8 @@ impl<S: FlowStore> FlowTracker<S> {
             // and marks it where the store would not take that name unasked.
             let accepted_domain = log.dst_domain.clone();
             let domain_changed = accepted_domain != flow.persisted_domain;
+            let other_change = !flow.db_row_created || domain_changed;
+            let row_changed = other_change || bytes_due(&flow);
             if let Some(live) = self
                 .active
                 .lock()
@@ -355,8 +405,11 @@ impl<S: FlowStore> FlowTracker<S> {
                 if let Some(naming) = looked_up.filter(|_| !domain_changed) {
                     live.name_lookup.made(flow.pid, flow.app_id, naming);
                 }
+                if !row_changed {
+                    live.byte_saves.note_put_off();
+                }
             }
-            if delta_sent == 0 && delta_received == 0 && flow.db_row_created && !domain_changed {
+            if !row_changed {
                 continue;
             }
             flushed.push((
@@ -369,8 +422,7 @@ impl<S: FlowStore> FlowTracker<S> {
             ));
             // Enrichment uses lifetime totals to distinguish transferred traffic
             // from a blocked attempt. The additive store receives only new bytes.
-            log.bytes_sent = i64::try_from(delta_sent).unwrap_or(i64::MAX);
-            log.bytes_received = i64::try_from(delta_received).unwrap_or(i64::MAX);
+            set_to_unwritten(&mut log, &flow, other_change);
             batch.push(log);
         }
 
@@ -380,12 +432,13 @@ impl<S: FlowStore> FlowTracker<S> {
         // chunk read as an outage (see [`isolation_spent`]).
         let mut write_error: Option<crate::FlowError> = None;
         let mut failing: Option<(Instant, usize)> = None;
+        let mut saved_late = None;
         let mut planned = batch.into_iter().zip(flushed);
         loop {
             if failing.is_some_and(|(since, failures)| isolation_spent(since, failures)) {
                 break;
             }
-            let (logs, checkpoints): (Vec<_>, Vec<_>) = planned.by_ref().take(128).unzip();
+            let (logs, checkpoints): (Vec<_>, Vec<_>) = planned.by_ref().take(WRITE_CHUNK).unzip();
             if logs.is_empty() {
                 break;
             }
@@ -407,6 +460,14 @@ impl<S: FlowStore> FlowTracker<S> {
                         let (pid, owner) = (flow.pid, flow.app_id);
                         flow.name_lookup.made(pid, owner, naming);
                     }
+                    if (flow.persisted_sent, flow.persisted_received) == (sent, received) {
+                        flow.byte_saves.note_saved(flow.byte_saves.saved_at);
+                    } else {
+                        if saved_late.is_none() && flow.byte_saves.put_off > 0 {
+                            saved_late = self.byte_template(flow, &key);
+                        }
+                        flow.byte_saves.note_saved(Some(now));
+                    }
                     flow.persisted_sent = sent;
                     flow.persisted_received = received;
                     // Only the write that creates a row gives it an owner. A
@@ -421,6 +482,11 @@ impl<S: FlowStore> FlowTracker<S> {
             }
             std::thread::yield_now();
         }
+        if let Some(processor) = &self.processor
+            && let Some(template) = saved_late
+        {
+            processor.publish_late_save(template);
+        }
 
         match write_error.or(reattribute_error) {
             Some(error) => Err(error),
@@ -432,11 +498,9 @@ impl<S: FlowStore> FlowTracker<S> {
     /// flushed connection still has to record its end, even when the final
     /// delta is empty.
     pub(super) fn queue_closing_log(&self, key: FlowKey, flow: &ActiveFlow) {
-        if let Some(attribution) = attribution_update(&key, flow) {
+        if let Some(attribution) = attribution_update(flow) {
             self.queue_attribution(attribution);
         }
-        let delta_sent = flow.bytes_sent.saturating_sub(flow.persisted_sent);
-        let delta_received = flow.bytes_received.saturating_sub(flow.persisted_received);
         let mut log = Self::build_connection_log(&key, flow);
         log.is_close = true;
 
@@ -476,8 +540,8 @@ impl<S: FlowStore> FlowTracker<S> {
             );
         }
 
-        log.bytes_sent = i64::try_from(delta_sent).unwrap_or(i64::MAX);
-        log.bytes_received = i64::try_from(delta_received).unwrap_or(i64::MAX);
+        // The close is a change of its own.
+        set_to_unwritten(&mut log, flow, true);
         self.push_pending_log(log);
     }
 
@@ -499,67 +563,62 @@ impl<S: FlowStore> FlowTracker<S> {
     /// start so a producer that keeps enqueueing cannot extend the loop indefinitely.
     /// Anything queued during the pass waits for the next flush.
     ///
-    /// Once failures have lasted long enough to report an outage, a rejected entry
-    /// is skipped and the next one tried, as connection logs are: once one is
-    /// accepted, the entries rejected before it are dropped instead of blocking
-    /// the queue. Entries rejected with none accepted after them stay queued.
+    /// Once failures have lasted long enough to report an outage, the entries of a
+    /// rejected chunk are tried one at a time, as connection logs are, so the one at
+    /// fault is dropped instead of blocking the queue (see [`write_isolating`]).
     fn flush_attributions(&self) -> Result<bool> {
         let isolate = self.queue_flush_failures.load(Ordering::Relaxed) + 1
             >= FLOW_FLUSH_FAILURES_BEFORE_DEGRADED;
-        let started = Instant::now();
+        let mut left = self.pending_attributions.lock().len();
         let mut flushed = false;
-        // The entries rejected since the last one accepted, which are the
-        // front of the queue, and the first of their errors.
-        let mut rejected: Vec<ConnectionLogAttribution> = Vec::new();
-        let mut error: Option<crate::FlowError> = None;
-        let limit = self.pending_attributions.lock().len();
-        for _ in 0..limit {
-            let next = self
-                .pending_attributions
-                .lock()
-                .get(rejected.len())
-                .cloned();
-            let Some(attribution) = next else {
-                break;
+        loop {
+            let chunk: Vec<ConnectionLogAttribution> = {
+                let pending = self.pending_attributions.lock();
+                pending
+                    .iter()
+                    .take(left.min(WRITE_CHUNK))
+                    .cloned()
+                    .collect()
             };
-            match self.store.reattribute(&attribution) {
-                Ok(()) => {
-                    flushed = true;
-                    self.remove_pending_attribution(&attribution);
-                    if let Some(error) = error.take() {
-                        for bad in rejected.drain(..) {
+            if chunk.is_empty() {
+                return Ok(flushed);
+            }
+            left -= chunk.len();
+            match self.store.reattribute(&chunk) {
+                Ok(()) => self.remove_pending_attributions(&chunk),
+                Err(_) if isolate => {
+                    let isolated = write_isolating(
+                        chunk.clone(),
+                        |entry| self.store.reattribute(entry),
+                        |entry, error| {
                             tracing::warn!(
                                 error = %error,
-                                conn_id = bad.conn_id,
+                                conn_id = entry.conn_id,
                                 "dropping a re-attribution the store keeps rejecting"
                             );
-                            self.remove_pending_attribution(&bad);
-                        }
+                        },
+                    );
+                    let unwritten = isolated.as_ref().err().map_or(0, |(rows, _)| rows.len());
+                    self.remove_pending_attributions(&chunk[..chunk.len() - unwritten]);
+                    if let Err((_, error)) = isolated {
+                        return Err(error);
                     }
                 }
-                Err(rejection) if isolate => {
-                    rejected.push(attribution);
-                    error.get_or_insert(rejection);
-                    if isolation_spent(started, rejected.len()) {
-                        break;
-                    }
-                }
-                Err(rejection) => return Err(rejection),
+                Err(error) => return Err(error),
             }
-        }
-        match error {
-            Some(error) => Err(error),
-            None => Ok(flushed),
+            flushed = true;
         }
     }
 
-    fn remove_pending_attribution(&self, attribution: &ConnectionLogAttribution) {
+    fn remove_pending_attributions(&self, settled: &[ConnectionLogAttribution]) {
         let mut pending = self.pending_attributions.lock();
-        // Almost always the front: the queue is flushed in order.
-        if pending.front() == Some(attribution) {
-            pending.pop_front();
-        } else if let Some(index) = pending.iter().position(|item| item == attribution) {
-            pending.remove(index);
+        for attribution in settled {
+            // Almost always the front: the queue is flushed in order.
+            if pending.front() == Some(attribution) {
+                pending.pop_front();
+            } else if let Some(index) = pending.iter().position(|item| item == attribution) {
+                pending.remove(index);
+            }
         }
     }
 
@@ -626,11 +685,13 @@ impl<S: FlowStore> FlowTracker<S> {
             // Set by `queue_closing_log` for the log that ends a closed flow.
             is_close: false,
             replace_domain: false,
+            // Set, as the bytes are, by `set_to_unwritten`.
+            updates: 1,
         }
     }
 }
 
-fn attribution_update(key: &FlowKey, flow: &ActiveFlow) -> Option<ConnectionLogAttribution> {
+fn attribution_update(flow: &ActiveFlow) -> Option<ConnectionLogAttribution> {
     (flow.db_row_created
         && flow.persisted_app_id != flow.app_id
         && flow.persisted_app_id > 0
@@ -638,14 +699,57 @@ fn attribution_update(key: &FlowKey, flow: &ActiveFlow) -> Option<ConnectionLogA
         .then(|| ConnectionLogAttribution {
             from_app_id: flow.persisted_app_id,
             to_app_id: flow.app_id,
-            protocol: crate::processor::protocol_label(key.protocol).to_owned(),
-            src_ip: key.local_addr.to_string(),
-            dst_ip: key.remote_addr.to_string(),
-            dst_port: i32::from(key.remote_port),
             conn_id: conn_id_to_i64(flow.conn_id),
             conn_pid: pid_to_i32(flow.open_pid),
             conn_start: flow.opened_at,
         })
+}
+
+/// Gives `write` the `rows` one at a time, in order, each its own transaction.
+///
+/// A rejected row is dropped, and `dropped` told, once a row after it is
+/// accepted: the store is evidently writable, so the fault is the row's. Any
+/// number of rows side by side can be dropped that way. Rows rejected with
+/// none accepted after them are handed back unwritten with the rows not tried,
+/// because that is what an outage looks like too, and so are rejections that
+/// use up the pass's time (see [`isolation_spent`]). What is handed back is
+/// always the end of `rows`.
+fn write_isolating<T>(
+    rows: Vec<T>,
+    write: impl Fn(&[T]) -> Result<()>,
+    dropped: impl Fn(&T, &crate::FlowError),
+) -> std::result::Result<(), (Vec<T>, crate::FlowError)> {
+    let started = Instant::now();
+    let mut rows = rows.into_iter();
+    // The rows rejected since the last one accepted, and the first of their
+    // errors.
+    let mut rejected: Vec<T> = Vec::new();
+    let mut error: Option<crate::FlowError> = None;
+    for row in rows.by_ref() {
+        match write(std::slice::from_ref(&row)) {
+            Ok(()) => {
+                if let Some(error) = error.take() {
+                    for bad in rejected.drain(..) {
+                        dropped(&bad, &error);
+                    }
+                }
+            }
+            Err(rejection) => {
+                rejected.push(row);
+                error.get_or_insert(rejection);
+                if isolation_spent(started, rejected.len()) {
+                    break;
+                }
+            }
+        }
+    }
+    match error {
+        Some(error) => {
+            rejected.extend(rows);
+            Err((rejected, error))
+        }
+        None => Ok(()),
+    }
 }
 
 /// Whether a pass writing a failing queue an entry at a time, begun at
@@ -669,16 +773,30 @@ pub(super) fn pid_to_i32(pid: u32) -> i32 {
     i32::try_from(pid).unwrap_or(0)
 }
 
+/// The bytes `flow` has sent and received that its row does not have yet.
+fn unwritten_bytes(flow: &ActiveFlow) -> (u64, u64) {
+    (
+        flow.bytes_sent.saturating_sub(flow.persisted_sent),
+        flow.bytes_received.saturating_sub(flow.persisted_received),
+    )
+}
+
+/// Turns a `log` of `flow` from its lifetime totals into what the store is to add.
+/// `other_change` says whether the log changes more than the row's bytes.
+fn set_to_unwritten(log: &mut NewConnectionLog, flow: &ActiveFlow, other_change: bool) {
+    let (sent, received) = unwritten_bytes(flow);
+    log.bytes_sent = i64::try_from(sent).unwrap_or(i64::MAX);
+    log.bytes_received = i64::try_from(received).unwrap_or(i64::MAX);
+    log.updates = flow.byte_saves.updates(other_change);
+}
+
 /// Whether an active flow can still produce a writable row change.
 ///
-/// Any real update requires new bytes, a row that does not exist yet, or a
-/// name that a lookup could now judge differently. Enrichment on a zero-delta
-/// tick is otherwise discarded by the post-enrich skip.
-fn flow_may_need_active_persist(flow: &ActiveFlow, delta_sent: u64, delta_received: u64) -> bool {
-    delta_sent > 0
-        || delta_received > 0
-        || !flow.db_row_created
-        || flow.name_lookup.due(flow.pid, flow.app_id)
+/// Any real update requires bytes that are due, a row that does not exist yet, or a
+/// name that a lookup could now judge differently. Enrichment on a tick without due
+/// bytes is otherwise discarded by the post-enrich skip.
+fn flow_may_need_active_persist(flow: &ActiveFlow, bytes_due: bool) -> bool {
+    bytes_due || !flow.db_row_created || flow.name_lookup.due(flow.pid, flow.app_id)
 }
 
 /// Whether the row of `flow` is put off: nothing names its owner yet, and the tracker

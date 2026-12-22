@@ -9,8 +9,9 @@ use antiwire_tuning::{
     FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, UNOWNED_FLOW_WRITE_DELAY,
 };
 use antiwire_tuning::{
-    FLOW_EVICTED_OWNERS_CAP, FLOW_IDLE_TIMEOUT_MS, FLOW_PENDING_ATTRIBUTION_HARD_CAP,
-    FLOW_PENDING_WRITE_HARD_CAP, FLOW_WRITE_BATCH_SIZE, FLOW_WRITE_COALESCE_WINDOW,
+    FLOW_BYTE_SAVE_INTERVAL, FLOW_EVICTED_OWNERS_CAP, FLOW_IDLE_TIMEOUT_MS,
+    FLOW_PENDING_ATTRIBUTION_HARD_CAP, FLOW_PENDING_WRITE_HARD_CAP, FLOW_WRITE_BATCH_SIZE,
+    FLOW_WRITE_COALESCE_WINDOW,
 };
 #[cfg(test)]
 use netmetrics_core::FlowEvent;
@@ -22,7 +23,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 #[cfg(test)]
 use tokio::sync::mpsc;
@@ -113,6 +114,7 @@ struct ActiveFlow {
     /// Byte totals already persisted for this active session (upsert deltas).
     persisted_sent: u64,
     persisted_received: u64,
+    byte_saves: ByteSaves,
     /// Whether a `connection_logs` row exists for this flow key.
     db_row_created: bool,
     /// Application identity used by the row already in `connection_logs`.
@@ -237,11 +239,61 @@ impl NameLookup {
     }
 }
 
+/// When the bytes an active flow carries are written to its row.
+///
+/// Adding bytes to a row costs a page write however few they are, so a flow that keeps
+/// carrying them has them written once per [`FLOW_BYTE_SAVE_INTERVAL`]. The bytes that
+/// follow a quiet interval, and the first a row takes, are written by the next pass.
+#[derive(Debug, Clone, Default)]
+struct ByteSaves {
+    /// When bytes were last written; `None` before the first.
+    saved_at: Option<Instant>,
+    /// Whether the flow has carried bytes since a pass over the active flows last wrote
+    /// or put off its bytes.
+    fresh: bool,
+    /// How many passes put off fresh bytes since the row was last written.
+    put_off: u32,
+}
+
+impl ByteSaves {
+    /// Whether bytes not yet written are due at `now` without waiting for the pass that
+    /// writes every flow's.
+    fn due(&self, now: Instant) -> bool {
+        self.saved_at
+            .is_none_or(|at| now.saturating_duration_since(at) >= FLOW_BYTE_SAVE_INTERVAL)
+    }
+
+    /// A pass left the flow's row as it is.
+    fn note_put_off(&mut self) {
+        if std::mem::take(&mut self.fresh) {
+            self.put_off = self.put_off.saturating_add(1);
+        }
+    }
+
+    /// The flow's row was written, with bytes last at `saved_at`.
+    fn note_saved(&mut self, saved_at: Option<Instant>) {
+        *self = Self {
+            saved_at,
+            ..Self::default()
+        };
+    }
+
+    /// The updates that writing the flow's row now stands for: those put off, and one
+    /// more if it has fresh bytes or, as `other_change` says, something else to write.
+    fn updates(&self, other_change: bool) -> u32 {
+        self.put_off
+            .saturating_add(u32::from(self.fresh || other_change))
+    }
+}
+
 /// Aggregates [`FlowEvent`]s and writes connection logs in batches.
 ///
-/// [`Self::run`] does one unit of work at a time, so the tracker's state has
-/// one writer. The mutexes are there for the readers on other threads.
+/// [`Self::run`] does one unit of work at a time, and [`Self::save_unsaved`] comes
+/// between two, so the tracker's state has one writer. The other mutexes are there for
+/// the readers on other threads.
 pub struct FlowTracker<S: FlowStore> {
+    /// Held for each unit of work.
+    unit: Mutex<()>,
     store: S,
     processor: Option<Arc<FlowProcessor>>,
     active: Mutex<HashMap<FlowKey, ActiveFlow>>,
@@ -329,6 +381,7 @@ impl<S: FlowStore> FlowTracker<S> {
     #[must_use]
     pub fn with_processor(store: S, processor: Option<Arc<FlowProcessor>>) -> Self {
         Self {
+            unit: Mutex::new(()),
             store,
             processor,
             active: Mutex::new(HashMap::new()),

@@ -95,16 +95,14 @@ impl SocketOwnerSnapshot {
         insert_local_bind(&mut self.udp, endpoint, pid);
     }
 
-    /// Whether `key` is an established TCP row, in either direction.
+    /// Whether `key` is an established TCP row.
     ///
     /// A listening socket on the same local port is not a connection. Idle eviction uses
     /// this so a quiet TCP session stays open, without keeping every flow to a server
     /// that merely has a listener.
     #[must_use]
     pub fn contains_established_tcp(&self, key: &FlowKey) -> bool {
-        let key = key.canonical();
-        key.protocol == Protocol::Tcp
-            && (self.tcp.contains_key(&key) || self.tcp.contains_key(&key.reverse()))
+        key.protocol == Protocol::Tcp && self.tcp.contains_key(&key.canonical())
     }
 
     /// Returns the owning PID for a flow when the socket row is still present.
@@ -119,7 +117,6 @@ impl SocketOwnerSnapshot {
             Protocol::Tcp => self
                 .tcp
                 .get(key)
-                .or_else(|| self.tcp.get(&key.reverse()))
                 .copied()
                 .or_else(|| lookup_exact_or_wildcard(&self.tcp_listeners, local).copied()?),
             Protocol::Udp => {
@@ -454,8 +451,10 @@ mod tests {
         assert_eq!(snapshot.lookup_owner_pid(&key), None);
     }
 
+    /// Of a connection between two addresses of this host, each end has a row, and one is no
+    /// evidence of who owns the other.
     #[test]
-    fn tcp_ipv6_owner_matches_reverse_tuple() {
+    fn a_tcp_row_is_of_one_end_of_its_connection() {
         let key = FlowKey {
             protocol: Protocol::Tcp,
             local_addr: "2001:db8::1".parse().expect("local address"),
@@ -466,7 +465,10 @@ mod tests {
         };
         let mut snapshot = SocketOwnerSnapshot::default();
         snapshot.insert_tcp(key, 4242);
-        assert_eq!(snapshot.lookup_owner_pid(&key.reverse()), Some(4242));
+        assert_eq!(snapshot.lookup_owner_pid(&key), Some(4242));
+        assert_eq!(snapshot.lookup_owner_pid(&key.reverse()), None);
+        assert!(snapshot.contains_established_tcp(&key));
+        assert!(!snapshot.contains_established_tcp(&key.reverse()));
     }
 
     #[test]
@@ -781,7 +783,6 @@ mod tests {
             let mut snapshot = SocketOwnerSnapshot::default();
             snapshot.insert_tcp(inserted, 4242);
             assert_eq!(snapshot.lookup_owner_pid(&asked), Some(4242));
-            assert_eq!(snapshot.lookup_owner_pid(&asked.reverse()), Some(4242));
             assert!(snapshot.contains_established_tcp(&asked));
             assert_eq!(
                 snapshot.local_endpoint_owner(

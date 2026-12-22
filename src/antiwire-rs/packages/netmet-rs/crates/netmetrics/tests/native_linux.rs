@@ -335,7 +335,7 @@ fn connection_read_with(read: impl FnOnce(TcpStream) + Send + 'static) -> FlowKe
 /// The bytes `events` report as received on `receiver`'s connection, under its own key.
 ///
 /// On loopback both ends are local, and each has a flow of its own: the flow table never
-/// counts one end's bytes on the other's (`FlowTable::resolve_existing_key`).
+/// counts one end's bytes on the other's.
 fn received_on(events: &[FlowEvent], receiver: FlowKey) -> u64 {
     bytes_reported(events, receiver).received
 }
