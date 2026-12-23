@@ -16,9 +16,11 @@
 use std::fs;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use data_encoding::HEXLOWER;
+use digest_io::IoWrapper;
 use sha2::{Digest, Sha256};
 use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
 
@@ -130,9 +132,9 @@ fn lock_verified_file(path: &Path, expected_hash: &str) -> Result<fs::File, Unve
                 Unverified::Wrong(detail)
             }
         })?;
-    let mut hasher = Sha256::new();
+    let mut hasher = IoWrapper(Sha256::new());
     std::io::copy(&mut file, &mut hasher).map_err(|error| Unverified::Wrong(error.to_string()))?;
-    if format!("{:x}", hasher.finalize()) != expected_hash {
+    if HEXLOWER.encode(&hasher.0.finalize()) != expected_hash {
         return Err(Unverified::Wrong(format!(
             "{} does not match the official SHA-256",
             path.display()
@@ -183,8 +185,14 @@ fn remove_leftover_archive(directory: &Path) {
 /// Downloads the archive into memory, trusting the Windows certificate store and
 /// honouring proxy environment variables and the Windows proxy settings.
 fn download_official_archive() -> Result<Vec<u8>, String> {
+    #[expect(
+        deprecated,
+        reason = "deprecated only for lacking post-quantum key exchange, which needs aws-lc-rs"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
     let tls = ureq::tls::TlsConfig::builder()
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .unversioned_rustls_crypto_provider(Arc::new(provider))
         .build();
     let agent = ureq::Agent::new_with_config(
         ureq::Agent::config_builder()
@@ -225,7 +233,7 @@ fn extract_official_files(archive: &[u8], directory: &Path) -> Result<(), String
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    HEXLOWER.encode(&Sha256::digest(bytes))
 }
 
 #[cfg(test)]

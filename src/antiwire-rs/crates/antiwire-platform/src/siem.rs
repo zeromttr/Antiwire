@@ -900,6 +900,10 @@ fn syslog_tls_config() -> std::io::Result<Arc<rustls::ClientConfig>> {
     if let Some(config) = CONFIG.get() {
         return Ok(Arc::clone(config));
     }
+    #[expect(
+        deprecated,
+        reason = "deprecated only for lacking post-quantum key exchange, which needs aws-lc-rs"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = rustls_platform_verifier::Verifier::new(Arc::clone(&provider))
         .map_err(std::io::Error::other)?;

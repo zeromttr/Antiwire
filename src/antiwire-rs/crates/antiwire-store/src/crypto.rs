@@ -97,7 +97,7 @@ fn field_key(master: &[u8]) -> Zeroizing<[u8; 32]> {
 
 #[cfg(test)]
 fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
-    use aes::cipher::{BlockEncryptMut, KeyIvInit, block_padding::Pkcs7};
+    use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
 
     type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
     let cipher = Aes256CbcEnc::new_from_slices(key, iv)
@@ -105,20 +105,20 @@ fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Result<Vec<
     let padded_len = ((data.len() / 16) + 1) * 16;
     let mut buffer = vec![0_u8; padded_len];
     let ciphertext = cipher
-        .encrypt_padded_b2b_mut::<Pkcs7>(data, &mut buffer)
+        .encrypt_padded_b2b::<Pkcs7>(data, &mut buffer)
         .map_err(|_| StoreError::Crypto("encrypt failed".to_owned()))?;
     Ok(ciphertext.to_vec())
 }
 
 fn aes256_cbc_decrypt(key: &[u8; 32], iv: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    use aes::cipher::{BlockDecryptMut, KeyIvInit, block_padding::Pkcs7};
+    use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
 
     type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
     let cipher = Aes256CbcDec::new_from_slices(key, iv)
         .map_err(|_| StoreError::Crypto("invalid cipher params".to_owned()))?;
     let mut buffer = data.to_vec();
     let plain = cipher
-        .decrypt_padded_mut::<Pkcs7>(&mut buffer)
+        .decrypt_padded::<Pkcs7>(&mut buffer)
         .map_err(|_| StoreError::Crypto("decrypt failed".to_owned()))?;
     Ok(plain.to_vec())
 }

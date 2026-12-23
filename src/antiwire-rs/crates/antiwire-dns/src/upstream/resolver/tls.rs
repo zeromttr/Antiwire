@@ -28,7 +28,8 @@
 use std::sync::Arc;
 
 use hickory_resolver::TlsConfig;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::crypto::CryptoProvider;
+use rustls::{ClientConfig, NamedGroup, RootCertStore};
 use tracing::debug;
 
 use crate::{DnsError, Result};
@@ -64,11 +65,27 @@ fn os_trust_store() -> RootCertStore {
     roots
 }
 
+/// The provider Hickory builds its own settings with, offering X25519 first.
+///
+/// The client sends a key share for its first group only. rustls puts P-384
+/// first, which Cloudflare, Google and Quad9 answer with a request for another
+/// group: one more round trip on every connection.
+fn crypto_provider() -> Arc<CryptoProvider> {
+    #[expect(
+        deprecated,
+        reason = "deprecated only for lacking post-quantum key exchange, which needs aws-lc-rs"
+    )]
+    let mut provider = rustls::crypto::ring::default_provider();
+    provider
+        .kx_groups
+        .sort_by_key(|group| group.name() != NamedGroup::X25519);
+    Arc::new(provider)
+}
+
 /// Settings that verify a server's chain against `roots` alone, offline.
 fn tls_config_trusting(roots: RootCertStore) -> Result<TlsConfig> {
-    // The provider and protocol versions Hickory builds its own settings with.
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider)
+    // The protocol versions Hickory builds its own settings with.
+    let config = ClientConfig::builder_with_provider(crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|error| tls_error(&error))?
         .with_root_certificates(roots)
@@ -95,6 +112,13 @@ mod tests {
         upstream_tls_config(false).expect("plain upstream settings");
     }
 
+    #[test]
+    fn x25519_is_the_key_share_sent() {
+        let settings = upstream_tls_config(false).expect("upstream TLS settings");
+        let preferred = settings.config.crypto_provider().kx_groups[0];
+        assert_eq!(preferred.name(), NamedGroup::X25519);
+    }
+
     /// A host whose OS store holds no usable root still verifies against the
     /// compiled-in ones.
     #[test]
@@ -109,11 +133,12 @@ mod tests {
     #[test]
     fn a_certificate_no_trusted_authority_issued_is_refused() {
         let roots = with_compiled_in_roots(os_trust_store());
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verifier =
-            rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build()
-                .expect("verifier");
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            crypto_provider(),
+        )
+        .build()
+        .expect("verifier");
         // Not a certificate at all, so no chain can be built from it.
         let forged = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
         let name = ServerName::try_from("dns.example").expect("name");

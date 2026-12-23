@@ -24,14 +24,14 @@ impl fmt::Debug for IpcTlsIdentity {
 
 /// Generates a fresh localhost self-signed certificate for IPC.
 pub(crate) fn generate_server_identity() -> Result<IpcTlsIdentity, rcgen::Error> {
-    let CertifiedKey { cert, key_pair } = generate_simple_self_signed(vec![
+    let CertifiedKey { cert, signing_key } = generate_simple_self_signed(vec![
         "localhost".to_owned(),
         "127.0.0.1".to_owned(),
         "::1".to_owned(),
     ])?;
     Ok(IpcTlsIdentity {
         cert_pem: cert.pem(),
-        key_pem: Zeroizing::new(key_pair.serialize_pem()),
+        key_pem: Zeroizing::new(signing_key.serialize_pem()),
     })
 }
 
