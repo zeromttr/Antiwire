@@ -7,7 +7,7 @@ appearance and the browser preview in more depth.
 ## Commands
 
 This package uses `bun`, not `npm`. Bun is pinned in `.bun-version` at the repository root, and
-every workflow installs that version; `bun check` and `bun fmt` need 1.4 or newer.
+every workflow installs that version; `bun lint` needs 1.5 or newer.
 
 ```bash
 bun run dev          # Electron with the Vite dev server
@@ -34,10 +34,10 @@ bun run package:dir  # unpacked app in dist/, which the installers package
   Components and styles still update in place.
 - **Type checking is `bun check`, not `tsc`.** `bun run typecheck` runs it on `tsconfig.web.json`
   and `tsconfig.node.json`. Inside a package script always pass `--no-script`, or `bun check`
-  runs the `check` script and recurses. The `typescript` package is installed only because
-  typescript-eslint needs its JavaScript API; nothing type-checks with it.
+  runs the `check` script and recurses.
+- **Linting is `bun lint`, not ESLint.** Its rules are in `bunfig.toml` under `[lint]`.
 - **Treat anything `bun run check` prints as yours.**
-- **Caches live in `node_modules/.cache/`:** ESLint's, and a hash of the message catalogs so
+- **A cache lives in `node_modules/.cache/`:** a hash of the message catalogs, so
   Paraglide recompiles only when they change (`scripts/paraglide.ts`). Delete the folder if a
   check looks stale.
 - **Main-process tests are `electron/**/*.test.ts`.** A module that imports `electron` cannot
@@ -82,7 +82,7 @@ bun run package:dir  # unpacked app in dist/, which the installers package
   `INSPECTOR_COMMANDS` only if the packet inspector window needs it), then add its handler to
   `commandTable` in `electron/main/commands/index.ts`. Add a mock for it in `src/lib/preview/`
   so the browser preview keeps working; unimplemented commands fail there on purpose.
-- **The renderer reaches the main process only through `src/lib/bridge.ts`.** ESLint forbids
+- **The renderer reaches the main process only through `src/lib/bridge.ts`.** `bun lint` forbids
   `electron` and `node:*` imports in `src/`.
 - **File writes need a path from `pick_save_path`.** Commands that write a user-chosen file
   (`download_capture`, `export_logs`) accept only a destination the native save dialog returned,

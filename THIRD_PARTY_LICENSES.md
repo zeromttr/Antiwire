@@ -88,11 +88,6 @@ Build and development tools (not shipped):
 | [@electron/fuses](https://github.com/electron/fuses) | 2.1.3 | MIT |
 | [vite](https://github.com/vitejs/vite) | 8.4.4 | MIT |
 | [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react) | 6.3.1 | MIT |
-| [typescript](https://github.com/microsoft/TypeScript) | 6.0.2 | Apache-2.0 |
-| [eslint](https://github.com/eslint/eslint), [@eslint/js](https://github.com/eslint/eslint) | 10.17.0, 10.0.1 | MIT |
-| [eslint-plugin-react-hooks](https://github.com/facebook/react) | 7.1.1 | MIT |
-| [typescript-eslint](https://github.com/typescript-eslint/typescript-eslint) | 8.76.0 | MIT |
-| [globals](https://github.com/sindresorhus/globals) | 17.15.0 | MIT |
 | [@inlang/plugin-m-function-matcher](https://github.com/opral/inlang) | 2.4.6 | MIT |
 | [@inlang/plugin-message-format](https://github.com/opral/inlang) | 4.6.4 | MIT |
 | [@playwright/test](https://github.com/microsoft/playwright) | 1.66.0 | Apache-2.0 |
