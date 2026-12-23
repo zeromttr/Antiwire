@@ -33,12 +33,16 @@ windows = { version = "0.57", features = [
 # WinDivert is x86_64 only: the official package has no ARM64 driver. Other
 # architectures build without the downloader and the divert.
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-sha2 = "0.10"
+data-encoding = "2.6"
+digest-io = "0.1"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.11"
 socket2 = "0.6"
 # The official WinDivert package is fetched in-process: the Windows certificate
-# store and proxy settings, explicit timeouts, and no PowerShell.
-ureq = { version = "3.4", default-features = false, features = [
-    "rustls",
+# store and proxy settings, explicit timeouts, and no PowerShell. The `rustls` feature
+# would bring in aws-lc-rs, so the download passes the ring provider itself.
+ureq = { version = "3.6", default-features = false, features = [
+    "rustls-no-provider",
     "platform-verifier",
     "win-system-proxy",
 ] }

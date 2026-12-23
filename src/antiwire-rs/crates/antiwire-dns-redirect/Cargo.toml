@@ -15,7 +15,8 @@ workspace = true
 # Lets other crates' tests set up a redirect without changing the host's DNS.
 test-support = []
 # Exposes the raw OS calls to this crate's elevated tests, which change the host's DNS.
-live-tests = []
+# Those tests also name types that `test-support` exports.
+live-tests = ["test-support"]
 
 [[test]]
 name = "live_redirect"

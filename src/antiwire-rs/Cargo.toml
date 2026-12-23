@@ -105,13 +105,13 @@ url = "2.5"
 tonic = { version = "0.14", features = ["tls-ring", "transport"] }
 tonic-prost = "0.14"
 prost = "0.14"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 # Without `multithread`: with it, looking up one process on Linux scans all of /proc on a
 # rayon pool with a thread per core, which costs tens of milliseconds of CPU per lookup.
-sysinfo = { version = "0.33", default-features = false, features = ["network", "system"] }
-maxminddb = "0.33"
+sysinfo = { version = "0.38", default-features = false, features = ["network", "system"] }
+maxminddb = "0.34"
 libloading = "0.9"
-rcgen = { version = "0.13", features = ["pem"] }
+rcgen = { version = "0.14", features = ["pem"] }
 libc = "0.2"
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_Security_Cryptography"] }
 tempfile = "3.14"
@@ -120,7 +120,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3.1"
 tokio-stream = "0.1"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 hickory-resolver = { version = "0.26.4", default-features = false, features = [
     "tokio",
     "system-config",
@@ -143,7 +143,8 @@ rustls-platform-verifier = "0.7"
 webpki-roots = "1"
 socket2 = "0.6"
 data-encoding = "2.6"
-sha2 = "0.10"
+sha2 = "0.11"
+digest-io = "0.1"
 ring = "0.17"
 zerocopy = { version = "0.8", features = ["derive", "alloc"] }
 semver = { version = "1.0", features = ["serde"] }
@@ -152,7 +153,7 @@ ed25519-dalek = { version = "3.0", default-features = false }
 directories = "6.0"
 subtle = "2.6"
 flate2 = "1.1"
-etherparse = "0.19"
+etherparse = "0.21"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

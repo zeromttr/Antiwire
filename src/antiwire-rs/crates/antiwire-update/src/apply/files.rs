@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use data_encoding::HEXLOWER;
+use digest_io::IoWrapper;
 use semver::Version;
 use sha2::{Digest, Sha256};
 
@@ -21,9 +22,9 @@ pub(crate) fn mark_executable(path: &Path) -> Result<(), UpdateError> {
 
 pub(crate) fn sha256_hex(path: &Path) -> Result<String, UpdateError> {
     let mut file = fs::File::open(path).at("open", path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = IoWrapper(Sha256::new());
     io::copy(&mut file, &mut hasher).at("read", path)?;
-    Ok(HEXLOWER.encode(&hasher.finalize()))
+    Ok(HEXLOWER.encode(&hasher.0.finalize()))
 }
 
 /// Best-effort removal of every download, verified copy, and database backup

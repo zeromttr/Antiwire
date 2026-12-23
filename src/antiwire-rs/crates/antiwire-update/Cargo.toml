@@ -18,6 +18,7 @@ antiwire-platform = { workspace = true }
 antiwire-secrets = { workspace = true }
 atomic-write-file = { workspace = true }
 data-encoding = { workspace = true }
+digest-io = { workspace = true }
 ed25519-dalek = { workspace = true }
 futures-util = { workspace = true }
 parking_lot = { workspace = true }

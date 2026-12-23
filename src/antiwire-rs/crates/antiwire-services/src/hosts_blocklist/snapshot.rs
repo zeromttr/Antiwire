@@ -6,6 +6,7 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use antiwire_policy::{PreparedBlocklist, SyncTarget};
+use digest_io::IoWrapper;
 use ring::hmac;
 use sha2::{Digest, Sha256};
 use tracing::warn;
@@ -72,9 +73,9 @@ impl SnapshotCache {
             let mut sources = self.sources.clone();
             for (_, path) in caches {
                 let mut source = open_regular(path)?;
-                let mut hash = Sha256::new();
+                let mut hash = IoWrapper(Sha256::new());
                 check_size(io::copy(&mut source, &mut hash)?)?;
-                sources.update(hash.finalize());
+                sources.update(hash.0.finalize());
             }
             Ok(sources.finalize().into())
         };
