@@ -176,9 +176,9 @@ impl UpdateService {
 
     /// Starts the periodic manifest check and the watch over a swap in flight.
     /// The first check runs shortly after start-up, and each one after it
-    /// `interval` after the last. `interval` is read again while waiting, so a
-    /// change applies to the wait in progress. The task ends when `shutdown` is
-    /// cancelled, and stops any install in progress.
+    /// `interval` after the last, or sooner when that one failed. `interval` is
+    /// read again while waiting, so a change applies to the wait in progress. The
+    /// task ends when `shutdown` is cancelled, and stops any install in progress.
     pub fn spawn_checker(
         self: &Arc<Self>,
         interval: impl Fn() -> Duration + Send + Sync + 'static,

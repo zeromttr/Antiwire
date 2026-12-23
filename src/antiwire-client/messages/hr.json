@@ -1340,7 +1340,7 @@
   "common_time_now": "Sada",
   "common_time_done": "Gotovo",
   "common_every_hour": "Svaki sat",
-  "common_every_hours": "Svakih {count} h",
+  "common_every_hours": "Jednom u {count} h",
   "common_em_dash": "—",
   "common_unit_b": "B",
   "common_unit_kb": "KB",

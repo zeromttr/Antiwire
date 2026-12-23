@@ -1,11 +1,10 @@
 //! Reading the feeds, and what a check leaves behind.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
 use semver::Version;
-use tokio::time::Instant;
 
 use super::{
     RecordingLauncher, manifest_for, offer, package_manifest, supported, temp_paths, tree_release,
@@ -14,7 +13,7 @@ use crate::channel::Channel;
 use crate::package::PackageFormat;
 use crate::service::check::{
     FeedOutcome, combine_feeds, empty_until_published, offered_package, offered_release,
-    signed_pair, wait_out,
+    signed_pair,
 };
 use crate::service::{Release, UpdateService, UpdateSupport, no_helper};
 use crate::state::InstallState;
@@ -322,34 +321,50 @@ fn switching_channel_hides_the_previous_result_until_the_next_check() {
 
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
-/// How long the wait lasts when the interval goes from `before` to `after`
-/// ninety minutes in.
-async fn wait_across_a_change(before: Duration, after: Duration) -> Duration {
-    let started = Instant::now();
-    wait_out(|| {
-        if started.elapsed() < HOUR * 3 / 2 {
-            before
-        } else {
-            after
-        }
-    })
-    .await;
-    started.elapsed()
+/// A service whose last check has just ended, with `error` when it failed.
+fn just_checked(error: Option<&str>) -> Arc<UpdateService> {
+    let service = UpdateService::new(
+        supported(&temp_paths().1),
+        Arc::new(RecordingLauncher::default()),
+    );
+    service.record_check(
+        Channel::Stable,
+        FeedOutcome {
+            read: error.is_none(),
+            own_feed_read: error.is_none(),
+            offered: None,
+            error: error.map(str::to_owned),
+        },
+    );
+    service
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_changed_interval_applies_to_the_wait_in_progress() {
-    let poll = Duration::from_secs(61);
+#[test]
+fn a_check_is_due_once_the_interval_has_passed_on_the_clock() {
+    let service = just_checked(None);
+    let due = |interval, passed| service.check_due(interval, SystemTime::now() + passed);
+    assert!(!due(HOUR * 2, HOUR));
+    assert!(due(HOUR * 2, HOUR * 2));
 
-    let unchanged = wait_across_a_change(HOUR * 2, HOUR * 2).await;
-    assert!((HOUR * 2..HOUR * 2 + poll).contains(&unchanged));
+    // Ninety minutes in, a changed interval applies to the wait in progress.
+    assert!(!due(HOUR * 24, HOUR * 3 / 2));
+    assert!(due(HOUR, HOUR * 3 / 2));
 
-    // More than the new hour has passed already, so the check is due at once.
-    let shortened = wait_across_a_change(HOUR * 24, HOUR).await;
-    assert!((HOUR * 3 / 2..HOUR * 3 / 2 + poll).contains(&shortened));
+    assert!(
+        service.check_due(HOUR * 24, SystemTime::now() - HOUR),
+        "a clock set back must not hold the next check up"
+    );
+}
 
-    let lengthened = wait_across_a_change(HOUR * 2, HOUR * 4).await;
-    assert!((HOUR * 4..HOUR * 4 + poll).contains(&lengthened));
+#[test]
+fn a_failed_check_is_retried_long_before_the_interval_ends() {
+    let quarter = HOUR / 4;
+    let failed = just_checked(Some("offline"));
+    assert!(!failed.check_due(HOUR * 24, SystemTime::now() + quarter / 2));
+    assert!(failed.check_due(HOUR * 24, SystemTime::now() + quarter));
+
+    let succeeded = just_checked(None);
+    assert!(!succeeded.check_due(HOUR * 24, SystemTime::now() + quarter));
 }
 
 #[tokio::test]

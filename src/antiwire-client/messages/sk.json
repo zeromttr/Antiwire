@@ -1340,7 +1340,7 @@
   "common_time_now": "Teraz",
   "common_time_done": "Hotovo",
   "common_every_hour": "Každú hodinu",
-  "common_every_hours": "Každých {count} h",
+  "common_every_hours": "Raz za {count} h",
   "common_em_dash": "—",
   "common_unit_b": "B",
   "common_unit_kb": "KB",

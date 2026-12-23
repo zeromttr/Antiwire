@@ -5,7 +5,6 @@ use std::time::{Duration, SystemTime};
 use antiwire_downloader::{DownloadConfig, DownloadError};
 use futures_util::future::join_all;
 use semver::Version;
-use tokio::time::Instant;
 use tracing::{info, warn};
 
 use super::{Release, UpdateService, UpdateSupport, off_runtime, update_install_state};
@@ -18,8 +17,12 @@ use crate::trust::{MANIFEST_ASSET, PACKAGE_MANIFEST_ASSET, Trust};
 use crate::version::product_version;
 
 /// How often the checker asks whether the next check is due, so a shorter
-/// interval the user picks applies within this long.
-const INTERVAL_POLL: Duration = Duration::from_secs(60);
+/// interval the user picks, or time spent asleep, counts within this long.
+const DUE_POLL: Duration = Duration::from_secs(60);
+
+/// How soon a check that failed is tried again. Shorter than every interval the
+/// user can pick: the computer may only have been offline for a moment.
+const FAILED_CHECK_RETRY: Duration = Duration::from_secs(15 * 60);
 
 /// A manual check this soon after the last one returns that result instead of
 /// asking GitHub again.
@@ -92,7 +95,7 @@ impl UpdateService {
         }
     }
 
-    /// Checks the feeds, waiting `interval` between checks, until dropped.
+    /// Checks the feeds whenever [`Self::check_due`] says so, until dropped.
     /// Returns at once when no feed is known.
     pub(super) async fn run_checks(&self, interval: impl Fn() -> Duration) {
         let Some(trust) = self.trust().cloned() else {
@@ -100,9 +103,29 @@ impl UpdateService {
         };
         tokio::time::sleep(FIRST_CHECK_DELAY).await;
         loop {
-            self.check_locked(&trust).await;
-            wait_out(&interval).await;
+            if self.check_due(interval(), SystemTime::now()) {
+                self.check_locked(&trust).await;
+            }
+            tokio::time::sleep(DUE_POLL).await;
         }
+    }
+
+    /// Whether `interval` has passed at `now` since the last check, whoever asked
+    /// for it, or [`FAILED_CHECK_RETRY`] since one that failed.
+    ///
+    /// Goes by the system clock, because the monotonic one stops while a Linux or
+    /// macOS computer sleeps. A clock set back to before the last check says
+    /// nothing about how long ago that was, so a check is due.
+    pub(super) fn check_due(&self, interval: Duration, now: SystemTime) -> bool {
+        let inner = self.inner.lock();
+        let wait = if inner.check_error.is_some() {
+            FAILED_CHECK_RETRY
+        } else {
+            interval
+        };
+        !inner
+            .last_checked
+            .is_some_and(|at| now.duration_since(at).is_ok_and(|passed| passed < wait))
     }
 
     async fn check_locked(&self, trust: &Trust) {
@@ -274,15 +297,6 @@ pub(super) fn empty_until_published(
             Ok(None)
         }
         other => other,
-    }
-}
-
-/// Returns once `interval` has passed since the call. `interval` is read again
-/// every [`INTERVAL_POLL`], so a change applies to this wait.
-pub(super) async fn wait_out(interval: impl Fn() -> Duration) {
-    let started = Instant::now();
-    while started.elapsed() < interval() {
-        tokio::time::sleep(INTERVAL_POLL).await;
     }
 }
 
