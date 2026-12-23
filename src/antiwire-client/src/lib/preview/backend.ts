@@ -176,6 +176,9 @@ export function createPreviewBackend(clock = Date.now) {
         };
       case 'install_update':
         return { success: true, message: 'Synthetic browser preview' };
+      case 'show_update_notification':
+      case 'clear_update_notification':
+        return;
       case 'relaunch_client':
         return { relaunched: false };
       case 'get_active_applications': {

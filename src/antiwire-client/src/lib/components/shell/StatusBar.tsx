@@ -1,7 +1,7 @@
 import clsx from 'clsx';
 import { ArrowDown, ArrowUp, Download, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { invoke, isNative } from '#lib/bridge.ts';
+import { invoke, isNative, listen } from '#lib/bridge.ts';
 import { AnimatedText } from '#lib/components/ui/AnimatedText.tsx';
 import { m } from '#lib/i18n/messages.ts';
 import {
@@ -81,6 +81,10 @@ export function StatusBar({ onShowSetup }: Props) {
   }, []);
 
   const openInstallDialog = () => updates.setInstallDialogOpen(true);
+  useEffect(
+    () => listen('update-notification://open', () => updates.setInstallDialogOpen(true)),
+    [],
+  );
 
   // The status comes from the daemon, which the shell connects to only after the footer
   // mounts. A reconnect can also be to a daemon that restarted as another version.

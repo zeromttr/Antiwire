@@ -24,7 +24,7 @@ function legacySettingsFile(): string {
 }
 
 let clientSettings: ClientSettingsStore | null = null;
-function clientSettingsStore(): ClientSettingsStore {
+export function clientSettingsStore(): ClientSettingsStore {
   clientSettings ??= new ClientSettingsStore(
     path.join(app.getPath('userData'), SETTINGS_FILE),
     legacySettingsFile(),

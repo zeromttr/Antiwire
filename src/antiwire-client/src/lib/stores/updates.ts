@@ -1,4 +1,6 @@
+import type { UpdateNotice } from '#shared/ipc.ts';
 import { api, type UpdateActionResult } from '#lib/api/daemon.ts';
+import { m } from '#lib/i18n/messages.ts';
 import { updateFooterView } from '#lib/models/update-status.ts';
 import { Reactive } from '#lib/state/reactive.ts';
 import type { UpdateStatus } from '#lib/types/index.ts';
@@ -10,6 +12,8 @@ export interface UpdatesClient {
   checkForUpdates(): Promise<UpdateStatus>;
   installUpdate(version: string): Promise<UpdateActionResult>;
   relaunchClient(): Promise<{ relaunched: boolean }>;
+  showUpdateNotification(notice: UpdateNotice): Promise<void>;
+  clearUpdateNotification(): Promise<void>;
 }
 
 /** How long the user can stop the client from restarting itself after an update. */
@@ -47,6 +51,9 @@ export class UpdatesStore extends Reactive {
    * began under another count read the status before one of them changed it.
    */
   #actions = 0;
+
+  /** The release the system notification is about; empty when there is none. */
+  #announced = '';
 
   /** A check was asked for while one was running, which may have read the old settings. */
   #recheck = false;
@@ -112,6 +119,7 @@ export class UpdatesStore extends Reactive {
    */
   #adopt(status: UpdateStatus): void {
     this.status = status;
+    void this.#announce(status);
     const failed = status.state === 'failed';
     if (failed) this.#installing = false;
     const stopped = failed && this.restart === 'countdown';
@@ -125,6 +133,30 @@ export class UpdatesStore extends Reactive {
     clearTimeout(this.#countdown);
     if (this.restart !== 'relaunching') this.restart = 'offer';
     if (status.state === 'up_to_date') this.#installing = false;
+  }
+
+  /**
+   * Keeps the system notification in step with `status`: it is there while a release can be
+   * installed, and gone once that is under way or the release no longer applies.
+   */
+  async #announce(status: UpdateStatus): Promise<void> {
+    const view = updateFooterView(status);
+    const version = view.kind === 'available' ? view.version : '';
+    if (version === this.#announced) return;
+    this.#announced = version;
+    try {
+      if (!version) await this.client.clearUpdateNotification();
+      else {
+        await this.client.showUpdateNotification({
+          version,
+          title: m.settings_updates_available_label(),
+          body: m.settings_updates_available({ version }),
+          action: m.settings_updates_install_button(),
+        });
+      }
+    } catch (error) {
+      debugError('updates', 'notification-failed', error);
+    }
   }
 
   /** Keeps this client running; the restart button takes over. */
