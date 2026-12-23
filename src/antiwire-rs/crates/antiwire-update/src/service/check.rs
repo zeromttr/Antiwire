@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime};
 use antiwire_downloader::{DownloadConfig, DownloadError};
 use futures_util::future::join_all;
 use semver::Version;
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use super::{Release, UpdateService, UpdateSupport, off_runtime, update_install_state};
@@ -16,8 +17,9 @@ use crate::status::UpdateStatus;
 use crate::trust::{MANIFEST_ASSET, PACKAGE_MANIFEST_ASSET, Trust};
 use crate::version::product_version;
 
-/// How often the daemon re-reads the manifest.
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often the checker asks whether the next check is due, so a shorter
+/// interval the user picks applies within this long.
+const INTERVAL_POLL: Duration = Duration::from_secs(60);
 
 /// A manual check this soon after the last one returns that result instead of
 /// asking GitHub again.
@@ -90,17 +92,16 @@ impl UpdateService {
         }
     }
 
-    /// Checks the feeds on a timer until dropped. Returns at once when no feed
-    /// is known.
-    pub(super) async fn run_checks(&self) {
+    /// Checks the feeds, waiting `interval` between checks, until dropped.
+    /// Returns at once when no feed is known.
+    pub(super) async fn run_checks(&self, interval: impl Fn() -> Duration) {
         let Some(trust) = self.trust().cloned() else {
             return;
         };
-        let mut delay = FIRST_CHECK_DELAY;
+        tokio::time::sleep(FIRST_CHECK_DELAY).await;
         loop {
-            tokio::time::sleep(delay).await;
             self.check_locked(&trust).await;
-            delay = CHECK_INTERVAL;
+            wait_out(&interval).await;
         }
     }
 
@@ -273,6 +274,15 @@ pub(super) fn empty_until_published(
             Ok(None)
         }
         other => other,
+    }
+}
+
+/// Returns once `interval` has passed since the call. `interval` is read again
+/// every [`INTERVAL_POLL`], so a change applies to this wait.
+pub(super) async fn wait_out(interval: impl Fn() -> Duration) {
+    let started = Instant::now();
+    while started.elapsed() < interval() {
+        tokio::time::sleep(INTERVAL_POLL).await;
     }
 }
 

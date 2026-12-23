@@ -210,6 +210,24 @@ fn merge_sets_the_update_channel_and_keeps_it_when_unset() {
 }
 
 #[test]
+fn merge_sets_the_update_check_interval_and_keeps_it_when_unset() {
+    let previous = saved_settings();
+    let request = SettingsRequest {
+        update_check_interval_hours: 12,
+        ..SettingsRequest::default()
+    };
+    let merged = settings_merge_request(&previous, request);
+    assert_eq!(merged.update_check_interval_hours, 12);
+
+    let unset = SettingsRequest::default();
+    assert_eq!(
+        settings_merge_request(&merged, unset).update_check_interval_hours,
+        12,
+        "a client that predates the field keeps the saved interval"
+    );
+}
+
+#[test]
 fn merge_applies_new_domain_blocking_and_keeps_the_age_only_when_unset() {
     let previous = saved_settings();
     let request = SettingsRequest {
@@ -294,6 +312,7 @@ fn response_round_trip_leaves_settings_unchanged() {
     // Saved as allowed only where the driver can be used.
     previous.windivert_enabled = antiwire_dns::windivert_supported();
     previous.dns_bypass_blocking_enabled = true;
+    previous.update_check_interval_hours = 12;
     let response = settings_to_proto(previous.clone());
     let request = SettingsRequest {
         siem_enabled: response.siem_enabled,
@@ -367,6 +386,7 @@ fn response_round_trip_leaves_settings_unchanged() {
         dns_new_domain_blocking_enabled: response.dns_new_domain_blocking_enabled,
         dns_new_domain_max_age_days: response.dns_new_domain_max_age_days,
         update_channel: response.update_channel,
+        update_check_interval_hours: response.update_check_interval_hours,
         private_relay_compatibility: response.private_relay_compatibility,
         windivert_enabled: response.windivert_enabled,
         dns_bypass_blocking_enabled: response.dns_bypass_blocking_enabled,

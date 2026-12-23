@@ -89,13 +89,9 @@ describe('blocklists', () => {
   });
 
   test('labels frequencies and keeps a saved monthly choice', () => {
-    expect(blocklistFrequencyLabel('1hour')).toBe(m.settings_blocklists_frequency_hour());
-    expect(blocklistFrequencyLabel('12hours')).toBe(
-      m.settings_blocklists_frequency_hours({ count: 12 }),
-    );
-    expect(blocklistFrequencyLabel('48hours')).toBe(
-      m.settings_blocklists_frequency_hours({ count: 48 }),
-    );
+    expect(blocklistFrequencyLabel('1hour')).toBe(m.common_every_hour());
+    expect(blocklistFrequencyLabel('12hours')).toBe(m.common_every_hours({ count: 12 }));
+    expect(blocklistFrequencyLabel('48hours')).toBe(m.common_every_hours({ count: 48 }));
     expect(blocklistFrequencyLabel('5days')).toBe(
       m.settings_blocklists_frequency_days({ count: 5 }),
     );

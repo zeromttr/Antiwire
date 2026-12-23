@@ -1,9 +1,11 @@
 //! Reading the feeds, and what a check leaves behind.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use semver::Version;
+use tokio::time::Instant;
 
 use super::{
     RecordingLauncher, manifest_for, offer, package_manifest, supported, temp_paths, tree_release,
@@ -12,7 +14,7 @@ use crate::channel::Channel;
 use crate::package::PackageFormat;
 use crate::service::check::{
     FeedOutcome, combine_feeds, empty_until_published, offered_package, offered_release,
-    signed_pair,
+    signed_pair, wait_out,
 };
 use crate::service::{Release, UpdateService, UpdateSupport, no_helper};
 use crate::state::InstallState;
@@ -316,6 +318,38 @@ fn switching_channel_hides_the_previous_result_until_the_next_check() {
         service.request_install("0.3.0"),
         Err(UpdateError::VersionMismatch { .. })
     ));
+}
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// How long the wait lasts when the interval goes from `before` to `after`
+/// ninety minutes in.
+async fn wait_across_a_change(before: Duration, after: Duration) -> Duration {
+    let started = Instant::now();
+    wait_out(|| {
+        if started.elapsed() < HOUR * 3 / 2 {
+            before
+        } else {
+            after
+        }
+    })
+    .await;
+    started.elapsed()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_changed_interval_applies_to_the_wait_in_progress() {
+    let poll = Duration::from_secs(61);
+
+    let unchanged = wait_across_a_change(HOUR * 2, HOUR * 2).await;
+    assert!((HOUR * 2..HOUR * 2 + poll).contains(&unchanged));
+
+    // More than the new hour has passed already, so the check is due at once.
+    let shortened = wait_across_a_change(HOUR * 24, HOUR).await;
+    assert!((HOUR * 3 / 2..HOUR * 3 / 2 + poll).contains(&shortened));
+
+    let lengthened = wait_across_a_change(HOUR * 2, HOUR * 4).await;
+    assert!((HOUR * 4..HOUR * 4 + poll).contains(&lengthened));
 }
 
 #[tokio::test]

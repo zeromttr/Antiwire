@@ -162,6 +162,7 @@ settings_columns! {
     dns_new_domain_blocking_enabled: plain,
     dns_new_domain_max_age_days: plain,
     update_channel: channel,
+    update_check_interval_hours: plain,
     private_relay_compatibility: plain,
     windivert_enabled: plain,
     dns_bypass_blocking_enabled: plain,

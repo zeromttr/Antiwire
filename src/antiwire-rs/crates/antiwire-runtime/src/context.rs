@@ -1,6 +1,7 @@
 //! Shared daemon service graph for gRPC and background workers.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use antiwire_capture::CaptureSession;
 use antiwire_dns::DnsInterceptorSlot;
@@ -16,7 +17,8 @@ use antiwire_policy::RuleEngine;
 use antiwire_services::{
     DomainServices, DomainServicesParts, LookupClients, RuleService, ServiceContext, SettingsFeed,
 };
-use antiwire_store::Store;
+use antiwire_store::{DaemonSetting, Store};
+use antiwire_tuning::{DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, UPDATE_CHECK_INTERVAL_HOURS};
 use antiwire_update::launcher::DetachedLauncher;
 use antiwire_update::service::{HelperLock, no_helper};
 use antiwire_update::{Channel, UpdateService, UpdateSupport};
@@ -215,6 +217,18 @@ pub(crate) fn build_update_service(
     )
 }
 
+/// How long the updater waits between checks. A saved value the daemon does not
+/// offer, which only an edited database holds, counts as the default.
+pub(crate) fn update_check_interval(settings: &DaemonSetting) -> Duration {
+    let saved = settings.update_check_interval_hours;
+    let hours = if UPDATE_CHECK_INTERVAL_HOURS.contains(&saved) {
+        saved
+    } else {
+        DEFAULT_UPDATE_CHECK_INTERVAL_HOURS
+    };
+    Duration::from_secs(u64::from(hours) * 60 * 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +248,7 @@ mod tests {
         let db = rusqlite::Connection::open(path).expect("open raw");
         db.execute_batch(
             "ALTER TABLE daemon_settings DROP COLUMN update_channel_version;
+             ALTER TABLE daemon_settings DROP COLUMN update_check_interval_hours;
              DELETE FROM schema_migrations WHERE version > 2;",
         )
         .expect("downgrade to schema 2");
@@ -267,6 +282,20 @@ mod tests {
         // The stable release that follows starts on stable too.
         adopt_build_update_channel(&store, &version("0.1.2"));
         assert_eq!(saved_channel(&store), "stable");
+    }
+
+    #[test]
+    fn updates_are_checked_as_often_as_the_settings_say() {
+        let interval = |hours| {
+            update_check_interval(&DaemonSetting {
+                update_check_interval_hours: hours,
+                ..DaemonSetting::default()
+            })
+        };
+        assert_eq!(interval(1), Duration::from_secs(60 * 60));
+        assert_eq!(interval(24), Duration::from_secs(24 * 60 * 60));
+        // Zero would check without a pause.
+        assert_eq!(interval(0), interval(DEFAULT_UPDATE_CHECK_INTERVAL_HOURS));
     }
 
     #[test]

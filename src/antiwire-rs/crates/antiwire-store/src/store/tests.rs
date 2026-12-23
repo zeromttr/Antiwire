@@ -1,8 +1,8 @@
 use super::*;
 use crate::models::{
-    Application, ConnectionDomainUpgrade, ConnectionLogAttribution, ConnectionLogQuery, DnsBypass,
-    DnsCacheEntry, DomainDecision, FirewallRule, NetworkDevice, NetworkDeviceWatch, NewAlert,
-    NewConnectionLog, activity_bucket_start, format_timestamp,
+    Application, ConnectionDomainUpgrade, ConnectionLogAttribution, ConnectionLogQuery,
+    DaemonSetting, DnsBypass, DnsCacheEntry, DomainDecision, FirewallRule, NetworkDevice,
+    NetworkDeviceWatch, NewAlert, NewConnectionLog, activity_bucket_start, format_timestamp,
 };
 use crate::test_support::test_decision;
 use antiwire_policy::RuleTargetKind;
@@ -962,14 +962,15 @@ fn dns_bypass_blocking_starts_off_and_saves() {
     assert_eq!(saved.dns_bypass(), DnsBypass::Open);
 }
 
-/// A database from before the newer settings existed gains them, switched off.
+/// A database from before the newer settings existed gains them at their defaults.
 #[test]
-fn a_database_without_the_newer_settings_gains_them_switched_off() {
+fn a_database_without_the_newer_settings_gains_their_defaults() {
     let (_file, store) = temp_store();
     for column in [
         "windivert_enabled",
         "dns_bypass_blocking_enabled",
         "update_channel_version",
+        "update_check_interval_hours",
     ] {
         store
             .db
@@ -989,6 +990,7 @@ fn a_database_without_the_newer_settings_gains_them_switched_off() {
     let settings = store.get_settings().expect("settings");
     assert!(!settings.windivert_enabled);
     assert!(!settings.dns_bypass_blocking_enabled);
+    assert_eq!(settings.update_check_interval_hours, 2);
 }
 
 #[test]
@@ -3470,6 +3472,24 @@ fn update_channel_defaults_to_stable_and_round_trips() {
     assert_eq!(
         store.get_settings().expect("reload").update_channel,
         "stable"
+    );
+}
+
+#[test]
+fn update_checks_default_to_every_two_hours_and_round_trip() {
+    let (_file, store) = temp_store();
+    let mut settings = store.get_settings().expect("defaults");
+    assert_eq!(settings.update_check_interval_hours, 2);
+    assert_eq!(DaemonSetting::default().update_check_interval_hours, 2);
+
+    settings.update_check_interval_hours = 24;
+    store.update_settings(&settings).expect("update");
+    assert_eq!(
+        store
+            .get_settings()
+            .expect("reload")
+            .update_check_interval_hours,
+        24
     );
 }
 

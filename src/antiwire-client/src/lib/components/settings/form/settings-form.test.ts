@@ -55,6 +55,7 @@ function dto(overrides: Partial<SettingsDto> = {}): SettingsDto {
     aiTunnelAction: 'record',
     saveDomainLookups: false,
     updateChannel: 'stable',
+    updateCheckIntervalHours: 2,
     logRetentionEnabled: true,
     logRetentionDays: 30,
     dohBlockingEnabled: false,
@@ -241,6 +242,16 @@ describe('settings field validity and save chrome', () => {
     expect(normalizeSettings(rest as SettingsDto & Record<string, unknown>).saveDomainLookups).toBe(
       false,
     );
+  });
+
+  test('the update check interval reads either casing and defaults to two hours', () => {
+    const { updateCheckIntervalHours: _hours, ...rest } = dto();
+    const read = (extra: Record<string, unknown>) =>
+      normalizeSettings({ ...rest, ...extra } as SettingsDto & Record<string, unknown>)
+        .updateCheckIntervalHours;
+    expect(read({ updateCheckIntervalHours: 24 })).toBe(24);
+    expect(read({ update_check_interval_hours: 4 })).toBe(4);
+    expect(read({})).toBe(2);
   });
 
   test('new domain blocking reads either casing and keeps the age to a supported value', () => {

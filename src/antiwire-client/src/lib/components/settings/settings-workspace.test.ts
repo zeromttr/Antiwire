@@ -37,6 +37,7 @@ function dto(overrides: Partial<SettingsDto> = {}): SettingsDto {
     aiTunnelAction: 'record',
     saveDomainLookups: false,
     updateChannel: 'stable',
+    updateCheckIntervalHours: 2,
     logRetentionEnabled: true,
     logRetentionDays: 30,
     dohBlockingEnabled: false,

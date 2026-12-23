@@ -165,6 +165,8 @@ message SettingsRequest {
   uint32 dns_new_domain_max_age_days = 81;
   // "stable", "beta", or "nightly". Empty keeps the saved channel.
   string update_channel = 82;
+  // Hours between update checks: 1, 2, 4, 12 or 24. 0 keeps the saved value.
+  uint32 update_check_interval_hours = 87;
   // Experimental. The daemon loads no packet filter rules while this is set: no port 53
   // divert, no DNS-over-HTTPS block, and no rules on addresses, applications or countries.
   // macOS turns iCloud Private Relay off for an app that applies such rules. The client
@@ -278,6 +280,7 @@ message SettingsResponse {
   bool dns_new_domain_blocking_enabled = 80;
   uint32 dns_new_domain_max_age_days = 81; // 7, 14, 30 or 90
   string update_channel = 82; // "stable", "beta", or "nightly"
+  uint32 update_check_interval_hours = 87; // 1, 2, 4, 12 or 24
   bool private_relay_compatibility = 83;
   bool windivert_enabled = 84;
   // Read-only: whether this daemon can use WinDivert at all. Only the Windows build for
