@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 
 use crate::INFERRED_SUFFIX;
 use crate::error::Result;
-use crate::models::parse_timestamp;
+use crate::models::from_unix_nanos;
 use crate::store::Store;
 
 /// One hostname under a domain, from local connection and DNS history.
@@ -60,14 +60,12 @@ impl Store {
             sql,
             rusqlite::params![domain, under, inferred, limit],
             |row| {
-                let first: Option<String> = row.get(3)?;
-                let last: Option<String> = row.get(4)?;
                 Ok(SeenSubdomain {
                     name: row.get(0)?,
                     connections: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
                     blocked: u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
-                    first_seen: first.and_then(|text| parse_timestamp(&text).ok()),
-                    last_seen: last.and_then(|text| parse_timestamp(&text).ok()),
+                    first_seen: row.get::<_, Option<i64>>(3)?.map(from_unix_nanos),
+                    last_seen: row.get::<_, Option<i64>>(4)?.map(from_unix_nanos),
                 })
             },
         )

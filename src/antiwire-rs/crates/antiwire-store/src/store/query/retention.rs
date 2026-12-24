@@ -35,14 +35,13 @@ impl Store {
                 rusqlite::params![cutoff, LOG_RETENTION_PURGE_BATCH_SIZE],
             )?;
         }
-        if removed > 0 {
-            self.db.reclaim_pages()?;
-        }
         Ok(removed)
     }
 
-    /// Incremental compaction for databases created with incremental auto-vacuum.
-    pub fn reclaim_history_space(&self) -> Result<(), StoreError> {
+    /// Returns one batch of the space deleted rows left to the filesystem, and
+    /// says whether more is left. Call it until none is, and let other work
+    /// run in between.
+    pub fn reclaim_space(&self) -> Result<bool, StoreError> {
         self.db.reclaim_pages()
     }
 }
@@ -55,11 +54,16 @@ mod tests {
     fn retention_batches_are_bounded_and_none_disables_deletion() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("db.sqlite")).unwrap();
-        store.db.execute_batch("WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1005)
+        store
+            .db
+            .execute_batch(
+                "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1005)
             INSERT INTO alerts(alert_type,title,message,timestamp,severity)
             SELECT 'test','test','','2000-01-01T00:00:00Z','low' FROM n;
             WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<1005)
-            INSERT INTO connection_logs(timestamp,last_seen) SELECT '2000-01-01T00:00:00Z','2000-01-01T00:00:00Z' FROM n;").unwrap();
+            INSERT INTO connection_logs(timestamp,last_seen) SELECT 0, 0 FROM n;",
+            )
+            .unwrap();
         assert_eq!(store.purge_history_before(None).unwrap(), 0);
         assert_eq!(store.purge_connection_logs_before(None).unwrap(), 0);
         let cutoff = Some(OffsetDateTime::now_utc());
@@ -89,7 +93,7 @@ mod tests {
             ('watched','192.168.1.2','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z',0),
             ('online','192.168.1.3','2000-01-01T00:00:00Z','2000-01-01T00:00:00Z',1);
             INSERT INTO network_device_watches(mac_address) VALUES ('watched');
-            INSERT INTO seen_domains(domain, first_seen) VALUES ('daily.test','2000-01-01T00:00:00Z');").unwrap();
+            INSERT INTO seen_domains(domain, first_seen) VALUES ('daily.test', 0);").unwrap();
         assert_eq!(store.purge_history_before(None).unwrap(), 0);
         assert_eq!(
             store

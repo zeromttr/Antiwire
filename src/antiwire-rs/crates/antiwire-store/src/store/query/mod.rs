@@ -31,6 +31,7 @@ mod retention;
 mod settings;
 mod subdomains;
 
+pub(super) use connection_logs::ConnTriple;
 pub use domain_decisions::{DeletionFence, OutcomeRevision, Resident, ResidentDecision};
 pub use subdomains::SeenSubdomain;
 

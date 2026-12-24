@@ -40,6 +40,9 @@ impl RetentionPolicy {
 /// floored to the same boundary: a bucket overlapping the cutoff instant is
 /// retained as a whole rather than deleted for partially overlapping it.
 ///
+/// The space the rows took stays in the database file for new ones to use,
+/// until [`Store::reclaim_space`] returns it.
+///
 /// # Errors
 ///
 /// Any error from the store.
@@ -52,9 +55,6 @@ pub fn purge_connection_logs(
     let bucket_cutoff = cutoff.map(activity_bucket_start);
     let removed_buckets = store.purge_activity_buckets_before(bucket_cutoff)?;
     let removed_history = store.purge_history_before(cutoff)?;
-    if removed_logs > 0 || removed_buckets > 0 {
-        store.reclaim_history_space()?;
-    }
     Ok(removed_logs
         .saturating_add(removed_buckets)
         .saturating_add(removed_history))

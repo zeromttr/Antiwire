@@ -8,7 +8,7 @@ use time::OffsetDateTime;
 
 use crate::db::Db;
 use crate::error::{Result, StoreError};
-use crate::models::parse_timestamp;
+use crate::models::{from_unix_nanos, parse_timestamp};
 
 mod query;
 
@@ -46,6 +46,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         include_str!("../migrations/006_update_check_interval.sql"),
     ),
     (7, include_str!("../migrations/007_drop_dns_cache.sql")),
+    (
+        8,
+        include_str!("../migrations/008_integer_history_times.sql"),
+    ),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.
@@ -76,7 +80,7 @@ pub struct Store {
     /// a row is active only when it is unclosed *and* its triple is present
     /// here. Never persisted — a fresh `Store` starts empty so historical
     /// rows are `unknown`, never `active`.
-    active_conns: Mutex<HashSet<(i64, i32, String)>>,
+    active_conns: Mutex<HashSet<query::ConnTriple>>,
 }
 
 impl Store {
@@ -258,6 +262,11 @@ fn random_key_bytes() -> std::result::Result<Vec<u8>, KeyStoreError> {
 fn get_timestamp(row: &Row<'_>, index: usize) -> rusqlite::Result<OffsetDateTime> {
     let raw: String = row.get(index)?;
     parse_timestamp(&raw).map_err(|_| rusqlite::Error::InvalidColumnIndex(index))
+}
+
+/// Reads a time stored by [`to_unix_nanos`](crate::models::to_unix_nanos).
+fn get_unix_nanos(row: &Row<'_>, index: usize) -> rusqlite::Result<OffsetDateTime> {
+    row.get(index).map(from_unix_nanos)
 }
 
 #[cfg(test)]
