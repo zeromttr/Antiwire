@@ -123,7 +123,7 @@ workspaces.
 | [digest-io](https://github.com/RustCrypto/utils) | 0.1.0 | MIT OR Apache-2.0 |
 | [directories](https://github.com/soc/directories-rs) | 6.0.0 | MIT OR Apache-2.0 |
 | [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) | 3.0.0 | BSD-3-Clause |
-| [etherparse](https://github.com/JulianSchmid/etherparse) | 0.21.1 | MIT OR Apache-2.0 |
+| [etherparse](https://github.com/JulianSchmid/etherparse) | 0.21.2 | MIT OR Apache-2.0 |
 | [ferrisetw](https://github.com/n4r1b/ferrisetw) | 1.2.0 | MIT OR Apache-2.0 |
 | [flate2](https://github.com/rust-lang/flate2-rs) | 1.1.11 | MIT OR Apache-2.0 |
 | [futures-util](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 |
