@@ -15,9 +15,9 @@ use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RData, Record, RecordType, rdata};
 
 use crate::DnsHintSink;
-use crate::block::{DnsBlockSink, DnsQueryContext};
-use crate::listener::Transport;
+use crate::block::DnsBlockSink;
 use crate::port_mapper::Scans;
+use crate::query_context::{DnsQueryContext, Transport};
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
 use crate::service::{answer_locally, parse};

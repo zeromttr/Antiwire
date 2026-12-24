@@ -31,8 +31,8 @@ use antiwire_tuning::{
     DNS_MAX_UDP_DATAGRAM_SIZE, DNS_UDP_HELD_REPLIES, DNS_UDP_RECEIVE_ERROR_BACKOFF,
 };
 
-use crate::listener::Transport;
 use crate::port_mapper::HandedOffLookups;
+use crate::query_context::Transport;
 use crate::service::{Answer, Query, Reply};
 use crate::{DnsError, Result};
 

@@ -60,8 +60,8 @@ use super::prefetch::*;
 use super::request::*;
 use super::response::prepare_cached_message;
 use super::*;
-use crate::block::DnsQueryContext;
 use crate::port_mapper::QueryClient;
+use crate::query_context::DnsQueryContext;
 use crate::response_cache::{CacheKey, QueryFlags};
 use crate::service::testing::{respond, respond_locally};
 use crate::test_support::a_query;
@@ -434,7 +434,7 @@ fn hint_context() -> DnsQueryContext {
         tcp: None,
         client_addr: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         client_port: 0,
-        transport: crate::listener::Transport::Udp,
+        transport: crate::query_context::Transport::Udp,
         received_at: Instant::now(),
     }
 }

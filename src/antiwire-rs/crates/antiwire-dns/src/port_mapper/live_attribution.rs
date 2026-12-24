@@ -407,7 +407,7 @@ fn serve(shape: Shape, prebound: &Arc<Vec<UdpSocket>>) -> (Vec<Answered>, usize)
             tcp: None,
             client_addr: client.ip(),
             client_port: client.port(),
-            transport: crate::listener::Transport::Udp,
+            transport: crate::query_context::Transport::Udp,
             received_at,
         };
         let pending = PendingOwner::of(QueryClient::scanned_here(&context), Purpose::BlockedQuery);

@@ -30,7 +30,7 @@ use antiwire_tuning::{
     DNS_TCP_ACCEPT_ERROR_BACKOFF, DNS_TCP_IO_TIMEOUT, DNS_TCP_MAX_CONNECTION_LIFETIME,
 };
 
-use crate::listener::Transport;
+use crate::query_context::Transport;
 use crate::service::{Answer, Query, Reply};
 use crate::{DnsError, Result};
 

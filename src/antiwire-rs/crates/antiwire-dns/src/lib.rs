@@ -18,6 +18,7 @@ mod policy_adapter;
 mod port53_divert;
 mod port_mapper;
 mod provider_block;
+mod query_context;
 mod query_engine;
 mod query_guard;
 mod rebinding;
@@ -116,7 +117,6 @@ pub use upstream::{DOH_PORT, doh_block_targets};
 pub(crate) use block::BlockResponseMode;
 #[cfg(test)]
 pub(crate) use listener::DnsListener;
-#[cfg(test)]
 #[cfg(test)]
 pub(crate) use query_engine::QueryEngine;
 #[cfg(test)]

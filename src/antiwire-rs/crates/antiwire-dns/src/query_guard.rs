@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures_util::FutureExt;
 use tracing::error;
 
-use crate::listener::Transport;
+use crate::query_context::Transport;
 
 static QUERY_PANICS: AtomicU64 = AtomicU64::new(0);
 

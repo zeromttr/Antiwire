@@ -5,7 +5,6 @@
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::listener::Transport;
 use antiwire_policy::{DomainBlockSource, PolicyEngine, Verdict};
 use antiwire_tuning::{DNS_FAIL_FAST_REPLY_BUDGET, DNS_FAIL_FAST_REPLY_WINDOW};
 use hickory_proto::op::{Message, ResponseCode};
@@ -17,12 +16,13 @@ use super::gates::GatesLocal;
 use super::request::{PreparedQuery, parse_query, validate_request};
 use super::response::{PreparedResponse, prepare_cached_message, prepare_uncached_message};
 use crate::ai::PostResponseWork;
-use crate::block::{BlockResponseMode, DnsQueryContext, build_block_response};
+use crate::block::{BlockResponseMode, build_block_response};
 use crate::messages::{
     build_any_response, build_cached_failure_response, build_error_response,
     build_servfail_response,
 };
 use crate::port_mapper::QueryClient;
+use crate::query_context::{DnsQueryContext, Transport};
 use crate::response_cache::{CacheKey, CacheProbe, CachedAnswer, ServedAnswer};
 
 pub(super) enum CoreSyncOutcome {
