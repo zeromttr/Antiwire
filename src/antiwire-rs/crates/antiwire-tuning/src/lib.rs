@@ -116,6 +116,11 @@ pub const LOG_RETENTION_PURGE_INTERVAL: Duration = Duration::from_secs(2 * 3600)
 /// a large backlog never holds up shutdown.
 pub const LOG_RETENTION_PURGE_BATCH_SIZE: u32 = 1_000;
 
+// ---- Updates ----
+/// Hours between update checks the user can choose from.
+pub const UPDATE_CHECK_INTERVAL_HOURS: [u32; 5] = [1, 2, 4, 12, 24];
+pub const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u32 = 2;
+
 // ---- ConnectionLogQueryService ----
 pub const DEFAULT_LOG_PAGE_SIZE: i32 = 1000;
 pub const MAX_LOG_PAGE_SIZE: i32 = 50_000;

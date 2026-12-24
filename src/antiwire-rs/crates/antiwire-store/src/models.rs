@@ -207,6 +207,9 @@ pub struct DaemonSetting {
     pub dns_new_domain_max_age_days: u32,
     /// `stable`, `beta`, or `nightly`; see [`normalize_update_channel`].
     pub update_channel: String,
+    /// Hours between update checks: one of
+    /// [`antiwire_tuning::UPDATE_CHECK_INTERVAL_HOURS`].
+    pub update_check_interval_hours: u32,
     /// Lets iCloud Private Relay stay on. See [`Self::uses_packet_rules`].
     pub private_relay_compatibility: bool,
     /// Lets the daemon use `WinDivert` on Windows. See [`Self::dns_bypass`].
@@ -455,6 +458,7 @@ impl Default for DaemonSetting {
             dns_new_domain_blocking_enabled: false,
             dns_new_domain_max_age_days: default_new_domain_max_age_days(),
             update_channel: default_update_channel(),
+            update_check_interval_hours: antiwire_tuning::DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
             private_relay_compatibility: false,
             windivert_enabled: false,
             dns_bypass_blocking_enabled: false,

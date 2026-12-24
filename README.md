@@ -275,7 +275,7 @@ These are the only connections Antiwire makes to the internet.
 | What | Where to | What is sent | Why |
 | --- | --- | --- | --- |
 | Encrypted DNS | Cloudflare (`1.1.1.1`) by default; you can pick another provider | The domain names your computer looks up | Resolves domains privately over DNS-over-HTTPS instead of plain DNS |
-| Update check (release builds) | `github.com`, which serves the files from `*.githubusercontent.com` | Nothing | Reads the signed release manifests of your update channel and the more stable ones, every 6 hours. Nothing is downloaded or installed until you click Install |
+| Update check (release builds) | `github.com`, which serves the files from `*.githubusercontent.com` | Nothing | Reads the signed release manifests of your update channel and the more stable ones, every 2 hours unless you pick another interval (1 to 24 hours), and again after 15 minutes when that fails. Nothing is downloaded or installed until you click Install |
 
 **Only if you turn it on**
 

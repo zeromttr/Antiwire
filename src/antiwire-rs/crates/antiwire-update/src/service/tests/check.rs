@@ -1,6 +1,7 @@
 //! Reading the feeds, and what a check leaves behind.
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use parking_lot::Mutex;
 use semver::Version;
@@ -316,6 +317,54 @@ fn switching_channel_hides_the_previous_result_until_the_next_check() {
         service.request_install("0.3.0"),
         Err(UpdateError::VersionMismatch { .. })
     ));
+}
+
+const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// A service whose last check has just ended, with `error` when it failed.
+fn just_checked(error: Option<&str>) -> Arc<UpdateService> {
+    let service = UpdateService::new(
+        supported(&temp_paths().1),
+        Arc::new(RecordingLauncher::default()),
+    );
+    service.record_check(
+        Channel::Stable,
+        FeedOutcome {
+            read: error.is_none(),
+            own_feed_read: error.is_none(),
+            offered: None,
+            error: error.map(str::to_owned),
+        },
+    );
+    service
+}
+
+#[test]
+fn a_check_is_due_once_the_interval_has_passed_on_the_clock() {
+    let service = just_checked(None);
+    let due = |interval, passed| service.check_due(interval, SystemTime::now() + passed);
+    assert!(!due(HOUR * 2, HOUR));
+    assert!(due(HOUR * 2, HOUR * 2));
+
+    // Ninety minutes in, a changed interval applies to the wait in progress.
+    assert!(!due(HOUR * 24, HOUR * 3 / 2));
+    assert!(due(HOUR, HOUR * 3 / 2));
+
+    assert!(
+        service.check_due(HOUR * 24, SystemTime::now() - HOUR),
+        "a clock set back must not hold the next check up"
+    );
+}
+
+#[test]
+fn a_failed_check_is_retried_long_before_the_interval_ends() {
+    let quarter = HOUR / 4;
+    let failed = just_checked(Some("offline"));
+    assert!(!failed.check_due(HOUR * 24, SystemTime::now() + quarter / 2));
+    assert!(failed.check_due(HOUR * 24, SystemTime::now() + quarter));
+
+    let succeeded = just_checked(None);
+    assert!(!succeeded.check_due(HOUR * 24, SystemTime::now() + quarter));
 }
 
 #[tokio::test]

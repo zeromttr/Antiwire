@@ -16,8 +16,13 @@ use crate::status::UpdateStatus;
 use crate::trust::{MANIFEST_ASSET, PACKAGE_MANIFEST_ASSET, Trust};
 use crate::version::product_version;
 
-/// How often the daemon re-reads the manifest.
-const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+/// How often the checker asks whether the next check is due, so a shorter
+/// interval the user picks, or time spent asleep, counts within this long.
+const DUE_POLL: Duration = Duration::from_secs(60);
+
+/// How soon a check that failed is tried again. Shorter than every interval the
+/// user can pick: the computer may only have been offline for a moment.
+const FAILED_CHECK_RETRY: Duration = Duration::from_secs(15 * 60);
 
 /// A manual check this soon after the last one returns that result instead of
 /// asking GitHub again.
@@ -90,18 +95,37 @@ impl UpdateService {
         }
     }
 
-    /// Checks the feeds on a timer until dropped. Returns at once when no feed
-    /// is known.
-    pub(super) async fn run_checks(&self) {
+    /// Checks the feeds whenever [`Self::check_due`] says so, until dropped.
+    /// Returns at once when no feed is known.
+    pub(super) async fn run_checks(&self, interval: impl Fn() -> Duration) {
         let Some(trust) = self.trust().cloned() else {
             return;
         };
-        let mut delay = FIRST_CHECK_DELAY;
+        tokio::time::sleep(FIRST_CHECK_DELAY).await;
         loop {
-            tokio::time::sleep(delay).await;
-            self.check_locked(&trust).await;
-            delay = CHECK_INTERVAL;
+            if self.check_due(interval(), SystemTime::now()) {
+                self.check_locked(&trust).await;
+            }
+            tokio::time::sleep(DUE_POLL).await;
         }
+    }
+
+    /// Whether `interval` has passed at `now` since the last check, whoever asked
+    /// for it, or [`FAILED_CHECK_RETRY`] since one that failed.
+    ///
+    /// Goes by the system clock, because the monotonic one stops while a Linux or
+    /// macOS computer sleeps. A clock set back to before the last check says
+    /// nothing about how long ago that was, so a check is due.
+    pub(super) fn check_due(&self, interval: Duration, now: SystemTime) -> bool {
+        let inner = self.inner.lock();
+        let wait = if inner.check_error.is_some() {
+            FAILED_CHECK_RETRY
+        } else {
+            interval
+        };
+        !inner
+            .last_checked
+            .is_some_and(|at| now.duration_since(at).is_ok_and(|passed| passed < wait))
     }
 
     async fn check_locked(&self, trust: &Trust) {

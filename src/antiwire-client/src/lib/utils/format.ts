@@ -190,6 +190,11 @@ export function formatTimeAgo(ts: number, now = Date.now()): string {
   return m.common_format_time_ago_y({ count: years });
 }
 
+/** How often something repeats, e.g. "Every hour" or "Every 12 hours". */
+export function formatEveryHours(hours: number): string {
+  return hours === 1 ? m.common_every_hour() : m.common_every_hours({ count: hours });
+}
+
 /** `fraction` as a whole percentage in the app's locale, e.g. `125%` or `125 %`. */
 export function formatPercent(fraction: number): string {
   const locale = intlLocale();

@@ -1,4 +1,5 @@
 import { m } from '#lib/i18n/messages.ts';
+import { formatEveryHours } from '#lib/utils/format.ts';
 
 export const HAGEZI_ABUSED_TLDS_LIST_ID = 'hagezi_abused_tlds';
 
@@ -337,10 +338,9 @@ export function blocklistFrequencyLabel(value: string): string {
   if (value === 'monthly') return m.settings_blocklists_frequency_days({ count: 30 });
   if (value === 'weekly') return m.settings_blocklists_frequency_week();
   const hours = BLOCKLIST_UPDATE_FREQUENCIES.find((option) => option.value === value)?.hours ?? 0;
-  if (hours === 1) return m.settings_blocklists_frequency_hour();
   if (hours % 24 === 0 && hours > 48)
     return m.settings_blocklists_frequency_days({ count: hours / 24 });
-  return m.settings_blocklists_frequency_hours({ count: hours });
+  return formatEveryHours(hours);
 }
 
 /** Dropdown options; a saved `monthly` is kept as its own choice rather than rewritten. */

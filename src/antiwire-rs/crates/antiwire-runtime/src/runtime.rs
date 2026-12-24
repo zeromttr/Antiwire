@@ -19,6 +19,7 @@ use tracing::{error, info, warn};
 
 use crate::context::{
     DaemonContext, adopt_build_update_channel, assemble_daemon_context, build_update_service,
+    update_check_interval,
 };
 use crate::host_revert::OrphanedPending;
 
@@ -275,9 +276,11 @@ impl AntiwireRuntime {
         if let Err(error) = self.context.services.network_mapping.start().await {
             warn!(%error, "network mapping did not start; scans and presence checks are off");
         }
-        self.context
-            .updates
-            .spawn_checker(self.context.shutdown.clone());
+        let saved = self.context.settings.clone();
+        self.context.updates.spawn_checker(
+            move || update_check_interval(&saved.current()),
+            self.context.shutdown.clone(),
+        );
 
         // Waits for the export worker to take the configuration.
         let siem = self.context.siem.clone();

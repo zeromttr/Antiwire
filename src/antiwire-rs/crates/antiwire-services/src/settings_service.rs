@@ -7,6 +7,7 @@ use antiwire_dns::{
 };
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_store::{DaemonSetting, StoreError};
+use antiwire_tuning::UPDATE_CHECK_INTERVAL_HOURS;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio::time::Instant;
 use tokio_util::task::TaskTracker;
@@ -162,6 +163,13 @@ fn validate(settings: &DaemonSetting) -> Result<(), String> {
         return Err(format!(
             "new domain age must be one of {:?} days, not {max_age}",
             antiwire_dns::NEW_DOMAIN_MAX_AGE_DAYS
+        ));
+    }
+    let check_interval = settings.update_check_interval_hours;
+    if !UPDATE_CHECK_INTERVAL_HOURS.contains(&check_interval) {
+        return Err(format!(
+            "update checks must be one of {UPDATE_CHECK_INTERVAL_HOURS:?} hours apart, \
+             not {check_interval}"
         ));
     }
     Ok(())
@@ -400,6 +408,13 @@ mod tests {
         assert!(
             validate(&DaemonSetting {
                 dns_new_domain_max_age_days: 3,
+                ..DaemonSetting::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate(&DaemonSetting {
+                update_check_interval_hours: 3,
                 ..DaemonSetting::default()
             })
             .is_err()

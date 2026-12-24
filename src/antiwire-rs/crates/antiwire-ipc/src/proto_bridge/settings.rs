@@ -89,6 +89,7 @@ pub(crate) fn settings_to_proto(settings: DaemonSetting) -> SettingsResponse {
         geo_ip_enabled: settings.geoip_enabled,
         dns_new_domain_max_age_days: settings.dns_new_domain_max_age_days,
         update_channel: settings.update_channel,
+        update_check_interval_hours: settings.update_check_interval_hours,
         windivert_enabled: settings.windivert_enabled,
         windivert_supported: antiwire_dns::windivert_supported(),
         oui_database_last_updated: format_timestamp_rfc3339(settings.oui_database_last_updated),
@@ -190,6 +191,10 @@ pub(crate) fn settings_merge_request(
     // other value is taken as asked and refused if the daemon cannot use it.
     if request.dns_new_domain_max_age_days != 0 {
         settings.dns_new_domain_max_age_days = request.dns_new_domain_max_age_days;
+    }
+    // Likewise for the hours between update checks.
+    if request.update_check_interval_hours != 0 {
+        settings.update_check_interval_hours = request.update_check_interval_hours;
     }
     copy_shared_settings!(request => settings, counts through u32_to_i32);
     // Keep legacy diagnostic transport in sync with sink flags.

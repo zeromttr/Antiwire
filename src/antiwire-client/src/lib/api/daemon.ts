@@ -248,6 +248,8 @@ export interface SettingsDto {
   saveDomainLookups: boolean;
   /** `stable`, `beta`, or `nightly`. */
   updateChannel: string;
+  /** 1, 2, 4, 12 or 24; see `UPDATE_CHECK_INTERVAL_HOURS`. */
+  updateCheckIntervalHours: number;
   logRetentionEnabled: boolean;
   logRetentionDays: number;
   dohBlockingEnabled: boolean;

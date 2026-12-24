@@ -1,5 +1,6 @@
 import type { SettingsDto } from '#lib/api/daemon.ts';
 import { normalizeNewDomainMaxAge } from '#lib/models/new-domain-age.ts';
+import { normalizeUpdateCheckInterval } from '#lib/models/update-check-interval.ts';
 import { normalizeUpdateChannel } from '#lib/models/update-status.ts';
 
 function bool(data: Record<string, unknown>, camel: string, snake: string): boolean {
@@ -85,6 +86,9 @@ export function normalizeSettings(data: SettingsDto & Record<string, unknown>): 
     aiTunnelAction: aiAction(data, 'aiTunnelAction', 'ai_tunnel_action'),
     saveDomainLookups: bool(data, 'saveDomainLookups', 'save_domain_lookups'),
     updateChannel: normalizeUpdateChannel(str(data, 'updateChannel', 'update_channel')),
+    updateCheckIntervalHours: normalizeUpdateCheckInterval(
+      num(data, 'updateCheckIntervalHours', 'update_check_interval_hours'),
+    ),
     logRetentionEnabled: bool(data, 'logRetentionEnabled', 'log_retention_enabled'),
     logRetentionDays: num(data, 'logRetentionDays', 'log_retention_days'),
     dohBlockingEnabled: bool(data, 'dohBlockingEnabled', 'doh_blocking_enabled'),

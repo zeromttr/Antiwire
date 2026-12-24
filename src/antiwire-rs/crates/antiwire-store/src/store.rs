@@ -42,6 +42,10 @@ const MIGRATIONS: &[(i64, &str)] = &[
         5,
         include_str!("../migrations/005_drop_scattered_indexes.sql"),
     ),
+    (
+        6,
+        include_str!("../migrations/006_update_check_interval.sql"),
+    ),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.

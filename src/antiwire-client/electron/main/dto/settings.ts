@@ -43,6 +43,7 @@ export const SETTINGS_FIELDS = {
   aiTunnelAction: 'string',
   saveDomainLookups: 'bool',
   updateChannel: 'string',
+  updateCheckIntervalHours: 'u32',
   logRetentionEnabled: 'bool',
   logRetentionDays: 'u32',
   dohBlockingEnabled: 'bool',

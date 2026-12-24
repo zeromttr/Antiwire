@@ -20,7 +20,9 @@ import type { SettingsDto } from '#lib/api/daemon.ts';
 import { SettingsGroup } from '#lib/components/settings/form/SettingsGroup.tsx';
 import { Button } from '#lib/components/ui/Button.tsx';
 import { ChoiceCard } from '#lib/components/ui/ChoiceCard.tsx';
+import { Dropdown } from '#lib/components/ui/Dropdown.tsx';
 import { m } from '#lib/i18n/messages.ts';
+import { updateCheckIntervalOptions } from '#lib/models/update-check-interval.ts';
 import {
   channelSwitchNote,
   installProgressLabel,
@@ -354,6 +356,27 @@ export function SettingsUpdatesPanel({ set, settings }: Props) {
             </div>
           </div>
         )}
+      </SettingsGroup>
+
+      <SettingsGroup>
+        <div className="resolver-row">
+          <div className="resolver-text">
+            <label className="resolver-label" htmlFor="update-check-interval">
+              {m.settings_updates_interval_label()}
+            </label>
+            <div className="resolver-desc">{m.settings_updates_interval_desc()}</div>
+          </div>
+          <div className="resolver-controls">
+            <div className={styles.interval}>
+              <Dropdown
+                id="update-check-interval"
+                options={updateCheckIntervalOptions()}
+                value={String(settings.updateCheckIntervalHours)}
+                onChange={(hours) => set.patch('updateCheckIntervalHours', Number(hours))}
+              />
+            </div>
+          </div>
+        </div>
       </SettingsGroup>
     </div>
   );
