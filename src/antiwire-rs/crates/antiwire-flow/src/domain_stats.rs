@@ -25,10 +25,8 @@ pub(crate) enum LookupOutcome {
     NearestHint,
     /// A live hint recorded without a process: inferred.
     SharedHint,
-    /// An answer buffered for the store, keyed by address only: inferred.
-    Pending,
-    /// The persisted address-to-name cache: inferred.
-    Store,
+    /// The last answer the address was in, whoever asked: inferred.
+    AddressAnswer,
     /// Several live names compete for the address: left blank.
     Ambiguous,
     /// Nothing named the address.
@@ -36,12 +34,12 @@ pub(crate) enum LookupOutcome {
 }
 
 impl LookupOutcome {
-    const COUNT: usize = 10;
+    const COUNT: usize = 9;
 
     /// Whether the hints decided the answer, by a name or by names that
-    /// competed, and not the address-only tables.
+    /// competed, and not the address's last answer.
     pub(crate) fn decided_by_hints(self) -> bool {
-        !matches!(self, Self::Pending | Self::Store | Self::Unresolved)
+        !matches!(self, Self::AddressAnswer | Self::Unresolved)
     }
 }
 
@@ -89,10 +87,8 @@ pub(crate) struct DomainLookupSnapshot {
     pub nearest_hint: u64,
     /// Lookups answered by a shared hint.
     pub shared_hint: u64,
-    /// Lookups answered by the pending store buffer.
-    pub pending: u64,
-    /// Lookups answered by the persisted cache.
-    pub store: u64,
+    /// Lookups answered by the address's last answer.
+    pub address_answer: u64,
     /// Lookups left blank because several names compete.
     pub ambiguous: u64,
     /// Lookups nothing answered.
@@ -106,8 +102,6 @@ pub(crate) struct DomainLookupSnapshot {
     /// Closed connections whose name could still change but which were not
     /// held, because as many as are held at once already were.
     pub closed_names_shed: u64,
-    /// DNS answers dropped because the store was failing and the buffer was full.
-    pub dns_answers_shed: u64,
 }
 
 /// Lock-free counters.
@@ -117,7 +111,6 @@ pub(crate) struct DomainLookupStats {
     hints: [[AtomicU64; HintOwner::COUNT]; 2],
     late_upgrades: AtomicU64,
     closed_names_shed: AtomicU64,
-    dns_answers_shed: AtomicU64,
 }
 
 impl DomainLookupStats {
@@ -140,11 +133,6 @@ impl DomainLookupStats {
         self.closed_names_shed.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Counts DNS answers dropped instead of buffered, returning the new total.
-    pub(crate) fn record_dns_answers_shed(&self, count: u64) -> u64 {
-        self.dns_answers_shed.fetch_add(count, Ordering::Relaxed) + count
-    }
-
     pub(crate) fn snapshot(&self) -> DomainLookupSnapshot {
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         let outcome = |outcome: LookupOutcome| load(&self.outcomes[outcome as usize]);
@@ -156,15 +144,13 @@ impl DomainLookupStats {
             retained_application_hint: outcome(LookupOutcome::RetainedApplicationHint),
             nearest_hint: outcome(LookupOutcome::NearestHint),
             shared_hint: outcome(LookupOutcome::SharedHint),
-            pending: outcome(LookupOutcome::Pending),
-            store: outcome(LookupOutcome::Store),
+            address_answer: outcome(LookupOutcome::AddressAnswer),
             ambiguous: outcome(LookupOutcome::Ambiguous),
             unresolved: outcome(LookupOutcome::Unresolved),
             stub_hints: hints(HintSource::Stub),
             etw_hints: hints(HintSource::Etw),
             late_upgrades: load(&self.late_upgrades),
             closed_names_shed: load(&self.closed_names_shed),
-            dns_answers_shed: load(&self.dns_answers_shed),
         }
     }
 }
@@ -180,13 +166,10 @@ mod tests {
         stats.record_lookup(LookupOutcome::ProcessHint);
         stats.record_hint(HintSource::Etw, HintOwner::System);
         stats.record_hint(HintSource::Stub, HintOwner::Unowned);
-        assert_eq!(stats.record_dns_answers_shed(2), 2);
-        assert_eq!(stats.record_dns_answers_shed(3), 5);
 
         let snapshot = stats.snapshot();
         assert_eq!((snapshot.process_hint, snapshot.unresolved), (1, 1));
         assert_eq!(snapshot.etw_hints, [0, 0, 0, 0, 1]);
         assert_eq!(snapshot.stub_hints, [1, 0, 0, 0, 0]);
-        assert_eq!(snapshot.dns_answers_shed, 5);
     }
 }

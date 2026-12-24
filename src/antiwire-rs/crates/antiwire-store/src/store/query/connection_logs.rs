@@ -44,11 +44,10 @@ impl Store {
         // This used to drive `BEGIN IMMEDIATE`/`COMMIT` through [`Db`]'s helpers,
         // each of which takes and releases the connection lock. That left the lock
         // free between statements while a transaction was open, so any other thread
-        // writing in that window — the DNS cache writer, the DNS block recorder, a
-        // settings update — had its statement silently enrolled into this
-        // transaction and destroyed by its rollback, while any thread opening its
-        // own transaction failed outright with "cannot start a transaction within a
-        // transaction". The lookup also ran before `BEGIN`, so a concurrent insert
+        // writing in that window — the DNS block recorder, a settings update — had
+        // its statement silently enrolled into this transaction and destroyed by
+        // its rollback, while any thread opening its own transaction failed
+        // outright with "cannot start a transaction within a transaction". The lookup also ran before `BEGIN`, so a concurrent insert
         // of the same connection could race the insert-vs-update decision into a
         // duplicate row.
         //
