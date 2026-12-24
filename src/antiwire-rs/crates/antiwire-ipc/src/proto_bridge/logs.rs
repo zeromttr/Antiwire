@@ -93,7 +93,6 @@ pub(crate) fn log_page_to_response<S: BuildHasher>(
         logs,
         total_count: u32::try_from(page.total_count).unwrap_or(u32::MAX),
         blocked_count: u32::try_from(page.blocked_count).unwrap_or(u32::MAX),
-        unique_domain_count: u32::try_from(page.unique_domain_count).unwrap_or(u32::MAX),
     }
 }
 

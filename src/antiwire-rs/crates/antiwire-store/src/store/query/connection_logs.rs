@@ -264,8 +264,7 @@ impl Store {
 
         let stats_sql = format!(
             "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN LOWER(action_taken) IN ('blocked', 'block') THEN 1 ELSE 0 END), 0),
-                    COUNT(DISTINCT NULLIF(dst_domain, ''))
+                    COALESCE(SUM(CASE WHEN LOWER(action_taken) IN ('blocked', 'block') THEN 1 ELSE 0 END), 0)
              FROM connection_logs WHERE {where_clause}"
         );
 
@@ -281,24 +280,19 @@ impl Store {
              WHERE id IN (SELECT id FROM page)
              ORDER BY {order_clause}"
         );
-        let ((total_count, blocked_count, unique_domain_count), mut logs) =
-            self.db.read_snapshot(|tx| {
-                let counts =
-                    tx.prepare_cached(&stats_sql)?
-                        .query_row(params_from_iter(&params), |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, i64>(2)?,
-                            ))
-                        })?;
-                let mut statement = tx.prepare_cached(&page_sql)?;
-                params.extend([Value::from(limit), Value::from(offset)]);
-                let logs = statement
-                    .query_map(params_from_iter(&params), map_connection_log)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok((counts, logs))
-            })?;
+        let ((total_count, blocked_count), mut logs) = self.db.read_snapshot(|tx| {
+            let counts = tx
+                .prepare_cached(&stats_sql)?
+                .query_row(params_from_iter(&params), |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                })?;
+            let mut statement = tx.prepare_cached(&page_sql)?;
+            params.extend([Value::from(limit), Value::from(offset)]);
+            let logs = statement
+                .query_map(params_from_iter(&params), map_connection_log)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((counts, logs))
+        })?;
 
         // Overlay session liveness: a row is active only when it is unclosed,
         // carries a real triple, and that triple saw a non-close write in this
@@ -316,25 +310,13 @@ impl Store {
             logs,
             total_count: u64::try_from(total_count).unwrap_or(u64::MAX),
             blocked_count: u64::try_from(blocked_count).unwrap_or(u64::MAX),
-            unique_domain_count: u64::try_from(unique_domain_count).unwrap_or(u64::MAX),
         })
     }
 
     /// Counts blocked connection logs within a rolling time window.
     pub fn count_blocked_connections(&self, time_filter_seconds: u32) -> Result<u64> {
-        let mut clauses = vec!["1 = 1".to_owned()];
         let mut params = Vec::new();
-        append_log_time_filters(
-            &mut params,
-            &mut clauses,
-            time_filter_seconds,
-            None,
-            None,
-            "",
-        );
-        clauses.extend(action_filter_clause("blocked", ""));
-        let where_clause = clauses.join(" AND ");
-        let sql = format!("SELECT COUNT(*) FROM connection_logs WHERE {where_clause}");
+        let sql = blocked_count_sql(time_filter_seconds, &mut params);
         let count: i64 = self
             .db
             .query_row(&sql, params_from_iter(params), |row| row.get(0))?;
@@ -346,47 +328,62 @@ impl Store {
         &self,
         query: &ApplicationLogSummaryQuery,
     ) -> Result<Vec<ApplicationLogSummary>> {
-        let mut where_clauses = vec!["1 = 1".to_owned()];
         let mut params = Vec::new();
-        append_log_time_filters(
-            &mut params,
-            &mut where_clauses,
-            query.time_filter_seconds,
-            query.time_window_start,
-            query.time_window_end,
-            "cl",
-        );
-
-        where_clauses.extend(
-            query
-                .action_filter
-                .as_deref()
-                .and_then(|filter| action_filter_clause(filter, "cl.")),
-        );
-
-        let where_sql = where_clauses.join(" AND ");
-        let sql = format!(
-            "SELECT cl.app_id,
-                    COALESCE(NULLIF(a.app_name, ''), '{UNKNOWN_APP_NAME}') AS app_name,
-                    COALESCE(a.app_path, '') AS app_path,
-                    COUNT(*) AS connection_count,
-                    SUM(CASE
-                        WHEN LOWER(cl.action_taken) IN ('blocked', 'block') THEN 1
-                        ELSE 0
-                    END) AS blocked_count,
-                    COALESCE(SUM(cl.bytes_sent), 0) AS bytes_sent,
-                    COALESCE(SUM(cl.bytes_received), 0) AS bytes_received,
-                    MAX(cl.last_seen) AS last_seen
-             FROM connection_logs cl
-             LEFT JOIN applications a ON a.id = cl.app_id
-             WHERE {where_sql}
-             GROUP BY cl.app_id
-             ORDER BY (COALESCE(SUM(cl.bytes_sent), 0) + COALESCE(SUM(cl.bytes_received), 0)) DESC, app_name ASC"
-        );
-
+        let sql = application_summaries_sql(query, &mut params);
         self.db
             .query_map(&sql, params_from_iter(params), map_application_log_summary)
     }
+}
+
+fn blocked_count_sql(time_filter_seconds: u32, params: &mut Vec<Value>) -> String {
+    let mut clauses = vec!["1 = 1".to_owned()];
+    append_log_time_filters(params, &mut clauses, time_filter_seconds, None, None, "");
+    clauses.extend(action_filter_clause("blocked", ""));
+    let where_clause = clauses.join(" AND ");
+    format!("SELECT COUNT(*) FROM connection_logs WHERE {where_clause}")
+}
+
+fn application_summaries_sql(
+    query: &ApplicationLogSummaryQuery,
+    params: &mut Vec<Value>,
+) -> String {
+    let mut clauses = vec!["1 = 1".to_owned()];
+    append_log_time_filters(
+        params,
+        &mut clauses,
+        query.time_filter_seconds,
+        query.time_window_start,
+        query.time_window_end,
+        "cl",
+    );
+    clauses.extend(
+        query
+            .action_filter
+            .as_deref()
+            .and_then(|filter| action_filter_clause(filter, "cl.")),
+    );
+    let where_clause = clauses.join(" AND ");
+    // The `+` keeps the grouping off the `app_id` index. Reading the table in
+    // that order looks up every row there is, one at a time, whatever the time
+    // filter selects.
+    format!(
+        "SELECT cl.app_id,
+                COALESCE(NULLIF(a.app_name, ''), '{UNKNOWN_APP_NAME}') AS app_name,
+                COALESCE(a.app_path, '') AS app_path,
+                COUNT(*) AS connection_count,
+                SUM(CASE
+                    WHEN LOWER(cl.action_taken) IN ('blocked', 'block') THEN 1
+                    ELSE 0
+                END) AS blocked_count,
+                COALESCE(SUM(cl.bytes_sent), 0) AS bytes_sent,
+                COALESCE(SUM(cl.bytes_received), 0) AS bytes_received,
+                MAX(cl.last_seen) AS last_seen
+         FROM connection_logs cl
+         LEFT JOIN applications a ON a.id = cl.app_id
+         WHERE {where_clause}
+         GROUP BY +cl.app_id
+         ORDER BY (COALESCE(SUM(cl.bytes_sent), 0) + COALESCE(SUM(cl.bytes_received), 0)) DESC, app_name ASC"
+    )
 }
 
 /// Advances one connection log: accumulates onto the row matching its identity
@@ -842,6 +839,75 @@ row_mapper!(map_application_log_summary(row) -> ApplicationLogSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan(store: &Store, sql: &str, params: &[Value]) -> String {
+        store
+            .db
+            .query_map(
+                &format!("EXPLAIN QUERY PLAN {sql}"),
+                params_from_iter(params),
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .join("; ")
+    }
+
+    /// The dashboard and the Records page repeat these while they are open, so
+    /// each must read only the rows of its time range.
+    #[test]
+    fn recent_history_is_read_through_the_time_indexes() {
+        let store = Store::open(":memory:").unwrap();
+        let mut params = Vec::new();
+
+        let sql = blocked_count_sql(86_400, &mut params);
+        let blocked = plan(&store, &sql, &params);
+        assert!(
+            blocked.contains("idx_connection_logs_blocked (last_seen>?)"),
+            "{blocked}"
+        );
+
+        params.clear();
+        let query = ApplicationLogSummaryQuery {
+            time_filter_seconds: 86_400,
+            ..ApplicationLogSummaryQuery::default()
+        };
+        let sql = application_summaries_sql(&query, &mut params);
+        let summaries = plan(&store, &sql, &params);
+        assert!(
+            summaries.contains("idx_connection_logs_last_seen (last_seen>?)"),
+            "{summaries}"
+        );
+
+        params.clear();
+        let query = ConnectionLogQuery {
+            time_filter_seconds: 86_400,
+            ..ConnectionLogQuery::default()
+        };
+        let filter = build_log_where_clause(&query, &mut params);
+        let order = build_log_order_clause(&query);
+        let page = plan(
+            &store,
+            &format!("SELECT id FROM connection_logs WHERE {filter} ORDER BY {order} LIMIT 10"),
+            &params,
+        );
+        assert!(
+            page.contains("idx_connection_logs_last_seen (last_seen>?)"),
+            "{page}"
+        );
+        assert!(!page.contains("TEMP B-TREE"), "{page}");
+    }
+
+    #[test]
+    fn all_time_summaries_do_not_read_the_table_in_application_order() {
+        let store = Store::open(":memory:").unwrap();
+        let mut params = Vec::new();
+        let sql = application_summaries_sql(&ApplicationLogSummaryQuery::default(), &mut params);
+        let summaries = plan(&store, &sql, &params);
+        assert!(
+            !summaries.contains("idx_connection_logs_app_id"),
+            "{summaries}"
+        );
+    }
 
     #[test]
     fn filter_values_do_not_change_the_cached_statement() {

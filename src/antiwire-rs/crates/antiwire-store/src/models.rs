@@ -779,7 +779,6 @@ pub struct ConnectionLogPage {
     pub logs: Vec<ConnectionLog>,
     pub total_count: u64,
     pub blocked_count: u64,
-    pub unique_domain_count: u64,
 }
 
 /// Country counts across every retained connection record, independent of paging.

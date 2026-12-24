@@ -1490,7 +1490,6 @@ fn connection_log_batch_insert_and_paginated_query() {
 
     assert_eq!(page.total_count, 2);
     assert_eq!(page.blocked_count, 1);
-    assert_eq!(page.unique_domain_count, 1);
     assert_eq!(page.logs.len(), 1);
     assert_eq!(page.logs[0].action_taken, "BLOCKED");
 
