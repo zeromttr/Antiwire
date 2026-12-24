@@ -262,11 +262,7 @@ impl Store {
         let where_clause = build_log_where_clause(query, &mut params);
         let order_clause = build_log_order_clause(query);
 
-        let stats_sql = format!(
-            "SELECT COUNT(*),
-                    COALESCE(SUM(CASE WHEN LOWER(action_taken) IN ('blocked', 'block') THEN 1 ELSE 0 END), 0)
-             FROM connection_logs WHERE {where_clause}"
-        );
+        let counts_sql = log_counts_sql(query, &where_clause);
 
         let page_sql = format!(
             "WITH page AS MATERIALIZED (
@@ -282,7 +278,7 @@ impl Store {
         );
         let ((total_count, blocked_count), mut logs) = self.db.read_snapshot(|tx| {
             let counts = tx
-                .prepare_cached(&stats_sql)?
+                .prepare_cached(&counts_sql)?
                 .query_row(params_from_iter(&params), |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
                 })?;
@@ -332,6 +328,35 @@ impl Store {
         let sql = application_summaries_sql(query, &mut params);
         self.db
             .query_map(&sql, params_from_iter(params), map_application_log_summary)
+    }
+}
+
+/// Counts the connections `where_clause` selects, and the blocked ones among them.
+///
+/// Two counts, each read from an index alone, are far cheaper than one pass over
+/// the rows. A filter no index covers has to read the rows either way, and two
+/// counts would read some of them twice.
+fn log_counts_sql(query: &ConnectionLogQuery, where_clause: &str) -> String {
+    let blocked = blocked_clause("");
+    let covered = ConnectionLogQuery {
+        time_filter_seconds: query.time_filter_seconds,
+        time_window_start: query.time_window_start,
+        action_filter: query
+            .action_filter
+            .clone()
+            .filter(|filter| !filter.eq_ignore_ascii_case("allowed")),
+        ..ConnectionLogQuery::default()
+    };
+    if where_clause == build_log_where_clause(&covered, &mut Vec::new()) {
+        format!(
+            "SELECT (SELECT COUNT(*) FROM connection_logs WHERE {where_clause}),
+                    (SELECT COUNT(*) FROM connection_logs WHERE {where_clause} AND {blocked})"
+        )
+    } else {
+        format!(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN {blocked} THEN 1 ELSE 0 END), 0)
+             FROM connection_logs WHERE {where_clause}"
+        )
     }
 }
 
@@ -732,12 +757,15 @@ fn is_blocked_action(action: &str) -> bool {
     action.eq_ignore_ascii_case("blocked") || action.eq_ignore_ascii_case("block")
 }
 
+/// The condition of `idx_connection_logs_blocked`, word for word.
+fn blocked_clause(prefix: &str) -> String {
+    format!("LOWER({prefix}action_taken) IN ('blocked', 'block')")
+}
+
 /// The clause for an `allowed` or `blocked` filter on `{prefix}action_taken`;
 /// `None` for any other filter, which matches every row.
-///
-/// The blocked one is the condition of `idx_connection_logs_blocked`, word for word.
 fn action_filter_clause(filter: &str, prefix: &str) -> Option<String> {
-    let blocked = format!("LOWER({prefix}action_taken) IN ('blocked', 'block')");
+    let blocked = blocked_clause(prefix);
     if filter.eq_ignore_ascii_case("blocked") {
         Some(format!("({blocked})"))
     } else if filter.eq_ignore_ascii_case("allowed") {
@@ -895,6 +923,82 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("TEMP B-TREE"), "{page}");
+    }
+
+    #[test]
+    fn page_counts_read_rows_only_for_filters_no_index_covers() {
+        let store = Store::open(":memory:").unwrap();
+        store
+            .db
+            .execute_batch(
+                "INSERT INTO connection_logs (timestamp, last_seen, action_taken, dst_port)
+                 VALUES (10, 10, 'ALLOWED', 443), (20, 40, 'BLOCKED', 443),
+                        (30, 30, 'block', 80), (40, 40, 'ALLOWED', 80);",
+            )
+            .unwrap();
+        let at = |nanos| Some(OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap());
+        let all = ConnectionLogQuery::default;
+        let action = |filter: &str| Some(filter.to_owned());
+
+        // Filter, whether indexes alone answer it, and the counts expected.
+        let cases = [
+            (all(), true, (4, 2)),
+            (
+                ConnectionLogQuery {
+                    time_window_start: at(30),
+                    ..all()
+                },
+                true,
+                (3, 2),
+            ),
+            (
+                ConnectionLogQuery {
+                    time_window_start: at(40),
+                    action_filter: action("blocked"),
+                    ..all()
+                },
+                true,
+                (1, 1),
+            ),
+            (
+                ConnectionLogQuery {
+                    time_window_start: at(20),
+                    time_window_end: at(40),
+                    ..all()
+                },
+                false,
+                (2, 2),
+            ),
+            (
+                ConnectionLogQuery {
+                    action_filter: action("allowed"),
+                    ..all()
+                },
+                false,
+                (2, 0),
+            ),
+            (
+                ConnectionLogQuery {
+                    port: Some(443),
+                    ..all()
+                },
+                false,
+                (2, 1),
+            ),
+        ];
+        for (query, covered, counts) in cases {
+            let mut params = Vec::new();
+            let filter = build_log_where_clause(&query, &mut params);
+            let sql = log_counts_sql(&query, &filter);
+            let steps = plan(&store, &sql, &params);
+            assert_eq!(
+                steps.contains("idx_connection_logs_blocked"),
+                covered,
+                "{query:?}: {steps}"
+            );
+            let page = store.query_connection_logs(&query).unwrap();
+            assert_eq!((page.total_count, page.blocked_count), counts, "{query:?}");
+        }
     }
 
     #[test]
