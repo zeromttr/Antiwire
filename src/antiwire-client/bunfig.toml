@@ -11,3 +11,35 @@ preload = ["./src/lib/i18n/preload-test.ts"]
 [fmt]
 singleQuote = true
 printWidth = 100
+
+# Bun's own rules (`bun lint --rules` lists them), on top of the ones that are on by default.
+[lint]
+maxWarnings = 0
+
+[lint.rules]
+"@typescript-eslint/no-require-imports" = "error"
+"@typescript-eslint/no-unused-expressions" = "off"
+"@typescript-eslint/no-unused-vars" = ["error", { ignoreRestSiblings = false }]
+# What the React Compiler needs from the code it compiles. None of these is on by default.
+"react-hooks/config" = "error"
+"react-hooks/error-boundaries" = "error"
+"react-hooks/gating" = "error"
+"react-hooks/globals" = "error"
+"react-hooks/immutability" = "error"
+"react-hooks/incompatible-library" = "error"
+"react-hooks/preserve-manual-memoization" = "error"
+"react-hooks/purity" = "error"
+"react-hooks/refs" = "error"
+"react-hooks/set-state-in-effect" = "error"
+"react-hooks/set-state-in-render" = "error"
+"react-hooks/static-components" = "error"
+"react-hooks/unsupported-syntax" = "error"
+"react-hooks/use-memo" = "error"
+
+# The renderer must reach the main process only through `#lib/bridge.ts`.
+[[lint.overrides]]
+files = ["src/**/*.{ts,tsx}"]
+excludeFiles = ["**/*.test.{ts,tsx}"]
+
+[lint.overrides.rules]
+"no-restricted-imports" = ["error", { paths = [{ name = "electron", message = "The renderer has no Electron access; use #lib/bridge.ts." }], patterns = ["node:*"] }]
