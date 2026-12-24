@@ -7,7 +7,7 @@ import {
 } from '#lib/models/domain-records.ts';
 import { invoke } from '#lib/bridge.ts';
 import type { SystemFont } from '#shared/appearance.ts';
-import type { CommandName } from '#shared/ipc.ts';
+import type { CommandName, UpdateNotice } from '#shared/ipc.ts';
 import { browserPreviewMode, callBrowserPreview } from '#lib/preview/runtime.ts';
 import { isNative } from '#lib/utils/index.ts';
 import type { HistoryDeletionRange } from '#lib/utils/history-deletion.ts';
@@ -449,6 +449,10 @@ export const api = {
   /** Starts the update the user confirmed; the daemon downloads and applies it, restarting filtering. */
   installUpdate: (version: string) =>
     call<UpdateActionResult>('install_update', { version }, LONG_IPC_TIMEOUT_MS),
+  /** Announces a release in a system notification that stays until the user acts on it. */
+  showUpdateNotification: (notice: UpdateNotice) =>
+    call<void>('show_update_notification', { ...notice }),
+  clearUpdateNotification: () => call<void>('clear_update_notification'),
   /** Quits this client and starts the installed one; `relaunched` is false when it cannot. */
   relaunchClient: () => call<{ relaunched: boolean }>('relaunch_client'),
   /** Registry RDAP or WHOIS can be slow; the daemon's own client gives up after 20s per request. */

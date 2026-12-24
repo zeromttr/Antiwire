@@ -100,6 +100,8 @@ export const COMMANDS = [
   'get_update_status',
   'check_for_updates',
   'install_update',
+  'show_update_notification',
+  'clear_update_notification',
   'relaunch_client',
   // Window
   'minimize_window',
@@ -128,6 +130,15 @@ export function roleMayInvoke(role: WindowRole, command: CommandName): boolean {
   return role === 'main' || INSPECTOR_SET.has(command);
 }
 
+/** What `show_update_notification` announces, in the user's language. */
+export interface UpdateNotice {
+  version: string;
+  title: string;
+  body: string;
+  /** The label of the button that opens the app at the release. */
+  action: string;
+}
+
 /** Events the main process pushes to renderers, with their payloads. */
 export interface EventPayloads {
   /** Daemon notifications (alerts) in arrival order, batched per tick; see `NotificationEvent`. */
@@ -148,6 +159,8 @@ export interface EventPayloads {
   'window://maximized': boolean;
   /** The window entered or left full screen (macOS hides the traffic lights then). */
   'window://fullscreen': boolean;
+  /** The user clicked the system notification about an available update. */
+  'update-notification://open': null;
   'packet-inspector://packet': unknown;
   'packet-inspector://theme': unknown;
 }
@@ -163,6 +176,7 @@ export const EVENTS: readonly EventName[] = [
   'window://visibility',
   'window://maximized',
   'window://fullscreen',
+  'update-notification://open',
   'packet-inspector://packet',
   'packet-inspector://theme',
 ];

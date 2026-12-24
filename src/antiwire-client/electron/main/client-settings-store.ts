@@ -21,6 +21,8 @@ export const clientSettingsSchema = z.strictObject({
   monospaceFont: z.string().regex(FONT_CHOICE_PATTERN),
   /** Percent; one of `TEXT_SCALES`. */
   textScale: z.number().refine(isTextScale),
+  /** The release whose update notification the user clicked or closed. */
+  acknowledgedUpdate: z.string().max(64),
 });
 
 export const clientSettingsPatchSchema = clientSettingsSchema.partial();

@@ -27,6 +27,8 @@ function store(client: Partial<UpdatesClient> = {}) {
     checkForUpdates: mock(async () => status({ lastCheckedAt: 1_700_000_000 })),
     installUpdate: mock(async () => ({ success: true, message: '' })),
     relaunchClient: mock(async () => ({ relaunched: true })),
+    showUpdateNotification: mock(async () => {}),
+    clearUpdateNotification: mock(async () => {}),
     ...client,
   };
   return { updates: new UpdatesStore(full), client: full };
@@ -128,6 +130,46 @@ describe('UpdatesStore', () => {
     await updates.refresh();
     await updates.install();
     expect(client.installUpdate).not.toHaveBeenCalled();
+  });
+});
+
+describe('UpdatesStore system notification', () => {
+  test('announces a release once, and takes it back when it is being installed', async () => {
+    let current = status({ state: 'available', availableVersion: '0.3.0' });
+    const { updates, client } = store({ getUpdateStatus: async () => current });
+    await updates.refresh();
+    await updates.refresh();
+    expect(client.showUpdateNotification).toHaveBeenCalledTimes(1);
+    expect(client.showUpdateNotification).toHaveBeenCalledWith({
+      version: '0.3.0',
+      title: 'Update available',
+      body: 'Antiwire 0.3.0',
+      action: 'Install…',
+    });
+    expect(client.clearUpdateNotification).not.toHaveBeenCalled();
+
+    current = status({ state: 'installing', availableVersion: '0.3.0' });
+    await updates.refresh();
+    expect(client.clearUpdateNotification).toHaveBeenCalledTimes(1);
+  });
+
+  test('announces each newer release', async () => {
+    let current = status({ state: 'available', availableVersion: '0.3.0' });
+    const { updates, client } = store({ getUpdateStatus: async () => current });
+    await updates.refresh();
+    current = status({ state: 'available', availableVersion: '0.3.1' });
+    await updates.refresh();
+    expect(client.showUpdateNotification).toHaveBeenCalledTimes(2);
+  });
+
+  test('says nothing without a release this install can update to', async () => {
+    let current = status();
+    const { updates, client } = store({ getUpdateStatus: async () => current });
+    await updates.refresh();
+    current = status({ state: 'unsupported', availableVersion: '0.3.0' });
+    await updates.refresh();
+    expect(client.showUpdateNotification).not.toHaveBeenCalled();
+    expect(client.clearUpdateNotification).not.toHaveBeenCalled();
   });
 });
 
