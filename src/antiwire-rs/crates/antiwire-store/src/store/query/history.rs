@@ -67,7 +67,7 @@ impl Store {
             }
         };
         if removed > 0 {
-            self.db.reclaim_pages()?;
+            while self.reclaim_space()? {}
         }
         Ok(removed)
     }
@@ -184,7 +184,10 @@ mod tests {
             .unwrap();
 
         let since = time::macros::datetime!(2029-12-31 00:00 UTC);
+        let full = store.disk_size_bytes().unwrap();
         assert_eq!(store.delete_history(Some(since)).unwrap(), 12000);
         assert_eq!(count(&store, "connection_logs"), 0);
+        let emptied = store.disk_size_bytes().unwrap();
+        assert!(emptied < full / 2, "{emptied} of {full} bytes are left");
     }
 }

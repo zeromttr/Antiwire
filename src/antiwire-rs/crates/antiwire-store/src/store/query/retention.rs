@@ -35,14 +35,13 @@ impl Store {
                 rusqlite::params![cutoff, LOG_RETENTION_PURGE_BATCH_SIZE],
             )?;
         }
-        if removed > 0 {
-            self.db.reclaim_pages()?;
-        }
         Ok(removed)
     }
 
-    /// Incremental compaction for databases created with incremental auto-vacuum.
-    pub fn reclaim_history_space(&self) -> Result<(), StoreError> {
+    /// Returns one batch of the space deleted rows left to the filesystem, and
+    /// says whether more is left. Call it until none is, and let other work
+    /// run in between.
+    pub fn reclaim_space(&self) -> Result<bool, StoreError> {
         self.db.reclaim_pages()
     }
 }
