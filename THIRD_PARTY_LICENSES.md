@@ -170,7 +170,7 @@ workspaces.
 | [tempfile](https://github.com/Stebalien/tempfile) | 3.27.0 | MIT OR Apache-2.0 |
 | [thiserror](https://github.com/dtolnay/thiserror) | 2.0.21 | MIT OR Apache-2.0 |
 | [time](https://github.com/time-rs/time) | 0.3.55 | MIT OR Apache-2.0 |
-| [tokio, tokio-stream, tokio-util](https://github.com/tokio-rs/tokio) | 1.55.0, 1.54.2, 0.1.19, 0.7.20 | MIT |
+| [tokio, tokio-stream, tokio-util](https://github.com/tokio-rs/tokio) | 1.55.0, 0.1.19, 0.7.20 | MIT |
 | [tonic, tonic-prost, tonic-prost-build](https://github.com/hyperium/tonic) | 0.14.11 | MIT |
 | [tower](https://github.com/tower-rs/tower) | 0.5.3 | MIT |
 | [tracing, tracing-subscriber](https://github.com/tokio-rs/tracing) | 0.1.44, 0.3.24 | MIT |
