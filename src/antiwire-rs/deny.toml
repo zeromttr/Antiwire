@@ -10,7 +10,7 @@ targets = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
 ]
-# Default features only: firew-rs's optional async-std runtime is unused here.
+# Default features only: firew-rs's optional async runtimes are unused here.
 all-features = false
 
 [advisories]

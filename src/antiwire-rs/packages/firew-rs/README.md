@@ -167,8 +167,8 @@ firewall.close().await?;
 # }
 ```
 
-The equivalent adapters are `into_async_std` and `into_smol`. Each uses its own
-runtime's blocking facility and exposes ordinary method names such as `add_rule`.
+The equivalent adapter for smol is `into_smol`. Each uses its own runtime's blocking
+facility and exposes ordinary method names such as `add_rule`.
 
 ## Privileges and testing
 

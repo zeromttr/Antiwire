@@ -11,16 +11,12 @@ mod rule_id;
 #[cfg(test)]
 mod test_support;
 
-#[cfg(feature = "async-std")]
-mod async_async_std;
-#[cfg(any(feature = "async-std", feature = "smol", feature = "tokio"))]
+#[cfg(any(feature = "smol", feature = "tokio"))]
 mod async_facade;
 #[cfg(feature = "smol")]
 mod async_smol;
 #[cfg(feature = "tokio")]
 mod async_tokio;
-#[cfg(feature = "async-std")]
-pub use async_async_std::AsyncStdFirewall;
 #[cfg(feature = "smol")]
 pub use async_smol::SmolFirewall;
 #[cfg(feature = "tokio")]

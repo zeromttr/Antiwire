@@ -51,10 +51,8 @@ jobs:
           - ""
           - "linux"
           - "tokio"
-          - "async-std"
           - "smol"
           - "linux,tokio"
-          - "linux,async-std"
           - "linux,smol"
     steps:
       - uses: actions/checkout@v7

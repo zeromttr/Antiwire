@@ -110,7 +110,6 @@ workspaces.
 | [ahash](https://github.com/tkaitchuck/ahash) | 0.8.17 | MIT OR Apache-2.0 |
 | [anyhow](https://github.com/dtolnay/anyhow) | 1.0.105 | MIT OR Apache-2.0 |
 | [arc-swap](https://github.com/vorner/arc-swap) | 1.9.5 | MIT OR Apache-2.0 |
-| [async-std](https://github.com/async-rs/async-std) | 1.13.2 | Apache-2.0 OR MIT |
 | [atomic-write-file](https://github.com/andreacorbellini/rust-atomic-write-file) | 0.3.1 | BSD-3-Clause |
 | [aya](https://github.com/aya-rs/aya) | 0.13.1 | MIT OR Apache-2.0 |
 | [bitflags](https://github.com/bitflags/bitflags) | 2.13.2 | MIT OR Apache-2.0 |
