@@ -2,7 +2,7 @@ use super::*;
 use crate::models::{
     Application, ConnectionDomainUpgrade, ConnectionLogAttribution, ConnectionLogQuery,
     DaemonSetting, DnsBypass, DomainDecision, FirewallRule, NetworkDevice, NetworkDeviceWatch,
-    NewAlert, NewConnectionLog, activity_bucket_start, format_timestamp,
+    NewAlert, NewConnectionLog, activity_bucket_start, format_timestamp, to_unix_nanos,
 };
 use crate::test_support::test_decision;
 use antiwire_policy::RuleTargetKind;
@@ -123,6 +123,119 @@ fn a_newer_database_is_refused_until_the_daemon_is_upgraded() {
         error.to_string().contains("only knows up to"),
         "unexpected error: {error}"
     );
+}
+
+/// History written as text keeps every time to the nanosecond, and every other
+/// column as it was.
+#[test]
+fn an_upgrade_turns_history_times_into_integers() {
+    let (_file, store) = store_with_migrations(&MIGRATIONS[..7]);
+    store
+        .db
+        .execute_batch(
+            "INSERT INTO connection_logs VALUES
+                (7, '2026-10-16T00:00:05.999999999Z', 3, 'UDP', '10.0.0.1', 50000, '1.1.1.1', 53,
+                 'one.example', 11, 12, 'BLOCKED', '2026-10-16T00:00:06.000000001Z', 'US', 'isp',
+                 'list', 21, 22, '2026-10-16T00:00:06.000000002Z', 'app.exe'),
+                (9, '2026-10-16T00:00:05.000000000Z', 3, 'TCP', '10.0.0.1', 50001, '1.1.1.1', 443,
+                 'two.example', 0, 0, 'ALLOWED', '2026-10-16T00:00:04.000000000Z', '', '', '',
+                 23, 22, '', '');
+             INSERT INTO connection_logs (id, timestamp, last_seen) VALUES (40, '', '');
+             DELETE FROM connection_logs WHERE id = 40;
+             INSERT INTO seen_domains VALUES ('one.example', '2026-10-16T00:00:05.123456789Z');",
+        )
+        .expect("history of an earlier build");
+
+    store.migrate().expect("upgrade");
+
+    let mut logs = store
+        .query_connection_logs(&ConnectionLogQuery::default())
+        .expect("logs")
+        .logs;
+    logs.sort_by_key(|log| log.id);
+    let [closed, open] = logs.as_slice() else {
+        panic!("two rows, not {logs:?}");
+    };
+    assert_eq!(
+        closed.timestamp,
+        datetime!(2026-10-16 00:00:05.999999999 UTC)
+    );
+    assert_eq!(
+        closed.last_seen,
+        datetime!(2026-10-16 00:00:06.000000001 UTC)
+    );
+    assert_eq!(
+        closed.closed_at,
+        Some(datetime!(2026-10-16 00:00:06.000000002 UTC))
+    );
+    assert_eq!(
+        (closed.id, closed.app_id, closed.dst_domain.as_str()),
+        (7, 3, "one.example")
+    );
+    assert_eq!((closed.bytes_sent, closed.bytes_received), (11, 12));
+    assert_eq!((closed.conn_id, closed.conn_pid), (21, 22));
+    assert_eq!(closed.app_path, "app.exe");
+    assert_eq!(open.closed_at, None);
+    assert_eq!(
+        open.last_seen, open.timestamp,
+        "a row a stepped clock ended before its start is corrected"
+    );
+
+    let seen = store.seen_subdomains("one.example", 1).expect("sightings");
+    assert_eq!(
+        seen[0].first_seen,
+        Some(datetime!(2026-10-16 00:00:05.123456789 UTC))
+    );
+    store
+        .insert_connection_logs(&[test_log(datetime!(2026-10-17 00:00 UTC))])
+        .expect("insert");
+    let newest = store
+        .query_connection_logs(&ConnectionLogQuery {
+            limit: 1,
+            ..ConnectionLogQuery::default()
+        })
+        .expect("newest");
+    assert_eq!(
+        newest.logs[0].id, 41,
+        "the id of a deleted row is not reused"
+    );
+}
+
+/// The time filters read one end of a connection each, so a clock that steps
+/// back while it is open must not leave its end before its start.
+#[test]
+fn a_connection_never_ends_before_it_started() {
+    let (_file, store) = temp_store();
+    let start = datetime!(2026-02-01 10:00:00 UTC);
+    let stepped_back = NewConnectionLog {
+        last_seen: start - time::Duration::hours(1),
+        ..close_test_log(start)
+    };
+    let ends = || {
+        let page = store
+            .query_connection_logs(&ConnectionLogQuery {
+                time_window_start: Some(start),
+                time_window_end: Some(start + time::Duration::seconds(1)),
+                ..ConnectionLogQuery::default()
+            })
+            .expect("window");
+        page.logs
+            .iter()
+            .map(|log| (log.last_seen, log.closed_at))
+            .collect::<Vec<_>>()
+    };
+
+    store
+        .insert_connection_logs(std::slice::from_ref(&stepped_back))
+        .expect("insert");
+    assert_eq!(ends(), [(start, None)]);
+    store
+        .insert_connection_logs(&[NewConnectionLog {
+            is_close: true,
+            ..stepped_back
+        }])
+        .expect("update and close");
+    assert_eq!(ends(), [(start, Some(start))]);
 }
 
 /// Earlier builds saved the address-to-name cache in the database.
@@ -767,7 +880,7 @@ fn referenced_placeholders_survive_pruning() {
         .db
         .execute(
             "INSERT INTO connection_logs (timestamp, app_id, last_seen) VALUES (?1, ?2, ?1)",
-            rusqlite::params!["2026-01-01T00:00:00Z", placeholder,],
+            rusqlite::params![to_unix_nanos(base), placeholder],
         )
         .expect("log referencing the placeholder");
 
@@ -2230,7 +2343,7 @@ fn history_uses_exact_subsecond_filter_and_retention_boundaries() {
             .db
             .execute(
                 "INSERT INTO connection_logs(timestamp,last_seen) VALUES (?1,?1)",
-                [format_timestamp(parse_timestamp(text).unwrap())],
+                [to_unix_nanos(parse_timestamp(text).unwrap())],
             )
             .unwrap();
     }
@@ -2281,7 +2394,7 @@ fn reattribution_selects_only_newest_open_duplicate() {
         .insert_connection_logs(std::slice::from_ref(&log))
         .unwrap();
     // Also simulate duplicate open rows from an older writer.
-    store.db.execute("INSERT INTO connection_logs SELECT NULL, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain, bytes_sent, bytes_received, action_taken, last_seen, country_code, isp, blocklist_names, conn_id, conn_pid, closed_at, app_path FROM connection_logs WHERE closed_at = ''", []).unwrap();
+    store.db.execute("INSERT INTO connection_logs SELECT NULL, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain, bytes_sent, bytes_received, action_taken, last_seen, country_code, isp, blocklist_names, conn_id, conn_pid, closed_at, app_path FROM connection_logs WHERE closed_at IS NULL", []).unwrap();
     store
         .reattribute_connection_logs(&[ConnectionLogAttribution {
             from_app_id: 1,
@@ -2780,7 +2893,7 @@ fn connection_log_conn_lookup_uses_the_identity_index() {
         .query_map(
             "EXPLAIN QUERY PLAN
              SELECT id, dst_domain, conn_id, conn_pid, timestamp FROM connection_logs
-              WHERE (conn_id, conn_pid, timestamp) IN ((1, 2, '2026-01-01T00:00:00Z'))",
+              WHERE (conn_id, conn_pid, timestamp) IN ((1, 2, 3))",
             [],
             |row| row.get::<_, String>(3),
         )
@@ -2821,23 +2934,19 @@ fn dropped_indexes_leave_every_filter_on_an_index() {
         "idx_connection_logs_flow_key",
         "idx_connection_logs_dst_ip",
         "idx_connection_logs_dst_domain",
+        "idx_connection_logs_action_taken_lower",
     ] {
         assert!(!indexes.iter().any(|name| name == dropped), "{dropped}");
     }
 
     for (sql, index) in [
         (
-            "SELECT COUNT(*) FROM connection_logs
-              WHERE (LOWER(action_taken) = 'blocked' OR LOWER(action_taken) = 'block')",
-            "idx_connection_logs_action_taken_lower",
-        ),
-        (
-            "SELECT id FROM connection_logs WHERE timestamp >= '2030-01-01'
+            "SELECT id FROM connection_logs WHERE timestamp >= 1
               ORDER BY bytes_sent DESC LIMIT 50",
             "idx_connection_logs_timestamp",
         ),
         (
-            "SELECT id FROM connection_logs WHERE timestamp >= '2030-01-01'
+            "SELECT id FROM connection_logs WHERE timestamp >= 1
               ORDER BY dst_domain DESC LIMIT 50",
             "idx_connection_logs_timestamp",
         ),

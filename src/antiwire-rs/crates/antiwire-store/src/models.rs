@@ -838,6 +838,22 @@ pub fn activity_bucket_start(timestamp: OffsetDateTime) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(floored).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
+/// `value` as connection history stores it: nanoseconds since the Unix epoch. A
+/// time outside 1677 to 2262, which these cannot express, becomes the nearest
+/// one that they can.
+pub(crate) fn to_unix_nanos(value: OffsetDateTime) -> i64 {
+    let nanos = value
+        .unix_timestamp_nanos()
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX));
+    i64::try_from(nanos).unwrap_or(0)
+}
+
+/// The time [`to_unix_nanos`] stored as `nanos`.
+pub(crate) fn from_unix_nanos(nanos: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos))
+        .unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
 /// Canonical fixed-width UTC timestamp. Text ordering matches chronological
 /// ordering, including whole seconds, fractional seconds and non-UTC inputs.
 pub(crate) fn format_timestamp(value: OffsetDateTime) -> String {
@@ -853,8 +869,10 @@ pub(crate) fn format_timestamp(value: OffsetDateTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_blocklist_names, encode_blocklist_names, format_timestamp, parse_timestamp,
+        decode_blocklist_names, encode_blocklist_names, format_timestamp, from_unix_nanos,
+        parse_timestamp, to_unix_nanos,
     };
+    use time::macros::datetime;
 
     #[test]
     fn timestamps_sort_chronologically_and_preserve_nanoseconds() {
@@ -877,6 +895,18 @@ mod tests {
             .collect();
         assert_eq!(formatted[0], "2026-10-16T00:00:05.000000000Z");
         assert!(formatted.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn unix_nanos_round_trip_and_stop_at_the_ends_of_their_range() {
+        for time in [
+            datetime!(2026-10-16 00:00:05.999999999 UTC),
+            datetime!(1969-12-31 23:59:59.5 UTC),
+        ] {
+            assert_eq!(from_unix_nanos(to_unix_nanos(time)), time);
+        }
+        assert_eq!(to_unix_nanos(datetime!(0001-01-01 00:00 UTC)), i64::MIN);
+        assert_eq!(to_unix_nanos(datetime!(9999-01-01 00:00 UTC)), i64::MAX);
     }
 
     #[test]

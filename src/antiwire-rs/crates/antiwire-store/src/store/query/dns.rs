@@ -3,7 +3,7 @@
 use time::OffsetDateTime;
 
 use crate::error::Result;
-use crate::models::format_timestamp;
+use crate::models::to_unix_nanos;
 use crate::store::Store;
 
 impl Store {
@@ -57,7 +57,7 @@ impl Store {
                 std::collections::HashMap::<_, super::activity::ActivityDelta>::new();
             let mut first_sightings = Vec::with_capacity(logs.len());
             for (app_id, domain, seen, names, app_path) in logs {
-                let timestamp = format_timestamp(*seen);
+                let timestamp = to_unix_nanos(*seen);
                 insert.execute(rusqlite::params![
                     timestamp, app_id, domain, names, app_path
                 ])?;
@@ -87,7 +87,7 @@ impl Store {
         }
         let inserted = self.db.execute_cached(
             "INSERT OR IGNORE INTO seen_domains (domain, first_seen) VALUES (?1, ?2)",
-            rusqlite::params![domain, format_timestamp(seen_at)],
+            rusqlite::params![domain, to_unix_nanos(seen_at)],
         )?;
         Ok(inserted > 0)
     }
