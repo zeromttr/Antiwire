@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use antiwire_events::{Alert, AlertKind, Severity};
+use antiwire_store::DnsBlock;
 use antiwire_tuning::RECENT_DNS_BLOCKS_CAP;
 use time::OffsetDateTime;
 use tracing::warn;
@@ -382,14 +383,12 @@ impl DnsBlockWorker {
     fn persist_prepared_items(&self, items: &[PreparedBlock]) -> bool {
         let rows = items
             .iter()
-            .map(|item| {
-                (
-                    item.app_id,
-                    item.domain.clone(),
-                    item.timestamp,
-                    item.encoded_names.clone(),
-                    item.app_path.clone(),
-                )
+            .map(|item| DnsBlock {
+                app_id: item.app_id,
+                app_path: item.app_path.clone(),
+                domain: item.domain.clone(),
+                timestamp: item.timestamp,
+                blocklist_names: item.encoded_names.clone(),
             })
             .collect::<Vec<_>>();
         match self.store.insert_dns_block_logs(&rows) {

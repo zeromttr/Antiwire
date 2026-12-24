@@ -19,7 +19,7 @@ pub use applications::{
 };
 pub use connection_logs::{
     ConnectionDomainUpgrade, ConnectionLog, ConnectionLogAttribution, ConnectionLogPage,
-    ConnectionLogQuery, CountryStatistics, NewConnectionLog, decode_blocklist_names,
+    ConnectionLogQuery, CountryStatistics, DnsBlock, NewConnectionLog, decode_blocklist_names,
     encode_blocklist_names,
 };
 pub(crate) use domain_decisions::normalize_scan_tier;

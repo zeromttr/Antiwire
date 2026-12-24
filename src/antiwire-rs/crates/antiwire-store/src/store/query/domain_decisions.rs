@@ -53,7 +53,7 @@ impl Store {
         if self.decision_cache.deleted_after(&domain, fence) {
             return Ok(false);
         }
-        let inserted = self.db.transaction_with(|tx| {
+        let inserted = self.db.transaction(|tx| {
             Ok(write_decision(
                 tx,
                 INSERT_DOMAIN_DECISION,
@@ -80,7 +80,7 @@ impl Store {
         if fence.is_some_and(|fence| self.decision_cache.deleted_after(&domain, fence)) {
             return Ok(false);
         }
-        let saved = self.db.transaction_with(|tx| {
+        let saved = self.db.transaction(|tx| {
             Ok(write_decision(
                 tx,
                 UPSERT_DOMAIN_DECISION,
@@ -117,7 +117,7 @@ impl Store {
         }
         let lookup_domain = lookup_domain
             .filter(|lookup_domain| !self.decision_cache.deleted_after(lookup_domain, fence));
-        let saved = self.db.transaction_with(|tx| {
+        let saved = self.db.transaction(|tx| {
             let saved = write_decision(tx, UPSERT_DOMAIN_DECISION, &domain, decision)?;
             if let Some((lookup, lookup_domain)) = lookup.zip(lookup_domain.as_ref()) {
                 Self::write_domain_lookup_tx(tx, lookup_domain, lookup)?;
@@ -234,7 +234,7 @@ impl Store {
             .map(|revision| normalize_domain_key(revision.domain))
             .collect::<Result<Vec<_>>>()?;
         let _write = self.decision_write_lock.lock();
-        let revised = self.db.transaction_with(|tx| {
+        let revised = self.db.transaction(|tx| {
             let mut update = tx.prepare_cached(
                 "UPDATE domain_decisions
                  SET verdict = ?2, top_category = ?3, top_score = ?4
@@ -282,7 +282,7 @@ impl Store {
     pub fn delete_domain_decision(&self, domain: &str) -> Result<Option<DomainDecision>> {
         let domain = normalize_domain_key(domain)?;
         let _write = self.decision_write_lock.lock();
-        let deleted = self.db.transaction_with(|tx| {
+        let deleted = self.db.transaction(|tx| {
             let deleted = tx
                 .query_row(
                     &format!(

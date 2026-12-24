@@ -203,6 +203,7 @@ impl crate::store::Store {
     /// Every column is written from `settings`, so a copy read earlier
     /// overwrites anything saved since. To change some fields of the current
     /// row use [`Self::modify_settings`] or a single-column setter.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn update_settings(&self, settings: &DaemonSetting) -> Result<()> {
         let _guard = self.settings_write_lock.lock();
         self.write_settings(settings)
@@ -245,7 +246,7 @@ impl crate::store::Store {
         F: FnOnce(&str) -> String,
     {
         let _guard = self.settings_write_lock.lock();
-        self.db.transaction_with(|tx| {
+        self.db.transaction(|tx| {
             let (seen, saved): (String, String) = tx
                 .query_row(
                     "SELECT update_channel_version, update_channel

@@ -1,4 +1,4 @@
-use antiwire_store::{DaemonSetting, Store, activity_bucket_start};
+use antiwire_store::{DaemonSetting, Store};
 use antiwire_tuning::{DEFAULT_LOG_RETENTION_DAYS, UNLIMITED_LOG_RETENTION_DAYS};
 use time::OffsetDateTime;
 
@@ -33,31 +33,20 @@ impl RetentionPolicy {
     }
 }
 
-/// Delete connection logs and activity buckets older than the retention cutoff.
-///
-/// Connection logs purge at exact-cutoff precision. Activity buckets are
-/// 30-minute aggregates keyed by their floored start, so their cutoff is
-/// floored to the same boundary: a bucket overlapping the cutoff instant is
-/// retained as a whole rather than deleted for partially overlapping it.
-///
-/// The space the rows took stays in the database file for new ones to use,
-/// until [`Store::reclaim_space`] returns it.
+/// Deletes one batch of the history that `policy` no longer keeps, and returns
+/// the number of rows deleted.
 ///
 /// # Errors
 ///
 /// Any error from the store.
-pub fn purge_connection_logs(
+pub fn purge_expired_history(
     store: &Store,
     policy: &RetentionPolicy,
 ) -> Result<u64, antiwire_store::StoreError> {
-    let cutoff = policy.cutoff_timestamp();
-    let removed_logs = store.purge_connection_logs_before(cutoff)?;
-    let bucket_cutoff = cutoff.map(activity_bucket_start);
-    let removed_buckets = store.purge_activity_buckets_before(bucket_cutoff)?;
-    let removed_history = store.purge_history_before(cutoff)?;
-    Ok(removed_logs
-        .saturating_add(removed_buckets)
-        .saturating_add(removed_history))
+    match policy.cutoff_timestamp() {
+        Some(cutoff) => store.purge_history_before(cutoff),
+        None => Ok(0),
+    }
 }
 
 #[cfg(test)]
@@ -85,16 +74,7 @@ mod tests {
             enabled: true,
             retention_days: 0,
         };
-        let removed = purge_connection_logs(&store, &policy).unwrap_or(0);
+        let removed = purge_expired_history(&store, &policy).unwrap_or(0);
         assert_eq!(removed, 0);
-    }
-
-    #[test]
-    fn bucket_cutoff_is_floored_to_bucket_start() {
-        // A cutoff mid-bucket must retain the overlapping bucket as a whole:
-        // buckets are keyed by floored start, so flooring decides the delete.
-        let cutoff = time::macros::datetime!(2026-02-01 10:15:00 UTC);
-        let floored = activity_bucket_start(cutoff);
-        assert_eq!(floored, time::macros::datetime!(2026-02-01 10:00:00 UTC));
     }
 }

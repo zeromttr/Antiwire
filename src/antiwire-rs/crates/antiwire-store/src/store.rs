@@ -224,7 +224,7 @@ impl Store {
             if version <= current {
                 continue;
             }
-            self.db.transaction_with(|tx| {
+            self.db.transaction(|tx| {
                 tx.execute_batch(sql)?;
                 tx.execute(
                     "INSERT INTO schema_migrations (version) VALUES (?1)",

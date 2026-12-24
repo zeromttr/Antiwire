@@ -567,16 +567,16 @@ async fn drain_flows(
         None => Ok(()),
     };
 
-    purge_connection_logs_best_effort(store, &settings).await;
+    purge_expired_history_best_effort(store, &settings).await;
     joined
 }
 
-/// Purges connection logs past the retention period the saved settings give;
+/// Purges history past the retention period the saved settings give;
 /// a failure is logged.
-async fn purge_connection_logs_best_effort(store: Arc<Store>, settings: &SettingsFeed) {
+async fn purge_expired_history_best_effort(store: Arc<Store>, settings: &SettingsFeed) {
     let policy = RetentionPolicy::from_settings(&settings.current());
     let purged: Result<u64> = run_blocking("retention purge", move || {
-        antiwire_platform::purge_connection_logs(&store, &policy)
+        antiwire_platform::purge_expired_history(&store, &policy)
     })
     .await
     .and_then(|purged| purged.context("retention purge"));

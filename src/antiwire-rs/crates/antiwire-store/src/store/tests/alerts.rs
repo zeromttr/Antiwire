@@ -3,6 +3,17 @@ use time::macros::datetime;
 use super::*;
 use crate::models::NewAlert;
 
+/// An alert raised `minute` minutes past ten.
+fn alert(minute: u8) -> NewAlert {
+    NewAlert {
+        alert_type: "NEW_APP".to_owned(),
+        title: format!("alert {minute}"),
+        message: String::new(),
+        timestamp: datetime!(2026-08-03 10:00:00 UTC) + time::Duration::minutes(minute.into()),
+        severity: "INFO".to_owned(),
+    }
+}
+
 #[test]
 fn alerts_round_trip_and_can_be_dismissed_or_cleared() {
     let (_file, store) = temp_store();
@@ -21,8 +32,10 @@ fn alerts_round_trip_and_can_be_dismissed_or_cleared() {
         severity: "INFO".to_owned(),
     };
 
-    let first_id = store.insert_alert(&first).expect("insert first alert");
-    let second_id = store.insert_alert(&second).expect("insert second alert");
+    let ids = store
+        .insert_alerts(&[first, second])
+        .expect("insert alerts");
+    let (first_id, second_id) = (ids[0], ids[1]);
     let alerts = store.list_alerts().expect("list alerts");
     assert_eq!(alerts.len(), 2);
     assert_eq!(alerts[0].id, second_id);
@@ -40,14 +53,6 @@ fn alerts_round_trip_and_can_be_dismissed_or_cleared() {
 #[test]
 fn a_batch_of_alerts_is_saved_in_order_with_its_ids() {
     let (_file, store) = temp_store();
-    let alert = |minute: u8| NewAlert {
-        alert_type: "NEW_APP".to_owned(),
-        title: format!("alert {minute}"),
-        message: String::new(),
-        timestamp: datetime!(2026-08-03 10:00:00 UTC) + time::Duration::minutes(minute.into()),
-        severity: "INFO".to_owned(),
-    };
-
     let ids = store
         .insert_alerts(&[alert(0), alert(1), alert(2)])
         .expect("insert batch");
@@ -63,18 +68,8 @@ fn a_batch_of_alerts_is_saved_in_order_with_its_ids() {
 #[test]
 fn recent_alerts_returns_only_the_newest_rows() {
     let (_file, store) = temp_store();
-    for minute in 0..5u8 {
-        store
-            .insert_alert(&NewAlert {
-                alert_type: "MALICIOUS_FLOW".to_owned(),
-                title: format!("alert {minute}"),
-                message: "example.com was blocked".to_owned(),
-                timestamp: datetime!(2026-08-03 10:00 UTC)
-                    + time::Duration::minutes(i64::from(minute)),
-                severity: "WARNING".to_owned(),
-            })
-            .expect("insert alert");
-    }
+    let alerts: Vec<_> = (0..5).map(alert).collect();
+    store.insert_alerts(&alerts).expect("insert alerts");
 
     let recent = store.list_recent_alerts(2).expect("recent alerts");
     assert_eq!(recent.len(), 2);
