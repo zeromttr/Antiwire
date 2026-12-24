@@ -14,6 +14,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::Result;
+use crate::ai::AiPolicySnapshot;
+use crate::ai::settings::{AiRuntimeConfig, ai_config_changed};
 use crate::block::{DnsBlockSink, DnsHintSink};
 use crate::interceptor::DnsInterceptor;
 use crate::new_domain::RegistrationDates;
@@ -115,29 +117,18 @@ pub async fn apply_dns_settings_change(
     // it like a change to its configuration.
     let stub_changed =
         dns_config_changed(previous, updated) || divert_differs(previous, updated, can_redirect());
-    let ai_changed = crate::ai_support::ai_config_changed(previous, updated);
+    let ai_changed = ai_config_changed(previous, updated);
 
     if !enabled_changed && !stub_changed && !ai_changed {
         return Ok(());
     }
-
-    // Built off the query path: store reads and HTTP-client construction are
-    // synchronous. The policy is what saved verdicts are recomputed against,
-    // including when the classifier itself cannot be built.
-    let ai_runtime = if ai_changed {
-        Some(load_ai_runtime(updated).await)
-    } else {
-        None
-    };
 
     // AI-only changes apply live without restarting the stub: publish the new
     // policy, endpoint, and credentials to the running coordinator. Mode,
     // threshold, and action changes take effect immediately via the
     // configuration generation; stale jobs cannot enforce old settings.
     if !enabled_changed && !stub_changed {
-        let Some(runtime) = ai_runtime else {
-            return Ok(());
-        };
+        let runtime = load_ai_runtime(updated).await;
         let started = std::time::Instant::now();
         if cfg!(debug_assertions) {
             info!(
@@ -181,37 +172,27 @@ pub async fn apply_dns_settings_change(
     }
     drop(slot);
 
-    if let Some(runtime) = ai_runtime {
-        refresh_saved_verdicts(store, &runtime.policy).await;
+    if ai_changed {
+        refresh_saved_verdicts(store, &AiPolicySnapshot::from_settings(updated, 0)).await;
     }
 
     Ok(())
 }
 
-/// Builds the AI runtime away from Tokio workers.
-///
-/// A classifier that cannot be constructed still yields the saved policy, so
-/// verdicts can be recomputed and already-classified domains stay enforceable.
-async fn load_ai_runtime(settings: &DaemonSetting) -> crate::ai_support::AiRuntimeConfig {
+/// Builds the AI runtime away from Tokio workers: it constructs an HTTP client.
+async fn load_ai_runtime(settings: &DaemonSetting) -> AiRuntimeConfig {
     let owned = settings.clone();
-    let fallback = settings.clone();
-    match tokio::task::spawn_blocking(move || crate::ai_support::build_runtime_config(&owned)).await
-    {
-        Ok(Ok(runtime)) => runtime,
-        Ok(Err(error)) => {
-            warn!(error = %error, "AI classifier configuration unavailable; saved decisions remain active");
-            crate::ai_support::unavailable_runtime_config(&fallback)
-        }
-        Err(error) => {
-            warn!(error = %error, "AI settings build task failed; saved decisions remain active");
-            crate::ai_support::unavailable_runtime_config(&fallback)
-        }
-    }
+    tokio::task::spawn_blocking(move || AiRuntimeConfig::from_settings(&owned))
+        .await
+        .unwrap_or_else(|error| {
+            warn!(%error, "AI settings build task failed; saved decisions remain active");
+            AiRuntimeConfig::without_classifier(settings)
+        })
 }
 
 /// Persists verdicts for the new thresholds and, on Windows, drops cached
 /// sinkhole answers once any verdict actually changed.
-async fn refresh_saved_verdicts(store: &Arc<Store>, policy: &crate::ai::AiPolicySnapshot) {
+async fn refresh_saved_verdicts(store: &Arc<Store>, policy: &AiPolicySnapshot) {
     let store = Arc::clone(store);
     let policy = *policy;
     let changed = match tokio::task::spawn_blocking(move || {

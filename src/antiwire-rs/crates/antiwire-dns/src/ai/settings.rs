@@ -1,4 +1,4 @@
-//! Builds the shared AI coordinator from persisted daemon settings.
+//! What the saved daemon settings ask of the AI gate.
 //!
 //! The daemon never relies on the classifier's environment-based `connect()`:
 //! the client is built from the saved credentials with the existing builder.
@@ -15,14 +15,50 @@ use crate::ai::{AiBackendClassifier, AiCoordinator, AiPolicySnapshot};
 
 /// All synchronous work needed to apply one AI settings snapshot.
 ///
-/// The lifecycle path builds this value on a blocking thread, then publishes it
-/// to the running stub without reading the store or constructing an HTTP client
-/// on a Tokio worker.
+/// Built on a blocking thread and then handed to the resolver, which neither
+/// reads the store nor constructs an HTTP client on a Tokio worker.
 #[derive(Clone)]
 pub(crate) struct AiRuntimeConfig {
     pub(crate) policy: AiPolicySnapshot,
     pub(crate) classifier: Option<SharedClassifier>,
     pub(crate) bootstrap_host: Option<String>,
+}
+
+impl AiRuntimeConfig {
+    /// What `settings` ask for. When AI is enabled but its client cannot be
+    /// built, that is logged and the classifier left out.
+    pub(crate) fn from_settings(settings: &antiwire_store::DaemonSetting) -> Self {
+        let classifier = build_classifier(settings).unwrap_or_else(|error| {
+            tracing::warn!(%error, "AI classifier configuration unavailable; saved decisions remain active");
+            None
+        });
+        Self {
+            classifier,
+            ..Self::without_classifier(settings)
+        }
+    }
+
+    /// The policy `settings` ask for, with nothing to classify domains.
+    ///
+    /// Saved ratings stay enforceable in proactive mode. Only domains without
+    /// a saved decision fail open.
+    pub(crate) fn without_classifier(settings: &antiwire_store::DaemonSetting) -> Self {
+        Self {
+            policy: AiPolicySnapshot::from_settings(settings, 0),
+            classifier: None,
+            bootstrap_host: ai_bootstrap_host(),
+        }
+    }
+
+    /// A coordinator for this configuration, or `None` when AI is disabled.
+    ///
+    /// An enabled configuration without a classifier still gets one, so saved
+    /// proactive decisions remain enforceable.
+    pub(crate) fn into_coordinator(self, store: Arc<Store>) -> Option<Arc<AiCoordinator>> {
+        self.policy
+            .enabled
+            .then(|| AiCoordinator::new(store, self.classifier, &self.policy, self.bootstrap_host))
+    }
 }
 
 /// Hostname of the endpoint the AI backend connects to.
@@ -86,84 +122,15 @@ fn verdict_changes_enforcement(previous: &str, next: &str) -> bool {
 }
 
 /// Builds a classifier from saved credentials, if AI is enabled.
-pub(crate) fn build_classifier_from_settings(
+fn build_classifier(
     settings: &antiwire_store::DaemonSetting,
-) -> Result<Option<AiBackendClassifier>, String> {
+) -> Result<Option<SharedClassifier>, String> {
     if !settings.ai_enabled {
         return Ok(None);
     }
-    let api_key = settings.ai_api_key.as_str().unwrap_or_default().to_owned();
-    AiBackendClassifier::from_settings(&api_key, antiwire_tuning::DNS_AI_BACKGROUND_TIMEOUT)
-        .map(Some)
-}
-
-/// Builds the runtime AI state from one already-loaded settings snapshot.
-///
-/// An enabled but unusable configuration is an error so callers can report it
-/// and install an unavailable classifier, preserving saved proactive decisions
-/// while unknown domains fail open.
-pub(crate) fn build_runtime_config(
-    settings: &antiwire_store::DaemonSetting,
-) -> Result<AiRuntimeConfig, String> {
-    let policy = AiPolicySnapshot::from_settings(settings, 0);
-    let classifier = build_classifier_from_settings(settings)?
-        .map(|classifier| Arc::new(classifier) as SharedClassifier);
-    Ok(AiRuntimeConfig {
-        policy,
-        classifier,
-        bootstrap_host: ai_bootstrap_host(),
-    })
-}
-
-/// Runtime state to use when AI configuration cannot be constructed.
-///
-/// Keep the policy enabled so saved ratings remain enforceable in proactive
-/// mode; the coordinator treats the missing classifier as unavailable and
-/// fails open only for domains without a saved decision.
-#[must_use]
-pub(crate) fn unavailable_runtime_config(
-    settings: &antiwire_store::DaemonSetting,
-) -> AiRuntimeConfig {
-    AiRuntimeConfig {
-        policy: AiPolicySnapshot::from_settings(settings, 0),
-        classifier: None,
-        bootstrap_host: ai_bootstrap_host(),
-    }
-}
-
-/// Builds a coordinator from the store's current settings, if AI is enabled.
-///
-/// Returns `None` only when AI is disabled or the settings cannot be read. An
-/// enabled configuration with an unavailable client still gets a coordinator
-/// so saved proactive decisions remain enforceable.
-#[must_use]
-pub(crate) fn build_coordinator_from_store(store: Arc<Store>) -> Option<Arc<AiCoordinator>> {
-    let settings = match store.get_settings() {
-        Ok(settings) => settings,
-        Err(error) => {
-            tracing::error!(
-                %error,
-                "could not read settings; saved AI verdicts are not enforced until DNS restarts"
-            );
-            return None;
-        }
-    };
-    if !settings.ai_enabled {
-        return None;
-    }
-    let runtime = match build_runtime_config(&settings) {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            tracing::warn!(error = %error, "AI classifier configuration unavailable; saved decisions remain active");
-            unavailable_runtime_config(&settings)
-        }
-    };
-    Some(AiCoordinator::new(
-        store,
-        runtime.classifier,
-        &runtime.policy,
-        runtime.bootstrap_host,
-    ))
+    let api_key = settings.ai_api_key.as_str().unwrap_or_default();
+    AiBackendClassifier::from_settings(api_key, antiwire_tuning::DNS_AI_BACKGROUND_TIMEOUT)
+        .map(|classifier| Some(Arc::new(classifier) as SharedClassifier))
 }
 
 /// True when the settings produce a different AI configuration: the
@@ -232,13 +199,12 @@ mod tests {
             ai_enabled: true,
             ..Default::default()
         };
-        let result = build_runtime_config(&settings);
-        let Err(error) = result else {
+        let Err(error) = build_classifier(&settings) else {
             panic!("empty credentials must not use process environment fallback");
         };
         assert!(error.contains("API key is empty"));
 
-        let unavailable = unavailable_runtime_config(&settings);
+        let unavailable = AiRuntimeConfig::from_settings(&settings);
         assert!(unavailable.policy.enabled);
         assert!(unavailable.classifier.is_none());
     }

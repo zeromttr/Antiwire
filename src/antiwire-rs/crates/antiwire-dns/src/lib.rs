@@ -1,7 +1,6 @@
 //! DNS resolver stub with policy-aware blocking and upstream caching.
 
 pub(crate) mod ai;
-pub(crate) mod ai_support;
 mod answers;
 mod block;
 mod bounded_worker;
@@ -45,7 +44,7 @@ mod integration_tests;
 mod test_support;
 
 pub use ai::decision::canonical_ai_key;
-pub use ai_support::{advanced_decision, apply_verdict_change, refreshed_decision};
+pub use ai::settings::{advanced_decision, apply_verdict_change, refreshed_decision};
 pub use block::DnsBlockSink;
 pub use block::DnsHintSink;
 pub use block::forget_cached_answers;

@@ -7,6 +7,7 @@
 pub(crate) mod classifier;
 pub(crate) mod coordinator;
 pub(crate) mod decision;
+pub(crate) mod settings;
 
 pub(crate) use classifier::AiBackendClassifier;
 #[cfg(test)]
