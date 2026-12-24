@@ -333,31 +333,66 @@ impl Store {
 
 /// Counts the connections `where_clause` selects, and the blocked ones among them.
 ///
-/// Two counts, each read from an index alone, are far cheaper than one pass over
-/// the rows. A filter no index covers has to read the rows either way, and two
-/// counts would read some of them twice.
+/// For a time range and an action, both come from counts that indexes alone
+/// answer, which are far cheaper than a pass over the rows. With any other
+/// filter those counts would read some rows twice, so one pass serves both.
 fn log_counts_sql(query: &ConnectionLogQuery, where_clause: &str) -> String {
     let blocked = blocked_clause("");
-    let covered = ConnectionLogQuery {
-        time_filter_seconds: query.time_filter_seconds,
-        time_window_start: query.time_window_start,
-        action_filter: query
-            .action_filter
-            .clone()
-            .filter(|filter| !filter.eq_ignore_ascii_case("allowed")),
-        ..ConnectionLogQuery::default()
-    };
-    if where_clause == build_log_where_clause(&covered, &mut Vec::new()) {
-        format!(
-            "SELECT (SELECT COUNT(*) FROM connection_logs WHERE {where_clause}),
-                    (SELECT COUNT(*) FROM connection_logs WHERE {where_clause} AND {blocked})"
-        )
-    } else {
+    indexed_log_counts_sql(query, where_clause, &blocked).unwrap_or_else(|| {
         format!(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN {blocked} THEN 1 ELSE 0 END), 0)
              FROM connection_logs WHERE {where_clause}"
         )
+    })
+}
+
+/// `None` when the query filters on more than a time range and an action.
+fn indexed_log_counts_sql(
+    query: &ConnectionLogQuery,
+    where_clause: &str,
+    blocked: &str,
+) -> Option<String> {
+    let mut covered = ConnectionLogQuery {
+        time_filter_seconds: query.time_filter_seconds,
+        time_window_start: query.time_window_start,
+        time_window_end: query.time_window_end,
+        action_filter: query.action_filter.clone(),
+        ..ConnectionLogQuery::default()
+    };
+    if where_clause != build_log_where_clause(&covered, &mut Vec::new()) {
+        return None;
     }
+    covered.action_filter = None;
+    let mut params = Vec::new();
+    let in_range = build_log_where_clause(&covered, &mut params);
+    let count = |clause: &str| format!("(SELECT COUNT(*) FROM connection_logs WHERE {clause})");
+
+    let all = if let Some(end) = query.time_window_end {
+        // A connection opened at or after the end was also seen after the
+        // start, so taking those away leaves the ones in the range. That does
+        // not hold for a range that ends before it starts.
+        if query.time_window_start.is_some_and(|start| start > end) {
+            return None;
+        }
+        covered.time_window_end = None;
+        covered.time_filter_seconds = 0;
+        let since_start = build_log_where_clause(&covered, &mut Vec::new());
+        let opened_after = format!("timestamp >= ?{}", params.len());
+        format!("{} - {}", count(&since_start), count(&opened_after))
+    } else {
+        count(&in_range)
+    };
+    let blocked = count(&format!("{in_range} AND {blocked}"));
+
+    Some(match query.action_filter.as_deref() {
+        Some(filter) if filter.eq_ignore_ascii_case("blocked") => {
+            format!("SELECT blocked, blocked FROM (SELECT {blocked} AS blocked)")
+        }
+        Some(filter) if filter.eq_ignore_ascii_case("allowed") => {
+            format!("SELECT {all} - {blocked}, 0")
+        }
+        _ => format!("SELECT {all}, {blocked}"),
+    })
 }
 
 fn blocked_count_sql(time_filter_seconds: u32, params: &mut Vec<Value>) -> String {
@@ -925,79 +960,106 @@ mod tests {
         assert!(!page.contains("TEMP B-TREE"), "{page}");
     }
 
+    /// The counts of [`Store::query_connection_logs`], worked out row by row.
+    fn counts_by_row(store: &Store, query: &ConnectionLogQuery) -> (u64, u64) {
+        let nanos = |at: Option<OffsetDateTime>, unset| at.map_or(unset, to_unix_nanos);
+        let start = nanos(query.time_window_start, i64::MIN);
+        let end = nanos(query.time_window_end, i64::MAX);
+        let rows: Vec<(i64, i64, String, u16)> = store
+            .db
+            .query_map(
+                "SELECT timestamp, last_seen, action_taken, dst_port FROM connection_logs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        let mut counts = (0, 0);
+        for (opened, seen, action, port) in rows {
+            let blocked = is_blocked_action(&action);
+            let action_matches = match query.action_filter.as_deref() {
+                Some("blocked") => blocked,
+                Some("allowed") => !blocked,
+                _ => true,
+            };
+            let port_matches = query.port.is_none_or(|wanted| wanted == port);
+            if seen >= start && opened < end && action_matches && port_matches {
+                counts.0 += 1;
+                counts.1 += u64::from(blocked);
+            }
+        }
+        counts
+    }
+
     #[test]
-    fn page_counts_read_rows_only_for_filters_no_index_covers() {
+    fn page_counts_match_the_rows_for_every_time_range_and_action() {
         let store = Store::open(":memory:").unwrap();
         store
             .db
             .execute_batch(
                 "INSERT INTO connection_logs (timestamp, last_seen, action_taken, dst_port)
-                 VALUES (10, 10, 'ALLOWED', 443), (20, 40, 'BLOCKED', 443),
-                        (30, 30, 'block', 80), (40, 40, 'ALLOWED', 80);",
+                 VALUES (10, 10, 'ALLOWED', 443), (10, 50, 'ALLOWED', 80),
+                        (20, 40, 'BLOCKED', 443), (30, 30, 'block', 80),
+                        (30, 50, 'BLOCKED', 80), (40, 40, 'ALLOWED', 80);",
             )
             .unwrap();
-        let at = |nanos| Some(OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap());
-        let all = ConnectionLogQuery::default;
-        let action = |filter: &str| Some(filter.to_owned());
+        let bounds = || {
+            [None, Some(10), Some(20), Some(35), Some(40), Some(60)]
+                .map(|at| at.map(|at| OffsetDateTime::from_unix_timestamp_nanos(at).unwrap()))
+        };
+        for time_window_start in bounds() {
+            for time_window_end in bounds() {
+                for action in [None, Some("all"), Some("allowed"), Some("blocked")] {
+                    for port in [None, Some(443)] {
+                        let query = ConnectionLogQuery {
+                            // A window overrides it; without one it reaches back past every row.
+                            time_filter_seconds: u32::MAX,
+                            time_window_start,
+                            time_window_end,
+                            action_filter: action.map(str::to_owned),
+                            port,
+                            ..ConnectionLogQuery::default()
+                        };
+                        let page = store.query_connection_logs(&query).unwrap();
+                        assert_eq!(
+                            (page.total_count, page.blocked_count),
+                            counts_by_row(&store, &query),
+                            "{query:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
-        // Filter, whether indexes alone answer it, and the counts expected.
-        let cases = [
-            (all(), true, (4, 2)),
-            (
-                ConnectionLogQuery {
-                    time_window_start: at(30),
-                    ..all()
-                },
-                true,
-                (3, 2),
-            ),
-            (
-                ConnectionLogQuery {
-                    time_window_start: at(40),
-                    action_filter: action("blocked"),
-                    ..all()
-                },
-                true,
-                (1, 1),
-            ),
-            (
-                ConnectionLogQuery {
-                    time_window_start: at(20),
-                    time_window_end: at(40),
-                    ..all()
-                },
-                false,
-                (2, 2),
-            ),
-            (
-                ConnectionLogQuery {
-                    action_filter: action("allowed"),
-                    ..all()
-                },
-                false,
-                (2, 0),
-            ),
-            (
-                ConnectionLogQuery {
-                    port: Some(443),
-                    ..all()
-                },
-                false,
-                (2, 1),
-            ),
-        ];
-        for (query, covered, counts) in cases {
+    #[test]
+    fn page_counts_of_a_time_range_and_an_action_read_no_rows() {
+        let store = Store::open(":memory:").unwrap();
+        let at = |seconds| Some(OffsetDateTime::from_unix_timestamp(seconds).unwrap());
+        let counts_plan = |query: &ConnectionLogQuery| {
             let mut params = Vec::new();
-            let filter = build_log_where_clause(&query, &mut params);
-            let sql = log_counts_sql(&query, &filter);
-            let steps = plan(&store, &sql, &params);
-            assert_eq!(
-                steps.contains("idx_connection_logs_blocked"),
-                covered,
-                "{query:?}: {steps}"
-            );
-            let page = store.query_connection_logs(&query).unwrap();
-            assert_eq!((page.total_count, page.blocked_count), counts, "{query:?}");
+            let filter = build_log_where_clause(query, &mut params);
+            plan(&store, &log_counts_sql(query, &filter), &params)
+        };
+        // The plan does not call a partial index covering, though it reads no
+        // rows when the index holds every column the count needs.
+        let reads_rows = |steps: &str| {
+            steps.split("; ").any(|step| {
+                step.contains("connection_logs")
+                    && !step.contains("COVERING INDEX")
+                    && !step.contains("idx_connection_logs_blocked")
+            })
+        };
+
+        for action in [None, Some("allowed"), Some("blocked")] {
+            for (start, end) in [(None, None), (at(1), None), (None, at(2)), (at(1), at(2))] {
+                let steps = counts_plan(&ConnectionLogQuery {
+                    time_window_start: start,
+                    time_window_end: end,
+                    action_filter: action.map(str::to_owned),
+                    ..ConnectionLogQuery::default()
+                });
+                assert!(!reads_rows(&steps), "{action:?} {start:?} {end:?}: {steps}");
+            }
         }
     }
 

@@ -65,7 +65,7 @@ CREATE INDEX idx_connection_logs_conn_identity
 -- The blocked rows of a time range. It replaces an index on the action of every
 -- row, which could not serve the range. A query uses it only when it spells the
 -- condition the same way.
-CREATE INDEX idx_connection_logs_blocked ON connection_logs(last_seen)
+CREATE INDEX idx_connection_logs_blocked ON connection_logs(last_seen, timestamp)
     WHERE LOWER(action_taken) IN ('blocked', 'block');
 
 CREATE TABLE seen_domains_new (
