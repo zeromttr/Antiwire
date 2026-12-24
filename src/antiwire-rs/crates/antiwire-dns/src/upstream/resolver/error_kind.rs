@@ -3,7 +3,7 @@
 use hickory_proto::op::Message;
 use hickory_resolver::net::{DnsError as HickoryDnsError, NetError};
 
-use crate::messages::build_error_response;
+use crate::messages::build_empty_response;
 
 /// Whether the error came from a DNS response rather than the transport.
 ///
@@ -74,7 +74,7 @@ pub(super) fn empty_answer_for_error(request: &Message, error: &NetError) -> Mes
         |no_records| no_records.response_code,
     );
 
-    let mut response = build_error_response(request, rcode);
+    let mut response = build_empty_response(request, rcode);
     let Some(no_records) = no_records else {
         return response;
     };

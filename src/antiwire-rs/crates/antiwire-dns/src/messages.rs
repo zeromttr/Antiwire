@@ -17,12 +17,8 @@ pub(crate) fn build_servfail_response(request: &Message) -> Message {
     build_empty_response(request, ResponseCode::ServFail)
 }
 
-/// Empty response with an arbitrary rcode for request validation failures.
-pub(crate) fn build_error_response(request: &Message, rcode: ResponseCode) -> Message {
-    build_empty_response(request, rcode)
-}
-
-fn build_empty_response(request: &Message, rcode: ResponseCode) -> Message {
+/// Empty response with the original question and the given rcode.
+pub(crate) fn build_empty_response(request: &Message, rcode: ResponseCode) -> Message {
     empty_response(&request.metadata, request.queries.iter().cloned(), rcode)
 }
 

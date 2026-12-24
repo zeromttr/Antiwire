@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use antiwire_policy::{DomainBlockSource, PolicyEngine, Verdict};
 use antiwire_tuning::{DNS_FAIL_FAST_REPLY_BUDGET, DNS_FAIL_FAST_REPLY_WINDOW};
-use hickory_proto::op::{Message, ResponseCode};
+use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
 use tracing::warn;
 
@@ -18,7 +18,7 @@ use super::response::{PreparedResponse, prepare_cached_message, prepare_uncached
 use crate::ai::PostResponseWork;
 use crate::block::{BlockResponseMode, build_block_response};
 use crate::messages::{
-    build_any_response, build_cached_failure_response, build_error_response,
+    build_any_response, build_cached_failure_response, build_empty_response,
     build_servfail_response,
 };
 use crate::port_mapper::QueryClient;
@@ -117,7 +117,7 @@ where
         client: Option<QueryClient<'_>>,
     ) -> CoreSyncOutcome {
         if let Some(rcode) = validate_request(request) {
-            return CoreSyncOutcome::Response(build_error_response(request, rcode), None);
+            return CoreSyncOutcome::Response(build_empty_response(request, rcode), None);
         }
 
         let Ok(mut prepared) = parse_query(request) else {
@@ -206,12 +206,7 @@ where
                 self.fail_fast_replies.note_drop();
                 return CoreSyncOutcome::Dropped;
             }
-            let servfail = crate::messages::empty_response(
-                &request.metadata,
-                request.queries.first().cloned(),
-                ResponseCode::ServFail,
-            );
-            return CoreSyncOutcome::Response(servfail, None);
+            return CoreSyncOutcome::Response(build_servfail_response(request), None);
         }
         CoreSyncOutcome::Miss(prepared)
     }
