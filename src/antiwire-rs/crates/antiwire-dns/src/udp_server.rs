@@ -31,6 +31,7 @@ use antiwire_tuning::{
     DNS_MAX_UDP_DATAGRAM_SIZE, DNS_UDP_HELD_REPLIES, DNS_UDP_RECEIVE_ERROR_BACKOFF,
 };
 
+use crate::listener_tasks::{join_tasks, reap_tasks};
 use crate::port_mapper::HandedOffLookups;
 use crate::query_context::Transport;
 use crate::service::{Answer, Query, Reply};
@@ -60,7 +61,7 @@ where
     let mut worker_rejections: u64 = 0;
 
     loop {
-        reap_tasks(&mut tasks);
+        reap_tasks(&mut tasks, "udp request", None);
         let received = tokio::select! {
             received = socket.recv_from(&mut buffer) => received,
             () = shutdown.cancelled() => break,
@@ -133,11 +134,7 @@ where
         return Err(DnsError::Bind("unexpected close of UDP socket".to_owned()));
     }
     // Tasks send their own replies, so draining admitted work is only joining.
-    while let Some(result) = tasks.join_next().await {
-        if let Err(error) = result {
-            warn!(%error, "dns udp request task failed during shutdown");
-        }
-    }
+    join_tasks(&mut tasks, "udp request", None).await;
     Ok(())
 }
 
@@ -190,14 +187,6 @@ fn is_safe_response_source(src: SocketAddr) -> bool {
         return false;
     }
     !matches!(src.ip(), IpAddr::V4(ip) if ip.is_broadcast())
-}
-
-fn reap_tasks(tasks: &mut JoinSet<()>) {
-    while let Some(result) = tasks.try_join_next() {
-        if let Err(error) = result {
-            warn!(%error, "dns udp request task failed");
-        }
-    }
 }
 
 /// How the receive loop treats a failed `recv_from`.
