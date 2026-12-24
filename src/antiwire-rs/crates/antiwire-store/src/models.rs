@@ -472,14 +472,6 @@ impl Default for DaemonSetting {
     }
 }
 
-/// DNS reverse-lookup cache entry keyed by IP address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DnsCacheEntry {
-    pub id: String,
-    pub domain: String,
-    pub last_seen: OffsetDateTime,
-}
-
 /// `TypeSafe` ratings and the applied decision for one classified domain.
 ///
 /// One row per domain: `first_seen` is the original classification time and
@@ -846,13 +838,9 @@ pub fn activity_bucket_start(timestamp: OffsetDateTime) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp(floored).unwrap_or(OffsetDateTime::UNIX_EPOCH)
 }
 
-pub(crate) fn format_timestamp(value: OffsetDateTime) -> String {
-    format_dns_timestamp(value)
-}
-
 /// Canonical fixed-width UTC timestamp. Text ordering matches chronological
 /// ordering, including whole seconds, fractional seconds and non-UTC inputs.
-pub(crate) fn format_dns_timestamp(value: OffsetDateTime) -> String {
+pub(crate) fn format_timestamp(value: OffsetDateTime) -> String {
     const FORMAT: &[time::format_description::FormatItem<'static>] = time::macros::format_description!(
         "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:9]Z"
     );

@@ -98,13 +98,6 @@ pub const FLOW_OPEN_TIME_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 /// How long the row of a flow nothing names an owner for is put off, so that an
 /// owner the collector names in that time is the one the row is created with.
 pub const UNOWNED_FLOW_WRITE_DELAY: Duration = Duration::from_secs(5);
-/// DNS answers buffered for the store's address cache before their writer
-/// thread is woken ahead of `FLOW_FLUSH_INTERVAL`.
-pub const FLOW_DNS_ANSWER_WRITE_AT: usize = 8_192;
-/// Ceiling on those answers, the batch being written included. A writer
-/// this far behind has a store that is not taking writes, so answers for
-/// further addresses are dropped and counted.
-pub const FLOW_DNS_ANSWER_HARD_CAP: usize = 32_768;
 
 // ---- Log retention: shared by the IPC service and LogRetentionScheduler.
 // UNLIMITED_LOG_RETENTION_DAYS is the persisted sentinel meaning "keep forever". ----
@@ -291,36 +284,11 @@ pub const GEOLITE2_CITY_CDN: &str = "https://cdn.jsdelivr.net/npm/geolite2-city"
 /// Bound on the release metadata responses, which are well under 2 KiB.
 pub const GEOIP_MAX_METADATA_BYTES: u64 = 64 * 1024;
 
-// ---- Persistent DNS inference (antiwire-store front cache + flow fallback) ----
-/// Maximum age for a persistent IP→domain mapping to back flow inference.
-/// The front cache never extends this: residency only avoids re-reading
-/// SQLite, while eligibility is always recomputed from the mapping's
-/// original observation timestamp.
+// ---- DNS inference: the last answer each address was in ----
+/// Longest an answer names its address for connections no DNS hint names.
 pub const DNS_INFERENCE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-/// Front-cache capacity in entries. Age-based retention bounds history;
-/// no strict row-count bound is imposed for bursts of unique addresses.
-pub const DNS_INFERENCE_FRONT_CACHE_CAP: i32 = 32_768;
-/// How long a positive front entry avoids a SQLite re-read. An experiment
-/// setting, not a correctness bound — eligibility still uses `MAX_AGE`.
-pub const DNS_INFERENCE_FRONT_POSITIVE_TTL: Duration = Duration::from_secs(5 * 60);
-/// Genuinely absent mappings are cached briefly to absorb the repeated
-/// lookups unresolved flows incur during flushes. Database errors are
-/// never cached as misses.
-pub const DNS_INFERENCE_FRONT_NEGATIVE_TTL: Duration = Duration::from_secs(60);
-/// Observations further than this in the future are treated as clock skew
-/// and ineligible for inference, rather than clamped to fresh.
-pub const DNS_INFERENCE_CLOCK_SKEW_TOLERANCE: Duration = Duration::from_secs(5 * 60);
-/// Minimum interval between opportunistic write-path retention passes.
-pub const DNS_INFERENCE_PURGE_INTERVAL: Duration = Duration::from_secs(60 * 60);
-/// Idle polling interval for the independent DNS retention worker.
-/// Full batches trigger another pass immediately after yielding.
-pub const DNS_INFERENCE_PURGE_WORK_INTERVAL: Duration = Duration::from_secs(5 * 60);
-/// Maximum rows removed per indexed purge pass. The worker releases the
-/// connection between passes and drains until fewer rows are removed.
-pub const DNS_INFERENCE_PURGE_BATCH_SIZE: i32 = 1_000;
-
-// ---- EtwDnsCollector ----
-pub const DNS_PERSISTENT_LAST_SEEN_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// Addresses named at once. The least recently used is dropped for a new one.
+pub const DNS_INFERENCE_CAP: u64 = 32_768;
 
 // ---- Flow/DnsBlockRecorder ----
 /// How many callers' blocks of a name the recorder remembers. An entry matters for

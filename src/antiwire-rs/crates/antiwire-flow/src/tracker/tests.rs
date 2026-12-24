@@ -717,8 +717,7 @@ fn an_unconfirmed_flow_is_looked_up_again_only_when_evidence_arrives_for_its_add
             + stats.retained_process_hint
             + stats.retained_application_hint
             + stats.shared_hint
-            + stats.pending
-            + stats.store
+            + stats.address_answer
             + stats.ambiguous
             + stats.unresolved
     };
@@ -781,7 +780,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
         let stats = processor.domain_lookup_stats();
         (
             stats.nearest_hint,
-            stats.ambiguous + stats.unresolved + stats.store,
+            stats.ambiguous + stats.unresolved + stats.address_answer,
         )
     };
     let now_ms = netmetrics_core::unix_now_ms();

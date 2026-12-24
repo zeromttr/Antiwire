@@ -1,10 +1,7 @@
 use std::sync::Arc;
 
 use antiwire_store::Store;
-use antiwire_tuning::{
-    DNS_INFERENCE_MAX_AGE, DNS_INFERENCE_PURGE_BATCH_SIZE, DNS_INFERENCE_PURGE_WORK_INTERVAL,
-    LOG_RETENTION_PURGE_BATCH_SIZE, LOG_RETENTION_PURGE_INTERVAL,
-};
+use antiwire_tuning::{LOG_RETENTION_PURGE_BATCH_SIZE, LOG_RETENTION_PURGE_INTERVAL};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::warn;
@@ -24,7 +21,7 @@ async fn on_store<T: Send + 'static>(
         .ok()
 }
 
-/// Background task that purges old logs and DNS rows on independent intervals.
+/// Background task that purges old logs.
 pub struct RetentionScheduler {
     stop_tx: watch::Sender<bool>,
     handle: Option<JoinHandle<()>>,
@@ -32,70 +29,12 @@ pub struct RetentionScheduler {
 
 impl RetentionScheduler {
     pub fn start(store: Arc<Store>) -> Self {
-        Self::start_with_intervals(
-            store,
-            LOG_RETENTION_PURGE_INTERVAL,
-            DNS_INFERENCE_PURGE_WORK_INTERVAL,
-        )
-    }
-
-    fn start_with_intervals(
-        store: Arc<Store>,
-        log_interval: std::time::Duration,
-        dns_interval: std::time::Duration,
-    ) -> Self {
         let (stop_tx, mut stop_rx) = watch::channel(false);
 
         let handle = tokio::spawn(async move {
-            let mut log_ticker = tokio::time::interval(log_interval);
-            let mut dns_ticker = tokio::time::interval(dns_interval);
+            let mut log_ticker = tokio::time::interval(LOG_RETENTION_PURGE_INTERVAL);
             loop {
                 tokio::select! {
-                    _ = dns_ticker.tick() => {
-                        // DNS inference rows have their own age policy. Keep
-                        // draining one bounded batch even when no DNS writes
-                        // arrive, so a burst cannot create an idle backlog.
-                        let batch =
-                            u32::try_from(DNS_INFERENCE_PURGE_BATCH_SIZE).unwrap_or(u32::MAX);
-                        loop {
-                            let dns_cutoff = time::OffsetDateTime::now_utc()
-                                - time::Duration::new(
-                                    i64::try_from(DNS_INFERENCE_MAX_AGE.as_secs())
-                                        .unwrap_or(i64::MAX),
-                                    0,
-                                );
-                            let purged = on_store(&store, move |store| {
-                                store.purge_expired_dns_cache(dns_cutoff, batch)
-                            })
-                            .await;
-                            let removed = match purged {
-                                Some(Ok(removed)) => removed,
-                                Some(Err(err)) => {
-                                    warn!(error = %err, "DNS cache retention purge failed");
-                                    break;
-                                }
-                                None => break,
-                            };
-                            if removed > 0 {
-                                tracing::info!(removed, "purged expired DNS cache rows");
-                            }
-                            if removed < u64::from(batch) {
-                                break;
-                            }
-                            // Every pass owns one bounded DB operation. Yield
-                            // before the next pass so writers and shutdown
-                            // can run between batches while a backlog drains.
-                            tokio::select! {
-                                () = tokio::task::yield_now() => {}
-                                changed = stop_rx.changed() => {
-                                    if changed.is_ok() && *stop_rx.borrow() {
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-
-                    }
                     _ = log_ticker.tick() => {
                         let settings = match on_store(&store, Store::get_settings).await {
                             Some(Ok(settings)) => settings,
@@ -159,7 +98,6 @@ impl Drop for RetentionScheduler {
 mod tests {
     use super::*;
     use antiwire_secrets::UnixSecureFileKeyProvider;
-    use antiwire_store::DnsCacheEntry;
     use std::time::Duration;
     use tempfile::tempdir;
 
@@ -172,48 +110,6 @@ mod tests {
 
         let mut scheduler = RetentionScheduler::start(Arc::clone(&store));
         tokio::time::sleep(Duration::from_millis(50)).await;
-        scheduler.stop();
-    }
-
-    #[tokio::test]
-    async fn scheduler_drains_multiple_dns_batches_without_writes() {
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("db.sqlite");
-        let keystore = UnixSecureFileKeyProvider::new(dir.path().join("key"));
-        let store = Arc::new(Store::open_with_keystore(&path, &keystore).unwrap());
-        let old = time::OffsetDateTime::now_utc() - time::Duration::days(2);
-        for index in 0..2_501 {
-            store
-                .upsert_dns_cache(&DnsCacheEntry {
-                    id: format!("retention-{index}"),
-                    domain: format!("old-{index}.test"),
-                    last_seen: old,
-                })
-                .unwrap();
-        }
-        let mut scheduler = RetentionScheduler::start_with_intervals(
-            Arc::clone(&store),
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        );
-        // Tokio's first interval tick is immediate. The next is an hour away,
-        // so success proves full batches are drained within one activation.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let all_removed = (0..2_501).all(|index| {
-                    store
-                        .get_dns_cache(&format!("retention-{index}"))
-                        .unwrap()
-                        .is_none()
-                });
-                if all_removed {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("DNS backlog must drain without further writes or ticks");
         scheduler.stop();
     }
 }

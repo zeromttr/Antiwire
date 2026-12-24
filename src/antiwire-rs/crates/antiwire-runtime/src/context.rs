@@ -35,7 +35,7 @@ pub(crate) struct DaemonContext {
     pub(crate) enforce: EnforcementClient,
     pub(crate) services: DomainServices,
     pub(crate) flow_tracker: Arc<FlowTracker<antiwire_flow::StoreFlowAdapter>>,
-    /// The tracker's processor, held to stop its DNS answer writer at shutdown.
+    /// The tracker's processor, held for the collector's bridge.
     pub(crate) flow_processor: Arc<FlowProcessor>,
     /// Collector capability status, written by the flow tracker and read by gRPC stats.
     pub(crate) collector_health: Arc<CollectorHealth>,
