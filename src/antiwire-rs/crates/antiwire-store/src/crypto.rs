@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 
 use crate::error::{Result, StoreError};
 
-const V1_PREFIX: &str = "enc:v1:";
+/// Starts every encrypted value, whatever its version.
+const ENCRYPTED_PREFIX: &str = "enc:v";
 const V2_PREFIX: &str = "enc:v2:";
 const GCM_NONCE_LEN: usize = 12;
 
@@ -38,6 +39,9 @@ pub(crate) fn encrypt_field(plaintext: &str, key: &SecretBytes) -> Result<String
 }
 
 /// Decrypts a field; returns plaintext for legacy unencrypted values.
+///
+/// A version this build does not know is an error: passed on as plaintext, the
+/// encrypted text would be sent to a service as its API key.
 pub(crate) fn decrypt_field(value: &str, key: &SecretBytes) -> Result<String> {
     if value.is_empty() {
         return Ok(String::new());
@@ -46,8 +50,8 @@ pub(crate) fn decrypt_field(value: &str, key: &SecretBytes) -> Result<String> {
     if let Some(encoded) = value.strip_prefix(V2_PREFIX) {
         return decrypt_v2(encoded, key);
     }
-    if let Some(encoded) = value.strip_prefix(V1_PREFIX) {
-        return decrypt_v1(encoded, key);
+    if value.starts_with(ENCRYPTED_PREFIX) {
+        return Err(StoreError::Crypto("unknown encryption version".into()));
     }
     Ok(value.to_owned())
 }
@@ -76,18 +80,6 @@ fn gcm_key(key: &SecretBytes) -> Result<LessSafeKey> {
         .map_err(|_| StoreError::Crypto("invalid cipher key".into()))
 }
 
-fn decrypt_v1(encoded: &str, key: &SecretBytes) -> Result<String> {
-    let payload = base64_decode(encoded)?;
-    if payload.len() < 16 {
-        return Err(StoreError::Crypto("encrypted payload too short".to_owned()));
-    }
-
-    let (iv, ciphertext) = payload.split_at(16);
-    let cipher_key = field_key(key.expose_secret());
-    let plain = Zeroizing::new(aes256_cbc_decrypt(&cipher_key, iv, ciphertext)?);
-    String::from_utf8(plain.to_vec()).map_err(|_| StoreError::Crypto("invalid utf8".to_owned()))
-}
-
 fn field_key(master: &[u8]) -> Zeroizing<[u8; 32]> {
     let mut out = [0_u8; 32];
     let len = master.len().min(32);
@@ -95,49 +87,10 @@ fn field_key(master: &[u8]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(out)
 }
 
-#[cfg(test)]
-fn aes256_cbc_encrypt(key: &[u8; 32], iv: &[u8; 16], data: &[u8]) -> Result<Vec<u8>> {
-    use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::Pkcs7};
-
-    type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
-    let cipher = Aes256CbcEnc::new_from_slices(key, iv)
-        .map_err(|_| StoreError::Crypto("invalid cipher params".to_owned()))?;
-    let padded_len = ((data.len() / 16) + 1) * 16;
-    let mut buffer = vec![0_u8; padded_len];
-    let ciphertext = cipher
-        .encrypt_padded_b2b::<Pkcs7>(data, &mut buffer)
-        .map_err(|_| StoreError::Crypto("encrypt failed".to_owned()))?;
-    Ok(ciphertext.to_vec())
-}
-
-fn aes256_cbc_decrypt(key: &[u8; 32], iv: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    use aes::cipher::{BlockModeDecrypt, KeyIvInit, block_padding::Pkcs7};
-
-    type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
-    let cipher = Aes256CbcDec::new_from_slices(key, iv)
-        .map_err(|_| StoreError::Crypto("invalid cipher params".to_owned()))?;
-    let mut buffer = data.to_vec();
-    let plain = cipher
-        .decrypt_padded::<Pkcs7>(&mut buffer)
-        .map_err(|_| StoreError::Crypto("decrypt failed".to_owned()))?;
-    Ok(plain.to_vec())
-}
-
 fn base64_decode(text: &str) -> Result<Vec<u8>> {
     BASE64
         .decode(text.as_bytes())
         .map_err(|error| StoreError::Crypto(error.to_string()))
-}
-
-#[cfg(test)]
-pub(crate) fn encrypt_v1_for_test(plaintext: &str, key: &SecretBytes) -> String {
-    let cipher_key = field_key(key.expose_secret());
-    let iv = [0xA5; 16];
-    let ciphertext =
-        aes256_cbc_encrypt(&cipher_key, &iv, plaintext.as_bytes()).expect("legacy encrypt");
-    let mut payload = iv.to_vec();
-    payload.extend_from_slice(&ciphertext);
-    format!("{V1_PREFIX}{}", BASE64.encode(&payload))
 }
 
 #[cfg(test)]
@@ -177,12 +130,8 @@ mod tests {
     }
 
     #[test]
-    fn reads_legacy_v1_and_plaintext() {
-        let legacy = encrypt_v1_for_test("legacy secret", &key(7));
-        assert_eq!(
-            decrypt_field(&legacy, &key(7)).expect("legacy decrypt"),
-            "legacy secret"
-        );
+    fn reads_plaintext_but_not_an_unknown_version() {
+        assert!(decrypt_field("enc:v1:c2VjcmV0", &key(7)).is_err());
         assert_eq!(
             decrypt_field("not encrypted", &key(7)).expect("plaintext"),
             "not encrypted"

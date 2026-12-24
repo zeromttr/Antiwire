@@ -550,7 +550,7 @@ fn history_uses_exact_subsecond_filter_and_retention_boundaries() {
         [start, start + time::Duration::nanoseconds(1)]
     );
 
-    assert_eq!(store.purge_connection_logs_before(Some(end)).unwrap(), 2);
+    assert_eq!(store.purge_history_before(end).unwrap(), 2);
     assert_eq!(
         store
             .query_connection_logs(&ConnectionLogQuery::default())

@@ -22,7 +22,7 @@ impl Store {
         if self.decision_cache.deleted_after(&domain, fence) {
             return Ok(false);
         }
-        self.db.transaction_with(|tx| {
+        self.db.transaction(|tx| {
             Self::write_domain_lookup_tx(tx, &domain, lookup)?;
             Ok(())
         })?;

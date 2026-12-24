@@ -4,7 +4,7 @@ use tempfile::NamedTempFile;
 use time::macros::datetime;
 
 use super::*;
-use crate::models::{ConnectionLogQuery, NewConnectionLog, activity_bucket_start};
+use crate::models::{ConnectionLogQuery, DnsBlock, NewConnectionLog, activity_bucket_start};
 
 /// The time filters read one end of a connection each, so a clock that steps
 /// back while it is open must not leave its end before its start.
@@ -343,13 +343,13 @@ fn dns_batch_rolls_back_history_and_activity_together() {
     let now = datetime!(2026-03-01 12:00:00 UTC);
     store.db.execute("CREATE TRIGGER reject_activity BEFORE INSERT ON activity_buckets BEGIN SELECT RAISE(ABORT, 'test failure'); END", []).unwrap();
     let rows = vec![
-        (
-            1,
-            "ads.example".to_owned(),
-            now,
-            String::new(),
-            String::new()
-        );
+        DnsBlock {
+            app_id: 1,
+            app_path: String::new(),
+            domain: "ads.example".to_owned(),
+            timestamp: now,
+            blocklist_names: String::new(),
+        };
         256
     ];
     assert!(store.insert_dns_block_logs(&rows).is_err());
@@ -462,7 +462,7 @@ fn concurrent_writes_are_not_swallowed_by_a_batch_insert() {
     let sighting_store = Arc::clone(&store);
     let sighting_barrier = Arc::clone(&barrier);
 
-    // A `transaction_with` caller, standing in for the DNS block recorder
+    // A transaction, standing in for the DNS block recorder
     // resolving an application while a flow flush is in progress.
     let sightings = std::thread::spawn(move || {
         sighting_barrier.wait();
@@ -554,14 +554,21 @@ fn activity_buckets_accumulate_and_purge_with_retention() {
     assert_eq!(buckets[0].bytes_sent, 5);
     assert_eq!(buckets[0].bytes_received, 7);
 
-    store
-        .purge_activity_buckets_before(Some(bucket_start + time::Duration::minutes(30)))
-        .expect("purge buckets");
-    let remaining = store
-        .query_activity_buckets(
-            bucket_start - time::Duration::days(1),
-            bucket_start + time::Duration::days(1),
-        )
-        .expect("query after purge");
-    assert_eq!(remaining, []);
+    let buckets_after_purge = |cutoff| {
+        store.purge_history_before(cutoff).expect("purge");
+        store
+            .query_activity_buckets(
+                bucket_start - time::Duration::days(1),
+                bucket_start + time::Duration::days(1),
+            )
+            .expect("query after purge")
+            .len()
+    };
+    let bucket_end = bucket_start + time::Duration::minutes(30);
+    assert_eq!(
+        buckets_after_purge(bucket_end - time::Duration::seconds(1)),
+        1,
+        "the bucket the cutoff falls in is kept whole"
+    );
+    assert_eq!(buckets_after_purge(bucket_end), 0);
 }

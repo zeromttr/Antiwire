@@ -45,6 +45,19 @@ pub struct ConnectionLog {
     pub is_active: bool,
 }
 
+/// A DNS query that was blocked, to be saved as its own history row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsBlock {
+    pub app_id: i32,
+    /// Executable path at block time, so the row keeps the version it ran
+    /// from after an update.
+    pub app_path: String,
+    pub domain: String,
+    pub timestamp: OffsetDateTime,
+    /// Newline-separated ids of the blocklists that matched, if any.
+    pub blocklist_names: String,
+}
+
 /// Input for inserting a connection log without a database-assigned id.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewConnectionLog {

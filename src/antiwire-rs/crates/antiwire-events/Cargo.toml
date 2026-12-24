@@ -28,5 +28,6 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+antiwire-store = { workspace = true, features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }
