@@ -172,7 +172,7 @@ workspaces.
 | [tokio, tokio-stream, tokio-util](https://github.com/tokio-rs/tokio) | 1.55.0, 0.1.19, 0.7.20 | MIT |
 | [tonic, tonic-prost, tonic-prost-build](https://github.com/hyperium/tonic) | 0.14.11 | MIT |
 | [tower](https://github.com/tower-rs/tower) | 0.5.3 | MIT |
-| [tracing, tracing-subscriber](https://github.com/tokio-rs/tracing) | 0.1.44, 0.3.24 | MIT |
+| [tracing, tracing-subscriber](https://github.com/tokio-rs/tracing) | 0.1.45, 0.3.24 | MIT |
 | [ureq](https://github.com/algesten/ureq) | 3.6.0 | MIT OR Apache-2.0 |
 | [url](https://github.com/servo/rust-url) | 2.5.9 | MIT OR Apache-2.0 |
 | [webpki-roots](https://github.com/rustls/webpki-roots) | 1.0.12 | CDLA-Permissive-2.0 |
