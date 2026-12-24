@@ -27,7 +27,7 @@ Antiwire does not call it.
 
 | Crate | What it holds |
 |---|---|
-| `firew` (package `firew-rs`) | The public facade. `firewall/` is `Firewall`, `builder.rs` its builder, `engine.rs` the one synchronous implementation every adapter shares, `backend_factory.rs` picks the platform backend, `bulk_executor.rs` runs `BulkRequest`, `domain_manager/` resolves and refreshes domain-backed rules, `health.rs` is the health monitor, `async_tokio.rs`, `async_async_std.rs` and `async_smol.rs` are the runtime adapters. |
+| `firew` (package `firew-rs`) | The public facade. `firewall/` is `Firewall`, `builder.rs` its builder, `engine.rs` the one synchronous implementation every adapter shares, `backend_factory.rs` picks the platform backend, `bulk_executor.rs` runs `BulkRequest`, `domain_manager/` resolves and refreshes domain-backed rules, `health.rs` is the health monitor, `async_tokio.rs` and `async_smol.rs` are the runtime adapters. |
 | `firew-core` | Portable types with no native code: `rule/` (builder, validation, representation), `rule_key.rs`, `action.rs`, `direction.rs`, `protocol.rs`, `port_range.rs`, `domain.rs`, `bulk.rs`, `registry.rs` (desired state), `error.rs`. |
 | `firew-sys` | The private contract backends implement. `backend.rs` is the trait, `marker.rs` the ownership markers, `native_ref.rs` references to native objects, `expansion.rs` turns matcher alternatives into native rows, `reconstruct.rs` and `drift.rs` read rules back and detect drift, `forward.rs` picks a backend at open time, `mock.rs` is the test backend. |
 | `firew-linux` | `detect.rs` chooses between `nftables/` and `iptables/` (with `ipset.rs`). |

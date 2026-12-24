@@ -110,7 +110,6 @@ workspaces.
 | [ahash](https://github.com/tkaitchuck/ahash) | 0.8.17 | MIT OR Apache-2.0 |
 | [anyhow](https://github.com/dtolnay/anyhow) | 1.0.105 | MIT OR Apache-2.0 |
 | [arc-swap](https://github.com/vorner/arc-swap) | 1.9.5 | MIT OR Apache-2.0 |
-| [async-std](https://github.com/async-rs/async-std) | 1.13.2 | Apache-2.0 OR MIT |
 | [atomic-write-file](https://github.com/andreacorbellini/rust-atomic-write-file) | 0.3.1 | BSD-3-Clause |
 | [aya](https://github.com/aya-rs/aya) | 0.13.1 | MIT OR Apache-2.0 |
 | [bitflags](https://github.com/bitflags/bitflags) | 2.13.2 | MIT OR Apache-2.0 |
@@ -124,7 +123,7 @@ workspaces.
 | [digest-io](https://github.com/RustCrypto/utils) | 0.1.0 | MIT OR Apache-2.0 |
 | [directories](https://github.com/soc/directories-rs) | 6.0.0 | MIT OR Apache-2.0 |
 | [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek) | 3.0.0 | BSD-3-Clause |
-| [etherparse](https://github.com/JulianSchmid/etherparse) | 0.21.1 | MIT OR Apache-2.0 |
+| [etherparse](https://github.com/JulianSchmid/etherparse) | 0.21.2 | MIT OR Apache-2.0 |
 | [ferrisetw](https://github.com/n4r1b/ferrisetw) | 1.2.0 | MIT OR Apache-2.0 |
 | [flate2](https://github.com/rust-lang/flate2-rs) | 1.1.11 | MIT OR Apache-2.0 |
 | [futures-util](https://github.com/rust-lang/futures-rs) | 0.3.34 | MIT OR Apache-2.0 |
@@ -170,7 +169,7 @@ workspaces.
 | [tempfile](https://github.com/Stebalien/tempfile) | 3.27.0 | MIT OR Apache-2.0 |
 | [thiserror](https://github.com/dtolnay/thiserror) | 2.0.21 | MIT OR Apache-2.0 |
 | [time](https://github.com/time-rs/time) | 0.3.55 | MIT OR Apache-2.0 |
-| [tokio, tokio-stream, tokio-util](https://github.com/tokio-rs/tokio) | 1.55.0, 1.54.2, 0.1.19, 0.7.20 | MIT |
+| [tokio, tokio-stream, tokio-util](https://github.com/tokio-rs/tokio) | 1.55.0, 0.1.19, 0.7.20 | MIT |
 | [tonic, tonic-prost, tonic-prost-build](https://github.com/hyperium/tonic) | 0.14.11 | MIT |
 | [tower](https://github.com/tower-rs/tower) | 0.5.3 | MIT |
 | [tracing, tracing-subscriber](https://github.com/tokio-rs/tracing) | 0.1.44, 0.3.24 | MIT |

@@ -31,10 +31,6 @@ version = "1.43"
 features = ["rt"]
 optional = true
 
-[dependencies.async-std]
-version = "1.13"
-optional = true
-
 # smol::unblock is a re-export of blocking::unblock.
 [dependencies.blocking]
 version = "1.6"
@@ -46,5 +42,4 @@ linux = ["dep:firew-linux"]
 windows = ["dep:firew-windows"]
 macos = ["dep:firew-macos"]
 tokio = ["dep:tokio"]
-async-std = ["dep:async-std"]
 smol = ["dep:blocking"]

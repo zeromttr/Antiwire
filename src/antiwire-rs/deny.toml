@@ -10,7 +10,7 @@ targets = [
     "aarch64-apple-darwin",
     "x86_64-apple-darwin",
 ]
-# Default features only: firew-rs's optional async-std runtime is unused here.
+# Default features only: firew-rs's optional async runtimes are unused here.
 all-features = false
 
 [advisories]
@@ -76,7 +76,7 @@ skip = [
     { crate = "hashbrown@0.15.5", reason = "transitional hashbrown line" },
     { crate = "base64@0.22.1", reason = "tonic 0.14 and reqwest 0.12 require 0.22; pem 4 and ureq 3.6 require 0.23. Unification needs upstream dependency migrations." },
     { crate = "foldhash@0.1.5", reason = "hashbrown 0.15 still on foldhash 0.1; 0.16+ use 0.2" },
-    { crate = "rand@0.8.7", reason = "ferrisetw and tower 0.4 still on rand 0.8" },
+    { crate = "rand@0.8.8", reason = "ferrisetw and tower 0.4 still on rand 0.8" },
     { crate = "getrandom@0.2.17", reason = "ring and rand 0.8 still use the getrandom 0.2 API" },
     { crate = "rand_core@0.6.4", reason = "crypto crates and rand 0.8 still use the rand_core 0.6 API" },
     { crate = "zerocopy@0.7.35", reason = "ferrisetw still uses zerocopy 0.7" },
