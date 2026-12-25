@@ -20,7 +20,7 @@ use super::endpoint::parse_upstream_endpoints;
 use super::error_kind::{empty_answer_for_error, is_benign_empty_answer, upstream_error_kind};
 use super::*;
 use crate::settings::DnsProtocol;
-use crate::upstream::providers;
+use crate::upstream::{UpstreamError, providers};
 
 fn query(id: u16, name: &str) -> Message {
     let mut message = crate::test_support::a_query(id, name);
@@ -380,7 +380,7 @@ async fn a_cut_short_exchange_still_counts_one_failure() {
     let result = upstream
         .exchange(&query(1, "short.test."), Some(Duration::from_millis(80)))
         .await;
-    assert!(matches!(result, Err(NetError::Timeout)));
+    assert!(matches!(result, Err(UpstreamError::Net(NetError::Timeout))));
     assert!(
         wait_until(DOH_FORWARD_TIMEOUT * 2, || {
             upstream.tiers[0].health.consecutive_failures() == 1
@@ -590,7 +590,10 @@ async fn truncated_answers_do_not_take_a_tier_down() {
             .await
             .err()
             .expect("truncated on both transports");
-        assert!(matches!(error, NetError::Truncated), "{error}");
+        assert!(
+            matches!(error, UpstreamError::Net(NetError::Truncated)),
+            "{error}"
+        );
     }
     assert!(!upstream.endpoints_degraded());
     assert_eq!(upstream.tiers[0].health.consecutive_failures(), 0);
@@ -942,7 +945,7 @@ fn empty_answer_for_error_preserves_query() {
         Name::from_ascii("example.test.").expect("name"),
         RecordType::HTTPS,
     ));
-    let error = resolve_error_msg("no records found");
+    let error = NetError::from("no records found");
     let response = empty_answer_for_error(&query, &error);
     assert_eq!(
         response.metadata.response_code,

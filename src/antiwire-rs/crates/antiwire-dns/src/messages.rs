@@ -51,27 +51,34 @@ pub(crate) fn synthetic_edns(request_edns: Option<&Edns>) -> Edns {
 }
 
 /// SERVFAIL for a lookup that failed, with the RFC 8914 error that says why if
-/// there is one to give: EDE 13 for a failure still held (RFC 9520 §3.2), and
-/// 22 or 23 when the upstreams are at fault and not the name.
+/// there is one to give: EDE 13 for a failure still held (RFC 9520 §3.2), 22
+/// or 23 when no upstream answered, and what the upstream said when one did.
 ///
 /// The OPT reaches only a client that sent one; `service::response_edns`
 /// drops it otherwise.
 pub(crate) fn build_lookup_failure_response(request: &Message, failure: LookupFailure) -> Message {
     let mut response = build_servfail_response(request);
-    let (code, text) = match failure {
-        LookupFailure::Held => (ede::EDE_CACHED_ERROR, None),
-        LookupFailure::Unreachable => (
+    let errors = match failure {
+        LookupFailure::Held => vec![ede::build_ede_option(ede::EDE_CACHED_ERROR, None)],
+        LookupFailure::Unreachable => vec![ede::build_ede_option(
             ede::EDE_NO_REACHABLE_AUTHORITY,
             Some("Antiwire: No DNS provider is reachable"),
-        ),
-        LookupFailure::NoAnswer => (
+        )],
+        LookupFailure::NoAnswer => vec![ede::build_ede_option(
             ede::EDE_NETWORK_ERROR,
             Some("Antiwire: The DNS provider did not answer"),
-        ),
+        )],
+        LookupFailure::Answered(failure) if failure.extended_errors.is_empty() => {
+            let text = format!("Antiwire: The DNS provider answered: {}", failure.code);
+            vec![ede::build_ede_option(ede::EDE_OTHER, Some(&text))]
+        }
+        LookupFailure::Answered(failure) => failure.extended_errors,
         LookupFailure::Other => return response,
     };
     let mut edns = synthetic_edns(request.edns.as_ref());
-    edns.options_mut().insert(ede::build_ede_option(code, text));
+    for error in errors {
+        edns.options_mut().insert(error);
+    }
     response.set_edns(edns);
     response
 }

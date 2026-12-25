@@ -757,25 +757,20 @@ fn with_edns(mut query: Message) -> Message {
     query
 }
 
+/// The options in `response`'s OPT record.
+fn options(response: &Message) -> Vec<hickory_proto::rr::rdata::opt::EdnsOption> {
+    let edns = response.edns.iter();
+    edns.flat_map(|edns| edns.options().as_ref())
+        .map(|(_, option)| option.clone())
+        .collect()
+}
+
 /// RFC 8914 info codes on `response`.
 fn ede_codes(response: &Message) -> Vec<u16> {
-    use hickory_proto::rr::rdata::opt::EdnsOption;
-    response
-        .edns
-        .as_ref()
-        .map(|edns| {
-            edns.options()
-                .as_ref()
-                .iter()
-                .filter_map(|(_, option)| match option {
-                    EdnsOption::Unknown(15, data) if data.len() >= 2 => {
-                        Some(u16::from_be_bytes([data[0], data[1]]))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    options(response)
+        .iter()
+        .filter_map(crate::ede::info_code)
+        .collect()
 }
 
 /// RFC 9520 §3.2: once a name has failed to resolve, a repeat query within
@@ -793,8 +788,12 @@ async fn a_failed_name_is_not_asked_upstream_again_while_its_failure_is_held() {
     let query = with_edns(build_query("broken.example", RecordType::A, 1));
     let first = forward(&stub, &query).await.expect("first reply");
     assert_eq!(first.metadata.response_code, ResponseCode::ServFail);
-    assert!(
-        ede_codes(&first).is_empty(),
+    assert_eq!(
+        options(&first),
+        [crate::ede::build_ede_option(
+            crate::ede::EDE_OTHER,
+            Some("Antiwire: The DNS provider answered: Server Failure")
+        )],
         "an upstream that answers SERVFAIL is not reported as unreachable"
     );
     let asked = upstream.calls();
@@ -809,6 +808,57 @@ async fn a_failed_name_is_not_asked_upstream_again_while_its_failure_is_held() {
     let other = with_edns(build_query("other.example", RecordType::A, 2));
     let _ = forward(&stub, &other).await.expect("other reply");
     assert!(upstream.calls() > asked, "another name still goes upstream");
+}
+
+/// Hickory makes an error of these answers and drops their OPT record, so the
+/// client was never told why a name failed or does not exist.
+#[tokio::test]
+async fn the_reason_an_upstream_gives_reaches_the_client() {
+    use crate::ede::{EDE_BLOCKED, build_ede_option};
+
+    let negative = |rcode| {
+        Some(super::support::NegativeAnswer {
+            rcode,
+            soa_ttl: 60,
+            minimum: 60,
+        })
+    };
+    // 6 is DNSSEC Bogus.
+    for (servfail, negative, extended_error, rcode) in [
+        (true, None, (6, "expired"), ResponseCode::ServFail),
+        (
+            false,
+            negative(ResponseCode::NXDomain),
+            (EDE_BLOCKED, "on a list"),
+            ResponseCode::NXDomain,
+        ),
+        (
+            false,
+            negative(ResponseCode::NoError),
+            (EDE_BLOCKED, "on a list"),
+            ResponseCode::NoError,
+        ),
+    ] {
+        let upstream = MockUpstream::start_with(MockUpstreamConfig {
+            servfail,
+            negative,
+            extended_error: Some(extended_error),
+            ..MockUpstreamConfig::default()
+        })
+        .await;
+        let stub = QueryEngine::new(allow_policy(), stub_config_with_upstream(&upstream));
+        let query = with_edns(build_query("reason.example", RecordType::A, 1));
+        let response = forward(&stub, &query).await.expect("reply");
+
+        assert_eq!(response.metadata.response_code, rcode);
+        assert_eq!(response.authorities.len(), usize::from(negative.is_some()));
+        let (info_code, text) = extended_error;
+        let passed_on = format!("DNS provider: {text}");
+        assert_eq!(
+            options(&response),
+            [build_ede_option(info_code, Some(&passed_on))]
+        );
+    }
 }
 
 /// RFC 8767: after a refresh fails, the stale answer goes out at once for

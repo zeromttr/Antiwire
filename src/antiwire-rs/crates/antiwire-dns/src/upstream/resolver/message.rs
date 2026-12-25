@@ -7,12 +7,13 @@
 //! sent upstream is built here from the few things that decide the answer, and
 //! only the errors in the upstream's OPT record go on to clients.
 
-use hickory_proto::op::{DEFAULT_MAX_PAYLOAD_LEN, DnsResponse, Edns, Message};
+use hickory_proto::op::{DEFAULT_MAX_PAYLOAD_LEN, DnsResponse, Edns, Message, ResponseCode};
 use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
 
 use super::exchange::UpstreamAnswer;
 use crate::ede;
 use crate::messages::synthetic_edns;
+use crate::upstream::ServerFailure;
 
 /// The block size RFC 8467 §4.1 recommends padding queries to.
 const PADDED_QUERY_BLOCK: usize = 128;
@@ -94,13 +95,9 @@ pub(super) fn upstream_answer(
     message.metadata.authentic_data &= encrypted;
     if let Some(received) = message.edns.take() {
         let mut kept = synthetic_edns(request.edns.as_ref());
-        kept.options_mut().options.extend(
-            received
-                .options()
-                .as_ref()
-                .iter()
-                .filter_map(|(code, option)| Some((*code, ede::from_upstream(option)?))),
-        );
+        for error in extended_errors(&received) {
+            kept.options_mut().insert(error);
+        }
         // Padding alone can be most of an encrypted answer.
         encoded_len = encoded_len.saturating_sub(options_len(&received)) + options_len(&kept);
         message.edns = Some(kept);
@@ -109,6 +106,22 @@ pub(super) fn upstream_answer(
         message,
         encoded_len: Some(encoded_len),
     }
+}
+
+/// The failure an upstream answered with `code`. Its reasons are in
+/// `response`, which is missing when another task received it.
+pub(super) fn server_failure(code: ResponseCode, response: Option<&DnsResponse>) -> ServerFailure {
+    let edns = response.and_then(|response| response.edns.as_ref());
+    ServerFailure {
+        code,
+        extended_errors: edns.into_iter().flat_map(extended_errors).collect(),
+    }
+}
+
+/// The extended errors in an upstream's `edns`, as this resolver passes them on.
+fn extended_errors(edns: &Edns) -> impl Iterator<Item = EdnsOption> {
+    let options = edns.options().as_ref().iter();
+    options.filter_map(|(_, option)| ede::from_upstream(option))
 }
 
 /// The encoded size of `edns`'s options.

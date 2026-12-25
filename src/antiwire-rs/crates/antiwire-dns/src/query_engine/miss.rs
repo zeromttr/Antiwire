@@ -298,11 +298,11 @@ where
                 );
                 // Recorded here, once per fetch, rather than by every waiter
                 // coalesced onto it.
-                if miss.cache_eligible && !crate::upstream::query_never_sent(&error) {
+                if miss.cache_eligible && !error.never_sent() {
                     self.response_cache
                         .record_failure(miss.cache_key, generation);
                 }
-                LookupFailure::of(&error)
+                LookupFailure::from(error)
             })?;
         let message = &answer.message;
         // Decided before rebinding protection looks at the answer: a filtering

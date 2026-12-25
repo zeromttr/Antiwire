@@ -96,12 +96,12 @@ where
                                     .await
                                 {
                                     Ok(answer) => answer,
-                                    Err(error) if crate::upstream::query_never_sent(&error) => {
+                                    Err(error) if error.never_sent() => {
                                         return Fetched::Withdrawn;
                                     }
                                     Err(error) => {
                                         cache.record_failure(cache_key, attempt_generation);
-                                        return Fetched::Done(Err(LookupFailure::of(&error)));
+                                        return Fetched::Done(Err(LookupFailure::from(error)));
                                     }
                                 };
                                 let withheld = rebinding_protection_enabled

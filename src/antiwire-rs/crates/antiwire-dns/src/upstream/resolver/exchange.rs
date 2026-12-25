@@ -18,8 +18,9 @@ use antiwire_tuning::{
     DNS_TRANSPORT_TIMEOUT, DNS_UPSTREAM_ADMISSION_TIMEOUT, DOH_FORWARD_TIMEOUT, DOH_HEDGE_DELAY,
 };
 
+use super::UpstreamDns;
 use super::tier::{Admission, RecoveryClaim, Tier, TierHealth};
-use super::{UpstreamDns, resolve_error_msg};
+use crate::upstream::{NotSent, UpstreamError};
 
 /// Parsed answer plus its original encoded size.
 pub(crate) struct UpstreamAnswer {
@@ -93,7 +94,7 @@ impl UpstreamDns {
         &self,
         request: &Message,
         budget: Option<Duration>,
-    ) -> Result<UpstreamAnswer, NetError> {
+    ) -> Result<UpstreamAnswer, UpstreamError> {
         self.exchange_guarded(request, budget, None).await
     }
 
@@ -103,7 +104,7 @@ impl UpstreamDns {
         request: &Message,
         budget: Option<Duration>,
         guard: Option<AttemptGuard>,
-    ) -> Result<UpstreamAnswer, NetError> {
+    ) -> Result<UpstreamAnswer, UpstreamError> {
         let exchange_id = self.next_exchange_id.fetch_add(1, Ordering::Relaxed);
         let limit = budget
             .unwrap_or(DOH_FORWARD_TIMEOUT)
@@ -126,9 +127,9 @@ impl UpstreamDns {
                 "dns upstream exchange ran out of time"
             );
             return Err(if sent {
-                NetError::Timeout
+                NetError::Timeout.into()
             } else {
-                resolve_error_msg(crate::upstream::NOT_SENT_IN_TIME)
+                NotSent::OutOfTime.into()
             });
         };
         if let Err(error) = &result {
@@ -178,7 +179,7 @@ async fn race(
     request: &Message,
     guard: Option<&AttemptGuard>,
     turn: &Turn,
-) -> Result<UpstreamAnswer, NetError> {
+) -> Result<UpstreamAnswer, UpstreamError> {
     let mut tiers = Tiers {
         waiting: candidates.iter(),
         running: FuturesUnordered::new(),
@@ -190,7 +191,7 @@ async fn race(
     tokio::pin!(hedge);
     tiers.start_next(hedge.as_mut());
     if tiers.running.is_empty() {
-        return Err(resolve_error_msg(crate::upstream::EVERY_TIER_DOWN));
+        return Err(NotSent::EveryTierDown.into());
     }
 
     loop {
@@ -199,7 +200,9 @@ async fn race(
                 let last_error = match joined {
                     Ok(Ok(answer)) => return Ok(answer),
                     Ok(Err(error)) => error,
-                    Err(error) => resolve_error_msg(format!("upstream attempt task failed: {error}")),
+                    Err(error) => {
+                        NetError::Msg(format!("upstream attempt task failed: {error}")).into()
+                    }
                 };
                 if tiers.running.is_empty() {
                     // Nothing left in flight: try the next tier now rather
@@ -215,7 +218,7 @@ async fn race(
     }
 }
 
-type Attempt = JoinHandle<Result<UpstreamAnswer, NetError>>;
+type Attempt = JoinHandle<Result<UpstreamAnswer, UpstreamError>>;
 
 /// One exchange's tiers: those still to be asked, and the attempts running.
 struct Tiers<'a> {

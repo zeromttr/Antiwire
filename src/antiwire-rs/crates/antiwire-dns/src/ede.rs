@@ -9,6 +9,8 @@ use hickory_proto::rr::rdata::opt::EdnsOption;
 /// RFC 8914 Option Code for Extended DNS Error.
 pub(crate) const EDNS_OPTION_CODE_EDE: u16 = 15;
 
+/// EDE 0: Other (RFC 8914 §4.1 asks for text that says what it was).
+pub(crate) const EDE_OTHER: u16 = 0;
 /// EDE 3: Stale Answer (served from cache past its TTL, RFC 8767).
 pub(crate) const EDE_STALE_ANSWER: u16 = 3;
 /// EDE 13: Cached Error (a SERVFAIL answered from a cached failure, RFC 9520).
