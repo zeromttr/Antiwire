@@ -82,40 +82,10 @@ fn bind_tcp_listener_at(addr: SocketAddr) -> io::Result<TcpListener> {
     TcpListener::from_std(socket.into())
 }
 
-/// A bound pair: the UDP socket that must come up, its address, and the TCP
-/// listener when one could be had.
-type BoundPair = (UdpSocket, SocketAddr, Option<TcpListener>);
-
-/// Binds UDP (required) and TCP (best effort) for one address.
-///
-/// With an explicit port both protocols share it. UDP and TCP port spaces are
-/// independent, so TCP can fail where UDP succeeded; a resolver without TCP is
-/// degraded but one that refuses to start is broken, so UDP then serves alone.
-/// Port 0, which only tests use, lets each protocol pick its own port.
-fn bind_dns_pair(addr: SocketAddr) -> Result<BoundPair> {
-    let (udp, udp_addr) = bind_udp_at(addr)?;
-    let tcp_addr = if addr.port() == 0 { addr } else { udp_addr };
-    match bind_tcp_listener_at(tcp_addr) {
-        Ok(tcp) => Ok((udp, udp_addr, Some(tcp))),
-        Err(error) => {
-            warn!(%error, addr = %tcp_addr, "dns tcp listener bind failed; serving UDP only");
-            Ok((udp, udp_addr, None))
-        }
-    }
-}
-
-/// Binds the DNS UDP socket and reports the address it landed on.
-fn bind_udp_at(addr: SocketAddr) -> Result<(UdpSocket, SocketAddr)> {
-    let udp = bind_udp_socket_at(addr)?;
-    let udp_addr = udp
-        .local_addr()
-        .map_err(|error| DnsError::Bind(error.to_string()))?;
-    Ok((udp, udp_addr))
-}
-
-/// One address family's bound sockets.
+/// The addresses one address family is served on.
 struct BoundStack {
     udp_addr: SocketAddr,
+    /// `None` when TCP could not be bound at startup.
     tcp_addr: Option<SocketAddr>,
 }
 
@@ -130,32 +100,72 @@ impl Transport {
     }
 }
 
-/// A bound socket, served and when necessary rebound by [`supervise_listener`].
+/// A bound socket, ready to serve.
 enum BoundSocket {
     Udp(UdpSocket),
     Tcp(TcpListener),
 }
 
 impl BoundSocket {
-    const fn transport(&self) -> Transport {
+    fn local_addr(&self) -> io::Result<SocketAddr> {
         match self {
-            Self::Udp(_) => Transport::Udp,
-            Self::Tcp(_) => Transport::Tcp,
+            Self::Udp(socket) => socket.local_addr(),
+            Self::Tcp(listener) => listener.local_addr(),
         }
     }
 }
 
-/// Binds UDP (required) and TCP (best-effort) at `addr`.
-///
-/// Each socket is paired with the address a supervisor rebinds it at.
-fn register_stack(addr: SocketAddr) -> Result<(BoundStack, Vec<(BoundSocket, SocketAddr)>)> {
-    let (udp, udp_addr, tcp) = bind_dns_pair(addr)?;
-    let tcp_addr = tcp.as_ref().and_then(|listener| listener.local_addr().ok());
-    let mut sockets = vec![(BoundSocket::Udp(udp), udp_addr)];
-    if let (Some(tcp), Some(tcp_addr)) = (tcp, tcp_addr) {
-        sockets.push((BoundSocket::Tcp(tcp), tcp_addr));
+/// One address and protocol to keep served; see [`supervise_listener`].
+struct Endpoint {
+    transport: Transport,
+    addr: SocketAddr,
+    /// `None` until the address can be bound.
+    socket: Option<BoundSocket>,
+}
+
+impl Endpoint {
+    /// Binds `addr` and keeps the address it landed on, which differs from
+    /// `addr` when its port is 0.
+    fn bind(transport: Transport, addr: SocketAddr) -> Result<Self> {
+        let socket = transport.bind(addr)?;
+        let addr = socket
+            .local_addr()
+            .map_err(|error| DnsError::Bind(error.to_string()))?;
+        Ok(Self {
+            transport,
+            addr,
+            socket: Some(socket),
+        })
     }
-    Ok((BoundStack { udp_addr, tcp_addr }, sockets))
+}
+
+/// Binds UDP and TCP at `addr`. UDP is required.
+///
+/// UDP and TCP ports are independent, so another program can hold the TCP port
+/// alone. A resolver without TCP is degraded but one that refuses to start is
+/// broken, so UDP then serves alone until the supervisor can bind TCP.
+///
+/// Port 0, which only tests use, lets each protocol pick its own port.
+fn register_stack(addr: SocketAddr) -> Result<(BoundStack, [Endpoint; 2])> {
+    let udp = Endpoint::bind(Transport::Udp, addr)?;
+    let udp_addr = udp.addr;
+    let (tcp_addr, tcp) = match Endpoint::bind(Transport::Tcp, addr) {
+        Ok(tcp) => (Some(tcp.addr), tcp),
+        Err(error) => {
+            warn!(
+                %error,
+                %addr,
+                "dns tcp listener bind failed; serving UDP only until it can be bound"
+            );
+            let unbound = Endpoint {
+                transport: Transport::Tcp,
+                addr,
+                socket: None,
+            };
+            (None, unbound)
+        }
+    };
+    Ok((BoundStack { udp_addr, tcp_addr }, [udp, tcp]))
 }
 
 /// The query services, and the process-wide limits every socket shares.
@@ -224,7 +234,7 @@ where
 }
 
 async fn run_dns_server<P>(
-    sockets: Vec<(BoundSocket, SocketAddr)>,
+    endpoints: Vec<Endpoint>,
     services: DnsServices<P>,
     shutdown: CancellationToken,
 ) -> Result<()>
@@ -232,11 +242,11 @@ where
     P: PolicyEngine + Send + Sync + Unpin + 'static,
 {
     let mut tasks = JoinSet::new();
-    for (socket, addr) in sockets {
+    for endpoint in endpoints {
         let services = services.clone();
         let serve_shutdown = shutdown.clone();
         let serve = move |socket: BoundSocket| services.serve(socket, serve_shutdown.clone());
-        tasks.spawn(supervise_listener(socket, addr, serve, shutdown.clone()));
+        tasks.spawn(supervise_listener(endpoint, serve, shutdown.clone()));
     }
 
     let first_error = drain_listeners(&mut tasks, &shutdown).await;
@@ -254,7 +264,8 @@ where
     first_error.map_or(Ok(()), Err)
 }
 
-/// Serves one socket until shutdown, rebinding it whenever serving ends early.
+/// Serves one endpoint until shutdown, binding it when it has no socket yet and
+/// again whenever serving ends early.
 ///
 /// Adapter DNS points at this socket, so a serve loop that returns, errors, or
 /// panics must not leave it dead until a daemon restart. Serving runs on its
@@ -262,8 +273,7 @@ where
 /// through the supervisor; the `JoinSet` aborts that task if the supervisor is
 /// dropped.
 async fn supervise_listener<S, F>(
-    mut socket: BoundSocket,
-    addr: SocketAddr,
+    endpoint: Endpoint,
     serve: S,
     shutdown: CancellationToken,
 ) -> Result<()>
@@ -271,12 +281,26 @@ where
     S: Fn(BoundSocket) -> F,
     F: Future<Output = Result<()>> + Send + 'static,
 {
-    let transport = socket.transport();
+    let Endpoint {
+        transport,
+        addr,
+        mut socket,
+    } = endpoint;
     let mut delay = DNS_LISTENER_REBIND.base;
     loop {
+        let bound = if let Some(bound) = socket.take() {
+            bound
+        } else {
+            let Some(bound) = bind_when_free(transport, addr, &mut delay, &shutdown).await else {
+                return Ok(());
+            };
+            info!(%addr, protocol = transport.as_str(), "dns listener bound");
+            bound
+        };
+
         let started = Instant::now();
         let mut serving = JoinSet::new();
-        serving.spawn(serve(socket));
+        serving.spawn(serve(bound));
         let outcome = serving.join_next().await;
 
         if shutdown.is_cancelled() {
@@ -306,24 +330,15 @@ where
         if started.elapsed() >= DNS_LISTENER_STABLE_UPTIME {
             delay = DNS_LISTENER_REBIND.base;
         }
-        let Some(rebound) = rebind_listener(transport, addr, &mut delay, &shutdown).await else {
-            return Ok(());
-        };
-        info!(
-            %addr,
-            protocol = transport.as_str(),
-            "dns listener rebound"
-        );
-        socket = rebound;
     }
 }
 
-/// Rebinds `addr` after `delay`, retrying until it binds or shutdown starts.
+/// Binds `addr` after `delay`, retrying until it binds or shutdown starts.
 ///
 /// `delay` doubles after every attempt, successful or not, so a listener that
 /// keeps dying backs off instead of spinning; the caller resets it once the
 /// listener has stayed up for [`DNS_LISTENER_STABLE_UPTIME`].
-async fn rebind_listener(
+async fn bind_when_free(
     transport: Transport,
     addr: SocketAddr,
     delay: &mut Duration,
@@ -351,7 +366,7 @@ async fn rebind_listener(
                         %error,
                         failures,
                         retry_in_ms = delay.as_millis(),
-                        "dns listener rebind failed; retrying"
+                        "dns listener bind failed; retrying"
                     );
                 }
             }
@@ -394,7 +409,7 @@ async fn drain_listeners(
     None
 }
 
-/// Loopback DNS listener: UDP, plus TCP when it can be bound, on IPv4 and —
+/// Loopback DNS listener: UDP, plus TCP once it can be bound, on IPv4 and —
 /// for the production bind — IPv6.
 pub(crate) struct DnsListener {
     shutdown: CancellationToken,
@@ -438,15 +453,16 @@ impl DnsListener {
         P: PolicyEngine + Send + Sync + Unpin + 'static,
     {
         let services = DnsServices::new(stub);
-        let (primary, mut sockets) = register_stack(addr)?;
+        let (primary, endpoints) = register_stack(addr)?;
+        let mut endpoints = Vec::from(endpoints);
 
         // A machine with IPv6 disabled, or one where something else already
         // holds [::1]:53, must still get a working IPv4 resolver. Failing here
         // only costs the IPv6 redirect, which `v6_active` then withholds.
         let v6 = match addr_v6 {
             Some(addr_v6) => match register_stack(addr_v6) {
-                Ok((stack, v6_sockets)) => {
-                    sockets.extend(v6_sockets);
+                Ok((stack, v6_endpoints)) => {
+                    endpoints.extend(v6_endpoints);
                     Some(stack)
                 }
                 Err(error) => {
@@ -464,7 +480,7 @@ impl DnsListener {
         let shutdown = CancellationToken::new();
         let task_shutdown = shutdown.clone();
         let task =
-            tokio::spawn(async move { run_dns_server(sockets, services, task_shutdown).await });
+            tokio::spawn(async move { run_dns_server(endpoints, services, task_shutdown).await });
 
         info!(
             udp = %primary.udp_addr,
@@ -674,6 +690,10 @@ mod tests {
         listener.shutdown().await.expect("second shutdown");
     }
 
+    fn udp_endpoint() -> Endpoint {
+        Endpoint::bind(Transport::Udp, "127.0.0.1:0".parse().expect("addr")).expect("bind")
+    }
+
     fn expect_udp(socket: BoundSocket) -> UdpSocket {
         match socket {
             BoundSocket::Udp(socket) => socket,
@@ -683,8 +703,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_panicked_serve_loop_is_rebound_at_the_same_address() {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-        let addr = socket.local_addr().expect("addr");
+        let endpoint = udp_endpoint();
+        let addr = endpoint.addr;
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (rebound_tx, mut rebound_rx) = tokio::sync::mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
@@ -707,12 +727,7 @@ mod tests {
                 }
             }
         };
-        let supervisor = tokio::spawn(supervise_listener(
-            BoundSocket::Udp(socket),
-            addr,
-            serve,
-            shutdown.clone(),
-        ));
+        let supervisor = tokio::spawn(supervise_listener(endpoint, serve, shutdown.clone()));
 
         // The rebind itself waits 50 ms. The ceiling only catches a hang: with
         // RUST_BACKTRACE set, printing the first call's deliberate panic can
@@ -733,8 +748,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_rebind_retries_until_the_address_is_free() {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-        let addr = socket.local_addr().expect("addr");
+        let endpoint = udp_endpoint();
+        let addr = endpoint.addr;
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (rebound_tx, mut rebound_rx) = tokio::sync::mpsc::unbounded_channel();
         let shutdown = CancellationToken::new();
@@ -766,12 +781,7 @@ mod tests {
             }
         };
         let started = Instant::now();
-        let supervisor = tokio::spawn(supervise_listener(
-            BoundSocket::Udp(socket),
-            addr,
-            serve,
-            shutdown.clone(),
-        ));
+        let supervisor = tokio::spawn(supervise_listener(endpoint, serve, shutdown.clone()));
 
         tokio::time::timeout(Duration::from_secs(3), rebound_rx.recv())
             .await
@@ -791,8 +801,6 @@ mod tests {
     /// loop could start, and fail, just as shutdown lands.
     #[tokio::test(start_paused = true)]
     async fn a_crash_looping_listener_backs_off_and_still_shuts_down() {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
-        let addr = socket.local_addr().expect("addr");
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let shutdown = CancellationToken::new();
 
@@ -806,12 +814,7 @@ mod tests {
                 }
             }
         };
-        let supervisor = tokio::spawn(supervise_listener(
-            BoundSocket::Udp(socket),
-            addr,
-            serve,
-            shutdown.clone(),
-        ));
+        let supervisor = tokio::spawn(supervise_listener(udp_endpoint(), serve, shutdown.clone()));
 
         tokio::time::sleep(Duration::from_millis(400)).await;
         let served = calls.load(std::sync::atomic::Ordering::SeqCst);
@@ -848,7 +851,7 @@ mod tests {
             let shutdown = CancellationToken::new();
             let mut delay = DNS_LISTENER_REBIND.base;
             let mut rebind =
-                std::pin::pin!(rebind_listener(Transport::Udp, addr, &mut delay, &shutdown));
+                std::pin::pin!(bind_when_free(Transport::Udp, addr, &mut delay, &shutdown));
             // Start the backoff, then let it expire and request shutdown
             // before the rebind is polled again.
             assert!(rebind.as_mut().now_or_never().is_none());

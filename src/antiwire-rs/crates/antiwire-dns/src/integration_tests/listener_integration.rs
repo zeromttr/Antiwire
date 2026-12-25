@@ -131,6 +131,47 @@ async fn listener_answers_queries_over_tcp() {
     listener.shutdown().await.expect("shutdown");
 }
 
+/// Another program can hold the TCP port when the daemon starts, and let it go
+/// later. The listener must not stay without TCP until the next restart.
+#[tokio::test]
+async fn tcp_is_served_once_a_port_held_at_startup_is_free() {
+    let upstream = MockUpstream::start().await;
+    let stub = Arc::new(QueryEngine::new(
+        support::allow_policy(),
+        stub_config_with_upstream(&upstream),
+    ));
+    // The free TCP port may be in use for UDP, which the listener needs.
+    let (holder, mut listener) = (0..10)
+        .find_map(|_| {
+            let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("hold a tcp port");
+            let addr = holder.local_addr().expect("held addr");
+            let listener = DnsListener::start_on(Arc::clone(&stub), addr).ok()?;
+            Some((holder, listener))
+        })
+        .expect("a port free for udp");
+    let addr = listener.udp_addr();
+    assert_eq!(listener.tcp_addr(), None, "the tcp port is held");
+
+    let wire = encode_query("held.example", RecordType::A, 0x5353);
+    udp_exchange(addr, &wire).await;
+
+    drop(holder);
+    let served = async {
+        while TcpStream::connect(addr).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), served)
+        .await
+        .expect("tcp is bound once the port is free");
+    let bytes = tcp_exchange(addr, &wire).await;
+    let response = Message::from_vec(&bytes).expect("parse tcp response");
+    assert_eq!(response.metadata.id, 0x5353);
+    assert_eq!(response.answers.len(), 1);
+
+    listener.shutdown().await.expect("shutdown");
+}
+
 #[tokio::test]
 async fn oversized_udp_answer_truncates_and_tcp_retry_returns_it_whole() {
     // A stream upstream, standing in for the DoH default: unlike UDP it is not
