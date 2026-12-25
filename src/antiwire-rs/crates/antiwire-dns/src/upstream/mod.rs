@@ -17,7 +17,6 @@ pub(crate) use resolver::{
     UpstreamAnswer, UpstreamDns, build_upstream_dns, check_upstream_endpoints, dialled_addresses,
 };
 
-use hickory_proto::rr::rdata::opt::EdnsCode;
 use hickory_resolver::net::NetError;
 
 /// The lowercase host of a configured upstream: a URL, a bare host or IP
@@ -42,35 +41,6 @@ pub(crate) fn upstream_host(upstream: &str) -> Option<String> {
     // `url` keeps the brackets around an IPv6 host.
     let host = host.trim_start_matches('[').trim_end_matches(']');
     (!host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
-/// Whether a client's EDNS option goes upstream with its query.
-///
-/// Options about the client's own connection to this resolver stay here:
-/// keepalive (RFC 7828; RFC 9250 forbids it on QUIC), padding, which each
-/// transport adds for itself, and cookies, which RFC 7873 §5 ties to one
-/// client-server pair. The client's subnet is not disclosed upstream. Options
-/// this resolver does not recognise are dropped too, as it cannot tell what
-/// they would reveal or change. A query whose options are all dropped asks
-/// upstream the same thing as one without them, so it shares their cache.
-pub(crate) fn forwards_edns_option(code: EdnsCode) -> bool {
-    !matches!(
-        code,
-        EdnsCode::Keepalive
-            | EdnsCode::Padding
-            | EdnsCode::Cookie
-            | EdnsCode::Subnet
-            | EdnsCode::Unknown(_)
-    )
-}
-
-/// Whether an option in an upstream answer describes the upstream's
-/// connection to this resolver. Cached, it would reach every client.
-pub(crate) fn is_upstream_transport_option(code: EdnsCode) -> bool {
-    matches!(
-        code,
-        EdnsCode::Cookie | EdnsCode::Keepalive | EdnsCode::Padding
-    )
 }
 
 /// No admission permit was free for the query.

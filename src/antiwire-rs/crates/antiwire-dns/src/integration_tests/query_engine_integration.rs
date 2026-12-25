@@ -823,17 +823,6 @@ async fn a_stale_answer_is_served_at_once_after_its_refresh_fails() {
     .await;
     let stub = QueryEngine::new(allow_policy(), stub_config_with_upstream(&upstream));
     let query = with_edns(build_query("flaky.example", RecordType::A, 1));
-    // The OPT is part of the cache key, so the stale entry is keyed with it.
-    let mut entry = positive_cache_entry("flaky.example", std::net::Ipv4Addr::new(1, 2, 3, 4), 30);
-    entry.fresh_until = Instant::now()
-        .checked_sub(Duration::from_secs(1))
-        .expect("test timestamp");
-    entry.stale_until = Instant::now() + Duration::from_secs(60);
-    stub.response_cache().insert(
-        CacheKey::from_query("flaky.example", RecordType::A)
-            .with_flags(crate::response_cache::QueryFlags::from_request(&query)),
-        entry,
-    );
     stale_entry_for(&stub, "flaky.example");
 
     let first = forward(&stub, &query).await.expect("first reply");
@@ -885,7 +874,8 @@ async fn a_fresh_answer_has_no_stale_ede() {
 
 /// RFC 7873 §5: a cookie, like any option about the client's own connection
 /// or one this resolver does not know, stays here. With nothing left to
-/// change the upstream answer, such a query shares the ordinary cache entry.
+/// change the upstream answer, such a query shares the ordinary cache entry,
+/// also with a client that sends no OPT record.
 #[tokio::test]
 async fn hop_by_hop_options_stay_here_and_share_the_cache() {
     use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
@@ -899,9 +889,11 @@ async fn hop_by_hop_options_stay_here_and_share_the_cache() {
     edns.options_mut()
         .insert(EdnsOption::Unknown(65_001, vec![9]));
     let first = forward(&stub, &query).await.expect("first");
-    let second = forward(&stub, &query).await.expect("second");
+    let plain = build_query("cookie.example", RecordType::A, 2);
+    let second = forward(&stub, &plain).await.expect("second");
     assert_eq!(first.answers.len(), 1);
     assert_eq!(second.answers.len(), 1);
+    assert!(second.edns.is_none());
     assert_eq!(upstream.calls(), 1, "the second query is a cache hit");
 
     let sent = upstream.received();

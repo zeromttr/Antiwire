@@ -12,25 +12,21 @@ bitflags::bitflags! {
         /// RD header bit: authoritative/non-recursive answers must not alias
         /// the recursive answer normally requested by stub clients.
         const RECURSION_DESIRED = 1;
-        /// Client sent an OPT record. A non-EDNS client must not receive one
-        /// back.
-        const EDNS = 1 << 1;
         /// EDNS DO bit: DNSSEC answers carry RRSIGs that plain queries must
         /// not get.
-        const DNSSEC_OK = 1 << 2;
+        const DNSSEC_OK = 1 << 1;
         /// CD header bit: checking-disabled answers bypass upstream
         /// validation.
-        const CHECKING_DISABLED = 1 << 3;
+        const CHECKING_DISABLED = 1 << 2;
     }
 }
 
 impl QueryFlags {
     #[must_use]
     pub(crate) fn from_request(request: &Message) -> Self {
-        let edns = request.edns.as_ref();
         let mut flags = Self::empty();
         flags.set(Self::RECURSION_DESIRED, request.metadata.recursion_desired);
-        flags.set(Self::EDNS, edns.is_some());
+        let edns = request.edns.as_ref();
         flags.set(
             Self::DNSSEC_OK,
             edns.is_some_and(|edns| edns.flags().dnssec_ok),

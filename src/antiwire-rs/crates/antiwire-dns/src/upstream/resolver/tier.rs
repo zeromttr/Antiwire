@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use hickory_proto::op::{DnsRequest, DnsRequestOptions, Message, MessageType};
+use hickory_proto::op::{DnsRequest, DnsRequestOptions, Message};
 use hickory_resolver::net::xfer::{DnsHandle, FirstAnswer};
 use hickory_resolver::net::{NetError, RetryDnsHandle};
 use hickory_resolver::{NameServerPool, PoolContext};
@@ -27,6 +27,7 @@ use super::error_kind::{
     empty_answer_for_error, is_benign_empty_answer, is_dns_level_error, upstream_error_kind,
 };
 use super::exchange::{Turn, UpstreamAnswer};
+use super::message::{upstream_answer, upstream_query};
 use super::runtime::UpstreamRuntime;
 use super::{MAX_IN_FLIGHT_PER_TIER, resolve_error_msg, transport_tag};
 use crate::settings::DnsProtocol;
@@ -144,22 +145,8 @@ impl Tier {
 
     async fn send_request(&self, request: &Message) -> (Result<UpstreamAnswer, NetError>, Reach) {
         let started = Instant::now();
-        let mut query = request.clone();
-        query.metadata.message_type = MessageType::Query;
-        if self.protocol == DnsProtocol::Udp {
-            // DnsRequest::new preserves the supplied ID. Use Hickory's random
-            // ID for each upstream attempt, including zero-ID prefetches.
-            query.metadata.id = Message::query().metadata.id;
-        }
-        // RFC 6840 §5.7: AD asks the upstream to report validation. Whether a
-        // client sees it is decided per client when the answer is served, so
-        // the cached answer keeps it for every client that asks.
-        query.metadata.authentic_data = true;
-        if let Some(edns) = query.edns.as_mut() {
-            edns.options_mut()
-                .options
-                .retain(|(code, _)| crate::upstream::forwards_edns_option(*code));
-        }
+        let encrypted = self.protocol.is_encrypted();
+        let query = upstream_query(request, encrypted);
         let result = self
             .handle
             .send(DnsRequest::new(query, self.request_options))
@@ -167,27 +154,10 @@ impl Tier {
             .await;
         let elapsed = started.elapsed();
         match result {
-            Ok(response) => {
-                let (mut message, wire) = response.into_parts();
-                message.metadata.id = request.metadata.id;
-                // Over plain UDP or TCP anyone on the path can set AD.
-                message.metadata.authentic_data &= matches!(
-                    self.protocol,
-                    DnsProtocol::Tls | DnsProtocol::Quic | DnsProtocol::Https | DnsProtocol::H3
-                );
-                if let Some(edns) = message.edns.as_mut() {
-                    edns.options_mut()
-                        .options
-                        .retain(|(code, _)| !crate::upstream::is_upstream_transport_option(*code));
-                }
-                (
-                    Ok(UpstreamAnswer {
-                        message,
-                        encoded_len: Some(wire.len()),
-                    }),
-                    Reach::Reached,
-                )
-            }
+            Ok(response) => (
+                Ok(upstream_answer(request, response, encrypted)),
+                Reach::Reached,
+            ),
             // Hickory reports NXDOMAIN and empty answers as errors.
             Err(error) if is_benign_empty_answer(&error) => (
                 Ok(UpstreamAnswer {

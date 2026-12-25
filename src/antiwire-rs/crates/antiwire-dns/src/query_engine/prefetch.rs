@@ -17,9 +17,6 @@ use crate::response_cache::{
 use crate::upstream::{AdmissionClass, LookupFailure};
 use crate::{DnsError, Result};
 
-/// EDNS advertised payload size for reconstructed prefetch queries.
-const DNS_EDNS_MAX_PAYLOAD: u16 = 1232;
-
 /// What a refresh makes of an answer rebinding protection withholds, or `None`
 /// when the answer passes.
 ///
@@ -150,12 +147,9 @@ pub(super) fn build_query_from_key(key: &CacheKey) -> Result<Message> {
     let mut query = Message::new(0, MessageType::Query, OpCode::Query);
     query.metadata.recursion_desired = key.flags.contains(QueryFlags::RECURSION_DESIRED);
     query.metadata.checking_disabled = key.flags.contains(QueryFlags::CHECKING_DISABLED);
-    // Refresh under the same EDNS terms the entry was cached under, so the
-    // prefetched answer stays valid for the key it replaces.
-    if key.flags.contains(QueryFlags::EDNS) {
+    if key.flags.contains(QueryFlags::DNSSEC_OK) {
         let mut edns = Edns::new();
-        edns.set_dnssec_ok(key.flags.contains(QueryFlags::DNSSEC_OK));
-        edns.set_max_payload(DNS_EDNS_MAX_PAYLOAD);
+        edns.set_dnssec_ok(true);
         query.set_edns(edns);
     }
     query.add_query(Query::query(fqdn, key.qtype));

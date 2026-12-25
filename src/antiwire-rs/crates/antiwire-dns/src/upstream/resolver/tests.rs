@@ -8,8 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
-use hickory_proto::rr::rdata::opt::{EdnsCode, EdnsOption};
+use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RecordType};
 use hickory_resolver::net::{DnsError as HickoryDnsError, NetError};
 
@@ -393,48 +392,6 @@ async fn a_cut_short_exchange_still_counts_one_failure() {
         !upstream.endpoints_degraded(),
         "one failure is below the threshold"
     );
-}
-
-#[tokio::test]
-async fn a_clients_tcp_keepalive_option_is_not_forwarded() {
-    let server = SwitchableUdp::start(true).await;
-    let upstream = tiered(&[&[server.addr]]);
-    let mut request = query(1, "keepalive.test.");
-    let mut edns = Edns::new();
-    edns.options_mut().insert(EdnsOption::Unknown(
-        u16::from(EdnsCode::Keepalive),
-        Vec::new(),
-    ));
-    edns.options_mut()
-        .insert(EdnsOption::Subnet("192.168.1.0/24".parse().unwrap()));
-    edns.options_mut().insert(EdnsOption::Unknown(
-        u16::from(EdnsCode::Padding),
-        vec![0; 32],
-    ));
-    request.set_edns(edns);
-
-    upstream.exchange(&request, None).await.expect("answer");
-    let forwarded = server
-        .last_query
-        .lock()
-        .clone()
-        .expect("query reached the server");
-    assert!(
-        forwarded
-            .edns
-            .as_ref()
-            .and_then(|edns| edns.option(EdnsCode::Keepalive))
-            .is_none()
-    );
-    for code in [EdnsCode::Subnet, EdnsCode::Padding] {
-        assert!(
-            forwarded
-                .edns
-                .as_ref()
-                .and_then(|edns| edns.option(code))
-                .is_none()
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

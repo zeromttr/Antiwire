@@ -42,7 +42,8 @@ pub(crate) fn empty_response(
     response
 }
 
-/// Local responses copy only DO. The service sets the payload size per client.
+/// An OPT record of this resolver's own, which copies only DO from
+/// `request_edns`. The service sets the payload size per client.
 pub(crate) fn synthetic_edns(request_edns: Option<&Edns>) -> Edns {
     let mut edns = Edns::new();
     edns.set_dnssec_ok(request_edns.is_some_and(|edns| edns.flags().dnssec_ok));
