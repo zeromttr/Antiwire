@@ -47,6 +47,16 @@ async fn rebinding_protection_blocks_private_upstream_answers() {
 
     assert_eq!(response.metadata.response_code, ResponseCode::NoError);
     assert_eq!(response.answers, []);
+    // RFC 2308 §5: without an SOA the client could not cache it.
+    let [soa] = response.authorities.as_slice() else {
+        panic!("one SOA: {:?}", response.authorities);
+    };
+    assert_eq!(soa.name.to_ascii(), "rebind.example.");
+    assert_eq!(soa.ttl, antiwire_tuning::DNS_NEGATIVE_ANSWER_TTL_SECONDS);
+    assert!(matches!(
+        &soa.data,
+        RData::SOA(data) if data.minimum == antiwire_tuning::DNS_NEGATIVE_ANSWER_TTL_SECONDS
+    ));
 }
 
 #[tokio::test]
