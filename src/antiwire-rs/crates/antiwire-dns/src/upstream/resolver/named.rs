@@ -125,7 +125,8 @@ impl NamedServers {
             }
         };
         match failure {
-            Some(error) if found == addresses => Err(error),
+            // Every one of them has just been tried.
+            Some(error) if found.iter().all(|ip| addresses.contains(ip)) => Err(error),
             _ => self.open_first(&found, config).await,
         }
     }
@@ -325,6 +326,29 @@ mod tests {
         let _connection = named.connect_to(host, &config).await.expect("connected");
         assert_eq!(asked.load(Ordering::SeqCst), 2);
         assert_eq!(known_addresses(host), [LOOPBACK]);
+    }
+
+    /// A resolver may give the same addresses in another order, or fewer of them.
+    #[tokio::test]
+    async fn addresses_that_just_failed_are_not_tried_again() {
+        let (named, asked) = named(true).await;
+        let (listener, plain) = server().await;
+        let host = "down.resolver.example";
+        let mut config = ConnectionConfig::tls(host.into());
+        config.port = plain.port;
+        remember(host, vec![DEAD, LOOPBACK], Duration::from_secs(60));
+
+        // Every handshake fails, for the server hangs up at once.
+        let dialled = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&dialled);
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        assert!(named.connect_to(host, &config).await.is_err());
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "it may have moved");
+        assert_eq!(dialled.load(Ordering::SeqCst), 1);
     }
 
     /// A network can block the default provider and not the user's own.
