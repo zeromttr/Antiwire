@@ -1389,6 +1389,37 @@ mod ai_gate {
         assert_eq!(classifier.call_count(), 0);
         ai.shutdown().await;
     }
+
+    /// Judging one tells nothing, and a block would break reverse lookups and the proof that
+    /// `home.arpa` is unsigned.
+    #[tokio::test]
+    async fn names_under_arpa_are_never_classified() {
+        let engine = spy_engine();
+        let classifier = MockClassifier::failing("names under arpa must not be classified");
+        let ai = AiCoordinator::new(
+            test_store(),
+            Some(classifier.clone()),
+            &proactive_block_policy(),
+            None,
+        );
+        engine.set_ai(Some(ai.clone()));
+
+        let reverse = crate::test_support::query(1, "8.8.8.8.in-addr.arpa.", RecordType::PTR);
+        let mut proof = crate::test_support::query(2, "home.arpa.", RecordType::DS);
+        proof.set_edns(crate::test_support::edns_with(true, 1232));
+        for request in [reverse, proof] {
+            assert!(
+                matches!(
+                    engine.process_core(&request, None),
+                    CoreSyncOutcome::Miss(_)
+                ),
+                "it is still asked upstream"
+            );
+            let _ = respond(&engine, &request, Instant::now()).await;
+        }
+        assert_eq!(classifier.call_count(), 0);
+        ai.shutdown().await;
+    }
 }
 
 #[tokio::test]

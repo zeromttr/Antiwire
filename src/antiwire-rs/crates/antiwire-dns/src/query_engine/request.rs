@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use hickory_proto::op::{Edns, Message, OpCode, ResponseCode};
 use hickory_proto::rr::{DNSClass, RecordType};
 
+use crate::dns_name::is_at_or_below;
 use crate::domain_key;
 use crate::response_cache::{CacheKey, QueryFlags};
 use crate::{DnsError, Result};
@@ -29,10 +30,13 @@ pub(crate) struct PreparedQuery {
 }
 
 impl PreparedQuery {
+    /// Whether the name is one AI can judge. Names under `arpa` are not: they are
+    /// addresses written as names, and zones reserved by IANA.
     pub(super) fn ai_domain_valid(&self) -> bool {
-        *self
-            .ai_domain_valid
-            .get_or_init(|| antiwire_ai::is_valid_classifier_domain(self.cache_key.domain.as_str()))
+        *self.ai_domain_valid.get_or_init(|| {
+            let domain = self.cache_key.domain.as_str();
+            antiwire_ai::is_valid_classifier_domain(domain) && !is_at_or_below(domain, "arpa")
+        })
     }
 }
 
