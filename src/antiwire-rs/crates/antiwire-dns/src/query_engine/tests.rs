@@ -277,7 +277,7 @@ fn rejects_multi_question_and_non_query_messages_and_ignores_responses() {
 
 #[test]
 fn cache_key_separates_edns_dnssec_and_checking_disabled_variants() {
-    let plain = CacheKey::from_query("example.example", RecordType::A, 1);
+    let plain = CacheKey::from_query("example.example", RecordType::A);
     let variants = [
         QueryFlags::RECURSION_DESIRED,
         QueryFlags::EDNS,
@@ -297,12 +297,10 @@ fn parsed_flags_follow_the_client_query() {
     let mut edns = Edns::new();
     edns.set_dnssec_ok(true);
     request.set_edns(edns);
-    let mut question = Query::query(
+    request.add_query(Query::query(
         Name::from_ascii("Example.example.").expect("name"),
         RecordType::A,
-    );
-    question.set_query_class(DNSClass::CH);
-    request.add_query(question);
+    ));
 
     let prepared = parse_query(&request).expect("parse");
     let key = prepared.cache_key;
@@ -315,7 +313,6 @@ fn parsed_flags_follow_the_client_query() {
     // A reconstructed prefetch query must carry the same terms.
     let refreshed = build_query_from_key(&key).expect("prefetch query");
     assert_eq!(QueryFlags::from_request(&refreshed), key.flags);
-    assert_eq!(refreshed.queries[0].query_class(), DNSClass::CH);
 }
 
 #[test]
@@ -696,6 +693,62 @@ fn an_any_query_is_answered_here_with_the_rfc_8482_record() {
     }
 }
 
+#[test]
+fn zone_transfers_and_other_classes_are_refused_here() {
+    let engine = spy_engine();
+    let refused = |change: &dyn Fn(&mut Query)| {
+        let mut request = a_query(1, "example.example.");
+        change(&mut request.queries[0]);
+        matches!(
+            engine.process_core(&request, None),
+            CoreSyncOutcome::Response(message, None)
+                if message.metadata.response_code == ResponseCode::Refused
+        )
+    };
+    for qtype in [RecordType::AXFR, RecordType::IXFR] {
+        assert!(
+            refused(&|question| {
+                question.set_query_type(qtype);
+            }),
+            "{qtype}"
+        );
+    }
+    for class in [DNSClass::CH, DNSClass::HS, DNSClass::ANY] {
+        assert!(
+            refused(&|question| {
+                question.set_query_class(class);
+            }),
+            "{class}"
+        );
+    }
+    assert!(!refused(&|_| ()));
+}
+
+/// RFC 8375 §4 and RFC 9665 §8.4: only a validating client's DS query for the
+/// zone itself is forwarded.
+#[test]
+fn a_local_arpa_zone_is_asked_upstream_only_for_its_delegation_proof() {
+    let engine = spy_engine();
+    let forwarded = |name: &str, qtype, dnssec_ok| {
+        let mut request = crate::test_support::query(1, name, qtype);
+        request.set_edns(crate::test_support::edns_with(dnssec_ok, 1232));
+        matches!(
+            engine.process_core(&request, None),
+            CoreSyncOutcome::Miss(_)
+        )
+    };
+    for zone in ["home.arpa.", "service.arpa."] {
+        assert!(forwarded(zone, RecordType::DS, true), "{zone}");
+        assert!(!forwarded(zone, RecordType::DS, false), "{zone} without DO");
+        assert!(!forwarded(zone, RecordType::NS, true), "{zone} NS");
+        assert!(
+            !forwarded(&format!("lamp.{zone}"), RecordType::DS, true),
+            "below {zone}"
+        );
+    }
+    assert!(!forwarded("local.", RecordType::DS, true));
+}
+
 #[tokio::test]
 async fn expired_query_deadline_records_a_timeout() {
     let engine = spy_engine();
@@ -994,7 +1047,7 @@ mod ai_gate {
         ));
         let entry = ResponseCache::entry_from_message(&answer, false).expect("entry");
         engine.response_cache().insert(
-            CacheKey::from_query("cached.example", RecordType::A, 1)
+            CacheKey::from_query("cached.example", RecordType::A)
                 .with_flags(QueryFlags::from_request(&query_for("cached.example."))),
             entry,
         );
@@ -1049,7 +1102,7 @@ mod ai_gate {
             hickory_proto::rr::RData::A(hickory_proto::rr::rdata::A(resolved)),
         ));
         engine.response_cache().insert(
-            CacheKey::from_query("late.example", RecordType::A, 1)
+            CacheKey::from_query("late.example", RecordType::A)
                 .with_flags(QueryFlags::from_request(&query_for("late.example."))),
             ResponseCache::entry_from_message(&answer, false).expect("entry"),
         );

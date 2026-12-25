@@ -7,17 +7,17 @@ use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
 use tokio::sync::OnceCell;
 
-use crate::{DnsError, Result};
+use crate::upstream::LookupFailure;
 
 use super::entry::CachedAnswer;
 use super::key::CacheKey;
 
-pub(crate) type SharedFetchResult = std::result::Result<CachedAnswer, Arc<DnsError>>;
+pub(crate) type FetchResult = Result<CachedAnswer, LookupFailure>;
 
 /// Outcome shared across the callers coalesced onto one in-flight fetch.
 #[derive(Clone)]
 pub(crate) enum SharedOutcome {
-    Ready(SharedFetchResult),
+    Ready(FetchResult),
     /// The generation this fetch started under was retired mid-flight. Every
     /// waiter is woken when it is, without waiting for the fetch, and an
     /// answer or error that arrives anyway is discarded instead of served,
@@ -32,7 +32,7 @@ pub(crate) enum SharedOutcome {
 
 /// What one fetch made of its attempt.
 pub(crate) enum Fetched {
-    Done(Result<CachedAnswer>),
+    Done(FetchResult),
     /// It ended without an answer for a reason of its own: a background
     /// refresh that was not sent under its narrower admission, or whose
     /// answer rebinding protection kept out of the cache. Another caller,
@@ -41,9 +41,9 @@ pub(crate) enum Fetched {
     Withdrawn,
 }
 
-impl From<Result<CachedAnswer>> for Fetched {
-    fn from(result: Result<CachedAnswer>) -> Self {
-        Self::Done(result)
+impl<E: Into<LookupFailure>> From<Result<CachedAnswer, E>> for Fetched {
+    fn from(result: Result<CachedAnswer, E>) -> Self {
+        Self::Done(result.map_err(Into::into))
     }
 }
 
@@ -192,7 +192,7 @@ impl super::ResponseCache {
                     self.clear_failure(key);
                     SharedOutcome::Ready(Ok(entry))
                 }
-                Fetched::Done(Err(error)) => SharedOutcome::Ready(Err(Arc::new(error))),
+                Fetched::Done(Err(error)) => SharedOutcome::Ready(Err(error)),
                 Fetched::Withdrawn => SharedOutcome::Withdrawn,
             };
             // Existing waiters own the cell. A later miss must not inherit a

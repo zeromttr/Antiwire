@@ -504,11 +504,9 @@ async fn saturated_tier_does_not_failure_hold_names() {
                 hickory_proto::op::ResponseCode::ServFail
             );
             assert!(
-                !engine.response_cache().failure_held(&CacheKey::from_query(
-                    &name,
-                    RecordType::A,
-                    1
-                )),
+                !engine
+                    .response_cache()
+                    .failure_held(&CacheKey::from_query(&name, RecordType::A)),
                 "local overload must not failure-hold {name}"
             );
         });

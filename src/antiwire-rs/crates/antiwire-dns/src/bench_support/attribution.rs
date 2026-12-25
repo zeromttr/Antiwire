@@ -108,7 +108,7 @@ fn hit_engine(sink: bool) -> QueryEngine<RuleEngine> {
         RData::A(rdata::A(std::net::Ipv4Addr::new(192, 0, 2, 1))),
     ));
     engine.response_cache().insert(
-        CacheKey::from_query("attr.perf.example", RecordType::A, 1)
+        CacheKey::from_query("attr.perf.example", RecordType::A)
             .with_flags(QueryFlags::from_request(&query)),
         ResponseCache::entry_from_message(&response, false).expect("cache entry"),
     );

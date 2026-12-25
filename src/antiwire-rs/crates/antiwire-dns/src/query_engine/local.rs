@@ -18,12 +18,13 @@ use super::response::{PreparedResponse, prepare_cached_message, prepare_uncached
 use crate::ai::PostResponseWork;
 use crate::block::{BlockResponseMode, build_block_response};
 use crate::messages::{
-    build_any_response, build_cached_failure_response, build_empty_response,
+    build_any_response, build_empty_response, build_lookup_failure_response,
     build_servfail_response,
 };
 use crate::port_mapper::QueryClient;
 use crate::query_context::{DnsQueryContext, Transport};
-use crate::response_cache::{CacheKey, CacheProbe, CachedAnswer, ServedAnswer};
+use crate::response_cache::{CacheKey, CacheProbe, CachedAnswer, QueryFlags, ServedAnswer};
+use crate::upstream::LookupFailure;
 
 pub(super) enum CoreSyncOutcome {
     Response(Message, Option<PostResponseWork>),
@@ -206,7 +207,10 @@ where
                 self.fail_fast_replies.note_drop();
                 return CoreSyncOutcome::Dropped;
             }
-            return CoreSyncOutcome::Response(build_servfail_response(request), None);
+            return CoreSyncOutcome::Response(
+                build_lookup_failure_response(request, LookupFailure::Unreachable),
+                None,
+            );
         }
         CoreSyncOutcome::Miss(prepared)
     }
@@ -216,10 +220,13 @@ where
     ///
     /// Special-use names are classified from the already-normalized question.
     fn synthesized_response(&self, request: &Message, prepared: &PreparedQuery) -> Option<Message> {
-        let special_use = crate::special_use::classify_special_use_with(
-            &prepared.cache_key.domain,
-            self.answer_local_names,
-        );
+        let domain = &prepared.cache_key.domain;
+        let dnssec_ok = prepared.cache_key.flags.contains(QueryFlags::DNSSEC_OK);
+        if crate::special_use::asks_for_delegation_proof(domain, prepared.qtype, dnssec_ok) {
+            return None;
+        }
+        let special_use =
+            crate::special_use::classify_special_use_with(domain, self.answer_local_names);
         if special_use.is_none() && prepared.qtype != RecordType::ANY {
             return None;
         }
@@ -256,11 +263,7 @@ where
                 CoreSyncOutcome::Cached(self.serve(client, &key.domain, stale), post_ai)
             }
             None => CoreSyncOutcome::Response(
-                build_cached_failure_response(
-                    &request.metadata,
-                    request.queries.first().cloned(),
-                    request.edns.as_ref(),
-                ),
+                build_lookup_failure_response(request, LookupFailure::Held),
                 None,
             ),
         }

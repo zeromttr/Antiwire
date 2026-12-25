@@ -35,6 +35,7 @@ use self::endpoint::{UpstreamEndpoint, collect_upstream_endpoints};
 use self::runtime::UpstreamRuntime;
 use self::tier::Tier;
 
+pub(super) use self::error_kind::is_dns_level_error;
 pub(crate) use self::exchange::UpstreamAnswer;
 #[cfg(test)]
 pub(crate) use self::tier::RecoveryHold;

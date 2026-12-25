@@ -192,7 +192,7 @@ async fn prefetch_rebinding_refresh_does_not_replace_a_fresh_positive_entry() {
     let stub = QueryEngine::new(allow_policy(), config);
 
     let public = std::net::Ipv4Addr::new(93, 184, 216, 34);
-    let cache_key = CacheKey::from_query("prefetch-rebind.example", RecordType::A, 1);
+    let cache_key = CacheKey::from_query("prefetch-rebind.example", RecordType::A);
     let mut entry = positive_cache_entry("prefetch-rebind.example", public, 300);
     entry.prefetch_at = Instant::now()
         .checked_sub(Duration::from_secs(1))
@@ -368,7 +368,7 @@ async fn a_provider_block_is_withheld_but_reported_as_the_providers() {
         )]
     );
 
-    let key = CacheKey::from_query("ads.example", RecordType::A, 1);
+    let key = CacheKey::from_query("ads.example", RecordType::A);
     let CacheProbe::Fresh(entry) = engine.response_cache().probe(&key) else {
         panic!("the withheld answer is cached");
     };
@@ -409,7 +409,7 @@ async fn a_private_answer_from_a_filtering_resolver_is_still_rebinding() {
         *sink.blocks.lock().expect("lock"),
         vec![("evil.example".to_owned(), Vec::new())]
     );
-    let key = CacheKey::from_query("evil.example", RecordType::A, 1);
+    let key = CacheKey::from_query("evil.example", RecordType::A);
     let CacheProbe::Fresh(entry) = engine.response_cache().probe(&key) else {
         panic!("the withheld answer is cached");
     };
@@ -426,7 +426,7 @@ async fn a_withheld_provider_block_is_refreshed_in_the_background() {
     forward(&engine, &query).await.expect("response");
     assert_eq!(upstream.calls(), 1);
 
-    let key = CacheKey::from_query("tracker.example", RecordType::A, 1);
+    let key = CacheKey::from_query("tracker.example", RecordType::A);
     let CacheProbe::Fresh(mut entry) = engine.response_cache().probe(&key) else {
         panic!("the withheld answer is cached");
     };

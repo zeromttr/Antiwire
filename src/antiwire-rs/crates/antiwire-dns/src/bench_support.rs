@@ -284,7 +284,7 @@ fn time_cache_hits(
     response.edns.clone_from(&query.edns);
     let answer_count = answers.len();
     response.answers = answers;
-    let key = CacheKey::from_query("cache.perf.example", RecordType::A, 1)
+    let key = CacheKey::from_query("cache.perf.example", RecordType::A)
         .with_flags(QueryFlags::from_request(&query));
     let seed = || -> Instant {
         let mut cached = ResponseCache::entry_from_message(&response, false).expect("cache entry");
