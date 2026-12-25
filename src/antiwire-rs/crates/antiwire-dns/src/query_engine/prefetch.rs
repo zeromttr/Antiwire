@@ -4,47 +4,14 @@ use std::sync::Arc;
 
 use antiwire_policy::PolicyEngine;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, Query};
-use tracing::warn;
 
 use super::QueryEngine;
-use super::miss::{Withheld, withheld_answer};
-use crate::provider_block::ProviderFilter;
-use crate::rebinding::message_find_rebinding_address;
 use crate::response_cache::{
-    CacheKey, FETCH_GENERATION_ATTEMPTS, Fetched, PrefetchReservation, QueryFlags, ResponseCache,
-    SharedOutcome,
+    CacheKey, FETCH_GENERATION_ATTEMPTS, Fetched, PrefetchReservation, QueryFlags, SharedOutcome,
+    Withheld,
 };
 use crate::upstream::{AdmissionClass, LookupFailure};
 use crate::{DnsError, Result};
-
-/// What a refresh makes of an answer rebinding protection withholds, or `None`
-/// when the answer passes.
-///
-/// A refresh that sees a private/hint address must not replace the still-fresh
-/// public entry with NODATA. It withdraws, so the existing answer stays until
-/// it expires, and a query waiting on the refresh resolves the name itself and
-/// is answered as the miss path answers it. The configured resolver's own block
-/// is the exception: it is what the miss path caches for the name too, so the
-/// refresh takes it, and a blocked name is not fetched again in the foreground
-/// every time its entry runs out.
-fn withheld_refresh(
-    request: &Message,
-    cache_key: &CacheKey,
-    message: &Message,
-    provider_filter: ProviderFilter,
-) -> Option<Fetched> {
-    let ip = message_find_rebinding_address(message)?;
-    if provider_filter.is_block(message) {
-        let withheld = withheld_answer(
-            request,
-            cache_key.flags.contains(QueryFlags::DNSSEC_OK),
-            Withheld::ProviderBlock,
-        );
-        return Some(ResponseCache::entry_from_message(&withheld, true).into());
-    }
-    warn!(%ip, "prefetch discarded rebinding answer; keeping cached entry");
-    Some(Fetched::Withdrawn)
-}
 
 impl<P> QueryEngine<P>
 where
@@ -53,8 +20,7 @@ where
     pub(super) fn spawn_prefetch(&self, cache_key: CacheKey, reservation: PrefetchReservation) {
         let cache = Arc::clone(&self.response_cache);
         let upstream_holder = Arc::clone(&self.upstream);
-        let rebinding_protection_enabled = self.rebinding_protection_enabled;
-        let provider_filter = self.provider_filter();
+        let filter = self.answer_filter();
         let cancellation = self.prefetch_cancel.clone();
 
         self.prefetch_tasks.spawn(async move {
@@ -104,19 +70,20 @@ where
                                         return Fetched::Done(Err(LookupFailure::from(error)));
                                     }
                                 };
-                                let withheld = rebinding_protection_enabled
-                                    .then(|| {
-                                        withheld_refresh(
-                                            request.as_ref(),
-                                            cache_key,
-                                            &answer.message,
-                                            provider_filter,
-                                        )
-                                    })
-                                    .flatten();
-                                withheld.unwrap_or_else(|| {
-                                    ResponseCache::entry_from_upstream(answer).into()
-                                })
+                                match filter.entry(request.as_ref(), answer) {
+                                    // A refresh that sees a private address
+                                    // must not replace the still-fresh public
+                                    // entry with NODATA. That entry stays until
+                                    // it expires, and a query waiting on the
+                                    // refresh resolves the name itself. The
+                                    // provider's own block is what the miss
+                                    // path caches for the name too, so the
+                                    // refresh takes it.
+                                    Ok(entry) if entry.withheld == Some(Withheld::Rebinding) => {
+                                        Fetched::Withdrawn
+                                    }
+                                    entry => entry.into(),
+                                }
                             }
                         })
                         .await;

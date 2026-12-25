@@ -548,13 +548,23 @@ fn cached_provider_block_does_not_create_a_hint() {
     let hints = Arc::new(RecordingHints::default());
     engine.set_hint_sink(hints.clone());
     let message = hint_answer(std::net::Ipv4Addr::UNSPECIFIED, 60);
-    let answer = ResponseCache::entry_from_message(&message, false).expect("entry");
+    let request = a_query(1, "hint.example.");
+    let answer = crate::upstream::UpstreamAnswer {
+        message,
+        encoded_len: None,
+    };
+    let answer = engine
+        .answer_filter()
+        .entry(&request, answer)
+        .expect("entry");
+    let prepared = parse_query(&request).expect("prepared");
 
-    engine.note_client_hint(
+    engine.serve(
         Some(QueryClient::scanned_here(&hint_context())),
-        "hint.example",
-        &answer.serve_at(Instant::now()),
+        &prepared,
+        answer,
     );
+    engine.owner_worker.settle();
 
     assert!(hints.0.lock().is_empty());
 }

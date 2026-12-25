@@ -22,8 +22,11 @@ use crate::messages::{
     build_servfail_response,
 };
 use crate::port_mapper::QueryClient;
+use crate::provider_block::DNS_PROVIDER_BLOCK_LABEL;
 use crate::query_context::{DnsQueryContext, Transport};
-use crate::response_cache::{CacheKey, CacheProbe, CachedAnswer, QueryFlags, ServedAnswer};
+use crate::response_cache::{
+    CacheKey, CacheProbe, CachedAnswer, QueryFlags, ServedAnswer, Withheld,
+};
 use crate::upstream::LookupFailure;
 
 pub(super) enum CoreSyncOutcome {
@@ -182,9 +185,8 @@ where
             }
             CacheProbe::Miss => return self.miss_outcome(request, prepared, None, client),
         };
-        let domain = &prepared.cache_key.domain;
         let post_ai = prepared.post_work_for_answer(&answer, learn);
-        CoreSyncOutcome::Cached(self.serve(client, domain, answer), post_ai)
+        CoreSyncOutcome::Cached(self.serve(client, &prepared, answer), post_ai)
     }
 
     /// What becomes of a query the cache has no fresh answer for. `stale` is
@@ -255,12 +257,11 @@ where
         stale: Option<CachedAnswer>,
         client: Option<QueryClient<'_>>,
     ) -> CoreSyncOutcome {
-        let key = &prepared.cache_key;
         match stale {
             Some(stale) => {
                 let post_ai =
                     prepared.post_work_for_answer(&stale, self.ai_for(prepared).is_some());
-                CoreSyncOutcome::Cached(self.serve(client, &key.domain, stale), post_ai)
+                CoreSyncOutcome::Cached(self.serve(client, prepared, stale), post_ai)
             }
             None => CoreSyncOutcome::Response(
                 build_lookup_failure_response(request, LookupFailure::Held),
@@ -282,14 +283,35 @@ where
 
     /// Takes the one reading of the clock that serving `answer` uses, and
     /// attributes the answer to `client` as that serve sends it.
+    ///
+    /// A name that was withheld is reported on every serve, as a policy block
+    /// is, so each application that asks for it is named and not only the one
+    /// whose query went upstream.
     pub(super) fn serve(
         &self,
         client: Option<QueryClient<'_>>,
-        domain: &str,
+        prepared: &PreparedQuery,
         answer: CachedAnswer,
     ) -> ServedAnswer {
         let served = answer.serve_at(Instant::now());
-        self.note_client_hint(client, domain, &served);
+        let domain = &prepared.cache_key.domain;
+        let Some(withheld) = served.cached.withheld else {
+            self.note_client_hint(client, domain, &served);
+            return served;
+        };
+        let (source, label) = match withheld {
+            Withheld::Rebinding => ("dns_rebinding", None),
+            Withheld::ByProvider => ("dns_provider", Some(DNS_PROVIDER_BLOCK_LABEL)),
+        };
+        self.block_signals.signal_block(
+            domain,
+            prepared.qtype,
+            Some(source),
+            self.block_mode,
+            client,
+            || label.map(str::to_owned).into_iter().collect(),
+        );
+        self.record_block_resolution(domain, served.cached.message());
         served
     }
 

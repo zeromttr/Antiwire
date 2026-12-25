@@ -5,23 +5,20 @@ use std::time::{Duration, Instant};
 
 use antiwire_policy::PolicyEngine;
 use antiwire_tuning::{
-    DNS_NEGATIVE_ANSWER_TTL_SECONDS, DNS_QUERY_DEADLINE, DNS_STALE_ANSWER_TIMER,
-    DNS_STALE_ANSWER_TIMER_WHILE_FAILING,
+    DNS_QUERY_DEADLINE, DNS_STALE_ANSWER_TIMER, DNS_STALE_ANSWER_TIMER_WHILE_FAILING,
 };
 use hickory_proto::op::Message;
 use hickory_proto::rr::RecordType;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use super::QueryEngine;
 use super::request::PreparedQuery;
 use super::response::{PreparedResponse, prepare_cached_message, prepare_uncached_message};
-use crate::messages::{build_lookup_failure_response, build_nodata_response, synthetic_soa};
+use crate::messages::build_lookup_failure_response;
 use crate::port_mapper::QueryClient;
 use crate::query_context::DnsQueryContext;
-use crate::rebinding::message_find_rebinding_address;
 use crate::response_cache::{
-    CacheKey, CacheProbe, CachedAnswer, FETCH_GENERATION_ATTEMPTS, FetchResult, QueryFlags,
-    ResponseCache, SharedOutcome,
+    CacheKey, CacheProbe, CachedAnswer, FETCH_GENERATION_ATTEMPTS, FetchResult, SharedOutcome,
 };
 use crate::upstream::{AdmissionClass, LookupFailure, SharedUpstreamAdmission};
 
@@ -30,8 +27,6 @@ use crate::upstream::{AdmissionClass, LookupFailure, SharedUpstreamAdmission};
 struct MissFetch<'a> {
     request: &'a Message,
     cache_key: &'a CacheKey,
-    qtype: RecordType,
-    context: Option<&'a DnsQueryContext>,
     cache_eligible: bool,
 }
 
@@ -57,17 +52,13 @@ where
         }
         let learn = self.ai_for(&prepared).is_some();
         match self
-            .resolve_miss_entry(request, context, &prepared, enqueued_at)
+            .resolve_miss_entry(request, &prepared, enqueued_at)
             .await
         {
             Ok(entry) => {
                 let post_ai = prepared.post_work_for_answer(&entry, learn);
                 // The serve reads the clock here, after the upstream wait.
-                let served = self.serve(
-                    context.map(QueryClient::scanned_here),
-                    &prepared.cache_key.domain,
-                    entry,
-                );
+                let served = self.serve(context.map(QueryClient::scanned_here), &prepared, entry);
                 prepare_cached_message(served, request, post_ai)
             }
             // Locally generated SERVFAIL is excluded from AI learning.
@@ -80,7 +71,6 @@ where
     async fn resolve_miss_entry(
         &self,
         request: &Message,
-        context: Option<&DnsQueryContext>,
         prepared: &PreparedQuery,
         enqueued_at: Instant,
     ) -> FetchResult {
@@ -106,7 +96,7 @@ where
             .filter(|timer| *timer < remaining);
         tokio::select! {
             biased;
-            result = self.handle_miss(request, context, prepared, enqueued_at) => result,
+            result = self.handle_miss(request, prepared, enqueued_at) => result,
             () = sleep_or_pending(stale_timer) => {
                 note_query_timeout(&cache_key.domain, qtype, enqueued_at);
                 let stale = self.stale_fallback(cache_key, cache_eligible);
@@ -145,7 +135,6 @@ where
     async fn handle_miss(
         &self,
         request: &Message,
-        context: Option<&DnsQueryContext>,
         prepared: &PreparedQuery,
         enqueued_at: Instant,
     ) -> FetchResult {
@@ -183,8 +172,6 @@ where
         let miss = MissFetch {
             request,
             cache_key,
-            qtype,
-            context,
             cache_eligible,
         };
         self.fetch_with_generation_retries(&miss, enqueued_at).await
@@ -270,8 +257,8 @@ where
         self.stale_or(cache_key, miss.cache_eligible, LookupFailure::NoAnswer)
     }
 
-    /// One upstream attempt for a miss, including rebinding filtering and
-    /// resolution recording.
+    /// One upstream attempt for a miss, and what [`super::filter`] makes of its
+    /// answer.
     async fn fetch_upstream(
         &self,
         miss: &MissFetch<'_>,
@@ -305,73 +292,7 @@ where
                 }
                 LookupFailure::from(error)
             })?;
-        let message = &answer.message;
-        // Decided before rebinding protection looks at the answer: a filtering
-        // resolver's `0.0.0.0` is also an address that protection withholds,
-        // and it must be reported as the provider's block, not as an attack.
-        let provider_block = self.provider_filter().is_block(message);
-        if let Some(withheld) = self.withhold_rebinding(miss, message, provider_block) {
-            return Ok(ResponseCache::entry_from_message(&withheld, true)?);
-        }
-        if provider_block {
-            self.record_block_resolution(domain, message);
-            self.signal_provider_block(miss);
-        }
-        Ok(ResponseCache::entry_from_upstream(answer)?)
-    }
-
-    fn signal_provider_block(&self, miss: &MissFetch<'_>) {
-        self.block_signals.signal_block(
-            &miss.cache_key.domain,
-            miss.qtype,
-            Some("dns_provider"),
-            self.block_mode,
-            miss.context.map(QueryClient::scanned_here),
-            || vec![crate::provider_block::DNS_PROVIDER_BLOCK_LABEL.to_owned()],
-        );
-    }
-
-    /// Replaces an answer that rebinding protection withholds with NODATA.
-    ///
-    /// A provider block is withheld like any other answer naming such an
-    /// address: an attacker's `0.0.0.0` looks the same as a provider's, so
-    /// passing it on would open the hole the protection closes. Only what is
-    /// reported differs.
-    fn withhold_rebinding(
-        &self,
-        miss: &MissFetch<'_>,
-        message: &Message,
-        provider_block: bool,
-    ) -> Option<Message> {
-        if !self.rebinding_protection_enabled {
-            return None;
-        }
-        let domain = &miss.cache_key.domain;
-        let ip = message_find_rebinding_address(message)?;
-        let reason = if provider_block {
-            self.signal_provider_block(miss);
-            Withheld::ProviderBlock
-        } else {
-            warn!(
-                domain = %domain,
-                %ip,
-                "dns rebinding protection blocked upstream answer"
-            );
-            self.block_signals.signal_block(
-                domain,
-                miss.qtype,
-                Some("dns_rebinding"),
-                self.block_mode,
-                miss.context.map(QueryClient::scanned_here),
-                Vec::new,
-            );
-            Withheld::Rebinding
-        };
-        Some(withheld_answer(
-            miss.request,
-            miss.cache_key.flags.contains(QueryFlags::DNSSEC_OK),
-            reason,
-        ))
+        Ok(self.answer_filter().entry(miss.request, answer)?)
     }
 
     /// Falls back to a stale answer within its grace window, when eligible.
@@ -391,43 +312,6 @@ where
         self.stale_fallback(cache_key, cache_eligible)
             .ok_or(failure)
     }
-}
-
-/// Why rebinding protection withheld an upstream answer.
-#[derive(Clone, Copy)]
-pub(super) enum Withheld {
-    /// It resolves a public name into the local network.
-    Rebinding,
-    /// It is the configured resolver's own block, answered with an address
-    /// the protection withholds.
-    ProviderBlock,
-}
-
-/// NODATA in place of an upstream answer that rebinding protection withholds,
-/// with an RFC 8914 error that says why. Its SOA lets the client cache it (RFC
-/// 2308 §5) for as long as this resolver does.
-pub(super) fn withheld_answer(request: &Message, dnssec_ok: bool, reason: Withheld) -> Message {
-    let mut nodata = build_nodata_response(request);
-    if let Some(question) = request.queries.first() {
-        nodata.add_authority(synthetic_soa(
-            question.name().clone(),
-            DNS_NEGATIVE_ANSWER_TTL_SECONDS,
-        ));
-    }
-    // This answer is cached and replayed to every client sharing the key, so
-    // none of this client's options (its ECS subnet, padding, keepalive) may
-    // ride along. `response_edns` sets the payload size per client on the way
-    // out.
-    let mut edns = hickory_proto::op::Edns::new();
-    edns.set_dnssec_ok(dnssec_ok);
-    let (code, text) = match reason {
-        Withheld::Rebinding => (crate::ede::EDE_FILTERED, "Antiwire: DNS Rebinding Filtered"),
-        Withheld::ProviderBlock => (crate::ede::EDE_BLOCKED, "Antiwire: Blocked by DNS Provider"),
-    };
-    edns.options_mut()
-        .insert(crate::ede::build_ede_option(code, Some(text)));
-    nodata.set_edns(edns);
-    nodata
 }
 
 fn note_query_timeout(domain: &str, qtype: RecordType, enqueued_at: Instant) {
