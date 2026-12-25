@@ -34,8 +34,9 @@ pub(crate) struct CachedAnswer {
     pub(crate) serve_stale: bool,
     /// When the answer entered the cache; used to count TTLs down on serve.
     pub(crate) cached_at: Instant,
-    /// False for answers too large to store. They are still returned to the
-    /// client; they are just never retained.
+    /// False for answers that are too large to store or have a lifetime of
+    /// zero. They are still returned to the clients waiting for them; they are
+    /// just never retained.
     pub(crate) cacheable: bool,
 }
 
@@ -177,10 +178,11 @@ impl super::ResponseCache {
         ] {
             section.shrink_to_fit();
         }
-        let cacheable = encoded_len <= DNS_RESPONSE_CACHE_MAX_ENTRY_BYTES as usize;
+        let cacheable =
+            ttl_seconds.is_some() && encoded_len <= DNS_RESPONSE_CACHE_MAX_ENTRY_BYTES as usize;
 
         let now = Instant::now();
-        let fresh_for = Duration::from_secs(u64::from(ttl_seconds));
+        let fresh_for = Duration::from_secs(u64::from(ttl_seconds.unwrap_or(0)));
         let fresh_until = now + fresh_for;
         let stale_until = if negative {
             fresh_until

@@ -254,6 +254,29 @@ async fn oversized_answers_are_served_but_not_retained() {
     );
 }
 
+/// RFC 1035 §3.2.1: a TTL of zero allows an answer to be used only for the
+/// transaction in progress.
+#[tokio::test]
+async fn an_answer_with_no_lifetime_is_served_but_not_retained() {
+    let mut chain = sample_response();
+    chain.add_answer(crate::test_support::a_record(
+        "example.test.",
+        0,
+        std::net::Ipv4Addr::new(192, 0, 2, 1),
+    ));
+    for response in [chain, negative_response(0, 600), negative_response(600, 0)] {
+        let cache = ResponseCache::new();
+        let key = CacheKey::from_query("example.test", RecordType::A);
+        let entry = resolve_with_retry(&cache, &key, cache.current_generation(), || async {
+            ResponseCache::entry_from_message(&response, false)
+        })
+        .await
+        .expect("the answer is still returned to the client");
+        assert_eq!(entry.message().answers, response.answers);
+        assert!(matches!(cache.probe(&key), CacheProbe::Miss));
+    }
+}
+
 #[test]
 fn answers_within_the_entry_limit_stay_cacheable() {
     let entry = ResponseCache::entry_from_message(&sample_response(), false).expect("entry");
@@ -715,7 +738,7 @@ fn negative_answers_use_the_soa_derived_ttl() {
     ] {
         assert_eq!(
             ResponseCache::message_ttl_seconds(&negative_response(ttl, minimum)),
-            expected,
+            Some(expected),
             "{ttl}/{minimum}"
         );
     }
@@ -729,7 +752,7 @@ fn a_negative_answer_is_held_and_handed_out_for_no_longer_than_the_negative_limi
     let upstream = negative_response(1800, 1800);
     assert_eq!(
         ResponseCache::message_ttl_seconds(&upstream),
-        DNS_NEGATIVE_ANSWER_TTL_SECONDS
+        Some(DNS_NEGATIVE_ANSWER_TTL_SECONDS)
     );
 
     let entry = ResponseCache::entry_from_message(&upstream, true).expect("entry");
@@ -787,7 +810,7 @@ fn cname_chains_ending_in_nxdomain_or_nodata_use_negative_cache_rules() {
 
     for qtype in [RecordType::CNAME, RecordType::ANY] {
         response.queries[0].set_query_type(qtype);
-        assert_eq!(ResponseCache::message_ttl_seconds(&response), 300);
+        assert_eq!(ResponseCache::message_ttl_seconds(&response), Some(300));
     }
 }
 
@@ -986,6 +1009,12 @@ fn stale_response_serves_expired_records_at_the_stale_ttl() {
         5,
         RData::A(rdata::A(std::net::Ipv4Addr::new(10, 0, 0, 1))),
     ));
+    // Zero is not a TTL a stale record may have.
+    response.add_additional(crate::test_support::a_record(
+        "zero.example.test.",
+        0,
+        std::net::Ipv4Addr::new(10, 0, 0, 3),
+    ));
     response.add_additional(Record::from_rdata(
         Name::from_ascii("long.example.test.").expect("name"),
         100,
@@ -1003,7 +1032,11 @@ fn stale_response_serves_expired_records_at_the_stale_ttl() {
     assert_eq!(ttls(served.answers()), [DNS_STALE_ANSWER_TTL_SECONDS]);
     assert_eq!(
         ttls(served.additionals()),
-        [DNS_STALE_ANSWER_TTL_SECONDS, 60]
+        [
+            DNS_STALE_ANSWER_TTL_SECONDS,
+            DNS_STALE_ANSWER_TTL_SECONDS,
+            60
+        ]
     );
 }
 
@@ -1013,7 +1046,7 @@ fn answerless_response_without_soa_is_held_for_the_negative_limit() {
     response.authorities.clear();
     assert_eq!(
         ResponseCache::message_ttl_seconds(&response),
-        DNS_NEGATIVE_ANSWER_TTL_SECONDS
+        Some(DNS_NEGATIVE_ANSWER_TTL_SECONDS)
     );
 }
 
@@ -1035,7 +1068,7 @@ fn answer_ttl_still_wins_over_any_authority_soa() {
         )),
     ));
     // The 30s answer TTL, not the 900s SOA.
-    assert_eq!(ResponseCache::message_ttl_seconds(&response), 30);
+    assert_eq!(ResponseCache::message_ttl_seconds(&response), Some(30));
 }
 
 #[test]

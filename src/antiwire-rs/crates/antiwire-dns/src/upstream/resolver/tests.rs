@@ -1005,7 +1005,7 @@ fn empty_answer_for_error_keeps_the_authority_section() {
     assert_eq!(response.authorities.len(), 1);
     assert_eq!(
         crate::response_cache::ResponseCache::message_ttl_seconds(&response),
-        12,
+        Some(12),
         "SOA-derived negative TTL reaches the cache"
     );
 }
@@ -1033,7 +1033,7 @@ fn empty_answer_for_error_falls_back_to_the_bare_soa() {
     assert_eq!(response.authorities.len(), 1);
     assert_eq!(
         crate::response_cache::ResponseCache::message_ttl_seconds(&response),
-        9
+        Some(9)
     );
 }
 
