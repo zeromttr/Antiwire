@@ -47,19 +47,10 @@ struct Known {
 
 /// What lookups have found, by lowercase hostname. Kept for the process: a
 /// network that blocks the default provider must not take away an address that
-/// still works, and [`known_addresses`] is asked from outside the pools.
+/// still works.
 static KNOWN: Mutex<BTreeMap<String, Known>> = Mutex::new(BTreeMap::new());
 
-/// The addresses `host` was last found at, expired or not.
-pub(super) fn known_addresses(host: &str) -> Vec<IpAddr> {
-    KNOWN
-        .lock()
-        .get(host)
-        .map(|known| known.addresses.clone())
-        .unwrap_or_default()
-}
-
-pub(in crate::upstream) fn remember(host: &str, addresses: Vec<IpAddr>, ttl: Duration) {
+fn remember(host: &str, addresses: Vec<IpAddr>, ttl: Duration) {
     let expires = Instant::now() + ttl;
     KNOWN
         .lock()
@@ -298,6 +289,10 @@ mod tests {
         let mut config = ConnectionConfig::tcp();
         config.port = listener.local_addr().expect("address").port();
         (listener, config)
+    }
+
+    fn known_addresses(host: &str) -> Vec<IpAddr> {
+        KNOWN.lock()[host].addresses.clone()
     }
 
     #[tokio::test]

@@ -69,7 +69,7 @@ impl DomainServices {
                 async move {
                     if let Err(error) = tokio::task::spawn_blocking(move || {
                         let doh_error = doh
-                            .refresh()
+                            .retry_failed()
                             .err()
                             .map(|error| format!("DNS-over-HTTPS enforcement failed: {error}"));
                         rules.check_enforcement(doh_error);

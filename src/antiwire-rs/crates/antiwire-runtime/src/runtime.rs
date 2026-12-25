@@ -267,7 +267,7 @@ impl AntiwireRuntime {
         // After the rules: installing them clears every managed rule, this
         // block included. A failure leaves the saved rules enforced.
         let doh = Arc::clone(&self.context.services.doh);
-        match run_blocking("apply DoH blocking", move || doh.reconcile(&[])).await? {
+        match run_blocking("apply DoH blocking", move || doh.reconcile()).await? {
             Ok(()) => {}
             Err(error) => warn!(%error, "could not apply DoH blocking"),
         }
