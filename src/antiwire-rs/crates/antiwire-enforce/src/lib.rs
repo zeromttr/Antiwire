@@ -19,6 +19,7 @@ pub(crate) const MANAGER_PREFIX: &str = "antiwire";
 pub const APPLICATION_RULES_SUPPORTED: bool = firew_rs::APPLICATION_MATCHERS_SUPPORTED;
 
 mod country;
+mod daemon;
 mod error;
 mod filter;
 mod firew;

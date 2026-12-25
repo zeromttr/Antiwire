@@ -2,7 +2,7 @@ use antiwire_policy::{EnforcementOp, RuleDirection, Verdict};
 use firew_rs::AddressSetMode;
 
 use crate::country::{BackendCaps, plan_country_chunks};
-use firew_rs::{Action, Direction, PortRange, Protocol, Rule};
+use firew_rs::{Action, Direction, Exemption, PortRange, Protocol, Rule};
 use ipnet::IpNet;
 
 use crate::EnforceError;
@@ -47,13 +47,14 @@ pub(crate) fn apply_op(
             Ok(vec![(key, rule)])
         }
         EnforcementOp::AddDohBlock { doh_ips, port } => {
+            let daemon = crate::daemon::exemption()?;
             let mut rules = Vec::with_capacity(doh_ips.len() * 2);
             for ip in doh_ips {
                 let net = network(ip)?;
                 let suffix = encode_ip_suffix(net);
                 for (protocol, tag) in [(Protocol::Tcp, 't'), (Protocol::Udp, 'u')] {
                     let key = format!("{DOH_KEY_PREFIX}{suffix}{port:05}{tag}");
-                    let rule = doh_block_rule(&key, net, *port, protocol)?;
+                    let rule = doh_block_rule(&key, net, *port, protocol, daemon.clone())?;
                     rules.push((key, rule));
                 }
             }
@@ -356,6 +357,7 @@ fn doh_block_rule(
     net: IpNet,
     port: u16,
     protocol: Protocol,
+    daemon: Exemption,
 ) -> Result<Rule, EnforceError> {
     let port_range =
         PortRange::single(port).map_err(|error| EnforceError::InvalidOp(error.to_string()))?;
@@ -363,6 +365,7 @@ fn doh_block_rule(
         .protocol(protocol)
         .remote_address(net)
         .remote_port(port_range)
+        .exempt(daemon)
         .build()
         .map_err(|error| EnforceError::InvalidOp(error.to_string()))
 }
@@ -519,6 +522,13 @@ mod tests {
         assert_eq!(rules.len(), 4);
         assert!(rules.iter().all(|(_, rule)| rule.action() == Action::Block));
         assert!(rules.iter().any(|(key, _)| key == "dh0010010010013200443t"));
+        let daemon = crate::daemon::exemption().expect("this process");
+        assert!(
+            rules
+                .iter()
+                .all(|(_, rule)| rule.exemption() == Some(&daemon)),
+            "the block must not reach the daemon's own resolver"
+        );
     }
 
     #[test]

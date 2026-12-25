@@ -26,6 +26,10 @@ use crate::platform;
 use std::path::Path;
 
 pub use netmetrics_core::DivertEvent;
+/// What [`exempt_socket`] marks a socket with. A firewall of the caller's own can
+/// tell the stub's upstream sockets by it too.
+#[cfg(target_os = "linux")]
+pub use netmetrics_core::LINUX_DNS_DIVERT_EXEMPT_MARK as EXEMPT_SOCKET_MARK;
 use netmetrics_core::{LocalEndpoint, Protocol};
 
 /// What the errors call the directory [`start`] and [`clear_leftover`] are given.

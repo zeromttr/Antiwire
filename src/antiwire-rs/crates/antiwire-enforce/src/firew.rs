@@ -694,8 +694,7 @@ mod tests {
         }
     }
 
-    /// The `DoH` block is applied again whenever the settings that shape it are
-    /// saved, mostly with the addresses it already has.
+    /// Applying the `DoH` block again must cost nothing where it has not changed.
     #[test]
     #[ignore = "requires administrator and native firewall access"]
     fn live_reapplied_doh_block_keeps_what_is_installed_and_changes_the_rest() {

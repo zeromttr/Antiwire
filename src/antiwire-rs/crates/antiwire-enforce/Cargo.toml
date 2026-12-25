@@ -21,9 +21,17 @@ ipnet = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 
+# For the mark on the resolver's sockets.
+[target.'cfg(target_os = "linux")'.dependencies]
+netmetrics = { workspace = true }
+
 # For the pf reference it holds.
 [target.'cfg(target_os = "macos")'.dependencies]
 netmetrics = { workspace = true }
+
+# For the account the daemon runs as.
+[target.'cfg(windows)'.dependencies]
+sysinfo = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

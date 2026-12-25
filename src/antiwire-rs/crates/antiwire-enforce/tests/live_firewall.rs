@@ -87,6 +87,60 @@ fn live_doh_block_rules() {
     client.stop().expect("stop");
 }
 
+/// Whether the firewall keeps the daemon's own connection from `host`, an address
+/// nothing answers at. Windows fails a TCP connection it blocks, but drops a blocked
+/// datagram and reports it sent.
+#[cfg(windows)]
+fn daemon_is_kept_from(host: &str) -> bool {
+    let address = std::net::SocketAddr::new(host.parse().expect("address"), 443);
+    let error = std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_secs(1))
+        .expect_err("nothing listens on a documentation address");
+    error.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// As on Windows, but Linux and macOS drop a blocked TCP connection without an error,
+/// and fail the datagram.
+#[cfg(unix)]
+fn daemon_is_kept_from(host: &str) -> bool {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
+    #[cfg(target_os = "linux")]
+    netmetrics::dns_divert::exempt_socket(&socket).expect("mark");
+    socket.send_to(b"x", (host, 443)).is_err()
+}
+
+/// The resolver has to reach the servers the block keeps other programs from.
+/// A rule of the user's own exempts nobody.
+#[test]
+#[ignore = "requires administrator or root and native firewall access"]
+fn live_doh_block_leaves_the_daemon_alone() {
+    let (resolver, blocked) = ("203.0.113.97", "203.0.113.98");
+    let (_data_dir, client) = started_client();
+    client
+        .apply(EnforcementOp::AddDohBlock {
+            doh_ips: vec![resolver.to_owned()],
+            port: 443,
+        })
+        .expect("doh block");
+    client
+        .apply(EnforcementOp::AddIpRule {
+            rule_id: 1,
+            ip: blocked.to_owned(),
+            verdict: Verdict::Block,
+            direction: RuleDirection::Outbound,
+        })
+        .expect("ip rule");
+
+    assert!(!daemon_is_kept_from(resolver));
+    assert!(daemon_is_kept_from(blocked));
+    // Root's other sockets are any program's: only the resolver marks its own.
+    #[cfg(target_os = "linux")]
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .expect("bind")
+        .send_to(b"x", (resolver, 443))
+        .expect_err("an unmarked socket is not the resolver's");
+    client.stop().expect("stop");
+}
+
 /// Installs a country block that must split, so the resulting native rules can
 /// be inspected in the Windows firewall UI.
 #[test]
