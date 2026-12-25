@@ -29,7 +29,7 @@ use super::error_kind::{
 };
 use super::exchange::{Turn, UpstreamAnswer};
 use super::message::{server_failure, upstream_answer, upstream_query};
-use super::{MAX_IN_FLIGHT_PER_TIER, transport_tag};
+use super::{MAX_IN_FLIGHT_PER_TIER, request_options_from_resolver_opts, transport_tag};
 use crate::settings::DnsProtocol;
 use crate::upstream::{NotSent, UpstreamError};
 
@@ -62,8 +62,6 @@ impl Tier {
         endpoints: &[UpstreamEndpoint],
         pool_context: &Arc<PoolContext>,
         provider: &UpstreamConnections,
-        retry_attempts: usize,
-        request_options: DnsRequestOptions,
     ) -> Self {
         let protocol = endpoints
             .first()
@@ -86,8 +84,8 @@ impl Tier {
         );
         Self {
             label: Arc::from(label),
-            handle: RetryDnsHandle::new(pool, retry_attempts),
-            request_options,
+            handle: RetryDnsHandle::new(pool, pool_context.options.attempts),
+            request_options: request_options_from_resolver_opts(&pool_context.options),
             health: TierHealth::default(),
             in_flight: Semaphore::new(MAX_IN_FLIGHT_PER_TIER),
             cold_start: (protocol != DnsProtocol::Udp).then(ColdStart::new),

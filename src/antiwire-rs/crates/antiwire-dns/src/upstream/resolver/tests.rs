@@ -3,7 +3,6 @@
 mod backpressure;
 
 use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -645,16 +644,16 @@ fn ipv6_upstreams_are_kept_on_every_parse_path() {
     .expect("parse");
     assert_eq!(url.len(), 1);
     assert_eq!(
-        url[0].socket_addr,
-        "[2606:4700:4700::1111]:443".parse().expect("v6 addr")
+        url[0].socket_addr(),
+        "[2606:4700:4700::1111]:443".parse().ok()
     );
 
     let socket =
         parse_upstream_endpoints("[2606:4700:4700::1111]:853", DnsProtocol::Tls).expect("parse");
     assert_eq!(socket.len(), 1);
     assert_eq!(
-        socket[0].socket_addr,
-        "[2606:4700:4700::1111]:853".parse().expect("v6 addr")
+        socket[0].socket_addr(),
+        "[2606:4700:4700::1111]:853".parse().ok()
     );
 }
 
@@ -700,8 +699,8 @@ fn bare_ipv6_upstream_uses_the_default_port() {
             parse_upstream_endpoints("2606:4700:4700::1111", protocol).expect("bare ipv6");
         assert_eq!(endpoints.len(), 1);
         assert_eq!(
-            endpoints[0].socket_addr,
-            SocketAddr::new("2606:4700:4700::1111".parse().expect("v6"), port)
+            endpoints[0].socket_addr(),
+            format!("[2606:4700:4700::1111]:{port}").parse().ok()
         );
     }
 }
@@ -862,7 +861,7 @@ fn plain_dns_settings_build_a_plain_dns_tier() {
         assert!(warnings.is_empty(), "{warnings:?}");
         let first = &endpoints[0];
         assert_eq!(first.protocol, protocol, "{setting}");
-        assert_eq!(first.socket_addr.to_string(), "9.9.9.9:53", "{setting}");
+        assert_eq!(first.socket_addr(), "9.9.9.9:53".parse().ok(), "{setting}");
         assert_eq!(
             endpoints.last().map(|endpoint| endpoint.protocol),
             Some(DnsProtocol::Https),
@@ -875,7 +874,7 @@ fn plain_dns_settings_build_a_plain_dns_tier() {
 fn parses_host_port_upstream() {
     let endpoints = parse_upstream_endpoints("1.1.1.1:53", DnsProtocol::Udp).expect("parse");
     assert_eq!(endpoints.len(), 1);
-    assert_eq!(endpoints[0].socket_addr.port(), 53);
+    assert_eq!(endpoints[0].port, 53);
 }
 
 #[test]
@@ -883,7 +882,7 @@ fn parses_doh_ip_url_with_tls_name() {
     let endpoints =
         parse_upstream_endpoints("https://1.1.1.1/dns-query", DnsProtocol::Https).expect("parse");
     assert_eq!(endpoints.len(), 1);
-    assert_eq!(endpoints[0].socket_addr, "1.1.1.1:443".parse().unwrap());
+    assert_eq!(endpoints[0].socket_addr(), "1.1.1.1:443".parse().ok());
     assert_eq!(endpoints[0].protocol, DnsProtocol::Https);
     assert_eq!(
         endpoints[0].tls_dns_name.as_deref(),
@@ -893,22 +892,147 @@ fn parses_doh_ip_url_with_tls_name() {
 }
 
 #[test]
-fn parses_doh_hostname_via_bootstrap() {
+fn a_built_in_host_gives_both_families_of_its_addresses() {
     let endpoints = parse_upstream_endpoints("https://dns.quad9.net/dns-query", DnsProtocol::Https)
         .expect("parse");
-    assert_ne!(endpoints, []);
+    let ips: Vec<String> = endpoints
+        .iter()
+        .filter_map(|endpoint| Some(endpoint.ip?.to_string()))
+        .collect();
     assert_eq!(
-        endpoints[0].socket_addr.ip(),
-        IpAddr::from_str("9.9.9.9").unwrap()
+        ips,
+        ["9.9.9.9", "149.112.112.112", "2620:fe::fe", "2620:fe::9"]
     );
     assert_eq!(endpoints[0].tls_dns_name.as_deref(), Some("dns.quad9.net"));
+}
+
+/// The families kept for `upstream` on a host with the given routes.
+fn families(upstream: &str, protocol: DnsProtocol, ipv4: bool, ipv6: bool) -> (usize, usize) {
+    let mut endpoints = parse_upstream_endpoints(upstream, protocol).expect("parse");
+    super::endpoint::keep_one_family(
+        &mut endpoints,
+        |address| {
+            if address.is_ipv4() { ipv4 } else { ipv6 }
+        },
+    );
+    let of = |family: fn(&IpAddr) -> bool| {
+        endpoints
+            .iter()
+            .filter(|endpoint| endpoint.ip.as_ref().is_some_and(family))
+            .count()
+    };
+    (of(IpAddr::is_ipv4), of(IpAddr::is_ipv6))
+}
+
+#[test]
+fn a_built_in_host_is_dialled_over_the_family_with_a_route() {
+    for (upstream, protocol) in [
+        ("https://dns.quad9.net/dns-query", DnsProtocol::Https),
+        ("dns.quad9.net", DnsProtocol::Udp),
+        ("dns.opendns.com", DnsProtocol::Udp),
+    ] {
+        for (ipv4, ipv6, kept) in [
+            (true, true, (2, 0)),
+            (true, false, (2, 0)),
+            (false, true, (0, 2)),
+            // Offline. The pools are built again when a network comes up.
+            (false, false, (2, 0)),
+        ] {
+            assert_eq!(
+                families(upstream, protocol, ipv4, ipv6),
+                kept,
+                "{upstream}: IPv4 {ipv4}, IPv6 {ipv6}"
+            );
+        }
+    }
+    // A service that publishes no IPv6 address keeps what it has.
+    let ipv4_only = "https://doh.cleanbrowsing.org/doh/family-filter/";
+    assert_eq!(families(ipv4_only, DnsProtocol::Https, false, true), (2, 0));
+}
+
+/// Routes choose between a service's own addresses, never against one the
+/// user entered.
+#[test]
+fn an_address_the_user_entered_is_always_kept() {
+    assert_eq!(
+        families("https://1.1.1.1/dns-query", DnsProtocol::Https, false, true),
+        (1, 0)
+    );
+    assert_eq!(
+        families("[2620:fe::fe]:853", DnsProtocol::Tls, true, false),
+        (0, 1)
+    );
+}
+
+#[test]
+fn a_custom_hostname_is_looked_up_later_on_every_encrypted_transport() {
+    for (upstream, protocol, transport, port) in [
+        (
+            "https://dns.nextdns.io/abc123",
+            DnsProtocol::Https,
+            DnsProtocol::Https,
+            443,
+        ),
+        (
+            "https://dns.nextdns.io/abc123",
+            DnsProtocol::H3,
+            DnsProtocol::H3,
+            443,
+        ),
+        (
+            "tls://DNS.NextDNS.io",
+            DnsProtocol::Https,
+            DnsProtocol::Tls,
+            853,
+        ),
+        (
+            "dns.nextdns.io:8853",
+            DnsProtocol::Tls,
+            DnsProtocol::Tls,
+            8853,
+        ),
+        ("DNS.NextDNS.io", DnsProtocol::Quic, DnsProtocol::Quic, 853),
+    ] {
+        let endpoints = parse_upstream_endpoints(upstream, protocol).expect(upstream);
+        assert_eq!(endpoints.len(), 1, "{upstream}");
+        let endpoint = &endpoints[0];
+        assert_eq!(endpoint.ip, None, "{upstream}");
+        assert_eq!(endpoint.port, port, "{upstream}");
+        assert_eq!(endpoint.protocol, transport, "{upstream}");
+        assert_eq!(endpoint.tls_dns_name.as_deref(), Some("dns.nextdns.io"));
+        assert_eq!(endpoint.label(), format!("dns.nextdns.io:{port}"));
+        assert!(
+            build_upstream_dns(protocol, &[upstream.to_owned()]).is_ok(),
+            "{upstream} needs no lookup to start"
+        );
+    }
+}
+
+#[test]
+fn a_hostname_that_cannot_be_looked_up_safely_is_refused() {
+    for (upstream, protocol, problem) in [
+        // Nothing would show that a looked-up address is the right one.
+        ("dns.example.com", DnsProtocol::Udp, "encrypted protocol"),
+        ("dns.example.com:53", DnsProtocol::Tcp, "encrypted protocol"),
+        ("quad9", DnsProtocol::Tls, "not a full hostname"),
+        ("not a.hostname", DnsProtocol::Quic, "not a full hostname"),
+        (
+            "https://dns.home.arpa/dns-query",
+            DnsProtocol::Https,
+            "reserved name",
+        ),
+        ("tls://resolver.local", DnsProtocol::Tls, "reserved name"),
+    ] {
+        let error = parse_upstream_endpoints(upstream, protocol).expect_err(upstream);
+        assert!(error.to_string().contains(problem), "{upstream}: {error}");
+    }
 }
 
 #[test]
 fn parses_dot_ip_with_tls_name() {
     let endpoints = parse_upstream_endpoints("1.1.1.1:853", DnsProtocol::Tls).expect("parse");
     assert_eq!(endpoints.len(), 1);
-    assert_eq!(endpoints[0].socket_addr, "1.1.1.1:853".parse().unwrap());
+    assert_eq!(endpoints[0].socket_addr(), "1.1.1.1:853".parse().ok());
     assert_eq!(endpoints[0].protocol, DnsProtocol::Tls);
     assert_eq!(
         endpoints[0].tls_dns_name.as_deref(),
@@ -1101,6 +1225,8 @@ async fn encrypted_upstreams_resolve_public_name() {
             DnsProtocol::Quic,
             providers::resolve_upstream_urls(DnsProtocol::Quic, "adguard", ""),
         ),
+        // Not a built-in host, so its address is looked up first.
+        (DnsProtocol::Tls, vec!["one.one.one.one:853".to_owned()]),
     ] {
         let upstream = build_upstream_dns(protocol, &upstreams).expect("upstream");
 

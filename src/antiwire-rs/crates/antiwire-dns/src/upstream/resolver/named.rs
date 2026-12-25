@@ -1,0 +1,384 @@
+//! Connects to an upstream the user configured by hostname.
+//!
+//! System DNS points at this resolver once it runs, so the system cannot look
+//! up the resolver's own upstream. The default built-in provider is asked
+//! instead, over an encrypted connection to an address compiled into the
+//! daemon. Its answer need not be trusted: the upstream's certificate must
+//! still match the name the user entered.
+//!
+//! The name is looked up when a connection is opened, not when the pools are
+//! built, so the resolver starts while the host is offline and follows a
+//! server that moves.
+
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use hickory_proto::rr::{RData, RecordType};
+use hickory_resolver::config::{ConnectionConfig, ProtocolConfig};
+use hickory_resolver::net::NetError;
+use hickory_resolver::net::xfer::DnsExchange;
+use hickory_resolver::{ConnectionProvider, PoolContext};
+use parking_lot::Mutex;
+use tracing::{debug, warn};
+
+use super::UpstreamDns;
+use super::route::has_route;
+use super::runtime::UpstreamRuntime;
+use crate::messages::own_query;
+
+/// Given to Hickory, which must have one, as the address of a server that is
+/// looked up by name. It is the discard prefix's (RFC 6666), so no server has
+/// it.
+pub(super) const LOOKED_UP_ADDRESS: IpAddr = IpAddr::V6(Ipv6Addr::new(0x100, 0, 0, 0, 0, 0, 0, 0));
+
+/// How long an address may take to connect before the next one is tried as
+/// well: the Connection Attempt Delay of RFC 8305 §5.
+const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// The addresses a name was last found at.
+#[derive(Clone)]
+struct Known {
+    addresses: Vec<IpAddr>,
+    expires: Instant,
+}
+
+/// What lookups have found, by lowercase hostname. Kept for the process: a
+/// network that blocks the default provider must not take away an address that
+/// still works, and [`known_addresses`] is asked from outside the pools.
+static KNOWN: Mutex<BTreeMap<String, Known>> = Mutex::new(BTreeMap::new());
+
+/// The addresses `host` was last found at, expired or not.
+pub(super) fn known_addresses(host: &str) -> Vec<IpAddr> {
+    KNOWN
+        .lock()
+        .get(host)
+        .map(|known| known.addresses.clone())
+        .unwrap_or_default()
+}
+
+pub(in crate::upstream) fn remember(host: &str, addresses: Vec<IpAddr>, ttl: Duration) {
+    let expires = Instant::now() + ttl;
+    KNOWN
+        .lock()
+        .insert(host.to_owned(), Known { addresses, expires });
+}
+
+/// Opens connections to upstreams configured by hostname.
+pub(super) struct NamedServers {
+    /// Where the names are looked up.
+    lookups: UpstreamDns,
+    runtime: UpstreamRuntime,
+    context: Arc<PoolContext>,
+}
+
+impl NamedServers {
+    pub(super) fn new(lookups: UpstreamDns, context: Arc<PoolContext>) -> Self {
+        Self {
+            lookups,
+            runtime: UpstreamRuntime::new(),
+            context,
+        }
+    }
+
+    /// Connects to the server `config` names for its TLS handshake.
+    pub(super) async fn connect(
+        &self,
+        config: &ConnectionConfig,
+    ) -> Result<DnsExchange<UpstreamRuntime>, NetError> {
+        match &config.protocol {
+            ProtocolConfig::Tls { server_name }
+            | ProtocolConfig::Https { server_name, .. }
+            | ProtocolConfig::Quic { server_name }
+            | ProtocolConfig::H3 { server_name, .. } => self.connect_to(server_name, config).await,
+            ProtocolConfig::Udp | ProtocolConfig::Tcp => {
+                Err("a plain DNS upstream has no name to look up".into())
+            }
+        }
+    }
+
+    async fn connect_to(
+        &self,
+        host: &str,
+        config: &ConnectionConfig,
+    ) -> Result<DnsExchange<UpstreamRuntime>, NetError> {
+        let known = KNOWN.lock().get(host).cloned();
+        let (addresses, failure) = match known {
+            Some(known) if Instant::now() < known.expires => {
+                match self.open_first(&known.addresses, config).await {
+                    Ok(connection) => return Ok(connection),
+                    // The server may have moved.
+                    Err(error) => (known.addresses, Some(error)),
+                }
+            }
+            Some(known) => (known.addresses, None),
+            None => (Vec::new(), None),
+        };
+        let found = match self.look_up(host).await {
+            Ok(found) => found,
+            Err(error) if addresses.is_empty() => return Err(error),
+            Err(error) => {
+                debug!(host, %error, "using the last known address of the dns upstream");
+                addresses.clone()
+            }
+        };
+        match failure {
+            Some(error) if found == addresses => Err(error),
+            _ => self.open_first(&found, config).await,
+        }
+    }
+
+    /// Asks for `host`'s addresses and remembers them.
+    async fn look_up(&self, host: &str) -> Result<Vec<IpAddr>, NetError> {
+        let (ipv4, ipv6) = tokio::join!(
+            self.addresses(host, RecordType::A),
+            self.addresses(host, RecordType::AAAA),
+        );
+        let (mut addresses, mut ttl) = (Vec::new(), u32::MAX);
+        let mut failure = None;
+        for answer in [ipv4, ipv6] {
+            match answer {
+                Ok((found, found_ttl)) if !found.is_empty() => {
+                    addresses.extend(found);
+                    ttl = ttl.min(found_ttl);
+                }
+                Ok(_) => {}
+                Err(error) => failure = Some(error),
+            }
+        }
+        if addresses.is_empty() {
+            let error = failure.unwrap_or_else(|| NetError::from(format!("{host} has no address")));
+            warn!(host, %error, "could not look up the address of the dns upstream");
+            return Err(error);
+        }
+        debug!(host, ?addresses, ttl, "looked up the dns upstream");
+        remember(host, addresses.clone(), Duration::from_secs(ttl.into()));
+        Ok(addresses)
+    }
+
+    /// The addresses of one type `host` has, and how long they may be kept.
+    async fn addresses(
+        &self,
+        host: &str,
+        record_type: RecordType,
+    ) -> Result<(Vec<IpAddr>, u32), NetError> {
+        let query = own_query(host, record_type)
+            .ok_or_else(|| NetError::from(format!("{host} is not a hostname")))?;
+        let answer = self
+            .lookups
+            .exchange(&query, None)
+            .await
+            .map_err(|error| NetError::from(format!("looking up {host}: {error}")))?;
+        let answers = &answer.message.answers;
+        let addresses = answers
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::A(address) => Some(IpAddr::V4(address.0)),
+                RData::AAAA(address) => Some(IpAddr::V6(address.0)),
+                _ => None,
+            })
+            .collect();
+        // An alias on the way expires as the address does.
+        let ttl = answers.iter().map(|record| record.ttl).min().unwrap_or(0);
+        Ok((addresses, ttl))
+    }
+
+    /// Connects to the first of `addresses` that answers. Each next one is
+    /// tried when the one before fails, or has not answered within
+    /// [`CONNECTION_ATTEMPT_DELAY`] (RFC 8305 §5).
+    async fn open_first(
+        &self,
+        addresses: &[IpAddr],
+        config: &ConnectionConfig,
+    ) -> Result<DnsExchange<UpstreamRuntime>, NetError> {
+        let mut waiting =
+            in_dial_order(addresses, |ip| has_route(SocketAddr::new(ip, config.port))).into_iter();
+        let mut opening = FuturesUnordered::new();
+        let mut failure = NetError::NoConnections;
+        loop {
+            if let Some(ip) = waiting.next() {
+                match self.runtime.new_connection(ip, config, &self.context) {
+                    Ok(connection) => opening.push(connection),
+                    Err(error) => {
+                        failure = error;
+                        continue;
+                    }
+                }
+            } else if opening.is_empty() {
+                return Err(failure);
+            }
+            let head_start = if waiting.len() == 0 {
+                Duration::MAX
+            } else {
+                CONNECTION_ATTEMPT_DELAY
+            };
+            match tokio::time::timeout(head_start, opening.next()).await {
+                Ok(Some(Ok(connection))) => return Ok(connection),
+                Ok(Some(Err(error))) => failure = error,
+                Ok(None) | Err(_) => {}
+            }
+        }
+    }
+}
+
+/// `addresses` in the order to try them: the families alternate, so a broken
+/// one costs a single delay (RFC 8305 §4). IPv4 goes first, as it does for the
+/// built-in providers. Addresses `has_route` finds no route to are left out,
+/// unless that is all of them.
+fn in_dial_order(addresses: &[IpAddr], has_route: impl Fn(IpAddr) -> bool) -> Vec<IpAddr> {
+    let mut routed: Vec<IpAddr> = addresses
+        .iter()
+        .copied()
+        .filter(|&ip| has_route(ip))
+        .collect();
+    if routed.is_empty() {
+        routed = addresses.to_vec();
+    }
+    let (ipv4, ipv6): (Vec<IpAddr>, Vec<IpAddr>) = routed.iter().partition(|ip| ip.is_ipv4());
+    (0..ipv4.len().max(ipv6.len()))
+        .flat_map(|index| [ipv4.get(index), ipv6.get(index)])
+        .flatten()
+        .copied()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use hickory_proto::op::Message;
+    use hickory_resolver::TlsConfig;
+    use tokio::net::TcpListener;
+
+    use super::super::{build_upstream_dns, resolver_opts_from_tuning};
+    use super::*;
+    use crate::settings::DnsProtocol;
+    use crate::test_support::{a_record, serve_udp, udp_socket};
+
+    const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    /// Nothing listens here on the port the tests use.
+    const DEAD: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
+
+    /// Named servers whose lookups find [`LOOPBACK`], or nothing at all, and
+    /// how many queries that took.
+    async fn named(found: bool) -> (NamedServers, Arc<AtomicUsize>) {
+        let (socket, addr) = udp_socket().await;
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        serve_udp(socket, move |socket, peer, wire| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let query = Message::from_vec(&wire).expect("a query");
+                let question = &query.queries[0];
+                let mut answer = Message::response(query.id, query.op_code);
+                answer.queries.clone_from(&query.queries);
+                if found && question.query_type() == RecordType::A {
+                    let name = question.name().to_ascii();
+                    answer.add_answer(a_record(&name, 60, Ipv4Addr::LOCALHOST));
+                }
+                let wire = answer.to_vec().expect("encode");
+                let _ = socket.send_to(&wire, peer).await;
+            }
+        });
+        let lookups = build_upstream_dns(DnsProtocol::Udp, &[addr.to_string()]).expect("lookups");
+        let context = PoolContext::new(
+            resolver_opts_from_tuning(),
+            TlsConfig::new().expect("a TLS configuration"),
+        );
+        (NamedServers::new(lookups, Arc::new(context)), asked)
+    }
+
+    /// A server to connect to, and how: plain TCP, which needs no certificate.
+    async fn server() -> (TcpListener, ConnectionConfig) {
+        let listener = TcpListener::bind((LOOPBACK, 0)).await.expect("bind");
+        let mut config = ConnectionConfig::tcp();
+        config.port = listener.local_addr().expect("address").port();
+        (listener, config)
+    }
+
+    #[tokio::test]
+    async fn a_name_is_looked_up_once_while_its_address_is_fresh() {
+        let (named, asked) = named(true).await;
+        let (listener, config) = server().await;
+        for _ in 0..2 {
+            let (connected, accepted) = tokio::join!(
+                named.connect_to("fresh.resolver.example", &config),
+                listener.accept()
+            );
+            let _connection = connected.expect("connected");
+            accepted.expect("accepted");
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "one A and one AAAA query");
+        assert_eq!(known_addresses("fresh.resolver.example"), [LOOPBACK]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_moved_is_looked_up_again() {
+        let (named, asked) = named(true).await;
+        let (_listener, config) = server().await;
+        let host = "moved.resolver.example";
+        remember(host, vec![DEAD], Duration::from_secs(60));
+
+        let _connection = named.connect_to(host, &config).await.expect("connected");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(known_addresses(host), [LOOPBACK]);
+    }
+
+    /// A network can block the default provider and not the user's own.
+    #[tokio::test]
+    async fn an_expired_address_is_used_when_the_lookup_fails() {
+        let (named, asked) = named(false).await;
+        let (_listener, config) = server().await;
+        let host = "expired.resolver.example";
+        remember(host, vec![LOOPBACK], Duration::ZERO);
+
+        let _connection = named.connect_to(host, &config).await.expect("connected");
+        assert!(asked.load(Ordering::SeqCst) > 0, "it was looked up first");
+    }
+
+    #[tokio::test]
+    async fn a_name_without_an_address_cannot_be_connected_to() {
+        let (named, _) = named(false).await;
+        let (_listener, config) = server().await;
+        let error = named
+            .connect_to("missing.resolver.example", &config)
+            .await
+            .err()
+            .expect("nothing to connect to");
+        assert!(error.to_string().contains("has no address"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn the_next_address_is_tried_when_one_fails() {
+        let (named, _) = named(false).await;
+        let (_listener, config) = server().await;
+        let _connection = named
+            .open_first(&[DEAD, LOOPBACK], &config)
+            .await
+            .expect("connected to the one that works");
+    }
+
+    #[test]
+    fn families_alternate_and_unrouted_addresses_are_left_out() {
+        let ip = |text: &str| text.parse::<IpAddr>().expect("address");
+        let all = [
+            ip("2001:db8::1"),
+            ip("2001:db8::2"),
+            ip("192.0.2.1"),
+            ip("192.0.2.2"),
+        ];
+        assert_eq!(
+            in_dial_order(&all, |_| true),
+            [all[2], all[0], all[3], all[1]]
+        );
+        assert_eq!(in_dial_order(&all, |ip| ip.is_ipv6()), [all[0], all[1]]);
+        assert_eq!(
+            in_dial_order(&all, |_| false),
+            [all[2], all[0], all[3], all[1]],
+            "offline, there is nothing to choose by"
+        );
+    }
+}

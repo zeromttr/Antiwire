@@ -10,7 +10,9 @@
 //!
 //! The dialled addresses come from the same endpoint parsing the resolver
 //! starts with, and the blocked addresses from the resolver services in
-//! `providers`, so neither can drift from what the resolver uses.
+//! `providers`, so neither can drift from what the resolver uses. The address
+//! of a custom upstream given by hostname is known only once the resolver has
+//! looked it up, so the targets can change while the settings do not.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -59,7 +61,8 @@ pub fn doh_block_targets(in_use: &[&DaemonSetting]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::providers::bootstrap_ipv4_for_host;
+    use super::super::providers::service_for_host;
+    use super::super::resolver::remember;
     use super::super::upstream_host;
     use super::*;
     use crate::dns_name::is_at_or_below;
@@ -142,14 +145,10 @@ mod tests {
                 let targets = doh_block_targets(&[&setting]);
                 for url in upstreams_for_settings(&setting).1 {
                     let host = upstream_host(&url).expect("upstream host");
-                    let mut reached: Vec<String> =
-                        bootstrap_ipv4_for_host(&host).unwrap_or_default();
-                    if host.parse::<IpAddr>().is_ok() {
-                        reached.push(host.clone());
-                    }
-                    for ip in reached {
+                    let service = service_for_host(&host).expect("a built-in service");
+                    for ip in service.addresses() {
                         assert!(
-                            !blocks(&targets, &ip),
+                            !blocks(&targets, ip),
                             "{protocol}/{provider} upstream {url} reaches blocked {ip}"
                         );
                     }
@@ -193,6 +192,24 @@ mod tests {
         let targets =
             doh_block_targets(&[&settings("doh", "custom", "https://dns.example.test/q")]);
         assert_eq!(targets.len(), resolver_addresses().len());
+    }
+
+    /// A hostname of the user's own can lead to a built-in provider's server,
+    /// as `one.one.one.one` does.
+    #[test]
+    fn a_custom_hostname_spares_the_addresses_it_was_found_at() {
+        let host = "alias.doh-block.example";
+        let setting = settings("doh", "custom", &format!("https://{host}/dns-query"));
+        assert!(blocks(&doh_block_targets(&[&setting]), "1.1.1.1"));
+
+        let found = vec!["1.1.1.1".parse().expect("address")];
+        remember(host, found, std::time::Duration::from_secs(60));
+        let targets = doh_block_targets(&[&setting]);
+        assert!(!blocks(&targets, "1.1.1.1"));
+        assert!(
+            blocks(&targets, "1.0.0.1"),
+            "only what is dialled is spared"
+        );
     }
 
     #[test]
