@@ -2,7 +2,7 @@
 
 use std::os::windows::ffi::OsStrExt as _;
 
-use firew_core::{Action, Error, ErrorKind, Rule};
+use firew_core::{Action, Error, ErrorKind, Exemption, Rule};
 
 /// Longest application path, in UTF-16 units, the native APIs accept.
 const MAX_APPLICATION_PATH_UNITS: usize = 32_767;
@@ -29,6 +29,19 @@ pub(crate) fn validate_application_path(backend: &str, rule: &Rule) -> Result<()
         .with_logical_key(rule.logical_key()));
     }
     Ok(())
+}
+
+/// Rejects an exemption that is not a Windows account.
+///
+/// `display` and `platform` are as for [`refuse_reject`].
+pub(crate) fn refuse_foreign_exemption(
+    display: &str,
+    platform: &str,
+    rule: &Rule,
+) -> Result<(), Error> {
+    firew_sys::reject_exemptions_other_than(display, platform, rule, |exemption| {
+        matches!(exemption, Exemption::WindowsAccount(_))
+    })
 }
 
 /// Rejects `Action::Reject`: neither Windows API can answer with a reset or an

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use firew_core::{Action, Direction, ErrorKind, PortRange, Protocol, Rule, RuleKey};
+use firew_core::{Action, Direction, ErrorKind, Exemption, PortRange, Protocol, Rule, RuleKey};
 use firew_sys::ManagedNamespace;
 use ipnet::IpNet;
 
@@ -230,6 +230,25 @@ fn restrictions_after_the_endpoints_are_not_dropped() {
             !reads_back(&listed, &rule),
             "`{restriction}` narrows the rule: {listed}"
         );
+    }
+}
+
+#[test]
+fn an_exempt_user_is_left_alone_and_reads_back() {
+    let rule = https_pass_rule()
+        .to_builder()
+        .exempt(Exemption::UnixUser(0))
+        .build()
+        .expect("rule");
+    let text = full_anchor_for(&rule);
+    assert!(text.contains(" port = 443 user != 0 label"), "{text}");
+    assert!(reads_back(&text, &rule), "{text}");
+    // `pfctl` lists the user before the state options of a `pass` rule.
+    let listed = text.replace(" label", " flags S/SA keep state label");
+    assert!(reads_back(&listed, &rule), "{listed}");
+    for edited in [" user = 0", " user != 501", " user != 0 user != 501", ""] {
+        let edited = text.replace(" user != 0", edited);
+        assert!(!reads_back(&edited, &rule), "{edited}");
     }
 }
 

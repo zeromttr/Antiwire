@@ -4,8 +4,8 @@
 use std::net::IpAddr;
 
 use firew_core::{
-    Action, BulkOperation, BulkOutcome, BulkRequest, Direction, ExecutionAtomicity, Rule,
-    TransactionMode,
+    Action, BulkOperation, BulkOutcome, BulkRequest, Direction, ExecutionAtomicity, Exemption,
+    PortRange, Protocol, Rule, TransactionMode,
 };
 use firew_rs::{Firewall, RuleFilter};
 use ipnet::IpNet;
@@ -82,5 +82,33 @@ fn live_pf_transaction_commit() {
         .0;
     assert_eq!(fw.get_rule(&id).expect("get"), rule);
     fw.remove_rule(&id).expect("remove");
+    fw.close().expect("close");
+}
+
+/// The test runs as root, so a rule that exempts root lets it send, and one
+/// that exempts another user does not.
+#[test]
+#[ignore = "requires root; native PF ioctl access"]
+fn live_pf_block_spares_only_the_exempt_user() {
+    let mut fw = test_firewall();
+    let host = "203.0.113.94";
+    let rule = |user: u32| {
+        Rule::builder("pf-exempt", Action::Block, Direction::Outbound)
+            .remote_address(host_net(host))
+            .protocol(Protocol::Udp)
+            .remote_port(PortRange::single(443).expect("port"))
+            .exempt(Exemption::UnixUser(user))
+            .build()
+            .expect("rule")
+    };
+    let id = fw.add_rule(rule(0)).expect("add");
+    for (user, sent) in [(0, true), (501, false)] {
+        let wanted = rule(user);
+        fw.update_rule(&id, wanted.clone()).expect("update");
+        assert_eq!(fw.get_rule(&id).expect("read back"), wanted);
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
+        let result = socket.send_to(b"x", (host, 443));
+        assert_eq!(result.is_ok(), sent, "exempt user {user}: {result:?}");
+    }
     fw.close().expect("close");
 }

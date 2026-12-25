@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use firew_core::{
     Action, BulkOperation, BulkOutcome, BulkRead, BulkRequest, Direction, ExecutionAtomicity,
-    PortRange, Protocol, Rule, RuleKey, TransactionMode,
+    Exemption, PortRange, Protocol, Rule, RuleKey, TransactionMode,
 };
 use firew_rs::{Firewall, HealthMonitorConfig, ReconcileStatus, RuleFilter, RuleId};
 use firew_sys::BackendPreference;
@@ -649,4 +649,113 @@ fn live_wfp_filters_of_every_shape_read_back_as_their_rules() {
         report.items
     );
     fw.close().expect("close wfp");
+}
+
+/// Whether the firewall refuses this process a connection to `host`, an
+/// address nothing answers at. Without a rule the attempt times out instead.
+fn connection_is_refused(host: &str) -> bool {
+    let address = std::net::SocketAddr::new(host.parse().expect("ip"), 443);
+    let error = std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1))
+        .expect_err("nothing listens on a documentation address");
+    println!("{host}: {error}");
+    error.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// The exempt account is the one running this test, and then another one, so
+/// both sides of the exemption show in what this process may connect to.
+fn live_block_spares_only_the_exempt_account(backend: BackendPreference, host: &str) {
+    let mut fw = Firewall::builder()
+        .name_prefix(TEST_PREFIX)
+        .application_name("exempt_test")
+        .memory_mode(true)
+        .prefer_backend(backend)
+        .build()
+        .expect("open");
+    let rule = |exempt: Option<&str>| {
+        let block = Rule::builder("exempt-account", Action::Block, Direction::Outbound)
+            .protocol(Protocol::Tcp)
+            .remote_address(host_net(host))
+            .remote_port(PortRange::single(443).expect("port"));
+        match exempt {
+            Some(sid) => block.exempt(Exemption::WindowsAccount(sid.to_owned())),
+            None => block,
+        }
+        .build()
+        .expect("rule")
+    };
+    let this_account = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value");
+    let local_service = "S-1-5-19";
+    assert_ne!(this_account, local_service);
+    assert!(!connection_is_refused(host), "refused without a rule");
+
+    let id = fw.add_rule(rule(Some(&this_account))).expect("add");
+    // The last rule has no exemption, so the update has to clear the one before.
+    for (exempt, refused) in [
+        (Some(this_account.as_str()), false),
+        (Some(local_service), true),
+        (Some(this_account.as_str()), false),
+        (None, true),
+    ] {
+        let wanted = rule(exempt);
+        fw.update_rule(&id, wanted.clone()).expect("update");
+        assert_eq!(fw.get_rule(&id).expect("read back"), wanted);
+        assert_eq!(connection_is_refused(host), refused, "exempt: {exempt:?}");
+        let report = fw
+            .reconcile(std::slice::from_ref(&wanted))
+            .expect("reconcile");
+        assert!(
+            matches!(report.items[0].status, ReconcileStatus::Unchanged),
+            "{:?}",
+            report.items
+        );
+    }
+    assert!(
+        fw.take_drift().expect("drift").is_empty(),
+        "no row this test wrote may read as drift"
+    );
+    fw.close().expect("close");
+}
+
+#[test]
+#[ignore = "requires Administrator; native INetFw access"]
+fn live_inetfw_block_spares_only_the_exempt_account() {
+    live_block_spares_only_the_exempt_account(BackendPreference::InetFw, "203.0.113.94");
+}
+
+#[test]
+#[ignore = "requires Administrator; WFP engine access"]
+fn live_wfp_block_spares_only_the_exempt_account() {
+    live_block_spares_only_the_exempt_account(BackendPreference::Wfp, "203.0.113.95");
+}
+
+#[test]
+#[ignore = "requires Administrator; native INetFw access"]
+fn live_inetfw_account_restriction_is_not_reported_unchanged() {
+    let mut fw = test_firewall();
+    let key = "account-drift";
+    let rule = Rule::builder(key, Action::Block, Direction::Outbound)
+        .remote_address(host_net("203.0.113.96"))
+        .build()
+        .expect("rule");
+    fw.add_rule(rule.clone()).expect("add");
+
+    powershell(&format!(
+        "{} | Set-NetFirewallRule -LocalUser 'D:(A;;CC;;;S-1-5-19)'",
+        native_rows(key)
+    ));
+
+    let report = fw
+        .reconcile(std::slice::from_ref(&rule))
+        .expect("reconcile");
+    assert!(!report.has_errors(), "{:?}", report.items);
+    assert!(
+        !matches!(report.items[0].status, ReconcileStatus::Unchanged),
+        "a rule restricted to one account does not block the others"
+    );
+    let accounts = powershell(&format!(
+        "({} | Get-NetFirewallSecurityFilter).LocalUser",
+        native_rows(key)
+    ));
+    assert_eq!(accounts, "Any", "reconcile must restore every account");
+    fw.close().expect("close");
 }

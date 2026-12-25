@@ -250,7 +250,7 @@ impl WfpEngine {
         ));
 
         let mut storage = ConditionStorage::default();
-        let conditions = storage.build_for_rule(rule, slot.remote, app_id);
+        let conditions = storage.build_for_rule(rule, slot.remote, app_id)?;
 
         let action_type = map_filter_action(rule.action());
         let mut provider_key = self.provider_key;
@@ -308,15 +308,23 @@ impl Drop for WfpEngine {
 /// What the selected filter slot must enforce.
 ///
 /// `app_id` is the application's id, used when the rule names one.
-fn expected_filter_shape(rule: &Rule, slot: &FilterSlot<'_>, app_id: Vec<u8>) -> FilterShape {
+///
+/// # Errors
+///
+/// As for [`rule_conditions`].
+fn expected_filter_shape(
+    rule: &Rule,
+    slot: &FilterSlot<'_>,
+    app_id: Vec<u8>,
+) -> Result<FilterShape, Error> {
     let app_id = rule.application_path().map(|_| app_id);
-    FilterShape::new(
+    Ok(FilterShape::new(
         slot.layer(),
         map_filter_action(rule.action()),
-        rule_conditions(rule, slot.remote)
+        rule_conditions(rule, slot.remote)?
             .chain(app_id.map(ListedCondition::AppId))
             .collect(),
-    )
+    ))
 }
 
 fn encode_rule_payload(rule: &Rule) -> Result<String, Error> {

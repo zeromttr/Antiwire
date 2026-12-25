@@ -13,6 +13,8 @@ rejected before native mutation with a structured capability error.
 - Rules may expand to at most 256 native rows.
 - Optional labels are display-only metadata and do not affect equality or
   reconciliation.
+- An outbound rule can exempt one local sender with `RuleBuilder::exempt`: the rule leaves
+  that sender's traffic alone. `Exemption` has a variant for each native firewall.
 - DNS names are normalized lowercase ASCII hostnames. Domain-backed rules require
   memory mode because persistent DNS intent needs a separate long-running agent.
 
@@ -24,11 +26,11 @@ The current 1.0 backend capability boundary is intentionally conservative:
 
 | Backend | Exact portable coverage | Preflight exclusions |
 |---|---|---|
-| nftables | local/remote addresses and ports, alternatives, both directions, numeric protocols, allow/drop/reject | application path, package SID |
-| iptables | IPv4 local/remote addresses and ports, alternatives, both directions, numeric protocols, allow/drop/reject | IPv6, zero-prefix ipset entries, application path, package SID |
-| INetFw | local/remote alternatives, both directions, numeric protocols, application path, package SID | reject |
-| WFP | remote addresses, one remote port or port range, both directions, numeric protocols, application path | local endpoints, multiple remote ports, package SID, reject |
-| PF | local/remote addresses and ports, alternatives, both directions, allow/drop/return-style reject | application path, package SID, custom protocol numbers |
+| nftables | local/remote addresses and ports, alternatives, both directions, numeric protocols, allow/drop/reject, an exempt socket mark | application path, package SID, other exemptions |
+| iptables | IPv4 local/remote addresses and ports, alternatives, both directions, numeric protocols, allow/drop/reject, an exempt socket mark | IPv6, zero-prefix ipset entries, application path, package SID, other exemptions |
+| INetFw | local/remote alternatives, both directions, numeric protocols, application path, package SID, an exempt Windows account | reject, other exemptions |
+| WFP | remote addresses, one remote port or port range, both directions, numeric protocols, application path, an exempt Windows account | local endpoints, multiple remote ports, package SID, reject, other exemptions |
+| PF | local/remote addresses and ports, alternatives, both directions, allow/drop/return-style reject, an exempt user for TCP and UDP | application path, package SID, custom protocol numbers, other exemptions |
 
 A caller can ask before it builds a rule: `Firewall::supports_ipv6()` is false on the
 iptables backend, and `APPLICATION_MATCHERS_SUPPORTED` is true only on Windows, where the

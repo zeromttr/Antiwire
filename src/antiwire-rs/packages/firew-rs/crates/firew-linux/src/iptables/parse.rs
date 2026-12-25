@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 
-use firew_core::{Action, Direction, Error, ErrorKind, PortRange, Protocol, RuleKey};
+use firew_core::{Action, Direction, Error, ErrorKind, Exemption, PortRange, Protocol, RuleKey};
 use firew_sys::{ManagedMarker, ManagedNamespace};
 
 use super::{BrokenIptablesRecord, IptablesRecord};
@@ -27,6 +27,7 @@ pub(super) struct ParsedRow {
     pub(super) local_address: Option<ipnet::IpNet>,
     pub(super) remote_port: Option<PortRange>,
     pub(super) local_port: Option<PortRange>,
+    pub(super) exemption: Option<Exemption>,
     pub(super) remote_set: Option<String>,
 }
 
@@ -38,6 +39,7 @@ struct ParsedMatchers {
     destination_address: Option<ipnet::IpNet>,
     source_port: Option<PortRange>,
     destination_port: Option<PortRange>,
+    exemption: Option<Exemption>,
     action: Option<Action>,
     remote_set: Option<String>,
     /// The `src` or `dst` flag after the set name: which packet address the
@@ -61,6 +63,7 @@ fn parse_spec_tokens(tokens: &[&str], key: &RuleKey) -> Result<ParsedMatchers, E
     let mut destination_address = None;
     let mut source_port = None;
     let mut destination_port = None;
+    let mut exemption = None;
     let mut action = None;
     let mut remote_set = None;
     let mut remote_set_selector = None;
@@ -75,7 +78,10 @@ fn parse_spec_tokens(tokens: &[&str], key: &RuleKey) -> Result<ParsedMatchers, E
             "--sport" => source_port = Some(parse_native_port(value, key)?),
             "--dport" => destination_port = Some(parse_native_port(value, key)?),
             "-j" => action = Some(parse_action(value, key)?),
-            "-m" if matches!(value, Some("comment" | "tcp" | "udp" | "set" | "icmp")) => {}
+            "-m" if matches!(
+                value,
+                Some("comment" | "tcp" | "udp" | "set" | "icmp" | "mark")
+            ) => {}
             "--match-set" => {
                 remote_set = Some(
                     value
@@ -89,6 +95,12 @@ fn parse_spec_tokens(tokens: &[&str], key: &RuleKey) -> Result<ParsedMatchers, E
                         .to_owned(),
                 );
                 remote_set_selector = tokens.get(index + 2).map(|flag| (*flag).to_owned());
+                step = 3;
+            }
+            // A mark a managed row names is always one it leaves alone. Without
+            // the `!`, or a second time, the row matches something else.
+            "!" if value == Some("--mark") && exemption.is_none() => {
+                exemption = Some(parse_mark(tokens.get(index + 2).copied(), key)?);
                 step = 3;
             }
             "--comment" => {}
@@ -110,6 +122,7 @@ fn parse_spec_tokens(tokens: &[&str], key: &RuleKey) -> Result<ParsedMatchers, E
         destination_address,
         source_port,
         destination_port,
+        exemption,
         action,
         remote_set,
         remote_set_selector,
@@ -158,6 +171,7 @@ pub(super) fn parse_native_row(
         destination_address,
         source_port,
         destination_port,
+        exemption,
         action,
         remote_set,
         remote_set_selector,
@@ -218,6 +232,7 @@ pub(super) fn parse_native_row(
         local_address,
         remote_port,
         local_port,
+        exemption,
         remote_set,
     })
 }
@@ -230,6 +245,15 @@ pub(super) fn parse_address(value: Option<&str>, key: &RuleKey) -> Result<ipnet:
     raw.parse::<IpAddr>()
         .map(ipnet::IpNet::from)
         .map_err(|source| native_parse_error(key, "address", source))
+}
+
+/// Parses the mark as `iptables -S` lists it: hexadecimal, and followed by a
+/// mask only when it does not compare the whole mark, which no managed row does.
+fn parse_mark(value: Option<&str>, key: &RuleKey) -> Result<Exemption, Error> {
+    let raw = value.unwrap_or_default();
+    u32::from_str_radix(raw.strip_prefix("0x").unwrap_or_default(), 16)
+        .map(Exemption::SocketMark)
+        .map_err(|source| native_parse_error(key, "mark", source))
 }
 
 fn parse_native_port(value: Option<&str>, key: &RuleKey) -> Result<PortRange, Error> {

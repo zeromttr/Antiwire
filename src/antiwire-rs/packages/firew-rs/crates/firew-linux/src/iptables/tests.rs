@@ -1,4 +1,4 @@
-use firew_core::{Action, Direction, PortRange};
+use firew_core::{Action, Direction, Exemption, PortRange};
 
 use super::parse::parse_address;
 use super::*;
@@ -221,6 +221,47 @@ fn set_rule_rows_expand_local_addresses_and_all_ports_and_round_trip() {
         .get(rule.logical_key())
         .expect("recovered rule");
     assert_eq!(recovered.rule, rule);
+}
+
+#[test]
+fn an_exempt_mark_is_left_alone_and_reads_back() {
+    let backend = test_backend();
+    let rule = Rule::builder("exempt", Action::Block, Direction::Outbound)
+        .protocol(Protocol::Tcp)
+        .remote_address("203.0.113.5/32".parse().expect("net"))
+        .remote_port(PortRange::single(443).expect("port"))
+        .exempt(Exemption::SocketMark(0x2035))
+        .build()
+        .expect("rule");
+    let (chain, spec) = backend
+        .build_rule_rows(&rule, None)
+        .expect("rows")
+        .remove(0);
+    assert!(spec.contains(" -m mark ! --mark 0x2035 "), "{spec}");
+
+    let listed = |spec: &str| {
+        let mock = MockIptables::new_with_parents();
+        IptablesBackend::ensure_chain_with(&mock, &backend.in_chain, "INPUT").expect("in");
+        IptablesBackend::ensure_chain_with(&mock, &backend.out_chain, "OUTPUT").expect("out");
+        mock.append("filter", &chain, spec).expect("append");
+        let mut listed = backend
+            .enumerate_with(&mock, |_| Ok(None))
+            .expect("enumerate");
+        listed
+            .rules
+            .remove(rule.logical_key())
+            .map(|record| record.rule)
+    };
+    assert_eq!(listed(&spec), Some(rule.clone()));
+    for edited in [
+        "-m mark --mark 0x2035",
+        "-m mark ! --mark 0x2035/0xff",
+        "-m mark ! --mark 0x2035 ! --mark 0x1",
+        "",
+    ] {
+        let edited = spec.replace("-m mark ! --mark 0x2035", edited);
+        assert_ne!(listed(&edited), Some(rule.clone()), "{edited}");
+    }
 }
 
 #[test]

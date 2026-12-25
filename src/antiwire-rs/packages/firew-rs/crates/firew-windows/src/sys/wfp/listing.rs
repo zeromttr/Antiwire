@@ -271,7 +271,9 @@ fn shape_matches(
     // An id that cannot be computed now, such as for an application removed
     // since, cannot be compared byte for byte; only its presence is checked.
     let id_unknown = rule.application_path().is_some() && known_id.is_none();
-    let expected = expected_filter_shape(rule, slot, known_id.unwrap_or_default());
+    let Ok(expected) = expected_filter_shape(rule, slot, known_id.unwrap_or_default()) else {
+        return false;
+    };
     if id_unknown {
         expected.without_app_id_bytes() == shape.without_app_id_bytes()
     } else {

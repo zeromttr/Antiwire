@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use firew_core::{Action, Direction, Error, Protocol, Rule};
+use firew_core::{Action, Direction, Error, Exemption, Protocol, Rule};
 use firew_sys::{rule_rows, PartMarkers, RuleRow};
 
 use super::IptablesBackend;
@@ -62,6 +62,12 @@ impl IptablesBackend {
                     write!(spec, ":{}", port.end()).expect("writing to a String cannot fail");
                 }
             }
+        }
+
+        if let Some(Exemption::SocketMark(mark)) = rule.exemption() {
+            push_separator(&mut spec);
+            // In the form `iptables -S` lists it back.
+            write!(spec, "-m mark ! --mark {mark:#x}").expect("writing to a String cannot fail");
         }
 
         push_separator(&mut spec);

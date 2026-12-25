@@ -550,8 +550,7 @@ impl Backend for NftablesBackend {
 
     fn validate_rule(&self, rule: &Rule) -> Result<(), Error> {
         firew_sys::validate_native_rule(self, "nftables", rule)?;
-        firew_sys::reject_application_matchers("nftables", "nftables", rule)?;
-        Ok(())
+        crate::reject_unsupported_matchers("nftables", rule)
     }
 
     fn add_rule(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error> {

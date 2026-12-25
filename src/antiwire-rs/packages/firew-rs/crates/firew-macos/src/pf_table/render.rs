@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use firew_core::{
-    Action, AddressSetMode, Direction, Error, ErrorKind, PortRange, Protocol, Rule, RuleKey,
+    Action, AddressSetMode, Direction, Error, ErrorKind, Exemption, PortRange, Protocol, Rule,
+    RuleKey,
 };
 use firew_sys::{rule_rows, ManagedNamespace, PartMarkers, RuleRow};
 use ipnet::IpNet;
@@ -204,6 +205,9 @@ fn write_rule(line: &mut String, rule: &Rule, row: RuleRow<'_>, table: Option<&s
     write!(line, " to {to_target}").expect("writing to a String cannot fail");
     if let Some(port) = to_port {
         write_port_clause(line, *port);
+    }
+    if let Some(Exemption::UnixUser(user)) = rule.exemption() {
+        write!(line, " user != {user}").expect("writing to a String cannot fail");
     }
     writeln!(line, " label \"{marker}\"").expect("writing to a String cannot fail");
 }

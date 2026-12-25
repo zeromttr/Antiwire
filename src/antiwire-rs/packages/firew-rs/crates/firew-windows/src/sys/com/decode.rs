@@ -11,6 +11,7 @@ use windows::Win32::NetworkManagement::WindowsFirewall::{
 };
 
 use super::{com_enumeration_error, description_has_set_token, needs_set_mode};
+use crate::accounts::listed_exemption;
 
 pub(super) fn decode_rule(
     native: &INetFwRule,
@@ -60,6 +61,13 @@ pub(super) fn decode_rule(
         let package = property!(rule3, LocalAppPackageId)?.to_string();
         if !package.is_empty() {
             builder = builder.package_sid(package);
+        }
+        let accounts = property!(rule3, LocalUserAuthorizedList)?.to_string();
+        if !accounts.is_empty() {
+            let Some(exemption) = listed_exemption(&accounts) else {
+                return corrupt(key, "INetFw rule has an external account restriction");
+            };
+            builder = builder.exempt(exemption);
         }
     }
     builder.build().map_err(|error| {

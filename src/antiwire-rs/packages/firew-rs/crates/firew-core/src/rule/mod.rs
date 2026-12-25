@@ -10,6 +10,7 @@ use crate::action::Action;
 use crate::direction::Direction;
 use crate::domain::normalize_domain;
 use crate::error::Error;
+use crate::exemption::Exemption;
 use crate::port_range::PortRange;
 use crate::protocol::Protocol;
 use crate::rule_key::RuleKey;
@@ -22,7 +23,7 @@ pub const MAX_NATIVE_EXPANSION: usize = 256;
 pub const MAX_ADDRESS_SET_ENTRIES: usize = 65_536;
 /// Maximum number of bytes in a non-semantic human-readable label.
 pub const MAX_RULE_LABEL_LEN: usize = 128;
-const MAX_PACKAGE_SID_LEN: usize = 256;
+const MAX_SID_LEN: usize = 256;
 
 mod builder;
 #[cfg(test)]
@@ -83,6 +84,9 @@ struct RuleInner<K = RuleKey> {
     // Payloads predating native sets use Cartesian expansion.
     #[serde(default)]
     address_set_mode: AddressSetMode,
+    // Left out when unset, so a rule without one keeps the payload it always had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exemption: Option<Exemption>,
 }
 
 impl Serialize for Rule {
@@ -177,6 +181,12 @@ impl Rule {
         &self.inner.remote_domains
     }
 
+    /// Whose traffic the rule leaves alone although its matchers cover it.
+    #[must_use]
+    pub fn exemption(&self) -> Option<&Exemption> {
+        self.inner.exemption.as_ref()
+    }
+
     fn construct_and_validate(mut inner: RuleInner) -> Result<Self, Error> {
         inner.protocol = inner.protocol.canonicalize();
         inner.remote_addresses = canonicalize_addresses(
@@ -244,5 +254,6 @@ impl Rule {
             && self.inner.application_path == other.inner.application_path
             && self.inner.package_sid == other.inner.package_sid
             && self.inner.remote_domains == other.inner.remote_domains
+            && self.inner.exemption == other.inner.exemption
     }
 }

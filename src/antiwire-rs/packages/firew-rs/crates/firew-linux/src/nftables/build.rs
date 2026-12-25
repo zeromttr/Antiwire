@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use firew_core::{Action, AddressSetMode, Direction, Error, PortRange, Protocol, Rule, RuleKey};
+use firew_core::{
+    Action, AddressSetMode, Direction, Error, Exemption, PortRange, Protocol, Rule, RuleKey,
+};
 use firew_sys::{address_pairs, expand_rows, PartMarkers, RuleRow};
 use ipnet::IpNet;
 use nftables::batch::Batch;
@@ -74,6 +76,13 @@ impl NftablesBackend {
         if let Some(port) = local_port {
             statements.extend(port_matches(*port, rule.protocol(), inbound, true));
         }
+        if let Some(Exemption::SocketMark(mark)) = rule.exemption() {
+            statements.push(Statement::Match(Match {
+                left: Expression::Named(NamedExpression::Meta(Meta { key: MetaKey::Mark })),
+                right: Expression::Number(*mark),
+                op: Operator::NEQ,
+            }));
+        }
 
         match rule.action() {
             Action::Allow => statements.push(Statement::Accept(None)),
@@ -141,7 +150,7 @@ impl NftablesBackend {
         rule: &Rule,
     ) -> Result<Vec<NftRule<'static>>, Error> {
         firew_sys::reject_unresolved_domains(rule)?;
-        firew_sys::reject_application_matchers("nftables", "nftables", rule)?;
+        crate::reject_unsupported_matchers("nftables", rule)?;
         let rows = expand_rows(rule, Self::directions(rule), &address_pairs(rule));
         let namespace = self.config.managed_namespace();
         let mut markers = PartMarkers::new("nftables", rule.logical_key(), &namespace, rows.len())?;

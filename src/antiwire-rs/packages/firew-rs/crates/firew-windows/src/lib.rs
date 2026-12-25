@@ -1,5 +1,7 @@
 //! Windows `INetFw` and WFP backends.
 
+#[cfg(windows)]
+mod accounts;
 pub mod naming;
 
 #[cfg(windows)]
