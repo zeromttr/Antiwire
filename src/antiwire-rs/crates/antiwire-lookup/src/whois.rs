@@ -7,6 +7,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
+use crate::bootstrap::RegistryServers;
 use crate::error::Error;
 use crate::rdap::{is_redacted, parse_time, published, web_url};
 use crate::record::{Registration, Source};
@@ -20,11 +21,18 @@ const MAX_WHOIS_BYTES: u64 = 64 * 1024;
 
 /// Reads a registration from WHOIS when the TLD has no HTTPS RDAP service,
 /// and when an RDAP request fails before the registry answers.
-pub(crate) async fn lookup_whois(domain: &str) -> Result<Registration, Error> {
+///
+/// The server IANA refers to is added to `registry_servers`. The registrar's
+/// is not: the registrar picks it, and IANA does not vouch for it.
+pub(crate) async fn lookup_whois(
+    domain: &str,
+    registry_servers: &RegistryServers,
+) -> Result<Registration, Error> {
     let deadline = Instant::now() + WHOIS_LOOKUP_TIMEOUT;
     let tld = domain.rsplit('.').next().ok_or(Error::InvalidDomain)?;
     let referral = query(IANA_WHOIS, tld, deadline).await?;
     let server = referred_server(&referral).ok_or_else(|| Error::NoAuthority(tld.to_owned()))?;
+    registry_servers.add_whois(server.clone());
     let registry_text = query(&server, domain, deadline).await?;
     let fields = Fields::parse(&registry_text);
     let mut registry = fields.registration(domain)?;
@@ -362,7 +370,11 @@ Registrant Email: https://domains.registrar.example/contact/example.com\n";
     #[tokio::test]
     #[ignore = "queries whois.iana.org and the .com WHOIS server"]
     async fn example_com_whois_comes_from_the_registry() {
-        let record = lookup_whois("example.com").await.unwrap();
+        let registry_servers = RegistryServers::default();
+        let record = lookup_whois("example.com", &registry_servers)
+            .await
+            .unwrap();
+        assert!(registry_servers.contains("whois.verisign-grs.com"));
         assert_eq!(record.source, Source::Whois);
         assert_eq!(record.domain, "example.com");
         assert_eq!(record.registrar_id.as_deref(), Some("376"));

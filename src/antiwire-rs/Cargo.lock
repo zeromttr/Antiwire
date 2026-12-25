@@ -361,6 +361,7 @@ name = "antiwire-lookup"
 version = "0.1.2"
 dependencies = [
  "antiwire-http",
+ "parking_lot",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
