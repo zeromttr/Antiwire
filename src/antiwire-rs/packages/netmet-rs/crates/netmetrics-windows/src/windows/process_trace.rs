@@ -659,7 +659,7 @@ mod tests {
             .expect("name")
             .to_str()
             .expect("UTF-8");
-        assert!(!identity.executable.is_empty());
+        assert_ne!(identity.executable, "");
         assert!(
             file_name.starts_with(&identity.executable),
             "{} is not a prefix of {file_name}",
