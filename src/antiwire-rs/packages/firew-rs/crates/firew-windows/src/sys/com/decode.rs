@@ -11,7 +11,6 @@ use windows::Win32::NetworkManagement::WindowsFirewall::{
 };
 
 use super::{com_enumeration_error, description_has_set_token, needs_set_mode};
-use crate::accounts::listed_exemption;
 
 pub(super) fn decode_rule(
     native: &INetFwRule,
@@ -62,12 +61,14 @@ pub(super) fn decode_rule(
         if !package.is_empty() {
             builder = builder.package_sid(package);
         }
-        let accounts = property!(rule3, LocalUserAuthorizedList)?.to_string();
-        if !accounts.is_empty() {
-            let Some(exemption) = listed_exemption(&accounts) else {
-                return corrupt(key, "INetFw rule has an external account restriction");
-            };
-            builder = builder.exempt(exemption);
+        // INetFwRule3 account conditions are outside the portable rule.
+        // https://learn.microsoft.com/windows/win32/api/netfw/nn-netfw-inetfwrule3
+        if !property!(rule3, LocalUserAuthorizedList)?.is_empty()
+            || !property!(rule3, LocalUserOwner)?.is_empty()
+            || !property!(rule3, RemoteUserAuthorizedList)?.is_empty()
+            || !property!(rule3, RemoteMachineAuthorizedList)?.is_empty()
+        {
+            return corrupt(key, "INetFw rule has an external account restriction");
         }
     }
     builder.build().map_err(|error| {
@@ -92,6 +93,11 @@ fn reject_external_restrictions(native: &INetFwRule, key: &RuleKey) -> Result<()
     }
     if !property!(native, ServiceName)?.to_string().is_empty() {
         return corrupt(key, "INetFw rule has an external service restriction");
+    }
+    // The optional list of specific interfaces is independent of interface types.
+    // https://learn.microsoft.com/windows/win32/api/netfw/nf-netfw-inetfwrule-get_interfaces
+    if !property!(native, Interfaces)?.is_empty() {
+        return corrupt(key, "INetFw rule has an external interface restriction");
     }
     let interface_types = property!(native, InterfaceTypes)?.to_string();
     if !interface_types.is_empty() && !interface_types.eq_ignore_ascii_case("All") {

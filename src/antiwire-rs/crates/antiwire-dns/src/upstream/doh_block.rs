@@ -1,9 +1,8 @@
 //! Addresses of public `DoH` resolvers to block so applications cannot bypass
 //! the local resolver with their own encrypted DNS.
 //!
-//! The daemon is itself a `DoH` client of these resolvers. The firewall rules
-//! leave its own connections alone, so no address is spared here for the
-//! upstream in use: every other program is kept from that one too.
+//! The daemon is itself a `DoH` client. Enforcement handles the platform's
+//! exemption, so this list includes the upstream in use.
 
 use std::collections::BTreeSet;
 

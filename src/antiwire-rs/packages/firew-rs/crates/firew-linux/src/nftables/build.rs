@@ -9,7 +9,9 @@ use firew_core::{
 use firew_sys::{address_pairs, expand_rows, PartMarkers, RuleRow};
 use ipnet::IpNet;
 use nftables::batch::Batch;
-use nftables::expr::{Expression, Meta, MetaKey, NamedExpression, Payload, PayloadField, Prefix};
+use nftables::expr::{
+    Expression, Meta, MetaKey, NamedExpression, Payload, PayloadField, Prefix, Socket, SocketAttr,
+};
 use nftables::schema::{NfListObject, Rule as NftRule, Set, SetFlag, SetType, SetTypeValue};
 use nftables::stmt::{Match, Operator, Statement};
 
@@ -76,10 +78,27 @@ impl NftablesBackend {
         if let Some(port) = local_port {
             statements.extend(port_matches(*port, rule.protocol(), inbound, true));
         }
-        if let Some(Exemption::SocketMark(mark)) = rule.exemption() {
+        if let Some(exemption) = rule.exemption() {
+            // nft(8), SOCKET and META EXPRESSIONS. A routing rule can rewrite
+            // meta mark before OUTPUT filtering, but cannot change SO_MARK.
+            let (field, value) = match exemption {
+                Exemption::SocketMark(mark) => (
+                    NamedExpression::Socket(Socket {
+                        key: Cow::Borrowed(&SocketAttr::Mark),
+                    }),
+                    *mark,
+                ),
+                Exemption::UnixUser(uid) => (
+                    NamedExpression::Meta(Meta {
+                        key: MetaKey::Skuid,
+                    }),
+                    *uid,
+                ),
+                _ => unreachable!("validated nftables exemption"),
+            };
             statements.push(Statement::Match(Match {
-                left: Expression::Named(NamedExpression::Meta(Meta { key: MetaKey::Mark })),
-                right: Expression::Number(*mark),
+                left: Expression::Named(field),
+                right: Expression::Number(value),
                 op: Operator::NEQ,
             }));
         }
@@ -150,7 +169,7 @@ impl NftablesBackend {
         rule: &Rule,
     ) -> Result<Vec<NftRule<'static>>, Error> {
         firew_sys::reject_unresolved_domains(rule)?;
-        crate::reject_unsupported_matchers("nftables", rule)?;
+        crate::reject_unsupported_matchers("nftables", rule, true)?;
         let rows = expand_rows(rule, Self::directions(rule), &address_pairs(rule));
         let namespace = self.config.managed_namespace();
         let mut markers = PartMarkers::new("nftables", rule.logical_key(), &namespace, rows.len())?;

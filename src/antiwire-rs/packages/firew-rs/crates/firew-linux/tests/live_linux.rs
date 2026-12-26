@@ -203,9 +203,8 @@ fn live_iptables_fresh_process_removes_crashed_rules() {
     fresh_process_removes_rules_left_by_another(BackendPreference::Iptables);
 }
 
-/// This process marks no socket, so a rule that exempts a mark still blocks it.
-/// `antiwire-enforce` tests the marked side.
-fn an_exempt_mark_reads_back_and_spares_no_other_socket(preference: BackendPreference) {
+/// The test process has no socket mark and runs as root in CI.
+fn check_socket_exemption(preference: BackendPreference, exemption: Exemption) {
     let mut fw = Firewall::builder()
         .name_prefix("firew_live_exempt")
         .prefer_backend(preference)
@@ -216,7 +215,7 @@ fn an_exempt_mark_reads_back_and_spares_no_other_socket(preference: BackendPrefe
         .remote_address(host_net("203.0.113.94"))
         .protocol(Protocol::Udp)
         .remote_port(PortRange::single(443).expect("port"))
-        .exempt(Exemption::SocketMark(0x2035))
+        .exempt(exemption)
         .build()
         .expect("rule");
     let id = fw.add_rule(rule.clone()).expect("add");
@@ -225,7 +224,7 @@ fn an_exempt_mark_reads_back_and_spares_no_other_socket(preference: BackendPrefe
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
     let error = socket
         .send_to(b"x", "203.0.113.94:443")
-        .expect_err("an unmarked packet is dropped");
+        .expect_err("the socket does not qualify");
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     fw.close().expect("close");
 }
@@ -237,11 +236,12 @@ fn live_nftables_exempt_mark() {
         eprintln!("skipping: nftables not operational");
         return;
     }
-    an_exempt_mark_reads_back_and_spares_no_other_socket(BackendPreference::Nftables);
+    check_socket_exemption(BackendPreference::Nftables, Exemption::SocketMark(0x2035));
+    check_socket_exemption(BackendPreference::Nftables, Exemption::UnixUser(501));
 }
 
 #[test]
 #[ignore = "requires CAP_NET_ADMIN and iptables; run in docker with --cap-add=NET_ADMIN"]
-fn live_iptables_exempt_mark() {
-    an_exempt_mark_reads_back_and_spares_no_other_socket(BackendPreference::Iptables);
+fn live_iptables_exempt_user() {
+    check_socket_exemption(BackendPreference::Iptables, Exemption::UnixUser(501));
 }

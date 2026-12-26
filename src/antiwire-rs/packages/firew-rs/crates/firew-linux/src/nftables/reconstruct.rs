@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use firew_core::{Action, Direction, Error, ErrorKind, Exemption, PortRange, Protocol, RuleKey};
 use firew_sys::{parse_native_net, ManagedMarker, ManagedNamespace};
 use ipnet::IpNet;
-use nftables::expr::{Expression, Meta, MetaKey, NamedExpression, Payload};
+use nftables::expr::{Expression, Meta, MetaKey, NamedExpression, Payload, SocketAttr};
 use nftables::schema::{NfListObject, NfObject, Nftables, Rule as NftRule};
 use nftables::stmt::{Match, Operator, Statement};
 
@@ -250,20 +250,30 @@ impl ScannedRule {
     }
 
     /// Managed rules test equality, bound port ranges with `>=` and `<=`, and
-    /// exempt a mark with `!=`. Any other operator, or `!=` on another field,
+    /// exempt a socket with `!=`. Any other operator, or `!=` on another field,
     /// inverts or changes what a match selects, so the scan refuses it.
     fn matched(&mut self, m: &Match<'_>, key: &RuleKey) -> Option<()> {
         match &m.left {
             Expression::Named(NamedExpression::Meta(meta)) if m.op == Operator::EQ => {
                 self.meta(meta, &m.right, key)
             }
-            Expression::Named(NamedExpression::Meta(Meta { key: MetaKey::Mark }))
-                if m.op == Operator::NEQ && self.exemption.is_none() =>
+            Expression::Named(field)
+                if m.op == Operator::NEQ
+                    && self.exemption.is_none()
+                    && matches!(field, NamedExpression::Socket(_) | NamedExpression::Meta(_)) =>
             {
-                let Expression::Number(mark) = m.right else {
+                let Expression::Number(value) = m.right else {
                     return None;
                 };
-                self.exemption = Some(Exemption::SocketMark(mark));
+                self.exemption = Some(match field {
+                    NamedExpression::Socket(socket) if *socket.key == SocketAttr::Mark => {
+                        Exemption::SocketMark(value)
+                    }
+                    NamedExpression::Meta(Meta {
+                        key: MetaKey::Skuid,
+                    }) => Exemption::UnixUser(value),
+                    _ => return None,
+                });
                 Some(())
             }
             Expression::Named(NamedExpression::Payload(Payload::PayloadField(field))) => {

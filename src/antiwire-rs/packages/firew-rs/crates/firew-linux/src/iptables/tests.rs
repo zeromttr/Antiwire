@@ -224,20 +224,20 @@ fn set_rule_rows_expand_local_addresses_and_all_ports_and_round_trip() {
 }
 
 #[test]
-fn an_exempt_mark_is_left_alone_and_reads_back() {
+fn an_exempt_user_is_left_alone_and_reads_back() {
     let backend = test_backend();
     let rule = Rule::builder("exempt", Action::Block, Direction::Outbound)
         .protocol(Protocol::Tcp)
         .remote_address("203.0.113.5/32".parse().expect("net"))
         .remote_port(PortRange::single(443).expect("port"))
-        .exempt(Exemption::SocketMark(0x2035))
+        .exempt(Exemption::UnixUser(0))
         .build()
         .expect("rule");
     let (chain, spec) = backend
         .build_rule_rows(&rule, None)
         .expect("rows")
         .remove(0);
-    assert!(spec.contains(" -m mark ! --mark 0x2035 "), "{spec}");
+    assert!(spec.contains(" -m owner ! --uid-owner 0 "), "{spec}");
 
     let listed = |spec: &str| {
         let mock = MockIptables::new_with_parents();
@@ -254,12 +254,12 @@ fn an_exempt_mark_is_left_alone_and_reads_back() {
     };
     assert_eq!(listed(&spec), Some(rule.clone()));
     for edited in [
-        "-m mark --mark 0x2035",
-        "-m mark ! --mark 0x2035/0xff",
-        "-m mark ! --mark 0x2035 ! --mark 0x1",
+        "-m owner --uid-owner 0",
+        "-m owner ! --uid-owner 0-1",
+        "-m owner ! --uid-owner 0 -m owner ! --uid-owner 1",
         "",
     ] {
-        let edited = spec.replace("-m mark ! --mark 0x2035", edited);
+        let edited = spec.replace("-m owner ! --uid-owner 0", edited);
         assert_ne!(listed(&edited), Some(rule.clone()), "{edited}");
     }
 }
@@ -437,6 +437,20 @@ fn foreign_set_is_never_read_or_scheduled_for_deletion() {
         .enumerate_with(&mock, |_| panic!("foreign set read"))
         .unwrap();
     assert!(listed.broken_records[rule.logical_key()].sets.is_empty());
+}
+
+#[test]
+fn packet_marks_cannot_stand_in_for_socket_marks() {
+    let rule = Rule::builder("mark", Action::Block, Direction::Outbound)
+        .protocol(Protocol::Udp)
+        .remote_address("203.0.113.1/32".parse().unwrap())
+        .exempt(Exemption::SocketMark(1))
+        .build()
+        .unwrap();
+    assert_eq!(
+        test_backend().validate_rule(&rule).unwrap_err().kind(),
+        ErrorKind::UnsupportedMatcher
+    );
 }
 
 #[test]

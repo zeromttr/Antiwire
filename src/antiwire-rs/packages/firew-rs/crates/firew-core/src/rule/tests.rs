@@ -330,21 +330,12 @@ fn a_rule_without_an_exemption_keeps_its_payload() {
 
 #[test]
 fn an_exemption_names_a_local_sender_that_can_exist() {
-    let account = |sid: &str| Exemption::WindowsAccount(sid.to_owned());
-    assert!(exempting(Direction::Outbound, account("S-1-5-18")).is_ok());
     assert!(exempting(Direction::Outbound, Exemption::SocketMark(1)).is_ok());
 
     for direction in [Direction::Inbound, Direction::Both] {
         assert!(exempting(direction, Exemption::UnixUser(0)).is_err());
     }
     assert!(exempting(Direction::Outbound, Exemption::SocketMark(0)).is_err());
-    for sid in ["", "SY", "S-1", "S-1-5-18)(A;;CC;;;WD", "S-1-5--18"] {
-        assert!(
-            exempting(Direction::Outbound, account(sid)).is_err(),
-            "{sid}"
-        );
-    }
-
     let nothing_matched = Rule::builder("exempt", Action::Block, Direction::Outbound)
         .exempt(Exemption::UnixUser(0))
         .build();

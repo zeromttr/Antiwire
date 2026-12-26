@@ -132,12 +132,6 @@ fn live_doh_block_leaves_the_daemon_alone() {
 
     assert!(!daemon_is_kept_from(resolver));
     assert!(daemon_is_kept_from(blocked));
-    // Root's other sockets are any program's: only the resolver marks its own.
-    #[cfg(target_os = "linux")]
-    std::net::UdpSocket::bind("0.0.0.0:0")
-        .expect("bind")
-        .send_to(b"x", (resolver, 443))
-        .expect_err("an unmarked socket is not the resolver's");
     client.stop().expect("stop");
 }
 

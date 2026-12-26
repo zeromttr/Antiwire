@@ -238,7 +238,6 @@ dependencies = [
  "firew-rs",
  "ipnet",
  "netmetrics",
- "sysinfo",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",

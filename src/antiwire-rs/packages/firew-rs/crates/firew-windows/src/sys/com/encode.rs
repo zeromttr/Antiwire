@@ -10,7 +10,6 @@ use windows::Win32::NetworkManagement::WindowsFirewall::{
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 
 use super::{com_enumeration_error, map_com_mutation_err, ComInetFwSession, SET_MODE_TOKEN};
-use crate::accounts::account_list;
 
 impl ComInetFwSession {
     /// Builds an `INetFw` rule object from a logical rule.
@@ -118,43 +117,37 @@ impl ComInetFwSession {
             .unwrap_or_default();
         set!(SetApplicationName, &BSTR::from(app_str.as_str()));
 
-        apply_rule3_properties(fw_rule, rule, updating)
-    }
-}
-
-/// Writes the package SID and the account list, which only `INetFwRule3` has.
-/// An update also clears the ones the rule no longer has.
-fn apply_rule3_properties(fw_rule: &INetFwRule, rule: &Rule, updating: bool) -> Result<(), Error> {
-    let package_sid = rule.package_sid().unwrap_or_default();
-    let accounts = account_list(rule).unwrap_or_default();
-    let needed = !package_sid.is_empty() || !accounts.is_empty();
-    if !needed && !updating {
-        return Ok(());
-    }
-    let fw_rule3: INetFwRule3 = match fw_rule.cast() {
-        Ok(fw_rule3) => fw_rule3,
-        Err(_) if !needed => return Ok(()),
-        Err(source) => {
-            return Err(Error::new(
-                ErrorKind::UnsupportedMatcher,
-                "INetFwRule3 is unavailable for the package SID and account matchers",
-            )
-            .with_logical_key(rule.logical_key())
-            .with_source(source));
+        if let Some(package_sid) = rule.package_sid() {
+            let fw_rule3: INetFwRule3 = fw_rule.cast().map_err(|source| {
+                Error::new(
+                    ErrorKind::UnsupportedMatcher,
+                    "INetFwRule3 is unavailable for the package SID matcher",
+                )
+                .with_logical_key(rule.logical_key())
+                .with_source(source)
+            })?;
+            // SAFETY: INetFwRule3::SetLocalAppPackageId borrows the SID in this apartment.
+            unsafe { fw_rule3.SetLocalAppPackageId(&BSTR::from(package_sid)) }.map_err(
+                |source| {
+                    Error::new(ErrorKind::InvalidRule, "INetFw rejected the package SID")
+                        .with_logical_key(rule.logical_key())
+                        .with_source(source)
+                },
+            )?;
+        } else if updating {
+            if let Ok(fw_rule3) = fw_rule.cast::<INetFwRule3>() {
+                if property!(fw_rule3, LocalAppPackageId)?.is_empty() {
+                    return Ok(());
+                }
+                // SAFETY: The same INetFwRule3 setter borrows an empty string to clear the SID.
+                unsafe { fw_rule3.SetLocalAppPackageId(&BSTR::new()) }.map_err(|e| {
+                    map_com_mutation_err(&e, "SetLocalAppPackageId", rule.logical_key())
+                })?;
+            }
         }
-    };
-    if property!(fw_rule3, LocalAppPackageId)? != package_sid {
-        // SAFETY: INetFwRule3::SetLocalAppPackageId borrows the SID in this apartment.
-        unsafe { fw_rule3.SetLocalAppPackageId(&BSTR::from(package_sid)) }
-            .map_err(|e| map_com_mutation_err(&e, "SetLocalAppPackageId", rule.logical_key()))?;
+
+        Ok(())
     }
-    if property!(fw_rule3, LocalUserAuthorizedList)? != accounts {
-        // SAFETY: INetFwRule3::SetLocalUserAuthorizedList borrows the list in this apartment.
-        unsafe { fw_rule3.SetLocalUserAuthorizedList(&BSTR::from(accounts)) }.map_err(|e| {
-            map_com_mutation_err(&e, "SetLocalUserAuthorizedList", rule.logical_key())
-        })?;
-    }
-    Ok(())
 }
 
 fn map_action(action: Action) -> windows::Win32::NetworkManagement::WindowsFirewall::NET_FW_ACTION {

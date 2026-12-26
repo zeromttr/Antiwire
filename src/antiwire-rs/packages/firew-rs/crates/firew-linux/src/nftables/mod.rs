@@ -219,7 +219,7 @@ impl NftablesBackend {
     fn list_table() -> Result<Nftables<'static>, Error> {
         let ruleset = helper::get_current_ruleset_with_args(
             Some(program()),
-            ["-a", "list", "table", "inet", TABLE_NAME],
+            ["-a", "-n", "list", "table", "inet", TABLE_NAME],
         )
         .map_err(|e| Self::map_nft_err(&e))?;
         ensure_rule_handles(&ruleset)?;
@@ -550,7 +550,7 @@ impl Backend for NftablesBackend {
 
     fn validate_rule(&self, rule: &Rule) -> Result<(), Error> {
         firew_sys::validate_native_rule(self, "nftables", rule)?;
-        crate::reject_unsupported_matchers("nftables", rule)
+        crate::reject_unsupported_matchers("nftables", rule, true)
     }
 
     fn add_rule(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error> {

@@ -11,12 +11,13 @@ fn system_tool(names: [&'static str; 4]) -> &'static str {
         .unwrap_or(names[0])
 }
 
-/// Rejects the matchers neither Linux firewall can express. A packet's mark is
-/// all that both can tell its sender by.
-fn reject_unsupported_matchers(backend: &str, rule: &Rule) -> Result<(), Error> {
+/// Both backends can match a socket owner. Only nftables can read
+/// `SO_MARK` directly after packet marks may have changed.
+fn reject_unsupported_matchers(backend: &str, rule: &Rule, socket_mark: bool) -> Result<(), Error> {
     firew_sys::reject_application_matchers(backend, backend, rule)?;
     firew_sys::reject_exemptions_other_than(backend, backend, rule, |exemption| {
-        matches!(exemption, Exemption::SocketMark(_))
+        matches!(exemption, Exemption::UnixUser(_))
+            || (socket_mark && matches!(exemption, Exemption::SocketMark(_)))
     })
 }
 

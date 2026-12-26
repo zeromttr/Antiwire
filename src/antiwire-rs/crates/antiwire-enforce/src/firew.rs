@@ -4,7 +4,7 @@ use std::path::Path;
 use antiwire_policy::EnforcementOp;
 use firew_rs::{
     BulkExecution, BulkOperation, BulkOutcome, BulkRequest, BulkUpdate, ErrorKind, Firewall,
-    ReconcileStatus, Rule, RuleFilter, RuleKey,
+    ReconcileStatus, Rule, RuleKey,
 };
 
 use crate::country::BackendCaps;
@@ -23,6 +23,9 @@ pub(crate) struct FirewFilter {
     installed: HashMap<String, Rule>,
     owns_namespace: bool,
     needs_repair: bool,
+    #[cfg(windows)]
+    doh: Option<netmetrics::dns_divert::DohBlock>,
+    #[cfg(not(windows))]
     doh_rule_keys: Vec<String>,
     /// Keys installed for each country rule id.
     ///
@@ -45,6 +48,9 @@ impl FirewFilter {
             installed: HashMap::new(),
             owns_namespace: false,
             needs_repair: false,
+            #[cfg(windows)]
+            doh: None,
+            #[cfg(not(windows))]
             doh_rule_keys: Vec::new(),
             country_rule_keys: HashMap::new(),
             caps: BackendCaps::default(),
@@ -203,6 +209,15 @@ impl FirewFilter {
         Ok(keys)
     }
 
+    fn clear_doh(&mut self) {
+        #[cfg(windows)]
+        {
+            self.doh = None;
+        }
+        #[cfg(not(windows))]
+        self.doh_rule_keys.clear();
+    }
+
     fn repair(&mut self) -> Result<usize> {
         // A freshly opened persistent backend can still contain another run's
         // rules. Only the explicit namespace reset authorizes full reconciliation.
@@ -248,7 +263,7 @@ impl FirewFilter {
         self.owns_namespace = false;
         self.needs_repair = false;
         self.installed.clear();
-        self.doh_rule_keys.clear();
+        self.clear_doh();
         self.country_rule_keys.clear();
 
         if let Some(mut firewall) = firewall {
@@ -271,9 +286,9 @@ impl FirewFilter {
 fn remove_resolver_dependent_rules(firewall: &mut Firewall) -> Result<()> {
     let prefix = RuleKey::try_from(DOH_KEY_PREFIX)
         .map_err(|error| EnforceError::InvalidOp(error.to_string()))?;
-    let rules = firewall.list_rules(&RuleFilter::new().with_key_prefix(prefix))?;
+    let rules = firewall.rule_ids_with_prefix(&prefix)?;
     let mut failure = None;
-    for (id, _) in rules {
+    for id in rules {
         if let Err(error) = firewall.remove_rule(&id) {
             failure.get_or_insert(error);
         }
@@ -409,10 +424,11 @@ impl FirewallFilter for FirewFilter {
         }
         match op {
             EnforcementOp::RemoveDohBlocks => {
+                #[cfg(not(windows))]
                 if !self.doh_rule_keys.is_empty() {
                     self.replace(&self.doh_rule_keys.clone(), Vec::new())?;
-                    self.doh_rule_keys.clear();
                 }
+                self.clear_doh();
                 return Ok(());
             }
             EnforcementOp::RemoveCountryBlock { rule_id, .. } => {
@@ -429,15 +445,37 @@ impl FirewallFilter for FirewFilter {
         }
 
         if let EnforcementOp::AddDohBlock { doh_ips, port } = op {
-            let op = EnforcementOp::AddDohBlock {
-                doh_ips: self
+            #[cfg(windows)]
+            {
+                // A separate WFP sublayer keeps this permit out of user policy.
+                let addresses = doh_ips
+                    .iter()
+                    .map(|ip| {
+                        ip.parse().map_err(|_| {
+                            EnforceError::InvalidOp(format!("invalid DoH address: {ip}"))
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                return netmetrics::dns_divert::DohBlock::replace(&mut self.doh, addresses, *port)
+                    .map_err(EnforceError::InvalidOp);
+            }
+            #[cfg(not(windows))]
+            {
+                let addresses = self
                     .caps
-                    .enforceable("DNS-over-HTTPS", doh_ips, |ip| ip.contains(':')),
-                port: *port,
-            };
-            self.doh_rule_keys =
-                self.replace(&self.doh_rule_keys.clone(), apply_op(&op, self.caps)?)?;
-            return Ok(());
+                    .enforceable("DNS-over-HTTPS", doh_ips, |ip| ip.contains(':'));
+                let rules = crate::mapping::doh_rules(
+                    &addresses,
+                    *port,
+                    #[cfg(target_os = "linux")]
+                    self.firewall
+                        .as_ref()
+                        .ok_or(EnforceError::NotStarted)?
+                        .backend_name(),
+                )?;
+                self.doh_rule_keys = self.replace(&self.doh_rule_keys.clone(), rules)?;
+                return Ok(());
+            }
         }
         if let EnforcementOp::AddCountryBlock {
             rule_id,
@@ -460,7 +498,7 @@ impl FirewallFilter for FirewFilter {
         // Retry cleanup in the periodic check without blocking unrelated installs.
         self.needs_repair = false;
         self.installed.clear();
-        self.doh_rule_keys.clear();
+        self.clear_doh();
         self.country_rule_keys.clear();
         result.map_err(Into::into)
     }
@@ -475,7 +513,18 @@ impl FirewallFilter for FirewFilter {
         } else {
             0
         };
-        Ok(self.repair()?.max(unenforced))
+        let repaired = self.repair()?.max(unenforced);
+        #[cfg(windows)]
+        let repaired = repaired
+            + usize::from(
+                self.doh
+                    .as_mut()
+                    .map(netmetrics::dns_divert::DohBlock::repair)
+                    .transpose()
+                    .map_err(EnforceError::InvalidOp)?
+                    .unwrap_or(false),
+            );
+        Ok(repaired)
     }
 
     fn supports_ipv6(&self) -> bool {
@@ -545,6 +594,7 @@ mod shutdown_tests;
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(windows))]
     use super::shutdown_tests::NativeRules;
     use super::*;
     use antiwire_policy::{RuleDirection, Verdict};
@@ -697,6 +747,7 @@ mod tests {
     /// Applying the `DoH` block again must cost nothing where it has not changed.
     #[test]
     #[ignore = "requires administrator and native firewall access"]
+    #[cfg(not(windows))]
     fn live_reapplied_doh_block_keeps_what_is_installed_and_changes_the_rest() {
         let doh = |ips: &[&str]| EnforcementOp::AddDohBlock {
             doh_ips: ips.iter().map(|&ip| ip.to_owned()).collect(),
@@ -704,6 +755,7 @@ mod tests {
         };
         let (rules, mut filter) = NativeRules::seed();
         let seeded = rules.keys();
+        let per_address = filter.doh_rule_keys.len();
 
         filter.apply(&doh(&["192.0.2.2"])).expect("same block");
         assert_eq!(rules.keys(), seeded);
@@ -711,8 +763,8 @@ mod tests {
         filter
             .apply(&doh(&["192.0.2.2", "192.0.2.3"]))
             .expect("wider block");
-        assert_eq!(rules.keys().len(), seeded.len() + 2);
-        assert_eq!(filter.doh_rule_keys.len(), 4);
+        assert_eq!(rules.keys().len(), seeded.len() + per_address);
+        assert_eq!(filter.doh_rule_keys.len(), 2 * per_address);
 
         filter.apply(&doh(&["192.0.2.3"])).expect("moved block");
         assert_eq!(rules.keys().len(), seeded.len());
@@ -727,9 +779,9 @@ mod tests {
         filter
             .apply(&EnforcementOp::RemoveDohBlocks)
             .expect("remove");
-        assert_eq!(rules.keys().len(), seeded.len() - 2);
+        assert_eq!(rules.keys().len(), seeded.len() - per_address);
 
-        // A hundred rules, as the daemon installs: the second apply must not
+        // Fifty addresses, as the daemon installs: the second apply must not
         // write them again.
         let addresses: Vec<String> = (1..=50).map(|host| format!("198.51.100.{host}")).collect();
         let hundred = EnforcementOp::AddDohBlock {
@@ -742,8 +794,8 @@ mod tests {
         let started = std::time::Instant::now();
         filter.apply(&hundred).expect("second apply");
         let second = started.elapsed();
-        println!("100 DoH rules: first apply {first:?}, same again {second:?}");
-        assert_eq!(rules.keys().len(), seeded.len() - 2 + 100);
+        println!("50 DoH addresses: first apply {first:?}, same again {second:?}");
+        assert_eq!(rules.keys().len(), 1 + per_address * 50);
         assert!(second < first, "an unchanged block was written again");
     }
 

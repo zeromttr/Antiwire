@@ -78,10 +78,7 @@ fn parse_spec_tokens(tokens: &[&str], key: &RuleKey) -> Result<ParsedMatchers, E
             "--sport" => source_port = Some(parse_native_port(value, key)?),
             "--dport" => destination_port = Some(parse_native_port(value, key)?),
             "-j" => action = Some(parse_action(value, key)?),
-            "-m" if matches!(
-                value,
-                Some("comment" | "tcp" | "udp" | "set" | "icmp" | "mark")
-            ) => {}
+            "-m" if matches!(value, Some("comment" | "tcp" | "udp" | "set" | "icmp")) => {}
             "--match-set" => {
                 remote_set = Some(
                     value
@@ -97,11 +94,18 @@ fn parse_spec_tokens(tokens: &[&str], key: &RuleKey) -> Result<ParsedMatchers, E
                 remote_set_selector = tokens.get(index + 2).map(|flag| (*flag).to_owned());
                 step = 3;
             }
-            // A mark a managed row names is always one it leaves alone. Without
-            // the `!`, or a second time, the row matches something else.
-            "!" if value == Some("--mark") && exemption.is_none() => {
-                exemption = Some(parse_mark(tokens.get(index + 2).copied(), key)?);
-                step = 3;
+            // iptables-extensions(8), owner. An uninverted or duplicate
+            // match changes the rule, as does a range in place of one UID.
+            "-m" if value == Some("owner")
+                && exemption.is_none()
+                && tokens.get(index + 2..index + 4) == Some(&["!", "--uid-owner"][..]) =>
+            {
+                let raw = tokens.get(index + 4).copied().unwrap_or_default();
+                let uid = raw
+                    .parse()
+                    .map_err(|source| native_parse_error(key, "owner UID", source))?;
+                exemption = Some(Exemption::UnixUser(uid));
+                step = 5;
             }
             "--comment" => {}
             "--reject-with" if matches!(value, Some("icmp-port-unreachable")) => {}
@@ -245,15 +249,6 @@ pub(super) fn parse_address(value: Option<&str>, key: &RuleKey) -> Result<ipnet:
     raw.parse::<IpAddr>()
         .map(ipnet::IpNet::from)
         .map_err(|source| native_parse_error(key, "address", source))
-}
-
-/// Parses the mark as `iptables -S` lists it: hexadecimal, and followed by a
-/// mask only when it does not compare the whole mark, which no managed row does.
-fn parse_mark(value: Option<&str>, key: &RuleKey) -> Result<Exemption, Error> {
-    let raw = value.unwrap_or_default();
-    u32::from_str_radix(raw.strip_prefix("0x").unwrap_or_default(), 16)
-        .map(Exemption::SocketMark)
-        .map_err(|source| native_parse_error(key, "mark", source))
 }
 
 fn parse_native_port(value: Option<&str>, key: &RuleKey) -> Result<PortRange, Error> {

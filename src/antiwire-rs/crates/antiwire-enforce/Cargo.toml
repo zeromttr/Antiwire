@@ -29,9 +29,9 @@ netmetrics = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 netmetrics = { workspace = true }
 
-# For the account the daemon runs as.
+# Dynamic WFP DNS filters.
 [target.'cfg(windows)'.dependencies]
-sysinfo = { workspace = true }
+netmetrics = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

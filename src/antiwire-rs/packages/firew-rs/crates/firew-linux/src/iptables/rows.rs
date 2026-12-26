@@ -64,10 +64,10 @@ impl IptablesBackend {
             }
         }
 
-        if let Some(Exemption::SocketMark(mark)) = rule.exemption() {
+        if let Some(Exemption::UnixUser(uid)) = rule.exemption() {
             push_separator(&mut spec);
-            // In the form `iptables -S` lists it back.
-            write!(spec, "-m mark ! --mark {mark:#x}").expect("writing to a String cannot fail");
+            // iptables-extensions(8), owner: the UID of the originating socket.
+            write!(spec, "-m owner ! --uid-owner {uid}").expect("writing to a String cannot fail");
         }
 
         push_separator(&mut spec);

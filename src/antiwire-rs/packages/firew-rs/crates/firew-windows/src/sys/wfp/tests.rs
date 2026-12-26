@@ -1,4 +1,4 @@
-use firew_core::{Action, Exemption, RuleKey};
+use firew_core::{Action, RuleKey};
 use firew_sys::{ManagedMarker, ManagedNamespace};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_RANGE,
@@ -16,7 +16,7 @@ fn no_app_id(_: &std::path::Path) -> Option<Vec<u8>> {
 
 /// The shape `rule` installs as `part`.
 fn shape_of(rule: &Rule, part: usize) -> FilterShape {
-    expected_filter_shape(rule, &filter_slots(rule)[part], Vec::new()).expect("shape")
+    expected_filter_shape(rule, &filter_slots(rule)[part], Vec::new())
 }
 
 fn marker_name(namespace: &ManagedNamespace, key: &str, part: u16, total: u16) -> String {
@@ -168,22 +168,6 @@ fn a_filter_whose_conditions_were_edited_is_not_trusted_by_name() {
     });
     assert!(!group_with_edited_part(&rule, 0, &moved));
 
-    // Another exempt account: the filter now blocks the one the rule spares.
-    let exempting = |sid: &str| {
-        rule.to_builder()
-            .exempt(Exemption::WindowsAccount(sid.to_owned()))
-            .build()
-            .expect("rule")
-    };
-    let service = exempting("S-1-5-18");
-    assert!(group_with_edited_part(&service, 0, &shape_of(&service, 0)));
-    assert!(!group_with_edited_part(
-        &service,
-        0,
-        &shape_of(&exempting("S-1-5-19"), 0)
-    ));
-    assert!(!group_with_edited_part(&service, 0, &installed));
-
     // An extra condition the backend never writes.
     let narrowed = edited(&installed, |conditions| {
         conditions.push(ListedCondition::Foreign);
@@ -213,8 +197,7 @@ fn an_application_id_that_cannot_be_computed_matches_any_id_bytes() {
         .application_path(r"C:\missing\app.exe")
         .build()
         .expect("rule");
-    let installed = expected_filter_shape(&rule, &filter_slots(&rule)[0], b"\\device\\x".to_vec())
-        .expect("shape");
+    let installed = expected_filter_shape(&rule, &filter_slots(&rule)[0], b"\\device\\x".to_vec());
     assert!(group_with_edited_part(&rule, 0, &installed));
 }
 
@@ -237,15 +220,12 @@ fn native_conditions_round_trip_for_both_families_and_port_kinds() {
             .protocol(Protocol::Tcp)
             .remote_address(address.parse().unwrap())
             .remote_port(firew_core::PortRange::range(443, end).unwrap())
-            .exempt(Exemption::WindowsAccount("S-1-5-18".to_owned()))
             .build()
             .unwrap();
         let expected = shape_of(&rule, 0);
         let id = AppIdBlob::from_rule(&rule).unwrap();
         let mut storage = ConditionStorage::default();
-        let mut conditions = storage
-            .build_for_rule(&rule, rule.remote_addresses().first(), &id)
-            .unwrap();
+        let mut conditions = storage.build_for_rule(&rule, rule.remote_addresses().first(), &id);
         let filter = FWPM_FILTER0 {
             layerKey: expected.layer,
             action: FWPM_ACTION0 {

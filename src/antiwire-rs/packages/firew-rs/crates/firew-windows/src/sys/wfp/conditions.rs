@@ -5,25 +5,17 @@ use std::ptr;
 use firew_core::{Action, Error, ErrorKind, Rule};
 use ipnet::IpNet;
 use windows::core::HSTRING;
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FWPM_CONDITION_ALE_APP_ID,
-    FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
-    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWP_ACTION_BLOCK,
-    FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE,
-    FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_RANGE,
-    FWP_MATCH_TYPE, FWP_RANGE0, FWP_RANGE_TYPE, FWP_SECURITY_DESCRIPTOR_TYPE, FWP_UINT16,
-    FWP_UINT32, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
-    FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
+    FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+    FWPM_FILTER0, FWPM_FILTER_CONDITION0, FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE,
+    FWP_BYTE_ARRAY16_TYPE, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0,
+    FWP_CONDITION_VALUE0_0, FWP_DATA_TYPE, FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_MATCH_TYPE,
+    FWP_RANGE0, FWP_RANGE_TYPE, FWP_UINT16, FWP_UINT32, FWP_UINT8, FWP_V4_ADDR_AND_MASK,
+    FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
 };
-
-use windows::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-};
-use windows::Win32::Security::PSECURITY_DESCRIPTOR;
 
 use super::ERROR_SUCCESS;
-use crate::accounts::account_list;
 
 pub(super) struct AppIdBlob {
     blob: *mut FWP_BYTE_BLOB,
@@ -87,44 +79,8 @@ impl Drop for AppIdBlob {
     }
 }
 
-/// The security descriptor `rule`'s account list describes, when it has one.
-fn account_descriptor(rule: &Rule) -> Result<Option<Vec<u8>>, Error> {
-    let Some(list) = account_list(rule) else {
-        return Ok(None);
-    };
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    let mut size = 0;
-    // SAFETY: ConvertStringSecurityDescriptorToSecurityDescriptorW borrows the
-    // string and writes an allocation of `size` bytes to the live output slots.
-    unsafe {
-        ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            &HSTRING::from(list),
-            SDDL_REVISION_1,
-            &raw mut descriptor,
-            Some(&raw mut size),
-        )
-    }
-    .map_err(|source| {
-        Error::new(
-            ErrorKind::InvalidRule,
-            "Windows rejected the exempt account",
-        )
-        .with_logical_key(rule.logical_key())
-        .with_source(source)
-    })?;
-    let blob = FWP_BYTE_BLOB {
-        size,
-        data: descriptor.0.cast(),
-    };
-    // SAFETY: The conversion's allocation holds `size` bytes and is freed below.
-    let bytes = unsafe { blob_bytes(&raw const blob) };
-    // SAFETY: The conversion allocates with LocalAlloc, and nothing else frees it.
-    unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
-    Ok(bytes)
-}
-
-// At most one address, protocol, port, account list and application per filter.
-const MAX_CONDITIONS: usize = 5;
+// At most one address, protocol, port and application per filter.
+const MAX_CONDITIONS: usize = 4;
 
 /// Storage stays on the caller's stack until `FwpmFilterAdd0` returns.
 #[derive(Default)]
@@ -132,8 +88,6 @@ pub(super) struct ConditionStorage {
     v4: FWP_V4_ADDR_AND_MASK,
     v6: FWP_V6_ADDR_AND_MASK,
     range: FWP_RANGE0,
-    descriptor: Vec<u8>,
-    accounts: FWP_BYTE_BLOB,
 }
 
 impl ConditionStorage {
@@ -142,9 +96,9 @@ impl ConditionStorage {
         rule: &Rule,
         remote: Option<&IpNet>,
         app_id: &AppIdBlob,
-    ) -> Result<Vec<FWPM_FILTER_CONDITION0>, Error> {
+    ) -> Vec<FWPM_FILTER_CONDITION0> {
         let mut conditions = Vec::with_capacity(MAX_CONDITIONS);
-        for matcher in rule_conditions(rule, remote)? {
+        for matcher in rule_conditions(rule, remote) {
             conditions.push(match matcher {
                 ListedCondition::RemoteV4 { addr, mask } => {
                     self.v4 = FWP_V4_ADDR_AND_MASK { addr, mask };
@@ -196,23 +150,8 @@ impl ConditionStorage {
                         },
                     )
                 }
-                ListedCondition::Accounts(descriptor) => {
-                    self.descriptor = descriptor;
-                    self.accounts = FWP_BYTE_BLOB {
-                        size: u32::try_from(self.descriptor.len())
-                            .expect("a descriptor's size was a u32"),
-                        data: self.descriptor.as_mut_ptr(),
-                    };
-                    condition(
-                        FWPM_CONDITION_ALE_USER_ID,
-                        FWP_SECURITY_DESCRIPTOR_TYPE,
-                        FWP_CONDITION_VALUE0_0 {
-                            sd: &raw mut self.accounts,
-                        },
-                    )
-                }
                 ListedCondition::AppId(_) | ListedCondition::Foreign => {
-                    unreachable!("the application ID is not derived from the rule")
+                    unreachable!("only address, protocol and port are derived from the rule")
                 }
             });
         }
@@ -225,7 +164,7 @@ impl ConditionStorage {
                 },
             ));
         }
-        Ok(conditions)
+        conditions
     }
 }
 
@@ -275,8 +214,6 @@ pub(super) enum ListedCondition {
     Protocol(u8),
     RemotePort(u16),
     RemotePortRange(u16, u16),
-    /// The descriptor of the accounts the filter applies to.
-    Accounts(Vec<u8>),
     AppId(Vec<u8>),
     /// A field, match type, or value this backend never writes.
     Foreign,
@@ -407,11 +344,6 @@ unsafe fn listed_condition(condition: &FWPM_FILTER_CONDITION0) -> ListedConditio
             };
             ListedCondition::RemotePortRange(start, end)
         }
-        (FWPM_CONDITION_ALE_USER_ID, FWP_MATCH_EQUAL, FWP_SECURITY_DESCRIPTOR_TYPE) => {
-            // SAFETY: FWP_SECURITY_DESCRIPTOR_TYPE selects the blob owned by this live page.
-            unsafe { blob_bytes(data.sd) }
-                .map_or(ListedCondition::Foreign, ListedCondition::Accounts)
-        }
         (FWPM_CONDITION_ALE_APP_ID, FWP_MATCH_EQUAL, FWP_BYTE_BLOB_TYPE) => {
             // SAFETY: FWP_BYTE_BLOB_TYPE selects the blob owned by this live page.
             unsafe { blob_bytes(data.byteBlob) }
@@ -423,14 +355,10 @@ unsafe fn listed_condition(condition: &FWPM_FILTER_CONDITION0) -> ListedConditio
 
 /// Shared by installation and drift detection. Only the native write needs
 /// pointers. The application ID is supplied separately by WFP.
-///
-/// # Errors
-///
-/// [`ErrorKind::InvalidRule`] when Windows does not accept the exempt account.
 pub(super) fn rule_conditions(
     rule: &Rule,
     remote: Option<&IpNet>,
-) -> Result<impl Iterator<Item = ListedCondition>, Error> {
+) -> impl Iterator<Item = ListedCondition> {
     let address = remote.map(|net| match net {
         IpNet::V4(net) => ListedCondition::RemoteV4 {
             addr: net.network().into(),
@@ -449,8 +377,7 @@ pub(super) fn rule_conditions(
             ListedCondition::RemotePortRange(p.start(), p.end())
         }
     });
-    let accounts = account_descriptor(rule)?.map(ListedCondition::Accounts);
-    Ok([address, protocol, port, accounts].into_iter().flatten())
+    [address, protocol, port].into_iter().flatten()
 }
 
 /// The application id WFP derives from `path`, or `None` when it cannot,

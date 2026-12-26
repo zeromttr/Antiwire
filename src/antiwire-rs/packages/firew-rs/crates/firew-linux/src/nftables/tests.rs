@@ -396,7 +396,7 @@ fn an_exempt_mark_is_left_alone_and_reads_back() {
     assert_eq!(
         statements[statements.len() - 2],
         serde_json::json!({
-            "match": {"left": {"meta": {"key": "mark"}}, "right": 0x2035, "op": "!="}
+            "match": {"left": {"socket": {"key": "mark"}}, "right": 0x2035, "op": "!="}
         })
     );
     backend.apply_reconstructed_ruleset(&listing(Vec::new(), rows.clone()));
@@ -413,13 +413,10 @@ fn an_exempt_mark_is_left_alone_and_reads_back() {
     backend.apply_reconstructed_ruleset(&listing(Vec::new(), inverted));
     assert!(!backend.rules.contains_key(key));
 
-    for foreign in [
-        Exemption::UnixUser(0),
-        Exemption::WindowsAccount("S-1-5-18".to_owned()),
-    ] {
-        let error = backend.validate_rule(&rule(foreign)).expect_err("refused");
-        assert_eq!(error.kind(), ErrorKind::UnsupportedMatcher);
-    }
+    let owner = rule(Exemption::UnixUser(0));
+    let rows = backend.build_cartesian_rules(&owner).expect("owner rows");
+    backend.apply_reconstructed_ruleset(&listing(Vec::new(), rows));
+    assert_eq!(backend.rules.get(key).expect("owner").rule, owner);
 }
 
 #[test]

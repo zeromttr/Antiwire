@@ -141,11 +141,10 @@ impl Rule {
             ));
         }
         match exemption {
-            Exemption::WindowsAccount(sid) => self.validate_sid("exempt account SID", sid),
-            // Every packet nobody marked has mark 0.
+            // Unmarked sockets have mark 0.
             Exemption::SocketMark(0) => Err(self.error(
                 ErrorKind::InvalidRule,
-                "socket mark 0 exempts every unmarked packet",
+                "socket mark 0 exempts every unmarked socket",
             )),
             Exemption::SocketMark(_) | Exemption::UnixUser(_) => Ok(()),
         }
@@ -167,7 +166,7 @@ impl Rule {
             }
         }
         if let Some(sid) = &inner.package_sid {
-            self.validate_sid("package SID", sid)?;
+            self.validate_package_sid(sid)?;
         }
         if let Some(label) = &inner.label {
             if label.len() > MAX_RULE_LABEL_LEN {
@@ -183,13 +182,11 @@ impl Rule {
         Ok(())
     }
 
-    /// `sid`, the rule's `name`, in the canonical notation. A backend may put it
-    /// into native syntax, so nothing else may pass.
-    fn validate_sid(&self, name: &str, sid: &str) -> Result<(), Error> {
+    fn validate_package_sid(&self, sid: &str) -> Result<(), Error> {
         if sid.is_empty() || sid.len() > MAX_SID_LEN || !sid.is_ascii() {
             return Err(self.error(
                 ErrorKind::InvalidRule,
-                format!("{name} has an invalid size or encoding"),
+                "package SID has an invalid size or encoding",
             ));
         }
         let mut parts = sid.split('-');
@@ -199,7 +196,7 @@ impl Rule {
         {
             return Err(self.error(
                 ErrorKind::InvalidRule,
-                format!("{name} must use canonical S-1-... notation"),
+                "package SID must use canonical S-1-... notation",
             ));
         }
         Ok(())
