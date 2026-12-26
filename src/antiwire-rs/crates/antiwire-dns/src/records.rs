@@ -44,8 +44,6 @@ struct SharedPool {
     dns: Arc<UpstreamDns>,
 }
 
-static SHARED_POOL: parking_lot::Mutex<Option<SharedPool>> = parking_lot::Mutex::new(None);
-
 /// DKIM keys live under a selector the domain chooses; these are the ones
 /// the large mail and marketing providers use.
 pub(crate) const DKIM_SELECTORS: &[&str] = &[
@@ -192,12 +190,16 @@ fn hostname(host: &str) -> Result<String> {
 /// On-demand record lookups use the same upstream addresses as the resolver.
 pub struct RecordInspector {
     addresses: UpstreamAddresses,
+    pool: tokio::sync::Mutex<Option<SharedPool>>,
 }
 
 impl RecordInspector {
     #[must_use]
     pub fn new(addresses: UpstreamAddresses) -> Self {
-        Self { addresses }
+        Self {
+            addresses,
+            pool: tokio::sync::Mutex::default(),
+        }
     }
 
     /// Asks the configured upstream about `host`, its domain, and the reverse
@@ -295,7 +297,9 @@ impl RecordInspector {
         protocol: DnsProtocol,
         upstreams: Vec<String>,
     ) -> Result<Arc<UpstreamDns>> {
-        let reusable = SHARED_POOL.lock().as_ref().and_then(|pool| {
+        // Only one cold build per inspector. Release the lock before any DNS I/O.
+        let mut current = self.pool.lock().await;
+        let reusable = current.as_ref().and_then(|pool| {
             (pool.protocol == protocol
                 && pool.upstreams == upstreams
                 && pool.built_at.elapsed() < POOL_REUSE
@@ -311,7 +315,7 @@ impl RecordInspector {
             .await
             .map_err(|error| DnsError::Config(format!("upstream build task failed: {error}")))??;
         let dns = Arc::new(dns);
-        *SHARED_POOL.lock() = Some(SharedPool {
+        *current = Some(SharedPool {
             protocol,
             upstreams,
             built_at: Instant::now(),
@@ -604,6 +608,24 @@ mod tests {
         assert_eq!(set.answers[0].ttl, 300);
         assert_eq!(set.answers[1].data, "v=spf1 include:_spf.example.com -all");
         assert_eq!(set.answers[2].data, "192.0.2.1");
+    }
+
+    #[tokio::test]
+    async fn concurrent_inspections_share_a_build_but_separate_inspectors_do_not() {
+        async fn pool(inspector: &RecordInspector) -> Result<Arc<UpstreamDns>> {
+            inspector
+                .shared_pool(DnsProtocol::Udp, vec!["192.0.2.53".to_owned()])
+                .await
+        }
+
+        let addresses = UpstreamAddresses::default();
+        let inspector = RecordInspector::new(addresses.clone());
+        let other = RecordInspector::new(addresses);
+        let (first, second, separate) =
+            tokio::join!(pool(&inspector), pool(&inspector), pool(&other));
+        let first = first.expect("first");
+        assert!(Arc::ptr_eq(&first, &second.expect("second")));
+        assert!(!Arc::ptr_eq(&first, &separate.expect("separate")));
     }
 
     #[tokio::test]
