@@ -974,7 +974,7 @@ async fn a_name_both_gates_time_out_on_still_resolves() {
         ..Default::default()
     };
     let ai = crate::ai::AiCoordinator::new(
-        crate::test_support::leaked_store(),
+        crate::test_support::memory_store(),
         Some(Arc::new(HungClassifier)),
         &crate::ai::AiPolicySnapshot::from_settings(&settings, 1),
         None,
@@ -1221,7 +1221,7 @@ async fn a_cached_answer_is_served_locally_once_ai_knows_the_name() {
     for mode in ["retroactive", "proactive"] {
         let engine = engine_with_cached("cached.example.com");
         let ai = crate::ai::AiCoordinator::new(
-            crate::test_support::leaked_store(),
+            crate::test_support::memory_store(),
             None,
             &ai_policy(mode),
             None,
@@ -1249,7 +1249,7 @@ async fn a_cached_answer_is_served_locally_once_ai_knows_the_name() {
 async fn a_saved_decision_in_memory_is_applied_without_the_miss_path() {
     use crate::ai::classifier::test_helpers::{MockBehavior, MockClassifier, assessment_for};
 
-    let store = crate::test_support::leaked_store();
+    let store = crate::test_support::memory_store();
     let classifier =
         MockClassifier::with_assessment("bad.example.com", assessment_for("bad.example.com", 0.99));
     classifier.set(
@@ -1299,7 +1299,7 @@ async fn proactive_ai_still_gates_a_name_it_has_not_classified() {
 
     let engine = engine_with_cached("unjudged.example.com");
     let ai = crate::ai::AiCoordinator::new(
-        crate::test_support::leaked_store(),
+        crate::test_support::memory_store(),
         Some(MockClassifier::failing("provider down")),
         &ai_policy("proactive"),
         None,

@@ -64,7 +64,7 @@ pub fn purge_connection_logs(
 mod tests {
     use super::*;
     use antiwire_secrets::UnixSecureFileKeyProvider;
-    use tempfile::tempdir;
+    use antiwire_store::test_support::tempdir;
 
     #[test]
     fn unlimited_retention_has_no_cutoff() {

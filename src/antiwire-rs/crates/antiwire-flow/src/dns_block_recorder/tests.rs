@@ -42,9 +42,9 @@ fn dropping_the_recorder_stops_its_worker_without_waiting() {
 use crate::test_support;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_store::ConnectionLogQuery;
+use antiwire_store::test_support::tempdir;
 use netmetrics_core::{DnsCorrelationId, DnsQueryEvent};
 use serde_json::Value;
-use tempfile::tempdir;
 
 #[derive(Clone, Copy)]
 enum DeliveryOrder {
