@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use firew_core::{Error, ErrorKind, Exemption, Protocol, Rule, RuleKey};
+use firew_core::{Error, ErrorKind, Protocol, Rule, RuleKey};
 use firew_sys::{
     unsupported_matcher, Backend, BackendConfig, BackendPreference, DriftTracker, HealthSnapshot,
     NativeRuleRef, RuleFilter,
@@ -202,14 +202,7 @@ impl Backend for MacOsBackend {
         if matches!(rule.protocol(), Protocol::Other(_)) {
             return unsupported(rule, "custom protocol numbers");
         }
-        firew_sys::reject_exemptions_other_than("PF", "pf", rule, |exemption| {
-            matches!(exemption, Exemption::UnixUser(_))
-        })?;
-        // pf.conf(5), `user`: "Only TCP and UDP packets can be associated with users."
-        if rule.exemption().is_some() && !matches!(rule.protocol(), Protocol::Tcp | Protocol::Udp) {
-            return unsupported(rule, "an exempt user for a protocol other than TCP and UDP");
-        }
-        Ok(())
+        crate::pf_table::validate_exemption(rule)
     }
 
     fn add_rule(&mut self, rule: &Rule) -> Result<NativeRuleRef, Error> {
@@ -386,7 +379,7 @@ mod tests {
             transaction_snapshot: None,
         };
         backend.transaction_snapshot = Some(backend.snapshot());
-        assert!(backend.list_rules(&RuleFilter::new()).unwrap().is_empty());
+        assert_eq!(backend.list_rules(&RuleFilter::new()).unwrap(), Vec::new());
         backend.commit_transaction().unwrap();
         assert!(backend.transaction_snapshot.is_none());
 

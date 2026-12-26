@@ -298,6 +298,29 @@ impl Firewall {
         Engine::list_rules(&mut state, &self.domain_manager, filter)
     }
 
+    /// Lists owned identifiers with this prefix, including incomplete rules
+    /// whose remaining rows may still match traffic. Rows without a recoverable
+    /// key cannot safely be attributed to a prefix.
+    ///
+    /// # Errors
+    /// Returns an error if either native listing fails.
+    pub fn rule_ids_with_prefix(&self, prefix: &RuleKey) -> Result<Vec<RuleId>, Error> {
+        let mut state = self.lock_open()?;
+        let filter = RuleFilter::new().with_key_prefix(prefix.clone());
+        let mut keys: BTreeSet<_> = Engine::list_native_rules(&mut state, &filter)?
+            .into_iter()
+            .map(|(native, _)| native.logical_key().clone())
+            .collect();
+        keys.extend(
+            state
+                .backend
+                .incomplete_keys()?
+                .into_iter()
+                .filter(|key| key.as_str().starts_with(prefix.as_str())),
+        );
+        Ok(keys.into_iter().map(RuleId::new).collect())
+    }
+
     /// Removes every rule owned by this manager namespace.
     ///
     /// # Errors

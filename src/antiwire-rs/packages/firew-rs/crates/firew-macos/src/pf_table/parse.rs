@@ -97,6 +97,7 @@ where
         }))
     });
     match rebuilt {
+        Ok(rule) if super::validate_exemption(&rule).is_err() => Ok(None),
         Ok(rule) => Ok(rows
             .iter()
             .all(|row| row.addr_family == expected_addr_family(&rule, row))

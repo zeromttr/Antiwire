@@ -14,7 +14,7 @@
 use firew_sys::run_tool;
 use std::collections::BTreeMap;
 
-use firew_core::{Error, ErrorKind, Rule, RuleKey};
+use firew_core::{Error, ErrorKind, Exemption, Protocol, Rule, RuleKey};
 use firew_sys::{parse_native_net, ManagedNamespace};
 use ipnet::IpNet;
 
@@ -27,6 +27,18 @@ pub use parse::reconstruct_anchor_text;
 #[cfg(test)]
 pub use render::render_anchor;
 pub use render::render_full_anchor;
+
+/// XNU uses `UID_MAX` for an unknown socket owner in `bsd/net/pf.c`.
+/// <https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/syslimits.h>
+const UID_MAX: u32 = 2_147_483_647;
+
+pub(crate) fn validate_exemption(rule: &Rule) -> Result<(), Error> {
+    // pf.conf(5), user: only TCP and UDP sockets have an owner.
+    firew_sys::reject_exemptions_other_than("PF", "pf", rule, |exemption| {
+        matches!(exemption, Exemption::UnixUser(uid) if *uid < UID_MAX)
+            && matches!(rule.protocol(), Protocol::Tcp | Protocol::Udp)
+    })
+}
 
 /// Upper bound on addresses in one pf table.
 pub const MAX_TABLE_ENTRIES: usize = 65_536;

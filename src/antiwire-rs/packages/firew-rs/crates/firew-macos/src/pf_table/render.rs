@@ -47,6 +47,7 @@ pub fn render_full_anchor(
     }
 
     for (key, rule) in rules {
+        super::validate_exemption(rule)?;
         let table = (rule.address_set_mode() == AddressSetMode::Set)
             .then(|| format!("<{}>", table_name_for(namespace, key)));
         let rows = rule_rows(rule);

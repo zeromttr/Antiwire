@@ -253,6 +253,33 @@ fn an_exempt_user_is_left_alone_and_reads_back() {
 }
 
 #[test]
+fn an_unknown_owner_cannot_be_exempted() {
+    let user = |uid| {
+        https_pass_rule()
+            .to_builder()
+            .exempt(Exemption::UnixUser(uid))
+            .build()
+            .unwrap()
+    };
+    let valid = user(UID_MAX - 1);
+    let text = full_anchor_for(&valid);
+    assert!(reads_back(&text, &valid));
+    for uid in [UID_MAX, u32::MAX] {
+        let invalid = user(uid);
+        let rules = BTreeMap::from([(invalid.logical_key().clone(), invalid)]);
+        assert_eq!(
+            render_full_anchor(&rules, &test_ns()).unwrap_err().kind(),
+            ErrorKind::UnsupportedMatcher
+        );
+        let listed = text.replace(&(UID_MAX - 1).to_string(), &uid.to_string());
+        assert!(reconstruct_anchor_text(&listed, &test_ns(), |_| Ok(None))
+            .unwrap()
+            .rules
+            .is_empty());
+    }
+}
+
+#[test]
 fn options_after_the_label_are_not_dropped() {
     let rule = https_pass_rule();
     let listed = format!("{} tagged evil", full_anchor_for(&rule).trim_end());
