@@ -13,12 +13,34 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 /// Resolver addresses shared by the record inspector and every resolver
-/// built by one daemon. Retain expired entries in case the network blocks
-/// the provider that looks up the upstream's name.
-#[derive(Clone)]
-pub struct UpstreamAddresses(Arc<Mutex<LruCache<String, Slot>>>);
+/// built by one daemon.
+#[derive(Clone, Default)]
+pub struct UpstreamAddresses(Arc<Mutex<AddressCache>>);
 
-impl Default for UpstreamAddresses {
+impl UpstreamAddresses {
+    /// The cache for a pool built now, which keeps it for life.
+    pub(crate) fn current(&self) -> AddressCache {
+        self.0.lock().clone()
+    }
+
+    /// Starts the cache for a new network with every address known so far. A
+    /// lookup that failed or is still running says nothing about the new
+    /// network, so it stays in the old cache, with the pools that hold it.
+    pub(crate) fn network_changed(&self) -> AddressCache {
+        let mut current = self.0.lock();
+        let next = current.with_known_addresses();
+        *current = next.clone();
+        next
+    }
+}
+
+/// The addresses the pools built on one network share, and their lookups.
+/// Retain expired entries in case the network blocks the provider that looks
+/// up the upstream's name.
+#[derive(Clone)]
+pub(crate) struct AddressCache(Arc<Mutex<LruCache<String, Slot>>>);
+
+impl Default for AddressCache {
     fn default() -> Self {
         let capacity = NonZeroUsize::new(DNS_UPSTREAM_ADDRESS_CAP).expect("positive capacity");
         Self(Arc::new(Mutex::new(LruCache::new(capacity))))
@@ -60,8 +82,8 @@ impl Entry {
                 self.known = Some(Arc::clone(known));
                 self.failure = None;
             }
-            // The transport already throttles cold failures. A new pool on
-            // another network must be able to try again immediately.
+            // The transport already throttles cold failures, and there is no
+            // address to fall back on until a lookup succeeds.
             Err(_) if self.known.is_none() => {}
             Err(error) => {
                 let count = self
@@ -78,7 +100,30 @@ impl Entry {
     }
 }
 
-impl UpstreamAddresses {
+impl AddressCache {
+    fn with_known_addresses(&self) -> Self {
+        let next = Self::default();
+        {
+            let mut copied = next.0.lock();
+            // Least recently used first, so eviction keeps its order.
+            for (host, slot) in self.0.lock().iter().rev() {
+                if let Some(known) = slot.lock().known.clone() {
+                    let entry = Entry {
+                        known: Some(known),
+                        ..Entry::default()
+                    };
+                    copied.put(host.clone(), Arc::new(Mutex::new(entry)));
+                }
+            }
+        }
+        next
+    }
+
+    /// Whether both are the cache of one network.
+    pub(crate) fn same_network(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     fn slot(&self, host: &str) -> Slot {
         let mut entries = self.0.lock();
         Arc::clone(entries.get_or_insert_ref(host, Slot::default))
@@ -89,7 +134,7 @@ impl UpstreamAddresses {
     }
 
     #[cfg(test)]
-    pub(super) fn remember(&self, host: &str, addresses: Vec<IpAddr>, ttl: Duration) {
+    pub(crate) fn remember(&self, host: &str, addresses: Vec<IpAddr>, ttl: Duration) {
         let expires = Instant::now() + ttl;
         self.slot(host)
             .lock()
@@ -161,11 +206,17 @@ impl UpstreamAddresses {
 mod tests {
     use std::net::Ipv4Addr;
 
+    use futures_util::poll;
+    use tokio::sync::oneshot;
+
     use super::*;
+    use crate::query_engine::{EngineServices, QueryEngine};
+    use crate::settings::DnsConfig;
+    use crate::test_support::AllowAll;
 
     #[tokio::test(start_paused = true)]
     async fn failed_refreshes_back_off_and_a_success_clears_the_hold() {
-        let cache = UpstreamAddresses::default();
+        let cache = AddressCache::default();
         let host = "held.example";
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         cache.remember(host, vec![ip], Duration::ZERO);
@@ -203,7 +254,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_first_lookup_does_not_delay_a_new_pool() {
-        let cache = UpstreamAddresses::default();
+        let cache = AddressCache::default();
         let host = "cold.example";
         let failure = async { Err(NetError::NoConnections) };
         assert!(cache.refresh(host, None, failure).await.is_err());
@@ -212,9 +263,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_first_lookups_share_one() {
+        let cache = AddressCache::default();
+        let host = "first.example";
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let first = cache.refresh(host, None, async move {
+            tokio::task::yield_now().await;
+            Ok((vec![ip], Duration::ZERO))
+        });
+        let second = cache.refresh(host, None, async { panic!("a second lookup ran") });
+        let (first, second) = tokio::join!(first, second);
+        assert!(Arc::ptr_eq(&first.unwrap(), &second.unwrap()));
+    }
+
+    /// The regression this guards: on a new network the resolver waited out the
+    /// retry delay of the old one, or joined a lookup that could not finish.
+    #[tokio::test(start_paused = true)]
+    async fn a_network_change_keeps_the_addresses_but_not_their_lookups() {
+        const FAILED: &str = "failed.example";
+        const RUNNING: &str = "running.example";
+        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let addresses = UpstreamAddresses::default();
+        let services = EngineServices {
+            upstream_addresses: addresses.clone(),
+            ..EngineServices::default()
+        };
+        let engine =
+            QueryEngine::try_new(AllowAll, &DnsConfig::default(), services).expect("engine");
+
+        let old = addresses.current();
+        let known = [FAILED, RUNNING].map(|host| {
+            old.remember(host, vec![ip], Duration::ZERO);
+            (host, old.known(host).unwrap())
+        });
+        let failure = async { Err(NetError::NoConnections) };
+        assert!(
+            old.refresh(FAILED, Some(&known[0].1), failure)
+                .await
+                .is_err()
+        );
+        let (finish, finished) = oneshot::channel::<()>();
+        let running = old.refresh(RUNNING, Some(&known[1].1), async move {
+            let _ = finished.await;
+            Err(NetError::NoConnections)
+        });
+        tokio::pin!(running);
+        assert!(poll!(running.as_mut()).is_pending());
+
+        engine
+            .reset_after_network_change()
+            .await
+            .expect("rebuild upstream resolver");
+
+        let new = addresses.current();
+        let look_up = |host, previous| {
+            let answer = async move { Ok((vec![ip], Duration::from_secs(60))) };
+            let new = &new;
+            async move {
+                tokio::time::timeout(DNS_REFRESH_RETRY.base, new.refresh(host, previous, answer))
+                    .await
+                    .expect("joined a lookup of the old network")
+                    .expect("held by a failure on the old network")
+            }
+        };
+        for (host, known) in &known {
+            assert!(Arc::ptr_eq(known, &new.known(host).unwrap()));
+            assert!(!look_up(host, Some(known)).await.expired());
+        }
+
+        // The old lookup ends only now, and its failure must not count here.
+        let refreshed = new.known(RUNNING).unwrap();
+        finish.send(()).expect("still running");
+        assert!(running.await.is_err());
+        assert!(Arc::ptr_eq(&refreshed, &new.known(RUNNING).unwrap()));
+        look_up(RUNNING, Some(&refreshed)).await;
+    }
+
+    #[tokio::test]
     async fn dropping_the_last_cache_owner_cancels_a_background_lookup() {
-        let cache = UpstreamAddresses::default();
-        let (drop_signal, dropped) = tokio::sync::oneshot::channel::<()>();
+        let cache = AddressCache::default();
+        let (drop_signal, dropped) = oneshot::channel::<()>();
         let lookup = async move {
             let result = std::future::pending().await;
             drop(drop_signal);
@@ -223,7 +351,7 @@ mod tests {
         {
             let refresh = cache.refresh("pending.example", None, lookup);
             tokio::pin!(refresh);
-            assert!(futures_util::poll!(refresh).is_pending());
+            assert!(poll!(refresh).is_pending());
         }
         tokio::task::yield_now().await;
         drop(cache);
@@ -237,16 +365,21 @@ mod tests {
 
     #[test]
     fn only_clones_share_addresses_and_the_least_recently_used_name_is_evicted() {
-        let cache = UpstreamAddresses::default();
+        let cache = AddressCache::default();
         let other = cache.clone();
         let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         for i in 0..DNS_UPSTREAM_ADDRESS_CAP {
             cache.remember(&format!("{i}.example"), vec![ip], Duration::ZERO);
         }
         assert_eq!(other.known("0.example").unwrap().addresses, [ip]);
-        assert!(UpstreamAddresses::default().known("0.example").is_none());
+        assert!(AddressCache::default().known("0.example").is_none());
         other.remember("another.example", vec![ip], Duration::ZERO);
         assert!(cache.known("0.example").is_some());
         assert!(cache.known("1.example").is_none());
+
+        let next = cache.with_known_addresses();
+        next.remember("one-more.example", vec![ip], Duration::ZERO);
+        assert!(next.known("2.example").is_none(), "still the oldest");
+        assert!(next.known("0.example").is_some());
     }
 }

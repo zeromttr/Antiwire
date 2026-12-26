@@ -22,7 +22,7 @@ use crate::dns_name::is_at_or_below;
 use crate::error::{DnsError, Result};
 use crate::messages::own_query;
 use crate::settings::{DnsProtocol, dns_config_from_settings};
-use crate::upstream::{UpstreamAddresses, UpstreamDns};
+use crate::upstream::{AddressCache, UpstreamAddresses, UpstreamDns};
 
 /// Time allowed for each query.
 const QUERY_BUDGET: Duration = Duration::from_secs(5);
@@ -32,8 +32,8 @@ const PARALLEL_QUERIES: usize = 8;
 ///
 /// Inspecting a host asks for its records, its domain, and its certificates in
 /// quick succession; sharing spares each a new TLS context and cold
-/// handshakes. The pool is not told about network changes, so it is not kept
-/// for long.
+/// handshakes. Network changes are only noticed while the resolver runs, so
+/// the pool is not kept for long.
 const POOL_REUSE: Duration = Duration::from_secs(60);
 
 /// The upstream pool lookups last built, and what it was built from.
@@ -41,6 +41,7 @@ struct SharedPool {
     protocol: DnsProtocol,
     upstreams: Vec<String>,
     built_at: Instant,
+    addresses: AddressCache,
     dns: Arc<UpstreamDns>,
 }
 
@@ -291,7 +292,8 @@ impl RecordInspector {
     }
 
     /// An upstream pool for `upstreams`: the one lookups last built when it fits,
-    /// is younger than [`POOL_REUSE`], and has a tier up, else a new one.
+    /// is younger than [`POOL_REUSE`], was built on this network, and has a tier
+    /// up, else a new one.
     async fn shared_pool(
         &self,
         protocol: DnsProtocol,
@@ -299,10 +301,12 @@ impl RecordInspector {
     ) -> Result<Arc<UpstreamDns>> {
         // Only one cold build per inspector. Release the lock before any DNS I/O.
         let mut current = self.pool.lock().await;
+        let addresses = self.addresses.current();
         let reusable = current.as_ref().and_then(|pool| {
             (pool.protocol == protocol
                 && pool.upstreams == upstreams
                 && pool.built_at.elapsed() < POOL_REUSE
+                && pool.addresses.same_network(&addresses)
                 && !pool.dns.endpoints_degraded())
             .then(|| Arc::clone(&pool.dns))
         });
@@ -310,8 +314,8 @@ impl RecordInspector {
             return Ok(dns);
         }
         let endpoints = upstreams.clone();
-        let addresses = self.addresses.clone();
-        let dns = tokio::task::spawn_blocking(move || addresses.build(protocol, &endpoints))
+        let cache = addresses.clone();
+        let dns = tokio::task::spawn_blocking(move || cache.build(protocol, &endpoints))
             .await
             .map_err(|error| DnsError::Config(format!("upstream build task failed: {error}")))??;
         let dns = Arc::new(dns);
@@ -319,6 +323,7 @@ impl RecordInspector {
             protocol,
             upstreams,
             built_at: Instant::now(),
+            addresses,
             dns: Arc::clone(&dns),
         });
         Ok(dns)
@@ -629,7 +634,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lookups_share_a_pool_until_the_settings_change() {
+    async fn lookups_share_a_pool_until_the_settings_or_the_network_change() {
         let upstreams = vec!["192.0.2.53".to_owned()];
         let inspector = RecordInspector::new(UpstreamAddresses::default());
         let first = inspector
@@ -643,10 +648,53 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &again));
 
         let tcp = inspector
-            .shared_pool(DnsProtocol::Tcp, upstreams)
+            .shared_pool(DnsProtocol::Tcp, upstreams.clone())
             .await
             .expect("pool");
         assert!(!Arc::ptr_eq(&first, &tcp));
+
+        inspector.addresses.network_changed();
+        let moved = inspector
+            .shared_pool(DnsProtocol::Tcp, upstreams)
+            .await
+            .expect("pool");
+        assert!(!Arc::ptr_eq(&tcp, &moved));
+    }
+
+    /// Both dial the address without looking the name up, which only the
+    /// default provider could do.
+    #[tokio::test]
+    async fn the_inspector_and_the_resolver_of_a_new_network_reuse_a_learned_address() {
+        let localhost = IpAddr::from([127, 0, 0, 1]);
+        let listener = tokio::net::TcpListener::bind((localhost, 0))
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        let host = "learned.resolver.example";
+        let upstreams = vec![format!("https://{host}:{port}/dns-query")];
+        let addresses = UpstreamAddresses::default();
+        addresses
+            .current()
+            .remember(host, vec![localhost], Duration::from_secs(60));
+
+        let inspector = RecordInspector::new(addresses.clone())
+            .shared_pool(DnsProtocol::Https, upstreams.clone())
+            .await
+            .expect("inspector pool");
+        let resolver = addresses
+            .network_changed()
+            .build(DnsProtocol::Https, &upstreams)
+            .expect("resolver pool");
+        // Kept open: a handshake that failed would send a lookup to the internet.
+        let mut accepted = Vec::new();
+        for dns in [inspector, Arc::new(resolver)] {
+            let query = own_query("name.example", RecordType::A).expect("query");
+            tokio::select! {
+                _ = dns.exchange(&query, None) => panic!("nothing answers"),
+                connection = listener.accept() => accepted.push(connection.expect("dialled")),
+            }
+        }
+        assert_eq!(accepted.len(), 2);
     }
 
     #[tokio::test]

@@ -25,8 +25,8 @@ use tracing::{debug, warn};
 use super::UpstreamDns;
 use super::route::has_route;
 use super::runtime::UpstreamRuntime;
-use crate::UpstreamAddresses;
 use crate::messages::own_query;
+use crate::upstream::AddressCache;
 use crate::upstream::address_cache::Known;
 
 /// Given to Hickory, which must have one, as the address of a server that is
@@ -42,7 +42,7 @@ const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 pub(super) struct NamedServers {
     /// Where the names are looked up.
     lookups: Arc<UpstreamDns>,
-    cache: UpstreamAddresses,
+    cache: AddressCache,
     runtime: UpstreamRuntime,
     context: Arc<PoolContext>,
 }
@@ -51,7 +51,7 @@ impl NamedServers {
     pub(super) fn new(
         lookups: UpstreamDns,
         context: Arc<PoolContext>,
-        cache: UpstreamAddresses,
+        cache: AddressCache,
     ) -> Self {
         Self {
             lookups: Arc::new(lookups),
@@ -316,7 +316,7 @@ mod tests {
             TlsConfig::new().expect("a TLS configuration"),
         );
         (
-            NamedServers::new(lookups, Arc::new(context), UpstreamAddresses::default()),
+            NamedServers::new(lookups, Arc::new(context), AddressCache::default()),
             asked,
         )
     }

@@ -7,6 +7,7 @@ mod error;
 mod providers;
 mod resolver;
 
+pub(crate) use address_cache::AddressCache;
 pub use address_cache::UpstreamAddresses;
 pub(crate) use admission::{AdmissionClass, SharedUpstreamAdmission, UpstreamAdmission};
 pub use doh_block::{DOH_PORT, doh_block_targets};

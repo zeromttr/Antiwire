@@ -112,7 +112,11 @@ where
             registration_dates,
             upstream_addresses,
         } = services;
-        let upstream_dns = Arc::new(upstream_addresses.build(config.protocol, &config.upstreams)?);
+        let upstream_dns = Arc::new(
+            upstream_addresses
+                .current()
+                .build(config.protocol, &config.upstreams)?,
+        );
         let upstream_config_warnings = upstream_dns.config_warnings().to_vec();
         let upstream = UpstreamAdmission::new(upstream_dns);
 
@@ -242,7 +246,9 @@ where
     pub(crate) async fn reset_after_network_change(&self) -> Result<()> {
         let protocol = self.upstream_protocol;
         let endpoints = self.upstream_endpoints.read().clone();
-        let addresses = self.upstream_addresses.clone();
+        // The retired pool keeps its own cache, so a query still using it cannot
+        // leave a failed or hanging lookup for the new pool.
+        let addresses = self.upstream_addresses.network_changed();
         let rebuilt = match tokio::task::spawn_blocking(move || {
             addresses.build(protocol, &endpoints)
         })

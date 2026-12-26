@@ -55,7 +55,7 @@ fn tiers_of(groups: &[(DnsProtocol, &[SocketAddr])]) -> UpstreamDns {
         DnsProtocol::Udp,
         &tiers,
         Vec::new(),
-        &UpstreamAddresses::default(),
+        &AddressCache::default(),
     )
     .expect("tiered upstream")
 }
