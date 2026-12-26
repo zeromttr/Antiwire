@@ -17,11 +17,14 @@ const READER_POOL_SIZE: usize = 4;
 
 /// Embedded `SQLite` database handle using the libSQL-compatible on-disk format.
 pub(crate) struct Db {
-    conn: Mutex<Connection>,
     // WAL readers see committed data without waiting for the writer's batch or
     // serializing short lookups behind a slow UI pagination query. Private
     // in-memory databases continue using their single connection.
     readers: Vec<Mutex<Connection>>,
+    // After the readers, so it closes last: SQLite checkpoints the WAL and
+    // removes the `-wal` and `-shm` files when the last connection closes, and
+    // a read-only one cannot.
+    conn: Mutex<Connection>,
     next_reader: AtomicUsize,
 }
 
@@ -238,6 +241,20 @@ impl Db {
 mod tests {
     use super::*;
     use std::sync::{Arc, mpsc};
+
+    #[test]
+    fn closing_leaves_only_the_database_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_local(dir.path().join("store.db")).unwrap();
+        db.execute_batch("CREATE TABLE items (value INTEGER);")
+            .unwrap();
+        drop(db);
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["store.db"]);
+    }
 
     #[test]
     fn reader_sees_committed_data_without_waiting_for_writer() {
