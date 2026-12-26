@@ -1,9 +1,9 @@
 //! On-demand DNS record lookups for one observed hostname.
 //!
-//! Queries go straight to the upstream the user configured, built fresh from
-//! the saved settings, so Antiwire's own policy and cache never answer them:
-//! a blocked name still shows its real records. The upstream provider sees
-//! these queries like any other.
+//! Queries go straight to the upstream in the saved settings, over a pool of
+//! their own, so Antiwire's own policy and cache never answer them: a blocked
+//! name still shows its real records. The upstream provider sees these queries
+//! like any other.
 //!
 //! DNS cannot list a zone (`ANY` is refused, RFC 8482, and zone transfers are
 //! for secondaries), so this asks a fixed set of well-known names and types.
@@ -275,7 +275,7 @@ impl RecordInspector {
         Ok(resolve_domain(&dns, &host, None).await)
     }
 
-    /// A fresh upstream client from the saved settings, and its description.
+    /// A pool for the upstream in the saved settings, and its description.
     async fn connect(&self, settings: &DaemonSetting) -> Result<(Arc<UpstreamDns>, String)> {
         let config = dns_config_from_settings(settings);
         let upstream = format!(

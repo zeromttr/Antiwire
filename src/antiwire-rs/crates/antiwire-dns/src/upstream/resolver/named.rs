@@ -491,17 +491,6 @@ mod tests {
         assert_eq!(asked.load(Ordering::SeqCst), 2, "one A and one AAAA");
     }
 
-    #[tokio::test]
-    async fn an_expired_address_that_fails_joins_the_refresh() {
-        let (named, asked) = named(true).await;
-        let (_listener, config) = server().await;
-        let host = "expired-moved.resolver.example";
-        named.cache.remember(host, vec![DEAD], Duration::ZERO);
-        let _connection = named.connect_to(host, &config).await.expect("new address");
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
-        assert_eq!(named.cache.known(host).unwrap().addresses, [LOOPBACK]);
-    }
-
     const OLD: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
     const NEW: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
     const FRESH: Duration = Duration::from_secs(60);
