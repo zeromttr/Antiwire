@@ -12,6 +12,7 @@
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -82,53 +83,13 @@ impl NamedServers {
         host: &str,
         config: &ConnectionConfig,
     ) -> Result<DnsExchange<UpstreamRuntime>, NetError> {
+        let dial =
+            |addresses: Vec<IpAddr>| async move { self.open_first(&addresses, config).await };
         let Some(known) = self.cache.known(host) else {
             let found = self.refresh(host, None).await?;
-            return self.open_first(&found.addresses, config).await;
+            return dial(found.addresses.clone()).await;
         };
-
-        let mut new = Vec::new();
-        let cached = self.open_first(&known.addresses, config);
-        let refresh = self.refresh(host, Some(&known));
-        tokio::pin!(cached, refresh);
-        // Poll the refresh first when due so it starts even if the cached
-        // address connects immediately. A fresh address gets the first try.
-        let (found, failure) = tokio::select! {
-            biased;
-            result = &mut refresh, if known.expired() => match result {
-                Ok(found) => (found, None),
-                Err(_) => return cached.await,
-            },
-            result = &mut cached => match result {
-                Ok(connection) => return Ok(connection),
-                Err(error) => (refresh.await?, Some(error)),
-            },
-        };
-
-        new.extend(
-            found
-                .addresses
-                .iter()
-                .copied()
-                .filter(|ip| !known.addresses.contains(ip)),
-        );
-        if let Some(error) = failure {
-            return if new.is_empty() {
-                Err(error)
-            } else {
-                self.open_first(&new, config).await
-            };
-        }
-        if new.is_empty() {
-            return cached.await;
-        }
-        // Keep the existing attempt alive until a new address actually connects.
-        let (connection, _) = futures_util::future::select_ok([
-            cached.as_mut(),
-            std::pin::pin!(self.open_first(&new, config)),
-        ])
-        .await?;
-        Ok(connection)
+        connect_known(host, &known, self.refresh(host, Some(&known)), dial).await
     }
 
     async fn refresh(
@@ -238,6 +199,69 @@ impl NamedServers {
     }
 }
 
+/// Connects to `host`, last found at `known`, with `dial`, which connects to the
+/// first of some addresses that answers. An expired address is dialled while
+/// `refresh` looks for a newer one, any other is looked up again once it fails.
+async fn connect_known<C, F>(
+    host: &str,
+    known: &Known,
+    refresh: impl Future<Output = Result<Arc<Known>, NetError>>,
+    dial: impl Fn(Vec<IpAddr>) -> F,
+) -> Result<C, NetError>
+where
+    F: Future<Output = Result<C, NetError>>,
+{
+    tokio::pin!(refresh);
+    // Start the refresh first, so it runs even if the address connects at once.
+    if known.expired()
+        && let Poll::Ready(result) = futures_util::poll!(refresh.as_mut())
+    {
+        // Another connection has just found newer addresses, or failed to.
+        let addresses =
+            result.map_or_else(|_| known.addresses.clone(), |found| found.addresses.clone());
+        return dial(addresses).await;
+    }
+
+    // The dial is polled first, so it is under way before a refresh can end the wait.
+    let cached = dial(known.addresses.clone());
+    tokio::pin!(cached);
+    let (found, failure) = tokio::select! {
+        biased;
+        result = &mut cached => match result {
+            Ok(connection) => return Ok(connection),
+            Err(error) => match refresh.await {
+                Ok(found) => (found, Some(error)),
+                Err(lookup) => {
+                    debug!(host, error = %lookup, "no newer address for the dns upstream");
+                    return Err(error);
+                }
+            },
+        },
+        result = &mut refresh, if known.expired() => match result {
+            Ok(found) => (found, None),
+            Err(_) => return cached.await,
+        },
+    };
+
+    let new: Vec<IpAddr> = found
+        .addresses
+        .iter()
+        .copied()
+        .filter(|ip| !known.addresses.contains(ip))
+        .collect();
+    match failure {
+        Some(error) if new.is_empty() => Err(error),
+        Some(_) => dial(new).await,
+        None if new.is_empty() => cached.await,
+        None => {
+            // The attempt under way may still be the one that connects.
+            let newer = std::pin::pin!(dial(new));
+            let (connection, _) = futures_util::future::select_ok([newer, cached]).await?;
+            Ok(connection)
+        }
+    }
+}
+
 /// `addresses` in the order to try them: the families alternate, so a broken
 /// one costs a single delay (RFC 8305 §4). IPv4 goes first, as it does for the
 /// built-in providers. Addresses `has_route` finds no route to are left out,
@@ -266,6 +290,7 @@ mod tests {
 
     use hickory_proto::op::Message;
     use hickory_resolver::TlsConfig;
+    use parking_lot::Mutex;
     use tokio::net::TcpListener;
     use tokio_util::sync::CancellationToken;
 
@@ -475,6 +500,111 @@ mod tests {
         let _connection = named.connect_to(host, &config).await.expect("new address");
         assert_eq!(asked.load(Ordering::SeqCst), 2);
         assert_eq!(named.cache.known(host).unwrap().addresses, [LOOPBACK]);
+    }
+
+    const OLD: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    const NEW: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    const FRESH: Duration = Duration::from_secs(60);
+    const EXPIRED: Duration = Duration::ZERO;
+    /// A dial that outlasts everything it is raced against.
+    const HANGS: (u64, bool) = (3_600_000, false);
+
+    async fn after(millis: u64) {
+        // Even an empty sleep takes a turn of the timer.
+        if millis > 0 {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+        }
+    }
+
+    /// Runs [`connect_known`] for a server known at [`OLD`] for `ttl`, on the
+    /// paused clock. `lookup` ends after so many milliseconds with an address
+    /// or a failure, and a dial to [`OLD`] or [`NEW`] connects or fails after
+    /// those of `old` or `new`. Returns the address connected to, or the
+    /// error, and the addresses dialled.
+    async fn race(
+        ttl: Duration,
+        lookup: (u64, Option<IpAddr>),
+        old: (u64, bool),
+        new: (u64, bool),
+    ) -> (Result<IpAddr, String>, Vec<IpAddr>) {
+        let host = "raced.resolver.example";
+        let cache = AddressCache::default();
+        cache.remember(host, vec![OLD], ttl);
+        let known = cache.known(host).unwrap();
+        let refresh = async {
+            after(lookup.0).await;
+            let found = lookup.1.ok_or("the lookup failed")?;
+            cache.remember(host, vec![found], FRESH);
+            Ok(cache.known(host).unwrap())
+        };
+        let dialled = Mutex::new(Vec::new());
+        let dial = |addresses: Vec<IpAddr>| {
+            let dialled = &dialled;
+            async move {
+                let ip = addresses[0];
+                dialled.lock().extend(addresses);
+                let (millis, connects) = if ip == OLD { old } else { new };
+                after(millis).await;
+                connects
+                    .then_some(ip)
+                    .ok_or_else(|| NetError::from(format!("{ip} failed")))
+            }
+        };
+        let result = connect_known(host, &known, refresh, dial).await;
+        (
+            result.map_err(|error| error.to_string()),
+            dialled.into_inner(),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_address_already_superseded_is_not_dialled() {
+        let raced = race(EXPIRED, (0, Some(NEW)), (0, true), (10, true)).await;
+        assert_eq!(raced, (Ok(NEW), vec![NEW]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_address_is_dialled_while_its_refresh_is_held() {
+        let raced = race(EXPIRED, (0, None), (10, true), HANGS).await;
+        assert_eq!(raced, (Ok(OLD), vec![OLD]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_address_rescues_an_attempt_that_hangs() {
+        let raced = race(EXPIRED, (10, Some(NEW)), HANGS, (10, true)).await;
+        assert_eq!(raced, (Ok(NEW), vec![OLD, NEW]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_address_wins_a_tie() {
+        let raced = race(EXPIRED, (10, Some(NEW)), (30, true), (20, true)).await;
+        assert_eq!(raced, (Ok(NEW), vec![OLD, NEW]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_attempt_under_way_outlives_a_newer_address_that_fails() {
+        let raced = race(EXPIRED, (10, Some(NEW)), (50, true), (10, false)).await;
+        assert_eq!(raced, (Ok(OLD), vec![OLD, NEW]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unchanged_address_is_not_dialled_twice() {
+        let raced = race(EXPIRED, (10, Some(OLD)), (50, true), HANGS).await;
+        assert_eq!(raced, (Ok(OLD), vec![OLD]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_expired_address_that_fails_waits_for_the_refresh() {
+        let raced = race(EXPIRED, (50, Some(NEW)), (10, false), (10, true)).await;
+        assert_eq!(raced, (Ok(NEW), vec![OLD, NEW]));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_lookup_does_not_hide_why_the_address_failed() {
+        for ttl in [EXPIRED, FRESH] {
+            let raced = race(ttl, (50, None), (10, false), HANGS).await;
+            assert_eq!(raced, (Err(format!("{OLD} failed")), vec![OLD]));
+        }
     }
 
     #[tokio::test]
