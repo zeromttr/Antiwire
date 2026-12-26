@@ -292,7 +292,7 @@ sudo $cmd
 | `antiwire-flow/tests/live_byte_pipeline.rs` | Kernel ETW; proves bytes reach the store |
 | `antiwire-capture/tests/live_capture.rs` | Npcap or libpcap with capture permission; the application-capture case also needs a loopback capture interface |
 | `antiwire-enforce/tests/live_firewall.rs` | Administrator and native firewall access |
-| `antiwire-enforce/tests/stale_test_rules.rs` | Administrator; **deletes** the inbound "Query User" rules Windows creates for each rebuilt test binary under a `deps` directory |
+| `antiwire-enforce/tests/stale_test_rules.rs` | Administrator; **deletes** the inbound "Query User" rules Windows creates for each rebuilt test binary under cargo's `build` or `deps` directory |
 | `antiwire-dns-redirect/tests/windows_dns_redirect.rs` | Elevated shell; **modifies adapter DNS settings** |
 | `antiwire-dns-redirect/tests/live_redirect.rs` | Elevated shell or root; **points the host's DNS at 127.0.0.1** for a few seconds, then restores it. With an installed daemon redirecting DNS, the adapters already point at loopback, so the round trip proves less |
 
