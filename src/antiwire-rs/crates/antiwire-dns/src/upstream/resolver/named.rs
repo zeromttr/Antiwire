@@ -12,7 +12,7 @@
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::rr::{RData, RecordType};
@@ -27,6 +27,7 @@ use super::route::has_route;
 use super::runtime::UpstreamRuntime;
 use crate::UpstreamAddresses;
 use crate::messages::own_query;
+use crate::upstream::address_cache::Known;
 
 /// Given to Hickory, which must have one, as the address of a server that is
 /// looked up by name. It is the discard prefix's (RFC 6666), so no server has
@@ -40,7 +41,7 @@ const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 /// Opens connections to upstreams configured by hostname.
 pub(super) struct NamedServers {
     /// Where the names are looked up.
-    lookups: UpstreamDns,
+    lookups: Arc<UpstreamDns>,
     cache: UpstreamAddresses,
     runtime: UpstreamRuntime,
     context: Arc<PoolContext>,
@@ -53,7 +54,7 @@ impl NamedServers {
         cache: UpstreamAddresses,
     ) -> Self {
         Self {
-            lookups,
+            lookups: Arc::new(lookups),
             cache,
             runtime: UpstreamRuntime::new(),
             context,
@@ -81,38 +82,76 @@ impl NamedServers {
         host: &str,
         config: &ConnectionConfig,
     ) -> Result<DnsExchange<UpstreamRuntime>, NetError> {
-        let known = self.cache.known(host);
-        let (addresses, failure) = match known {
-            Some(known) if Instant::now() < known.expires => {
-                match self.open_first(&known.addresses, config).await {
-                    Ok(connection) => return Ok(connection),
-                    // The server may have moved.
-                    Err(error) => (known.addresses, Some(error)),
-                }
-            }
-            Some(known) => (known.addresses, None),
-            None => (Vec::new(), None),
+        let Some(known) = self.cache.known(host) else {
+            let found = self.refresh(host, None).await?;
+            return self.open_first(&found.addresses, config).await;
         };
-        let found = match self.look_up(host).await {
-            Ok(found) => found,
-            Err(error) if addresses.is_empty() => return Err(error),
-            Err(error) => {
-                debug!(host, %error, "using the last known address of the dns upstream");
-                addresses.clone()
-            }
+
+        let mut new = Vec::new();
+        let cached = self.open_first(&known.addresses, config);
+        let refresh = self.refresh(host, Some(&known));
+        tokio::pin!(cached, refresh);
+        // Poll the refresh first when due so it starts even if the cached
+        // address connects immediately. A fresh address gets the first try.
+        let (found, failure) = tokio::select! {
+            biased;
+            result = &mut refresh, if known.expired() => match result {
+                Ok(found) => (found, None),
+                Err(_) => return cached.await,
+            },
+            result = &mut cached => match result {
+                Ok(connection) => return Ok(connection),
+                Err(error) => (refresh.await?, Some(error)),
+            },
         };
-        match failure {
-            // Every one of them has just been tried.
-            Some(error) if found.iter().all(|ip| addresses.contains(ip)) => Err(error),
-            _ => self.open_first(&found, config).await,
+
+        new.extend(
+            found
+                .addresses
+                .iter()
+                .copied()
+                .filter(|ip| !known.addresses.contains(ip)),
+        );
+        if let Some(error) = failure {
+            return if new.is_empty() {
+                Err(error)
+            } else {
+                self.open_first(&new, config).await
+            };
         }
+        if new.is_empty() {
+            return cached.await;
+        }
+        // Keep the existing attempt alive until a new address actually connects.
+        let (connection, _) = futures_util::future::select_ok([
+            cached.as_mut(),
+            std::pin::pin!(self.open_first(&new, config)),
+        ])
+        .await?;
+        Ok(connection)
     }
 
-    /// Asks for `host`'s addresses and remembers them.
-    async fn look_up(&self, host: &str) -> Result<Vec<IpAddr>, NetError> {
+    async fn refresh(
+        &self,
+        host: &str,
+        previous: Option<&Arc<Known>>,
+    ) -> Result<Arc<Known>, NetError> {
+        let lookups = Arc::clone(&self.lookups);
+        let name = host.to_owned();
+        self.cache
+            .refresh(host, previous, async move {
+                Self::look_up(&lookups, &name).await
+            })
+            .await
+    }
+
+    async fn look_up(
+        lookups: &UpstreamDns,
+        host: &str,
+    ) -> Result<(Vec<IpAddr>, Duration), NetError> {
         let (ipv4, ipv6) = tokio::join!(
-            self.addresses(host, RecordType::A),
-            self.addresses(host, RecordType::AAAA),
+            Self::addresses(lookups, host, RecordType::A),
+            Self::addresses(lookups, host, RecordType::AAAA),
         );
         let (mut addresses, mut ttl) = (Vec::new(), u32::MAX);
         let mut failure = None;
@@ -132,21 +171,18 @@ impl NamedServers {
             return Err(error);
         }
         debug!(host, ?addresses, ttl, "looked up the dns upstream");
-        self.cache
-            .remember(host, addresses.clone(), Duration::from_secs(ttl.into()));
-        Ok(addresses)
+        Ok((addresses, Duration::from_secs(ttl.into())))
     }
 
     /// The addresses of one type `host` has, and how long they may be kept.
     async fn addresses(
-        &self,
+        lookups: &UpstreamDns,
         host: &str,
         record_type: RecordType,
     ) -> Result<(Vec<IpAddr>, u32), NetError> {
         let query = own_query(host, record_type)
             .ok_or_else(|| NetError::from(format!("{host} is not a hostname")))?;
-        let answer = self
-            .lookups
+        let answer = lookups
             .exchange(&query, None)
             .await
             .map_err(|error| NetError::from(format!("looking up {host}: {error}")))?;
@@ -231,6 +267,7 @@ mod tests {
     use hickory_proto::op::Message;
     use hickory_resolver::TlsConfig;
     use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
 
     use super::super::{build_upstream_dns, resolver_opts_from_tuning};
     use super::*;
@@ -244,12 +281,23 @@ mod tests {
     /// Named servers whose lookups find [`LOOPBACK`], or nothing at all, and
     /// how many queries that took.
     async fn named(found: bool) -> (NamedServers, Arc<AtomicUsize>) {
+        let release = CancellationToken::new();
+        release.cancel();
+        named_after(found, release).await
+    }
+
+    async fn named_after(
+        found: bool,
+        release: CancellationToken,
+    ) -> (NamedServers, Arc<AtomicUsize>) {
         let (socket, addr) = udp_socket().await;
         let asked = Arc::new(AtomicUsize::new(0));
         let count = Arc::clone(&asked);
         serve_udp(socket, move |socket, peer, wire| {
             count.fetch_add(1, Ordering::SeqCst);
+            let release = release.clone();
             async move {
+                release.cancelled().await;
                 let query = Message::from_vec(&wire).expect("a query");
                 let question = &query.queries[0];
                 let mut answer = Message::response(query.id, query.op_code);
@@ -374,8 +422,59 @@ mod tests {
         let host = "expired.resolver.example";
         named.cache.remember(host, vec![LOOPBACK], Duration::ZERO);
 
+        let previous = named.cache.known(host).unwrap();
         let _connection = named.connect_to(host, &config).await.expect("connected");
-        assert!(asked.load(Ordering::SeqCst) > 0, "it was looked up first");
+        assert!(named.refresh(host, Some(&previous)).await.is_err());
+        assert!(Arc::ptr_eq(&previous, &named.cache.known(host).unwrap()));
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn expired_connections_do_not_wait_for_the_one_background_refresh() {
+        let release = CancellationToken::new();
+        let (named, asked) = named_after(true, release.clone()).await;
+        let (_listener, config) = server().await;
+        let host = "slow.resolver.example";
+        named.cache.remember(host, vec![LOOPBACK], Duration::ZERO);
+        let previous = named.cache.known(host).unwrap();
+
+        // The bootstrap server cannot answer until both connections finish.
+        let connected = async {
+            tokio::try_join!(
+                named.connect_to(host, &config),
+                named.connect_to(host, &config)
+            )
+        };
+        let _connections = tokio::time::timeout(antiwire_tuning::DNS_TRANSPORT_TIMEOUT, connected)
+            .await
+            .expect("do not wait for bootstrap")
+            .expect("cached connections");
+        // Wait for the worker to run without initiating a refresh ourselves.
+        tokio::time::timeout(antiwire_tuning::DNS_TRANSPORT_TIMEOUT, async {
+            while asked.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background lookup started");
+        release.cancel();
+        let updated = named
+            .refresh(host, Some(&previous))
+            .await
+            .expect("refreshed");
+        assert!(!updated.expired());
+        assert_eq!(asked.load(Ordering::SeqCst), 2, "one A and one AAAA");
+    }
+
+    #[tokio::test]
+    async fn an_expired_address_that_fails_joins_the_refresh() {
+        let (named, asked) = named(true).await;
+        let (_listener, config) = server().await;
+        let host = "expired-moved.resolver.example";
+        named.cache.remember(host, vec![DEAD], Duration::ZERO);
+        let _connection = named.connect_to(host, &config).await.expect("new address");
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+        assert_eq!(named.cache.known(host).unwrap().addresses, [LOOPBACK]);
     }
 
     #[tokio::test]
