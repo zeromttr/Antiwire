@@ -196,6 +196,8 @@ pub const DNS_STALE_FAILURE_RECHECK: Duration = Duration::from_secs(30);
 /// recovers soon after its upstream does.
 pub const DNS_RESOLUTION_FAILURE_HOLD: Backoff =
     Backoff::new(Duration::from_secs(5), Duration::from_secs(30));
+/// Custom resolver hostnames retained across pool rebuilds and settings changes.
+pub const DNS_UPSTREAM_ADDRESS_CAP: usize = 64;
 /// Per-transport Hickory timeout. Bounds UDP wait, TCP/TLS connect, and
 /// multiplexed request wait. One attempt plus one `RetryDnsHandle` retry
 /// (see `DNS_TRANSPORT_RETRY_ATTEMPTS`) fits inside `DNS_QUERY_DEADLINE`.

@@ -5,6 +5,7 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use antiwire_dns::{RecordInspector, UpstreamAddresses};
 use antiwire_lookup::{CertificateSearchResult, Registration};
 use antiwire_store::{
     DeletionFence, DomainLookup, INFERRED_SUFFIX, SeenSubdomain, Store, StoreError,
@@ -77,16 +78,22 @@ pub struct DomainLookupService {
     settings: SettingsFeed,
     registry: RegistryClient,
     certificates: CertificateLog,
+    records: RecordInspector,
 }
 
 impl DomainLookupService {
     #[must_use]
-    pub fn new(context: &ServiceContext, clients: &LookupClients) -> Self {
+    pub fn new(
+        context: &ServiceContext,
+        clients: &LookupClients,
+        addresses: UpstreamAddresses,
+    ) -> Self {
         Self {
             store: Arc::clone(&context.store),
             settings: context.settings.clone(),
             registry: clients.registry.clone(),
             certificates: clients.certificates.clone(),
+            records: RecordInspector::new(addresses),
         }
     }
 
@@ -135,10 +142,10 @@ impl DomainLookupService {
         address: Option<IpAddr>,
     ) -> Result<antiwire_dns::RecordLookup, DomainLookupError> {
         let settings = self.settings.current();
-        Ok(
-            antiwire_dns::lookup_records(&settings, lookup_name(host), hint(domain_hint), address)
-                .await?,
-        )
+        Ok(self
+            .records
+            .lookup_records(&settings, lookup_name(host), hint(domain_hint), address)
+            .await?)
     }
 
     /// Names equal to or under the host's domain in local connection and DNS
@@ -194,7 +201,10 @@ impl DomainLookupService {
     /// zone the configured DNS upstream reports.
     async fn domain_of(&self, host: &str, domain_hint: &str) -> Result<String, DomainLookupError> {
         let settings = self.settings.current();
-        Ok(antiwire_dns::find_domain(&settings, lookup_name(host), hint(domain_hint)).await?)
+        Ok(self
+            .records
+            .find_domain(&settings, lookup_name(host), hint(domain_hint))
+            .await?)
     }
 }
 

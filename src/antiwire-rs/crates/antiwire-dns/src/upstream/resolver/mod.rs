@@ -39,11 +39,11 @@ use self::connections::UpstreamConnections;
 use self::endpoint::{UpstreamEndpoint, collect_upstream_endpoints, keep_one_family};
 use self::named::NamedServers;
 use self::tier::Tier;
+use super::UpstreamAddresses;
 use super::providers::resolve_upstream_urls;
 
 pub(super) use self::error_kind::is_dns_level_error;
 pub(crate) use self::exchange::UpstreamAnswer;
-#[cfg(test)]
 #[cfg(test)]
 pub(crate) use self::tier::RecoveryHold;
 
@@ -181,34 +181,42 @@ impl UpstreamDns {
     }
 }
 
-/// Checks that `upstreams` give [`build_upstream_dns`] at least one endpoint it
+/// Checks that `upstreams` give [`UpstreamAddresses::build`] at least one endpoint it
 /// can dial, without building anything.
 pub(crate) fn check_upstream_endpoints(protocol: DnsProtocol, upstreams: &[String]) -> Result<()> {
     collect_upstream_endpoints(protocol, upstreams).map(|_| ())
 }
 
-/// Builds an upstream exchange handle with failover across configured endpoints.
+/// An isolated pool for tests that do not share resolver state.
+#[cfg(test)]
 pub(crate) fn build_upstream_dns(
     protocol: DnsProtocol,
     upstreams: &[String],
 ) -> Result<UpstreamDns> {
-    let (mut configured, config_warnings) = collect_upstream_endpoints(protocol, upstreams)?;
-    keep_one_family(&mut configured, route::has_route);
-    let dns = build_from_tiers(protocol, &tier_groups(&configured), config_warnings)?;
+    UpstreamAddresses::default().build(protocol, upstreams)
+}
 
-    for warning in dns.config_warnings() {
-        warn!(
+impl UpstreamAddresses {
+    /// Builds an exchange handle that shares addresses with previous pools.
+    pub(crate) fn build(&self, protocol: DnsProtocol, upstreams: &[String]) -> Result<UpstreamDns> {
+        let (mut configured, config_warnings) = collect_upstream_endpoints(protocol, upstreams)?;
+        keep_one_family(&mut configured, route::has_route);
+        let dns = build_from_tiers(protocol, &tier_groups(&configured), config_warnings, self)?;
+
+        for warning in dns.config_warnings() {
+            warn!(
+                protocol = dns.protocol,
+                detail = %warning,
+                "configured dns upstream was skipped; the remaining endpoints will serve"
+            );
+        }
+        info!(
             protocol = dns.protocol,
-            detail = %warning,
-            "configured dns upstream was skipped; the remaining endpoints will serve"
+            tiers = ?dns.tiers.iter().map(|tier| tier.label.as_ref()).collect::<Vec<_>>(),
+            "DNS upstream tiers configured"
         );
+        Ok(dns)
     }
-    info!(
-        protocol = dns.protocol,
-        tiers = ?dns.tiers.iter().map(|tier| tier.label.as_ref()).collect::<Vec<_>>(),
-        "DNS upstream tiers configured"
-    );
-    Ok(dns)
 }
 
 fn tier_groups(endpoints: &[UpstreamEndpoint]) -> Vec<&[UpstreamEndpoint]> {
@@ -222,6 +230,7 @@ fn build_from_tiers(
     protocol: DnsProtocol,
     groups: &[&[UpstreamEndpoint]],
     config_warnings: Vec<String>,
+    addresses: &UpstreamAddresses,
 ) -> Result<UpstreamDns> {
     let endpoints = || groups.iter().flat_map(|endpoints| endpoints.iter());
     let encrypted = endpoints().any(|endpoint| endpoint.protocol.is_encrypted());
@@ -231,7 +240,11 @@ fn build_from_tiers(
     ));
     let named = if endpoints().any(|endpoint| endpoint.ip.is_none()) {
         let lookups = name_lookups(&context)?;
-        Some(Arc::new(NamedServers::new(lookups, Arc::clone(&context))))
+        Some(Arc::new(NamedServers::new(
+            lookups,
+            Arc::clone(&context),
+            addresses.clone(),
+        )))
     } else {
         None
     };

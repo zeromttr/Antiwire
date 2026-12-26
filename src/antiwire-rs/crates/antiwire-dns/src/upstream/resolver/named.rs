@@ -10,7 +10,6 @@
 //! built, so the resolver starts while the host is offline and follows a
 //! server that moves.
 
-use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -21,12 +20,12 @@ use hickory_resolver::config::{ConnectionConfig, ProtocolConfig};
 use hickory_resolver::net::NetError;
 use hickory_resolver::net::xfer::DnsExchange;
 use hickory_resolver::{ConnectionProvider, PoolContext};
-use parking_lot::Mutex;
 use tracing::{debug, warn};
 
 use super::UpstreamDns;
 use super::route::has_route;
 use super::runtime::UpstreamRuntime;
+use crate::UpstreamAddresses;
 use crate::messages::own_query;
 
 /// Given to Hickory, which must have one, as the address of a server that is
@@ -38,37 +37,24 @@ pub(super) const LOOKED_UP_ADDRESS: IpAddr = IpAddr::V6(Ipv6Addr::new(0x100, 0, 
 /// well: the Connection Attempt Delay of RFC 8305 §5.
 const CONNECTION_ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 
-/// The addresses a name was last found at.
-#[derive(Clone)]
-struct Known {
-    addresses: Vec<IpAddr>,
-    expires: Instant,
-}
-
-/// What lookups have found, by lowercase hostname. Kept for the process: a
-/// network that blocks the default provider must not take away an address that
-/// still works.
-static KNOWN: Mutex<BTreeMap<String, Known>> = Mutex::new(BTreeMap::new());
-
-fn remember(host: &str, addresses: Vec<IpAddr>, ttl: Duration) {
-    let expires = Instant::now() + ttl;
-    KNOWN
-        .lock()
-        .insert(host.to_owned(), Known { addresses, expires });
-}
-
 /// Opens connections to upstreams configured by hostname.
 pub(super) struct NamedServers {
     /// Where the names are looked up.
     lookups: UpstreamDns,
+    cache: UpstreamAddresses,
     runtime: UpstreamRuntime,
     context: Arc<PoolContext>,
 }
 
 impl NamedServers {
-    pub(super) fn new(lookups: UpstreamDns, context: Arc<PoolContext>) -> Self {
+    pub(super) fn new(
+        lookups: UpstreamDns,
+        context: Arc<PoolContext>,
+        cache: UpstreamAddresses,
+    ) -> Self {
         Self {
             lookups,
+            cache,
             runtime: UpstreamRuntime::new(),
             context,
         }
@@ -95,7 +81,7 @@ impl NamedServers {
         host: &str,
         config: &ConnectionConfig,
     ) -> Result<DnsExchange<UpstreamRuntime>, NetError> {
-        let known = KNOWN.lock().get(host).cloned();
+        let known = self.cache.known(host);
         let (addresses, failure) = match known {
             Some(known) if Instant::now() < known.expires => {
                 match self.open_first(&known.addresses, config).await {
@@ -146,7 +132,8 @@ impl NamedServers {
             return Err(error);
         }
         debug!(host, ?addresses, ttl, "looked up the dns upstream");
-        remember(host, addresses.clone(), Duration::from_secs(ttl.into()));
+        self.cache
+            .remember(host, addresses.clone(), Duration::from_secs(ttl.into()));
         Ok(addresses)
     }
 
@@ -280,7 +267,10 @@ mod tests {
             resolver_opts_from_tuning(),
             TlsConfig::new().expect("a TLS configuration"),
         );
-        (NamedServers::new(lookups, Arc::new(context)), asked)
+        (
+            NamedServers::new(lookups, Arc::new(context), UpstreamAddresses::default()),
+            asked,
+        )
     }
 
     /// A server to connect to, and how: plain TCP, which needs no certificate.
@@ -289,10 +279,6 @@ mod tests {
         let mut config = ConnectionConfig::tcp();
         config.port = listener.local_addr().expect("address").port();
         (listener, config)
-    }
-
-    fn known_addresses(host: &str) -> Vec<IpAddr> {
-        KNOWN.lock()[host].addresses.clone()
     }
 
     #[tokio::test]
@@ -308,7 +294,37 @@ mod tests {
             accepted.expect("accepted");
         }
         assert_eq!(asked.load(Ordering::SeqCst), 2, "one A and one AAAA query");
-        assert_eq!(known_addresses("fresh.resolver.example"), [LOOPBACK]);
+        assert_eq!(
+            named
+                .cache
+                .known("fresh.resolver.example")
+                .unwrap()
+                .addresses,
+            [LOOPBACK]
+        );
+    }
+
+    #[tokio::test]
+    async fn another_pool_can_connect_when_its_bootstrap_provider_is_unavailable() {
+        let (first, _) = named(true).await;
+        let (mut second, asked) = named(false).await;
+        second.cache = first.cache.clone();
+        let (_listener, config) = server().await;
+        let host = "shared.resolver.example";
+        drop(
+            first
+                .connect_to(host, &config)
+                .await
+                .expect("learn address"),
+        );
+        drop(first);
+        drop(
+            second
+                .connect_to(host, &config)
+                .await
+                .expect("reuse address"),
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -316,11 +332,13 @@ mod tests {
         let (named, asked) = named(true).await;
         let (_listener, config) = server().await;
         let host = "moved.resolver.example";
-        remember(host, vec![DEAD], Duration::from_secs(60));
+        named
+            .cache
+            .remember(host, vec![DEAD], Duration::from_secs(60));
 
         let _connection = named.connect_to(host, &config).await.expect("connected");
         assert_eq!(asked.load(Ordering::SeqCst), 2);
-        assert_eq!(known_addresses(host), [LOOPBACK]);
+        assert_eq!(named.cache.known(host).unwrap().addresses, [LOOPBACK]);
     }
 
     /// A resolver may give the same addresses in another order, or fewer of them.
@@ -331,7 +349,9 @@ mod tests {
         let host = "down.resolver.example";
         let mut config = ConnectionConfig::tls(host.into());
         config.port = plain.port;
-        remember(host, vec![DEAD, LOOPBACK], Duration::from_secs(60));
+        named
+            .cache
+            .remember(host, vec![DEAD, LOOPBACK], Duration::from_secs(60));
 
         // Every handshake fails, for the server hangs up at once.
         let dialled = Arc::new(AtomicUsize::new(0));
@@ -352,7 +372,7 @@ mod tests {
         let (named, asked) = named(false).await;
         let (_listener, config) = server().await;
         let host = "expired.resolver.example";
-        remember(host, vec![LOOPBACK], Duration::ZERO);
+        named.cache.remember(host, vec![LOOPBACK], Duration::ZERO);
 
         let _connection = named.connect_to(host, &config).await.expect("connected");
         assert!(asked.load(Ordering::SeqCst) > 0, "it was looked up first");

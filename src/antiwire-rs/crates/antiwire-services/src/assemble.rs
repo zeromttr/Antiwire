@@ -106,8 +106,14 @@ impl DomainServices {
         let geo_database = Arc::new(GeoDatabaseService::new(&context, geo));
         let network_mapping = Arc::new(NetworkMappingWorker::new(&context, oui));
         let ai_decisions = Arc::new(AiDecisionService::new(&context, &lookups));
-        let domain_lookup = Arc::new(DomainLookupService::new(&context, &lookups));
+        let upstream_addresses = antiwire_dns::UpstreamAddresses::default();
+        let domain_lookup = Arc::new(DomainLookupService::new(
+            &context,
+            &lookups,
+            upstream_addresses.clone(),
+        ));
         let dns = DnsDependencies {
+            upstream_addresses,
             engine,
             store: Arc::clone(&context.store),
             data_dir: context.data_paths.root.clone(),

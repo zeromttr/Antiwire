@@ -94,6 +94,8 @@ pub struct DnsDependencies {
     /// Registration dates for blocking newly registered domains. Without
     /// them that setting has no effect.
     pub registration_dates: Option<RegistrationDates>,
+    /// Shared across resolver restarts and on-demand record lookups.
+    pub upstream_addresses: crate::UpstreamAddresses,
 }
 
 /// Applies DNS resolver enable/disable and upstream config changes at runtime.
@@ -425,6 +427,7 @@ mod tests {
             block_sink: None,
             alerts: None,
             registration_dates: None,
+            upstream_addresses: crate::UpstreamAddresses::default(),
         }
     }
 

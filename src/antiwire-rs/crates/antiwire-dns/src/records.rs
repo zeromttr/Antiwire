@@ -22,7 +22,7 @@ use crate::dns_name::is_at_or_below;
 use crate::error::{DnsError, Result};
 use crate::messages::own_query;
 use crate::settings::{DnsProtocol, dns_config_from_settings};
-use crate::upstream::{UpstreamDns, build_upstream_dns};
+use crate::upstream::{UpstreamAddresses, UpstreamDns};
 
 /// Time allowed for each query.
 const QUERY_BUDGET: Duration = Duration::from_secs(5);
@@ -181,76 +181,6 @@ pub(crate) fn plan_queries(host: &str, domain: &str, address: Option<IpAddr>) ->
     plan
 }
 
-/// Asks the configured upstream about `host`, its domain, and the reverse
-/// name of `address`.
-///
-/// The domain is `domain_hint` when it is `host` or a parent of it (the
-/// registered name from a registration lookup); otherwise the zone apex the
-/// upstream reports in its SOA answer for `host`; otherwise the registrable
-/// domain of `host` under the Public Suffix List.
-///
-/// # Errors
-///
-/// Returns [`DnsError::Config`] when the saved settings do not produce a
-/// usable upstream, and [`DnsError::Upstream`] for a name that is not a
-/// hostname. A question that fails on its own is reported in its set's
-/// `status` instead.
-pub async fn lookup_records(
-    settings: &DaemonSetting,
-    host: &str,
-    domain_hint: Option<&str>,
-    address: Option<IpAddr>,
-) -> Result<RecordLookup> {
-    let host = hostname(host)?;
-    let (dns, upstream) = connect(settings).await?;
-    let domain = resolve_domain(&dns, &host, domain_hint).await;
-    let plan = plan_queries(&host, &domain, address);
-
-    let mut indexed: Vec<(usize, RecordSet)> = stream::iter(plan.into_iter().enumerate())
-        .map(|(index, query)| {
-            let dns = Arc::clone(&dns);
-            async move {
-                let set = match own_query(&query.name, query.record_type) {
-                    Some(message) => match dns.exchange(&message, Some(QUERY_BUDGET)).await {
-                        Ok(answer) => record_set(&query, &answer.message),
-                        Err(_) => failed_set(&query),
-                    },
-                    None => failed_set(&query),
-                };
-                (index, set)
-            }
-        })
-        .buffer_unordered(PARALLEL_QUERIES)
-        .collect()
-        .await;
-    indexed.sort_by_key(|(index, _)| *index);
-    Ok(RecordLookup {
-        upstream,
-        domain,
-        sets: indexed.into_iter().map(|(_, set)| set).collect(),
-    })
-}
-
-/// The domain `host` belongs to, as [`lookup_records`] decides it: the hint
-/// when it is `host` or a parent of it, else the zone the upstream reports,
-/// else the registrable domain under the Public Suffix List.
-///
-/// # Errors
-///
-/// As [`lookup_records`].
-pub async fn find_domain(
-    settings: &DaemonSetting,
-    host: &str,
-    domain_hint: Option<&str>,
-) -> Result<String> {
-    let host = hostname(host)?;
-    if let Some(hint) = usable_hint(&host, domain_hint) {
-        return Ok(hint);
-    }
-    let (dns, _) = connect(settings).await?;
-    Ok(resolve_domain(&dns, &host, None).await)
-}
-
 fn hostname(host: &str) -> Result<String> {
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if Name::from_ascii(format!("{host}.")).is_err() || !host.contains('.') {
@@ -259,47 +189,136 @@ fn hostname(host: &str) -> Result<String> {
     Ok(host)
 }
 
-/// A fresh upstream client from the saved settings, and its description.
-async fn connect(settings: &DaemonSetting) -> Result<(Arc<UpstreamDns>, String)> {
-    let config = dns_config_from_settings(settings);
-    let upstream = format!(
-        "{} {}",
-        protocol_name(config.protocol),
-        config.upstreams.first().map_or("", String::as_str)
-    )
-    .trim()
-    .to_owned();
-    Ok((
-        shared_pool(config.protocol, config.upstreams).await?,
-        upstream,
-    ))
+/// On-demand record lookups use the same upstream addresses as the resolver.
+pub struct RecordInspector {
+    addresses: UpstreamAddresses,
 }
 
-/// An upstream pool for `upstreams`: the one lookups last built when it fits,
-/// is younger than [`POOL_REUSE`], and has a tier up, else a new one.
-async fn shared_pool(protocol: DnsProtocol, upstreams: Vec<String>) -> Result<Arc<UpstreamDns>> {
-    let reusable = SHARED_POOL.lock().as_ref().and_then(|pool| {
-        (pool.protocol == protocol
-            && pool.upstreams == upstreams
-            && pool.built_at.elapsed() < POOL_REUSE
-            && !pool.dns.endpoints_degraded())
-        .then(|| Arc::clone(&pool.dns))
-    });
-    if let Some(dns) = reusable {
-        return Ok(dns);
+impl RecordInspector {
+    #[must_use]
+    pub fn new(addresses: UpstreamAddresses) -> Self {
+        Self { addresses }
     }
-    let endpoints = upstreams.clone();
-    let dns = tokio::task::spawn_blocking(move || build_upstream_dns(protocol, &endpoints))
-        .await
-        .map_err(|error| DnsError::Config(format!("upstream build task failed: {error}")))??;
-    let dns = Arc::new(dns);
-    *SHARED_POOL.lock() = Some(SharedPool {
-        protocol,
-        upstreams,
-        built_at: Instant::now(),
-        dns: Arc::clone(&dns),
-    });
-    Ok(dns)
+
+    /// Asks the configured upstream about `host`, its domain, and the reverse
+    /// name of `address`.
+    ///
+    /// The domain is `domain_hint` when it is `host` or a parent of it (the
+    /// registered name from a registration lookup); otherwise the zone apex the
+    /// upstream reports in its SOA answer for `host`; otherwise the registrable
+    /// domain of `host` under the Public Suffix List.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::Config`] when the saved settings do not produce a
+    /// usable upstream, and [`DnsError::Upstream`] for a name that is not a
+    /// hostname. A question that fails on its own is reported in its set's
+    /// `status` instead.
+    pub async fn lookup_records(
+        &self,
+        settings: &DaemonSetting,
+        host: &str,
+        domain_hint: Option<&str>,
+        address: Option<IpAddr>,
+    ) -> Result<RecordLookup> {
+        let host = hostname(host)?;
+        let (dns, upstream) = self.connect(settings).await?;
+        let domain = resolve_domain(&dns, &host, domain_hint).await;
+        let plan = plan_queries(&host, &domain, address);
+
+        let mut indexed: Vec<(usize, RecordSet)> = stream::iter(plan.into_iter().enumerate())
+            .map(|(index, query)| {
+                let dns = Arc::clone(&dns);
+                async move {
+                    let set = match own_query(&query.name, query.record_type) {
+                        Some(message) => match dns.exchange(&message, Some(QUERY_BUDGET)).await {
+                            Ok(answer) => record_set(&query, &answer.message),
+                            Err(_) => failed_set(&query),
+                        },
+                        None => failed_set(&query),
+                    };
+                    (index, set)
+                }
+            })
+            .buffer_unordered(PARALLEL_QUERIES)
+            .collect()
+            .await;
+        indexed.sort_by_key(|(index, _)| *index);
+        Ok(RecordLookup {
+            upstream,
+            domain,
+            sets: indexed.into_iter().map(|(_, set)| set).collect(),
+        })
+    }
+
+    /// The domain `host` belongs to, as [`Self::lookup_records`] decides it: the hint
+    /// when it is `host` or a parent of it, else the zone the upstream reports,
+    /// else the registrable domain under the Public Suffix List.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::lookup_records`].
+    pub async fn find_domain(
+        &self,
+        settings: &DaemonSetting,
+        host: &str,
+        domain_hint: Option<&str>,
+    ) -> Result<String> {
+        let host = hostname(host)?;
+        if let Some(hint) = usable_hint(&host, domain_hint) {
+            return Ok(hint);
+        }
+        let (dns, _) = self.connect(settings).await?;
+        Ok(resolve_domain(&dns, &host, None).await)
+    }
+
+    /// A fresh upstream client from the saved settings, and its description.
+    async fn connect(&self, settings: &DaemonSetting) -> Result<(Arc<UpstreamDns>, String)> {
+        let config = dns_config_from_settings(settings);
+        let upstream = format!(
+            "{} {}",
+            protocol_name(config.protocol),
+            config.upstreams.first().map_or("", String::as_str)
+        )
+        .trim()
+        .to_owned();
+        Ok((
+            self.shared_pool(config.protocol, config.upstreams).await?,
+            upstream,
+        ))
+    }
+
+    /// An upstream pool for `upstreams`: the one lookups last built when it fits,
+    /// is younger than [`POOL_REUSE`], and has a tier up, else a new one.
+    async fn shared_pool(
+        &self,
+        protocol: DnsProtocol,
+        upstreams: Vec<String>,
+    ) -> Result<Arc<UpstreamDns>> {
+        let reusable = SHARED_POOL.lock().as_ref().and_then(|pool| {
+            (pool.protocol == protocol
+                && pool.upstreams == upstreams
+                && pool.built_at.elapsed() < POOL_REUSE
+                && !pool.dns.endpoints_degraded())
+            .then(|| Arc::clone(&pool.dns))
+        });
+        if let Some(dns) = reusable {
+            return Ok(dns);
+        }
+        let endpoints = upstreams.clone();
+        let addresses = self.addresses.clone();
+        let dns = tokio::task::spawn_blocking(move || addresses.build(protocol, &endpoints))
+            .await
+            .map_err(|error| DnsError::Config(format!("upstream build task failed: {error}")))??;
+        let dns = Arc::new(dns);
+        *SHARED_POOL.lock() = Some(SharedPool {
+            protocol,
+            upstreams,
+            built_at: Instant::now(),
+            dns: Arc::clone(&dns),
+        });
+        Ok(dns)
+    }
 }
 
 fn usable_hint(host: &str, hint: Option<&str>) -> Option<String> {
@@ -590,15 +609,19 @@ mod tests {
     #[tokio::test]
     async fn lookups_share_a_pool_until_the_settings_change() {
         let upstreams = vec!["192.0.2.53".to_owned()];
-        let first = shared_pool(DnsProtocol::Udp, upstreams.clone())
+        let inspector = RecordInspector::new(UpstreamAddresses::default());
+        let first = inspector
+            .shared_pool(DnsProtocol::Udp, upstreams.clone())
             .await
             .expect("pool");
-        let again = shared_pool(DnsProtocol::Udp, upstreams.clone())
+        let again = inspector
+            .shared_pool(DnsProtocol::Udp, upstreams.clone())
             .await
             .expect("pool");
         assert!(Arc::ptr_eq(&first, &again));
 
-        let tcp = shared_pool(DnsProtocol::Tcp, upstreams)
+        let tcp = inspector
+            .shared_pool(DnsProtocol::Tcp, upstreams)
             .await
             .expect("pool");
         assert!(!Arc::ptr_eq(&first, &tcp));
@@ -608,14 +631,15 @@ mod tests {
     #[ignore = "queries the default upstream resolver over the network"]
     async fn looks_up_a_real_domain() {
         let settings = DaemonSetting::default();
-        let lookup = lookup_records(
-            &settings,
-            "www.iana.org",
-            None,
-            Some("192.0.43.8".parse().unwrap()),
-        )
-        .await
-        .unwrap();
+        let lookup = RecordInspector::new(UpstreamAddresses::default())
+            .lookup_records(
+                &settings,
+                "www.iana.org",
+                None,
+                Some("192.0.43.8".parse().unwrap()),
+            )
+            .await
+            .unwrap();
         for set in &lookup.sets {
             if !set.answers.is_empty() {
                 println!(
