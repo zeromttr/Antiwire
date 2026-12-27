@@ -204,7 +204,8 @@ fn live_iptables_fresh_process_removes_crashed_rules() {
 }
 
 /// The test process has no socket mark and runs as root in CI.
-fn check_socket_exemption(preference: BackendPreference, exemption: Exemption) {
+/// Whether a rule with this exemption lets the test, which runs as root, send.
+fn check_socket_exemption(preference: BackendPreference, exemption: Exemption, sends: bool) {
     let mut fw = Firewall::builder()
         .name_prefix("firew_live_exempt")
         .prefer_backend(preference)
@@ -222,10 +223,13 @@ fn check_socket_exemption(preference: BackendPreference, exemption: Exemption) {
     assert_eq!(fw.get_rule(&id).expect("read back"), rule);
 
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").expect("bind");
-    let error = socket
-        .send_to(b"x", "203.0.113.94:443")
-        .expect_err("the socket does not qualify");
-    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    let sent = socket.send_to(b"x", "203.0.113.94:443");
+    let expected = if sends {
+        Ok(1)
+    } else {
+        Err(std::io::ErrorKind::PermissionDenied)
+    };
+    assert_eq!(sent.map_err(|error| error.kind()), expected, "{rule:?}");
     fw.close().expect("close");
 }
 
@@ -236,12 +240,16 @@ fn live_nftables_exempt_mark() {
         eprintln!("skipping: nftables not operational");
         return;
     }
-    check_socket_exemption(BackendPreference::Nftables, Exemption::SocketMark(0x2035));
-    check_socket_exemption(BackendPreference::Nftables, Exemption::UnixUser(501));
+    let nftables = BackendPreference::Nftables;
+    check_socket_exemption(nftables, Exemption::SocketMark(0x2035), false);
+    check_socket_exemption(nftables, Exemption::UnixUser(501), false);
+    check_socket_exemption(nftables, Exemption::UnixUser(0), true);
 }
 
 #[test]
 #[ignore = "requires CAP_NET_ADMIN and iptables; run in docker with --cap-add=NET_ADMIN"]
 fn live_iptables_exempt_user() {
-    check_socket_exemption(BackendPreference::Iptables, Exemption::UnixUser(501));
+    let iptables = BackendPreference::Iptables;
+    check_socket_exemption(iptables, Exemption::UnixUser(501), false);
+    check_socket_exemption(iptables, Exemption::UnixUser(0), true);
 }
