@@ -213,6 +213,11 @@ pub const DNS_MAX_CONCURRENT_BACKGROUND_UPSTREAM: i32 = 16;
 /// Backoff for a background refresh that failed.
 pub const DNS_REFRESH_RETRY: Backoff =
     Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+/// Backoff for trying EDNS again with an upstream that answers only without it.
+/// It starts short because a server that was merely slow can look like one, and
+/// grows because a server that drops the query costs it a transport timeout.
+pub const DNS_EDNS_RETRY: Backoff =
+    Backoff::new(Duration::from_secs(5), Duration::from_secs(60 * 60));
 pub const DNS_UPSTREAM_ADMISSION_TIMEOUT: Duration = Duration::from_millis(150);
 /// Foreground AI budget for proactive classification before DNS resolution.
 /// Must leave time for DNS within [`DNS_QUERY_DEADLINE`]; 500 ms is the

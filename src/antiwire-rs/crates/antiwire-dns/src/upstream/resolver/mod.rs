@@ -5,11 +5,13 @@
 //! tiers, while a plain `DoH` list is one. Each tier is a single Hickory
 //! `NameServerPool`, which races its servers and orders them by observed
 //! round-trip time. [`exchange`] tries the tiers in order, [`tier`] tracks
-//! which of them are down, [`message`] builds the query they send,
-//! [`endpoint`] parses the configuration, [`named`] finds a server configured by
-//! hostname, and [`error_kind`] labels transport failures for logs.
+//! which of them are down, [`message`] builds the query they send, [`edns`]
+//! remembers a server that needs it without EDNS, [`endpoint`] parses the
+//! configuration, [`named`] finds a server configured by hostname, and
+//! [`error_kind`] labels transport failures for logs.
 
 mod connections;
+mod edns;
 mod endpoint;
 mod error_kind;
 mod exchange;

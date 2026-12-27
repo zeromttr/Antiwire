@@ -1,6 +1,7 @@
 //! Tests for the upstream resolver module tree.
 
 mod backpressure;
+mod edns;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;

@@ -1380,3 +1380,30 @@ async fn proactive_ai_still_gates_a_name_it_has_not_classified() {
     );
     ai.shutdown().await;
 }
+
+/// A client's own EDNS is between it and this resolver, so it gets an answer
+/// with an OPT record from an upstream that knows nothing of them.
+#[tokio::test]
+async fn an_upstream_without_edns_serves_clients_with_and_without_it() {
+    let config = MockUpstreamConfig {
+        refuses_edns: Some(ResponseCode::FormErr),
+        ..MockUpstreamConfig::default()
+    };
+    for upstream in [
+        MockUpstream::start_with(config.clone()).await,
+        MockUpstream::start_tcp_with(config).await,
+    ] {
+        let stub = QueryEngine::new(allow_policy(), stub_config_with_upstream(&upstream));
+        let plain = build_query("plain.example", RecordType::A, 1);
+        let reply = forward(&stub, &plain).await.expect("reply");
+        assert_eq!(reply.answers.len(), 1);
+        assert_eq!(reply.edns, None);
+
+        let asked = upstream.calls();
+        let modern = with_edns(build_query("modern.example", RecordType::A, 2));
+        let reply = forward(&stub, &modern).await.expect("reply");
+        assert_eq!(reply.answers.len(), 1);
+        assert!(reply.edns.is_some());
+        assert_eq!(upstream.calls(), asked + 1, "asked once, without EDNS");
+    }
+}
