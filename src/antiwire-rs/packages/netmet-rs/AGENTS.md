@@ -158,7 +158,7 @@ using**; restart the daemon afterwards.
 
 All are `#[ignore]`d. Run them with the
 [Windows procedure](../../AGENTS.md#on-windows), building in this workspace, so `$exe` comes from
-`target\debug\deps\` here. For a unit test inside a crate, pass its name before `--ignored`.
+`target\debug\` here. For a unit test inside a crate, pass its name before `--ignored`.
 `scripts/run-elevated-windows-tests.ps1` runs `native_windows` from a shell that is already
 elevated.
 
