@@ -313,7 +313,10 @@ fn expand_host_endpoints(
 /// then proves with its certificate that it is the server the user named;
 /// over plain DNS a wrong address would go unnoticed.
 fn check_custom_host(host: &str, protocol: DnsProtocol) -> Result<()> {
-    let problem = if !protocol.is_encrypted() {
+    let problem = if host.ends_with('.') {
+        // `ServerName` allows the dot, but `own_query` cannot ask for such a name.
+        "ends with a dot; remove it"
+    } else if !protocol.is_encrypted() {
         "is not a known resolver; use its IP address, or an encrypted protocol"
     } else if !host.contains('.')
         || !matches!(ServerName::try_from(host), Ok(ServerName::DnsName(_)))

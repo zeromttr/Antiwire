@@ -1028,6 +1028,15 @@ fn a_hostname_that_cannot_be_looked_up_safely_is_refused() {
             "reserved name",
         ),
         ("tls://resolver.local", DnsProtocol::Tls, "reserved name"),
+        // Its address could never be looked up.
+        (
+            "https://dns.nextdns.io./abc123",
+            DnsProtocol::Https,
+            "ends with a dot",
+        ),
+        ("tls://dns.quad9.net.", DnsProtocol::Tls, "ends with a dot"),
+        ("dns.nextdns.io.:8853", DnsProtocol::Quic, "ends with a dot"),
+        ("dns.quad9.net.", DnsProtocol::Udp, "ends with a dot"),
     ] {
         let error = parse_upstream_endpoints(upstream, protocol).expect_err(upstream);
         assert!(error.to_string().contains(problem), "{upstream}: {error}");
