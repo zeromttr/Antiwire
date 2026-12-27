@@ -198,6 +198,11 @@ pub const DNS_RESOLUTION_FAILURE_HOLD: Backoff =
     Backoff::new(Duration::from_secs(5), Duration::from_secs(30));
 /// Custom resolver hostnames retained across pool rebuilds and settings changes.
 pub const DNS_UPSTREAM_ADDRESS_CAP: usize = 64;
+/// How long the IPv6 address of a custom resolver may take to look up after its
+/// IPv4 one, before it is connected to without it. RFC 8305 §3 recommends 50 ms
+/// for two queries sent together. Here a new connection carries the second only
+/// once the first is answered, so its answer comes a round trip later.
+pub const DNS_UPSTREAM_IPV6_ANSWER_DELAY: Duration = Duration::from_millis(250);
 /// Per-transport Hickory timeout. Bounds UDP wait, TCP/TLS connect, and
 /// multiplexed request wait. One attempt plus one `RetryDnsHandle` retry
 /// (see `DNS_TRANSPORT_RETRY_ATTEMPTS`) fits inside `DNS_QUERY_DEADLINE`.

@@ -11,10 +11,12 @@
 //! server that moves.
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
+use futures_util::future::{Either, select};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 use hickory_proto::rr::{RData, RecordType};
 use hickory_resolver::config::{ConnectionConfig, ProtocolConfig};
@@ -23,12 +25,14 @@ use hickory_resolver::net::xfer::DnsExchange;
 use hickory_resolver::{ConnectionProvider, PoolContext};
 use tracing::{debug, warn};
 
+use antiwire_tuning::DNS_UPSTREAM_IPV6_ANSWER_DELAY;
+
 use super::UpstreamDns;
 use super::route::has_route;
 use super::runtime::UpstreamRuntime;
 use crate::messages::own_query;
-use crate::upstream::AddressCache;
 use crate::upstream::address_cache::Known;
+use crate::upstream::{AddressCache, DOH_PORT};
 
 /// Given to Hickory, which must have one, as the address of a server that is
 /// looked up by name. It is the discard prefix's (RFC 6666), so no server has
@@ -110,13 +114,16 @@ impl NamedServers {
         lookups: &UpstreamDns,
         host: &str,
     ) -> Result<(Vec<IpAddr>, Duration), NetError> {
-        let (ipv4, ipv6) = tokio::join!(
-            Self::addresses(lookups, host, RecordType::A),
-            Self::addresses(lookups, host, RecordType::AAAA),
-        );
+        let (ipv4, ipv6) = both_families(
+            pin!(Self::addresses(lookups, host, RecordType::A)),
+            pin!(Self::addresses(lookups, host, RecordType::AAAA)),
+            // The port has no part in the route.
+            |ip| has_route(SocketAddr::new(ip, DOH_PORT)),
+        )
+        .await;
         let (mut addresses, mut ttl) = (Vec::new(), u32::MAX);
         let mut failure = None;
-        for answer in [ipv4, ipv6] {
+        for answer in [Some(ipv4), ipv6].into_iter().flatten() {
             match answer {
                 Ok((found, found_ttl)) if !found.is_empty() => {
                     addresses.extend(found);
@@ -136,11 +143,7 @@ impl NamedServers {
     }
 
     /// The addresses of one type `host` has, and how long they may be kept.
-    async fn addresses(
-        lookups: &UpstreamDns,
-        host: &str,
-        record_type: RecordType,
-    ) -> Result<(Vec<IpAddr>, u32), NetError> {
+    async fn addresses(lookups: &UpstreamDns, host: &str, record_type: RecordType) -> Answer {
         let query = own_query(host, record_type)
             .ok_or_else(|| NetError::from(format!("{host} is not a hostname")))?;
         let answer = lookups
@@ -196,6 +199,34 @@ impl NamedServers {
                 Ok(None) | Err(_) => {}
             }
         }
+    }
+}
+
+/// The addresses of one family, and how many seconds they may be kept.
+type Answer = Result<(Vec<IpAddr>, u32), NetError>;
+
+/// The answers of a server's two lookups. `None` for IPv6 when it has not come
+/// [`DNS_UPSTREAM_IPV6_ANSWER_DELAY`] after an IPv4 address that `has_route`
+/// finds a route to.
+///
+/// IPv4 is always waited for, because it is what is dialled first: see
+/// [`in_dial_order`].
+async fn both_families(
+    ipv4: impl Future<Output = Answer> + Unpin,
+    ipv6: impl Future<Output = Answer> + Unpin,
+    has_route: impl Fn(IpAddr) -> bool,
+) -> (Answer, Option<Answer>) {
+    match select(ipv4, ipv6).await {
+        Either::Left((ipv4, ipv6)) => {
+            let usable = |(found, _): &(Vec<IpAddr>, u32)| found.iter().any(|&ip| has_route(ip));
+            let limit = if ipv4.as_ref().is_ok_and(usable) {
+                DNS_UPSTREAM_IPV6_ANSWER_DELAY
+            } else {
+                Duration::MAX
+            };
+            (ipv4, tokio::time::timeout(limit, ipv6).await.ok())
+        }
+        Either::Right((ipv6, ipv4)) => (ipv4.await, Some(ipv6)),
     }
 }
 
@@ -255,7 +286,7 @@ where
         None if new.is_empty() => cached.await,
         None => {
             // The attempt under way may still be the one that connects.
-            let newer = std::pin::pin!(dial(new));
+            let newer = pin!(dial(new));
             let (connection, _) = futures_util::future::select_ok([newer, cached]).await?;
             Ok(connection)
         }
@@ -335,15 +366,42 @@ mod tests {
                 let _ = socket.send_to(&wire, peer).await;
             }
         });
+        (named_from(addr), asked)
+    }
+
+    /// Named servers that are looked up at `addr`.
+    fn named_from(addr: SocketAddr) -> NamedServers {
         let lookups = build_upstream_dns(DnsProtocol::Udp, &[addr.to_string()]).expect("lookups");
         let context = PoolContext::new(
             resolver_opts_from_tuning(),
             TlsConfig::new().expect("a TLS configuration"),
         );
-        (
-            NamedServers::new(lookups, Arc::new(context), AddressCache::default()),
-            asked,
-        )
+        NamedServers::new(lookups, Arc::new(context), AddressCache::default())
+    }
+
+    /// The regression this guards: the first connection waited for the IPv6
+    /// lookup to time out, with the IPv4 address at hand.
+    #[tokio::test]
+    async fn an_ipv6_lookup_without_an_answer_does_not_hold_up_the_first_connection() {
+        let (socket, addr) = udp_socket().await;
+        serve_udp(socket, |socket, peer, wire| async move {
+            let query = Message::from_vec(&wire).expect("a query");
+            if query.queries[0].query_type() == RecordType::A {
+                let mut answer = Message::response(query.id, query.op_code);
+                answer.queries.clone_from(&query.queries);
+                let name = query.queries[0].name().to_ascii();
+                answer.add_answer(a_record(&name, 60, Ipv4Addr::LOCALHOST));
+                let wire = answer.to_vec().expect("encode");
+                let _ = socket.send_to(&wire, peer).await;
+            }
+        });
+        let named = named_from(addr);
+        let (_listener, config) = server().await;
+        let connecting = named.connect_to("half.resolver.example", &config);
+        let _connection = tokio::time::timeout(antiwire_tuning::DNS_TRANSPORT_TIMEOUT, connecting)
+            .await
+            .expect("do not wait out the IPv6 lookup")
+            .expect("connected");
     }
 
     /// A server to connect to, and how: plain TCP, which needs no certificate.
@@ -464,12 +522,12 @@ mod tests {
         let previous = named.cache.known(host).unwrap();
 
         // The bootstrap server cannot answer until both connections finish.
-        let connected = async {
+        let connected = Box::pin(async {
             tokio::try_join!(
                 named.connect_to(host, &config),
                 named.connect_to(host, &config)
             )
-        };
+        });
         let _connections = tokio::time::timeout(antiwire_tuning::DNS_TRANSPORT_TIMEOUT, connected)
             .await
             .expect("do not wait for bootstrap")
@@ -489,6 +547,47 @@ mod tests {
             .expect("refreshed");
         assert!(!updated.expired());
         assert_eq!(asked.load(Ordering::SeqCst), 2, "one A and one AAAA");
+    }
+
+    /// Runs [`both_families`] on the paused clock, with each answer given as the
+    /// milliseconds it takes and whether it has an address. Returns whether the
+    /// IPv6 answer was waited for, and how long that took.
+    async fn wait_for_both(ipv4: (u64, bool), ipv6: (u64, bool), routed: bool) -> (bool, u64) {
+        let answer = |(millis, found): (u64, bool), ip| async move {
+            after(millis).await;
+            Ok((found.then_some(ip).into_iter().collect(), 60))
+        };
+        let started = tokio::time::Instant::now();
+        let (_, ipv6) = both_families(
+            pin!(answer(ipv4, LOOPBACK)),
+            pin!(answer(ipv6, DEAD)),
+            |_| routed,
+        )
+        .await;
+        let took = started.elapsed().as_millis().try_into().expect("short");
+        (ipv6.is_some(), took)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_ipv6_answer_is_waited_for_only_as_long_as_it_is_worth() {
+        const LATE: u64 = 1600;
+        let limit = u64::try_from(DNS_UPSTREAM_IPV6_ANSWER_DELAY.as_millis()).expect("short");
+        for (ipv4, ipv6, routed, expected) in [
+            // An IPv4 address is at hand.
+            ((10, true), (LATE, true), true, (false, 10 + limit)),
+            ((10, true), (limit, true), true, (true, limit)),
+            // There is nothing to connect to without IPv6.
+            ((10, false), (LATE, true), true, (true, LATE)),
+            ((10, true), (LATE, true), false, (true, LATE)),
+            // IPv4 is dialled first, so it is never given up.
+            ((LATE, true), (10, true), true, (true, LATE)),
+        ] {
+            assert_eq!(
+                wait_for_both(ipv4, ipv6, routed).await,
+                expected,
+                "IPv4 {ipv4:?}, IPv6 {ipv6:?}, IPv4 route: {routed}"
+            );
+        }
     }
 
     const OLD: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
