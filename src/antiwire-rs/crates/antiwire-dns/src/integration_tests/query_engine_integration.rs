@@ -1407,3 +1407,22 @@ async fn an_upstream_without_edns_serves_clients_with_and_without_it() {
         assert_eq!(upstream.calls(), asked + 1, "asked once, without EDNS");
     }
 }
+
+/// An answer with a TTL of zero has expired as soon as it arrives, but it has
+/// only just been fetched, so nothing may say it is stale.
+#[tokio::test]
+async fn a_fresh_answer_with_no_lifetime_is_not_marked_stale() {
+    let upstream = MockUpstream::start_with(MockUpstreamConfig {
+        ttl: 0,
+        ..MockUpstreamConfig::default()
+    })
+    .await;
+    let stub = QueryEngine::new(allow_policy(), stub_config_with_upstream(&upstream));
+    for asked in 1..=2 {
+        let query = with_edns(build_query("zero.example", RecordType::A, 1));
+        let reply = forward(&stub, &query).await.expect("reply");
+        assert_eq!(reply.answers[0].ttl, 0);
+        assert_eq!(ede_codes(&reply), Vec::<u16>::new());
+        assert_eq!(upstream.calls(), asked, "fetched for this query");
+    }
+}
