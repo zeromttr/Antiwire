@@ -9,7 +9,7 @@ use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod common;
 
@@ -204,6 +204,57 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
         ),
         "missing ProcessStopped for child PID {child_pid}"
     );
+}
+
+/// A connection is reported once it is established. One refused at every try is never
+/// reported, and one taken at a later try is reported from when it connects, under the
+/// process that made it.
+#[test]
+#[ignore = "requires an elevated Windows shell"]
+fn elevated_a_connection_is_a_flow_only_once_it_connects() {
+    let (mut collector, events) = start_collector(false);
+    // Below the ports Windows gives out, so no other socket is given one meanwhile.
+    let mut free = (20_000..).filter(|port| TcpListener::bind(("127.0.0.1", *port)).is_ok());
+    let (refused, late) = (free.next().expect("port"), free.next().expect("port"));
+
+    let refusal = thread::spawn(move || TcpStream::connect(("127.0.0.1", refused)));
+    // Windows tries a refused connection again after half a second, and gives up after two.
+    let listener = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(700));
+        let listener = TcpListener::bind(("127.0.0.1", late)).expect("listen");
+        let listening = Instant::now();
+        listener.accept().expect("accept");
+        listening
+    });
+    let client = TcpStream::connect(("127.0.0.1", late)).expect("connect at a later try");
+    let local_port = client.local_addr().expect("client address").port();
+    let listening = listener.join().expect("listener");
+    drop(client);
+    assert!(refusal.join().expect("refused client").is_err());
+
+    let on = |key: &FlowKey, port| [key.local_port, key.remote_port].contains(&port);
+    // The refused tries were logged before this connection was, so they are delivered by then.
+    let last = send_loopback_payload();
+    wait_for_payload(&events, &last);
+    collector.stop().expect("stop");
+    let events = events.lock().expect("events");
+    assert_every_session_ran(&events);
+
+    let opened = |of: &dyn Fn(&FlowKey) -> bool| -> Vec<_> {
+        let opened = events.iter().filter_map(|event| match event {
+            FlowEvent::Opened(key, meta) if of(key) => Some((*key, meta.clone())),
+            _ => None,
+        });
+        opened.collect()
+    };
+    let never = opened(&|key| on(key, refused));
+    assert!(never.is_empty(), "reported though refused: {never:#?}");
+    let connected = opened(&|key| key.local_port == local_port && key.remote_port == late);
+    assert!(!connected.is_empty(), "the later try was not reported");
+    for (_, meta) in connected {
+        assert_eq!(meta.owner.pid(), Some(std::process::id()));
+        assert!(meta.opened.at >= listening, "reported before it connected");
+    }
 }
 
 /// Proves that the optional DNS-Client ETW session publishes a successful

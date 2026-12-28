@@ -36,6 +36,13 @@ pub(super) enum NetworkClass {
     },
 }
 
+/// What a kernel network event of `opcode` says of a flow, or `None` when it says nothing
+/// (<https://learn.microsoft.com/windows/win32/etw/tcpip>).
+///
+/// A reconnect (16) says nothing: "A connect attempt failed and another attempt is made." A
+/// TCP connection is a flow once it is established, as in the socket tables and on the other
+/// systems, and its connect event then opens it. The disconnect logged when the last attempt
+/// fails then closes nothing.
 pub(super) fn classify_network_opcode(protocol: Protocol, opcode: u8) -> Option<NetworkClass> {
     // Each IPv6 opcode is its IPv4 counterpart plus 16.
     let ipv6 = opcode >= 26;
@@ -53,7 +60,7 @@ pub(super) fn classify_network_opcode(protocol: Protocol, opcode: u8) -> Option<
         // Accept (15) and Copy (18) report saddr as the local endpoint. Copy is
         // receive-side attribution, not additional wire bytes, so it opens rather
         // than adding a delta.
-        (Protocol::Tcp, 12 | 15 | 16 | 18) => Some(NetworkClass::Open { protocol, ipv6 }),
+        (Protocol::Tcp, 12 | 15 | 18) => Some(NetworkClass::Open { protocol, ipv6 }),
         (Protocol::Tcp, 13) => Some(NetworkClass::Close { protocol, ipv6 }),
         _ => None,
     }

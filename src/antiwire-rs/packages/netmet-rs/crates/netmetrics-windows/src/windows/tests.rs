@@ -191,11 +191,9 @@ fn a_snapshot_cookie_never_attaches_to_a_different_owner() {
 }
 
 #[test]
-fn classifies_every_documented_network_opcode() {
+fn classifies_every_documented_network_opcode_of_a_flow() {
     // https://learn.microsoft.com/en-us/windows/win32/etw/tcpip
-    for opcode in [
-        10_u8, 11, 12, 13, 14, 15, 16, 18, 26, 27, 28, 29, 30, 31, 32, 34,
-    ] {
+    for opcode in [10_u8, 11, 12, 13, 14, 15, 18, 26, 27, 28, 29, 30, 31, 34] {
         assert!(
             classify_network_opcode(Protocol::Tcp, opcode).is_some(),
             "{opcode}"
@@ -613,9 +611,20 @@ fn absent_connid_leaves_attribution_to_owner_evidence() {
     );
 }
 
+/// Another try of a connection that failed to connect is no connection, over IPv4 or IPv6.
+///
+/// The regression this guards: it opened a flow, reported as a connection though none was
+/// made, after waiting out the hold's limit for a start key only what connects is given.
 #[test]
-fn reconnect_and_copy_are_attribution_observations() {
-    for (opcode, ipv6) in [(16, false), (32, true), (18, false), (34, true)] {
+fn a_connect_attempt_made_again_opens_no_flow() {
+    for opcode in [16, 32] {
+        assert_eq!(classify_network_opcode(Protocol::Tcp, opcode), None);
+    }
+}
+
+#[test]
+fn copy_is_an_attribution_observation() {
+    for (opcode, ipv6) in [(18, false), (34, true)] {
         assert_eq!(
             classify_network_opcode(Protocol::Tcp, opcode),
             Some(NetworkClass::Open {
