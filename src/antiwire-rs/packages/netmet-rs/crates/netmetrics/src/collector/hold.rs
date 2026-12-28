@@ -282,8 +282,9 @@ pub(super) struct Hold {
     /// later of the progress that said so and the hold's limit after the loss. Progress
     /// does not settle anything in them.
     lost: Option<RangeInclusive<Instant>>,
-    /// Whether the source of start keys gives them now ([`BackendEvent::StartKeys`]).
-    keys_expected: bool,
+    /// From when the source of start keys gives them, while it does
+    /// ([`BackendEvent::StartKeys`]).
+    keys_since: Option<Instant>,
     /// Where releases are counted.
     counters: &'static AttributionCounters,
 }
@@ -299,18 +300,18 @@ impl Hold {
             dns: DnsQueue::default(),
             process_events_reach: None,
             lost: None,
-            keys_expected: false,
+            keys_since: None,
             counters,
         }
     }
 
-    /// Notes whether the source of start keys gives them from now on.
+    /// Notes from when the source of start keys gives them, or that it gives none.
     ///
     /// When they stop being given, a flow that waits for its key with none stops waiting,
     /// counted apart, and the process events' progress settles it as any other.
-    pub(super) fn expect_keys(&mut self, expected: bool) {
-        self.keys_expected = expected;
-        if expected {
+    pub(super) fn expect_keys(&mut self, since: Option<Instant>) {
+        self.keys_since = since;
+        if since.is_some() {
             return;
         }
         self.flows.retain(|_, held, _| {
@@ -319,9 +320,9 @@ impl Hold {
         });
     }
 
-    /// Whether the source of start keys gives them now.
-    pub(super) fn keys_expected(&self) -> bool {
-        self.keys_expected
+    /// Whether the source of start keys gives one to a flow that opened at `opened`.
+    pub(super) fn keys_given(&self, opened: Instant) -> bool {
+        self.keys_since.is_some_and(|since| opened >= since)
     }
 
     /// Counts a release, and how long the hold lasted when the release has a time.

@@ -77,15 +77,17 @@ pub enum BackendEvent {
         /// When the source logged the bind.
         at: Instant,
     },
-    /// Whether the source that gives flows their start keys ([`Self::OwnerKeyed`], and the
-    /// keys on [`Self::Opened`] and [`Self::Bytes`]) gives them from now on: Windows TCPIP,
-    /// while its self-test has passed. While it does, a new TCP flow without a key, of a PID
-    /// the process table holds processes with keys of, waits for its key, or for the hold's
-    /// limit, rather than for the process events' progress; so does a new flow whose events
-    /// named no process. None is expected until one says so.
+    /// From when the source that gives flows their start keys ([`Self::OwnerKeyed`], and the
+    /// keys on [`Self::Opened`] and [`Self::Bytes`]) gives them: Windows TCPIP, while its
+    /// self-test has passed. While it does, a TCP flow without a key that opened since then,
+    /// of a PID the process table holds processes with keys of, waits for its key, or for the
+    /// hold's limit, rather than for the process events' progress; so does such a flow whose
+    /// events named no process. None is expected until one says so.
     StartKeys {
-        /// Whether keys are given.
-        expected: bool,
+        /// From when each socket opened is given its key, or `None` while none is. What the
+        /// source named before then was not kept, so an earlier flow has none to wait for,
+        /// though it may reach the collector after this.
+        since: Option<Instant>,
     },
     /// Owner, and socket identity when it is known, learned for a flow that some other
     /// source reports the lifecycle of.

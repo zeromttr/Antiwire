@@ -736,7 +736,7 @@ mod tests {
                 start_key: 7,
                 at: moment(3).at,
             },
-            BackendEvent::StartKeys { expected: true },
+            BackendEvent::StartKeys { since: None },
         ] {
             let (sink, mut ingress) = ordered(1, 1);
             assert!(sink.emit(sample_bytes(1)));
