@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use antiwire_policy::PolicyEngine;
 use hickory_proto::op::Message;
+use netmetrics_core::Timestamp;
 
 use super::QueryEngine;
 use crate::DnsHintSink;
@@ -32,7 +33,7 @@ struct Hint {
     domain: String,
     addresses: Arc<[IpAddr]>,
     ttl_ms: u64,
-    answered_at_ms: u64,
+    answered_at: Timestamp,
 }
 
 impl HintJob {
@@ -54,7 +55,7 @@ impl Hint {
             &self.domain,
             &self.addresses,
             self.ttl_ms,
-            self.answered_at_ms,
+            self.answered_at,
         );
     }
 }
@@ -100,7 +101,7 @@ where
         };
         // The client has the address from this moment and can connect at
         // once.
-        let answered_at_ms = netmetrics_core::unix_now_ms();
+        let answered_at = Timestamp::now();
         // Finding its owner can take longer than that, so it is finished on
         // the attribution worker rather than holding up the answer. The
         // recorded owner can lag the query, a socket-table scan the reply
@@ -114,7 +115,7 @@ where
                 domain: domain.to_owned(),
                 addresses,
                 ttl_ms,
-                answered_at_ms,
+                answered_at,
             },
         };
         // A full queue hands the hint back. It is kept without an owner,

@@ -11,13 +11,13 @@ fn a_finishing_flow_keeps_taking_bytes_until_it_closes() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(7)),
-        1,
+        moment(1),
     );
     assert!(!table.is_finishing(&key(1)));
 
     assert!(table.finish(&key(1)));
     assert!(table.is_finishing(&key(1)));
-    let outcome = table.add_bytes(key(1), 3);
+    let outcome = table.add_bytes(key(1), moment(3));
     assert!(!outcome.inserted, "the bytes belong to the finishing flow");
     assert!(table.is_finishing(&key(1)));
     assert_eq!(table.get(&key(1)).expect("finishing flow").meta.open_ts, 1);
@@ -31,7 +31,14 @@ fn a_finishing_flow_keeps_taking_bytes_until_it_closes() {
 #[test]
 fn a_flow_is_reported_finishing_once() {
     let mut table = FlowTable::new(4);
-    table.open(key(1), 42, |_| None, UnknownCause::NoSource, None, 1);
+    table.open(
+        key(1),
+        42,
+        |_| None,
+        UnknownCause::NoSource,
+        None,
+        moment(1),
+    );
     assert!(table.finish(&key(1)));
     assert!(!table.finish(&key(1)));
     assert!(!table.finish(&key(2)), "an untracked flow");
@@ -42,9 +49,16 @@ fn a_flow_is_reported_finishing_once() {
 #[test]
 fn refreshing_a_finishing_flow_leaves_it_finishing() {
     let mut table = FlowTable::new(4);
-    table.open(key(1), 0, |_| None, UnknownCause::NoSource, None, 1);
+    table.open(key(1), 0, |_| None, UnknownCause::NoSource, None, moment(1));
     table.finish(&key(1));
-    let outcome = table.open(key(1), 42, |_| None, UnknownCause::NoSource, None, 3);
+    let outcome = table.open(
+        key(1),
+        42,
+        |_| None,
+        UnknownCause::NoSource,
+        None,
+        moment(3),
+    );
     assert!(!outcome.inserted);
     assert!(table.is_finishing(&key(1)));
 }

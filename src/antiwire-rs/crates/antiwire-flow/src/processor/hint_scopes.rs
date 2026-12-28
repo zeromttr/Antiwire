@@ -17,7 +17,7 @@ use std::hash::Hasher;
 use std::net::IpAddr;
 use std::time::Instant;
 
-use netmetrics_core::{DnsHintAt, DnsHintMap, NearestHint, PROCESS_CLOCK_SKEW_MS};
+use netmetrics_core::{DnsHintAt, DnsHintMap, NearestHint, PROCESS_CLOCK_SKEW};
 
 use crate::process_resolver;
 
@@ -183,7 +183,7 @@ impl HintScopes {
         // that process's: the two times come from clocks that can differ.
         let since = opening
             .process_started_ms
-            .saturating_sub(PROCESS_CLOCK_SKEW_MS);
+            .saturating_sub(PROCESS_CLOCK_SKEW.as_secs() * 1_000);
         let own = if pid == 0 {
             DnsHintAt::None
         } else {

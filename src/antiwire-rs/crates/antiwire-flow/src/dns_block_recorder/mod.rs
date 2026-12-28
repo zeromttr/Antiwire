@@ -95,6 +95,8 @@ struct PendingBlock {
     ownership: Ownership,
     blocklist_names: Vec<String>,
     timestamp: OffsetDateTime,
+    /// `timestamp` on the monotonic clock, which the processes it names are found by.
+    at: Instant,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -314,8 +316,9 @@ impl DnsBlockSink for DnsBlockRecorder {
         ownership: Ownership,
         blocklist_names: &[String],
         timestamp: OffsetDateTime,
+        at: Instant,
     ) {
-        self.enqueue(domain, ownership, blocklist_names, timestamp);
+        self.enqueue(domain, ownership, blocklist_names, timestamp, at);
     }
 
     fn update_runtime_settings(&self, log_daemon_connections: bool, notify_threat_detected: bool) {
@@ -330,6 +333,7 @@ impl DnsBlockRecorder {
         ownership: Ownership,
         blocklist_names: &[String],
         timestamp: OffsetDateTime,
+        at: Instant,
     ) {
         // A blocked name may be attacker-crafted, and it is written to `SQLite`,
         // SIEM, notifications, and tracing: sanitize once at the boundary.
@@ -343,6 +347,7 @@ impl DnsBlockRecorder {
             ownership,
             blocklist_names,
             timestamp,
+            at,
         };
         let send_result = {
             let tx = self.tx.lock();

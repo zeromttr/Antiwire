@@ -3,12 +3,13 @@
 use super::attribution::Named;
 use super::{ClosedUdpSocket, FlowEntry, FlowTable, UpsertOutcome};
 use crate::{
-    FlowKey, FlowMeta, FlowRecord, Owner, ProcessIdentity, Protocol, SocketCookie, UnknownCause,
-    start_keys_agree,
+    FlowKey, FlowMeta, FlowRecord, Owner, ProcessIdentity, Protocol, SocketCookie, Timestamp,
+    UnknownCause, start_keys_agree,
 };
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::IpAddr;
+use std::time::{Duration, Instant};
 
 impl FlowTable {
     /// Inserts or refreshes an open flow. `unknown` says why the owner is not known when
@@ -21,12 +22,12 @@ impl FlowTable {
         &mut self,
         key: FlowKey,
         pid: u32,
-        process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
+        process_at: impl FnOnce(Instant) -> Option<&'a ProcessIdentity>,
         unknown: UnknownCause,
         cookie: Option<SocketCookie>,
-        timestamp: u64,
+        timestamp: Timestamp,
     ) -> UpsertOutcome {
-        let named = |open_ts| Named::of(pid, process_at(open_ts), open_ts, unknown);
+        let named = |opened| Named::of(pid, process_at(opened), unknown);
         self.upsert(key, named, cookie, timestamp, true)
     }
 
@@ -42,12 +43,12 @@ impl FlowTable {
         &mut self,
         key: FlowKey,
         pid: u32,
-        process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
+        process_at: impl FnOnce(Instant) -> Option<&'a ProcessIdentity>,
         unknown: UnknownCause,
-        timestamp: u64,
+        timestamp: Timestamp,
         cookie: Option<SocketCookie>,
     ) -> UpsertOutcome {
-        let named = |open_ts| Named::of(pid, process_at(open_ts), open_ts, unknown);
+        let named = |opened| Named::of(pid, process_at(opened), unknown);
         self.upsert(key, named, cookie, timestamp, false)
     }
 
@@ -58,9 +59,9 @@ impl FlowTable {
     fn upsert<'a>(
         &mut self,
         key: FlowKey,
-        named: impl FnOnce(u64) -> Named<'a>,
+        named: impl FnOnce(Instant) -> Named<'a>,
         cookie: Option<SocketCookie>,
-        timestamp: u64,
+        timestamp: Timestamp,
         refresh_open: bool,
     ) -> UpsertOutcome {
         let superseded = match self.entries.entry(key) {
@@ -76,17 +77,14 @@ impl FlowTable {
             }
             Entry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
-                entry.last_ts = entry.last_ts.max(timestamp);
-                if refresh_open {
-                    entry.meta.open_ts = entry.meta.open_ts.min(timestamp);
+                entry.last_event = entry.last_event.max(timestamp.at);
+                if refresh_open && timestamp.at < entry.opened {
+                    entry.opened = timestamp.at;
+                    entry.meta.open_ts = timestamp.unix_ms;
                 }
                 // A flow with a start key is named for it alone.
                 let owner_changed = entry.start_key == 0
-                    && Self::take_owner(
-                        &mut entry.meta.owner,
-                        named(entry.meta.open_ts),
-                        self.counters,
-                    );
+                    && Self::take_owner(&mut entry.meta.owner, named(entry.opened), self.counters);
                 let cookie_learned = Self::should_upgrade_cookie(entry.meta.cookie, cookie);
                 if cookie_learned {
                     entry.meta.cookie = cookie;
@@ -115,11 +113,12 @@ impl FlowTable {
             key,
             FlowEntry {
                 meta: FlowMeta {
-                    owner: named(timestamp).owner(),
-                    open_ts: timestamp,
+                    owner: named(timestamp.at).owner(),
+                    open_ts: timestamp.unix_ms,
                     cookie,
                 },
-                last_ts: timestamp,
+                opened: timestamp.at,
+                last_event: timestamp.at,
                 generation,
                 finishing: false,
                 start_key: 0,
@@ -147,10 +146,10 @@ impl FlowTable {
         &mut self,
         key: FlowKey,
         pid: u32,
-        process_at: impl FnOnce(u64) -> Option<&'a ProcessIdentity>,
+        process_at: impl FnOnce(Instant) -> Option<&'a ProcessIdentity>,
         unknown: UnknownCause,
         cookie: Option<SocketCookie>,
-        timestamp: u64,
+        timestamp: Timestamp,
     ) -> Option<UpsertOutcome> {
         // `pid` matters most when the cookie contradicts the row's: the replacement row would
         // otherwise start unattributed even though the caller knows who owns the new socket.
@@ -192,14 +191,14 @@ impl FlowTable {
     }
 
     /// Closes the UDP flows of the sockets in `closed`: on a socket's endpoint, of its
-    /// process, and with no event more than `skew_ms`, what the clocks can disagree by, after
+    /// process, and with no event more than `skew`, what the clocks can disagree by, after
     /// it closed. A flow with a later one is a later socket's of the process, on the same
     /// addresses. A flow no process was named for is the socket's too, unless processes
     /// shared its port.
     pub fn close_udp_sockets(
         &mut self,
         closed: &[ClosedUdpSocket],
-        skew_ms: u64,
+        skew: Duration,
     ) -> Vec<FlowRecord> {
         let mut on_port: HashMap<u16, Vec<&ClosedUdpSocket>> = HashMap::new();
         for socket in closed {
@@ -211,7 +210,7 @@ impl FlowTable {
             .filter(|(key, entry)| {
                 let of = |socket: &&ClosedUdpSocket| {
                     key.is_on(Protocol::Udp, socket.local_addr, socket.local_port)
-                        && entry.last_ts <= socket.closed_at.saturating_add(skew_ms)
+                        && entry.last_event <= socket.closed_at + skew
                         && match &entry.meta.owner {
                             Owner::Kernel | Owner::Unknown(UnknownCause::SharedPort) => false,
                             Owner::Unknown(_) => true,
@@ -253,8 +252,8 @@ impl FlowTable {
 
     /// When the flow at `key` opened.
     #[must_use]
-    pub fn open_ts(&self, key: &FlowKey) -> Option<u64> {
-        self.entries.get(key).map(|entry| entry.meta.open_ts)
+    pub fn opened(&self, key: &FlowKey) -> Option<Instant> {
+        self.entries.get(key).map(|entry| entry.opened)
     }
 
     /// Removes and returns a terminal record for a flow.

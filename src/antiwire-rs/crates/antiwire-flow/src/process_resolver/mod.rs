@@ -8,8 +8,10 @@ mod hosted;
 #[cfg(windows)]
 mod windows;
 
+use std::time::Instant;
+
 use antiwire_tuning::PROCESS_TABLE_CAP;
-use netmetrics_core::{Owner, ProcessInfo, ProcessTable};
+use netmetrics_core::{Owner, ProcessInfo, ProcessTable, Timestamp};
 use parking_lot::Mutex;
 
 use crate::sanitize;
@@ -72,19 +74,19 @@ impl ProcessIdentities {
         }
     }
 
-    /// Records a process start netmet reported.
-    pub(crate) fn process_started(&self, process: &ProcessInfo) {
-        self.table.lock().started(process.clone());
+    /// Records a process netmet reported started, or running, at `seen`.
+    pub(crate) fn process_started(&self, process: &ProcessInfo, seen: Timestamp) {
+        self.table.lock().started(process.clone(), seen);
         // The PID's label, if it had one, was an earlier process's.
         #[cfg(windows)]
         self.hosted.forget(process.pid);
     }
 
     /// Records the start of `pid` running `executable` under `name`, as netmet reports
-    /// one.
+    /// one it finds running now, or, for one yet to start, once it does.
     #[cfg(test)]
     pub(crate) fn started(&self, pid: u32, executable: &str, name: &str, start_ts: u64) {
-        self.process_started(&ProcessInfo {
+        let process = ProcessInfo {
             pid,
             identity: netmetrics_core::ProcessIdentity {
                 executable: executable.to_owned(),
@@ -93,7 +95,9 @@ impl ProcessIdentities {
                 replaced: false,
                 start_key: 0,
             },
-        });
+        };
+        let seen = start_ts.max(netmetrics_core::unix_now_ms());
+        self.process_started(&process, crate::test_support::timestamp_of(seen));
     }
 
     /// Names `pid` as a labelled host process, which production learns by asking the
@@ -110,11 +114,11 @@ impl ProcessIdentities {
         );
     }
 
-    /// Records a process exit netmet reported, at `stop_ts` in Unix epoch milliseconds.
-    pub(crate) fn process_stopped(&self, pid: u32, stop_ts: u64) {
+    /// Records a process exit netmet reported, at `stopped`.
+    pub(crate) fn process_stopped(&self, pid: u32, stopped: Timestamp) {
         let mut table = self.table.lock();
-        table.stopped_with_identity(pid, stop_ts, None);
-        table.sweep(stop_ts);
+        table.stopped_with_identity(pid, stopped, None);
+        table.sweep(stopped.at);
         drop(table);
         #[cfg(windows)]
         self.hosted.forget(pid);
@@ -161,16 +165,16 @@ impl ProcessIdentities {
         identity
     }
 
-    /// The process that had `pid` at `at_ms`, in Unix epoch milliseconds, or `None` when
-    /// netmet reported none for that time. The Windows System process is `System`.
+    /// The process that had `pid` at `at`, or `None` when netmet reported none for that
+    /// time. The Windows System process is `System`.
     ///
     /// This is for evidence that names only a PID and arrives after the fact: by then the
     /// process may have exited, and another may have the PID.
-    pub(crate) fn identity_at(&self, pid: u32, at_ms: u64) -> Option<ResolvedIdentity> {
+    pub(crate) fn identity_at(&self, pid: u32, at: Instant) -> Option<ResolvedIdentity> {
         if is_windows_system(pid) {
             return Some(windows_system());
         }
-        let identity = self.reported_at(pid, at_ms)?;
+        let identity = self.reported_at(pid, at)?;
         #[cfg(any(windows, test))]
         let identity = self.told_apart(pid, identity);
         Some(identity)
@@ -180,17 +184,17 @@ impl ProcessIdentities {
     /// as long as Windows likes. It asks only about a service host or the like, and only
     /// when it does not remember the answer.
     #[cfg(windows)]
-    pub(crate) fn must_ask(&self, pid: u32, at_ms: u64) -> bool {
-        self.reported_at(pid, at_ms)
+    pub(crate) fn must_ask(&self, pid: u32, at: Instant) -> bool {
+        self.reported_at(pid, at)
             .is_some_and(|identity| self.hosted.must_ask(pid, &identity))
     }
 
-    /// The process netmet reported to have `pid` at `at_ms`, as it reported it.
-    fn reported_at(&self, pid: u32, at_ms: u64) -> Option<ResolvedIdentity> {
-        if pid == 0 || at_ms == 0 {
+    /// The process netmet reported to have `pid` at `at`, as it reported it.
+    fn reported_at(&self, pid: u32, at: Instant) -> Option<ResolvedIdentity> {
+        if pid == 0 {
             return None;
         }
-        let process = self.table.lock().at(pid, at_ms).cloned()?;
+        let process = self.table.lock().at(pid, at).cloned()?;
         Some(named(
             pid,
             &process.executable,
@@ -271,6 +275,7 @@ fn windows_system() -> ResolvedIdentity {
 
 #[cfg(test)]
 mod tests {
+    use netmetrics_core::test_support::moment;
     use netmetrics_core::{ProcessIdentity, UnknownCause};
 
     use super::*;
@@ -293,6 +298,11 @@ mod tests {
                 start_key: 0,
             },
         }
+    }
+
+    /// Tells `identities` that `process` started, at the moment it did.
+    fn start(identities: &ProcessIdentities, process: &ProcessInfo) {
+        identities.process_started(process, moment(process.identity.start_ts));
     }
 
     #[test]
@@ -379,11 +389,14 @@ mod tests {
         if cfg!(windows) {
             assert_eq!(kernel, windows_system());
             assert_eq!(pid_four, windows_system());
-            assert_eq!(identities.identity_at(4, 1_000), Some(windows_system()));
+            assert_eq!(
+                identities.identity_at(4, Instant::now()),
+                Some(windows_system())
+            );
         } else {
             assert_eq!(kernel, no_owner());
             assert_eq!(pid_four.path, CURL_PATH);
-            assert_eq!(identities.identity_at(4, 1_000), None);
+            assert_eq!(identities.identity_at(4, Instant::now()), None);
         }
     }
 
@@ -406,38 +419,44 @@ mod tests {
         } else {
             "/usr/bin/wget"
         };
-        identities.process_started(&process(pid, CURL_PATH, "curl", 10_000));
-        identities.process_stopped(pid, 20_000);
-        identities.process_started(&process(pid, other, "wget", 30_000));
+        start(&identities, &process(pid, CURL_PATH, "curl", 10_000));
+        identities.process_stopped(pid, moment(20_000));
+        start(&identities, &process(pid, other, "wget", 30_000));
 
-        assert_eq!(identities.identity_at(pid, 15_000).unwrap().path, CURL_PATH);
-        assert_eq!(identities.identity_at(pid, 35_000).unwrap().path, other);
-        assert_eq!(identities.identity_at(pid, 5_000), None, "before either");
-        assert_eq!(identities.identity_at(pid, 0), None, "no time");
-        assert_eq!(identities.identity_at(0, 15_000), None, "no PID");
-        assert_eq!(identities.identity_at(pid + 1, 15_000), None, "unheard of");
+        let path_at = |ms| identities.identity_at(pid, moment(ms).at).unwrap().path;
+        assert_eq!(path_at(15_000), CURL_PATH);
+        assert_eq!(path_at(35_000), other);
+        for (pid, ms, why) in [
+            (pid, 5_000, "before either"),
+            (0, 15_000, "no PID"),
+            (pid + 1, 15_000, "unheard of"),
+        ] {
+            assert_eq!(identities.identity_at(pid, moment(ms).at), None, "{why}");
+        }
     }
 
     #[test]
     fn a_stopped_process_is_forgotten_once_its_retention_has_passed() {
         let identities = ProcessIdentities::new();
-        identities.process_started(&process(917_008, CURL_PATH, "curl", 10_000));
-        identities.process_stopped(917_008, 20_000);
-        assert!(identities.identity_at(917_008, 15_000).is_some());
+        start(&identities, &process(917_008, CURL_PATH, "curl", 10_000));
+        identities.process_stopped(917_008, moment(20_000));
+        let while_it_ran = moment(15_000).at;
+        assert!(identities.identity_at(917_008, while_it_ran).is_some());
 
         // Another process's stop, longer after than a stopped process is kept, sweeps the
         // first out.
-        identities.process_started(&process(917_009, CURL_PATH, "curl", 10_000));
-        identities.process_stopped(917_009, 20_000 + 16 * 60_000);
-        assert_eq!(identities.identity_at(917_008, 15_000), None);
+        start(&identities, &process(917_009, CURL_PATH, "curl", 10_000));
+        identities.process_stopped(917_009, moment(20_000 + 16 * 60_000));
+        assert_eq!(identities.identity_at(917_008, while_it_ran), None);
     }
 
     #[test]
     fn identities_do_not_share_evidence() {
         let (first, second) = (ProcessIdentities::new(), ProcessIdentities::new());
-        first.process_started(&process(917_010, CURL_PATH, "curl", 10_000));
-        assert!(first.identity_at(917_010, 15_000).is_some());
-        assert_eq!(second.identity_at(917_010, 15_000), None);
+        start(&first, &process(917_010, CURL_PATH, "curl", 10_000));
+        let while_it_runs = moment(15_000).at;
+        assert!(first.identity_at(917_010, while_it_runs).is_some());
+        assert_eq!(second.identity_at(917_010, while_it_runs), None);
     }
 }
 

@@ -5,6 +5,7 @@ use crate::process::WINDOWS_SYSTEM_PID;
 use crate::{FlowKey, FlowMeta, FlowRecord, Protocol, SocketCookie};
 use std::collections::{BTreeSet, HashMap, VecDeque, hash_map::Entry};
 use std::net::IpAddr;
+use std::time::Instant;
 
 mod attribution;
 mod lifecycle;
@@ -14,8 +15,10 @@ mod tests;
 #[derive(Debug)]
 struct FlowEntry {
     meta: FlowMeta,
-    /// When the latest event on it happened, in Unix epoch milliseconds.
-    last_ts: u64,
+    /// When it opened, which `meta.open_ts` dates.
+    opened: Instant,
+    /// When the latest event on it happened.
+    last_event: Instant,
     generation: u64,
     /// True once the backend reported the connection no longer established
     /// ([`FlowTable::finish`]).
@@ -45,8 +48,8 @@ pub struct ClosedUdpSocket {
     pub pid: u32,
     /// That process's start key ([`crate::ProcessIdentity::start_key`]), or zero when unknown.
     pub start_key: u64,
-    /// When it closed, in Unix epoch milliseconds.
-    pub closed_at: u64,
+    /// When it closed.
+    pub closed_at: Instant,
 }
 
 /// Result of inserting or implicitly creating a flow row.

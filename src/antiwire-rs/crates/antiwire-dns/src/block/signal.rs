@@ -19,6 +19,7 @@ struct BlockSignalEvent {
     domain: String,
     owner: PendingOwner,
     timestamp: time::OffsetDateTime,
+    at: Instant,
     blocklist_names: Vec<String>,
 }
 
@@ -125,6 +126,7 @@ impl BlockSignalLogger {
             domain: domain.to_owned(),
             owner,
             timestamp: time::OffsetDateTime::now_utc(),
+            at: Instant::now(),
             blocklist_names,
         };
         if worker.submit(event).is_err() {
@@ -155,6 +157,7 @@ fn record_blocked_query(sink: &dyn DnsBlockSink, event: BlockSignalEvent) {
         event.owner.resolve(Purpose::BlockedQuery),
         &event.blocklist_names,
         event.timestamp,
+        event.at,
     );
 }
 
@@ -183,6 +186,7 @@ mod tests {
             ownership: crate::port_mapper::Ownership,
             _blocklist_names: &[String],
             _timestamp: time::OffsetDateTime,
+            _at: Instant,
         ) {
             *self.ownership.lock() = Some(ownership);
         }
@@ -202,6 +206,7 @@ mod tests {
                 domain: "blocked.example".to_owned(),
                 owner: PendingOwner::Resolved(Ownership::Resolved(4242)),
                 timestamp: time::OffsetDateTime::now_utc(),
+                at: Instant::now(),
                 blocklist_names: Vec::new(),
             },
         );
@@ -251,6 +256,7 @@ mod tests {
             _ownership: netmetrics::Ownership,
             _blocklist_names: &[String],
             _timestamp: time::OffsetDateTime,
+            _at: Instant,
         ) {
             self.recorded.fetch_add(1, Ordering::Relaxed);
         }

@@ -9,7 +9,8 @@ use crate::processor::FlowProcessor;
 use crate::store::StoreFlowAdapter;
 use crate::test_support;
 use crate::test_support::{
-    dhcp_key, dhcp_server_key, instant_of, owner, ownerless_meta, test_processor, user_app,
+    dhcp_key, dhcp_server_key, instant_of, owner, ownerless_meta, test_processor, timestamp_of,
+    user_app,
 };
 use antiwire_events::TrafficStreamingHub;
 use antiwire_tuning::FLOW_FLUSH_INTERVAL;
@@ -644,7 +645,7 @@ fn insert_dns_metadata_at(
         query: domain.to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 60_000,
-        observed_at,
+        observed_at: timestamp_of(observed_at),
     });
 }
 
@@ -820,7 +821,7 @@ fn a_flow_whose_names_competed_is_not_looked_up_again_once_settled() {
             query: query.to_owned(),
             answers: vec![key.remote_addr.to_string()],
             ttl_ms: 300_000,
-            observed_at,
+            observed_at: timestamp_of(observed_at),
         });
     };
     hint(pid, "earlier.example", opened_at - 60_000);
@@ -927,7 +928,7 @@ fn hint_at(processor: &FlowProcessor, key: &FlowKey, pid: u32, query: &str, obse
         query: query.to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 300_000,
-        observed_at,
+        observed_at: timestamp_of(observed_at),
     });
 }
 
@@ -2450,7 +2451,7 @@ async fn the_event_loop_names_closed_and_open_flows_from_hints_that_arrive_late(
         query: query.to_owned(),
         answers: vec![key.remote_addr.to_string()],
         ttl_ms: 300_000,
-        observed_at,
+        observed_at: timestamp_of(observed_at),
     };
     let send = |event| {
         let tx = tx.clone();

@@ -238,8 +238,10 @@ impl FlowProcessor {
                     self.correlator.record_query(query);
                 }
             }
-            FlowEvent::ProcessStarted(process) => {
-                self.app_resolver.processes().process_started(process);
+            FlowEvent::ProcessStarted { process, seen } => {
+                self.app_resolver
+                    .processes()
+                    .process_started(process, *seen);
                 // A reused PID must not inherit its predecessor's names as
                 // confirmed. Hints recorded since the start are this process's.
                 if process.identity.start_ts > 0 {
@@ -256,7 +258,7 @@ impl FlowProcessor {
             } if self
                 .app_resolver
                 .processes()
-                .must_ask(ReportedOwner::of(attribution).pid, *observed_at) =>
+                .must_ask(ReportedOwner::of(attribution).pid, observed_at.at) =>
             {
                 return false;
             }
@@ -293,10 +295,10 @@ impl FlowProcessor {
                     *observed_at,
                 );
             }
-            FlowEvent::ProcessStopped { pid, stop_ts } => {
+            FlowEvent::ProcessStopped { pid, stopped } => {
                 self.app_resolver
                     .processes()
-                    .process_stopped(*pid, *stop_ts);
+                    .process_stopped(*pid, *stopped);
             }
             _ => {}
         }

@@ -83,19 +83,24 @@ fn a_blocked_lookup_names_who_asked_while_the_tracker_is_stalled() {
     let mut waits = Vec::new();
     for line in BufReader::new(asking.stdout.take().expect("piped")).lines() {
         let name = line.expect("a looked up name");
-        let blocked_at = OffsetDateTime::now_utc();
-        recorder.record_blocked_query(&name, Ownership::Resolved(dns_client), &[], blocked_at);
-        let asked = Instant::now();
+        let (blocked_at, blocked) = (OffsetDateTime::now_utc(), Instant::now());
+        recorder.record_blocked_query(
+            &name,
+            Ownership::Resolved(dns_client),
+            &[],
+            blocked_at,
+            blocked,
+        );
         while attributed_requesting_pid(correlator.correlate(&name, 0, Some(blocked_at)))
             != Some(asking.id())
         {
             assert!(
-                asked.elapsed() < Duration::from_millis(DNS_BLOCK_RECONCILIATION_MS),
+                blocked.elapsed() < Duration::from_millis(DNS_BLOCK_RECONCILIATION_MS),
                 "nothing named who asked for {name}; earlier waits: {waits:?}"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        waits.push(asked.elapsed());
+        waits.push(blocked.elapsed());
     }
     asking.wait().expect("powershell.exe");
     println!("evidence arrived after {waits:?}");

@@ -4,7 +4,9 @@ use super::tables::{ingest_tcp, ingest_tcp_listeners, ingest_udp, with_tcp_rows,
 use super::{TcpOwnerSnapshot, TcpSeen, UdpBind, UdpOwnerSnapshot, store_tcp_socket_count};
 use crate::filetime::filetime_now;
 use arc_swap::ArcSwap;
-use netmetrics_core::{ATTRIBUTION, AttributionCounters, FlowKey, Protocol, SocketCookie};
+use netmetrics_core::{
+    ATTRIBUTION, AttributionCounters, FlowKey, Protocol, SocketCookie, Timestamp,
+};
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
@@ -21,7 +23,7 @@ pub(crate) fn tcp_table_event(
     key: FlowKey,
     pid: u32,
     cookie: SocketCookie,
-    timestamp: u64,
+    timestamp: Timestamp,
 ) -> BackendEvent {
     if seed {
         BackendEvent::Opened {
@@ -49,7 +51,7 @@ pub(super) fn emit_tcp_table_row(
     seed: bool,
     key: FlowKey,
     row: TcpSeen,
-    timestamp: u64,
+    timestamp: Timestamp,
 ) {
     if sink.emit(tcp_table_event(seed, key, row.pid, row.cookie(), timestamp)) {
         pending_seed.remove(&key);
@@ -148,7 +150,7 @@ impl CookiePoller {
     /// only ever opens TCP flows, so its flow would stay open. One that is still
     /// established is ETW's to close from here on, and is forgotten. A close the channel
     /// rejects is kept for the next poll.
-    pub(super) fn close_ended_fallback_flows(&mut self, sink: &EventSink, timestamp: u64) {
+    pub(super) fn close_ended_fallback_flows(&mut self, sink: &EventSink, at: Instant) {
         let working = &self.working_tcp;
         self.fallback_tcp.retain(|key| {
             let established = working.get(key).is_some_and(|seen| seen.established);
@@ -156,7 +158,7 @@ impl CookiePoller {
                 && !sink.emit(BackendEvent::Closed {
                     pid: 0,
                     key: *key,
-                    timestamp,
+                    at,
                 })
         });
     }
@@ -179,7 +181,7 @@ impl CookiePoller {
     pub(crate) fn poll(
         &mut self,
         sink: &EventSink,
-        timestamp: u64,
+        timestamp: Timestamp,
         tcp: bool,
         udp: bool,
     ) -> Result<(), String> {
@@ -214,7 +216,7 @@ impl CookiePoller {
         !self.pending_udp_closes.is_empty()
     }
 
-    fn poll_tcp(&mut self, sink: &EventSink, timestamp: u64) -> Result<(), String> {
+    fn poll_tcp(&mut self, sink: &EventSink, timestamp: Timestamp) -> Result<(), String> {
         // Every row returned below was observed no earlier than this point. An event at or
         // before this boundary therefore occurred while a returned socket was still alive.
         let valid_through = filetime_now();
@@ -228,7 +230,7 @@ impl CookiePoller {
         })?;
         // Before the rows are announced: a tuple the fallback listed that now belongs to
         // another connection is then opened under its new cookie, not closed.
-        self.close_ended_fallback_flows(sink, timestamp);
+        self.close_ended_fallback_flows(sink, timestamp.at);
         let seed = !self.tcp_seeded;
         for (key, seen) in &self.working_tcp {
             let needs_seed = seen.established && (seed || self.pending_tcp_seed.contains(key));

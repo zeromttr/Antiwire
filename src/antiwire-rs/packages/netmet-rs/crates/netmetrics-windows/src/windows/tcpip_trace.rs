@@ -476,7 +476,7 @@ impl TcpipOwners {
             local_port: local.port(),
             pid: owner.pid,
             start_key: owner.start_key,
-            timestamp: time.unix_ms(),
+            at: time.at,
         });
     }
 
@@ -511,7 +511,7 @@ impl TcpipOwners {
                 local_port: local.port(),
                 pid,
                 start_key,
-                closed_at: time.unix_ms(),
+                closed_at: time.at,
             }));
         }
     }
@@ -579,7 +579,6 @@ impl OwnerFeed {
                 return;
             }
         };
-        let logged_at = time.unix_ms();
         // On IP and port only: kernel ETW's tuples carry no scope ID or flow information.
         let key = FlowKey {
             protocol: Protocol::Tcp,
@@ -593,7 +592,7 @@ impl OwnerFeed {
         let recorded = FlowOwner {
             pid: owner.pid,
             start_key: owner.start_key,
-            logged_at,
+            logged_at: time.at,
         };
         let kept = self
             .flow_owners
@@ -609,7 +608,7 @@ impl OwnerFeed {
             key,
             pid: owner.pid,
             start_key: owner.start_key,
-            timestamp: logged_at,
+            at: time.at,
         });
     }
 }

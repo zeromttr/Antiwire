@@ -156,7 +156,7 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
         let sent = sent_bytes(&events, &expected);
         let process_started = events
             .iter()
-            .any(|event| matches!(event, FlowEvent::ProcessStarted(info) if info.pid == child_pid));
+            .any(|event| matches!(event, FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid));
         let process_stopped = events.iter().any(
             |event| matches!(event, FlowEvent::ProcessStopped { pid, .. } if *pid == child_pid),
         );
@@ -180,14 +180,16 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
     assert!(
         events
             .iter()
-            .any(|event| matches!(event, FlowEvent::ProcessStarted(info) if info.pid == child_pid)),
+            .any(|event| matches!(event, FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid)),
         "missing ProcessStarted for child PID {child_pid}"
     );
     // The start identity remains usable after the child has exited.
     let identity = events
         .iter()
         .find_map(|event| match event {
-            FlowEvent::ProcessStarted(info) if info.pid == child_pid => Some(&info.identity),
+            FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid => {
+                Some(&process.identity)
+            }
             _ => None,
         })
         .expect("child start identity");

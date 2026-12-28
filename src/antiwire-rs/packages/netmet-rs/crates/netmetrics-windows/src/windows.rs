@@ -9,7 +9,7 @@ use fallback::{IP_HELPER_SOURCE, IpHelperFallback};
 use ferrisetw::trace::KernelTrace;
 use flush::FlushedTrace;
 use kernel_trace::{KernelTraceOwners, start_kernel_trace};
-use netmetrics_core::{DegradeReason, Protocol, SocketCount, unix_now_ms};
+use netmetrics_core::{DegradeReason, Protocol, SocketCount, Timestamp};
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, FallbackExit,
     NATIVE_RETRY_INTERVAL, SnapshotFallback, StopFlag,
@@ -171,7 +171,7 @@ impl Backend for WindowsBackend {
                 reported_cookie_error,
                 &cookie_poller,
             ) {
-                match cookie_poller.poll(&sink, unix_now_ms(), tcp, udp) {
+                match cookie_poller.poll(&sink, Timestamp::now(), tcp, udp) {
                     Ok(()) => reported_cookie_error = false,
                     Err(detail) if !reported_cookie_error => {
                         reported_cookie_error = true;

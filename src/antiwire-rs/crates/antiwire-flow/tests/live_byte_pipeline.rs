@@ -72,7 +72,7 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
                 }
                 netmetrics_core::FlowEvent::ProcessStopped { .. } => "process_stopped",
                 netmetrics_core::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
-                netmetrics_core::FlowEvent::ProcessStarted(..)
+                netmetrics_core::FlowEvent::ProcessStarted { .. }
                 | netmetrics_core::FlowEvent::DnsQuery(..) => {
                     unreachable!("the bridge gives these to the processor")
                 }

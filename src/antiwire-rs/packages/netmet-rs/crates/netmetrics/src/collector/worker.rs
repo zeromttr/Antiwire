@@ -5,7 +5,7 @@ use super::engine::Engine;
 use super::supervisor::{BackendRun, Next, Observation, Schedule};
 use super::{FlowConsumer, StopOnDrop, next_deadline};
 use crate::config::CollectorConfig;
-use netmetrics_core::{DegradeReason, FlowEvent, unix_now_ms};
+use netmetrics_core::{DegradeReason, FlowEvent};
 use netmetrics_sys::{Backend, BackendConfig, BackendError, EventSink, OrderedIngress, StopFlag};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -116,13 +116,12 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
             let ingress_backlogged = drained == INGRESS_DRAIN_BATCH;
             let applied_through = applied.drained(drain_began, drained, !ingress_backlogged);
 
-            let timestamp = unix_now_ms();
             self.engine
                 .on_timer(Instant::now(), applied_through, &mut self.staged);
 
             let now = Instant::now();
             if now >= next_maintenance {
-                self.maintain(timestamp);
+                self.maintain(now);
                 next_maintenance = next_deadline(now, maintenance_interval);
             }
 
@@ -158,13 +157,10 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
     }
 
     /// Sweeps stopped processes and reports what was lost since the last report.
-    fn maintain(&mut self, timestamp: u64) {
+    fn maintain(&mut self, now: Instant) {
         let dropped = &self.ingress_dropped;
-        self.engine.on_maintenance(
-            timestamp,
-            || dropped.load(Ordering::Relaxed),
-            &mut self.staged,
-        );
+        self.engine
+            .on_maintenance(now, || dropped.load(Ordering::Relaxed), &mut self.staged);
     }
 
     /// Ends the backend run that has finished, or starts one when none runs and its restart
@@ -249,7 +245,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
     pub(super) fn shut_down(mut self) {
         self.stop.0.stop();
         self.finish(None);
-        self.maintain(unix_now_ms());
+        self.maintain(Instant::now());
         self.chunker.send_all(&mut self.staged, &mut *self.consumer);
     }
 }

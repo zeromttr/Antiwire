@@ -20,6 +20,7 @@
 //! through it: no raw timestamp of a record is compared with anything.
 
 use crate::filetime::{filetime_ticks, filetime_to_unix_ms, unix_filetime};
+use netmetrics_core::Timestamp;
 use netmetrics_sys::endpoint_owner::ClockSample;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
@@ -36,7 +37,7 @@ const MAX_LEAD: i64 = 24 * 60 * 60 * 10_000_000;
 /// When an ETW event happened.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EventTime {
-    /// On the clock endpoint owners are looked up by.
+    /// On the monotonic clock, which orders events.
     pub(super) at: Instant,
     /// When it was decoded, on the same clock.
     pub(super) decoded: Instant,
@@ -46,12 +47,15 @@ pub(super) struct EventTime {
 }
 
 impl EventTime {
-    /// [`Self::filetime`] in Unix epoch milliseconds, which flows and processes go by.
-    pub(super) fn unix_ms(&self) -> u64 {
-        u64::try_from(self.filetime)
-            .ok()
-            .and_then(filetime_to_unix_ms)
-            .unwrap_or(0)
+    /// The event's time as the collector takes it.
+    pub(super) fn timestamp(&self) -> Timestamp {
+        Timestamp {
+            at: self.at,
+            unix_ms: u64::try_from(self.filetime)
+                .ok()
+                .and_then(filetime_to_unix_ms)
+                .unwrap_or(0),
+        }
     }
 
     /// An event of `ms` milliseconds before now.
@@ -180,7 +184,7 @@ fn system_filetime_at(at: Instant) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netmetrics_core::PROCESS_CLOCK_SKEW_MS;
+    use netmetrics_core::PROCESS_CLOCK_SKEW;
 
     const TICKS_PER_MS: i64 = 10_000;
     /// What the system clock read when the simulated session started.
@@ -259,7 +263,7 @@ mod tests {
             before.system(40_000)
         });
         assert_eq!((new.at, new.filetime), (old.at, old.filetime));
-        let skew = i64::try_from(PROCESS_CLOCK_SKEW_MS).unwrap() * TICKS_PER_MS;
+        let skew = filetime_ticks(PROCESS_CLOCK_SKEW);
         let raw = STARTED + 50_000 * TICKS_PER_MS - before.system(50_000);
         assert!(
             raw > skew,
@@ -339,6 +343,7 @@ mod tests {
         let slack = Duration::from_millis(2);
         assert!(time.at + slack >= before && time.at <= after + slack);
         assert!(time.filetime.abs_diff(stamp) < 2 * TICKS_PER_MS.unsigned_abs());
-        assert!(time.unix_ms().abs_diff(netmetrics_core::unix_now_ms()) < 60_000);
+        let dated = time.timestamp().unix_ms;
+        assert!(dated.abs_diff(netmetrics_core::unix_now_ms()) < 60_000);
     }
 }

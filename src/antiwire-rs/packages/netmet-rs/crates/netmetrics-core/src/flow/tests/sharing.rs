@@ -19,8 +19,14 @@ fn of(pid: u32, key: FlowKey) -> FlowKey {
 /// flow it was counted on.
 fn moved(table: &mut FlowTable, key: FlowKey, pid: u32, cookie: Option<SocketCookie>) -> FlowKey {
     let key = table.key_for(key, pid, cookie);
-    let outcome =
-        table.add_attributed_bytes_ref(key, pid, |_| None, UnknownCause::NoSource, 10, cookie);
+    let outcome = table.add_attributed_bytes_ref(
+        key,
+        pid,
+        |_| None,
+        UnknownCause::NoSource,
+        moment(10),
+        cookie,
+    );
     outcome.key
 }
 
@@ -63,7 +69,14 @@ fn an_event_that_tells_no_process_apart_is_the_first_flows() {
     assert_eq!(owner(&table, shared), Some(41));
 
     // One TCP connection has one socket at each end, whoever uses it.
-    table.open(key(1), 41, |_| None, UnknownCause::NoSource, None, 10);
+    table.open(
+        key(1),
+        41,
+        |_| None,
+        UnknownCause::NoSource,
+        None,
+        moment(10),
+    );
     assert_eq!(moved(&mut table, key(1), 42, None), key(1));
     assert_eq!(table.sharing(key(1)), []);
     assert_eq!(table.entries.len(), 2);
@@ -94,7 +107,7 @@ fn only_tracked_flows_share_a_port() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(2)),
-        11,
+        moment(11),
     );
     assert_eq!(table.sharing(shared), [of(42, shared)]);
     table.close(&of(42, shared));

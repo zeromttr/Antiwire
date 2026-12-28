@@ -5,9 +5,8 @@ use super::network::PreferredOwner;
 use super::network::prefer_flow_owner;
 use super::network::{
     CONNID_CACHE_CAPACITY, CONNID_RETENTION, ConnIdCache, EventOwner, NetworkAttribution,
-    NetworkClass, OWNER_REUSE_MS, RECENT_OWNERS, RecentOwners, bound_start_key,
-    classify_network_opcode, tuple_is_reversed, udp_owner, udp_table_owner, unknown_cause,
-    users_disagree,
+    NetworkClass, RECENT_OWNERS, RecentOwners, bound_start_key, classify_network_opcode,
+    tuple_is_reversed, udp_owner, udp_table_owner, unknown_cause, users_disagree,
 };
 use super::session::{
     EtwError, KERNEL_TRACE_BUFFER_MB, LossWatch, ProcessingWorker, SIDE_TRACE_BUFFER_MB,
@@ -17,6 +16,7 @@ use super::*;
 use crate::owner_module::{OwnedSocket, UdpOwnerSnapshot};
 use ferrisetw::native::EvntraceNativeError;
 use ferrisetw::trace::{LoggingMode, TraceError};
+use netmetrics_core::test_support::moment;
 use netmetrics_core::{DnsCallerIdentity, FlowKey};
 use netmetrics_sys::BackendErrorKind;
 use std::net::{IpAddr, Ipv4Addr};
@@ -111,7 +111,7 @@ fn the_flow_cache_supplies_the_pid_when_the_payload_names_none() {
         crate::flow_owner::FlowOwner {
             pid: 42,
             start_key: 0,
-            logged_at: 0,
+            logged_at: moment(0).at,
         },
         Instant::now(),
     );
@@ -138,7 +138,7 @@ fn a_system_payload_pid_yields_to_the_recorded_user_owner() {
     let browser = crate::flow_owner::FlowOwner {
         pid: 42,
         start_key: 0,
-        logged_at: 0,
+        logged_at: moment(0).at,
     };
     cache.lock().expect("cache").insert(key, browser, now);
     let PreferredOwner { owner, .. } = prefer_flow_owner(4, &key, Some((4, None)), &cache, now);
@@ -162,7 +162,7 @@ fn a_snapshot_cookie_never_attaches_to_a_different_owner() {
         crate::flow_owner::FlowOwner {
             pid: 42,
             start_key: 0,
-            logged_at: 0,
+            logged_at: moment(0).at,
         },
         now,
     );
@@ -249,19 +249,19 @@ fn looked_up(pid: u32) -> EventOwner {
 fn an_owner_is_reused_only_for_the_same_events_of_a_moment() {
     let mut recent = RecentOwners::default();
     let key = network_key(443);
-    recent.keep(key, 42, looked_up(42), 1_000);
-    for timestamp in 1_000 - OWNER_REUSE_MS..=1_000 + OWNER_REUSE_MS {
-        assert_eq!(recent.find(&key, 42, timestamp), Some(looked_up(42)));
+    recent.keep(key, 42, looked_up(42), moment(1_000).at);
+    for ms in 990..=1_010 {
+        assert_eq!(recent.find(&key, 42, moment(ms).at), Some(looked_up(42)));
     }
-    assert_eq!(recent.find(&key, 42, 1_001 + OWNER_REUSE_MS), None);
-    assert_eq!(recent.find(&key, 42, 999 - OWNER_REUSE_MS), None);
-    assert_eq!(recent.find(&key, 0, 1_000), None);
-    assert_eq!(recent.find(&network_key(80), 42, 1_000), None);
+    assert_eq!(recent.find(&key, 42, moment(1_011).at), None);
+    assert_eq!(recent.find(&key, 42, moment(989).at), None);
+    assert_eq!(recent.find(&key, 0, moment(1_000).at), None);
+    assert_eq!(recent.find(&network_key(80), 42, moment(1_000).at), None);
 
-    recent.keep(key, 42, looked_up(42), 2_000);
-    assert_eq!(recent.find(&key, 42, 2_000), Some(looked_up(42)));
+    recent.keep(key, 42, looked_up(42), moment(2_000).at);
+    assert_eq!(recent.find(&key, 42, moment(2_000).at), Some(looked_up(42)));
     recent.forget();
-    assert_eq!(recent.find(&key, 42, 2_000), None);
+    assert_eq!(recent.find(&key, 42, moment(2_000).at), None);
 }
 
 /// No owner, or the System process, gives way to a user process at the next event whose
@@ -271,11 +271,11 @@ fn only_a_user_process_is_reused_as_an_owner() {
     let mut recent = RecentOwners::default();
     let key = network_key(443);
     for (payload_pid, pid) in [(0, 0), (0, 4), (4, 4)] {
-        recent.keep(key, payload_pid, looked_up(pid), 1_000);
-        assert_eq!(recent.find(&key, payload_pid, 1_000), None);
+        recent.keep(key, payload_pid, looked_up(pid), moment(1_000).at);
+        assert_eq!(recent.find(&key, payload_pid, moment(1_000).at), None);
     }
-    recent.keep(key, 4, looked_up(42), 1_000);
-    assert_eq!(recent.find(&key, 4, 1_000), Some(looked_up(42)));
+    recent.keep(key, 4, looked_up(42), moment(1_000).at);
+    assert_eq!(recent.find(&key, 4, moment(1_000).at), Some(looked_up(42)));
 }
 
 #[test]
@@ -283,16 +283,20 @@ fn the_owners_kept_for_reuse_are_bounded() {
     let mut recent = RecentOwners::default();
     let ports = 1..=u16::try_from(RECENT_OWNERS).expect("a port each");
     for port in ports.clone() {
-        recent.keep(network_key(port), 42, looked_up(42), 1_000);
+        recent.keep(network_key(port), 42, looked_up(42), moment(1_000).at);
     }
-    recent.keep(network_key(1), 42, looked_up(43), 1_000);
+    recent.keep(network_key(1), 42, looked_up(43), moment(1_000).at);
     for port in ports.clone() {
-        assert!(recent.find(&network_key(port), 42, 1_000).is_some());
+        assert!(
+            recent
+                .find(&network_key(port), 42, moment(1_000).at)
+                .is_some()
+        );
     }
-    recent.keep(network_key(0), 42, looked_up(42), 1_000);
-    assert!(recent.find(&network_key(0), 42, 1_000).is_some());
+    recent.keep(network_key(0), 42, looked_up(42), moment(1_000).at);
+    assert!(recent.find(&network_key(0), 42, moment(1_000).at).is_some());
     for port in ports {
-        assert_eq!(recent.find(&network_key(port), 42, 1_000), None);
+        assert_eq!(recent.find(&network_key(port), 42, moment(1_000).at), None);
     }
 }
 
@@ -384,7 +388,7 @@ fn a_snapshot_user_owner_wins_over_a_recorded_system_owner() {
     let system = crate::flow_owner::FlowOwner {
         pid: 4,
         start_key: 0,
-        logged_at: 0,
+        logged_at: moment(0).at,
     };
     cache.lock().expect("cache").insert(key, system, now);
     let cookie = Some(test_cookie(key, 42, 100));
@@ -1004,7 +1008,7 @@ fn the_other_ends_record_is_not_this_ends_owner_between_local_endpoints() {
         let client = crate::flow_owner::FlowOwner {
             pid: 3_128,
             start_key: 0,
-            logged_at: 0,
+            logged_at: moment(0).at,
         };
         cache
             .lock()
@@ -1144,10 +1148,10 @@ fn an_open_carries_the_start_key_recorded_for_its_process() {
     let keyed = |pid| crate::flow_owner::FlowOwner {
         pid,
         start_key: 7,
-        logged_at: 1_000,
+        logged_at: moment(1_000).at,
     };
     let start_key_at = |key: &FlowKey, pid, opened| {
-        prefer_flow_owner(pid, key, None, &owners, now).start_key_of(pid, opened)
+        prefer_flow_owner(pid, key, None, &owners, now).start_key_of(pid, moment(opened).at)
     };
     let start_key = |key: &FlowKey, pid| start_key_at(key, pid, 1_500);
     assert_eq!(start_key(&key, 42), 0);
@@ -1155,9 +1159,8 @@ fn an_open_carries_the_start_key_recorded_for_its_process() {
     assert_eq!(start_key(&key, 42), 7);
     assert_eq!(start_key(&key, 43), 0);
     assert_eq!(start_key(&key.reverse(), 42), 0);
-    let skew = netmetrics_core::PROCESS_CLOCK_SKEW_MS;
-    assert_eq!(start_key_at(&key, 42, 1_000 + skew), 7);
-    assert_eq!(start_key_at(&key, 42, 1_001 + skew), 0);
+    assert_eq!(start_key_at(&key, 42, 2_000), 7);
+    assert_eq!(start_key_at(&key, 42, 2_001), 0);
 }
 
 /// A UDP flow's owner is the process TCPIP saw bind its socket before the socket table's,

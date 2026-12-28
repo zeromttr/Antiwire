@@ -22,7 +22,7 @@ use super::{
 };
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
 use crate::system_services::ResolverHost;
-use crate::timestamps::{unix_ms, unix_secs};
+use crate::timestamps::unix_secs;
 
 impl DnsBlockWorker {
     pub(super) fn run(self, rx: &mpsc::Receiver<PendingBlock>, stop: &AtomicBool) {
@@ -157,7 +157,7 @@ impl DnsBlockWorker {
         };
         self.app_resolver
             .processes()
-            .identity_at(pid, unix_ms(item.timestamp))
+            .identity_at(pid, item.at)
             .map(|owner| sent_its_own_query(ResolverHost::CURRENT, &owner))
     }
 
@@ -564,7 +564,6 @@ impl DnsBlockWorker {
         let domain = item.domain.as_str();
         let blocklist_names = &item.blocklist_names;
         let timestamp = item.timestamp;
-        let timestamp_ms = unix_ms(timestamp);
         let ownership = item.ownership;
         let resolver_pid = correlation.resolver_pid.unwrap_or(0);
         let owner_pid = attributed_owner_pid(correlation, ownership);
@@ -574,7 +573,7 @@ impl DnsBlockWorker {
         // later process, which must not be credited with it.
         let processes = self.app_resolver.processes();
         let (app_id, app_path, app_name) =
-            if let Some(identity) = processes.identity_at(owner_pid, timestamp_ms) {
+            if let Some(identity) = processes.identity_at(owner_pid, item.at) {
                 let (id, path, name) = self.app_resolver.application_for(identity).into_parts();
                 if id == 0 && (path.is_empty() || name.is_empty()) {
                     self.app_resolver.unknown_exited()
@@ -600,7 +599,7 @@ impl DnsBlockWorker {
         // a label, so it is not registered as an application, and it names the
         // process that had the PID when the query was sent, as for the owner.
         let resolver_desc = (resolver_pid > 0 && resolver_pid != owner_pid)
-            .then(|| processes.identity_at(resolver_pid, timestamp_ms))
+            .then(|| processes.identity_at(resolver_pid, item.at))
             .flatten()
             .map(|identity| identity.name)
             .filter(|name| {

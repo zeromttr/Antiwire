@@ -1,16 +1,17 @@
 //! Windows `FILETIME` values: 100 ns ticks since 1601-01-01 UTC.
 
 use ferrisetw::parser::Parser;
-use netmetrics_core::PROCESS_CLOCK_SKEW_MS;
+use netmetrics_core::PROCESS_CLOCK_SKEW;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The Unix epoch as a `FILETIME` tick count.
 pub(crate) const FILETIME_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
 /// The `FILETIME` ticks in a millisecond.
 const TICKS_PER_MS: i64 = 10_000;
-/// [`PROCESS_CLOCK_SKEW_MS`] in `FILETIME` ticks: how far an ETW event's time and a time
+/// [`PROCESS_CLOCK_SKEW`] in `FILETIME` ticks: how far an ETW event's time and a time
 /// the system clock gave earlier may disagree.
-pub(crate) const CLOCK_SKEW: i64 = PROCESS_CLOCK_SKEW_MS.cast_signed() * TICKS_PER_MS;
+pub(crate) const CLOCK_SKEW: i64 =
+    PROCESS_CLOCK_SKEW.as_secs().cast_signed() * 1_000 * TICKS_PER_MS;
 /// Unix milliseconds for a `FILETIME`, or `None` when it is before 1970.
 pub(crate) fn filetime_to_unix_ms(filetime: u64) -> Option<u64> {
     filetime

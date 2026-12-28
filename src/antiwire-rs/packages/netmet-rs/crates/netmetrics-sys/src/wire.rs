@@ -1,5 +1,7 @@
 use crate::BackendEvent;
-use netmetrics_core::{ByteDelta, CookieSource, FlowKey, Protocol, SocketCookie, UnknownCause};
+use netmetrics_core::{
+    ByteDelta, CookieSource, FlowKey, Protocol, SocketCookie, Timestamp, UnknownCause,
+};
 use std::error::Error;
 use std::fmt::{Display, Formatter};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -169,7 +171,7 @@ impl WireFlowRecord {
     ///
     /// Byte records carry any already-available cookie on the observation so the
     /// collector can reconcile identity before applying the delta.
-    pub fn backend_event(self, timestamp: u64) -> Option<BackendEvent> {
+    pub fn backend_event(self, timestamp: Timestamp) -> Option<BackendEvent> {
         let cookie = self.cookie.map(|value| SocketCookie {
             value,
             source: CookieSource::LinuxSockCookie,
@@ -195,7 +197,7 @@ impl WireFlowRecord {
                     Some(BackendEvent::Closed {
                         pid: 0,
                         key: self.key,
-                        timestamp,
+                        at: timestamp.at,
                     })
                 }
             }
@@ -447,7 +449,7 @@ impl Error for WireRecordError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netmetrics_core::test_support::mutate;
+    use netmetrics_core::test_support::{moment, mutate};
     use proptest::prelude::*;
 
     /// Offset of the cookie field of a flow record.
@@ -648,7 +650,7 @@ mod tests {
         assert_eq!(record.kind, WireFlowKind::Owner);
         assert_eq!(record.byte_delta(), None);
         assert_eq!(
-            record.backend_event(9),
+            record.backend_event(moment(9)),
             Some(BackendEvent::CookieResolved {
                 key: record.key,
                 pid: 42,
@@ -657,7 +659,7 @@ mod tests {
                     value: 7,
                     source: CookieSource::LinuxSockCookie,
                 }),
-                timestamp: 9,
+                timestamp: moment(9),
             })
         );
     }
@@ -670,13 +672,13 @@ mod tests {
         without_cookie[KIND_OFFSET] = 5;
         let record = WireFlowRecord::decode(&without_cookie).expect("owner record");
         assert_eq!(
-            record.backend_event(9),
+            record.backend_event(moment(9)),
             Some(BackendEvent::CookieResolved {
                 key: record.key,
                 pid: 42,
                 unknown: None,
                 cookie: None,
-                timestamp: 9,
+                timestamp: moment(9),
             })
         );
     }
@@ -689,7 +691,7 @@ mod tests {
         bytes[KIND_OFFSET] = 5;
         bytes[8..12].copy_from_slice(&0_u32.to_le_bytes());
         let record = WireFlowRecord::decode(&bytes).expect("owner record");
-        assert_eq!(record.backend_event(9), None);
+        assert_eq!(record.backend_event(moment(9)), None);
     }
 
     #[test]
@@ -754,19 +756,19 @@ mod tests {
         bytes[FLAGS_OFFSET] = FLAG_OUTSIDE_NAMESPACE;
         let record = WireFlowRecord::decode(&bytes).expect("byte record");
         assert!(matches!(
-            record.backend_event(9),
+            record.backend_event(moment(9)),
             Some(BackendEvent::Bytes { pid: 0, unknown, .. }) if unknown == outside
         ));
         bytes[KIND_OFFSET] = 5;
         let record = WireFlowRecord::decode(&bytes).expect("owner record");
         assert_eq!(
-            record.backend_event(9),
+            record.backend_event(moment(9)),
             Some(BackendEvent::CookieResolved {
                 key: record.key,
                 pid: 0,
                 unknown: outside,
                 cookie: None,
-                timestamp: 9,
+                timestamp: moment(9),
             })
         );
         // A record that names a PID needs no reason.
@@ -774,7 +776,7 @@ mod tests {
         named[FLAGS_OFFSET] = FLAG_OUTSIDE_NAMESPACE;
         let record = WireFlowRecord::decode(&named).expect("byte record");
         assert!(matches!(
-            record.backend_event(9),
+            record.backend_event(moment(9)),
             Some(BackendEvent::Bytes {
                 pid: 42,
                 unknown: None,
@@ -834,13 +836,13 @@ mod tests {
             source: CookieSource::LinuxSockCookie,
         };
         assert_eq!(
-            sample_record(WireFlowKind::Open, Some(7)).backend_event(50),
+            sample_record(WireFlowKind::Open, Some(7)).backend_event(moment(50)),
             Some(BackendEvent::Opened {
                 key: sample_record(WireFlowKind::Open, Some(7)).key,
                 pid: 42,
                 unknown: None,
                 cookie: Some(cookie),
-                timestamp: 50,
+                timestamp: moment(50),
                 start_key: 0,
             })
         );
@@ -854,7 +856,7 @@ mod tests {
         assert_eq!(record.kind, WireFlowKind::Finishing);
         assert_eq!(record.byte_delta(), None);
         assert_eq!(
-            record.backend_event(50),
+            record.backend_event(moment(50)),
             Some(BackendEvent::Finishing { key: record.key })
         );
     }
@@ -864,7 +866,7 @@ mod tests {
         let mut record = sample_record(WireFlowKind::Close, None);
         record.key.protocol = Protocol::Udp;
         assert_eq!(
-            record.backend_event(50),
+            record.backend_event(moment(50)),
             Some(BackendEvent::LocalEndpointClosed {
                 protocol: Protocol::Udp,
                 local_addr: record.key.local_addr,
@@ -878,7 +880,7 @@ mod tests {
     fn byte_records_carry_cookies_on_the_observation() {
         let record = sample_record(WireFlowKind::Sent, Some(9));
         assert!(matches!(
-            record.backend_event(50),
+            record.backend_event(moment(50)),
             Some(BackendEvent::Bytes {
                 cookie: Some(SocketCookie {
                     value: 9,
@@ -892,7 +894,7 @@ mod tests {
     #[test]
     fn byte_records_without_cookies_do_not_emit_identity() {
         assert!(matches!(
-            sample_record(WireFlowKind::Received, None).backend_event(50),
+            sample_record(WireFlowKind::Received, None).backend_event(moment(50)),
             Some(BackendEvent::Bytes { cookie: None, .. })
         ));
     }

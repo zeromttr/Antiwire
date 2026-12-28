@@ -4,7 +4,7 @@ use super::StartFailure;
 use super::procfs::ProcfsListing;
 use aya::maps::{Array, Map, MapData, RingBuf};
 use aya::{Ebpf, EbpfLoader};
-use netmetrics_core::{ATTRIBUTION, AttributionCounters, DegradeReason, unix_now_ms};
+use netmetrics_core::{ATTRIBUTION, AttributionCounters, DegradeReason, Timestamp};
 use netmetrics_sys::endpoint_owner::{ClockSample, EndpointOwnerSource};
 use netmetrics_sys::{
     BackendError, BackendErrorKind, BackendEvent, EventSink, StopFlag, TotalDelta, WireFlowKind,
@@ -211,7 +211,7 @@ pub(super) fn read(
             let record = match WireRecord::decode(&item) {
                 Ok(WireRecord::Flow(record)) => record,
                 Ok(WireRecord::Process(record)) => {
-                    processes.observe(&record, clock.unix_ms, sink);
+                    processes.observe(&record, clock.read_at, sink);
                     continue;
                 }
                 Err(error) => {
@@ -226,11 +226,11 @@ pub(super) fn read(
                 }
             };
             let clock = clock.covering(record.timestamp);
-            report_process(&record, capabilities, clock.unix_ms, sink, &mut processes);
+            report_process(&record, capabilities, clock.read_at, sink, &mut processes);
             if let Some(owners) = &owners {
                 record_owner(owners, &record, clock);
             }
-            if let Some(event) = record.backend_event(clock.unix_ms) {
+            if let Some(event) = record.backend_event(clock.read_at) {
                 reported_owners.emit(event, sink);
             }
         }
@@ -325,7 +325,7 @@ fn report_lost_records(
 fn report_process(
     record: &WireFlowRecord,
     capabilities: CapabilityMatrix,
-    timestamp: u64,
+    timestamp: Timestamp,
     sink: &EventSink,
     processes: &mut Processes,
 ) {
@@ -371,15 +371,15 @@ fn record_owner(owners: &EndpointOwnerSource, record: &WireFlowRecord, clock: &B
 struct BatchClock {
     /// The kernel's clock beside the lookup clock, `None` when it cannot be read.
     monotonic: Option<ClockSample>,
-    /// Unix time, in milliseconds, for the events the records become.
-    unix_ms: u64,
+    /// When the clocks were read, the time of the events the records become.
+    read_at: Timestamp,
 }
 
 impl BatchClock {
     fn read() -> Self {
         Self {
             monotonic: ClockSample::monotonic(),
-            unix_ms: unix_now_ms(),
+            read_at: Timestamp::now(),
         }
     }
 

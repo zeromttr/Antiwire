@@ -51,7 +51,7 @@ impl ReportedOwners {
                 }
                 if sink.emit(event) {
                     self.owners
-                        .insert(key, owner, timestamp.saturating_add(KEPT_MS));
+                        .insert(key, owner, timestamp.unix_ms.saturating_add(KEPT_MS));
                 }
             }
             BackendEvent::Opened { key, .. } | BackendEvent::Closed { key, .. } => {
@@ -69,6 +69,7 @@ impl ReportedOwners {
 mod tests {
     use super::*;
     use netmetrics_core::Protocol;
+    use netmetrics_core::test_support::moment;
     use std::net::Ipv4Addr;
     use std::sync::mpsc::Receiver;
 
@@ -91,7 +92,7 @@ mod tests {
             pid,
             unknown: None,
             cookie: None,
-            timestamp: 5,
+            timestamp: moment(5),
         }
     }
 
@@ -101,7 +102,7 @@ mod tests {
             pid: PID,
             unknown: None,
             cookie: None,
-            timestamp: 5,
+            timestamp: moment(5),
             start_key: 0,
         }
     }

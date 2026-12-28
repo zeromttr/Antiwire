@@ -26,6 +26,7 @@ use netmetrics::{
     HoldCounts, HoldJournal, HoldReason, HoldRelease, Owner, ProcessInfo, Protocol, UnknownCause,
     attribution_stats, hold_counts, start_hold_journal, take_hold_journal,
 };
+use netmetrics_core::test_support::moment;
 use netmetrics_core::{normalize_dns_name, unix_now_ms};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet};
@@ -1478,7 +1479,7 @@ fn scorer_scores_dns_questions_through_the_index() {
             name,
             caller,
             correlation: DnsCorrelationId::default(),
-            timestamp: 0,
+            timestamp: moment(0),
             requester,
         })
     };
@@ -1489,7 +1490,7 @@ fn scorer_scores_dns_questions_through_the_index() {
         query: name.to_owned(),
         answers: Vec::new(),
         ttl_ms: 0,
-        observed_at: 0,
+        observed_at: moment(0),
     };
     let score = |events: &[FlowEvent]| Index::new(events, &truths).score(&truths[0]);
     assert_eq!(score(&[]), Score::Unknown);

@@ -11,7 +11,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{
     DnsCallerIdentity, DnsCallerObservation, DnsCallerRecovery, DnsCorrelationId, DnsEventKind,
-    DnsQueryObservation, parse_dns_result_addresses_with_ttl,
+    DnsQueryObservation, Timestamp, parse_dns_result_addresses_with_ttl,
 };
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::net::IpAddr;
@@ -139,7 +139,7 @@ fn decode_dns_events(
         .or_else(|_| parser.try_parse::<u32>("QueryBlob").map(u64::from))
         .ok();
 
-    let timestamp = clock.event_time(record.raw_timestamp()).unix_ms();
+    let timestamp = clock.event_time(record.raw_timestamp()).timestamp();
 
     let correlation = DnsCorrelationId {
         activity_id,
@@ -187,7 +187,7 @@ fn decode_dns_events(
         correlation,
         answers,
         ttl_ms,
-        timestamp,
+        timestamp: timestamp.unix_ms,
     };
     if let Some(resolution) = recovery.observe(&observation) {
         sink.emit(BackendEvent::DnsResolved {
@@ -195,7 +195,12 @@ fn decode_dns_events(
             query: resolution.query,
             answers: resolution.answers,
             ttl_ms: resolution.ttl_ms,
-            timestamp: resolution.observed_at,
+            timestamp: Timestamp {
+                at: timestamp
+                    .back_to(resolution.observed_at)
+                    .unwrap_or(timestamp.at),
+                unix_ms: resolution.observed_at,
+            },
         });
     }
     Ok(())

@@ -1,7 +1,7 @@
 use crate::{BackendEvent, StopFlag};
 use crossbeam_queue::ArrayQueue;
 use netmetrics_core::{
-    ATTRIBUTION, AttributionCounters, ByteDelta, FlowKey, SocketCookie, UnknownCause,
+    ATTRIBUTION, AttributionCounters, ByteDelta, FlowKey, SocketCookie, Timestamp, UnknownCause,
 };
 use std::collections::{HashMap, hash_map};
 use std::mem;
@@ -58,7 +58,7 @@ fn is_lifecycle(event: &BackendEvent) -> bool {
             | BackendEvent::Finishing { .. }
             | BackendEvent::LocalEndpointClosed { .. }
             | BackendEvent::UdpClosed(_)
-            | BackendEvent::ProcessStarted(_)
+            | BackendEvent::ProcessStarted { .. }
             | BackendEvent::ProcessStopped { .. }
             | BackendEvent::ProcessEventsReached { .. }
             | BackendEvent::Degraded(_)
@@ -128,7 +128,7 @@ enum Queued {
 /// time merged, each with the time of its first. The consumer takes them where the first of
 /// them stood in the order, so none is applied after a later close of its flow. One that
 /// followed such a close, on the same addresses and of the same owner, is applied before it.
-type Spilled = HashMap<ByteSource, (ByteDelta, u64)>;
+type Spilled = HashMap<ByteSource, (ByteDelta, Timestamp)>;
 
 /// What a [`BackendEvent::Bytes`] says apart from how many bytes and when.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -282,7 +282,7 @@ impl OrderedQueue {
 pub struct OrderedIngress {
     queue: Arc<OrderedQueue>,
     /// The spilled bytes whose place in the order was reached, until each is received.
-    spilled: hash_map::IntoIter<ByteSource, (ByteDelta, u64)>,
+    spilled: hash_map::IntoIter<ByteSource, (ByteDelta, Timestamp)>,
 }
 
 impl OrderedIngress {
@@ -516,6 +516,7 @@ impl EventSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netmetrics_core::test_support::moment;
     use netmetrics_core::{ByteDelta, FlowKey, Protocol};
     use netmetrics_core::{DegradeReason, FlowEvent};
     use std::net::{IpAddr, Ipv4Addr};
@@ -532,7 +533,7 @@ mod tests {
         }
     }
 
-    fn sample_bytes(timestamp: u64) -> BackendEvent {
+    fn sample_bytes(ms: u64) -> BackendEvent {
         BackendEvent::Bytes {
             key: sample_key(),
             pid: 1,
@@ -541,17 +542,17 @@ mod tests {
                 sent: 1,
                 received: 0,
             },
-            timestamp,
+            timestamp: moment(ms),
             cookie: None,
             start_key: 0,
         }
     }
 
-    fn sample_closed(timestamp: u64) -> BackendEvent {
+    fn sample_closed(ms: u64) -> BackendEvent {
         BackendEvent::Closed {
             key: sample_key(),
             pid: 42,
-            timestamp,
+            at: moment(ms).at,
         }
     }
 
@@ -560,8 +561,8 @@ mod tests {
         EventSink::ordered(data_capacity, control_capacity, 0, Arc::default())
     }
 
-    /// `sent` bytes `pid` sent at `timestamp` on the flow from local port `port`.
-    fn bytes_of(pid: u32, port: u16, sent: u64, timestamp: u64) -> BackendEvent {
+    /// `sent` bytes `pid` sent at `ms` on the flow from local port `port`.
+    fn bytes_of(pid: u32, port: u16, sent: u64, ms: u64) -> BackendEvent {
         BackendEvent::Bytes {
             key: FlowKey {
                 local_port: port,
@@ -570,7 +571,7 @@ mod tests {
             pid,
             unknown: None,
             delta: ByteDelta { sent, received: 0 },
-            timestamp,
+            timestamp: moment(ms),
             cookie: None,
             start_key: 0,
         }
@@ -619,8 +620,8 @@ mod tests {
             .map(|pid| {
                 let sink = sink.clone();
                 thread::spawn(move || {
-                    for timestamp in 0..PER_PRODUCER {
-                        assert!(sink.emit(bytes_of(pid, 1, 1, timestamp)));
+                    for ms in 0..PER_PRODUCER {
+                        assert!(sink.emit(bytes_of(pid, 1, 1, ms)));
                     }
                 })
             })
@@ -646,7 +647,7 @@ mod tests {
             query: "example.com".to_owned(),
             answers: Vec::new(),
             ttl_ms: 1,
-            timestamp: 2,
+            timestamp: moment(2),
         }));
         assert_eq!(sink.dropped.load(Ordering::Relaxed), 1);
     }
@@ -686,7 +687,7 @@ mod tests {
                 sent: 1,
                 received: 0,
             },
-            timestamp: 1,
+            timestamp: moment(1),
             cookie: None,
             start_key: 0,
         }));
@@ -712,14 +713,8 @@ mod tests {
         assert!(!sink.emit(sample_closed(4)), "the lifecycle class is full");
         assert_eq!(sink.dropped.load(Ordering::Relaxed), 2);
 
-        assert!(matches!(
-            ingress.try_recv(),
-            Some(BackendEvent::Bytes { timestamp: 1, .. })
-        ));
-        assert!(matches!(
-            ingress.try_recv(),
-            Some(BackendEvent::Closed { timestamp: 3, .. })
-        ));
+        assert_eq!(ingress.try_recv(), Some(sample_bytes(1)));
+        assert_eq!(ingress.try_recv(), Some(sample_closed(3)));
         assert!(ingress.try_recv().is_none());
     }
 
@@ -732,14 +727,14 @@ mod tests {
                 key: sample_key(),
                 pid: 42,
                 start_key: 7,
-                timestamp: 3,
+                at: moment(3).at,
             },
             BackendEvent::UdpBound {
                 local_addr: sample_key().local_addr,
                 local_port: 1,
                 pid: 42,
                 start_key: 7,
-                timestamp: 3,
+                at: moment(3).at,
             },
             BackendEvent::StartKeys { expected: true },
         ] {
@@ -771,18 +766,9 @@ mod tests {
         assert!(sink.emit(sample_closed(2)));
         assert!(sink.emit(sample_bytes(3)));
 
-        assert!(matches!(
-            ingress.try_recv(),
-            Some(BackendEvent::Bytes { timestamp: 1, .. })
-        ));
-        assert!(matches!(
-            ingress.try_recv(),
-            Some(BackendEvent::Closed { timestamp: 2, .. })
-        ));
-        assert!(matches!(
-            ingress.try_recv(),
-            Some(BackendEvent::Bytes { timestamp: 3, .. })
-        ));
+        assert_eq!(ingress.try_recv(), Some(sample_bytes(1)));
+        assert_eq!(ingress.try_recv(), Some(sample_closed(2)));
+        assert_eq!(ingress.try_recv(), Some(sample_bytes(3)));
     }
 
     /// The queue used to take a lock and drop the event whenever the lock was
@@ -926,14 +912,8 @@ mod tests {
         });
         assert!(sink.emit_until_admitted(sample_closed(2), &StopFlag::new()));
         let (first, mut ingress) = consumer.join().expect("consumer");
-        assert!(matches!(
-            first,
-            Some(BackendEvent::Closed { timestamp: 1, .. })
-        ));
-        assert!(matches!(
-            ingress.try_recv(),
-            Some(BackendEvent::Closed { timestamp: 2, .. })
-        ));
+        assert_eq!(first, Some(sample_closed(1)));
+        assert_eq!(ingress.try_recv(), Some(sample_closed(2)));
         assert_eq!(sink.dropped.load(Ordering::Relaxed), 0);
         assert_eq!(sink.lifecycle_dropped(), 0);
     }

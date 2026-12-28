@@ -3,7 +3,14 @@ use super::*;
 #[test]
 fn local_close_drains_matching_udp() {
     let mut table = FlowTable::new(4);
-    table.open(key(1), 42, |_| None, UnknownCause::NoSource, None, 10);
+    table.open(
+        key(1),
+        42,
+        |_| None,
+        UnknownCause::NoSource,
+        None,
+        moment(10),
+    );
 
     let udp = FlowKey {
         protocol: Protocol::Udp,
@@ -13,7 +20,7 @@ fn local_close_drains_matching_udp() {
         remote_port: 53,
         sharer: 0,
     };
-    table.open(udp, 42, |_| None, UnknownCause::NoSource, None, 10);
+    table.open(udp, 42, |_| None, UnknownCause::NoSource, None, moment(10));
     let closed = table.close_local_endpoint(
         Protocol::Udp,
         std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
@@ -42,8 +49,8 @@ fn an_ipv6_wildcard_close_drains_ipv4_flows_and_an_ipv4_one_spares_ipv6() {
         remote_addr: "2606:4700:4700::1111".parse().expect("remote address"),
         ..ipv4
     };
-    table.open(ipv4, 42, |_| None, UnknownCause::NoSource, None, 10);
-    table.open(ipv6, 42, |_| None, UnknownCause::NoSource, None, 10);
+    table.open(ipv4, 42, |_| None, UnknownCause::NoSource, None, moment(10));
+    table.open(ipv6, 42, |_| None, UnknownCause::NoSource, None, moment(10));
     let closed = table.close_local_endpoint(
         Protocol::Udp,
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -53,7 +60,7 @@ fn an_ipv6_wildcard_close_drains_ipv4_flows_and_an_ipv4_one_spares_ipv6() {
     assert_eq!(closed.len(), 1);
     assert_eq!(closed[0].key, ipv4);
 
-    table.open(ipv4, 42, |_| None, UnknownCause::NoSource, None, 12);
+    table.open(ipv4, 42, |_| None, UnknownCause::NoSource, None, moment(12));
     let closed = table.close_local_endpoint(
         Protocol::Udp,
         IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
@@ -81,7 +88,7 @@ fn delayed_local_close_does_not_drain_a_newer_bind_cookie() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(1)),
-        10,
+        moment(10),
     );
     table.open(
         udp,
@@ -89,7 +96,7 @@ fn delayed_local_close_does_not_drain_a_newer_bind_cookie() {
         |_| None,
         UnknownCause::NoSource,
         Some(cookie(2)),
-        20,
+        moment(20),
     );
     let closed = table.close_local_endpoint(
         Protocol::Udp,
@@ -116,7 +123,7 @@ fn a_closed_udp_socket_ends_only_its_own_flows() {
     };
     let mut table = FlowTable::new(16);
     let open = |table: &mut FlowTable, key, pid, unknown, start_key| {
-        table.add_attributed_bytes_ref(key, pid, |_| None, unknown, 1_000, None);
+        table.add_attributed_bytes_ref(key, pid, |_| None, unknown, moment(1_000), None);
         table.name_by_start_key(key, pid, start_key, &ProcessTable::new(1));
     };
     let no_source = UnknownCause::NoSource;
@@ -126,7 +133,7 @@ fn a_closed_udp_socket_ends_only_its_own_flows() {
     open(&mut table, its_own[2], 0, no_source, 0);
     let used_late = udp(50_000, 4);
     open(&mut table, used_late, 42, no_source, 7);
-    table.add_bytes(used_late, 2_051);
+    table.add_bytes(used_late, moment(2_051));
     let others = [
         used_late,
         udp(50_000, 5),
@@ -142,13 +149,13 @@ fn a_closed_udp_socket_ends_only_its_own_flows() {
     open(&mut table, others[5], 42, no_source, 7);
 
     // The last event of a flow can be timed just after the close, on another clock.
-    table.add_bytes(its_own[0], 2_050);
+    table.add_bytes(its_own[0], moment(2_050));
     let closed = ClosedUdpSocket {
         local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         local_port: 50_000,
         pid: 42,
         start_key: 7,
-        closed_at: 2_000,
+        closed_at: moment(2_000).at,
     };
     let elsewhere = ClosedUdpSocket {
         local_addr: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 11)),
@@ -156,7 +163,7 @@ fn a_closed_udp_socket_ends_only_its_own_flows() {
         ..closed
     };
     let ended: Vec<_> = table
-        .close_udp_sockets(&[closed, elsewhere], 50)
+        .close_udp_sockets(&[closed, elsewhere], Duration::from_millis(50))
         .into_iter()
         .map(|record| record.key)
         .collect();

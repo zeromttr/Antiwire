@@ -18,7 +18,7 @@ use netmetrics_core::FlowEvent;
 use netmetrics_core::expiring_map::ExpiringMap;
 #[cfg(test)]
 use netmetrics_core::{ByteDelta, DegradeReason, FlowMeta, ProcessIdentity, Protocol};
-use netmetrics_core::{FlowKey, SocketCookie};
+use netmetrics_core::{FlowKey, SocketCookie, Timestamp};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -367,9 +367,9 @@ impl<S: FlowStore + Send + Sync + 'static> antiwire_dns::DnsHintSink for FlowTra
         query: &str,
         answers: &[std::net::IpAddr],
         ttl_ms: u64,
-        answered_at_ms: u64,
+        answered_at: Timestamp,
     ) {
-        self.record_dns_hint(pid, query, answers, ttl_ms, answered_at_ms);
+        self.record_dns_hint(pid, query, answers, ttl_ms, answered_at);
     }
 
     fn record_resolution(&self, query: &str, answers: &[std::net::IpAddr]) {
@@ -380,18 +380,18 @@ impl<S: FlowStore + Send + Sync + 'static> antiwire_dns::DnsHintSink for FlowTra
 }
 
 impl<S: FlowStore> FlowTracker<S> {
-    /// Forwards a stub answer, served at `answered_at_ms` in Unix epoch
-    /// milliseconds, into the process-scoped DNS hint map.
+    /// Forwards a stub answer, served at `answered_at`, into the
+    /// process-scoped DNS hint map.
     pub fn record_dns_hint(
         &self,
         pid: u32,
         query: &str,
         answers: &[std::net::IpAddr],
         ttl_ms: u64,
-        answered_at_ms: u64,
+        answered_at: Timestamp,
     ) {
         if let Some(processor) = &self.processor {
-            processor.record_stub_hint(pid, query, answers, ttl_ms, answered_at_ms);
+            processor.record_stub_hint(pid, query, answers, ttl_ms, answered_at);
         }
     }
 

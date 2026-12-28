@@ -4,7 +4,7 @@
 use super::{inode_pid_map, read_proc_flows, snapshot_row_is_news};
 use crate::linux::io_error;
 use crate::linux::process::{BootTime, ProcessReading, read_process};
-use netmetrics_core::{CookieSource, FlowKey, ProcessInfo, SocketCookie, unix_now_ms};
+use netmetrics_core::{CookieSource, FlowKey, ProcessInfo, SocketCookie, Timestamp};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -32,7 +32,7 @@ impl ProcfsListing {
     ///
     /// Returns why `/proc/net` could not be read.
     pub(in crate::linux) fn poll(&mut self, sink: &EventSink) -> Result<(), BackendError> {
-        let timestamp = unix_now_ms();
+        let timestamp = Timestamp::now();
         let inode_pids = inode_pid_map(Path::new("/proc")).unwrap_or_default();
         let flows = read_proc_flows(Path::new("/proc/net"), &inode_pids)
             .map_err(|error| io_error("procfs sockets", &error))?;
@@ -50,7 +50,7 @@ impl ProcfsListing {
     ///
     /// Returns why `/proc/net` could not be read.
     pub(in crate::linux) fn reconcile(&mut self, sink: &EventSink) -> Result<(), BackendError> {
-        let timestamp = unix_now_ms();
+        let timestamp = Timestamp::now();
         let inode_pids = inode_pid_map(Path::new("/proc")).unwrap_or_default();
         let flows = read_proc_flows(Path::new("/proc/net"), &inode_pids)
             .map_err(|error| io_error("procfs eBPF reconciliation", &error))?;
@@ -70,7 +70,7 @@ impl ProcfsListing {
     fn list_flows(
         &mut self,
         current: HashMap<FlowKey, (u32, u64)>,
-        timestamp: u64,
+        timestamp: Timestamp,
         sink: &EventSink,
     ) {
         let mut listed = HashMap::with_capacity(current.len());
@@ -99,7 +99,7 @@ impl ProcfsListing {
             let closed = sink.emit(BackendEvent::Closed {
                 pid: 0,
                 key,
-                timestamp,
+                at: timestamp.at,
             });
             if !closed {
                 listed.insert(key, row);
@@ -117,7 +117,7 @@ impl ProcfsListing {
         &mut self,
         proc_root: &Path,
         pids: HashSet<u32>,
-        timestamp: u64,
+        timestamp: Timestamp,
         sink: &EventSink,
     ) {
         let mut current = HashMap::new();
@@ -132,10 +132,13 @@ impl ProcfsListing {
                 known.identity != reading.identity
             });
             let reported = !news
-                || sink.emit(BackendEvent::ProcessStarted(ProcessInfo {
-                    pid,
-                    identity: reading.identity.clone(),
-                }));
+                || sink.emit(BackendEvent::ProcessStarted {
+                    process: ProcessInfo {
+                        pid,
+                        identity: reading.identity.clone(),
+                    },
+                    seen: timestamp,
+                });
             if reported {
                 current.insert(pid, reading);
             } else if let Some(known) = known {
@@ -145,7 +148,7 @@ impl ProcfsListing {
         for (pid, known) in std::mem::take(&mut self.processes) {
             let stopped = sink.emit(BackendEvent::ProcessStopped {
                 pid,
-                timestamp,
+                stopped: timestamp,
                 identity: Some(known.identity.clone()),
             });
             if !stopped {
@@ -163,6 +166,7 @@ mod tests {
         add_process, add_process_started, proc_root, set_boot_time,
     };
     use netmetrics_core::Protocol;
+    use netmetrics_core::test_support::moment;
     use std::fs;
     use std::net::Ipv4Addr;
     use std::sync::mpsc::Receiver;
@@ -212,10 +216,10 @@ mod tests {
     fn a_listing_announces_each_connection_once_and_closes_it_when_it_goes() {
         let (sink, events) = EventSink::channel(64);
         let mut listing = ProcfsListing::default();
-        listing.list_flows(listed(&[1, 2]), TIMESTAMP, &sink);
+        listing.list_flows(listed(&[1, 2]), moment(TIMESTAMP), &sink);
         assert_eq!(announced_and_closed(&events), (vec![1, 2], vec![]));
 
-        listing.list_flows(listed(&[1, 3]), TIMESTAMP + 1, &sink);
+        listing.list_flows(listed(&[1, 3]), moment(TIMESTAMP + 1), &sink);
         assert_eq!(announced_and_closed(&events), (vec![3], vec![2]));
     }
 
@@ -225,10 +229,14 @@ mod tests {
     fn a_tuple_on_a_new_socket_is_announced_again() {
         let (sink, events) = EventSink::channel(64);
         let mut listing = ProcfsListing::default();
-        listing.list_flows(listed(&[1]), TIMESTAMP, &sink);
+        listing.list_flows(listed(&[1]), moment(TIMESTAMP), &sink);
         let _ = events.try_iter().count();
 
-        listing.list_flows(HashMap::from([(key(1), (PID, 99))]), TIMESTAMP + 1, &sink);
+        listing.list_flows(
+            HashMap::from([(key(1), (PID, 99))]),
+            moment(TIMESTAMP + 1),
+            &sink,
+        );
         assert_eq!(announced_and_closed(&events), (vec![1], vec![]));
     }
 
@@ -238,22 +246,22 @@ mod tests {
     fn what_the_queue_had_no_room_for_is_listed_again() {
         let (sink, events) = EventSink::channel(1);
         let mut listing = ProcfsListing::default();
-        listing.list_flows(listed(&[1, 2]), TIMESTAMP, &sink);
+        listing.list_flows(listed(&[1, 2]), moment(TIMESTAMP), &sink);
         let (first, _) = announced_and_closed(&events);
         assert_eq!(first.len(), 1);
 
-        listing.list_flows(listed(&[1, 2]), TIMESTAMP + 1, &sink);
+        listing.list_flows(listed(&[1, 2]), moment(TIMESTAMP + 1), &sink);
         let (second, _) = announced_and_closed(&events);
         assert_eq!([first, second].concat().len(), 2);
         assert_eq!(listing.flows.len(), 2);
 
-        listing.list_flows(listed(&[]), TIMESTAMP + 2, &sink);
+        listing.list_flows(listed(&[]), moment(TIMESTAMP + 2), &sink);
         let (_, closed) = announced_and_closed(&events);
         assert_eq!(closed.len(), 1);
-        listing.list_flows(listed(&[]), TIMESTAMP + 3, &sink);
+        listing.list_flows(listed(&[]), moment(TIMESTAMP + 3), &sink);
         let (_, closed) = announced_and_closed(&events);
         assert_eq!(closed.len(), 1, "the other close, at the next listing");
-        listing.list_flows(listed(&[]), TIMESTAMP + 4, &sink);
+        listing.list_flows(listed(&[]), moment(TIMESTAMP + 4), &sink);
         assert_eq!(announced_and_closed(&events), (vec![], vec![]));
     }
 
@@ -262,7 +270,7 @@ mod tests {
         let (mut started, mut stopped) = (Vec::new(), Vec::new());
         for event in events.try_iter() {
             match event {
-                BackendEvent::ProcessStarted(info) => started.push(info.pid),
+                BackendEvent::ProcessStarted { process: info, .. } => started.push(info.pid),
                 BackendEvent::ProcessStopped { pid, .. } => stopped.push(pid),
                 other => panic!("unexpected event {other:?}"),
             }
@@ -279,13 +287,13 @@ mod tests {
         let (sink, events) = EventSink::channel(1);
         let mut listing = ProcfsListing::default();
         let both = HashSet::from([7, 8]);
-        listing.list_processes(&root, both.clone(), TIMESTAMP, &sink);
+        listing.list_processes(&root, both.clone(), moment(TIMESTAMP), &sink);
         let (first, _) = started_and_stopped(&events);
-        listing.list_processes(&root, both, TIMESTAMP + 1, &sink);
+        listing.list_processes(&root, both, moment(TIMESTAMP + 1), &sink);
         let (second, _) = started_and_stopped(&events);
-        listing.list_processes(&root, HashSet::new(), TIMESTAMP + 2, &sink);
+        listing.list_processes(&root, HashSet::new(), moment(TIMESTAMP + 2), &sink);
         let (_, stopped) = started_and_stopped(&events);
-        listing.list_processes(&root, HashSet::new(), TIMESTAMP + 3, &sink);
+        listing.list_processes(&root, HashSet::new(), moment(TIMESTAMP + 3), &sink);
         let (_, stopped_later) = started_and_stopped(&events);
         fs::remove_dir_all(&root).expect("remove proc root");
 
@@ -306,12 +314,12 @@ mod tests {
         add_process(&root, 7, "curl");
         let (sink, events) = EventSink::channel(16);
         let mut listing = ProcfsListing::default();
-        listing.list_processes(&root, HashSet::from([7]), TIMESTAMP, &sink);
+        listing.list_processes(&root, HashSet::from([7]), moment(TIMESTAMP), &sink);
         set_boot_time(&root, 5_000);
-        listing.list_processes(&root, HashSet::from([7]), TIMESTAMP + 1, &sink);
+        listing.list_processes(&root, HashSet::from([7]), moment(TIMESTAMP + 1), &sink);
         let after_the_step = started_and_stopped(&events);
         add_process_started(&root, 7, "curl", 20_000_000_000);
-        listing.list_processes(&root, HashSet::from([7]), TIMESTAMP + 2, &sink);
+        listing.list_processes(&root, HashSet::from([7]), moment(TIMESTAMP + 2), &sink);
         let reused = started_and_stopped(&events);
         fs::remove_dir_all(&root).expect("remove proc root");
 
@@ -342,7 +350,7 @@ mod tests {
         );
         let handed = listing.take_processes();
         assert_eq!(handed.keys().copied().collect::<Vec<_>>(), [PID]);
-        listing.list_processes(Path::new("/proc"), HashSet::new(), TIMESTAMP, &sink);
+        listing.list_processes(Path::new("/proc"), HashSet::new(), moment(TIMESTAMP), &sink);
         assert!(
             events.try_iter().next().is_none(),
             "the eBPF source reports their exits now"

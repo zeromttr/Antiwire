@@ -2,10 +2,11 @@ use super::engine::Engine;
 use super::supervisor::{Next, Observation, Schedule};
 use super::worker::{Chunker, Worker};
 use super::*;
+use netmetrics_core::test_support::moment;
 use netmetrics_core::{
     ByteDelta, ClosedUdpSocket, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent,
     DnsQueryObservation, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol,
-    UnknownCause, unix_now_ms,
+    Timestamp, UnknownCause,
 };
 use netmetrics_sys::{
     BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, MAX_FLOWS,
@@ -13,6 +14,8 @@ use netmetrics_sys::{
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver};
+
+mod set_clock;
 
 /// Restart deadlines, as absolute times: the first run starts at once; each failure waits
 /// the base doubled for every consecutive failure before it, up to 30 s or a larger base,
@@ -120,8 +123,11 @@ impl FlowConsumer for BorrowingConsumer {
 #[test]
 fn every_callback_carries_at_most_256_events_in_order_each_once() {
     let numbered = |pids: std::ops::Range<u32>| -> Vec<_> {
-        pids.map(|pid| FlowEvent::ProcessStopped { pid, stop_ts: 1 })
-            .collect()
+        pids.map(|pid| FlowEvent::ProcessStopped {
+            pid,
+            stopped: moment(1),
+        })
+        .collect()
     };
     let mut chunker = Chunker { chunk: Vec::new() };
     let mut consumer = BorrowingConsumer::default();
@@ -166,7 +172,7 @@ fn burst_overload_drops_are_bounded_and_exactly_reported() {
     let script = (0..attempted)
         .map(|_| BackendEvent::ProcessStopped {
             pid: 42,
-            timestamp: unix_now_ms(),
+            stopped: Timestamp::now(),
             identity: None,
         })
         .collect();
@@ -226,7 +232,7 @@ fn wakes_with_nothing_queued_change_nothing_the_worker_publishes() {
     let script: Vec<_> = (1..=500)
         .map(|pid| BackendEvent::ProcessStopped {
             pid,
-            timestamp: 1,
+            stopped: moment(1),
             identity: None,
         })
         .collect();
@@ -305,7 +311,7 @@ fn loopback_events_are_filtered() {
                 pid: 1,
                 unknown: None,
                 cookie: None,
-                timestamp: 1,
+                timestamp: moment(1),
                 start_key: 0,
             },
             BackendEvent::CookieResolved {
@@ -313,7 +319,7 @@ fn loopback_events_are_filtered() {
                 pid: 1,
                 unknown: None,
                 cookie: Some(windows_cookie(7)),
-                timestamp: 2,
+                timestamp: moment(2),
             },
             BackendEvent::Bytes {
                 key,
@@ -323,7 +329,7 @@ fn loopback_events_are_filtered() {
                     sent: 1,
                     received: 2,
                 },
-                timestamp: 3,
+                timestamp: moment(3),
                 cookie: None,
                 start_key: 0,
             },
@@ -331,7 +337,7 @@ fn loopback_events_are_filtered() {
             BackendEvent::Closed {
                 key,
                 pid: 1,
-                timestamp: 4,
+                at: moment(4).at,
             },
         ]
     };
@@ -378,7 +384,7 @@ fn bytes(key: FlowKey, sent: u64, received: u64) -> BackendEvent {
         pid: 7,
         unknown: None,
         delta: ByteDelta { sent, received },
-        timestamp: 2,
+        timestamp: moment(2),
         cookie: None,
         start_key: 0,
     }
@@ -398,7 +404,7 @@ fn mapped_loopback_events_are_filtered() {
             pid: 7,
             unknown: None,
             cookie: None,
-            timestamp: 1,
+            timestamp: moment(1),
             start_key: 0,
         },
         bytes(mapped_loopback, 1, 2),
@@ -438,7 +444,7 @@ fn a_dual_stack_sockets_records_reach_one_ipv4_flow() {
             pid: 7,
             unknown: None,
             cookie: None,
-            timestamp: 1,
+            timestamp: moment(1),
             start_key: 0,
         },
         bytes(mapped_tcp, 10, 0),
@@ -603,7 +609,7 @@ impl FlowConsumer for PanickingBatchConsumer {
 fn panicked_on_batch_worker_is_reaped_and_can_be_restarted() {
     let script = vec![BackendEvent::ProcessStopped {
         pid: 1,
-        timestamp: 1,
+        stopped: moment(1),
         identity: None,
     }];
     let mut builder = CollectorBuilder::new();
@@ -657,7 +663,7 @@ impl Drop for PanicsThenReportsStop {
 fn a_panicking_worker_is_stopped_before_its_state_is_dropped() {
     let script = vec![BackendEvent::ProcessStopped {
         pid: 1,
-        timestamp: 1,
+        stopped: moment(1),
         identity: None,
     }];
     let mut builder = CollectorBuilder::new();
@@ -703,7 +709,7 @@ impl Backend for LingeringBackend {
     ) -> Result<(), BackendError> {
         sink.emit(BackendEvent::ProcessStopped {
             pid: 1,
-            timestamp: 1,
+            stopped: moment(1),
             identity: None,
         });
         let _ = self.release.recv();
@@ -961,36 +967,36 @@ fn windows_cookie(value: u64) -> netmetrics_core::SocketCookie {
     }
 }
 
-fn opened(key: netmetrics_core::FlowKey, timestamp: u64) -> BackendEvent {
-    opened_keyed(key, timestamp, 0)
+fn opened(key: netmetrics_core::FlowKey, ms: u64) -> BackendEvent {
+    opened_keyed(key, ms, 0)
 }
 
 /// [`opened`], by `pid`, or by no process an event names for a PID of zero.
-fn opened_by(key: FlowKey, pid: u32, timestamp: u64) -> BackendEvent {
+fn opened_by(key: FlowKey, pid: u32, ms: u64) -> BackendEvent {
     BackendEvent::Opened {
         key,
         pid,
         unknown: None,
         cookie: None,
-        timestamp,
+        timestamp: moment(ms),
         start_key: 0,
     }
 }
 
 /// [`opened`], for the socket with this Windows creation-time cookie.
-fn opened_by_socket(key: FlowKey, cookie: u64, timestamp: u64) -> BackendEvent {
+fn opened_by_socket(key: FlowKey, cookie: u64, ms: u64) -> BackendEvent {
     BackendEvent::Opened {
         key,
         pid: 42,
         unknown: None,
         cookie: Some(windows_cookie(cookie)),
-        timestamp,
+        timestamp: moment(ms),
         start_key: 0,
     }
 }
 
-/// One step of an engine script. Times are milliseconds into the script: the monotonic
-/// time of a drain or a timer, and the wall clock.
+/// One step of an engine script. Times are milliseconds into the script, on the monotonic
+/// clock and the system clock alike.
 enum Step {
     /// A native event, taken by a drain at this time.
     Event(u64, BackendEvent),
@@ -1053,25 +1059,25 @@ fn trace_held_counted(steps: Vec<Step>) -> (Vec<FlowEvent>, netmetrics_core::Att
     (run_steps(engine, steps), counters.snapshot())
 }
 
-/// The process session has delivered what it logged up to `timestamp`.
-fn reached(timestamp: u64) -> BackendEvent {
+/// The process session has delivered what it logged up to `ms`.
+fn reached(ms: u64) -> BackendEvent {
     BackendEvent::ProcessEventsReached {
-        timestamp,
+        at: moment(ms).at,
         lost_since: None,
     }
 }
 
-/// The process session has delivered what it logged up to `timestamp`, but lost an event
+/// The process session has delivered what it logged up to `ms`, but lost an event
 /// at `lost_since`.
-fn reached_losing(timestamp: u64, lost_since: u64) -> BackendEvent {
+fn reached_losing(ms: u64, lost_since: u64) -> BackendEvent {
     BackendEvent::ProcessEventsReached {
-        timestamp,
-        lost_since: Some(lost_since),
+        at: moment(ms).at,
+        lost_since: Some(moment(lost_since).at),
     }
 }
 
-/// A DNS question `pid` asked at `timestamp`.
-fn question(pid: u32, timestamp: u64) -> BackendEvent {
+/// A DNS question `pid` asked at `ms`.
+fn question(pid: u32, ms: u64) -> BackendEvent {
     BackendEvent::DnsQuery(DnsQueryObservation {
         name: "example.test".to_owned(),
         caller: DnsCallerIdentity {
@@ -1079,7 +1085,7 @@ fn question(pid: u32, timestamp: u64) -> BackendEvent {
             ..DnsCallerIdentity::default()
         },
         correlation: DnsCorrelationId::default(),
-        timestamp,
+        timestamp: moment(ms),
     })
 }
 
@@ -1087,15 +1093,14 @@ fn question(pid: u32, timestamp: u64) -> BackendEvent {
 const HOLD: Duration = Duration::from_millis(300);
 
 fn run_steps(mut engine: Engine, steps: Vec<Step>) -> Vec<FlowEvent> {
-    let start = Instant::now();
-    let at = |ms| start + Duration::from_millis(ms);
+    let at = |ms| moment(ms).at;
     let mut out = Vec::new();
     for step in steps {
         match step {
             Event(ms, event) => engine.apply(event, at(ms), &mut out),
             Timer(ms) => engine.on_timer(at(ms), at(ms), &mut out),
             Behind(ms, applied) => engine.on_timer(at(ms), at(applied), &mut out),
-            Maintenance(ms, dropped) => engine.on_maintenance(ms, || dropped, &mut out),
+            Maintenance(ms, dropped) => engine.on_maintenance(at(ms), || dropped, &mut out),
             BackendEnded => {
                 engine.end_generation(&mut out);
             }
@@ -1140,29 +1145,29 @@ fn named(pid: u32, identity: ProcessIdentity, open_ts: u64) -> FlowMeta {
     }
 }
 
-fn traffic(key: FlowKey, pid: u32, sent: u64, received: u64, timestamp: u64) -> BackendEvent {
-    keyed_traffic(key, ByteDelta { sent, received }, timestamp, (pid, 0))
+fn traffic(key: FlowKey, pid: u32, sent: u64, received: u64, ms: u64) -> BackendEvent {
+    keyed_traffic(key, ByteDelta { sent, received }, ms, (pid, 0))
 }
 
 /// Bytes moved by `pid`'s process with start key `start_key`, given as `(pid, start_key)`.
-fn keyed_traffic(key: FlowKey, delta: ByteDelta, timestamp: u64, by: (u32, u64)) -> BackendEvent {
+fn keyed_traffic(key: FlowKey, delta: ByteDelta, ms: u64, by: (u32, u64)) -> BackendEvent {
     let (pid, start_key) = by;
     BackendEvent::Bytes {
         key,
         pid,
         unknown: None,
         delta,
-        timestamp,
+        timestamp: moment(ms),
         cookie: None,
         start_key,
     }
 }
 
-fn closed(key: FlowKey, pid: u32, timestamp: u64) -> BackendEvent {
+fn closed(key: FlowKey, pid: u32, ms: u64) -> BackendEvent {
     BackendEvent::Closed {
         key,
         pid,
-        timestamp,
+        at: moment(ms).at,
     }
 }
 
@@ -1185,14 +1190,32 @@ fn a_flow_delivered_long_after_its_process_stopped_is_named_for_it() {
     );
 }
 
+/// `pid`'s process started, reported at its creation time.
 fn started(pid: u32, identity: ProcessIdentity) -> BackendEvent {
-    BackendEvent::ProcessStarted(ProcessInfo { pid, identity })
+    BackendEvent::ProcessStarted {
+        seen: moment(identity.start_ts),
+        process: ProcessInfo { pid, identity },
+    }
 }
 
-fn stopped(pid: u32, timestamp: u64, identity: Option<ProcessIdentity>) -> BackendEvent {
+/// [`started`], as the collector publishes it.
+fn announced(pid: u32, identity: ProcessIdentity) -> FlowEvent {
+    let created = identity.start_ts;
+    announced_by_stop(pid, identity, created)
+}
+
+/// `pid`'s process, first heard of from its stop at `ms`, as the collector publishes it.
+fn announced_by_stop(pid: u32, identity: ProcessIdentity, ms: u64) -> FlowEvent {
+    FlowEvent::ProcessStarted {
+        process: ProcessInfo { pid, identity },
+        seen: moment(ms),
+    }
+}
+
+fn stopped(pid: u32, ms: u64, identity: Option<ProcessIdentity>) -> BackendEvent {
     BackendEvent::ProcessStopped {
         pid,
-        timestamp,
+        stopped: moment(ms),
         identity,
     }
 }
@@ -1215,10 +1238,7 @@ fn a_flow_is_attributed_and_its_bytes_coalesce_until_it_closes() {
             Event(1_004, closed(key, 0, 1_004)),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_000),
-            }),
+            announced(42, identity(1_000)),
             FlowEvent::Opened(key, flow.clone()),
             FlowEvent::Bytes(key, delta(15, 7)),
             FlowEvent::Closed(key, flow),
@@ -1323,7 +1343,7 @@ fn cookie_enrichment_republishes_the_flow_and_keeps_its_bytes() {
                     pid: 42,
                     unknown: None,
                     cookie: Some(windows_cookie(777)),
-                    timestamp: 3,
+                    timestamp: moment(3),
                 }
             ),
             Event(0, traffic(key, 42, 5, 7, 4)),
@@ -1359,7 +1379,7 @@ fn a_cookie_that_gives_a_flow_its_owner_names_the_owners_process() {
                     pid: first,
                     unknown: None,
                     cookie: None,
-                    timestamp: 1_100,
+                    timestamp: moment(1_100),
                     start_key: 0,
                 },
             ),
@@ -1370,7 +1390,7 @@ fn a_cookie_that_gives_a_flow_its_owner_names_the_owners_process() {
                     pid: 42,
                     unknown: None,
                     cookie,
-                    timestamp: 1_200,
+                    timestamp: moment(1_200),
                 },
             ),
             Stop,
@@ -1424,7 +1444,7 @@ fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
                     pid: client,
                     unknown: None,
                     cookie: Some(linux_cookie(1)),
-                    timestamp: 1_336,
+                    timestamp: moment(1_336),
                     start_key: 0,
                 },
             ),
@@ -1435,7 +1455,7 @@ fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
                     pid: server,
                     unknown: None,
                     cookie: Some(linux_cookie(2)),
-                    timestamp: 1_337,
+                    timestamp: moment(1_337),
                 },
             ),
             Event(
@@ -1445,7 +1465,7 @@ fn the_far_end_of_a_loopback_connection_never_takes_this_end() {
                     pid: server,
                     unknown: None,
                     delta: delta(0, 64),
-                    timestamp: 1_337,
+                    timestamp: moment(1_337),
                     cookie: Some(linux_cookie(2)),
                     start_key: 0,
                 },
@@ -1486,10 +1506,7 @@ fn bytes_from_a_known_process_open_an_attributed_flow() {
             Stop,
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_000),
-            }),
+            announced(42, identity(1_000)),
             FlowEvent::Opened(key, named(42, identity(1_000), 1_001)),
             FlowEvent::Bytes(key, delta(128, 0)),
         ]
@@ -1509,7 +1526,7 @@ fn a_late_open_republishes_the_owner_of_an_inferred_flow() {
                     pid: 99,
                     unknown: None,
                     cookie: None,
-                    timestamp: 2,
+                    timestamp: moment(2),
                     start_key: 0,
                 }
             ),
@@ -1548,14 +1565,14 @@ fn dns_answers_are_normalized_with_a_bounded_ttl() {
         query: "Example.TEST.".to_owned(),
         answers: vec![remote],
         ttl_ms,
-        timestamp,
+        timestamp: moment(timestamp),
     };
     let published = |attribution, ttl_ms, observed_at| FlowEvent::DnsResolvedWithMetadata {
         attribution,
         query: "example.test".to_owned(),
         answers: vec![remote.to_string()],
         ttl_ms,
-        observed_at,
+        observed_at: moment(observed_at),
     };
     assert_eq!(
         trace(vec![
@@ -1599,7 +1616,7 @@ fn dns_events_name_who_asked_and_a_system_resolver_as_asking_for_others() {
                 ..DnsCallerIdentity::default()
             },
             correlation: DnsCorrelationId::default(),
-            timestamp: 10,
+            timestamp: moment(10),
         })
     };
     let answer = |pid| BackendEvent::DnsResolved {
@@ -1607,11 +1624,11 @@ fn dns_events_name_who_asked_and_a_system_resolver_as_asking_for_others() {
         query: "example.test".to_owned(),
         answers: Vec::new(),
         ttl_ms: 1,
-        timestamp: 10,
+        timestamp: moment(10),
     };
     let mut steps = vec![];
     for process in [&curl, &resolved, &impostor] {
-        steps.push(Event(0, BackendEvent::ProcessStarted(process.clone())));
+        steps.push(Event(0, started(process.pid, process.identity.clone())));
     }
     for pid in [Some(42), None, Some(53), Some(54)] {
         steps.push(Event(0, question(pid)));
@@ -1683,18 +1700,15 @@ fn only_stops_of_the_process_running_or_of_an_unknown_one_are_published() {
             Event(300, stopped(42, 300, Some(identity(200)))),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(200),
-            }),
+            announced(42, identity(200)),
             FlowEvent::ProcessStopped {
                 pid: 43,
-                stop_ts: 250,
+                stopped: moment(250),
             },
             FlowEvent::Opened(key, named(42, identity(200), 300)),
             FlowEvent::ProcessStopped {
                 pid: 42,
-                stop_ts: 300,
+                stopped: moment(300),
             },
         ]
     );
@@ -1708,12 +1722,9 @@ fn a_stop_that_first_names_a_process_publishes_its_start_before_the_stop() {
     let key = test_key(false, 50_031);
     // Ends before `key` in key order, the order a generation's end closes flows in.
     let later = test_key(false, 50_030);
-    let stop = |pid| FlowEvent::ProcessStopped { pid, stop_ts: 300 };
-    let start = |pid| {
-        FlowEvent::ProcessStarted(ProcessInfo {
-            pid,
-            identity: identity(200),
-        })
+    let stop = |pid| FlowEvent::ProcessStopped {
+        pid,
+        stopped: moment(300),
     };
     assert_eq!(
         trace(vec![
@@ -1730,10 +1741,10 @@ fn a_stop_that_first_names_a_process_publishes_its_start_before_the_stop() {
         ]),
         [
             FlowEvent::Opened(key, meta(42, 250)),
-            start(42),
+            announced_by_stop(42, identity(200), 300),
             FlowEvent::Opened(key, named(42, identity(200), 250)),
             stop(42),
-            start(43),
+            announced(43, identity(200)),
             stop(43),
             stop(44),
             FlowEvent::Opened(later, named(42, identity(200), 325)),
@@ -1757,7 +1768,7 @@ fn a_close_from_before_the_flow_opened_neither_closes_it_nor_names_its_owner() {
         pid,
         unknown: None,
         cookie: cookie.map(windows_cookie),
-        timestamp,
+        timestamp: moment(timestamp),
         start_key: 0,
     };
     let with_cookie = |pid, cookie, open_ts| FlowMeta {
@@ -1801,10 +1812,7 @@ fn a_delayed_open_does_not_take_the_identity_of_a_later_process() {
             Event(1_200, opened(key, 100)),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_200),
-            }),
+            announced(42, identity(1_200)),
             FlowEvent::Opened(key, meta(42, 100)),
         ]
     );
@@ -1822,7 +1830,7 @@ fn a_new_cookie_on_bytes_closes_the_flow_and_charges_the_new_one() {
         pid,
         unknown: None,
         delta: delta(sent, 0),
-        timestamp,
+        timestamp: moment(timestamp),
         cookie: Some(windows_cookie(cookie)),
         start_key: 0,
     };
@@ -1835,7 +1843,7 @@ fn a_new_cookie_on_bytes_closes_the_flow_and_charges_the_new_one() {
                     pid: 42,
                     unknown: None,
                     cookie: Some(windows_cookie(1)),
-                    timestamp: 1,
+                    timestamp: moment(1),
                     start_key: 0,
                 }
             ),
@@ -2005,7 +2013,7 @@ fn a_start_does_not_settle_a_flow_that_waits_for_its_key() {
                 key,
                 pid: 42,
                 start_key: 9,
-                timestamp: 1_500,
+                at: moment(1_500).at,
             },
         ),
         Event(5, started(42, keyed(1_495, 9))),
@@ -2061,19 +2069,13 @@ fn a_stop_that_names_a_later_process_publishes_its_start_and_renames_its_flows()
             Event(900, stopped(42, 900, Some(lost.clone()))),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: before.clone(),
-            }),
+            announced(42, before.clone()),
             FlowEvent::Opened(key, named(42, before, 700)),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: lost.clone(),
-            }),
+            announced_by_stop(42, lost.clone(), 900),
             FlowEvent::Opened(key, named(42, lost, 700)),
             FlowEvent::ProcessStopped {
                 pid: 42,
-                stop_ts: 900,
+                stopped: moment(900),
             },
         ]
     );
@@ -2094,14 +2096,8 @@ fn a_stale_process_start_is_not_republished_as_the_current_generation() {
             Event(22, opened(key, 22)),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: quick("/bin/earlier", 10),
-            }),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: quick("/bin/current", 20),
-            }),
+            announced(42, quick("/bin/earlier", 10)),
+            announced(42, quick("/bin/current", 20)),
             FlowEvent::Opened(key, named(42, quick("/bin/current", 20), 22)),
         ]
     );
@@ -2118,18 +2114,12 @@ fn a_repeated_process_start_keeps_its_path_within_retention() {
             Event(50, started(42, quick("quick", 20))),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: quick("/bin/current", 20),
-            }),
+            announced(42, quick("/bin/current", 20)),
             FlowEvent::ProcessStopped {
                 pid: 42,
-                stop_ts: 30,
+                stopped: moment(30),
             },
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: quick("/bin/current", 20),
-            }),
+            announced(42, quick("/bin/current", 20)),
         ]
     );
 }
@@ -2150,23 +2140,14 @@ fn a_late_start_does_not_name_a_flow_opened_after_its_process_stopped() {
             Event(2_003, closed(key, 42, 2_003)),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: first.clone(),
-            }),
+            announced(42, first.clone()),
             FlowEvent::ProcessStopped {
                 pid: 42,
-                stop_ts: 150,
+                stopped: moment(150),
             },
             FlowEvent::Opened(key, meta(42, 2_000)),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: first,
-            }),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: next.clone(),
-            }),
+            announced(42, first),
+            announced(42, next.clone()),
             FlowEvent::Opened(key, named(42, next.clone(), 2_000)),
             FlowEvent::Closed(key, named(42, next, 2_000)),
         ]
@@ -2193,19 +2174,13 @@ fn a_recycled_tuple_is_named_for_the_process_that_opened_it_again() {
             Event(3_500, open(2, 3_500)),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: first.clone(),
-            }),
+            announced(42, first.clone()),
             FlowEvent::Opened(key, owned(first.clone(), 1, 1_500)),
             FlowEvent::ProcessStopped {
                 pid: 42,
-                stop_ts: 2_000,
+                stopped: moment(2_000),
             },
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: next.clone(),
-            }),
+            announced(42, next.clone()),
             FlowEvent::Closed(key, owned(first, 1, 1_500)),
             FlowEvent::Opened(key, owned(next, 2, 3_500)),
         ]
@@ -2228,7 +2203,7 @@ fn the_far_end_of_a_connection_is_named_for_when_it_opened() {
         pid,
         unknown: None,
         cookie: None,
-        timestamp,
+        timestamp: moment(timestamp),
         start_key: 0,
     };
     let published = trace(vec![
@@ -2267,7 +2242,7 @@ fn both_ends_of_a_connection_on_this_host_are_told_apart() {
                 pid: *pid,
                 unknown: None,
                 cookie: None,
-                timestamp: 1_500,
+                timestamp: moment(1_500),
                 start_key,
             };
             Event(1, opened)
@@ -2277,7 +2252,7 @@ fn both_ends_of_a_connection_on_this_host_are_told_apart() {
                 key,
                 pid: *pid,
                 start_key: process.start_key,
-                timestamp: 1_500,
+                at: moment(1_500).at,
             };
             Event(3, keyed)
         };
@@ -2341,10 +2316,7 @@ fn a_flow_timed_just_before_its_process_started_is_named_for_it() {
         ]),
         [
             FlowEvent::Opened(before, meta(42, 1_000)),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: process.clone(),
-            }),
+            announced(42, process.clone()),
             FlowEvent::Opened(before, named(42, process.clone(), 1_000)),
             FlowEvent::Opened(after, named(42, process.clone(), 1_100)),
             FlowEvent::Closed(before, named(42, process, 1_000)),
@@ -2478,7 +2450,7 @@ fn a_flow_is_named_for_its_own_generation_of_a_reused_pid() {
         let (mut names, mut republished) = (std::collections::HashMap::new(), 0);
         for event in trace(steps.collect()) {
             let (key, meta) = match event {
-                FlowEvent::ProcessStarted(process) => {
+                FlowEvent::ProcessStarted { process, .. } => {
                     prop_assert!(process.identity.start_ts >= republished, "{process:?}");
                     republished = process.identity.start_ts;
                     continue;
@@ -2514,10 +2486,7 @@ fn a_process_start_that_names_an_open_flow_republishes_it() {
         ]),
         [
             FlowEvent::Opened(key, meta(42, 1_000)),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: process.clone(),
-            }),
+            announced(42, process.clone()),
             FlowEvent::Opened(key, named(42, process, 1_000)),
         ]
     );
@@ -2536,15 +2505,9 @@ fn a_late_start_renames_a_flow_named_for_the_pids_earlier_process() {
             Event(901, started(42, current.clone())),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: earlier.clone(),
-            }),
+            announced(42, earlier.clone()),
             FlowEvent::Opened(key, named(42, earlier, 900)),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: current.clone(),
-            }),
+            announced(42, current.clone()),
             FlowEvent::Opened(key, named(42, current, 900)),
         ]
     );
@@ -2565,14 +2528,8 @@ fn a_stale_stop_renames_a_flow_for_the_process_that_ran_when_it_opened() {
             Event(1_002, stopped(42, 800, Some(earlier.clone()))),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: earlier.clone(),
-            }),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: current.clone(),
-            }),
+            announced(42, earlier.clone()),
+            announced(42, current.clone()),
             FlowEvent::Opened(key, named(42, earlier, 950)),
             FlowEvent::Opened(key, named(42, current, 950)),
         ]
@@ -2590,7 +2547,7 @@ fn a_flow_the_fallback_names_no_owner_for_is_unknown_because_of_it() {
         pid: 0,
         unknown: None,
         cookie: None,
-        timestamp,
+        timestamp: moment(timestamp),
         start_key: 0,
     };
     let unknown = |cause, open_ts| FlowMeta {
@@ -2646,7 +2603,7 @@ fn a_flow_its_source_says_why_it_names_no_owner_for_is_unknown_for_that_reason()
                     pid: 0,
                     unknown: None,
                     cookie: None,
-                    timestamp: 1,
+                    timestamp: moment(1),
                     start_key: 0,
                 }
             ),
@@ -2657,7 +2614,7 @@ fn a_flow_its_source_says_why_it_names_no_owner_for_is_unknown_for_that_reason()
                     pid: 0,
                     unknown: outside,
                     cookie: None,
-                    timestamp: 2,
+                    timestamp: moment(2),
                 }
             ),
             Event(
@@ -2667,7 +2624,7 @@ fn a_flow_its_source_says_why_it_names_no_owner_for_is_unknown_for_that_reason()
                     pid: 0,
                     unknown: None,
                     cookie: None,
-                    timestamp: 3,
+                    timestamp: moment(3),
                 }
             ),
         ]),
@@ -2727,14 +2684,8 @@ fn a_flow_that_opens_before_its_process_start_arrives_is_held_until_it_does() {
     assert_eq!(
         events,
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_000),
-            }),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_490),
-            }),
+            announced(42, identity(1_000)),
+            announced(42, identity(1_490)),
             FlowEvent::Opened(key, opener.clone()),
             FlowEvent::Bytes(key, delta(10, 0)),
             FlowEvent::Closed(key, opener),
@@ -2757,10 +2708,7 @@ fn the_process_session_reaching_past_the_open_settles_a_held_flow() {
             Event(3, reached(1_600)),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_000),
-            }),
+            announced(42, identity(1_000)),
             FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),
         ]
     );
@@ -2843,10 +2791,7 @@ fn a_later_start_of_another_process_does_not_settle_a_held_flow() {
     assert_eq!(
         events[2..],
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_499),
-            }),
+            announced(42, identity(1_499)),
             FlowEvent::Opened(key, opener.clone()),
             FlowEvent::Closed(key, opener),
         ],
@@ -2863,14 +2808,14 @@ fn keyed(start_ts: u64, start_key: u64) -> ProcessIdentity {
 }
 
 /// [`opened`], by the process with start key `start_key`.
-fn opened_keyed(key: FlowKey, timestamp: u64, start_key: u64) -> BackendEvent {
+fn opened_keyed(key: FlowKey, ms: u64, start_key: u64) -> BackendEvent {
     BackendEvent::Opened {
         key,
         pid: 42,
         unknown: None,
         cookie: None,
         start_key,
-        timestamp,
+        timestamp: moment(ms),
     }
 }
 
@@ -2925,10 +2870,7 @@ fn a_keyed_flow_waits_for_its_own_start_not_for_progress() {
     assert_eq!(
         events[1..],
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: keyed(1_499, 8),
-            }),
+            announced(42, keyed(1_499, 8)),
             FlowEvent::Opened(key, named(42, keyed(1_499, 8), 1_500)),
         ],
         "{events:#?}"
@@ -2965,7 +2907,7 @@ fn a_held_flow_is_settled_by_a_start_key_learned_after_it_opened() {
         key,
         pid,
         start_key: 7,
-        timestamp: 1_500,
+        at: moment(1_500).at,
     };
     let (events, counted) = trace_held_counted(vec![
         Event(0, started(42, keyed(1_000, 7))),
@@ -3016,7 +2958,7 @@ fn a_keyed_flow_whose_start_is_lost_is_published_for_no_process() {
                 key,
                 pid: 42,
                 start_key: 7,
-                timestamp: 1_500,
+                at: moment(1_500).at,
             },
         ),
         Timer(302),
@@ -3026,10 +2968,7 @@ fn a_keyed_flow_whose_start_is_lost_is_published_for_no_process() {
         events[1..],
         [
             FlowEvent::Opened(key, meta(42, 1_500)),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: keyed(1_499, 8),
-            }),
+            announced(42, keyed(1_499, 8)),
             FlowEvent::Opened(key, named(42, keyed(1_499, 8), 1_500)),
         ],
         "{events:#?}"
@@ -3052,7 +2991,7 @@ fn a_settled_flow_is_named_by_a_start_key_learned_after_it_was_released() {
         key,
         pid: 42,
         start_key: 8,
-        timestamp,
+        at: moment(timestamp).at,
     };
     let events = trace_held(vec![
         Event(0, started(42, keyed(1_000, 7))),
@@ -3099,28 +3038,28 @@ fn an_unowned_flow_takes_the_owner_named_for_it_later() {
 }
 
 /// A flow its events named no process for: a TCP open, or a UDP datagram.
-fn unowned(key: FlowKey, timestamp: u64) -> BackendEvent {
+fn unowned(key: FlowKey, ms: u64) -> BackendEvent {
     match key.protocol {
-        Protocol::Tcp => opened_by(key, 0, timestamp),
-        Protocol::Udp => traffic(key, 0, 10, 0, timestamp),
+        Protocol::Tcp => opened_by(key, 0, ms),
+        Protocol::Udp => traffic(key, 0, 10, 0, ms),
     }
 }
 
 /// `pid`'s process with key 7 opened `key`'s TCP flow, or bound its UDP socket.
-fn opener_named(key: FlowKey, pid: u32, timestamp: u64) -> BackendEvent {
+fn opener_named(key: FlowKey, pid: u32, ms: u64) -> BackendEvent {
     match key.protocol {
         Protocol::Tcp => BackendEvent::OwnerKeyed {
             key,
             pid,
             start_key: 7,
-            timestamp,
+            at: moment(ms).at,
         },
         Protocol::Udp => BackendEvent::UdpBound {
             local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             local_port: key.local_port,
             pid,
             start_key: 7,
-            timestamp,
+            at: moment(ms).at,
         },
     }
 }
@@ -3234,7 +3173,7 @@ fn a_flow_no_event_names_is_not_given_another_sockets_process() {
                 pid: 0,
                 unknown: Some(shared),
                 delta: delta(10, 0),
-                timestamp: 2_500,
+                timestamp: moment(2_500),
                 cookie: None,
                 start_key: 0,
             },
@@ -3347,13 +3286,13 @@ fn a_flow_of_the_system_process_is_held_until_tcpip_says_whose_it_is() {
 }
 
 /// `pid`'s UDP socket on every IPv4 address closed, the last it had on `local_port`.
-fn socket_closed(local_port: u16, pid: u32, closed_at: u64) -> BackendEvent {
+fn socket_closed(local_port: u16, pid: u32, ms: u64) -> BackendEvent {
     BackendEvent::UdpClosed(ClosedUdpSocket {
         local_addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         local_port,
         pid,
         start_key: 0,
-        closed_at,
+        closed_at: moment(ms).at,
     })
 }
 
@@ -3502,7 +3441,7 @@ fn a_held_flow_takes_its_key_across_clocks_that_disagree() {
                 key,
                 pid: 42,
                 start_key: 7,
-                timestamp: 1_000,
+                at: moment(1_000).at,
             },
         ),
     ]);
@@ -3629,7 +3568,7 @@ fn a_udp_bind_keys_the_held_flows_its_socket_opened() {
         local_port: port,
         pid: 42,
         start_key: 8,
-        timestamp,
+        at: moment(timestamp).at,
     };
     let (events, counted) = trace_held_counted(vec![
         Event(0, started(42, keyed(1_000, 7))),
@@ -3695,7 +3634,7 @@ fn a_bind_releases_the_flows_it_keys_in_the_order_they_opened() {
             local_port: 51_048,
             pid: 42,
             start_key: 7,
-            timestamp: 1_490,
+            at: moment(1_490).at,
         },
     ));
     let opened: Vec<u16> = trace_held(steps)
@@ -3726,7 +3665,7 @@ fn a_held_udp_flow_keyed_by_its_datagrams_settles_and_counts_once() {
         local_port: 51_047,
         pid: 42,
         start_key: 7,
-        timestamp: 1_490,
+        at: moment(1_490).at,
     };
     for bound in [false, true] {
         let mut steps = vec![
@@ -3767,7 +3706,7 @@ fn a_keyless_tcp_flow_waits_for_its_key_while_keys_are_given() {
         key,
         pid: 42,
         start_key,
-        timestamp: 1_500,
+        at: moment(1_500).at,
     };
 
     // The PID's next process opened it, its key and start delivered after the progress:
@@ -3881,7 +3820,7 @@ fn a_flow_waiting_for_its_key_is_let_go_when_keys_stop() {
         key,
         pid: 42,
         start_key,
-        timestamp: 1_500,
+        at: moment(1_500).at,
     };
     let held_until_keys_stop = |reach, then: Vec<Step>| {
         let mut steps = vec![
@@ -3940,7 +3879,7 @@ fn a_flow_waiting_for_its_key_is_asked_for_again_halfway() {
     let holding_one = |start_key, awaits_key| {
         let counters: &'static netmetrics_core::AttributionCounters = Box::leak(Box::default());
         let mut hold = super::hold::Hold::new(HOLD, counters);
-        let flow = (42, start_key, 1_500);
+        let flow = (42, start_key, moment(1_500).at);
         assert!(
             hold.hold_flow(test_key(false, 51_060), flow, awaits_key, start)
                 .is_none()
@@ -3977,10 +3916,7 @@ fn a_start_takes_what_its_own_process_holds_and_nothing_else() {
     let after = |ms| start + Duration::from_millis(ms);
     let counters: &'static netmetrics_core::AttributionCounters = Box::leak(Box::default());
     let mut hold = super::hold::Hold::new(HOLD, counters);
-    let reached = |timestamp| BackendEvent::ProcessEventsReached {
-        timestamp,
-        lost_since: None,
-    };
+    let opened = moment(1_500).at;
     let [first, second, other, taken, late] =
         [51_070, 51_071, 51_072, 51_073, 51_074].map(|port| test_key(false, port));
     for (key, pid, at) in [
@@ -3991,18 +3927,19 @@ fn a_start_takes_what_its_own_process_holds_and_nothing_else() {
         (late, 42, 250),
     ] {
         assert!(
-            hold.hold_flow(key, (pid, 0, 1_500), false, after(at))
+            hold.hold_flow(key, (pid, 0, opened), false, after(at))
                 .is_none()
         );
     }
-    for (pid, at) in [(42, 1_400), (43, 1_401), (42, 1_402), (42, 1_900)] {
-        assert!(hold.hold_dns(pid, at, start, reached(at)).is_none());
+    for (pid, ms) in [(42, 1_400), (43, 1_401), (42, 1_402), (42, 1_900)] {
+        let returned = hold.hold_dns(pid, moment(ms).at, start, reached(ms));
+        assert!(returned.is_none());
     }
     assert!(hold.take_flow(&taken).is_some());
 
-    let (dns, flows) = hold.take_started(42, |at, _| at <= 1_500);
+    let (dns, flows) = hold.take_started(42, |at, _| at <= opened);
     let sent: Vec<_> = dns.iter().map(|held| (held.pid, held.at)).collect();
-    assert_eq!(sent, [(42, 1_400), (42, 1_402)]);
+    assert_eq!(sent, [(42, moment(1_400).at), (42, moment(1_402).at)]);
     let keys: Vec<_> = flows.iter().map(|(key, _)| *key).collect();
     assert_eq!(keys, [first, second, late]);
     let (dns, flows) = hold.take_started(42, |_, _| true);
@@ -4036,7 +3973,7 @@ fn an_open_with_another_start_key_is_a_new_flow() {
     ]);
     let flows: Vec<_> = events
         .iter()
-        .filter(|event| !matches!(event, FlowEvent::ProcessStarted(_)))
+        .filter(|event| !matches!(event, FlowEvent::ProcessStarted { .. }))
         .cloned()
         .collect();
     assert_eq!(
@@ -4142,7 +4079,7 @@ fn the_hold_journal_records_how_each_held_flow_was_released() {
     let held = super::hold::HeldFlow {
         pid: 42,
         start_key: 0,
-        open_ts: 1_500,
+        opened: moment(1_500).at,
         since: Instant::now(),
         bytes: ByteDelta::default(),
         finishing: false,
@@ -4150,7 +4087,7 @@ fn the_hold_journal_records_how_each_held_flow_was_released() {
         key_wait: super::hold::KeyWait::No,
     };
     for _ in 0..=65_536 {
-        journal::record_flow(settled, &held, Release::Ended, None, None);
+        journal::record_flow(settled, &held, 1_500, Release::Ended, None, None);
     }
     let bounded = journal::take_hold_journal();
     assert_eq!(bounded.releases.len(), 65_536);
@@ -4206,13 +4143,10 @@ fn a_stop_that_names_no_process_does_not_settle_a_held_flow() {
             Event(2, stopped(42, 1_600, None)),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_000),
-            }),
+            announced(42, identity(1_000)),
             FlowEvent::ProcessStopped {
                 pid: 42,
-                stop_ts: 1_600,
+                stopped: moment(1_600),
             },
         ]
     );
@@ -4232,13 +4166,10 @@ fn a_stop_after_the_open_leaves_a_held_flow_to_the_process_session_progress() {
             Event(3, reached(1_600)),
         ]),
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_000),
-            }),
+            announced(42, identity(1_000)),
             FlowEvent::ProcessStopped {
                 pid: 42,
-                stop_ts: 1_600,
+                stopped: moment(1_600),
             },
             FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),
         ]
@@ -4262,13 +4193,10 @@ fn a_flow_released_when_the_hold_runs_out_is_renamed_by_a_later_start() {
     assert_eq!(
         events,
         [
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_000),
-            }),
+            announced(42, identity(1_000)),
             FlowEvent::ProcessStopped {
                 pid: 42,
-                stop_ts: 1_400,
+                stopped: moment(1_400),
             },
         ],
         "held until the limit"
@@ -4285,10 +4213,7 @@ fn a_flow_released_when_the_hold_runs_out_is_renamed_by_a_later_start() {
         events[2..],
         [
             FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),
-            FlowEvent::ProcessStarted(ProcessInfo {
-                pid: 42,
-                identity: identity(1_490),
-            }),
+            announced(42, identity(1_490)),
             FlowEvent::Opened(key, opener.clone()),
             FlowEvent::Closed(key, opener),
         ]
@@ -4379,7 +4304,7 @@ fn a_full_hold_releases_a_flow_after_the_dns_events_that_may_name_it() {
     let events = trace_held(steps);
     assert!(
         matches!(&events[..], [FlowEvent::DnsQuery(query), FlowEvent::Opened(key, _)]
-            if query.timestamp == 1_499 && *key == numbered_flow(0)),
+            if query.timestamp == moment(1_499) && *key == numbered_flow(0)),
         "{events:#?}"
     );
 }

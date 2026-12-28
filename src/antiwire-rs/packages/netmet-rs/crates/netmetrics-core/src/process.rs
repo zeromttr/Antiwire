@@ -1,5 +1,6 @@
-use crate::{ProcessIdentity, ProcessInfo};
+use crate::{ProcessIdentity, ProcessInfo, Timestamp};
 use std::collections::{BTreeSet, HashMap, hash_map::Entry};
+use std::time::{Duration, Instant};
 
 /// The PID of the Windows System process. It sends and receives for other processes, so an
 /// event that names it may be about a socket some user process owns.
@@ -10,22 +11,16 @@ pub const WINDOWS_SYSTEM_PID: u32 = 4;
 /// kernel session's flows arrived 98 seconds after the processes that opened them had
 /// stopped, and a minute's retention left them with no process to be named for. A host
 /// that starts ten processes a second holds some nine thousand stopped ones at this length.
-const RETENTION_MS: u64 = 15 * 60_000;
+const RETENTION: Duration = Duration::from_secs(15 * 60);
 /// How far an event may be timed after its process stopped, or before it started: the
 /// clocks of different sources disagree by that much.
-pub const PROCESS_CLOCK_SKEW_MS: u64 = 1_000;
+pub const PROCESS_CLOCK_SKEW: Duration = Duration::from_secs(1);
 /// The generations of one PID the table keeps, the latest first. A source of flows may
 /// deliver them a second or more after the process events of their time: in the elevated
 /// runs Windows gave one PID to a new process every 200 ms, and three of them had started
 /// and stopped before the flows of the first arrived. This keeps the processes of well
 /// over a second at that rate.
 const GENERATIONS: usize = 8;
-
-/// Whether `process` may have run at `t`: it had started by then, by the clock of whichever
-/// source timed `t`.
-pub(crate) fn started_by(process: &ProcessIdentity, t: u64) -> bool {
-    process.start_ts <= t.saturating_add(PROCESS_CLOCK_SKEW_MS)
-}
 
 /// Whether two start keys can be of one process: they are equal, or either is unknown
 /// (zero). Two different known keys are two processes.
@@ -68,19 +63,41 @@ impl StartKeyMatch<'_> {
 #[derive(Clone, Debug)]
 struct Generation {
     identity: ProcessIdentity,
-    stop_ts: Option<u64>,
+    /// When it started, or `None` when that is unknown or from before the monotonic clock.
+    started: Option<Instant>,
+    /// When the report it was first known from was made.
+    seen: Instant,
+    stopped: Option<Instant>,
     id: u64,
 }
 
 impl Generation {
     /// How long before the process started, or after it stopped, `t` is: zero while it ran.
     /// An unknown start bounds nothing.
-    fn distance(&self, t: u64) -> u64 {
-        let start = self.identity.start_ts;
-        match self.stop_ts {
-            _ if t < start => start - t,
-            Some(stop) if t > stop => t - stop,
-            _ => 0,
+    fn distance(&self, t: Instant) -> Duration {
+        match (self.started, self.stopped) {
+            (Some(started), _) if t < started => started - t,
+            (_, Some(stopped)) if t > stopped => t - stopped,
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// By when it had started, and the process that had the PID before it had stopped.
+    fn begun(&self) -> Instant {
+        self.started.unwrap_or(self.seen)
+    }
+
+    /// Whether it had the PID before `other` did. The processes of a PID run one after
+    /// another, so the one seen before the other had started did, whatever their dates say.
+    /// Two that seem to have run together were reported late, one of them at least, and
+    /// their creation times say.
+    fn ran_before(&self, other: &Self) -> bool {
+        if self.seen < other.begun() {
+            true
+        } else if other.seen < self.begun() {
+            false
+        } else {
+            self.identity.start_ts < other.identity.start_ts
         }
     }
 }
@@ -93,14 +110,14 @@ struct Holders {
     /// When the latest process the table dropped while keeping a later one stopped. A time
     /// up to then, or nearer then than a later process's start, may be that process's, so it
     /// is not guessed to be a later one's.
-    evicted_stop: u64,
+    evicted_stop: Option<Instant>,
 }
 
 impl Holders {
     fn remove(&mut self, index: usize) -> Generation {
         let gone = self.generations.remove(index);
-        let stop = gone.stop_ts.unwrap_or(gone.identity.start_ts);
-        self.evicted_stop = self.evicted_stop.max(stop);
+        let stop = gone.stopped.unwrap_or(gone.begun());
+        self.evicted_stop = self.evicted_stop.max(Some(stop));
         gone
     }
 
@@ -112,11 +129,11 @@ impl Holders {
     }
 }
 
-/// A generation's place in an [`Order`]: when it leaves or started, its id, and its PID.
-type Place = (u64, u64, u32);
+/// A generation's place in an [`Order`]: when it leaves or was seen, its id, and its PID.
+type Place = (Instant, u64, u32);
 
 /// Every generation the table holds, in one of two orders: a stopped one by when it leaves
-/// the table, a running one by its start, the order evictions take them in.
+/// the table, a running one by when it was first seen, the order evictions take them in.
 #[derive(Debug, Default)]
 struct Order {
     stopped: BTreeSet<Place>,
@@ -135,60 +152,41 @@ impl Order {
     }
 
     fn place(&mut self, pid: u32, generation: &Generation) -> (&mut BTreeSet<Place>, Place) {
-        match generation.stop_ts {
-            Some(stop) => (
-                &mut self.stopped,
-                (stop.saturating_add(RETENTION_MS), generation.id, pid),
-            ),
-            None => (
-                &mut self.running,
-                (generation.identity.start_ts, generation.id, pid),
-            ),
+        match generation.stopped {
+            Some(stop) => (&mut self.stopped, (stop + RETENTION, generation.id, pid)),
+            None => (&mut self.running, (generation.seen, generation.id, pid)),
         }
     }
 
     /// Records that `generation` stopped at `stop`, or earlier if it is already stopped.
-    fn stop(&mut self, pid: u32, generation: &mut Generation, stop: u64) {
+    fn stop(&mut self, pid: u32, generation: &mut Generation, stop: Instant) {
         self.remove(pid, generation);
-        generation.stop_ts = Some(generation.stop_ts.map_or(stop, |held| held.min(stop)));
+        generation.stopped = Some(generation.stopped.map_or(stop, |held| held.min(stop)));
         self.insert(pid, generation);
     }
 }
 
-/// Places `identity`, the start of a process of `pid` created before the latest one
-/// `holders` keeps, among them by creation time: it stopped by the next one's start, and the
-/// one before it by its own. It is not kept when it is older than every process kept.
-fn insert_earlier(
-    order: &mut Order,
-    next_id: &mut u64,
-    holders: &mut Holders,
-    pid: u32,
-    identity: ProcessIdentity,
-) {
-    let start = identity.start_ts;
+/// Places `generation`, a process of `pid` that ran before the latest one `holders` keeps,
+/// among them by when each ran: it stopped by the next one's start, and the one before it by
+/// its own. It is not kept when it is older than every process kept.
+fn insert_earlier(order: &mut Order, holders: &mut Holders, pid: u32, mut generation: Generation) {
     let position = holders
         .generations
         .iter()
-        .position(|held| held.identity.start_ts != 0 && held.identity.start_ts < start)
+        .position(|held| held.identity.start_ts != 0 && held.ran_before(&generation))
         .unwrap_or(holders.generations.len());
-    let Some(next_start) = position
+    let Some(next_begun) = position
         .checked_sub(1)
         .filter(|_| position < GENERATIONS)
         .and_then(|next| holders.generations.get(next))
-        .map(|next| next.identity.start_ts)
+        .map(Generation::begun)
     else {
         return;
     };
-    *next_id = next_id.wrapping_add(1);
-    let mut generation = Generation {
-        identity,
-        stop_ts: None,
-        id: *next_id,
-    };
     order.insert(pid, &generation);
-    order.stop(pid, &mut generation, next_start);
+    order.stop(pid, &mut generation, next_begun);
     if let Some(before) = holders.generations.get_mut(position) {
-        order.stop(pid, before, start);
+        order.stop(pid, before, generation.begun());
     }
     holders.generations.insert(position, generation);
     if holders.generations.len() > GENERATIONS {
@@ -220,8 +218,13 @@ pub enum StopOutcome {
 ///
 /// A process is known by its creation time, so every source must give one process the same
 /// `start_ts` to the millisecond (`filetime_to_unix_ms` on Windows, `BootTime` on Linux): a
-/// start or stop that gave it another would be placed as an earlier process of the PID
-/// beside it, pushing out the one really before it.
+/// start or stop that gave it another would be placed as another process of the PID beside
+/// it, pushing out the one really before it.
+///
+/// The creation time says which process it is, not when it ran: it is a date, and the system
+/// clock may have been set since. It is placed on the monotonic clock by the clock that dated
+/// the report naming it ([`Timestamp::back_to`]), and which process ran first, or at some
+/// moment, goes by that.
 #[derive(Debug)]
 pub struct ProcessTable {
     entries: HashMap<u32, Holders>,
@@ -246,22 +249,28 @@ impl ProcessTable {
         }
     }
 
-    /// Records a process start. A start for a process the table holds, by creation time (an
+    /// Records a process start, or a process found running, reported at `seen`, a moment it
+    /// ran at. A start for a process the table holds, by creation time (an
     /// exec, or a second source), updates it without reviving it or trading a full path for
     /// a basename. A start for an earlier process than the latest, delivered after it (the
-    /// later one named first by another source), is placed among the PID's processes by its
-    /// creation time ([`insert_earlier`]), so the time it ran is not given to the later one;
+    /// later one named first by another source), is placed among the PID's processes by when
+    /// it ran ([`insert_earlier`]), so the time it ran is not given to the later one;
     /// one with no creation time while the latest has one is ignored.
     /// Returns the identity now held when the start is the PID's latest process, or `None`
     /// when it was ignored or names an earlier one.
-    pub fn started(&mut self, process: ProcessInfo) -> Option<&ProcessIdentity> {
+    pub fn started(&mut self, process: ProcessInfo, seen: Timestamp) -> Option<&ProcessIdentity> {
         let ProcessInfo { pid, identity } = process;
         let start = identity.start_ts;
+        let started = (start != 0).then(|| seen.back_to(start)).flatten();
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
         if let Some(holders) = self.entries.get_mut(&pid) {
             let generations = &mut holders.generations;
             let latest = &generations[0];
-            let unknown_start =
-                latest.identity.start_ts == 0 && latest.stop_ts.is_some_and(|stop| start <= stop);
+            let unknown_start = latest.identity.start_ts == 0
+                && latest
+                    .stopped
+                    .is_some_and(|stop| started.is_none_or(|started| started <= stop));
             // A creation time the latest lacks is matched by its stop, and the keys must
             // not tell them apart.
             let unknown_start =
@@ -272,6 +281,8 @@ impl ProcessTable {
                 .or_else(|| unknown_start.then_some(0))
                 .filter(|_| start != 0);
             if let Some(index) = known {
+                generations[index].started = generations[index].started.or(started);
+                let begun = generations[index].begun();
                 let held = &mut generations[index].identity;
                 // The first key a process is given stays: a source that does not know it
                 // keeps it, and one that gives another for the same creation time is wrong
@@ -289,33 +300,34 @@ impl ProcessTable {
                 if index == 0
                     && let Some(previous) = generations.get_mut(1)
                 {
-                    self.order.stop(pid, previous, start);
+                    self.order.stop(pid, previous, begun);
                 }
                 return (index == 0).then(|| &self.entries[&pid].generations[0].identity);
-            }
-            let latest = generations[0].identity.start_ts;
-            if latest != 0 && (start == 0 || latest > start) {
-                if start != 0 {
-                    insert_earlier(&mut self.order, &mut self.next_id, holders, pid, identity);
-                }
-                return None;
             }
         } else {
             while self.entries.len() >= self.max_entries && self.evict_one() {}
         }
-        self.next_id = self.next_id.wrapping_add(1);
         let generation = Generation {
             identity,
-            stop_ts: None,
-            id: self.next_id,
+            started,
+            seen: seen.at,
+            stopped: None,
+            id,
         };
+        if let Some(holders) = self.entries.get_mut(&pid) {
+            let latest = &holders.generations[0];
+            if latest.identity.start_ts != 0 && (start == 0 || generation.ran_before(latest)) {
+                if start != 0 {
+                    insert_earlier(&mut self.order, holders, pid, generation);
+                }
+                return None;
+            }
+        }
         self.order.insert(pid, &generation);
         let holders = self.entries.entry(pid).or_default();
         // The PID's reuse says the process before had ended by then.
-        if let Some(previous) = holders.generations.first_mut()
-            && (start != 0 || previous.stop_ts.is_none())
-        {
-            self.order.stop(pid, previous, start);
+        if let Some(previous) = holders.generations.first_mut() {
+            self.order.stop(pid, previous, generation.begun());
         }
         holders.generations.insert(0, generation);
         if holders.generations.len() > GENERATIONS {
@@ -325,8 +337,8 @@ impl ProcessTable {
         Some(&holders.generations[0].identity)
     }
 
-    /// Marks a process stopped: the one `identity`'s creation time and start key name, or
-    /// else the latest that had started by `stop_ts`. The process the stop names by its
+    /// Marks a process stopped at `stop`: the one `identity`'s creation time and start key
+    /// name, or else the latest that had started by then. The process the stop names by its
     /// creation time learns the stop's start key when it had none; one the table does not
     /// hold is recorded as its start would have been, before the latest or as the latest.
     /// Unknown PIDs are ignored unless `identity` is supplied.
@@ -339,7 +351,7 @@ impl ProcessTable {
     pub fn stopped_with_identity(
         &mut self,
         pid: u32,
-        stop_ts: u64,
+        stop: Timestamp,
         identity: Option<ProcessIdentity>,
     ) -> StopOutcome {
         let (named, named_key) = identity
@@ -351,18 +363,18 @@ impl ProcessTable {
             let Some(identity) = usable.take() else {
                 return StopOutcome::Untracked;
             };
-            if identity.start_ts > stop_ts {
-                return StopOutcome::Untracked;
-            }
-            self.started(ProcessInfo { pid, identity });
+            self.started(ProcessInfo { pid, identity }, stop);
             learned = true;
         }
         let stopped = |holders: &Holders| {
             holders.generations.iter().position(|held| {
                 let start = held.identity.start_ts;
-                start <= stop_ts
-                    && (named == 0 || start == 0 || start == named)
-                    && start_keys_agree(held.identity.start_key, named_key)
+                let stops = if named == 0 || start == 0 {
+                    held.started.is_none_or(|started| started <= stop.at)
+                } else {
+                    start == named
+                };
+                stops && start_keys_agree(held.identity.start_key, named_key)
             })
         };
         let Some(holders) = self.entries.get(&pid) else {
@@ -377,7 +389,6 @@ impl ProcessTable {
         // against a latest whose creation time is unknown.
         if index.is_none()
             && named != 0
-            && named <= stop_ts
             && holders.generations[0].identity.start_ts != 0
             && holders
                 .generations
@@ -385,7 +396,7 @@ impl ProcessTable {
                 .all(|held| held.identity.start_ts != named)
             && let Some(identity) = usable
         {
-            self.started(ProcessInfo { pid, identity });
+            self.started(ProcessInfo { pid, identity }, stop);
             index = self.entries.get(&pid).and_then(stopped);
             learned = true;
         }
@@ -398,7 +409,7 @@ impl ProcessTable {
         {
             generation.identity.start_key = named_key;
         }
-        self.order.stop(pid, generation, stop_ts);
+        self.order.stop(pid, generation, stop.at);
         match index {
             0 if learned => StopOutcome::Learned,
             0 => StopOutcome::Stopped,
@@ -410,18 +421,22 @@ impl ProcessTable {
     /// ran then, or else the nearest that started no more than a second after `t` or stopped
     /// no more than a second before it. A time a dropped process may have had, up to its
     /// stop or nearer it than a later process's start, is not given to that later one.
-    pub fn at(&self, pid: u32, t: u64) -> Option<&ProcessIdentity> {
+    pub fn at(&self, pid: u32, t: Instant) -> Option<&ProcessIdentity> {
         let holders = self.entries.get(&pid)?;
         let (_, index) = holders
             .generations
             .iter()
             .enumerate()
             .filter(|(_, held)| {
-                let (start, evicted) = (held.identity.start_ts, holders.evicted_stop);
-                t >= start || (t > evicted && (evicted == 0 || t - evicted >= start - t))
+                let before = held.started.filter(|&started| t < started);
+                before.is_none_or(|started| {
+                    holders
+                        .evicted_stop
+                        .is_none_or(|evicted| t > evicted && t - evicted >= started - t)
+                })
             })
             .map(|(index, held)| (held.distance(t), index))
-            .filter(|&(distance, _)| distance <= PROCESS_CLOCK_SKEW_MS)
+            .filter(|&(distance, _)| distance <= PROCESS_CLOCK_SKEW)
             .min()?;
         Some(&holders.generations[index].identity)
     }
@@ -455,12 +470,18 @@ impl ProcessTable {
 
     /// The process of `pid` with start key `start_key` that something it did at `t` is
     /// named for: the one with that key, unless it had stopped more than the clocks can
-    /// disagree before `t` (the key is then a stale one, of an earlier socket), none when
+    /// disagree before `t` (the key is then a stale one, of an earlier socket), or started
+    /// more than that after it, none when
     /// the table holds others with keys only, the one that had `pid` at `t` ([`Self::at`])
     /// when the key cannot tell, and that one only if it has no key when the key could be a
     /// keyless one's.
     #[must_use]
-    pub fn at_with_start_key(&self, pid: u32, start_key: u64, t: u64) -> Option<&ProcessIdentity> {
+    pub fn at_with_start_key(
+        &self,
+        pid: u32,
+        start_key: u64,
+        t: Instant,
+    ) -> Option<&ProcessIdentity> {
         self.match_start_key(pid, start_key, t).1
     }
 
@@ -469,13 +490,12 @@ impl ProcessTable {
         &self,
         pid: u32,
         start_key: u64,
-        t: u64,
+        t: Instant,
     ) -> (StartKeyMatch<'_>, Option<&ProcessIdentity>) {
         let (matched, held) = self.key_match(pid, start_key);
         let process = match matched {
             StartKeyMatch::Held(identity) => held
-                .and_then(|held| held.stop_ts)
-                .is_none_or(|stop| stop.saturating_add(PROCESS_CLOCK_SKEW_MS) >= t)
+                .is_none_or(|held| held.distance(t) <= PROCESS_CLOCK_SKEW)
                 .then_some(identity),
             StartKeyMatch::Other => None,
             StartKeyMatch::Keyless => self.at(pid, t).filter(|process| process.start_key == 0),
@@ -497,18 +517,28 @@ impl ProcessTable {
 
     /// Whether the table holds a process of `pid` created at `start_ts`, a known time.
     pub(crate) fn holds_start(&self, pid: u32, start_ts: u64) -> bool {
-        start_ts != 0
-            && self.entries.get(&pid).is_some_and(|holders| {
-                holders
-                    .generations
-                    .iter()
-                    .any(|held| held.identity.start_ts == start_ts)
-            })
+        self.created_at(pid, start_ts).is_some()
+    }
+
+    /// When the process of `pid` created at `start_ts`, a known time, started, as far as the
+    /// table knows it.
+    #[must_use]
+    pub fn start_of(&self, pid: u32, start_ts: u64) -> Option<Instant> {
+        self.created_at(pid, start_ts)?.started
+    }
+
+    fn created_at(&self, pid: u32, start_ts: u64) -> Option<&Generation> {
+        self.entries
+            .get(&pid)
+            .filter(|_| start_ts != 0)?
+            .generations
+            .iter()
+            .find(|held| held.identity.start_ts == start_ts)
     }
 
     /// Removes the processes that stopped longer than the retention before `now`, and returns how
     /// many it removed.
-    pub fn sweep(&mut self, now: u64) -> usize {
+    pub fn sweep(&mut self, now: Instant) -> usize {
         let mut removed = 0;
         while let Some(&(leaves, id, pid)) = self.order.stopped.first()
             && leaves < now
@@ -519,8 +549,8 @@ impl ProcessTable {
         removed
     }
 
-    /// Removes the earliest to leave of the stopped processes, or else the earliest started
-    /// of the running ones. Returns false when the table is empty.
+    /// Removes the earliest to leave of the stopped processes, or else the earliest seen of
+    /// the running ones. Returns false when the table is empty.
     fn evict_one(&mut self) -> bool {
         let next = self.order.stopped.pop_first();
         let Some((_, id, pid)) = next.or_else(|| self.order.running.pop_first()) else {
@@ -548,8 +578,22 @@ impl ProcessTable {
 }
 
 #[cfg(test)]
+impl ProcessTable {
+    /// Records the start of `process` as reported when it started.
+    pub(crate) fn start(&mut self, process: ProcessInfo) -> Option<&ProcessIdentity> {
+        let seen = crate::test_support::moment(process.identity.start_ts);
+        self.started(process, seen)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::moment;
+
+    fn at(ms: u64) -> Instant {
+        moment(ms).at
+    }
 
     fn process(pid: u32, start_ts: u64) -> ProcessInfo {
         ProcessInfo {
@@ -591,10 +635,10 @@ mod tests {
     #[test]
     fn a_start_key_is_matched_only_against_starts_with_one() {
         let mut table = ProcessTable::new(10);
-        table.started(process(42, 1_000));
+        table.start(process(42, 1_000));
         assert_eq!(table.with_start_key(42, 7).settled(), None);
         assert_eq!(table.with_start_key(43, 7).settled(), None);
-        table.started(keyed(2_000, 7));
+        table.start(keyed(2_000, 7));
         let StartKeyMatch::Held(held) = table.with_start_key(42, 7) else {
             panic!("the start with key 7 is held");
         };
@@ -605,10 +649,10 @@ mod tests {
         ));
         assert_eq!(table.with_start_key(42, 8).settled(), None);
         assert_eq!(table.with_start_key(42, 0).settled(), None);
-        table.started(process(42, 2_000));
+        table.start(process(42, 2_000));
         assert_eq!(table.with_start_key(42, 7).settled(), Some(true));
         let mut keyed_only = ProcessTable::new(10);
-        keyed_only.started(keyed(2_000, 7));
+        keyed_only.start(keyed(2_000, 7));
         assert_eq!(keyed_only.with_start_key(42, 8).settled(), Some(false));
     }
 
@@ -617,13 +661,15 @@ mod tests {
     #[test]
     fn a_key_the_table_may_hold_without_it_is_named_by_the_time_among_keyless_processes() {
         let mut table = ProcessTable::new(10);
-        table.started(keyed(1_000, 7));
-        table.started(process(42, 1_400));
+        table.start(keyed(1_000, 7));
+        table.start(process(42, 1_400));
         assert_eq!(
-            table.at_with_start_key(42, 8, 1_500).map(|p| p.start_ts),
+            table
+                .at_with_start_key(42, 8, at(1_500))
+                .map(|p| p.start_ts),
             Some(1_400)
         );
-        assert_eq!(table.at_with_start_key(42, 8, 1_100), None);
+        assert_eq!(table.at_with_start_key(42, 8, at(1_100)), None);
     }
 
     /// A start whose creation time the latest process lacks is matched to it by its stop
@@ -631,9 +677,9 @@ mod tests {
     #[test]
     fn a_start_with_another_key_is_not_matched_to_a_process_of_unknown_creation_time() {
         let mut table = ProcessTable::new(10);
-        table.started(keyed(0, 7));
-        table.stopped_with_identity(42, 2_000, None);
-        table.started(keyed(1_999, 8));
+        table.start(keyed(0, 7));
+        table.stopped_with_identity(42, moment(2_000), None);
+        table.start(keyed(1_999, 8));
         let StartKeyMatch::Held(earlier) = table.with_start_key(42, 7) else {
             panic!("the process of unknown creation time keeps its key");
         };
@@ -650,22 +696,28 @@ mod tests {
     #[test]
     fn a_start_key_names_its_process_before_the_time_does() {
         let mut table = ProcessTable::new(10);
-        table.started(process(42, 1_000));
+        table.start(process(42, 1_000));
         assert_eq!(
-            table.at_with_start_key(42, 8, 1_500).map(|p| p.start_ts),
+            table
+                .at_with_start_key(42, 8, at(1_500))
+                .map(|p| p.start_ts),
             Some(1_000)
         );
-        table.started(keyed(1_000, 7));
-        assert!(table.at_with_start_key(42, 8, 1_500).is_none());
+        table.start(keyed(1_000, 7));
+        assert!(table.at_with_start_key(42, 8, at(1_500)).is_none());
         // B's creation time is a millisecond after its first connect, by another clock.
-        table.started(keyed(1_501, 8));
-        assert_eq!(table.at(42, 1_500).map(|p| p.start_ts), Some(1_000));
+        table.start(keyed(1_501, 8));
+        assert_eq!(table.at(42, at(1_500)).map(|p| p.start_ts), Some(1_000));
         assert_eq!(
-            table.at_with_start_key(42, 8, 1_500).map(|p| p.start_ts),
+            table
+                .at_with_start_key(42, 8, at(1_500))
+                .map(|p| p.start_ts),
             Some(1_501)
         );
         assert_eq!(
-            table.at_with_start_key(42, 0, 1_500).map(|p| p.start_ts),
+            table
+                .at_with_start_key(42, 0, at(1_500))
+                .map(|p| p.start_ts),
             Some(1_000)
         );
     }
@@ -676,9 +728,9 @@ mod tests {
     #[test]
     fn a_second_key_for_one_creation_time_changes_nothing() {
         let mut table = ProcessTable::new(10);
-        table.started(keyed(1_000, 7));
-        table.started(keyed(1_500, 8));
-        assert!(table.started(keyed(1_500, 7)).is_some());
+        table.start(keyed(1_000, 7));
+        table.start(keyed(1_500, 8));
+        assert!(table.start(keyed(1_500, 7)).is_some());
         let StartKeyMatch::Held(a) = table.with_start_key(42, 7) else {
             panic!("A is held by its key");
         };
@@ -688,7 +740,7 @@ mod tests {
         };
         assert_eq!(b.start_ts, 1_500);
         // B runs: a sweep long after does not remove it.
-        assert_eq!(table.sweep(1_500 + 10 * RETENTION_MS), 1);
+        assert_eq!(table.sweep(at(1_500) + 10 * RETENTION), 1);
         assert_eq!(table.with_start_key(42, 8).settled(), Some(true));
     }
 
@@ -697,8 +749,8 @@ mod tests {
     #[test]
     fn a_stop_does_not_key_a_process_of_unknown_creation_time() {
         let mut table = ProcessTable::new(10);
-        table.started(process(42, 0));
-        table.stopped_with_identity(42, 2_000, Some(keyed(1_000, 7).identity));
+        table.start(process(42, 0));
+        table.stopped_with_identity(42, moment(2_000), Some(keyed(1_000, 7).identity));
         assert_eq!(table.with_start_key(42, 7).settled(), None);
     }
 
@@ -707,16 +759,16 @@ mod tests {
     #[test]
     fn a_stop_keys_the_process_it_stops() {
         let mut table = ProcessTable::new(10);
-        table.started(process(42, 1_000));
+        table.start(process(42, 1_000));
         let stop = |start_key| Some(keyed(1_000, start_key).identity);
         assert_eq!(
-            table.stopped_with_identity(42, 2_000, stop(7)),
+            table.stopped_with_identity(42, moment(2_000), stop(7)),
             StopOutcome::Stopped
         );
         assert_eq!(table.with_start_key(42, 7).settled(), Some(true));
         assert_eq!(table.with_start_key(42, 8).settled(), Some(false));
         assert_eq!(
-            table.stopped_with_identity(42, 1_500, stop(8)),
+            table.stopped_with_identity(42, moment(1_500), stop(8)),
             StopOutcome::Stale
         );
         assert_eq!(table.with_start_key(42, 8).settled(), Some(false));
@@ -727,18 +779,18 @@ mod tests {
     #[test]
     fn a_stop_with_a_held_creation_time_and_another_key_renames_nothing() {
         let mut table = ProcessTable::new(10);
-        table.started(keyed(1_000, 7));
-        table.started(keyed(1_200, 9));
-        let held = table.at(42, 1_100).cloned();
+        table.start(keyed(1_000, 7));
+        table.start(keyed(1_200, 9));
+        let held = table.at(42, at(1_100)).cloned();
         let other = ProcessIdentity {
             start_key: 8,
             ..identity("/apps/other", "other", 1_000)
         };
         assert_eq!(
-            table.stopped_with_identity(42, 1_100, Some(other)),
+            table.stopped_with_identity(42, moment(1_100), Some(other)),
             StopOutcome::Stale
         );
-        assert_eq!(table.at(42, 1_100).cloned(), held);
+        assert_eq!(table.at(42, at(1_100)).cloned(), held);
     }
 
     #[test]
@@ -746,36 +798,39 @@ mod tests {
         let mut table = ProcessTable::new(10);
         for executable in [r"C:\apps\quick.exe", "quick.exe"] {
             let identity = identity(executable, "quick.exe", 10_000);
-            table.started(ProcessInfo {
+            table.start(ProcessInfo {
                 pid: 910_001,
                 identity,
             });
         }
-        let held = table.at(910_001, 10_001).expect("identity");
+        let held = table.at(910_001, at(10_001)).expect("identity");
         assert_eq!(held.executable, r"C:\apps\quick.exe");
     }
 
     #[test]
     fn delayed_known_start_does_not_revive_a_stopped_unknown_generation() {
         let mut table = ProcessTable::new(4);
-        table.started(ProcessInfo {
+        table.start(ProcessInfo {
             pid: 42,
             identity: identity("quick", "quick", 0),
         });
-        table.stopped_with_identity(42, 30, None);
+        table.stopped_with_identity(42, moment(30), None);
         let known = identity("/bin/quick", "quick", 20);
-        table.started(ProcessInfo {
+        table.start(ProcessInfo {
             pid: 42,
             identity: known,
         });
-        assert_eq!(table.at(42, 25).expect("running").executable, "/bin/quick");
+        assert_eq!(
+            table.at(42, at(25)).expect("running").executable,
+            "/bin/quick"
+        );
         assert!(
-            table.at(42, 1_031).is_none(),
+            table.at(42, at(1_031)).is_none(),
             "the enriched process stays stopped"
         );
-        assert_eq!(table.sweep(30 + RETENTION_MS), 0);
+        assert_eq!(table.sweep(at(30) + RETENTION), 0);
         assert_eq!(
-            table.sweep(31 + RETENTION_MS),
+            table.sweep(at(31) + RETENTION),
             1,
             "enrichment cannot restart the retention"
         );
@@ -784,13 +839,13 @@ mod tests {
     #[test]
     fn a_stopped_process_answers_for_a_second_and_stays_for_the_retention() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 10));
-        table.stopped_with_identity(7, 20, None);
-        assert!(table.at(7, 1_020).is_some());
-        assert!(table.at(7, 1_021).is_none());
-        assert!(table.at(7, 9).is_some(), "a second before it started");
-        assert_eq!(table.sweep(20 + RETENTION_MS), 0);
-        assert_eq!(table.sweep(21 + RETENTION_MS), 1);
+        table.start(process(7, 10));
+        table.stopped_with_identity(7, moment(20), None);
+        assert!(table.at(7, at(1_020)).is_some());
+        assert!(table.at(7, at(1_021)).is_none());
+        assert!(table.at(7, at(9)).is_some(), "a second before it started");
+        assert_eq!(table.sweep(at(20) + RETENTION), 0);
+        assert_eq!(table.sweep(at(21) + RETENTION), 1);
         assert!(table.entries.is_empty());
     }
 
@@ -799,25 +854,28 @@ mod tests {
     #[test]
     fn a_reused_pid_answers_for_the_process_that_had_it_at_the_time() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 10));
-        table.started(process(7, 30));
-        assert_eq!(table.at(7, 20).expect("the first").start_ts, 10);
-        assert_eq!(table.at(7, 30).expect("the second").start_ts, 30);
-        assert_eq!(table.at(7, 31).expect("the second").start_ts, 30);
-        table.stopped_with_identity(7, 50, None);
-        table.started(process(7, 5_000));
-        assert_eq!(table.at(7, 40).expect("the second").start_ts, 30);
-        assert_eq!(table.at(7, 4_000).expect("starting soon").start_ts, 5_000);
+        table.start(process(7, 10));
+        table.start(process(7, 30));
+        assert_eq!(table.at(7, at(20)).expect("the first").start_ts, 10);
+        assert_eq!(table.at(7, at(30)).expect("the second").start_ts, 30);
+        assert_eq!(table.at(7, at(31)).expect("the second").start_ts, 30);
+        table.stopped_with_identity(7, moment(50), None);
+        table.start(process(7, 5_000));
+        assert_eq!(table.at(7, at(40)).expect("the second").start_ts, 30);
+        assert_eq!(
+            table.at(7, at(4_000)).expect("starting soon").start_ts,
+            5_000
+        );
         assert!(
-            table.at(7, 2_000).is_none(),
+            table.at(7, at(2_000)).is_none(),
             "between the two, a second from both"
         );
-        assert_eq!(table.at(7, 20).expect("the first").start_ts, 10);
+        assert_eq!(table.at(7, at(20)).expect("the first").start_ts, 10);
         for later in 2..GENERATIONS as u64 {
-            table.started(process(7, later * 5_000));
+            table.start(process(7, later * 5_000));
         }
         assert!(
-            table.at(7, 20).is_none(),
+            table.at(7, at(20)).is_none(),
             "the first is no longer held, and the second had not started"
         );
     }
@@ -825,62 +883,104 @@ mod tests {
     #[test]
     fn an_event_just_after_a_stop_is_the_stopped_process_not_the_next() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 1_000));
-        table.stopped_with_identity(7, 2_000, None);
-        table.started(process(7, 2_500));
-        assert_eq!(table.at(7, 2_005).expect("just stopped").start_ts, 1_000);
-        assert_eq!(table.at(7, 2_400).expect("about to start").start_ts, 2_500);
+        table.start(process(7, 1_000));
+        table.stopped_with_identity(7, moment(2_000), None);
+        table.start(process(7, 2_500));
+        assert_eq!(
+            table.at(7, at(2_005)).expect("just stopped").start_ts,
+            1_000
+        );
+        assert_eq!(
+            table.at(7, at(2_400)).expect("about to start").start_ts,
+            2_500
+        );
     }
 
     #[test]
     fn a_late_stop_does_not_outlast_the_next_process() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 100));
-        table.started(process(7, 200));
-        table.stopped_with_identity(7, 250, Some(process(7, 100).identity));
-        table.stopped_with_identity(7, 210, None);
-        assert_eq!(table.at(7, 230).expect("just stopped").start_ts, 200);
+        table.start(process(7, 100));
+        table.start(process(7, 200));
+        table.stopped_with_identity(7, moment(250), Some(process(7, 100).identity));
+        table.stopped_with_identity(7, moment(210), None);
+        assert_eq!(table.at(7, at(230)).expect("just stopped").start_ts, 200);
 
-        table.started(process(8, 100));
-        table.stopped_with_identity(8, 250, None);
-        table.started(process(8, 200));
-        table.stopped_with_identity(8, 210, None);
-        assert_eq!(table.at(8, 230).expect("just stopped").start_ts, 200);
+        table.start(process(8, 100));
+        table.stopped_with_identity(8, moment(250), None);
+        table.start(process(8, 200));
+        table.stopped_with_identity(8, moment(210), None);
+        assert_eq!(table.at(8, at(230)).expect("just stopped").start_ts, 200);
     }
 
     #[test]
     fn a_time_nearer_a_dropped_process_is_not_given_to_the_next() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 1_000));
-        table.stopped_with_identity(7, 1_010, None);
+        table.start(process(7, 1_000));
+        table.stopped_with_identity(7, moment(1_010), None);
         for next in 0..GENERATIONS as u64 {
-            table.started(process(7, 1_110 + next * 20));
-            table.stopped_with_identity(7, 1_120 + next * 20, None);
+            table.start(process(7, 1_110 + next * 20));
+            table.stopped_with_identity(7, moment(1_120 + next * 20), None);
         }
-        assert!(table.at(7, 1_015).is_none(), "nearer the dropped process");
-        assert_eq!(table.at(7, 1_060).expect("nearer the next").start_ts, 1_110);
+        assert!(
+            table.at(7, at(1_015)).is_none(),
+            "nearer the dropped process"
+        );
+        assert_eq!(
+            table.at(7, at(1_060)).expect("nearer the next").start_ts,
+            1_110
+        );
+    }
+
+    /// The system clock is set back by an hour between two processes of a PID, so the later
+    /// one has the earlier creation time. Each is still given the time it ran, whether its
+    /// start is reported as it starts or the earlier one's comes last, with its stop.
+    #[test]
+    fn processes_on_either_side_of_a_clock_set_back_are_told_apart_by_when_they_ran() {
+        const HOUR: u64 = 3_600_000;
+        let set_back = |ms| Timestamp {
+            at: at(ms),
+            unix_ms: ms - HOUR,
+        };
+        let first = process(7, 2 * HOUR);
+        let second = process(7, HOUR + 5_000);
+        let second_seen = set_back(2 * HOUR + 5_000);
+        let first_stop = set_back(2 * HOUR + 3_000);
+        let mut in_order = ProcessTable::new(4);
+        in_order.start(first.clone());
+        in_order.stopped_with_identity(7, first_stop, None);
+        assert!(in_order.started(second.clone(), second_seen).is_some());
+        let mut first_last = ProcessTable::new(4);
+        first_last.started(second.clone(), second_seen);
+        let stale = first_last.stopped_with_identity(7, first_stop, Some(first.identity.clone()));
+        assert_eq!(stale, StopOutcome::Stale);
+        for table in [in_order, first_last] {
+            let named = |ms| table.at(7, at(2 * HOUR + ms));
+            assert_eq!(named(2_900), Some(&first.identity));
+            assert_eq!(named(5_000), Some(&second.identity));
+            assert_eq!(named(60_000), Some(&second.identity));
+        }
     }
 
     #[test]
     fn a_creation_time_learned_late_still_ends_the_process_before() {
         let mut table = ProcessTable::new(4);
         let unknown = |name: &str| identity(name, name, 0);
-        table.started(ProcessInfo {
+        table.start(ProcessInfo {
             pid: 7,
             identity: unknown("first"),
         });
-        table.stopped_with_identity(7, 250, None);
-        table.started(ProcessInfo {
+        table.stopped_with_identity(7, moment(250), None);
+        table.start(ProcessInfo {
             pid: 7,
             identity: unknown("second"),
         });
-        table.stopped_with_identity(7, 210, None);
+        table.stopped_with_identity(7, moment(210), None);
         let second = identity("/bin/second", "second", 200);
-        table.started(ProcessInfo {
+        table.start(ProcessInfo {
             pid: 7,
             identity: second.clone(),
         });
-        assert_eq!(table.at(7, 230), Some(&second));
+        assert_eq!(table.at(7, at(230)), Some(&second));
     }
 
     /// A start delivered after the start of a later process with the PID, which another
@@ -890,34 +990,38 @@ mod tests {
     #[test]
     fn an_earlier_start_delivered_late_is_kept_before_the_later_one() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 1_027));
+        table.start(process(7, 1_027));
         let earlier = identity("/bin/earlier", "earlier", 724);
         assert!(
             table
-                .started(ProcessInfo {
+                .start(ProcessInfo {
                     pid: 7,
                     identity: earlier.clone(),
                 })
                 .is_none()
         );
-        assert_eq!(table.at(7, 728), Some(&earlier));
-        assert_eq!(table.at(7, 1_030).expect("the latest").start_ts, 1_027);
+        assert_eq!(table.at(7, at(728)), Some(&earlier));
+        assert_eq!(table.at(7, at(1_030)).expect("the latest").start_ts, 1_027);
         assert_eq!(
-            table.stopped_with_identity(7, 738, Some(earlier.clone())),
+            table.stopped_with_identity(7, moment(738), Some(earlier.clone())),
             StopOutcome::Stale
         );
-        assert_eq!(table.at(7, 740), Some(&earlier), "nearer its stop");
+        assert_eq!(table.at(7, at(740)), Some(&earlier), "nearer its stop");
 
         for later in 2..GENERATIONS as u64 {
-            table.started(process(7, later * 1_000));
+            table.start(process(7, later * 1_000));
         }
-        table.started(ProcessInfo {
+        table.start(ProcessInfo {
             pid: 7,
             identity: identity("/bin/oldest", "oldest", 100),
         });
         assert!(!table.holds_start(7, 100));
-        assert_eq!(table.at(7, 728), Some(&earlier), "still the oldest kept");
-        assert_eq!(table.at(7, 1_030).expect("kept").start_ts, 1_027);
+        assert_eq!(
+            table.at(7, at(728)),
+            Some(&earlier),
+            "still the oldest kept"
+        );
+        assert_eq!(table.at(7, at(1_030)).expect("kept").start_ts, 1_027);
     }
 
     /// A start delivered late between two processes kept is placed between them: the older
@@ -925,21 +1029,21 @@ mod tests {
     #[test]
     fn an_earlier_start_between_two_kept_stops_the_older() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 500));
-        table.started(process(7, 1_027));
+        table.start(process(7, 500));
+        table.start(process(7, 1_027));
         let between = identity("/bin/between", "between", 724);
-        table.started(ProcessInfo {
+        table.start(ProcessInfo {
             pid: 7,
             identity: between.clone(),
         });
-        assert_eq!(table.at(7, 728), Some(&between));
-        assert_eq!(table.at(7, 600).expect("the older").start_ts, 500);
-        assert_eq!(table.at(7, 1_030).expect("the latest").start_ts, 1_027);
+        assert_eq!(table.at(7, at(728)), Some(&between));
+        assert_eq!(table.at(7, at(600)).expect("the older").start_ts, 500);
+        assert_eq!(table.at(7, at(1_030)).expect("the latest").start_ts, 1_027);
         assert_eq!(
-            table.stopped_with_identity(7, 1_100, None),
+            table.stopped_with_identity(7, moment(1_100), None),
             StopOutcome::Stopped
         );
-        assert_eq!(table.sweep(1_100 + RETENTION_MS + 1), 3);
+        assert_eq!(table.sweep(at(1_100 + 1) + RETENTION), 3);
         assert!(!table.entries.contains_key(&7));
     }
 
@@ -948,20 +1052,20 @@ mod tests {
     #[test]
     fn a_stop_names_an_earlier_process_whose_start_was_lost() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 1_027));
-        assert_eq!(table.at(7, 728).expect("the slack").start_ts, 1_027);
+        table.start(process(7, 1_027));
+        assert_eq!(table.at(7, at(728)).expect("the slack").start_ts, 1_027);
         let lost = ProcessIdentity {
             start_key: 9,
             ..identity("/bin/lost", "lost", 724)
         };
         assert_eq!(
-            table.stopped_with_identity(7, 738, Some(lost.clone())),
+            table.stopped_with_identity(7, moment(738), Some(lost.clone())),
             StopOutcome::Stale
         );
-        assert_eq!(table.at(7, 728), Some(&lost));
-        assert_eq!(table.at(7, 1_030).expect("the latest").start_ts, 1_027);
+        assert_eq!(table.at(7, at(728)), Some(&lost));
+        assert_eq!(table.at(7, at(1_030)).expect("the latest").start_ts, 1_027);
         assert_eq!(
-            table.stopped_with_identity(7, 1_100, None),
+            table.stopped_with_identity(7, moment(1_100), None),
             StopOutcome::Stopped,
             "the latest still ran"
         );
@@ -973,25 +1077,21 @@ mod tests {
     #[test]
     fn a_stop_names_a_later_process_whose_start_was_lost() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 100));
+        table.start(process(7, 100));
         let lost = ProcessIdentity {
             start_key: 9,
             ..identity("/bin/lost", "lost", 500)
         };
         assert_eq!(
-            table.stopped_with_identity(7, 900, Some(lost.clone())),
+            table.stopped_with_identity(7, moment(900), Some(lost.clone())),
             StopOutcome::Learned
         );
-        assert_eq!(table.at(7, 700), Some(&lost));
-        assert_eq!(table.at_with_start_key(7, 9, 700), Some(&lost));
-        assert_eq!(table.at(7, 300).expect("the one before").start_ts, 100);
+        assert_eq!(table.at(7, at(700)), Some(&lost));
+        assert_eq!(table.at_with_start_key(7, 9, at(700)), Some(&lost));
+        assert_eq!(table.at(7, at(300)).expect("the one before").start_ts, 100);
+        assert_eq!(table.at(7, at(900 + 1_001)), None, "both have stopped");
         assert_eq!(
-            table.at(7, 900 + PROCESS_CLOCK_SKEW_MS + 1),
-            None,
-            "both have stopped"
-        );
-        assert_eq!(
-            table.stopped_with_identity(7, 950, Some(lost)),
+            table.stopped_with_identity(7, moment(950), Some(lost)),
             StopOutcome::Stopped,
             "a second stop for it finds it held"
         );
@@ -1000,39 +1100,39 @@ mod tests {
     #[test]
     fn a_start_for_the_earlier_process_updates_it_without_naming_it_the_latest() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 100));
-        table.started(process(7, 200));
+        table.start(process(7, 100));
+        table.start(process(7, 200));
         let full = identity("/bin/first", "first", 100);
         assert!(
             table
-                .started(ProcessInfo {
+                .start(ProcessInfo {
                     pid: 7,
                     identity: full.clone()
                 })
                 .is_none()
         );
-        assert_eq!(table.at(7, 150), Some(&full));
-        assert_eq!(table.at(7, 250).expect("the latest").start_ts, 200);
+        assert_eq!(table.at(7, at(150)), Some(&full));
+        assert_eq!(table.at(7, at(250)).expect("the latest").start_ts, 200);
     }
 
     #[test]
     fn capacity_prefers_eviction_of_stopped_processes() {
         let mut table = ProcessTable::new(2);
-        table.started(process(1, 1));
-        table.started(process(2, 2));
-        table.stopped_with_identity(2, 3, None);
-        table.started(process(3, 4));
-        assert!(table.at(1, 4).is_some());
+        table.start(process(1, 1));
+        table.start(process(2, 2));
+        table.stopped_with_identity(2, moment(3), None);
+        table.start(process(3, 4));
+        assert!(table.at(1, at(4)).is_some());
         assert!(!table.entries.contains_key(&2));
-        assert!(table.at(3, 4).is_some());
+        assert!(table.at(3, at(4)).is_some());
     }
 
     #[test]
     fn pid_reuse_keeps_a_bounded_number_of_generations_in_the_order() {
         let mut table = ProcessTable::new(2);
         for start_ts in 1..10_000 {
-            table.started(process(7, start_ts));
-            table.stopped_with_identity(7, start_ts, None);
+            table.start(process(7, start_ts));
+            table.stopped_with_identity(7, moment(start_ts), None);
         }
         assert_eq!(table.entries.len(), 1);
         assert_eq!(table.entries[&7].generations.len(), GENERATIONS);
@@ -1043,84 +1143,91 @@ mod tests {
     #[test]
     fn stale_lifecycle_events_do_not_replace_or_stop_newer_process() {
         let mut table = ProcessTable::new(2);
-        table.started(process(7, 30));
-        assert!(table.started(process(7, 10)).is_none());
-        table.stopped_with_identity(7, 20, None);
-        assert_eq!(table.at(7, 40).unwrap().start_ts, 30);
+        table.start(process(7, 30));
+        assert!(table.start(process(7, 10)).is_none());
+        table.stopped_with_identity(7, moment(20), None);
+        assert_eq!(table.at(7, at(40)).unwrap().start_ts, 30);
     }
 
     #[test]
     fn stop_without_prior_start_records_identity_while_retained() {
         let mut table = ProcessTable::new(4);
         let gone = identity(r"C:\Apps\gone.exe", "gone.exe", 10);
-        table.stopped_with_identity(7, 20, Some(gone.clone()));
-        assert_eq!(table.at(7, 15), Some(&gone));
-        assert!(table.at(7, 1_021).is_none());
+        table.stopped_with_identity(7, moment(20), Some(gone.clone()));
+        assert_eq!(table.at(7, at(15)), Some(&gone));
+        assert!(table.at(7, at(1_021)).is_none());
     }
 
     #[test]
     fn stop_without_identity_still_ignores_unknown_pids() {
         let mut table = ProcessTable::new(4);
-        table.stopped_with_identity(7, 20, None);
-        table.stopped_with_identity(8, 20, None);
-        table.stopped_with_identity(9, 20, Some(identity("", "", 0)));
+        table.stopped_with_identity(7, moment(20), None);
+        table.stopped_with_identity(8, moment(20), None);
+        table.stopped_with_identity(9, moment(20), Some(identity("", "", 0)));
         assert!(table.entries.is_empty());
     }
 
+    /// A stop dated before its process was created, as the clock set back while it ran
+    /// leaves it, names the process like any other.
     #[test]
-    fn stop_with_future_identity_ignores_an_unknown_pid() {
+    fn a_stop_dated_before_its_process_was_created_records_it() {
         let mut table = ProcessTable::new(4);
-        let future = identity(r"C:\Apps\future.exe", "future.exe", 30);
-        table.stopped_with_identity(7, 20, Some(future));
-        assert!(table.entries.is_empty());
+        let gone = identity(r"C:\Apps\gone.exe", "gone.exe", 30);
+        let outcome = table.stopped_with_identity(7, moment(20), Some(gone.clone()));
+        assert_eq!(outcome, StopOutcome::Learned);
+        assert_eq!(table.at(7, at(20)), Some(&gone));
+        assert!(table.at(7, at(1_021)).is_none());
     }
 
     #[test]
     fn stop_identity_does_not_replace_a_newer_tracked_process() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 30));
+        table.start(process(7, 30));
         let old = identity(r"C:\Apps\old.exe", "old.exe", 10);
-        table.stopped_with_identity(7, 20, Some(old.clone()));
-        assert_eq!(table.at(7, 40).unwrap().start_ts, 30);
-        assert_eq!(table.at(7, 40).unwrap().name, "p7");
-        table.stopped_with_identity(7, 40, Some(old));
-        assert_eq!(table.at(7, 1_141).expect("still running").start_ts, 30);
+        table.stopped_with_identity(7, moment(20), Some(old.clone()));
+        assert_eq!(table.at(7, at(40)).unwrap().start_ts, 30);
+        assert_eq!(table.at(7, at(40)).unwrap().name, "p7");
+        table.stopped_with_identity(7, moment(40), Some(old));
+        assert_eq!(table.at(7, at(1_141)).expect("still running").start_ts, 30);
     }
 
     #[test]
     fn a_stop_for_an_earlier_process_with_the_pid_is_stale() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 100));
-        table.started(process(7, 200));
+        table.start(process(7, 100));
+        table.start(process(7, 200));
         let earlier = Some(process(7, 100).identity);
         assert_eq!(
-            table.stopped_with_identity(7, 150, earlier),
+            table.stopped_with_identity(7, moment(150), earlier),
             StopOutcome::Stale,
             "a different creation time names another process"
         );
-        assert_eq!(table.at(7, 1_160), Some(&process(7, 200).identity));
-        assert_eq!(table.at(7, 140), Some(&process(7, 100).identity));
+        assert_eq!(table.at(7, at(1_160)), Some(&process(7, 200).identity));
+        assert_eq!(table.at(7, at(140)), Some(&process(7, 100).identity));
         assert_eq!(
-            table.stopped_with_identity(7, 150, None),
+            table.stopped_with_identity(7, moment(150), None),
             StopOutcome::Stale,
             "a stop before the latest process started cannot be its stop"
         );
-        assert_eq!(table.at(7, 10_000).expect("still running").start_ts, 200);
+        assert_eq!(
+            table.at(7, at(10_000)).expect("still running").start_ts,
+            200
+        );
         let current = Some(process(7, 200).identity);
         assert_eq!(
-            table.stopped_with_identity(7, 300, current),
+            table.stopped_with_identity(7, moment(300), current),
             StopOutcome::Stopped
         );
-        assert!(table.at(7, 1_301).is_none());
+        assert!(table.at(7, at(1_301)).is_none());
     }
 
     #[test]
     fn a_stop_without_a_creation_time_still_stops_the_tracked_process() {
         let mut table = ProcessTable::new(4);
-        table.started(process(7, 200));
+        table.start(process(7, 200));
         let unknown = identity("p7", "p7", 0);
         assert_eq!(
-            table.stopped_with_identity(7, 300, Some(unknown)),
+            table.stopped_with_identity(7, moment(300), Some(unknown)),
             StopOutcome::Stopped
         );
     }
@@ -1129,18 +1236,18 @@ mod tests {
     fn a_stop_for_an_untracked_pid_is_untracked_unless_it_names_the_process() {
         let mut table = ProcessTable::new(4);
         assert_eq!(
-            table.stopped_with_identity(7, 300, None),
+            table.stopped_with_identity(7, moment(300), None),
             StopOutcome::Untracked
         );
         assert!(!table.entries.contains_key(&7));
         assert_eq!(
-            table.stopped_with_identity(8, 300, Some(process(8, 200).identity)),
+            table.stopped_with_identity(8, moment(300), Some(process(8, 200).identity)),
             StopOutcome::Learned
         );
         assert!(
             table.entries.contains_key(&8),
             "a stopped process is still retained"
         );
-        assert_eq!(table.at(8, 350).expect("retained").start_ts, 200);
+        assert_eq!(table.at(8, at(350)).expect("retained").start_ts, 200);
     }
 }

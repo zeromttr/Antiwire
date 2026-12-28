@@ -30,7 +30,7 @@
 
 use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{
-    AttributionCounters, ByteDelta, FlowKey, PROCESS_CLOCK_SKEW_MS, Protocol, start_keys_agree,
+    AttributionCounters, ByteDelta, FlowKey, PROCESS_CLOCK_SKEW, Protocol, start_keys_agree,
 };
 use netmetrics_sys::BackendEvent;
 use std::collections::hash_map::Entry;
@@ -39,7 +39,7 @@ use std::net::IpAddr;
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
-/// How long before a held flow's time a process may have started, by its creation time, and
+/// How long before a held flow's time a process may have started, and
 /// still settle the flow with its start, and how long before it a UDP socket may have been
 /// bound and still give the flow its process's key ([`Hold::bound_flows`]). Also how long
 /// before or after a flow whose events named no process its UDP socket may have been bound,
@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 /// turnover of a PID those runs showed, not a bound Windows gives; this allows less than
 /// half of it. A flow further from the start or the bind waits for the progress, its key, or
 /// the limit.
-pub(super) const SETTLE_AFTER_START_MS: u64 = 50;
+pub(super) const SETTLE_AFTER_START: Duration = Duration::from_millis(50);
 
 /// Most flows held at once. When it is full the flow held longest is released.
 const MAX_HELD_FLOWS: usize = 4_096;
@@ -79,8 +79,8 @@ pub(super) struct HeldFlow {
     pub(super) pid: u32,
     /// The start key of the process that opened it, or zero when unknown.
     pub(super) start_key: u64,
-    /// When it opened, in Unix epoch milliseconds.
-    pub(super) open_ts: u64,
+    /// When it opened.
+    pub(super) opened: Instant,
     /// When the hold began.
     pub(super) since: Instant,
     /// Bytes whose coalescing interval ended while it was held.
@@ -115,8 +115,8 @@ impl HeldFlow {
 pub(super) struct HeldDns {
     /// The PID that sent it.
     pub(super) pid: u32,
-    /// When it was sent, in Unix epoch milliseconds.
-    pub(super) at: u64,
+    /// When it was sent.
+    pub(super) at: Instant,
     /// When the hold began.
     pub(super) since: Instant,
     pub(super) event: BackendEvent,
@@ -271,13 +271,13 @@ pub(super) struct Hold {
     /// since stays here until its turn comes.
     to_ask_again: VecDeque<(Instant, FlowKey)>,
     dns: DnsQueue,
-    /// How far the source of process events has delivered, in Unix epoch milliseconds,
-    /// as its own [`BackendEvent::ProcessEventsReached`] says.
-    process_events_reach: u64,
+    /// How far the source of process events has delivered, as its own
+    /// [`BackendEvent::ProcessEventsReached`] says, once it said so.
+    process_events_reach: Option<Instant>,
     /// The times the process session lost an event in, from the lost event's time to the
     /// later of the progress that said so and the hold's limit after the loss. Progress
     /// does not settle anything in them.
-    lost: Option<RangeInclusive<u64>>,
+    lost: Option<RangeInclusive<Instant>>,
     /// Whether the source of start keys gives them now ([`BackendEvent::StartKeys`]).
     keys_expected: bool,
     /// Where releases are counted.
@@ -293,7 +293,7 @@ impl Hold {
             flows_of_pid: HashMap::new(),
             to_ask_again: VecDeque::new(),
             dns: DnsQueue::default(),
-            process_events_reach: 0,
+            process_events_reach: None,
             lost: None,
             keys_expected: false,
             counters,
@@ -381,17 +381,16 @@ impl Hold {
     /// out the hold and ends `Expired`. Something later is settled by the progress like
     /// anything else, and so may still be named for the process before, as it is after a
     /// start ETW itself lost (`EventsLost`), which the session does not see at all.
-    pub(super) fn settled(&self, pid: u32, at: u64, keyed: Option<bool>) -> bool {
+    pub(super) fn settled(&self, pid: u32, at: Instant, keyed: Option<bool>) -> bool {
         keyed.unwrap_or_else(|| vouched(pid, self.process_events_reach, self.lost.as_ref(), at))
     }
 
     /// Notes that the process session delivered what it logged up to `at`, having lost an
     /// event at `lost_since` and none earlier since it last said, if it lost any. Returns
     /// whether that is further than it had come.
-    pub(super) fn reached(&mut self, at: u64, lost_since: Option<u64>) -> bool {
+    pub(super) fn reached(&mut self, at: Instant, lost_since: Option<Instant>) -> bool {
         if let Some(since) = lost_since {
-            let limit_ms = u64::try_from(self.limit.as_millis()).unwrap_or(u64::MAX);
-            let mut lost = since..=at.max(since.saturating_add(limit_ms));
+            let mut lost = since..=at.max(since + self.limit);
             // A loss within the one before extends it. One after it replaces it: only the
             // latest is kept.
             if let Some(before) = self.lost.as_ref().filter(|before| *before.end() >= since) {
@@ -399,19 +398,19 @@ impl Hold {
             }
             self.lost = Some(lost);
         }
-        let advanced = at > self.process_events_reach;
-        self.process_events_reach = self.process_events_reach.max(at);
+        let advanced = Some(at) > self.process_events_reach;
+        self.process_events_reach = self.process_events_reach.max(Some(at));
         advanced
     }
 
     /// Holds the flow at `key`, which `pid` (zero when its events named no process, or the
     /// kernel), by the process with start key `start_key` (zero when unknown), opened at
-    /// `open_ts`, from `now`, waiting for its key rather than the progress when `awaits_key`.
+    /// `opened`, from `now`, waiting for its key rather than the progress when `awaits_key`.
     /// Returns the flow released to make room.
     pub(super) fn hold_flow(
         &mut self,
         key: FlowKey,
-        (pid, start_key, open_ts): (u32, u64, u64),
+        (pid, start_key, opened): (u32, u64, Instant),
         awaits_key: bool,
         now: Instant,
     ) -> Option<(FlowKey, HeldFlow)> {
@@ -430,7 +429,7 @@ impl Hold {
         let held = HeldFlow {
             pid,
             start_key,
-            open_ts,
+            opened,
             since: now,
             bytes: ByteDelta::default(),
             finishing: false,
@@ -479,7 +478,7 @@ impl Hold {
     pub(super) fn hold_dns(
         &mut self,
         pid: u32,
-        at: u64,
+        at: Instant,
         now: Instant,
         event: BackendEvent,
     ) -> Option<HeldDns> {
@@ -506,8 +505,8 @@ impl Hold {
     }
 
     /// The held UDP flows `pid` opened without a start key on `local_addr:local_port`, or on
-    /// an address that wildcard covers, no earlier than `bound_at` (Unix ms) by more than the
-    /// clocks can disagree and no later than [`SETTLE_AFTER_START_MS`] after it: those a
+    /// an address that wildcard covers, no earlier than `bound_at` by more than the
+    /// clocks can disagree and no later than [`SETTLE_AFTER_START`] after it: those a
     /// socket bound there then may have opened, the earliest opened first. A flow opened
     /// longer after the bind may be a later process's, with the PID and the port of the one
     /// that bound, and is left to the progress and the time.
@@ -516,7 +515,7 @@ impl Hold {
         local_addr: IpAddr,
         local_port: u16,
         pid: u32,
-        bound_at: u64,
+        bound_at: Instant,
     ) -> Vec<FlowKey> {
         let mut bound: Vec<_> = self
             .flows_of_pid
@@ -527,12 +526,12 @@ impl Hold {
             .filter(|(key, held)| {
                 key.is_on(Protocol::Udp, local_addr, local_port)
                     && held.start_key == 0
-                    && held.open_ts.saturating_add(PROCESS_CLOCK_SKEW_MS) >= bound_at
-                    && held.open_ts <= bound_at.saturating_add(SETTLE_AFTER_START_MS)
+                    && held.opened + PROCESS_CLOCK_SKEW >= bound_at
+                    && held.opened <= bound_at + SETTLE_AFTER_START
             })
             .map(|(key, held)| (*key, held))
             .collect();
-        bound.sort_unstable_by_key(|(_, held)| (held.open_ts, held.since));
+        bound.sort_unstable_by_key(|(_, held)| (held.opened, held.since));
         bound.into_iter().map(|(key, _)| key).collect()
     }
 
@@ -571,7 +570,7 @@ impl Hold {
     }
 
     /// Takes the DNS events `pid` sent up to `at`.
-    pub(super) fn take_dns_through(&mut self, pid: u32, at: u64) -> Vec<HeldDns> {
+    pub(super) fn take_dns_through(&mut self, pid: u32, at: Instant) -> Vec<HeldDns> {
         self.dns.take_of(pid, |held| held.at <= at)
     }
 
@@ -612,7 +611,7 @@ impl Hold {
         let dns = self.dns.take_where(|held| ready(held.pid, held.at, 0));
         let mut flows = Vec::new();
         self.flows.retain(|key, held, _| {
-            let release = !held.waits_for_key() && ready(held.pid, held.open_ts, held.start_key);
+            let release = !held.waits_for_key() && ready(held.pid, held.opened, held.start_key);
             if release {
                 forget_flow(&mut self.flows_of_pid, held.pid, key);
                 flows.push((*key, *held));
@@ -630,7 +629,7 @@ impl Hold {
     pub(super) fn take_started(
         &mut self,
         pid: u32,
-        settles: impl Fn(u64, u64) -> bool,
+        settles: impl Fn(Instant, u64) -> bool,
     ) -> (Vec<HeldDns>, Vec<(FlowKey, HeldFlow)>) {
         let dns = self.dns.take_of(pid, |held| settles(held.at, 0));
         let settled: Vec<FlowKey> = self
@@ -640,7 +639,7 @@ impl Hold {
             .flatten()
             .filter(|key| {
                 self.flows.get(key).is_some_and(|held| {
-                    !held.waits_for_key() && settles(held.open_ts, held.start_key)
+                    !held.waits_for_key() && settles(held.opened, held.start_key)
                 })
             })
             .copied()
@@ -682,6 +681,11 @@ impl Hold {
 /// Whether the process session's progress, `reach`, settles what `pid` did at `at`, given
 /// the times it `lost` an event in ([`Hold::settled`]). PID 0 is no process's, and has no
 /// start to wait for.
-fn vouched(pid: u32, reach: u64, lost: Option<&RangeInclusive<u64>>, at: u64) -> bool {
-    pid == 0 || (at <= reach && !lost.is_some_and(|lost| lost.contains(&at)))
+fn vouched(
+    pid: u32,
+    reach: Option<Instant>,
+    lost: Option<&RangeInclusive<Instant>>,
+    at: Instant,
+) -> bool {
+    pid == 0 || (Some(at) <= reach && !lost.is_some_and(|lost| lost.contains(&at)))
 }

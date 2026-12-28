@@ -11,7 +11,7 @@ use antiwire_store::NewConnectionLog;
 use antiwire_store::Store;
 pub use fixtures::{build_processor, fixture, open_store};
 use netmetrics_core::{
-    DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowKey, FlowMeta, Protocol,
+    DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowKey, FlowMeta, Protocol, Timestamp,
 };
 use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo, UnknownCause};
 use parking_lot::RwLock;
@@ -51,6 +51,14 @@ pub fn instant_of(unix_ms: u64) -> Instant {
             return at;
         }
         ago /= 2;
+    }
+}
+
+/// The moment `unix_ms`, in Unix epoch milliseconds, dates ([`instant_of`]).
+pub fn timestamp_of(unix_ms: u64) -> Timestamp {
+    Timestamp {
+        at: instant_of(unix_ms),
+        unix_ms,
     }
 }
 
@@ -301,7 +309,7 @@ pub fn query_event(
     requesting_pid: Option<u32>,
     resolver_pid: Option<u32>,
     correlation: DnsCorrelationId,
-    timestamp: u64,
+    timestamp: Timestamp,
 ) -> DnsQueryEvent {
     DnsQueryEvent {
         name: name.to_owned(),

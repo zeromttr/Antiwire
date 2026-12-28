@@ -69,7 +69,7 @@ pub use flow::{ClosedUdpSocket, FlowTable, UpsertOutcome};
 pub use ip_packet::{IpTransport, locate_transport};
 #[doc(hidden)]
 pub use process::{
-    PROCESS_CLOCK_SKEW_MS, ProcessTable, StartKeyMatch, StopOutcome, WINDOWS_SYSTEM_PID,
+    PROCESS_CLOCK_SKEW, ProcessTable, StartKeyMatch, StopOutcome, WINDOWS_SYSTEM_PID,
     start_keys_agree,
 };
 pub use socket::{EndpointOwner, LocalEndpoint, Ownership, SocketCount, SocketOwnerSnapshot};
@@ -77,7 +77,9 @@ pub use socket::{EndpointOwner, LocalEndpoint, Ownership, SocketCount, SocketOwn
 pub use socket::{unspecified_address, wildcards_covering};
 #[doc(hidden)]
 pub use tcp_state::TcpState;
-pub use time::unix_now_ms;
+#[doc(hidden)]
+pub use time::time_between;
+pub use time::{Timestamp, unix_now_ms};
 pub use types::{
     ByteDelta, CookieSource, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsFlushStats,
     DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol,

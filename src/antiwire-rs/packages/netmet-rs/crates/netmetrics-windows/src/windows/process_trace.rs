@@ -14,7 +14,7 @@ use ferrisetw::parser::Parser;
 use ferrisetw::provider::{EventFilter, Provider};
 use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
-use netmetrics_core::{DegradeReason, ProcessIdentity, ProcessInfo};
+use netmetrics_core::{DegradeReason, ProcessIdentity, ProcessInfo, Timestamp};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -139,9 +139,7 @@ fn provider(sink: &EventSink, clock: &Arc<SessionClock>, paths: DevicePaths) -> 
             if record.event_id() == PROCESS_RUNDOWN {
                 send_rundown(decoded, |event| sink.emit(event));
             } else {
-                forward(decoded, time.unix_ms(), &mut lost_since, |event| {
-                    sink.emit(event)
-                });
+                forward(decoded, time.at, &mut lost_since, |event| sink.emit(event));
             }
         })
         .build()
@@ -156,13 +154,13 @@ fn provider(sink: &EventSink, clock: &Arc<SessionClock>, paths: DevicePaths) -> 
 /// never sees. A lost stop hides no start, and counts for nothing.
 fn forward(
     decoded: Result<Option<BackendEvent>, bool>,
-    at: u64,
-    lost_since: &mut Option<u64>,
+    at: Instant,
+    lost_since: &mut Option<Instant>,
     mut emit: impl FnMut(BackendEvent) -> bool,
 ) {
     let lost_a_start = match decoded {
         Ok(Some(event)) => {
-            let start = matches!(event, BackendEvent::ProcessStarted(_));
+            let start = matches!(event, BackendEvent::ProcessStarted { .. });
             !emit(event) && start
         }
         Ok(None) => false,
@@ -172,7 +170,7 @@ fn forward(
         *lost_since = Some(lost_since.map_or(at, |since| since.min(at)));
     }
     if emit(BackendEvent::ProcessEventsReached {
-        timestamp: at,
+        at,
         lost_since: *lost_since,
     }) {
         *lost_since = None;
@@ -251,18 +249,28 @@ fn decode(
             .try_parse::<String>("ImageName")
             .map_err(|_| Unseen::Undecodable)?;
         let executable = paths.win32(&image);
-        return started_process(pid, start_ts, executable, parsed_start_key(&parser));
+        return started_process(
+            pid,
+            start_ts,
+            executable,
+            parsed_start_key(&parser),
+            time.timestamp(),
+        );
     }
-    // A stop carries the stopped process's creation time and its exit time,
-    // both in the clock process creation times use, so the process table can
-    // reject a stop for an earlier process with the same PID.
+    // A stop carries the stopped process's creation time, which names it, and its exit
+    // time, both by the system clock as it read then: how long the process ran is what
+    // lies between them. It ended by the time the stop was logged, which orders it.
     if pid <= 4 {
         return Ok(None);
     }
-    let stop_ts = filetime_field(&parser, "ExitTime")
-        .and_then(filetime_to_unix_ms)
-        .filter(|time| *time > 0)
-        .unwrap_or_else(|| time.unix_ms());
+    let logged = time.timestamp();
+    let stopped = Timestamp {
+        unix_ms: filetime_field(&parser, "ExitTime")
+            .and_then(filetime_to_unix_ms)
+            .filter(|time| *time > 0)
+            .unwrap_or(logged.unix_ms),
+        ..logged
+    };
     let executable = parser.try_parse::<String>("ImageName").unwrap_or_default();
     let name = file_name(&executable).to_owned();
     let identity = ProcessIdentity {
@@ -275,7 +283,7 @@ fn decode(
     let usable = !identity.executable.is_empty() || identity.start_ts != 0;
     Ok(Some(BackendEvent::ProcessStopped {
         pid,
-        timestamp: stop_ts,
+        stopped,
         identity: usable.then_some(identity),
     }))
 }
@@ -298,14 +306,15 @@ pub(super) fn start_key(raw: u64) -> u64 {
 }
 
 /// The start of process `pid`, created at `start_ts` from `executable`, with the start key
-/// `start_key` (zero when the event gives none). The System and Idle
-/// processes (PID 4 or less) are left out. A process that names no image is a start the
-/// collector cannot hold, and so a start it does not see ([`Unseen::NoImage`]).
+/// `start_key` (zero when the event gives none), as an event logged at `seen` says it. The
+/// System and Idle processes (PID 4 or less) are left out. A process that names no image is
+/// a start the collector cannot hold, and so a start it does not see ([`Unseen::NoImage`]).
 fn started_process(
     pid: u32,
     start_ts: u64,
     executable: String,
     start_key: u64,
+    seen: Timestamp,
 ) -> Result<Option<BackendEvent>, Unseen> {
     if pid <= 4 {
         return Ok(None);
@@ -314,36 +323,44 @@ fn started_process(
         return Err(Unseen::NoImage);
     }
     let name = file_name(&executable).to_owned();
-    Ok(Some(BackendEvent::ProcessStarted(ProcessInfo {
-        pid,
-        identity: ProcessIdentity {
-            executable,
-            name,
-            start_ts,
-            replaced: false,
-            start_key,
+    Ok(Some(BackendEvent::ProcessStarted {
+        process: ProcessInfo {
+            pid,
+            identity: ProcessIdentity {
+                executable,
+                name,
+                start_ts,
+                replaced: false,
+                start_key,
+            },
         },
-    })))
+        seen,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::session_names::{SessionNames, SessionOwnerId};
+    use netmetrics_core::test_support::moment;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
+    /// The start of a process created at `start_ts`, reported then.
     fn started_at(start_ts: u64) -> BackendEvent {
-        BackendEvent::ProcessStarted(ProcessInfo {
-            pid: 42,
-            identity: ProcessIdentity {
-                executable: r"C:\app.exe".to_owned(),
-                name: "app.exe".to_owned(),
-                start_ts,
-                replaced: false,
-                start_key: 0,
+        BackendEvent::ProcessStarted {
+            process: ProcessInfo {
+                pid: 42,
+                identity: ProcessIdentity {
+                    executable: r"C:\app.exe".to_owned(),
+                    name: "app.exe".to_owned(),
+                    start_ts,
+                    replaced: false,
+                    start_key: 0,
+                },
             },
-        })
+            seen: moment(start_ts),
+        }
     }
 
     /// Sends what `forward` sends for each event, refusing the ones `refused` picks.
@@ -354,7 +371,7 @@ mod tests {
         let mut sent = Vec::new();
         let mut lost_since = None;
         for (decoded, at) in events {
-            forward(decoded, at, &mut lost_since, |event| {
+            forward(decoded, moment(at).at, &mut lost_since, |event| {
                 let taken = !refused(&event);
                 if taken {
                     sent.push(event);
@@ -365,10 +382,10 @@ mod tests {
         sent
     }
 
-    fn reached(timestamp: u64, lost_since: Option<u64>) -> BackendEvent {
+    fn reached(at: u64, lost_since: Option<u64>) -> BackendEvent {
         BackendEvent::ProcessEventsReached {
-            timestamp,
-            lost_since,
+            at: moment(at).at,
+            lost_since: lost_since.map(|since| moment(since).at),
         }
     }
 
@@ -422,7 +439,7 @@ mod tests {
                     (Ok(None), 1_530),
                     (Ok(None), 1_560),
                 ],
-                |event| matches!(event, BackendEvent::ProcessStarted(_))
+                |event| matches!(event, BackendEvent::ProcessStarted { .. })
                     || *event == reached(1_500, Some(1_500))
             ),
             [
@@ -439,7 +456,7 @@ mod tests {
     fn a_lost_stop_is_not_a_lost_start() {
         let stop = BackendEvent::ProcessStopped {
             pid: 42,
-            timestamp: 1_400,
+            stopped: moment(1_400),
             identity: None,
         };
         assert_eq!(
@@ -503,12 +520,15 @@ mod tests {
     #[test]
     fn a_start_with_no_image_is_unseen() {
         assert_eq!(
-            started_process(42, 1_000, String::new(), 0),
+            started_process(42, 1_000, String::new(), 0, moment(1_000)),
             Err(Unseen::NoImage)
         );
-        assert_eq!(started_process(4, 1_000, String::new(), 0), Ok(None));
         assert_eq!(
-            started_process(42, 1_000, r"C:\app.exe".to_owned(), 0),
+            started_process(4, 1_000, String::new(), 0, moment(1_000)),
+            Ok(None)
+        );
+        assert_eq!(
+            started_process(42, 1_000, r"C:\app.exe".to_owned(), 0, moment(1_000)),
             Ok(Some(started_at(1_000)))
         );
     }
@@ -516,12 +536,11 @@ mod tests {
     /// A start keeps the start key its event gives.
     #[test]
     fn a_start_keeps_its_start_key() {
-        let Ok(Some(BackendEvent::ProcessStarted(started))) =
-            started_process(42, 1_000, r"C:\app.exe".to_owned(), 0x1234)
-        else {
+        let start = started_process(42, 1_000, r"C:\app.exe".to_owned(), 0x1234, moment(1_000));
+        let Ok(Some(BackendEvent::ProcessStarted { process, .. })) = start else {
             panic!("a start");
         };
-        assert_eq!(started.identity.start_key, 0x1234);
+        assert_eq!(process.identity.start_key, 0x1234);
     }
 
     /// Runs this test executable to its exit, and returns its PID and path.
@@ -551,7 +570,9 @@ mod tests {
         let mut rundown = None;
         while rundown.is_none() && Instant::now() < deadline {
             match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(BackendEvent::ProcessStarted(info)) if info.pid == own => rundown = Some(info),
+                Ok(BackendEvent::ProcessStarted { process, .. }) if process.pid == own => {
+                    rundown = Some(process);
+                }
                 Ok(BackendEvent::Degraded(reason)) => panic!("{reason:?}"),
                 _ => {}
             }
@@ -640,7 +661,7 @@ mod tests {
                 );
                 assert!(time.at + SLACK >= *before && time.at <= *after + SLACK);
                 assert!(
-                    time.unix_ms().abs_diff(
+                    time.timestamp().unix_ms.abs_diff(
                         filetime_to_unix_ms(created.unsigned_abs()).expect("a time after 1970")
                     ) <= 50
                 );
@@ -664,29 +685,32 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut captured = None;
         while Instant::now() < deadline {
-            if let Ok(BackendEvent::ProcessStarted(info)) =
+            if let Ok(BackendEvent::ProcessStarted { process, seen }) =
                 receiver.recv_timeout(Duration::from_millis(100))
-                && info.pid == child_pid
+                && process.pid == child_pid
             {
-                captured = Some(info.identity);
+                captured = Some((process.identity, seen));
                 break;
             }
         }
         let progress = receiver.recv_timeout(Duration::from_secs(1));
         trace.trace.stop().expect("stop own trace");
-        let identity =
+        let (identity, seen) =
             captured.expect("OS start event must identify the exited child, not its parent");
         assert!(identity.start_ts > 0);
         assert_ne!(identity.start_key, 0, "Kernel-Process numbers the start");
-        // The session's word of its progress follows the start, stamped when the start was
-        // logged, just after the creation time it carries. A second covers the two clocks.
+        // The session's word of its progress follows the start, for the moment it was logged,
+        // which is just after the creation time it carries.
+        assert_eq!(
+            progress,
+            Ok(BackendEvent::ProcessEventsReached {
+                at: seen.at,
+                lost_since: None
+            })
+        );
         assert!(
-            matches!(
-                progress,
-                Ok(BackendEvent::ProcessEventsReached { timestamp, lost_since: None })
-                    if timestamp + 1_000 >= identity.start_ts
-            ),
-            "{progress:?} after a start created at {}",
+            seen.unix_ms.abs_diff(identity.start_ts) <= 1_000,
+            "{seen:?} for a start created at {}",
             identity.start_ts
         );
         assert!(
@@ -716,30 +740,31 @@ mod tests {
         let (mut started, mut stopped) = (None, None);
         while Instant::now() < deadline && (started.is_none() || stopped.is_none()) {
             match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(BackendEvent::ProcessStarted(info)) if info.pid == child_pid => {
-                    started = Some(info);
+                Ok(BackendEvent::ProcessStarted { process, seen }) if process.pid == child_pid => {
+                    started = Some((process, seen));
                 }
                 Ok(BackendEvent::ProcessStopped {
                     pid,
-                    timestamp,
+                    stopped: at,
                     identity,
-                }) if pid == child_pid => stopped = Some((timestamp, identity)),
+                }) if pid == child_pid => stopped = Some((at, identity)),
                 _ => {}
             }
         }
         trace.trace.stop().expect("stop own trace");
-        let started = started.expect("start event for the child");
-        let (stop_ts, identity) = stopped.expect("stop event for the child");
+        let (started, seen) = started.expect("start event for the child");
+        let (stop, identity) = stopped.expect("stop event for the child");
         let identity = identity.expect("the stop names the stopped process");
         println!(
-            "PID {child_pid}: created {}, stop names creation {} and exit {stop_ts}, image {}",
-            started.identity.start_ts, identity.start_ts, identity.executable
+            "PID {child_pid}: created {}, stop names creation {} and exit {}, image {}",
+            started.identity.start_ts, identity.start_ts, stop.unix_ms, identity.executable
         );
         assert_eq!(
             identity.start_ts, started.identity.start_ts,
             "start and stop must name the same creation time"
         );
-        assert!(stop_ts >= started.identity.start_ts);
+        assert!(stop.unix_ms >= started.identity.start_ts);
+        assert!(stop.at >= seen.at);
         // The stop names the kernel's short image name, cut to 14 characters,
         // not a path.
         let file_name = executable
@@ -757,17 +782,21 @@ mod tests {
         // The process table accepts the child's own stop and would reject it
         // for a later process that reused the PID.
         let mut current = ProcessTable::new(4);
-        current.started(started.clone());
+        current.started(started.clone(), seen);
         assert_eq!(
-            current.stopped_with_identity(child_pid, stop_ts, Some(identity.clone())),
+            current.stopped_with_identity(child_pid, stop, Some(identity.clone())),
             StopOutcome::Stopped
         );
         let mut reused = ProcessTable::new(4);
         let mut later = started;
-        later.identity.start_ts = stop_ts + 1;
-        reused.started(later);
+        let next = Timestamp {
+            at: stop.at + Duration::from_millis(1),
+            unix_ms: stop.unix_ms + 1,
+        };
+        later.identity.start_ts = next.unix_ms;
+        reused.started(later, next);
         assert_eq!(
-            reused.stopped_with_identity(child_pid, stop_ts, Some(identity)),
+            reused.stopped_with_identity(child_pid, stop, Some(identity)),
             StopOutcome::Stale
         );
     }

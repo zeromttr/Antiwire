@@ -21,9 +21,8 @@ pub(crate) struct FlowOwner {
     pub(crate) pid: u32,
     /// The process's start key (`ProcessIdentity::start_key`). Zero when unknown.
     pub(crate) start_key: u64,
-    /// When TCPIP logged the action it was recorded from, Unix epoch milliseconds. Zero
-    /// when unknown.
-    pub(crate) logged_at: u64,
+    /// When TCPIP logged the action it was recorded from.
+    pub(crate) logged_at: Instant,
 }
 
 impl FlowOwner {
@@ -77,9 +76,7 @@ impl FlowOwnerCache {
         self.entries.expire(now);
         let owner = match self.entries.get(&key) {
             Some(held) if owner.same_process(held) => owner.merged_with(held),
-            Some(held) if owner.logged_at != 0 && owner.logged_at < held.logged_at => {
-                return false;
-            }
+            Some(held) if owner.logged_at < held.logged_at => return false,
             _ => owner,
         };
         let expires_at = now.checked_add(RETENTION).unwrap_or(now);
@@ -97,6 +94,7 @@ impl FlowOwnerCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netmetrics_core::test_support::moment;
     use std::net::{IpAddr, Ipv4Addr};
 
     fn key(port: u16) -> FlowKey {
@@ -110,12 +108,12 @@ mod tests {
         }
     }
 
-    /// The record of the process with start key `start_key`, logged at `logged_at`.
-    fn keyed(pid: u32, start_key: u64, logged_at: u64) -> FlowOwner {
+    /// The record of the process with start key `start_key`, logged at `ms`.
+    fn keyed(pid: u32, start_key: u64, ms: u64) -> FlowOwner {
         FlowOwner {
             pid,
             start_key,
-            logged_at,
+            logged_at: moment(ms).at,
         }
     }
 
@@ -157,7 +155,7 @@ mod tests {
     }
 
     /// Of two PIDs' records for one connection, the one logged later is kept, in whichever
-    /// order they arrive; a record with no time replaces any.
+    /// order they arrive.
     #[test]
     fn the_later_logged_of_two_processes_is_kept() {
         let now = Instant::now();
@@ -171,10 +169,6 @@ mod tests {
             }
             assert_eq!(cache.find(&key(40_006), now), Some(keyed(43, 0, 200)));
         }
-        let mut cache = FlowOwnerCache::default();
-        cache.insert(key(40_007), keyed(43, 0, 200), now);
-        cache.insert(key(40_007), keyed(42, 0, 0), now);
-        assert_eq!(cache.find(&key(40_007), now), Some(keyed(42, 0, 0)));
     }
 
     #[test]

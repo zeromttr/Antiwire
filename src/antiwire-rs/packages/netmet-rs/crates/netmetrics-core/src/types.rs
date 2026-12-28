@@ -1,4 +1,4 @@
-use crate::{canonicalize_ip, unspecified_address, wildcards_covering};
+use crate::{Timestamp, canonicalize_ip, unspecified_address, wildcards_covering};
 use std::net::IpAddr;
 
 /// Transport protocol represented by a flow.
@@ -470,8 +470,8 @@ pub struct DnsQueryObservation {
     pub caller: DnsCallerIdentity,
     /// Correlation identifiers (`ActivityId`, `QueryBlob`).
     pub correlation: DnsCorrelationId,
-    /// Original event timestamp (Unix epoch milliseconds).
-    pub timestamp: u64,
+    /// When the event happened.
+    pub timestamp: Timestamp,
 }
 
 /// DNS query event carrying the query name and caller attribution.
@@ -483,8 +483,8 @@ pub struct DnsQueryEvent {
     pub caller: DnsCallerIdentity,
     /// Correlation identifiers (`ActivityId`, `QueryBlob`).
     pub correlation: DnsCorrelationId,
-    /// Original event timestamp (Unix epoch milliseconds).
-    pub timestamp: u64,
+    /// When the event happened.
+    pub timestamp: Timestamp,
     /// Who asked: the process `caller.requesting_pid` names, as the collector knows it, or
     /// why no process is named. A query a system resolver sent for others is
     /// `Unknown(ViaSystemResolver)`, and its PID is then `caller.resolver_pid`.
@@ -523,14 +523,20 @@ pub enum FlowEvent {
     Closed(FlowKey, FlowMeta),
     /// Incremental byte accounting for a flow.
     Bytes(FlowKey, ByteDelta),
-    /// A process began.
-    ProcessStarted(ProcessInfo),
+    /// A process began, or was found running.
+    ProcessStarted {
+        /// The process.
+        process: ProcessInfo,
+        /// A moment it ran at: when it started, or when it was found running or, had its
+        /// start not been reported, stopping.
+        seen: Timestamp,
+    },
     /// A process ended.
     ProcessStopped {
         /// Process identifier.
         pid: u32,
-        /// Stop timestamp, in Unix epoch milliseconds.
-        stop_ts: u64,
+        /// When it ended.
+        stopped: Timestamp,
     },
     /// DNS side-channel information with native TTL and attribution provenance.
     DnsResolvedWithMetadata {
@@ -543,8 +549,8 @@ pub enum FlowEvent {
         answers: Vec<String>,
         /// Cache lifetime supplied by the native source or collector fallback.
         ttl_ms: u64,
-        /// Observation timestamp in Unix epoch milliseconds.
-        observed_at: u64,
+        /// When the answer was observed.
+        observed_at: Timestamp,
     },
     /// Process-level DNS query attempt.
     DnsQuery(DnsQueryEvent),

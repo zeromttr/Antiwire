@@ -10,7 +10,7 @@ use crate::socket_rows::SocketRow;
 use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{
     ByteDelta, FlowKey, LocalEndpoint, Ownership, Protocol, SocketCookie, SocketOwnerSnapshot,
-    TcpState,
+    TcpState, Timestamp,
 };
 use netmetrics_sys::{BackendEvent, EventSink};
 use std::collections::HashMap;
@@ -168,7 +168,7 @@ impl KnownFlows {
     pub(crate) fn saw_packet(
         &mut self,
         packet: &SeenPacket,
-        timestamp: u64,
+        timestamp: Timestamp,
         sink: &EventSink,
     ) -> ByteDelta {
         // The form the socket table and the collector use, so a packet and a listing of
@@ -184,13 +184,13 @@ impl KnownFlows {
             sink.emit(BackendEvent::Closed {
                 pid: 0,
                 key,
-                timestamp,
+                at: timestamp.at,
             });
         }
         match self.flows.deadline(&key) {
-            Some(last_seen) if last_seen == timestamp => {}
+            Some(last_seen) if last_seen == timestamp.unix_ms => {}
             Some(_) => {
-                self.flows.set_deadline(&key, timestamp);
+                self.flows.set_deadline(&key, timestamp.unix_ms);
             }
             None => {
                 self.make_room(timestamp, sink);
@@ -201,7 +201,7 @@ impl KnownFlows {
                         held: ByteDelta::default(),
                     },
                 };
-                self.flows.insert(key, flow, timestamp);
+                self.flows.insert(key, flow, timestamp.unix_ms);
             }
         }
         let Some(flow) = self.flows.get_mut(&key) else {
@@ -249,7 +249,7 @@ impl KnownFlows {
 
     /// Drops the flow seen least recently when the table is full, closing it if it was
     /// announced.
-    fn make_room(&mut self, timestamp: u64, sink: &EventSink) {
+    fn make_room(&mut self, timestamp: Timestamp, sink: &EventSink) {
         if self.flows.len() < self.capacity {
             return;
         }
@@ -261,7 +261,7 @@ impl KnownFlows {
             sink.emit(BackendEvent::Closed {
                 pid: 0,
                 key: evicted,
-                timestamp,
+                at: timestamp.at,
             });
         }
     }
@@ -273,9 +273,14 @@ impl KnownFlows {
     /// `timestamp` is when `table` was read, which may be a while before it is applied.
     /// A flow is judged by how long before that reading its last packet came, so one that
     /// began, or sent a packet, after the reading is never closed by it.
-    pub(crate) fn close_missing(&mut self, table: &SocketTable, timestamp: u64, sink: &EventSink) {
+    pub(crate) fn close_missing(
+        &mut self,
+        table: &SocketTable,
+        timestamp: Timestamp,
+        sink: &EventSink,
+    ) {
         self.close_where(timestamp, sink, |key, _, last_seen| {
-            let age = timestamp.saturating_sub(*last_seen);
+            let age = timestamp.unix_ms.saturating_sub(*last_seen);
             match key.protocol {
                 Protocol::Tcp => !table.lists_tcp(key) && age >= SOCKET_GONE_GRACE_MS,
                 Protocol::Udp => {
@@ -287,9 +292,10 @@ impl KnownFlows {
 
     /// Closes UDP flows that have gone [`FLOW_IDLE_MS`] without a packet, for when capture
     /// cannot read the socket table.
-    pub(crate) fn expire_idle_udp(&mut self, timestamp: u64, sink: &EventSink) {
+    pub(crate) fn expire_idle_udp(&mut self, timestamp: Timestamp, sink: &EventSink) {
         self.close_where(timestamp, sink, |key, _, last_seen| {
-            key.protocol == Protocol::Udp && timestamp.saturating_sub(*last_seen) >= FLOW_IDLE_MS
+            key.protocol == Protocol::Udp
+                && timestamp.unix_ms.saturating_sub(*last_seen) >= FLOW_IDLE_MS
         });
     }
 
@@ -304,7 +310,12 @@ impl KnownFlows {
     /// its socket is bound. A flow the table still shows counts as seen now, so capture, once
     /// back, measures its idleness from then. An announcement or close the queue has no room
     /// for is made at the next poll.
-    pub(crate) fn apply_snapshot(&mut self, table: &SocketTable, timestamp: u64, sink: &EventSink) {
+    pub(crate) fn apply_snapshot(
+        &mut self,
+        table: &SocketTable,
+        timestamp: Timestamp,
+        sink: &EventSink,
+    ) {
         for (key, pid) in &table.connections {
             if self
                 .flows
@@ -313,7 +324,7 @@ impl KnownFlows {
             {
                 continue;
             }
-            let cookie = Some(SocketCookie::synthetic(*key, *pid, timestamp));
+            let cookie = Some(SocketCookie::synthetic(*key, *pid, timestamp.unix_ms));
             let announced = sink.emit(BackendEvent::Opened {
                 key: *key,
                 pid: *pid,
@@ -330,7 +341,7 @@ impl KnownFlows {
                         cookie,
                         phase: Phase::Open,
                     },
-                    timestamp,
+                    timestamp.unix_ms,
                 );
             }
         }
@@ -340,14 +351,14 @@ impl KnownFlows {
                 Protocol::Udp => table.holds_udp(key),
             };
             if listed {
-                *last_seen = timestamp;
+                *last_seen = timestamp.unix_ms;
             }
             !listed
         });
     }
 
     /// Closes every flow, for when the backend stops.
-    pub(crate) fn close_all(&mut self, timestamp: u64, sink: &EventSink) {
+    pub(crate) fn close_all(&mut self, timestamp: Timestamp, sink: &EventSink) {
         self.close_where(timestamp, sink, |_, _, _| true);
     }
 
@@ -356,7 +367,7 @@ impl KnownFlows {
     /// whose close the queue has no room for is kept, for the next pass to close.
     fn close_where(
         &mut self,
-        timestamp: u64,
+        timestamp: Timestamp,
         sink: &EventSink,
         mut gone: impl FnMut(&FlowKey, &KnownFlow, &mut u64) -> bool,
     ) {
@@ -368,7 +379,7 @@ impl KnownFlows {
                 && !sink.emit(BackendEvent::Closed {
                     key: *key,
                     pid: 0,
-                    timestamp,
+                    at: timestamp.at,
                 })
         });
     }
@@ -377,6 +388,7 @@ impl KnownFlows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use netmetrics_core::test_support::moment;
     use netmetrics_core::{CookieSource, unspecified_address};
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -451,15 +463,23 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
-        let syn = flows.saw_packet(&segment(tcp, SYN, Some(flow_id(tcp))), START, &sink);
-        let syn_ack = flows.saw_packet(&inbound(segment(tcp, SYN | ACK, None)), START + 1, &sink);
+        let syn = flows.saw_packet(&segment(tcp, SYN, Some(flow_id(tcp))), moment(START), &sink);
+        let syn_ack = flows.saw_packet(
+            &inbound(segment(tcp, SYN | ACK, None)),
+            moment(START + 1),
+            &sink,
+        );
         assert_eq!((syn, syn_ack), (ByteDelta::default(), ByteDelta::default()));
         assert!(
             events.try_iter().next().is_none(),
             "nothing is announced yet"
         );
 
-        let ack = flows.saw_packet(&segment(tcp, ACK, Some(flow_id(tcp))), START + 2, &sink);
+        let ack = flows.saw_packet(
+            &segment(tcp, ACK, Some(flow_id(tcp))),
+            moment(START + 2),
+            &sink,
+        );
         assert_eq!(
             ack,
             ByteDelta {
@@ -482,14 +502,14 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 443);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&inbound(segment(tcp, SYN, None)), START, &sink);
+        flows.saw_packet(&inbound(segment(tcp, SYN, None)), moment(START), &sink);
         flows.saw_packet(
             &segment(tcp, SYN | ACK, Some(flow_id(tcp))),
-            START + 1,
+            moment(START + 1),
             &sink,
         );
         assert!(events.try_iter().next().is_none());
-        flows.saw_packet(&inbound(segment(tcp, ACK, None)), START + 2, &sink);
+        flows.saw_packet(&inbound(segment(tcp, ACK, None)), moment(START + 2), &sink);
         assert_eq!(opened(&events.try_iter().collect::<Vec<_>>()), [tcp]);
     }
 
@@ -508,9 +528,13 @@ mod tests {
             segment(unanswered, SYN, Some(flow_id(unanswered))),
             segment(unanswered, SYN, Some(flow_id(unanswered))),
         ] {
-            reported.saturating_add_assign(flows.saw_packet(&packet, START, &sink));
+            reported.saturating_add_assign(flows.saw_packet(&packet, moment(START), &sink));
         }
-        flows.close_missing(&SocketTable::default(), START + SOCKET_GONE_GRACE_MS, &sink);
+        flows.close_missing(
+            &SocketTable::default(),
+            moment(START + SOCKET_GONE_GRACE_MS),
+            &sink,
+        );
         assert_eq!(reported, ByteDelta::default());
         assert!(events.try_iter().next().is_none());
         assert!(flows.flows.is_empty(), "the attempts are forgotten");
@@ -523,12 +547,12 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&data(tcp, Some(flow_id(tcp))), START, &sink);
+        flows.saw_packet(&data(tcp, Some(flow_id(tcp))), moment(START), &sink);
         let _ = events.try_iter().count();
 
-        flows.saw_packet(&segment(tcp, FIN | ACK, None), START + 1, &sink);
-        flows.saw_packet(&segment(tcp, FIN | ACK, None), START + 2, &sink);
-        let after = flows.saw_packet(&inbound(data(tcp, None)), START + 3, &sink);
+        flows.saw_packet(&segment(tcp, FIN | ACK, None), moment(START + 1), &sink);
+        flows.saw_packet(&segment(tcp, FIN | ACK, None), moment(START + 2), &sink);
+        let after = flows.saw_packet(&inbound(data(tcp, None)), moment(START + 3), &sink);
         assert_eq!(
             after,
             ByteDelta {
@@ -543,7 +567,7 @@ mod tests {
 
         flows.close_missing(
             &SocketTable::default(),
-            START + 3 + SOCKET_GONE_GRACE_MS,
+            moment(START + 3 + SOCKET_GONE_GRACE_MS),
             &sink,
         );
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [tcp]);
@@ -555,8 +579,12 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&data(tcp, None), START, &sink);
-        flows.saw_packet(&inbound(segment(tcp, FIN | ACK, None)), START + 1, &sink);
+        flows.saw_packet(&data(tcp, None), moment(START), &sink);
+        flows.saw_packet(
+            &inbound(segment(tcp, FIN | ACK, None)),
+            moment(START + 1),
+            &sink,
+        );
         assert!(finishing(&events.try_iter().collect::<Vec<_>>()).is_empty());
     }
 
@@ -566,7 +594,7 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&segment(tcp, FIN | ACK, None), START, &sink);
+        flows.saw_packet(&segment(tcp, FIN | ACK, None), moment(START), &sink);
         let reported: Vec<_> = events.try_iter().collect();
         assert_eq!(opened(&reported), [tcp]);
         assert_eq!(finishing(&reported), [tcp]);
@@ -580,18 +608,18 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&data(tcp, Some(flow_id(tcp))), START, &sink);
+        flows.saw_packet(&data(tcp, Some(flow_id(tcp))), moment(START), &sink);
         let _ = events.try_iter().count();
 
-        flows.saw_packet(&segment(tcp, SYN | ACK, None), START + 1, &sink);
+        flows.saw_packet(&segment(tcp, SYN | ACK, None), moment(START + 1), &sink);
         assert!(events.try_iter().next().is_none());
 
-        flows.saw_packet(&segment(tcp, SYN, None), START + 1, &sink);
+        flows.saw_packet(&segment(tcp, SYN, None), moment(START + 1), &sink);
         let reported: Vec<_> = events.try_iter().collect();
         assert_eq!(closed(&reported), [tcp]);
         assert!(opened(&reported).is_empty());
 
-        flows.saw_packet(&segment(tcp, ACK, None), START + 2, &sink);
+        flows.saw_packet(&segment(tcp, ACK, None), moment(START + 2), &sink);
         assert_eq!(opened(&events.try_iter().collect::<Vec<_>>()), [tcp]);
     }
 
@@ -604,11 +632,15 @@ mod tests {
         let pending = key(Protocol::Tcp, 50_000);
         let ending = key(Protocol::Tcp, 50_001);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&segment(pending, SYN, None), START, &sink);
-        flows.saw_packet(&segment(ending, FIN | ACK, None), START, &sink);
+        flows.saw_packet(&segment(pending, SYN, None), moment(START), &sink);
+        flows.saw_packet(&segment(ending, FIN | ACK, None), moment(START), &sink);
         let _ = events.try_iter().count();
 
-        flows.apply_snapshot(&table(&[pending, ending], &[]), START + 1_000, &sink);
+        flows.apply_snapshot(
+            &table(&[pending, ending], &[]),
+            moment(START + 1_000),
+            &sink,
+        );
         let mut announced = opened(&events.try_iter().collect::<Vec<_>>());
         announced.sort();
         assert_eq!(announced, [pending, ending]);
@@ -629,9 +661,9 @@ mod tests {
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         fill(&sink);
-        let first = flows.saw_packet(&data(tcp, Some(flow_id(tcp))), START, &sink);
+        let first = flows.saw_packet(&data(tcp, Some(flow_id(tcp))), moment(START), &sink);
         let _ = events.try_iter().count();
-        let second = flows.saw_packet(&data(tcp, None), START + 1, &sink);
+        let second = flows.saw_packet(&data(tcp, None), moment(START + 1), &sink);
         assert_eq!(first, ByteDelta::default());
         assert_eq!(
             second,
@@ -651,19 +683,19 @@ mod tests {
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
         fill(&sink);
-        flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);
+        flows.apply_snapshot(&table(&[tcp], &[]), moment(START), &sink);
         let _ = events.try_iter().count();
-        flows.apply_snapshot(&table(&[tcp], &[]), START + 1, &sink);
+        flows.apply_snapshot(&table(&[tcp], &[]), moment(START + 1), &sink);
         assert_eq!(opened(&events.try_iter().collect::<Vec<_>>()), [tcp]);
-        flows.apply_snapshot(&table(&[tcp], &[]), START + 2, &sink);
+        flows.apply_snapshot(&table(&[tcp], &[]), moment(START + 2), &sink);
         assert!(events.try_iter().next().is_none(), "announced once");
 
         fill(&sink);
-        flows.apply_snapshot(&table(&[], &[]), START + 3, &sink);
+        flows.apply_snapshot(&table(&[], &[]), moment(START + 3), &sink);
         let _ = events.try_iter().count();
-        flows.apply_snapshot(&table(&[], &[]), START + 4, &sink);
+        flows.apply_snapshot(&table(&[], &[]), moment(START + 4), &sink);
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [tcp]);
-        flows.apply_snapshot(&table(&[], &[]), START + 5, &sink);
+        flows.apply_snapshot(&table(&[], &[]), moment(START + 5), &sink);
         assert!(events.try_iter().next().is_none(), "closed once");
     }
 
@@ -842,11 +874,11 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let udp = key(Protocol::Udp, 50_001);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&data(udp, None), START, &sink);
+        flows.saw_packet(&data(udp, None), moment(START), &sink);
         let _ = events.try_iter().count();
 
         let dual_stack = table_of(&[udp_bind(Ipv6Addr::UNSPECIFIED.into(), udp.local_port)]);
-        flows.close_missing(&dual_stack, START + SOCKET_GONE_GRACE_MS, &sink);
+        flows.close_missing(&dual_stack, moment(START + SOCKET_GONE_GRACE_MS), &sink);
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), []);
     }
 
@@ -860,13 +892,13 @@ mod tests {
             IpAddr::V6(_) => address,
         };
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&data(udp, None), START, &sink);
+        flows.saw_packet(&data(udp, None), moment(START), &sink);
         let as_mapped = FlowKey {
             local_addr: mapped(udp.local_addr),
             remote_addr: mapped(udp.remote_addr),
             ..udp
         };
-        flows.saw_packet(&data(as_mapped, None), START + 1, &sink);
+        flows.saw_packet(&data(as_mapped, None), moment(START + 1), &sink);
         assert_eq!(opened(&events.try_iter().collect::<Vec<_>>()), [udp]);
         assert_eq!(flows.flows.len(), 1);
     }
@@ -877,11 +909,11 @@ mod tests {
         let tcp = key(Protocol::Tcp, 50_000);
         let udp = key(Protocol::Udp, 50_001);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&data(tcp, Some(flow_id(tcp))), START, &sink);
-        flows.saw_packet(&data(udp, Some(flow_id(udp))), START, &sink);
+        flows.saw_packet(&data(tcp, Some(flow_id(tcp))), moment(START), &sink);
+        flows.saw_packet(&data(udp, Some(flow_id(udp))), moment(START), &sink);
         assert_eq!(opened(&events.try_iter().collect::<Vec<_>>()), [tcp, udp]);
 
-        flows.apply_snapshot(&table(&[tcp], &[udp]), START + 1_000, &sink);
+        flows.apply_snapshot(&table(&[tcp], &[udp]), moment(START + 1_000), &sink);
         assert!(
             events.try_iter().next().is_none(),
             "flows capture announced are neither announced again nor closed"
@@ -894,11 +926,11 @@ mod tests {
         let tcp = key(Protocol::Tcp, 50_000);
         let udp = key(Protocol::Udp, 50_001);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&data(tcp, Some(flow_id(tcp))), START, &sink);
-        flows.saw_packet(&data(udp, Some(flow_id(udp))), START, &sink);
+        flows.saw_packet(&data(tcp, Some(flow_id(tcp))), moment(START), &sink);
+        flows.saw_packet(&data(udp, Some(flow_id(udp))), moment(START), &sink);
         let _ = events.try_iter().count();
 
-        flows.apply_snapshot(&table(&[], &[]), START + 1_000, &sink);
+        flows.apply_snapshot(&table(&[], &[]), moment(START + 1_000), &sink);
         let mut expected = vec![tcp, udp];
         expected.sort();
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), expected);
@@ -911,16 +943,16 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let udp = key(Protocol::Udp, 50_001);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&data(udp, Some(flow_id(udp))), START, &sink);
+        flows.saw_packet(&data(udp, Some(flow_id(udp))), moment(START), &sink);
         let _ = events.try_iter().count();
 
         let back = START + 2 * FLOW_IDLE_MS;
-        flows.apply_snapshot(&table(&[], &[udp]), back, &sink);
+        flows.apply_snapshot(&table(&[], &[udp]), moment(back), &sink);
         let coverage = table(&[], &[udp]);
-        flows.close_missing(&coverage, back + 1_000, &sink);
+        flows.close_missing(&coverage, moment(back + 1_000), &sink);
         assert!(events.try_iter().next().is_none(), "the flow is still open");
 
-        flows.close_missing(&coverage, back + FLOW_IDLE_MS, &sink);
+        flows.close_missing(&coverage, moment(back + FLOW_IDLE_MS), &sink);
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [udp]);
     }
 
@@ -929,7 +961,7 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
-        flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);
+        flows.apply_snapshot(&table(&[tcp], &[]), moment(START), &sink);
         let announced: Vec<_> = events.try_iter().collect();
         assert!(matches!(
             announced.as_slice(),
@@ -942,7 +974,7 @@ mod tests {
             }]
         ));
 
-        flows.saw_packet(&data(tcp, Some(flow_id(tcp))), START + 1_000, &sink);
+        flows.saw_packet(&data(tcp, Some(flow_id(tcp))), moment(START + 1_000), &sink);
         assert!(events.try_iter().next().is_none());
     }
 
@@ -953,16 +985,20 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
-        flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);
+        flows.apply_snapshot(&table(&[tcp], &[]), moment(START), &sink);
         let _ = events.try_iter().count();
 
         let coverage = table(&[tcp], &[]);
-        flows.close_missing(&coverage, START + SOCKET_GONE_GRACE_MS, &sink);
+        flows.close_missing(&coverage, moment(START + SOCKET_GONE_GRACE_MS), &sink);
         assert!(events.try_iter().next().is_none(), "its socket is listed");
 
-        flows.close_missing(&SocketTable::default(), START + 1, &sink);
+        flows.close_missing(&SocketTable::default(), moment(START + 1), &sink);
         assert!(events.try_iter().next().is_none(), "within the grace");
-        flows.close_missing(&SocketTable::default(), START + SOCKET_GONE_GRACE_MS, &sink);
+        flows.close_missing(
+            &SocketTable::default(),
+            moment(START + SOCKET_GONE_GRACE_MS),
+            &sink,
+        );
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [tcp]);
     }
 
@@ -973,10 +1009,10 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
-        flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);
+        flows.apply_snapshot(&table(&[tcp], &[]), moment(START), &sink);
         let mut moved = table(&[], &[]);
         moved.connections.insert(tcp, PID + 1);
-        flows.apply_snapshot(&moved, START + 1_000, &sink);
+        flows.apply_snapshot(&moved, moment(START + 1_000), &sink);
         let cookies: Vec<_> = events
             .try_iter()
             .filter_map(|event| match event {
@@ -999,11 +1035,11 @@ mod tests {
         let after = key(Protocol::Tcp, 50_001);
         let mut flows = KnownFlows::new(8);
         let read_at = START + SOCKET_GONE_GRACE_MS;
-        flows.saw_packet(&data(before, None), START, &sink);
-        flows.saw_packet(&data(after, None), read_at + 1, &sink);
+        flows.saw_packet(&data(before, None), moment(START), &sink);
+        flows.saw_packet(&data(after, None), moment(read_at + 1), &sink);
         let _ = events.try_iter().count();
 
-        flows.close_missing(&SocketTable::default(), read_at, &sink);
+        flows.close_missing(&SocketTable::default(), moment(read_at), &sink);
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [before]);
     }
 
@@ -1016,25 +1052,25 @@ mod tests {
             [50_000, 50_001, 50_002, 50_003, 50_004].map(|port| key(Protocol::Tcp, port));
         let mut flows = KnownFlows::new(3);
         for flow in [third, first, second] {
-            flows.saw_packet(&data(flow, None), START, &sink);
+            flows.saw_packet(&data(flow, None), moment(START), &sink);
         }
         let _ = events.try_iter().count();
 
-        flows.saw_packet(&data(fourth, None), START + 1, &sink);
+        flows.saw_packet(&data(fourth, None), moment(START + 1), &sink);
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [first]);
 
-        flows.saw_packet(&data(second, None), START + 2, &sink);
-        flows.saw_packet(&segment(fifth, SYN, None), START + 3, &sink);
+        flows.saw_packet(&data(second, None), moment(START + 2), &sink);
+        flows.saw_packet(&segment(fifth, SYN, None), moment(START + 3), &sink);
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [third]);
 
-        flows.saw_packet(&data(first, None), START + 4, &sink);
+        flows.saw_packet(&data(first, None), moment(START + 4), &sink);
         assert_eq!(
             closed(&events.try_iter().collect::<Vec<_>>()),
             [fourth],
             "the flow in its handshake was seen later than the one evicted"
         );
-        flows.saw_packet(&data(second, None), START + 5, &sink);
-        flows.saw_packet(&data(third, None), START + 6, &sink);
+        flows.saw_packet(&data(second, None), moment(START + 5), &sink);
+        flows.saw_packet(&data(third, None), moment(START + 6), &sink);
         assert_eq!(
             closed(&events.try_iter().collect::<Vec<_>>()),
             [],
@@ -1050,11 +1086,11 @@ mod tests {
         let tcp = key(Protocol::Tcp, 50_000);
         let udp = key(Protocol::Udp, 50_001);
         let mut flows = KnownFlows::new(8);
-        flows.saw_packet(&data(tcp, None), START, &sink);
-        flows.saw_packet(&data(udp, None), START, &sink);
+        flows.saw_packet(&data(tcp, None), moment(START), &sink);
+        flows.saw_packet(&data(udp, None), moment(START), &sink);
         let _ = events.try_iter().count();
 
-        flows.expire_idle_udp(START + FLOW_IDLE_MS, &sink);
+        flows.expire_idle_udp(moment(START + FLOW_IDLE_MS), &sink);
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [udp]);
     }
 
@@ -1063,10 +1099,10 @@ mod tests {
         let (sink, events) = EventSink::channel(1_024);
         let tcp = key(Protocol::Tcp, 50_000);
         let mut flows = KnownFlows::new(8);
-        flows.apply_snapshot(&table(&[tcp], &[]), START, &sink);
+        flows.apply_snapshot(&table(&[tcp], &[]), moment(START), &sink);
         let _ = events.try_iter().count();
 
-        flows.close_all(START + 1, &sink);
+        flows.close_all(moment(START + 1), &sink);
         assert_eq!(closed(&events.try_iter().collect::<Vec<_>>()), [tcp]);
     }
 }

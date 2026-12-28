@@ -460,14 +460,6 @@ fn the_self_test_never_blocks_its_poll() {
     assert_eq!(test.poll(true), None, "a verdict is given once");
 }
 
-/// The time of an event logged at `unix_ms` on the system clock.
-fn logged(unix_ms: u64) -> EventTime {
-    EventTime {
-        filetime: crate::filetime::unix_filetime(Duration::from_millis(unix_ms)),
-        ..EventTime::ago(0)
-    }
-}
-
 fn unverified_feed() -> OwnerFeed {
     OwnerFeed::new(Arc::default(), Arc::default())
 }
@@ -492,19 +484,20 @@ fn the_feed_records_connection_owners_only_while_verified() {
     let scoped: SocketAddr = "[fe80::1%7]:50001".parse().unwrap();
     let connected = |local, remote| owner(SocketAction::Connected { local, remote }, PID, SEQUENCE);
     let v4 = connected(mapped, remote());
-    feed.feed(&v4, logged(1_000), &sink);
+    let logged = ago(1_000);
+    feed.feed(&v4, logged, &sink);
     assert_eq!(receiver.try_iter().count(), 0);
 
     feed.owners.start_reading();
-    feed.feed(&v4, logged(1_000), &sink);
+    feed.feed(&v4, logged, &sink);
     feed.feed(
         &connected(scoped, "[fe80::2%7]:443".parse().unwrap()),
-        logged(1_000),
+        logged,
         &sink,
     );
     feed.feed(
         &owner(SocketAction::UdpBound { local: local() }, PID, SEQUENCE),
-        logged(1_000),
+        logged,
         &sink,
     );
     let v4_key = FlowKey {
@@ -527,14 +520,14 @@ fn the_feed_records_connection_owners_only_while_verified() {
         key,
         pid: PID,
         start_key: SEQUENCE,
-        timestamp: 1_000,
+        at: logged.at,
     };
     let bound = BackendEvent::UdpBound {
         local_addr: local().ip(),
         local_port: local().port(),
         pid: PID,
         start_key: SEQUENCE,
-        timestamp: 1_000,
+        at: logged.at,
     };
     assert_eq!(
         receiver.try_iter().collect::<Vec<_>>(),
@@ -545,7 +538,7 @@ fn the_feed_records_connection_owners_only_while_verified() {
         let recorded = owners.find(&key, Instant::now()).expect("recorded");
         assert_eq!(
             (recorded.pid, recorded.start_key, recorded.logged_at),
-            (PID, SEQUENCE, 1_000)
+            (PID, SEQUENCE, logged.at)
         );
     }
 }
@@ -569,8 +562,8 @@ fn a_record_the_cache_drops_keys_no_flow() {
             start_key,
         )
     };
-    feed.feed(&connected(PID, SEQUENCE + 1), logged(2_000), &sink);
-    feed.feed(&connected(PID, SEQUENCE), logged(1_000), &sink);
+    feed.feed(&connected(PID, SEQUENCE + 1), ago(1_000), &sink);
+    feed.feed(&connected(PID, SEQUENCE), ago(2_000), &sink);
     let keys: Vec<u64> = receiver
         .try_iter()
         .filter_map(|event| match event {
@@ -780,7 +773,7 @@ fn a_dropped_word_about_start_keys_is_sent_again() {
             Ok(Running)
         });
     let filler = || BackendEvent::ProcessEventsReached {
-        timestamp: 0,
+        at: start,
         lost_since: None,
     };
     let told = || {
@@ -995,7 +988,7 @@ fn a_closed_udp_socket_is_told_with_its_process() {
             local_port: bound.port(),
             pid: PID,
             start_key: SEQUENCE,
-            closed_at: closed_at.unix_ms(),
+            closed_at: closed_at.at,
         })],
         "told once"
     );
@@ -1005,8 +998,7 @@ fn a_closed_udp_socket_is_told_with_its_process() {
 /// The system clock was set after the session started, forward or back, by a little or by
 /// hours, so every event the session logs is stamped that far off. A socket bound, used and
 /// closed within milliseconds is still its process's at each query it made, and nobody's
-/// before its bind or after its close, and the collector is told its times on the system
-/// clock as it reads now.
+/// before its bind or after its close, and the collector is told when it did each.
 #[test]
 fn a_short_lived_socket_keeps_its_owner_however_the_system_clock_was_set() {
     const HOUR: i64 = 60 * 60 * 1_000;
@@ -1033,14 +1025,14 @@ fn a_short_lived_socket_keeps_its_owner_however_the_system_clock_was_set() {
             [None, Some((PID, SEQUENCE)), None],
             "set by {set_by_ms} ms"
         );
-        let on_the_system_clock = |told: u64, ms| {
-            let expected = netmetrics_core::unix_now_ms() - ms;
-            assert!(told.abs_diff(expected) < 500, "set by {set_by_ms} ms");
+        let placed = |told: Instant, ms| {
+            let error = netmetrics_core::time_between(told, ago(ms).at);
+            assert!(error < Duration::from_millis(500), "set by {set_by_ms} ms");
         };
         for event in receiver.try_iter() {
             match event {
-                BackendEvent::UdpBound { timestamp, .. } => on_the_system_clock(timestamp, 1_020),
-                BackendEvent::UdpClosed(closed) => on_the_system_clock(closed.closed_at, 1_000),
+                BackendEvent::UdpBound { at, .. } => placed(at, 1_020),
+                BackendEvent::UdpClosed(closed) => placed(closed.closed_at, 1_000),
                 _ => {}
             }
         }
@@ -1354,7 +1346,7 @@ fn quiet_socket_poll_cost() {
     let (sink, _events) = EventSink::channel(65536);
     let poll = |poller: &mut crate::owner_module::CookiePoller, tcp, udp| {
         poller
-            .poll(&sink, netmetrics_core::unix_now_ms(), tcp, udp)
+            .poll(&sink, netmetrics_core::Timestamp::now(), tcp, udp)
             .unwrap();
     };
     for _ in 0..3 {
