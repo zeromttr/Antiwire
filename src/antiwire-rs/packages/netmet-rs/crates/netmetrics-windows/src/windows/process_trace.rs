@@ -2,7 +2,8 @@
 //! image query can lose a race with process exit, spelled as Win32 paths, and
 //! process stops with the creation time that says which process with a reused
 //! PID ended.
-use super::flush::{FlushedTrace, PROCESS_EVENTS};
+use super::flush::{FLUSH_DELAY, FlushedTrace, PROCESS_EVENTS, SessionFlusher, flush_session};
+use super::marker::PROCESS_MARKERS;
 use super::orphan_sweep::start_sweeping_orphans;
 use super::session::{SIDE_TRACE_BUFFER_MB, capture_state, report_decode_error_once, start_trace};
 use super::session_clock::{EventTime, SessionClock};
@@ -16,7 +17,7 @@ use ferrisetw::schema_locator::SchemaLocator;
 use ferrisetw::trace::UserTrace;
 use netmetrics_core::{DegradeReason, ProcessIdentity, ProcessInfo, Timestamp};
 use netmetrics_sys::{BackendError, BackendEvent, EventSink};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::GUID;
 
@@ -32,25 +33,49 @@ const PROCESS_STOP: u16 = 2;
 /// the fields of a start (AT0's E13: every running process, protected ones included).
 const PROCESS_RUNDOWN: u16 = 15;
 
-/// Starts the process-image trace, flushed when the collector holds a flow for its
-/// process's start, and asks it for the processes already running, which it names as it
-/// names starts. When no more sessions can enable the provider, it stops the sessions
-/// dead collectors left behind and tries once more. A rundown that cannot be asked for is
-/// reported as the source `windows-process-rundown` unavailable: the processes that
-/// started before the session are then named only as far as later events name them.
+/// Starts the process-image trace, which says how far it has come when the collector holds a
+/// flow for its process's start ([`flusher`]), and asks it for the processes already running,
+/// which it names as it names starts. When no more sessions can enable the provider, it stops
+/// the sessions dead collectors left behind and tries once more. A rundown that cannot be
+/// asked for is reported as the source `windows-process-rundown` unavailable: the processes
+/// that started before the session are then named only as far as later events name them.
 pub(super) fn start(name: &str, sink: &EventSink) -> Result<FlushedTrace, BackendError> {
     // Read before the session starts, so its rundown finds the volumes mounted now.
     let paths = DevicePaths::start();
     let trace = start_sweeping_orphans("process image ETW", || {
         start_trace(
-            |clock| UserTrace::new().enable(provider(sink, clock, paths.clone())),
+            |clock| {
+                let progress = Progress::new(sink);
+                UserTrace::new()
+                    .enable(provider(&progress, clock, paths.clone()))
+                    .enable(markers(progress, clock))
+            },
             name,
             SIDE_TRACE_BUFFER_MB,
             "netmetrics-etw-process-image",
         )
     })?;
+    // The rundown is logged before the first marker is, so no marker says progress while a
+    // running process has yet to be named.
     request_rundown(name, sink);
-    Ok(FlushedTrace::new(trace, name, &PROCESS_EVENTS))
+    Ok(FlushedTrace::with_flusher(trace, flusher(name)))
+}
+
+/// Has the session named `name` say how far it has come whenever it is asked to flush: a
+/// marker is written into it and then delivered, behind every start logged before. The
+/// session's own events say so too, but there are none while no process starts or stops,
+/// and the collector, which cannot tell that from a start still to come, would hold what it
+/// asked about for as long as it holds anything.
+fn flusher(name: &str) -> Option<SessionFlusher> {
+    let session = name.to_owned();
+    let markers = PROCESS_MARKERS.writer();
+    SessionFlusher::register(&PROCESS_EVENTS, FLUSH_DELAY, move || {
+        // The marker's own time says how far the session has come, so it carries nothing.
+        let marked = markers
+            .as_ref()
+            .is_some_and(|markers| markers.write(GUID::zeroed()));
+        flush_session(&session) && marked
+    })
 }
 
 /// Asks the process session named `name` for its rundown of the running processes, and
@@ -111,13 +136,12 @@ impl Resync {
     }
 }
 
-/// The process provider, with a callback that decodes its events into `sink`, timed by
-/// `clock`, spelling images with `paths`.
-fn provider(sink: &EventSink, clock: &Arc<SessionClock>, paths: DevicePaths) -> Provider {
-    let sink = sink.clone();
+/// The process provider, with a callback that decodes its events and sends them with
+/// `progress`, timed by `clock`, spelling images with `paths`.
+fn provider(progress: &Progress, clock: &Arc<SessionClock>, paths: DevicePaths) -> Provider {
+    let progress = progress.clone();
     let clock = Arc::clone(clock);
     let mut reported = false;
-    let mut lost_since = None;
     Provider::by_guid(PROCESS_GUID)
         .any(PROCESS_KEYWORD)
         .level(PROCESS_LEVEL)
@@ -130,19 +154,58 @@ fn provider(sink: &EventSink, clock: &Arc<SessionClock>, paths: DevicePaths) -> 
             let time = clock.event_time(record.raw_timestamp());
             let decoded = decode(record, locator, time, &paths).map_err(|unseen| {
                 if unseen.is_decode_error() {
-                    report_decode_error_once(&sink, &mut reported, "windows-process-image", || {
-                        format!("event {} version {}", record.event_id(), record.version())
-                    });
+                    report_decode_error_once(
+                        &progress.sink,
+                        &mut reported,
+                        "windows-process-image",
+                        || format!("event {} version {}", record.event_id(), record.version()),
+                    );
                 }
                 may_be_a_start(record.event_id())
             });
             if record.event_id() == PROCESS_RUNDOWN {
-                send_rundown(decoded, |event| sink.emit(event));
+                send_rundown(decoded, |event| progress.sink.emit(event));
             } else {
-                forward(decoded, time.at, &mut lost_since, |event| sink.emit(event));
+                progress.forward(decoded, time.at);
             }
         })
         .build()
+}
+
+/// The provider of the session's markers, each of which says with `progress` that the session
+/// has come as far as when it was logged, by `clock`.
+fn markers(progress: Progress, clock: &Arc<SessionClock>) -> Provider {
+    let clock = Arc::clone(clock);
+    PROCESS_MARKERS.provider(move |marker| {
+        progress.forward(Ok(None), clock.event_time(marker.raw_timestamp()).at);
+    })
+}
+
+/// Sends what the session delivers to the collector, and how far it has come. Its events and
+/// its markers share one, since whichever comes after a lost start is the one to say so.
+#[derive(Clone, Debug)]
+struct Progress {
+    sink: EventSink,
+    /// See [`forward`]. Both callbacks run on the session's one thread.
+    lost_since: Arc<Mutex<Option<Instant>>>,
+}
+
+impl Progress {
+    fn new(sink: &EventSink) -> Self {
+        Self {
+            sink: sink.clone(),
+            lost_since: Arc::default(),
+        }
+    }
+
+    /// [`forward`]s what an event or a marker logged at `at` decoded to.
+    fn forward(&self, decoded: Result<Option<BackendEvent>, bool>, at: Instant) {
+        let mut lost_since = self
+            .lost_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        forward(decoded, at, &mut lost_since, |event| self.sink.emit(event));
+    }
 }
 
 /// Sends a decoded event with `emit`, then says the session has delivered what it logged
@@ -180,8 +243,8 @@ fn forward(
 /// Sends a decoded rundown event with `emit`, and nothing after it. It says no progress:
 /// it is logged when the rundown was asked for, but carries a start from long before, so
 /// progress up to it would vouch for the flows of processes whose own rundown event is
-/// still behind it in the burst. The next start or stop, logged after the burst, says the
-/// progress for all of it. And one that could not be sent is not a lost start: it names a
+/// still behind it in the burst. The next start, stop or marker, logged after the burst, says
+/// the progress for all of it. And one that could not be sent is not a lost start: it names a
 /// process that started before the session, whose start no later event brings, so the
 /// hold has nothing to wait for.
 fn send_rundown(
@@ -450,6 +513,24 @@ mod tests {
         );
     }
 
+    /// The session's markers say what its events lost: a start the queue had no room for is
+    /// told by the marker after it, when that is the next thing the session delivers, and
+    /// the marker after that says nothing was lost.
+    #[test]
+    fn a_marker_says_what_the_events_before_it_lost() {
+        let (sink, receiver) = EventSink::channel(1);
+        let events = Progress::new(&sink);
+        let markers = events.clone();
+        markers.forward(Ok(None), moment(1_400).at);
+        // The marker's word fills the queue, so neither the start nor the word after it fits.
+        events.forward(Ok(Some(started_at(1_000))), moment(1_500).at);
+        assert_eq!(receiver.try_recv(), Ok(reached(1_400, None)));
+        markers.forward(Ok(None), moment(1_600).at);
+        assert_eq!(receiver.try_recv(), Ok(reached(1_600, Some(1_500))));
+        markers.forward(Ok(None), moment(1_700).at);
+        assert_eq!(receiver.try_recv(), Ok(reached(1_700, None)));
+    }
+
     /// A stop the queue had no room for, or one that did not decode, hides no start, and
     /// the progress after it says nothing was lost.
     #[test]
@@ -585,6 +666,152 @@ mod tests {
         assert_eq!(identity.start_ts, created);
         assert_ne!(identity.start_key, 0, "Kernel-Process numbers the process");
         assert_ne!(identity.executable, "");
+    }
+
+    /// Asks the process sessions to flush, and returns the events `receiver` gets until the
+    /// one it listens to says it has come as far as when it was asked, and how long that
+    /// took.
+    fn events_until_reached(
+        receiver: &std::sync::mpsc::Receiver<BackendEvent>,
+    ) -> (Vec<BackendEvent>, Duration) {
+        let asked = Instant::now();
+        super::super::flush::request_process_event_flush();
+        let mut events = Vec::new();
+        loop {
+            let event = receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the session says how far it has come");
+            if let BackendEvent::ProcessEventsReached { at, lost_since } = event {
+                assert_eq!(lost_since, None, "the session lost a start");
+                if at >= asked {
+                    return (events, asked.elapsed());
+                }
+            }
+            events.push(event);
+        }
+    }
+
+    /// The collector learns that no start is on its way well before it would give up on one,
+    /// though no process starts or stops: each time it asks, a marker says so. The first says
+    /// it only after the rundown, so every process already running is named by then.
+    #[test]
+    #[ignore = "requires Administrator; starts its own process-image ETW session"]
+    fn a_session_with_nothing_to_deliver_says_so_when_asked() {
+        const ASKED: u32 = 40;
+
+        let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
+        let (sink, receiver) = EventSink::channel(65_536);
+        let before = Timestamp::now().unix_ms;
+        let began = Instant::now();
+        let trace = start(names.process(), &sink).expect("process trace");
+        println!("started, the rundown logged, in {:?}", began.elapsed());
+
+        let already_running = |event: &BackendEvent| match event {
+            BackendEvent::ProcessStarted { process, .. } => process.identity.start_ts < before,
+            BackendEvent::Degraded(reason) => panic!("{reason:?}"),
+            _ => false,
+        };
+        let (events, took) = events_until_reached(&receiver);
+        let running = events.iter().filter(|event| already_running(event)).count();
+        println!("{running} running processes named, and the first answer after {took:?}");
+        assert!(running > 10, "the rundown names the running processes");
+
+        let mut waits = Vec::new();
+        let mut by_a_marker_alone = 0;
+        for _ in 0..ASKED {
+            let (events, took) = events_until_reached(&receiver);
+            assert!(
+                !events.iter().any(already_running),
+                "named after the marker"
+            );
+            by_a_marker_alone += u32::from(events.is_empty());
+            waits.push(took);
+            // Not a multiple of the session's flush timer, which would answer by itself.
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        trace.trace.stop().expect("stop own trace");
+        waits.sort_unstable();
+        println!(
+            "{ASKED} answers, {by_a_marker_alone} with nothing else to deliver: median {:?}, slowest {:?}",
+            waits[waits.len() / 2],
+            waits[waits.len() - 1],
+        );
+        assert!(
+            by_a_marker_alone > 0,
+            "processes started or stopped throughout"
+        );
+        assert!(
+            waits[waits.len() - 1] < super::super::OWNER_HOLD,
+            "{waits:?}"
+        );
+    }
+
+    /// The session's word that it has come so far is true of every start: none is delivered
+    /// after a marker logged later than it, whichever processors the two were logged on, but
+    /// for two logged at once.
+    #[test]
+    #[ignore = "requires Administrator; starts its own process-image ETW session"]
+    fn no_start_is_delivered_after_a_marker_logged_later() {
+        const THREADS: usize = 4;
+        const STARTS: usize = 25;
+        /// No child opens a socket this soon after its start is logged, so a start this late
+        /// misleads no hold (see `etw_trace_properties`).
+        const AT_ONCE: Duration = Duration::from_millis(1);
+
+        let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
+        let (sink, receiver) = EventSink::channel(65_536);
+        let trace = start(names.process(), &sink).expect("process trace");
+        let (_, _) = events_until_reached(&receiver);
+        // More markers than the collector asks for, each close to the starts around it.
+        let markers = PROCESS_MARKERS.writer().expect("ETW registration");
+        let children: Vec<u32> = std::thread::scope(|scope| {
+            let spawners: Vec<_> = (0..THREADS)
+                .map(|_| {
+                    scope.spawn(|| -> Vec<u32> {
+                        (0..STARTS).map(|_| run_child_to_exit().0).collect()
+                    })
+                })
+                .collect();
+            while !spawners
+                .iter()
+                .all(std::thread::ScopedJoinHandle::is_finished)
+            {
+                assert!(markers.write(GUID::zeroed()));
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            spawners
+                .into_iter()
+                .flat_map(|spawner| spawner.join().expect("children"))
+                .collect()
+        });
+        let (events, _) = events_until_reached(&receiver);
+        trace.trace.stop().expect("stop own trace");
+
+        let mut reached = None;
+        let (mut starts, mut words, mut late) = (0, 0, Vec::new());
+        for event in events {
+            match event {
+                BackendEvent::ProcessEventsReached { at, .. } => {
+                    words += 1;
+                    reached = reached.max(Some(at));
+                }
+                BackendEvent::ProcessStarted { process, seen } => {
+                    starts += usize::from(children.contains(&process.pid));
+                    late.extend(
+                        reached
+                            .filter(|reached| *reached > seen.at)
+                            .map(|reached| reached.saturating_duration_since(seen.at)),
+                    );
+                }
+                _ => {}
+            }
+        }
+        println!("{starts} starts among {words} words of progress, swapped by {late:?}");
+        assert!(
+            starts >= THREADS * STARTS,
+            "{starts} of the children's starts"
+        );
+        assert!(late.iter().all(|late| *late < AT_ONCE), "{late:?}");
     }
 
     /// The events of real sessions are placed where both clocks have them: a start between

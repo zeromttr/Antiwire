@@ -15,8 +15,12 @@
 //! named for that start whatever the time says. While the table knows no key of the
 //! flow's PID (a process that started before the collector, when the rundown that names
 //! those was refused or lost), the key matches against nothing and the flow waits for the
-//! progress like one without a key. Those flows, on a quiet host where no process event
-//! comes after most of them, run their hold's full limit and end `Expired`.
+//! progress like one without a key.
+//!
+//! The process session says how far it has come when it is asked, which each hold does,
+//! whether or not a process started or stopped meanwhile. So the limit ends the wait only
+//! for what the progress cannot settle: something near an event that session lost, or a flow
+//! whose own start, or whose key, never comes.
 //!
 //! A flow whose events named no process, or the kernel, which sends for others, is held for
 //! its key too, under PID 0, while keys are given: only the source of keys may still say

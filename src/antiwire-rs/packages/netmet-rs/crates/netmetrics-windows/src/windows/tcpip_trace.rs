@@ -14,7 +14,7 @@
 //! the process session nothing. It shares a buffer across CPUs so a progress
 //! marker follows the events already logged. Keep claims in event-time order.
 
-mod marker;
+mod progress;
 
 use super::flush::{FlushedTrace, TCPIP_EVENTS};
 use super::orphan_sweep::start_sweeping_orphans;
@@ -617,13 +617,13 @@ impl OwnerFeed {
 /// `readers`. When no more sessions can enable the provider, it stops the sessions dead
 /// collectors left behind and tries once more.
 fn start(name: &str, sink: &EventSink, readers: &Readers) -> Result<FlushedTrace, BackendError> {
-    let (progress, markers) = marker::channel();
+    let (reader, markers) = progress::channel();
     let trace = start_sweeping_orphans("TCPIP ETW", || {
         start_trace(
             |clock| {
                 UserTrace::new()
                     .enable(provider(sink, clock, readers))
-                    .enable(progress.provider())
+                    .enable(reader.provider())
             },
             name,
             SIDE_TRACE_BUFFER_MB,

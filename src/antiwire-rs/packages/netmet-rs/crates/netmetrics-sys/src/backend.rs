@@ -190,12 +190,14 @@ pub enum BackendEvent {
         identity: Option<ProcessIdentity>,
     },
     /// The source of a backend's process events has delivered what it logged up to
-    /// `at`, as far as it can tell: it sends this after each of its own events.
+    /// `at`, as far as it can tell: it sends this after each of its own events, and, when it
+    /// is asked to flush, after a marker of its own, so that it answers though no process
+    /// started or stopped.
     /// Only a backend whose process events come apart from its flows sends it (the Windows
     /// process-image session), and only that source: a process event that comes with the
     /// flows says nothing about how far the other source has come.
     ProcessEventsReached {
-        /// When the latest event it delivered was logged.
+        /// When the latest event or marker it delivered was logged.
         at: Instant,
         /// The time of the earliest event the source lost since it last sent this that
         /// may have been a process start, because the queue had no room for it, it could

@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, ERROR_NO_SYSTEM_RESOURCES,
-    ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, WIN32_ERROR,
+    ERROR_PRIVILEGE_NOT_HELD, ERROR_SUCCESS, ERROR_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::System::Diagnostics::Etw::{
     CONTROLTRACE_HANDLE, ControlTraceW, EVENT_CONTROL_CODE_CAPTURE_STATE, EVENT_TRACE_CONTROL,
@@ -301,7 +301,7 @@ pub(super) const KERNEL_TRACE_BUFFER_MB: u32 = 32;
 /// than the kernel network session, which logs every send and receive.
 pub(super) const SIDE_TRACE_BUFFER_MB: u32 = KERNEL_TRACE_BUFFER_MB / 4;
 
-/// All sessions use a shared buffer. Process starts and TCPIP markers must
+/// All sessions use a shared buffer. Process starts and both kinds of markers must
 /// reach the consumer in logging order across processors. With a buffer
 /// for each CPU, a session delivers each buffer as it fills or is flushed, so the start of
 /// a process logged on one CPU can come after a later event logged on another, and the
@@ -518,12 +518,21 @@ pub(super) fn control_session(name: &str, control: EVENT_TRACE_CONTROL) -> u32 {
         .unwrap_or(0)
 }
 
+/// How long [`capture_state`] waits for the provider to have logged its state, in
+/// milliseconds: far longer than Kernel-Process takes to name a few hundred processes, and
+/// short enough not to hold up the backend's loop for long.
+const CAPTURE_WAIT_MS: u32 = 1_000;
+
 /// Asks `provider`, enabled in the session named `name`, to log its state now, at `level`
 /// and for `keyword`: `EVENT_CONTROL_CODE_CAPTURE_STATE`, which "requests that the
 /// provider log its state information"
 /// (<https://learn.microsoft.com/windows/win32/api/evntrace/nf-evntrace-enabletraceex2>),
-/// such as Kernel-Process's rundown of the running processes. The session's handle, which
-/// ferrisetw keeps private, comes from a query: `Wnode.HistoricalContext` holds it "on
+/// such as Kernel-Process's rundown of the running processes, and waits up to
+/// [`CAPTURE_WAIT_MS`] until it has: with a timeout, the same page says, the call waits "for the
+/// configuration to complete, including waiting for all provider callbacks to complete", and
+/// with none it returns at once. So what is written into the session after this returns
+/// follows that state. A provider that takes longer still logs it. The session's handle,
+/// which ferrisetw keeps private, comes from a query: `Wnode.HistoricalContext` holds it "on
 /// output" (<https://learn.microsoft.com/windows/win32/etw/wnode-header>).
 ///
 /// # Errors
@@ -556,11 +565,11 @@ pub(super) fn capture_state(
             level,
             keyword,
             0,
-            0,
+            CAPTURE_WAIT_MS,
             None,
         )
     };
-    if status == ERROR_SUCCESS {
+    if status == ERROR_SUCCESS || status == ERROR_TIMEOUT {
         Ok(())
     } else {
         Err(status.0)
