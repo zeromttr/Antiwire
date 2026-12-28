@@ -8,7 +8,8 @@
 
 #![cfg(target_os = "macos")]
 
-use netmetrics::{Collector, DegradeReason, FlowEvent, Protocol, endpoint_owner};
+use netmetrics::{Collector, DegradeReason, FlowEvent, Protocol};
+use netmetrics_core::endpoint_owner::endpoint_owners_available;
 use netmetrics_core::test_support::owner_told;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
@@ -71,7 +72,7 @@ fn a_capture_that_cannot_start_falls_back_and_still_lists_connections() {
     };
     common::wait_until(WAIT, listed);
     let listed = listed();
-    let owners_available = endpoint_owner::available();
+    let owners_available = endpoint_owners_available();
     let restarts = collector.backend_restarts();
     collector.stop().expect("stop");
 

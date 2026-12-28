@@ -1,10 +1,7 @@
 //! All backends feed the same history and the same public lookup API.
 
-use netmetrics::{
-    LocalEndpoint, Protocol,
-    endpoint_owner::{self, EndpointOwner},
-};
-use netmetrics_core::FlowKey;
+use netmetrics::{ClientSocket, FlowKey, Ownership, Protocol, TableUse};
+use netmetrics_core::endpoint_owner::endpoint_owners_available;
 use netmetrics_sys::endpoint_owner::EndpointOwnerSource;
 use std::time::{Duration, Instant};
 
@@ -13,9 +10,9 @@ mod common;
 
 #[test]
 fn native_history_survives_socket_closure_and_port_reuse_through_the_public_api() {
-    assert!(!endpoint_owner::available());
+    assert!(!endpoint_owners_available());
     let source = EndpointOwnerSource::default();
-    assert!(endpoint_owner::available());
+    assert!(endpoint_owners_available());
     let key = FlowKey {
         protocol: Protocol::Udp,
         local_addr: "127.0.0.1".parse().unwrap(),
@@ -32,24 +29,19 @@ fn native_history_survives_socket_closure_and_port_reuse_through_the_public_api(
     source.record(key, 111, None, old);
     source.record(key, 222, None, reused);
     source.drained();
-    let endpoint = LocalEndpoint {
-        address: key.local_addr,
-        port: key.local_port,
-    };
-    assert_eq!(
-        endpoint_owner::owner_at(Protocol::Udp, endpoint, query, Duration::from_secs(1)),
-        EndpointOwner::Resolved(111)
-    );
-    assert_eq!(
-        endpoint_owner::owner_at(Protocol::Udp, endpoint, now, Duration::from_secs(1)),
-        EndpointOwner::Resolved(222)
-    );
+    for (asked_at, owner) in [(query, 111), (now, 222)] {
+        let client = ClientSocket::new(
+            Protocol::Udp,
+            (key.local_addr, key.local_port).into(),
+            asked_at,
+            asked_at + Duration::from_secs(5),
+        );
+        let (lookup, read) = client.owner(TableUse::Everywhere);
+        assert!(read.is_none(), "the record answers, not the tables");
+        assert_eq!(lookup.finish(), Ownership::Resolved(owner));
+    }
     drop(source);
-    assert!(!endpoint_owner::available());
-    assert_eq!(
-        endpoint_owner::owner_at(Protocol::Udp, endpoint, query, Duration::ZERO),
-        EndpointOwner::Unavailable
-    );
+    assert!(!endpoint_owners_available());
 }
 
 /// Both Unix backends must retain the sender after a short-lived socket closes.
@@ -58,6 +50,8 @@ fn native_history_survives_socket_closure_and_port_reuse_through_the_public_api(
 #[ignore = "requires root with working eBPF on Linux or NETMETRICS_PKTAP_INTERFACE on macOS"]
 fn elevated_native_source_retains_a_closed_udp_sender() {
     use netmetrics::{Collector, FlowEvent};
+    use netmetrics_core::endpoint_owner::endpoint_owner_at;
+    use netmetrics_core::{EndpointOwner, LocalEndpoint};
     use std::net::UdpSocket;
     // The collector's own events are the only account of why a lookup failed: a source
     // that did not start says so in a degradation, and the flows show what it saw.
@@ -72,9 +66,9 @@ fn elevated_native_source_retains_a_closed_udp_sender() {
             .cloned()
             .collect::<Vec<_>>()
     };
-    common::wait_until(Duration::from_secs(5), endpoint_owner::available);
+    common::wait_until(Duration::from_secs(5), endpoint_owners_available);
     assert!(
-        endpoint_owner::available(),
+        endpoint_owners_available(),
         "native ownership source did not start: {:#?}",
         degraded()
     );
@@ -89,7 +83,7 @@ fn elevated_native_source_retains_a_closed_udp_sender() {
     let (_, sender) = server.recv_from(&mut [0; 32]).unwrap();
     let received_at = Instant::now();
     drop(client);
-    let owner = endpoint_owner::owner_at(
+    let owner = endpoint_owner_at(
         Protocol::Udp,
         LocalEndpoint {
             address: sender.ip(),

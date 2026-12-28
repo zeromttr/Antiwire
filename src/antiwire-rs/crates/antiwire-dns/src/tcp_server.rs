@@ -155,16 +155,12 @@ async fn serve_connection<F, M, R, A>(
     M: Fn(R) -> A,
     A: Future<Output = Reply> + Send + 'static,
 {
-    // Only Windows records both addresses of the opening connect. Each
-    // accepted stream has its own cache, shared with outstanding misses.
-    let tcp = if cfg!(windows) {
-        stream
-            .local_addr()
-            .ok()
-            .map(|server| Arc::new(netmetrics::endpoint_owner::TcpConnection::new(src, server)))
-    } else {
-        None
-    };
+    // Remembers who opened the connection, for its later queries and its
+    // outstanding misses.
+    let tcp = stream
+        .local_addr()
+        .ok()
+        .map(|server| Arc::new(netmetrics::TcpConnection::new(src, server)));
     let (read, write) = stream.into_split();
     let mut frames = FramedRead::new(read, dns_framing());
     let mut sink = FramedWrite::new(write, dns_framing());

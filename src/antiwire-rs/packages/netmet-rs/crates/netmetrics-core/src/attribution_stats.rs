@@ -118,6 +118,34 @@ pub struct AttributionStats {
     pub owner_timeouts: u64,
     /// Client lookups served by a confirmed TCP connection owner.
     pub tcp_owner_cache_hits: u64,
+    /// Finished lookups of a request's sender (`ClientSocket`) that the record of native events
+    /// named. With the next four they sum to the lookups that asked it.
+    pub client_recorded: u64,
+    /// Those for which the record's reader had caught up and had seen no such socket.
+    pub client_not_found: u64,
+    /// Those for which the record had an event whose owner could not be trusted.
+    pub client_untrusted: u64,
+    /// Those whose reader had not caught up with the request in time.
+    pub client_behind: u64,
+    /// Those made while no reader ran.
+    pub client_unavailable: u64,
+    /// Of the lookups the record did not name, those of a client on this host by its address.
+    pub client_loopback_misses: u64,
+    /// Of the lookups the record did not name, those the socket tables then named.
+    pub client_table_resolved: u64,
+    /// Of the lookups the record did not name, those the socket tables did not name either.
+    pub client_table_unresolved: u64,
+    /// Of the lookups the record did not name, those finished too late to read the tables for.
+    pub client_table_skipped: u64,
+    /// Of the lookups the record did not name, those whose address another socket was bound to
+    /// since, by the record, so that the tables were not read.
+    pub client_table_rebound: u64,
+    /// Owners the record named before its reader had caught up, and again once it had.
+    pub client_provisional_confirmed: u64,
+    /// Owners the record named before its reader had caught up, but not once it had.
+    pub client_provisional_overturned: u64,
+    /// Reads of the socket tables made to answer lookups.
+    pub socket_table_scans: u64,
     /// Flushes of the TCPIP session asked for because a UDP datagram's socket had no bind
     /// recorded, at most one for each port every few seconds (Windows only).
     pub udp_bind_flushes: u64,
@@ -215,6 +243,32 @@ pub struct AttributionCounters {
     pub owner_timeouts: AtomicU64,
     /// See [`AttributionStats::tcp_owner_cache_hits`].
     pub tcp_owner_cache_hits: AtomicU64,
+    /// See [`AttributionStats::client_recorded`].
+    pub client_recorded: AtomicU64,
+    /// See [`AttributionStats::client_not_found`].
+    pub client_not_found: AtomicU64,
+    /// See [`AttributionStats::client_untrusted`].
+    pub client_untrusted: AtomicU64,
+    /// See [`AttributionStats::client_behind`].
+    pub client_behind: AtomicU64,
+    /// See [`AttributionStats::client_unavailable`].
+    pub client_unavailable: AtomicU64,
+    /// See [`AttributionStats::client_loopback_misses`].
+    pub client_loopback_misses: AtomicU64,
+    /// See [`AttributionStats::client_table_resolved`].
+    pub client_table_resolved: AtomicU64,
+    /// See [`AttributionStats::client_table_unresolved`].
+    pub client_table_unresolved: AtomicU64,
+    /// See [`AttributionStats::client_table_skipped`].
+    pub client_table_skipped: AtomicU64,
+    /// See [`AttributionStats::client_table_rebound`].
+    pub client_table_rebound: AtomicU64,
+    /// See [`AttributionStats::client_provisional_confirmed`].
+    pub client_provisional_confirmed: AtomicU64,
+    /// See [`AttributionStats::client_provisional_overturned`].
+    pub client_provisional_overturned: AtomicU64,
+    /// See [`AttributionStats::socket_table_scans`].
+    pub socket_table_scans: AtomicU64,
     /// See [`AttributionStats::udp_bind_flushes`].
     pub udp_bind_flushes: AtomicU64,
     /// See [`AttributionStats::udp_closes_unbound`].
@@ -281,6 +335,19 @@ impl AttributionCounters {
             tcpip_marker_max_us: AtomicU64::new(0),
             owner_timeouts: AtomicU64::new(0),
             tcp_owner_cache_hits: AtomicU64::new(0),
+            client_recorded: AtomicU64::new(0),
+            client_not_found: AtomicU64::new(0),
+            client_untrusted: AtomicU64::new(0),
+            client_behind: AtomicU64::new(0),
+            client_unavailable: AtomicU64::new(0),
+            client_loopback_misses: AtomicU64::new(0),
+            client_table_resolved: AtomicU64::new(0),
+            client_table_unresolved: AtomicU64::new(0),
+            client_table_skipped: AtomicU64::new(0),
+            client_table_rebound: AtomicU64::new(0),
+            client_provisional_confirmed: AtomicU64::new(0),
+            client_provisional_overturned: AtomicU64::new(0),
+            socket_table_scans: AtomicU64::new(0),
             udp_bind_flushes: AtomicU64::new(0),
             udp_closes_unbound: AtomicU64::new(0),
             udp_bound_closes_unbound: AtomicU64::new(0),
@@ -361,6 +428,19 @@ impl AttributionCounters {
             tcpip_marker_max_us: load(&self.tcpip_marker_max_us),
             owner_timeouts: load(&self.owner_timeouts),
             tcp_owner_cache_hits: load(&self.tcp_owner_cache_hits),
+            client_recorded: load(&self.client_recorded),
+            client_not_found: load(&self.client_not_found),
+            client_untrusted: load(&self.client_untrusted),
+            client_behind: load(&self.client_behind),
+            client_unavailable: load(&self.client_unavailable),
+            client_loopback_misses: load(&self.client_loopback_misses),
+            client_table_resolved: load(&self.client_table_resolved),
+            client_table_unresolved: load(&self.client_table_unresolved),
+            client_table_skipped: load(&self.client_table_skipped),
+            client_table_rebound: load(&self.client_table_rebound),
+            client_provisional_confirmed: load(&self.client_provisional_confirmed),
+            client_provisional_overturned: load(&self.client_provisional_overturned),
+            socket_table_scans: load(&self.socket_table_scans),
             udp_bind_flushes: load(&self.udp_bind_flushes),
             udp_closes_unbound: load(&self.udp_closes_unbound),
             udp_bound_closes_unbound: load(&self.udp_bound_closes_unbound),

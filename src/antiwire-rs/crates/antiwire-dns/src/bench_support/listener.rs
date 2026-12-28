@@ -27,10 +27,10 @@ use tokio::runtime::Runtime;
 use super::edns_with;
 use crate::block::DnsBlockSink;
 use crate::listener::DnsListener;
-use crate::port_mapper::Ownership;
 use crate::query_engine::{EngineServices, QueryEngine};
 use crate::response_cache::{CacheKey, QueryFlags, ResponseCache};
 use crate::settings::DnsConfig;
+use netmetrics::Ownership;
 
 const RUNTIME_THREADS: usize = 4;
 const HIT_NAME: &str = "hit.listener.bench.";
@@ -445,7 +445,7 @@ fn hits_while_fresh_sockets_are_blocked(server: &Runtime, clients: &Runtime) {
             ..EngineServices::default()
         },
     );
-    let scans_before = crate::port_mapper::shared_table_scans();
+    let scans_before = netmetrics::attribution_stats().socket_table_scans;
     let (mut hits, mut blocks) = clients.block_on(async {
         let stop = Arc::new(AtomicBool::new(false));
         let blocker = tokio::spawn(blocked_from_fresh_sockets(bench.udp, Arc::clone(&stop)));
@@ -455,7 +455,7 @@ fn hits_while_fresh_sockets_are_blocked(server: &Runtime, clients: &Runtime) {
         stop.store(true, Ordering::Relaxed);
         (hits, blocker.await.expect("blocker task"))
     });
-    let scans = crate::port_mapper::shared_table_scans() - scans_before;
+    let scans = netmetrics::attribution_stats().socket_table_scans - scans_before;
     // The block worker attributes after the reply; give it a moment.
     std::thread::sleep(Duration::from_millis(500));
     bench.stop(server);

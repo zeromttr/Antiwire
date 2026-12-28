@@ -38,7 +38,6 @@ expires when it should.
 
 Point-in-time helpers that do not use the event stream:
 
-- `socket_owner_snapshot_for(protocol)` — the owners of one protocol's sockets from the OS table: TCP 5-tuples and listeners, or UDP binds
 - `active_connection_count()` — established TCP connections on the host (`ESTABLISHED` or `CLOSE-WAIT`), by one rule on every platform; never listeners, handshakes or UDP sockets
 - `counting_sleep(at)` — a moment on a clock that counts the time the host sleeps, for a `DnsHintMap`: `at` moved on by the sleeps before it on Linux and macOS, and `at` itself on Windows, whose `Instant` counts them
 - `process_executable(pid)` (Linux) — the path of the program a process runs, read from `/proc/<pid>/exe` as the collector reads it: without the ` (deleted)` the kernel appends once the file was unlinked, which only the program itself, found at that path, keeps
@@ -107,23 +106,24 @@ that check's read is published. A check that skips a read, no event of the
 protocol having come since the last one, extends the table it has by as much, so
 the first event after a quiet spell finds its owner. A failed read extends nothing.
 
-`SocketOwnerCache::shared()` can answer from the last successful Windows
-owner-module read if both address families were read and the scan started
-at or after the requested time. It decodes those rows on demand and keeps
-the original scan time. TCP reads also refresh the active connection count.
+Socket-table lookups share one snapshot of each protocol's tables, read at most every
+250 ms. On Windows they can answer from the collector's last successful owner-module
+read if both address families were read and the scan started at or after the requested
+time. It decodes those rows on demand and keeps the original scan time. TCP reads also refresh the active connection count.
 `attribution_stats()` reports collector reads in `tcp_owner_polls` and
-`udp_owner_polls`, and imports from the native buffers in `owner_snapshot_reuses`.
+`udp_owner_polls`, imports from the native buffers in `owner_snapshot_reuses`, and the
+tables read for lookups in `socket_table_scans`.
 
-Historical endpoint ownership uses one bounded tracker for both TCP and UDP.
-`endpoint_owner::available()` checks whether a native reader is running.
-`endpoint_owner::recorded_owner_at` returns a provisional result immediately and
-requests delivery when the reader is behind. `endpoint_owner::owner_at` waits up to
-the caller's timeout for the reader to catch up. Both report `Unavailable` without a reader.
+Historical endpoint ownership uses one bounded tracker for both TCP and UDP. A
+[`ClientSocket`](#who-sent-a-request) lookup reads it. On Windows it takes what is recorded
+as it begins, which is provisional, and requests delivery when the reader is behind. As it
+finishes it waits for the reader to catch up, for up to 1,250 ms after the request on
+Windows and 50 ms elsewhere. Without a reader it uses the socket tables.
 
 Windows publishes UDP binds and closes and outgoing TCP connects after the TCPIP
 self-test passes. TCP accepts still identify the server in the flow cache. The
-TCP history records the client side only. For DNS, a `TcpConnection` can reuse a
-confirmed PID across queries on one accepted stream when both ends match. A new
+TCP history records the client side only. A `TcpConnection` reuses a
+confirmed PID across the requests on one accepted stream when both ends match. A new
 accept has its own cache even if it reuses all the same addresses and ports.
 
 The TCPIP session uses a [shared ETW buffer](https://learn.microsoft.com/windows/win32/etw/logging-mode-constants).
@@ -135,7 +135,9 @@ the lookup uses the best record available or returns `Behind` on a miss. A
 deadline alone never populates the connection cache. Loss invalidates history
 and cached owners. Stopping the session withdraws the feed. Under heavy load,
 monitor ETW event and buffer loss as well as the flushes, failures, marker
-latency, lookup timeouts and TCP cache hits in `attribution_stats()`.
+latency, lookup timeouts and TCP cache hits in `attribution_stats()`. Its `client_*`
+counts say how client lookups ended: what the record said, and what the tables did for
+those it did not name.
 
 Linux supplies eBPF owner
 records from the connect, accept and send entry probes (plus byte records as extra
@@ -160,8 +162,8 @@ when another socket shares the port, except for the Windows UDP binds above. A L
 waits until the eBPF ring holds nothing the reader has not taken, however slow the reader
 is to wake; macOS treats a reader idle for 1 ms after the query as caught up.
 On macOS history begins at the first packet, which for TCP is the SYN. Traffic
-not observed by the source cannot establish an owner. Snapshot-only modes return
-`Unavailable`.
+not observed by the source cannot establish an owner. Snapshot-only modes record
+nothing.
 
 ### Linux
 
@@ -214,7 +216,7 @@ The builder captures DNS by default. `dns_hints(false)` turns that off, for a co
 
 Other entry points:
 
-- `socket_owner_snapshot_for(protocol)` / `active_connection_count()` — OS tables, no collector required
+- `active_connection_count()` — from the OS tables, no collector required
 - `windivert::enable(package_directory)` / `windivert::disable()` — the opt-in for WinDivert, off by default, and the directory its package is kept under; see [Windows](#windows). `windivert::is_enabled()` reads the switch. All three exist only on Windows. On a Windows architecture WinDivert has no driver for, the switch changes nothing, though `is_enabled()` still reports it: `windivert::is_supported()` says, on every platform, whether this build can use WinDivert. `dns_divert::start` redirects only while both are true
 - On Windows, `dns_divert::DohBlock::replace` installs TCP and UDP filters for a
   caller-supplied list of DNS-over-HTTPS addresses and port. The only permit in this
@@ -240,6 +242,31 @@ let owner = owners.at(1234, std::time::Instant::now());
 ```
 
 `at(pid, at)` gives the process that had the PID at that moment, and `start_of(owner, seen)` when an owner's process started. The record outlives a stop of the collector and begins empty at each start of its source.
+
+### Who sent a request
+
+`ClientSocket` finds the process whose socket a request came from, for a server on this host. The record of native events names it whatever became of the socket since, and the socket tables do while it is open, so the lookup is begun before the answer is sent and finished after it:
+
+```rust,no_run
+use netmetrics::{ClientSocket, Protocol, TableUse};
+use std::time::{Duration, Instant};
+
+let server = std::net::UdpSocket::bind("127.0.0.1:0")?;
+let (_, address) = server.recv_from(&mut [0; 512])?;
+let asked_at = Instant::now();
+let client = ClientSocket::new(Protocol::Udp, address, asked_at, asked_at + Duration::from_secs(5));
+let (lookup, read) = client.owner(TableUse::Everywhere);
+// Only without a record. It blocks, and has to see the client's socket.
+if let Some(read) = read {
+    read.run();
+}
+server.send_to(b"answer", address)?;
+// Blocks too. Do it where that holds nothing up.
+let owner = lookup.finish();
+# Ok::<(), std::io::Error>(())
+```
+
+`owner` never blocks. `TableUse::WhereCheap` leaves the tables unread off Windows, where a read walks every process's open files. A client whose DNS the divert sent to the server is looked up by its own address, not the one the divert gave it. For a request that came over TCP, give the lookup the accepted connection's `TcpConnection` with `on_connection`: an owner found once then names the connection's later requests at once.
 
 ## Accounting limits
 

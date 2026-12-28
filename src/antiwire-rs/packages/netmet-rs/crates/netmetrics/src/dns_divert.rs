@@ -44,7 +44,10 @@ const STATE_DIRECTORY: &str = "divert state directory";
 /// query. Returns `None` for ordinary clients and on other platforms, whose
 /// redirect rules preserve the client endpoint.
 #[must_use]
-pub fn original_endpoint(protocol: Protocol, endpoint: LocalEndpoint) -> Option<LocalEndpoint> {
+pub(crate) fn original_endpoint(
+    protocol: Protocol,
+    endpoint: LocalEndpoint,
+) -> Option<LocalEndpoint> {
     #[cfg(windows)]
     {
         platform::dns_divert_original_endpoint(protocol, endpoint)

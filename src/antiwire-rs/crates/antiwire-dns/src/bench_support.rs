@@ -1,8 +1,7 @@
 //! Bench-only entry points.
 //!
 //! Compiled behind the `bench-internals` feature so the `dns_hot_path` bench
-//! can drive the real request handler and the Windows socket-table capture
-//! without widening the crate's normal API.
+//! can drive the real request handler without widening the crate's normal API.
 
 mod attribution;
 mod listener;
@@ -25,9 +24,8 @@ use crate::settings::DnsConfig;
 
 /// Runs the benchmark groups named on the command line, or every default group.
 ///
-/// Groups: `hot` (handler cache hit, first read of an answer's addresses, and
-/// socket snapshot), `attribution`
-/// (owner lookups on the reply path), `listener`
+/// Groups: `hot` (handler cache hit, and first read of an answer's addresses),
+/// `attribution` (owner lookups on the reply path), `listener`
 /// (loopback socket loops), `upstream` (mock-upstream failover), `failover`
 /// (a blocked primary tier with a healthy fallback), `verdicts` (saved AI
 /// verdicts rewritten by a settings change), and the opt-in `upstream-live`
@@ -47,8 +45,6 @@ pub fn run() {
     if wanted("hot") {
         measure_production_cache_hit();
         measure_cold_hint_extraction();
-        #[cfg(windows)]
-        crate::port_mapper::run_snapshot_benchmark();
     }
     if wanted("attribution") {
         attribution::run();

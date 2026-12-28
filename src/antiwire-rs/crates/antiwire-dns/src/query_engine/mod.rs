@@ -13,8 +13,6 @@ mod ai;
 mod filter;
 mod gates;
 mod hints;
-#[cfg(all(test, windows, feature = "bench-internals"))]
-pub(crate) use hints::HINT_QUEUE_CAPACITY;
 mod local;
 mod miss;
 mod new_domain;

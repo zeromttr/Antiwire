@@ -21,7 +21,7 @@ impl Transport {
 /// Optional per-query client metadata for block attribution.
 #[derive(Debug, Clone)]
 pub(crate) struct DnsQueryContext {
-    pub(crate) tcp: Option<Arc<netmetrics::endpoint_owner::TcpConnection>>,
+    pub(crate) tcp: Option<Arc<netmetrics::TcpConnection>>,
     pub(crate) client_addr: IpAddr,
     pub(crate) client_port: u16,
     pub(crate) transport: Transport,

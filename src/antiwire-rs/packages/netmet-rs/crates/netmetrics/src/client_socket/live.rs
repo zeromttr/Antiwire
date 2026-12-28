@@ -1,18 +1,21 @@
-//! Elevated loopback checks of Windows client attribution. The UDP workloads
+//! Elevated loopback checks of how a client's owner is found on Windows. The UDP workloads
 //! report accuracy, queue pressure and latency with and without a collector.
 
 use super::*;
+use crate::{Collector, FlowConsumer, FlowEvent, attribution_stats};
 use std::io::{BufRead, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::net::{Ipv4Addr, TcpListener, TcpStream, UdpSocket};
 
-const TARGET: &str = "ANTIWIRE_LIVE_DNS_TARGET";
-const COUNT: &str = "ANTIWIRE_LIVE_DNS_COUNT";
-const PACE: &str = "ANTIWIRE_LIVE_DNS_PACE_MS";
-const MODE: &str = "ANTIWIRE_LIVE_DNS_MODE";
+const TARGET: &str = "NETMETRICS_LIVE_CLIENT_TARGET";
+const COUNT: &str = "NETMETRICS_LIVE_CLIENT_COUNT";
+const PACE: &str = "NETMETRICS_LIVE_CLIENT_PACE_MS";
+const MODE: &str = "NETMETRICS_LIVE_CLIENT_MODE";
 /// What a port-reusing child prints when it has been answered and closed its socket.
-const REUSED: &str = "ANTIWIRE_LIVE_DNS_REUSED";
+const REUSED: &str = "NETMETRICS_LIVE_CLIENT_REUSED";
+/// Lookups that wait to be finished, as many as a server would keep.
+const QUEUE: usize = 1_024;
+/// How long a client waits for its answer.
+const PATIENCE: Duration = Duration::from_secs(5);
 /// How many rounds of every workload to serve.
 const ROUNDS: usize = 3;
 /// How a run's clients use their sockets.
@@ -198,7 +201,7 @@ fn child(target: SocketAddr, mode: &str, count: usize, pace: Duration) -> std::p
     command
         .args([
             "--exact",
-            "port_mapper::live_attribution::client",
+            "client_socket::live::client",
             "--ignored",
             "--test-threads=1",
         ])
@@ -340,7 +343,7 @@ impl Reuser {
     }
 }
 
-/// One query as the measured strategy attributed it.
+/// One query and the owner found for it.
 struct Answered {
     expected: u32,
     owner: Ownership,
@@ -352,149 +355,99 @@ struct Answered {
     owner_after: Duration,
 }
 
-/// Serves `shape`'s queries with `strategy`, attributing each on a bounded worker as a
-/// blocked query's row is. Returns the attributed queries and how many the full queue
-/// refused.
+/// The owner of the client at `address`, whose request has just arrived, as far as it can
+/// be told before the answer, running the read of the tables that needs.
+fn begin(protocol: Protocol, address: SocketAddr, asked_at: Instant) -> OwnerLookup {
+    let client = ClientSocket::new(protocol, address, asked_at, asked_at + PATIENCE);
+    let (lookup, read) = client.owner(TableUse::Everywhere);
+    if let Some(read) = read {
+        read.run();
+    }
+    lookup
+}
+
+/// A query that was answered, and the lookup of who sent it.
+struct Query {
+    lookup: OwnerLookup,
+    asked_at: Instant,
+    expected: u32,
+    reply_path: Duration,
+}
+
+impl Query {
+    fn finish(self) -> Answered {
+        let (provisional, final_on_reply_path) = match &self.lookup.0 {
+            Progress::Open(open) => (open.provisional, open.table.is_some()),
+            Progress::Known(_) => (None, true),
+        };
+        Answered {
+            expected: self.expected,
+            owner: self.lookup.finish(),
+            provisional,
+            final_on_reply_path,
+            reply_path: self.reply_path,
+            owner_after: self.asked_at.elapsed(),
+        }
+    }
+}
+
+/// Serves `shape`'s queries, finishing the lookup of each sender on another thread. Returns
+/// the queries and how many of them the full queue refused.
 fn serve(shape: Shape, prebound: &Arc<Vec<UdpSocket>>) -> (Vec<Answered>, usize) {
     let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
     server
         .set_read_timeout(Some(Duration::from_secs(10)))
         .expect("timeout");
     let target = server.local_addr().expect("server address");
-    let answered = Arc::new(Mutex::new(Vec::new()));
-    let worker = {
-        let answered = Arc::clone(&answered);
-        crate::bounded_worker::BoundedWorker::new(
-            "live-attribution",
-            crate::query_engine::HINT_QUEUE_CAPACITY,
-            move |(pending, received_at, expected, reply_path): (
-                PendingOwner,
-                Instant,
-                u32,
-                Duration,
-            )| {
-                let provisional = match pending {
-                    PendingOwner::Provisional(pid, _) => Some(pid),
-                    _ => None,
-                };
-                let final_on_reply_path = matches!(pending, PendingOwner::Resolved(_));
-                let owner = pending.resolve(Purpose::BlockedQuery);
-                answered.lock().expect("answers").push(Answered {
-                    expected,
-                    owner,
-                    provisional,
-                    final_on_reply_path,
-                    reply_path,
-                    owner_after: received_at.elapsed(),
-                });
-            },
-        )
-    };
+    let (queue, queries) = sync_channel::<Query>(QUEUE);
+    let finishing =
+        std::thread::spawn(move || queries.into_iter().map(Query::finish).collect::<Vec<_>>());
     let clients = {
         let prebound = Arc::clone(prebound);
         std::thread::spawn(move || drive(shape, target, &prebound))
     };
     let mut dropped = 0;
     let mut buffer = [0; 4];
-    let mut received = 0;
-    while received < shape.queries() {
+    for _ in 0..shape.queries() {
         let Ok((_, client)) = server.recv_from(&mut buffer) else {
             break;
         };
-        received += 1;
-        let received_at = Instant::now();
-        let context = DnsQueryContext {
-            tcp: None,
-            client_addr: client.ip(),
-            client_port: client.port(),
-            transport: crate::query_context::Transport::Udp,
-            received_at,
-        };
-        let pending = PendingOwner::of(QueryClient::scanned_here(&context), Purpose::BlockedQuery);
-        let reply_path = received_at.elapsed();
+        let asked_at = Instant::now();
+        let lookup = begin(Protocol::Udp, client, asked_at);
+        let reply_path = asked_at.elapsed();
         let _ = server.send_to(&buffer, client);
-        if worker
-            .submit((pending, received_at, u32::from_le_bytes(buffer), reply_path))
-            .is_err()
-        {
+        let query = Query {
+            lookup,
+            asked_at,
+            expected: u32::from_le_bytes(buffer),
+            reply_path,
+        };
+        if queue.try_send(query).is_err() {
             dropped += 1;
         }
     }
     clients.join().expect("clients");
-    let started = Instant::now();
-    while answered.lock().expect("answers").len() + dropped < received
-        && started.elapsed() < Duration::from_secs(30)
-    {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    worker.shutdown();
-    let answered = std::mem::take(&mut *answered.lock().expect("answers"));
-    (answered, dropped)
+    drop(queue);
+    (finishing.join().expect("lookups"), dropped)
 }
 
 /// Milliseconds at `permille` thousandths of the way through `samples`.
 fn ms_at(samples: &[Duration], permille: usize) -> f64 {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
-    crate::bench_support::percentile(&sorted, permille)
+    let last = sorted.len().saturating_sub(1);
+    sorted
+        .get(last * permille / 1_000)
         .map_or(f64::NAN, |at| at.as_secs_f64() * 1e3)
 }
 
-/// This process's CPU use and resident memory, sampled around a run.
-struct Usage(sysinfo::System, sysinfo::Pid);
-
-impl Usage {
-    fn start() -> Self {
-        let pid = sysinfo::Pid::from_u32(std::process::id());
-        let mut system = sysinfo::System::new();
-        system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
-        Self(system, pid)
-    }
-
-    /// CPU use since [`Self::start`] in percent of one core, and resident MiB now.
-    fn sample(&mut self) -> (f32, f64) {
-        self.0
-            .refresh_processes(sysinfo::ProcessesToUpdate::Some(&[self.1]), true);
-        self.0
-            .process(self.1)
-            .map_or((f32::NAN, f64::NAN), |process| {
-                (
-                    process.cpu_usage(),
-                    f64::from(u32::try_from(process.memory() / 1_024).unwrap_or(u32::MAX))
-                        / 1_024.0,
-                )
-            })
-    }
-}
-
-fn load(counter: &AtomicU64) -> u64 {
-    counter.load(Ordering::Relaxed)
-}
-
-/// Attribution counters of [`STATS`] a report compares, which only record-first's
-/// lookups count: recorded, behind, the table's resolved, unresolved and rebound, and
-/// provisional owners confirmed and overturned.
-fn counters() -> [u64; 7] {
-    [
-        load(&STATS.recorded),
-        load(&STATS.behind),
-        load(&STATS.table_resolved),
-        load(&STATS.table_unresolved),
-        load(&STATS.table_rebound),
-        load(&STATS.provisional_confirmed),
-        load(&STATS.provisional_overturned),
-    ]
-}
-
-/// Serves `shape` with `strategy` and prints how its queries were attributed.
+/// Serves `shape` and prints how its queries were attributed.
 fn measure(label: &str, shape: Shape, prebound: &Arc<Vec<UdpSocket>>) {
-    let scans = shared_table_scans();
-    let before = counters();
-    let mut usage = Usage::start();
+    let before = attribution_stats();
     let started = Instant::now();
     let (answered, dropped) = serve(shape, prebound);
     let elapsed = started.elapsed();
-    let (cpu, rss) = usage.sample();
+    let after = attribution_stats();
     let named = |row: &Answered, pid: u32| pid == row.expected;
     let correct = answered
         .iter()
@@ -520,11 +473,6 @@ fn measure(label: &str, shape: Shape, prebound: &Arc<Vec<UdpSocket>>) {
         .filter(|row| row.owner.resolved_pid().is_some())
         .map(|row| row.owner_after)
         .collect();
-    let counted: Vec<u64> = counters()
-        .iter()
-        .zip(before)
-        .map(|(after, before)| after - before)
-        .collect();
     println!(
         "live_attribution {label}: queries={} correct={correct} wrong={wrong} \
          unknown={} dropped={dropped} final_on_reply_path={} \
@@ -532,7 +480,7 @@ fn measure(label: &str, shape: Shape, prebound: &Arc<Vec<UdpSocket>>) {
          provisional={} provisional_wrong={provisional_wrong} table_scans={} \
          reply_path_ms p50={:.3} p95={:.3} p99={:.3} max={:.3} \
          owner_ms p50={:.1} p95={:.1} p99={:.1} max={:.1} \
-         wall_ms={} cpu_pct={cpu:.1} rss_mib={rss:.1} \
+         wall_ms={} \
          recorded={} behind={} table_resolved={} table_unresolved={} table_rebound={} \
          provisional_confirmed={} provisional_overturned={}",
         answered.len() + dropped,
@@ -542,7 +490,7 @@ fn measure(label: &str, shape: Shape, prebound: &Arc<Vec<UdpSocket>>) {
             .filter(|row| row.final_on_reply_path)
             .count(),
         provisional.len(),
-        shared_table_scans() - scans,
+        after.socket_table_scans - before.socket_table_scans,
         ms_at(&reply_path, 500),
         ms_at(&reply_path, 950),
         ms_at(&reply_path, 990),
@@ -552,22 +500,22 @@ fn measure(label: &str, shape: Shape, prebound: &Arc<Vec<UdpSocket>>) {
         ms_at(&owner_after, 990),
         ms_at(&owner_after, 1_000),
         elapsed.as_millis(),
-        counted[0],
-        counted[1],
-        counted[2],
-        counted[3],
-        counted[4],
-        counted[5],
-        counted[6],
+        after.client_recorded - before.client_recorded,
+        after.client_behind - before.client_behind,
+        after.client_table_resolved - before.client_table_resolved,
+        after.client_table_unresolved - before.client_table_unresolved,
+        after.client_table_rebound - before.client_table_rebound,
+        after.client_provisional_confirmed - before.client_provisional_confirmed,
+        after.client_provisional_overturned - before.client_provisional_overturned,
     );
 }
 
 /// A collector started for its recorded owners, once TCPIP's owners are published.
-fn recording_collector() -> netmetrics::Collector {
-    let mut collector = netmetrics::Collector::builder().build().expect("collector");
+fn recording_collector() -> Collector {
+    let mut collector = Collector::builder().build().expect("collector");
     collector.start(Box::new(Discard)).expect("start");
     let started = Instant::now();
-    while !netmetrics::endpoint_owner::available() {
+    while !endpoint_owners_available() {
         assert!(
             started.elapsed() < Duration::from_secs(30),
             "TCPIP's owners were never published: not elevated, build before 26100, \
@@ -580,8 +528,8 @@ fn recording_collector() -> netmetrics::Collector {
 
 struct Discard;
 
-impl netmetrics::FlowConsumer for Discard {
-    fn on_batch(&mut self, events: &mut Vec<netmetrics::FlowEvent>) {
+impl FlowConsumer for Discard {
+    fn on_batch(&mut self, events: &mut Vec<FlowEvent>) {
         events.clear();
     }
 }
@@ -597,14 +545,14 @@ fn closed_loopback_clients_are_named_from_history() {
     let udp = UdpSocket::bind(tcp.local_addr().unwrap()).expect("UDP server");
     let limit = Duration::from_secs(5);
     udp.set_read_timeout(Some(limit)).unwrap();
-    let scans = shared_table_scans();
+    let scans = attribution_stats().socket_table_scans;
     let mut lookups = Vec::new();
     for mode in ["tcp", "fresh"] {
         let mut client = child(udp.local_addr().unwrap(), mode, 1, Duration::ZERO)
             .spawn()
             .expect("client process");
         let mut pid = [0; 4];
-        let (peer, transport) = if mode == "tcp" {
+        let (peer, connection) = if mode == "tcp" {
             let started = Instant::now();
             let (mut stream, peer) = loop {
                 match tcp.accept() {
@@ -621,42 +569,40 @@ fn closed_loopback_clients_are_named_from_history() {
             stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(limit)).unwrap();
             stream.read_exact(&mut pid).expect("TCP client PID");
-            (peer, Transport::Tcp)
+            let server = tcp.local_addr().unwrap();
+            (peer, Some(Arc::new(TcpConnection::new(peer, server))))
         } else {
             let (len, peer) = udp.recv_from(&mut pid).expect("UDP client PID");
             assert_eq!(len, pid.len());
-            (peer, Transport::Udp)
+            (peer, None)
         };
-        let context = DnsQueryContext {
-            tcp: (transport == Transport::Tcp).then(|| {
-                Arc::new(netmetrics::endpoint_owner::TcpConnection::new(
-                    peer,
-                    tcp.local_addr().unwrap(),
-                ))
-            }),
-            client_addr: peer.ip(),
-            client_port: peer.port(),
-            transport,
-            received_at: Instant::now(),
+        let asked_at = Instant::now();
+        let lookup = if let Some(connection) = &connection {
+            let client = ClientSocket::new(Protocol::Tcp, peer, asked_at, asked_at + PATIENCE);
+            client
+                .on_connection(connection)
+                .owner(TableUse::Everywhere)
+                .0
+        } else {
+            begin(Protocol::Udp, peer, asked_at)
         };
-        let pending = PendingOwner::of(QueryClient::scanned_here(&context), Purpose::BlockedQuery);
-        assert!(matches!(
-            pending,
-            PendingOwner::Deferred(_) | PendingOwner::Provisional(..)
-        ));
+        assert!(
+            matches!(&lookup.0, Progress::Open(open) if open.table.is_none()),
+            "the record is not final yet"
+        );
         if mode == "fresh" {
             udp.send_to(&pid, peer).unwrap();
         }
         let expected = client.id();
         assert_eq!(u32::from_le_bytes(pid), expected);
         assert!(client.wait().unwrap().success());
-        lookups.push((mode, pending, expected, context));
+        lookups.push((mode, lookup, expected, asked_at, connection));
     }
-    for (mode, pending, expected, context) in lookups {
-        let owner = pending.resolve(Purpose::BlockedQuery);
+    for (mode, lookup, expected, asked_at, connection) in lookups {
+        let owner = lookup.finish();
         assert_eq!(owner, Ownership::Resolved(expected), "{mode} client");
-        println!("{mode} resolved in {:?}", context.received_at.elapsed());
-        if let Some(connection) = context.tcp {
+        println!("{mode} resolved in {:?}", asked_at.elapsed());
+        if let Some(connection) = connection {
             assert_eq!(
                 connection.cached(),
                 Some(expected),
@@ -664,12 +610,12 @@ fn closed_loopback_clients_are_named_from_history() {
             );
         }
     }
-    let stats = netmetrics::attribution_stats();
+    let stats = attribution_stats();
     println!("{stats:?}");
     assert!(stats.tcpip_markers > 0);
-    assert_eq!(shared_table_scans(), scans);
+    assert_eq!(stats.socket_table_scans, scans);
     collector.stop().expect("stop");
-    assert!(!netmetrics::endpoint_owner::available());
+    assert!(!endpoint_owners_available());
 }
 
 /// How long after a query its client's bind is in the record, polled every
@@ -690,7 +636,7 @@ fn bind_delivery_latency() {
             let (_, from) = server.recv_from(&mut buffer).expect("recv");
             let received_at = Instant::now();
             drop(client);
-            let endpoint = netmetrics::LocalEndpoint {
+            let endpoint = LocalEndpoint {
                 address: from.ip(),
                 port: from.port(),
             };
@@ -699,22 +645,15 @@ fn bind_delivery_latency() {
             } else {
                 Duration::ZERO
             };
-            let looked = |wait| {
-                netmetrics::endpoint_owner::owner_at(
-                    netmetrics::Protocol::Udp,
-                    endpoint,
-                    received_at,
-                    wait,
-                )
-            };
+            let looked = |wait| endpoint_owner_at(Protocol::Udp, endpoint, received_at, wait);
             let mut owner = looked(wait);
-            while owner != netmetrics::endpoint_owner::EndpointOwner::Resolved(std::process::id())
+            while owner != EndpointOwner::Resolved(std::process::id())
                 && received_at.elapsed() < Duration::from_secs(3)
             {
                 std::thread::sleep(Duration::from_millis(1));
                 owner = looked(Duration::ZERO);
             }
-            if owner == netmetrics::endpoint_owner::EndpointOwner::Resolved(std::process::id()) {
+            if owner == EndpointOwner::Resolved(std::process::id()) {
                 found.push(received_at.elapsed());
             } else {
                 lost += 1;
@@ -757,7 +696,7 @@ fn udp_client_attribution() {
             std::thread::sleep(Duration::from_millis(2_500));
         }
     };
-    assert!(!netmetrics::endpoint_owner::available());
+    assert!(!endpoint_owners_available());
     run("no_collector", 0, &WORKLOADS[..2]);
     let ready = Instant::now();
     let mut collector = recording_collector();
@@ -770,7 +709,86 @@ fn udp_client_attribution() {
     }
     collector.stop().expect("stop");
     assert!(
-        !netmetrics::endpoint_owner::available(),
+        !endpoint_owners_available(),
         "stopping the collector withdraws its owners"
     );
+}
+
+/// The collector already read the owner-module tables. Point-in-time
+/// lookups for sockets opened before that poll should need no new scans.
+#[test]
+#[ignore = "requires Administrator and kernel ETW"]
+fn elevated_collector_shares_live_tcp_and_udp_owners() {
+    let mut collector = Collector::builder().build().expect("collector");
+    collector.start(Box::new(Discard)).expect("start");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let udp = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+    let since = Instant::now();
+    let before = attribution_stats();
+    // A poll that was already running at bind time may miss the new sockets.
+    let polled_twice = || {
+        let stats = attribution_stats();
+        stats.tcp_owner_polls >= before.tcp_owner_polls + 2
+            && stats.udp_owner_polls >= before.udp_owner_polls + 2
+    };
+    while !polled_twice() && since.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let cache = SocketOwnerCache::shared();
+    let scans = attribution_stats().socket_table_scans;
+    let tcp = cache
+        .snapshot_since(Protocol::Tcp, since, since + PATIENCE)
+        .unwrap();
+    let from = client.local_addr().unwrap();
+    let to = server.local_addr().unwrap();
+    let key = netmetrics_core::FlowKey {
+        protocol: Protocol::Tcp,
+        local_addr: from.ip(),
+        local_port: from.port(),
+        remote_addr: to.ip(),
+        remote_port: to.port(),
+        sharer: 0,
+    };
+    assert!(tcp.owners().contains_established_tcp(&key));
+    let addr = udp.local_addr().unwrap();
+    let endpoint = LocalEndpoint {
+        address: addr.ip(),
+        port: addr.port(),
+    };
+    assert_eq!(
+        cache.owner(Protocol::Udp, endpoint, since, since + PATIENCE),
+        Ok(Ownership::Resolved(std::process::id()))
+    );
+    let after = attribution_stats();
+    assert_eq!(after.socket_table_scans, scans);
+    assert!(after.owner_snapshot_reuses >= before.owner_snapshot_reuses + 2);
+    println!(
+        "tcp_polls={} udp_polls={} reuses={}",
+        after.tcp_owner_polls - before.tcp_owner_polls,
+        after.udp_owner_polls - before.udp_owner_polls,
+        after.owner_snapshot_reuses - before.owner_snapshot_reuses,
+    );
+    collector.stop().expect("stop");
+}
+
+/// What one read of each protocol's tables costs, which says how freely a lookup may ask
+/// for one.
+#[test]
+#[ignore = "a measurement; needs no privilege"]
+fn socket_table_read_cost() {
+    const SAMPLES: u32 = 25;
+    for protocol in [Protocol::Udp, Protocol::Tcp] {
+        let read = || std::hint::black_box(crate::platform::socket_owner_scan(Some(protocol)));
+        read();
+        let started = Instant::now();
+        for _ in 0..SAMPLES {
+            read();
+        }
+        println!(
+            "socket_table_read tables={protocol:?} samples={SAMPLES} us/read={}",
+            started.elapsed().as_micros() / u128::from(SAMPLES)
+        );
+    }
 }

@@ -5,7 +5,7 @@ use super::engine::Engine;
 use super::supervisor::{BackendRun, Next, Observation, Schedule};
 use super::{FlowConsumer, StopOnDrop, next_deadline};
 use crate::config::CollectorConfig;
-use crate::owner_cache::{CachedSnapshot, SocketOwnerCache, Wait};
+use crate::owner_cache::{CachedSnapshot, SocketOwnerCache};
 use crate::owners::Owners;
 use netmetrics_core::{DegradeReason, FlowEvent, Protocol};
 use netmetrics_sys::{
@@ -301,7 +301,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
 fn read_tcp_table() -> Option<Arc<CachedSnapshot>> {
     let now = Instant::now();
     SocketOwnerCache::shared()
-        .snapshot_since(Protocol::Tcp, now, Wait::Until(now + SOCKET_TABLE_WAIT))
+        .snapshot_since(Protocol::Tcp, now, now + SOCKET_TABLE_WAIT)
         .ok()
 }
 

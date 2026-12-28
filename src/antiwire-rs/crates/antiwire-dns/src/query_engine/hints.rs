@@ -6,25 +6,24 @@ use std::time::Instant;
 
 use antiwire_policy::PolicyEngine;
 use hickory_proto::op::Message;
+use netmetrics::{OwnerLookup, TableUse};
 
 use super::QueryEngine;
 use crate::DnsHintSink;
 use crate::answers::{AnswerHint, answered_addresses};
 use crate::bounded_worker::BoundedWorker;
-use crate::port_mapper::{PendingOwner, Purpose, QueryClient};
+use crate::port_mapper::QueryClient;
 use crate::response_cache::{SentSection, ServedAnswer};
 
-/// Hints waiting for their client's owner. Each waits for the event source
-/// until `port_mapper::RECORDED_OWNER_TIMEOUT` after its query arrived, so a
-/// stalled source holds up the queue once, not once per hint, and then may
-/// take a socket-table scan. A full queue is a backlog worth shedding, not one
-/// worth waiting out; hints that still run late skip the scan (see
-/// `port_mapper::deferred_query_owner`).
-pub(crate) const HINT_QUEUE_CAPACITY: usize = 1_024;
+/// Hints waiting for their client's owner, which takes a second or so to find
+/// at the worst, counted from the query, so a stalled source holds the queue
+/// up once, not once per hint. A full queue is a backlog worth shedding, not
+/// one worth waiting out.
+const HINT_QUEUE_CAPACITY: usize = 1_024;
 
 /// A served answer, recorded under its client's owner once that is found.
 pub(super) struct HintJob {
-    owner: PendingOwner,
+    owner: OwnerLookup,
     hint: Hint,
 }
 
@@ -43,7 +42,7 @@ impl HintJob {
     }
 
     fn record(self) {
-        let owner = self.owner.resolve(Purpose::ServedAnswer);
+        let owner = self.owner.finish();
         self.hint.record(owner.resolved_pid().unwrap_or(0));
     }
 }
@@ -103,13 +102,11 @@ where
         // once.
         let answered_at = Instant::now();
         // Finding its owner can take longer than that, so it is finished on
-        // the attribution worker rather than holding up the answer. The
-        // recorded owner can lag the query, a socket-table scan the reply
-        // path may not run now would stall it, a scan handed off the receive
-        // loop is still running, and a hint recorded under an owner has that
-        // process looked up by the sink.
+        // the attribution worker rather than holding up the answer. A hint is
+        // not worth a read of the socket tables where that is slow: every
+        // client waiting on this receive loop would pay for it.
         let job = HintJob {
-            owner: PendingOwner::of(client, Purpose::ServedAnswer),
+            owner: client.owner(TableUse::WhereCheap),
             hint: Hint {
                 sink: Arc::clone(sink),
                 domain: domain.to_owned(),

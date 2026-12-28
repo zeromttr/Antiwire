@@ -5,9 +5,8 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use netmetrics::{
-    Collector, DegradeReason, FlowEvent, FlowKey, Owner, Owners, Protocol, endpoint_owner,
-};
+use netmetrics::{Collector, DegradeReason, FlowEvent, FlowKey, Owner, Owners, Protocol};
+use netmetrics_core::endpoint_owner::endpoint_owners_available;
 use netmetrics_core::test_support::{dns_message, dns_over_tcp, names_owner};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -46,9 +45,9 @@ impl Session {
             owners,
             events,
         };
-        common::wait_until(IO_TIMEOUT, endpoint_owner::available);
+        common::wait_until(IO_TIMEOUT, endpoint_owners_available);
         assert!(
-            endpoint_owner::available(),
+            endpoint_owners_available(),
             "the native source did not start: {:#?}",
             session.degradations()
         );

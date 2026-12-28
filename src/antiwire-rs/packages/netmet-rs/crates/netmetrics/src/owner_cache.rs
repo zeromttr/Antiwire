@@ -25,84 +25,49 @@
 //! [`Pending::ScanFailed`]: the one that ran it, and those that waited for it
 //! and needed a scan no older than it.
 
-use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
-use netmetrics_core::{LocalEndpoint, Ownership, Protocol, SocketOwnerSnapshot};
+use netmetrics_core::{
+    ATTRIBUTION, AttributionCounters, LocalEndpoint, Ownership, Protocol, SocketOwnerSnapshot,
+};
 use netmetrics_sys::{SocketScan, requested_protocols};
 
 /// How often [`SocketOwnerCache::shared`] lets lookups start a scan.
 const DEFAULT_REFRESH: Duration = Duration::from_millis(250);
 
-/// Reads one protocol's socket owners, for [`SocketOwnerCache::with_scanner`].
-pub type Scanner = fn(Protocol) -> SocketOwnerSnapshot;
-
 /// Reads the owners of one protocol's sockets, or of every socket for `None`, and
 /// names the protocols it could not read.
-type TableReader = dyn Fn(Option<Protocol>) -> SocketScan + Sync;
+type TableReader<'a> = dyn Fn(Option<Protocol>) -> SocketScan + Send + Sync + 'a;
 
 #[cfg(windows)]
 type RecentReader = fn(Protocol, Instant) -> Option<(Instant, SocketOwnerSnapshot)>;
 
-/// How a cache reads the socket tables.
-enum Reader<S> {
-    /// A [`SocketOwnerCache::with_scanner`] scanner, which cannot fail.
-    Scanner(S),
-    /// The host's tables, read for the protocol a lookup needs, or for every protocol
-    /// into a shared slot, reporting each protocol it could not read.
-    Fallible(&'static TableReader),
-}
-
-/// Whether a lookup that needs a scan may block for one.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum Wait {
-    /// Never block. A lookup that needs a scan returns [`Pending::Busy`] when
-    /// another scan is running or, for [`SocketOwnerCache::owner`], when the
-    /// refresh interval has not passed since the last one started.
-    Never,
-    /// Wait for a running scan, or for the refresh interval to allow the next,
-    /// until this instant, after which a new scan's answer is no longer
-    /// wanted: past it the lookup neither waits nor starts a scan, and returns
-    /// [`Pending::DeadlinePassed`]. A scan already started is not cut short.
-    Until(Instant),
-}
-
 /// Why a lookup returned without an answer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum Pending {
-    /// It needed a scan it could not start without waiting, under [`Wait::Never`].
-    Busy,
-    /// It needed a scan it could not get before its [`Wait::Until`] deadline.
+pub(crate) enum Pending {
+    /// It needed a scan it could not get before its deadline.
     DeadlinePassed,
     /// The scan that was to answer it could not read the protocol's socket tables.
     ScanFailed,
 }
 
-impl Wait {
-    fn passed(self, now: Instant) -> bool {
-        matches!(self, Self::Until(deadline) if now >= deadline)
-    }
+/// What can be said of an endpoint's owner without a scan
+/// ([`SocketOwnerCache::owner_without_scan`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WithoutScan {
+    /// The newest snapshot answers.
+    Owner(Ownership),
+    /// It takes a scan, and one can start now.
+    ScanDue,
+    /// It takes a scan that must be waited for: one is running, or the refresh
+    /// interval has not passed since the last one started.
+    ScanNotDue,
 }
-
-impl fmt::Display for Pending {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Busy => "a socket-table scan is needed but cannot start without waiting",
-            Self::DeadlinePassed => "a socket-table scan could not be had before the deadline",
-            Self::ScanFailed => "a socket-table scan could not read the protocol's tables",
-        })
-    }
-}
-
-impl std::error::Error for Pending {}
 
 /// One socket-table snapshot and the moment its scan started.
 #[derive(Debug)]
-pub struct CachedSnapshot {
+pub(crate) struct CachedSnapshot {
     owners: SocketOwnerSnapshot,
     /// When the scan started. A socket opened before then and still open when the scan
     /// read its table is in `owners`; one opened while the scan ran may not be.
@@ -110,13 +75,8 @@ pub struct CachedSnapshot {
 }
 
 impl CachedSnapshot {
-    /// Start of the underlying read, including when a collector supplied it.
-    pub fn captured_at(&self) -> Instant {
-        self.captured_at
-    }
-
     /// The socket owners the scan found.
-    pub fn owners(&self) -> &SocketOwnerSnapshot {
+    pub(crate) fn owners(&self) -> &SocketOwnerSnapshot {
         &self.owners
     }
 }
@@ -125,34 +85,35 @@ impl CachedSnapshot {
 ///
 /// Every method is safe to call from many threads at once. A lookup the
 /// newest snapshot answers takes one uncontended read lock and does not scan.
-pub struct SocketOwnerCache<S = Scanner> {
+pub(crate) struct SocketOwnerCache<'a> {
     refresh: Duration,
-    reader: Reader<S>,
+    /// Reads the tables for the protocol a lookup needs, or for every protocol into a
+    /// shared slot.
+    reader: Box<TableReader<'a>>,
     /// A successful Windows poll can supply both families without a new scan.
     #[cfg(windows)]
     recent: Option<RecentReader>,
     /// One slot per protocol, or slot 0 for both when a scan reads every table.
-    /// A shared slot is only right for a scanner that ignores the protocol it
-    /// is given: a snapshot of one protocol answers "not found" for the other.
     per_protocol: bool,
     slots: [Slot; 2],
-    scans: AtomicU64,
 }
 
-impl SocketOwnerCache {
+impl SocketOwnerCache<'static> {
     /// A cache that reads the host's tables and lets [`Self::owner`] start a
     /// scan at most once per `refresh`: a scan of one protocol's tables on
     /// Windows, and of every table elsewhere (see the module docs), with the
     /// platform's scan, which reports a protocol it could not read.
-    const fn new(refresh: Duration) -> Self {
+    fn new(refresh: Duration) -> Self {
         Self {
             refresh,
-            reader: Reader::Fallible(&crate::platform::socket_owner_scan),
+            reader: Box::new(|protocol| {
+                AttributionCounters::count(&ATTRIBUTION.socket_table_scans);
+                crate::platform::socket_owner_scan(protocol)
+            }),
             #[cfg(windows)]
             recent: Some(crate::platform::recent_socket_owners),
             per_protocol: cfg!(windows),
             slots: [Slot::new(), Slot::new()],
-            scans: AtomicU64::new(0),
         }
     }
 
@@ -160,65 +121,42 @@ impl SocketOwnerCache {
     ///
     /// The socket tables are a property of the host, so independent parts of
     /// one process gain from sharing their scans.
-    pub fn shared() -> &'static Self {
-        static SHARED: SocketOwnerCache = SocketOwnerCache::new(DEFAULT_REFRESH);
+    pub(crate) fn shared() -> &'static Self {
+        static SHARED: LazyLock<SocketOwnerCache<'static>> =
+            LazyLock::new(|| SocketOwnerCache::new(DEFAULT_REFRESH));
         &SHARED
     }
 }
 
-impl<S> SocketOwnerCache<S>
-where
-    S: Fn(Protocol) -> SocketOwnerSnapshot,
-{
-    /// A cache that reads owners with `scan`, which receives the protocol a
-    /// lookup needs and should return at least that protocol's sockets.
-    ///
-    /// `scan` runs with no lock held, on the thread of the lookup that needs
-    /// it. If it panics, the panic reaches that lookup, and the slot it used
-    /// still counts against the refresh interval.
-    pub const fn with_scanner(refresh: Duration, scan: S) -> Self {
-        Self {
-            refresh,
-            reader: Reader::Scanner(scan),
-            #[cfg(windows)]
-            recent: None,
-            per_protocol: true,
-            slots: [Slot::new(), Slot::new()],
-            scans: AtomicU64::new(0),
-        }
-    }
-
-    /// Scans run so far, by every method.
-    pub fn scans(&self) -> u64 {
-        self.scans.load(Ordering::Relaxed)
-    }
-
+impl SocketOwnerCache<'_> {
     /// Owner of the local `endpoint` for an event observed at `observed_at`,
     /// such as a packet or query that arrived from it.
     ///
     /// Answers from the newest snapshot when it can (see the module docs).
     /// Otherwise it scans, unless a scan is running or one started less than
-    /// [`Self::refresh`] ago; then `wait` decides whether to wait for that
-    /// scan or the next slot. A scan this lookup runs answers it. Port 0 is
-    /// never bound and answers [`Ownership::NotFound`] at once.
+    /// [`Self::refresh`] ago; then it waits for that scan or the next slot,
+    /// until `deadline`, after which a new scan's answer is no longer wanted:
+    /// past it the lookup neither waits nor starts a scan. A scan already
+    /// started is not cut short. Port 0 is never bound and answers
+    /// [`Ownership::NotFound`] at once.
     ///
     /// # Errors
     ///
-    /// [`Pending`] when a scan was needed and `wait` did not allow one, or
-    /// [`Pending::ScanFailed`] when the scan that was to answer it failed.
-    pub fn owner(
+    /// [`Pending`] when the scan it needed failed or could not be had by
+    /// `deadline`.
+    pub(crate) fn owner(
         &self,
         protocol: Protocol,
         endpoint: LocalEndpoint,
         observed_at: Instant,
-        wait: Wait,
+        deadline: Instant,
     ) -> Result<Ownership, Pending> {
         if endpoint.port == 0 {
             return Ok(Ownership::NotFound);
         }
         self.answer_or_scan(
             protocol,
-            wait,
+            deadline,
             true,
             observed_at,
             |slot| {
@@ -230,41 +168,40 @@ where
         )
     }
 
-    /// What [`Self::owner`] under [`Wait::Never`] would return without
-    /// scanning, or `None` when it would scan.
+    /// What the newest snapshot says of `endpoint`'s owner, as [`Self::owner`] reads it,
+    /// or whether a scan that could say may start now.
     ///
     /// Never scans and never waits: it takes the snapshot's read lock and at
     /// most the scan state's lock. A caller that must not block where it
-    /// stands, such as a task on an async worker, asks this first and calls
-    /// [`Self::owner`] from somewhere it may block only on `None`. Most
+    /// stands asks this first, and gets a scan from somewhere it may. Most
     /// lookups end here, with an answer from the newest snapshot or with
-    /// [`Pending::Busy`], because a scan is due at most once per
+    /// [`WithoutScan::ScanNotDue`], because a scan is due at most once per
     /// [`Self::refresh`].
     ///
-    /// `None` is a hint, not a claim on the scan: another lookup may start it
-    /// first, and [`Self::owner`] then answers from that scan or with
-    /// [`Pending::Busy`].
-    pub fn owner_without_scan(
+    /// [`WithoutScan::ScanDue`] is a hint, not a claim on the scan: another
+    /// lookup may start it first.
+    pub(crate) fn owner_without_scan(
         &self,
         protocol: Protocol,
         endpoint: LocalEndpoint,
         observed_at: Instant,
-    ) -> Option<Result<Ownership, Pending>> {
+    ) -> WithoutScan {
         if endpoint.port == 0 {
-            return Some(Ok(Ownership::NotFound));
+            return WithoutScan::Owner(Ownership::NotFound);
         }
         let slot = self.slot(protocol);
         let lookup = |snapshot: &CachedSnapshot| {
             self.trusted_owner(snapshot, protocol, endpoint, observed_at)
         };
         if let Some(owner) = slot.read(protocol, lookup) {
-            return Some(Ok(owner));
+            return WithoutScan::Owner(owner);
         }
         let state = slot.lock_state();
-        let scan_would_start =
-            state.running_since.is_none() && self.next_slot(&state, Instant::now()).is_none();
-        drop(state);
-        (!scan_would_start).then_some(Err(Pending::Busy))
+        if state.running_since.is_none() && self.next_slot(&state, Instant::now()).is_none() {
+            WithoutScan::ScanDue
+        } else {
+            WithoutScan::ScanNotDue
+        }
     }
 
     /// `endpoint`'s owner in `snapshot`, if the snapshot can answer for an
@@ -292,19 +229,18 @@ where
     ///
     /// # Errors
     ///
-    /// [`Pending`] when a scan was needed and `wait` did not allow waiting
-    /// for the running one, or starting one past its deadline, or
-    /// [`Pending::ScanFailed`] when the scan that was to answer it failed.
-    pub fn snapshot_since(
+    /// [`Pending`] when the scan it needed failed or could not be had by
+    /// `deadline`.
+    pub(crate) fn snapshot_since(
         &self,
         protocol: Protocol,
         since: Instant,
-        wait: Wait,
+        deadline: Instant,
     ) -> Result<Arc<CachedSnapshot>, Pending> {
         let since = since.min(Instant::now());
         self.answer_or_scan(
             protocol,
-            wait,
+            deadline,
             false,
             since,
             |slot| slot.latest_if(protocol, |snapshot| snapshot.captured_at >= since),
@@ -315,14 +251,14 @@ where
     /// The lookup [`Self::owner`] and [`Self::snapshot_since`] share: `answer` from the
     /// newest snapshot of `protocol`'s slot when it can, else from a scan this lookup
     /// runs, passed to `scanned`, when the slot is idle and, if `rate_limited`, the
-    /// refresh interval allows one. Otherwise `wait` decides whether to wait for the
-    /// running scan or the next interval. A scan that finishes while it waits, and that
+    /// refresh interval allows one. Otherwise it waits for the running scan or the next
+    /// interval, until `deadline`. A scan that finishes while it waits, and that
     /// failed to read `protocol`, fails it when that scan started at or after `need`
     /// (see [`Failure::answers`]).
     fn answer_or_scan<T>(
         &self,
         protocol: Protocol,
-        wait: Wait,
+        deadline: Instant,
         rate_limited: bool,
         need: Instant,
         answer: impl Fn(&Slot) -> Option<T>,
@@ -353,7 +289,7 @@ where
             let next_slot = self.next_slot(&state, now).filter(|_| rate_limited);
             let idle = state.running_since.is_none();
             if idle && next_slot.is_none() {
-                if wait.passed(now) {
+                if now >= deadline {
                     return Err(Pending::DeadlinePassed);
                 }
                 return self
@@ -367,9 +303,6 @@ where
                     )
                     .map(scanned);
             }
-            let Wait::Until(deadline) = wait else {
-                return Err(Pending::Busy);
-            };
             // Wait for the running scan, or until the refresh interval allows one.
             let wake = next_slot.filter(|_| idle);
             if wake.unwrap_or(now) >= deadline {
@@ -420,9 +353,7 @@ where
             && let Some((captured_at, owners)) = recent(protocol, need)
         {
             slot.lock_state().last_started = previous;
-            netmetrics_core::AttributionCounters::count(
-                &netmetrics_core::ATTRIBUTION.owner_snapshot_reuses,
-            );
+            AttributionCounters::count(&ATTRIBUTION.owner_snapshot_reuses);
             let snapshot = Arc::new(CachedSnapshot {
                 owners,
                 captured_at,
@@ -430,15 +361,8 @@ where
             drop(finished.with_outcome(Some(protocol), &[], &snapshot));
             return Ok(snapshot);
         }
-        self.scans.fetch_add(1, Ordering::Relaxed);
         let read = self.per_protocol.then_some(protocol);
-        let scan = match &self.reader {
-            Reader::Fallible(read_tables) => read_tables(read),
-            Reader::Scanner(scan) => SocketScan {
-                owners: scan(protocol),
-                failed: Vec::new(),
-            },
-        };
+        let scan = (self.reader)(read);
         let snapshot = Arc::new(CachedSnapshot {
             owners: scan.owners,
             captured_at: now,
@@ -458,16 +382,6 @@ const fn index(protocol: Protocol) -> usize {
     match protocol {
         Protocol::Tcp => 0,
         Protocol::Udp => 1,
-    }
-}
-
-impl<S> fmt::Debug for SocketOwnerCache<S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SocketOwnerCache")
-            .field("refresh", &self.refresh)
-            .field("per_protocol", &self.per_protocol)
-            .field("scans", &self.scans.load(Ordering::Relaxed))
-            .finish_non_exhaustive()
     }
 }
 

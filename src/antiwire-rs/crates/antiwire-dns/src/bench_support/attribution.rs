@@ -62,10 +62,6 @@ pub(super) fn run() {
         .build()
         .expect("bench runtime");
     runtime.block_on(async {
-        println!(
-            "attribution: recorded owners available={}",
-            netmetrics::endpoint_owner::available()
-        );
         for (label, sink, client) in [
             ("cache_hit no_sink", false, Client::FreshSocket),
             ("cache_hit sink same_socket", true, Client::SameSocket),
