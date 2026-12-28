@@ -152,7 +152,7 @@ impl<S: FlowStore> FlowTracker<S> {
         let ResolvedApplication { app_id, app } = self.processor.resolve_flow_app(key, owner);
         FlowOwner {
             pid: owner_pid(owner),
-            process_started: self.processor.process_started(owner, opened),
+            process_started: self.processor.owners().start_of(owner, opened),
             app_id,
             app,
         }

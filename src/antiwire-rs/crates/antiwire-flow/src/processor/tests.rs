@@ -11,7 +11,7 @@ use antiwire_policy::{AppIdentity, RuleDirection, RuleSnapshot, TargetType, norm
 use antiwire_store::test_support::remote_name;
 use antiwire_store::{DnsCacheEntry, RemoteName, Store};
 use netmetrics_core::test_support::{at, moment};
-use netmetrics_core::{DnsHintAt, ProcessIdentity, Protocol, Timestamp};
+use netmetrics_core::{DnsHintAt, Protocol, Timestamp};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
@@ -66,21 +66,27 @@ fn answer(pid: u32, query: &str, address: IpAddr, observed_at: u64) -> FlowEvent
     }
 }
 
-/// The start of `pid` running `executable` under `name` at `start_ts`, reported at once.
-fn started_event(pid: u32, executable: &str, name: &str, start_ts: u64) -> FlowEvent {
-    FlowEvent::ProcessStarted {
-        process: netmetrics_core::ProcessInfo {
-            pid,
-            identity: ProcessIdentity {
-                executable: executable.to_owned(),
-                name: name.to_owned(),
-                start_ts,
-                replaced: false,
-                start_key: 0,
-            },
-        },
-        seen: timestamp_of(start_ts),
+/// Tells `processor` that `pid` ran `executable` under `name` from `start_ts`, reported at
+/// once, to `stop`, when it has stopped.
+fn ran(
+    processor: &FlowProcessor,
+    pid: u32,
+    (executable, name): (&str, &str),
+    start_ts: u64,
+    stop: Option<u64>,
+) {
+    let process = test_support::process(pid, executable, name, start_ts);
+    let owners = processor.owners();
+    owners.report_start(process, timestamp_of(start_ts));
+    if let Some(stop) = stop {
+        owners.report_stop(pid, timestamp_of(stop));
     }
+}
+
+/// The key of the executable a hint given to `pid` at `at` is shared with.
+fn hint_executable(processor: &FlowProcessor, pid: u32, at: Instant) -> u64 {
+    let client = processor.owners().at(pid, at);
+    processor.hint_process(&client).executable
 }
 
 #[tokio::test]
@@ -830,7 +836,6 @@ async fn system_fold_verified_dhcp_service() {
         pid,
         r"C:\Windows\System32\svchost.exe::Dhcp",
         "Dhcp (svchost.exe)",
-        111_000,
     );
     let owner = owner(pid, None);
     let resolved = processor.resolve_flow_app_identity_inner(
@@ -1015,7 +1020,6 @@ fn system_disabled_mode_counts_without_folding() {
         pid,
         r"C:\Windows\System32\svchost.exe::Dhcp",
         "Dhcp (svchost.exe)",
-        111_000,
     );
     let owner = owner(pid, None);
     let (_, _, name) =
@@ -1217,45 +1221,34 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
     let pid = 919_101;
     let now_ms = netmetrics_core::unix_now_ms();
     let (executable, name) = user_app();
-    let identity = ProcessIdentity {
-        executable: executable.to_owned(),
-        name: name.to_owned(),
-        start_ts: now_ms - 10_000,
-        replaced: false,
-        start_key: 0,
-    };
-    processor.take_evidence(&FlowEvent::ProcessStarted {
-        process: netmetrics_core::ProcessInfo {
-            pid,
-            identity: identity.clone(),
-        },
-        seen: timestamp_of(now_ms),
-    });
-    let owner = owner(pid, Some(identity));
+    ran(&processor, pid, (executable, name), now_ms - 10_000, None);
 
-    let connection = processor.resolve_app(&owner);
-    let image = processor.hint_image(pid, instant_of(now_ms));
+    let connection = processor.resolve_app(&test_support::program(
+        pid,
+        executable,
+        name,
+        now_ms - 10_000,
+    ));
+    let shared_with = hint_executable(&processor, pid, instant_of(now_ms));
 
-    assert_ne!(image.executable, 0, "a running process has an image");
-    assert_eq!(image.executable, executable_key(&connection.app.path));
+    assert_ne!(shared_with, 0, "a running process has an image");
+    assert_eq!(shared_with, executable_key(&connection.app.path));
     assert_eq!(
-        processor
-            .hint_image(u32::MAX - 7, instant_of(now_ms))
-            .executable,
+        hint_executable(&processor, u32::MAX - 7, instant_of(now_ms)),
         0,
         "a process that cannot be found shares its hints with no application"
     );
 }
 
-/// What names other events is taken ahead of the queue. A stop keeps its place
-/// in it: it forgets what flows queued before it still need.
+/// What names other events is taken ahead of the queue.
 #[test]
-fn process_starts_dns_queries_and_answers_are_the_evidence() {
+fn dns_queries_and_answers_are_the_evidence() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_103;
     let now = Timestamp::now();
-    let started = started_event(pid, BROWSER, "browser.exe", now.unix_ms - 10_000);
+    let running = (BROWSER, "browser.exe");
+    ran(&processor, pid, running, now.unix_ms - 10_000, None);
     let asked = FlowEvent::DnsQuery(test_support::query_event(
         "asked.test",
         None,
@@ -1266,17 +1259,15 @@ fn process_starts_dns_queries_and_answers_are_the_evidence() {
     ));
     let address = IpAddr::from([203, 0, 113, 77]);
     let answered = answer(pid, "asked.test", address, now.unix_ms);
-    let stopped = FlowEvent::ProcessStopped { pid, stopped: now };
 
-    assert!(processor.take_evidence(&started));
     assert!(processor.take_evidence(&asked));
     assert!(processor.take_evidence(&answered));
-    assert!(!processor.take_evidence(&stopped));
+    assert!(!processor.take_evidence(&FlowEvent::Closed(sample_key())));
 
     assert_eq!(processor.lookup_domain(pid, &address), "asked.test");
 
     assert_eq!(
-        processor.hint_image(pid, now.at).executable,
+        hint_executable(&processor, pid, now.at),
         executable_key(BROWSER)
     );
     let caller = processor
@@ -1295,10 +1286,14 @@ fn an_answer_that_means_asking_windows_is_left_in_the_queue() {
     let pid = test_support::NO_SUCH_PID;
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
     let host = format!(r"{root}\System32\svchost.exe");
-    let processes = processor.app_resolver.processes();
-    processes.started(pid, &host, "svchost.exe", 1);
     let address = IpAddr::from([203, 0, 113, 78]);
-    let answered = answer(pid, "service.test", address, 2_000);
+    let answered = FlowEvent::DnsResolvedWithMetadata {
+        attribution: test_support::program(pid, &host, "svchost.exe", 1),
+        query: "service.test".to_owned(),
+        answers: vec![address.to_string()],
+        ttl_ms: 60_000,
+        observed_at: instant_of(2_000),
+    };
 
     assert!(!processor.take_evidence(&answered));
     assert_eq!(processor.lookup_domain(pid, &address), "");
@@ -1319,26 +1314,22 @@ fn a_late_answer_to_an_earlier_holder_of_the_pid_does_not_name_its_successor() {
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_102;
     let now_ms = netmetrics_core::unix_now_ms();
-    let started = |executable, name, started_at| {
-        processor.take_evidence(&started_event(pid, executable, name, started_at));
-    };
-    started(EDITOR, "editor.exe", now_ms - 20_000);
-    processor.handle_event(&FlowEvent::ProcessStopped {
+    let (editor, browser) = ((EDITOR, "editor.exe"), (BROWSER, "browser.exe"));
+    ran(
+        &processor,
         pid,
-        stopped: timestamp_of(now_ms - 15_000),
-    });
-    started(BROWSER, "browser.exe", now_ms - 10_000);
+        editor,
+        now_ms - 20_000,
+        Some(now_ms - 15_000),
+    );
+    ran(&processor, pid, browser, now_ms - 10_000, None);
 
     assert_eq!(
-        processor
-            .hint_image(pid, instant_of(now_ms - 18_000))
-            .executable,
+        hint_executable(&processor, pid, instant_of(now_ms - 18_000)),
         executable_key(EDITOR)
     );
     assert_eq!(
-        processor
-            .hint_image(pid, instant_of(now_ms - 1_000))
-            .executable,
+        hint_executable(&processor, pid, instant_of(now_ms - 1_000)),
         executable_key(BROWSER),
         "the browser has the PID now"
     );
@@ -1828,15 +1819,16 @@ fn a_hint_from_a_process_that_has_exited_is_still_keyed_by_its_executable() {
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_001;
     let started_at = netmetrics_core::unix_now_ms() - 10_000;
-    processor.take_evidence(&started_event(pid, BROWSER, "browser.exe", started_at));
-    processor.handle_event(&FlowEvent::ProcessStopped {
+    let browser = (BROWSER, "browser.exe");
+    ran(
+        &processor,
         pid,
-        stopped: timestamp_of(started_at + 1_000),
-    });
+        browser,
+        started_at,
+        Some(started_at + 1_000),
+    );
     assert_eq!(
-        processor
-            .hint_image(pid, instant_of(started_at + 500))
-            .executable,
+        hint_executable(&processor, pid, instant_of(started_at + 500)),
         executable_key(BROWSER)
     );
 }
@@ -1941,17 +1933,23 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
     let key = sample_key();
     let pid = 919_101;
     let now_ms = netmetrics_core::unix_now_ms();
-    let ran = |executable: &str, name: &str, started_at: u64, stopped_at: u64| {
-        processor.take_evidence(&started_event(pid, executable, name, started_at));
-        processor.handle_event(&FlowEvent::ProcessStopped {
-            pid,
-            stopped: timestamp_of(stopped_at),
-        });
-    };
+    let (editor, browser) = ((EDITOR, "editor.exe"), (BROWSER, "browser.exe"));
     // An editor had the PID, then a browser, whose own answer is recorded
     // first.
-    ran(EDITOR, "editor.exe", now_ms - 20_000, now_ms - 15_000);
-    ran(BROWSER, "browser.exe", now_ms - 10_000, now_ms - 5_000);
+    ran(
+        &processor,
+        pid,
+        editor,
+        now_ms - 20_000,
+        Some(now_ms - 15_000),
+    );
+    ran(
+        &processor,
+        pid,
+        browser,
+        now_ms - 10_000,
+        Some(now_ms - 5_000),
+    );
     let elsewhere = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
     processor.record_stub_hint(
         pid,
@@ -1961,9 +1959,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         instant_of(now_ms - 9_000),
     );
     assert_eq!(
-        processor
-            .hint_image(pid, instant_of(now_ms - 9_000))
-            .executable,
+        hint_executable(&processor, pid, instant_of(now_ms - 9_000)),
         executable_key(BROWSER)
     );
 
@@ -1976,16 +1972,12 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
         instant_of(now_ms - 18_000),
     );
     assert_eq!(
-        processor
-            .hint_image(pid, instant_of(now_ms - 18_000))
-            .executable,
+        hint_executable(&processor, pid, instant_of(now_ms - 18_000)),
         executable_key(EDITOR),
         "the editor had the PID when that answer was given"
     );
     assert_eq!(
-        processor
-            .hint_image(pid, instant_of(now_ms - 9_000))
-            .executable,
+        hint_executable(&processor, pid, instant_of(now_ms - 9_000)),
         executable_key(BROWSER),
         "and the browser's answers are still its own"
     );
@@ -2080,7 +2072,8 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
 #[test]
 fn a_hint_from_pid_four_is_system_only_on_windows() {
     let (_dir, _, _, _, processor) = system_test_fixture();
-    let owner = processor.hint_process(4, Instant::now()).owner;
+    let four = processor.owners().at(4, Instant::now());
+    let owner = processor.hint_process(&four).owner;
     assert_eq!(
         owner == crate::domain_stats::HintOwner::System,
         cfg!(windows)

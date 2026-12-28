@@ -13,7 +13,7 @@ pub use fixtures::{build_processor, fixture, history_writer, open_store};
 use netmetrics_core::{
     DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowKey, FlowMeta, Protocol, Timestamp,
 };
-use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo, UnknownCause};
+use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo};
 use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
@@ -21,35 +21,31 @@ use time::OffsetDateTime;
 
 use crate::{AppIdResolver, DnsQueryCorrelator, FlowProcessor, HistoryWriter};
 
-/// The owner netmet names for a flow its events give `pid` and `process`: none for PID
-/// zero, the kernel for the System process on Windows, and otherwise the process, by its
-/// path when it has one.
+/// The owner netmet names for a flow its events give `pid` and `process`.
 pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
-    match process {
-        _ if pid == 0 => Owner::Unknown(UnknownCause::NoSource),
-        _ if crate::process_resolver::is_windows_system(pid) => Owner::Kernel,
-        Some(identity) => Owner::from(ProcessInfo { pid, identity }),
-        None => Owner::Partial {
-            pid,
-            name: None,
-            start_ts: 0,
-        },
-    }
+    process.map_or_else(
+        || netmetrics::Owners::new().at(pid, Instant::now()),
+        |identity| Owner::from(ProcessInfo { pid, identity }),
+    )
 }
 
-/// [`owner`] for a process that runs `executable` and started at `start_ts`, zero when that
-/// is not known.
-pub fn program(pid: u32, executable: &str, name: &str, start_ts: u64) -> Owner {
-    owner(
+/// A process that runs `executable` and started at `start_ts`, zero when that is not known.
+pub fn process(pid: u32, executable: &str, name: &str, start_ts: u64) -> ProcessInfo {
+    ProcessInfo {
         pid,
-        Some(ProcessIdentity {
+        identity: ProcessIdentity {
             executable: executable.to_owned(),
             name: name.to_owned(),
             start_ts,
             replaced: false,
             start_key: 0,
-        }),
-    )
+        },
+    }
+}
+
+/// The owner netmet names for a flow of that [`process`].
+pub fn program(pid: u32, executable: &str, name: &str, start_ts: u64) -> Owner {
+    Owner::from(process(pid, executable, name, start_ts))
 }
 
 /// The instant `unix_ms`, in Unix epoch milliseconds, is by the system clock. For a time

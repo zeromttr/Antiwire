@@ -7,7 +7,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Instant;
 
 use antiwire_events::{Alert, AlertKind, Severity};
-use antiwire_policy::AppIdentity;
+use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_store::NewConnectionLog;
 use antiwire_tuning::{DNS_BLOCK_DEDUP_WINDOW, RECENT_DNS_BLOCKS_CAP};
 use time::OffsetDateTime;
@@ -80,16 +80,18 @@ impl DnsBlockWorker {
     /// Whether `item`'s socket owner, the process that had its PID when the
     /// query was sent, is taken to have sent the query itself (see
     /// [`sent_its_own_query`]), so its block need not wait for caller
-    /// evidence. `None` when no process is known to have had the PID then:
-    /// its start may not have been heard of yet.
+    /// evidence. `None` when nothing is known of the process that had the PID
+    /// then: its start may not have been heard of yet.
     fn sent_by_its_owner(&self, item: &PendingBlock) -> Option<bool> {
         let Some(pid) = item.ownership.resolved_pid() else {
             return Some(false);
         };
-        self.app_resolver
+        let owner = self
+            .app_resolver
             .processes()
-            .identity_at(pid, item.blocked_at.at)
-            .map(|owner| sent_its_own_query(ResolverHost::CURRENT, &owner.app))
+            .identity_at(pid, item.blocked_at.at);
+        (owner.kind != AppKind::Unidentified)
+            .then(|| sent_its_own_query(ResolverHost::CURRENT, &owner))
     }
 
     /// Leaves `item` to wait for the evidence that names who asked, and asks
@@ -165,15 +167,7 @@ impl DnsBlockWorker {
         let app = self
             .app_resolver
             .processes()
-            .identity_at(owner_pid, item.blocked_at.at)
-            .map_or(
-                if owner_pid > 0 {
-                    AppIdentity::unidentified()
-                } else {
-                    AppIdentity::no_owner()
-                },
-                |identity| identity.app,
-            );
+            .identity_at(owner_pid, item.blocked_at.at);
         let log = NewConnectionLog::blocked_query(
             self.history.reserve_row(),
             self.app_resolver.get_or_create_app_id(&app),
@@ -224,15 +218,13 @@ impl DnsBlockWorker {
         let via = correlation
             .resolver_pid
             .filter(|resolver| *resolver > 0 && *resolver != owner_pid)
-            .and_then(|resolver| {
+            .map(|resolver| {
                 self.app_resolver
                     .processes()
                     .identity_at(resolver, item.blocked_at.at)
             })
-            .filter(|resolver| !resolver.app.is_unknown())
-            .map_or_else(String::new, |resolver| {
-                format!(" (via {})", resolver.app.name)
-            });
+            .filter(|resolver| !resolver.is_unknown())
+            .map_or_else(String::new, |resolver| format!(" (via {})", resolver.name));
         let lists = if item.blocklist_names.is_empty() {
             String::new()
         } else {

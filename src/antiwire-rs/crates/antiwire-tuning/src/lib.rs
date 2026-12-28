@@ -33,9 +33,6 @@ impl Backoff {
 }
 
 // ---- ProcessResolver ----
-/// PIDs whose processes are remembered, for naming evidence that carries only a
-/// PID as of the moment it was seen.
-pub const PROCESS_TABLE_CAP: usize = 65_536;
 /// How long a service or DLL host's label is kept before it is asked for again.
 pub const HOST_LABEL_CACHE_TTL_MS: u64 = 60 * 60_000;
 /// Host processes whose label is kept, as many as the flows netmet has open at

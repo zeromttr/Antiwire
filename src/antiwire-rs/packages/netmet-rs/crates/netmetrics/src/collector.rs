@@ -1,4 +1,5 @@
 use crate::config::{CollectorBuilder, CollectorConfig};
+use crate::owners::Owners;
 mod engine;
 mod hold;
 #[cfg(feature = "test-support")]
@@ -29,6 +30,7 @@ pub trait FlowConsumer: Send + 'static {
 /// Owns one native backend, accounting state, watchdog, and consumer worker.
 pub struct Collector {
     config: CollectorConfig,
+    owners: Owners,
     stop: StopFlag,
     /// Native session restarts the watchdog has started.
     backend_restarts: Arc<AtomicU64>,
@@ -55,9 +57,10 @@ impl Collector {
         CollectorBuilder::new()
     }
 
-    pub(crate) fn new(config: CollectorConfig) -> Self {
+    pub(crate) fn new(config: CollectorConfig, owners: Owners) -> Self {
         Self {
             config,
+            owners,
             stop: StopFlag::new(),
             backend_restarts: Arc::new(AtomicU64::new(0)),
             worker: None,
@@ -92,6 +95,7 @@ impl Collector {
         // that run's flag, which stays stopped.
         self.stop = StopFlag::new();
         let config = self.config.clone();
+        let owners = self.owners.clone();
         let stop = self.stop.clone();
         let backend_restarts = Arc::clone(&self.backend_restarts);
         let worker = thread::Builder::new()
@@ -99,7 +103,15 @@ impl Collector {
             .spawn(move || {
                 // Stops the run even when building the worker panics.
                 let _stop_guard = StopOnDrop(stop.clone());
-                worker::Worker::new(config, stop, backend_restarts, consumer, make_backend).run();
+                worker::Worker::new(
+                    config,
+                    owners,
+                    stop,
+                    backend_restarts,
+                    consumer,
+                    make_backend,
+                )
+                .run();
             })
             .map_err(|error| MetricsError::Backend(error.to_string()))?;
         self.worker = Some(worker);

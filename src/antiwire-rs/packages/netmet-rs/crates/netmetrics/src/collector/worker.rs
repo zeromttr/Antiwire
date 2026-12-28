@@ -6,6 +6,7 @@ use super::supervisor::{BackendRun, Next, Observation, Schedule};
 use super::{FlowConsumer, StopOnDrop, next_deadline};
 use crate::config::CollectorConfig;
 use crate::owner_cache::{CachedSnapshot, SocketOwnerCache, Wait};
+use crate::owners::Owners;
 use netmetrics_core::{DegradeReason, FlowEvent, Protocol};
 use netmetrics_sys::{
     Backend, BackendConfig, BackendError, BackgroundRead, EventSink, OrderedIngress, StopFlag,
@@ -69,6 +70,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
     /// ingress, so every event emitted into it wakes that thread.
     pub(super) fn new(
         config: CollectorConfig,
+        owners: Owners,
         stop: StopFlag,
         backend_restarts: Arc<AtomicU64>,
         consumer: Box<dyn FlowConsumer>,
@@ -83,7 +85,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
         );
         Self {
             stop: StopOnDrop(stop),
-            engine: Engine::new(&config),
+            engine: Engine::new(&config, owners),
             next_idle_sweep: Instant::now() + IDLE_SWEEP_INTERVAL,
             tcp_table: None,
             schedule: Schedule::new(config.watchdog_backoff_ms),
@@ -223,7 +225,7 @@ impl<B: Backend, M: FnMut() -> B> Worker<M> {
                 return;
             }
             let name = backend.name();
-            self.engine.set_hold(backend.owner_hold());
+            self.engine.begin_generation(backend.owner_hold());
             match BackendRun::spawn(
                 backend,
                 name,
@@ -434,6 +436,7 @@ mod tests {
         };
         let mut worker = Worker::new(
             config,
+            Owners::new(),
             StopFlag::new(),
             Arc::default(),
             Box::new(Unheard),

@@ -117,18 +117,34 @@ impl FlowConsumer for BorrowingConsumer {
     }
 }
 
+/// A native event the collector publishes as it is, in its order: a report numbered `number`.
+fn report(number: u64) -> BackendEvent {
+    BackendEvent::Degraded(DegradeReason::SourceUnavailable {
+        source: "numbered".to_owned(),
+        detail: number.to_string(),
+    })
+}
+
+/// The number of the [`report`] `event` publishes.
+fn reported(event: &FlowEvent) -> Option<u64> {
+    match event {
+        FlowEvent::Degraded {
+            reason: DegradeReason::SourceUnavailable { source, detail },
+        } if source == "numbered" => detail.parse().ok(),
+        _ => None,
+    }
+}
+
 /// Every consumer call carries at most 256 events, in order, each once: a drain's
 /// complete chunks, a timed partial, more than 256 falling due on a quiet turn, and a
 /// 65,536-flow generation end in the final flush, though the consumer leaves each chunk
 /// in its buffer.
 #[test]
 fn every_callback_carries_at_most_256_events_in_order_each_once() {
-    let numbered = |pids: std::ops::Range<u32>| -> Vec<_> {
-        pids.map(|pid| FlowEvent::ProcessStopped {
-            pid,
-            stopped: moment(1),
-        })
-        .collect()
+    let numbered = |flows: std::ops::Range<usize>| -> Vec<_> {
+        flows
+            .map(|index| FlowEvent::Closed(numbered_flow(index)))
+            .collect()
     };
     let mut chunker = Chunker { chunk: Vec::new() };
     let mut consumer = BorrowingConsumer::default();
@@ -143,7 +159,7 @@ fn every_callback_carries_at_most_256_events_in_order_each_once() {
     staged.extend(numbered(600..1_600));
     chunker.send_all(&mut staged, &mut consumer);
     // A generation ends with every flow's pending bytes and close staged at once.
-    let mut engine = Engine::new(&CollectorConfig::default());
+    let mut engine = Engine::new(&CollectorConfig::default(), Owners::new());
     let start = Instant::now();
     for index in 0..MAX_FLOWS {
         for event in [
@@ -169,14 +185,8 @@ fn every_callback_carries_at_most_256_events_in_order_each_once() {
 
 #[test]
 fn burst_overload_drops_are_bounded_and_exactly_reported() {
-    let attempted = 20_000_u64;
-    let script = (0..attempted)
-        .map(|_| BackendEvent::ProcessStopped {
-            pid: 42,
-            stopped: Timestamp::now(),
-            identity: None,
-        })
-        .collect();
+    let attempted = 20_000;
+    let script = (0..attempted).map(report).collect();
     let events = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&events);
     let mut builder = CollectorBuilder::new();
@@ -200,11 +210,8 @@ fn burst_overload_drops_are_bounded_and_exactly_reported() {
     collector.stop().expect("stop");
 
     let events = events.lock().expect("events");
-    let accepted = events
-        .iter()
-        .filter(|event| matches!(event, FlowEvent::ProcessStopped { .. }))
-        .count() as u64;
-    let reported = events
+    let accepted = events.iter().filter_map(reported).count() as u64;
+    let dropped = events
         .iter()
         .filter_map(|event| match event {
             FlowEvent::Degraded {
@@ -214,9 +221,9 @@ fn burst_overload_drops_are_bounded_and_exactly_reported() {
         })
         .sum::<u64>();
 
-    assert!(reported > 0, "slow consumer must exercise overflow");
+    assert!(dropped > 0, "slow consumer must exercise overflow");
     assert_eq!(
-        accepted + reported,
+        accepted + dropped,
         attempted,
         "every event is either delivered or reported as dropped"
     );
@@ -230,13 +237,7 @@ fn burst_overload_drops_are_bounded_and_exactly_reported() {
 /// over and over while its backend emits neither invents an event nor loses one.
 #[test]
 fn wakes_with_nothing_queued_change_nothing_the_worker_publishes() {
-    let script: Vec<_> = (1..=500)
-        .map(|pid| BackendEvent::ProcessStopped {
-            pid,
-            stopped: moment(1),
-            identity: None,
-        })
-        .collect();
+    let script: Vec<_> = (1..=500).map(report).collect();
     let events = Arc::new(Mutex::new(Vec::new()));
     let captured = Arc::clone(&events);
     let mut collector = CollectorBuilder::new().build().expect("collector");
@@ -255,16 +256,10 @@ fn wakes_with_nothing_queued_change_nothing_the_worker_publishes() {
     }
     collector.stop().expect("stop");
 
-    let stopped: Vec<_> = events
-        .lock()
-        .expect("events")
-        .iter()
-        .map(|event| match event {
-            FlowEvent::ProcessStopped { pid, .. } => *pid,
-            other => panic!("nothing else was emitted: {other:?}"),
-        })
-        .collect();
-    assert_eq!(stopped, (1..=500).collect::<Vec<_>>());
+    let events = events.lock().expect("events");
+    let numbers: Vec<_> = events.iter().filter_map(reported).collect();
+    assert_eq!(numbers, (1..=500).collect::<Vec<_>>());
+    assert_eq!(events.len(), 500, "nothing else was emitted");
 }
 
 struct ScriptedBackend {
@@ -608,11 +603,7 @@ impl FlowConsumer for PanickingBatchConsumer {
 
 #[test]
 fn panicked_on_batch_worker_is_reaped_and_can_be_restarted() {
-    let script = vec![BackendEvent::ProcessStopped {
-        pid: 1,
-        stopped: moment(1),
-        identity: None,
-    }];
+    let script = vec![report(1)];
     let mut builder = CollectorBuilder::new();
     builder.config.coalesce_interval_ms = 1;
     let mut collector = builder.build().expect("collector");
@@ -662,11 +653,7 @@ impl Drop for PanicsThenReportsStop {
 /// backend and the consumer are dropped after the flag a caller of `is_running` reads.
 #[test]
 fn a_panicking_worker_is_stopped_before_its_state_is_dropped() {
-    let script = vec![BackendEvent::ProcessStopped {
-        pid: 1,
-        stopped: moment(1),
-        identity: None,
-    }];
+    let script = vec![report(1)];
     let mut builder = CollectorBuilder::new();
     builder.config.coalesce_interval_ms = 1;
     let mut collector = builder.build().expect("collector");
@@ -708,11 +695,7 @@ impl Backend for LingeringBackend {
         sink: EventSink,
         stop: StopFlag,
     ) -> Result<(), BackendError> {
-        sink.emit(BackendEvent::ProcessStopped {
-            pid: 1,
-            stopped: moment(1),
-            identity: None,
-        });
+        sink.emit(report(1));
         let _ = self.release.recv();
         let _ = self.stop_seen.send(stop.is_stop_requested());
         Ok(())
@@ -877,6 +860,7 @@ fn hand_driven<B: Backend>(
     let captured = Arc::clone(&events);
     let worker = Worker::new(
         CollectorConfig::default(),
+        Owners::new(),
         stop,
         Arc::default(),
         each_event(move |event| captured.lock().expect("events").push(event)),
@@ -1034,7 +1018,7 @@ fn trace(steps: Vec<Step>) -> Vec<FlowEvent> {
 
 /// [`trace`], with `config`.
 fn trace_with(config: &CollectorConfig, steps: Vec<Step>) -> Vec<FlowEvent> {
-    run_steps(Engine::new(config), steps)
+    run_steps(Engine::new(config, Owners::new()), steps)
 }
 
 /// [`trace`], with new flows held for at most [`HOLD`], as the Windows backend asks.
@@ -1065,7 +1049,7 @@ fn waits(counted: &netmetrics_core::AttributionStats) -> (u64, u64, u64, u64) {
 /// [`trace_held`], with how the holds ended, counted apart from the tests running beside it.
 fn trace_held_counted(steps: Vec<Step>) -> (Vec<FlowEvent>, netmetrics_core::AttributionStats) {
     let counters: &'static netmetrics_core::AttributionCounters = Box::leak(Box::default());
-    let mut engine = Engine::new(&CollectorConfig::default());
+    let mut engine = Engine::new(&CollectorConfig::default(), Owners::new());
     engine.set_hold_counting_into(HOLD, counters);
     (run_steps(engine, steps), counters.snapshot())
 }
@@ -1245,20 +1229,6 @@ fn started(pid: u32, identity: ProcessIdentity) -> BackendEvent {
     }
 }
 
-/// [`started`], as the collector publishes it.
-fn announced(pid: u32, identity: ProcessIdentity) -> FlowEvent {
-    let created = identity.start_ts;
-    announced_by_stop(pid, identity, created)
-}
-
-/// `pid`'s process, first heard of from its stop at `ms`, as the collector publishes it.
-fn announced_by_stop(pid: u32, identity: ProcessIdentity, ms: u64) -> FlowEvent {
-    FlowEvent::ProcessStarted {
-        process: ProcessInfo { pid, identity },
-        seen: moment(ms),
-    }
-}
-
 fn stopped(pid: u32, ms: u64, identity: Option<ProcessIdentity>) -> BackendEvent {
     BackendEvent::ProcessStopped {
         pid,
@@ -1285,7 +1255,6 @@ fn a_flow_is_attributed_and_its_bytes_coalesce_until_it_closes() {
             Event(1_004, closed(key, 0, 1_004)),
         ]),
         [
-            announced(42, identity(1_000)),
             FlowEvent::Opened(key, flow.clone()),
             FlowEvent::Bytes(key, delta(15, 7)),
             FlowEvent::Closed(key),
@@ -1540,7 +1509,6 @@ fn bytes_from_a_known_process_open_an_attributed_flow() {
             Stop,
         ]),
         [
-            announced(42, identity(1_000)),
             FlowEvent::Opened(key, named(42, identity(1_000), 1_001)),
             FlowEvent::Bytes(key, delta(128, 0)),
         ]
@@ -1719,68 +1687,23 @@ fn dns_events_name_who_asked_and_a_system_resolver_as_asking_for_others() {
     }
 }
 
-/// A stale stop belongs to an earlier process with the PID, so the one running is not
-/// reported stopped and keeps naming its flows. A stop of the process running, or of one
-/// never heard of, is published.
+/// A stop that names a process the collector had not heard of names the flows it opened,
+/// before the stop was heard of and later, for as long as it is remembered.
 #[test]
-fn only_stops_of_the_process_running_or_of_an_unknown_one_are_published() {
-    let key = test_key(false, 50_031);
-    assert_eq!(
-        trace(vec![
-            Event(250, started(42, identity(200))),
-            Event(250, stopped(42, 250, Some(identity(100)))),
-            Event(250, stopped(43, 250, None)),
-            Event(300, opened(key, 300)),
-            Event(300, stopped(42, 300, Some(identity(200)))),
-        ]),
-        [
-            announced(42, identity(200)),
-            FlowEvent::ProcessStopped {
-                pid: 43,
-                stopped: moment(250),
-            },
-            FlowEvent::Opened(key, named(42, identity(200), 300)),
-            FlowEvent::ProcessStopped {
-                pid: 42,
-                stopped: moment(300),
-            },
-        ]
-    );
-}
-
-/// The regression this guards: a stop that named a process the collector had not heard
-/// of was recorded in its own table, and consumers were told only that a PID had
-/// stopped. They could not name the process's connections, though the collector could.
-#[test]
-fn a_stop_that_first_names_a_process_publishes_its_start_before_the_stop() {
+fn a_stop_that_first_names_a_process_names_the_flows_it_opened() {
     let key = test_key(false, 50_031);
     // Ends before `key` in key order, the order a generation's end closes flows in.
     let later = test_key(false, 50_030);
-    let stop = |pid| FlowEvent::ProcessStopped {
-        pid,
-        stopped: moment(300),
-    };
     assert_eq!(
         trace(vec![
             Event(300, opened(key, 250)),
             Event(300, stopped(42, 300, Some(identity(200)))),
-            // Consumers already heard of this one: its stop repeats nothing.
-            Event(300, started(43, identity(200))),
-            Event(300, stopped(43, 300, Some(identity(200)))),
-            // A stop that names nobody has no start to publish.
-            Event(300, stopped(44, 300, None)),
-            // A flow the stopped process opened later is named by it while it is retained.
             Event(325, opened(later, 325)),
             BackendEnded,
         ]),
         [
             FlowEvent::Opened(key, meta(42, 250)),
-            announced_by_stop(42, identity(200), 300),
             FlowEvent::OwnerChanged(key, named(42, identity(200), 250).owner),
-            stop(42),
-            announced(43, identity(200)),
-            stop(43),
-            stop(44),
             FlowEvent::Opened(later, named(42, identity(200), 325)),
             FlowEvent::Closed(later),
             FlowEvent::Closed(key),
@@ -1893,10 +1816,7 @@ fn a_delayed_open_does_not_take_the_identity_of_a_later_process() {
             Event(1_200, started(42, identity(1_200))),
             Event(1_200, opened(key, 100)),
         ]),
-        [
-            announced(42, identity(1_200)),
-            FlowEvent::Opened(key, meta(42, 100)),
-        ]
+        [FlowEvent::Opened(key, meta(42, 100)),]
     );
 }
 
@@ -2133,10 +2053,9 @@ fn a_stop_renames_a_flow_whose_process_start_was_lost() {
 
 /// The regression this guards: a stop that named a process created after the one the
 /// collector held for its PID, its start lost, was discarded as stale. The one held went
-/// on running in the table and naming the connections the later one opened, and consumers
-/// never heard of the later one.
+/// on running in the table and naming the connections the later one opened.
 #[test]
-fn a_stop_that_names_a_later_process_publishes_its_start_and_renames_its_flows() {
+fn a_stop_that_names_a_later_process_renames_its_flows() {
     let key = test_key(false, 50_045);
     let before = quick("/bin/before", 100);
     let lost = quick("/bin/lost", 500);
@@ -2147,22 +2066,16 @@ fn a_stop_that_names_a_later_process_publishes_its_start_and_renames_its_flows()
             Event(900, stopped(42, 900, Some(lost.clone()))),
         ]),
         [
-            announced(42, before.clone()),
             FlowEvent::Opened(key, named(42, before, 700)),
-            announced_by_stop(42, lost.clone(), 900),
             FlowEvent::OwnerChanged(key, named(42, lost, 700).owner),
-            FlowEvent::ProcessStopped {
-                pid: 42,
-                stopped: moment(900),
-            },
         ]
     );
 }
 
-/// A start for an earlier, older or unverified generation of a PID is not republished as
-/// the process the table holds, and does not replace it.
+/// A start for an earlier, older or unverified generation of a PID does not replace the
+/// process the table holds.
 #[test]
-fn a_stale_process_start_is_not_republished_as_the_current_generation() {
+fn a_stale_process_start_does_not_replace_the_current_generation() {
     let key = test_key(false, 50_040);
     assert_eq!(
         trace(vec![
@@ -2173,11 +2086,10 @@ fn a_stale_process_start_is_not_republished_as_the_current_generation() {
             Event(22, started(42, quick("quick", 0))),
             Event(22, opened(key, 22)),
         ]),
-        [
-            announced(42, quick("/bin/earlier", 10)),
-            announced(42, quick("/bin/current", 20)),
-            FlowEvent::Opened(key, named(42, quick("/bin/current", 20), 22)),
-        ]
+        [FlowEvent::Opened(
+            key,
+            named(42, quick("/bin/current", 20), 22)
+        ),]
     );
 }
 
@@ -2185,21 +2097,42 @@ fn a_stale_process_start_is_not_republished_as_the_current_generation() {
 /// keeps the path already known.
 #[test]
 fn a_repeated_process_start_keeps_its_path_within_retention() {
+    let key = test_key(false, 50_042);
     assert_eq!(
         trace(vec![
             Event(21, started(42, quick("/bin/current", 20))),
             Event(30, stopped(42, 30, None)),
             Event(50, started(42, quick("quick", 20))),
+            Event(51, opened(key, 29)),
         ]),
-        [
-            announced(42, quick("/bin/current", 20)),
-            FlowEvent::ProcessStopped {
-                pid: 42,
-                stopped: moment(30),
-            },
-            announced(42, quick("/bin/current", 20)),
-        ]
+        [FlowEvent::Opened(
+            key,
+            named(42, quick("/bin/current", 20), 29)
+        )]
     );
+}
+
+/// The consumer can still ask who had a PID once the native source has ended, until it runs
+/// again: what happened to the processes in between went unseen.
+#[test]
+fn processes_are_known_until_the_next_generation_begins() {
+    let owners = Owners::new();
+    let mut engine = Engine::new(&CollectorConfig::default(), owners.clone());
+    engine.begin_generation(None);
+    let process = quick("/bin/process", 900);
+    engine.apply(
+        started(42, process.clone()),
+        moment(900).at,
+        &mut Vec::new(),
+    );
+    let known = Owner::from(ProcessInfo {
+        pid: 42,
+        identity: process,
+    });
+    engine.end_generation(&mut Vec::new());
+    assert_eq!(owners.at(42, moment(1_000).at), known);
+    engine.begin_generation(None);
+    assert_ne!(owners.at(42, moment(1_000).at), known);
 }
 
 /// A late start for a process that stopped does not name a flow opened over a second after
@@ -2218,14 +2151,7 @@ fn a_late_start_does_not_name_a_flow_opened_after_its_process_stopped() {
             Event(2_003, closed(key, 42, 2_003)),
         ]),
         [
-            announced(42, first.clone()),
-            FlowEvent::ProcessStopped {
-                pid: 42,
-                stopped: moment(150),
-            },
             FlowEvent::Opened(key, meta(42, 2_000)),
-            announced(42, first),
-            announced(42, next.clone()),
             FlowEvent::OwnerChanged(key, named(42, next.clone(), 2_000).owner),
             FlowEvent::Closed(key),
         ]
@@ -2248,13 +2174,7 @@ fn a_recycled_tuple_is_named_for_the_process_that_opened_it_again() {
             Event(3_500, open(2, 3_500)),
         ]),
         [
-            announced(42, first.clone()),
             FlowEvent::Opened(key, named(42, first.clone(), 1_500)),
-            FlowEvent::ProcessStopped {
-                pid: 42,
-                stopped: moment(2_000),
-            },
-            announced(42, next.clone()),
             FlowEvent::Closed(key),
             FlowEvent::Opened(key, named(42, next, 3_500)),
         ]
@@ -2390,7 +2310,6 @@ fn a_flow_timed_just_before_its_process_started_is_named_for_it() {
         ]),
         [
             FlowEvent::Opened(before, meta(42, 1_000)),
-            announced(42, process.clone()),
             FlowEvent::OwnerChanged(before, named(42, process.clone(), 1_000).owner),
             FlowEvent::Opened(after, named(42, process.clone(), 1_100)),
             FlowEvent::Closed(before),
@@ -2523,12 +2442,8 @@ fn a_flow_is_named_for_its_own_generation_of_a_reused_pid() {
         arrivals.sort_by_key(|&(arrival, order, _)| (arrival, order));
         let steps = arrivals.into_iter().map(|(arrival, _, event)| Event(arrival, event));
         let (mut opens, mut names, mut last) = (HashMap::new(), HashMap::new(), HashMap::new());
-        let (events, mut republished) = (trace(steps.collect()), 0);
+        let events = trace(steps.collect());
         for event in &events {
-            if let FlowEvent::ProcessStarted { process, .. } = event {
-                prop_assert!(process.identity.start_ts >= republished, "{process:?}");
-                republished = process.identity.start_ts;
-            }
             let Some((key, owner)) = owner_told(event) else {
                 continue;
             };
@@ -2564,7 +2479,6 @@ fn a_process_start_that_names_an_open_flow_publishes_its_owner() {
         ]),
         [
             FlowEvent::Opened(key, meta(42, 1_000)),
-            announced(42, process.clone()),
             FlowEvent::OwnerChanged(key, named(42, process, 1_000).owner),
         ]
     );
@@ -2583,9 +2497,7 @@ fn a_late_start_renames_a_flow_named_for_the_pids_earlier_process() {
             Event(901, started(42, current.clone())),
         ]),
         [
-            announced(42, earlier.clone()),
             FlowEvent::Opened(key, named(42, earlier, 900)),
-            announced(42, current.clone()),
             FlowEvent::OwnerChanged(key, named(42, current, 900).owner),
         ]
     );
@@ -2605,8 +2517,6 @@ fn a_stale_stop_renames_a_flow_for_the_process_that_ran_when_it_opened() {
             Event(1_002, stopped(42, 800, Some(earlier.clone()))),
         ]),
         [
-            announced(42, earlier.clone()),
-            announced(42, current.clone()),
             FlowEvent::Opened(key, named(42, earlier, 950)),
             FlowEvent::OwnerChanged(key, named(42, current, 950).owner),
         ]
@@ -2758,8 +2668,6 @@ fn a_flow_that_opens_before_its_process_start_arrives_is_held_until_it_does() {
     assert_eq!(
         events,
         [
-            announced(42, identity(1_000)),
-            announced(42, identity(1_490)),
             FlowEvent::Opened(key, opener.clone()),
             FlowEvent::Bytes(key, delta(10, 0)),
             FlowEvent::Closed(key),
@@ -2781,10 +2689,7 @@ fn the_process_session_reaching_past_the_open_settles_a_held_flow() {
             Event(2, reached(1_499)),
             Event(3, reached(1_600)),
         ]),
-        [
-            announced(42, identity(1_000)),
-            FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),
-        ]
+        [FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),]
     );
 }
 
@@ -2809,7 +2714,7 @@ fn the_process_session_progress_does_not_settle_what_followed_an_event_it_lost()
         Timer(302),
     ]);
     assert_eq!(
-        events[1..],
+        events,
         [
             FlowEvent::Opened(before, named(42, identity(1_000), 1_490)),
             FlowEvent::Opened(later, named(42, identity(1_000), 1_850)),
@@ -2839,7 +2744,7 @@ fn a_second_loss_within_the_first_extends_it_and_one_after_replaces_it() {
         Timer(702),
     ]);
     assert_eq!(
-        events[1..],
+        events,
         [
             FlowEvent::Opened(early, named(42, identity(1_000), 1_600)),
             FlowEvent::Opened(between, named(42, identity(1_000), 2_200)),
@@ -2863,9 +2768,8 @@ fn a_later_start_of_another_process_does_not_settle_a_held_flow() {
     ]);
     let opener = named(42, identity(1_499), 1_500);
     assert_eq!(
-        events[2..],
+        events,
         [
-            announced(42, identity(1_499)),
             FlowEvent::Opened(key, opener.clone()),
             FlowEvent::Closed(key),
         ],
@@ -2903,7 +2807,7 @@ fn a_flow_whose_start_key_is_in_the_table_is_not_held() {
         Event(1, opened_keyed(key, 1_500, 7)),
     ]);
     assert_eq!(
-        events[1..],
+        events,
         [FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500))]
     );
     assert_eq!(counted.holds_settled + counted.holds_expired, 0);
@@ -2942,11 +2846,8 @@ fn a_keyed_flow_waits_for_its_own_start_not_for_progress() {
         Event(3, started(42, keyed(1_499, 8))),
     ]);
     assert_eq!(
-        events[1..],
-        [
-            announced(42, keyed(1_499, 8)),
-            FlowEvent::Opened(key, named(42, keyed(1_499, 8), 1_500)),
-        ],
+        events,
+        [FlowEvent::Opened(key, named(42, keyed(1_499, 8), 1_500)),],
         "{events:#?}"
     );
     assert_eq!(counted.holds_settled, 1);
@@ -2964,7 +2865,7 @@ fn a_keyed_flow_of_a_process_known_by_no_key_is_settled_by_progress() {
         Event(2, reached(1_600)),
     ]);
     assert_eq!(
-        events[1..],
+        events,
         [FlowEvent::Opened(key, named(42, identity(1_000), 1_500))],
         "{events:#?}"
     );
@@ -2990,7 +2891,7 @@ fn a_held_flow_is_settled_by_a_start_key_learned_after_it_opened() {
         Event(3, keyed_event(42)),
     ]);
     assert_eq!(
-        events[1..],
+        events,
         [FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500))],
         "{events:#?}"
     );
@@ -3009,7 +2910,7 @@ fn a_keyed_flow_is_named_for_its_key_when_the_clocks_disagree() {
         Event(2, started(42, keyed(1_501, 8))),
     ]);
     assert_eq!(
-        events[2..],
+        events,
         [FlowEvent::Opened(key, named(42, keyed(1_501, 8), 1_500))],
         "{events:#?}"
     );
@@ -3039,10 +2940,9 @@ fn a_keyed_flow_whose_start_is_lost_is_published_for_no_process() {
         Event(400, started(42, keyed(1_499, 8))),
     ]);
     assert_eq!(
-        events[1..],
+        events,
         [
             FlowEvent::Opened(key, meta(42, 1_500)),
-            announced(42, keyed(1_499, 8)),
             FlowEvent::OwnerChanged(key, named(42, keyed(1_499, 8), 1_500).owner),
         ],
         "{events:#?}"
@@ -3076,7 +2976,7 @@ fn a_settled_flow_is_named_by_a_start_key_learned_after_it_was_released() {
         Event(5, keyed_event(stale, 1_000)),
     ]);
     assert_eq!(
-        events[1..],
+        events,
         [
             FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500)),
             FlowEvent::Opened(stale, named(42, keyed(1_000, 7), 3_000)),
@@ -3101,7 +3001,7 @@ fn an_unowned_flow_takes_the_owner_named_for_it_later() {
         Event(4, opener_named(stale, 42, 1_000)),
     ]);
     assert_eq!(
-        events[1..],
+        events,
         [
             FlowEvent::Opened(key, meta(0, 1_500)),
             FlowEvent::Opened(stale, meta(0, 3_000)),
@@ -3522,7 +3422,7 @@ fn a_held_flow_takes_its_key_across_clocks_that_disagree() {
         ),
     ]);
     assert_eq!(
-        events[1..],
+        events,
         [FlowEvent::Opened(key, named(42, keyed(1_000, 7), 5_000))],
         "{events:#?}"
     );
@@ -4076,13 +3976,8 @@ fn an_open_with_another_start_key_is_a_new_flow() {
         Event(3, opened_keyed(key, 2_000, 8)),
         Event(4, reached(2_100)),
     ]);
-    let flows: Vec<_> = events
-        .iter()
-        .filter(|event| !matches!(event, FlowEvent::ProcessStarted { .. }))
-        .cloned()
-        .collect();
     assert_eq!(
-        flows,
+        events,
         [
             FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500)),
             FlowEvent::Closed(key),
@@ -4228,9 +4123,9 @@ fn a_flow_its_key_settles_goes_after_its_process_s_held_dns() {
         Event(1, question(42, 1_499)),
         Event(2, opened_keyed(key, 1_500, 7)),
     ]);
-    assert!(matches!(&events[1], FlowEvent::DnsQuery(_)), "{events:?}");
+    assert!(matches!(&events[0], FlowEvent::DnsQuery(_)), "{events:?}");
     assert_eq!(
-        events[2..],
+        events[1..],
         [FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500))]
     );
 }
@@ -4247,13 +4142,7 @@ fn a_stop_that_names_no_process_does_not_settle_a_held_flow() {
             Event(1, opened(key, 1_500)),
             Event(2, stopped(42, 1_600, None)),
         ]),
-        [
-            announced(42, identity(1_000)),
-            FlowEvent::ProcessStopped {
-                pid: 42,
-                stopped: moment(1_600),
-            },
-        ]
+        []
     );
 }
 
@@ -4270,14 +4159,7 @@ fn a_stop_after_the_open_leaves_a_held_flow_to_the_process_session_progress() {
             Event(2, stopped(42, 1_600, Some(identity(1_000)))),
             Event(3, reached(1_600)),
         ]),
-        [
-            announced(42, identity(1_000)),
-            FlowEvent::ProcessStopped {
-                pid: 42,
-                stopped: moment(1_600),
-            },
-            FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),
-        ]
+        [FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),]
     );
 }
 
@@ -4295,17 +4177,7 @@ fn a_flow_released_when_the_hold_runs_out_is_renamed_by_a_later_start() {
         Event(2, stopped(42, 1_400, Some(identity(1_000)))),
         Timer(300),
     ]);
-    assert_eq!(
-        events,
-        [
-            announced(42, identity(1_000)),
-            FlowEvent::ProcessStopped {
-                pid: 42,
-                stopped: moment(1_400),
-            },
-        ],
-        "held until the limit"
-    );
+    assert_eq!(events, [], "held until the limit");
     let (events, counted) = trace_held_counted(vec![
         Event(0, started(42, identity(1_000))),
         Event(1, opened(key, 1_500)),
@@ -4315,10 +4187,9 @@ fn a_flow_released_when_the_hold_runs_out_is_renamed_by_a_later_start() {
         Event(500, closed(key, 0, 1_900)),
     ]);
     assert_eq!(
-        events[2..],
+        events,
         [
             FlowEvent::Opened(key, named(42, identity(1_000), 1_500)),
-            announced(42, identity(1_490)),
             FlowEvent::OwnerChanged(key, opener.owner.clone()),
             FlowEvent::Closed(key),
         ]
@@ -4426,7 +4297,7 @@ fn a_flow_closed_while_held_closes_when_released() {
     ]);
     let opener = named(42, identity(1_499), 1_500);
     assert_eq!(
-        events[2..],
+        events,
         [
             FlowEvent::Opened(key, opener.clone()),
             FlowEvent::Closed(key),
@@ -4484,7 +4355,7 @@ fn a_held_flow_that_finishes_says_so_when_released() {
         Event(150, started(42, identity(1_499))),
     ]);
     assert_eq!(
-        events[2..],
+        events,
         [
             FlowEvent::Opened(key, named(42, identity(1_499), 1_500)),
             FlowEvent::Finishing(key),
@@ -4509,11 +4380,11 @@ fn a_dns_question_is_held_with_the_flows_of_its_process() {
         identity: identity(1_490),
     };
     assert!(
-        matches!(&events[2], FlowEvent::DnsQuery(query) if query.requester == Owner::Process(opener.clone())),
+        matches!(&events[0], FlowEvent::DnsQuery(query) if query.requester == Owner::Process(opener.clone())),
         "{events:?}"
     );
     assert_eq!(
-        events[3..],
+        events[1..],
         [FlowEvent::Opened(key, named(42, identity(1_490), 1_500))]
     );
 }

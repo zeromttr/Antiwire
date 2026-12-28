@@ -1,4 +1,4 @@
-//! Turns the owner netmet names into an executable path and process name.
+//! Turns the owner netmet names into an application: a path and a name.
 
 mod path;
 
@@ -11,8 +11,9 @@ mod windows;
 use std::time::Instant;
 
 use antiwire_policy::AppIdentity;
-use antiwire_tuning::PROCESS_TABLE_CAP;
-use netmetrics_core::{Owner, ProcessInfo, ProcessTable, Timestamp};
+use netmetrics::Owners;
+use netmetrics_core::Owner;
+#[cfg(test)]
 use parking_lot::Mutex;
 
 use crate::sanitize;
@@ -21,45 +22,29 @@ use path::{executable_name, is_trusted_process_path, normalize_process_name};
 #[cfg(any(windows, test))]
 pub(crate) use path::is_system_host_binary;
 
-/// What a process is filed under.
-///
-/// `start_ts` (Unix epoch milliseconds, zero when unknown) tells one process
-/// from a later one with the same PID.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ResolvedIdentity {
-    pub app: AppIdentity,
-    pub start_ts: u64,
-}
-
-/// Whether `pid` is the Windows System process. Elsewhere PID 4 is an ordinary process.
-pub(crate) fn is_windows_system(pid: u32) -> bool {
-    cfg!(windows) && pid == netmetrics_core::WINDOWS_SYSTEM_PID
-}
-
-/// The identities of the processes netmet reports.
+/// The applications that own what netmet reports.
 ///
 /// netmet names the owner of every flow and DNS event, and [`Self::identity_of`] turns
 /// that owner into a path and a name. Evidence that carries only a PID, a DNS answer the
-/// stub served or a blocked query, is named by [`Self::identity_at`] from the starts and
-/// stops netmet reported.
+/// stub served or a blocked query, is named by [`Self::identity_at`], for which netmet is
+/// asked who had the PID.
 ///
-/// Each value is independent. Two resolvers never share evidence, so a test
-/// can own one without serialising against every other test.
+/// Each value is independent, so a test can own one without serialising against every
+/// other test.
 pub(crate) struct ProcessIdentities {
-    /// The processes netmet reported, for naming a PID as of a moment.
-    table: Mutex<ProcessTable>,
+    owners: Owners,
     #[cfg(windows)]
     hosted: hosted::HostedIdentities,
     /// Identities tests give PIDs, standing in for what a live host process says it
     /// hosts.
     #[cfg(test)]
-    labelled: Mutex<std::collections::HashMap<u32, ResolvedIdentity>>,
+    labelled: Mutex<std::collections::HashMap<u32, AppIdentity>>,
 }
 
 impl ProcessIdentities {
     pub(crate) fn new() -> Self {
         Self {
-            table: Mutex::new(ProcessTable::new(PROCESS_TABLE_CAP)),
+            owners: Owners::new(),
             #[cfg(windows)]
             hosted: hosted::HostedIdentities::new(),
             #[cfg(test)]
@@ -67,61 +52,33 @@ impl ProcessIdentities {
         }
     }
 
-    /// Records a process netmet reported started, or running, at `seen`.
-    pub(crate) fn process_started(&self, process: &ProcessInfo, seen: Timestamp) {
-        self.table.lock().started(process.clone(), seen);
-        // The PID's label, if it had one, was an earlier process's.
-        #[cfg(windows)]
-        self.hosted.forget(process.pid);
+    /// Who had each PID, which the collector given it records.
+    pub(crate) fn owners(&self) -> &Owners {
+        &self.owners
     }
 
     /// Records the start of `pid` running `executable` under `name`, as netmet reports
     /// one it finds running now, or, for one yet to start, once it does.
     #[cfg(test)]
     pub(crate) fn started(&self, pid: u32, executable: &str, name: &str, start_ts: u64) {
-        let process = ProcessInfo {
-            pid,
-            identity: netmetrics_core::ProcessIdentity {
-                executable: executable.to_owned(),
-                name: name.to_owned(),
-                start_ts,
-                replaced: false,
-                start_key: 0,
-            },
-        };
         let seen = start_ts.max(netmetrics_core::unix_now_ms());
-        self.process_started(&process, crate::test_support::timestamp_of(seen));
+        self.owners.report_start(
+            crate::test_support::process(pid, executable, name, start_ts),
+            crate::test_support::timestamp_of(seen),
+        );
     }
 
     /// Names `pid` as a labelled host process, which production learns by asking the
     /// live process what it hosts.
     #[cfg(test)]
-    pub(crate) fn label(&self, pid: u32, path: &str, name: &str, start_ts: u64) {
-        self.labelled.lock().insert(
-            pid,
-            ResolvedIdentity {
-                app: AppIdentity::program(path, name),
-                start_ts,
-            },
-        );
+    pub(crate) fn label(&self, pid: u32, path: &str, name: &str) {
+        self.labelled
+            .lock()
+            .insert(pid, AppIdentity::program(path, name));
     }
 
-    /// Records a process exit netmet reported, at `stopped`.
-    pub(crate) fn process_stopped(&self, pid: u32, stopped: Timestamp) {
-        let mut table = self.table.lock();
-        table.stopped_with_identity(pid, stopped, None);
-        table.sweep(stopped.at);
-        drop(table);
-        #[cfg(windows)]
-        self.hosted.forget(pid);
-    }
-
-    /// When the process of `pid` that netmet dates `start_ts` started, if it reported it.
-    pub(crate) fn start_of(&self, pid: u32, start_ts: u64) -> Option<Instant> {
-        self.table.lock().start_of(pid, start_ts)
-    }
-
-    /// The identity of the owner netmet names for a flow.
+    /// The application `owner` is, with what a host process hosts told apart: Windows
+    /// runs many services in processes of one image.
     ///
     /// A process with a full path is that program. One known by its name is known by name
     /// only, and one known only by its PID is unidentified. The kernel is the system on
@@ -133,98 +90,54 @@ impl ProcessIdentities {
             reason = "only Windows asks a host process what it hosts, which this remembers"
         )
     )]
-    pub(crate) fn identity_of(&self, owner: &Owner) -> ResolvedIdentity {
-        let (pid, identity) = match owner {
-            Owner::Process(ProcessInfo { pid, identity }) => (
-                *pid,
-                named(
-                    *pid,
-                    &identity.executable,
-                    &identity.name,
-                    identity.start_ts,
-                ),
-            ),
-            Owner::Partial {
-                pid,
-                name,
-                start_ts,
-            } => (
-                *pid,
-                named(*pid, "", name.as_deref().unwrap_or(""), *start_ts),
-            ),
-            Owner::Kernel if cfg!(windows) => return windows_system(),
-            _ => return no_owner(),
-        };
-        #[cfg(any(windows, test))]
-        let identity = self.told_apart(pid, identity);
-        #[cfg(not(any(windows, test)))]
-        let _ = pid;
+    pub(crate) fn identity_of(&self, owner: &Owner) -> AppIdentity {
+        #[cfg(test)]
+        if let Some(labelled) = owner
+            .pid()
+            .and_then(|pid| self.labelled.lock().get(&pid).cloned())
+        {
+            return labelled;
+        }
+        let identity = reported_identity(owner);
+        #[cfg(windows)]
+        let identity = self.hosted.disambiguate(owner, identity);
         identity
     }
 
-    /// The process that had `pid` at `at`, or `None` when netmet reported none for that
-    /// time. The Windows System process is `System`.
+    /// The application that had `pid` at `at`, unidentified when netmet had reported no
+    /// process to have it then.
     ///
     /// This is for evidence that names only a PID and arrives after the fact: by then the
     /// process may have exited, and another may have the PID.
-    pub(crate) fn identity_at(&self, pid: u32, at: Instant) -> Option<ResolvedIdentity> {
-        if is_windows_system(pid) {
-            return Some(windows_system());
-        }
-        let identity = self.reported_at(pid, at)?;
-        #[cfg(any(windows, test))]
-        let identity = self.told_apart(pid, identity);
-        Some(identity)
+    pub(crate) fn identity_at(&self, pid: u32, at: Instant) -> AppIdentity {
+        self.identity_of(&self.owners.at(pid, at))
     }
 
-    /// Whether [`Self::identity_at`] would ask Windows what `pid` hosts, which can take
+    /// Whether [`Self::identity_of`] would ask Windows what `owner` hosts, which can take
     /// as long as Windows likes. It asks only about a service host or the like, and only
     /// when it does not remember the answer.
     #[cfg(windows)]
-    pub(crate) fn must_ask(&self, pid: u32, at: Instant) -> bool {
-        self.reported_at(pid, at)
-            .is_some_and(|identity| self.hosted.must_ask(pid, &identity))
-    }
-
-    /// The process netmet reported to have `pid` at `at`, as it reported it.
-    fn reported_at(&self, pid: u32, at: Instant) -> Option<ResolvedIdentity> {
-        if pid == 0 {
-            return None;
-        }
-        let process = self.table.lock().at(pid, at).cloned()?;
-        Some(named(
-            pid,
-            &process.executable,
-            &process.name,
-            process.start_ts,
-        ))
-    }
-
-    /// `identity`, the identity of process `pid`, with what a host process hosts told
-    /// apart: Windows runs many services in processes of one image.
-    #[cfg(any(windows, test))]
-    fn told_apart(&self, pid: u32, identity: ResolvedIdentity) -> ResolvedIdentity {
-        #[cfg(test)]
-        if let Some(labelled) = self.labelled.lock().get(&pid) {
-            return labelled.clone();
-        }
-        #[cfg(windows)]
-        let identity = self.hosted.disambiguate(pid, identity);
-        identity
+    pub(crate) fn must_ask(&self, owner: &Owner) -> bool {
+        self.hosted.must_ask(owner, &reported_identity(owner))
     }
 }
 
-/// The identity of process `pid`, from the path and name netmet gave for it.
+/// The application `owner` is, by what netmet says of it alone.
+fn reported_identity(owner: &Owner) -> AppIdentity {
+    match owner {
+        Owner::Process(process) => named(&process.identity.executable, &process.identity.name),
+        Owner::Partial { name, .. } => named("", name.as_deref().unwrap_or("")),
+        // The Windows kernel is a genuine identity, not a failed resolution.
+        Owner::Kernel if cfg!(windows) => AppIdentity::system(),
+        _ => AppIdentity::no_owner(),
+    }
+}
+
+/// The application of a process, from the path and name netmet gave for it.
 ///
 /// A path is taken only when it is an absolute location: anything else a source
 /// gives as one is a bare file name, which names the process and no executable.
-fn named(pid: u32, executable: &str, name: &str, start_ts: u64) -> ResolvedIdentity {
-    if pid == 0 {
-        return no_owner();
-    }
-    if is_windows_system(pid) {
-        return windows_system();
-    }
+fn named(executable: &str, name: &str) -> AppIdentity {
     let named = if name.is_empty() {
         executable_name(executable)
     } else {
@@ -232,45 +145,21 @@ fn named(pid: u32, executable: &str, name: &str, start_ts: u64) -> ResolvedIdent
     };
     let name = sanitize::trimmed(&normalize_process_name(&named), sanitize::MAX_NAME_CHARS);
     if is_trusted_process_path(executable) {
-        return ResolvedIdentity {
-            app: AppIdentity::program(executable, name),
-            start_ts,
-        };
-    }
-    if name.is_empty() {
-        return ResolvedIdentity {
-            app: AppIdentity::unidentified(),
-            start_ts: 0,
-        };
-    }
-    ResolvedIdentity {
-        app: AppIdentity::name_only(name),
-        start_ts,
-    }
-}
-
-/// The identity of a flow nothing names an owner for.
-fn no_owner() -> ResolvedIdentity {
-    ResolvedIdentity {
-        app: AppIdentity::no_owner(),
-        start_ts: 0,
-    }
-}
-
-/// The Windows kernel: a genuine identity, not a failed resolution.
-fn windows_system() -> ResolvedIdentity {
-    ResolvedIdentity {
-        app: AppIdentity::system(),
-        start_ts: 0,
+        AppIdentity::program(executable, name)
+    } else if name.is_empty() {
+        AppIdentity::unidentified()
+    } else {
+        AppIdentity::name_only(name)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use netmetrics_core::UnknownCause;
     use netmetrics_core::test_support::moment;
-    use netmetrics_core::{ProcessIdentity, UnknownCause};
 
     use super::*;
+    use crate::test_support::process;
 
     const CURL_PATH: &str = if cfg!(windows) {
         r"C:\tools\curl.exe"
@@ -279,126 +168,68 @@ mod tests {
     };
     const CURL_NAME: &str = if cfg!(windows) { "curl.exe" } else { "curl" };
 
-    fn process(pid: u32, executable: &str, name: &str, start_ts: u64) -> ProcessInfo {
-        ProcessInfo {
-            pid,
-            identity: ProcessIdentity {
-                executable: executable.to_owned(),
-                name: name.to_owned(),
-                start_ts,
-                replaced: false,
-                start_key: 0,
-            },
-        }
-    }
-
-    /// Tells `identities` that `process` started, at the moment it did.
-    fn start(identities: &ProcessIdentities, process: &ProcessInfo) {
-        identities.process_started(process, moment(process.identity.start_ts));
+    /// The application an owner with this path and name is.
+    fn identity(executable: &str, name: &str) -> AppIdentity {
+        let owner = Owner::Process(process(917_001, executable, name, 5_000));
+        ProcessIdentities::new().identity_of(&owner)
     }
 
     #[test]
     fn a_process_with_a_full_path_is_that_executable() {
-        let identities = ProcessIdentities::new();
-        let owner = Owner::Process(process(917_001, CURL_PATH, "curl", 5_000));
         assert_eq!(
-            identities.identity_of(&owner),
-            ResolvedIdentity {
-                app: AppIdentity::program(CURL_PATH, CURL_NAME),
-                start_ts: 5_000,
-            }
+            identity(CURL_PATH, "curl"),
+            AppIdentity::program(CURL_PATH, CURL_NAME)
         );
     }
 
     #[test]
     fn a_process_with_no_name_is_named_by_its_file() {
-        let identities = ProcessIdentities::new();
-        let owner = Owner::Process(process(917_002, CURL_PATH, "", 5_000));
-        assert_eq!(identities.identity_of(&owner).app.name, CURL_NAME);
+        assert_eq!(identity(CURL_PATH, "").name, CURL_NAME);
     }
 
     #[test]
     fn a_path_that_is_no_absolute_location_names_no_executable() {
-        let identities = ProcessIdentities::new();
         for executable in ["curl", "tools/curl", "Unknown (Exited)", "System"] {
-            let owner = Owner::Process(process(917_003, executable, "curl", 5_000));
-            let identity = identities.identity_of(&owner);
             assert_eq!(
-                identity.app,
+                identity(executable, "curl"),
                 AppIdentity::name_only(CURL_NAME),
                 "{executable}"
             );
-            assert_eq!(identity.start_ts, 5_000, "{executable}");
         }
     }
 
     #[test]
-    fn a_process_known_by_name_only_says_so() {
-        let identities = ProcessIdentities::new();
-        let owner = Owner::Partial {
-            pid: 917_004,
-            name: Some("curl".to_owned()),
-            start_ts: 7_000,
-        };
-        assert_eq!(
-            identities.identity_of(&owner),
-            ResolvedIdentity {
-                app: AppIdentity::name_only(CURL_NAME),
+    fn a_process_known_in_part_says_so() {
+        let known_by = |name: Option<&str>| {
+            ProcessIdentities::new().identity_of(&Owner::Partial {
+                pid: 917_004,
+                name: name.map(str::to_owned),
                 start_ts: 7_000,
-            }
-        );
-    }
-
-    #[test]
-    fn a_process_known_by_pid_only_is_unidentified() {
-        let identities = ProcessIdentities::new();
-        let owner = Owner::Partial {
-            pid: 917_005,
-            name: None,
-            start_ts: 7_000,
+            })
         };
-        assert_eq!(
-            identities.identity_of(&owner).app,
-            AppIdentity::unidentified()
-        );
-    }
-
-    #[test]
-    fn no_process_is_no_owner() {
-        let identities = ProcessIdentities::new();
-        for owner in [
-            Owner::Unknown(UnknownCause::NoSource),
-            Owner::Process(process(0, CURL_PATH, "curl", 5_000)),
-        ] {
-            assert_eq!(identities.identity_of(&owner), no_owner());
-        }
+        assert_eq!(known_by(Some("curl")), AppIdentity::name_only(CURL_NAME));
+        assert_eq!(known_by(None), AppIdentity::unidentified());
     }
 
     #[test]
     fn the_kernel_is_system_only_on_windows() {
         let identities = ProcessIdentities::new();
+        let nobody = identities.identity_of(&Owner::Unknown(UnknownCause::NoSource));
+        assert_eq!(nobody, AppIdentity::no_owner());
         let kernel = identities.identity_of(&Owner::Kernel);
-        let pid_four = identities.identity_of(&Owner::Process(process(4, CURL_PATH, "curl", 1)));
+        let pid_four = identities.identity_at(4, Instant::now());
         if cfg!(windows) {
-            assert_eq!(kernel, windows_system());
-            assert_eq!(pid_four, windows_system());
-            assert_eq!(
-                identities.identity_at(4, Instant::now()),
-                Some(windows_system())
-            );
+            assert_eq!(kernel, AppIdentity::system());
+            assert_eq!(pid_four, AppIdentity::system());
         } else {
-            assert_eq!(kernel, no_owner());
-            assert_eq!(pid_four.app.path, CURL_PATH);
-            assert_eq!(identities.identity_at(4, Instant::now()), None);
+            assert_eq!(kernel, nobody);
+            assert_eq!(pid_four, AppIdentity::unidentified());
         }
     }
 
     #[test]
     fn a_name_is_sanitized_before_it_is_reported() {
-        let identities = ProcessIdentities::new();
-        let forged = format!("{CURL_NAME}\nINFO forged");
-        let owner = Owner::Process(process(917_006, CURL_PATH, &forged, 5_000));
-        let name = identities.identity_of(&owner).app.name;
+        let name = identity(CURL_PATH, &format!("{CURL_NAME}\nINFO forged")).name;
         assert!(!name.contains('\n'), "{name:?}");
         assert!(name.starts_with(CURL_NAME), "{name:?}");
     }
@@ -407,55 +238,25 @@ mod tests {
     fn a_pid_is_named_as_of_a_moment_by_the_process_that_had_it_then() {
         let identities = ProcessIdentities::new();
         let pid = 917_007;
-        let other = if cfg!(windows) {
-            r"C:\tools\wget.exe"
-        } else {
-            "/usr/bin/wget"
+        let report = |start_ts, stop| {
+            identities
+                .owners()
+                .report_start(process(pid, CURL_PATH, "curl", start_ts), moment(start_ts));
+            identities.owners().report_stop(pid, moment(stop));
         };
-        start(&identities, &process(pid, CURL_PATH, "curl", 10_000));
-        identities.process_stopped(pid, moment(20_000));
-        start(&identities, &process(pid, other, "wget", 30_000));
+        report(10_000, 20_000);
 
-        let path_at = |ms| identities.identity_at(pid, moment(ms).at).unwrap().app.path;
-        assert_eq!(path_at(15_000), CURL_PATH);
-        assert_eq!(path_at(35_000), other);
-        for (pid, ms, why) in [
-            (pid, 5_000, "before either"),
-            (0, 15_000, "no PID"),
-            (pid + 1, 15_000, "unheard of"),
-        ] {
-            assert_eq!(identities.identity_at(pid, moment(ms).at), None, "{why}");
-        }
-    }
-
-    #[test]
-    fn a_stopped_process_is_forgotten_once_its_retention_has_passed() {
-        let identities = ProcessIdentities::new();
-        start(&identities, &process(917_008, CURL_PATH, "curl", 10_000));
-        identities.process_stopped(917_008, moment(20_000));
-        let while_it_ran = moment(15_000).at;
-        assert!(identities.identity_at(917_008, while_it_ran).is_some());
-
-        // Another process's stop, longer after than a stopped process is kept, sweeps the
-        // first out.
-        start(&identities, &process(917_009, CURL_PATH, "curl", 10_000));
-        identities.process_stopped(917_009, moment(20_000 + 16 * 60_000));
-        assert_eq!(identities.identity_at(917_008, while_it_ran), None);
-    }
-
-    #[test]
-    fn identities_do_not_share_evidence() {
-        let (first, second) = (ProcessIdentities::new(), ProcessIdentities::new());
-        start(&first, &process(917_010, CURL_PATH, "curl", 10_000));
-        let while_it_runs = moment(15_000).at;
-        assert!(first.identity_at(917_010, while_it_runs).is_some());
-        assert_eq!(second.identity_at(917_010, while_it_runs), None);
+        let at = |pid, ms| identities.identity_at(pid, moment(ms).at);
+        assert_eq!(at(pid, 15_000), AppIdentity::program(CURL_PATH, CURL_NAME));
+        assert_eq!(at(pid, 25_000), AppIdentity::unidentified());
+        assert_eq!(at(0, 15_000), AppIdentity::no_owner());
     }
 }
 
 #[cfg(all(test, windows))]
 mod live_tests {
     use super::*;
+    use netmetrics_core::ProcessInfo;
 
     /// The image and creation time of a running process named `file`, from the system.
     fn running(file: &str) -> Option<ProcessInfo> {
@@ -465,18 +266,16 @@ mod live_tests {
                 .with_processes(ProcessRefreshKind::nothing().with_exe(UpdateKind::Always)),
         );
         system.processes().values().find_map(|process| {
-            let executable = process.exe()?.to_string_lossy().into_owned();
+            let executable = process.exe()?.to_string_lossy();
             executable_name(&executable)
                 .eq_ignore_ascii_case(file)
-                .then(|| ProcessInfo {
-                    pid: process.pid().as_u32(),
-                    identity: netmetrics_core::ProcessIdentity {
-                        executable,
-                        name: file.to_owned(),
-                        start_ts: process.start_time().saturating_mul(1_000),
-                        replaced: false,
-                        start_key: 0,
-                    },
+                .then(|| {
+                    crate::test_support::process(
+                        process.pid().as_u32(),
+                        &executable,
+                        file,
+                        process.start_time().saturating_mul(1_000),
+                    )
                 })
         })
     }
@@ -487,11 +286,12 @@ mod live_tests {
             eprintln!("skipped: no svchost.exe whose image this process can read");
             return;
         };
-        let identity = ProcessIdentities::new().identity_of(&Owner::Process(host.clone()));
+        let executable = host.identity.executable.clone();
+        let identity = ProcessIdentities::new().identity_of(&Owner::Process(host));
         // An instance whose services cannot be read keeps its plain identity.
-        if identity.app.path != host.identity.executable {
-            assert!(identity.app.path.contains("::"), "{identity:?}");
-            assert!(identity.app.name.contains("svchost.exe"), "{identity:?}");
+        if identity.path != executable {
+            assert!(identity.path.contains("::"), "{identity:?}");
+            assert!(identity.name.contains("svchost.exe"), "{identity:?}");
         }
     }
 }

@@ -11,9 +11,8 @@ use antiwire_platform::SiemExporter;
 use antiwire_policy::{AppIdentity, DomainBlockSource, FIREWALL_RULE_LABEL, RuleEngine, Verdict};
 use antiwire_store::{NewConnectionLog, Store};
 use arc_swap::ArcSwap;
-use netmetrics_core::{
-    ByteDelta, FlowEvent, FlowKey, Owner, Protocol, Timestamp, WINDOWS_SYSTEM_PID,
-};
+use netmetrics::Owners;
+use netmetrics_core::{ByteDelta, FlowEvent, FlowKey, Owner, Protocol, WINDOWS_SYSTEM_PID};
 use parking_lot::{Mutex, RwLock};
 use time::OffsetDateTime;
 
@@ -184,6 +183,11 @@ impl FlowProcessor {
         self.history.clone()
     }
 
+    /// Who had each PID, which the collector whose events this handles records.
+    pub(crate) fn owners(&self) -> &Owners {
+        self.app_resolver.processes().owners()
+    }
+
     /// Number of inferred domains that process-scoped evidence upgraded.
     #[must_use]
     pub fn domain_upgrade_count(&self) -> u64 {
@@ -197,15 +201,13 @@ impl FlowProcessor {
     }
 
     /// Takes in an event that is only evidence for naming others, and says
-    /// whether it did: a process start, a DNS query's caller, or a DNS answer.
+    /// whether it did: a DNS query's caller, or a DNS answer.
     ///
     /// Called on the collector thread, ahead of the events still queued for
     /// [`Self::handle_event`]. It takes locks held for one lookup or insert,
     /// and never waits for the store or asks the system anything. So an answer
     /// stays queued when naming its process means asking Windows what a
-    /// service host runs, which the tracker then does. A process stop stays
-    /// queued because it forgets the label that flows queued before it still
-    /// need.
+    /// service host runs, which the tracker then does.
     pub(crate) fn take_evidence(&self, event: &FlowEvent) -> bool {
         match event {
             FlowEvent::DnsQuery(query) => {
@@ -217,31 +219,9 @@ impl FlowProcessor {
                     self.correlator.record_query(query);
                 }
             }
-            FlowEvent::ProcessStarted { process, seen } => {
-                self.app_resolver
-                    .processes()
-                    .process_started(process, *seen);
-                // A reused PID must not inherit its predecessor's names as
-                // confirmed. Hints recorded since the start are this process's.
-                if let Some(started) = self
-                    .app_resolver
-                    .processes()
-                    .start_of(process.pid, process.identity.start_ts)
-                {
-                    self.dns_hints
-                        .write()
-                        .forget_before(process.pid, netmetrics::counting_sleep(started));
-                }
-            }
             #[cfg(windows)]
-            FlowEvent::DnsResolvedWithMetadata {
-                attribution,
-                observed_at,
-                ..
-            } if self
-                .app_resolver
-                .processes()
-                .must_ask(owner_pid(attribution), *observed_at) =>
+            FlowEvent::DnsResolvedWithMetadata { attribution, .. }
+                if self.app_resolver.processes().must_ask(attribution) =>
             {
                 return false;
             }
@@ -254,56 +234,37 @@ impl FlowProcessor {
     /// Handles an event [`Self::take_evidence`] left, in the order the
     /// collector reported it.
     pub(crate) fn handle_event(&self, event: &FlowEvent) {
-        match event {
-            FlowEvent::DnsResolvedWithMetadata {
-                attribution,
-                answers,
-                query,
-                ttl_ms,
-                observed_at,
-            } => {
-                let pid = owner_pid(attribution);
-                // Parsed once, which also canonicalizes IPv6 spellings and drops
-                // what is not an address.
-                let addresses: Vec<IpAddr> = answers
-                    .iter()
-                    .filter_map(|answer| answer.parse().ok())
-                    .collect();
-                self.record_hint(
-                    HintSource::Etw,
-                    pid,
-                    query,
-                    &addresses,
-                    *ttl_ms,
-                    *observed_at,
-                );
-            }
-            FlowEvent::ProcessStopped { pid, stopped } => {
-                self.app_resolver
-                    .processes()
-                    .process_stopped(*pid, *stopped);
-            }
-            _ => {}
-        }
+        let FlowEvent::DnsResolvedWithMetadata {
+            attribution,
+            answers,
+            query,
+            ttl_ms,
+            observed_at,
+        } = event
+        else {
+            return;
+        };
+        // Parsed once, which also canonicalizes IPv6 spellings and drops what is
+        // not an address.
+        let addresses: Vec<IpAddr> = answers
+            .iter()
+            .filter_map(|answer| answer.parse().ok())
+            .collect();
+        self.record_hint(
+            HintSource::Etw,
+            attribution,
+            query,
+            &addresses,
+            *ttl_ms,
+            *observed_at,
+        );
     }
 
     /// The application of the owner netmet names for a flow. netmet names the process
     /// that had the PID when the flow opened, never one that took the PID over since.
     pub(crate) fn resolve_app(&self, owner: &Owner) -> ResolvedApplication {
         let identity = self.app_resolver.processes().identity_of(owner);
-        self.app_resolver.application_for(identity.app)
-    }
-
-    /// When the process `owner` names started, for a flow that opened at `opened`: as netmet
-    /// reported it, or else by the date it gives. Both are as DNS hints are stamped
-    /// ([`netmetrics::counting_sleep`]).
-    pub(crate) fn process_started(&self, owner: &Owner, opened: Timestamp) -> Option<Instant> {
-        let start_ts = owner.start_ts()?;
-        self.app_resolver
-            .processes()
-            .start_of(owner_pid(owner), start_ts)
-            .map(netmetrics::counting_sleep)
-            .or_else(|| opened.back_to(start_ts))
+        self.app_resolver.application_for(identity)
     }
 
     /// Enrich a log whose byte counters represent the flow's lifetime totals.

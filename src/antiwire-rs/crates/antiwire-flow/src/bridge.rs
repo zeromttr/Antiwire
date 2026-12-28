@@ -37,9 +37,10 @@ impl NetmetBridge {
 
     /// Starts collection and returns the Tokio receiver side of the bridge.
     ///
-    /// `processor` is told of process starts, DNS queries and DNS answers on the
-    /// collector's thread, ahead of the events still queued for the receiver,
-    /// which gets only the few of them it leaves.
+    /// The collector records who had each PID where `processor` asks for it.
+    /// `processor` is told of DNS queries and DNS answers on the collector's thread,
+    /// ahead of the events still queued for the receiver, which gets only the few of
+    /// them it leaves.
     ///
     /// # Errors
     ///
@@ -70,7 +71,10 @@ impl NetmetBridge {
         self.running = None;
 
         let (tx, rx) = mpsc::channel(capacity);
-        let mut collector = Collector::builder().build().map_err(FlowError::Metrics)?;
+        let mut collector = Collector::builder()
+            .owners(processor.owners())
+            .build()
+            .map_err(FlowError::Metrics)?;
         let (forwarder, limit) =
             CollectorForwarder::new(tx, move |event| processor.take_evidence(event))
                 .map_err(FlowError::WorkerSpawn)?;

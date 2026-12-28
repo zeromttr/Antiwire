@@ -95,12 +95,12 @@ impl FlowProcessor {
         // Classify before the application row is made: a verified fold must not
         // mint the service's row (or its NEW_APP alert) on the way to `System`.
         let identity = self.app_resolver.processes().identity_of(owner);
-        let verdict = profile.verdict(signature, OwnerEvidence::from_identity(&identity.app));
+        let verdict = profile.verdict(signature, OwnerEvidence::from_identity(&identity));
         if matches!(verdict, system_services::SystemVerdict::FoldSystem { .. }) {
             note(AttributionOutcome::FoldedVerified);
             return self.app_resolver.application_for(AppIdentity::system());
         }
-        let resolved = self.app_resolver.application_for(identity.app);
+        let resolved = self.app_resolver.application_for(identity);
         if resolved.app.kind == AppKind::System {
             // Already the System identity (e.g. PID 4): nothing to fold and no
             // rule to apply. Counted as matched above, nothing further.

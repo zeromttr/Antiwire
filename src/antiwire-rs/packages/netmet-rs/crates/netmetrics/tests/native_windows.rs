@@ -3,7 +3,7 @@
 
 //! Elevated Windows ETW integration coverage.
 
-use netmetrics::{Collector, DegradeReason, FlowEvent, FlowKey, Protocol};
+use netmetrics::{Collector, DegradeReason, FlowEvent, FlowKey, Owner, Owners, Protocol};
 use netmetrics_core::test_support::names_owner;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -19,8 +19,17 @@ use common::wait_until;
 const PAYLOAD_LEN: usize = 64 * 1024;
 
 fn start_collector(dns_hints: bool) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
+    start_recording_into(&Owners::new(), dns_hints)
+}
+
+/// [`start_collector`], which records the processes it hears of in `owners`.
+fn start_recording_into(
+    owners: &Owners,
+    dns_hints: bool,
+) -> (Collector, Arc<Mutex<Vec<FlowEvent>>>) {
     let (collector, events) = common::start(
         Collector::builder()
+            .owners(owners)
             .ignore_loopback(false)
             .dns_hints(dns_hints),
     );
@@ -141,28 +150,27 @@ fn wait_for_payload(events: &Mutex<Vec<FlowEvent>>, flow: &FlowKey) -> u64 {
 #[test]
 #[ignore = "requires Windows sudo or another elevated Windows runner"]
 fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
-    let (mut collector, events) = start_collector(false);
+    let owners = Owners::new();
+    let (mut collector, events) = start_recording_into(&owners, false);
 
     let mut child = Command::new("cmd.exe")
         .args(["/D", "/C", "ping -n 2 127.0.0.1 >NUL"])
         .spawn()
         .expect("spawn child process");
     let child_pid = child.id();
+    let while_it_ran = Instant::now();
 
     let expected = send_loopback_payload();
     assert!(child.wait().expect("wait for child").success());
 
+    // A process whose stop was not reported goes on having its PID.
+    let started = || owners.at(child_pid, while_it_ran);
+    let stopped = || owners.at(child_pid, Instant::now()) != started();
     wait_until(Duration::from_secs(8), || {
-        let events = events.lock().expect("events");
-        let sent = sent_bytes(&events, &expected);
-        let process_started = events
-            .iter()
-            .any(|event| matches!(event, FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid));
-        let process_stopped = events.iter().any(
-            |event| matches!(event, FlowEvent::ProcessStopped { pid, .. } if *pid == child_pid),
-        );
-        sent >= PAYLOAD_LEN as u64 && process_started && process_stopped
+        let sent = sent_bytes(&events.lock().expect("events"), &expected);
+        sent >= PAYLOAD_LEN as u64 && matches!(started(), Owner::Process(_)) && stopped()
     });
+    assert!(stopped(), "missing the stop of child PID {child_pid}");
 
     collector.stop().expect("stop");
     let events = events.lock().expect("events");
@@ -176,33 +184,11 @@ fn elevated_etw_observes_tcp_bytes_pid_and_process_lifecycle() {
         sent >= PAYLOAD_LEN as u64,
         "expected at least {PAYLOAD_LEN} sent bytes for {expected:?}, observed {sent}"
     );
-    assert!(
-        events
-            .iter()
-            .any(|event| matches!(event, FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid)),
-        "missing ProcessStarted for child PID {child_pid}"
-    );
-    // The start identity remains usable after the child has exited.
-    let identity = events
-        .iter()
-        .find_map(|event| match event {
-            FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid => {
-                Some(&process.identity)
-            }
-            _ => None,
-        })
-        .expect("child start identity");
-    assert!(
-        identity.has_path(),
-        "expected full image path: {identity:?}"
-    );
-    assert!(std::path::Path::new(&identity.executable).exists());
-    assert!(
-        events.iter().any(
-            |event| matches!(event, FlowEvent::ProcessStopped { pid, .. } if *pid == child_pid)
-        ),
-        "missing ProcessStopped for child PID {child_pid}"
-    );
+    // The child is still known by its full path after it, and the collector, have stopped.
+    let Owner::Process(child) = started() else {
+        panic!("child PID {child_pid} is known as {:?}", started());
+    };
+    assert!(std::path::Path::new(&child.identity.executable).exists());
 }
 
 /// A connection is reported once it is established. One refused at every try is never

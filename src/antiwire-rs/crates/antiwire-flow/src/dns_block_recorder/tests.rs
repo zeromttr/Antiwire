@@ -13,7 +13,7 @@ use crate::test_support;
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_store::ConnectionLogQuery;
 use netmetrics_core::test_support::moment;
-use netmetrics_core::{DnsCorrelationId, DnsQueryEvent, ProcessIdentity, ProcessInfo, Timestamp};
+use netmetrics_core::{DnsCorrelationId, DnsQueryEvent, Timestamp};
 use serde_json::Value;
 use tempfile::tempdir;
 use time::OffsetDateTime;
@@ -190,17 +190,10 @@ fn a_program_started_before_the_system_clock_was_set_back_is_still_named() {
             let asked = Timestamp::now();
             let mut started = timestamp_of(asked.unix_ms - 100);
             started.unix_ms = started.unix_ms.saturating_add_signed(-set_by_ms);
-            let process = ProcessInfo {
-                pid: caller,
-                identity: ProcessIdentity {
-                    executable: r"C:\apps\caller.exe".to_owned(),
-                    name: "caller.exe".to_owned(),
-                    start_ts: started.unix_ms,
-                    replaced: false,
-                    start_key: 0,
-                },
-            };
-            app_resolver.processes().process_started(&process, started);
+            let process =
+                test_support::process(caller, r"C:\apps\caller.exe", "caller.exe", started.unix_ms);
+            let owners = app_resolver.processes().owners();
+            owners.report_start(process, started);
 
             let owner = if sent_by_the_resolver {
                 correlator.record_query(&query_event("github.com", None, caller, asked.at));
@@ -447,7 +440,9 @@ fn a_block_whose_owner_started_after_the_query_waits() {
         "later.exe",
         sent_at.unix_ms + 5_000,
     );
-    processes.process_stopped(NO_SUCH_PID, Timestamp::now());
+    processes
+        .owners()
+        .report_stop(NO_SUCH_PID, Timestamp::now());
 
     recorder.record_blocked_query("github.com", Ownership::Resolved(NO_SUCH_PID), &[], sent_at);
 

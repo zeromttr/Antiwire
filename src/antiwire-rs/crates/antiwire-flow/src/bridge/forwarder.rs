@@ -386,6 +386,13 @@ mod tests {
         });
     }
 
+    /// An event that is of no flow, told apart by `number`.
+    fn restored(number: u32) -> FlowEvent {
+        FlowEvent::Restored {
+            source: number.to_string(),
+        }
+    }
+
     #[test]
     fn a_full_queue_hands_events_back_but_still_merges_queued_bytes() {
         let bytes = |sent| FlowEvent::Bytes(key(), ByteDelta { sent, received: 0 });
@@ -395,11 +402,8 @@ mod tests {
         // The flow's close ends merging into its bytes, so these need a slot.
         assert!(matches!(queue.push(bytes(2)), Some(FlowEvent::Bytes(..))));
         assert!(matches!(
-            queue.push(FlowEvent::ProcessStopped {
-                pid: 43,
-                stopped: Timestamp::now(),
-            }),
-            Some(FlowEvent::ProcessStopped { pid: 43, .. })
+            queue.push(restored(43)),
+            Some(event) if event == restored(43)
         ));
 
         let mut queue = Queue::new(1);
@@ -492,21 +496,23 @@ mod tests {
     fn evidence_does_not_wait_for_the_tracker() {
         let (tx, mut rx) = mpsc::channel(1);
         let (evidence_tx, evidence_rx) = std::sync::mpsc::channel();
-        let at = Timestamp::now();
-        let stopped = move |pid| FlowEvent::ProcessStopped { pid, stopped: at };
-        let take_even = move |event: &FlowEvent| match event {
-            FlowEvent::ProcessStopped { pid, .. } if pid % 2 == 0 => {
-                evidence_tx.send(*pid).unwrap();
-                true
+        let take_even = move |event: &FlowEvent| {
+            let FlowEvent::Restored { source } = event else {
+                return false;
+            };
+            let number: u32 = source.parse().unwrap();
+            let even = number.is_multiple_of(2);
+            if even {
+                evidence_tx.send(number).unwrap();
             }
-            _ => false,
+            even
         };
         let (mut forwarder, limit) = CollectorForwarder::with_capacity(tx, 1, take_even).unwrap();
         let shared = Arc::clone(&forwarder.shared);
         // The tracker reads nothing, so the collector ends up waiting for room
         // in the middle of this batch.
         let collector = std::thread::spawn(move || {
-            forwarder.on_batch(&mut (0..16).map(stopped).collect());
+            forwarder.on_batch(&mut (0..16).map(restored).collect());
         });
         while shared.queue.lock().full_waits == 0 {
             std::thread::yield_now();
@@ -525,7 +531,7 @@ mod tests {
         }
         assert_eq!(
             queued,
-            (1..16).step_by(2).map(stopped).collect::<Vec<_>>(),
+            (1..16).step_by(2).map(restored).collect::<Vec<_>>(),
             "the rest reaches the tracker in order, without the evidence"
         );
     }

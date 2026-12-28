@@ -19,7 +19,7 @@ use antiwire_policy::{AppIdentity, RuleEngine};
 use antiwire_store::ConnectionLogQuery;
 use antiwire_store::Store;
 use netmetrics_core::test_support::moment;
-use netmetrics_core::{FlowMeta, ProcessIdentity, Timestamp};
+use netmetrics_core::{FlowMeta, Owner, Timestamp};
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -519,27 +519,15 @@ fn a_reused_pid_takes_no_name_from_the_process_before_however_the_clock_was_set(
             answer();
         }
         let started = dated_after_a_step(opened - 5_000, set_by_ms);
-        let identity = ProcessIdentity {
-            executable: UPGRADE_PATH.to_owned(),
-            name: "upgrade.exe".to_owned(),
-            start_ts: started.unix_ms,
-            replaced: false,
-            start_key: 0,
-        };
-        assert!(processor.take_evidence(&FlowEvent::ProcessStarted {
-            process: netmetrics_core::ProcessInfo {
-                pid,
-                identity: identity.clone(),
-            },
-            seen: started,
-        }));
+        let process = test_support::process(pid, UPGRADE_PATH, "upgrade.exe", started.unix_ms);
+        processor.owners().report_start(process.clone(), started);
         if delivered_late {
             answer();
         }
         tracker.handle_event(&FlowEvent::Opened(
             key,
             FlowMeta {
-                owner: owner(pid, Some(identity)),
+                owner: Owner::from(process),
                 opened: dated_after_a_step(opened, set_by_ms),
             },
         ));

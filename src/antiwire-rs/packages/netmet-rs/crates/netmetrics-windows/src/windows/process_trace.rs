@@ -953,7 +953,7 @@ mod tests {
     #[test]
     #[ignore = "requires Administrator; starts its own process-image ETW session"]
     fn exited_process_stop_names_its_creation_time() {
-        use netmetrics_core::{ProcessTable, StopOutcome};
+        use netmetrics_core::ProcessTable;
 
         let names = SessionNames::for_run(SessionOwnerId::current().expect("this process"));
         let (sink, receiver) = EventSink::channel(1024);
@@ -1002,14 +1002,13 @@ mod tests {
             identity.executable
         );
 
-        // The process table accepts the child's own stop and would reject it
-        // for a later process that reused the PID.
+        // The process table takes the child's own stop, and does not stop a later process
+        // that reused the PID by it.
+        let long_after = stop.at + Duration::from_secs(60);
         let mut current = ProcessTable::new(4);
         current.started(started.clone(), seen);
-        assert_eq!(
-            current.stopped_with_identity(child_pid, stop, Some(identity.clone())),
-            StopOutcome::Stopped
-        );
+        current.stopped_with_identity(child_pid, stop, Some(identity.clone()));
+        assert_eq!(current.at(child_pid, long_after), None);
         let mut reused = ProcessTable::new(4);
         let mut later = started;
         let next = Timestamp {
@@ -1018,9 +1017,7 @@ mod tests {
         };
         later.identity.start_ts = next.unix_ms;
         reused.started(later, next);
-        assert_eq!(
-            reused.stopped_with_identity(child_pid, stop, Some(identity)),
-            StopOutcome::Stale
-        );
+        reused.stopped_with_identity(child_pid, stop, Some(identity));
+        assert!(reused.at(child_pid, long_after).is_some(), "still running");
     }
 }

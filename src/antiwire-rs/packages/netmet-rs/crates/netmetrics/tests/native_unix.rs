@@ -5,7 +5,9 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use netmetrics::{Collector, DegradeReason, FlowEvent, FlowKey, Protocol, endpoint_owner};
+use netmetrics::{
+    Collector, DegradeReason, FlowEvent, FlowKey, Owner, Owners, Protocol, endpoint_owner,
+};
 use netmetrics_core::test_support::{dns_message, dns_over_tcp, names_owner};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -24,6 +26,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// A running collector and every event it has reported.
 struct Session {
     collector: Collector,
+    owners: Owners,
     events: Arc<Mutex<Vec<FlowEvent>>>,
 }
 
@@ -31,12 +34,18 @@ impl Session {
     /// Starts the collector and waits for its native source, which is ready once it
     /// publishes endpoint ownership.
     fn start(dns_hints: bool) -> Self {
+        let owners = Owners::new();
         let (collector, events) = common::start(
             Collector::builder()
+                .owners(&owners)
                 .ignore_loopback(false)
                 .dns_hints(dns_hints),
         );
-        let session = Self { collector, events };
+        let session = Self {
+            collector,
+            owners,
+            events,
+        };
         common::wait_until(IO_TIMEOUT, endpoint_owner::available);
         assert!(
             endpoint_owner::available(),
@@ -392,8 +401,8 @@ fn child_sends_one_datagram_and_exits() {
         .expect("send");
 }
 
-/// A process that sends one datagram and exits is reported with its name, and its exit is
-/// reported when it happens, not when a later poll finds it gone.
+/// A process that sends one datagram and exits is known by its name, and to have stopped
+/// from when it did, not from when a later poll finds it gone.
 #[test]
 #[ignore = "requires root with working eBPF on Linux or NETMETRICS_PKTAP_INTERFACE on macOS"]
 fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
@@ -415,6 +424,8 @@ fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
     receiver
         .recv_from(&mut [0; 32])
         .expect("the child's datagram");
+    // The child has sent its datagram, so it runs or has just exited.
+    let while_it_ran = Instant::now();
     assert!(child.wait().expect("child exit").success());
 
     let file_name = executable
@@ -422,35 +433,27 @@ fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
         .expect("executable name")
         .to_string_lossy()
         .into_owned();
-    let started = session.wait_for(|events| {
-        events.iter().find_map(|event| match event {
-            FlowEvent::ProcessStarted { process, .. } if process.pid == child_pid => {
-                Some(process.identity.clone())
-            }
-            _ => None,
-        })
-    });
-    let identity = started.unwrap_or_else(|| {
-        panic!(
-            "process {child_pid} was not reported: {:#?}",
+    let owners = &session.owners;
+    let started = || owners.at(child_pid, while_it_ran);
+    common::wait_until(WAIT, || started().start_ts().is_some());
+    let name = match started() {
+        Owner::Process(process) => process.identity.name,
+        Owner::Partial { name, .. } => name.unwrap_or_default(),
+        other => panic!(
+            "process {child_pid} is known as {other:?}: {:#?}",
             session.account()
-        )
-    });
+        ),
+    };
     // The kernel keeps only the start of a long name.
     assert!(
-        !identity.name.is_empty() && file_name.starts_with(&identity.name),
-        "process {child_pid} was reported as {identity:?}, not as {file_name}"
+        !name.is_empty() && file_name.starts_with(&name),
+        "process {child_pid} was reported as {name}, not as {file_name}"
     );
-    let stopped = session.wait_for(|events| {
-        events
-            .iter()
-            .any(
-                |event| matches!(event, FlowEvent::ProcessStopped { pid, .. } if *pid == child_pid),
-            )
-            .then_some(())
-    });
+    // One whose exit was not reported goes on having its PID.
+    let stopped = || owners.at(child_pid, Instant::now()) != started();
+    common::wait_until(WAIT, stopped);
     assert!(
-        stopped.is_some(),
+        stopped(),
         "the exit of process {child_pid} was not reported: {:#?}",
         session.account()
     );

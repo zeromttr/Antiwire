@@ -12,6 +12,7 @@ mod config;
 pub mod dns_divert;
 pub mod endpoint_owner;
 pub mod owner_cache;
+mod owners;
 mod sockets;
 pub mod windivert;
 
@@ -49,4 +50,5 @@ pub use netmetrics_linux::process_executable;
 pub use netmetrics_macos::PfReference;
 pub use netmetrics_sys::counting_sleep;
 pub use owner_cache::SocketOwnerCache;
+pub use owners::Owners;
 pub use sockets::socket_owner_snapshot_for;

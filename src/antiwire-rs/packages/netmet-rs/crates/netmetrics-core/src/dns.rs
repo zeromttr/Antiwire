@@ -266,47 +266,6 @@ impl DnsHintMap {
         nearest.domain.as_deref().filter(|_| recent && leads)
     }
 
-    /// Forgets the hints `pid` recorded before `started_at`: they belong to an
-    /// earlier process that had the same PID.
-    ///
-    /// Returns the number of PID/address pairs removed.
-    pub fn forget_before(&mut self, pid: u32, started_at: Instant) -> usize {
-        if pid == 0 {
-            return 0;
-        }
-        let keys: Vec<DnsKey> = self
-            .entries
-            .keys()
-            .filter(|(owner, _)| *owner == pid)
-            .copied()
-            .collect();
-        let mut removed = 0;
-        for key in keys {
-            let Some(candidates) = self.entries.get_mut(&key) else {
-                continue;
-            };
-            let expirations = &mut self.expirations;
-            // Discarded names all recorded before the start belonged to the earlier
-            // process too, and must not keep this one's names ambiguous. Nor do they keep
-            // a pair that has no name left.
-            let named = candidates
-                .iter()
-                .any(|entry| entry.domain.is_some() && entry.recorded_at >= started_at);
-            candidates.retain(|entry| {
-                let keep = named && entry.recorded_at >= started_at;
-                if !keep {
-                    expirations.remove(&(entry.expires_at, entry.generation, key));
-                }
-                keep
-            });
-            if !named {
-                self.entries.remove(&key);
-                removed += 1;
-            }
-        }
-        removed
-    }
-
     /// Deletes candidates that expired longer ago than the map retains them,
     /// and returns the number of PID/address pairs emptied.
     fn sweep(&mut self, now: Instant) -> usize {
@@ -733,26 +692,10 @@ mod tests {
         assert_eq!(hints.expirations.len(), 1);
     }
 
+    /// Names the per-address cap discarded were an earlier process's when they were recorded
+    /// before the one with the PID now started, and compete with its own otherwise.
     #[test]
-    fn a_reused_pid_forgets_only_the_earlier_process_hints() {
-        let old = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
-        let new = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11));
-        let mut hints = without_retention(8);
-        hints.insert(9, "old.test", [old], at(100), 10_000);
-        hints.insert(9, "new.test", [new], at(300), 10_000);
-        hints.insert(10, "other.test", [old], at(100), 10_000);
-        assert_eq!(hints.forget_before(9, at(200)), 1);
-        assert_eq!(name_now(&hints, 9, old, 400), DnsHintAt::None);
-        assert_eq!(name_now(&hints, 9, new, 400), DnsHintAt::Live("new.test"));
-        assert_eq!(
-            name_now(&hints, 10, old, 400),
-            DnsHintAt::Live("other.test")
-        );
-        assert_eq!(hints.expirations.len(), 2);
-    }
-
-    #[test]
-    fn a_reused_pid_forgets_names_the_cap_discarded_before_its_start() {
+    fn names_the_cap_discarded_before_a_process_started_are_not_its_own() {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 12));
         let mut hints = without_retention(8);
         for index in 0..11 {
@@ -765,29 +708,9 @@ mod tests {
             );
         }
         hints.insert(9, "new-process.test", [ip], at(300), 10_000);
-        hints.forget_before(9, at(200));
-        assert_eq!(
-            name_now(&hints, 9, ip, 400),
-            DnsHintAt::Live("new-process.test")
-        );
-        assert_eq!(hints.expirations.len(), 1);
-    }
-
-    #[test]
-    fn names_the_cap_discarded_after_a_start_stay_ambiguous() {
-        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 13));
-        let mut hints = without_retention(8);
-        for index in 0..11 {
-            hints.insert(
-                9,
-                &format!("new-{index}.test"),
-                [ip],
-                at(300 + index),
-                10_000,
-            );
-        }
-        hints.forget_before(9, at(200));
-        assert_eq!(name_now(&hints, 9, ip, 400), DnsHintAt::Ambiguous);
+        let named = |started| hints.name_at(9, ip, at(400), at(400), Some(at(started)));
+        assert_eq!(named(200), DnsHintAt::Live("new-process.test"));
+        assert_eq!(named(50), DnsHintAt::Ambiguous);
     }
 
     #[test]
@@ -803,20 +726,6 @@ mod tests {
             hints.name_at(9, ip, at(5), at(6), None),
             DnsHintAt::Ambiguous
         );
-    }
-
-    #[test]
-    fn a_pair_left_with_only_discarded_names_is_forgotten_whole() {
-        let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 15));
-        let mut hints = without_retention(8);
-        hints.insert(9, "discarded.test", [ip], at(300), 10_000);
-        for index in 0..10 {
-            hints.insert(9, &format!("early-{index}.test"), [ip], at(100), 10_000);
-        }
-        // The discarded name is the new process's, and every kept one the earlier's.
-        assert_eq!(hints.forget_before(9, at(200)), 1);
-        assert_eq!(hints.entries.len(), 0);
-        assert_eq!(hints.expirations.len(), 0);
     }
 
     #[test]

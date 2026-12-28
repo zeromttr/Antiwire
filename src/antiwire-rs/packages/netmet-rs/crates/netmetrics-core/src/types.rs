@@ -246,15 +246,13 @@ pub struct ProcessIdentity {
 
 impl ProcessIdentity {
     /// Whether the identity names the process by path or name, not just its start time.
-    #[must_use]
-    pub fn is_usable(&self) -> bool {
+    pub(crate) fn is_usable(&self) -> bool {
         !self.executable.is_empty() || !self.name.is_empty()
     }
 
     /// Whether `executable` is a path, not a bare file name: Windows' rundown and process
     /// stops give only the name of the image.
-    #[must_use]
-    pub fn has_path(&self) -> bool {
+    pub(crate) fn has_path(&self) -> bool {
         self.executable.contains(['\\', '/'])
     }
 
@@ -542,21 +540,6 @@ pub enum FlowEvent {
     Closed(FlowKey),
     /// Incremental byte accounting for a flow.
     Bytes(FlowKey, ByteDelta),
-    /// A process began, or was found running.
-    ProcessStarted {
-        /// The process.
-        process: ProcessInfo,
-        /// A moment it ran at: when it started, or when it was found running or, had its
-        /// start not been reported, stopping.
-        seen: Timestamp,
-    },
-    /// A process ended.
-    ProcessStopped {
-        /// Process identifier.
-        pid: u32,
-        /// When it ended.
-        stopped: Timestamp,
-    },
     /// DNS side-channel information with native TTL and attribution provenance.
     DnsResolvedWithMetadata {
         /// Who asked, as for [`DnsQueryEvent::requester`]. An answer no process is named

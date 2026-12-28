@@ -71,11 +71,6 @@ fn published(step: i64, mut event: FlowEvent) -> FlowEvent {
         }
         FlowEvent::OwnerChanged(_, owner) => set_owner(step, owner),
         FlowEvent::DnsQuery(query) => set_owner(step, &mut query.requester),
-        FlowEvent::ProcessStarted { process, seen } => {
-            set(seen);
-            set_identity(step, &mut process.identity);
-        }
-        FlowEvent::ProcessStopped { stopped, .. } => set(stopped),
         FlowEvent::Bytes(..) | FlowEvent::Closed(..) => {}
         other => panic!("no script publishes {other:?}"),
     }

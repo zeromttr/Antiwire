@@ -212,14 +212,6 @@ impl HintScopes {
         }
     }
 
-    /// Forgets the hints `pid` recorded before `started_at`
-    /// ([`netmetrics::counting_sleep`]): an earlier process had that PID. What its
-    /// application was given is kept, since the application is the same whichever process
-    /// runs it.
-    pub(super) fn forget_before(&mut self, pid: u32, started_at: Instant) {
-        self.processes.forget_before(pid, started_at);
-    }
-
     /// The hints keyed by process.
     #[cfg(test)]
     pub(super) fn processes(&self) -> &DnsHintMap {
@@ -444,18 +436,18 @@ mod tests {
     }
 
     #[test]
-    fn a_reused_pid_forgets_its_own_hints_but_not_its_application() {
+    fn a_process_takes_the_hints_its_pid_had_before_only_from_its_application() {
         let mut hints = HintScopes::new();
         hints.insert(10, BROWSER, "old.example", &[IP], at(100), 10_000);
-        hints.forget_before(10, at(200));
+        let opening = Opening {
+            process_started: Some(at(2_000)),
+            ..Opening::at(at(3_000))
+        };
         assert_eq!(
-            hints.name(10, BROWSER, IP, Opening::at(at(300))),
+            hints.name(10, BROWSER, IP, opening),
             HintedName::Application("old.example")
         );
-        assert_eq!(
-            hints.name(10, OTHER, IP, Opening::at(at(300))),
-            HintedName::Unknown
-        );
+        assert_eq!(hints.name(10, OTHER, IP, opening), HintedName::Unknown);
     }
 
     #[test]
