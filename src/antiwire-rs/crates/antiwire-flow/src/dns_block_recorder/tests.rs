@@ -1570,13 +1570,14 @@ fn recorded_key(pid: u32, domain: &str) -> DnsBlockKey {
 #[test]
 fn a_block_near_a_recorded_one_repeats_it_whichever_came_first() {
     let mut recent = RecentLru::new(10);
-    let recorded = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+    let earlier = Instant::now();
+    let recorded = earlier + Duration::from_secs(2);
     let key = recorded_key(41, "blocked.test");
 
     assert!(!recent.repeats_recorded(&key, recorded));
     assert!(recent.repeats_recorded(&key, recorded + Duration::from_millis(3)));
     assert!(
-        recent.repeats_recorded(&key, recorded - Duration::from_secs(2)),
+        recent.repeats_recorded(&key, earlier),
         "a query sent earlier that the worker reached later is the same lookup"
     );
     assert!(
@@ -1592,7 +1593,7 @@ fn a_block_near_a_recorded_one_repeats_it_whichever_came_first() {
 #[test]
 fn a_block_with_no_owner_never_repeats_a_recorded_one() {
     let mut recent = RecentLru::new(10);
-    let recorded = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+    let recorded = Instant::now();
     let key = recorded_key(0, "blocked.test");
 
     assert!(!recent.repeats_recorded(&key, recorded));
@@ -1605,12 +1606,15 @@ fn a_block_with_no_owner_never_repeats_a_recorded_one() {
 #[test]
 fn a_repeat_does_not_put_off_the_next_row() {
     let mut recent = RecentLru::new(10);
-    let recorded = OffsetDateTime::from_unix_timestamp(1_700_000_000).expect("time");
+    let recorded = Instant::now();
     let window = Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
     let key = recorded_key(41, "blocked.test");
 
     assert!(!recent.repeats_recorded(&key, recorded));
-    assert!(recent.repeats_recorded(&key, recorded + window - Duration::from_millis(1)));
+    assert!(recent.repeats_recorded(
+        &key,
+        recorded + Duration::from_millis(DNS_BLOCK_COLLAPSE_MS - 1)
+    ));
     assert!(
         !recent.repeats_recorded(&key, recorded + window),
         "the window runs from the recorded row, not from the last repeat"
@@ -1620,7 +1624,8 @@ fn a_repeat_does_not_put_off_the_next_row() {
 
 /// The regression this guards: one lookup arrives as a query per record type,
 /// the Windows resolver sends each of those twice, and history showed a row
-/// for every one of them.
+/// for every one of them. They are one lookup though the system clock is set
+/// while they arrive.
 #[test]
 fn the_queries_of_one_lookup_are_recorded_once() {
     let dir = tempdir().expect("tempdir");
@@ -1630,18 +1635,24 @@ fn the_queries_of_one_lookup_are_recorded_once() {
     processes.started(first_pid, r"C:\apps\first.exe", "first.exe", 0);
     processes.started(second_pid, r"C:\apps\second.exe", "second.exe", 0);
     let siem = worker.siem.clone();
-    let asked = OffsetDateTime::now_utc();
+    let (asked, asked_at) = (OffsetDateTime::now_utc(), Instant::now());
+    let block = |domain, pid, after_ms| {
+        let after = Duration::from_millis(after_ms);
+        PendingBlock {
+            at: asked_at + after,
+            ..socket_owned_test_block(domain, pid, asked + after)
+        }
+    };
     let (tx, rx) = mpsc::sync_channel(16);
-    for millis in 0..4 {
-        let at = asked + Duration::from_millis(millis);
-        tx.send(socket_owned_test_block("repeat.example", first_pid, at))
-            .expect("queue block");
+    for (after_ms, set_by) in (0..).zip([0, 0, 1, -1]) {
+        let mut query = block("repeat.example", first_pid, after_ms);
+        query.timestamp += time::Duration::hours(set_by);
+        tx.send(query).expect("queue block");
     }
-    let next_lookup = asked + Duration::from_millis(DNS_BLOCK_COLLAPSE_MS);
     for block in [
-        socket_owned_test_block("repeat.example", second_pid, asked),
-        socket_owned_test_block("other.example", first_pid, asked),
-        socket_owned_test_block("repeat.example", first_pid, next_lookup),
+        block("repeat.example", second_pid, 0),
+        block("other.example", first_pid, 0),
+        block("repeat.example", first_pid, DNS_BLOCK_COLLAPSE_MS),
         pending_test_block("repeat.example", asked),
         pending_test_block("repeat.example", asked),
     ] {

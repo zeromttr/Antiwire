@@ -8,6 +8,7 @@ pub(crate) fn unix_secs(value: OffsetDateTime) -> u64 {
 }
 
 /// Milliseconds since the Unix epoch; a time before it is 0.
+#[cfg(test)]
 pub(crate) fn unix_ms(value: OffsetDateTime) -> u64 {
     u64::try_from(value.unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
 }

@@ -545,7 +545,7 @@ impl DnsBlockWorker {
         };
         // The other queries of a lookup that has its row add nothing to history,
         // SIEM or the activity totals: see `DNS_BLOCK_COLLAPSE_MS`.
-        if recent.repeats_recorded(&key, item.timestamp) {
+        if recent.repeats_recorded(&key, item.at) {
             return;
         }
         let mut prepared = self.prepare_dns_block(item, correlation);
