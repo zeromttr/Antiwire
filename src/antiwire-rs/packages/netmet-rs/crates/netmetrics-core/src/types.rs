@@ -329,7 +329,9 @@ pub enum UnknownCause {
     /// No source named the flow's owner.
     NoSource,
     /// Sockets of several processes were bound to the flow's local port, and nothing said
-    /// which of them the flow is of. Only Windows tells, and only of UDP.
+    /// which of them the flow is of. Only Windows tells, and only of UDP. Also said of who
+    /// asked a DNS question, on every platform, when several processes had the socket it
+    /// came from.
     SharedPort,
     /// The native source is unavailable, and the socket-table fallback that reported the
     /// flow ([`DegradeReason::SnapshotOnly`]) did not name its owner. On Windows also: the
@@ -340,6 +342,9 @@ pub enum UnknownCause {
     /// `nscd`) sent for whichever process asked it. Only Linux tells, and only of DNS
     /// events: a flow of the resolver's own stays the resolver's.
     ViaSystemResolver,
+    /// Several processes asked for the name of a DNS question at about the same time, and
+    /// nothing said which of them asked it. No flow is unknown for this.
+    SeveralAsked,
     /// The process that used the socket is outside the collector's PID namespace, which
     /// cannot name it: a process on the host or in another container, seen by a collector
     /// in a container. Only Linux tells.
@@ -464,7 +469,7 @@ pub struct DnsCorrelationId {
     pub query_blob: Option<u64>,
 }
 
-/// A DNS query as a backend observed it, before the collector names who asked.
+/// A DNS query as a backend observed it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DnsQueryObservation {
     /// Query name.
@@ -475,23 +480,6 @@ pub struct DnsQueryObservation {
     pub correlation: DnsCorrelationId,
     /// When the event happened.
     pub at: Instant,
-}
-
-/// DNS query event carrying the query name and caller attribution.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DnsQueryEvent {
-    /// Query name.
-    pub name: String,
-    /// Requesting and resolver caller identity.
-    pub caller: DnsCallerIdentity,
-    /// Correlation identifiers (`ActivityId`, `QueryBlob`).
-    pub correlation: DnsCorrelationId,
-    /// When the event happened.
-    pub at: Instant,
-    /// Who asked: the process `caller.requesting_pid` names, as the collector knows it, or
-    /// why no process is named. A query a system resolver sent for others is
-    /// `Unknown(ViaSystemResolver)`, and its PID is then `caller.resolver_pid`.
-    pub requester: Owner,
 }
 
 /// Requests to deliver DNS events ahead of the event source's own timer, and
@@ -542,8 +530,8 @@ pub enum FlowEvent {
     Bytes(FlowKey, ByteDelta),
     /// DNS side-channel information with native TTL and attribution provenance.
     DnsResolvedWithMetadata {
-        /// Who asked, as for [`DnsQueryEvent::requester`]. An answer no process is named
-        /// for is only safe as a system-wide hint.
+        /// Who asked, or why no process is named. An answer no process is named for is
+        /// only safe as a system-wide hint.
         attribution: Owner,
         /// Normalized queried domain.
         query: String,
@@ -554,8 +542,6 @@ pub enum FlowEvent {
         /// When the answer was observed.
         observed_at: Instant,
     },
-    /// Process-level DNS query attempt.
-    DnsQuery(DnsQueryEvent),
     /// Collection continues with reduced fidelity.
     Degraded {
         /// Normalized degradation reason.

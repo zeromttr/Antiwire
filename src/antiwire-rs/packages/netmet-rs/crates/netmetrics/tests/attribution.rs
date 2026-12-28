@@ -7,7 +7,8 @@
 //! times it used the flow or name, the bytes it moved, the endpoints or name, and its path.
 //! The lines are joined with the collector's events and scored Correct, Partial, Unknown or
 //! Wrong, and the bytes are compared with those the collector counted for the helper. The
-//! table is printed; nothing is asserted yet. Under each case are the holds it released
+//! table is printed; nothing is asserted yet. A DNS question is scored by whom the
+//! collector's [`Owners`] put it down to a moment after it was asked. Under each case are the holds it released
 //! (Windows), and under each Wrong, Unknown or Partial line how its flow's holds were
 //! released, from the collector's hold journal.
 //!
@@ -22,12 +23,12 @@
 
 use netmetrics::DegradeReason::{BufferOverflow, SnapshotOnly};
 use netmetrics::{
-    Collector, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowEvent, FlowKey, FlowMeta,
-    HoldCounts, HoldJournal, HoldReason, HoldRelease, Owner, ProcessInfo, Protocol, UnknownCause,
-    attribution_stats, hold_counts, start_hold_journal, take_hold_journal,
+    Collector, FlowEvent, FlowKey, FlowMeta, HoldCounts, HoldJournal, HoldReason, HoldRelease,
+    Owner, Owners, Ownership, ProcessInfo, Protocol, UnknownCause, attribution_stats, hold_counts,
+    start_hold_journal, take_hold_journal,
 };
 use netmetrics_core::test_support::moment;
-use netmetrics_core::{normalize_dns_name, unix_now_ms};
+use netmetrics_core::{Timestamp, unix_now_ms};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::collections::{HashMap, HashSet};
 use std::env::consts::EXE_SUFFIX;
@@ -61,6 +62,12 @@ const PAYLOAD: [u8; 1024] = [7; 1024];
 /// Groups of helpers that run at once, and the flows or names one helper makes.
 const PARALLEL: usize = 8;
 const PER_HELPER: usize = 20;
+/// The helpers that ask DNS questions before the collector is asked about them: `Owners` keeps
+/// the last 4,096 reports of queries, and each name asked gives about 15 on Windows.
+const ASKING: usize = 8;
+/// How long reports of a DNS query can take to arrive: the DNS-Client session delivers what
+/// it has once a second.
+const QUERIES_ARRIVE_WITHIN: Duration = Duration::from_millis(1_500);
 /// The group H12's helpers join, on the loopback interface: one of the addresses for use
 /// within an organisation (RFC 2365).
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 77, 12);
@@ -88,7 +95,7 @@ enum Observed {
 /// What a helper made, when it first and last used it, and the bytes it moved.
 type Use = (Observed, u64, u64, u64);
 
-/// The holds released while a case ran, flows and DNS events apart, by why; the flows
+/// The holds released while a case ran, flows and DNS answers apart, by why; the flows
 /// renamed late, and the flows held to wait for their start key, with those settled,
 /// those released at the limit, those that stopped waiting otherwise, and those asked for
 /// again halfway; the UDP flows opened with a start key, opened without one, and keyed
@@ -151,7 +158,8 @@ fn by_reason(released: [u64; 6]) -> Option<String> {
 
 /// One flow or DNS question as its helper saw it. Times are Unix epoch milliseconds:
 /// `started` is the helper's first clock reading, `first` and `last` bound its use. `bytes`
-/// is the payload it sent and received on a flow.
+/// is the payload it sent and received on a flow. `asker` is whom the collector put a DNS
+/// question down to, once it has been asked; it is no part of the line.
 #[derive(Clone, Debug, PartialEq)]
 struct Truth {
     pid: u32,
@@ -161,6 +169,7 @@ struct Truth {
     bytes: u64,
     observed: Observed,
     path: String,
+    asker: Option<Owner>,
 }
 
 fn flow_key(protocol: Protocol, local: SocketAddr, remote: SocketAddr) -> FlowKey {
@@ -218,6 +227,7 @@ impl Truth {
             bytes,
             observed,
             path,
+            asker: None,
         }
     }
 }
@@ -287,15 +297,16 @@ fn owner_score(truth: &Truth, owner: &Owner) -> Score {
     if named { Score::Partial } else { Score::Wrong }
 }
 
-/// Scores a DNS question by the owner each event for its name blames: Unknown for another
-/// helper that asked the same name, and otherwise as [`owner_score`] scores a flow's owner;
-/// the worst, or Unknown.
-fn dns_score(truth: &Truth, blamed: &[&Owner], askers: &[u32]) -> Score {
-    let score = |owner: &&Owner| match owner.pid() {
+/// Scores a DNS question by the process it was put down to: Unknown for another helper that
+/// asked the same name, and otherwise as [`owner_score`] scores a flow's owner.
+fn dns_score(truth: &Truth, askers: &[u32]) -> Score {
+    let Some(owner) = &truth.asker else {
+        return Score::Unknown;
+    };
+    match owner.pid() {
         Some(pid) if pid != truth.pid && askers.contains(&pid) => Score::Unknown,
         _ => owner_score(truth, owner),
-    };
-    blamed.iter().map(score).max().unwrap_or(Score::Unknown)
+    }
 }
 
 fn slice<T>(list: Option<&Vec<T>>) -> &[T] {
@@ -309,7 +320,7 @@ struct Index<'a> {
     owners: HashMap<Join, Vec<(bool, FlowMeta)>>,
     /// Each helper's use of the endpoints: its PID, and when the use began and ended.
     uses: HashMap<Join, Vec<(u32, u64, u64)>>,
-    blamed: HashMap<String, Vec<&'a Owner>>,
+    /// The helpers that asked each name.
     askers: HashMap<String, Vec<u32>>,
     /// How each held flow on the endpoints was released.
     releases: HashMap<Join, Vec<&'a HoldRelease>>,
@@ -354,17 +365,6 @@ impl<'a> Index<'a> {
         for (key, flow) in open {
             count(key, flow);
         }
-        for event in events {
-            let (name, owner) = match event {
-                FlowEvent::DnsQuery(query) => (&query.name, &query.requester),
-                FlowEvent::DnsResolvedWithMetadata {
-                    query, attribution, ..
-                } => (query, attribution),
-                _ => continue,
-            };
-            let blamed = index.blamed.entry(normalize_dns_name(name));
-            blamed.or_default().push(owner);
-        }
         for truth in truths {
             match &truth.observed {
                 Observed::Flow(key) => {
@@ -386,9 +386,7 @@ impl<'a> Index<'a> {
         let key = match &truth.observed {
             Observed::Flow(key) => join(*key),
             Observed::Dns(name) => {
-                let askers = slice(self.askers.get(name));
-                let blamed = slice(self.blamed.get(name));
-                return dns_score(truth, blamed, askers);
+                return dns_score(truth, slice(self.askers.get(name)));
             }
         };
         let owners = slice(self.owners.get(&key)).iter();
@@ -417,11 +415,11 @@ impl<'a> Index<'a> {
     }
 
     /// One line for a line that scored badly: the truth, then each owner reported for its
-    /// flow, `*` marking those that count for it, or each owner blamed for its name.
+    /// flow, `*` marking those that count for it, or the process its question was put down to.
     fn explain(&self, truth: &Truth) -> String {
         let key = match &truth.observed {
             Observed::Flow(key) => join(*key),
-            Observed::Dns(name) => return format!("{truth} <- {:?}", slice(self.blamed.get(name))),
+            Observed::Dns(_) => return format!("{truth} <- {:?}", truth.asker),
         };
         let owner = |(renamed, meta): &(bool, FlowMeta)| {
             let mark = if self.counts(key, truth, meta) {
@@ -859,6 +857,7 @@ struct Run {
     nonce: String,
     peer: SocketAddr,
     quota: usize,
+    owners: Owners,
 }
 
 impl Drop for Run {
@@ -887,6 +886,7 @@ impl Run {
             nonce,
             peer,
             quota,
+            owners: Owners::new(),
         }
     }
 
@@ -922,10 +922,32 @@ impl Run {
         (0..helpers).map(spec).collect()
     }
 
+    /// [`run_all`] of helpers that ask DNS questions, and whom the collector puts each
+    /// question down to by its name and time alone.
+    fn ask_all(&self, specs: &[Spec], group: usize) -> Vec<Truth> {
+        let mut asked = Vec::new();
+        for specs in specs.chunks(ASKING) {
+            let mut truths = run_all(specs, group);
+            thread::sleep(QUERIES_ARRIVE_WITHIN);
+            let now = Timestamp::now();
+            for truth in &mut truths {
+                let Observed::Dns(name) = &truth.observed else {
+                    continue;
+                };
+                let at = now.back_to(truth.first).expect("a moment since the start");
+                let found = self.owners.asker(name, Ownership::NotFound, at, false);
+                truth.asker = Some(found.owner);
+            }
+            asked.extend(truths);
+        }
+        asked
+    }
+
     /// Runs every case but H10, whose `prestarted` helpers it releases.
     fn cases(&self, prestarted: Vec<Running>) -> Vec<Case> {
         let (each, quota) = (self.quota.div_ceil(PER_HELPER), self.quota);
         let run = |case, action, helpers| run_all(&self.plan(case, action, helpers, false), 1);
+        let asking = self.plan("h5", "dns", each, false);
         let mut pairs = self.plan("h6", "dns", 2 * quota.div_ceil(2 * PER_HELPER), false);
         for (index, spec) in pairs.iter_mut().enumerate() {
             spec.target = format!("h6-{}-{}", self.nonce, index / 2);
@@ -951,8 +973,8 @@ impl Run {
         measured("H2 short TCP, exit 10 ms after", run("h2", "tcp:0", quota));
         measured("H3 unconnected UDP sendto", run("h3", "udp", each));
         measured("H4 inbound accept", run("h4", "accept", each));
-        measured("H5 DNS query", run("h5", "dns", each));
-        measured("H6 two helpers, one name", run_all(&pairs, 2));
+        measured("H5 DNS query", self.ask_all(&asking, 1));
+        measured("H6 two helpers, one name", self.ask_all(&pairs, 2));
         measured("H7 PID reuse", self.pid_reuse());
         measured("H9 IPv4 to dual-stack [::]", run("h9", "accept6", each));
         measured("H10 started before the collector", release(prestarted));
@@ -1022,7 +1044,7 @@ fn discard_server(address: SocketAddr) -> SocketAddr {
 /// Waits, 8 s at most, until the collector reports one of the loopback connections this makes
 /// every 250 ms, or a fallback to snapshots. Windows starts its process and DNS sessions later,
 /// so there it then waits for one name's question too, or a report that a session failed.
-fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>) {
+fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>, owners: &Owners) {
     let any = |found: &dyn Fn(&FlowEvent) -> bool| events.lock().expect("events").iter().any(found);
     // Without ports, whether it fell back to snapshots.
     let opened = |ports: &[u16]| {
@@ -1042,16 +1064,22 @@ fn wait_until_collecting(events: &Mutex<Vec<FlowEvent>>) {
         probes.push(probe);
         common::wait_until(Duration::from_millis(250), || opened(&ports));
     }
-    let ready = |event: &FlowEvent| match event {
-        FlowEvent::DnsQuery(query) => normalize_dns_name(&query.name) == "warmup.gt.invalid",
+    let failed = |event: &FlowEvent| match event {
         FlowEvent::Degraded { reason } => !matches!(reason, BufferOverflow { .. }),
         _ => false,
     };
+    let warmup = "warmup.gt.invalid";
+    let heard = || {
+        owners
+            .asker(warmup, Ownership::NotFound, Instant::now(), false)
+            .by_query
+    };
+    let ready = || heard() || any(&failed);
     // Asks again each second: a question asked before the DNS session started is never seen.
-    while cfg!(windows) && !opened(&[]) && !any(&ready) && Instant::now() < deadline {
-        let _ = ("warmup.gt.invalid", 443).to_socket_addrs();
+    while cfg!(windows) && !opened(&[]) && !ready() && Instant::now() < deadline {
+        let _ = (warmup, 443).to_socket_addrs();
         let left = deadline.saturating_duration_since(Instant::now());
-        common::wait_until(left.min(Duration::from_secs(1)), || any(&ready));
+        common::wait_until(left.min(Duration::from_secs(1)), ready);
     }
 }
 
@@ -1210,9 +1238,13 @@ fn attribution() {
     let prestarted = run.plan("h10", "tcp:0", 10, false);
     let prestarted = prestarted.iter().map(Spec::start).collect();
     start_hold_journal();
-    let (mut collector, events) =
-        common::start(Collector::builder().ignore_loopback(false).dns_hints(true));
-    wait_until_collecting(&events);
+    let (mut collector, events) = common::start(
+        Collector::builder()
+            .owners(&run.owners)
+            .ignore_loopback(false)
+            .dns_hints(true),
+    );
+    wait_until_collecting(&events, &run.owners);
     let mut loaders = Vec::new();
     if let Ok(rate) = std::env::var("NETMETRICS_ATTRIBUTION_LOAD") {
         let rate: usize = rate.parse().expect("a number of datagrams");
@@ -1465,59 +1497,43 @@ fn a_flow_is_explained_with_its_holds() {
     assert_eq!(counts.as_deref(), Some("2 Settled, 1 DnsFull"));
 }
 
-/// The DNS scorer through the index: a name asked by PIDs 40 and 41, scored for 40.
+/// The DNS scorer through the index: a name PIDs 40 and 41 asked, scored for 40.
 #[test]
 fn scorer_scores_dns_questions_through_the_index() {
     let name = "h6-n-0-0.gt.invalid";
     let truths = [40, 41].map(|pid| Truth::parse(&format!("{pid} 1 2 3 0 dns {name} - /t/h6")));
     assert_eq!(Truth::parse(&truths[0].to_string()), truths[0]);
-    let question = |requester: Owner| {
-        let caller = DnsCallerIdentity {
-            requesting_pid: requester.pid(),
-            ..Default::default()
+    let score = |asker: Option<Owner>| {
+        let asked = Truth {
+            asker,
+            ..truths[0].clone()
         };
-        let name = format!("{name}.").to_uppercase();
-        FlowEvent::DnsQuery(DnsQueryEvent {
-            name,
-            caller,
-            correlation: DnsCorrelationId::default(),
-            at: moment(0).at,
-            requester,
-        })
+        Index::new(&[], &truths).score(&asked)
     };
-    let ask = |pid| question(owner(pid, "/t/h6", "h6", 1).owner);
-    let unknown = Owner::Unknown;
-    let shared = FlowEvent::DnsResolvedWithMetadata {
-        attribution: unknown(UnknownCause::NoSource),
-        query: name.to_owned(),
-        answers: Vec::new(),
-        ttl_ms: 0,
-        observed_at: moment(0).at,
-    };
-    let score = |events: &[FlowEvent]| Index::new(events, &truths).score(&truths[0]);
-    assert_eq!(score(&[]), Score::Unknown);
-    let via_resolver = question(unknown(UnknownCause::ViaSystemResolver));
-    let nobody = question(unknown(UnknownCause::NoSource));
-    assert_eq!(score(&[nobody, via_resolver, shared]), Score::Unknown);
-    assert_eq!(score(&[question(Owner::Kernel)]), Score::Wrong);
-    assert_eq!(score(&[ask(41)]), Score::Unknown);
-    assert_eq!(score(&[ask(41), ask(40)]), Score::Correct);
-    assert_eq!(score(&[ask(40), ask(99)]), Score::Wrong);
+    let known = |pid, executable, name, start_ts| owner(pid, executable, name, start_ts).owner;
+    assert_eq!(score(None), Score::Unknown);
+    let nobody = Owner::Unknown(UnknownCause::SeveralAsked);
+    assert_eq!(score(Some(nobody)), Score::Unknown);
+    assert_eq!(score(Some(Owner::Kernel)), Score::Wrong);
+    assert_eq!(score(Some(known(41, "/t/h6", "h6", 1))), Score::Unknown);
+    assert_eq!(score(Some(known(40, "/t/h6", "h6", 1))), Score::Correct);
+    assert_eq!(score(Some(known(99, "/t/h6", "h6", 1))), Score::Wrong);
     // The asker's identity counts as a flow owner's does.
     let partial = Owner::Partial {
         pid: 40,
         name: None,
         start_ts: 0,
     };
-    assert_eq!(score(&[question(partial)]), Score::Partial);
-    let other_program = question(owner(40, "/t/other", "other", 1).owner);
-    assert_eq!(score(&[other_program]), Score::Wrong);
-    let other_generation = question(owner(40, "/t/h6", "h6", 1_000_000).owner);
-    assert_eq!(score(&[other_generation]), Score::Wrong);
+    assert_eq!(score(Some(partial)), Score::Partial);
+    assert_eq!(score(Some(known(40, "/t/other", "other", 1))), Score::Wrong);
+    assert_eq!(
+        score(Some(known(40, "/t/h6", "h6", 1_000_000))),
+        Score::Wrong
+    );
     let another_asker = Owner::Partial {
         pid: 41,
         name: Some("other".to_owned()),
         start_ts: 0,
     };
-    assert_eq!(score(&[question(another_asker)]), Score::Unknown);
+    assert_eq!(score(Some(another_asker)), Score::Unknown);
 }

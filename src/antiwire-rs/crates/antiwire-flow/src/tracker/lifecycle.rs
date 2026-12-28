@@ -36,7 +36,8 @@ impl<S: FlowStore> FlowTracker<S> {
             FlowEvent::Closed(key) => self.on_closed(*key),
             FlowEvent::Degraded { reason } => self.on_degraded(reason),
             FlowEvent::Restored { source } => self.on_restored(source),
-            _ => {}
+            // The processor takes these.
+            FlowEvent::DnsResolvedWithMetadata { .. } => {}
         }
     }
 

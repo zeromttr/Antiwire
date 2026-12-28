@@ -10,19 +10,17 @@ use antiwire_events::{Alert, AlertKind, Severity};
 use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_store::NewConnectionLog;
 use antiwire_tuning::{DNS_BLOCK_DEDUP_WINDOW, RECENT_DNS_BLOCKS_CAP};
+use netmetrics::{Asker, Owner, UnknownCause};
 use time::OffsetDateTime;
 use tracing::warn;
 
-use super::attribution::{
-    attributed_owner_pid, attributed_requesting_pid, correlate_block, sent_its_own_query,
-};
 use super::{
     BLOCK_QUEUE_CAPACITY, DnsBlockKey, DnsBlockWorker, PendingBlock, RecentLru,
     is_daemon_executable,
 };
-use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult};
 use crate::history::{FlowStore, RowChange};
-use crate::system_services::ResolverHost;
+use crate::processor::owner_pid;
+use crate::system_services::{ResolverHost, is_dns_resolver};
 use crate::timestamps::{from_unix_ms, unix_secs};
 
 impl DnsBlockWorker {
@@ -63,18 +61,35 @@ impl DnsBlockWorker {
         recent: &mut RecentLru,
     ) {
         // A sender no process start has named yet may still be named by the
-        // time its block is written, so the block waits rather than take
-        // caller-only evidence, which may name another caller of the name.
+        // time its block is written, so the block waits rather than go to
+        // another process that asked for the same name.
         let Some(direct) = self.sent_by_its_owner(&item) else {
             self.put_off(item, waiting, recent);
             return;
         };
-        let correlation = correlate_block(&self.correlator, &item, direct);
-        if direct || attributed_requesting_pid(correlation).is_some() {
-            self.record(&item, correlation, recent);
+        let asker = self.asker(&item, direct);
+        if direct || (asker.by_query && self.is_known(&asker.owner)) {
+            self.record(&item, &asker, recent);
         } else {
             self.put_off(item, waiting, recent);
         }
+    }
+
+    /// Who asked for `item`, by what netmet has heard so far. `direct` says that its sender
+    /// is taken to have asked (see [`sent_its_own_query`]).
+    pub(super) fn asker(&self, item: &PendingBlock, direct: bool) -> Asker {
+        self.app_resolver.processes().owners().asker(
+            &item.domain,
+            item.ownership,
+            item.blocked_at.at,
+            direct,
+        )
+    }
+
+    /// Whether more than its PID is known of `owner`. The start of one of which no more is
+    /// may not have been heard of yet.
+    fn is_known(&self, owner: &Owner) -> bool {
+        self.app_resolver.processes().identity_of(owner).kind != AppKind::Unidentified
     }
 
     /// Whether `item`'s socket owner, the process that had its PID when the
@@ -86,10 +101,8 @@ impl DnsBlockWorker {
         let Some(pid) = item.ownership.resolved_pid() else {
             return Some(false);
         };
-        let owner = self
-            .app_resolver
-            .processes()
-            .identity_at(pid, item.blocked_at.at);
+        let processes = self.app_resolver.processes();
+        let owner = processes.identity_of(&processes.owners().at(pid, item.blocked_at.at));
         (owner.kind != AppKind::Unidentified)
             .then(|| sent_its_own_query(ResolverHost::CURRENT, &owner))
     }
@@ -127,8 +140,8 @@ impl DnsBlockWorker {
         // sender was not known yet. The second kind was never judged, so the
         // sender is asked for again. One still unknown is not taken as direct.
         let direct = self.sent_by_its_owner(&item).unwrap_or(false);
-        let correlation = correlate_block(&self.correlator, &item, direct);
-        self.record(&item, correlation, recent);
+        let asker = self.asker(&item, direct);
+        self.record(&item, &asker, recent);
     }
 
     /// Counts a block written before late evidence could reach it. The record
@@ -143,17 +156,11 @@ impl DnsBlockWorker {
         }
     }
 
-    /// Hands over the row of `item`, unless another query of the same lookup has one, and
-    /// announces it.
-    pub(super) fn record(
-        &self,
-        item: &PendingBlock,
-        correlation: DnsCorrelationResult,
-        recent: &mut RecentLru,
-    ) {
-        let owner_pid = attributed_owner_pid(correlation, item.ownership);
+    /// Hands over the row of `item`, which `asker` asked for, unless another query of the same
+    /// lookup has one, and announces it.
+    pub(super) fn record(&self, item: &PendingBlock, asker: &Asker, recent: &mut RecentLru) {
         let key = DnsBlockKey {
-            pid: owner_pid,
+            pid: owner_pid(&asker.owner),
             domain: item.domain.clone(),
         };
         // The other queries of a lookup that has its row add nothing to history,
@@ -161,13 +168,7 @@ impl DnsBlockWorker {
         if recent.repeats_recorded(&key, item.blocked_at.at) {
             return;
         }
-        // The owner is named after the reconciliation delay, as the process that
-        // had the PID when the query was sent: by now the PID may belong to a
-        // later process, which must not be credited with it.
-        let app = self
-            .app_resolver
-            .processes()
-            .identity_at(owner_pid, item.blocked_at.at);
+        let app = self.app_resolver.processes().identity_of(&asker.owner);
         let log = NewConnectionLog::blocked_query(
             self.history.reserve_row(),
             self.app_resolver.get_or_create_app_id(&app),
@@ -179,21 +180,16 @@ impl DnsBlockWorker {
         // A later lookup inside the dedup window keeps its row, SIEM event and
         // sighting: that window only throttles the user notification.
         if recent.should_admit(key, Instant::now(), DNS_BLOCK_DEDUP_WINDOW) {
-            self.notify(item, correlation, &app, log.timestamp);
+            self.notify(item, asker, &app, log.timestamp);
         }
         self.siem.queue_connection_event(&log, &app.name, &app.path);
         self.sightings.note(&item.domain, log.timestamp, &app);
         self.history.save(vec![RowChange::new(log, &app)]);
     }
 
-    /// Tells the user of the block of `item`, asked for by `app`, if that is wanted.
-    fn notify(
-        &self,
-        item: &PendingBlock,
-        correlation: DnsCorrelationResult,
-        app: &AppIdentity,
-        at: OffsetDateTime,
-    ) {
+    /// Tells the user of the block of `item`, asked for by `asker`, which is `app`, if that is
+    /// wanted.
+    fn notify(&self, item: &PendingBlock, asker: &Asker, app: &AppIdentity, at: OffsetDateTime) {
         // The daemon's own lookups are recorded either way; `log_daemon_connections`
         // only decides whether they notify the user. Suppressing the row itself let a
         // process that adopted the daemon's file name erase its blocked-DNS history.
@@ -203,26 +199,17 @@ impl DnsBlockWorker {
             return;
         }
 
-        let owner_pid = attributed_owner_pid(correlation, item.ownership);
-        let caller = match correlation.status {
-            _ if owner_pid > 0 => format!("'{}'", app.name),
-            DnsAttributionStatus::Ambiguous => "an ambiguous caller".to_owned(),
-            DnsAttributionStatus::Correlated | DnsAttributionStatus::Inferred => {
-                format!("'{}'", app.name)
+        let caller = match &asker.owner {
+            Owner::Unknown(UnknownCause::SeveralAsked | UnknownCause::SharedPort) => {
+                "an ambiguous caller".to_owned()
             }
-            DnsAttributionStatus::Unattributed => "an unknown application".to_owned(),
+            Owner::Unknown(_) => "an unknown application".to_owned(),
+            _ => format!("'{}'", app.name),
         };
-        // The resolver adds something only when the record's owner is a different process;
-        // the fallback owner *is* the resolver. It names the process that had the PID when
-        // the query was sent, as for the owner.
-        let via = correlation
-            .resolver_pid
-            .filter(|resolver| *resolver > 0 && *resolver != owner_pid)
-            .map(|resolver| {
-                self.app_resolver
-                    .processes()
-                    .identity_at(resolver, item.blocked_at.at)
-            })
+        let via = asker
+            .via
+            .as_ref()
+            .map(|resolver| self.app_resolver.processes().identity_of(resolver))
             .filter(|resolver| !resolver.is_unknown())
             .map_or_else(String::new, |resolver| format!(" (via {})", resolver.name));
         let lists = if item.blocklist_names.is_empty() {
@@ -243,4 +230,14 @@ impl DnsBlockWorker {
             .at(unix_secs(at)),
         );
     }
+}
+
+/// Whether a blocked query from a socket `owner` held is taken as its own, so
+/// it is written at once, rather than one a resolver sent for others, which
+/// waits for the caller's evidence (#32). Only the resolvers
+/// [`is_dns_resolver`] knows wait: a forwarder it does not know is taken as
+/// the sender. An owner whose executable is not known tells nothing, so its
+/// block waits.
+pub(super) fn sent_its_own_query(host: ResolverHost, owner: &AppIdentity) -> bool {
+    owner.executable().is_some() && !is_dns_resolver(host, owner)
 }

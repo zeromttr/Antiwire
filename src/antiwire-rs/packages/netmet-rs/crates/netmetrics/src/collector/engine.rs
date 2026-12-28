@@ -6,9 +6,9 @@ use super::system_resolver;
 use crate::config::CollectorConfig;
 use crate::owners::Owners;
 use netmetrics_core::{
-    ATTRIBUTION, AttributionCounters, ByteDelta, ClosedUdpSocket, DegradeReason, DnsQueryEvent,
-    DnsQueryObservation, FlowEvent, FlowKey, FlowMeta, FlowRecord, FlowTable, IngressCoalescer,
-    Owner, PROCESS_CLOCK_SKEW, ProcessIdentity, ProcessInfo, Protocol, SocketCookie, Timestamp,
+    ATTRIBUTION, AttributionCounters, ByteDelta, ClosedUdpSocket, DegradeReason, DnsAnswer,
+    FlowEvent, FlowKey, FlowMeta, FlowRecord, FlowTable, IngressCoalescer, Owner,
+    PROCESS_CLOCK_SKEW, ProcessIdentity, ProcessInfo, Protocol, SocketCookie, Timestamp,
     UnknownCause, UpsertOutcome, start_keys_agree, time_between,
 };
 use netmetrics_sys::{BackendEvent, MAX_FLOWS};
@@ -64,7 +64,7 @@ pub(super) struct Engine {
     reported_dropped: u64,
     /// Evictions last reported as [`DegradeReason::CapacityExceeded`].
     reported_evicted: u64,
-    /// New flows and DNS events held until their owner settles, when the backend asks.
+    /// New flows and DNS answers held until their owner settles, when the backend asks.
     hold: Option<Hold>,
     /// Open flows released when the hold ran out, until they close or are renamed.
     released_unsettled: HashSet<FlowKey>,
@@ -92,7 +92,7 @@ impl Engine {
 
     /// Begins a backend generation: forgets the processes of the one before, which stayed
     /// known to the consumer until now, since what happened to them meanwhile went unseen.
-    /// Holds new flows, and DNS events whose sender cannot be named yet, for at most `hold`,
+    /// Holds new flows, and DNS answers whose asker cannot be named yet, for at most `hold`,
     /// or holds nothing for `None`.
     pub(super) fn begin_generation(&mut self, hold: Option<Duration>) {
         self.owners.clear();
@@ -199,9 +199,8 @@ impl Engine {
             BackendEvent::ProcessEventsReached { at, lost_since } => {
                 self.reach_process_events(at, lost_since, drain_at, out);
             }
-            BackendEvent::DnsResolved { .. } | BackendEvent::DnsQuery(_) => {
-                self.hold_or_publish_dns(event, drain_at, out);
-            }
+            BackendEvent::DnsQuery(query) => self.owners.queried(query),
+            BackendEvent::DnsResolved(answer) => self.hold_or_publish_dns(answer, drain_at, out),
             BackendEvent::Degraded(reason) => {
                 if let DegradeReason::SnapshotOnly { source } = &reason {
                     self.open_fallbacks.insert(source.clone());
@@ -525,39 +524,6 @@ impl Engine {
         })
     }
 
-    /// Who asked the DNS question `pid` sent at `at`: the process that had the PID
-    /// then, or no one for PID 0 or a system resolver asking for others.
-    fn dns_requester(&self, pid: u32, at: Instant) -> Owner {
-        let asker = system_resolver::asker(self.owners.processes().owner_at(pid, at));
-        if asker == Owner::Unknown(UnknownCause::ViaSystemResolver) {
-            AttributionCounters::count(&ATTRIBUTION.dns_via_system_resolver);
-        }
-        asker
-    }
-
-    /// The query `observed`, with who asked it. A query a system resolver sent for others
-    /// names the resolver as such, not as the process that asked.
-    fn dns_query(&self, observed: DnsQueryObservation) -> DnsQueryEvent {
-        let DnsQueryObservation {
-            name,
-            mut caller,
-            correlation,
-            at,
-        } = observed;
-        let requester = self.dns_requester(caller.requesting_pid.unwrap_or(0), at);
-        if requester == Owner::Unknown(UnknownCause::ViaSystemResolver) {
-            let resolver = caller.requesting_pid.take();
-            caller.resolver_pid = caller.resolver_pid.or(resolver);
-        }
-        DnsQueryEvent {
-            name,
-            caller,
-            correlation,
-            at,
-            requester,
-        }
-    }
-
     /// Records the process a source reported at `seen`, a moment it ran at, and names and
     /// settles what it did.
     fn start_process(
@@ -602,7 +568,7 @@ impl Engine {
 
     /// Notes the start key of the process that opened the flow at `key`, logged at `at`,
     /// and names the flow for it; a flow with no owner, or the kernel's, is given
-    /// that process first. A held flow is released, with the DNS events its process sent
+    /// that process first. A held flow is released, with the DNS answers its process sent
     /// before it, when the process table holds that start, or when the process is the kernel,
     /// which has none to wait for. Another's owner is published when it changes.
     ///
@@ -709,7 +675,7 @@ impl Engine {
         }
     }
 
-    /// Releases the flow held at `key`, now that its owner settled, after the DNS events its
+    /// Releases the flow held at `key`, now that its owner settled, after the DNS answers its
     /// process sent before it.
     fn settle_held(&mut self, key: FlowKey, now: Instant, out: &mut Vec<FlowEvent>) {
         if let Some(hold) = self.hold.as_mut()
@@ -1006,51 +972,44 @@ impl Engine {
         }
     }
 
-    /// Publishes a DNS question or answer, or holds it while the process that sent it
-    /// cannot be named. Answers are dropped when DNS hints are off.
-    fn hold_or_publish_dns(&mut self, event: BackendEvent, now: Instant, out: &mut Vec<FlowEvent>) {
-        let (pid, at) = match &event {
-            BackendEvent::DnsResolved { .. } if !self.dns_hints => return,
-            BackendEvent::DnsResolved { pid, at, .. } => (*pid, *at),
-            BackendEvent::DnsQuery(query) => (query.caller.requesting_pid.unwrap_or(0), query.at),
-            _ => return,
-        };
+    /// Publishes a DNS answer, or holds it while the process that asked cannot be named.
+    /// Drops it when DNS hints are off.
+    fn hold_or_publish_dns(&mut self, answer: DnsAnswer, now: Instant, out: &mut Vec<FlowEvent>) {
+        if !self.dns_hints {
+            return;
+        }
+        let (pid, at) = (answer.pid, answer.at);
         if let Some(hold) = self.hold.as_mut()
             && !hold.settled(pid, at, None)
             && self.owners.processes().owner_at(pid, at) != Owner::Kernel
         {
-            let overflow = hold.hold_dns(pid, at, now, event);
+            let overflow = hold.hold_dns(answer, now);
             request_process_events();
             if let Some(held) = overflow {
                 self.release(vec![held], Vec::new(), Release::DnsFull, None, out);
             }
             return;
         }
-        self.publish_dns(event, out);
+        self.publish_dns(&answer, out);
     }
 
-    /// Publishes a DNS question or answer, with who asked it.
-    fn publish_dns(&self, event: BackendEvent, out: &mut Vec<FlowEvent>) {
-        match event {
-            BackendEvent::DnsResolved {
-                pid,
-                query,
-                answers,
-                ttl_ms,
-                at,
-            } => out.push(FlowEvent::DnsResolvedWithMetadata {
-                attribution: self.dns_requester(pid, at),
-                query: netmetrics_core::normalize_dns_name(&query),
-                answers: answers.iter().map(ToString::to_string).collect(),
-                ttl_ms: effective_dns_ttl(ttl_ms),
-                observed_at: at,
-            }),
-            BackendEvent::DnsQuery(query) => out.push(FlowEvent::DnsQuery(self.dns_query(query))),
-            _ => {}
+    /// Publishes a DNS answer, with who asked for it.
+    fn publish_dns(&self, answer: &DnsAnswer, out: &mut Vec<FlowEvent>) {
+        let sender = self.owners.processes().owner_at(answer.pid, answer.at);
+        let attribution = system_resolver::asker(sender);
+        if attribution == Owner::Unknown(UnknownCause::ViaSystemResolver) {
+            AttributionCounters::count(&ATTRIBUTION.dns_via_system_resolver);
         }
+        out.push(FlowEvent::DnsResolvedWithMetadata {
+            attribution,
+            query: netmetrics_core::normalize_dns_name(&answer.query),
+            answers: answer.answers.iter().map(ToString::to_string).collect(),
+            ttl_ms: effective_dns_ttl(answer.ttl_ms),
+            observed_at: answer.at,
+        });
     }
 
-    /// Publishes what was held, DNS events first, since their answers name flows. `now` is
+    /// Publishes what was held, DNS answers first    /// Publishes what was held, DNS answers first, since they name flows. `now` is
     /// when the release happened, for one that ends a hold on time (settled or expired).
     fn release(
         &mut self,
@@ -1064,7 +1023,7 @@ impl Engine {
             self.count_release(why, held.since, now);
             #[cfg(feature = "test-support")]
             super::journal::record_dns(why);
-            self.publish_dns(held.event, out);
+            self.publish_dns(&held.answer, out);
         }
         for (key, held) in flows {
             self.release_flow(key, held, why, now, out);
@@ -1246,7 +1205,7 @@ fn flow_key(event: &BackendEvent) -> Option<&FlowKey> {
         | BackendEvent::ProcessStopped { .. }
         | BackendEvent::ProcessEventsReached { .. }
         | BackendEvent::DnsQuery(_)
-        | BackendEvent::DnsResolved { .. }
+        | BackendEvent::DnsResolved(_)
         | BackendEvent::Degraded(_)
         | BackendEvent::Restored { .. } => None,
     }

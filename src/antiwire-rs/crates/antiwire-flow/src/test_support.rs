@@ -10,16 +10,14 @@ mod fixtures;
 use antiwire_store::NewConnectionLog;
 use antiwire_store::Store;
 pub use fixtures::{build_processor, fixture, history_writer, open_store};
-use netmetrics_core::{
-    DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent, FlowKey, FlowMeta, Protocol, Timestamp,
-};
+use netmetrics_core::{FlowKey, FlowMeta, Protocol, Timestamp};
 use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo};
 use parking_lot::RwLock;
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 use time::OffsetDateTime;
 
-use crate::{AppIdResolver, DnsQueryCorrelator, FlowProcessor, HistoryWriter};
+use crate::{AppIdResolver, FlowProcessor, HistoryWriter};
 
 /// The owner netmet names for a flow its events give `pid` and `process`.
 pub fn owner(pid: u32, process: Option<ProcessIdentity>) -> Owner {
@@ -173,15 +171,7 @@ pub fn saved_fixture() -> Fixture {
 }
 
 pub fn processor(f: &Fixture, traffic: TrafficStreamingHub) -> Arc<FlowProcessor> {
-    processor_with_correlator(f, traffic, Arc::default())
-}
-
-pub fn processor_with_correlator(
-    f: &Fixture,
-    traffic: TrafficStreamingHub,
-    correlator: Arc<DnsQueryCorrelator>,
-) -> Arc<FlowProcessor> {
-    Arc::new(FlowProcessor::with_correlator(
+    Arc::new(FlowProcessor::new(
         f.resolver.clone(),
         None,
         Arc::new(RwLock::new(RuleEngine::new())),
@@ -190,7 +180,6 @@ pub fn processor_with_correlator(
         traffic,
         f.publisher.clone(),
         f.siem.clone(),
-        correlator,
     ))
 }
 
@@ -333,26 +322,5 @@ pub fn test_log(key: &FlowKey) -> NewConnectionLog {
         country_code: String::new(),
         isp: String::new(),
         blocklist_names: String::new(),
-    }
-}
-
-pub fn query_event(
-    name: &str,
-    logging_pid: Option<u32>,
-    requesting_pid: Option<u32>,
-    resolver_pid: Option<u32>,
-    correlation: DnsCorrelationId,
-    at: Instant,
-) -> DnsQueryEvent {
-    DnsQueryEvent {
-        name: name.to_owned(),
-        caller: DnsCallerIdentity {
-            logging_pid,
-            requesting_pid,
-            resolver_pid,
-        },
-        correlation,
-        at,
-        requester: crate::test_support::owner(requesting_pid.unwrap_or(0), None),
     }
 }

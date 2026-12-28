@@ -21,16 +21,21 @@ const DIRECTORIES: [&str; 7] = [
 /// Where NixOS installs programs, each in a directory of its own below this one.
 const NIX_STORE: &str = "/nix/store/";
 
-/// Who asked a DNS question `sender` sent: no process it names, when `sender` is a system
-/// resolver on Linux, which asks for whichever process asked it; otherwise `sender`. Only
-/// Linux sees the resolver's own queries: Windows names the process that asked the DNS
-/// client, and macOS the one `mDNSResponder` asks for when it tells.
+/// Who asked a DNS question `sender` sent: no process it names, when it
+/// [asks for others](asks_for_others); otherwise `sender`.
 pub(super) fn asker(sender: Owner) -> Owner {
-    if cfg!(target_os = "linux") && runs_system_resolver(&sender) {
+    if asks_for_others(&sender) {
         Owner::Unknown(UnknownCause::ViaSystemResolver)
     } else {
         sender
     }
+}
+
+/// Whether `sender` is a system resolver on Linux, which asks for whichever process asked
+/// it. Only Linux sees the resolver's own queries: Windows names the process that asked the
+/// DNS client, and macOS the one `mDNSResponder` asks for when it tells.
+pub(crate) fn asks_for_others(sender: &Owner) -> bool {
+    cfg!(target_os = "linux") && runs_system_resolver(sender)
 }
 
 /// Whether `owner` is a system resolver, by the path of its program: a process known

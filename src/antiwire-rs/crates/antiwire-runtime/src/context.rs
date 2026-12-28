@@ -8,8 +8,7 @@ use antiwire_dns::DnsInterceptorSlot;
 use antiwire_enforce::EnforcementClient;
 use antiwire_events::{AlertPublisher, CollectorHealth, NotificationHub, TrafficStreamingHub};
 use antiwire_flow::{
-    AppIdResolver, AppRuleRetargeter, DnsBlockRecorder, DnsQueryCorrelator, FlowProcessor,
-    FlowTracker, HistoryWriter,
+    AppIdResolver, AppRuleRetargeter, DnsBlockRecorder, FlowProcessor, FlowTracker, HistoryWriter,
 };
 use antiwire_geo::{GeoIpLookup, OuiResolver};
 use antiwire_platform::{DataPaths, SiemConfig, SiemExporter};
@@ -116,8 +115,7 @@ pub(crate) fn assemble_daemon_context(
         Arc::clone(&app_resolver),
         Arc::clone(&collector_health),
     )?;
-    let dns_correlator = Arc::new(DnsQueryCorrelator::default());
-    let flow_processor = Arc::new(FlowProcessor::with_correlator(
+    let flow_processor = Arc::new(FlowProcessor::new(
         Arc::clone(&app_resolver),
         Some(Arc::clone(&geo)),
         Arc::clone(&rule_engine),
@@ -126,15 +124,13 @@ pub(crate) fn assemble_daemon_context(
         traffic_hub.clone(),
         alerts.clone(),
         siem.clone(),
-        Arc::clone(&dns_correlator),
     ));
-    let dns_block_recorder = DnsBlockRecorder::with_correlator(
+    let dns_block_recorder = DnsBlockRecorder::new(
         app_resolver,
         Arc::clone(&store),
         history.clone(),
         alerts.clone(),
         siem.clone(),
-        Arc::clone(&dns_correlator),
     );
     dns_block_recorder.update_settings(
         settings.log_daemon_connections,

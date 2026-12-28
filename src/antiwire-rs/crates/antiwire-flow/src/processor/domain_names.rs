@@ -242,12 +242,3 @@ impl FlowProcessor {
 pub(super) fn complete_at(opening: Opening) -> Instant {
     opening.heard_at + HINTS_ARRIVE_WITHIN
 }
-
-/// Returns true when `name` needs sanitation before it is stored or correlated.
-///
-/// DNS names are not supposed to contain control characters or exceed the wire
-/// limit, but the name reaches this crate from parsed packets and kernel events,
-/// so both conditions are re-checked here.
-pub(super) fn needs_dns_sanitization(name: &str) -> bool {
-    name.chars().count() > sanitize::MAX_DOMAIN_CHARS || sanitize::has_control_chars(name)
-}

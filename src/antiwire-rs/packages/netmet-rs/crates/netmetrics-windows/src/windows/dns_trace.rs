@@ -189,14 +189,8 @@ fn decode_dns_events(
         ttl_ms,
         at,
     };
-    if let Some(resolution) = recovery.observe(&observation) {
-        sink.emit(BackendEvent::DnsResolved {
-            pid: resolution.pid,
-            query: resolution.query,
-            answers: resolution.answers,
-            ttl_ms: resolution.ttl_ms,
-            at: resolution.observed_at,
-        });
+    if let Some(answer) = recovery.observe(&observation) {
+        sink.emit(BackendEvent::DnsResolved(answer));
     }
     Ok(())
 }

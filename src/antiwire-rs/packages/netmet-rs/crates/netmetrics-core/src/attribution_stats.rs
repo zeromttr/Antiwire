@@ -26,8 +26,8 @@ pub struct AttributionStats {
     /// Flows that closed with no owner because their process was outside the collector's
     /// PID namespace (Linux only).
     pub flows_unknown_outside_namespace: u64,
-    /// DNS questions and answers whose sender was a system resolver asking for others
-    /// (Linux only). Not flows: a resolver's own flows are its own.
+    /// DNS answers to a question a system resolver sent for others (Linux only). Not flows: a
+    /// resolver's own flows are its own.
     pub dns_via_system_resolver: u64,
     /// Times a flow owned by a process known only in part learned its program's path.
     pub partial_filled: u64,
@@ -51,21 +51,21 @@ pub struct AttributionStats {
     pub clock_drops: u64,
     /// Scans of every process's open files for the owner of a DNS socket (Linux only).
     pub procfs_fd_scans: u64,
-    /// New flows and DNS events held for their owner that were released once it settled
+    /// New flows and DNS answers held for their owner that were released once it settled
     /// (Windows only).
     pub holds_settled: u64,
-    /// Held flows and DNS events released when the hold's limit ran out (Windows only).
+    /// Held flows and DNS answers released when the hold's limit ran out (Windows only).
     pub holds_expired: u64,
     /// Held flows released early because the hold held as many flows as it can, and the
-    /// DNS events that may name them, released before them (Windows only).
+    /// DNS answers that may name them, released before them (Windows only).
     pub holds_flows_full: u64,
-    /// Held DNS events released early because the hold held as many DNS events as it can
+    /// Held DNS answers released early because the hold held as many as it can
     /// (Windows only).
     pub holds_dns_full: u64,
     /// Held flows released early because they ended another way: a new flow on their
     /// addresses, or the flow table dropping them (Windows only).
     pub holds_ended: u64,
-    /// Held flows and DNS events released because the backend stopped (Windows only).
+    /// Held flows and DNS answers released because the backend stopped (Windows only).
     pub holds_stopped: u64,
     /// Flows released when the hold's limit ran out and renamed later, when their
     /// process's start arrived (Windows only).
@@ -163,7 +163,7 @@ pub struct AttributionStats {
     /// Byte counts are not among them; every event lost is in
     /// [`crate::DegradeReason::BufferOverflow`].
     pub lifecycle_events_lost: u64,
-    /// The longest a flow or DNS event was held before its owner settled or the limit ran
+    /// The longest a flow or DNS answer was held before its owner settled or the limit ran
     /// out, in milliseconds (Windows only). A maximum, not a count.
     pub max_hold_ms: u64,
 }
@@ -373,10 +373,12 @@ impl AttributionCounters {
             Owner::Process(_) => &self.flows_process,
             Owner::Partial { .. } => &self.flows_partial,
             Owner::Kernel => &self.flows_kernel,
-            // No flow is named for a system resolver's asker.
-            Owner::Unknown(UnknownCause::NoSource | UnknownCause::ViaSystemResolver) => {
-                &self.flows_unknown_no_source
-            }
+            // The last two are said of DNS questions, never of a flow.
+            Owner::Unknown(
+                UnknownCause::NoSource
+                | UnknownCause::ViaSystemResolver
+                | UnknownCause::SeveralAsked,
+            ) => &self.flows_unknown_no_source,
             Owner::Unknown(UnknownCause::SharedPort) => &self.flows_unknown_shared_port,
             Owner::Unknown(UnknownCause::FallbackMode) => &self.flows_unknown_fallback_mode,
             Owner::Unknown(UnknownCause::OutsideNamespace) => &self.flows_unknown_outside_namespace,
@@ -483,6 +485,7 @@ mod tests {
             Owner::Kernel,
             Owner::Unknown(UnknownCause::NoSource),
             Owner::Unknown(UnknownCause::ViaSystemResolver),
+            Owner::Unknown(UnknownCause::SeveralAsked),
             Owner::Unknown(UnknownCause::SharedPort),
             Owner::Unknown(UnknownCause::FallbackMode),
             Owner::Unknown(UnknownCause::OutsideNamespace),
@@ -496,7 +499,7 @@ mod tests {
             flows_process: 2,
             flows_partial: 1,
             flows_kernel: 1,
-            flows_unknown_no_source: 2,
+            flows_unknown_no_source: 3,
             flows_unknown_shared_port: 1,
             flows_unknown_fallback_mode: 1,
             flows_unknown_outside_namespace: 1,

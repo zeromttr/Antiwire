@@ -1,10 +1,9 @@
 //! Records blocked DNS queries: their history rows, SIEM events and notifications.
 //!
-//! Attribution prefers the ETW DNS-Client caller. When that evidence is
-//! exhausted, the query's socket owner becomes the record's identity — the
-//! requesting application for direct DNS and the system resolver (e.g.
-//! Dnscache) for mediated queries — so a block is labelled unattributed only
-//! when the platform offered no owner at all.
+//! netmet says who asked ([`Owners::asker`](netmetrics::Owners::asker)): the program when a
+//! query it heard of tells, and otherwise the process that sent the question, the program
+//! itself for direct DNS and the system resolver (e.g. Dnscache) for the rest. So a block is
+//! labelled unattributed only when the platform offered no owner at all.
 //!
 //! One lookup reaches the resolver as several queries, so history gets one row
 //! for a process's blocks of a name inside [`DNS_BLOCK_COLLAPSE_WINDOW`], not one
@@ -30,13 +29,11 @@ use parking_lot::Mutex;
 use tracing::warn;
 
 use crate::app_resolver::AppIdResolver;
-use crate::correlator::DnsQueryCorrelator;
 use crate::history::HistoryWriter;
 use crate::sanitize;
 use crate::sightings::DomainSightings;
 use crate::worker_join::join_stopped;
 
-mod attribution;
 mod worker;
 
 /// Blocks that wait for the worker, and as many again for late evidence of who asked.
@@ -80,45 +77,41 @@ struct DnsBlockWorker {
     alerts: AlertPublisher,
     siem: SiemExporter,
     settings: Arc<RuntimeSettings>,
-    correlator: Arc<DnsQueryCorrelator>,
     reconciliation_delay: Duration,
     pending_reconciliations: Arc<AtomicU64>,
     /// Canonical path of the running daemon, so its own blocks are identified by
     /// where it is installed rather than by a file name any process can adopt.
     daemon_path: Option<PathBuf>,
     /// Blocks recorded before their reconciliation delay ran out because too
-    /// many were waiting, so late ETW evidence could not attribute them.
+    /// many were waiting, so a query heard of late could not tell who asked.
     early_reconciliations: AtomicU64,
 }
 
 impl DnsBlockRecorder {
     #[must_use]
-    pub fn with_correlator(
+    pub fn new(
         app_resolver: Arc<AppIdResolver>,
         store: Arc<Store>,
         history: HistoryWriter,
         alerts: AlertPublisher,
         siem: SiemExporter,
-        correlator: Arc<DnsQueryCorrelator>,
     ) -> Arc<Self> {
-        Self::with_correlator_and_delay(
+        Self::with_delay(
             app_resolver,
             store,
             history,
             alerts,
             siem,
-            correlator,
             DNS_BLOCK_RECONCILIATION_DELAY,
         )
     }
 
-    fn with_correlator_and_delay(
+    fn with_delay(
         app_resolver: Arc<AppIdResolver>,
         store: Arc<Store>,
         history: HistoryWriter,
         alerts: AlertPublisher,
         siem: SiemExporter,
-        correlator: Arc<DnsQueryCorrelator>,
         reconciliation_delay: Duration,
     ) -> Arc<Self> {
         let settings = Arc::new(RuntimeSettings {
@@ -134,7 +127,6 @@ impl DnsBlockRecorder {
             alerts,
             siem,
             settings: Arc::clone(&settings),
-            correlator,
             reconciliation_delay,
             pending_reconciliations: Arc::clone(&pending_reconciliations),
             daemon_path: daemon_executable_path(),
@@ -162,7 +154,7 @@ impl DnsBlockRecorder {
         })
     }
 
-    /// Number of block events currently waiting for late correlation evidence.
+    /// Number of blocks that wait for late evidence of who asked.
     #[cfg(test)]
     #[must_use]
     pub fn pending_reconciliation_count(&self) -> u64 {

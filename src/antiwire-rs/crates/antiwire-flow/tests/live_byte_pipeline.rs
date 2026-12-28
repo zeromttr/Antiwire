@@ -7,9 +7,7 @@
 #[path = "../src/test_support/fixtures.rs"]
 mod test_support;
 use antiwire_events::TrafficStreamingHub;
-use antiwire_flow::{
-    AppIdResolver, DnsQueryCorrelator, FlowProcessor, FlowTracker, HistoryWriter, NetmetBridge,
-};
+use antiwire_flow::{AppIdResolver, FlowProcessor, FlowTracker, HistoryWriter, NetmetBridge};
 use antiwire_store::{ConnectionLog, ConnectionLogQuery};
 use antiwire_tuning::{FLOW_EVENT_QUEUE_CAPACITY, MAX_LOG_PAGE_SIZE};
 use std::sync::{Arc, Mutex};
@@ -63,9 +61,6 @@ fn live_traffic_reaches_the_store_with_byte_deltas() {
                     "bytes"
                 }
                 netmetrics_core::FlowEvent::DnsResolvedWithMetadata { .. } => "dns",
-                netmetrics_core::FlowEvent::DnsQuery(..) => {
-                    unreachable!("the bridge gives these to the processor")
-                }
                 netmetrics_core::FlowEvent::Degraded { .. } => "degraded",
                 netmetrics_core::FlowEvent::Restored { .. } => "restored",
                 netmetrics_core::FlowEvent::Finishing(_) => "finishing",

@@ -1,5 +1,5 @@
 //! Store and processor setup shared with the live pipeline integration test.
-use crate::{AppIdResolver, DnsQueryCorrelator, FlowProcessor, HistoryWriter};
+use crate::{AppIdResolver, FlowProcessor, HistoryWriter};
 use antiwire_events::{AlertPublisher, CollectorHealth, NotificationHub, TrafficStreamingHub};
 use antiwire_platform::{SiemConfig, SiemExporter};
 use antiwire_policy::RuleEngine;
@@ -44,7 +44,7 @@ pub fn build_processor(
         SiemExporter::new(SiemConfig::default()),
     ));
     let history = history_writer(&store, &resolver);
-    let processor = FlowProcessor::with_correlator(
+    let processor = FlowProcessor::new(
         resolver,
         None,
         rule_engine,
@@ -53,7 +53,6 @@ pub fn build_processor(
         traffic_hub,
         alerts.clone(),
         siem,
-        Arc::new(DnsQueryCorrelator::default()),
     );
     (processor, alerts, history)
 }

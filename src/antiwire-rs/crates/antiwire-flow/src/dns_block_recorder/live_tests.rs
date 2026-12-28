@@ -14,10 +14,8 @@ use netmetrics::Ownership;
 use netmetrics_core::Timestamp;
 
 use super::DnsBlockRecorder;
-use super::attribution::attributed_requesting_pid;
 use crate::NetmetBridge;
-use crate::correlator::DnsQueryCorrelator;
-use crate::test_support::{history_writer, processor_with_correlator, saved_fixture};
+use crate::test_support::{history_writer, processor, saved_fixture};
 
 const LOOKUPS: usize = 8;
 
@@ -51,19 +49,13 @@ fn dns_client_pid() -> u32 {
 #[ignore = "requires Administrator; starts a collector with its own ETW sessions"]
 fn a_blocked_lookup_names_who_asked_while_the_tracker_is_stalled() {
     let fixture = saved_fixture();
-    let correlator = Arc::new(DnsQueryCorrelator::default());
-    let processor = processor_with_correlator(
-        &fixture,
-        TrafficStreamingHub::new(),
-        Arc::clone(&correlator),
-    );
-    let recorder = DnsBlockRecorder::with_correlator(
+    let processor = processor(&fixture, TrafficStreamingHub::new());
+    let recorder = DnsBlockRecorder::new(
         Arc::clone(&fixture.resolver),
         Arc::clone(&fixture.store),
         history_writer(&fixture.store, &fixture.resolver),
         fixture.publisher.clone(),
         fixture.siem.clone(),
-        Arc::clone(&correlator),
     );
     let mut bridge = NetmetBridge::new();
     let _unread = bridge
@@ -87,9 +79,13 @@ fn a_blocked_lookup_names_who_asked_while_the_tracker_is_stalled() {
         let blocked_at = Timestamp::now();
         let blocked = blocked_at.at;
         recorder.record_blocked_query(&name, Ownership::Resolved(dns_client), &[], blocked_at);
-        while attributed_requesting_pid(correlator.correlate(&name, 0, blocked))
-            != Some(asking.id())
-        {
+        let asker = || {
+            let owners = fixture.resolver.processes().owners();
+            owners
+                .asker(&name, Ownership::NotFound, blocked, false)
+                .owner
+        };
+        while asker().pid() != Some(asking.id()) {
             assert!(
                 blocked.elapsed() < DNS_BLOCK_RECONCILIATION_DELAY,
                 "nothing named who asked for {name}; earlier waits: {waits:?}"

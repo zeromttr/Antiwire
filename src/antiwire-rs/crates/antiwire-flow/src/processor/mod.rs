@@ -17,7 +17,6 @@ use parking_lot::{Mutex, RwLock};
 use time::OffsetDateTime;
 
 use crate::app_resolver::{AppIdResolver, ResolvedApplication};
-use crate::correlator::DnsQueryCorrelator;
 use crate::domain_stats::{DomainLookupSnapshot, DomainLookupStats, HintSource};
 use crate::history::HistoryWriter;
 use crate::sanitize;
@@ -33,7 +32,6 @@ mod newly_named;
 mod system_attribution;
 
 use closed_names::ClosedNames;
-use domain_names::needs_dns_sanitization;
 use hint_scopes::HintScopes;
 pub(crate) use hint_scopes::Opening;
 pub(crate) use newly_named::NewlyNamed;
@@ -117,7 +115,6 @@ pub struct FlowProcessor {
     traffic_hub: TrafficStreamingHub,
     alerts: AlertPublisher,
     siem: SiemExporter,
-    correlator: Arc<DnsQueryCorrelator>,
     dns_hints: RwLock<HintScopes>,
     sightings: DomainSightings,
     /// Inferred-to-confirmed domain upgrades performed by enrichment.
@@ -146,7 +143,7 @@ impl FlowProcessor {
         clippy::too_many_arguments,
         reason = "each argument is a distinct collaborator of the processor"
     )]
-    pub fn with_correlator(
+    pub fn new(
         app_resolver: Arc<AppIdResolver>,
         geo: Option<Arc<ArcSwap<GeoIpLookup>>>,
         rule_engine: Arc<RwLock<RuleEngine>>,
@@ -155,7 +152,6 @@ impl FlowProcessor {
         traffic_hub: TrafficStreamingHub,
         alerts: AlertPublisher,
         siem: SiemExporter,
-        correlator: Arc<DnsQueryCorrelator>,
     ) -> Self {
         Self {
             app_resolver,
@@ -167,7 +163,6 @@ impl FlowProcessor {
             traffic_hub,
             alerts,
             siem,
-            correlator,
             dns_hints: RwLock::new(HintScopes::new()),
             domain_upgrades: AtomicU64::new(0),
             domain_stats: DomainLookupStats::default(),
@@ -200,8 +195,8 @@ impl FlowProcessor {
         self.domain_stats.snapshot()
     }
 
-    /// Takes in an event that is only evidence for naming others, and says
-    /// whether it did: a DNS query's caller, or a DNS answer.
+    /// Takes in an event that is only evidence for naming others, a DNS answer,
+    /// and says whether it did.
     ///
     /// Called on the collector thread, ahead of the events still queued for
     /// [`Self::handle_event`]. It takes locks held for one lookup or insert,
@@ -210,25 +205,18 @@ impl FlowProcessor {
     /// service host runs, which the tracker then does.
     pub(crate) fn take_evidence(&self, event: &FlowEvent) -> bool {
         match event {
-            FlowEvent::DnsQuery(query) => {
-                if needs_dns_sanitization(&query.name) {
-                    let mut sanitized = query.clone();
-                    sanitized.name = sanitize::trimmed(&query.name, sanitize::MAX_DOMAIN_CHARS);
-                    self.correlator.record_query(&sanitized);
-                } else {
-                    self.correlator.record_query(query);
-                }
-            }
             #[cfg(windows)]
             FlowEvent::DnsResolvedWithMetadata { attribution, .. }
                 if self.app_resolver.processes().must_ask(attribution) =>
             {
-                return false;
+                false
             }
-            FlowEvent::DnsResolvedWithMetadata { .. } => self.handle_event(event),
-            _ => return false,
+            FlowEvent::DnsResolvedWithMetadata { .. } => {
+                self.handle_event(event);
+                true
+            }
+            _ => false,
         }
-        true
     }
 
     /// Handles an event [`Self::take_evidence`] left, in the order the

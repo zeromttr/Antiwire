@@ -8,8 +8,6 @@ mod hosted;
 #[cfg(windows)]
 mod windows;
 
-use std::time::Instant;
-
 use antiwire_policy::AppIdentity;
 use netmetrics::Owners;
 use netmetrics_core::Owner;
@@ -24,10 +22,8 @@ pub(crate) use path::is_system_host_binary;
 
 /// The applications that own what netmet reports.
 ///
-/// netmet names the owner of every flow and DNS event, and [`Self::identity_of`] turns
-/// that owner into a path and a name. Evidence that carries only a PID, a DNS answer the
-/// stub served or a blocked query, is named by [`Self::identity_at`], for which netmet is
-/// asked who had the PID.
+/// netmet says who owns what, in its events or when [`Self::owners`] is asked, and
+/// [`Self::identity_of`] turns that owner into a path and a name.
 ///
 /// Each value is independent, so a test can own one without serialising against every
 /// other test.
@@ -104,15 +100,6 @@ impl ProcessIdentities {
         identity
     }
 
-    /// The application that had `pid` at `at`, unidentified when netmet had reported no
-    /// process to have it then.
-    ///
-    /// This is for evidence that names only a PID and arrives after the fact: by then the
-    /// process may have exited, and another may have the PID.
-    pub(crate) fn identity_at(&self, pid: u32, at: Instant) -> AppIdentity {
-        self.identity_of(&self.owners.at(pid, at))
-    }
-
     /// Whether [`Self::identity_of`] would ask Windows what `owner` hosts, which can take
     /// as long as Windows likes. It asks only about a service host or the like, and only
     /// when it does not remember the answer.
@@ -155,6 +142,8 @@ fn named(executable: &str, name: &str) -> AppIdentity {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use netmetrics_core::UnknownCause;
     use netmetrics_core::test_support::moment;
 
@@ -217,7 +206,7 @@ mod tests {
         let nobody = identities.identity_of(&Owner::Unknown(UnknownCause::NoSource));
         assert_eq!(nobody, AppIdentity::no_owner());
         let kernel = identities.identity_of(&Owner::Kernel);
-        let pid_four = identities.identity_at(4, Instant::now());
+        let pid_four = identities.identity_of(&identities.owners().at(4, Instant::now()));
         if cfg!(windows) {
             assert_eq!(kernel, AppIdentity::system());
             assert_eq!(pid_four, AppIdentity::system());
@@ -246,7 +235,7 @@ mod tests {
         };
         report(10_000, 20_000);
 
-        let at = |pid, ms| identities.identity_at(pid, moment(ms).at);
+        let at = |pid, ms| identities.identity_of(&identities.owners().at(pid, moment(ms).at));
         assert_eq!(at(pid, 15_000), AppIdentity::program(CURL_PATH, CURL_NAME));
         assert_eq!(at(pid, 25_000), AppIdentity::unidentified());
         assert_eq!(at(0, 15_000), AppIdentity::no_owner());

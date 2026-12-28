@@ -1,20 +1,50 @@
-//! Which process had each PID, as a collector learned it, for its consumer to ask.
+//! Which process had each PID and which asked each DNS question, as a collector learned it,
+//! for its consumer to ask.
 
-use netmetrics_core::{Owner, ProcessIdentity, ProcessInfo, ProcessTable, Timestamp};
+use crate::collector::system_resolver::asks_for_others;
+use netmetrics_core::{
+    DnsQueries, DnsQueryObservation, Owner, Ownership, ProcessIdentity, ProcessInfo, ProcessTable,
+    Timestamp,
+};
 use netmetrics_sys::{MAX_FLOWS, counting_sleep};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 /// The processes a collector has heard of: those that run, and those that stopped within
-/// the last quarter of an hour.
+/// the last quarter of an hour. And the DNS queries it heard of within the last seconds.
 ///
 /// The collector's events name their owners themselves. This names the owner of anything
-/// else known by a PID and a time, such as a query a DNS server was sent. It is the record
-/// the collector names flows from, so the two cannot disagree. Clones share one record. Make
-/// one, give it to the collector ([`CollectorBuilder::owners`](crate::CollectorBuilder::owners)),
-/// and ask it from any thread.
+/// else known by a PID and a time, such as a request a server was sent, and the process that
+/// asked a DNS question. It is the record the collector names flows from, so the two cannot
+/// disagree. Clones share one record. Make one, give it to the collector
+/// ([`CollectorBuilder::owners`](crate::CollectorBuilder::owners)), and ask it from any
+/// thread.
 #[derive(Clone, Debug)]
-pub struct Owners(Arc<RwLock<ProcessTable>>);
+pub struct Owners(Arc<Record>);
+
+/// What the clones of one [`Owners`] share.
+#[derive(Debug)]
+struct Record {
+    processes: RwLock<ProcessTable>,
+    queries: Mutex<DnsQueries>,
+}
+
+/// Whom a DNS question is put down to ([`Owners::asker`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Asker {
+    /// The process that asked the question. The one that sent it, when no query the
+    /// collector heard of tells who did. When no process is known to have sent it either,
+    /// why: [`SeveralAsked`](netmetrics_core::UnknownCause::SeveralAsked),
+    /// [`SharedPort`](netmetrics_core::UnknownCause::SharedPort), or
+    /// [`NoSource`](netmetrics_core::UnknownCause::NoSource) when nothing at all is known.
+    pub owner: Owner,
+    /// The resolver that sent the question for the owner, when it was another process.
+    pub via: Option<Owner>,
+    /// Whether a query names the owner. Otherwise one heard of later still can: the Windows
+    /// source reports queries up to a second late, or sooner after
+    /// [`request_dns_event_flush`](crate::request_dns_event_flush).
+    pub by_query: bool,
+}
 
 impl Default for Owners {
     fn default() -> Self {
@@ -26,7 +56,10 @@ impl Owners {
     /// A record that knows of no process, until a collector it is given to runs.
     #[must_use]
     pub fn new() -> Self {
-        Self(Arc::new(RwLock::new(Self::empty())))
+        Self(Arc::new(Record {
+            processes: RwLock::new(Self::empty()),
+            queries: Mutex::default(),
+        }))
     }
 
     fn empty() -> ProcessTable {
@@ -39,6 +72,33 @@ impl Owners {
     #[must_use]
     pub fn at(&self, pid: u32, at: Instant) -> Owner {
         self.processes().owner_at(pid, at)
+    }
+
+    /// Which process asked the DNS question for `name` that a server was sent at `at`, from
+    /// the socket [`ClientSocket`](crate::ClientSocket) found `sender` to have.
+    ///
+    /// Most programs leave their questions to a system resolver, whose socket is the one the
+    /// server sees. The queries the collector heard of around then tell which program asked.
+    /// Say that a sender asks `for_itself` when it is known to be no resolver: a question of
+    /// its own is then not put down to another process that asked for the same name.
+    ///
+    /// Processes are named as of `at`, as [`at`](Self::at) names them.
+    #[must_use]
+    pub fn asker(&self, name: &str, sender: Ownership, at: Instant, for_itself: bool) -> Asker {
+        let processes = self.processes();
+        let relays = |pid, at| asks_for_others(&processes.owner_at(pid, at));
+        let told = self
+            .0
+            .queries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .asker(name, sender, at, for_itself, relays);
+        let named = |pid| processes.owner_at(pid, at);
+        Asker {
+            owner: told.asker.map_or_else(Owner::Unknown, named),
+            via: told.via.map(named),
+            by_query: told.by_query,
+        }
     }
 
     /// When the process `owner` names started, or `None` when that is not known. `seen` is a
@@ -56,7 +116,10 @@ impl Owners {
 
     /// The processes, to look several things up in. While it is held none is recorded.
     pub(crate) fn processes(&self) -> RwLockReadGuard<'_, ProcessTable> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner)
+        self.0
+            .processes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether `start_key` settles which process of `pid` is meant
@@ -75,6 +138,15 @@ impl Owners {
         self.record().stopped_with_identity(pid, stopped, identity);
     }
 
+    /// Records a DNS query reported.
+    pub(crate) fn queried(&self, query: DnsQueryObservation) {
+        self.0
+            .queries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(query);
+    }
+
     /// Drops the processes that stopped too long before `now` to be asked for.
     pub(crate) fn sweep(&self, now: Instant) {
         self.record().sweep(now);
@@ -86,11 +158,15 @@ impl Owners {
     }
 
     fn record(&self) -> RwLockWriteGuard<'_, ProcessTable> {
-        self.0.write().unwrap_or_else(PoisonError::into_inner)
+        self.0
+            .processes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// What a collector does when it hears of a process, for the tests of a consumer.
+/// What a collector does when it hears of a process or a DNS query, for the tests of a
+/// consumer.
 #[cfg(feature = "test-support")]
 impl Owners {
     /// Records `process`, reported at `seen`, a moment it ran at.
@@ -102,13 +178,27 @@ impl Owners {
     pub fn report_stop(&self, pid: u32, stopped: Timestamp) {
         self.stopped(pid, stopped, None);
     }
+
+    /// Records that `pid` asked for `name` at `at`, through the resolver `via` names if any.
+    pub fn report_query(&self, name: &str, pid: u32, via: Option<u32>, at: Instant) {
+        self.queried(DnsQueryObservation {
+            name: name.to_owned(),
+            caller: netmetrics_core::DnsCallerIdentity {
+                logging_pid: None,
+                requesting_pid: Some(pid),
+                resolver_pid: via,
+            },
+            correlation: netmetrics_core::DnsCorrelationId::default(),
+            at,
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use netmetrics_core::UnknownCause;
     use netmetrics_core::test_support::{at, moment};
+    use netmetrics_core::{DnsCallerIdentity, DnsCorrelationId, UnknownCause};
 
     fn process(pid: u32, executable: &str, start_ts: u64) -> ProcessInfo {
         ProcessInfo {
@@ -183,6 +273,71 @@ mod tests {
         ] {
             assert_eq!(owners.start_of(&unknown, seen), None, "{unknown:?}");
         }
+    }
+
+    /// What a source reports when `pid` asks for `example.test`, through `resolver` if any.
+    fn query(pid: u32, resolver: Option<u32>) -> DnsQueryObservation {
+        DnsQueryObservation {
+            name: "example.test".to_owned(),
+            caller: DnsCallerIdentity {
+                logging_pid: None,
+                requesting_pid: Some(pid),
+                resolver_pid: resolver,
+            },
+            correlation: DnsCorrelationId::default(),
+            at: at(15_000),
+        }
+    }
+
+    /// A question is its asker's, and its sender's while no query tells who asked. Both are
+    /// named as the processes that had the PIDs then.
+    #[test]
+    fn a_question_is_named_for_the_process_that_asked_it() {
+        let owners = Owners::new();
+        let app = process(42, "/usr/bin/curl", 10_000);
+        let resolver = process(53, "/usr/lib/systemd/systemd-resolved", 10_000);
+        for running in [&app, &resolver] {
+            owners.started(running.clone(), moment(10_000));
+        }
+        let asked = || owners.asker("Example.test.", Ownership::Resolved(53), at(15_000), false);
+        let sent = Asker {
+            owner: resolver.clone().into(),
+            via: None,
+            by_query: false,
+        };
+        assert_eq!(asked(), sent);
+        owners.queried(query(42, Some(53)));
+        let through = Asker {
+            owner: app.into(),
+            via: Some(resolver.into()),
+            by_query: true,
+        };
+        assert_eq!(asked(), through);
+        // A source that starts over reports the processes again, and not the queries.
+        owners.clear();
+        assert_eq!(asked().owner, unheard_of(42));
+    }
+
+    /// A Linux system resolver asks only for others, so a query of its own names no asker.
+    /// Elsewhere a sender is taken to have asked.
+    #[test]
+    fn a_system_resolver_s_own_query_names_no_asker_on_linux() {
+        let owners = Owners::new();
+        let resolver = process(53, "/usr/lib/systemd/systemd-resolved", 10_000);
+        owners.started(resolver.clone(), moment(10_000));
+        owners.queried(query(53, None));
+        let asked = owners.asker("example.test", Ownership::NotFound, at(15_000), false);
+        let resolver = Owner::from(resolver);
+        let expected = if cfg!(target_os = "linux") {
+            (
+                Owner::Unknown(UnknownCause::NoSource),
+                Some(resolver),
+                false,
+            )
+        } else {
+            (resolver, None, true)
+        };
+        assert_eq!((asked.owner, asked.via, asked.by_query), expected);
     }
 
     /// Clones are one record, and two records are two.

@@ -5,7 +5,9 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use netmetrics::{Collector, DegradeReason, FlowEvent, FlowKey, Owner, Owners, Protocol};
+use netmetrics::{
+    Collector, DegradeReason, FlowEvent, FlowKey, Owner, Owners, Ownership, Protocol,
+};
 use netmetrics_core::endpoint_owner::endpoint_owners_available;
 use netmetrics_core::test_support::{dns_message, dns_over_tcp, names_owner};
 use std::io::{Read, Write};
@@ -459,41 +461,31 @@ fn elevated_a_process_that_exits_at_once_is_reported_and_stopped() {
     session.assert_available("process-exit");
 }
 
-/// Waits for the refusal of this process's lookup of `name` to be matched to its query,
-/// and checks that it resolved the name to nothing.
-///
-/// The lookup is reported when it is sent and again when it is answered, both times with
-/// one `query_blob`. A query seen again is not reported again, so the second event is the
-/// refusal, and it names the process that asked.
-fn refused_lookup_was_matched(session: &Session, name: &str) -> bool {
-    let pid = Some(std::process::id());
-    let matched = session.wait_for(|events| {
-        let mut lookups = events.iter().filter_map(|event| match event {
-            FlowEvent::DnsQuery(query) if query.name == name => Some(query),
-            _ => None,
-        });
-        let sent = lookups.next()?.correlation.query_blob?;
-        lookups
-            .any(|answered| {
-                answered.correlation.query_blob == Some(sent)
-                    && answered.caller.requesting_pid == pid
-            })
-            .then_some(())
-    });
+/// Waits for this process's lookup of `name` to be put down to it, and checks that it
+/// resolved the name to nothing.
+fn refused_lookup_was_put_down_to_its_asker(session: &Session, name: &str) -> bool {
+    let asked_at = Instant::now();
+    let put_down = || {
+        let asked = session
+            .owners
+            .asker(name, Ownership::NotFound, asked_at, false);
+        asked.by_query && asked.owner.pid() == Some(std::process::id())
+    };
+    common::wait_until(WAIT, put_down);
     let resolved = session.events.lock().expect("events").iter().any(|event| {
         matches!(
             event,
             FlowEvent::DnsResolvedWithMetadata { query, .. } if query == name
         )
     });
-    matched.is_some() && !resolved
+    put_down() && !resolved
 }
 
-/// A lookup the resolver refuses is reported when it is sent and again when it is refused,
-/// with the process that asked, and resolves to nothing, over UDP and over TCP.
+/// A lookup the resolver refuses is put down to the process that asked, and resolves to
+/// nothing, over UDP and over TCP.
 #[test]
 #[ignore = "requires root with working eBPF on Linux or NETMETRICS_PKTAP_INTERFACE on macOS; binds 127.0.0.1:53"]
-fn elevated_a_refused_lookup_is_reported_with_who_asked() {
+fn elevated_a_refused_lookup_is_put_down_to_who_asked() {
     const NXDOMAIN: u8 = 3;
     let session = Session::start(true);
     session.assert_available("dns");
@@ -515,8 +507,8 @@ fn elevated_a_refused_lookup_is_reported_with_who_asked() {
         .expect("send refusal");
     client.recv_from(&mut [0; 512]).expect("the refusal");
     assert!(
-        refused_lookup_was_matched(&session, over_udp),
-        "the refused UDP lookup was not matched to this process's query, or resolved: {:#?}",
+        refused_lookup_was_put_down_to_its_asker(&session, over_udp),
+        "the refused UDP lookup was not put down to this process, or resolved: {:#?}",
         session.account()
     );
 
@@ -540,8 +532,8 @@ fn elevated_a_refused_lookup_is_reported_with_who_asked() {
         .read_exact(&mut vec![0; refusal.len()])
         .expect("the refusal");
     assert!(
-        refused_lookup_was_matched(&session, over_tcp),
-        "the refused TCP lookup was not matched to this process's query, or resolved: {:#?}",
+        refused_lookup_was_put_down_to_its_asker(&session, over_tcp),
+        "the refused TCP lookup was not put down to this process, or resolved: {:#?}",
         session.account()
     );
 }

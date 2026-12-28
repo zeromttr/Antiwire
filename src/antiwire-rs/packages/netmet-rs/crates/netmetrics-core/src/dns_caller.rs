@@ -63,19 +63,19 @@ pub struct DnsCallerObservation {
     pub at: Instant,
 }
 
-/// A resolution the DNS path should publish.
+/// The addresses a name resolved to, as a native source reports them.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DnsCallerResolution {
-    /// Requesting process, or zero for a shared mapping.
+pub struct DnsAnswer {
+    /// The process that asked, or zero for an answer that is no one's in particular.
     pub pid: u32,
-    /// Normalized query name.
+    /// The name asked for.
     pub query: String,
-    /// Answer addresses.
+    /// The addresses it resolved to.
     pub answers: Vec<IpAddr>,
-    /// Answer lifetime in milliseconds; zero asks for the configured default.
+    /// How long the answer lasts, in milliseconds. Zero asks for the configured default.
     pub ttl_ms: u64,
     /// When the answer was given.
-    pub observed_at: Instant,
+    pub at: Instant,
 }
 
 /// Bounded request/completion transaction cache.
@@ -110,14 +110,28 @@ impl TxnRecord {
     }
 }
 
+/// The process an event names as the one that asked.
 #[derive(Clone, Copy, Debug)]
-struct CallerEvidence {
-    pid: u32,
-    strength: CallerStrength,
+pub(crate) struct CallerEvidence {
+    pub(crate) pid: u32,
+    pub(crate) strength: CallerStrength,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum CallerStrength {
+impl CallerEvidence {
+    /// The process `caller` names as the one that asked, if it names any.
+    pub(crate) fn of(caller: &DnsCallerIdentity) -> Option<Self> {
+        let pid = caller.requesting_pid.filter(|pid| *pid > 0)?;
+        let strength = if caller.logging_pid == Some(pid) {
+            CallerStrength::Weak
+        } else {
+            CallerStrength::Strong
+        };
+        Some(Self { pid, strength })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum CallerStrength {
     /// The schema only exposes a header PID that merely repeats the logger.
     Weak,
     /// An explicit `ClientPID` (or a caller distinct from the logger).
@@ -180,7 +194,7 @@ impl DnsCallerRecovery {
     ///
     /// An immediate shared resolution may come before a later process-scoped upgrade
     /// for the same answers.
-    pub fn observe(&mut self, observation: &DnsCallerObservation) -> Option<DnsCallerResolution> {
+    pub fn observe(&mut self, observation: &DnsCallerObservation) -> Option<DnsAnswer> {
         // Drops transactions whose retention window has passed.
         self.records
             .retain(|record| record.expires_at > observation.at);
@@ -188,18 +202,7 @@ impl DnsCallerRecovery {
         if name.is_empty() {
             return None;
         }
-        let caller = observation
-            .caller
-            .requesting_pid
-            .filter(|pid| *pid > 0)
-            .map(|pid| CallerEvidence {
-                pid,
-                strength: if observation.caller.logging_pid == Some(pid) {
-                    CallerStrength::Weak
-                } else {
-                    CallerStrength::Strong
-                },
-            });
+        let caller = CallerEvidence::of(&observation.caller);
         match observation.kind {
             DnsEventKind::Request => self.observe_request(observation, &name, caller),
             DnsEventKind::Completion => self.observe_completion(observation, &name, caller),
@@ -211,7 +214,7 @@ impl DnsCallerRecovery {
         observation: &DnsCallerObservation,
         name: &str,
         caller: Option<CallerEvidence>,
-    ) -> Option<DnsCallerResolution> {
+    ) -> Option<DnsAnswer> {
         let activity = observation.correlation.activity_id;
         let blob = observation.correlation.query_blob;
         if activity.is_none() && blob.is_none() {
@@ -258,7 +261,7 @@ impl DnsCallerRecovery {
         observation: &DnsCallerObservation,
         name: &str,
         caller: Option<CallerEvidence>,
-    ) -> Option<DnsCallerResolution> {
+    ) -> Option<DnsAnswer> {
         if observation.status != 0 || observation.answers.is_empty() {
             return None;
         }
@@ -277,12 +280,12 @@ impl DnsCallerRecovery {
             self.find_match(activity, blob, name, observation.query_type, observation.at)
         };
         match found {
-            Match::Ambiguous => Some(DnsCallerResolution {
+            Match::Ambiguous => Some(DnsAnswer {
                 pid: caller.map_or(0, |evidence| evidence.pid),
                 query: name.to_owned(),
                 answers: observation.answers.clone(),
                 ttl_ms: observation.ttl_ms.unwrap_or(0),
-                observed_at: observation.at,
+                at: observation.at,
             }),
             Match::None => {
                 self.push_record(TxnRecord {
@@ -316,7 +319,7 @@ impl DnsCallerRecovery {
         }
     }
 
-    fn emit_resolution(&mut self, index: usize) -> Option<DnsCallerResolution> {
+    fn emit_resolution(&mut self, index: usize) -> Option<DnsAnswer> {
         let answer_pid = resolved_pid(&self.records[index]);
         let record = &mut self.records[index];
         let completion = record.completion.as_mut()?;
@@ -333,12 +336,12 @@ impl DnsCallerRecovery {
             }
             completion.emitted_process = Some(answer_pid);
         }
-        Some(DnsCallerResolution {
+        Some(DnsAnswer {
             pid: answer_pid,
             query: record.name.clone(),
             answers: completion.answers.clone(),
             ttl_ms: completion.ttl_ms.unwrap_or(0),
-            observed_at: completion.at,
+            at: completion.at,
         })
     }
 
@@ -557,7 +560,7 @@ mod tests {
         let second = second.expect("upgrade");
         assert_eq!(second.pid, 4242);
         assert_eq!(
-            second.observed_at,
+            second.at,
             at(100),
             "the upgrade keeps the original answer timestamp"
         );

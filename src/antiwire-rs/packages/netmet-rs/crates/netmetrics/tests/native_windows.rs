@@ -3,7 +3,9 @@
 
 //! Elevated Windows ETW integration coverage.
 
-use netmetrics::{Collector, DegradeReason, FlowEvent, FlowKey, Owner, Owners, Protocol};
+use netmetrics::{
+    Collector, DegradeReason, FlowEvent, FlowKey, Owner, Owners, Ownership, Protocol,
+};
 use netmetrics_core::test_support::names_owner;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -247,8 +249,9 @@ fn elevated_a_connection_is_a_flow_only_once_it_connects() {
 #[test]
 #[ignore = "requires Windows sudo, DNS access, and an elevated Windows runner"]
 fn elevated_dns_etw_emits_resolved_answers() {
-    let (mut collector, events) = start_collector(true);
-    let caller_pid = std::process::id();
+    let owners = Owners::new();
+    let (mut collector, events) = start_recording_into(&owners, true);
+    let asked_at = Instant::now();
     let queries = ["example.com", "iana.org", "one.one.one.one"];
     let mut resolved = false;
     for query in queries {
@@ -282,18 +285,11 @@ fn elevated_dns_etw_emits_resolved_answers() {
         }),
         "DNS-Client ETW did not publish an address-bearing result: {events:#?}"
     );
+    let asked = owners.asker(queries[0], Ownership::NotFound, asked_at, false);
     assert!(
-        events.iter().any(|event| {
-            matches!(
-                event,
-                FlowEvent::DnsQuery(query)
-                    if query.name == queries[0]
-                        && query.caller.logging_pid == Some(caller_pid)
-                        && query.caller.requesting_pid == Some(caller_pid)
-                        && query.caller.resolver_pid.is_none()
-            )
-        }),
-        "no DNS query event kept this process as both its logging and requesting process: {events:#?}"
+        asked.by_query && asked.owner.pid() == Some(std::process::id()) && asked.via.is_none(),
+        "the question for {} is not this process's own: {asked:?}",
+        queries[0]
     );
 }
 

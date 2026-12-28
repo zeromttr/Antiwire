@@ -43,13 +43,12 @@ pub use config::CollectorBuilder;
 /// connection a server accepts, from the addresses of its client and of the server.
 pub use netmetrics_core::endpoint_owner::TcpConnection;
 pub use netmetrics_core::{
-    AttributionStats, ByteDelta, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsFlushStats,
-    DnsQueryEvent, FlowEvent, FlowKey, FlowMeta, MetricsError, Owner, Ownership, ProcessIdentity,
-    ProcessInfo, Protocol, UnknownCause,
+    AttributionStats, ByteDelta, DegradeReason, DnsFlushStats, FlowEvent, FlowKey, FlowMeta,
+    MetricsError, Owner, Ownership, ProcessIdentity, ProcessInfo, Protocol, UnknownCause,
 };
 #[cfg(target_os = "linux")]
 pub use netmetrics_linux::process_executable;
 #[cfg(target_os = "macos")]
 pub use netmetrics_macos::PfReference;
 pub use netmetrics_sys::counting_sleep;
-pub use owners::Owners;
+pub use owners::{Asker, Owners};

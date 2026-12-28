@@ -4,9 +4,9 @@ use super::worker::{Chunker, Worker};
 use super::*;
 use netmetrics_core::test_support::{moment, owner_told};
 use netmetrics_core::{
-    ByteDelta, ClosedUdpSocket, DegradeReason, DnsCallerIdentity, DnsCorrelationId, DnsQueryEvent,
-    DnsQueryObservation, FlowKey, FlowMeta, Owner, ProcessIdentity, ProcessInfo, Protocol,
-    Timestamp, UnknownCause,
+    ByteDelta, ClosedUdpSocket, DegradeReason, DnsAnswer, DnsCallerIdentity, DnsCorrelationId,
+    DnsQueryObservation, FlowKey, FlowMeta, Owner, Ownership, ProcessIdentity, ProcessInfo,
+    Protocol, Timestamp, UnknownCause,
 };
 use netmetrics_sys::{
     BackendConfig, BackendError, BackendErrorKind, BackendEvent, EventSink, MAX_FLOWS,
@@ -1071,17 +1071,31 @@ fn reached_losing(ms: u64, lost_since: u64) -> BackendEvent {
     }
 }
 
-/// A DNS question `pid` asked at `ms`.
-fn question(pid: u32, ms: u64) -> BackendEvent {
-    BackendEvent::DnsQuery(DnsQueryObservation {
-        name: "example.test".to_owned(),
-        caller: DnsCallerIdentity {
-            requesting_pid: Some(pid),
-            ..DnsCallerIdentity::default()
-        },
-        correlation: DnsCorrelationId::default(),
+/// The answer `pid` was given at `ms` to a DNS question.
+fn dns_answer(pid: u32, ms: u64) -> DnsAnswer {
+    DnsAnswer {
+        pid,
+        query: "example.test".to_owned(),
+        answers: Vec::new(),
+        ttl_ms: 1,
         at: moment(ms).at,
-    })
+    }
+}
+
+/// [`dns_answer`], as the backend reports it.
+fn answered(pid: u32, ms: u64) -> BackendEvent {
+    BackendEvent::DnsResolved(dns_answer(pid, ms))
+}
+
+/// [`dns_answer`], as the collector publishes it to have been `attribution`'s.
+fn answer_of(attribution: Owner, ms: u64) -> FlowEvent {
+    FlowEvent::DnsResolvedWithMetadata {
+        attribution,
+        query: "example.test".to_owned(),
+        answers: Vec::new(),
+        ttl_ms: 1,
+        observed_at: moment(ms).at,
+    }
 }
 
 /// The hold [`trace_held`] gives.
@@ -1562,12 +1576,14 @@ fn an_ended_generation_flushes_its_bytes_before_closing_its_flows() {
 #[test]
 fn dns_answers_are_normalized_with_a_bounded_ttl() {
     let remote = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20));
-    let resolved = |pid, ttl_ms, at| BackendEvent::DnsResolved {
-        pid,
-        query: "Example.TEST.".to_owned(),
-        answers: vec![remote],
-        ttl_ms,
-        at: moment(at).at,
+    let resolved = |pid, ttl_ms, at| {
+        BackendEvent::DnsResolved(DnsAnswer {
+            pid,
+            query: "Example.TEST.".to_owned(),
+            answers: vec![remote],
+            ttl_ms,
+            at: moment(at).at,
+        })
     };
     let published = |attribution, ttl_ms, observed_at| FlowEvent::DnsResolvedWithMetadata {
         attribution,
@@ -1591,12 +1607,11 @@ fn dns_answers_are_normalized_with_a_bounded_ttl() {
     );
 }
 
-/// A DNS question and its answer name who asked: the process that had the PID then, or no
-/// one. On Linux, one a system resolver installed with the system sent is the resolver's for
-/// others, and the query names the resolver's PID as the resolver; one a program of the same
-/// name elsewhere sent is that program's.
+/// A DNS answer names who asked: the process that had the PID then, or no one. On Linux, one
+/// to a system resolver installed with the system is no process's, since the resolver asked
+/// for another; one to a program of the same name elsewhere is that program's.
 #[test]
-fn dns_events_name_who_asked_and_a_system_resolver_as_asking_for_others() {
+fn dns_answers_name_who_asked_and_a_system_resolver_as_asking_for_others() {
     let program = |pid, executable: &str| ProcessInfo {
         pid,
         identity: ProcessIdentity {
@@ -1608,85 +1623,68 @@ fn dns_events_name_who_asked_and_a_system_resolver_as_asking_for_others() {
         },
     };
     let curl = program(42, "/usr/bin/curl");
-    let resolved = program(53, "/usr/lib/systemd/systemd-resolved");
+    let resolver = program(53, "/usr/lib/systemd/systemd-resolved");
     let impostor = program(54, "/tmp/dnsmasq");
-    let question = |pid: Option<u32>| {
-        BackendEvent::DnsQuery(DnsQueryObservation {
-            name: "example.test".to_owned(),
-            caller: DnsCallerIdentity {
-                requesting_pid: pid,
-                ..DnsCallerIdentity::default()
-            },
-            correlation: DnsCorrelationId::default(),
-            at: moment(10).at,
-        })
-    };
-    let answer = |pid| BackendEvent::DnsResolved {
-        pid,
-        query: "example.test".to_owned(),
-        answers: Vec::new(),
-        ttl_ms: 1,
-        at: moment(10).at,
-    };
     let mut steps = vec![];
-    for process in [&curl, &resolved, &impostor] {
+    for process in [&curl, &resolver, &impostor] {
         steps.push(Event(0, started(process.pid, process.identity.clone())));
     }
-    for pid in [Some(42), None, Some(53), Some(54)] {
-        steps.push(Event(0, question(pid)));
-        steps.push(Event(0, answer(pid.unwrap_or(0))));
-    }
-    let via_resolver_before = netmetrics_core::ATTRIBUTION
-        .snapshot()
-        .dns_via_system_resolver;
-    let asked: Vec<_> = trace(steps)
-        .into_iter()
-        .filter_map(|event| match event {
-            FlowEvent::DnsQuery(DnsQueryEvent {
-                caller, requester, ..
-            }) => Some((Some(caller), requester)),
-            FlowEvent::DnsResolvedWithMetadata { attribution, .. } => Some((None, attribution)),
-            _ => None,
-        })
-        .collect();
-    let asking = |pid| DnsCallerIdentity {
-        requesting_pid: pid,
-        ..DnsCallerIdentity::default()
+    steps.extend([42, 0, 53, 54].map(|pid| Event(0, answered(pid, 10))));
+    let via_resolver = || {
+        netmetrics_core::ATTRIBUTION
+            .snapshot()
+            .dns_via_system_resolver
     };
-    let via_resolver = if cfg!(target_os = "linux") {
-        let caller = DnsCallerIdentity {
-            resolver_pid: Some(53),
-            ..DnsCallerIdentity::default()
-        };
-        (caller, Owner::Unknown(UnknownCause::ViaSystemResolver))
+    let before = via_resolver();
+    let through = if cfg!(target_os = "linux") {
+        Owner::Unknown(UnknownCause::ViaSystemResolver)
     } else {
-        (asking(Some(53)), Owner::Process(resolved))
+        Owner::Process(resolver)
     };
-    let nobody = Owner::Unknown(UnknownCause::NoSource);
     assert_eq!(
-        asked,
+        trace(steps),
         [
-            (Some(asking(Some(42))), Owner::Process(curl.clone())),
-            (None, Owner::Process(curl)),
-            (Some(asking(None)), nobody.clone()),
-            (None, nobody),
-            (Some(via_resolver.0), via_resolver.1.clone()),
-            (None, via_resolver.1),
-            (Some(asking(Some(54))), Owner::Process(impostor.clone())),
-            (None, Owner::Process(impostor)),
+            Owner::Process(curl),
+            Owner::Unknown(UnknownCause::NoSource),
+            through,
+            Owner::Process(impostor),
         ]
+        .map(|asker| answer_of(asker, 10))
     );
-    let via_resolver_after = netmetrics_core::ATTRIBUTION
-        .snapshot()
-        .dns_via_system_resolver;
     if cfg!(target_os = "linux") {
-        assert!(
-            via_resolver_after >= via_resolver_before + 2,
-            "the question and its answer"
-        );
+        assert!(via_resolver() > before);
     }
 }
 
+/// A DNS query is published to no one. It is recorded for the collector's [`Owners`] to say
+/// who asked, at once: a process whose start is still to come is named once it has.
+#[test]
+fn a_dns_query_is_recorded_for_the_owners_to_answer_from() {
+    let owners = Owners::new();
+    let mut engine = Engine::new(&CollectorConfig::default(), owners.clone());
+    engine.set_hold_counting_into(HOLD, Box::leak(Box::default()));
+    let query = BackendEvent::DnsQuery(DnsQueryObservation {
+        name: "example.test".to_owned(),
+        caller: DnsCallerIdentity {
+            requesting_pid: Some(42),
+            ..DnsCallerIdentity::default()
+        },
+        correlation: DnsCorrelationId::default(),
+        at: moment(1_500).at,
+    });
+    let asker = || {
+        let asked = owners.asker("example.test", Ownership::NotFound, moment(1_500).at, false);
+        (asked.by_query, asked.owner)
+    };
+    let mut events = Vec::new();
+    engine.apply(query, moment(1_500).at, &mut events);
+    assert_eq!(asker(), (true, meta(42, 0).owner));
+    engine.apply(started(42, identity(1_490)), moment(1_501).at, &mut events);
+    assert_eq!(asker(), (true, named(42, identity(1_490), 1_490).owner));
+    assert_eq!(events, []);
+}
+
+/// A stop that names a process the collector had not heard of names the flows it opened,
 /// A stop that names a process the collector had not heard of names the flows it opened,
 /// before the stop was heard of and later, for as long as it is remembered.
 #[test]
@@ -3913,7 +3911,7 @@ fn a_flow_waiting_for_its_key_is_asked_for_again_halfway() {
 }
 
 /// What is held is found by its PID, whatever else is held and however it left: a start
-/// takes its own process's flows and DNS events in the order they were held and leaves the
+/// takes its own process's flows and DNS answers in the order they were held and leaves the
 /// rest, a flow taken or expired is not found again, and nothing is left behind at the end.
 #[test]
 fn a_start_takes_what_its_own_process_holds_and_nothing_else() {
@@ -3937,21 +3935,21 @@ fn a_start_takes_what_its_own_process_holds_and_nothing_else() {
         );
     }
     for (pid, ms) in [(42, 1_400), (43, 1_401), (42, 1_402), (42, 1_900)] {
-        let returned = hold.hold_dns(pid, moment(ms).at, start, reached(ms));
+        let returned = hold.hold_dns(dns_answer(pid, ms), start);
         assert!(returned.is_none());
     }
     assert!(hold.take_flow(&taken).is_some());
 
     let (dns, flows) = hold.take_started(42, |at, _| at <= opened);
-    let sent: Vec<_> = dns.iter().map(|held| (held.pid, held.at)).collect();
-    assert_eq!(sent, [(42, moment(1_400).at), (42, moment(1_402).at)]);
+    let answers: Vec<_> = dns.into_iter().map(|held| held.answer).collect();
+    assert_eq!(answers, [dns_answer(42, 1_400), dns_answer(42, 1_402)]);
     let keys: Vec<_> = flows.iter().map(|(key, _)| *key).collect();
     assert_eq!(keys, [first, second, late]);
     let (dns, flows) = hold.take_started(42, |_, _| true);
     assert_eq!(
         (dns.len(), flows.len()),
         (1, 0),
-        "the later DNS event alone"
+        "the later DNS answer alone"
     );
 
     let (dns, flows) = hold.take_expired(after(1) + HOLD);
@@ -4029,7 +4027,7 @@ fn a_process_that_learns_its_key_does_not_rename_its_flows() {
 }
 
 /// The hold journal records each held flow's release, with what the process table said of
-/// its start key then, counts held DNS events apart, keeps a bounded number of releases,
+/// its start key then, counts held DNS answers apart, keeps a bounded number of releases,
 /// and records only while it runs. A flow named at its open is not held. The journal is
 /// global, so this one test covers it: tests beside it may add releases while it runs.
 #[cfg(feature = "test-support")]
@@ -4042,7 +4040,7 @@ fn the_hold_journal_records_how_each_held_flow_was_released() {
         Event(0, started(42, keyed(1_000, 7))),
         Event(1, opened_keyed(settled, 1_500, 9)),
         Event(2, opened_keyed(expired, 1_500, 8)),
-        Event(3, question(42, 1_500)),
+        Event(3, answered(42, 1_500)),
         Event(4, started(42, keyed(1_499, 9))),
         Timer(302),
     ]);
@@ -4113,20 +4111,23 @@ fn a_stop_keys_a_process_known_by_no_key() {
     );
 }
 
-/// A flow its key settles at once goes after the DNS events its process sent before it,
-/// which may still be held, as when it is released.
+/// A flow its key settles at once goes after the DNS answers its process was given before
+/// it, which may still be held, as when it is released.
 #[test]
 fn a_flow_its_key_settles_goes_after_its_process_s_held_dns() {
     let key = test_key(false, 51_028);
     let events = trace_held(vec![
         Event(0, started(42, keyed(1_000, 7))),
-        Event(1, question(42, 1_499)),
+        Event(1, answered(42, 1_499)),
         Event(2, opened_keyed(key, 1_500, 7)),
     ]);
-    assert!(matches!(&events[0], FlowEvent::DnsQuery(_)), "{events:?}");
+    let opener = named(42, keyed(1_000, 7), 1_500);
     assert_eq!(
-        events[1..],
-        [FlowEvent::Opened(key, named(42, keyed(1_000, 7), 1_500))]
+        events,
+        [
+            answer_of(opener.owner.clone(), 1_499),
+            FlowEvent::Opened(key, opener)
+        ]
     );
 }
 
@@ -4248,7 +4249,7 @@ fn a_full_hold_releases_the_flow_held_longest() {
 }
 
 /// Each early release is counted by its cause: a flow ended by a new one on its addresses,
-/// a DNS event the full hold (8,192 events) makes room for, and what the backend's stop
+/// a DNS answer the full hold (8,192 of them) makes room for, and what the backend's stop
 /// releases.
 #[test]
 fn early_releases_are_counted_by_cause() {
@@ -4257,7 +4258,7 @@ fn early_releases_are_counted_by_cause() {
         Event(0, opened_keyed(key, 1_500, 7)),
         Event(1, opened_keyed(key, 1_600, 8)),
     ];
-    steps.extend((0..=8_192).map(|index| Event(2, question(42, 1_700 + index))));
+    steps.extend((0..=8_192).map(|index| Event(2, answered(42, 1_700 + index))));
     steps.push(Stop);
     let (_, counted) = trace_held_counted(steps);
     assert_eq!(
@@ -4274,14 +4275,16 @@ fn early_releases_are_counted_by_cause() {
 /// A flow the full hold releases goes after the held DNS answers of its process that may
 /// name it.
 #[test]
-fn a_full_hold_releases_a_flow_after_the_dns_events_that_may_name_it() {
-    let mut steps = vec![Event(0, question(42, 1_499)), Event(0, question(42, 1_501))];
+fn a_full_hold_releases_a_flow_after_the_dns_answers_that_may_name_it() {
+    let mut steps = vec![Event(0, answered(42, 1_499)), Event(0, answered(42, 1_501))];
     steps.extend((0..=4_096).map(|index| Event(1, opened(numbered_flow(index), 1_500))));
-    let events = trace_held(steps);
-    assert!(
-        matches!(&events[..], [FlowEvent::DnsQuery(query), FlowEvent::Opened(key, _)]
-            if query.at == moment(1_499).at && *key == numbered_flow(0)),
-        "{events:#?}"
+    let opened = meta(42, 1_500);
+    assert_eq!(
+        trace_held(steps),
+        [
+            answer_of(opened.owner.clone(), 1_499),
+            FlowEvent::Opened(numbered_flow(0), opened)
+        ]
     );
 }
 
@@ -4364,28 +4367,24 @@ fn a_held_flow_that_finishes_says_so_when_released() {
     );
 }
 
-/// A DNS question from a process that cannot be named yet waits with its flows, and goes
-/// first when they are released, since its answer names them.
+/// A DNS answer to a process that cannot be named yet waits with its flows, and goes first
+/// when they are released, since it names them.
 #[test]
-fn a_dns_question_is_held_with_the_flows_of_its_process() {
+fn a_dns_answer_is_held_with_the_flows_of_its_process() {
     let key = test_key(false, 51_006);
     let events = trace_held(vec![
         Event(0, started(42, identity(1_000))),
-        Event(1, question(42, 1_499)),
+        Event(1, answered(42, 1_499)),
         Event(2, opened(key, 1_500)),
         Event(150, started(42, identity(1_490))),
     ]);
-    let opener = ProcessInfo {
-        pid: 42,
-        identity: identity(1_490),
-    };
-    assert!(
-        matches!(&events[0], FlowEvent::DnsQuery(query) if query.requester == Owner::Process(opener.clone())),
-        "{events:?}"
-    );
+    let opener = named(42, identity(1_490), 1_500);
     assert_eq!(
-        events[1..],
-        [FlowEvent::Opened(key, named(42, identity(1_490), 1_500))]
+        events,
+        [
+            answer_of(opener.owner.clone(), 1_499),
+            FlowEvent::Opened(key, opener)
+        ]
     );
 }
 

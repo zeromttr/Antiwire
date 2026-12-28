@@ -1,7 +1,9 @@
 #![allow(missing_docs)]
 
 use crate::expiring_map::ExpiringMap;
-use crate::{DnsCallerIdentity, DnsCorrelationId, DnsQueryObservation, Protocol, canonicalize_ip};
+use crate::{
+    DnsAnswer, DnsCallerIdentity, DnsCorrelationId, DnsQueryObservation, Protocol, canonicalize_ip,
+};
 use hickory_proto::op::{Header, MessageType, Query};
 use hickory_proto::rr::{DNSClass, Name, RData, Record};
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
@@ -51,14 +53,6 @@ pub struct DnsPacket {
     pub ttl_ms: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct CorrelatedDnsResponse {
-    pub pid: u32,
-    pub query: String,
-    pub answers: Vec<IpAddr>,
-    pub ttl_ms: u64,
-}
-
 /// What one captured DNS message showed.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DnsMessageObservation {
@@ -67,7 +61,7 @@ pub struct DnsMessageObservation {
     /// share one `query_blob`.
     pub query: DnsQueryObservation,
     /// The addresses a successful response resolved the name to.
-    pub resolution: Option<CorrelatedDnsResponse>,
+    pub resolution: Option<DnsAnswer>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -141,13 +135,13 @@ impl DnsTransactionTracker {
         }
         let query = self.pending.remove(&key)?;
         let event = query_event(&packet, &query, now);
-        let resolution =
-            (packet.rcode == 0 && !packet.answers.is_empty()).then(|| CorrelatedDnsResponse {
-                pid: query.caller.requesting_pid.unwrap_or(0),
-                query: packet.question,
-                answers: packet.answers,
-                ttl_ms: packet.ttl_ms,
-            });
+        let resolution = (packet.rcode == 0 && !packet.answers.is_empty()).then(|| DnsAnswer {
+            pid: query.caller.requesting_pid.unwrap_or(0),
+            query: packet.question,
+            answers: packet.answers,
+            ttl_ms: packet.ttl_ms,
+            at: now,
+        });
         Some(DnsMessageObservation {
             query: event,
             resolution,

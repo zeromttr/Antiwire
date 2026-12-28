@@ -48,7 +48,7 @@ fn sourced(step: i64, mut event: BackendEvent) -> BackendEvent {
                 set_identity(step, identity);
             }
         }
-        BackendEvent::DnsQuery(_)
+        BackendEvent::DnsResolved(_)
         | BackendEvent::OwnerKeyed { .. }
         | BackendEvent::UdpBound { .. }
         | BackendEvent::UdpClosed(_)
@@ -70,7 +70,7 @@ fn published(step: i64, mut event: FlowEvent) -> FlowEvent {
             set_owner(step, &mut meta.owner);
         }
         FlowEvent::OwnerChanged(_, owner) => set_owner(step, owner),
-        FlowEvent::DnsQuery(query) => set_owner(step, &mut query.requester),
+        FlowEvent::DnsResolvedWithMetadata { attribution, .. } => set_owner(step, attribution),
         FlowEvent::Bytes(..) | FlowEvent::Closed(..) => {}
         other => panic!("no script publishes {other:?}"),
     }
@@ -100,7 +100,7 @@ fn keys_expected(start_key: u64) -> Step {
 }
 
 /// Every script, each with what it is of, the processes known by the start key `start_key`
-/// or, for zero, by none. In all of them every flow and question is named, and every flow
+/// or, for zero, by none. In all of them every flow and DNS answer is named, and every flow
 /// closes, while nothing sets the clock.
 fn scripts(start_key: u64) -> Vec<(String, Vec<Step>)> {
     let mut scripts = opened_after(start_key);
@@ -145,7 +145,7 @@ fn opened_after(start_key: u64) -> Vec<(String, Vec<Step>)> {
             format!("a program started just before, that connects {after} ms after"),
             vec![
                 Event(SET_AT - 90, started(42, of(SET_AT - 100))),
-                Event(created, question(42, created - 1)),
+                Event(created, answered(42, created - 1)),
                 Event(created, opened_keyed(tcp, created, start_key)),
                 Event(created + 1, reached(created)),
                 Event(

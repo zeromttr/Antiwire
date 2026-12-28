@@ -1,11 +1,11 @@
-//! New flows, and the DNS events of their processes, held until their owner settles.
+//! New flows, and the DNS answers of their processes, held until their owner settles.
 //!
 //! On Windows a flow's events and its process's start come from different ETW sessions,
 //! each delivered on its own timer. A flow that opens just after its process started can
 //! reach the collector before that start, while the process table still holds the
 //! process that had the PID before. The flow would be published under that process, and
 //! a flow that closes at once would stay so. The collector therefore holds a new flow's
-//! events, and the DNS events of a process it cannot yet name, until the process events
+//! events, and the DNS answers of a process it cannot yet name, until the process events
 //! have caught up with the flow, or for at most the backend's hold. The hold's limit runs
 //! only as far as the collector has applied the native events queued by then: behind a
 //! backlog, the events that settle what it holds may still be queued.
@@ -34,9 +34,9 @@
 
 use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{
-    AttributionCounters, ByteDelta, FlowKey, PROCESS_CLOCK_SKEW, Protocol, start_keys_agree,
+    AttributionCounters, ByteDelta, DnsAnswer, FlowKey, PROCESS_CLOCK_SKEW, Protocol,
+    start_keys_agree,
 };
-use netmetrics_sys::BackendEvent;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::net::IpAddr;
@@ -58,9 +58,7 @@ pub(super) const SETTLE_AFTER_START: Duration = Duration::from_millis(50);
 
 /// Most flows held at once. When it is full the flow held longest is released.
 const MAX_HELD_FLOWS: usize = 4_096;
-/// Most DNS events held at once. When it is full the one held longest is released. Each
-/// name asked gives about 15 events (Windows DNS-Client), and eight processes asking at once
-/// held more than 1,024 within the hold's 300 ms.
+/// Most DNS answers held at once. When it is full the one held longest is released.
 const MAX_HELD_DNS: usize = 8_192;
 
 /// Whether a held flow waits for its start key rather than the process events' progress
@@ -114,63 +112,59 @@ impl HeldFlow {
     }
 }
 
-/// A DNS event held until the process that sent it can be named.
+/// A DNS answer held until the process that asked can be named.
 #[derive(Debug)]
 pub(super) struct HeldDns {
-    /// The PID that sent it.
-    pub(super) pid: u32,
-    /// When it was sent.
-    pub(super) at: Instant,
     /// When the hold began.
     pub(super) since: Instant,
-    pub(super) event: BackendEvent,
+    pub(super) answer: DnsAnswer,
 }
 
-/// The DNS events held, in the order they were held, and which of them each PID sent.
+/// The DNS answers held, in the order they were held, and which of them each PID asked for.
 #[derive(Debug, Default)]
 struct DnsQueue {
-    /// The number the next event held takes, one more than the event before it took.
+    /// The number the next answer held takes, one more than the one before it took.
     next: u64,
-    events: BTreeMap<u64, HeldDns>,
-    /// The numbers of the events each PID sent, ascending.
+    answers: BTreeMap<u64, HeldDns>,
+    /// The numbers of the answers each PID asked for, ascending.
     of_pid: HashMap<u32, VecDeque<u64>>,
 }
 
 impl DnsQueue {
     fn len(&self) -> usize {
-        self.events.len()
+        self.answers.len()
     }
 
     fn push(&mut self, held: HeldDns) {
         self.of_pid
-            .entry(held.pid)
+            .entry(held.answer.pid)
             .or_default()
             .push_back(self.next);
-        self.events.insert(self.next, held);
+        self.answers.insert(self.next, held);
         self.next += 1;
     }
 
-    /// Takes the event held longest, if `due` says so.
+    /// Takes the answer held longest, if `due` says so.
     fn pop_first_if(&mut self, due: impl Fn(&HeldDns) -> bool) -> Option<HeldDns> {
         let (number, held) = self
-            .events
+            .answers
             .first_entry()
             .filter(|first| due(first.get()))?
             .remove_entry();
-        self.forget(held.pid, number);
+        self.forget(held.answer.pid, number);
         Some(held)
     }
 
-    /// Takes the events of `pid` that `release` picks, the one held longest first.
+    /// Takes the answers to `pid` that `release` picks, the one held longest first.
     fn take_of(&mut self, pid: u32, release: impl Fn(&HeldDns) -> bool) -> Vec<HeldDns> {
         let Entry::Occupied(mut numbers) = self.of_pid.entry(pid) else {
             return Vec::new();
         };
         let mut taken = Vec::new();
         numbers.get_mut().retain(|number| {
-            let picked = self.events.get(number).is_some_and(&release);
+            let picked = self.answers.get(number).is_some_and(&release);
             if picked {
-                taken.extend(self.events.remove(number));
+                taken.extend(self.answers.remove(number));
             }
             !picked
         });
@@ -180,31 +174,31 @@ impl DnsQueue {
         taken
     }
 
-    /// Takes the events `release` picks, of any PID, the one held longest first.
+    /// Takes the answers `release` picks, to any PID, the one held longest first.
     fn take_where(&mut self, release: impl Fn(&HeldDns) -> bool) -> Vec<HeldDns> {
         let picked: Vec<u64> = self
-            .events
+            .answers
             .iter()
             .filter(|(_, held)| release(held))
             .map(|(number, _)| *number)
             .collect();
         let mut taken = Vec::with_capacity(picked.len());
         for number in picked {
-            if let Some(held) = self.events.remove(&number) {
-                self.forget(held.pid, number);
+            if let Some(held) = self.answers.remove(&number) {
+                self.forget(held.answer.pid, number);
                 taken.push(held);
             }
         }
         taken
     }
 
-    /// Takes every event, the one held longest first.
+    /// Takes every answer, the one held longest first.
     fn drain(&mut self) -> Vec<HeldDns> {
         self.of_pid.clear();
-        std::mem::take(&mut self.events).into_values().collect()
+        std::mem::take(&mut self.answers).into_values().collect()
     }
 
-    /// Drops the event numbered `number` from those `pid` sent.
+    /// Drops the answer numbered `number` from those to `pid`.
     fn forget(&mut self, pid: u32, number: u64) {
         let Entry::Occupied(mut numbers) = self.of_pid.entry(pid) else {
             return;
@@ -242,7 +236,7 @@ pub enum Release {
     Expired,
     /// The hold held as many flows as it can.
     FlowsFull,
-    /// The hold held as many DNS events as it can.
+    /// The hold held as many DNS answers as it can.
     DnsFull,
     /// The flow ended another way.
     Ended,
@@ -276,14 +270,14 @@ pub(super) struct Hold {
     to_ask_again: VecDeque<(Instant, FlowKey)>,
     dns: DnsQueue,
     /// How far the source of process events has delivered, as its own
-    /// [`BackendEvent::ProcessEventsReached`] says, once it said so.
+    /// [`ProcessEventsReached`](netmetrics_sys::BackendEvent::ProcessEventsReached) says, once it said so.
     process_events_reach: Option<Instant>,
     /// The times the process session lost an event in, from the lost event's time to the
     /// later of the progress that said so and the hold's limit after the loss. Progress
     /// does not settle anything in them.
     lost: Option<RangeInclusive<Instant>>,
     /// From when the source of start keys gives them, while it does
-    /// ([`BackendEvent::StartKeys`]).
+    /// ([`StartKeys`](netmetrics_sys::BackendEvent::StartKeys)).
     keys_since: Option<Instant>,
     /// Where releases are counted.
     counters: &'static AttributionCounters,
@@ -477,24 +471,12 @@ impl Hold {
         ask
     }
 
-    /// Holds `event`, which `pid` sent at `at`, from `now`. Returns the event released to
-    /// make room.
-    pub(super) fn hold_dns(
-        &mut self,
-        pid: u32,
-        at: Instant,
-        now: Instant,
-        event: BackendEvent,
-    ) -> Option<HeldDns> {
+    /// Holds `answer` from `now`. Returns the one released to make room.
+    pub(super) fn hold_dns(&mut self, answer: DnsAnswer, now: Instant) -> Option<HeldDns> {
         let released = (self.dns.len() >= MAX_HELD_DNS)
             .then(|| self.dns.pop_first_if(|_| true))
             .flatten();
-        self.dns.push(HeldDns {
-            pid,
-            at,
-            since: now,
-            event,
-        });
+        self.dns.push(HeldDns { since: now, answer });
         released
     }
 
@@ -573,14 +555,14 @@ impl Hold {
         Some(held)
     }
 
-    /// Takes the DNS events `pid` sent up to `at`.
+    /// Takes the DNS answers `pid` was given up to `at`.
     pub(super) fn take_dns_through(&mut self, pid: u32, at: Instant) -> Vec<HeldDns> {
-        self.dns.take_of(pid, |held| held.at <= at)
+        self.dns.take_of(pid, |held| held.answer.at <= at)
     }
 
-    /// Takes the flows and DNS events whose limit ran out by `applied`, when the collector
+    /// Takes the flows and DNS answers whose limit ran out by `applied`, when the collector
     /// last had applied every native event queued by then: the events that would settle
-    /// them may be queued until then. The DNS events are held in the order of their holds'
+    /// them may be queued until then. The DNS answers are held in the order of their holds'
     /// beginnings, so those due are the ones held longest.
     pub(super) fn take_expired(
         &mut self,
@@ -597,7 +579,7 @@ impl Hold {
         (dns, flows)
     }
 
-    /// Takes the flows and DNS events the process session has now delivered the process
+    /// Takes the flows and DNS answers the process session has now delivered the process
     /// events for ([`Self::settled`]), given what `keyed` says of each one's PID and start
     /// key. A flow that waits for its key, and has none, is not taken: the progress does not
     /// show its process's start key is in the table, and the start of the PID's next process
@@ -612,7 +594,8 @@ impl Hold {
         let ready = |pid, at, start_key| {
             keyed(pid, start_key).unwrap_or_else(|| vouched(pid, reach, lost.as_ref(), at))
         };
-        let dns = self.dns.take_where(|held| ready(held.pid, held.at, 0));
+        let ready_dns = |held: &HeldDns| ready(held.answer.pid, held.answer.at, 0);
+        let dns = self.dns.take_where(ready_dns);
         let mut flows = Vec::new();
         self.flows.retain(|key, held, _| {
             let release = !held.waits_for_key() && ready(held.pid, held.opened, held.start_key);
@@ -626,7 +609,7 @@ impl Hold {
         (dns, flows)
     }
 
-    /// Takes the flows and DNS events of `pid` that `settles` says its start settled, given
+    /// Takes the flows and DNS answers of `pid` that `settles` says its start settled, given
     /// when they happened and the start key of their process (zero when unknown). A flow
     /// that waits for its key is not taken: the start may be an earlier process's of the PID,
     /// and its key says which.
@@ -635,7 +618,7 @@ impl Hold {
         pid: u32,
         settles: impl Fn(Instant, u64) -> bool,
     ) -> (Vec<HeldDns>, Vec<(FlowKey, HeldFlow)>) {
-        let dns = self.dns.take_of(pid, |held| settles(held.at, 0));
+        let dns = self.dns.take_of(pid, |held| settles(held.answer.at, 0));
         let settled: Vec<FlowKey> = self
             .flows_of_pid
             .get(&pid)

@@ -1242,25 +1242,16 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
 
 /// What names other events is taken ahead of the queue.
 #[test]
-fn dns_queries_and_answers_are_the_evidence() {
+fn dns_answers_are_the_evidence() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(store, TrafficStreamingHub::with_capacity(4));
     let pid = 919_103;
     let now = Timestamp::now();
     let running = (BROWSER, "browser.exe");
     ran(&processor, pid, running, now.unix_ms - 10_000, None);
-    let asked = FlowEvent::DnsQuery(test_support::query_event(
-        "asked.test",
-        None,
-        Some(pid),
-        Some(test_support::NO_SUCH_PID),
-        netmetrics_core::DnsCorrelationId::default(),
-        now.at,
-    ));
     let address = IpAddr::from([203, 0, 113, 77]);
     let answered = answer(pid, "asked.test", address, now.unix_ms);
 
-    assert!(processor.take_evidence(&asked));
     assert!(processor.take_evidence(&answered));
     assert!(!processor.take_evidence(&FlowEvent::Closed(sample_key())));
 
@@ -1270,10 +1261,6 @@ fn dns_queries_and_answers_are_the_evidence() {
         hint_executable(&processor, pid, now.at),
         executable_key(BROWSER)
     );
-    let caller = processor
-        .correlator
-        .correlate("asked.test", test_support::NO_SUCH_PID, now.at);
-    assert_eq!(caller.requesting_pid, Some(pid));
 }
 
 /// Only Windows can say what a service host runs, and the collector must not
