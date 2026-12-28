@@ -118,12 +118,12 @@ impl FlowProcessor {
         };
         // Only Windows has a DNS Client that asks on applications' behalf.
         #[cfg(windows)]
-        let dns_client = hosts_dns_client(&identity);
+        let dns_client = hosts_dns_client(&identity.app);
         #[cfg(not(windows))]
         let dns_client = false;
         HintImage {
             hosts_dns_client: dns_client,
-            executable: executable_key(&identity.path),
+            executable: identity.app.executable().map_or(0, executable_key),
         }
     }
 }

@@ -35,6 +35,6 @@ impl<S: FlowStore> FlowTracker<S> {
         self.active
             .lock()
             .get(key)
-            .map(|flow| (flow.app_id, flow.app_path.clone(), flow.app_name.clone()))
+            .map(|flow| (flow.app_id, flow.app.path.clone(), flow.app.name.clone()))
     }
 }

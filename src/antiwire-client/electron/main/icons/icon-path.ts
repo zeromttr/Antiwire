@@ -1,40 +1,20 @@
 import path from 'node:path';
 import { localAbsolutePath } from '../local-path';
 
-/** Owner labels the daemon uses when it could not resolve a process image. */
-const PLACEHOLDERS = new Set([
-  'unknown (exited)',
-  'unknown (no owner)',
-  'unknown (access denied)',
-  'unknown',
-  'unknown.exe',
-  'system',
-  'system / elevated process',
-  'path unavailable',
-]);
-
-function isIconCandidate(value: string): boolean {
-  const trimmed = value.trim();
-  if (!trimmed || trimmed === '—' || trimmed === '-') return false;
-  return !PLACEHOLDERS.has(trimmed.toLowerCase());
-}
-
 /**
  * The executable to take an icon from, or `null` when `raw` cannot name one. On macOS it is
  * the application bundle the executable is in; see `macosIconSource`.
  *
  * Disambiguated hosts arrive as `C:\...\svchost.exe::ServiceName` and
  * `C:\...\rundll32.exe::module.dll,EntryPoint`: the suffix is identity, the
- * prefix is the icon source. Bare executable names do not resolve reliably,
- * so only absolute paths are accepted.
+ * prefix is the icon source. Bare executable names do not resolve reliably, and an owner
+ * that is no program has a label for a path, so only absolute paths are accepted.
  */
 export function normalizeIconPath(
   raw: string,
   platform: NodeJS.Platform = process.platform,
 ): string | null {
-  if (!isIconCandidate(raw)) return null;
   const exe = raw.trim().split('::')[0].trim();
-  if (!isIconCandidate(exe)) return null;
   // A network location is never an icon source: see `localAbsolutePath`.
   const local = localAbsolutePath(exe, platform);
   if (!local) return null;

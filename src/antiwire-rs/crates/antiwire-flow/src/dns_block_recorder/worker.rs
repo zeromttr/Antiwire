@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Instant;
 
 use antiwire_events::{Alert, AlertKind, Severity};
+use antiwire_policy::AppIdentity;
 use antiwire_tuning::{DNS_BLOCK_DEDUP_WINDOW, RECENT_DNS_BLOCKS_CAP};
 use time::OffsetDateTime;
 use tracing::warn;
@@ -137,7 +138,7 @@ impl DnsBlockWorker {
         self.app_resolver
             .processes()
             .identity_at(pid, item.blocked_at.at)
-            .map(|owner| sent_its_own_query(ResolverHost::CURRENT, &owner))
+            .map(|owner| sent_its_own_query(ResolverHost::CURRENT, &owner.app))
     }
 
     /// Retries the batch a failed write left behind, when its time has come.
@@ -318,9 +319,7 @@ impl DnsBlockWorker {
     fn resolve_unresolved_apps(&self, batch: &mut DnsWriteBatch) -> bool {
         let mut all_resolved = true;
         for item in batch.iter_mut().filter(|item| item.app_id <= 0) {
-            let app_id = self
-                .app_resolver
-                .get_or_create_app_id(&item.app_path, &item.app_name);
+            let app_id = self.app_resolver.get_or_create_app_id(&item.app);
             if app_id <= 0 {
                 self.shed.report();
                 all_resolved = false;
@@ -364,7 +363,7 @@ impl DnsBlockWorker {
                     item.domain.clone(),
                     item.timestamp,
                     item.encoded_names.clone(),
-                    item.app_path.clone(),
+                    item.app.path.clone(),
                 )
             })
             .collect::<Vec<_>>();
@@ -539,27 +538,22 @@ impl DnsBlockWorker {
         // had the PID when the query was sent: by now the PID may belong to a
         // later process, which must not be credited with it.
         let processes = self.app_resolver.processes();
-        let (app_id, app_path, app_name) =
-            if let Some(identity) = processes.identity_at(owner_pid, item.blocked_at.at) {
-                let (id, path, name) = self.app_resolver.application_for(identity).into_parts();
-                if id == 0 && (path.is_empty() || name.is_empty()) {
-                    self.app_resolver.unknown_exited()
-                } else {
-                    // An id of zero means the application write failed. The identity
-                    // stays with the block, and only this app key is retried during
-                    // batch flush.
-                    (id, path, name)
-                }
-            } else if owner_pid > 0 {
-                self.app_resolver.unknown_exited()
+        let app = processes.identity_at(owner_pid, item.blocked_at.at).map_or(
+            if owner_pid > 0 {
+                AppIdentity::unidentified()
             } else {
-                self.app_resolver.unknown_no_owner()
-            };
+                AppIdentity::no_owner()
+            },
+            |identity| identity.app,
+        );
+        // Zero means the application write failed. The identity stays with the block, and
+        // only this application is retried during batch flush.
+        let app_id = self.app_resolver.get_or_create_app_id(&app);
         // The daemon's own lookups are persisted either way; `log_daemon_connections`
         // only decides whether they notify the user. Suppressing the row itself let a
         // process that adopted the daemon's file name erase its blocked-DNS history.
         let suppress_notification = !self.settings.log_daemon_connections.load(Ordering::Relaxed)
-            && is_daemon_executable(self.daemon_path.as_deref(), &app_path);
+            && is_daemon_executable(self.daemon_path.as_deref(), &app.path);
 
         // A resolver description only adds information when the record's owner
         // is a different process; the fallback owner *is* the resolver. It is only
@@ -568,17 +562,13 @@ impl DnsBlockWorker {
         let resolver_desc = (resolver_pid > 0 && resolver_pid != owner_pid)
             .then(|| processes.identity_at(resolver_pid, item.blocked_at.at))
             .flatten()
-            .map(|identity| identity.name)
-            .filter(|name| {
-                !name.is_empty()
-                    && !name.eq_ignore_ascii_case(crate::process_resolver::UNKNOWN_APP_NAME)
-            });
+            .filter(|identity| !identity.app.is_unknown())
+            .map(|identity| identity.app.name);
 
         let encoded_names = antiwire_store::encode_blocklist_names(blocklist_names);
         PreparedBlock {
             app_id,
-            app_path,
-            app_name,
+            app,
             domain: domain.to_owned(),
             blocklist_names: blocklist_names.clone(),
             encoded_names,
@@ -597,7 +587,7 @@ impl DnsBlockWorker {
             &item.blocklist_names,
             item.attributed,
             item.correlation,
-            &item.app_name,
+            &item.app.name,
             item.resolver_desc.as_deref(),
             item.suppress_notification,
             item.timestamp,
@@ -611,7 +601,7 @@ impl DnsBlockWorker {
             conn_id: 0,
             timestamp: item.timestamp,
             app_id: item.app_id,
-            app_path: item.app_path.clone(),
+            app_path: item.app.path.clone(),
             protocol: "DNS".to_owned(),
             src_ip: String::new(),
             src_port: 0,
@@ -627,10 +617,10 @@ impl DnsBlockWorker {
             blocklist_names: item.encoded_names.clone(),
         };
         self.siem
-            .queue_connection_event(&log, &item.app_name, &item.app_path);
+            .queue_connection_event(&log, &item.app.name, &item.app.path);
         if first_sighting {
             self.siem
-                .queue_new_domain_event(&item.domain, &item.app_name, &item.app_path);
+                .queue_new_domain_event(&item.domain, &item.app.name, &item.app.path);
         }
     }
 

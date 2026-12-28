@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use antiwire_dns::DnsBlockSink;
 use antiwire_events::{AlertPublisher, CollectorHealth};
 use antiwire_platform::SiemExporter;
+use antiwire_policy::AppIdentity;
 use antiwire_store::Store;
 use antiwire_tuning::{Backoff, DNS_BLOCK_COLLAPSE_WINDOW, DNS_BLOCK_RECONCILIATION_DELAY};
 use arc_swap::ArcSwapOption;
@@ -50,8 +51,7 @@ const WORKER_STOP_POLL: Duration = Duration::from_millis(250);
 #[derive(Clone)]
 struct PreparedBlock {
     app_id: i32,
-    app_path: String,
-    app_name: String,
+    app: AppIdentity,
     domain: String,
     blocklist_names: Vec<String>,
     encoded_names: String,
@@ -391,7 +391,7 @@ fn is_daemon_executable(daemon_path: Option<&Path>, app_path: &str) -> bool {
     let Some(daemon_path) = daemon_path else {
         return false;
     };
-    if app_path.is_empty() || app_path.contains("::") {
+    if app_path.contains("::") {
         return false;
     }
     let candidate = Path::new(app_path);

@@ -2,7 +2,6 @@
 
 use super::ActiveFlow;
 use super::FlowTracker;
-use super::attribution::is_unowned;
 use crate::Result;
 use crate::store::FlowStore;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
@@ -372,8 +371,7 @@ impl<S: FlowStore> FlowTracker<S> {
                     crate::processor::EnrichContext {
                         key: &key,
                         flow_pid: flow.pid,
-                        app_path: &flow.app_path,
-                        app_name: &flow.app_name,
+                        app: &flow.app,
                         request,
                         geo_resolved: flow.geo.is_some(),
                     },
@@ -515,18 +513,17 @@ impl<S: FlowStore> FlowTracker<S> {
                 crate::processor::EnrichContext {
                     key: &key,
                     flow_pid: flow.pid,
-                    app_path: &flow.app_path,
-                    app_name: &flow.app_name,
+                    app: &flow.app,
                     request,
                     geo_resolved: flow.geo.is_some(),
                 },
                 &mut log,
             );
-            processor.publish_closed_flow(&flow.app_path, &flow.app_name, &log);
+            processor.publish_closed_flow(&flow.app, &log);
             processor.await_final_name(
                 flow.pid,
                 key.remote_addr,
-                &flow.app_name,
+                &flow.app,
                 opening(flow),
                 naming,
                 &log,
@@ -652,7 +649,7 @@ impl<S: FlowStore> FlowTracker<S> {
         NewConnectionLog {
             timestamp: flow.opened_at,
             app_id: flow.app_id,
-            app_path: flow.app_path.clone(),
+            app_path: flow.app.path.clone(),
             protocol: crate::processor::protocol_label(key.protocol).to_owned(),
             src_ip: key.local_addr.to_string(),
             src_port: i32::from(key.local_port),
@@ -796,7 +793,7 @@ fn flow_may_need_active_persist(flow: &ActiveFlow, bytes_due: bool) -> bool {
 /// Whether the row of `flow` is put off: nothing names its owner yet, and the tracker
 /// heard of it less than [`UNOWNED_FLOW_WRITE_DELAY`] ago, so netmet may still name it.
 pub(super) fn should_defer_unknown_persist(flow: &ActiveFlow) -> bool {
-    is_unowned(flow) && flow.heard_at.elapsed() < UNOWNED_FLOW_WRITE_DELAY
+    flow.app.is_unknown() && flow.heard_at.elapsed() < UNOWNED_FLOW_WRITE_DELAY
 }
 
 /// Limit the whole sweep to one wait for another caller's in-flight read.

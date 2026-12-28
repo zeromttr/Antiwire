@@ -16,36 +16,16 @@ export interface AppIconEntry {
 
 export { APP_ICON_CACHE_MAX, APP_ICON_MISSING_CACHE_MAX };
 
-const PLACEHOLDER_PATHS = new Set([
-  '',
-  '—',
-  '-',
-  'unknown (exited)',
-  'unknown (no owner)',
-  'unknown (access denied)',
-  'unknown',
-  'unknown.exe',
-  'system',
-  'system / elevated process',
-  'path unavailable',
-]);
+/** An absolute path: `C:\\...`, `\\\\...` or `/...`. */
+const ABSOLUTE_PATH = /^(?:[a-z]:)?[\\/]/i;
 
+/**
+ * The executable in `path`, without what a host process hosts (`svchost.exe::Dnscache`), or
+ * `null` when it names none: an owner that is no program has a label for a path.
+ */
 export function normalizeIconPath(path: string | undefined): string | null {
-  const trimmed = (path ?? '').trim();
-  if (!trimmed || PLACEHOLDER_PATHS.has(trimmed.toLowerCase())) {
-    return null;
-  }
-
-  const exePath = trimmed.split('::')[0]?.trim() ?? '';
-  if (!exePath || PLACEHOLDER_PATHS.has(exePath.toLowerCase())) {
-    return null;
-  }
-
-  if (!exePath.includes('\\') && !exePath.includes('/')) {
-    return null;
-  }
-
-  return exePath;
+  const executable = (path ?? '').split('::')[0].trim();
+  return ABSOLUTE_PATH.test(executable) ? executable : null;
 }
 
 export function appIconCacheKey(path: string | undefined, name: string): string {
@@ -130,7 +110,9 @@ export class AppIconStore extends Reactive {
 
       // The main process extracts, caches and encodes the icon; the answer is
       // a PNG data URL or null.
-      const src = await invoke<string | null>('get_app_icon', { path: resolvedPath });
+      const src = await invoke<string | null>('get_app_icon', {
+        path: resolvedPath,
+      });
       if (!isIconDataUrl(src)) {
         this.#rememberMissing(key);
         return;

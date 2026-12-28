@@ -3,6 +3,7 @@ use crate::Result;
 use crate::processor::{FlowProcessor, NameRequest, Naming, Opening};
 use crate::store::FlowStore;
 use antiwire_events::CollectorHealth;
+use antiwire_policy::AppIdentity;
 use antiwire_store::{ConnectionLogAttribution, NewConnectionLog, RemoteName};
 #[cfg(test)]
 use antiwire_tuning::{
@@ -35,7 +36,7 @@ mod lifecycle;
 mod persistence;
 #[cfg(test)]
 mod test_hooks;
-use attribution::application_identity;
+use attribution::{path_key, program_key};
 
 #[cfg(test)]
 #[path = "tracker/attribution_tests.rs"]
@@ -70,7 +71,7 @@ const TOP_DESTINATIONS: usize = 3;
 /// One application owning live flows (see [`FlowTracker::active_applications`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveApplication {
-    /// Stable identity (see `application_identity`), for pairing snapshots.
+    /// Stable identity (see `program_key`), for pairing snapshots.
     pub key: String,
     pub app_name: String,
     pub app_path: String,
@@ -106,8 +107,7 @@ struct ActiveFlow {
     /// connection has to carry the same triple.
     open_pid: u32,
     app_id: i32,
-    app_path: String,
-    app_name: String,
+    app: AppIdentity,
     pid: u32,
     bytes_sent: u64,
     bytes_received: u64,
@@ -166,8 +166,7 @@ struct FlowOwner {
     /// When the process started, as [`ActiveFlow::process_started`].
     process_started: Option<Instant>,
     app_id: i32,
-    app_path: String,
-    app_name: String,
+    app: AppIdentity,
     cookie: Option<SocketCookie>,
 }
 
@@ -468,15 +467,14 @@ impl<S: FlowStore> FlowTracker<S> {
 
     /// Returns how many distinct applications own at least one tracked flow.
     ///
-    /// Flows still waiting on attribution (no path, a synthetic placeholder,
-    /// or the unknown application) are left out rather than counted as one "unknown"
+    /// Flows whose program is not known are left out rather than counted as one "unknown"
     /// application.
     #[must_use]
     pub fn active_application_count(&self) -> u32 {
         let active = self.active.lock();
         let apps: HashSet<String> = active
             .values()
-            .filter_map(|flow| application_identity(&flow.app_path, &flow.app_name))
+            .filter_map(|flow| program_key(&flow.app))
             .collect();
         u32::try_from(apps.len()).unwrap_or(u32::MAX)
     }
@@ -500,12 +498,12 @@ impl<S: FlowStore> FlowTracker<S> {
         {
             let active = self.active.lock();
             for (flow_key, flow) in active.iter() {
-                let Some(key) = application_identity(&flow.app_path, &flow.app_name) else {
+                let Some(key) = program_key(&flow.app) else {
                     continue;
                 };
                 let acc = apps.entry(key).or_insert_with(|| Acc {
-                    app_name: flow.app_name.clone(),
-                    app_path: flow.app_path.clone(),
+                    app_name: flow.app.name.clone(),
+                    app_path: flow.app.path.clone(),
                     count: 0,
                     sent: 0,
                     received: 0,
@@ -556,20 +554,14 @@ impl<S: FlowStore> FlowTracker<S> {
             .collect()
     }
 
-    /// Keys of the live flows owned by the application at `app_path`. Empty
-    /// when the path does not identify an application (see `application_identity`).
+    /// Keys of the live flows owned by the program at `app_path`.
     #[must_use]
     pub fn application_flows(&self, app_path: &str) -> Vec<FlowKey> {
-        let Some(wanted) = application_identity(app_path, "") else {
-            return Vec::new();
-        };
+        let wanted = path_key(app_path);
         let active = self.active.lock();
         active
             .iter()
-            .filter(|(_, flow)| {
-                application_identity(&flow.app_path, &flow.app_name).as_deref()
-                    == Some(wanted.as_str())
-            })
+            .filter(|(_, flow)| program_key(&flow.app).as_ref() == Some(&wanted))
             .map(|(key, _)| *key)
             .collect()
     }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use antiwire_events::{AlertPublisher, NotificationHub, TrafficStreamingHub};
 use antiwire_platform::{SiemConfig, SiemExporter};
-use antiwire_policy::RuleEngine;
+use antiwire_policy::{AppIdentity, RuleEngine};
 mod fixtures;
 use antiwire_store::NewConnectionLog;
 use antiwire_store::Store;
@@ -100,6 +100,14 @@ pub fn app_path(stem: &str) -> String {
     } else {
         format!("/apps/{stem}.exe")
     }
+}
+
+/// The row of connections no process was seen to own.
+pub fn no_owner_app_id(store: &Store) -> i32 {
+    store
+        .record_application_sighting(&AppIdentity::no_owner(), OffsetDateTime::now_utc())
+        .expect("sighting")
+        .app_id
 }
 
 /// Tells `resolver` of this test process, as netmet reports every running process.

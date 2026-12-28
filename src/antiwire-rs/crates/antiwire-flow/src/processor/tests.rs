@@ -9,7 +9,7 @@ use crate::test_support::{
 use crate::timestamps::unix_ms;
 use antiwire_events::NotificationHub;
 use antiwire_platform::{SiemConfig, SiemExporter};
-use antiwire_policy::{RuleDirection, RuleSnapshot, TargetType, normalize_rule};
+use antiwire_policy::{AppIdentity, RuleDirection, RuleSnapshot, TargetType, normalize_rule};
 use antiwire_store::test_support::remote_name;
 use antiwire_store::{ConnectionDomainUpgrade, DnsCacheEntry, RemoteName, Store};
 use antiwire_tuning::{FLOW_DNS_ANSWER_HARD_CAP, FLOW_DNS_ANSWER_WRITE_AT};
@@ -186,7 +186,8 @@ async fn publishes_traffic_event_on_closed_flow() {
         NameRequest::adding(opening_of(&log)),
         &mut log,
     );
-    processor.publish_closed_flow(r"C:\apps\test.exe", "test.exe", &log);
+    let app = AppIdentity::program(r"C:\apps\test.exe", "test.exe");
+    processor.publish_closed_flow(&app, &log);
 
     let event = subscription.recv().await.expect("traffic event");
     assert_eq!(event.app_name, "test.exe");
@@ -195,7 +196,7 @@ async fn publishes_traffic_event_on_closed_flow() {
     assert_eq!(event.bytes_received, 64);
     assert_eq!(event.closed_at, unix_secs(log.last_seen));
     log.is_close = false;
-    assert_eq!(traffic_event_from_log("test.exe", "", &log).closed_at, 0);
+    assert_eq!(traffic_event_from_log(&app, &log).closed_at, 0);
 }
 
 #[test]
@@ -771,7 +772,7 @@ async fn a_connection_an_outbound_rule_blocks_is_recorded_and_reported_as_blocke
             NameRequest::Keep,
             &mut log,
         );
-        processor.publish_closed_flow(&path, "blocked.exe", &log);
+        processor.publish_closed_flow(&AppIdentity::program(path.as_str(), "blocked.exe"), &log);
 
         let (action, label) = if blocked {
             ("BLOCKED", FIREWALL_RULE_LABEL)
@@ -809,8 +810,6 @@ fn an_ownerless_dhcp_flow_is_not_folded_to_system() {
             "DHCPv4 client (no owner)"
         )
     );
-    assert!(crate::process_resolver::is_unknown_placeholder(&app_path));
-    assert!(crate::process_resolver::is_synthetic_path(&app_path));
 
     let after = processor.system_attribution_stats();
     assert!(after.matched > before.matched);
@@ -852,9 +851,9 @@ fn an_ownerless_flow_is_filed_under_the_system_protocol_it_speaks() {
         udp("192.168.68.72", 50_000, "192.168.68.75", 5353),
         udp("192.168.68.72", 50_000, "203.0.113.9", 4_000),
     ] {
-        assert_eq!(filed(true, &unknown), "", "{unknown:?}");
+        assert_eq!(filed(true, &unknown), "Unknown (No Owner)", "{unknown:?}");
     }
-    assert_eq!(filed(false, &received_mdns), "");
+    assert_eq!(filed(false, &received_mdns), "Unknown (No Owner)");
 }
 
 #[tokio::test]
@@ -880,11 +879,8 @@ async fn system_fold_verified_dhcp_service() {
         &meta,
     );
     assert_eq!(resolved.start_ts, 111_000);
-    let (app_id, app_path, app_name) = resolved.into_parts();
-
-    assert!(app_id > 0);
-    assert_eq!(app_path, "System");
-    assert_eq!(app_name, "system");
+    assert!(resolved.app_id > 0);
+    assert_eq!(resolved.app, AppIdentity::system());
     // The fold must not mint the service's row or alert on the way through.
     assert!(
         store
@@ -1046,13 +1042,13 @@ fn system_disabled_mode_counts_without_folding() {
     let (_dir, _, _, _, processor) = system_test_fixture();
     let before = processor.system_attribution_stats();
 
-    let (app_id, app_path, app_name) = processor.resolve_flow_app_inner(
+    let (_, label, _) = processor.resolve_flow_app_inner(
         false,
         system_services::windows(),
         &dhcp_key(),
         &ownerless_meta(),
     );
-    assert_eq!((app_id, app_path.as_str(), app_name.as_str()), (0, "", ""));
+    assert_eq!(label, "Unknown (No Owner)");
 
     let pid = 459_106;
     processor.app_resolver.processes().label(
@@ -1511,7 +1507,7 @@ fn a_late_hint_from_a_sibling_process_confirms_a_closed_row() {
     processor.await_final_name(
         1234,
         key.remote_addr,
-        "browser.exe",
+        &AppIdentity::program(BROWSER, "browser.exe"),
         opening_of(&log),
         Some(unconfirmed(&log)),
         &log,
@@ -1552,7 +1548,7 @@ fn closed_connections_held_for_a_name_are_bounded_however_few_addresses_they_sha
         processor.await_final_name(
             1234,
             key.remote_addr,
-            "browser.exe",
+            &AppIdentity::program(BROWSER, "browser.exe"),
             opening_of(&log),
             Some(unconfirmed(&log)),
             &log,
@@ -1598,7 +1594,7 @@ fn a_hinting_process_is_keyed_by_the_executable_its_connections_carry() {
     let image = processor.hint_image(pid, instant_of(now_ms));
 
     assert_ne!(image.executable, 0, "a running process has an image");
-    assert_eq!(image.executable, executable_key(&connection.app_path));
+    assert_eq!(image.executable, executable_key(&connection.app.path));
     assert_eq!(
         processor
             .hint_image(u32::MAX - 7, instant_of(now_ms))
@@ -2022,7 +2018,14 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
     store
         .insert_connection_logs(std::slice::from_ref(&log))
         .expect("write the closed row");
-    processor.await_final_name(1234, key.remote_addr, "app.exe", opening, naming, &log);
+    processor.await_final_name(
+        1234,
+        key.remote_addr,
+        &AppIdentity::program("app.exe", "app.exe"),
+        opening,
+        naming,
+        &log,
+    );
     assert_eq!(
         processor.closed_names.lock().len(),
         1,
@@ -2070,12 +2073,19 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
     processor.await_final_name(
         1234,
         key.remote_addr,
-        "app.exe",
+        &AppIdentity::program("app.exe", "app.exe"),
         opening,
         complete(true),
         &confirmed,
     );
-    processor.await_final_name(1234, key.remote_addr, "app.exe", opening, None, &confirmed);
+    processor.await_final_name(
+        1234,
+        key.remote_addr,
+        &AppIdentity::program("app.exe", "app.exe"),
+        opening,
+        None,
+        &confirmed,
+    );
     assert_eq!(processor.closed_names.lock().len(), 0);
 
     let mut inferred = closed_log(&key, 1234, "app.exe", "guess.example (inferred)");
@@ -2086,7 +2096,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
     processor.await_final_name(
         1234,
         key.remote_addr,
-        "app.exe",
+        &AppIdentity::program("app.exe", "app.exe"),
         opening,
         complete(false),
         &inferred,
@@ -2254,7 +2264,7 @@ async fn a_late_confirmed_row_is_published_again_with_its_name() {
     processor.await_final_name(
         1234,
         key.remote_addr,
-        "app.exe",
+        &AppIdentity::program("app.exe", "app.exe"),
         opening_of(&log),
         Some(unconfirmed(&log)),
         &log,
@@ -2408,7 +2418,7 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
         processor.await_final_name(
             1234,
             key.remote_addr,
-            "app.exe",
+            &AppIdentity::program("app.exe", "app.exe"),
             opening,
             Some(Naming {
                 complete_at: domain_names::complete_at(opening),

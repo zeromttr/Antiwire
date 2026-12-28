@@ -2,19 +2,19 @@
 
 use super::FlowTracker;
 use super::attribution::{
-    application_identity, attributable_process_start_ts, closed_owner_kind, is_unknown_attribution,
-    is_unowned, should_upgrade_cookie, takes_owner,
+    attributable_process_start_ts, closed_owner_kind, program_key, should_upgrade_cookie,
+    takes_owner,
 };
 use super::{
     ActiveFlow, ByteSaves, CLOSED_APP_BYTES_CAP, FlowOwner, NameLookup, RECEIVE_BATCH_LIMIT,
 };
 use crate::Result;
 use crate::app_resolver::ResolvedApplication;
-use crate::process_resolver;
 use crate::processor::{FlowProcessor, ReportedOwner};
 use crate::store::FlowStore;
 use crate::timestamps::from_unix_ms;
 use antiwire_events::CollectorHealth;
+use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_tuning::{
     FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_BYTE_SAVE_INTERVAL, FLOW_FLUSH_INTERVAL,
     FLOW_MAINTENANCE_INTERVAL, FLOW_OPEN_TIME_MAX_AGE,
@@ -168,15 +168,8 @@ impl<S: FlowStore> FlowTracker<S> {
 
     pub(super) fn on_opened(&self, key: FlowKey, meta: &FlowMeta) {
         let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        let (
-            ResolvedApplication {
-                app_id,
-                app_path,
-                app_name,
-                ..
-            },
-            incoming_start_ts,
-        ) = self.incoming_application(&key, meta);
+        let (ResolvedApplication { app_id, app, .. }, incoming_start_ts) =
+            self.incoming_application(&key, meta);
         let process_started = self.process_started(meta, incoming_start_ts);
         // A contradicting cookie proves the tuple was recycled onto a different socket. Close
         // the previous flow first so the two never share byte totals or attribution.
@@ -191,8 +184,7 @@ impl<S: FlowStore> FlowTracker<S> {
                     flow.process_start_ts = incoming_start_ts;
                     flow.process_started = process_started;
                     flow.app_id = app_id;
-                    flow.app_path = app_path;
-                    flow.app_name = app_name;
+                    flow.app = app;
                 }
                 if should_upgrade_cookie(flow.cookie, meta.cookie) {
                     flow.cookie = meta.cookie;
@@ -208,8 +200,7 @@ impl<S: FlowStore> FlowTracker<S> {
             process_start_ts: incoming_start_ts,
             process_started,
             app_id,
-            app_path,
-            app_name,
+            app,
             cookie: meta.cookie,
         };
         self.track(key, owner, meta.opened);
@@ -238,8 +229,7 @@ impl<S: FlowStore> FlowTracker<S> {
             conn_id: self.next_conn_id.fetch_add(1, Ordering::Relaxed),
             open_pid: owner.pid,
             app_id: owner.app_id,
-            app_path: owner.app_path,
-            app_name: owner.app_name,
+            app: owner.app,
             pid: owner.pid,
             bytes_sent: 0,
             bytes_received: 0,
@@ -271,14 +261,13 @@ impl<S: FlowStore> FlowTracker<S> {
     /// Ends the record of a flow that is no longer tracked though netmet still has it open,
     /// and keeps its owner, if it has one, for the record of what it carries later.
     pub(super) fn evict(&self, key: FlowKey, flow: ActiveFlow) {
-        if !is_unowned(&flow) {
+        if !flow.app.is_unknown() {
             let owner = FlowOwner {
                 pid: flow.pid,
                 process_start_ts: flow.process_start_ts,
                 process_started: flow.process_started,
                 app_id: flow.app_id,
-                app_path: flow.app_path.clone(),
-                app_name: flow.app_name.clone(),
+                app: flow.app.clone(),
                 cookie: flow.cookie,
             };
             self.evicted_owners
@@ -295,14 +284,10 @@ impl<S: FlowStore> FlowTracker<S> {
     ) -> Option<Arc<antiwire_events::TrafficEvent>> {
         self.processor.as_ref().filter(|p| p.wants_byte_updates())?;
         let matching = flow.traffic_template.as_ref().is_some_and(|template| {
-            template.app_name == flow.app_name && template.app_path == flow.app_path
+            template.app_name == flow.app.name && template.app_path == flow.app.path
         });
         if !matching {
-            flow.traffic_template = Some(FlowProcessor::byte_update_template(
-                key,
-                &flow.app_name,
-                &flow.app_path,
-            ));
+            flow.traffic_template = Some(FlowProcessor::byte_update_template(key, &flow.app));
         }
         flow.traffic_template.clone()
     }
@@ -335,7 +320,7 @@ impl<S: FlowStore> FlowTracker<S> {
         if flow.bytes_sent == 0 && flow.bytes_received == 0 {
             return;
         }
-        let Some(key) = application_identity(&flow.app_path, &flow.app_name) else {
+        let Some(key) = program_key(&flow.app) else {
             return;
         };
         let mut closed = self.closed_app_bytes.lock();
@@ -408,48 +393,40 @@ impl<S: FlowStore> FlowTracker<S> {
 
     /// Finalizes a completed flow and queues its connection log.
     pub(super) fn finalize_and_queue_log(&self, key: FlowKey, mut flow: ActiveFlow) {
-        self.normalize_active_flow(&mut flow);
         self.record_closed_bytes(&flow);
         // The close was observed now: stamp it so the final delta and the close
         // time both reflect the end of the connection, not its last bytes.
         flow.touch();
-        self.closed_owners[closed_owner_kind(&flow.app_path, &flow.app_name)]
-            .fetch_add(1, Ordering::Relaxed);
+        self.closed_owners[closed_owner_kind(flow.app.kind)].fetch_add(1, Ordering::Relaxed);
         self.queue_closing_log(key, &flow);
     }
 
-    /// The application `meta` names for the flow at `key`, with its name normalized, and the
-    /// creation time of its process when known.
+    /// The application `meta` names for the flow at `key`, and the creation time of its
+    /// process when known.
     fn incoming_application(
         &self,
         key: &FlowKey,
         meta: &FlowMeta,
     ) -> (ResolvedApplication, Option<u64>) {
         let owner_pid = ReportedOwner::of(&meta.owner).pid;
-        let ResolvedApplication {
-            app_id,
-            app_path,
-            app_name,
-            start_ts,
-        } = self.processor.as_ref().map_or(
-            ResolvedApplication {
+        let application = self.processor.as_ref().map_or_else(
+            || ResolvedApplication {
                 app_id: i32::try_from(owner_pid).unwrap_or(0),
-                app_path: String::new(),
-                app_name: String::new(),
+                app: if owner_pid == 0 {
+                    AppIdentity::no_owner()
+                } else {
+                    AppIdentity::name_only("")
+                },
                 start_ts: 0,
             },
             |processor| processor.resolve_flow_app(key, meta),
         );
+        let start_ts = application.start_ts;
         let resolved_start_ts = (owner_pid > 0 && start_ts > 0).then_some(start_ts);
-        let incoming_start_ts = attributable_process_start_ts(meta).or(resolved_start_ts);
-        let (app_id, app_path, app_name) = self.normalize_unattributed(app_id, app_path, app_name);
-        let application = ResolvedApplication {
-            app_id,
-            app_path,
-            app_name,
-            start_ts,
-        };
-        (application, incoming_start_ts)
+        (
+            application,
+            attributable_process_start_ts(meta).or(resolved_start_ts),
+        )
     }
 
     /// When the process `meta` names, which netmet dates `start_ts`, started, as DNS hints
@@ -484,9 +461,7 @@ impl<S: FlowStore> FlowTracker<S> {
         if !takes_owner(flow.pid, owner_pid) {
             return flow;
         }
-        let named = flow.app_id > 0
-            && !is_unknown_attribution(&flow)
-            && !process_resolver::is_recoverable_placeholder(&flow.app_path);
+        let named = flow.app_id > 0 && matches!(flow.app.kind, AppKind::Program | AppKind::System);
         if named
             && flow.pid == owner_pid
             && flow.process_start_ts == attributable_process_start_ts(meta)
@@ -498,8 +473,7 @@ impl<S: FlowStore> FlowTracker<S> {
         flow.process_start_ts = start_ts;
         flow.process_started = self.process_started(meta, start_ts);
         flow.app_id = application.app_id;
-        flow.app_path = application.app_path;
-        flow.app_name = application.app_name;
+        flow.app = application.app;
         flow
     }
 }

@@ -10,7 +10,9 @@ const globals = globalThis as { window?: unknown };
 // A stand-in for the Electron preload bridge (`window.antiwire`); `#lib/bridge.ts`
 // reads it on every call, so tests can install and remove it.
 beforeEach(() => {
-  globals.window = { antiwire: { invoke, on: () => () => {}, platform: 'win32' } };
+  globals.window = {
+    antiwire: { invoke, on: () => () => {}, platform: 'win32' },
+  };
 });
 
 afterEach(() => {
@@ -29,13 +31,14 @@ describe('normalizeIconPath', () => {
     );
   });
 
-  test('rejects placeholders and bare executable names', () => {
+  test('rejects labels and bare executable names', () => {
     expect(normalizeIconPath(undefined)).toBeNull();
     expect(normalizeIconPath('')).toBeNull();
     expect(normalizeIconPath('unknown')).toBeNull();
     expect(normalizeIconPath('chrome.exe')).toBeNull();
-    expect(normalizeIconPath('System / Elevated Process')).toBeNull();
     expect(normalizeIconPath('Path unavailable')).toBeNull();
+    expect(normalizeIconPath('Unknown (No Owner): mDNS')).toBeNull();
+    expect(normalizeIconPath('Unknown (No Owner): a/b')).toBeNull();
   });
 
   test('accepts absolute Windows and Unix paths', () => {

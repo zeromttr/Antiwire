@@ -2,13 +2,14 @@ use std::sync::Arc;
 
 use antiwire_events::{Alert, AlertKind, AlertPublisher, Severity};
 use antiwire_platform::SiemExporter;
-use antiwire_store::Store;
+use antiwire_policy::{AppIdentity, AppKind};
+use antiwire_store::{ApplicationSighting, Store};
 use antiwire_tuning::KNOWN_APP_IDS_CACHE_CAP;
 use moka::sync::Cache;
 use time::OffsetDateTime;
 use tracing::warn;
 
-use crate::process_resolver::{self, ProcessIdentities, ResolvedIdentity};
+use crate::process_resolver::{ProcessIdentities, ResolvedIdentity};
 use crate::sanitize;
 
 /// Re-points persisted firewall rules when an application's executable moves.
@@ -32,7 +33,7 @@ pub struct AppIdResolver {
     store: Arc<Store>,
     alerts: AlertPublisher,
     siem: SiemExporter,
-    known: Cache<(String, String), i32>,
+    known: Cache<ApplicationKey, i32>,
     rule_retargeter: Option<Arc<dyn AppRuleRetargeter>>,
     /// The process evidence every resolution through this resolver draws on.
     processes: ProcessIdentities,
@@ -40,19 +41,26 @@ pub struct AppIdResolver {
 
 /// Application attribution and the process-instance evidence that selected it.
 pub(crate) struct ResolvedApplication {
+    /// Its row, or zero when the store would not take one.
     pub app_id: i32,
-    pub app_path: String,
-    pub app_name: String,
+    pub app: AppIdentity,
     pub start_ts: u64,
 }
 
-impl ResolvedApplication {
-    pub fn into_parts(self) -> (i32, String, String) {
-        (self.app_id, self.app_path, self.app_name)
-    }
+/// What tells one application from another here: its kind, and its path or, when it is
+/// known by name only, its name. The name shown for a path is no part of its identity.
+type ApplicationKey = (AppKind, String);
+
+fn application_key(kind: AppKind, path: &str, name: &str) -> ApplicationKey {
+    let key = if kind == AppKind::NameOnly {
+        name
+    } else {
+        path
+    };
+    (kind, key.to_owned())
 }
 
-fn build_known_app_cache(max_capacity: u64) -> Cache<(String, String), i32> {
+fn build_known_app_cache(max_capacity: u64) -> Cache<ApplicationKey, i32> {
     Cache::builder().max_capacity(max_capacity).build()
 }
 
@@ -89,165 +97,81 @@ impl AppIdResolver {
         &self.processes
     }
 
-    /// The application row for an already resolved identity, created on first
-    /// sight. An empty path is a failed resolution and gets no row.
+    /// The application row for an already resolved identity, created on first sight.
     pub(crate) fn application_for(&self, identity: ResolvedIdentity) -> ResolvedApplication {
         ResolvedApplication {
-            app_id: if identity.path.is_empty() {
-                0
-            } else {
-                self.get_or_create_app_id(&identity.path, &identity.name)
-            },
-            app_path: identity.path,
-            app_name: identity.name,
+            app_id: self.get_or_create_app_id(&identity.app),
+            app: identity.app,
             start_ts: identity.start_ts,
         }
     }
 
-    /// Returns `(app_id, app_path, app_name)` for a flow with no observed owner.
+    /// The application row for `app`, an owner that is no process.
+    pub(crate) fn application_without_process(&self, app: AppIdentity) -> ResolvedApplication {
+        self.application_for(ResolvedIdentity { app, start_ts: 0 })
+    }
+
+    /// Returns the database id for `app`, creating the application row when needed, or
+    /// zero when the store would not take one.
     ///
-    /// This is distinct from [`Self::unknown_exited`]: no PID was ever known, so
-    /// there is no resolution that could have failed. Keeping the two apart
-    /// makes the residual unknowns diagnosable.
-    pub(crate) fn unknown_no_owner(&self) -> (i32, String, String) {
-        self.unknown_placeholder("Unknown (No Owner)")
-    }
-
-    /// The application row for flows with no observed owner that speak `protocol`, a system
-    /// protocol known by its wire shape. Like [`Self::unknown_no_owner`] it names no
-    /// application; it says what the traffic is, which the wire shape does show.
-    pub(crate) fn unowned_protocol(&self, protocol: &str) -> ResolvedApplication {
-        let app_path = antiwire_policy::unowned_protocol_path(protocol);
-        let app_name = format!("{protocol} (no owner)");
-        ResolvedApplication {
-            app_id: self.get_or_create_app_id(&app_path, &app_name),
-            app_path,
-            app_name,
-            start_ts: 0,
-        }
-    }
-
-    /// Returns `(app_id, app_path, app_name)` for a PID that exited before resolution.
-    pub(crate) fn unknown_exited(&self) -> (i32, String, String) {
-        self.unknown_placeholder("Unknown (Exited)")
-    }
-
-    /// Returns `(app_id, app_path, app_name)` for the canonical `System` identity.
-    ///
-    /// Used for OS-originated traffic the classifier folded. The path is synthetic,
-    /// so this never raises new-application or relocation alerts and always joins
-    /// the single `System` row.
-    pub(crate) fn system_identity(&self) -> (i32, String, String) {
-        let app_path = crate::system_services::SYSTEM_APP_PATH.to_owned();
-        let app_name = crate::system_services::SYSTEM_APP_NAME.to_owned();
-        (
-            self.get_or_create_app_id(&app_path, &app_name),
-            app_path,
-            app_name,
-        )
-    }
-
-    pub(crate) fn resolved_system_identity(&self, start_ts: u64) -> ResolvedApplication {
-        let (app_id, app_path, app_name) = self.system_identity();
-        ResolvedApplication {
-            app_id,
-            app_path,
-            app_name,
-            start_ts,
-        }
-    }
-
-    fn unknown_placeholder(&self, app_path: &str) -> (i32, String, String) {
-        let app_name = process_resolver::UNKNOWN_APP_NAME.to_owned();
-        (
-            self.get_or_create_app_id(app_path, &app_name),
-            app_path.to_owned(),
-            app_name,
-        )
-    }
-
-    /// Returns the database id for `app_path`, creating the application row when needed.
-    ///
-    /// The identity is the path, so a first sighting of a path always reaches
+    /// A program is its path, so a first sighting of a path always reaches
     /// the store and a later name collision cannot repoint an existing row.
-    /// Both inputs are sanitized here, the single boundary through which
+    /// Its strings are sanitized here, the single boundary through which
     /// process-chosen strings enter the applications table and its alerts.
-    pub(crate) fn get_or_create_app_id(&self, app_path: &str, app_name: &str) -> i32 {
-        let app_path = sanitize::trimmed(app_path, sanitize::MAX_PATH_CHARS);
-        let app_name = sanitize::trimmed(app_name, sanitize::MAX_NAME_CHARS);
-        if app_path.is_empty() {
-            return 0;
-        }
-
-        let authoritative_path = path_is_authoritative(&app_path);
-        let cache_key = cache_key_for(&app_path, &app_name, authoritative_path);
+    pub(crate) fn get_or_create_app_id(&self, app: &AppIdentity) -> i32 {
+        let app = AppIdentity {
+            kind: app.kind,
+            path: sanitize::trimmed(&app.path, sanitize::MAX_PATH_CHARS),
+            name: sanitize::trimmed(&app.name, sanitize::MAX_NAME_CHARS),
+        };
+        let cache_key = application_key(app.kind, &app.path, &app.name);
         if let Some(app_id) = self.known.get(&cache_key) {
             return app_id;
         }
 
-        let app_id = match self.store.record_application_sighting(
-            &app_name,
-            &app_path,
-            authoritative_path,
-            OffsetDateTime::now_utc(),
-        ) {
-            Ok(sighting) => {
-                // Placeholder paths describe a failed resolution, not a new
-                // program, so they must not raise new-application or relocation
-                // alerts. Real paths still do.
-                if !process_resolver::is_synthetic_path(&app_path) {
-                    let previous_path = sighting
-                        .previous_path
-                        .as_deref()
-                        .filter(|path| !process_resolver::is_synthetic_path(path));
-                    if sighting.is_new_application {
-                        match previous_path {
-                            // The same name is already known from a real
-                            // location: this is a move (or an impersonation),
-                            // not a first sighting.
-                            Some(previous_path) => {
-                                self.notify_path_change(
-                                    &app_name,
-                                    previous_path,
-                                    &app_path,
-                                    Severity::Warning,
-                                );
-                            }
-                            None => self.notify_new_application(&app_name, &app_path),
-                        }
-                    } else if sighting.path_changed {
-                        // A version bump inside the same install family keeps
-                        // one identity; the move is informational, not a new
-                        // application or a relocation.
-                        if let Some(previous_path) = previous_path {
-                            self.notify_path_change(
-                                &app_name,
-                                previous_path,
-                                &app_path,
-                                Severity::Info,
-                            );
-                            if let Some(retargeter) = &self.rule_retargeter {
-                                retargeter.retarget_app_rules(previous_path, &app_path);
-                            }
-                        }
-                    }
-                }
-                sighting.app_id
-            }
+        let sighting = match self
+            .store
+            .record_application_sighting(&app, OffsetDateTime::now_utc())
+        {
+            Ok(sighting) => sighting,
             Err(error) => {
-                warn!(error = %error, app_path, app_name, "failed to record application sighting");
-                // A real executable path is the identity. A failed write must
+                warn!(%error, app_path = app.path, app_name = app.name, "failed to record application sighting");
+                // A program's path is its identity. A failed write must
                 // not fall back to an older same-name row: caching that id
                 // would make the resolver stop retrying after the database
                 // recovers and could suppress a version-move retarget.
-                0
+                return 0;
             }
         };
-
-        if app_id > 0 {
-            self.remember_app_id(&cache_key, app_id);
+        // Any other kind of owner is no program, so it can be neither new nor moved.
+        if app.kind == AppKind::Program {
+            self.notify_sighting(&app, &sighting);
         }
-        app_id
+        self.known.insert(cache_key, sighting.app_id);
+        sighting.app_id
+    }
+
+    /// Raises a program seen for the first time, or running from a new place.
+    fn notify_sighting(&self, app: &AppIdentity, sighting: &ApplicationSighting) {
+        match &sighting.previous_path {
+            // The same name is already known from another location: this is a move (or an
+            // impersonation), not a first sighting.
+            Some(previous_path) if sighting.is_new_application => {
+                self.notify_path_change(&app.name, previous_path, &app.path, Severity::Warning);
+            }
+            // A version bump inside the same install family keeps one identity; the move is
+            // informational, not a new application or a relocation.
+            Some(previous_path) => {
+                self.notify_path_change(&app.name, previous_path, &app.path, Severity::Info);
+                if let Some(retargeter) = &self.rule_retargeter {
+                    retargeter.retarget_app_rules(previous_path, &app.path);
+                }
+            }
+            None if sighting.is_new_application => {
+                self.notify_new_application(&app.name, &app.path);
+            }
+            None => {}
+        }
     }
 
     fn notify_new_application(&self, app_name: &str, app_path: &str) {
@@ -283,32 +207,15 @@ impl AppIdResolver {
         ));
     }
 
-    fn remember_app_id(&self, cache_key: &(String, String), app_id: i32) {
-        self.known.insert(cache_key.clone(), app_id);
-    }
-
     /// Loads the saved applications, so that one seen again does not go to the store.
-    ///
-    /// An application found here is never looked up again, which also means its saved name
-    /// is never refreshed. So this is where a name an earlier build got wrong is put right;
-    /// see [`process_resolver::name_without_stray_suffix`].
     fn warm_cache(&self) {
         match self.store.list_applications() {
             Ok(apps) => {
                 for app in apps {
-                    if let Some(name) =
-                        process_resolver::name_without_stray_suffix(&app.app_name, &app.app_path)
-                        && let Err(error) = self.store.rename_application(app.id, name)
-                    {
-                        warn!(%error, app_id = app.id, "failed to repair an application name");
-                    }
-                    if !app.app_path.is_empty() {
-                        let authoritative = path_is_authoritative(&app.app_path);
-                        self.known.insert(
-                            cache_key_for(&app.app_path, &app.app_name, authoritative),
-                            app.id,
-                        );
-                    }
+                    self.known.insert(
+                        application_key(app.kind, &app.app_path, &app.app_name),
+                        app.id,
+                    );
                 }
                 self.known.run_pending_tasks();
             }
@@ -317,36 +224,11 @@ impl AppIdResolver {
     }
 }
 
-/// Whether an application path is a real identity rather than a failed resolution.
-///
-/// Unknown placeholders are path-keyed so each failure reason (`No Owner`,
-/// `Exited`, `Access Denied`) keeps its own application row. The basename
-/// fallback (`Path unavailable`) stays name-keyed: a name's failures share one
-/// placeholder row of their own, never the row of a real path of that name.
-fn path_is_authoritative(app_path: &str) -> bool {
-    !process_resolver::is_synthetic_path(app_path)
-        || process_resolver::is_unknown_placeholder(app_path)
-}
-
-/// Builds the `known` cache key for one application identity.
-///
-/// A real path and an unknown placeholder (`Unknown (Exited)`) are the whole
-/// identity, so the display name is not part of the key. Remaining synthetics
-/// (`Path unavailable`) stay name-keyed: each name has one placeholder row.
-fn cache_key_for(app_path: &str, app_name: &str, authoritative_path: bool) -> (String, String) {
-    if authoritative_path {
-        (app_path.to_owned(), String::new())
-    } else {
-        (app_path.to_owned(), app_name.to_owned())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support;
     use antiwire_events::NotificationHub;
-    use antiwire_policy::BASENAME_FALLBACK_PATH;
     use tempfile::tempdir;
 
     fn fixture(dir: &std::path::Path) -> (Arc<Store>, AlertPublisher, AppIdResolver) {
@@ -374,97 +256,56 @@ mod tests {
         }
     }
 
-    /// What version 0.1.0 saved on Linux and macOS. The daemon caches each application by
-    /// path when it starts, so without a repair there these names stayed for good.
-    #[cfg(not(windows))]
     #[test]
-    fn names_an_earlier_build_saved_with_an_exe_suffix_are_repaired_at_start() {
-        let dir = tempdir().expect("tempdir");
-        let (store, _, first) = fixture(dir.path());
-        let now = OffsetDateTime::now_utc();
-        let saved = |name: &str, path: &str, authoritative: bool| {
-            store
-                .record_application_sighting(name, path, authoritative, now)
-                .expect("sighting")
-                .app_id
-        };
-        let curl = saved("curl.exe", "/usr/bin/curl", true);
-        let unknown = saved("unknown.exe", "Unknown (Exited)", true);
-        // Its own name ends in `.exe`, as its path shows.
-        let wine = saved("tool.exe", "/home/me/.wine/drive_c/tool.exe", true);
-        // No path to check the name against.
-        let pathless = saved("dig.exe", BASENAME_FALLBACK_PATH, false);
-        drop(first);
-
-        let publisher = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
-        let resolver = AppIdResolver::new(
-            Arc::clone(&store),
-            publisher,
-            SiemExporter::new(antiwire_platform::SiemConfig::default()),
-        );
-        let name = |id: i32| {
-            store
-                .find_applications_by_ids(&[id])
-                .expect("applications")
-                .remove(0)
-                .app_name
-        };
-        assert_eq!(name(curl), "curl");
-        assert_eq!(name(unknown), crate::process_resolver::UNKNOWN_APP_NAME);
-        assert_eq!(name(wine), "tool.exe");
-        assert_eq!(name(pathless), "dig.exe");
-        // The repaired rows are still the ones their paths resolve to.
-        assert_eq!(resolver.get_or_create_app_id("/usr/bin/curl", "curl"), curl);
-        assert_eq!(resolver.unknown_exited().0, unknown);
-    }
-
-    #[test]
-    fn unknown_exited_returns_stable_application_id() {
-        let dir = tempdir().expect("tempdir");
-        let (_, _, resolver) = fixture(dir.path());
-
-        let first = resolver.unknown_exited();
-        let second = resolver.unknown_exited();
-        assert!(first.0 > 0);
-        assert_eq!(first.0, second.0);
-        assert_eq!(first.1, "Unknown (Exited)");
-        assert_eq!(first.2, crate::process_resolver::UNKNOWN_APP_NAME);
-    }
-
-    #[test]
-    fn unknown_no_owner_is_stable_and_distinct_from_exited() {
+    fn owners_that_are_no_program_keep_a_row_each() {
         let dir = tempdir().expect("tempdir");
         let (store, _, resolver) = fixture(dir.path());
 
-        let no_owner = resolver.unknown_no_owner();
-        let again = resolver.unknown_no_owner();
-        let exited = resolver.unknown_exited();
-        assert!(no_owner.0 > 0);
-        assert_eq!(no_owner.0, again.0);
-        assert_eq!(no_owner.1, "Unknown (No Owner)");
-        assert_eq!(no_owner.2, crate::process_resolver::UNKNOWN_APP_NAME);
-        assert_ne!(
-            no_owner.0, exited.0,
-            "the two placeholder reasons must not share a row"
+        let owners = [
+            AppIdentity::system(),
+            AppIdentity::unidentified(),
+            AppIdentity::no_owner(),
+            AppIdentity::unowned_protocol("mDNS"),
+            AppIdentity::name_only("curl"),
+            AppIdentity::name_only("wget"),
+        ];
+        let ids = owners
+            .each_ref()
+            .map(|app| resolver.get_or_create_app_id(app));
+        assert!(ids.iter().all(|id| *id > 0));
+        assert_eq!(
+            ids,
+            owners
+                .each_ref()
+                .map(|app| resolver.get_or_create_app_id(app))
         );
-        assert_eq!(store.list_applications().expect("apps").len(), 2);
+        assert_eq!(
+            store.list_applications().expect("apps").len(),
+            owners.len(),
+            "each reason an owner is not known has a row of its own"
+        );
     }
 
     #[tokio::test]
-    async fn placeholder_identities_do_not_raise_new_application_alerts() {
+    async fn owners_that_are_no_program_do_not_raise_new_application_alerts() {
         let dir = tempdir().expect("tempdir");
         let (_, publisher, resolver) = fixture(dir.path());
         let mut events = publisher.subscribe();
 
-        assert!(resolver.unknown_no_owner().0 > 0);
-        assert!(resolver.unknown_exited().0 > 0);
-        assert!(resolver.unknown_no_owner().0 > 0);
+        for app in [
+            AppIdentity::no_owner(),
+            AppIdentity::unidentified(),
+            AppIdentity::name_only("curl"),
+            AppIdentity::system(),
+        ] {
+            assert!(resolver.get_or_create_app_id(&app) > 0);
+        }
 
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(50), events.recv())
                 .await
                 .is_err(),
-            "placeholders describe a failed resolution, not a new application"
+            "none of these is a new application"
         );
     }
 
@@ -473,43 +314,45 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let (_, _, resolver) = fixture(dir.path());
 
-        let first = resolver.get_or_create_app_id(r"C:\Program Files\Example\app.exe", "app.exe");
+        let first = resolver.get_or_create_app_id(&AppIdentity::program(
+            r"C:\Program Files\Example\app.exe",
+            "app.exe",
+        ));
         assert!(first > 0);
 
-        let second = resolver.get_or_create_app_id(r"C:\Program Files\Example\app.exe", "app.exe");
+        let second = resolver.get_or_create_app_id(&AppIdentity::program(
+            r"C:\Program Files\Example\app.exe",
+            "app.exe",
+        ));
         assert_eq!(first, second);
     }
 
     #[test]
     fn known_application_cache_is_bounded() {
         let cache = build_known_app_cache(2);
-        cache.insert(("one.exe".to_owned(), "one.exe".to_owned()), 1);
-        assert_eq!(
-            cache.get(&("one.exe".to_owned(), "one.exe".to_owned())),
-            Some(1)
-        );
+        let key = |name: &str| (AppKind::Program, name.to_owned());
+        cache.insert(key("one.exe"), 1);
+        assert_eq!(cache.get(&key("one.exe")), Some(1));
 
-        cache.insert(("two.exe".to_owned(), "two.exe".to_owned()), 2);
-        cache.insert(("three.exe".to_owned(), "three.exe".to_owned()), 3);
+        cache.insert(key("two.exe"), 2);
+        cache.insert(key("three.exe"), 3);
         cache.run_pending_tasks();
 
         assert!(cache.entry_count() <= 2);
     }
 
     #[test]
-    fn cache_keys_follow_path_authority() {
-        for (path, name, expected) in [
-            (r"C:\apps\app.exe", "app.exe", ""),
+    fn only_an_application_known_by_name_is_cached_by_it() {
+        for (app, key) in [
             (
-                "Unknown (Exited)",
-                crate::process_resolver::UNKNOWN_APP_NAME,
-                "",
+                AppIdentity::program(r"C:\apps\app.exe", "app.exe"),
+                r"C:\apps\app.exe",
             ),
-            (BASENAME_FALLBACK_PATH, "svchost.exe", "svchost.exe"),
+            (AppIdentity::name_only("svchost.exe"), "svchost.exe"),
         ] {
             assert_eq!(
-                cache_key_for(path, name, path_is_authoritative(path)),
-                (path.to_owned(), expected.to_owned())
+                application_key(app.kind, &app.path, &app.name),
+                (app.kind, key.to_owned())
             );
         }
     }
@@ -520,15 +363,19 @@ mod tests {
         let (store, publisher, resolver) = fixture(dir.path());
         let mut events = publisher.subscribe();
 
-        let installed =
-            resolver.get_or_create_app_id(r"C:\Program Files\Vendor\v1\updater.exe", "updater.exe");
+        let installed = resolver.get_or_create_app_id(&AppIdentity::program(
+            r"C:\Program Files\Vendor\v1\updater.exe",
+            "updater.exe",
+        ));
         assert_eq!(
             events.recv().await.expect("new app").kind,
             AlertKind::NewApplication
         );
 
-        let relocated = resolver
-            .get_or_create_app_id(r"C:\Users\me\AppData\Local\Temp\updater.exe", "updater.exe");
+        let relocated = resolver.get_or_create_app_id(&AppIdentity::program(
+            r"C:\Users\me\AppData\Local\Temp\updater.exe",
+            "updater.exe",
+        ));
         assert_ne!(
             relocated, installed,
             "a different path is a different application identity"
@@ -565,19 +412,19 @@ mod tests {
         let (store, publisher, resolver) = fixture(dir.path());
         let mut events = publisher.subscribe();
 
-        let first = resolver.get_or_create_app_id(
+        let first = resolver.get_or_create_app_id(&AppIdentity::program(
             r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.5\GitHubDesktop.exe",
             "GitHubDesktop.exe",
-        );
+        ));
         assert_eq!(
             events.recv().await.expect("new app").kind,
             AlertKind::NewApplication
         );
 
-        let updated = resolver.get_or_create_app_id(
+        let updated = resolver.get_or_create_app_id(&AppIdentity::program(
             r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.6\GitHubDesktop.exe",
             "GitHubDesktop.exe",
-        );
+        ));
         assert_eq!(updated, first, "a version bump is the same application");
         assert_eq!(store.list_applications().expect("apps").len(), 1);
 
@@ -593,10 +440,10 @@ mod tests {
 
         // Re-running the current version raises nothing further.
         assert_eq!(
-            resolver.get_or_create_app_id(
+            resolver.get_or_create_app_id(&AppIdentity::program(
                 r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.6\GitHubDesktop.exe",
-                "GitHubDesktop.exe",
-            ),
+                "GitHubDesktop.exe"
+            )),
             first
         );
         assert!(
@@ -612,19 +459,19 @@ mod tests {
         let (store, publisher, resolver) = fixture(dir.path());
         let mut events = publisher.subscribe();
 
-        let installed = resolver.get_or_create_app_id(
+        let installed = resolver.get_or_create_app_id(&AppIdentity::program(
             r"C:\Users\me\AppData\Local\GitHubDesktop\app-3.6.6\GitHubDesktop.exe",
             "GitHubDesktop.exe",
-        );
+        ));
         assert_eq!(
             events.recv().await.expect("new app").kind,
             AlertKind::NewApplication
         );
 
-        let desktop = resolver.get_or_create_app_id(
+        let desktop = resolver.get_or_create_app_id(&AppIdentity::program(
             r"C:\Users\me\Desktop\GitHubDesktop.exe",
             "GitHubDesktop.exe",
-        );
+        ));
         assert_ne!(desktop, installed);
         assert_eq!(store.list_applications().expect("apps").len(), 2);
         assert_eq!(
@@ -641,13 +488,19 @@ mod tests {
         let resolver = resolver.with_rule_retargeter(retargeter.clone());
         let mut events = publisher.subscribe();
 
-        resolver.get_or_create_app_id(r"C:\Users\me\app-1.0\app.exe", "app.exe");
+        resolver.get_or_create_app_id(&AppIdentity::program(
+            r"C:\Users\me\app-1.0\app.exe",
+            "app.exe",
+        ));
         assert_eq!(
             events.recv().await.expect("new app").kind,
             AlertKind::NewApplication
         );
 
-        resolver.get_or_create_app_id(r"C:\Users\me\app-2.0\app.exe", "app.exe");
+        resolver.get_or_create_app_id(&AppIdentity::program(
+            r"C:\Users\me\app-2.0\app.exe",
+            "app.exe",
+        ));
         assert_eq!(
             events.recv().await.expect("path change").kind.as_str(),
             "APP_PATH_CHANGED"
@@ -655,7 +508,10 @@ mod tests {
 
         // A copy outside the install root is a new application, so its rules
         // must not be re-pointed at the installed binary's path.
-        resolver.get_or_create_app_id(r"C:\Users\me\Desktop\app.exe", "app.exe");
+        resolver.get_or_create_app_id(&AppIdentity::program(
+            r"C:\Users\me\Desktop\app.exe",
+            "app.exe",
+        ));
         assert_eq!(
             events.recv().await.expect("path change").kind.as_str(),
             "APP_PATH_CHANGED"
@@ -673,17 +529,19 @@ mod tests {
         let (store, publisher, resolver) = fixture(dir.path());
         let mut events = publisher.subscribe();
 
-        let chrome = resolver.get_or_create_app_id(
+        let chrome = resolver.get_or_create_app_id(&AppIdentity::program(
             r"C:\Program Files\Google\Chrome\Application\chrome.exe",
             "chrome.exe",
-        );
+        ));
         assert_eq!(
             events.recv().await.expect("new app").kind,
             AlertKind::NewApplication
         );
 
-        let impostor = resolver
-            .get_or_create_app_id(r"C:\Users\me\AppData\Local\Temp\chrome.exe", "chrome.exe");
+        let impostor = resolver.get_or_create_app_id(&AppIdentity::program(
+            r"C:\Users\me\AppData\Local\Temp\chrome.exe",
+            "chrome.exe",
+        ));
         assert_ne!(impostor, chrome);
 
         // The impostor raises an alert and gets its own row; Chrome's stored
@@ -708,14 +566,16 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let (store, _, resolver) = fixture(dir.path());
 
-        let first = resolver.get_or_create_app_id(r"C:\apps\Tool.exe", "Tool.exe");
-        let recased = resolver.get_or_create_app_id(r"C:\Apps\tool.exe", "Tool.exe");
+        let first =
+            resolver.get_or_create_app_id(&AppIdentity::program(r"C:\apps\Tool.exe", "Tool.exe"));
+        let recased =
+            resolver.get_or_create_app_id(&AppIdentity::program(r"C:\Apps\tool.exe", "Tool.exe"));
 
         assert_eq!(first, recased);
         assert_eq!(store.list_applications().expect("apps").len(), 1);
     }
 
-    /// A failed resolution is filed under its name's placeholder, not the real
+    /// A process known by name only is filed under that name, not under the
     /// program of that name (#29), and raises no alert.
     #[tokio::test]
     async fn failed_path_resolution_does_not_look_like_a_relocation() {
@@ -723,12 +583,13 @@ mod tests {
         let (store, publisher, resolver) = fixture(dir.path());
         let mut events = publisher.subscribe();
 
-        let real = resolver.get_or_create_app_id(r"C:\apps\guarded.exe", "guarded.exe");
+        let real = resolver
+            .get_or_create_app_id(&AppIdentity::program(r"C:\apps\guarded.exe", "guarded.exe"));
         assert_eq!(
             events.recv().await.expect("new app").kind,
             AlertKind::NewApplication
         );
-        let fallback = resolver.get_or_create_app_id(BASENAME_FALLBACK_PATH, "guarded.exe");
+        let fallback = resolver.get_or_create_app_id(&AppIdentity::name_only("guarded.exe"));
 
         assert_ne!(fallback, real);
         assert!(
@@ -747,22 +608,25 @@ mod tests {
         );
     }
 
-    /// A placeholder seen first is no earlier location: the first real path is
-    /// a new application, and the next real path a move from the first.
+    /// A process known only by its name is at no earlier location: the first path is
+    /// a new application, and the next path a move from the first.
     #[tokio::test]
-    async fn a_placeholder_seen_first_is_no_earlier_location() {
+    async fn a_process_known_by_name_first_is_no_earlier_location() {
         let dir = tempdir().expect("tempdir");
         let (_store, publisher, resolver) = fixture(dir.path());
         let mut events = publisher.subscribe();
         let wait = std::time::Duration::from_millis(50);
 
-        resolver.get_or_create_app_id(BASENAME_FALLBACK_PATH, "guarded.exe");
+        resolver.get_or_create_app_id(&AppIdentity::name_only("guarded.exe"));
         let none = tokio::time::timeout(wait, events.recv()).await;
-        assert!(none.is_err(), "a placeholder raises nothing");
-        resolver.get_or_create_app_id(r"C:\apps\guarded.exe", "guarded.exe");
+        assert!(none.is_err(), "a name alone raises nothing");
+        resolver.get_or_create_app_id(&AppIdentity::program(r"C:\apps\guarded.exe", "guarded.exe"));
         let first = events.recv().await.expect("new app");
         assert_eq!(first.kind, AlertKind::NewApplication);
-        resolver.get_or_create_app_id(r"C:\other\guarded.exe", "guarded.exe");
+        resolver.get_or_create_app_id(&AppIdentity::program(
+            r"C:\other\guarded.exe",
+            "guarded.exe",
+        ));
         let moved = events.recv().await.expect("path change");
         assert_eq!(moved.kind.as_str(), "APP_PATH_CHANGED");
         assert!(
@@ -778,11 +642,17 @@ mod tests {
         let publisher = AlertPublisher::unsaved(NotificationHub::with_capacity(8), None);
         let seen = OffsetDateTime::now_utc();
         let first = store
-            .record_application_sighting("same.exe", r"C:\one\same.exe", true, seen)
+            .record_application_sighting(
+                &AppIdentity::program(r"C:\one\same.exe", "same.exe"),
+                seen,
+            )
             .expect("first application")
             .app_id;
         let second = store
-            .record_application_sighting("same.exe", r"C:\two\same.exe", true, seen)
+            .record_application_sighting(
+                &AppIdentity::program(r"C:\two\same.exe", "same.exe"),
+                seen,
+            )
             .expect("second application")
             .app_id;
         assert!(
@@ -805,7 +675,7 @@ mod tests {
 
         let candidate = r"C:\three\same.exe";
         assert_eq!(
-            resolver.get_or_create_app_id(candidate, "same.exe"),
+            resolver.get_or_create_app_id(&AppIdentity::program(candidate, "same.exe")),
             0,
             "a real-path write failure must not use an older same-name row"
         );
@@ -817,7 +687,7 @@ mod tests {
 
         db.execute_batch("DROP TRIGGER fail_authoritative_application_insert")
             .expect("remove insert fault");
-        let recovered = resolver.get_or_create_app_id(candidate, "same.exe");
+        let recovered = resolver.get_or_create_app_id(&AppIdentity::program(candidate, "same.exe"));
         assert!(recovered > 0);
         assert_ne!(recovered, first);
         assert_ne!(recovered, second);
@@ -848,7 +718,7 @@ mod tests {
         let resolver = resolver.with_rule_retargeter(retargeter_for_resolver);
         let previous = r"C:\Users\me\app-1.0\app.exe";
         let updated = r"C:\Users\me\app-2.0\app.exe";
-        let app_id = resolver.get_or_create_app_id(previous, "app.exe");
+        let app_id = resolver.get_or_create_app_id(&AppIdentity::program(previous, "app.exe"));
         assert!(app_id > 0);
 
         let db = rusqlite::Connection::open(store.path()).expect("fault-injection connection");
@@ -859,12 +729,18 @@ mod tests {
         )
         .expect("install update fault");
 
-        assert_eq!(resolver.get_or_create_app_id(updated, "app.exe"), 0);
+        assert_eq!(
+            resolver.get_or_create_app_id(&AppIdentity::program(updated, "app.exe")),
+            0
+        );
         assert!(retargeter.calls.lock().expect("calls").is_empty());
 
         db.execute_batch("DROP TRIGGER fail_application_move")
             .expect("remove update fault");
-        assert_eq!(resolver.get_or_create_app_id(updated, "app.exe"), app_id);
+        assert_eq!(
+            resolver.get_or_create_app_id(&AppIdentity::program(updated, "app.exe")),
+            app_id
+        );
         assert_eq!(
             retargeter.calls.lock().expect("calls").as_slice(),
             &[(previous.to_owned(), updated.to_owned())]
@@ -879,7 +755,7 @@ mod tests {
 
         let app_path = "C:\\apps\\evil\nINFO forged.exe";
         let app_name = "evil\nINFO forged.exe";
-        assert!(resolver.get_or_create_app_id(app_path, app_name) > 0);
+        assert!(resolver.get_or_create_app_id(&AppIdentity::program(app_path, app_name)) > 0);
 
         let event = events.recv().await.expect("new app event");
         assert!(!event.message.contains('\n'));

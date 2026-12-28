@@ -1,11 +1,11 @@
 //! Which process a blocked query belongs to: the caller the DNS Client
 //! recorded, else the socket owner, judged against when each started.
 
+use antiwire_policy::AppIdentity;
 use netmetrics::Ownership;
 
 use super::PendingBlock;
 use crate::correlator::{DnsAttributionStatus, DnsCorrelationResult, DnsQueryCorrelator};
-use crate::process_resolver::{ResolvedIdentity, is_synthetic_path};
 use crate::system_services::{ResolverHost, is_dns_resolver};
 
 pub(super) fn attributed_requesting_pid(correlation: DnsCorrelationResult) -> Option<u32> {
@@ -24,10 +24,10 @@ pub(super) fn attributed_requesting_pid(correlation: DnsCorrelationResult) -> Op
 /// it is written at once, rather than one a resolver sent for others, which
 /// waits for the caller's evidence (#32). Only the resolvers
 /// [`is_dns_resolver`] knows wait: a forwarder it does not know is taken as
-/// the sender. An owner whose path names no executable tells nothing, so its
+/// the sender. An owner whose executable is not known tells nothing, so its
 /// block waits.
-pub(super) fn sent_its_own_query(host: ResolverHost, owner: &ResolvedIdentity) -> bool {
-    !is_synthetic_path(&owner.path) && !is_dns_resolver(host, owner)
+pub(super) fn sent_its_own_query(host: ResolverHost, owner: &AppIdentity) -> bool {
+    owner.executable().is_some() && !is_dns_resolver(host, owner)
 }
 
 /// The process a block is recorded against.

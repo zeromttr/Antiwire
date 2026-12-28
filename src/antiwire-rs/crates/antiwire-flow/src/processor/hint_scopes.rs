@@ -19,8 +19,6 @@ use std::time::{Duration, Instant};
 
 use netmetrics_core::{DnsHintAt, DnsHintMap, NearestHint, PROCESS_CLOCK_SKEW};
 
-use crate::process_resolver;
-
 /// How far after a connection opened a hint may be stamped and still count as
 /// covering its opening. A hint carries the time its answer was given and a
 /// connection the time its open event was logged; both come from different
@@ -28,12 +26,8 @@ use crate::process_resolver;
 const OPEN_SLACK: Duration = Duration::from_millis(250);
 
 /// A stable key for the executable at `path`, to tell whether two processes
-/// run the same one. Zero when `path` names no real executable.
+/// run the same one. Never zero, which stands for a process whose executable is not known.
 pub(crate) fn executable_key(path: &str) -> u64 {
-    let path = path.trim();
-    if path.is_empty() || process_resolver::is_synthetic_path(path) {
-        return 0;
-    }
     let mut hasher = std::hash::DefaultHasher::new();
     // Windows paths are case-insensitive; elsewhere case distinguishes files.
     if cfg!(windows) {
@@ -251,9 +245,7 @@ mod tests {
     use std::net::Ipv4Addr;
 
     #[test]
-    fn an_executable_key_ignores_placeholders() {
-        assert_eq!(executable_key(""), 0);
-        assert_eq!(executable_key("Unknown (Exited)"), 0);
+    fn an_executable_key_ignores_case_only_on_windows() {
         assert_ne!(executable_key(r"C:\apps\browser.exe"), 0);
         assert_ne!(
             executable_key(r"C:\apps\browser.exe"),

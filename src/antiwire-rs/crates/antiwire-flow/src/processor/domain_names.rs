@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use antiwire_policy::AppIdentity;
 use antiwire_store::{DomainEvidence, NewConnectionLog, RemoteName};
 use netmetrics_core::FlowKey;
 
@@ -80,7 +81,7 @@ impl FlowProcessor {
         &self,
         key: &FlowKey,
         flow_pid: u32,
-        app_path: &str,
+        app: &AppIdentity,
         opening: Opening,
         replaces: bool,
         log: &mut NewConnectionLog,
@@ -93,7 +94,7 @@ impl FlowProcessor {
                 lasting: true,
             };
         }
-        let executable = executable_key(app_path);
+        let executable = app.executable().map_or(0, executable_key);
         let judged = self.name_connection(flow_pid, executable, &key.remote_addr, opening);
         let chosen = judged.over(&log.dst_domain, replaces);
         log.replace_domain = chosen != *log.dst_domain.or_stronger(&chosen);

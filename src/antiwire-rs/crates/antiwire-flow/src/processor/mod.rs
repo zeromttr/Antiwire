@@ -9,7 +9,7 @@ use antiwire_events::{
 };
 use antiwire_geo::GeoIpLookup;
 use antiwire_platform::SiemExporter;
-use antiwire_policy::{DomainBlockSource, FIREWALL_RULE_LABEL, RuleEngine, Verdict};
+use antiwire_policy::{AppIdentity, DomainBlockSource, FIREWALL_RULE_LABEL, RuleEngine, Verdict};
 use antiwire_store::NewConnectionLog;
 use antiwire_tuning::{FLOW_FLUSH_INTERVAL, SEEN_DOMAINS_CAP};
 use arc_swap::ArcSwap;
@@ -148,8 +148,7 @@ pub struct FlowProcessor {
 pub(crate) struct EnrichContext<'a> {
     pub(crate) key: &'a FlowKey,
     pub(crate) flow_pid: u32,
-    pub(crate) app_path: &'a str,
-    pub(crate) app_name: &'a str,
+    pub(crate) app: &'a AppIdentity,
     pub(crate) request: NameRequest,
     pub(crate) geo_resolved: bool,
 }
@@ -316,11 +315,6 @@ impl FlowProcessor {
         self.app_resolver.processes().start_of(pid, start_ts)
     }
 
-    /// Canonical identity for a flow with no observed PID at persist time.
-    pub(crate) fn unknown_no_owner(&self) -> (i32, String, String) {
-        self.app_resolver.unknown_no_owner()
-    }
-
     /// Enrich a log whose byte counters represent the flow's lifetime totals.
     /// Persistence deltas cannot establish whether traffic was actually blocked.
     ///
@@ -345,8 +339,7 @@ impl FlowProcessor {
             EnrichContext {
                 key,
                 flow_pid,
-                app_path,
-                app_name,
+                app: &AppIdentity::program(app_path, app_name),
                 request,
                 geo_resolved: false,
             },
@@ -362,23 +355,18 @@ impl FlowProcessor {
         let EnrichContext {
             key,
             flow_pid,
-            app_path,
-            app_name,
+            app,
             request,
             geo_resolved,
         } = ctx;
         if log.app_id <= 0 {
-            if app_path.is_empty() {
-                log.app_id = self.app_resolver.unknown_no_owner().0;
-            } else {
-                log.app_id = self.app_resolver.get_or_create_app_id(app_path, app_name);
-            }
+            log.app_id = self.app_resolver.get_or_create_app_id(app);
         }
 
         let naming = match request {
             NameRequest::Keep => None,
             NameRequest::Judge { opening, replaces } => {
-                Some(self.name_log(key, flow_pid, app_path, opening, replaces, log))
+                Some(self.name_log(key, flow_pid, app, opening, replaces, log))
             }
         };
 
@@ -400,11 +388,11 @@ impl FlowProcessor {
         // Nothing reports which side opened a flow, so it is judged as an outbound one. The
         // verdict only decides for a flow that moved no bytes, and a refused one of those is
         // an attempt to connect out: a refused inbound connection never reaches a socket.
-        let verdict = engine.evaluate_with_ip(app_path, key.remote_addr, eval_domain);
+        let verdict = engine.evaluate_with_ip(&app.path, key.remote_addr, eval_domain);
         if verdict == Some(Verdict::Block) {
             log.blocklist_names = antiwire_store::encode_blocklist_names(connection_block_labels(
                 &engine,
-                app_path,
+                &app.path,
                 eval_domain,
             ));
         }
@@ -429,14 +417,10 @@ impl FlowProcessor {
         self.traffic_hub.has_subscribers()
     }
 
-    pub(crate) fn byte_update_template(
-        key: &FlowKey,
-        app_name: &str,
-        app_path: &str,
-    ) -> Arc<TrafficEvent> {
+    pub(crate) fn byte_update_template(key: &FlowKey, app: &AppIdentity) -> Arc<TrafficEvent> {
         Arc::new(TrafficEvent {
-            app_name: app_name.to_owned(),
-            app_path: app_path.to_owned(),
+            app_name: app.name.clone(),
+            app_path: app.path.clone(),
             protocol: protocol_label(key.protocol).to_owned(),
             src_ip: key.local_addr.to_string(),
             src_port: u32::from(key.local_port),
@@ -484,7 +468,7 @@ impl FlowProcessor {
         if self.wants_byte_updates() {
             self.publish_byte_update_shared(
                 delta,
-                Self::byte_update_template(key, app_name, app_path),
+                Self::byte_update_template(key, &AppIdentity::program(app_path, app_name)),
                 now,
             );
         } else {
@@ -492,17 +476,11 @@ impl FlowProcessor {
         }
     }
 
-    pub(crate) fn publish_closed_flow(
-        &self,
-        app_path: &str,
-        app_name: &str,
-        log: &NewConnectionLog,
-    ) {
-        self.traffic_hub
-            .publish(traffic_event_from_log(app_name, app_path, log));
-        self.maybe_notify_blocked_traffic(app_name, log);
-        self.siem.queue_connection_event(log, app_name, app_path);
-        self.maybe_queue_new_domain(log, app_name, app_path);
+    pub(crate) fn publish_closed_flow(&self, app: &AppIdentity, log: &NewConnectionLog) {
+        self.traffic_hub.publish(traffic_event_from_log(app, log));
+        self.maybe_notify_blocked_traffic(&app.name, log);
+        self.siem.queue_connection_event(log, &app.name, &app.path);
+        self.maybe_queue_new_domain(log, &app.name, &app.path);
     }
 
     fn maybe_notify_blocked_traffic(&self, app_name: &str, log: &NewConnectionLog) {
@@ -595,12 +573,12 @@ fn verdict_to_action(verdict: Option<Verdict>) -> String {
     }
 }
 
-fn traffic_event_from_log(app_name: &str, app_path: &str, log: &NewConnectionLog) -> TrafficEvent {
+fn traffic_event_from_log(app: &AppIdentity, log: &NewConnectionLog) -> TrafficEvent {
     TrafficEvent {
         kind: TrafficEventKind::FlowRecord,
         timestamp: unix_secs(log.timestamp),
-        app_name: app_name.to_owned(),
-        app_path: app_path.to_owned(),
+        app_name: app.name.clone(),
+        app_path: app.path.clone(),
         protocol: log.protocol.clone(),
         src_ip: log.src_ip.clone(),
         src_port: i32_to_u32(log.src_port),

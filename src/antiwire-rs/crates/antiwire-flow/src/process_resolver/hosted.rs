@@ -16,9 +16,8 @@ use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
 
 use super::ResolvedIdentity;
-use super::path::{
-    has_path_separators, is_synthetic_path, is_system_host_binary, path_ends_with_ignore_ascii_case,
-};
+use super::path::{is_system_host_binary, path_ends_with_ignore_ascii_case};
+use antiwire_policy::AppIdentity;
 use netmetrics_core::PROCESS_CLOCK_SKEW;
 
 #[cfg(test)]
@@ -53,7 +52,7 @@ impl HostedIdentities {
     pub(super) fn must_ask(&self, pid: u32, identity: &ResolvedIdentity) -> bool {
         self.hosts.iter().any(|host| {
             host.names(identity)
-                && is_system_host_binary(&identity.path, host.file)
+                && is_system_host_binary(&identity.app.path, host.file)
                 && host.cached(pid, identity.start_ts).is_none()
         })
     }
@@ -99,15 +98,14 @@ impl Host {
     /// Whether `identity` is this host, by process name or by image path.
     fn names(&self, identity: &ResolvedIdentity) -> bool {
         let stem = self.file.strip_suffix(".exe").unwrap_or(self.file);
-        identity.name.eq_ignore_ascii_case(self.file)
-            || identity.name.eq_ignore_ascii_case(stem)
-            || path_ends_with_ignore_ascii_case(&identity.path, self.file)
+        identity.app.name.eq_ignore_ascii_case(self.file)
+            || identity.app.name.eq_ignore_ascii_case(stem)
+            || path_ends_with_ignore_ascii_case(&identity.app.path, self.file)
     }
 
     fn disambiguate(&self, pid: u32, identity: ResolvedIdentity) -> ResolvedIdentity {
-        // Only a real image path can be checked against the Windows directory. A
-        // placeholder keeps its identity.
-        if !has_path_separators(&identity.path) || is_synthetic_path(&identity.path) {
+        // Only a program's path can be checked against the Windows directory.
+        if identity.app.executable().is_none() {
             return identity;
         }
         if let Some(cached) = self.cached(pid, identity.start_ts) {
@@ -133,7 +131,7 @@ impl Host {
         // Only the copy installed under the Windows directory is asked what it
         // hosts. Asking every self-named binary would let any process make the
         // daemon walk the service database or read its command line.
-        let label = if is_system_host_binary(&identity.path, self.file) {
+        let label = if is_system_host_binary(&identity.app.path, self.file) {
             #[cfg(test)]
             self.queries.fetch_add(1, Ordering::Relaxed);
             (self.label)(pid)
@@ -145,8 +143,8 @@ impl Host {
             // A failed disambiguation must never be worse than none, so the
             // host keeps its plain name.
             None => ResolvedIdentity {
-                name: self.file.to_owned(),
-                ..identity
+                app: AppIdentity::program(identity.app.path, self.file),
+                start_ts: identity.start_ts,
             },
         }
     }
@@ -170,8 +168,10 @@ fn same_process(held: u64, asked: u64) -> bool {
 fn hosted_identity(plain: &ResolvedIdentity, file: &str, label: &str) -> ResolvedIdentity {
     let label = label.trim();
     ResolvedIdentity {
-        path: format!("{}::{label}", plain.path),
-        name: format!("{label} ({file})"),
+        app: AppIdentity::program(
+            format!("{}::{label}", plain.app.path),
+            format!("{label} ({file})"),
+        ),
         start_ts: plain.start_ts,
     }
 }
@@ -190,8 +190,7 @@ mod tests {
 
     fn identity(path: &str, name: &str) -> ResolvedIdentity {
         ResolvedIdentity {
-            path: path.to_owned(),
-            name: name.to_owned(),
+            app: AppIdentity::program(path, name),
             start_ts: 0,
         }
     }
@@ -225,15 +224,18 @@ mod tests {
             ),
         );
         assert_eq!(
-            svchost.path,
+            svchost.app.path,
             r"C:\Windows\System32\svchost.exe::BITS,Dnscache"
         );
-        assert_eq!(svchost.name, "BITS,Dnscache (svchost.exe)");
+        assert_eq!(svchost.app.name, "BITS,Dnscache (svchost.exe)");
         assert_eq!(
-            rundll32.path,
+            rundll32.app.path,
             r"C:\Windows\System32\rundll32.exe::shell32.dll,Control_RunDLL"
         );
-        assert_eq!(rundll32.name, "shell32.dll,Control_RunDLL (rundll32.exe)");
+        assert_eq!(
+            rundll32.app.name,
+            "shell32.dll,Control_RunDLL (rundll32.exe)"
+        );
     }
 
     #[test]
@@ -273,14 +275,16 @@ mod tests {
     }
 
     #[test]
-    fn placeholder_paths_are_not_looked_up_again_by_pid() {
+    fn a_process_known_by_name_only_is_not_looked_up_again_by_pid() {
         // A live PID whose image is not a host: querying it would label this
         // test binary under the host's name.
         let pid = std::process::id();
-        let placeholder = super::super::placeholder_path();
         for host in &HostedIdentities::new().hosts {
-            let result = host.disambiguate(pid, identity(placeholder, host.file));
-            assert_eq!(result, identity(placeholder, host.file));
+            let named = ResolvedIdentity {
+                app: AppIdentity::name_only(host.file),
+                start_ts: 0,
+            };
+            assert_eq!(host.disambiguate(pid, named.clone()), named);
             assert_eq!(host.query_count(), 0);
         }
     }

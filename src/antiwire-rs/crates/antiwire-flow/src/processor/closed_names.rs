@@ -17,6 +17,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use antiwire_events::TrafficEvent;
+use antiwire_policy::AppIdentity;
 use antiwire_store::{ConnectionDomainUpgrade, DomainEvidence, NewConnectionLog, RemoteName};
 use netmetrics_core::canonicalize_ip;
 use time::OffsetDateTime;
@@ -39,13 +40,13 @@ impl FlowProcessor {
     /// Holds a closed connection whose name could still change, so that what
     /// arrives for `remote` afterwards still reaches its row. `naming` is what
     /// the lookup made as it closed said of the name in `log`, or `None` when
-    /// the name was final already. `app_name` is the connection's
+    /// the name was final already. `app` is the connection's
     /// application, for the record republished when the name changes.
     pub(crate) fn await_final_name(
         &self,
         pid: u32,
         remote: IpAddr,
-        app_name: &str,
+        app: &AppIdentity,
         opening: Opening,
         naming: Option<Naming>,
         log: &NewConnectionLog,
@@ -69,7 +70,7 @@ impl FlowProcessor {
             canonicalize_ip(remote),
             ClosedName {
                 pid,
-                executable: executable_key(&log.app_path),
+                executable: app.executable().map_or(0, executable_key),
                 opening,
                 conn_id: log.conn_id,
                 conn_pid: log.conn_pid,
@@ -77,7 +78,7 @@ impl FlowProcessor {
                 written: log.dst_domain.clone(),
                 naming,
                 deadline: now + LATE_NAME_WINDOW,
-                record: super::traffic_event_from_log(app_name, &log.app_path, log),
+                record: super::traffic_event_from_log(app, log),
             },
         );
     }

@@ -1,17 +1,19 @@
-use antiwire_policy::{RuleDirection, RuleTargetKind, Verdict};
+use antiwire_policy::{AppKind, RuleDirection, RuleTargetKind, Verdict};
 use antiwire_secrets::SecretBytes;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::error::{Result, StoreError};
 use crate::remote_name::RemoteName;
 
-/// Known application executable on this host, identified by `app_path`.
+/// An owner connections are filed under: a program of this host, identified by `app_path`,
+/// or what `kind` says stands in its place.
 ///
 /// `app_name` is display metadata refreshed from the most recent sighting; a
 /// binary that adopts another application's name is a separate row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Application {
     pub id: i32,
+    pub kind: AppKind,
     pub app_path: String,
     pub app_name: String,
     pub signature_fingerprint: String,

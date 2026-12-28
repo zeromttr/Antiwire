@@ -11,7 +11,7 @@
 //! `%TEMP%`, or a second install root stays its own family. Only paths that are
 //! identical apart from version-shaped segments collapse.
 //!
-//! The store uses [`stable_identity`] for application rows and the rule engine
+//! The store uses [`AppIdentity::stable_key`] for application rows and the rule engine
 //! uses [`app_rule_identity`] to match a rule created for one version against
 //! the next.
 
@@ -19,14 +19,7 @@ use std::borrow::Cow;
 
 use smallvec::SmallVec;
 
-/// Placeholder path used when a process name is known but its location is not.
-///
-/// Unlike the unknown placeholders (each its own identity) and `System` (a
-/// genuine identity), this placeholder is recoverable: a later sighting of the
-/// same process instance carrying a real path may upgrade it.
-pub const BASENAME_FALLBACK_PATH: &str = "Path unavailable";
-
-/// Name of the application every connection with no known owner is filed under.
+/// Name shown for the owner of every connection whose process is not known.
 ///
 /// Windows process names end in `.exe`, and so does this one there. Elsewhere it has no
 /// suffix, like every other process name.
@@ -36,48 +29,147 @@ pub const UNKNOWN_APP_NAME: &str = if cfg!(windows) {
     "unknown"
 };
 
-/// Path stand-ins for processes with no reachable executable on disk.
-const SYNTHETIC_PATHS: [&str; 6] = [
-    BASENAME_FALLBACK_PATH,
-    "System / Elevated Process", // Older daemon records and clients.
-    NO_OWNER_PATH,
-    "Unknown (Exited)",
-    "Unknown (Access Denied)",
-    "System",
-];
-
-/// Stand-ins that describe a failed resolution rather than a known program.
-///
-/// Each reason is its own identity: no-owner, exited, and access-denied rows
-/// must not merge.
-const UNKNOWN_PATHS: [&str; 3] = [NO_OWNER_PATH, "Unknown (Exited)", "Unknown (Access Denied)"];
-
-/// The path stand-in of a flow with no owner, the whole of it or what a protocol's name
-/// follows ([`unowned_protocol_path`]).
-const NO_OWNER_PATH: &str = "Unknown (No Owner)";
-
-/// The path stand-in for flows with no owner that speak `protocol`, a system protocol
-/// known by its ports and addresses (`"mDNS"`, `"DHCPv4 client"`).
-///
-/// It names no application: nothing observed says which process sent the flow, and the
-/// ports alone do not, since any process may use them. Each protocol is an identity of its
-/// own, like each reason a resolution failed.
-#[must_use]
-pub fn unowned_protocol_path(protocol: &str) -> String {
-    format!("{NO_OWNER_PATH}: {protocol}")
+/// What is known of the owner a connection is filed under.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum AppKind {
+    /// A program, known by the path of its executable.
+    Program,
+    /// The operating system itself.
+    System,
+    /// A process known by its name, whose executable was never learned.
+    NameOnly,
+    /// A process known only to have been there: it had exited before it could be named.
+    Unidentified,
+    /// No process was seen to own the connection.
+    NoOwner,
 }
 
-/// Returns true when `path` stands in for a flow with no owner, whether or not it names the
-/// protocol the flow speaks.
-#[must_use]
-pub fn is_no_owner_placeholder(path: &str) -> bool {
-    let path = path.trim();
-    let Some(head) = path.get(..NO_OWNER_PATH.len()) else {
-        return false;
-    };
-    let rest = &path[NO_OWNER_PATH.len()..];
-    head.eq_ignore_ascii_case(NO_OWNER_PATH) && (rest.is_empty() || rest.starts_with(": "))
+impl AppKind {
+    const ALL: [Self; 5] = [
+        Self::Program,
+        Self::System,
+        Self::NameOnly,
+        Self::Unidentified,
+        Self::NoOwner,
+    ];
+
+    /// The name the database stores this kind by.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Program => "program",
+            Self::System => "system",
+            Self::NameOnly => "name_only",
+            Self::Unidentified => "unidentified",
+            Self::NoOwner => "no_owner",
+        }
+    }
+
+    /// The kind stored as `name`, or `None` when no kind is.
+    #[must_use]
+    pub fn from_stored(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
 }
+
+/// The owner a connection is filed under.
+///
+/// `path` and `name` are what is shown for it. Only a program's `path` is the location of a
+/// file. For every other kind it is a label that says what is known, and nothing may be
+/// read from its text: that is what `kind` is for.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct AppIdentity {
+    pub kind: AppKind,
+    pub path: String,
+    pub name: String,
+}
+
+impl AppIdentity {
+    /// The program whose executable is at `path`.
+    #[must_use]
+    pub fn program(path: impl Into<String>, name: impl Into<String>) -> Self {
+        Self::new(AppKind::Program, path, name)
+    }
+
+    /// The operating system.
+    #[must_use]
+    pub fn system() -> Self {
+        Self::new(AppKind::System, "System", "system")
+    }
+
+    /// The process called `name`, whose executable is not known.
+    #[must_use]
+    pub fn name_only(name: impl Into<String>) -> Self {
+        Self::new(AppKind::NameOnly, "Path unavailable", name)
+    }
+
+    /// A process of which nothing is known but that there was one.
+    #[must_use]
+    pub fn unidentified() -> Self {
+        Self::new(AppKind::Unidentified, "Unknown (Exited)", UNKNOWN_APP_NAME)
+    }
+
+    /// No process at all.
+    #[must_use]
+    pub fn no_owner() -> Self {
+        Self::new(AppKind::NoOwner, NO_OWNER_LABEL, UNKNOWN_APP_NAME)
+    }
+
+    /// No process, for a connection that speaks `protocol`, a system protocol known by its
+    /// ports and addresses (`"mDNS"`, `"DHCPv4 client"`).
+    ///
+    /// It names no application: nothing observed says which process sent the traffic, and
+    /// the ports alone do not, since any process may use them.
+    #[must_use]
+    pub fn unowned_protocol(protocol: &str) -> Self {
+        Self::new(
+            AppKind::NoOwner,
+            format!("{NO_OWNER_LABEL}: {protocol}"),
+            format!("{protocol} (no owner)"),
+        )
+    }
+
+    fn new(kind: AppKind, path: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            kind,
+            path: path.into(),
+            name: name.into(),
+        }
+    }
+
+    /// The path of the program's executable. `None` for every other kind of owner.
+    #[must_use]
+    pub fn executable(&self) -> Option<&str> {
+        (self.kind == AppKind::Program).then_some(self.path.as_str())
+    }
+
+    /// Whether this names no owner: there was none, or nothing says who it was.
+    #[must_use]
+    pub fn is_unknown(&self) -> bool {
+        matches!(self.kind, AppKind::Unidentified | AppKind::NoOwner)
+    }
+
+    /// The key that decides whether two sightings are of one owner.
+    ///
+    /// A program is keyed by the version family of its path. A process known only by name
+    /// is keyed by that name, apart from any program of the same name: the name cannot tell
+    /// which of them ran. Every other kind is keyed by its label.
+    #[must_use]
+    pub fn stable_key(&self) -> String {
+        self.stable_key_on(current_platform())
+    }
+
+    fn stable_key_on(&self, platform: Platform) -> String {
+        let path = self.path.trim();
+        if self.kind == AppKind::NameOnly || path.is_empty() {
+            return format!("n:{}", self.name.trim().to_lowercase());
+        }
+        format!("p:{}", normalize_versioned_path_with(path, platform))
+    }
+}
+
+/// The label of a connection no process was seen to own.
+const NO_OWNER_LABEL: &str = "Unknown (No Owner)";
 
 /// Replacement written in place of a version token.
 const VERSION_TOKEN: &str = "{v}";
@@ -108,36 +200,6 @@ fn current_platform() -> Platform {
     }
 }
 
-/// Returns true when `path` is a stand-in rather than a real executable location.
-#[must_use]
-pub fn is_synthetic_placeholder(path: &str) -> bool {
-    let path = path.trim();
-    is_no_owner_placeholder(path)
-        || SYNTHETIC_PATHS
-            .iter()
-            .any(|synthetic| synthetic.eq_ignore_ascii_case(path))
-}
-
-/// Returns true when `path` stands in for a specific failed resolution.
-#[must_use]
-pub fn is_unknown_placeholder(path: &str) -> bool {
-    let path = path.trim();
-    is_no_owner_placeholder(path)
-        || UNKNOWN_PATHS
-            .iter()
-            .any(|unknown| unknown.eq_ignore_ascii_case(path))
-}
-
-/// Stable identity used to decide whether two sightings are the same application.
-///
-/// Non-authoritative paths are name-keyed, so a name's fallback sightings share
-/// one placeholder row, apart from any real path's. Authoritative paths are
-/// keyed by their version family.
-#[must_use]
-pub fn stable_identity(app_name: &str, app_path: &str, authoritative: bool) -> String {
-    stable_identity_with(app_name, app_path, authoritative, current_platform())
-}
-
 /// Compare exact rule paths with the platform's case convention.
 #[must_use]
 pub fn same_app_path(a: &str, b: &str) -> bool {
@@ -157,19 +219,6 @@ pub fn same_app_path(a: &str, b: &str) -> bool {
 #[must_use]
 pub fn app_rule_identity(path: &str) -> String {
     normalize_versioned_path_with(path, current_platform())
-}
-
-fn stable_identity_with(
-    app_name: &str,
-    app_path: &str,
-    authoritative: bool,
-    platform: Platform,
-) -> String {
-    let path = app_path.trim();
-    if authoritative && !path.is_empty() {
-        return format!("p:{}", normalize_versioned_path_with(path, platform));
-    }
-    format!("n:{}", app_name.trim().to_lowercase())
 }
 
 /// Keep ordinary lookup keys on the stack. Windows Unicode folding still
@@ -1019,55 +1068,50 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_placeholders_are_classified() {
-        for path in [
-            "System / Elevated Process",
-            "  system / elevated process  ",
-            "Unknown (Exited)",
-        ] {
-            assert!(is_synthetic_placeholder(path), "{path}");
+    fn each_kind_is_stored_under_a_name_of_its_own() {
+        for kind in AppKind::ALL {
+            assert_eq!(AppKind::from_stored(kind.as_str()), Some(kind));
         }
-        assert!(is_unknown_placeholder("Unknown (Exited)"));
-        assert!(!is_unknown_placeholder("System / Elevated Process"));
-        assert!(!is_unknown_placeholder("System"));
-        assert!(!is_synthetic_placeholder(r"C:\apps\real.exe"));
+        assert_eq!(AppKind::from_stored("Program"), None);
+        assert_eq!(AppKind::from_stored(""), None);
     }
 
-    /// A no-owner stand-in that names its protocol is a stand-in like the plain one, and
-    /// nothing else that merely starts the same way is.
+    /// A program may be at any path its user can make a file at, whatever it reads like.
     #[test]
-    fn no_owner_placeholders_may_name_a_protocol() {
-        let mdns = unowned_protocol_path("mDNS");
-        assert_eq!(mdns, "Unknown (No Owner): mDNS");
-        for path in [
-            mdns.as_str(),
-            " unknown (no owner): DHCPv4 client ",
-            "Unknown (No Owner)",
+    fn only_a_program_has_an_executable() {
+        let program = AppIdentity::program("/Unknown (No Owner)", "unknown");
+        assert_eq!(program.executable(), Some("/Unknown (No Owner)"));
+        assert!(!program.is_unknown());
+        for (owner, unknown) in [
+            (AppIdentity::system(), false),
+            (AppIdentity::name_only("curl"), false),
+            (AppIdentity::unidentified(), true),
+            (AppIdentity::no_owner(), true),
+            (AppIdentity::unowned_protocol("mDNS"), true),
         ] {
-            assert!(is_no_owner_placeholder(path), "{path}");
-            assert!(is_unknown_placeholder(path), "{path}");
-            assert!(is_synthetic_placeholder(path), "{path}");
-        }
-        for path in [
-            "Unknown (Exited)",
-            "Unknown (No Owner)x",
-            "Unknown (No Owner):mDNS",
-            r"C:\Unknown (No Owner): mDNS\a.exe",
-            "Unknown (No Own\u{e9}r)",
-            "",
-        ] {
-            assert!(!is_no_owner_placeholder(path), "{path}");
+            assert_eq!(owner.executable(), None, "{owner:?}");
+            assert_eq!(owner.is_unknown(), unknown, "{owner:?}");
         }
     }
 
     #[test]
     fn name_and_path_identities_can_never_collide() {
-        let path_key = stable_identity_with("app.exe", r"C:\apps\app.exe", true, Platform::Windows);
-        let name_key =
-            stable_identity_with(r"C:\apps\app.exe", "app.exe", false, Platform::Windows);
-        assert!(path_key.starts_with("p:"));
-        assert!(name_key.starts_with("n:"));
-        assert_ne!(path_key, name_key);
+        let key = |owner: &AppIdentity| owner.stable_key_on(Platform::Windows);
+        let program = key(&AppIdentity::program(r"C:\apps\app.exe", "app.exe"));
+        let named = key(&AppIdentity::name_only(r"C:\apps\app.exe"));
+        assert!(program.starts_with("p:"));
+        assert!(named.starts_with("n:"));
+        assert_ne!(program, named);
+        // The kinds that name no process are told apart, and so are the protocols.
+        let labels = [
+            AppIdentity::system(),
+            AppIdentity::unidentified(),
+            AppIdentity::no_owner(),
+            AppIdentity::unowned_protocol("mDNS"),
+            AppIdentity::unowned_protocol("NTP"),
+        ];
+        let keys: std::collections::HashSet<_> = labels.iter().map(key).collect();
+        assert_eq!(keys.len(), labels.len());
     }
 
     #[test]

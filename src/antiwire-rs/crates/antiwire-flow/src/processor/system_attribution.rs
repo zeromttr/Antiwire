@@ -3,11 +3,13 @@
 //! wire shape.
 
 use antiwire_events::{Alert, AlertKind, Severity};
+use antiwire_policy::{AppIdentity, AppKind};
 use antiwire_tuning::SYSTEM_ATTRIBUTION_ENABLED;
 use netmetrics_core::{FlowKey, FlowMeta};
 
 use super::{FlowProcessor, ReportedOwner};
 use crate::app_resolver::ResolvedApplication;
+use crate::process_resolver::ResolvedIdentity;
 use crate::sanitize;
 use crate::system_services::{
     self, AttributionOutcome, Impersonation, OwnerEvidence, SystemAttributionStats, SystemService,
@@ -69,7 +71,10 @@ impl FlowProcessor {
         let unclassified = || {
             unowned.map_or_else(
                 || self.resolve_app(meta),
-                |service| self.app_resolver.unowned_protocol(service.label()),
+                |service| {
+                    self.app_resolver
+                        .application_without_process(AppIdentity::unowned_protocol(service.label()))
+                },
             )
         };
         let Some(signature) = profile.match_signature(key) else {
@@ -91,18 +96,16 @@ impl FlowProcessor {
         // Classify before the application row is made: a verified fold must not
         // mint the service's row (or its NEW_APP alert) on the way to `System`.
         let identity = self.app_resolver.processes().identity_of(&meta.owner);
-        let verdict = profile.verdict(
-            signature,
-            OwnerEvidence::from_identity(&identity.path, &identity.name),
-        );
+        let verdict = profile.verdict(signature, OwnerEvidence::from_identity(&identity.app));
         if matches!(verdict, system_services::SystemVerdict::FoldSystem { .. }) {
             note(AttributionOutcome::FoldedVerified);
-            return self
-                .app_resolver
-                .resolved_system_identity(identity.start_ts);
+            return self.app_resolver.application_for(ResolvedIdentity {
+                app: AppIdentity::system(),
+                start_ts: identity.start_ts,
+            });
         }
         let resolved = self.app_resolver.application_for(identity);
-        if system_services::is_system_identity(&resolved.app_path, &resolved.app_name) {
+        if resolved.app.kind == AppKind::System {
             // Already the System identity (e.g. PID 4): nothing to fold and no
             // rule to apply. Counted as matched above, nothing further.
             note(AttributionOutcome::NoRule);
@@ -134,8 +137,8 @@ impl FlowProcessor {
         key: &FlowKey,
         meta: &FlowMeta,
     ) -> (i32, String, String) {
-        self.resolve_flow_app_identity_inner(enabled, profile, key, meta)
-            .into_parts()
+        let resolved = self.resolve_flow_app_identity_inner(enabled, profile, key, meta);
+        (resolved.app_id, resolved.app.path, resolved.app.name)
     }
 
     /// Publishes one impersonation alert per application and service, returning
@@ -147,8 +150,11 @@ impl FlowProcessor {
         resolved: &ResolvedApplication,
         key: &FlowKey,
     ) -> bool {
-        let app_path = &resolved.app_path;
-        let app_name = &resolved.app_name;
+        let AppIdentity {
+            path: app_path,
+            name: app_name,
+            ..
+        } = &resolved.app;
         if !self
             .system_attributor
             .claim_impersonation_alert(app_path, app_name, service)

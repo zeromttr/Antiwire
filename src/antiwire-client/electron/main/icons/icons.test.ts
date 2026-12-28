@@ -28,11 +28,11 @@ describe('normalizeIconPath', () => {
     );
   });
 
-  it('rejects placeholders, bare names and relative paths', () => {
+  it('rejects labels, bare names and relative paths', () => {
     for (const p of [
       'unknown',
       'Path unavailable',
-      'System / Elevated Process',
+      'Unknown (No Owner): mDNS',
       'notepad.exe',
       'a\\b.exe',
       '\\Windows\\x.exe',

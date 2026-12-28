@@ -10,28 +10,24 @@ mod windows;
 
 use std::time::Instant;
 
+use antiwire_policy::AppIdentity;
 use antiwire_tuning::PROCESS_TABLE_CAP;
 use netmetrics_core::{Owner, ProcessInfo, ProcessTable, Timestamp};
 use parking_lot::Mutex;
 
 use crate::sanitize;
-use path::{executable_name, is_trusted_process_path, normalize_process_name, placeholder_path};
+use path::{executable_name, is_trusted_process_path, normalize_process_name};
 
 #[cfg(any(windows, test))]
 pub(crate) use path::is_system_host_binary;
-pub(crate) use path::name_without_stray_suffix;
-pub use path::{
-    is_no_owner_placeholder, is_recoverable_placeholder, is_synthetic_path, is_unknown_placeholder,
-};
 
-/// A process's executable identity.
+/// What a process is filed under.
 ///
 /// `start_ts` (Unix epoch milliseconds, zero when unknown) tells one process
 /// from a later one with the same PID.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ResolvedIdentity {
-    pub path: String,
-    pub name: String,
+    pub app: AppIdentity,
     pub start_ts: u64,
 }
 
@@ -39,9 +35,6 @@ pub(crate) struct ResolvedIdentity {
 pub(crate) fn is_windows_system(pid: u32) -> bool {
     cfg!(windows) && pid == netmetrics_core::WINDOWS_SYSTEM_PID
 }
-
-/// Display name of every unknown identity: no owner, exited, or access denied.
-pub(crate) use antiwire_policy::UNKNOWN_APP_NAME;
 
 /// The identities of the processes netmet reports.
 ///
@@ -107,8 +100,7 @@ impl ProcessIdentities {
         self.labelled.lock().insert(
             pid,
             ResolvedIdentity {
-                path: path.to_owned(),
-                name: name.to_owned(),
+                app: AppIdentity::program(path, name),
                 start_ts,
             },
         );
@@ -131,9 +123,9 @@ impl ProcessIdentities {
 
     /// The identity of the owner netmet names for a flow.
     ///
-    /// A process with a full path is that executable. One known by name only gets the
-    /// `Path unavailable` placeholder with its name, and one known only by its PID is
-    /// unknown. The Windows kernel is `System`. No owner is the empty identity.
+    /// A process with a full path is that program. One known by its name is known by name
+    /// only, and one known only by its PID is unidentified. The kernel is the system on
+    /// Windows, and no owner elsewhere.
     #[cfg_attr(
         not(any(windows, test)),
         expect(
@@ -241,21 +233,18 @@ fn named(pid: u32, executable: &str, name: &str, start_ts: u64) -> ResolvedIdent
     let name = sanitize::trimmed(&normalize_process_name(&named), sanitize::MAX_NAME_CHARS);
     if is_trusted_process_path(executable) {
         return ResolvedIdentity {
-            path: executable.to_owned(),
-            name,
+            app: AppIdentity::program(executable, name),
             start_ts,
         };
     }
     if name.is_empty() {
         return ResolvedIdentity {
-            path: "Unknown (Exited)".to_owned(),
-            name: UNKNOWN_APP_NAME.to_owned(),
+            app: AppIdentity::unidentified(),
             start_ts: 0,
         };
     }
     ResolvedIdentity {
-        path: placeholder_path().to_owned(),
-        name,
+        app: AppIdentity::name_only(name),
         start_ts,
     }
 }
@@ -263,8 +252,7 @@ fn named(pid: u32, executable: &str, name: &str, start_ts: u64) -> ResolvedIdent
 /// The identity of a flow nothing names an owner for.
 fn no_owner() -> ResolvedIdentity {
     ResolvedIdentity {
-        path: String::new(),
-        name: String::new(),
+        app: AppIdentity::no_owner(),
         start_ts: 0,
     }
 }
@@ -272,8 +260,7 @@ fn no_owner() -> ResolvedIdentity {
 /// The Windows kernel: a genuine identity, not a failed resolution.
 fn windows_system() -> ResolvedIdentity {
     ResolvedIdentity {
-        path: "System".to_owned(),
-        name: "system".to_owned(),
+        app: AppIdentity::system(),
         start_ts: 0,
     }
 }
@@ -317,8 +304,7 @@ mod tests {
         assert_eq!(
             identities.identity_of(&owner),
             ResolvedIdentity {
-                path: CURL_PATH.to_owned(),
-                name: CURL_NAME.to_owned(),
+                app: AppIdentity::program(CURL_PATH, CURL_NAME),
                 start_ts: 5_000,
             }
         );
@@ -328,7 +314,7 @@ mod tests {
     fn a_process_with_no_name_is_named_by_its_file() {
         let identities = ProcessIdentities::new();
         let owner = Owner::Process(process(917_002, CURL_PATH, "", 5_000));
-        assert_eq!(identities.identity_of(&owner).name, CURL_NAME);
+        assert_eq!(identities.identity_of(&owner).app.name, CURL_NAME);
     }
 
     #[test]
@@ -337,14 +323,17 @@ mod tests {
         for executable in ["curl", "tools/curl", "Unknown (Exited)", "System"] {
             let owner = Owner::Process(process(917_003, executable, "curl", 5_000));
             let identity = identities.identity_of(&owner);
-            assert_eq!(identity.path, placeholder_path(), "{executable}");
-            assert_eq!(identity.name, CURL_NAME, "{executable}");
+            assert_eq!(
+                identity.app,
+                AppIdentity::name_only(CURL_NAME),
+                "{executable}"
+            );
             assert_eq!(identity.start_ts, 5_000, "{executable}");
         }
     }
 
     #[test]
-    fn a_process_known_by_name_only_gets_the_placeholder_path() {
+    fn a_process_known_by_name_only_says_so() {
         let identities = ProcessIdentities::new();
         let owner = Owner::Partial {
             pid: 917_004,
@@ -354,29 +343,28 @@ mod tests {
         assert_eq!(
             identities.identity_of(&owner),
             ResolvedIdentity {
-                path: placeholder_path().to_owned(),
-                name: CURL_NAME.to_owned(),
+                app: AppIdentity::name_only(CURL_NAME),
                 start_ts: 7_000,
             }
         );
     }
 
     #[test]
-    fn a_process_known_by_pid_only_is_unknown() {
+    fn a_process_known_by_pid_only_is_unidentified() {
         let identities = ProcessIdentities::new();
         let owner = Owner::Partial {
             pid: 917_005,
             name: None,
             start_ts: 7_000,
         };
-        let identity = identities.identity_of(&owner);
-        assert_eq!(identity.path, "Unknown (Exited)");
-        assert_eq!(identity.name, UNKNOWN_APP_NAME);
-        assert!(is_unknown_placeholder(&identity.path));
+        assert_eq!(
+            identities.identity_of(&owner).app,
+            AppIdentity::unidentified()
+        );
     }
 
     #[test]
-    fn no_owner_is_the_empty_identity() {
+    fn no_process_is_no_owner() {
         let identities = ProcessIdentities::new();
         for owner in [
             Owner::Unknown(UnknownCause::NoSource),
@@ -400,7 +388,7 @@ mod tests {
             );
         } else {
             assert_eq!(kernel, no_owner());
-            assert_eq!(pid_four.path, CURL_PATH);
+            assert_eq!(pid_four.app.path, CURL_PATH);
             assert_eq!(identities.identity_at(4, Instant::now()), None);
         }
     }
@@ -410,7 +398,7 @@ mod tests {
         let identities = ProcessIdentities::new();
         let forged = format!("{CURL_NAME}\nINFO forged");
         let owner = Owner::Process(process(917_006, CURL_PATH, &forged, 5_000));
-        let name = identities.identity_of(&owner).name;
+        let name = identities.identity_of(&owner).app.name;
         assert!(!name.contains('\n'), "{name:?}");
         assert!(name.starts_with(CURL_NAME), "{name:?}");
     }
@@ -428,7 +416,7 @@ mod tests {
         identities.process_stopped(pid, moment(20_000));
         start(&identities, &process(pid, other, "wget", 30_000));
 
-        let path_at = |ms| identities.identity_at(pid, moment(ms).at).unwrap().path;
+        let path_at = |ms| identities.identity_at(pid, moment(ms).at).unwrap().app.path;
         assert_eq!(path_at(15_000), CURL_PATH);
         assert_eq!(path_at(35_000), other);
         for (pid, ms, why) in [
@@ -501,9 +489,9 @@ mod live_tests {
         };
         let identity = ProcessIdentities::new().identity_of(&Owner::Process(host.clone()));
         // An instance whose services cannot be read keeps its plain identity.
-        if identity.path != host.identity.executable {
-            assert!(identity.path.contains("::"), "{identity:?}");
-            assert!(identity.name.contains("svchost.exe"), "{identity:?}");
+        if identity.app.path != host.identity.executable {
+            assert!(identity.app.path.contains("::"), "{identity:?}");
+            assert!(identity.app.name.contains("svchost.exe"), "{identity:?}");
         }
     }
 }

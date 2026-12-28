@@ -32,22 +32,11 @@ use netmetrics_core::{FlowKey, Protocol};
 
 use antiwire_tuning::{IMPERSONATION_ALERT_CACHE_CAP, IMPERSONATION_ALERT_TTL_SECS};
 
-use crate::process_resolver::ResolvedIdentity;
 #[cfg(any(test, target_os = "windows"))]
 use crate::process_resolver::is_system_host_binary;
+use antiwire_policy::AppIdentity;
 
 mod tables;
-
-/// Canonical `System` application identity. The path is synthetic (see
-/// `process_resolver`), so it neither raises new-application alerts nor joins
-/// any real program's row.
-pub(crate) const SYSTEM_APP_PATH: &str = "System";
-pub(crate) const SYSTEM_APP_NAME: &str = "system";
-
-/// Returns true for the canonical `System` identity the classifier folds to.
-pub(crate) fn is_system_identity(app_path: &str, app_name: &str) -> bool {
-    app_path.eq_ignore_ascii_case(SYSTEM_APP_PATH) && app_name.eq_ignore_ascii_case(SYSTEM_APP_NAME)
-}
 
 /// A host, as far as telling its DNS resolver from other processes goes.
 #[derive(Clone, Copy, Debug)]
@@ -85,7 +74,7 @@ impl ResolverHost {
 /// is then filed under the forwarder, not the caller. Telling those apart by
 /// the port-53 listener they hold would need the socket table, which the block
 /// recorder does not read.
-pub(crate) fn is_dns_resolver(host: ResolverHost, owner: &ResolvedIdentity) -> bool {
+pub(crate) fn is_dns_resolver(host: ResolverHost, owner: &AppIdentity) -> bool {
     let path = owner.path.as_str();
     match host {
         #[cfg(any(test, windows))]
@@ -108,7 +97,7 @@ pub(crate) fn is_dns_resolver(host: ResolverHost, owner: &ResolvedIdentity) -> b
 /// (`Dnscache`), which resolves names for other processes, as the allowlist
 /// names it ([`tables::DNS_CLIENT`]).
 #[cfg(any(test, windows))]
-pub(crate) fn hosts_dns_client(owner: &ResolvedIdentity) -> bool {
+pub(crate) fn hosts_dns_client(owner: &AppIdentity) -> bool {
     tables::DNS_CLIENT.matches(windows(), &owner.path, &owner.name)
 }
 
@@ -179,23 +168,22 @@ pub(crate) enum SystemVerdict {
 /// resolves normally), so no variant is needed for it here.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum OwnerEvidence<'a> {
-    /// A PID was observed but resolution produced no real executable
-    /// (empty path or a synthetic placeholder).
+    /// The owner is not a program with a known executable.
     Unresolved,
     /// Owner resolved to a real executable identity.
     Known { path: &'a str, name: &'a str },
 }
 
 impl<'a> OwnerEvidence<'a> {
-    /// Evidence for a resolved identity. An empty path or a synthetic
-    /// placeholder carries no executable to verify against the allowlist, so it
-    /// can neither fold nor impersonate.
-    pub(crate) fn from_identity(path: &'a str, name: &'a str) -> Self {
-        if path.is_empty() || crate::process_resolver::is_synthetic_path(path) {
-            Self::Unresolved
-        } else {
-            Self::Known { path, name }
-        }
+    /// Evidence for a resolved identity. An owner without an executable has nothing to
+    /// verify against the allowlist, so it can neither fold nor impersonate.
+    pub(crate) fn from_identity(owner: &'a AppIdentity) -> Self {
+        owner
+            .executable()
+            .map_or(Self::Unresolved, |path| Self::Known {
+                path,
+                name: &owner.name,
+            })
     }
 }
 
@@ -727,14 +715,7 @@ mod tests {
     /// Only a real service host labelled with the DNS Client hosts it.
     #[test]
     fn the_dns_client_host_is_the_allowlisted_one() {
-        let hosts = |path: &str, name: &str| {
-            let owner = ResolvedIdentity {
-                path: path.to_owned(),
-                name: name.to_owned(),
-                start_ts: 0,
-            };
-            hosts_dns_client(&owner)
-        };
+        let hosts = |path: &str, name: &str| hosts_dns_client(&AppIdentity::program(path, name));
         let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_owned());
         let shared = format!(r"{root}\System32\svchost.exe::Dnscache,NlaSvc");
         assert!(hosts(&shared, "Dnscache,NlaSvc (svchost.exe)"));

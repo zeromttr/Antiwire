@@ -1,6 +1,5 @@
 //! Unit tests for the flow tracker.
 
-use super::attribution::{application_identity, is_unowned};
 use super::degradation::degradation_key;
 use super::persistence::should_defer_unknown_persist;
 
@@ -16,7 +15,7 @@ use antiwire_events::TrafficStreamingHub;
 use antiwire_tuning::FLOW_FLUSH_INTERVAL;
 use futures_util::FutureExt;
 
-use antiwire_policy::RuleEngine;
+use antiwire_policy::{AppIdentity, RuleEngine};
 use antiwire_store::ConnectionLogQuery;
 use antiwire_store::Store;
 use netmetrics_core::test_support::moment;
@@ -219,27 +218,6 @@ fn an_ownerless_open_does_not_block_a_later_owner() {
     assert_eq!(app_path, vpn_path);
     assert_eq!(app_name, vpn_name);
     assert_eq!(tracker.flow_pid_for_test(&key), Some(pid));
-}
-
-#[test]
-fn a_system_identity_without_a_store_id_has_its_owner() {
-    // A folded System identity whose store id is still pending (the
-    // sighting write failed transiently) already has its owner: the id is
-    // retried at flush time.
-    let folded = ActiveFlow {
-        app_path: "System".to_owned(),
-        app_name: "system".to_owned(),
-        ..active_flow()
-    };
-    assert!(!is_unowned(&folded));
-
-    let empty = ActiveFlow {
-        app_id: 0,
-        app_path: String::new(),
-        app_name: String::new(),
-        ..folded
-    };
-    assert!(is_unowned(&empty));
 }
 
 #[test]
@@ -1730,16 +1708,6 @@ fn a_finishing_flow_is_not_counted_and_keeps_its_bytes() {
 }
 
 #[test]
-fn application_identity_skips_unattributed_owners() {
-    let (vpn_path, vpn_name) = user_app();
-    assert!(application_identity(vpn_path, vpn_name).is_some());
-    let unknown = crate::process_resolver::UNKNOWN_APP_NAME.to_uppercase();
-    for (path, name) in [("", "vpn.exe"), ("  ", "vpn.exe"), (vpn_path, &unknown)] {
-        assert_eq!(application_identity(path, name), None);
-    }
-}
-
-#[test]
 fn application_flows_return_only_the_named_application() {
     let (_dir, store) = test_support::fixture();
     let tracker = system_tracker(&store);
@@ -1805,7 +1773,7 @@ fn inferred_flow_persists_as_unknown_no_owner_not_app_id_zero() {
 
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(store.clone(), traffic_hub));
-    let unknown_app_id = processor.unknown_no_owner().0;
+    let unknown_app_id = test_support::no_owner_app_id(&store);
     assert!(unknown_app_id > 0);
 
     let tracker = FlowTracker::with_processor(
@@ -1852,7 +1820,7 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
     let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(&store), traffic_hub));
-    let unknown = processor.unknown_no_owner();
+    let unknown = test_support::no_owner_app_id(&store);
     let tracker =
         FlowTracker::with_processor(StoreFlowAdapter::new(Arc::clone(&store)), Some(processor));
 
@@ -1886,7 +1854,7 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
         .expect("query logs");
     assert_eq!(page.logs.len(), 1, "the flow must still be persisted");
-    assert_eq!(page.logs[0].app_id, unknown.0);
+    assert_eq!(page.logs[0].app_id, unknown);
     assert_eq!(page.logs[0].src_ip, "192.0.2.10");
     assert_eq!(page.logs[0].src_port, 52_946);
     assert_eq!(page.logs[0].dst_ip, "9.9.9.9");
@@ -1899,10 +1867,10 @@ fn unattributed_flow_still_surfaces_as_unknown_in_persisted_logs() {
         .expect("query summaries");
     assert!(
         summaries.iter().any(|row| {
-            row.app_id == unknown.0
+            row.app_id == unknown
                 && row
                     .app_name
-                    .eq_ignore_ascii_case(crate::process_resolver::UNKNOWN_APP_NAME)
+                    .eq_ignore_ascii_case(antiwire_policy::UNKNOWN_APP_NAME)
                 && row.app_path == "Unknown (No Owner)"
                 && row.connection_count == 1
         }),
@@ -1915,7 +1883,7 @@ fn late_pid_attribution_moves_already_persisted_unknown_row() {
     let (_dir, store) = test_support::fixture();
     let traffic_hub = TrafficStreamingHub::with_capacity(4);
     let processor = Arc::new(test_processor(Arc::clone(&store), traffic_hub.clone()));
-    let unknown_app_id = processor.unknown_no_owner().0;
+    let unknown_app_id = test_support::no_owner_app_id(&store);
     let tracker = FlowTracker::with_processor(
         StoreFlowAdapter::new(Arc::clone(&store)),
         Some(Arc::clone(&processor)),
@@ -2139,7 +2107,7 @@ fn open_placeholder_flow(
         },
     ));
     let (_, path, _) = tracker.flow_identity_for_test(&key).expect("flow");
-    assert_eq!(path, antiwire_policy::BASENAME_FALLBACK_PATH);
+    assert_eq!(path, AppIdentity::name_only(name).path);
 }
 
 #[test]
@@ -2246,10 +2214,11 @@ fn a_flow_takes_the_owner_netmet_names_it_again_for() {
     // The close has the owner the flow ended with.
     let flow = tracker.active.lock().remove(&key).expect("flow");
     let kept = tracker.take_closing_owner(flow, &key, &other);
-    assert_eq!(kept.app_path, UPGRADE_PATH, "another process's close");
+    assert_eq!(kept.app.path, UPGRADE_PATH, "another process's close");
     let closed = tracker.take_closing_owner(kept, &key, &named(pid, "", "", 0));
     assert_eq!(
-        closed.app_path, "Unknown (Exited)",
+        closed.app,
+        AppIdentity::unidentified(),
         "the flow's process is one netmet knows nothing of"
     );
     assert_eq!(closed.pid, pid);
@@ -3477,8 +3446,7 @@ fn a_rejected_reattribution_does_not_block_byte_persistence() {
         ActiveFlow {
             open_pid: 100,
             app_id: 2,
-            app_path: r"C:\apps\browser.exe".to_owned(),
-            app_name: "browser.exe".to_owned(),
+            app: AppIdentity::program(r"C:\apps\browser.exe", "browser.exe"),
             pid: 100,
             bytes_received: 200,
             db_row_created: true,
@@ -4213,7 +4181,7 @@ fn an_evicted_flow_that_carries_bytes_again_keeps_its_owner() {
         let active = tracker.active.lock();
         let flow = &active[&owned];
         assert_eq!(
-            (flow.pid, flow.app_path.as_str(), flow.process_start_ts),
+            (flow.pid, flow.app.path.as_str(), flow.process_start_ts),
             (453_010, BROWSER_PATH, Some(111_000))
         );
         assert_eq!(flow.bytes_sent, 5);
@@ -4221,14 +4189,14 @@ fn an_evicted_flow_that_carries_bytes_again_keeps_its_owner() {
     }
     assert_eq!(tracker.inferred_opens(), 0);
     carry(ownerless);
-    assert!(is_unowned(&tracker.active.lock()[&ownerless]));
+    assert!(tracker.active.lock()[&ownerless].app.is_unknown());
     assert_eq!(tracker.inferred_opens(), 1);
 
     // Its close forgets it: what comes on the tuple later is another socket's.
     evict();
     tracker.handle_event(&FlowEvent::Closed(owned, meta));
     carry(owned);
-    assert!(is_unowned(&tracker.active.lock()[&owned]));
+    assert!(tracker.active.lock()[&owned].app.is_unknown());
     assert!(tracker.evicted_owners.lock().is_empty());
 }
 
@@ -4803,8 +4771,7 @@ fn active_flow() -> ActiveFlow {
         conn_id: 1,
         open_pid: 0,
         app_id: 0,
-        app_path: "Unknown (Exited)".to_owned(),
-        app_name: crate::process_resolver::UNKNOWN_APP_NAME.to_owned(),
+        app: AppIdentity::unidentified(),
         pid: 0,
         bytes_sent: 100,
         bytes_received: 0,

@@ -7,6 +7,7 @@ use crate::test_support::{
 use crate::timestamps::{from_unix_ms, unix_ms};
 use crate::worker_join::WORKER_JOIN_TIMEOUT;
 use antiwire_events::{AlertKind, NotificationHub};
+use antiwire_policy::AppIdentity;
 
 /// Dropping the last reference must not wait for a worker stuck in a write:
 /// that reference can be released on an async runtime thread.
@@ -495,16 +496,10 @@ fn a_block_whose_owner_started_after_the_query_waits() {
 #[test]
 fn only_a_known_resolver_is_held_for_its_callers() {
     use super::attribution::sent_its_own_query;
-    use crate::process_resolver::ResolvedIdentity;
     use crate::system_services::ResolverHost;
 
     let own = |host: ResolverHost, path: &str, name: &str| {
-        let owner = ResolvedIdentity {
-            path: path.to_owned(),
-            name: name.to_owned(),
-            start_ts: 0,
-        };
-        sent_its_own_query(host, &owner)
+        sent_its_own_query(host, &AppIdentity::program(path, name))
     };
 
     let windows = ResolverHost::Windows;
@@ -542,7 +537,10 @@ fn only_a_known_resolver_is_held_for_its_callers() {
     }
 
     for host in [windows, macos] {
-        assert!(!own(host, "Path unavailable", "direct.exe"));
+        assert!(!sent_its_own_query(
+            host,
+            &AppIdentity::name_only("direct.exe")
+        ));
     }
 }
 
@@ -557,12 +555,12 @@ fn block_without_any_owner_stays_unknown_no_owner() {
     block_now(&recorder, "github.com", Ownership::NotFound);
 
     let (name, path) = wait_for_persisted_app(&store);
-    assert_eq!(name, crate::process_resolver::UNKNOWN_APP_NAME);
+    assert_eq!(name, antiwire_policy::UNKNOWN_APP_NAME);
     assert_eq!(path, "Unknown (No Owner)");
 }
 
 /// The regression this guards: the socket's owner was found and had exited
-/// before it could be named. The unknown placeholder that said so was handed
+/// before it could be named. The label that said so was handed
 /// back to the resolver as a file name, and the row was filed under an
 /// application called "Unknown" with no path, not under the exited process.
 #[test]
@@ -574,7 +572,7 @@ fn block_whose_owner_has_exited_unnamed_says_so() {
     block_now(&recorder, "github.com", Ownership::Resolved(NO_SUCH_PID));
 
     let (name, path) = wait_for_persisted_app(&store);
-    assert_eq!(name, crate::process_resolver::UNKNOWN_APP_NAME);
+    assert_eq!(name, antiwire_policy::UNKNOWN_APP_NAME);
     assert_eq!(path, "Unknown (Exited)");
 }
 
@@ -639,7 +637,7 @@ fn shutdown_sheds_many_unresolved_records_without_delaying_known_record() {
     assert!(
         worker
             .app_resolver
-            .get_or_create_app_id(known_path, known_name)
+            .get_or_create_app_id(&AppIdentity::program(known_path, known_name))
             > 0
     );
 
@@ -1195,7 +1193,9 @@ fn mixed_shutdown_identities(worker: &DnsBlockWorker) -> (Vec<(u32, String, Stri
         let name = format!("dns-mixed-known-{index}.exe");
         processes.started(pid, &path, &name, 4_000 + u64::from(index));
         processes.process_stopped(pid, Timestamp::now());
-        let app_id = worker.app_resolver.get_or_create_app_id(&path, &name);
+        let app_id = worker
+            .app_resolver
+            .get_or_create_app_id(&AppIdentity::program(path.clone(), name.clone()));
         assert!(app_id > 0, "known application must be cached");
         known.push((pid, path, name));
     }
@@ -1444,7 +1444,8 @@ async fn records_blocked_dns_query_in_connection_logs() {
         alerts.clone(),
         SiemExporter::new(SiemConfig::default()),
     ));
-    let app_id = app_resolver.get_or_create_app_id(r"C:\apps\browser.exe", "browser.exe");
+    let app_id = app_resolver
+        .get_or_create_app_id(&AppIdentity::program(r"C:\apps\browser.exe", "browser.exe"));
     assert!(app_id > 0);
 
     let siem = SiemExporter::new(SiemConfig::default());
@@ -1685,7 +1686,7 @@ fn the_queries_of_one_lookup_are_recorded_once() {
     let row = |app: &str, domain: &str, after_ms: u64| {
         (app.to_owned(), domain.to_owned(), i128::from(after_ms))
     };
-    let unknown = crate::process_resolver::UNKNOWN_APP_NAME;
+    let unknown = antiwire_policy::UNKNOWN_APP_NAME;
     let mut expected = [
         row("first.exe", "other.example", 0),
         row("first.exe", "repeat.example", 0),
