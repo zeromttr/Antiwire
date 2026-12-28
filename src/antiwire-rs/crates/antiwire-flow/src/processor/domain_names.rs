@@ -97,7 +97,6 @@ impl FlowProcessor {
         let executable = app.executable().map_or(0, executable_key);
         let judged = self.name_connection(flow_pid, executable, &key.remote_addr, opening);
         let chosen = judged.over(&log.dst_domain, replaces);
-        log.replace_domain = chosen != *log.dst_domain.or_stronger(&chosen);
         log.dst_domain = chosen;
         let now = log.dst_domain.evidence();
         if prior == DomainEvidence::Inferred && now == DomainEvidence::Confirmed {

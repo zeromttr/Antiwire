@@ -90,8 +90,6 @@ fn a_records_own_path_wins_over_the_applications_current_path() {
         country_code: String::new(),
         isp: String::new(),
         blocklist_names: String::new(),
-        conn_id: 0,
-        conn_pid: 0,
         closed_at: None,
         is_active: false,
     };

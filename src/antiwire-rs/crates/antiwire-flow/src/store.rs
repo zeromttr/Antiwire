@@ -1,29 +1,23 @@
-use antiwire_store::{
-    ConnectionDomainUpgrade, ConnectionLogAttribution, DnsCacheEntry, NewConnectionLog, Store,
-};
+use antiwire_store::{ConnectionDomainUpgrade, DnsCacheEntry, NewConnectionLog, Store};
+use std::sync::atomic::{AtomicI64, Ordering};
 use time::OffsetDateTime;
 
 use crate::error::Result;
 
 /// Persistence surface for batched flow writes.
 pub trait FlowStore: Send + Sync {
+    /// Reserves the row of a connection that has just opened.
+    fn reserve_row(&self) -> i64;
+
     /// Persists a batch of connection-log deltas.
     ///
     /// # Errors
     ///
     /// Returns an error when the backing store rejects the write.
     fn insert_batch(&self, logs: &[NewConnectionLog]) -> Result<()>;
-
-    /// Moves existing provisional rows to their resolved applications, as one
-    /// write that is applied whole or not at all.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the backing store rejects one of the updates.
-    fn reattribute(&self, attributions: &[ConnectionLogAttribution]) -> Result<()>;
 }
 
-/// Adapts [`Store::insert_connection_logs`] (per-connection triple upsert) to [`FlowStore`].
+/// Adapts [`Store::insert_connection_logs`] to [`FlowStore`].
 pub struct StoreFlowAdapter {
     store: std::sync::Arc<Store>,
 }
@@ -35,14 +29,12 @@ impl StoreFlowAdapter {
 }
 
 impl FlowStore for StoreFlowAdapter {
-    fn insert_batch(&self, logs: &[NewConnectionLog]) -> Result<()> {
-        self.store.insert_connection_logs(logs).map_err(Into::into)
+    fn reserve_row(&self) -> i64 {
+        self.store.reserve_connection_row()
     }
 
-    fn reattribute(&self, attributions: &[ConnectionLogAttribution]) -> Result<()> {
-        self.store
-            .reattribute_connection_logs(attributions)
-            .map_err(Into::into)
+    fn insert_batch(&self, logs: &[NewConnectionLog]) -> Result<()> {
+        self.store.insert_connection_logs(logs).map_err(Into::into)
     }
 }
 
@@ -115,12 +107,12 @@ impl<F> FlowStore for F
 where
     F: Fn(&[NewConnectionLog]) -> Result<()> + Send + Sync,
 {
-    fn insert_batch(&self, logs: &[NewConnectionLog]) -> Result<()> {
-        self(logs)
+    fn reserve_row(&self) -> i64 {
+        static NEXT: AtomicI64 = AtomicI64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// A closure sink keeps no provisional rows, so there is nothing to move.
-    fn reattribute(&self, _attributions: &[ConnectionLogAttribution]) -> Result<()> {
-        Ok(())
+    fn insert_batch(&self, logs: &[NewConnectionLog]) -> Result<()> {
+        self(logs)
     }
 }

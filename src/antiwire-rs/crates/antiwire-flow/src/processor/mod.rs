@@ -319,9 +319,7 @@ impl FlowProcessor {
     /// Persistence deltas cannot establish whether traffic was actually blocked.
     ///
     /// `log.dst_domain` comes in as the name the row has now and leaves as
-    /// the name it should have, which `request` says how to arrive at. Where
-    /// the store would not take that name over its own, the log is marked as
-    /// replacing it.
+    /// the name it should have, which `request` says how to arrive at.
     ///
     /// Returns what the lookup said of its answer, or `None` when the name
     /// was kept as written.

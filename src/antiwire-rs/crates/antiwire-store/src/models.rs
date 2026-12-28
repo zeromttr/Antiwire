@@ -104,19 +104,11 @@ pub struct ConnectionLog {
     /// can carry them while `action_taken` is `ALLOWED`: policy said block, but
     /// bytes were transferred, so the block was not observed to take effect.
     pub blocklist_names: String,
-    /// Tracker-assigned per-connection session id. Together with `conn_pid`
-    /// and the connection start (`timestamp`) it identifies the connection a
-    /// repeat flush accumulates onto; 0 means legacy/unattributed and never
-    /// matches another row.
-    pub conn_id: i64,
-    /// Pid observed when the connection opened, pinned for the row's lifetime.
-    /// The live pid may resolve after the first persist, so the current pid
-    /// must not be used: identity has to stay stable across every flush.
-    pub conn_pid: i32,
     /// When the connection ended. `None` means no close was observed; this does not
-    /// establish that a historical connection is live. A closed row never accumulates further flushes.
+    /// establish that a historical connection is live.
     pub closed_at: Option<OffsetDateTime>,
-    /// Confirmed open by a tracked-flow write in this store session; never persisted across restart.
+    /// Not closed, and opened since the daemon started. An unclosed row of an earlier run
+    /// says only that nothing recorded its end.
     pub is_active: bool,
 }
 
@@ -610,13 +602,17 @@ pub struct NetworkDeviceWatch {
     pub last_checked: OffsetDateTime,
 }
 
-/// Input for inserting a connection log without a database-assigned id.
+/// What one write says of a connection: its row, the first time, and what to add to and
+/// change in that row after.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewConnectionLog {
+    /// The connection's row, reserved as it opened ([`crate::Store::reserve_connection_row`]).
+    pub id: i64,
     pub timestamp: OffsetDateTime,
+    /// The application that owns the connection, as far as is known now.
     pub app_id: i32,
-    /// Executable path the connection ran from, captured at flow resolution.
-    /// Written once with the row; later flushes never rewrite it.
+    /// Executable path the connection ran from, captured as its owner was resolved. It is
+    /// not the application's current path, so an update does not relabel history.
     pub app_path: String,
     pub protocol: String,
     pub src_ip: String,
@@ -632,23 +628,8 @@ pub struct NewConnectionLog {
     pub isp: String,
     /// Newline-separated blocklist ids that produced this block, if any.
     pub blocklist_names: String,
-    /// Per-connection session id from the tracker. Non-zero values upsert
-    /// onto the owning row when `conn_pid` and the connection start match;
-    /// 0 always inserts a fresh row.
-    pub conn_id: i64,
-    /// Pid observed when the connection opened. Must be the pinned open-time
-    /// value, not the current pid, so the triple stays stable across flushes.
-    pub conn_pid: i32,
-    /// Marks this flush as the connection's end. The store records the close
-    /// time and the row stops accumulating further flushes.
+    /// The connection ended, at `last_seen`.
     pub is_close: bool,
-    /// Sets the row's domain to `dst_domain` outright, even where it is
-    /// weaker than the row's own or empty. Without it the stronger of the two
-    /// is kept, so a confirmed domain is never replaced.
-    ///
-    /// For a connection whose name was judged again with more known of the
-    /// moment it opened, where the earlier answer no longer stands.
-    pub replace_domain: bool,
     /// Updates to the connection that this one write stands for, which is what its
     /// activity bucket counts. More than one where earlier updates were put off.
     pub updates: u32,
@@ -697,34 +678,13 @@ pub fn decode_blocklist_names(raw: &str) -> Vec<String> {
         .collect()
 }
 
-/// Identifies a persisted flow whose owning application was resolved after insertion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectionLogAttribution {
-    pub from_app_id: i32,
-    pub to_app_id: i32,
-    /// Owning connection session id; never 0.
-    pub conn_id: i64,
-    /// Pid observed when the connection opened (pinned identity component).
-    pub conn_pid: i32,
-    /// Connection start instant (pinned identity component).
-    pub conn_start: OffsetDateTime,
-}
-
-/// A domain for a connection whose row is already written.
+/// A name for a connection that has closed, whose row no later log changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionDomainUpgrade {
-    /// Owning connection session id; never 0.
-    pub conn_id: i64,
-    /// Pid observed when the connection opened (pinned identity component).
-    pub conn_pid: i32,
-    /// Connection start instant (pinned identity component).
-    pub conn_start: OffsetDateTime,
-    /// The domain to prefer over the row's current one.
+    /// The connection's row ([`NewConnectionLog::id`]).
+    pub id: i64,
+    /// The name its row is to have.
     pub dst_domain: RemoteName,
-    /// Sets the row's domain to `dst_domain` outright, as
-    /// [`NewConnectionLog::replace_domain`] does, where the row's own would
-    /// otherwise be kept.
-    pub replace: bool,
 }
 
 /// Filters for paginated connection-log queries.

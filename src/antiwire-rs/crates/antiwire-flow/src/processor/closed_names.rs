@@ -20,7 +20,6 @@ use antiwire_events::TrafficEvent;
 use antiwire_policy::AppIdentity;
 use antiwire_store::{ConnectionDomainUpgrade, DomainEvidence, NewConnectionLog, RemoteName};
 use netmetrics_core::canonicalize_ip;
-use time::OffsetDateTime;
 use tracing::warn;
 
 use super::hint_scopes::Opening;
@@ -55,9 +54,8 @@ impl FlowProcessor {
         let Some(naming) = naming.filter(|naming| naming.open_at(now)) else {
             return;
         };
-        // Without a process no hint is the connection's own, and without a
-        // session id its row cannot be found again.
-        if pid == 0 || log.conn_id == 0 {
+        // Without a process no hint is the connection's own.
+        if pid == 0 {
             return;
         }
         let mut closed = self.closed_names.lock();
@@ -72,9 +70,7 @@ impl FlowProcessor {
                 pid,
                 executable: app.executable().map_or(0, executable_key),
                 opening,
-                conn_id: log.conn_id,
-                conn_pid: log.conn_pid,
-                conn_start: log.timestamp,
+                id: log.id,
                 written: log.dst_domain.clone(),
                 naming,
                 deadline: now + LATE_NAME_WINDOW,
@@ -132,14 +128,10 @@ impl FlowProcessor {
         if replaces || confirmed {
             let chosen = judged.over(&row.written, replaces);
             if chosen != row.written {
-                let replace = chosen != *row.written.or_stronger(&chosen);
                 ready.push(ReadyUpgrade {
                     upgrade: ConnectionDomainUpgrade {
-                        conn_id: row.conn_id,
-                        conn_pid: row.conn_pid,
-                        conn_start: row.conn_start,
+                        id: row.id,
                         dst_domain: chosen.clone(),
-                        replace,
                     },
                     attempts: NAME_WRITE_ATTEMPTS,
                     record: row.record.clone(),
@@ -208,9 +200,8 @@ struct ClosedName {
     executable: u64,
     /// When the connection opened, which is when its name is judged.
     opening: Opening,
-    conn_id: i64,
-    conn_pid: i32,
-    conn_start: OffsetDateTime,
+    /// The connection's row ([`NewConnectionLog::id`]).
+    id: i64,
     /// The name its row was last given.
     written: RemoteName,
     /// What the last lookup said of that name.
@@ -342,9 +333,7 @@ mod tests {
             pid: 1234,
             executable: 0,
             opening: Opening::at(Instant::now()),
-            conn_id: 7,
-            conn_pid: 1234,
-            conn_start: OffsetDateTime::UNIX_EPOCH,
+            id: 7,
             written: RemoteName::confirmed("earlier.example"),
             naming: Naming {
                 complete_at,

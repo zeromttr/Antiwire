@@ -574,8 +574,6 @@ fn flow_with_bytes_transferred_remains_allowed_even_if_policy_blocks() {
     // When 0 bytes were transferred, action_taken is BLOCKED
     let mut zero_bytes_log = NewConnectionLog {
         is_close: false,
-        conn_pid: 0,
-        conn_id: 0,
         bytes_sent: 0,
         bytes_received: 0,
         ..log.clone()
@@ -1391,10 +1389,7 @@ async fn shutting_the_dns_answer_buffer_down_saves_what_is_buffered() {
 fn ready_upgrade(processor: &FlowProcessor, attempts: u8) {
     processor.ready_domain_upgrades.lock().push(ReadyUpgrade {
         upgrade: ConnectionDomainUpgrade {
-            replace: false,
-            conn_id: 1,
-            conn_pid: 1,
-            conn_start: OffsetDateTime::now_utc(),
+            id: 1,
             dst_domain: RemoteName::confirmed("late.example"),
         },
         attempts,
@@ -1438,11 +1433,10 @@ fn hint_from(processor: &FlowProcessor, pid: u32, executable: &str, query: &str,
     processor.note_named([ip]);
 }
 
-fn closed_log(key: &FlowKey, pid: i32, app_path: &str, dst_domain: &str) -> NewConnectionLog {
+fn closed_log(key: &FlowKey, app_path: &str, dst_domain: &str) -> NewConnectionLog {
     let now = OffsetDateTime::now_utc();
     NewConnectionLog {
-        conn_pid: pid,
-        conn_id: 7,
+        id: 7,
         timestamp: now,
         app_path: app_path.to_owned(),
         dst_domain: remote_name(dst_domain),
@@ -1463,7 +1457,7 @@ fn a_name_another_process_of_the_same_executable_asked_for_is_confirmed() {
     let key = sample_key();
     hint_from(&processor, 4321, BROWSER, "site.example", key.remote_addr);
 
-    let mut sibling = closed_log(&key, 1234, BROWSER, "");
+    let mut sibling = closed_log(&key, BROWSER, "");
     processor.enrich_connection_log(
         &key,
         1234,
@@ -1474,7 +1468,7 @@ fn a_name_another_process_of_the_same_executable_asked_for_is_confirmed() {
     );
     assert_eq!(sibling.dst_domain.to_string(), "site.example");
 
-    let mut stranger = closed_log(&key, 1235, r"C:\apps\other.exe", "");
+    let mut stranger = closed_log(&key, r"C:\apps\other.exe", "");
     processor.enrich_connection_log(
         &key,
         1235,
@@ -1500,7 +1494,7 @@ fn a_late_hint_from_a_sibling_process_confirms_a_closed_row() {
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
-    let log = closed_log(&key, 1234, BROWSER, "site.example (inferred)");
+    let log = closed_log(&key, BROWSER, "site.example (inferred)");
     store
         .insert_connection_logs(std::slice::from_ref(&log))
         .expect("write the closed row");
@@ -1543,8 +1537,8 @@ fn closed_connections_held_for_a_name_are_bounded_however_few_addresses_they_sha
     let cap = closed_names::CLOSED_NAMES_CAP;
     let extra = 25;
     for index in 0..cap + extra {
-        let mut log = closed_log(&key, 1234, BROWSER, "site.example (inferred)");
-        log.conn_id = i64::try_from(index + 1).expect("a small count");
+        let mut log = closed_log(&key, BROWSER, "site.example (inferred)");
+        log.id = i64::try_from(index + 1).expect("a small count");
         processor.await_final_name(
             1234,
             key.remote_addr,
@@ -1719,7 +1713,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
         observed_at: instant_of(now_ms - 120_000),
     });
 
-    let mut log = closed_log(&key, 1234, "app.exe", "");
+    let mut log = closed_log(&key, "app.exe", "");
     processor.enrich_connection_log(
         &key,
         1234,
@@ -1733,7 +1727,7 @@ fn a_connection_opened_after_its_process_hint_expired_is_still_confirmed() {
 
     // The same address for a process that started after the hint was
     // recorded: an earlier process had its PID, and the hint is not its own.
-    let mut reused = closed_log(&key, 1234, "app.exe", "");
+    let mut reused = closed_log(&key, "app.exe", "");
     let opening = Opening {
         process_started: Some(instant_of(now_ms - 60_000)),
         ..opening_of(&reused)
@@ -1770,7 +1764,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
     hint(1234, "earlier.example", now_ms - 60_000);
     hint(1234, "just-asked.example", now_ms - 100);
 
-    let mut log = closed_log(&key, 1234, "app.exe", "");
+    let mut log = closed_log(&key, "app.exe", "");
     processor.enrich_connection_log(
         &key,
         1234,
@@ -1789,7 +1783,7 @@ fn of_two_names_for_an_address_the_one_just_asked_for_names_the_connection() {
     // A process that asked for neither name recently may be reusing either.
     hint(1235, "earlier.example", now_ms - 60_000);
     hint(1235, "later.example", now_ms - 50_000);
-    let mut reused = closed_log(&key, 1235, "app.exe", "");
+    let mut reused = closed_log(&key, "app.exe", "");
     processor.enrich_connection_log(
         &key,
         1235,
@@ -1831,7 +1825,7 @@ fn a_name_is_final_only_once_every_hint_from_the_opening_has_had_time_to_arrive(
     hint(own.clone(), "second.example", now_ms - 110_000);
     // The name, and whether evidence arriving now could still change it.
     let name = |pid: u32, opened_at| {
-        let mut log = closed_log(&key, 1234, "app.exe", "");
+        let mut log = closed_log(&key, "app.exe", "");
         let opening = Opening::at(instant_of(opened_at));
         let naming = processor
             .enrich_connection_log(
@@ -1911,7 +1905,7 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
     let key = sample_key();
     let now_ms = netmetrics_core::unix_now_ms();
     let judge = |pid: u32, written: &str, request: fn(Opening) -> NameRequest| {
-        let mut log = closed_log(&key, 1234, "app.exe", written);
+        let mut log = closed_log(&key, "app.exe", written);
         processor.enrich_connection_log(
             &key,
             pid,
@@ -1920,28 +1914,28 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
             request(Opening::at(instant_of(now_ms))),
             &mut log,
         );
-        (log.dst_domain.to_string(), log.replace_domain)
+        log.dst_domain.to_string()
     };
 
     // Only the address-only tables name the address.
     processor.record_dns_resolution("table.example", &[key.remote_addr]);
     assert_eq!(
         judge(1234, "", NameRequest::replacing),
-        ("table.example (inferred)".to_owned(), false),
-        "the store takes a first name without being told to"
+        "table.example (inferred)",
+        "any name does for a row that has none"
     );
     assert_eq!(
         judge(1234, "earlier.example (inferred)", NameRequest::replacing),
-        ("earlier.example (inferred)".to_owned(), false)
+        "earlier.example (inferred)"
     );
     assert_eq!(
         judge(1234, "withdrawn.example", NameRequest::replacing),
-        ("table.example (inferred)".to_owned(), true),
+        "table.example (inferred)",
         "no hint stands behind the confirmed name any more"
     );
     assert_eq!(
         judge(1234, "withdrawn.example", NameRequest::adding),
-        ("withdrawn.example".to_owned(), false),
+        "withdrawn.example",
         "a judgment that only adds leaves a confirmed name alone"
     );
 
@@ -1955,12 +1949,12 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
     );
     assert_eq!(
         judge(1234, "earlier.example", NameRequest::replacing),
-        ("own.example".to_owned(), true)
+        "own.example"
     );
     assert_eq!(
         judge(1234, "earlier.example (inferred)", NameRequest::replacing),
-        ("own.example".to_owned(), false),
-        "confirmed over inferred is the store's own preference"
+        "own.example",
+        "what its own hint says is confirmed"
     );
 
     // Its own names compete, which leaves no name at all.
@@ -1971,17 +1965,14 @@ fn a_replacing_judgment_displaces_only_what_it_knows_better_than() {
         60_000,
         instant_of(now_ms - 40),
     );
-    assert_eq!(
-        judge(1234, "own.example", NameRequest::replacing),
-        (String::new(), true)
-    );
+    assert_eq!(judge(1234, "own.example", NameRequest::replacing), "");
     assert_eq!(
         judge(1234, "table.example (inferred)", NameRequest::replacing),
-        (String::new(), true)
+        ""
     );
     assert_eq!(
         judge(1234, "table.example (inferred)", NameRequest::adding),
-        ("table.example (inferred)".to_owned(), false)
+        "table.example (inferred)"
     );
 }
 
@@ -1993,7 +1984,7 @@ fn a_hint_from_before_the_opening_that_arrives_after_the_close_corrects_the_row(
     let (_dir, store) = test_support::fixture();
     let processor = test_processor(Arc::clone(&store), TrafficStreamingHub::with_capacity(4));
     let key = sample_key();
-    let mut log = closed_log(&key, 1234, "app.exe", "");
+    let mut log = closed_log(&key, "app.exe", "");
     let (opening, opened_ms) = (opening_of(&log), unix_ms(log.timestamp));
     let hint = |query: &str, answered_at_ms| {
         processor.record_stub_hint(
@@ -2069,7 +2060,7 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
         })
     };
 
-    let confirmed = closed_log(&key, 1234, "app.exe", "final.example");
+    let confirmed = closed_log(&key, "app.exe", "final.example");
     processor.await_final_name(
         1234,
         key.remote_addr,
@@ -2088,8 +2079,8 @@ fn a_closed_connection_past_its_provisional_time_only_takes_a_confirmation() {
     );
     assert_eq!(processor.closed_names.lock().len(), 0);
 
-    let mut inferred = closed_log(&key, 1234, "app.exe", "guess.example (inferred)");
-    inferred.conn_id = 8;
+    let mut inferred = closed_log(&key, "app.exe", "guess.example (inferred)");
+    inferred.id = 8;
     store
         .insert_connection_logs(std::slice::from_ref(&inferred))
         .expect("write the closed row");
@@ -2166,7 +2157,7 @@ fn a_stub_hint_is_valid_from_when_its_answer_was_served() {
         instant_of(now_ms - 100),
     );
 
-    let mut log = closed_log(&key, 1234, "app.exe", "");
+    let mut log = closed_log(&key, "app.exe", "");
     processor.enrich_connection_log(
         &key,
         1234,
@@ -2223,7 +2214,7 @@ fn a_connection_is_named_by_the_hints_that_stood_when_it_opened() {
     hint("asked-later.example", now_ms - 1_000);
 
     // Opened ten minutes ago, one second after the first answer.
-    let mut log = closed_log(&key, 1234, "app.exe", "");
+    let mut log = closed_log(&key, "app.exe", "");
     let opening = Opening::at(instant_of(now_ms - 599_000));
     processor.enrich_connection_log(
         &key,
@@ -2247,8 +2238,7 @@ async fn a_late_confirmed_row_is_published_again_with_its_name() {
     let key = sample_key();
     let now = OffsetDateTime::now_utc();
     let log = NewConnectionLog {
-        conn_pid: 1234,
-        conn_id: 7,
+        id: 7,
         timestamp: now,
         app_path: "app.exe".to_owned(),
         dst_domain: RemoteName::inferred("late.example"),
@@ -2380,7 +2370,7 @@ fn a_delayed_answer_to_an_earlier_holder_of_the_pid_is_not_its_successors() {
     );
 
     // Another browser process connects to the address the editor asked for.
-    let mut log = closed_log(&key, 4321, BROWSER, "");
+    let mut log = closed_log(&key, BROWSER, "");
     processor.enrich_connection_log(
         &key,
         4321,
@@ -2411,7 +2401,7 @@ fn evidence_that_arrived_in_time_corrects_a_closed_row_however_late_the_flush() 
         // Opened a minute ago: nothing from before then is still on its way.
         let opened_ms = netmetrics_core::unix_now_ms() - 60_000;
         let opening = Opening::at(instant_of(opened_ms));
-        let log = closed_log(&key, 1234, "app.exe", "guess.example (inferred)");
+        let log = closed_log(&key, "app.exe", "guess.example (inferred)");
         store
             .insert_connection_logs(std::slice::from_ref(&log))
             .expect("write the closed row");

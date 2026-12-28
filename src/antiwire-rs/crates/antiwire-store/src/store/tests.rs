@@ -1,13 +1,14 @@
 use super::*;
 use crate::RemoteName;
 use crate::models::{
-    Application, ConnectionDomainUpgrade, ConnectionLogAttribution, ConnectionLogQuery,
-    DaemonSetting, DnsBypass, DnsCacheEntry, DomainDecision, FirewallRule, NetworkDevice,
-    NetworkDeviceWatch, NewAlert, NewConnectionLog, activity_bucket_start, format_timestamp,
+    Application, ConnectionDomainUpgrade, ConnectionLog, ConnectionLogQuery, DaemonSetting,
+    DnsBypass, DnsCacheEntry, DomainDecision, FirewallRule, NetworkDevice, NetworkDeviceWatch,
+    NewAlert, NewConnectionLog, activity_bucket_start, format_timestamp,
 };
-use crate::test_support::{remote_name, test_decision};
+use crate::test_support::test_decision;
 use antiwire_policy::{AppIdentity, AppKind, RuleTargetKind};
 use antiwire_secrets::SecretBytes;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Barrier};
 use tempfile::NamedTempFile;
 use time::macros::datetime;
@@ -1935,8 +1936,6 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
     let first = NewConnectionLog {
         country_code: "US".to_owned(),
         isp: "Example ISP".to_owned(),
-        conn_id: 11,
-        conn_pid: 7100,
         ..test_log(base)
     };
     let second = NewConnectionLog {
@@ -1958,7 +1957,7 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
         .query_connection_logs(&ConnectionLogQuery::default())
         .expect("query logs");
     assert_eq!(page.total_count, 1);
-    assert_eq!(page.logs[0].conn_id, 11);
+    assert_eq!(i64::from(page.logs[0].id), first.id);
     assert_eq!(page.logs[0].bytes_sent, 1536);
     assert_eq!(page.logs[0].bytes_received, 4352);
     assert_eq!(page.logs[0].last_seen, base + time::Duration::seconds(30));
@@ -1997,7 +1996,7 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
         bytes_received: 9,
         action_taken: "ALLOWED".to_owned(),
         blocklist_names: String::new(),
-        conn_id: 12,
+        id: next_row(),
         ..first.clone()
     };
     store
@@ -2008,18 +2007,34 @@ fn connection_log_upsert_accumulates_one_connection_and_splits_another() {
         .query_connection_logs(&ConnectionLogQuery::default())
         .expect("query both connections");
     assert_eq!(page.total_count, 2);
-    let mut by_conn: Vec<(i64, i64, i64)> = page
-        .logs
+    let mut rows = page.logs;
+    rows.sort_unstable_by_key(|log| log.id);
+    let bytes: Vec<_> = rows
         .iter()
-        .map(|log| (log.conn_id, log.bytes_sent, log.bytes_received))
+        .map(|log| (log.bytes_sent, log.bytes_received))
         .collect();
-    by_conn.sort_unstable();
-    assert_eq!(by_conn, vec![(11, 1537, 4354), (12, 7, 9)]);
+    assert_eq!(bytes, [(1537, 4354), (7, 9)]);
 }
 
+/// A row no other log of this test run has.
+fn next_row() -> i64 {
+    static NEXT: AtomicI64 = AtomicI64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The row of `log`'s connection.
+fn row_of(store: &Store, log: &NewConnectionLog) -> ConnectionLog {
+    let page = store
+        .query_connection_logs(&ConnectionLogQuery::default())
+        .expect("query");
+    let mut logs = page.logs.into_iter();
+    logs.find(|row| i64::from(row.id) == log.id).expect("row")
+}
+
+/// A log of a connection of its own. A copy of it is of the same connection.
 fn test_log(base: OffsetDateTime) -> NewConnectionLog {
     NewConnectionLog {
-        replace_domain: false,
+        id: next_row(),
         updates: 1,
         timestamp: base,
         app_id: 1,
@@ -2037,69 +2052,41 @@ fn test_log(base: OffsetDateTime) -> NewConnectionLog {
         country_code: String::new(),
         isp: String::new(),
         blocklist_names: String::new(),
-        conn_id: 0,
-        conn_pid: 0,
         is_close: false,
     }
 }
 
-fn close_test_log(base: OffsetDateTime) -> NewConnectionLog {
-    NewConnectionLog {
-        conn_id: 11,
-        conn_pid: 7100,
-        ..test_log(base)
-    }
-}
-
 #[test]
-fn close_marker_records_close_time_and_freezes_the_row() {
+fn a_close_records_when_the_connection_ended() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
+    let open = test_log(base);
     store
-        .insert_connection_logs(std::slice::from_ref(&close_test_log(base)))
+        .insert_connection_logs(std::slice::from_ref(&open))
         .expect("insert connection");
+    assert_eq!(row_of(&store, &open).closed_at, None);
 
     let closed_at = base + time::Duration::seconds(30);
-    let close = NewConnectionLog {
-        bytes_sent: 0,
-        bytes_received: 0,
-        last_seen: closed_at,
-        is_close: true,
-        ..close_test_log(base)
-    };
     store
-        .insert_connection_logs(std::slice::from_ref(&close))
+        .insert_connection_logs(&[NewConnectionLog {
+            bytes_sent: 0,
+            bytes_received: 0,
+            last_seen: closed_at,
+            is_close: true,
+            ..open.clone()
+        }])
         .expect("record close");
 
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query closed row");
-    assert_eq!(page.total_count, 1);
-    assert_eq!(page.logs[0].bytes_sent, 1024);
-    assert_eq!(page.logs[0].bytes_received, 4096);
-    assert_eq!(page.logs[0].closed_at, Some(closed_at));
-
-    // A repeated close never moves the recorded end time.
-    let again = NewConnectionLog {
-        last_seen: closed_at + time::Duration::seconds(30),
-        ..close
-    };
-    store
-        .insert_connection_logs(std::slice::from_ref(&again))
-        .expect("repeat close");
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query after repeat close");
-    assert_eq!(page.total_count, 1);
-    assert_eq!(page.logs[0].closed_at, Some(closed_at));
+    let row = row_of(&store, &open);
+    assert_eq!((row.bytes_sent, row.bytes_received), (1024, 4096));
+    assert_eq!(row.closed_at, Some(closed_at));
 }
 
 #[test]
 fn active_connection_status_requires_current_session_evidence() {
     let (file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
-    let live = close_test_log(base);
+    let live = test_log(base);
     store
         .insert_connection_logs(std::slice::from_ref(&live))
         .expect("open");
@@ -2117,70 +2104,20 @@ fn active_connection_status_requires_current_session_evidence() {
         !rows.logs[0].is_active,
         "an unclosed historical row is not proof of liveness"
     );
+    // The ids go on from the earlier run's, so this run's connection has a row of its own.
+    let id = store.reserve_connection_row();
+    assert!(id > live.id);
+    let next = NewConnectionLog { id, ..live };
+    store
+        .insert_connection_logs(std::slice::from_ref(&next))
+        .expect("open");
+    assert!(row_of(&store, &next).is_active);
     let close = NewConnectionLog {
         is_close: true,
-        ..live
+        ..next.clone()
     };
     store.insert_connection_logs(&[close]).expect("close");
-    let rows = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query closed");
-    assert!(!rows.logs[0].is_active);
-    assert!(rows.logs[0].closed_at.is_some());
-}
-
-#[test]
-fn flush_after_close_starts_a_new_row() {
-    let (_file, store) = temp_store();
-    let base = datetime!(2026-02-01 10:00:00 UTC);
-    let first = close_test_log(base);
-    store
-        .insert_connection_logs(std::slice::from_ref(&first))
-        .expect("insert connection");
-
-    let closed_at = base + time::Duration::seconds(30);
-    store
-        .insert_connection_logs(&[NewConnectionLog {
-            bytes_sent: 0,
-            bytes_received: 0,
-            last_seen: closed_at,
-            is_close: true,
-            ..first.clone()
-        }])
-        .expect("record close");
-
-    // Traffic arriving after the close (reordered events, a late flush)
-    // must not rewrite the finished connection.
-    let late = NewConnectionLog {
-        bytes_sent: 100,
-        bytes_received: 200,
-        last_seen: base + time::Duration::seconds(90),
-        ..first
-    };
-    store
-        .insert_connection_logs(std::slice::from_ref(&late))
-        .expect("late flush");
-    store
-        .db
-        .execute("PRAGMA reverse_unordered_selects = ON", [])
-        .unwrap();
-    for _ in 0..3 {
-        store
-            .insert_connection_logs(std::slice::from_ref(&late))
-            .expect("subsequent late flush");
-    }
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query both rows");
-    assert_eq!(page.total_count, 2);
-    let mut rows: Vec<(i64, i64, Option<OffsetDateTime>)> = page
-        .logs
-        .iter()
-        .map(|log| (log.bytes_sent, log.bytes_received, log.closed_at))
-        .collect();
-    rows.sort_unstable();
-    assert_eq!(rows, vec![(400, 800, None), (1024, 4096, Some(closed_at))]);
+    assert!(!row_of(&store, &next).is_active);
 }
 
 #[test]
@@ -2190,7 +2127,7 @@ fn close_of_unknown_connection_inserts_born_closed_row() {
     let close = NewConnectionLog {
         last_seen: base + time::Duration::seconds(5),
         is_close: true,
-        ..close_test_log(base)
+        ..test_log(base)
     };
     store
         .insert_connection_logs(std::slice::from_ref(&close))
@@ -2205,54 +2142,6 @@ fn close_of_unknown_connection_inserts_born_closed_row() {
         page.logs[0].closed_at,
         Some(base + time::Duration::seconds(5))
     );
-}
-
-#[test]
-fn relaunched_session_id_does_not_adopt_the_old_row() {
-    let (_file, store) = temp_store();
-    let base = datetime!(2026-02-01 10:00:00 UTC);
-    let first = NewConnectionLog {
-        conn_id: 11,
-        conn_pid: 7100,
-        ..test_log(base)
-    };
-    store
-        .insert_connection_logs(std::slice::from_ref(&first))
-        .expect("insert original connection");
-
-    // A relaunched daemon reusing the session id must not adopt the old
-    // row: same conn_id but a different pid and start inserts fresh.
-    let restarted = NewConnectionLog {
-        is_close: false,
-        timestamp: base + time::Duration::days(1),
-        last_seen: base + time::Duration::days(1),
-        bytes_sent: 3,
-        bytes_received: 4,
-        conn_pid: 7200,
-        ..first.clone()
-    };
-    store
-        .insert_connection_logs(&[restarted])
-        .expect("insert restarted connection");
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query after restart");
-    assert_eq!(page.total_count, 2);
-    let mut by_conn: Vec<(i64, i32, i64, i64)> = page
-        .logs
-        .iter()
-        .map(|log| {
-            (
-                log.conn_id,
-                log.conn_pid,
-                log.bytes_sent,
-                log.bytes_received,
-            )
-        })
-        .collect();
-    by_conn.sort_unstable();
-    assert_eq!(by_conn, vec![(11, 7100, 1024, 4096), (11, 7200, 3, 4)]);
 }
 
 #[test]
@@ -2347,252 +2236,38 @@ fn history_uses_exact_subsecond_filter_and_retention_boundaries() {
     );
 }
 
+/// A later name replaces the row's own, whichever is the stronger, once the log that
+/// closes the row is written: that log would put the old name back.
 #[test]
-fn reattribution_selects_only_newest_open_duplicate() {
+fn a_closed_row_takes_the_name_judged_for_it_since() {
     let (_file, store) = temp_store();
     let now = datetime!(2026-03-01 12:00:00 UTC);
-    let log = close_test_log(now);
-    store
-        .insert_connection_logs(&[NewConnectionLog {
-            is_close: true,
-            ..log.clone()
-        }])
-        .unwrap();
-    store
-        .insert_connection_logs(std::slice::from_ref(&log))
-        .unwrap();
-    // Also simulate duplicate open rows from an older writer.
-    store.db.execute("INSERT INTO connection_logs SELECT NULL, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain, bytes_sent, bytes_received, action_taken, last_seen, country_code, isp, blocklist_names, conn_id, conn_pid, closed_at, app_path, dst_domain_inferred FROM connection_logs WHERE closed_at = ''", []).unwrap();
-    store
-        .reattribute_connection_logs(&[ConnectionLogAttribution {
-            from_app_id: 1,
-            to_app_id: 2,
-            conn_id: log.conn_id,
-            conn_pid: log.conn_pid,
-            conn_start: now,
-        }])
-        .unwrap();
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .unwrap();
-    let newest = page.logs.iter().max_by_key(|row| row.id).unwrap();
-    assert_eq!(newest.app_id, 2);
-    assert_eq!(page.logs.iter().filter(|row| row.app_id == 2).count(), 1);
-}
-
-/// A batch is all or nothing, so the caller can try its rows again one at a
-/// time without applying any of them twice.
-#[test]
-fn a_batch_of_reattributions_is_applied_whole_or_not_at_all() {
-    let (_file, store) = temp_store();
-    let now = datetime!(2026-03-01 12:00:00 UTC);
-    let rows: Vec<NewConnectionLog> = (1..=3)
-        .map(|conn_id| NewConnectionLog {
-            conn_id,
-            ..close_test_log(now)
-        })
-        .collect();
-    store.insert_connection_logs(&rows).unwrap();
-    let moved = |to_app_id| -> Vec<ConnectionLogAttribution> {
-        rows.iter()
-            .map(|log| ConnectionLogAttribution {
-                from_app_id: 1,
-                to_app_id,
-                conn_id: log.conn_id,
-                conn_pid: log.conn_pid,
-                conn_start: now,
-            })
-            .collect()
-    };
-    let owners = || {
-        let page = store
-            .query_connection_logs(&ConnectionLogQuery::default())
-            .unwrap();
-        page.logs.iter().map(|log| log.app_id).collect::<Vec<_>>()
-    };
-
-    // The database takes the first two and then rejects the last.
-    store
-        .db
-        .execute(
-            "CREATE TRIGGER rejects BEFORE UPDATE ON connection_logs WHEN NEW.app_id = 666
-              BEGIN SELECT RAISE(ABORT, 'rejected'); END",
-            [],
-        )
-        .unwrap();
-    let mut rejected = moved(2);
-    rejected[2].to_app_id = 666;
-    assert!(store.reattribute_connection_logs(&rejected).is_err());
-    assert_eq!(owners(), [1, 1, 1]);
-
-    store.reattribute_connection_logs(&moved(2)).unwrap();
-    assert_eq!(owners(), [2, 2, 2]);
-}
-
-#[test]
-fn reattribution_falls_back_to_the_newest_closed_row() {
-    let (_file, store) = temp_store();
-    let now = datetime!(2026-03-01 12:00:00 UTC);
-    let log = close_test_log(now);
-    store
-        .insert_connection_logs(&[NewConnectionLog {
-            is_close: true,
-            ..log.clone()
-        }])
-        .unwrap();
-
-    store
-        .reattribute_connection_logs(&[ConnectionLogAttribution {
-            from_app_id: 1,
-            to_app_id: 2,
-            conn_id: log.conn_id,
-            conn_pid: log.conn_pid,
-            conn_start: now,
-        }])
-        .unwrap();
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .unwrap();
-    assert_eq!(page.logs[0].app_id, 2);
-    assert_eq!(page.logs[0].closed_at, Some(now));
-}
-
-#[test]
-fn a_closed_row_takes_a_confirmed_domain_but_keeps_one_it_has() {
-    let (_file, store) = temp_store();
-    let now = datetime!(2026-03-01 12:00:00 UTC);
-    let inferred = NewConnectionLog {
-        dst_domain: RemoteName::inferred("example.com"),
-        is_close: true,
-        ..close_test_log(now)
-    };
-    let confirmed = NewConnectionLog {
-        conn_id: 12,
-        dst_domain: RemoteName::confirmed("kept.example"),
-        is_close: true,
-        ..close_test_log(now)
-    };
-    store
-        .insert_connection_logs(&[inferred.clone(), confirmed.clone()])
-        .unwrap();
-
-    let upgrade = |log: &NewConnectionLog, domain: &str| ConnectionDomainUpgrade {
-        replace: false,
-        conn_id: log.conn_id,
-        conn_pid: log.conn_pid,
-        conn_start: log.timestamp,
-        dst_domain: remote_name(domain),
-    };
-    let found = store
-        .upgrade_connection_domains(&[
-            upgrade(&inferred, "example.com"),
-            upgrade(&confirmed, "other.example"),
-            ConnectionDomainUpgrade {
-                conn_id: 99,
-                ..upgrade(&inferred, "unwritten.example")
-            },
-        ])
-        .unwrap();
-    assert_eq!(found, [true, true, false]);
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .unwrap();
-    let domain_of = |conn_id: i64| {
-        page.logs
-            .iter()
-            .find(|log| log.conn_id == conn_id)
-            .map(|log| log.dst_domain.to_string())
-    };
-    assert_eq!(domain_of(11).as_deref(), Some("example.com"));
-    assert_eq!(domain_of(12).as_deref(), Some("kept.example"));
-}
-
-/// A name judged again from better evidence replaces the row's own, whichever
-/// is the stronger: a confirmed name gives way, to a weaker one or to none.
-#[test]
-fn a_domain_that_replaces_is_stored_over_a_confirmed_one() {
-    let (_file, store) = temp_store();
-    let now = datetime!(2026-03-01 12:00:00 UTC);
-    let row = |conn_id: i64, closed: bool| NewConnectionLog {
-        conn_id,
+    let row = |closed: bool| NewConnectionLog {
         dst_domain: RemoteName::confirmed("first.example"),
         is_close: closed,
-        ..close_test_log(now)
+        ..test_log(now)
     };
-    let (open, closed, withdrawn) = (row(21, false), row(22, true), row(23, true));
+    let (open, closed, withdrawn) = (row(false), row(true), row(true));
     store
         .insert_connection_logs(&[open.clone(), closed.clone(), withdrawn.clone()])
         .unwrap();
-    let domain_of = |conn_id: i64| {
-        store
-            .query_connection_logs(&ConnectionLogQuery::default())
-            .unwrap()
-            .logs
-            .into_iter()
-            .find(|log| log.conn_id == conn_id)
-            .map(|log| log.dst_domain.to_string())
-    };
-
-    // A later log for an open connection.
-    let later = |domain: &str, replace_domain: bool| NewConnectionLog {
-        dst_domain: remote_name(domain),
-        replace_domain,
-        bytes_sent: 0,
-        bytes_received: 0,
-        ..open.clone()
-    };
-    store
-        .insert_connection_logs(&[later("second.example", false)])
-        .unwrap();
-    assert_eq!(
-        domain_of(21).as_deref(),
-        Some("first.example"),
-        "a confirmed domain is kept unless the log says it replaces"
-    );
-    store
-        .insert_connection_logs(&[later("second.example (inferred)", true)])
-        .unwrap();
-    assert_eq!(domain_of(21).as_deref(), Some("second.example (inferred)"));
-
-    // The same for rows that are closed, which only an upgrade reaches.
-    let upgrade = |log: &NewConnectionLog, domain: &str| ConnectionDomainUpgrade {
-        conn_id: log.conn_id,
-        conn_pid: log.conn_pid,
-        conn_start: log.timestamp,
-        dst_domain: remote_name(domain),
-        replace: true,
+    let upgrade = |log: &NewConnectionLog, dst_domain: RemoteName| ConnectionDomainUpgrade {
+        id: log.id,
+        dst_domain,
     };
     let found = store
         .upgrade_connection_domains(&[
-            upgrade(&closed, "second.example"),
-            upgrade(&withdrawn, ""),
-            upgrade(&open, "third.example"),
+            upgrade(&closed, RemoteName::inferred("second.example")),
+            upgrade(&withdrawn, RemoteName::default()),
+            upgrade(&open, RemoteName::confirmed("second.example")),
+            upgrade(&test_log(now), RemoteName::confirmed("unwritten.example")),
         ])
         .unwrap();
-    assert_eq!(
-        found,
-        [true, true, false],
-        "a row waits for the log that closes it, which would undo the upgrade"
-    );
-    assert_eq!(domain_of(22).as_deref(), Some("second.example"));
-    assert_eq!(domain_of(23).as_deref(), Some(""));
-    assert_eq!(domain_of(21).as_deref(), Some("second.example (inferred)"));
-
-    // The closing log arrives with the name the connection closed with, and
-    // then the upgrade is taken.
-    store
-        .insert_connection_logs(&[NewConnectionLog {
-            is_close: true,
-            ..later("second.example (inferred)", false)
-        }])
-        .unwrap();
-    let found = store
-        .upgrade_connection_domains(&[upgrade(&open, "third.example")])
-        .unwrap();
-    assert_eq!(found, [true]);
-    assert_eq!(domain_of(21).as_deref(), Some("third.example"));
+    assert_eq!(found, [true, true, false, false]);
+    let name = |log: &NewConnectionLog| row_of(&store, log).dst_domain;
+    assert_eq!(name(&closed), RemoteName::inferred("second.example"));
+    assert_eq!(name(&withdrawn), RemoteName::default());
+    assert_eq!(name(&open), RemoteName::confirmed("first.example"));
 }
 
 #[test]
@@ -2658,43 +2333,6 @@ fn dns_block_log_appends_each_block_as_its_own_row() {
 }
 
 #[test]
-fn late_attribution_moves_unknown_connection_row() {
-    let (_file, store) = temp_store();
-    let base = datetime!(2026-02-01 10:00:00 UTC);
-    let unknown = NewConnectionLog {
-        src_port: 12_345,
-        country_code: "US".to_owned(),
-        isp: "Example ISP".to_owned(),
-        blocklist_names: "hagezi_light".to_owned(),
-        conn_id: 5,
-        conn_pid: 7100,
-        ..test_log(base)
-    };
-    store
-        .insert_connection_logs(std::slice::from_ref(&unknown))
-        .expect("insert unknown flow");
-
-    store
-        .reattribute_connection_logs(&[ConnectionLogAttribution {
-            from_app_id: 1,
-            to_app_id: 2,
-            conn_id: 5,
-            conn_pid: 7100,
-            conn_start: base,
-        }])
-        .expect("reattribute");
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query logs");
-    assert_eq!(page.total_count, 1);
-    assert_eq!(page.logs[0].app_id, 2);
-    assert_eq!(page.logs[0].bytes_sent, 1024);
-    assert_eq!(page.logs[0].bytes_received, 4096);
-    assert_eq!(page.logs[0].blocklist_names, "hagezi_light");
-}
-
-#[test]
 fn a_version_update_keeps_each_records_own_path() {
     let (_file, store) = temp_store();
     let first_seen = datetime!(2026-03-01 00:00:00 UTC);
@@ -2710,8 +2348,7 @@ fn a_version_update_keeps_each_records_own_path() {
         .insert_connection_logs(&[NewConnectionLog {
             app_id,
             app_path: first_path.to_owned(),
-            conn_id: 1,
-            ..close_test_log(first_seen)
+            ..test_log(first_seen)
         }])
         .expect("first record");
 
@@ -2723,8 +2360,7 @@ fn a_version_update_keeps_each_records_own_path() {
         .insert_connection_logs(&[NewConnectionLog {
             app_id,
             app_path: second_path.to_owned(),
-            conn_id: 2,
-            ..close_test_log(moved_at)
+            ..test_log(moved_at)
         }])
         .expect("second record");
 
@@ -2748,110 +2384,43 @@ fn a_version_update_keeps_each_records_own_path() {
     assert_eq!(summaries[0].app_path, second_path);
 }
 
+/// The first write of a connection may come before its owner is known. The row takes the
+/// owner, with the path the program ran from, and keeps what it has moved.
 #[test]
-fn late_attribution_adopts_the_resolved_applications_path() {
+fn a_row_takes_the_owner_found_after_it_was_written() {
     let (_file, store) = temp_store();
     let base = datetime!(2026-02-01 10:00:00 UTC);
-    let placeholder = store
-        .record_application_sighting(&AppIdentity::no_owner(), base)
-        .expect("placeholder row")
-        .app_id;
-    let real = store
-        .record_application_sighting(&AppIdentity::program(r"C:\Apps\Real.exe", "Real.exe"), base)
-        .expect("real row")
-        .app_id;
-    assert_ne!(placeholder, real);
-
-    store
-        .insert_connection_logs(&[NewConnectionLog {
-            app_id: placeholder,
-            app_path: "Unknown (No Owner)".to_owned(),
-            conn_id: 7,
-            conn_pid: 7200,
-            ..close_test_log(base)
-        }])
-        .expect("insert placeholder flow");
-
-    store
-        .reattribute_connection_logs(&[ConnectionLogAttribution {
-            from_app_id: placeholder,
-            to_app_id: real,
-            conn_id: 7,
-            conn_pid: 7200,
-            conn_start: base,
-        }])
-        .expect("reattribute");
-
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("logs");
-    assert_eq!(page.logs.len(), 1);
-    assert_eq!(page.logs[0].app_id, real);
-    assert_eq!(page.logs[0].app_path, r"C:\Apps\Real.exe");
-}
-
-#[test]
-fn late_attribution_repoints_only_the_matching_connection() {
-    let (_file, store) = temp_store();
-    let base = datetime!(2026-02-01 10:00:00 UTC);
-    let unknown = NewConnectionLog {
-        src_port: 12_345,
-        dst_domain: RemoteName::default(),
+    let unowned = NewConnectionLog {
+        app_path: "Unknown (No Owner)".to_owned(),
         blocklist_names: "hagezi_light".to_owned(),
-        conn_id: 5,
-        conn_pid: 7100,
         ..test_log(base)
     };
-    let resolved = NewConnectionLog {
-        is_close: false,
-        app_id: 2,
-        dst_domain: RemoteName::confirmed("example.com"),
-        bytes_sent: 512,
-        bytes_received: 256,
-        last_seen: base + time::Duration::seconds(30),
-        country_code: "US".to_owned(),
-        isp: "Example ISP".to_owned(),
-        blocklist_names: String::new(),
-        conn_id: 6,
-        ..unknown.clone()
+    let other = NewConnectionLog {
+        app_path: "Unknown (No Owner)".to_owned(),
+        ..test_log(base)
     };
     store
-        .insert_connection_logs(&[unknown.clone(), resolved])
-        .expect("insert both rows");
-
+        .insert_connection_logs(&[unowned.clone(), other.clone()])
+        .expect("insert unowned flows");
     store
-        .reattribute_connection_logs(&[ConnectionLogAttribution {
-            from_app_id: 1,
-            to_app_id: 2,
-            conn_id: 5,
-            conn_pid: 7100,
-            conn_start: base,
+        .insert_connection_logs(&[NewConnectionLog {
+            app_id: 2,
+            app_path: r"C:\Apps\Real.exe".to_owned(),
+            bytes_sent: 0,
+            bytes_received: 0,
+            blocklist_names: String::new(),
+            ..unowned.clone()
         }])
-        .expect("reattribute one connection");
+        .expect("name the owner");
 
-    let page = store
-        .query_connection_logs(&ConnectionLogQuery::default())
-        .expect("query logs");
-    // Each connection keeps its own row and byte totals; only the
-    // re-attributed connection changes owner.
-    assert_eq!(page.total_count, 2);
-    let mut by_conn: Vec<(i64, i32, i64, i64)> = page
-        .logs
-        .iter()
-        .map(|log| (log.conn_id, log.app_id, log.bytes_sent, log.bytes_received))
-        .collect();
-    by_conn.sort_unstable();
-    assert_eq!(by_conn, vec![(5, 2, 1024, 4096), (6, 2, 512, 256)]);
-    assert!(
-        page.logs
-            .iter()
-            .any(|log| log.dst_domain.as_str() == "example.com")
+    let row = row_of(&store, &unowned);
+    assert_eq!(
+        (row.app_id, row.app_path.as_str()),
+        (2, r"C:\Apps\Real.exe")
     );
-    assert!(
-        page.logs
-            .iter()
-            .any(|log| log.blocklist_names == "hagezi_light")
-    );
+    assert_eq!((row.bytes_sent, row.bytes_received), (1024, 4096));
+    assert_eq!(row.blocklist_names, "hagezi_light");
+    assert_eq!(row_of(&store, &other).app_id, 1, "only the one connection");
 }
 
 #[test]
@@ -3398,29 +2967,6 @@ fn dns_retention_range_scan_is_indexed_for_expired_and_empty_passes() {
     );
 }
 
-#[test]
-fn connection_log_conn_lookup_uses_the_identity_index() {
-    let (_file, store) = temp_store();
-    // Mirrors the lookup in `insert_connection_logs`: the identity triple
-    // must resolve through the composite identity index rather than scanning
-    // the table.
-    let plan: Vec<String> = store
-        .db
-        .query_map(
-            "EXPLAIN QUERY PLAN
-             SELECT id, dst_domain, conn_id, conn_pid, timestamp FROM connection_logs
-              WHERE (conn_id, conn_pid, timestamp) IN ((1, 2, '2026-01-01T00:00:00Z'))",
-            [],
-            |row| row.get::<_, String>(3),
-        )
-        .expect("query plan");
-    assert!(
-        plan.iter()
-            .any(|detail| detail.contains("idx_connection_logs_conn_identity")),
-        "conn lookup must use the identity index: {plan:?}"
-    );
-}
-
 fn query_plan(store: &Store, sql: &str) -> Vec<String> {
     store
         .db
@@ -3716,9 +3262,9 @@ fn open_with_keystore_resolves_key() {
 
 fn sample_log(index: usize) -> NewConnectionLog {
     NewConnectionLog {
-        // Stable identity triples across batches: re-running the same
-        // batch must accumulate onto the same rows.
-        conn_id: i64::try_from(index % 250).unwrap_or(0) + 1,
+        // The same rows for the same indexes: re-running a batch must accumulate
+        // onto them.
+        id: i64::try_from(index % 250).unwrap_or(0) + 1,
         src_ip: "10.0.0.2".to_owned(),
         src_port: 40_000,
         dst_ip: format!("203.0.113.{}", index % 250),

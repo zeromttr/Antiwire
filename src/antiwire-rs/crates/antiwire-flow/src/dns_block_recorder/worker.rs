@@ -594,11 +594,9 @@ impl DnsBlockWorker {
         );
 
         let log = antiwire_store::NewConnectionLog {
+            id: 0,
             is_close: true,
-            replace_domain: false,
             updates: 1,
-            conn_pid: 0,
-            conn_id: 0,
             timestamp: item.timestamp,
             app_id: item.app_id,
             app_path: item.app.path.clone(),

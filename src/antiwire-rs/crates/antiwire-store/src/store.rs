@@ -1,5 +1,5 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicI64;
 use std::time::Instant;
 
 use antiwire_secrets::{DB_KEY_LEN, KeyStore, KeyStoreError, SecretBytes};
@@ -52,6 +52,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     ),
     (8, include_str!("../migrations/008_inferred_domains.sql")),
     (9, include_str!("../migrations/009_application_kind.sql")),
+    (10, include_str!("../migrations/010_connection_row_key.sql")),
 ];
 
 /// Version a fresh database ends up at once every migration has applied.
@@ -81,12 +82,7 @@ pub struct Store {
     /// Serializes writes to the settings row, so a read-merge-write cannot
     /// overwrite a column saved in between.
     settings_write_lock: Mutex<()>,
-    /// Triples (`conn_id`, `conn_pid`, connection start) with a tracked-flow
-    /// write in this process lifetime. Drives `ConnectionLog::is_active`:
-    /// a row is active only when it is unclosed *and* its triple is present
-    /// here. Never persisted — a fresh `Store` starts empty so historical
-    /// rows are `unknown`, never `active`.
-    active_conns: Mutex<HashSet<(i64, i32, String)>>,
+    connection_rows: ConnectionRows,
     #[cfg(test)]
     dns_after_commit: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Last retention-purge attempt for `dns_cache_entries`. Starts unset so
@@ -105,6 +101,7 @@ impl Store {
     fn open_local(path: &Path, key: Option<SecretBytes>) -> Result<Self> {
         let mut store = Self::from_database(path, Db::open_local(path)?, key);
         store.migrate()?;
+        store.connection_rows = ConnectionRows::after(store.last_connection_row()?);
         store.prune_startup_placeholders()?;
         Ok(store)
     }
@@ -139,7 +136,7 @@ impl Store {
             decision_write_lock: Mutex::new(()),
             dns_write_lock: Mutex::new(()),
             settings_write_lock: Mutex::new(()),
-            active_conns: Mutex::new(HashSet::new()),
+            connection_rows: ConnectionRows::after(0),
             #[cfg(test)]
             dns_after_commit: Mutex::new(None),
             dns_purge_at: Mutex::new(None),
@@ -265,6 +262,24 @@ impl Store {
             })?;
         }
         Ok(())
+    }
+}
+
+/// The ids of `connection_logs` rows, handed out before the rows are written: a connection
+/// has its row's id from the moment it opens, and every write for it names that row.
+struct ConnectionRows {
+    /// The first id handed out since the database was opened. A row before it is of a
+    /// connection that an earlier run of the daemon followed, and nothing says how it ended.
+    first: i64,
+    next: AtomicI64,
+}
+
+impl ConnectionRows {
+    fn after(last: i64) -> Self {
+        Self {
+            first: last + 1,
+            next: AtomicI64::new(last + 1),
+        }
     }
 }
 

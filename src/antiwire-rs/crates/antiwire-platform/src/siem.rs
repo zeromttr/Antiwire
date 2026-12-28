@@ -1830,11 +1830,9 @@ mod tests {
         ready_rx.recv().expect("worker blocked");
 
         let log = antiwire_store::NewConnectionLog {
+            id: 1,
             is_close: false,
-            replace_domain: false,
             updates: 1,
-            conn_pid: 0,
-            conn_id: 0,
             timestamp: OffsetDateTime::now_utc(),
             app_id: 1,
             app_path: String::new(),

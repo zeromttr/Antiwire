@@ -87,8 +87,6 @@ pub const FLOW_ISOLATION_BUDGET: Duration = Duration::from_millis(250);
 /// grows. Shedding the newest records beats exhausting memory on a machine whose
 /// disk is already in trouble.
 pub const FLOW_PENDING_WRITE_HARD_CAP: usize = 50_000;
-/// Ceiling on queued re-attributions held in memory, for the same reason.
-pub const FLOW_PENDING_ATTRIBUTION_HARD_CAP: i32 = 10_000;
 /// How long before the tracker hears of a flow its open event's own time is believed.
 /// Open events reach it within seconds: ETW sessions flush every second and the
 /// collector holds a new flow for 300 ms at most. A time older than this is a clock

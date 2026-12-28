@@ -73,10 +73,13 @@ mod tests {
     use super::*;
     use crate::NewConnectionLog;
     use crate::test_support::remote_name;
+    use std::sync::atomic::{AtomicI64, Ordering};
     use time::macros::datetime;
 
     fn log(domain: &str, action: &str, at: OffsetDateTime) -> NewConnectionLog {
+        static ROW: AtomicI64 = AtomicI64::new(1);
         NewConnectionLog {
+            id: ROW.fetch_add(1, Ordering::Relaxed),
             timestamp: at,
             app_id: 0,
             app_path: String::new(),
@@ -93,10 +96,7 @@ mod tests {
             country_code: String::new(),
             isp: String::new(),
             blocklist_names: String::new(),
-            conn_id: 0,
-            conn_pid: 0,
             is_close: false,
-            replace_domain: false,
             updates: 1,
         }
     }

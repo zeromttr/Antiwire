@@ -1983,14 +1983,13 @@ fn reopened_tuple_starts_a_new_connection_row() {
         .query_connection_logs(&antiwire_store::ConnectionLogQuery::default())
         .expect("query logs");
     assert_eq!(page.logs.len(), 2);
-    let mut by_conn: Vec<(i64, i64, i64)> = page
+    let mut by_conn: Vec<(i32, i64, i64)> = page
         .logs
         .iter()
-        .map(|log| (log.conn_id, log.bytes_sent, log.bytes_received))
+        .map(|log| (log.id, log.bytes_sent, log.bytes_received))
         .collect();
     by_conn.sort_unstable();
     assert_ne!(by_conn[0].0, by_conn[1].0, "sessions must differ");
-    assert_ne!(by_conn[0].0, 0, "sessions are never unattributed");
     assert_eq!((by_conn[0].1, by_conn[0].2), (10, 20));
     assert_eq!((by_conn[1].1, by_conn[1].2), (30, 40));
 }
@@ -3173,11 +3172,9 @@ fn the_pending_backlog_is_capped() {
     let overflow = tracker.pending_cap + 128;
     for index in 0..overflow {
         tracker.push_pending_log(NewConnectionLog {
-            replace_domain: false,
             updates: 1,
             is_close: false,
-            conn_pid: 0,
-            conn_id: 0,
+            id: 1,
             timestamp: OffsetDateTime::now_utc(),
             app_id: 1,
             app_path: String::new(),
@@ -3418,73 +3415,6 @@ fn an_empty_flush_does_not_clear_a_lasting_outage() {
     );
 }
 
-/// A rejected re-attribution must not abort the byte persistence behind it.
-struct ReattributeFailingStore {
-    writes: Arc<StdMutex<Vec<NewConnectionLog>>>,
-}
-
-impl crate::store::FlowStore for ReattributeFailingStore {
-    fn insert_batch(&self, logs: &[NewConnectionLog]) -> crate::Result<()> {
-        self.writes.lock().expect("lock").extend_from_slice(logs);
-        Ok(())
-    }
-
-    fn reattribute(&self, _attributions: &[ConnectionLogAttribution]) -> crate::Result<()> {
-        Err(store_error("reattribute rejected"))
-    }
-}
-
-#[test]
-fn a_rejected_reattribution_does_not_block_byte_persistence() {
-    let writes = Arc::new(StdMutex::new(Vec::new()));
-    let tracker = FlowTracker::new(ReattributeFailingStore {
-        writes: Arc::clone(&writes),
-    });
-    let key = sample_key();
-    tracker.active.lock().insert(
-        key,
-        ActiveFlow {
-            open_pid: 100,
-            app_id: 2,
-            app: AppIdentity::program(r"C:\apps\browser.exe", "browser.exe"),
-            pid: 100,
-            bytes_received: 200,
-            db_row_created: true,
-            persisted_app_id: 1,
-            ..active_flow()
-        },
-    );
-
-    assert!(
-        tracker.flush_active_flows().is_err(),
-        "the rejected re-attribution must still be reported"
-    );
-
-    {
-        let writes = writes.lock().expect("lock");
-        assert_eq!(writes.len(), 1, "byte persistence must proceed regardless");
-        assert_eq!(writes[0].bytes_sent, 100);
-        assert_eq!(writes[0].bytes_received, 200);
-    }
-
-    // The byte write advanced the row and left its owner alone, so the
-    // correction is still owed and the next flush tries it again.
-    assert_eq!(
-        tracker
-            .active
-            .lock()
-            .get(&key)
-            .expect("flow")
-            .persisted_app_id,
-        1,
-        "a byte write must not record a rejected correction as made"
-    );
-    assert!(
-        tracker.flush_active_flows().is_err(),
-        "the rejected re-attribution must be retried"
-    );
-}
-
 /// Closing a flow that was just flushed must not re-queue the same bytes,
 /// but it must still record the end of the connection.
 #[test]
@@ -3516,7 +3446,7 @@ fn failed_chunk_retries_do_not_repeat_successful_byte_writes() {
     );
     for id in 1..=300 {
         let mut log = log.clone();
-        log.conn_id = id;
+        log.id = id;
         tracker.push_pending_log(log);
     }
     assert!(tracker.flush().is_err());
@@ -3528,7 +3458,7 @@ fn failed_chunk_retries_do_not_repeat_successful_byte_writes() {
     assert_eq!(
         writes
             .iter()
-            .map(|log| log.conn_id)
+            .map(|log| log.id)
             .collect::<HashSet<_>>()
             .len(),
         300
@@ -3901,7 +3831,7 @@ fn a_rejected_active_chunk_does_not_hold_back_the_chunks_behind_it() {
     assert_eq!(
         writes
             .iter()
-            .map(|log| log.conn_id)
+            .map(|log| log.id)
             .collect::<HashSet<_>>()
             .len(),
         300
@@ -3946,7 +3876,7 @@ fn closing_after_an_active_flush_does_not_double_count() {
     );
     assert_eq!(writes[1].bytes_received, 0);
     assert!(writes[1].is_close);
-    assert_eq!(writes[1].conn_id, writes[0].conn_id);
+    assert_eq!(writes[1].id, writes[0].id);
 }
 
 /// How long the tests of the idle sweep have a flow be quiet: a host that has only just
@@ -4173,7 +4103,7 @@ fn an_evicted_flow_that_carries_bytes_again_keeps_its_owner() {
     };
     tracker.handle_event(&FlowEvent::Opened(owned, meta.clone()));
     tracker.handle_event(&FlowEvent::Opened(ownerless, ownerless_meta()));
-    let before = tracker.active.lock()[&owned].conn_id;
+    let before = tracker.active.lock()[&owned].row;
 
     evict();
     carry(owned);
@@ -4185,7 +4115,7 @@ fn an_evicted_flow_that_carries_bytes_again_keeps_its_owner() {
             (453_010, BROWSER_PATH, Some(111_000))
         );
         assert_eq!(flow.bytes_sent, 5);
-        assert_ne!(flow.conn_id, before);
+        assert_ne!(flow.row, before);
     }
     assert_eq!(tracker.inferred_opens(), 0);
     carry(ownerless);
@@ -4253,25 +4183,6 @@ fn active_flow_cap_evicts_and_persists_the_oldest_flow() {
         tracker.tracked_flow_count(),
         u32::try_from(cap).expect("cap")
     );
-}
-
-#[test]
-fn attribution_backlog_is_capped() {
-    let mut tracker = FlowTracker::new(|_: &[NewConnectionLog]| Ok(()));
-    tracker.attribution_cap = 1;
-    let attribution = |to_app_id| ConnectionLogAttribution {
-        conn_pid: 0,
-        from_app_id: 1,
-        to_app_id,
-        conn_id: 7,
-        conn_start: OffsetDateTime::UNIX_EPOCH,
-    };
-
-    tracker.queue_attribution(attribution(2));
-    tracker.queue_attribution(attribution(3));
-
-    assert_eq!(tracker.pending_attributions.lock().len(), 1);
-    assert_eq!(tracker.shed_records.load(Ordering::Relaxed), 1);
 }
 
 /// An opening heard of just now, for the tests of [`NameLookup`].
@@ -4402,13 +4313,11 @@ fn a_closing_flow_is_looked_up_once_more_unless_its_name_is_final() {
     );
 }
 
-fn queued_log(conn_id: i64) -> NewConnectionLog {
+fn queued_log(id: i64) -> NewConnectionLog {
     NewConnectionLog {
-        replace_domain: false,
         updates: 1,
         is_close: true,
-        conn_pid: 7,
-        conn_id,
+        id,
         timestamp: OffsetDateTime::now_utc(),
         app_id: 1,
         app_path: String::new(),
@@ -4460,16 +4369,16 @@ fn a_row_the_store_keeps_rejecting_is_dropped_once_failures_persist() {
     let writes = Arc::new(StdMutex::new(Vec::<i64>::new()));
     let sink = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        if logs.iter().any(|log| log.conn_id == POISON) {
+        if logs.iter().any(|log| log.id == POISON) {
             return Err(store_error("constraint failed"));
         }
         sink.lock()
             .expect("lock")
-            .extend(logs.iter().map(|log| log.conn_id));
+            .extend(logs.iter().map(|log| log.id));
         Ok(())
     });
-    for conn_id in [1, POISON, 2, 3] {
-        tracker.push_pending_log(queued_log(conn_id));
+    for id in [1, POISON, 2, 3] {
+        tracker.push_pending_log(queued_log(id));
     }
 
     for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED - 1 {
@@ -4500,16 +4409,16 @@ fn rows_the_store_keeps_rejecting_side_by_side_are_dropped_together() {
     let writes = Arc::new(StdMutex::new(Vec::<i64>::new()));
     let sink = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        if logs.iter().any(|log| log.conn_id >= 666) {
+        if logs.iter().any(|log| log.id >= 666) {
             return Err(store_error("constraint failed"));
         }
         sink.lock()
             .expect("lock")
-            .extend(logs.iter().map(|log| log.conn_id));
+            .extend(logs.iter().map(|log| log.id));
         Ok(())
     });
-    for conn_id in [1, 666, 667, 668, 2, 3] {
-        tracker.push_pending_log(queued_log(conn_id));
+    for id in [1, 666, 667, 668, 2, 3] {
+        tracker.push_pending_log(queued_log(id));
     }
 
     for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED - 1 {
@@ -4538,16 +4447,16 @@ fn rows_rejected_with_none_accepted_after_them_stay_queued() {
     let writes = Arc::new(StdMutex::new(Vec::<i64>::new()));
     let sink = Arc::clone(&writes);
     let tracker = FlowTracker::new(move |logs: &[NewConnectionLog]| {
-        if logs.iter().any(|log| log.conn_id >= 666) {
+        if logs.iter().any(|log| log.id >= 666) {
             return Err(store_error("constraint failed"));
         }
         sink.lock()
             .expect("lock")
-            .extend(logs.iter().map(|log| log.conn_id));
+            .extend(logs.iter().map(|log| log.id));
         Ok(())
     });
-    for conn_id in [1, 666, 2, 667, 668] {
-        tracker.push_pending_log(queued_log(conn_id));
+    for id in [1, 666, 2, 667, 668] {
+        tracker.push_pending_log(queued_log(id));
     }
     for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED {
         let result = tracker.flush();
@@ -4555,12 +4464,7 @@ fn rows_rejected_with_none_accepted_after_them_stay_queued() {
         tracker.note_flush_outcome("retry", result);
     }
     assert_eq!(*writes.lock().expect("lock"), vec![1, 2]);
-    let pending: Vec<i64> = tracker
-        .pending
-        .lock()
-        .iter()
-        .map(|log| log.conn_id)
-        .collect();
+    let pending: Vec<i64> = tracker.pending.lock().iter().map(|log| log.id).collect();
     assert_eq!(pending, vec![667, 668]);
 }
 
@@ -4578,8 +4482,8 @@ fn slow_rejections_end_an_isolating_flush_early() {
         }
         Err(store_error("database is locked"))
     });
-    for conn_id in 1..=4 {
-        tracker.push_pending_log(queued_log(conn_id));
+    for id in 1..=4 {
+        tracker.push_pending_log(queued_log(id));
     }
     for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED - 1 {
         let result = tracker.flush();
@@ -4593,12 +4497,7 @@ fn slow_rejections_end_an_isolating_flush_early() {
         1,
         "one slow rejection uses up the time a flush has for them"
     );
-    let pending: Vec<i64> = tracker
-        .pending
-        .lock()
-        .iter()
-        .map(|log| log.conn_id)
-        .collect();
+    let pending: Vec<i64> = tracker.pending.lock().iter().map(|log| log.id).collect();
     assert_eq!(pending, vec![1, 2, 3, 4]);
 }
 
@@ -4606,170 +4505,20 @@ fn slow_rejections_end_an_isolating_flush_early() {
 #[test]
 fn isolation_keeps_every_row_when_the_store_rejects_them_all() {
     let tracker = FlowTracker::new(|_: &[NewConnectionLog]| Err(store_error("disk full")));
-    for conn_id in 1..=4 {
-        tracker.push_pending_log(queued_log(conn_id));
+    for id in 1..=4 {
+        tracker.push_pending_log(queued_log(id));
     }
     for _ in 0..=FLOW_FLUSH_FAILURES_BEFORE_DEGRADED {
         let result = tracker.flush();
         tracker.note_flush_outcome("retry", result);
     }
-    let pending: Vec<i64> = tracker
-        .pending
-        .lock()
-        .iter()
-        .map(|log| log.conn_id)
-        .collect();
+    let pending: Vec<i64> = tracker.pending.lock().iter().map(|log| log.id).collect();
     assert_eq!(pending, vec![1, 2, 3, 4]);
-}
-
-/// Rejects re-attributions for one connection and records the rest.
-struct PoisonedAttributionStore {
-    applied: Arc<StdMutex<Vec<i64>>>,
-}
-
-impl crate::store::FlowStore for PoisonedAttributionStore {
-    fn insert_batch(&self, _logs: &[NewConnectionLog]) -> crate::Result<()> {
-        Ok(())
-    }
-
-    fn reattribute(&self, attributions: &[ConnectionLogAttribution]) -> crate::Result<()> {
-        let conn_ids = attributions.iter().map(|attribution| attribution.conn_id);
-        if conn_ids.clone().any(|conn_id| conn_id == 666) {
-            return Err(store_error("constraint failed"));
-        }
-        self.applied.lock().expect("lock").extend(conn_ids);
-        Ok(())
-    }
-}
-
-/// A queued move of connection `conn_id` to application `to_app_id`.
-fn queued_attribution(conn_id: i64, to_app_id: i32) -> ConnectionLogAttribution {
-    ConnectionLogAttribution {
-        from_app_id: 1,
-        to_app_id,
-        conn_id,
-        conn_pid: 7,
-        conn_start: OffsetDateTime::now_utc(),
-    }
-}
-
-/// One re-attribution the store always rejects must not hold back the queue.
-#[test]
-fn a_reattribution_the_store_keeps_rejecting_is_dropped_once_failures_persist() {
-    let applied = Arc::new(StdMutex::new(Vec::new()));
-    let tracker = FlowTracker::new(PoisonedAttributionStore {
-        applied: Arc::clone(&applied),
-    });
-    for conn_id in [666, 1, 2] {
-        tracker.queue_attribution(queued_attribution(conn_id, 2));
-    }
-
-    for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED - 1 {
-        let result = tracker.flush();
-        assert!(
-            result.is_err(),
-            "the head entry blocks until isolation starts"
-        );
-        tracker.note_flush_outcome("retry", result);
-    }
-    assert!(applied.lock().expect("lock").is_empty());
-
-    let result = tracker.flush();
-    assert!(
-        result.is_ok(),
-        "isolation drops the rejected entry: {result:?}"
-    );
-    assert_eq!(*applied.lock().expect("lock"), vec![1, 2]);
-    assert!(tracker.pending_attributions.lock().is_empty());
-}
-
-/// Corrections are written many to a transaction. One the store rejects, which
-/// takes its whole transaction with it, must not cost the other flows theirs.
-#[test]
-fn an_active_flow_the_store_rejects_does_not_cost_the_others_their_owner() {
-    let applied = Arc::new(StdMutex::new(Vec::new()));
-    let tracker = FlowTracker::new(PoisonedAttributionStore {
-        applied: Arc::clone(&applied),
-    });
-    let flows = 300;
-    for conn_id in 1..=flows {
-        let key = FlowKey {
-            local_port: u16::try_from(conn_id).expect("small"),
-            ..sample_key()
-        };
-        let flow = ActiveFlow {
-            conn_id: if conn_id == flows { 666 } else { conn_id },
-            app_id: 2,
-            db_row_created: true,
-            persisted_app_id: 1,
-            ..active_flow()
-        };
-        tracker.active.lock().insert(key, flow);
-    }
-
-    assert!(tracker.flush_active_flows().is_err());
-
-    let mut moved = applied.lock().expect("lock").clone();
-    moved.sort_unstable();
-    let others: Vec<i64> = (1..300).collect();
-    assert_eq!(moved, others, "each of the others is moved once");
-    let owed: Vec<u64> = tracker
-        .active
-        .lock()
-        .values()
-        .filter(|flow| flow.persisted_app_id != 2)
-        .map(|flow| flow.conn_id)
-        .collect();
-    assert_eq!(owed, [666], "only the rejected one is still owed");
-}
-
-/// The regression this guards: as with connection logs, two rejected entries
-/// side by side stopped the pass, so neither was ever dropped and nothing
-/// behind them was applied.
-#[test]
-fn reattributions_the_store_keeps_rejecting_side_by_side_are_dropped_together() {
-    let applied = Arc::new(StdMutex::new(Vec::new()));
-    let tracker = FlowTracker::new(PoisonedAttributionStore {
-        applied: Arc::clone(&applied),
-    });
-    // Two moves of the rejected connection, then two the store takes, then
-    // one more it rejects with nothing after it.
-    for (conn_id, to_app_id) in [(666, 2), (666, 3), (1, 2), (2, 2), (666, 4)] {
-        tracker.queue_attribution(queued_attribution(conn_id, to_app_id));
-    }
-
-    for _ in 0..FLOW_FLUSH_FAILURES_BEFORE_DEGRADED - 1 {
-        let result = tracker.flush();
-        assert!(
-            result.is_err(),
-            "the head entry blocks until isolation starts"
-        );
-        tracker.note_flush_outcome("retry", result);
-    }
-    assert!(applied.lock().expect("lock").is_empty());
-
-    assert!(
-        tracker.flush().is_err(),
-        "the entry rejected last is still owed"
-    );
-    assert_eq!(*applied.lock().expect("lock"), vec![1, 2]);
-    let pending: Vec<i32> = tracker
-        .pending_attributions
-        .lock()
-        .iter()
-        .map(|attribution| attribution.to_app_id)
-        .collect();
-    assert_eq!(
-        pending,
-        vec![4],
-        "an entry rejected with none accepted after it may be an outage"
-    );
 }
 
 fn active_flow() -> ActiveFlow {
     ActiveFlow {
-        conn_id: 1,
-        open_pid: 0,
+        row: 1,
         app_id: 0,
         app: AppIdentity::unidentified(),
         pid: 0,

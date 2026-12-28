@@ -4,7 +4,7 @@ use super::ActiveFlow;
 use super::FlowTracker;
 use crate::Result;
 use crate::store::FlowStore;
-use antiwire_store::{ConnectionLogAttribution, NewConnectionLog};
+use antiwire_store::NewConnectionLog;
 use antiwire_tuning::{
     FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, FLOW_ISOLATION_BUDGET, FLOW_ISOLATION_MAX_REJECTIONS,
     FLOW_MAINTENANCE_INTERVAL, UNOWNED_FLOW_WRITE_DELAY,
@@ -33,27 +33,16 @@ enum Leaves {
 }
 
 impl<S: FlowStore> FlowTracker<S> {
-    /// Flushes queued re-attributions and closed connection logs.
+    /// Flushes queued closed connection logs.
     ///
-    /// Returns `true` when at least one half actually contacted the store, so callers
-    /// can distinguish "nothing to do" from a real recovery. Both halves are attempted
-    /// even when the first fails, so one re-attribution the store keeps rejecting cannot
-    /// starve connection-log writes behind it.
+    /// Returns `true` when the store was actually contacted, so callers can distinguish
+    /// "nothing to do" from a real recovery.
     ///
     /// # Errors
     ///
-    /// Returns the store failure when the connection-log or re-attribution write is
-    /// rejected. The affected records stay queued for the next attempt.
+    /// Returns the store failure when a write is rejected. The affected records stay
+    /// queued for the next attempt.
     pub fn flush(&self) -> Result<bool> {
-        let attributions = self.flush_attributions();
-        let logs = self.flush_pending_logs();
-        match (attributions, logs) {
-            (Ok(a), Ok(b)) => Ok(a || b),
-            (Err(error), _) | (_, Err(error)) => Err(error),
-        }
-    }
-
-    fn flush_pending_logs(&self) -> Result<bool> {
         let batch = std::mem::take(&mut *self.pending.lock());
         if batch.is_empty() {
             return Ok(false);
@@ -78,7 +67,7 @@ impl<S: FlowStore> FlowTracker<S> {
                     |row, error| {
                         tracing::warn!(
                             error = %error,
-                            conn_id = row.conn_id,
+                            row = row.id,
                             "dropping a connection log the store keeps rejecting"
                         );
                     },
@@ -172,15 +161,10 @@ impl<S: FlowStore> FlowTracker<S> {
             return;
         }
         drop(pending);
-        self.note_shed_record("connection log");
-    }
-
-    fn note_shed_record(&self, kind: &'static str) {
         let shed = self.shed_records.fetch_add(1, Ordering::Relaxed) + 1;
         if shed.is_power_of_two() {
             tracing::warn!(
                 shed,
-                kind,
                 "flow write backlog is at capacity; shedding records until the store recovers"
             );
         }
@@ -189,16 +173,11 @@ impl<S: FlowStore> FlowTracker<S> {
     /// Persists byte deltas for still-active flows, with everything
     /// [`Self::flush_new_about_active_flows`] does.
     ///
-    /// Returns `true` when the store was actually contacted. A re-attribution rejection
-    /// is reported but does not abort the byte persistence behind it: the two halves are
-    /// independent, and a single permanently-rejected attribution must not freeze every
-    /// active flow's byte totals. The attribution stays queued for the next attempt.
+    /// Returns `true` when the store was actually contacted.
     ///
     /// # Errors
     ///
-    /// Returns the store failure when a re-attribution or byte-delta write is rejected.
-    /// A rejected re-attribution is returned only after the byte persistence behind it
-    /// has been attempted.
+    /// Returns the store failure when a write is rejected.
     pub fn flush_active_flows(&self) -> Result<bool> {
         self.persist_active_flows(Leaves::Unowned)
     }
@@ -238,80 +217,12 @@ impl<S: FlowStore> FlowTracker<S> {
         self.persist_active_flows(Leaves::Nothing)
     }
 
-    /// Writes the owners found for active flows since their rows were written.
-    ///
-    /// Returns whether the store took any, and the first of its rejections.
-    fn reattribute_active_flows(&self) -> (bool, Option<crate::FlowError>) {
-        let (keys, attributions): (Vec<FlowKey>, Vec<ConnectionLogAttribution>) = self
-            .active
-            .lock()
-            .iter()
-            .filter_map(|(key, flow)| {
-                attribution_update(flow).map(|attribution| (*key, attribution))
-            })
-            .unzip();
-        let mut touched_store = false;
-        let mut first_error: Option<crate::FlowError> = None;
-        let mut write = |keys: &[FlowKey], attributions: &[ConnectionLogAttribution]| {
-            if let Err(error) = self.store.reattribute(attributions) {
-                first_error.get_or_insert(error);
-                return false;
-            }
-            self.note_reattributed(keys, attributions);
-            touched_store = true;
-            true
-        };
-        // One correction the store rejects fails its whole chunk, on every pass
-        // while its flow lives, so the rest of the chunk is then written without
-        // it. That ends when the rejections read as an outage (see
-        // [`isolation_spent`]), and the next pass tries again.
-        'chunks: for (keys, chunk) in keys
-            .chunks(WRITE_CHUNK)
-            .zip(attributions.chunks(WRITE_CHUNK))
-        {
-            if write(keys, chunk) {
-                continue;
-            }
-            let mut failing_since = Instant::now();
-            let mut rejections = 0;
-            for (key, attribution) in keys.iter().zip(chunk) {
-                if write(std::slice::from_ref(key), std::slice::from_ref(attribution)) {
-                    failing_since = Instant::now();
-                    rejections = 0;
-                } else {
-                    rejections += 1;
-                    if isolation_spent(failing_since, rejections) {
-                        break 'chunks;
-                    }
-                }
-            }
-        }
-        (touched_store, first_error)
-    }
-
-    /// Records that the rows of the flows at `keys` have the owners
-    /// `attributions` gave them, except where a flow has changed since.
-    fn note_reattributed(&self, keys: &[FlowKey], attributions: &[ConnectionLogAttribution]) {
-        let mut active = self.active.lock();
-        for (key, attribution) in keys.iter().zip(attributions) {
-            if let Some(flow) = active.get_mut(key)
-                && conn_id_to_i64(flow.conn_id) == attribution.conn_id
-                && pid_to_i32(flow.open_pid) == attribution.conn_pid
-                && flow.opened_at == attribution.conn_start
-                && flow.persisted_app_id == attribution.from_app_id
-                && flow.app_id == attribution.to_app_id
-            {
-                flow.persisted_app_id = attribution.to_app_id;
-            }
-        }
-    }
-
     #[expect(
         clippy::too_many_lines,
-        reason = "attribution, enrichment, and byte checkpoints share one persistence pass"
+        reason = "enrichment and byte checkpoints share one persistence pass"
     )]
     fn persist_active_flows(&self, leaves: Leaves) -> Result<bool> {
-        let (mut touched_store, reattribute_error) = self.reattribute_active_flows();
+        let mut touched_store = false;
 
         // A connection whose address DNS evidence has just arrived for may
         // now be named, or named better. Nothing else prompts another lookup.
@@ -353,7 +264,7 @@ impl<S: FlowStore> FlowTracker<S> {
         // Written in the order they opened, rows that open together lie together
         // in the table and its indexes. In the map's order each lands on pages of
         // its own, and a burst takes several times as long to write.
-        pending.sort_unstable_by_key(|(_, flow)| flow.conn_id);
+        pending.sort_unstable_by_key(|(_, flow)| flow.row);
 
         let mut batch = Vec::new();
         let mut flushed = Vec::new();
@@ -378,18 +289,21 @@ impl<S: FlowStore> FlowTracker<S> {
                     &mut log,
                 )
             });
-            // Enrichment leaves the log with the name the row should have,
-            // and marks it where the store would not take that name unasked.
+            // Enrichment leaves the log with the name the row should have.
             let accepted_domain = log.dst_domain.clone();
             let domain_changed = accepted_domain != flow.persisted_domain;
-            let other_change = !flow.db_row_created || domain_changed;
+            let other_change = !flow.db_row_created || domain_changed || owner_changed(&flow);
             let row_changed = other_change || bytes_due(&flow);
             if let Some(live) = self
                 .active
                 .lock()
                 .get_mut(&key)
-                .filter(|live| live.conn_id == flow.conn_id)
+                .filter(|live| live.row == flow.row)
             {
+                if live.app_id == 0 {
+                    // The store had no application to give as the flow opened.
+                    live.app_id = log.app_id;
+                }
                 if live.geo.is_none() && self.processor.is_some() {
                     live.geo = Some(super::CachedGeo {
                         country_code: log.country_code.clone(),
@@ -398,7 +312,7 @@ impl<S: FlowStore> FlowTracker<S> {
                 }
                 // A name that changed is settled once its row is written, below.
                 if let Some(naming) = looked_up.filter(|_| !domain_changed) {
-                    live.name_lookup.made(flow.pid, flow.app_id, naming);
+                    live.name_lookup.made(live.pid, live.app_id, naming);
                 }
                 if !row_changed {
                     live.byte_saves.note_put_off();
@@ -465,13 +379,8 @@ impl<S: FlowStore> FlowTracker<S> {
                     }
                     flow.persisted_sent = sent;
                     flow.persisted_received = received;
-                    // Only the write that creates a row gives it an owner. A
-                    // later one leaves the owner alone, so a correction the
-                    // store has not taken is still owed.
-                    if !flow.db_row_created {
-                        flow.db_row_created = true;
-                        flow.persisted_app_id = app_id;
-                    }
+                    flow.db_row_created = true;
+                    flow.persisted_app_id = app_id;
                     flow.persisted_domain = domain;
                 }
             }
@@ -483,7 +392,7 @@ impl<S: FlowStore> FlowTracker<S> {
             processor.publish_late_save(template);
         }
 
-        match write_error.or(reattribute_error) {
+        match write_error {
             Some(error) => Err(error),
             None => Ok(touched_store),
         }
@@ -493,9 +402,6 @@ impl<S: FlowStore> FlowTracker<S> {
     /// flushed connection still has to record its end, even when the final
     /// delta is empty.
     pub(super) fn queue_closing_log(&self, key: FlowKey, flow: &ActiveFlow) {
-        if let Some(attribution) = attribution_update(flow) {
-            self.queue_attribution(attribution);
-        }
         let mut log = Self::build_connection_log(&key, flow);
         log.is_close = true;
 
@@ -535,83 +441,6 @@ impl<S: FlowStore> FlowTracker<S> {
         self.push_pending_log(log);
     }
 
-    pub(super) fn queue_attribution(&self, attribution: ConnectionLogAttribution) -> bool {
-        let mut pending = self.pending_attributions.lock();
-        if pending.contains(&attribution) {
-            return true;
-        }
-        if pending.len() >= self.attribution_cap {
-            drop(pending);
-            self.note_shed_record("re-attribution");
-            return false;
-        }
-        pending.push_back(attribution);
-        true
-    }
-
-    /// Drains queued re-attributions, bounding one pass by the entries present at its
-    /// start so a producer that keeps enqueueing cannot extend the loop indefinitely.
-    /// Anything queued during the pass waits for the next flush.
-    ///
-    /// Once failures have lasted long enough to report an outage, the entries of a
-    /// rejected chunk are tried one at a time, as connection logs are, so the one at
-    /// fault is dropped instead of blocking the queue (see [`write_isolating`]).
-    fn flush_attributions(&self) -> Result<bool> {
-        let isolate = self.queue_flush_failures.load(Ordering::Relaxed) + 1
-            >= FLOW_FLUSH_FAILURES_BEFORE_DEGRADED;
-        let mut left = self.pending_attributions.lock().len();
-        let mut flushed = false;
-        loop {
-            let chunk: Vec<ConnectionLogAttribution> = {
-                let pending = self.pending_attributions.lock();
-                pending
-                    .iter()
-                    .take(left.min(WRITE_CHUNK))
-                    .cloned()
-                    .collect()
-            };
-            if chunk.is_empty() {
-                return Ok(flushed);
-            }
-            left -= chunk.len();
-            match self.store.reattribute(&chunk) {
-                Ok(()) => self.remove_pending_attributions(&chunk),
-                Err(_) if isolate => {
-                    let isolated = write_isolating(
-                        chunk.clone(),
-                        |entry| self.store.reattribute(entry),
-                        |entry, error| {
-                            tracing::warn!(
-                                error = %error,
-                                conn_id = entry.conn_id,
-                                "dropping a re-attribution the store keeps rejecting"
-                            );
-                        },
-                    );
-                    let unwritten = isolated.as_ref().err().map_or(0, |(rows, _)| rows.len());
-                    self.remove_pending_attributions(&chunk[..chunk.len() - unwritten]);
-                    if let Err((_, error)) = isolated {
-                        return Err(error);
-                    }
-                }
-                Err(error) => return Err(error),
-            }
-            flushed = true;
-        }
-    }
-
-    fn remove_pending_attributions(&self, settled: &[ConnectionLogAttribution]) {
-        let mut pending = self.pending_attributions.lock();
-        for attribution in settled {
-            // Almost always the front: the queue is flushed in order.
-            if pending.front() == Some(attribution) {
-                pending.pop_front();
-            } else if let Some(index) = pending.iter().position(|item| item == attribution) {
-                pending.remove(index);
-            }
-        }
-    }
-
     pub(super) fn evict_idle(&self) {
         let stale_keys: Vec<FlowKey> = self
             .active
@@ -647,6 +476,7 @@ impl<S: FlowStore> FlowTracker<S> {
     /// Convert bytes to persistence deltas only after those steps.
     pub(super) fn build_connection_log(key: &FlowKey, flow: &ActiveFlow) -> NewConnectionLog {
         NewConnectionLog {
+            id: flow.row,
             timestamp: flow.opened_at,
             app_id: flow.app_id,
             app_path: flow.app.path.clone(),
@@ -671,29 +501,17 @@ impl<S: FlowStore> FlowTracker<S> {
                 .as_ref()
                 .map_or_else(String::new, |geo| geo.isp.clone()),
             blocklist_names: String::new(),
-            conn_id: conn_id_to_i64(flow.conn_id),
-            conn_pid: pid_to_i32(flow.open_pid),
             // Set by `queue_closing_log` for the log that ends a closed flow.
             is_close: false,
-            replace_domain: false,
             // Set, as the bytes are, by `set_to_unwritten`.
             updates: 1,
         }
     }
 }
 
-fn attribution_update(flow: &ActiveFlow) -> Option<ConnectionLogAttribution> {
-    (flow.db_row_created
-        && flow.persisted_app_id != flow.app_id
-        && flow.persisted_app_id > 0
-        && flow.app_id > 0)
-        .then(|| ConnectionLogAttribution {
-            from_app_id: flow.persisted_app_id,
-            to_app_id: flow.app_id,
-            conn_id: conn_id_to_i64(flow.conn_id),
-            conn_pid: pid_to_i32(flow.open_pid),
-            conn_start: flow.opened_at,
-        })
+/// Whether the row of `flow` names another owner than the flow has now.
+fn owner_changed(flow: &ActiveFlow) -> bool {
+    flow.persisted_app_id != flow.app_id
 }
 
 /// Gives `write` the `rows` one at a time, in order, each its own transaction.
@@ -751,19 +569,6 @@ fn isolation_spent(started: Instant, rejections: usize) -> bool {
     rejections >= FLOW_ISOLATION_MAX_REJECTIONS || started.elapsed() >= FLOW_ISOLATION_BUDGET
 }
 
-/// Maps a tracker session id onto the store's `conn_id` column.
-///
-/// The store reserves 0 for legacy/unattributed rows that must never match,
-/// and session ids start at one, so the mapping is exact in practice.
-pub(super) fn conn_id_to_i64(conn_id: u64) -> i64 {
-    i64::try_from(conn_id).unwrap_or(i64::MAX)
-}
-
-/// Maps a pid onto the store's `conn_pid` identity component.
-pub(super) fn pid_to_i32(pid: u32) -> i32 {
-    i32::try_from(pid).unwrap_or(0)
-}
-
 /// The bytes `flow` has sent and received that its row does not have yet.
 fn unwritten_bytes(flow: &ActiveFlow) -> (u64, u64) {
     (
@@ -783,11 +588,14 @@ fn set_to_unwritten(log: &mut NewConnectionLog, flow: &ActiveFlow, other_change:
 
 /// Whether an active flow can still produce a writable row change.
 ///
-/// Any real update requires bytes that are due, a row that does not exist yet, or a
-/// name that a lookup could now judge differently. Enrichment on a tick without due
-/// bytes is otherwise discarded by the post-enrich skip.
+/// Any real update requires bytes that are due, a row that does not exist yet, an owner
+/// the row does not have, or a name that a lookup could now judge differently. Enrichment
+/// on a tick without due bytes is otherwise discarded by the post-enrich skip.
 fn flow_may_need_active_persist(flow: &ActiveFlow, bytes_due: bool) -> bool {
-    bytes_due || !flow.db_row_created || flow.name_lookup.due(flow.pid, flow.app_id)
+    bytes_due
+        || !flow.db_row_created
+        || owner_changed(flow)
+        || flow.name_lookup.due(flow.pid, flow.app_id)
 }
 
 /// Whether the row of `flow` is put off: nothing names its owner yet, and the tracker

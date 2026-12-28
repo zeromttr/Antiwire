@@ -77,10 +77,10 @@ impl Store {
         self.db.transaction_with(|tx| {
             let mut insert = tx.prepare_cached(
                 "INSERT INTO connection_logs (
-                timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain,
+                id, timestamp, app_id, protocol, src_ip, src_port, dst_ip, dst_port, dst_domain,
                 bytes_sent, bytes_received, action_taken, last_seen, country_code, isp,
                 blocklist_names, closed_at, app_path
-             ) VALUES (?1, ?2, 'DNS', '', 0, '', 0, ?3, 0, 0, 'BLOCKED', ?1, '', '', ?4, ?1, ?5)",
+             ) VALUES (?6, ?1, ?2, 'DNS', '', 0, '', 0, ?3, 0, 0, 'BLOCKED', ?1, '', '', ?4, ?1, ?5)",
             )?;
             let mut sighting = tx.prepare_cached(
                 "INSERT OR IGNORE INTO seen_domains (domain, first_seen) VALUES (?1, ?2)",
@@ -91,7 +91,12 @@ impl Store {
             for (app_id, domain, seen, names, app_path) in logs {
                 let timestamp = format_timestamp(*seen);
                 insert.execute(rusqlite::params![
-                    timestamp, app_id, domain, names, app_path
+                    timestamp,
+                    app_id,
+                    domain,
+                    names,
+                    app_path,
+                    self.reserve_connection_row()
                 ])?;
                 first_sightings.push(
                     sighting.execute(rusqlite::params![

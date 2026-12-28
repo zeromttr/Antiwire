@@ -689,6 +689,7 @@ mod tests {
     fn expired_connection_log() -> antiwire_store::NewConnectionLog {
         let long_ago = time::OffsetDateTime::UNIX_EPOCH;
         antiwire_store::NewConnectionLog {
+            id: 1,
             timestamp: long_ago,
             app_id: 1,
             app_path: String::new(),
@@ -705,10 +706,7 @@ mod tests {
             country_code: String::new(),
             isp: String::new(),
             blocklist_names: String::new(),
-            conn_id: 0,
-            conn_pid: 0,
             is_close: false,
-            replace_domain: false,
             updates: 1,
         }
     }

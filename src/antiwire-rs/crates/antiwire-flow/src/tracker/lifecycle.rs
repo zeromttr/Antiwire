@@ -226,8 +226,7 @@ impl<S: FlowStore> FlowTracker<S> {
             }
         };
         let flow = ActiveFlow {
-            conn_id: self.next_conn_id.fetch_add(1, Ordering::Relaxed),
-            open_pid: owner.pid,
+            row: self.store.reserve_row(),
             app_id: owner.app_id,
             app: owner.app,
             pid: owner.pid,
@@ -596,9 +595,8 @@ impl<S: FlowStore + 'static> FlowTracker<S> {
     }
 }
 
-/// When a flow's row says it opened. Set once, when the flow is created: it is part of the
-/// key its row is found by. Never later than `now`, since a flow is not dated after it was
-/// seen, though the system clock was set back in between, nor more than
+/// When a flow's row says it opened. Never later than `now`, since a flow is not dated
+/// after it was seen, though the system clock was set back in between, nor more than
 /// `FLOW_OPEN_TIME_MAX_AGE` before it, since an event that old is not believed.
 ///
 /// The row's time is for showing and searching. What the flow's DNS hints are judged by is

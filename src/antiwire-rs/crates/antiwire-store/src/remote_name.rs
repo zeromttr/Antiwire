@@ -1,7 +1,7 @@
 //! The name a connection's remote address is given, and what stands behind it.
 //!
-//! The enrichment path, the tracker's copy of an open row, and the SQLite update
-//! all choose between names by the same preference, so it lives here.
+//! The row takes the name the enrichment path gives it, which chooses between the one it
+//! has and a newer one by the preference here.
 
 use std::fmt;
 
@@ -79,10 +79,6 @@ impl RemoteName {
     /// The name to keep when a stored one meets a newer observation: the one
     /// with the stronger evidence, and the stored one where both are equal, so
     /// that repeated enrichment does not rewrite the row.
-    ///
-    /// A writer that judged the name again from better evidence says so, with
-    /// [`NewConnectionLog::replace_domain`](crate::NewConnectionLog::replace_domain),
-    /// and its name is then stored without asking this.
     #[must_use]
     pub fn or_stronger<'a>(&'a self, newer: &'a Self) -> &'a Self {
         if newer.evidence() > self.evidence() {

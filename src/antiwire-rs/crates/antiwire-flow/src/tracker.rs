@@ -4,15 +4,14 @@ use crate::processor::{FlowProcessor, NameRequest, Naming, Opening};
 use crate::store::FlowStore;
 use antiwire_events::CollectorHealth;
 use antiwire_policy::AppIdentity;
-use antiwire_store::{ConnectionLogAttribution, NewConnectionLog, RemoteName};
+use antiwire_store::{NewConnectionLog, RemoteName};
 #[cfg(test)]
 use antiwire_tuning::{
     FLOW_ACTIVE_FLOWS_HARD_CAP, FLOW_FLUSH_FAILURES_BEFORE_DEGRADED, UNOWNED_FLOW_WRITE_DELAY,
 };
 use antiwire_tuning::{
     FLOW_BYTE_SAVE_INTERVAL, FLOW_EVICTED_OWNERS_CAP, FLOW_IDLE_TIMEOUT,
-    FLOW_PENDING_ATTRIBUTION_HARD_CAP, FLOW_PENDING_WRITE_HARD_CAP, FLOW_WRITE_BATCH_SIZE,
-    FLOW_WRITE_COALESCE_WINDOW,
+    FLOW_PENDING_WRITE_HARD_CAP, FLOW_WRITE_BATCH_SIZE, FLOW_WRITE_COALESCE_WINDOW,
 };
 #[cfg(test)]
 use netmetrics_core::FlowEvent;
@@ -21,7 +20,7 @@ use netmetrics_core::expiring_map::ExpiringMap;
 use netmetrics_core::{ByteDelta, DegradeReason, FlowMeta, ProcessIdentity, Protocol};
 use netmetrics_core::{FlowKey, SocketCookie};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -97,15 +96,8 @@ pub(super) struct CachedGeo {
 
 #[derive(Debug, Clone)]
 struct ActiveFlow {
-    /// Tracker-assigned session id. One `ActiveFlow` owns exactly one value,
-    /// so the store can tell repeats from the same connection apart from a new
-    /// connection reusing the tuple. Superseded and reopened flows get fresh ids.
-    conn_id: u64,
-    /// Pid observed when the flow opened, pinned as the store identity's pid
-    /// component. The live `pid` may resolve afterwards (unknown flows) or be
-    /// re-attributed, so it must not feed the identity: every flush of one
-    /// connection has to carry the same triple.
-    open_pid: u32,
+    /// The flow's row in the store, reserved as it opened.
+    row: i64,
     app_id: i32,
     app: AppIdentity,
     pid: u32,
@@ -329,7 +321,6 @@ pub struct FlowTracker<S: FlowStore> {
     /// Bytes of finished flows per application identity, so an application's
     /// running total survives its connections closing.
     closed_app_bytes: Mutex<HashMap<String, (u64, u64)>>,
-    pending_attributions: Mutex<VecDeque<ConnectionLogAttribution>>,
     pending: Mutex<Vec<NewConnectionLog>>,
     /// Degradation reasons already reported, so a backend restart loop cannot spam the log.
     reported_degradations: Mutex<HashSet<String>>,
@@ -337,16 +328,13 @@ pub struct FlowTracker<S: FlowStore> {
     attribution_report: Mutex<AttributionReport>,
     /// Capability status shared with the IPC layer, when the daemon wired one in.
     collector_health: Option<Arc<CollectorHealth>>,
-    /// Consecutive failures of the queued-write flush (closed logs and
-    /// re-attributions), for degradation reporting.
+    /// Consecutive failures of the queued-write flush, for degradation reporting.
     queue_flush_failures: AtomicU32,
     /// Consecutive failures of the active-flow byte flush. Kept apart from the
     /// queued-write streak so one path succeeding cannot hide the other failing.
     active_flush_failures: AtomicU32,
     /// Records shed because the backlog was already at its cap.
     shed_records: AtomicU64,
-    /// Source for per-connection session ids handed to the store.
-    next_conn_id: AtomicU64,
     /// Monotonic event-loop iteration counter, sampled by the stall watchdog.
     progress: AtomicU64,
     watchdog: WatchdogTiming,
@@ -357,7 +345,6 @@ pub struct FlowTracker<S: FlowStore> {
     inferred_opens: AtomicU64,
     batch_size: usize,
     pending_cap: usize,
-    attribution_cap: usize,
     coalesce: Duration,
     idle_timeout: Duration,
 }
@@ -411,7 +398,6 @@ impl<S: FlowStore> FlowTracker<S> {
             active: Mutex::new(HashMap::new()),
             evicted_owners: Mutex::new(ExpiringMap::new(FLOW_EVICTED_OWNERS_CAP)),
             closed_app_bytes: Mutex::new(HashMap::new()),
-            pending_attributions: Mutex::new(VecDeque::new()),
             pending: Mutex::new(Vec::new()),
             reported_degradations: Mutex::new(HashSet::new()),
             attribution_report: Mutex::default(),
@@ -419,17 +405,12 @@ impl<S: FlowStore> FlowTracker<S> {
             queue_flush_failures: AtomicU32::new(0),
             active_flush_failures: AtomicU32::new(0),
             shed_records: AtomicU64::new(0),
-            // Zero is reserved for legacy/unattributed rows that must never
-            // match another row, so session ids start at one.
-            next_conn_id: AtomicU64::new(1),
             progress: AtomicU64::new(0),
             watchdog: WatchdogTiming::default(),
             closed_owners: Default::default(),
             inferred_opens: AtomicU64::new(0),
             batch_size: FLOW_WRITE_BATCH_SIZE as usize,
             pending_cap: FLOW_PENDING_WRITE_HARD_CAP,
-            attribution_cap: usize::try_from(FLOW_PENDING_ATTRIBUTION_HARD_CAP)
-                .unwrap_or(usize::MAX),
             coalesce: FLOW_WRITE_COALESCE_WINDOW,
             idle_timeout: FLOW_IDLE_TIMEOUT,
         }
